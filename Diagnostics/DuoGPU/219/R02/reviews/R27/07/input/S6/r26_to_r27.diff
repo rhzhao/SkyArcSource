@@ -1,0 +1,269 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R26. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R27. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1055,6 +1055,22 @@
+         self.algorithm(((0x0710 + u64::from(code)) << 48) | (assembly << 16), columns)
+     }
+ 
++    /// An entire three-library chain has ONE period, not a bit inferred
++    /// from the current library name. Nonzero tags are provenance only:
++    /// permits() deliberately excludes them until all three sites are signed.
++    pub fn algorithm_r27_code(
++        self, assembly: u64, columns: u32, lean: u8, period: u8,
++    ) -> Result<u64, Error> {
++        if period == 0 {
++            return self.algorithm_r20_code(assembly, columns, lean);
++        }
++        if period > 2 || lean > 2 || assembly > 0xff_ffff {
++            return Err(Error::Mismatch);
++        }
++        let version = 0x0720u64 + 4 * u64::from(period - 1) + u64::from(lean);
++        self.algorithm((version << 48) | (assembly << 16), columns)
++    }
++
+     /// R18 already used every assembly bit. Give all three lean-page
+     /// selections distinct recipe versions, including Auto vs legacy 070A.
+     /// Preserve the low path field, column byte and fit/quality policy.
+@@ -1097,6 +1113,14 @@
+         // this matrix. Existing regular and archival encoders are intact.
+         // Bit positions are M2 ASSEMBLY_KEYS, not P2's path flags.
+         let tag = recipe >> 48;
++        if (0x0720..=0x072f).contains(&tag)
++            && (!matches!(tag, 0x0720..=0x0722 | 0x0724..=0x0726)
++                || ((recipe >> 16) & 0xff_ffff) != 1 << 20
++                || columns != 0)
++        {
++            // S4/S5 trial: shared reader alone, no extra columns or heads.
++            return Err(Error::Mismatch);
++        }
+         if (0x0713..=0x071f).contains(&tag) {
+             let a = (recipe >> 16) & 0xff_ffff;
+             let other_reader = (1 << 3) | (1 << 4) | (1 << 7) | (1 << 17);
+@@ -4266,9 +4290,186 @@
+     bytes: u64,
+     last: Option<u64>,
+     completed: u64,
++}
++
++// R27: the first private publication is kept even if the second direction
++// fails. Keep its actual capability, never a mutable plan for its next rung.
++struct SerialPeer {
++    key: Key,
++    ticket: Ticket,
++    resident: u64,
++    receipt: super::upload::BuildCharge,
++}
++
++/// One synchronous initial construction per reservation. The mutable borrow
++/// spans BOTH directions and all retries. There is no transferable permission
++/// for the next rung and no way to shrink this debit during the second build.
++#[must_use]
++pub struct SerialBuild<'a> {
++    hold: &'a mut SceneHold,
++    source: AsStamp,
++    stream: u64,
++    shared: bool,
++    peer: Option<SerialPeer>,
++    closed: bool,
+ }
+ 
++impl SerialBuild<'_> {
++    /// Quote in execution order for two *private* workspaces. Keep the
++    /// first direction's whole resident bound and even low-memory scratch
++    /// until the first return tells us what actually survived. No old pool
++    /// here: reserve() adds observed atomically. Shared work uses pair_total.
++    pub fn private_peak(
++        first: &super::upload::PeakSplit, second: &super::upload::PeakSplit, stream: u64,
++    ) -> Option<u64> {
++        if first.resident == 0 || second.resident == 0 || stream == 0 {
++            return None;
++        }
++        let peak = |s: &super::upload::PeakSplit| {
++            s.resident.checked_add(s.workspace)?.checked_add(s.exclusive)?.checked_add(s.build)
++        };
++        let scratch = first.items.planes.checked_add(first.items.gather)?;
++        let keep = first.resident.checked_add(first.workspace.max(scratch))?
++            .checked_add(first.exclusive)?;
++        peak(first)?.max(keep.checked_add(peak(second)?)?).checked_add(stream)
++            .filter(|&n| n != u64::MAX)
++    }
++
++    /// The amount to lock into both peer choices of P2 admit_pair_pools.
++    /// This is not a new build split. No data is exported for shared scratch
++    /// or a stale peer. attempt() always recomputes the amount independently.
++    pub fn private_retained(&self, period: u32) -> Option<u64> {
++        if self.closed || self.shared || self.peer.is_none() || !matches!(period, 1 | 2) {
++            return None;
++        }
++        self.prior(period, &super::upload::PeakSplit::default())
++    }
++
++    // The first build has returned all workers. Its retained CSR lives in
++    // Scratch; transient fill and projection high water are not retained.
++    // A shared workspace is only counted once if every live component is
++    // covered by the NEXT allocation envelope, including its initial borrow.
++    fn prior(&self, period: u32, split: &super::upload::PeakSplit) -> Option<u64> {
++        let Some(peer) = &self.peer else { return Some(0) };
++        if !peer.ticket.authorized() || peer.key.inputs.light.id == u64::from(period) {
++            return None;
++        }
++        let c = &peer.receipt;
++        let keep = peer.resident.checked_add(c.projection_held)?;
++        if !self.shared {
++            return keep.checked_add(c.scratch_actual);
++        }
++        (c.planes_actual <= split.items.planes && c.gather_actual <= split.items.gather
++            && c.csr_held <= split.items.bins).then_some(keep)
++    }
++
++    /// The closure must finish/discard synchronously and may not expose the
++    /// private result to a frame. It reads the receipt from its own locked
++    /// Solar after checking the exact P2 grant and before any other job.
++    pub fn attempt<T>(
++        &mut self, period: u32, split: super::upload::PeakSplit,
++        build: impl FnOnce() -> Result<(T, Key, Ticket, super::upload::BuildCharge), String>,
++    ) -> Result<T, String> {
++        if self.closed || !matches!(period, 1 | 2) || split.resident == 0
++            || self.hold.holders_exited() || self.hold.last.is_some()
++        {
++            return Err("S6 serial reservation unavailable".into());
++        }
++        let prior = self.prior(period, &split).ok_or("S6 stale or uncovered peer")?;
++        let moving = split.workspace.checked_add(split.exclusive)
++            .and_then(|v| v.checked_add(split.build)).ok_or("S6 moving peak overflow")?;
++        let items = &split.items;
++        let work = items.planes.checked_add(items.gather)
++            .and_then(|n| n.checked_add(items.dusk)).ok_or("S6 workspace overflow")?;
++        let need = self.stream.checked_add(prior).and_then(|n| n.checked_add(split.resident))
++            .and_then(|n| n.checked_add(moving)).ok_or("S6 pair peak overflow")?;
++        if need > self.hold.bytes() || need == u64::MAX
++            || split.exclusive < items.bins.max(items.projection)
++            || split.workspace.checked_add(split.build).is_none_or(|v| v < work)
++        {
++            return Err("S6 pair exceeds the same scene debit".into());
++        }
++
++        // No allocation or ticket before the joint check. An unwinding or
++        // unpriced shared attempt cannot certify what it returned to Scratch.
++        self.closed = true;
++        let before = LAST_EPOCH.load(Ordering::Acquire);
++        let (value, key, ticket, c) = match build() {
++            Ok(result) => result,
++            Err(e) => {
++                self.closed = self.shared;
++                return Err(e);
++            }
++        };
++        if !ticket.authorized() || !self.source.matches(key) || !key.valid_light()
++            || key.inputs.light.id != u64::from(period) || key.epoch <= before
++            || ticket.stamp.snapshot != key.snapshot || ticket.stamp.epoch != key.epoch
++            || ticket.pool.map(|p| p.0.get()) != Some(key.epoch)
++            || self.peer.as_ref().is_some_and(|p| p.key.world != key.world
++                || p.ticket.pool == ticket.pool || !p.ticket.authorized())
++        {
++            return Err("S6 serial build needs its own fresh active ticket".into());
++        }
++        Self::receipt_fits(period, &split, &c)
++            .map_err(|_| "S6 serial receipt incomplete or outside its split")?;
++        if self.peer.is_none() {
++            self.peer = Some(SerialPeer { key, ticket, resident: split.resident, receipt: c });
++            self.closed = false;
++        }
++        Ok(value)
++    }
++
++    /// Repeat immediately before activation, including a RingBusy retry.
++    /// The caller still checks Tracker::current and reads the exact job's
++    /// P2 receipt under the Solar lock. These amounts alone do not bind it.
++    pub fn receipt_fits(
++        period: u32, split: &super::upload::PeakSplit, c: &super::upload::BuildCharge,
++    ) -> Result<(), Error> {
++        let items = &split.items;
++        let moving = split.workspace.checked_add(split.exclusive)
++            .and_then(|v| v.checked_add(split.build)).ok_or(Error::Exhausted)?;
++        let planes = c.planes_actual.checked_add(c.gather_actual).ok_or(Error::Exhausted)?;
++        if !matches!(period, 1 | 2) || split.resident == 0
++            || split.resident.checked_add(moving).is_none_or(|n| n == u64::MAX)
++        {
++            return Err(Error::InvalidInput);
++        }
++        if c.over || !c.complete || c.direction_day != Some(period == 1)
++            || (period == 1 && !c.frozen) || c.total_peak > moving
++            || c.csr_peak > items.bins || c.day_peak > split.exclusive
++            || c.dusk_peak > items.dusk || c.projection_reserved > items.projection
++            || c.projection_actual > c.projection_reserved
++            || c.planes_actual > items.planes || c.gather_actual > items.gather
++            || c.csr_held > c.csr_peak || c.projection_held > c.projection_actual
++            || c.csr_held.checked_add(c.projection_held) != Some(c.day_held)
++            || c.day_held > c.day_peak || c.csr_peak > c.day_peak
++            || c.projection_actual > c.day_peak
++            || planes.checked_add(c.csr_held) != Some(c.scratch_actual)
++            || planes.checked_add(c.day_peak).and_then(|n| n.checked_add(c.dusk_peak))
++                != Some(c.total_peak)
++        {
++            return Err(Error::Mismatch);
++        }
++        Ok(())
++    }
++}
++
+ impl SceneHold {
++    /// Start before cloning the root guard. This first-build-only option
++    /// locks the original debit until both CPU and GPU retirement. Recovery
++    /// must price its own work, never reopen an already spent admission.
++    pub fn serial_build(&mut self, stamp: AsStamp, shared: bool) -> Result<SerialBuild<'_>, Error> {
++        let stream = u64::try_from(stamp.byte_len()?).map_err(|_| Error::Exhausted)?;
++        if stamp.snapshot == 0 || stamp.city == 0 || stamp.resource.id == 0
++            || stamp.resource.version == 0 || self.last.is_some() || stream >= self.bytes
++        {
++            return Err(Error::InvalidInput);
++        }
++        self.owners.compare_exchange(SCENE_BUILD, SCENE_FIXED, Ordering::AcqRel, Ordering::Acquire)
++            .map_err(|_| Error::Stale)?;
++        Ok(SerialBuild { hold: self, source: stamp, stream, shared, peer: None, closed: false })
++    }
++
+     /// P2 priced retained_old = observed. bytes is the incremental peak
+     /// only (including temporary stream and shared scratch exactly once).
+     /// If another build won admission, reprice before allocating anything.
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R26 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R27 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "7aac36de63b81fafb4488a90bc75ae2712f2734569f38008d2d33ef1c5bc6ac0"
++PAYLOAD = "8c4043f953b64c28dd4e5991217aba87e5b6d105ba1791f2cb0ebb4ded82e902"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R26 snapshot")
++        raise ValueError("S6 must be loaded from the selected R27 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R26.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R26 payload drift")
++    if not module.startswith(b"//! 07/S6 R27.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R27 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

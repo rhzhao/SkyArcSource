@@ -1,0 +1,11 @@
+--- a/patch.py
++++ b/patch.py
+@@ -129,7 +129,7 @@
+ 
+ 
+ KEYS = ("A", "UC", "CO", "CL", "UF", "FS", "GR", "GM", "GB", "OR", "F")
+-PAIR = ("FS", "CL")
++PAIR = ("FS", "OR")
+ 
+ 
+ def _clone(original, local_finish):

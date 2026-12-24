@@ -1,0 +1,14 @@
+--- 221/FS/clear_dusk.metal
++++ NEVER_INSTALL/FS/clear_dusk.metal
+@@ -4975,3 +4975,3 @@
+     }
+-    if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
++    if (((s_22.paint.w == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+         metal::float3 _e2359 = n_27;
+--- 221/F/clear_dusk.metal
++++ NEVER_INSTALL/F/clear_dusk.metal
+@@ -5035,3 +5035,3 @@
+         }
+-        if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
++        if (((s_22.paint.w == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+             metal::float3 _e2359 = n_27;

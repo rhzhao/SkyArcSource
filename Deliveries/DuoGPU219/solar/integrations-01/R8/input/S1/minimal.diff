@@ -1,0 +1,672 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R7. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R8. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -520,18 +520,6 @@
+         self.blocks[i / CACHE_BLOCK].push(value);
+         self.len += 1;
+         Ok(i as u32)
+-    }
+-
+-    // Predict BOTH reservations before opting a face into the fine cache.
+-    // An actual allocation failure after admission still aborts the job.
+-    fn next_bytes(&self) -> usize {
+-        if self.len >= self.limit {
+-            usize::MAX
+-        } else if self.len % CACHE_BLOCK == 0 {
+-            CACHE_BLOCK.min(self.limit - self.len) * std::mem::size_of::<T>()
+-        } else {
+-            0
+-        }
+     }
+ 
+     fn get_mut(&mut self, id: u32) -> Result<&mut T, Fault> {
+@@ -550,55 +538,73 @@
+     }
+ }
+ 
++// Half-open coarse columns in one row for one projected face. A gap
++// always ends the run, even when the next retained face has the same X.
+ #[derive(Clone, Copy)]
+ struct DayLink {
+     face: u32,
+     next: u32,
++    x0: u16,
++    x1: u16,
++}
++
++#[derive(Clone, Copy)]
++struct DayRow {
++    head: u32,
++    tail: u32,
++    count: u32,
++}
++
++impl DayRow {
++    const EMPTY: Self = Self { head: NO_LINK, tail: NO_LINK, count: 0 };
++
++    fn append(
++        &mut self,
++        links: &mut DayCache<DayLink>,
++        face: u32,
++        x: u32,
++        left: &mut usize,
++    ) -> Result<(), Fault> {
++        // supported() caps the exclusive end at 2048 coarse cells.
++        if self.tail != NO_LINK {
++            let prev = links.get_mut(self.tail)?;
++            if prev.face == face && u32::from(prev.x1) == x {
++                prev.x1 = (x + 1) as u16;
++                return Ok(());
++            }
++        }
++        let id = links.push(DayLink {
++            face, next: NO_LINK, x0: x as u16, x1: (x + 1) as u16,
++        }, left)?;
++        if self.tail == NO_LINK {
++            self.head = id;
++        } else {
++            links.get_mut(self.tail)?.next = id;
++        }
++        self.tail = id;
++        self.count += 1;
++        Ok(())
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+ struct DayTile {
+     hi: f32,
+-    // A constant contribution to the upper envelope, never a lower
+-    // bound, a cover witness, an allMin value, or a visibility decision.
++    // A ceiling replicated across a page is never a lower witness.
+     uniform_hi: f32,
+-    head: u32,
+-    tail: u32,
+-    all_min: f32,
+-    visits: u32,
+-    refs: u32,
+-    empty_run: u16,
+-    // Scheduling hint from the outer spans. Never exported as ABI row bits.
+-    touched_rows: u8,
++    // During build: fine visits (at most MAX_VISITS). After sealing:
++    // negative values encode the length of a proved-empty horizontal run.
++    // Neither count is part of the GPU layout.
++    visits_or_skip: i32,
+ }
+ 
+ impl DayTile {
+     const EMPTY: Self = Self {
+-        hi: light07::EMPTY[0], uniform_hi: light07::EMPTY[0], head: NO_LINK,
+-        tail: NO_LINK, all_min: f32::INFINITY, visits: 0, refs: 0,
+-        empty_run: 0, touched_rows: 0,
++        hi: light07::EMPTY[0], uniform_hi: light07::EMPTY[0], visits_or_skip: 0,
+     };
+ 
+-    // Withdraw ALL detail for this tile, including any earlier links. The
+-    // complete ceiling is safe in every subcell. Later taller casters still
+-    // participate; no missing triangle can ever be interpreted as a hole.
+-    fn coarse_only(&mut self) {
+-        self.uniform_hi = self.hi;
+-        self.head = NO_LINK;
+-        self.tail = NO_LINK;
+-        self.visits = 0;
+-        self.refs = 0;
+-        self.touched_rows = u8::MAX;
+-    }
+-
+     fn entry(self) -> Result<Coarse, Fault> {
+-        if (self.head == NO_LINK) != (self.tail == NO_LINK)
+-            || (self.head == NO_LINK) != (self.refs == 0)
+-            || (self.refs == 0) != (self.visits == 0)
+-        {
+-            return Err(Fault::Check);
+-        }
+-        if self.hi == light07::EMPTY[0] && self.head == NO_LINK
++        if self.hi == light07::EMPTY[0] && self.visits_or_skip <= 0
+             && self.uniform_hi == light07::EMPTY[0]
+         {
+             return Ok(Coarse {
+@@ -606,9 +612,9 @@
+             });
+         }
+         if !light07::zok(self.hi) || self.uniform_hi > self.hi
+-            || !light07::zok(self.all_min) || self.all_min > self.hi
+             || (self.uniform_hi != light07::EMPTY[0] && !light07::zok(self.uniform_hi))
+-            || (self.head == NO_LINK && self.uniform_hi != self.hi)
++            || self.visits_or_skip < 0
++            || (self.visits_or_skip == 0 && self.uniform_hi != self.hi)
+         {
+             return Err(Fault::Check);
+         }
+@@ -638,6 +644,7 @@
+     view: View,
+     ticket: Ticket,
+     tiles: Vec<DayTile>,
++    rows: Vec<DayRow>,
+     triangles: DayCache<[Point; 3]>,
+     links: DayCache<DayLink>,
+     bytes: usize,
+@@ -667,6 +674,16 @@
+         if tris.is_empty() || tris.len() % 3 != 0 {
+             return Err(Fault::Size);
+         }
++        // Bad input remains an error even if the first allocation would
++        // already exceed the budget. Do not project or gather in this pass.
++        for batch in tris.chunks(3072) {
++            if !live() {
++                return Err(Fault::Snapshot);
++            }
++            if !batch.iter().flatten().all(|x| x.is_finite() && x.abs() <= light07::DOMAIN) {
++                return Err(Fault::NonFinite);
++            }
++        }
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+         let pages = whole.pages();
+@@ -674,10 +691,16 @@
+         let mut left = scratch_bytes;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
+-        let count = tris.len() / 3;
+-        let mut triangles = DayCache::new(count.min(MAX_VISITS as usize), &mut left)?;
+-        let max_links = count.saturating_mul(n).min(MAX_VISITS as usize);
++        let mut rows = day_storage(pages.h(), &mut left)?;
++        rows.resize(pages.h(), DayRow::EMPTY);
++        let count = tris.len() / 3;
++        // One link read and at most one f64 triple of points per run for
++        // a full-width partition. Fragmented dirty strips can revisit runs.
++        let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
++        let max_links = count.saturating_mul(n).min(MAX_VISITS as usize).min(scratch_bytes / fetch);
++        let mut triangles = DayCache::new(count.min(max_links), &mut left)?;
+         let mut links = DayCache::<DayLink>::new(max_links, &mut left)?;
++        let mut fine = 0u64;
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+         let mut visits = 0u64;
+@@ -692,54 +715,48 @@
+             // Each axis is bounded by COARSE_AXIS_MAX. Count even rejected
+             // intersections, and keep the fine charges separate.
+             visits += p.w() as u64 * p.h() as u64;
+-            if visits > MAX_VISITS {
++            if visits + fine > MAX_VISITS {
+                 return Err(Fault::Budget);
+             }
+             let upper = Upper::from_face(&face);
+-            let all_min = face.all_min();
+-            if !light07::zok(all_min) {
+-                return Err(Fault::NonFinite);
+-            }
+             let mut stored = None;
+             for y in p.y0..p.y1 {
+                 if p.h() > 1 && !live() {
+                     return Err(Fault::Snapshot);
+                 }
+                 let base = y as usize * pages.w();
+-                let bottom = f64::from(y * PAGE_SIDE) - ry;
+-                let top = f64::from((y + 1) * PAGE_SIDE) + ry;
++                let y0 = y * PAGE_SIDE;
++                let bottom = f64::from(y0) - ry;
++                let top = f64::from(y0 + PAGE_SIDE) + ry;
++                let ny = span.y1.min(y0 + PAGE_SIDE) - span.y0.max(y0);
++                let row = &mut rows[y as usize];
+                 for x in p.x0..p.x1 {
+-                    let tile = &mut tiles[base + x as usize];
+-                    // S5 requires the minimum over ALL expanded spans,
+-                    // including faces later rejected by edge separation.
+-                    tile.all_min = tile.all_min.min(all_min);
+-                    let a = [f64::from(x * PAGE_SIDE) - rx, bottom];
+-                    let b = [f64::from((x + 1) * PAGE_SIDE) + rx, top];
++                    let x0 = x * PAGE_SIDE;
++                    let a = [f64::from(x0) - rx, bottom];
++                    let b = [f64::from(x0 + PAGE_SIDE) + rx, top];
+                     let Some(z) = upper.upper(a, b) else { continue };
+                     if !light07::zok(z) {
+                         return Err(Fault::NonFinite);
+                     }
++                    let tile = &mut tiles[base + x as usize];
+                     if z <= tile.uniform_hi {
+                         continue;
+                     }
+                     tile.hi = tile.hi.max(z);
+                     if upper.constant_top(a, b) {
+                         tile.uniform_hi = z;
+-                        tile.touched_rows = u8::MAX;
+-                        if z >= tile.hi {
+-                            // Every prior contribution is bounded by z.
+-                            // Other tiles can still reference those faces.
+-                            tile.coarse_only();
+-                        }
+                         continue;
+                     }
+-                    let extra = if stored.is_some() { 0 } else { triangles.next_bytes() };
+-                    if extra.saturating_add(links.next_bytes()) > left {
+-                        // Planned coarse-only admission, not a failed or
+-                        // truncated write. Finish the entire AS traversal.
+-                        tile.coarse_only();
+-                        continue;
++                    // Precharge the worst case before the workers write any
++                    // pages. A later flat roof may only reduce this demand.
++                    let nx = span.x1.min(x0 + PAGE_SIDE) - span.x0.max(x0);
++                    fine += u64::from(nx * ny);
++                    if fine + visits > MAX_VISITS {
++                        return Err(Fault::Budget);
+                     }
++                    tile.visits_or_skip += (nx * ny) as i32;
++                    // Store a face only at its first unresolved intersection.
++                    // Every allocation failure discards this entire build.
+                     let id = match stored {
+                         Some(id) => id,
+                         None => {
+@@ -748,141 +765,31 @@
+                             id
+                         }
+                     };
+-                    // Append, never prepend: each tile sees the retained
+-                    // primitives in final AS order regardless of strip order.
+-                    let link = links.push(DayLink { face: id, next: NO_LINK }, &mut left)?;
+-                    if tile.tail == NO_LINK {
+-                        tile.head = link;
+-                    } else {
+-                        links.get_mut(tile.tail)?.next = link;
+-                    }
+-                    tile.tail = link;
+-                    tile.refs += 1;
+-                    let x0 = x * PAGE_SIDE;
+-                    let y0 = y * PAGE_SIDE;
+-                    let nx = span.x1.min(x0 + PAGE_SIDE) - span.x0.max(x0);
+-                    let first = span.y0.max(y0) - y0;
+-                    let ny = span.y1.min(y0 + PAGE_SIDE) - y0 - first;
+-                    tile.visits = tile.visits.saturating_add(nx * ny);
+-                    tile.touched_rows |= (((1u16 << ny) - 1) << first) as u8;
++                    row.append(&mut links, id, x, &mut left)?;
+                 }
+             }
+         }
+-        if !live() {
+-            return Err(Fault::Snapshot);
+-        }
+-        let mut cache = Self {
+-            view: *view, ticket, tiles, triangles, links, bytes: scratch_bytes - left,
+-        };
+-        cache.plan_detail(MAX_VISITS - visits, scratch_bytes, &live)?;
+-        Ok((cache, [visits, 0]))
+-    }
+-
+-    // Freeze decisions before sharing with the P2 workers. A link fetch and
+-    // its projected vertices count once per tile, even on a cache hit. The
+-    // caller's scratch limit doubles as a logical payload-read budget for
+-    // refinement. S3 still charges actual visits against the full direction.
+-    fn plan_detail(
+-        &mut self, mut visits: u64, bytes: usize, live: &impl Fn() -> bool,
+-    ) -> Result<(), Fault> {
+-        let width = (self.view.grid[0] / PAGE_SIDE) as usize;
+-        let height = (self.view.grid[1] / PAGE_SIDE) as usize;
+-        let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+-        let mut reads = (bytes / fetch) as u64;
+-        let mut demand = 0u64;
+-        let mut links = 0u64;
+-        let mut active = 0u64;
+-        for row in self.tiles.chunks_exact_mut(width) {
++        // Publish no empty interval until the last caster has contributed.
++        for row in tiles.chunks_exact_mut(pages.w()) {
+             if !live() {
+                 return Err(Fault::Snapshot);
+             }
+-            let mut run = 0u16;
++            let mut run = 0i32;
+             for tile in row.iter_mut().rev() {
+-                let e = tile.entry()?;
+-                // Only a completed row of explicit Empty records may be
+-                // skipped in bulk. Occupied Upper depends on receiver z.
+-                run = if e.state() == State::Empty { run + 1 } else { 0 };
+-                tile.empty_run = run;
+-                if tile.head != NO_LINK {
+-                    demand += u64::from(tile.visits);
+-                    links += u64::from(tile.refs);
+-                    active += 1;
+-                }
+-            }
+-        }
+-        if demand <= visits && links <= reads {
+-            return if live() { Ok(()) } else { Err(Fault::Snapshot) };
+-        }
+-
+-        // Use the current projection only. Fixed 4x4 work groups match the
+-        // S3 four-page run width. Give each group a share by active cells,
+-        // returning unused visits and reads to the rest of the direction.
+-        const SIDE: usize = 4;
+-        for y0 in (0..height).step_by(SIDE) {
+-            if !live() {
+-                return Err(Fault::Snapshot);
+-            }
+-            for x0 in (0..width).step_by(SIDE) {
+-                let mut rows = [0usize; SIDE];
+-                let mut cols = [0usize; SIDE];
+-                let mut ids = [0usize; SIDE * SIDE];
+-                let mut n = 0;
+-                for y in y0..(y0 + SIDE).min(height) {
+-                    for x in x0..(x0 + SIDE).min(width) {
+-                        let ci = y * width + x;
+-                        if self.tiles[ci].head != NO_LINK {
+-                            rows[y - y0] += 1;
+-                            cols[x - x0] += 1;
+-                            ids[n] = ci;
+-                            n += 1;
+-                        }
+-                    }
++                if tile.entry()?.state() == State::Empty {
++                    run += 1;
++                    tile.visits_or_skip = -run;
++                } else {
++                    run = 0;
+                 }
+-                if n == 0 {
+-                    continue;
+-                }
+-                let share = |budget: u64| budget * n as u64 / active;
+-                let mut cells_left = share(visits);
+-                let mut reads_left = share(reads);
+-                active -= n as u64;
+-                let concentration = |axis: [usize; SIDE]| axis.iter().map(|&k| k * k).sum::<usize>();
+-                let horizontal = concentration(rows);
+-                let vertical = concentration(cols);
+-                // Only the admission order changes. Dense crossings favor
+-                // mixed pages with more untouched rows, then cheaper spans.
+-                // On narrow projected strips prefer the most populated lane
+-                // along the current long axis. The global id breaks ties.
+-                ids[..n].sort_unstable_by_key(|&ci| {
+-                    if horizontal == vertical {
+-                        let t = &self.tiles[ci];
+-                        (t.touched_rows.count_ones() as usize, t.visits as usize, ci)
+-                    } else if horizontal > vertical {
+-                        let lane = ci / width - y0;
+-                        (SIDE - rows[lane], lane, ci)
+-                    } else {
+-                        let lane = ci % width - x0;
+-                        (SIDE - cols[lane], lane, ci)
+-                    }
+-                });
+-                for &ci in &ids[..n] {
+-                    let t = &mut self.tiles[ci];
+-                    let cost = u64::from(t.visits);
+-                    let loads = u64::from(t.refs);
+-                    if cost > cells_left || loads > reads_left {
+-                        t.coarse_only();
+-                    } else {
+-                        cells_left -= cost;
+-                        reads_left -= loads;
+-                        visits -= cost;
+-                        reads -= loads;
+-                    }
+-                }
+             }
+         }
+         if !live() {
+             return Err(Fault::Snapshot);
+         }
+-        Ok(())
++        Ok((Self {
++            view: *view, ticket, tiles, rows, triangles, links, bytes: scratch_bytes - left,
++        }, [visits, 0]))
+     }
+ 
+     fn region(&self, v: &View, ticket: Ticket, r: Rect) -> Result<Rect, Fault> {
+@@ -937,7 +844,7 @@
+         result
+     }
+ 
+-    /// R6 call site. The optional callback may decline additional pages.
++    /// P2 Job::run uses this entry with every unresolved page enabled.
+     pub fn raster_strip(
+         &self,
+         view: &View,
+@@ -951,8 +858,7 @@
+         self.write_strip(view, ticket, rect, hi, lo, None, refine, live)
+     }
+ 
+-    /// P2 Job::run hands the result to S3 Whole or Direct, single or runs.
+-    /// No witness is supplied for LOWER. NEAR has an independent allMin.
++    /// Compatibility entry. An allMin request requires the full bin path.
+     pub fn raster_job(
+         &self,
+         view: &View,
+@@ -973,17 +879,18 @@
+         rect: Rect,
+         hi: &mut [f32],
+         lo: &mut [f32],
+-        mut all_min: Option<&mut [f32]>,
++        all_min: Option<&mut [f32]>,
+         mut refine: impl FnMut(u32, Coarse) -> bool,
+         live: impl Fn() -> bool,
+     ) -> Result<[u64; 2], Fault> {
+         let result = (|| {
+             let p = self.region(view, ticket, rect)?;
+-            if hi.len() != rect.w() * rect.h() || lo.len() != hi.len()
+-                || all_min.as_ref().is_some_and(|m| m.len() != p.w() * p.h())
+-            {
++            if hi.len() != rect.w() * rect.h() || lo.len() != hi.len() {
+                 return Err(Fault::Size);
+             }
++            if all_min.is_some() {
++                return Err(Fault::Check);
++            }
+             if !live() {
+                 return Err(Fault::Snapshot);
+             }
+@@ -991,47 +898,45 @@
+             lo.fill(light07::EMPTY[1]);
+             let stride = view.grid[0] / PAGE_SIDE;
+             let mut visits = 0u64;
++            let mut active = [false; COARSE_AXIS_MAX as usize];
+             for y in p.y0..p.y1 {
+                 if !live() {
+                     return Err(Fault::Snapshot);
+                 }
+-                if let Some(m) = all_min.as_deref_mut() {
+-                    let at = (y - p.y0) as usize * p.w();
+-                    let src = (y * stride + p.x0) as usize;
+-                    for (dst, t) in m[at..at + p.w()].iter_mut().zip(&self.tiles[src..src + p.w()]) {
+-                        *dst = t.all_min;
+-                    }
+-                }
++                let y0 = y * PAGE_SIDE;
++                let mut expected = 0u64;
++                active[p.x0 as usize..p.x1 as usize].fill(false);
+                 let mut x = p.x0;
+                 while x < p.x1 {
+                     let ci = y * stride + x;
+                     let tile = self.tiles[ci as usize];
+-                    if tile.empty_run != 0 {
+-                        // hi/lo already carry both finite EMPTY markers.
+-                        x += u32::from(tile.empty_run).min(p.x1 - x);
++                    if tile.visits_or_skip < 0 {
++                        x += tile.visits_or_skip.unsigned_abs().min(p.x1 - x);
+                         continue;
+                     }
+                     let e = tile.entry()?;
+-                    let x0 = x * PAGE_SIDE;
+-                    x += 1;
+-                    let y0 = y * PAGE_SIDE;
+-                    let cell = Rect { x0, y0, x1: x0 + PAGE_SIDE, y1: y0 + PAGE_SIDE };
+-                    let detail = tile.head != NO_LINK && refine(ci, e);
+-                    // A declined page is still occupied. Replicating the
+-                    // conservative ceiling cannot assert a new empty cell.
++                    let detail = tile.hi > tile.uniform_hi && refine(ci, e);
++                    if detail {
++                        active[x as usize] = true;
++                        expected += tile.visits_or_skip as u64;
++                    }
++                    // Declining refinement can only replicate a finite
++                    // ceiling. It never deletes an occupied coarse cell.
+                     let init = if detail { tile.uniform_hi } else { e.hi };
+                     if init != light07::EMPTY[0] {
+-                        for j in y0..cell.y1 {
++                        let x0 = x * PAGE_SIDE;
++                        for j in y0..y0 + PAGE_SIDE {
+                             let at = (j - rect.y0) as usize * rect.w() + (x0 - rect.x0) as usize;
+                             hi[at..at + PAGE_SIDE as usize].fill(init);
+                         }
+                     }
+-                    if detail {
+-                        let before = visits;
+-                        self.refine_tile(tile, cell, rect, hi, &mut visits, &live)?;
+-                        if visits - before != u64::from(tile.visits) {
+-                            return Err(Fault::Check);
+-                        }
++                    x += 1;
++                }
++                if expected != 0 {
++                    let before = visits;
++                    self.refine_row(y, rect, &active, hi, &mut visits, &live)?;
++                    if visits - before != expected {
++                        return Err(Fault::Check);
+                     }
+                 }
+             }
+@@ -1050,11 +955,11 @@
+         result
+     }
+ 
+-    fn refine_tile(
++    fn refine_row(
+         &self,
+-        tile: DayTile,
+-        cell: Rect,
++        row_index: u32,
+         rect: Rect,
++        active: &[bool],
+         hi: &mut [f32],
+         visits: &mut u64,
+         live: &impl Fn() -> bool,
+@@ -1062,50 +967,72 @@
+         let view = &self.view;
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+-        let mut id = tile.head;
+-        let mut walked = 0usize;
++        let p = rect.pages();
++        let row = self.rows[row_index as usize];
++        let y0 = row_index * PAGE_SIDE;
++        let mut id = row.head;
++        let mut walked = 0u32;
+         while id != NO_LINK {
+             if walked % 256 == 0 && !live() {
+                 return Err(Fault::Snapshot);
+             }
+             let link = self.links.get(id)?;
+             if (link.next != NO_LINK && link.next <= id)
+-                || (link.next == NO_LINK) != (id == tile.tail)
+-                || walked >= tile.refs as usize
++                || (link.next == NO_LINK) != (id == row.tail)
++                || walked >= row.count || link.x0 >= link.x1
++                || u32::from(link.x1) > view.grid[0] / PAGE_SIDE
+             {
+                 return Err(Fault::Check);
+             }
+             id = link.next;
+             walked += 1;
+-            // Reconstruct coefficients from the exact cached f64 vertices.
+-            // No world transform, dot with the view or vertex rounding here.
+-            let face = ProjectedFace::new(*self.triangles.get(link.face)?)
+-                .ok_or(Fault::NonFinite)?;
+-            let span = face.span(view, cell).ok_or(Fault::Check)?;
+-            *visits += span.w() as u64 * span.h() as u64;
+-            if *visits > MAX_VISITS {
+-                return Err(Fault::Budget);
++            let mut x = p.x0.max(u32::from(link.x0));
++            let end = p.x1.min(u32::from(link.x1));
++            while x < end && !active[x as usize] {
++                x += 1;
++            }
++            if x >= end {
++                continue;
+             }
++            // Fetch once for the intersecting run, even when refinement
++            // was declined on some interior pages. No reprojection.
++            let face = ProjectedFace::new(*self.triangles.get(link.face)?)
++                .ok_or(Fault::NonFinite)?;
+             let upper = Upper::from_face(&face);
+-            for y in span.y0..span.y1 {
+-                let base = (y - rect.y0) as usize * rect.w() + (span.x0 - rect.x0) as usize;
+-                let bottom = f64::from(y) - ry;
+-                let top = f64::from(y + 1) + ry;
+-                for (x, dst) in (span.x0..span.x1).zip(&mut hi[base..base + span.w()]) {
+-                    let a = [f64::from(x) - rx, bottom];
+-                    let b = [f64::from(x + 1) + rx, top];
+-                    if let Some(z) = upper.upper(a, b) {
+-                        if !light07::zok(z) {
+-                            return Err(Fault::NonFinite);
+-                        }
+-                        // Keep the original fine solver's outward result,
+-                        // including its full vertex ceiling on grazing edges.
+-                        *dst = (*dst).max(z);
++            while x < end {
++                let first = x;
++                while x < end && active[x as usize] {
++                    x += 1;
++                }
++                let run = Rect {
++                    x0: first * PAGE_SIDE, y0, x1: x * PAGE_SIDE, y1: y0 + PAGE_SIDE,
++                };
++                let span = face.span(view, run).ok_or(Fault::Check)?;
++                *visits += span.w() as u64 * span.h() as u64;
++                if *visits > MAX_VISITS {
++                    return Err(Fault::Budget);
++                }
++                for j in span.y0..span.y1 {
++                    let base = (j - rect.y0) as usize * rect.w() + (span.x0 - rect.x0) as usize;
++                    let bottom = f64::from(j) - ry;
++                    let top = f64::from(j + 1) + ry;
++                    for (i, dst) in (span.x0..span.x1).zip(&mut hi[base..base + span.w()]) {
++                        let a = [f64::from(i) - rx, bottom];
++                        let b = [f64::from(i + 1) + rx, top];
++                        if let Some(z) = upper.upper(a, b) {
++                            if !light07::zok(z) {
++                                return Err(Fault::NonFinite);
++                            }
++                            *dst = (*dst).max(z);
++                        }
+                     }
+                 }
++                while x < end && !active[x as usize] {
++                    x += 1;
++                }
+             }
+         }
+-        if walked != tile.refs as usize {
++        if walked != row.count {
+             return Err(Fault::Check);
+         }
+         Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R7 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R8 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "a1477d830b519ba3c3ded2c963c7f6517f52b4b082520bf493c6f0e7e233e421"
++PAYLOAD_SHA = "3de9123af3f6cae6ec762f180c96030b2bc65f3498ae51d4db641e19e9198120"
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -19,10 +19,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R7 S1.') or not src.startswith(b"//! R02 07/S1 R7."):
+-        raise ValueError("S1 requires the R7 pair")
++    if not body.startswith(b'"""R8 S1.') or not src.startswith(b"//! R02 07/S1 R8."):
++        raise ValueError("S1 requires the R8 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R7 patch")
++        raise ValueError("S1 payload differs from this R8 patch")
+     return src, sha256(body).digest()
+ 
+ 

@@ -1,0 +1,10 @@
+--- ../../R14/P2/upload_test.rs	2026-12-20 06:38:15
++++ upload_test.rs	2026-12-20 06:54:50
+@@ -6,6 +6,7 @@
+ //! R10: n07_08 now asserts the R10 refusal (Whole partial without an S6
+ //! Plan guard → Rejected(Snapshot), no slot moved); other tests unchanged.
+ //! No positive local test: it needs a live S6 Plan/Local (static round).
++//! R15: unchanged (new budget entries are pure; no test added).
+ //! R14: unchanged (peak_items / admit are pure functions of Solar state;
+ //! no positive test added in this static round).
+ //! R13: unchanged (surrender protocol needs a live S6 ledger/tracker).

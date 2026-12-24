@@ -1,0 +1,585 @@
+--- a/duo-map-cut.py
++++ b/duo-map-cut.py
+@@ -116,6 +116,8 @@
+             and type(meta['quality']) is int and meta['quality'] in (1,2)
+             and type(meta['build']) is int and meta['build']>=220,'Wrong map identity')
+     events,errors=parse(text,meta['run'])
++    if not console_ok(meta):
++        errors.append('Unconfirmed map console exit')
+     if meta.get('error'):
+         errors.append('Host error: '+str(meta['error']))
+     def rows(kind):
+@@ -331,6 +333,7 @@
+         peak_resident_bytes=max((r['resident_bytes'] for r in samples),default=None),
+         read_ms=cost('read'),decode_ms=cost('decode'),source='MapNotes.json only. Embedded assets have no separate file I/O.',
+         log_sha256=hashlib.sha256(text.encode()).hexdigest())
++    result['console']=meta.get('console')
+     return result,{'first60.csv':maps,'flight.csv':flights,'stream.csv':streams,'load.csv':phases,
+                    'startup.csv':startup},lab
+ 
+@@ -402,11 +405,24 @@
+                     '--timeout','90'],check=True)
+ 
+ 
++def pair_folder(dest,meta):
++    """Select exactly one unmodified transfer layout, before reading any child."""
++    run=meta['run']
++    root=dest/'device'
++    require(meta.get('protocol')==PROTOCOL and re.fullmatch('[0-9a-f]{64}',meta['unit_digest'])
++            and re.fullmatch('map-[A-Za-z0-9-]{1,44}',run) and root.is_dir()
++            and root.resolve(strict=True)==root.absolute(),'Wrong protocol, label or linked transfer')
++    names={p.name for p in root.iterdir()}
++    if names=={run}:
++        root=root/run
++        require(root.is_dir() and not root.is_symlink(),'Missing or linked run subdirectory')
++        names={p.name for p in root.iterdir()}
++    require(names=={RAW,COMMIT},'Ambiguous or incomplete map file set')
++    return root
++
++
+ def check_pair(dest,meta):
+-    folder=dest/'device'
+-    require(meta.get('protocol')==PROTOCOL and re.fullmatch('[0-9a-f]{64}',meta['unit_digest'])
+-            and folder.is_dir() and not folder.is_symlink()
+-            and {p.name for p in folder.iterdir()}=={RAW,COMMIT},'Wrong map protocol or private file set')
++    folder=pair_folder(dest,meta)
+     body=plain(folder/RAW)
+     marker=unique(plain(folder/COMMIT))
+     require(body.endswith(b'\n') and b'\r' not in body and 1<=body.count(b'\n')<=4097,'Broken file framing')
+@@ -433,7 +449,8 @@
+     names=ROOT_FILES|{'device'}|({'complete.json'} if closed else set())
+     require({p.name for p in dest.iterdir()}==names,'Unexpected or absent map file')
+     check_pair(dest,meta)
+-    hashes={k:hashlib.sha256(plain(dest/k)).hexdigest() for k in sorted(ROOT_FILES|{'device/'+RAW,'device/'+COMMIT})}
++    subset={str((pair_folder(dest,meta)/name).relative_to(dest)) for name in (RAW,COMMIT)}
++    hashes={k:hashlib.sha256(plain(dest/k)).hexdigest() for k in sorted(ROOT_FILES|subset)}
+     return dict(protocol=PROTOCOL,run=meta['run'],hashes=hashes)
+ 
+ 
+@@ -473,8 +490,23 @@
+                 stop in ('timeout','missing','invalid','overflow','unsettled','unconfirmed')) else 'invalid'
+ 
+ 
++def console_ok(meta):
++    info=meta.get('console')
++    return (type(info) is dict and set(info)=={'end','exit_code','detached'}
++            and info['end']==meta.get('stop') and info['end'] in STOPS
++            and type(info['exit_code']) is int and info['exit_code']==0
++            and type(info['detached']) is bool)
++
++
+ def record(device,meta,dest):
+     log=dest/'launch.log'
++    info=meta['console']=dict(end=None,exit_code=None,detached=False)
++    def observe():
++        text=log.read_bytes().decode(errors='replace')
++        stop=terminal(text,meta['run'])
++        if stop is not None:
++            info['end']=stop
++        return text,stop
+     with log.open('xb') as f:
+         proc=subprocess.Popen(launch_args(device,meta),stdout=f,stderr=subprocess.STDOUT)
+         try:
+@@ -482,14 +514,17 @@
+             tail=None
+             while True:
+                 now=time.monotonic()
++                text,stop=observe()
++                if stop is not None:
++                    break
+                 status=proc.poll()
+-                require(status in (None,0),'Map console failed')
+-                text=log.read_bytes().decode(errors='replace')
+-                stop=terminal(text,meta['run'])
+-                if stop:
+-                    return stop
+-                if status==0:
+-                    return 'console-exit'
++                if status is not None:
++                    # Bytes can land between the read and observing process exit.
++                    info['exit_code']=status
++                    _,stop=observe()
++                    if stop is None:
++                        raise RuntimeError('Map console exited without end')
++                    break
+                 if tail is None and '"event":"invalid"' in text:
+                     if any(e['event']=='invalid' for e in parse(text,meta['run'],False)[0]):
+                         tail=now+5
+@@ -499,9 +534,15 @@
+                     return 'host-timeout'
+                 time.sleep(.25)
+         finally:
+-            if proc.poll() is None:
++            if info['exit_code'] is None:
++                info['exit_code']=proc.poll()
++            if info['exit_code'] is None:
++                info['detached']=True
+                 proc.terminate()
+-                proc.wait(timeout=15)
++                info['exit_code']=proc.wait(timeout=15)
++    # Never turn a nonzero or unknown exit into a positive verdict. Preserve
++    # the original device stop for the independent file pair, even on failure.
++    return stop
+ 
+ 
+ def replay(dest,meta):
+@@ -534,18 +575,20 @@
+         save(dest,'run.json',json.dumps(meta,indent=2).encode())
+     try:
+         require(isinstance(udid,str) and udid,'Missing unit binding')
++        meta.pop('console',None)
+         meta['protocol']=PROTOCOL
+         meta['unit_digest']=hashlib.sha256(('map219/'+udid).encode()).hexdigest()
+         manifest()
+         meta['stop']=record(device,meta,dest)
+         received=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
+         require(received is not None and received==meta['stop'],'Missing or inconsistent terminal receipt')
++        manifest()  # Publish the actual end and console state before any copy.
+         pull_pair(device,meta,dest)
+         check_pair(dest,meta)
+         require(helpers['duo']()==(device,udid) and int(helpers['device_build'](device))==meta['build'],
+                 'Device or Build changed')
+     except (*ERRORS,KeyboardInterrupt) as err:
+-        meta.update(stop='invalid',error=str(err) or type(err).__name__)
++        meta.update(stop=(meta.get('console') or {}).get('end') or 'invalid',error=str(err) or type(err).__name__)
+     finally:
+         if meta['stop']=='pending':
+             meta['stop']='invalid'
+@@ -569,7 +612,7 @@
+         except OSError as exc:
+             failures.append(name+': '+str(exc))
+     if failures:
+-        meta.update(stop='invalid',error=' | '.join(([meta['error']] if 'error' in meta else [])+failures))
++        meta.update(error=' | '.join(([meta['error']] if 'error' in meta else [])+failures))
+         manifest()
+         result,files=replay(dest,meta)
+     try:
+@@ -577,7 +620,7 @@
+         if not failures and 'error' not in meta:
+             seal_result(dest,meta)
+     except ERRORS as exc:
+-        meta.update(stop='invalid',error=str(meta.get('error',''))+' metrics.json: '+str(exc))
++        meta.update(error=str(meta.get('error',''))+' metrics.json: '+str(exc))
+         manifest()
+         raise
+     return result
+--- a/map_replay.py
++++ b/map_replay.py
+@@ -81,10 +81,12 @@
+         host=runpy.run_path(str(Path(__file__).with_name('duo-map-cut.py')))
+         summary=host['offline'](path)
+         meta=record(read(path/'run.json'))
+-        data={k:read(path/'device'/k) for k in (RAW,COMMIT)}
++        folder=host['pair_folder'](path,meta)
++        prefix=str(folder.relative_to(path))+'/'
++        data={k:read(folder/k) for k in (RAW,COMMIT)}
+         data.update({k:read(path/k) for k in ('launch.log','metrics.json')})
+         require(read(path/'complete.json')==stamp and
+-                all(sha(v)==seal['hashes'][('device/' if k in (RAW,COMMIT) else '')+k] for k,v in data.items()),
++                all(sha(v)==seal['hashes'][(prefix if k in (RAW,COMMIT) else '')+k] for k,v in data.items()),
+                 'changed R5 archive')
+         return meta,data,summary,sha(stamp)
+     hashes = seal['hashes']
+@@ -514,6 +516,7 @@
+     if 'error' in meta:
+         flags.append('host_error')
+     if modern:
++        export['console_exit']=meta.get('console')
+         usable=usable and old.get('handoff_confirmed') is True and old['status'] in ('complete','settled_short')
+     elif meta['build']!=221:
+         usable=False
+--- a/ledger_guard.py
++++ b/ledger_guard.py
+@@ -1,4 +1,4 @@
+-def barrier(lines, mode, run, now, expires=None, exited=False):
++def _v_prefix(lines, mode, run, now, expires=None, exited=False):
+     """Pure transition on complete log lines. Caller owns the clock and process."""
+     import math
+     import re
+@@ -7,10 +7,10 @@
+         raise TimeoutError("V219 terminal marker missing or late")
+     if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
+         raise ValueError("invalid fixed V219 request")
+-    if any(s.startswith(("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
++    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
+                          "Metal render target allocation failed","V3 INVALID","V1 invalid",
+                          "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
+-                         "Duo capture allocation failed")) for s in lines):
++                         "Duo capture allocation failed")):
+         raise RuntimeError("V219 error precedes collection")
+     starts = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo start")]
+     done = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo done")]
+@@ -35,11 +35,17 @@
+         if len(obj)!=len(items):
+             raise ValueError('Duplicate ledger key')
+         return obj
+-    return json.loads(raw,object_pairs_hook=fields)
++    def invalid(_):
++        raise ValueError('Nonfinite receipt')
++    return json.loads(raw,object_pairs_hook=fields,parse_constant=invalid)
+ 
+ 
+ def ledger_receipt(raw,opts,run,now,expires=None,exited=False):
+     import re
++    if (not isinstance(raw,bytes) or len(raw)>4194304 or type(exited) is not bool
++            or not isinstance(run,str) or getattr(opts,'recover_run',None)
++            or b'\x00' in raw or b'\r' in raw.removesuffix(b'\r').replace(b'\r\n',b'')):
++        raise ValueError('Bad log, state or recovered run')
+     proof=getattr(opts,'v3_proof',False)
+     ledger_variant(opts)
+     if opts.arm not in ('VS','VO') or proof and (opts.arm!='VO' or opts.mode!='nora-stages'):
+@@ -54,7 +60,7 @@
+     partial_done=parts[-1].startswith(b'Duo done') and not any(s.startswith('Duo done') for s in lines)
+     if partial_done and expires is not None and not 0 < expires-now <= 5:
+         raise TimeoutError('Incomplete Duo done record')
+-    ready,deadline=barrier(lines,opts.mode,run,now,None if partial_done else expires,exited)
++    ready,deadline=_v_prefix(lines,opts.mode,run,now,None if partial_done else expires,exited)
+     expires=(now+5 if expires is None else expires) if partial_done else deadline
+     closed=[(i,s) for i,s in enumerate(lines) if s.startswith('Duo219 closed')]
+     if not closed:
+@@ -67,21 +73,26 @@
+     if not line.startswith('Duo219 closed ') or '\r' in line or parts[-1]:
+         raise RuntimeError('Broken or conflicting public close')
+     state=ledger_json(line[len('Duo219 closed '):])
+-    if type(state) is not dict or set(state)!=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split()):
++    keys=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split())
++    if (type(state) is not dict or set(state) not in (keys,keys|{'unexpected'})
++            or state.get('unexpected',[])!=[]):
+         raise ValueError('Wrong public close fields')
++    revision=getattr(opts,'v3_c03_revision',None)
++    if revision is not None and (type(revision) is not int or revision!=(6 if 'unexpected' in state else 5)):
++        raise ValueError('Wrong terminal revision')
+     expected=['V1','V3'] if proof else ['V1']
+     if not (type(state['schema']) is int and state['schema']==2 and state['valid'] is True
+             and state['lock']=='ok' and state['late']==state['missing']==state['duplicate']==[]
+-            and type(state['expected']) is list and sorted(state['expected'])==expected
++            and state['expected']==expected
+             and type(state['parts']) is list and all(type(p) is dict and set(p)=={'name','ok','artifacts'} and type(p.get('artifacts')) is list for p in state['parts'])
+             and state['requested']==state['actual']==opts.arm
+             and re.fullmatch('[a-f0-9]{16}',state['seal'])
+             and type(state['registered']) is int and state['registered']==len(state['parts'])
+             and all(p['ok'] is True for p in state['parts'])
+-            and sorted(p['name'] for p in state['parts'])==expected):
++            and [p['name'] for p in state['parts']]==expected):
+         raise RuntimeError('Invalid registration, verdict or arm')
+     ledger_artifacts(state,opts)
+-    return state['seal'],expires
++    return state['seal'],now+5 if expires is None else expires
+ 
+ 
+ def ledger_state(raw):
+@@ -89,6 +100,8 @@
+ 
+ 
+ def ledger_variant(opts):
++    if any(type(getattr(opts,k,False)) is not bool for k in ('v3_proof','v3_hiz','v3_merge')):
++        raise ValueError('Invalid probe flag type')
+     hiz=getattr(opts,'v3_hiz',False)
+     merge=getattr(opts,'v3_merge',False)
+     if (hiz and merge) or ((hiz or merge) and not getattr(opts,'v3_proof',False)):
+@@ -166,9 +179,10 @@
+         return p.read_bytes()
+     meta=ledger_json(plain('nora219.json'))
+     lab=meta['lab']
++    check(type(lab.get('seal_version')) is int and lab['seal_version']==2)
+     check(lab['build_scope'] in ('strict','legacy') and re.fullmatch('[0-9a-f]{64}',lab['build_manifest']))
+-    check(meta['run']==run and meta['mode']==opts.mode and meta['rows']==690 and
+-          meta['interrupted'] is False and not meta['recovery'] and
++    check(meta['run']==run and meta['mode']==opts.mode and type(meta['rows']) is int and meta['rows']==690 and
++          meta['interrupted'] is False and meta['recovery'] is False and
+           lab['requested']==lab['actual']==opts.arm and lab['partial']=='' and lab['seal']==seal)
+     tables=[]
+     for name in ('flight.csv','nora.csv','route218.csv'):
+@@ -190,6 +204,10 @@
+     for i,line in enumerate(v1[1:-1],1):
+         cells=line.split(',')
+         check(len(cells)==15 and cells[:2]==[str(i),opts.arm] and cells[-1]=='1')
++        # write_row emits eight unsigned counts, then four padded hex IDs.
++        for count,width in zip(cells[2:10],(64,64,64,64,32,32,64,64)):
++            check(re.fullmatch(r'0|[1-9][0-9]{0,19}',count) and int(count)<1<<width)
++        check(all(re.fullmatch('[0-9a-f]{16}',key) for key in cells[10:14]))
+     if getattr(opts,'v3_proof',False):
+         check(plain('v3.seal')==f'{variant},690,{run}\n'.encode())
+         for p in data.glob('v3.*.csv'):
+--- a/ledger_patch.py
++++ b/ledger_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional fixed VS/VO collector. Based on R5/V3 barrier plus the R5/C03 close."""
++"""Optional fixed VS/VO collector. Based on R6/V3 barrier plus the R5/C03 close."""
+ from pathlib import Path
+ import runpy
+ 
+@@ -8,7 +8,9 @@
+ FLIGHT=P['FLIGHT']
+ 
+ 
+-def transform(src,undo=False):
++def transform(src,undo=False,*,c03=None):
++    if c03 is not None and (type(c03) is not int or c03 not in (5,6)):
++        raise ValueError('Unknown C03 revision')
+     start='def record(device, output, run, opts):'
+     deadline='            deadline = time.monotonic() + 700'
+     read="                lines = log.read_text(errors='replace').splitlines()"
+@@ -20,15 +22,23 @@
+     guard="""    if opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO'):
+         raise RuntimeError('Install I2 ledger_patch before fixed VS/VO capture')"""
+     edits=[
+-        (guard,"    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')"),
++        (guard,"""    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
++    ledger_variant(opts)
++    if getattr(opts,'v3_proof',False) and (opts.mode!='nora-stages' or not ledger or opts.arm!='VO'):
++        raise ValueError('Proof requires fixed VO stages')"""+(
++            '' if c03 is None else f'\n    if ledger: opts.v3_c03_revision={c03}')),
+         (start,(HERE/'ledger_guard.py').read_text()+'\n\n'+start),
+         (deadline,deadline+"""
+-            expires = None"""),
++            expires = None
++            previous = b''"""),
+         (read,"""                if ledger:
+                     status=proc.poll()
+                     if status not in (None,0):
+                         raise RuntimeError('Console exited with error')
+                     snapshot=log.read_bytes()
++                    if not snapshot.startswith(previous):
++                        raise RuntimeError('Truncated or replaced console')
++                    previous=snapshot
+                     seal,expires=ledger_receipt(snapshot,opts,run,time.monotonic(),expires,status==0)
+                     if seal is not None:
+                         break
+@@ -45,12 +55,12 @@
+                 ledger_files(output/'data',opts,run,seal,ledger_state(tail))"""),
+         (detach,"""            console_status=proc.poll()
+             if console_status is None:"""),
+-        (waited,waited+"""
++        (waited,"""                console_status=proc.wait(timeout=15)
+     if ledger:
+         # The logger has now closed its file descriptor. Do not overlook a
+         # duplicate or stale terminal message emitted during file inspection.
+         final=log.read_bytes()
+-        if (console_status not in (None,0) or not final.startswith(tail)
++        if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)
+                 or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
+             raise RuntimeError('Invalid final console state')""")]
+     for a,b in (reversed(edits) if undo else edits):
+@@ -59,8 +69,8 @@
+     return src
+ 
+ 
+-def after_flush(flight):
+-    return transform(flight)
++def after_flush(flight,*,c03=None):
++    return transform(flight,c03=c03)
+ 
+ 
+ def change(root,undo):
+--- a/binding.py
++++ b/binding.py
+@@ -1,4 +1,4 @@
+-"""R5 read-only consistency check. Never launches, collects or signs a run."""
++"""R6 read-only consistency check. Never launches, collects or signs a run."""
+ import argparse
+ import hashlib
+ import json
+@@ -49,7 +49,10 @@
+             'Out-of-order or failed A trial')
+     expected=dict(schema=2,valid=True,lock='ok',registered=0,expected=[],missing=[],duplicate=[],
+                   late=[],parts=[],requested='A',actual='A',seal=lab['seal'])
+-    require(MAP['canonical'](parse(closed[14:].encode()))==MAP['canonical'](expected),'Unexpected A terminal state')
++    state=parse(closed[14:].encode())
++    if 'unexpected' in state:
++        expected['unexpected']=[]
++    require(MAP['canonical'](state)==MAP['canonical'](expected),'Unexpected A terminal state')
+ 
+ 
+ def check_files(root,receipt,files,dirs):
+--- /dev/null
++++ b/tail_diag.py
+@@ -0,0 +1,188 @@
++"""Read-only endpoint annotation for a single sealed Nora or map log. Never scores a run."""
++import argparse
++import csv
++from decimal import Decimal, InvalidOperation
++from datetime import datetime
++from itertools import zip_longest
++import json
++from pathlib import Path
++import sys
++import binding as B
++import map_replay as history
++
++N=B.N
++require=N['require']
++
++
++def stamp(value):
++    # JSON decimal tokens and original CSV text only. Never round a binary float.
++    require(type(value) in (str,int,Decimal),'Unknown timestamp type')
++    x=Decimal(value)
++    require(x.is_finite() and len(x.as_tuple().digits)<=32 and -24<=x.as_tuple().exponent<=18,
++            'Unsupported timestamp precision')
++    return x
++
++
++def split(L,S,B,E,P,C=None):
++    fields={k:stamp(v) for k,v in zip('LSBEPC',(L,S,B,E,P,C)) if v is not None}
++    places=max(0,*[-v.as_tuple().exponent for v in fields.values()])
++    # Work from the coefficient, independent of the ambient Decimal context.
++    def integer(x):
++        sign,digits,exponent=x.as_tuple()
++        return (-1 if sign else 1)*int(''.join(map(str,digits)))*10**(places+exponent)
++    ticks={k:integer(v) for k,v in fields.items()}
++    l,s,b,e,p=(ticks[k] for k in 'LSBEP')
++    c=ticks.get('C')
++    require(0<l<p and 0<s<=b<e<=p and (c is None or c>=p),'Contradictory display clock')
++    a,g,h=(max(l,t) for t in (s,b,e))
++    parts=(a-l,g-a,h-g,p-h)
++    require(min(parts)>=0 and sum(parts)==p-l,'Endpoint identity failed')
++    return dict(ticks_per_second=10**places,endpoints=ticks,interval=p-l,before_submit=parts[0],
++                submit_to_gpu=parts[1],gpu_covered=parts[2],display_tail=parts[3],
++                gpu_end_minus_L=e-l,callback_after_P=None if c is None else c-p)
++
++
++def annotate(source):
++    """One previous valid row, no stitching across a missing callback or serial."""
++    prev=None
++    for row in source:
++        k=row['phase']
++        i=row['serial']
++        require(type(i) is int and i>0 and k in ('nora','flight','map'),'Invalid frame key')
++        out={key:row[key] for key in ('phase','serial','library','id','t','epoch','worst_second') if key in row}
++        if row.get('failure'):
++            yield dict(out,reason=row['failure'])
++            prev=None
++            continue
++        s,b,e,p=(stamp(row[x]) for x in 'SBEP')
++        c=None if row.get('C') is None else stamp(row['C'])
++        require(0<s<=b<e and p>=e and (c is None or c>=p),'Invalid frame endpoints')
++        if prev:
++            prior,j,L=prev
++            transition=prior=='flight' and j==60 and k=='map' and i==1
++            if transition or (prior==k and i==j+1):
++                yield dict(out,previous_phase=prior,previous_serial=j,
++                           kind='cut' if transition else k,**split(L,s,b,e,p,c))
++            else:
++                yield dict(out,reason='discontinuity')
++        else:
++            yield dict(out,reason='no_valid_predecessor')
++        prev=k,i,p
++
++
++def nora_rows(root,checked):
++    data=root/'data'
++    worst=checked['all']['worst_second']
++    with (data/'flight.csv').open(newline='',encoding='utf8') as ff, \
++            (data/'nora.csv').open(newline='',encoding='utf8') as ft:
++        for i,(f,t) in enumerate(zip_longest(csv.DictReader(ff,strict=True),csv.DictReader(ft,strict=True)),1):
++            require(f and t and t['serial']==str(i) and f['t']==t['t'] and f['id']==t['id']
++                    and f['status']=='4','Unmatched telemetry')
++            p=stamp(f['present_s'])
++            problem='missing' if t['present_seen']!='1' else 'zero_not_displayed' if p==0 else None
++            yield dict(phase='nora',serial=i,id=t['id'],t=f['t'],library=checked['library'],
++                       worst_second=worst['start_serial']<i<=worst['end_serial'],
++                       S=t['submit_s'],B=f['gpu_start_s'],E=f['gpu_end_s'],P=p,failure=problem)
++
++
++def flight_inventory(root,receipt,names):
++    # Archived 221 runs have a separate post-run score.json outside the seal.
++    # Do not read it or use it as evidence. No other sidecar is allowed.
++    extra=set()
++    if (root/'score.json').exists():
++        require((root/'score.json').is_file() and not (root/'score.json').is_symlink(),'Linked score sidecar')
++        extra.add('score.json')
++    paths=list(root.rglob('*'))
++    require(not any(p.is_symlink() for p in paths) and set(receipt['hashes'])==names
++            and {str(p.relative_to(root)) for p in paths}==names|{'data','complete.json'}|extra,
++            'Unexpected telemetry file set')
++    for name in names:
++        require(B.sha(B.plain(root/name))==receipt['hashes'][name],'Changed telemetry '+name)
++
++
++def nora(root,meta,receipt):
++    require(set(receipt) in ({'run','hashes'},{'run','hashes','at'}),'Unknown flight receipt')
++    if 'at' in receipt:
++        require(type(receipt['at']) is str and datetime.fromisoformat(receipt['at']).tzinfo is not None
++                and {'before.json','after.json'}<=set(receipt['hashes']),'Malformed archive stamp')
++    require(meta['mode']=='nora' and meta['build']>=221 and not meta.get('recovery')
++            and meta['arm'] in ('A','F','F2','FS','G','GS'),'Only sealed non-recovery flight logs')
++    names={'run.json','launch.log','metrics.json','data/nora219.json','data/route218.csv','data/flight.csv','data/nora.csv'}
++    if 'before.json' in receipt['hashes'] or 'after.json' in receipt['hashes']:
++        names.update(('before.json','after.json'))
++    flight_inventory(root,receipt,names)
++    B.parse(B.plain(root/'data/nora219.json'))
++    checked=N['validate'](root)
++    old=B.parse(B.plain(root/'metrics.json'))
++    require(B.MAP['canonical'](checked)==B.MAP['canonical'](old),'Changed original metrics')
++    require(checked['seal'] and checked['content'] and checked['run']==receipt['run'],'Unbound source')
++    rows=list(annotate(nora_rows(root,checked)))
++    require(len(rows)==checked['rows'],'Incomplete endpoint sequence')
++    flight_inventory(root,receipt,names)
++    return dict(generation=checked['seal'],resources=checked['resources'],content=checked['content'],
++                library_sha256=checked['library_sha256'],original_exclude=old['exclude'],
++                original_worst_second=old['all']['worst_second'],rows=rows)
++
++
++def map_rows(report,raw,console):
++    # Look up exact JSON spellings by event index only after the original
++    # verifier has checked identity, counts, generation and callback order.
++    rows={}
++    for line in raw.split(b'\n'):
++        if not line or console and not line.startswith(history.PREFIX):
++            continue
++        event=json.loads(line[len(history.PREFIX):] if console else line,parse_float=Decimal)
++        if event['event'] in ('frame','complete','present'):
++            rows[event['seq']]=event
++    for record in report['callbacks']:
++        f=rows[record['frame_seq']]
++        item=dict(phase=record['phase'],serial=record['serial'],library=f['library'],epoch=f.get('epoch'))
++        if record['state']!='displayed':
++            yield dict(item,failure=record['state'])
++            continue
++        done=rows[record['complete'][0]['seq']]
++        shown=rows[record['present'][0]['seq']]
++        yield dict(item,S=f['submit_s'],B=done['gpu_start_s'],E=done['gpu_end_s'],
++                   P=shown['present_s'],C=shown['s'])
++
++
++def map_log(root,receipt_sha):
++    report=history.replay(root)
++    meta,data,_,digest=history.archive(root)
++    require(digest==report['receipt_sha256']==receipt_sha and report['generation_bound']
++            and report['export']['qualified_source'] and not report['issues'] and not report['streaming']['issues']
++            and report['complete_callback_coverage'],'Unproven map source')
++    key=report['evidence']
++    require(key in ('launch.log',history.RAW),'Unknown map source')
++    rows=list(annotate(map_rows(report,data[key],key=='launch.log')))
++    return dict(generation=report['resource_seal'],original=report['original'],
++                final_settled_display=report['final_settled_display'],rows=rows)
++
++
++def analyze(path):
++    root=Path(path).absolute()
++    require(root.resolve(strict=True)==root,'Linked source')
++    stamp_bytes=B.plain(root/'complete.json')
++    receipt=B.parse(stamp_bytes)
++    meta=B.parse(B.plain(root/'run.json'))
++    require(receipt['run']==meta['run'],'Mixed run identity')
++    identity={k:meta[k] for k in ('run','mode','build','period','quality')}
++    digest=B.sha(stamp_bytes)
++    if meta['mode'] in ('flight-map','cold-map'):
++        result=map_log(root,digest)
++        arm='A'
++    else:
++        result=nora(root,meta,receipt)
++        arm=meta['arm']
++    require(B.plain(root/'complete.json')==stamp_bytes,'Archive changed')
++    return dict(schema=1,acceptance=False,flight_eligible=False,receipt_sha256=digest,arm=arm,**identity,**result)
++
++
++if __name__=='__main__':
++    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
++    parser.add_argument('--offline',required=True,type=Path)
++    try:
++        print(json.dumps(analyze(parser.parse_args().offline),allow_nan=False,ensure_ascii=False))
++    except (*history.ERRORS,RuntimeError,InvalidOperation,csv.Error) as exc:
++        print('No derived intervals: '+str(exc),file=sys.stderr)
++        sys.exit(1)

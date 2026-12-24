@@ -1,0 +1,149 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R19/P2/upload.rs	2026-12-20 07:37:51
++++ upload.rs	2026-12-20 07:52:23
+@@ -1,4 +1,11 @@
+-//! 07 / P2 · R19 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R20 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R20 (D/reviews/R19/07/development.md + R5/R6 N07/J07/decision):
++//! `acquire(0)` / new `inspect` strictly read-only (no pin, last_use, prev
++//! or watermark change); public `gather_free` hard condition for dropping
++//! the gather reservation; `page_run` refuses a null / misaligned mapping;
++//! slim drops the ring CPU copy also when `publish_checked` refuses; Direct
++//! `Staged.pages` from the S6 ledger's staged count.
+ //!
+ //! R19 (D/reviews/R18/07/development.md + R4 N07/J07/decision): no
+ //! double reservation across a recipe switch (`low_memory(true)` frees the
+@@ -1535,6 +1542,12 @@
+     if end > gpu.len() {
+         return None;
+     }
++    // R20 (N07-R5-04): a null or misaligned mapping is a refusal, never a
++    // write (callers then report the page as NOT cleared to S6).
++    let base = gpu.ptr() as usize;
++    if base == 0 || base % std::mem::align_of::<u32>() != 0 {
++        return None;
++    }
+     // SAFETY: range checked against logical capacity and the real
+     // allocation; 4-byte aligned (Metal contents are page aligned,
+     // PAGE_BYTES is a multiple of 4); exclusivity per the contract above.
+@@ -1924,6 +1937,12 @@
+         // able to drain): arm A, never a flags-0 bind of this pool.
+         if self.surrender {
+             return None;
++        }
++        // R20 (N07-R5-01 / N07-R6-01): serial 0 is M2's CPU-only first-build
++        // precheck — strictly read-only: no pin, no `last_use`, no `prev`
++        // change, no watermark. A real frame must use serial >= 1.
++        if serial == 0 {
++            return self.inspect(as_snapshot);
+         }
+         let live = self.live?;
+         // R6: decide everything (and every fallible conversion) before any
+@@ -1996,6 +2015,61 @@
+         })
+     }
+ 
++    /// R20: read-only view of the pair `acquire` would bind for this AS —
++    /// no pin, no use record, no `prev` change, no watermark. For M2's
++    /// build-time check (and `acquire(0)`). Certified only when the CPU
++    /// copy fits the configured ABI with the real bound lengths and, for
++    /// Direct, the S6 lease names this slot's key / ticket / ABI and has
++    /// never been pinned (`last_use() == 0` is S6's own count, unchanged).
++    pub fn inspect(&self, as_snapshot: u32) -> Option<Bound<'_, M, K>> {
++        if self.surrender {
++            return None;
++        }
++        let live = self.live?;
++        let (i, certified) = if as_snapshot == 0 {
++            (live, false)
++        } else if self.ring[live].ticket.snapshot == as_snapshot {
++            (live, true)
++        } else if let Some(p) = self
++            .prev
++            .filter(|&p| self.ring[p].ticket.snapshot == as_snapshot)
++        {
++            (p, true)
++        } else {
++            (live, false)
++        };
++        let r = &self.ring[i];
++        let dir_words = u32::try_from(r.mem.len() / 4).ok()?;
++        let pool_words = u32::try_from(self.gpu_pool.len() / 4).ok()?;
++        let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
++        let key = r.key?;
++        let abi = self.abi();
++        let frame = [r.ticket.snapshot, r.ticket.epoch, dir_words, pool_words];
++        let fits = layout::frame_fits_abi(&r.cpu.words, frame, abi);
++        let certified = certified
++            && fits
++            && match r.lease.as_ref() {
++                Some(lease) => {
++                    r.lease_ok
++                        && lease.last_use() == 0
++                        && lease.matches_abi(lease.key(), r.ticket, abi)
++                }
++                None => !self.direct,
++            };
++        Some(Bound {
++            dir: &r.mem,
++            pool: &*self.gpu_pool,
++            cpu: &r.cpu,
++            key,
++            ticket: r.ticket,
++            dir_words,
++            pool_words,
++            pool_logical_words,
++            abi,
++            certified,
++        })
++    }
++
+     /// Completed handler of command buffer `serial` (any status). Requires
+     /// in-order completion on one queue, or pass the minimum watermark.
+     /// Also drops a staged candidate whose grant was cancelled, returning
+@@ -2714,6 +2788,16 @@
+             direct: self.direct,
+             slim: self.slim,
+         }
++    }
++
++    /// R20: the hard condition under which a build of this configuration
++    /// makes NO gather copy (both directions take the S3 Indexed path).
++    /// M2 may drop the gather reservation (`SplitOpts.dusk_indexed`) only
++    /// for a locked real recipe for which this is true; after any downgrade
++    /// or recipe change: `low_memory(true)` (frees the old workspace),
++    /// confirm with `workspace_bytes()`, then re-admit.
++    pub fn gather_free(&self, plan: &Plan, spec: &PeakSpec) -> bool {
++        self.indexed_certain(plan, spec)
+     }
+ 
+     /// R18: both directions of this configuration certainly take the S3
+@@ -3589,7 +3673,13 @@
+             }
+             return Outcome::Rejected(f);
+         }
+-        let pages = dirty.pages.len();
++        // R20 (N07-R5-04): Direct pages live in the S6 ledger only (P1 page
++        // lists stay empty by contract) — report the ledger's staged count.
++        let pages = if self.direct {
++            self.ledger.as_ref().map_or(0, |l| l.staged_count())
++        } else {
++            dirty.pages.len()
++        };
+         self.staged = Some(Stage {
+             dir,
+             written: dirty.pages,
+@@ -3865,6 +3955,13 @@
+                 // clean → done) or quarantines the plan for retry.
+                 let _ = tracker.abort(plan.ticket());
+                 let _ = self.discard_plan(plan.clone());
++                // R20 (N07-R5-04 / N07-R6-08): with slim on, the refused
++                // candidate's CPU copy in its (unpinned) ring slot goes now.
++                if self.slim && self.live != Some(i) && self.prev != Some(i) {
++                    if let Some(r) = self.ring.get_mut(i) {
++                        r.cpu.words = Vec::new();
++                    }
++                }
+                 self.stats.discarded += 1;
+                 self.stats.verify_refused += 1;
+                 return Activate::Refused;

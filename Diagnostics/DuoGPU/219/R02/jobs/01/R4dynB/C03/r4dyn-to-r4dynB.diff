@@ -1,0 +1,262 @@
+--- ../../R4dyn/C03/src/dyn219.rs	2026-12-20 04:41:20
++++ src/dyn219.rs	2026-12-20 04:48:26
+@@ -1,4 +1,4 @@
+-//! C03 R4dyn · `--duo photos --dynamic219 <mode>` wiring for the separate 222
++//! C03 R4dynB · `--duo photos --dynamic219 <mode>` wiring for the separate 222
+ //! diagnostic package (base: dev221c proof source). C05 (`crate::world::dyn219`)
+ //! revises K06-340 in the Kovik record stream before paging; C01
+ //! (`super::dyn219_evidence`) digests the arrays at the real upload sites and
+@@ -34,6 +34,9 @@
+ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+ static ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+ 
++/// Set inside the "Foliage sunlight" branch of this frame, consumed by frame_state.
++static FOLIAGE_DRAWN: AtomicBool = AtomicBool::new(false);
++
+ #[derive(Clone)]
+ struct FrameState {
+     uniforms: Vec<f32>,
+@@ -43,6 +46,12 @@
+     district_cached: bool,
+     district_drawn: bool,
+     leaves: bool,
++    foliage_drawn: bool,
++    /// "Articulated aircraft sunlight" encoded (`!map && direct`).
++    aircraft: bool,
++    /// (cars, avenues, beacons) instance counts drawn this frame, read at the
++    /// main pass right before their draw branches; None until reached.
++    lights: Option<(Option<u64>, Option<u64>, Option<u64>)>,
+ }
+ struct Pending {
+     shot: usize,
+@@ -106,6 +115,11 @@
+         }
+         other => (other, why),
+     }
++}
++
++/// Trial::new: a dynamic photos run (explicit unique --run, exclusive directory).
++pub(super) fn photos_requested(args: &[String], mode: &str) -> bool {
++    mode == "photos" && requested(args).0.is_some()
+ }
+ 
+ /// Trial::new: the six DYN entries replace the photos order. Every entry is
+@@ -290,7 +304,7 @@
+                     }
+                 }
+                 for v in &views {
+-                    c.view(&format!("site/{}", v.name), &[v.eye, v.target].concat());
++                    c.view(&format!("site/{}", v.label), &[v.eye, v.target].concat());
+                 }
+             });
+             if views.len() != SHOTS {
+@@ -383,10 +397,12 @@
+ 
+ /// encode_snapshot, once per encoded frame (only when on): the uniform
+ /// block really sent and the pass states of this frame.
+-pub(super) fn frame_state(uniforms: &[f32], mirror: bool, rt: bool, direct: bool, district_cached: bool, district_drawn: bool, leaves: bool) {
++#[allow(clippy::too_many_arguments)]
++pub(super) fn frame_state(uniforms: &[f32], mirror: bool, rt: bool, direct: bool, district_cached: bool, district_drawn: bool, leaves: bool, aircraft: bool) {
+     if !on() {
+         return;
+     }
++    let foliage_drawn = FOLIAGE_DRAWN.swap(false, Ordering::Relaxed);
+     *FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(FrameState {
+         uniforms: uniforms.to_vec(),
+         mirror,
+@@ -395,8 +411,53 @@
+         district_cached,
+         district_drawn,
+         leaves,
++        foliage_drawn,
++        aircraft,
++        lights: None,
+     });
++}
++
++/// Inside `if self.leaves.as_ref() != Some(&key)` ("Foliage sunlight" redrawn).
++pub(super) fn foliage_drawn() {
++    if on() {
++        FOLIAGE_DRAWN.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Main pass, immediately before the headlights / avenues / beacons draw
++/// branches: exactly the values those branches test, nothing inferred.
++pub(super) fn lights(cars: Option<u64>, avenues: Option<u64>, beacons: Option<u64>) {
++    if !on() {
++        return;
++    }
++    if let Some(f) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        f.lights = Some((cars, avenues, beacons));
++    }
++}
++
++/// Info.plist string of the running bundle ("unavailable" if absent).
++#[cfg(not(dyn219_harness))]
++fn bundle(key: &'static std::ffi::CStr) -> String {
++    use objc::runtime::Object;
++    use objc::{class, msg_send, sel, sel_impl};
++    unsafe {
++        let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
++        let k: *mut Object = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
++        let v: *mut Object = msg_send![bundle, objectForInfoDictionaryKey: k];
++        if v.is_null() {
++            return "unavailable".into();
++        }
++        let s: *const std::os::raw::c_char = msg_send![v, UTF8String];
++        if s.is_null() {
++            return "unavailable".into();
++        }
++        std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
++    }
+ }
++#[cfg(dyn219_harness)]
++fn bundle(_: &'static std::ffi::CStr) -> String {
++    "unavailable".into()
++}
+ 
+ /// Trial::observe when it captures shot `cursor` (frame `serial` = row index).
+ #[allow(clippy::too_many_arguments)]
+@@ -466,24 +527,45 @@
+     };
+     let png = fs::read(dest).unwrap_or_default();
+     let crc = (!png.is_empty()).then(|| crc32(&png));
+-    let name = VIEWS.lock().ok().and_then(|v| v.get(p.shot).map(|v| v.name)).unwrap_or("missing");
++    // PUB219 shot.view and json name: C05 label (old_front..rebuild_back);
++    // image id: C05 name (DYN-01..06). One index, never mixed.
++    let name = VIEWS.lock().ok().and_then(|v| v.get(p.shot).map(|v| v.label)).unwrap_or("missing");
++    let image = VIEWS.lock().ok().and_then(|v| v.get(p.shot).map(|v| v.name)).unwrap_or("missing");
+     let target = VIEWS.lock().ok().and_then(|v| v.get(p.shot).map(|v| v.target)).unwrap_or([f32::NAN; 3]);
+     let rt_tris = *RT_TRIS.lock().unwrap_or_else(|e| e.into_inner());
+     let f = p.frame.clone();
+     let yes = |b: bool, n: u64| if b { Obs::Yes(n) } else { Obs::No };
+-    let states: Vec<(&str, Obs)> = match &f {
++    // Keys and rules from C01 R4dyn hooks.md §3. Anything not read is Unknown.
++    let count = |n: Option<u64>| n.map_or(Obs::No, Obs::Yes);
++    let tris = rt_tris.unwrap_or(0);
++    let mut states: Vec<(&str, Obs)> = match &f {
+         Some(f) => vec![
+-            ("shadow/district", if f.rt { Obs::No } else { yes(f.direct && (f.district_cached || f.district_drawn), 0) }),
++            ("rt", yes(f.rt, tris)),
++            ("light/sun", yes(f.direct, 0)),
++            ("shadow/rt", yes(f.rt && f.direct, tris)),
++            ("shadow/district", yes(!f.rt && f.direct, 0)),
+             ("shadow/district_drawn", yes(f.district_drawn, 0)),
+             ("shadow/foliage", yes(f.direct && f.leaves, 0)),
+-            ("shadow/aircraft", Obs::Unknown),
++            ("shadow/foliage_drawn", yes(f.foliage_drawn, 0)),
++            ("shadow/aircraft", yes(f.aircraft, 0)),
+             ("mirror/planar", yes(f.mirror, 0)),
+-            ("rt", yes(f.rt && p.rays, rt_tris.unwrap_or(0))),
+-            ("light/sun", yes(f.direct, 0)),
+-            ("library", Obs::Yes(u64::from(p.library))),
+         ],
+-        None => vec![("library", Obs::Yes(u64::from(p.library)))],
++        None => vec![],
+     };
++    match f.as_ref().and_then(|f| f.lights) {
++        Some((cars, avenues, beacons)) => states.extend([
++            ("light/cars", count(cars)),
++            ("light/avenues", count(avenues)),
++            ("light/beacons", count(beacons)),
++        ]),
++        None => states.extend([("light/cars", Obs::Unknown), ("light/avenues", Obs::Unknown), ("light/beacons", Obs::Unknown)]),
++    }
++    states.extend([
++        ("light/flame", Obs::Unknown),
++        ("light/lightning", Obs::Unknown),
++        ("library", Obs::Yes(u64::from(p.library))),
++        ("fx", yes(p.fx, 0)),
++    ]);
+     let planes = Mat4::from_cols_slice(&p.pose[..16]);
+     let fr = frustum(&planes);
+     let uniforms = f.as_ref().map(|f| f.uniforms.clone()).unwrap_or_default();
+@@ -504,8 +586,8 @@
+     let file = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+     let crc_s = crc.map_or("null".to_string(), |c| format!("\"{c:08x}\""));
+     let row = format!(
+-        "{{\"serial\":{},\"row\":{},\"name\":{},\"file\":{},\"origin\":{},\"eye\":{},\"target\":{},\"vp\":{},\"camera\":{},\"period\":{},\"q\":{},\"rt\":{},\"fx\":{},\"library\":{},\"resources\":{},\"content\":{},\"seal\":{},\"mirror\":{},\"crc32\":{crc_s}}}",
+-        p.shot + 1, p.serial, esc(name), esc(&file), floats(&p.origin), floats(&p.eye), floats(&target),
++        "{{\"serial\":{},\"row\":{},\"image\":{},\"name\":{},\"file\":{},\"origin\":{},\"eye\":{},\"target\":{},\"vp\":{},\"camera\":{},\"period\":{},\"q\":{},\"rt\":{},\"fx\":{},\"library\":{},\"resources\":{},\"content\":{},\"seal\":{},\"mirror\":{},\"crc32\":{crc_s}}}",
++        p.shot + 1, p.serial, esc(image), esc(name), esc(&file), floats(&p.origin), floats(&p.eye), floats(&target),
+         floats(&p.pose[..16]), p.camera, p.period, p.quality, p.rays, p.fx, p.library,
+         esc(super::lab218::resources()), esc(super::lab218::content()), esc(&super::lab218::seal()),
+         f.as_ref().is_some_and(|f| f.mirror),
+@@ -534,8 +616,10 @@
+         first.split(&format!("\"{key}\":")).nth(1).and_then(|s| s.split(',').next()).unwrap_or("null").to_string()
+     };
+     let body = format!(
+-        "{{\"schema\":1,\"run\":{},\"mode\":{},\"period\":{},\"q\":{},\"build\":{BUILD},\"model\":\"unavailable\",\"os\":\"unavailable\",\"gpu\":\"unavailable\",\"lab\":{},\"frames\":[{}]}}\n",
+-        esc(&run), esc(case), pick("period"), pick("q"), super::lab218::meta_json(), rows.join(",")
++        "{{\"schema\":1,\"run\":{},\"mode\":{},\"period\":{},\"q\":{},\"build\":{BUILD},\"version\":{},\"bundle_build\":{},\"model\":\"unavailable\",\"os\":\"unavailable\",\"gpu\":\"unavailable\",\"lab\":{},\"frames\":[{}]}}\n",
++        esc(&run), esc(case), pick("period"), pick("q"),
++        esc(&bundle(c"CFBundleShortVersionString")), esc(&bundle(c"CFBundleVersion")),
++        super::lab218::meta_json(), rows.join(",")
+     );
+     let path = dir.join("dynamic219.json");
+     match fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| {
+--- ../../R4dyn/C03/patch.py	2026-12-20 04:41:20
++++ patch.py	2026-12-20 04:48:26
+@@ -1,4 +1,4 @@
+-"""C03 R4dyn · 222 dynamic diagnostic package wiring.
++"""C03 R4dynB · 222 dynamic diagnostic package wiring (replaces R4dyn; R4dyn unchanged).
+ 
+     apply(root, c05=None, c01=None) -> list[str]
+     revert(root, c05=None) -> list[str]
+@@ -38,14 +38,14 @@
+ WORLD_SRC = "graphics/src/world/dyn219.rs"
+ BASE_FILES = ["graphics/src/apple/scene.rs", "graphics/src/apple/mod.rs",
+               "graphics/src/apple/trace.rs", "graphics/src/apple/trial.rs"]
+-TAG = "// DYN219 (C03 R4dyn, diagnostic only)"
++TAG = "// DYN219 (C03 R4dynB, diagnostic only)"
+ 
+ NEED_C05 = ["Redo", "pub fn parse(args: &[String]) -> (Option<Mode>, Option<String>)",
+             "pub fn arm(mode: Mode)", "pub fn with<R>", "pub fn disarm() -> Option<Dyn219>",
+             "pub fn views(&self) -> Vec<View>", "pub fn regions(&self) -> Vec<(&'static str, [f32; 3], [f32; 3])>",
+             "pub fn expectations(&self) -> Vec<(&'static str, i64)>", "pub fn finish(&mut self) -> Report",
+             "pub fn ignored_line(why: &str) -> String", "pub const BOX: [f32; 6]",
+-            "pub struct View", "pub name: &'static str", "pub eye: [f32; 3]", "pub target: [f32; 3]"]
++            "pub struct View", "pub name: &'static str", "pub label: &'static str", "pub eye: [f32; 3]", "pub target: [f32; 3]"]
+ NEED_C01 = ["pub struct Collector", "pub struct Region", "pub enum Channel", "pub enum Obs", "pub struct Shot<'a>",
+             "pub fn new(edit: &str, build: u32, regions: &[Region]) -> Result<Self, String>",
+             "pub fn triangles(", "pub fn soup(", "pub fn table(", "pub fn gpu(", "pub fn view(",
+@@ -87,8 +87,18 @@
+          "        self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;\n"
+          f"        if super::dyn219::on() {{ {TAG}\n"
+          "            super::dyn219::frame_state(bytemuck::cast_slice(std::slice::from_ref(&u)), self.planar_encoded,\n"
+-         "                hardware.is_some(), direct, self.cell == Some(cell), dyn219_drawn, self.leaves.is_some());\n"
++         "                hardware.is_some(), direct, self.cell == Some(cell), dyn219_drawn, self.leaves.is_some(), !map && direct);\n"
+          "        }\n"),
++        (S, '            if self.leaves.as_ref() != Some(&key) {\n                let e = pass("Foliage sunlight", None, Some(&self.foliage));\n',
++         '            if self.leaves.as_ref() != Some(&key) {\n'
++         f'                super::dyn219::foliage_drawn(); {TAG}\n'
++         '                let e = pass("Foliage sunlight", None, Some(&self.foliage));\n'),
++        (S, "        if let Some((batch, n)) = traffic.filter(|_| night) {\n",
++         f"        if super::dyn219::on() {{ {TAG} the exact tests of the three draw branches below\n"
++         "            super::dyn219::lights(traffic.as_ref().filter(|_| night).map(|(_, n)| *n as u64),\n"
++         "                self.avenues.as_ref().map(|a| a.length() / 44), self.beacons.as_ref().map(|b| b.length() / 16));\n"
++         "        }\n"
++         "        if let Some((batch, n)) = traffic.filter(|_| night) {\n"),
+         # trace.rs: exact BLAS build input.
+         (T, "        let levels = self.classes.each_ref().map(Store::len);\n",
+          "        let levels = self.classes.each_ref().map(Store::len);\n"
+@@ -99,8 +109,17 @@
+          "            order = o;\n        }\n"
+          "        if nora.is_some() { order = vec![0]; }\n"),
+         (R, "            let id = route::number(self.period as usize, i);\n",
+-         "            let id = super::dyn219::shot_id(self.cursor) // DYN219 (C03 R4dyn, diagnostic only): ids 01..06\n"
++         "            let id = super::dyn219::shot_id(self.cursor) // DYN219 (C03 R4dynB, diagnostic only): ids 01..06\n"
+          "                .unwrap_or_else(|| route::number(self.period as usize, i));\n"),
++        (R, '        let path = PathBuf::from(std::env::var_os("HOME")?)\n',
++         f"        let dyn219 = super::dyn219::photos_requested(args, mode); {TAG}\n"
++         '        if dyn219 && arg("--run") != Some(label) {\n'
++         '            eprintln!("Duo save error --dynamic219 needs an explicit valid --run");\n'
++         "            return None;\n        }\n"
++         '        let path = PathBuf::from(std::env::var_os("HOME")?)\n'),
++        (R, "        if gp219 || nora.is_some() {\n            if let Err(e) = fs::create_dir_all(path.parent()?).and_then(|_|fs::create_dir(&path)) {\n",
++         f"        if gp219 || nora.is_some() || dyn219 {{ {TAG} exclusive run directory\n"
++         "            if let Err(e) = fs::create_dir_all(path.parent()?).and_then(|_|fs::create_dir(&path)) {\n"),
+         (R, "        use glam::{Mat4, Vec2, Vec3};\n",
+          "        use glam::{Mat4, Vec2, Vec3};\n"
+          f"        if let Some(c) = super::dyn219::camera(self.cursor, sample.p, aspect) {{ {TAG}\n"

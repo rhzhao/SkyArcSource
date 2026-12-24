@@ -1,0 +1,343 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,10 @@
+-"""07/S5 R8. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R9. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+ """
+ from hashlib import sha256
++import os
+ from pathlib import Path
+ import re
+ 
+@@ -49,7 +50,7 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R8" not in text.partition("\n")[0]:
++    if "S5 R9" not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+@@ -62,11 +63,11 @@
+ 
+ 
+ def msl(*, s5_ctx=False, s5_prune=False, s5_compact=False, s5_min=False,
+-        branch="near", live=False) -> str:
++        branch="near", live=False, lazy=False) -> str:
+     """Emit only the requested M2 helper. Legacy reader keys have one ABI."""
+-    _options(branch, s5_ctx, s5_prune, s5_compact, s5_min, live)
+-    if s5_prune and branch != "near":
+-        raise ValueError("S5: prune needs a NEAR reader")
++    _options(branch, s5_ctx, s5_prune, s5_compact, s5_min, live, lazy)
++    if (s5_prune or lazy) and branch != "near":
++        raise ValueError("S5: prune and lazy need a NEAR reader")
+     if branch in ("off", "split"):
+         return ""
+     src = _fragment("residual07.metal")
+@@ -79,9 +80,15 @@
+     near, legacy = near.split(dispatch)
+     if branch == "full":
+         return full
+-    if near.count("// S5_PRUNE ") != 1 or near.count(guard) != 1:
++    field = "    // S5_LAZY if (!sameField) return 0;\n"
++    reader = "inline int s5_min_at07("
++    if any(near.count(key) != 1 for key in (guard, field, reader, "/*S5_GAIN*/")):
+         raise ValueError("S5: negative guard changed")
+-    near = near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune else "")
++    near = near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune or lazy else "")
++    near = near.replace(field, field.replace("// S5_LAZY ", "") if lazy else "")
++    near = near.replace("/*S5_GAIN*/", ", bool sameField" if lazy else "")
++    if lazy:
++        near = near.replace(reader, "__attribute__((noinline)) int s5_min_at07(")
+     return full + near + ("" if live else legacy)
+ 
+ 
+@@ -104,12 +111,49 @@
+     return src
+ 
+ 
+-def apply(root: Path, *, expected=None):
++def _directory(path):
++    path = Path(path).absolute()
++    if path.resolve(strict=True) != path or not path.is_dir():
++        raise ValueError("S5: expected a direct directory")
++    return path
++
++
++def _clone(root, work, src, d):
++    snapshot = _source("patch.py").parent.parent
++    if src is not None and _directory(src) != snapshot:
++        raise ValueError("S5: source is not the loaded snapshot")
++    # M2 passes its own D/work. Never search another round for an owner.
++    if work is not None:
++        work = _directory(work)
++        if d is None:
++            d = work.parent
++    if d is None:
++        d = os.environ.get("SKYARC_S07_D")
++    if d is None:
++        d = next((p for p in (snapshot, *snapshot.parents)
++                  if (p / "baseline/A1.sha256").is_file()), None)
++    if d is None:
++        raise ValueError("S5: provide D/work for a detached snapshot")
++    d = _directory(d)
++    marker = d / "baseline/A1.sha256"
++    if marker.resolve(strict=True) != marker or not marker.is_file():
++        raise ValueError("S5: missing baseline at supplied D")
++    if work is None:
++        work = _directory(d / "work")
++    root = _directory(root)
++    if work != d / "work" or work not in root.parents:
++        raise ValueError("S5: target outside D/work")
++    parts = tuple(p.casefold() for p in root.relative_to(work).parts)
++    if parts[0] == "app" or "packages" in parts:
++        raise ValueError("S5: refusing a public or package target")
++    if root == snapshot or root in snapshot.parents or snapshot in root.parents:
++        raise ValueError("S5: source and target overlap")
++    return root
++
++
++def apply(root: Path, *, expected=None, work=None, src=None, d=None):
+     """Stage unique source fragments only. Run after S4 and before S6."""
+-    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    root = Path(root).absolute()
+-    if root.resolve(strict=True) != root or work not in root.parents or work.resolve(strict=True) != work:
+-        raise ValueError("S5: not a research clone under R02/work")
++    root = _clone(root, work, src, d)
+     target = root / "graphics/src/apple/solar219"
+     if target.resolve() != target or not target.parent.is_dir():
+         raise ValueError("S5: unexpected destination")
+@@ -147,6 +191,8 @@
+ _CALL = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
+ _READ_ABI = "return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _READ_MIN_ABI = "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version);"
++_READ_LAZY = ("return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version, "
++              "(as_type<uint>(ray.y) > 0x3f000000u) == (as_type<uint>(sunw) > 0x3f000000u));")
+ _ORIGINAL = ("_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+ # The exact, gated M2 ternary is required by _variant. A rejected lane
+@@ -157,14 +203,12 @@
+ _CERT = "__attribute__((noinline)) int s07_certify_outlined("
+ _FULL_CALL = ("_e60.d = s5_full_query07(o07, _e57.xyz, g, nativeScene, "
+               "surfaceColors, _buffer_sizes);")
+-_M2_GATE = "(as_type<uint>(dist_5) <= 0x454b2000u)"
+-_C02_GATE = "l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)"
+-_C02_ORIGIN = "l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07)"
+-_BLOCK = ("    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n"
+-          "    const int c07 = " + _M2_GATE + " ? " + _CALL + " : -1;\n"
+-          "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
+-          "    if (c07 == 2) {\n        _e60.d = 0.58;\n    } else if (c07 != 1) {\n"
+-          "        " + _ORIGINAL + "\n    }\n")
++_C02_SITE = "l07_site_open(o07, _e57, g.optics.x, dist_5)"
++_SITE_BLOCK = ("    const metal::float3 o07 = l07_origin(p_24);\n"
++               "    const int c07 = " + _C02_SITE + " ? (" + _CALL + ") : -1;\n"
++               "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
++               "    if (c07 == 2) {\n        _e60.d = 0.58;\n    } else if (c07 != 1) {\n"
++               "        " + _ORIGINAL + "\n    }\n")
+ 
+ 
+ _NONCODE = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
+@@ -202,22 +246,17 @@
+ 
+ 
+ def _variant(code, state):
+-    """Match only the agreed M2 block, before C02 edits or outlining."""
++    """Match the R9 C02 site embedded by M2, before RT edits or outlining."""
+     near = state == "near"
+     attached = near or state == "full"
+     call = _DISTANCE if near else _FULL_CALL if attached else _ORIGINAL
+     if state == "split":
+         block = _SITE
+     else:
+-        block = _BLOCK.replace(_ORIGINAL, call)
+-        for gate in (_C02_ORIGIN, _C02_GATE):
+-            if gate in code:
+-                definition = "inline bool " + gate.partition("(")[0] + "("
+-                if _one(code, definition) >= _one(code, _HEAD):
+-                    raise ValueError("S5: missing C02 gate before town_sun")
+-                grouped = "(" + gate + ")"
+-                block = block.replace(_M2_GATE, grouped if grouped in code else gate)
+-                break
++        for declaration in ("inline metal::float3 l07_origin(", "inline bool l07_site_open("):
++            if _one(code, declaration) >= _one(code, _HEAD):
++                raise ValueError("S5: C02 site must precede town_sun")
++        block = _SITE_BLOCK.replace(_ORIGINAL, call)
+     anchors = ["CityHit city_query(\n", "struct M2Control07 {"]
+     if attached:
+         anchors.append("inline float s5_full_query07(")
+@@ -225,7 +264,8 @@
+         anchors.extend(("inline int s5_lookup_min07(", "inline float s5_distance("))
+     anchors.append(_LOOKUP)
+     if state != "split":
+-        anchors.append(_READ_MIN_ABI if near else _READ_ABI)
++        residual = _READ_LAZY if _READ_LAZY in code else _READ_MIN_ABI
++        anchors.append(residual if near else _READ_ABI)
+     anchors.extend((_HEAD, "if (p_24.y >= (static_cast<float>(packed_1) - 8.0))",
+                     block + _FADE))
+     offsets = [_one(code, a) for a in anchors]
+@@ -235,6 +275,7 @@
+               "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+               "s5_full_query07(": 3 if near else 2 if attached else 0,
+               "s5_closest07(": 2 if near else 0, "S5SunDistance07": 0,
++              "s5_min_at07(": 2 if near else 0,
+               "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
+               "m2_lookup07(": 1 if state == "split" else 2}
+     if any(len(_positions(code, token)) != n for token, n in counts.items()):
+@@ -252,9 +293,12 @@
+         raise ValueError("S5: missing versioned S4 before M2")
+     if near:
+         record = _one(code, "struct S07NearMin { uint address; float ceiling, z; };")
++        # R8 could export a coarse-only address. Require the R9 no-op
++        # overload before accepting three words, even with lazy disabled.
++        page = _one(code, "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}")
+         reader = _one(code, "inline int sun219_residual_min_abi(")
+-        if not record < reader < control:
+-            raise ValueError("S5: missing three-word S4 before M2")
++        if not record < page < reader < control:
++            raise ValueError("S5: missing current-page S4 before M2")
+ 
+ 
+ def with_outline(src: str, *, enabled: bool = False) -> str:
+@@ -278,7 +322,7 @@
+     ))
+ 
+ 
+-def _scoped(src, code, original, branch, fragment, outline):
++def _scoped(src, code, original, branch, fragment, outline, read):
+     """Consume the return value of the isolated lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+@@ -287,7 +331,7 @@
+     """
+     origin, route, _ = original.split("\n", 2)
+     prefix = "    const int c07 = "
+-    if not route.startswith(prefix) or not route.endswith(" ? " + _CALL + " : -1;"):
++    if not route.startswith(prefix) or not route.endswith(" ? (" + _CALL + ") : -1;"):
+         raise ValueError("S5: unexpected lookup expression")
+     condition = route[len(prefix):-1]
+     result = ("    S5SunDistance07 _e60;\n"
+@@ -313,21 +357,21 @@
+     header = "struct S5SunDistance07 { float d; };\n"
+     edits = [(_LOOKUP, header + fragment + "\n" + isolate), (original, result)]
+     if branch == "near":
+-        edits.append((_READ_ABI, _READ_MIN_ABI))
++        edits.append((_READ_ABI, read))
+     return _edit(src, code, edits)
+ 
+ 
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+-                live=False, s5_scope=False) -> str:
++                live=False, s5_scope=False, lazy=False) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+-    _options(branch, outline_fence, s5_prune, live, s5_scope)
++    _options(branch, outline_fence, s5_prune, live, s5_scope, lazy)
+     live = live or s5_scope
+     if branch == "off" and (live or outline_fence):
+         branch = "full"
+     if branch == "split" and (live or outline_fence):
+         raise ValueError("S5: pure split cannot isolate lookup or RT")
+-    if s5_prune and branch != "near":
+-        raise ValueError("S5: prune requires near")
++    if (s5_prune or lazy) and branch != "near":
++        raise ValueError("S5: prune and lazy require near")
+     if branch == "off":
+         return src
+     code = _mask(src)
+@@ -339,12 +383,15 @@
+         return _edit(src, code, ((original + _FADE, _SITE + _FADE),))
+     if branch == "near":
+         _binding(code, True)
+-    fragment = msl(branch=branch, s5_prune=s5_prune, live=live)
++    if lazy and "float sunw," not in code[_one(code, _LOOKUP):_one(code, _READ_ABI)].partition(")")[0]:
++        raise ValueError("S5: expected M2 sun strength parameter")
++    read = _READ_LAZY if lazy else _READ_MIN_ABI
++    fragment = msl(branch=branch, s5_prune=s5_prune, live=live, lazy=lazy)
+     if live:
+-        return _scoped(src, code, original, branch, fragment, outline_fence)
++        return _scoped(src, code, original, branch, fragment, outline_fence, read)
+     edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
+     if branch == "near":
+-        edits.extend(((_READ_ABI, _READ_MIN_ABI), (_ORIGINAL, _DISTANCE)))
++        edits.extend(((_READ_ABI, read), (_ORIGINAL, _DISTANCE)))
+     else:
+         edits.append((_ORIGINAL, _FULL_CALL))
+     return with_outline(_edit(src, code, edits), enabled=outline_fence)
+@@ -353,13 +400,14 @@
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+                s5_ctx: bool = False, s5_prune: bool = False,
+                s5_compact: bool = False, s5_min: bool = False,
+-               s5_branch: str = "off", live: bool = False, s5_scope: bool = False) -> str:
+-    """One M2 assembly bit. The initial API spelling is an alias of live."""
++               s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
++               lazy: bool = False) -> str:
++    """R9 lazy controls the load. R8 live controls the outer scope."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min,
+-             live, s5_scope)
++             live, s5_scope, lazy)
+     if s5_branch == "split" and (enabled or s5_ctx or s5_compact or s5_min):
+         raise ValueError("S5: pure split cannot request a reader")
+     if s5_branch == "off" and enabled:
+         s5_branch = "near"
+     return with_branch(src, branch=s5_branch, outline_fence=outline_fence,
+-                       s5_prune=s5_prune, live=live or s5_scope)
++                       s5_prune=s5_prune, live=live or s5_scope, lazy=lazy)
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R8. Insert after city_query and S4. The reference and fallback
++// 07/S5 R9. Insert after city_query and S4. The reference and fallback
+ // both execute the original opaque any-hit, then closest-hit if needed.
+ // No certificate, table contents or unverified query API enter this call.
+ inline float s5_full_query07(
+@@ -38,31 +38,38 @@
+     return (bits & 0x7fffffffu) < 0x47800000u;
+ }
+ 
++// Lazy assembly isolates this single word load. No POOL, page, frame,
++// origin, direction or S4 record is needed beyond this boundary.
++inline int s5_min_at07(device const uint* value, float cut, float ceiling) {
++    const uint word = *value;
++    const uint bits = word ^ 0xff800000u;
++    if (word == 0u || !s5_depth07(bits)) return 0;
++    const float allMin = as_type<float>(bits);
++    return allMin > cut && allMin <= ceiling ? 3 : 0;
++}
++
+ // S4 validates the actual control version against DIR and the bound pair.
+ // Only this invocation may consume its three-word result. An address of
+ // zero means no proof, including incomplete cells and missing allocations.
+ inline int s5_lookup_min07(device const uint* dir, device const uint* pool,
+                            metal::float3 o, metal::float3 ray, metal::uint4 frame,
+-                           uint version) {
++                           uint version/*S5_GAIN*/) {
+     if (version != 0x07219001u && version != 0x07219002u) return -1;
+     if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return -1;
+     S07NearMin evidence = {};
+     const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);
+     if (c == 1 || c == 2) return c;
+     if (c != 0) return -1;
+-    if (evidence.address < 36u || evidence.address >= frame.z ||
+-        !s5_depth07(as_type<uint>(evidence.ceiling)) ||
++    if (evidence.address < 36u || evidence.address >= frame.z) return 0;
++    // S5_LAZY if (!sameField) return 0;
++    if (!s5_depth07(as_type<uint>(evidence.ceiling)) ||
+         !s5_depth07(as_type<uint>(evidence.z))) return 0;
+ 
+     const float cut = evidence.z + 966.15f;
++    // For ceiling <= cut there is no value in (cut, ceiling]. This can
++    // only reject an optimization, never prove a miss or a near blocker.
+     // S5_PRUNE if (evidence.ceiling <= cut) return 0;
+-    const uint word = dir[evidence.address];
+-    const uint bits = word ^ 0xff800000u;
+-    if (word == 0u || !s5_depth07(bits)) return 0;
+-    const float allMin = as_type<float>(bits);
+-    // Keep both equalities exact: equality at the cut fails, equality at
+-    // the ceiling is admissible. An upper bound alone proves no minimum.
+-    return allMin > cut && allMin <= evidence.ceiling ? 3 : 0;
++    return s5_min_at07(dir + evidence.address, cut, evidence.ceiling);
+ }
+ 
+ // The caller has already consumed verdict 3. Never accept an address, a

@@ -1,0 +1,375 @@
+--- a/core.py
++++ b/core.py
+@@ -1,4 +1,4 @@
+-"""Build 218 A1 -> R3 frozen source validation and atomic publication. No global edits."""
++"""Build 218 A1 -> R4 frozen source validation and atomic publication. No global edits."""
+ from hashlib import sha256
+ from pathlib import Path
+ import os
+@@ -57,6 +57,19 @@
+     return (HERE / (name + ".metal")).read_text(encoding="utf-8").rstrip()
+ 
+ 
++def _rename_exclusive(stage, dest):
++    # Darwin sys/stdio.h: RENAME_EXCL. No POSIX overwrite fallback.
++    import ctypes
++    fn = getattr(ctypes.CDLL(None, use_errno=True), "renamex_np", None)
++    if fn is None:
++        raise OSError("F4 requires exclusive directory rename")
++    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
++    fn.restype = ctypes.c_int
++    if fn(os.fsencode(stage), os.fsencode(dest), 0x00000004):
++        error = ctypes.get_errno()
++        raise OSError(error, os.strerror(error), str(dest))
++
++
+ def _stage(dest, files):
+     """Publish all related sets as one directory. Staging is never selected."""
+     if dest.exists() or dest.is_symlink():
+@@ -85,10 +98,13 @@
+             raise OSError("F4 manifest readback mismatch")
+         if dest.exists() or dest.is_symlink():
+             raise FileExistsError(dest)
+-        stage.rename(dest)  # same parent / volume, single publication point
+-    except BaseException:
+-        # Roll back only this invocation's uncommitted transaction.
+-        shutil.rmtree(stage)
++        _rename_exclusive(stage, dest)
++    except BaseException as primary:
++        try:
++            shutil.rmtree(stage)
++        except BaseException as secondary:
++            # The caller must see the original I/O failure, even on Python 3.9.
++            raise primary from secondary
+         raise
+     return dest
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F4 R3: independent experiments, each starting from frozen A1."""
++"""F4 R4: independent experiments, each starting from frozen A1."""
+ from pathlib import Path
+ from textwrap import dedent, indent
+ import importlib.util
+@@ -6,7 +6,7 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r3_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r4_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+@@ -59,11 +59,8 @@
+ 
+ def _zero(c, src, body):
+     # Gate only the pure reads. Keep every consumer and the order of crags.
+-    factor = "(0.84 * rock_3) * (1.0 - metal::smoothstep(890.0, 1270.0, (p_72.y - (400.0 * rock_3)) + ((_e1088 - 0.5) * 262.0)))"
+-    body = c._edit(body, factor, "f4Weight")
+-    site = "    metal::float3 _e1315 = crags("
+-    body = c._edit(body, site, "    float f4Weight = "+factor+";\n"+site)
+-    body = _guard(c, body, "_e1315", "f4Weight != 0.0", "metal::float3(0.0)")
++    # Test the already evaluated factor. Leave mix and snow attenuation in place.
++    body = _guard(c, body, "_e1315", "rock_3 != 0.0", "metal::float3(0.0)")
+     ridge = c._func(src, "ridge_color")
+     return c._edit(src, ridge, _guard(c, ridge, "_e86", "rock_2 != 0.0", "metal::float3(0.0)")), body
+ 
+@@ -80,14 +77,6 @@
+     return _guard(c, body, "_e1536", "(1.0 - metal::smoothstep(0.08, 0.41, footprint_1)) != 0.0")
+ 
+ 
+-def _life(c, body):
+-    # Keep both consumers of the wear/grain samples. Delay the independent
+-    # contact query until after the last neighbourhood/park sample.
+-    street = _line(c, body, "metal::float3 _e1685")
+-    mask = _line(c, body, "float _e1692")
+-    return c._edit(c._edit(body, street+"\n", ""), mask, street+"\n"+mask)
+-
+-
+ def _runway(c, src, body):
+     runway = c._func(src,"runway")
+     p = _line(c,runway,"metal::float2 p_69")
+@@ -104,12 +93,90 @@
+     # Only cull the joint zero domain outside a conservative park rectangle.
+     city = c._func(src, "neighbourhood")
+     head = "    metal::float2 edge_4 ="
+-    guard = """    if (((p_38.y <= 7.0) || (p_38.y >= 78.0)) &&
++    guard = """    if (p_38.z >= 463.0) {
++        return c_18;
++    }
++    if (((p_38.y <= 7.0) || (p_38.y >= 78.0)) &&
+         ((metal::abs(p_38.x - 2390.0) > 246.0) || (metal::abs(p_38.z + 3220.0) > 174.0))) {
+         return c_18;
+     }
+ """
+     return c._edit(src, city, c._edit(city, head, guard+head))
++
++
++def _paving(c, src):
++    # Extract the exact frozen grid lookup and finish, including both 18-bit halves.
++    # On a miss the output is untouched. No sentinel color or bound inference.
++    orig = c._func(src, "city_floor")
++    helper = c._edit(orig, "metal::float3 city_floor(\n    metal::float3 base_1,",
++                     "inline bool f4Paving(\n    thread metal::float3& paved,")
++    helper = c._edit(helper, "return base_1;", "return false;", 2)
++    helper = c._edit(helper, "return metal::float3(0.29, 0.28, 0.26) * _e75;",
++                     "paved = metal::float3(0.29, 0.28, 0.26) * _e75;\n    return true;")
++    return c._edit(src, orig, orig + "\n\n" + helper)
++
++
++def _pave(c, body):
++    # Only a final, exact overwrite may discard color. Keep the actual rock
++    # factor, exclude snow/normal updates, and preserve both visibility terms.
++    colors = c._part(body, "    float _e1102 = fbm(", "    metal::float3 _e1773 = c_23;")
++    vis = c._part(colors, "    float _e1382 = vis_3;", "    metal::float3 _e1390 =")
++    street = _line(c, colors, "metal::float3 _e1685")
++    # If the first lookup missed, city_floor is exactly the identity. Avoid
++    # a second mask fetch. Ineligible fragments keep the untouched A1 call.
++    fallback = c._edit(colors, "float3 _e1770 = city_floor(",
++                       "float3 _e1770 = f4Checked ? _e1769 : city_floor(")
++    gate = """    bool f4Checked = (p_72.y <= SNOW_START) && (rock_3 == 0.0);
++    if (f4Checked &&
++        f4Paving(c_23, p_72, footprint_1, g, noise_tex, repeat_samp, blocks, _buffer_sizes)) {
++"""
++    covered = vis + street + "\n    c_23 = c_23 * _e1685.x;\n"
++    return c._edit(body, colors, gate + indent(covered, "    ") + "    } else {\n" +
++                   indent(fallback, "    ") + "    }\n")
++
++
++def _far(c, src):
++    # fwidth and night routing have already run in hills. The night airport
++    # path never consulted city_floor, so keep that bypass even for a moved field.
++    hills = c._func(src, "hills")
++    old = c._part(hills, "    metal::float3 _e59 = ridge_color(", "    if (airport_1) {")
++    new = """    if (!f4Paving(rock, p_70, footprint, g, noise_tex, repeat_samp, blocks, _buffer_sizes)) {
++        rock = ridge_color(p_70, n_32, g, noise_tex, repeat_samp);
++    }
++"""
++    src = c._edit(src, hills, c._edit(hills, old, new))
++    night = c._func(src, "night_scene")
++    old = c._part(night, "        metal::float3 _e60 = ridge_color(", "        return _e76 *")
++    runway = c._part(old, "        if (airport && (p_59.y > 20.0)) {", "        metal::float3 _e76 =")
++    new = """        metal::float3 _e76 = {};
++        if ((airport && (p_59.y > 20.0)) ||
++            !f4Paving(_e76, p_59, fp_16, g, noise_tex, repeat_samp, blocks, _buffer_sizes)) {
++            metal::float3 _e60 = ridge_color(p_59, n_26, g, noise_tex, repeat_samp);
++""" + indent(runway,"    ") + """            _e76 = _e60;
++        }
++"""
++    return c._edit(src, night, c._edit(night, old, new))
++
++
++def _direct(c, src, tag):
++    if tag == "City":
++        return _city(c, src)
++    if tag == "Far":
++        return _far(c, _paving(c, src))
++    if tag == "Sand":
++        orig = c._func(src,"resort_sand")
++        anchor = "    float _e25 = noise("
++        return c._edit(src,orig,c._edit(orig,anchor,"""    if ((n_21.y <= 0.924) || (p_53.y <= -0.42)) {
++        return base;
++    }
++"""+anchor))
++    if tag == "Fine":
++        orig = c._func(src,"crags")
++        rock = orig
++        for key in ("_e82","_e110"):
++            rock = _guard(c, rock, key, "(1.0 - metal::smoothstep(0.7, 6.0, foot)) != 0.0")
++        return c._edit(src,orig,rock)
++    raise ValueError(tag)
+ 
+ 
+ def _generate(src, mode, tag):
+@@ -118,6 +185,9 @@
+         return src
+     if tag == "Blend":
+         src = _transition(c,src,mode)
++    elif tag in ("Sand","City","Fine","Far"):
++        if mode == "on":
++            src = _direct(c,src,tag)
+     else:
+         old = c._func(src, "landscape")
+         branch = c._part(old, "            float _e1088 = fbm(", "\n            if ((dist_16 > 2170.0)")
+@@ -129,30 +199,15 @@
+                 src,body = _zero(c,src,body)
+             elif tag == "Shore":
+                 body = _shore(c,body)
+-            elif tag == "Life":
+-                body = _life(c,body)
+             elif tag == "Runway":
+                 body = _runway(c,src,body)
+-            elif tag == "City":
+-                src = _city(c,src)
+-            elif tag == "Sand":
+-                orig = c._func(src,"resort_sand")
+-                anchor = "    float _e25 = noise("
+-                src = c._edit(src,orig,c._edit(orig,anchor,"""    if ((n_21.y <= 0.924) || (p_53.y <= -0.42)) {
+-        return base;
+-    }
+-"""+anchor))
+-            elif tag == "Fine":
+-                orig = c._func(src,"crags")
+-                rock = orig
+-                for key in ("_e82","_e110"):
+-                    rock = _guard(c, rock, key, "(1.0 - metal::smoothstep(0.7, 6.0, foot)) != 0.0")
+-                src = c._edit(src,orig,rock)
++            elif tag == "Pave":
++                src,body = _paving(c,src),_pave(c,body)
+             else:
+                 raise ValueError(tag)
+         land = c._edit(c._edit(old, branch, call), "    float exposed = 1.0;\n", "")
+         src = c._edit(src, old, body+"\n\n"+land)
+-    return src + f"\n// duo219 F4-R3 {tag} {mode}\n"
++    return src + f"\n// duo219 F4-R4 {tag} {mode}\n"
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+@@ -163,8 +218,12 @@
+     return _generate(src,mode,"Shore")
+ 
+ 
+-def transform_life(src: str, mode="on") -> str:
+-    return _generate(src,mode,"Life")
++def transform_pave(src: str, mode="on") -> str:
++    return _generate(src,mode,"Pave")
++
++
++def transform_far(src: str, mode="on") -> str:
++    return _generate(src,mode,"Far")
+ 
+ 
+ def transform_sand(src: str, mode="on") -> str:
+@@ -188,4 +247,4 @@
+ 
+ 
+ def apply(root: Path):
+-    return _core().publish(root,"F4-R3",{"F4":transform})
++    return _core().publish(root,"F4-R4",{"F4":transform})
+--- a/glass_patch.py
++++ b/glass_patch.py
+@@ -4,13 +4,13 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r3_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r4_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+ 
+ 
+-def glass_block(src: str, mode="on") -> str:
++def _block(src, mode, barrier) -> str:
+     """Material only. G3 installs this in its glass terrain winner, never in water."""
+     c = _core()
+     if not c._active(src, mode):
+@@ -28,11 +28,34 @@
+         return terrainReturn(p_19, r_2, hi, water, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+     }
+ """ + marker)
+-        material = c._msl("glass") + "\n\n" + material
++        dead = c._part(material, "    bool _e76 = period_has(PERIOD_SUNSET_RIDGES, g);",
++                       "    metal::float3 _e120 = sunColor(g);")
++        if dead.count("ridge_mask.sample(") != 1 or "if ((water && _e76)" not in dead:
++            raise ValueError("glass water branch drift")
++        material = c._edit(material, dead, "")
++        material = c._edit(material, "Bounce f4GlassReturn(", "inline Bounce f4GlassReturn(")
++        cross = c._msl("glass")
++        if barrier:
++            cross = c._edit(cross, "float rounded =", "volatile float rounded =", 4)
++        material = cross + "\n\n" + material
+     return material
+ 
+ 
+-def transform(src: str, mode="on") -> str:
++def glass_block(src: str, mode="on") -> str:
++    return _block(src, mode, False)
++
++
++def guard_order(src, material, caller):
++    c = _core()
++    original = c._func(src, "terrainReturn")
++    if src.count(material) != 1 or src.count(caller) != 1 or not (
++        src.index(original) + len(original) <= src.index(material)
++        and src.index(material) + len(material) <= src.index(caller)
++    ):
++        raise ValueError("need terrainReturn definition, glass block, then caller")
++
++
++def _transform(src, mode, barrier):
+     """Only the frozen glass caller. No edits to water, G3 or the F4 materials."""
+     c = _core()
+     if not c._active(src, mode):
+@@ -41,12 +64,23 @@
+     glass_ray = c._edit(ray, "Bounce scene_ray(", "Bounce f4GlassRay(")
+     glass_ray = c._edit(glass_ray, " = terrainReturn(", " = f4GlassReturn(")
+     glass_ray = c._edit(glass_ray, "f4GlassReturn(p_20, r_3, _e72.x, water_1,", "f4GlassReturn(p_20, r_3, _e72.x, false,")
+-    material = glass_block(src, mode)
++    material = _block(src, mode, barrier)
+     city = c._func(src, "city_reflection")
+     call = "scene_ray(o_3, ray_6, fp_2, dist_15, false,"
+     city_glass = c._edit(city, call, call.replace("scene_ray(", "f4GlassRay("))
+-    return c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R3 glass {mode}\n"
++    result = c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R4 glass {mode}\n"
++    guard_order(result, material, glass_ray)
++    return result
++
++
++def transform(src: str, mode="on") -> str:
++    return _transform(src, mode, False)
++
++
++def transform_volatile(src: str, mode="on") -> str:
++    return _transform(src, mode, True)
+ 
+ 
+ def apply(root: Path):
+-    return _core().publish(root, "F4-Glass-R3", {"Glass": transform})
++    # Host fast-math address counterexample. Source transforms are for audit only.
++    raise ValueError("R4 Glass and GlassVolatile quarantined: use A")
+--- a/glass.metal
++++ b/glass.metal
+@@ -1,4 +1,4 @@
+-// F4 R3. One terrain hit, one immutable mip-zero grid. Round each world
++// F4 R4. One terrain hit, one immutable mip-zero grid. Apply each world
+ // offset before scaling. Do not derive any neighbor from center UV.
+ struct F4BedCross {
+     float h;
+@@ -37,7 +37,7 @@
+     {
+         float xp;
+         {
+-            volatile float rounded = xz.x + 16.0;
++            float rounded = xz.x + 16.0;
+             metal::float2 uv = f4BedUV(metal::float2(rounded, xz.y), edge);
+             metal::int2 cell = static_cast<metal::int2>(uv);
+             bool adjacent = share && metal::all(cell == (m + x));
+@@ -49,7 +49,7 @@
+         }
+         float xm;
+         {
+-            volatile float rounded = xz.x - 16.0;
++            float rounded = xz.x - 16.0;
+             metal::float2 uv = f4BedUV(metal::float2(rounded, xz.y), edge);
+             metal::int2 cell = static_cast<metal::int2>(uv);
+             bool adjacent = share && metal::all(cell == (m - x));
+@@ -65,7 +65,7 @@
+     {
+         float zp;
+         {
+-            volatile float rounded = xz.y + 16.0;
++            float rounded = xz.y + 16.0;
+             metal::float2 uv = f4BedUV(metal::float2(xz.x, rounded), edge);
+             metal::int2 cell = static_cast<metal::int2>(uv);
+             bool adjacent = share && metal::all(cell == (m + z));
+@@ -77,7 +77,7 @@
+         }
+         float zm;
+         {
+-            volatile float rounded = xz.y - 16.0;
++            float rounded = xz.y - 16.0;
+             metal::float2 uv = f4BedUV(metal::float2(xz.x, rounded), edge);
+             metal::int2 cell = static_cast<metal::int2>(uv);
+             bool adjacent = share && metal::all(cell == (m - z));

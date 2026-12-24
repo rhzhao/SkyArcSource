@@ -1,0 +1,434 @@
+--- tmp/parent/patch.py	2026-12-20 06:44:56
++++ patch.py	2026-12-20 06:54:24
+@@ -1,4 +1,4 @@
+-"""07/M2 R14 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R15 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -856,7 +856,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R14',
++        'job': '07/M2 R15',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+--- tmp/parent/m2.rs	2026-12-20 06:44:56
++++ m2.rs	2026-12-20 06:54:24
+@@ -415,19 +415,61 @@
+         let shared = cfg.share.then(|| Arc::new(Mutex::new(SharedScratch::default())));
+         use crate::period::TimeOfDay;
+         let mut pairs = Vec::new();
+-        for period in dirty::profile_order(cfg.active.unwrap_or(DAY), cfg.active.is_some()) {
+-            if cfg.mode.periods() & period == 0 {
+-                continue;
++        // Current direction first (active, else S6 profile order), then the other.
++        let dirs: Vec<(u32, V)> = dirty::profile_order(cfg.active.unwrap_or(DAY), cfg.active.is_some())
++            .into_iter()
++            .filter(|&p| cfg.mode.periods() & p != 0)
++            .map(|p| (p, if p == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk }.sun().to_array()))
++            .collect();
++        // R15 joint day + dusk admission BEFORE any Solar or ticket (optional;
++        // no built-in limit). None = no admission (budget switch absent).
++        let budget = (cfg.budget_mib != 0).then(|| Budget {
++            limit: u64::from(cfg.budget_mib) << 20,
++            stream: bytes as u64,
++            share: cfg.share,
++        });
++        let starts = match budget {
++            Some(b) => admit_pair(&dirs, &cfg, total, b),
++            None => vec![Some(0); dirs.len()],
++        };
++        // Reservation of the direction(s) already decided, for the other's re-admission.
++        let mut held = upload::PeakItems::default();
++        let mut planned_other = upload::PeakItems::default();
++        if let (Some(b), Some(Some(oi))) = (budget, starts.get(1)) {
++            let (p, sun) = dirs[1];
++            let a = core::ladder(cfg, p, super::S07_ROW_MASK, !super::S07_SCORE_CAP)[*oi];
++            if let Ok(rs) = attempt_reserves(p, sun, a, &cfg, total) {
++                if let Some(r) = rs.iter().copied().find(|r| upload::peak_pair(&r.items, &held, b.share, b.stream).is_ok_and(|t| t <= b.limit)) {
++                    planned_other = r.items;
++                }
+             }
++        }
++        for (k, &(period, sun)) in dirs.iter().enumerate() {
+             let time = if period == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk };
++            let Some(start_rung) = starts.get(k).copied().flatten() else {
++                eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
++                continue;
++            };
++            // The current direction reserves alongside the other's planned
++            // recipe; the other then fits beside what the current really holds.
++            let other = if k == 0 { planned_other } else { held };
++            let admit = budget.map(|b| (b, other, start_rung));
+             let start = std::time::Instant::now();
+-            match build_pair(d, tris, period, time.sun().to_array(), snapshot, stamp, &cfg, shared.clone()) {
++            match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit) {
+                 // R13 C02 init_decision: the initialisation uses the frame-start
+                 // scene rule; a pair built over mixed generations is never kept.
+                 // R14: plain match arm, no by-move binding inside a guard.
+-                Ok(mut p) => {
++                Ok((mut p, reserve)) => {
+                     if admit07::init_decision(&scene_stamps(&p.frame)).committable() {
+-                        eprintln!("SkyArc 07 {time:?} active snapshot={snapshot} in {:?}", start.elapsed());
++                        eprintln!(
++                            "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} reserve={:?}",
++                            start.elapsed(),
++                            p.attempt,
++                            reserve.map(|r| (r.items.total, r.low))
++                        );
++                        if let Some(r) = reserve {
++                            held = r.items;
++                        }
+                         pairs.push(p);
+                     } else {
+                         p.tracker.cancel();
+@@ -1025,6 +1067,169 @@
+ fn allocator(d: &DeviceRef) -> Box<dyn Fn(usize) -> Option<Mem> + Send + Sync> {
+     let device = d.to_owned();
+     Box::new(move |n: usize| super::super::render::shared(&device, n as u64).ok().map(Mem))
++}
++
++/// SS07 tier "1" views: day 2048² @ 2 m, low sun 3072×1024 @ 1 m (or S2
++/// dusk_view), Kovik centroid. Shared by admission and build (same grid).
++fn period_view(period: u32, sun: V, cfg: &Config) -> Result<(View, u64), String> {
++    use sky_world::kovik::{H, W, X, Z};
++    let centre = [X as f64 + 8. * (W - 1) as f64, 96., Z as f64 + 8. * (H - 1) as f64];
++    if period == DAY {
++        Ok((View::new(sun, centre, [2048, 2048], 2.0, 2.0).map_err(|e| format!("view {e:?}"))?, 1))
++    } else if cfg.aniso {
++        Ok((super::lower::dusk_view(sun, centre).ok_or("S2 dusk_view")?, 3))
++    } else {
++        Ok((View::new(sun, centre, [3072, 1024], 1.0, 1.0).map_err(|e| format!("view {e:?}"))?, 2))
++    }
++}
++
++/// R15 budget of one Slot::build (`--solar07-budget-mib`; never defaulted).
++#[derive(Clone, Copy, Debug)]
++struct Budget {
++    limit: u64,
++    /// The final AS point stream, owned by the host, counted once (P2 peak_pair).
++    stream: u64,
++    share: bool,
++}
++/// R15: one direction's admitted reservation for one ladder attempt.
++#[derive(Clone, Copy, Debug)]
++struct Reserve {
++    items: upload::PeakItems,
++    /// P2 low_memory_plan + Solar::low_memory(true) were needed to fit.
++    low: bool,
++}
++
++/// R15: PeakSpec of one attempt from the owners' own no-allocation bounds;
++/// any bound an owner cannot give makes the attempt unprovable (refused while
++/// a budget is set, never estimated by M2).
++fn attempt_spec(
++    period: u32,
++    view: &View,
++    a: core::Attempt,
++    cfg: &Config,
++    triangles: usize,
++    plan: &upload::Plan,
++) -> Result<upload::PeakSpec, String> {
++    let columns = core::attempt_columns(*cfg, period, a);
++    // P1: checked tail-column words of this grid and column set.
++    let columns_words = layout::tail_words(view.grid, columns).ok_or("P1 tail_words refused the grid")?;
++    // S1: whole-build projection bound (218/221c: authorised cells None).
++    let projection_bytes = if a.dayproj_mib != 0 {
++        Some(
++            super::upper::projection_bound(view.grid, triangles, None, (a.dayproj_mib as usize) << 20)
++                .map_err(|e| format!("S1 projection_bound {e:?}"))?,
++        )
++    } else {
++        None // P2 counts a disabled projection as zero
++    };
++    // S2: per-thread dusk scratch for this grid and strip height.
++    let dusk = super::lower::dusk_bytes_per_thread(view.grid, plan.strip_rows)
++        .map_err(|e| format!("S2 dusk_bytes_per_thread {e:?}"))?;
++    // S3: staging beyond the claimed bitmap (P2 counts claimed itself).
++    let s3 = super::index::s3_staging_bytes(PAGE_CAP, a.direct, a.runs || a.quad2, false)
++        .map_err(|e| format!("S3 s3_staging_bytes {e:?}"))?;
++    // S6: Direct ledger + leases for one build need S6 direct_bound(cap,
++    // ring_max, retiring); P2 keeps RING_MAX private, so the ring size is not
++    // available here and is NOT guessed: a Direct attempt is unprovable under a
++    // budget (the ladder then tries Whole). Whole has no ledger.
++    if a.direct {
++        return Err("Direct ledger bound needs P2 RING_MAX exported (pending); not estimated".into());
++    }
++    let ledger = 0;
++    let rows = plan.strip_rows.max(1);
++    Ok(upload::PeakSpec {
++        base: upload::PeakInput {
++            grid: view.grid,
++            columns_words,
++            triangles,
++            bands_per_tri: view.grid[1].div_ceil(rows).max(1) as usize,
++        },
++        authorised_cells: None,
++        projection_bytes,
++        dusk_bytes_per_thread: Some(dusk),
++        s3_staging_bytes: s3,
++        ledger_bytes: ledger,
++    })
++}
++
++/// R15: the two reservation candidates of one attempt, normal plan first,
++/// then P2's low-memory plan (same Paths bits, same ticket recipe), computed
++/// from the shape only (P2 peak_items_for: no Solar, no allocation).
++fn attempt_reserves(period: u32, sun: V, a: core::Attempt, cfg: &Config, triangles: usize) -> Result<[Reserve; 2], String> {
++    let (view, _) = period_view(period, sun, cfg)?;
++    let columns = core::attempt_columns(*cfg, period, a);
++    let shape = upload::Shape {
++        page_cap: PAGE_CAP,
++        flags: if a.dayproj_mib != 0 { FLAG_UPPER } else { FLAG_UPPER | FLAG_LOWER },
++        columns,
++        direct: a.direct,
++        slim: false,
++    };
++    let normal = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
++    let low = upload::low_memory_plan(&normal);
++    let n = upload::peak_items_for(&shape, &normal, &attempt_spec(period, &view, a, cfg, triangles, &normal)?)
++        .map_err(|e| format!("P2 peak_items_for {e:?}"))?;
++    let l = upload::peak_items_for(&shape, &low, &attempt_spec(period, &view, a, cfg, triangles, &low)?)
++        .map_err(|e| format!("P2 peak_items_for(low) {e:?}"))?;
++    Ok([Reserve { items: n, low: false }, Reserve { items: l, low: true }])
++}
++
++/// R15: first candidate of `rs` whose pair total with `other` fits the budget.
++fn fitting(rs: &[Reserve; 2], other: &upload::PeakItems, b: Budget) -> Option<Reserve> {
++    rs.iter()
++        .copied()
++        .find(|r| upload::peak_pair(&r.items, other, b.share, b.stream).is_ok_and(|t| t <= b.limit))
++}
++
++/// R15 joint admission, before any allocation or ticket. `dirs[0]` is the
++/// current direction (active, else S6 profile order), `dirs[1]` the other.
++/// Order: current at its best rung while the other walks down its ladder;
++/// then the other is dropped and the current walks down alone; nothing fits
++/// ⇒ no table at all (A). Returns, per direction, the first admitted rung.
++fn admit_pair(dirs: &[(u32, V)], cfg: &Config, triangles: usize, b: Budget) -> Vec<Option<usize>> {
++    let zero = upload::PeakItems::default();
++    let ladders: Vec<Vec<core::Attempt>> = dirs
++        .iter()
++        .map(|&(p, _)| core::ladder(*cfg, p, super::S07_ROW_MASK, !super::S07_SCORE_CAP))
++        .collect();
++    let res = |k: usize, i: usize| -> Option<[Reserve; 2]> {
++        let (p, sun) = dirs[k];
++        match attempt_reserves(p, sun, ladders[k][i], cfg, triangles) {
++            Ok(r) => Some(r),
++            Err(e) => {
++                eprintln!("SkyArc 07 budget: attempt {:?} not provable: {e}", ladders[k][i]);
++                None
++            }
++        }
++    };
++    let mut out = vec![None; dirs.len()];
++    if dirs.is_empty() {
++        return out;
++    }
++    if dirs.len() > 1 {
++        if let Some(c0) = res(0, 0) {
++            for oi in 0..ladders[1].len() {
++                if let Some(o) = res(1, oi) {
++                    for ov in o {
++                        if fitting(&c0, &ov.items, b).is_some() {
++                            out[0] = Some(0);
++                            out[1] = Some(oi);
++                            return out;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    for ci in 0..ladders[0].len() {
++        if let Some(c) = res(0, ci) {
++            if fitting(&c, &zero, b).is_some() {
++                out[0] = Some(ci);
++                return out;
++            }
++        }
++    }
++    out
+ }
+ 
+ /// SS07 tier "1": day 2048² @ 2 m, low sun 3072×1024 @ 1 m (or S2 dusk_view),
+@@ -1044,7 +1249,8 @@
+     stamp: dirty::AsStamp,
+     cfg: &Config,
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+-) -> Result<Pair, String> {
++    admit: Option<(Budget, upload::PeakItems, usize)>,
++) -> Result<(Pair, Option<Reserve>), String> {
+     if core::period_of(sun) != Some(period) {
+         return Err("preset sun disagrees with the shader period selector".into());
+     }
+@@ -1068,9 +1274,29 @@
+         eprintln!("SkyArc 07 rows refused: assembled without s4_row_mask (base ABI)");
+     }
+     let mut last = String::from("no attempt");
+-    for a in core::ladder(*cfg, period, super::S07_ROW_MASK, !capped) {
+-        match try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks) {
+-            Ok(p) => return Ok(p),
++    for (i, a) in core::ladder(*cfg, period, super::S07_ROW_MASK, !capped).into_iter().enumerate() {
++        // R15: with a budget, start at the admitted rung; every later rung is
++        // re-admitted against the other direction's reservation (rungs are
++        // not assumed to shrink: Whole has a CPU mirror Direct does not).
++        let reserve = match admit {
++            None => None,
++            Some((_, _, start)) if i < start => continue,
++            Some((b, other, _)) => match attempt_reserves(period, sun, a, cfg, tris.len() / 3) {
++                Ok(rs) => match fitting(&rs, &other, b) {
++                    Some(r) => Some(r),
++                    None => {
++                        eprintln!("SkyArc 07 attempt {a:?} over budget, next recipe");
++                        continue;
++                    }
++                },
++                Err(e) => {
++                    eprintln!("SkyArc 07 attempt {a:?} not provable under budget: {e}");
++                    continue;
++                }
++            },
++        };
++        match try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks, reserve) {
++            Ok(p) => return Ok((p, reserve)),
+             Err(e) => {
+                 eprintln!("SkyArc 07 attempt {a:?} failed: {e}");
+                 last = e;
+@@ -1092,18 +1318,10 @@
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+     a: core::Attempt,
+     blocks: admit07::BlocksDirs,
++    reserve: Option<Reserve>,
+ ) -> Result<Pair, String> {
++    let (view, quality) = period_view(period, sun, cfg)?;
+     let (gain, time) = preset(period);
+-    use sky_world::kovik::{H, W, X, Z};
+-    let centre = [X as f64 + 8. * (W - 1) as f64, 96., Z as f64 + 8. * (H - 1) as f64];
+-    let aniso = cfg.aniso && period == DUSK;
+-    let (view, quality) = if period == DAY {
+-        (View::new(sun, centre, [2048, 2048], 2.0, 2.0).map_err(|e| format!("view {e:?}"))?, 1u64)
+-    } else if aniso {
+-        (super::lower::dusk_view(sun, centre).ok_or("S2 dusk_view")?, 3u64)
+-    } else {
+-        (View::new(sun, centre, [3072, 1024], 1.0, 1.0).map_err(|e| format!("view {e:?}"))?, 2u64)
+-    };
+     // R8 decision: dayproj is an upper-bound-only proof (flags == FLAG_UPPER,
+     // LIT only; DARK takes the original query). Needing the lower bound means
+     // the original full projection: the next ladder step, both bounds.
+@@ -1115,6 +1333,32 @@
+     if dirty::abi_for_columns(columns) != abi {
+         return Err(format!("ABI disagreement columns={columns:#x}"));
+     }
++    // R15 C02 prebuild, BEFORE the big allocation (Solar::new) and before any
++    // S6 ticket: one source for direction / intensity (the uploaded uniform),
++    // period, projection domain and generations. Build(t) only may continue;
++    // Original = this direction has no table (frames use A: original library
++    // when no pair at all, flags 0 original query otherwise) — a missing table
++    // is never treated as "keep the previous frame"; NoCommit = generations
++    // disagree, nothing is built and the reason is logged.
++    let caps = admit07::Caps07 {
++        rt: true, // Slot::build only runs for a trace with a city AS (hardware RT)
++        budget: cfg.budget_mib == 0 || reserve.is_some(),
++        abi: core::abi_ok(abi, columns, super::S07_ROW_MASK),
++    };
++    let scene = admit07::SceneStamps07 { publisher: snapshot, accel: snapshot, blocks: snapshot, lights: snapshot };
++    let admitted = match admit07::prebuild(
++        admit07::UniformSun::from_uniform([sun[0], sun[1], sun[2], gain]),
++        time,
++        admit07::MIN_STABLE,
++        (view.s, view.uf, view.vf),
++        &blocks,
++        &scene,
++        caps,
++    ) {
++        admit07::Prebuild07::Build(t) => t,
++        admit07::Prebuild07::Original(why) => return Err(format!("C02 prebuild: original path ({why:?})")),
++        admit07::Prebuild07::NoCommit(why) => return Err(format!("C02 prebuild: NoCommit, mixed generations ({why:?})")),
++    };
+     let mut solar: Solar<Mem, Key> = if a.direct {
+         Solar::new_direct(allocator(d), PAGE_CAP, flags, columns).map_err(|e| format!("P2 new_direct {e:?}"))?
+     } else {
+@@ -1133,28 +1377,17 @@
+         solar.share_scratch(s);
+     }
+     let schedule = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
+-    // R14 optional budget admission (`--solar07-budget-mib`, off by default; no
+-    // built-in limit exists because none was measured). Uses P2's checked
+-    // two-generation peak bound BEFORE any S6 ticket, so a refused attempt never
+-    // holds or reuses a ticket; the ladder then tries the next, smaller attempt.
+-    // Inputs are only provable bounds: grid of this view, final AS triangles,
+-    // and every band a triangle could touch (ceil(H / strip_rows)). Tail
+-    // columns cannot be bounded here (P1 keeps the word count private), so an
+-    // attempt with tail columns is refused rather than estimated.
+-    if cfg.budget_mib != 0 {
+-        if cfg.columns.bits(period) != 0 {
+-            return Err("budget admission: tail columns cannot be bounded, refused".into());
++    // R15: the R14 single-direction peak_two_generations admission is gone.
++    // Admission happens in Slot::build BEFORE any Solar (big allocation) or S6
++    // ticket exists (both directions together, P2 peak_items_for + peak_pair);
++    // here the admitted reservation only selects P2's low-memory plan.
++    let schedule = match reserve {
++        Some(r) if r.low => {
++            solar.low_memory(true);
++            upload::low_memory_plan(&schedule)
+         }
+-        let bands = view.grid[1].div_ceil(schedule.strip_rows.max(1)).max(1) as usize;
+-        let peak = solar.peak_two_generations(
+-            &schedule,
+-            &upload::PeakInput { grid: view.grid, columns_words: 0, triangles: tris.len() / 3, bands_per_tri: bands },
+-        );
+-        let limit = u64::from(cfg.budget_mib) << 20;
+-        if peak.total > limit {
+-            return Err(format!("budget admission: peak {} B > {limit} B ({peak:?})", peak.total));
+-        }
+-    }
++        _ => schedule,
++    };
+     // S6 R8 PathChoice: requested = this attempt (record only), selected = P2
+     // after its constraints; the key carries `selected`, never the request.
+     let selected = solar.paths(&schedule);
+@@ -1200,19 +1433,6 @@
+         snapshot,
+         epoch: 0, // S6 issues the epoch
+     };
+-    // C02 pre-ticket check (R9: mandatory), at scene configuration, before
+-    // S6 issues a ticket: view precision required (Some), blocks always Some.
+-    let admitted = {
+-        let pre = admit07::Preflight {
+-            sun,
+-            sun_w: gain,
+-            period: time,
+-            stable_frames: admit07::MIN_STABLE,
+-            view: Some((view.s, view.uf, view.vf)),
+-            blocks: Some(&blocks),
+-        };
+-        admit07::issue(&pre).map_err(|e| format!("C02 issue {e:?}"))?
+-    };
+     // S6 versioned dependencies: directions / casters / receivers are the one
+     // frozen 218 Scene (all non-zero), the real uniform gain, the columns
+     // (ROWS included) and P2's configured direct / runs (selected, not request).
+@@ -1286,6 +1506,20 @@
+                 let _ = tracker.abort(plan.ticket());
+                 return Err(format!("S6 confirm_paths {e:?} actual={actual:#x} selected={:#x}", pc.selected));
+             }
++            // R15 post-build accounting (P2 "建后补计"): the real Solar's
++            // checked items for the same spec must stay within what this
++            // direction was admitted for; otherwise the candidate never activates.
++            if let Some(r) = reserve {
++                let real = attempt_spec(period, &view, a, cfg, tris.len() / 3, &schedule)
++                    .and_then(|spec| solar.peak_items(&schedule, &spec).map_err(|e| format!("P2 peak_items {e:?}")));
++                match real {
++                    Ok(it) if it.total <= r.items.total => {}
++                    other => {
++                        let _ = tracker.abort(plan.ticket());
++                        return Err(format!("budget post-build accounting refused: {other:?} > reserved {}", r.items.total));
++                    }
++                }
++            }
+             eprintln!("SkyArc 07 staged strips={strips} pages={pages} visits={visits:?} paths={actual:#x}")
+         }
+         other => {

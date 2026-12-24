@@ -1,0 +1,77 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R6. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R7. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+--- a/meter.rs
++++ b/meter.rs
+@@ -52,12 +52,14 @@
+ pub(super) struct Notice {
+     state: Arc<AtomicU64>,
+     retry_ticks: std::cell::Cell<u8>,
++    // Main-thread only. Set exclusively for an otherwise idle screenshot draw.
++    forced_redraw: std::cell::Cell<bool>,
+ }
+ impl Notice {
+     // Low two bits: 0 ready to request, 1 attached, 2 confirmed, 3 backoff.
+     // Bits 2..3 count failed attempts. Higher bits identify the foreground
+     // generation. One CAS consumes an attempt and invalidates its callback.
+-    // MAX closes the page to every retry, including natural redraws.
++    // MAX ends receipt attempts. The client can still redraw normally.
+     const LIMIT: u64 = 3;
+     fn failed(state: &AtomicU64, value: u64) {
+         let attempts = ((value >> 2) & 3) + 1;
+@@ -119,12 +121,14 @@
+         }
+     }
+     pub(super) fn unsubmitted(&self) {
++        self.forced_redraw.set(false);
+         let v = self.state.load(Ordering::Acquire);
+         if v & 3 == 0 {
+             Self::failed(&self.state, v);
+         }
+     }
+     fn begin(&self) -> Option<u64> {
++        self.forced_redraw.set(false);
+         let v = self.state.load(Ordering::Acquire);
+         // Backoff only limits *requests*. A naturally drawn, eligible HUD
+         // can carry the receipt immediately, but under a fresh epoch.
+@@ -362,11 +366,9 @@
+                     // Preserve an attached handler. Pressure must not issue
+                     // a fresh frame or invalidate a valid pending receipt.
+                     "memory" if self.gpu.ready() => {
+-                        // A failed drawable acquisition leaves redraw pending.
+-                        // Account for it before pressure can defer the retry.
+-                        if self.redraw && !self.dirty {
+-                            notice.unsubmitted();
+-                        } else {
++                        // Leave a failed forced draw to the next tick. Deferring
++                        // it here could hide the failure or charge it twice.
++                        if !(notice.forced_redraw.get() && self.redraw) {
+                             notice.defer();
+                         }
+                     }
+@@ -477,13 +479,16 @@
+         };
+         let Some(t) = m.task.as_mut() else {
+             if let Some(notice) = m.notice.as_ref().filter(|_| self.gpu.ready()) {
+-                if self.redraw && !self.dirty {
+-                    // The previous draw did not submit. Do not turn a lost
+-                    // drawable into a forced series of 3D home frames.
++                // Only reclaim our own failed request. A resize, foreground
++                // refresh or stream pump owns its retry until draw succeeds.
++                if notice.forced_redraw.replace(false) && self.redraw {
+                     notice.unsubmitted();
+                     self.redraw = false;
+                 }
+-                if notice.request() {
++                // A natural frame can carry the receipt without changing
++                // ownership of its redraw flag, even during backoff.
++                if !self.dirty && !self.redraw && notice.request() {
++                    notice.forced_redraw.set(true);
+                     self.redraw = true;
+                 }
+             }

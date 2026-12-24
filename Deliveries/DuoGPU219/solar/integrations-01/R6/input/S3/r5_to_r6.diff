@@ -1,0 +1,599 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,11 +1,11 @@
+-//! R02 / 07 / R5 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R6 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, State, Ticket, View,
+     AUX_COVER, AUX_EMPTY, AUX_SOLO, AUX_WORDS, COARSE_AXIS_MAX, EMPTY, FLAG_LOWER, FLAG_UPPER,
+-    HEAD_WORDS, H_SUPER_BASE, PAGE_CELLS, PAGE_HEAD_WORDS, PAGE_SIDE, PAGE_WORDS,
+-    SUPER_WORDS, UNKNOWN, V,
++    HEAD_WORDS, H_SUPER_BASE, PAGE_CELLS, PAGE_SIDE, PAGE_WORDS, P_CELLS, P_CODE,
++    P_OWNER, P_VALID, SUPER_WORDS, UNKNOWN, V,
+ };
+ use super::light07::{day_of, fin, view_ok, zero_pair, zok, PAD};
+ use super::lower::{self, Lower};
+@@ -14,6 +14,26 @@
+ // Assembly option. A change of policy requires a new full direction build.
+ pub const SCORE_CAP: bool = false;
+ 
++/// Group only neighbouring refinements from one row of one strip.
++pub const RUN_MAX: usize = 4;
++
++/// For a caller with a certified DIR and the actual receiver's projected
++/// ray origin. No build-time camera sample can make Cover always dark.
++/// Ambig never authorises a missing or mismatched physical page.
++pub fn coarse_route(entry: Coarse, z: f32, lower: bool) -> super::light07::Cert {
++    use super::light07::{classify_coarse, Cert};
++    if entry.page > layout::PAGE_MASK || (entry.page == 0) != (entry.code() == 0) {
++        return Cert::Ambig;
++    }
++    match entry.state() {
++        State::Unknown => return Cert::Ambig,
++        State::Empty if entry.page != 0 => return Cert::Ambig,
++        State::Cover if !lower => return Cert::Ambig,
++        _ => {}
++    }
++    classify_coarse(entry.seal & 3, entry.hi, entry.lo, z)
++}
++
+ /// Per direction, never per worker. Call once per successful strip before
+ /// committing it. No half-charge if either counter would exceed the budget.
+ pub fn charge(total: &mut [u64; 2], visits: [u64; 2]) -> Result<(), Fault> {
+@@ -86,6 +106,9 @@
+         {
+             return Err(Fault::Grid);
+         }
++        if !fused && lower::PAGE_DUSK && day_of(view.s) == Some(false) {
++            return lower::raster_dusk(view, tris, rect, hi, lo, floor.as_deref_mut());
++        }
+         hi.fill(EMPTY[0]);
+         lo.fill(EMPTY[1]);
+         if fused {
+@@ -264,13 +287,19 @@
+     }
+ 
+     fn refine(&self, gain: f32) -> bool {
+-        if self.empty == u64::MAX {
+-            return false;
++        match self.coarse.state() {
++            // An explicit whole empty cell needs no depth-dependent test.
++            State::Empty => false,
++            // A complete lower plane supports the receiver's near test.
++            // Preserve finer evidence if either side can tighten it.
++            State::Cover => self.max_lo - self.min_covered_lo > gain
++                || self.coarse.hi - self.min_occupied_hi > gain,
++            // Mixed silhouettes and incomplete cover are residual work.
++            // No lower proof may be inferred from an uncovered cell.
++            State::Upper => self.empty != 0 || self.covered != 0
++                || self.coarse.hi - self.min_occupied_hi > gain,
++            State::Unknown => false,
+         }
+-        self.empty != 0
+-            || (self.covered != 0 && self.covered != u64::MAX)
+-            || self.coarse.hi - self.min_occupied_hi > gain
+-            || (self.covered != 0 && self.max_lo - self.min_covered_lo > gain)
+     }
+ 
+     // Decide before asking for a physical slot. Require a useful mixed
+@@ -312,12 +341,13 @@
+ 
+ type Rank = (u64, u32);
+ 
+-// P1 v5. Only the CPU mirror of an unpublished directory is accepted.
++// Only the CPU mirror of an unpublished directory is accepted.
+ // Its checksum and pages_used are finalised by P2 after all strips. The
+ // optional columns follow, and never change, the original four-word entry.
+ struct Format {
+     lower: bool,
+     day: bool,
++    rows: bool,
+     solo: bool,
+     cap: u32,
+     near: usize,
+@@ -334,7 +364,8 @@
+             H_V, H_W,
+         };
+         let w = dir.words.get(..HEAD_WORDS).ok_or(Fault::Size)?;
+-        if w[H_MAGIC] != layout::MAGIC
++        let rows = w[H_MAGIC] == layout::MAGIC_ROWS;
++        if (!rows && w[H_MAGIC] != layout::MAGIC)
+             || w[H_BASE] != (HEAD_WORDS as f32).to_bits()
+             || w[H_PAGE_WORDS] != PAGE_WORDS as u32
+             || w[H_FLAGS] & !FLAG_LOWER != FLAG_UPPER
+@@ -407,7 +438,7 @@
+         if w[H_TAIL_WORDS] as usize != used || end != dir.words.len() {
+             return Err(Fault::Size);
+         }
+-        Ok(Self { lower, day, solo, cap, near, aux, mode, summary })
++        Ok(Self { lower, day, rows, solo, cap, near, aux, mode, summary })
+     }
+ 
+     fn clear_columns(&self, dir: &mut DirBuf, ci: usize) {
+@@ -423,7 +454,7 @@
+     fn store(
+         &self, dir: &mut DirBuf, ci: usize, page: &Page, e: Coarse, floor: Option<f32>,
+         solo: bool,
+-    ) {
++    ) -> Result<(), Fault> {
+         if self.near != 0 {
+             // This is an independent proof over ALL outer spans, including
+             // degenerate faces. A complete coarse-only entry can carry it.
+@@ -462,7 +493,17 @@
+                 out.fill(0);
+             }
+         }
++        // P1 set clears any old high byte. Only actually allocated,
++        // complete pages can export a row proof in the opt-in ABI.
++        // Mixed rows remain zero. Dropped pages never leave a mask.
+         dir.set(ci, e);
++        if self.rows && e.page != 0 && page.empty != 0 {
++            let mask = layout::empty_rows(u64::MAX, &page.hi);
++            if mask != 0 && (e.state() != State::Upper || e.partial() || !dir.set_rows(ci, mask)) {
++                return Err(Fault::Check);
++            }
++        }
++        Ok(())
+     }
+ }
+ 
+@@ -598,16 +639,18 @@
+             return Err(Fault::Pool);
+         }
+         let p = &pool.words[slot as usize * PAGE_WORDS..][..PAGE_WORDS];
+-        let ci = p[1];
+-        if ci as usize >= dir.cells() || p[0] == 0 || p[2] != u32::MAX || p[3] != u32::MAX {
++        let ci = p[P_OWNER];
++        if ci as usize >= dir.cells() || p[P_CODE] == 0
++            || p[P_VALID] != u32::MAX || p[P_VALID + 1] != u32::MAX
++        {
+             return Err(Fault::Pool);
+         }
+         let e = dir.get(ci as usize);
+-        if e.page != slot + 1 || e.code() != p[0] || e.partial() {
++        if e.page != slot + 1 || e.code() != p[P_CODE] || e.partial() {
+             return Err(Fault::Pool);
+         }
+         let page = Page::reduce(self.lower, |x, y| {
+-            let i = PAGE_HEAD_WORDS + 2 * (y * PAGE_SIDE as usize + x);
++            let i = P_CELLS + 2 * (y * PAGE_SIDE as usize + x);
+             (f32::from_bits(p[i]), f32::from_bits(p[i + 1]))
+         })?;
+         if page.empty == u64::MAX || page.coarse.state() != e.state()
+@@ -702,6 +745,13 @@
+     Ok(())
+ }
+ 
++// An invalidated destination must have neither a page nor stale row bits.
++// P1 get() intentionally masks the high byte under both ABIs.
++fn vacant(dir: &DirBuf, ci: usize) -> bool {
++    let base = HEAD_WORDS + layout::COARSE_WORDS * ci;
++    dir.words[base + 2] == 0 && dir.words[base + 3] == 0
++}
++
+ /// Optional S1 upper-only route. Accept ONLY a successful coarse_day
+ /// result (or a certified empty bin) from the same grant. P2 charges
+ /// its visits before entry. A failed fine build must never arrive here.
+@@ -711,7 +761,7 @@
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
+     check_mirror(&format, pool)?;
+-    if !format.day || format.lower || format.cap != 0 || format.near != 0
++    if !format.day || format.lower || format.rows || format.cap != 0 || format.near != 0
+         || format.aux != 0 || format.summary.is_some()
+         || !dirty.pages.is_empty() || dirty.dropped != 0
+     {
+@@ -727,8 +777,7 @@
+     let index = |i: usize| start + (i / p.w()) * cw + i % p.w();
+     // Validate the whole strip before exposing even a single empty state.
+     for (i, e) in entries.iter().enumerate() {
+-        let old = dir.get(index(i));
+-        if old.seal != 0 || old.page != 0 {
++        if !vacant(dir, index(i)) {
+             return Err(Fault::Snapshot);
+         }
+         let ok = match e.state() {
+@@ -753,6 +802,11 @@
+ 
+ trait Admission {
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty, count: usize) -> Result<(), Fault>;
++    // true means the next count single writes are guaranteed contiguous.
++    // false must be side-effect free. Never retry a failed partial write.
++    fn reserve_run(&mut self, _format: &Format, _count: usize) -> Result<bool, Fault> {
++        Ok(false)
++    }
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+     ) -> Placement;
+@@ -778,6 +832,44 @@
+         Ok(())
+     }
+ 
++    fn reserve_run(&mut self, format: &Format, count: usize) -> Result<bool, Fault> {
++        if !(2..=RUN_MAX).contains(&count) || count > self.pool.free.len() || SCORE_CAP {
++            return Ok(false);
++        }
++        // Prefer the already ordered top of stack. A recycled tail may
++        // contain a short consecutive interval in a different permutation.
++        // Never walk the entire pool or move slots outside this window.
++        let free = &self.pool.free;
++        let n = free.len();
++        let tail = n.saturating_sub(16);
++        let first = free[n - 1];
++        let ready = first < format.cap && (0..count).all(|i| free[n - 1 - i] == first + i as u32);
++        let start = if ready {
++            first
++        } else {
++            let Some(&start) = free[tail..].iter().rev().find(|&&s| {
++                s < format.cap && (1..count).all(|i| free[tail..].contains(&(s + i as u32)))
++            }) else { return Ok(false) };
++            start
++        };
++        if start + count as u32 > format.cap
++            || !(0..count).all(|i| self.pool.slot_blank(start + i as u32))
++        {
++            return Err(Fault::Pool);
++        }
++        if !ready {
++            let free = &mut self.pool.free;
++            for i in 0..count {
++                let pos = free[tail..n - i].iter()
++                    .rposition(|&slot| slot == start + i as u32).ok_or(Fault::Pool)?;
++                free.swap(tail + pos, n - 1 - i);
++            }
++        }
++        // take_slot must not move a different neighbour onto this run.
++        self.previous = None;
++        Ok(true)
++    }
++
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+     ) -> Placement {
+@@ -802,18 +894,38 @@
+     write: W,
+ }
+ 
++fn check_direct(format: &Format, dirty: &Dirty, words: usize) -> Result<(), Fault> {
++    if SCORE_CAP || !dirty.pages.is_empty() || !dirty.retired.is_empty() {
++        return Err(Fault::Check);
++    }
++    if (format.cap as usize).checked_mul(PAGE_WORDS) != Some(words) {
++        return Err(Fault::Pool);
++    }
++    Ok(())
++}
++
++fn direct_result(dirty: &mut Dirty, written: Option<(u32, u32)>) -> Placement {
++    if written.is_none() {
++        dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
++    }
++    Ok(written)
++}
++
++fn ledger_fault(err: super::dirty::Error) -> Fault {
++    use super::dirty::Error;
++    match err {
++        Error::Stale => Fault::Snapshot,
++        Error::Allocation => Fault::Budget,
++        _ => Fault::Pool,
++    }
++}
++
+ impl<W> Admission for Direct<W>
+ where
+     W: FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS]) -> Placement,
+ {
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty, _: usize) -> Result<(), Fault> {
+-        if SCORE_CAP || !dirty.pages.is_empty() || !dirty.retired.is_empty() {
+-            return Err(Fault::Check);
+-        }
+-        if (format.cap as usize).checked_mul(PAGE_WORDS) != Some(self.pool_words) {
+-            return Err(Fault::Pool);
+-        }
+-        Ok(())
++        check_direct(format, dirty, self.pool_words)
+     }
+ 
+     fn place(
+@@ -824,11 +936,42 @@
+         } else {
+             (self.write)(ci, u64::MAX, &page.hi, &page.lo)?
+         };
+-        if written.is_none() {
+-            dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
++        direct_result(dirty, written)
++    }
++}
++
++struct LedgerRuns<'job, 'page> {
++    plan: &'job super::dirty::Plan,
++    ledger: &'job mut super::dirty::SlotLedger,
++    pool_words: usize,
++    destination: &'job mut dyn FnMut(u32) -> Option<&'page mut [u32]>,
++}
++
++impl Admission for LedgerRuns<'_, '_> {
++    fn prepare(&mut self, format: &Format, dirty: &mut Dirty, _: usize) -> Result<(), Fault> {
++        check_direct(format, dirty, self.pool_words)?;
++        if self.ledger.page_cap() != format.cap || !self.plan.ticket().live() {
++            return Err(Fault::Snapshot);
+         }
+-        Ok(written)
++        Ok(())
+     }
++
++    fn reserve_run(&mut self, _: &Format, count: usize) -> Result<bool, Fault> {
++        self.ledger.reserve_run(self.plan, count).map_err(ledger_fault)
++    }
++
++    fn place(
++        &mut self, format: &Format, _: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
++    ) -> Placement {
++        let dst = &mut *self.destination;
++        let written = self.ledger.write(self.plan, ci, u64::MAX, &page.hi, &page.lo, |slot| {
++            if slot >= format.cap {
++                return None;
++            }
++            dst(slot).filter(|slice| slice.len() == PAGE_WORDS)
++        }).map_err(ledger_fault)?;
++        direct_result(dirty, written)
++    }
+ }
+ 
+ /// Optional direct backend. P2 supplies logical words and a synchronous
+@@ -841,7 +984,7 @@
+     write: impl FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS])
+         -> Result<Option<(u32, u32)>, Fault>,
+ ) -> Result<(), Fault> {
+-    commit(ticket, rect, hi, lo, all_min, dir, Direct { pool_words, write }, policy, dirty)
++    commit::<1>(ticket, rect, hi, lo, all_min, dir, Direct { pool_words, write }, policy, dirty)
+ }
+ 
+ /// A ready-to-use S6/P1 adapter for P2. The caller owns one ledger per
+@@ -852,11 +995,30 @@
+     dir: &mut DirBuf, ledger: &mut super::dirty::SlotLedger, sink: &mut dyn layout::PageSink,
+     policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+-    use super::dirty::Error;
++    let ticket = plan_ticket(plan, dir)?;
++    let cap = ledger.page_cap();
++    let words = (cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Pool)?;
++    let physical = sink.sink_words();
++    if cap >= 1 << 24 || physical < words.max(4) || physical > u32::MAX as usize {
++        return Err(Fault::Pool);
++    }
++    let result = index_strip_direct(
++        ticket, rect, hi, lo, all_min, dir, words, policy, dirty,
++        |ci, valid, ph, pl| ledger.write_to(plan, ci, valid, ph, pl, sink).map_err(ledger_fault),
++    );
++    if !plan.ticket().live() {
++        return Err(Fault::Snapshot);
++    }
++    result
++}
++
++fn plan_ticket(plan: &super::dirty::Plan, dir: &DirBuf) -> Result<Ticket, Fault> {
+     use super::layout::{H_DX, H_DY, H_SUN, H_U, H_V};
+ 
+     let ticket = plan.layout_ticket();
+-    if !plan.ticket().live() || dir.words.len() < HEAD_WORDS || ticket != dir.ticket() {
++    if !plan.ticket().live() || dir.words.len() < HEAD_WORDS
++        || ticket != dir.ticket() || plan.abi() != dir.abi()
++    {
+         return Err(Fault::Snapshot);
+     }
+     // Compare the exact source projection, including both signs of zero.
+@@ -872,51 +1034,100 @@
+     {
+         return Err(Fault::Snapshot);
+     }
+-    let cap = ledger.page_cap();
+-    let words = (cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Pool)?;
+-    let physical = sink.sink_words();
+-    if cap >= 1 << 24 || physical < words.max(4) || physical > u32::MAX as usize {
+-        return Err(Fault::Pool);
+-    }
+-    let result = index_strip_direct(
+-        ticket, rect, hi, lo, all_min, dir, words, policy, dirty,
+-        |ci, valid, ph, pl| {
+-            // S6 stages before emit. Even a failure after a partial write
+-            // remains in its rollback set. A writer error is never a drop.
+-            // write_to rechecks the sink and calls P1 write_page_to
+-            // through write_with for just the reserved private slot.
+-            ledger.write_to(plan, ci, valid, ph, pl, sink).map_err(|err| match err {
+-                Error::Stale => Fault::Snapshot,
+-                Error::Allocation => Fault::Budget,
+-                _ => Fault::Pool,
+-            })
+-        },
+-    );
+-    // Empty, zero-cap and deliberately page-less strips may not have
+-    // called write_with at all. Never use an empty write set as authority.
++    Ok(ticket)
++}
++
++/// S6 owns all reservations. P2 must check the physical backing and
++/// supply only the named private slot, never a mutable whole-pool slice.
++pub fn index_strip_direct_runs<'a>(
++    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
++    ledger: &mut super::dirty::SlotLedger,
++    mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
++) -> Result<(), Fault> {
++    let ticket = plan_ticket(plan, dir)?;
++    let sink = LedgerRuns { plan, ledger, pool_words, destination: &mut destination };
++    let result = if plan.all() {
++        commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
++    } else {
++        commit::<1>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
++    };
++    // Even a pure Empty strip can lose its authority during construction.
+     if !plan.ticket().live() {
+         return Err(Fault::Snapshot);
+     }
+     result
+ }
+ 
++/// Whole, full rebuild only. Local edits use the R5 single-page entries.
++pub fn index_strip_runs(
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    if SCORE_CAP {
++        return commit::<1>(ticket, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty);
++    }
++    commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty)
++}
++
+ /// Both mirror entry points take the ticket of the source request, never one
+ /// reconstructed from the destination directory. Only P2 owns retirement.
+ pub fn index_strip(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], dir: &mut DirBuf,
+     pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+-    commit(ticket, rect, hi, lo, None, dir, Mirror::new(pool), policy, dirty)
++    commit::<1>(ticket, rect, hi, lo, None, dir, Mirror::new(pool), policy, dirty)
+ }
+ 
+ pub fn index_strip_with_min(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: &[f32],
+     dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+-    commit(ticket, rect, hi, lo, Some(all_min), dir, Mirror::new(pool), policy, dirty)
++    commit::<1>(ticket, rect, hi, lo, Some(all_min), dir, Mirror::new(pool), policy, dirty)
+ }
+ 
+-fn commit(
++struct Pending {
++    ci: u32,
++    page: Page,
++    near: Option<f32>,
++}
++
++// Only actual refinements enter this bounded row queue. No lookahead
++// into another row, no second raster pass and no heap of page payloads.
++fn flush(
++    pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
++    dirty: &mut Dirty, sink: &mut impl Admission,
++) -> Result<(), Fault> {
++    let n = pending.len();
++    let contiguous = n >= 2 && n <= format.cap as usize && sink.reserve_run(format, n)?;
++    let mut next = None;
++    for item in pending {
++        let Pending { ci, page, mut near } = item.take().ok_or(Fault::Check)?;
++        let mut e = page.coarse;
++        match sink.place(format, dir, dirty, ci, &page)? {
++            Some((number, code)) => {
++                if number == 0 || number > format.cap || code == 0 || code >= layout::CODE_LIMIT
++                    || next.is_some_and(|pair| pair != (ci, number))
++                {
++                    return Err(Fault::Pool);
++                }
++                if contiguous {
++                    next = Some((ci + 1, number + 1));
++                }
++                e.page = number;
++                e.seal |= code << 2;
++            }
++            // A broken promise may follow a partial write. Do not retry.
++            None if contiguous => return Err(Fault::Pool),
++            // Ordinary exhaustion retains the coarse bound alone.
++            None => near = None,
++        }
++        format.store(dir, ci as usize, &page, e, near, false)?;
++    }
++    Ok(())
++}
++
++fn commit<const N: usize>(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+@@ -932,8 +1143,7 @@
+     // or direct lease still protects them. Never count them as new slots.
+     for y in p.y0..p.y1 {
+         for x in p.x0..p.x1 {
+-            let old = dir.get((y * cw + x) as usize);
+-            if old.seal != 0 || old.page != 0 {
++            if !vacant(dir, (y * cw + x) as usize) {
+                 return Err(Fault::Snapshot);
+             }
+         }
+@@ -948,7 +1158,9 @@
+     let mut write = || -> Result<(), Fault> {
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
++        let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+         for y in p.y0..p.y1 {
++            let mut count = 0;
+             for x in p.x0..p.x1 {
+                 let ci = y * cw + x;
+                 let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
+@@ -958,28 +1170,28 @@
+                     let i = base + y * rect.w() + x;
+                     (hi[i], lo[i])
+                 })?;
+-                let mut e = page.coarse;
+-                let mut near = floor.map(|f| f[local]);
++                let near = floor.map(|f| f[local]);
+                 let solo = format.solo && page.aux_solo_ok(format.mode);
+                 if !solo && page.refine(policy.min_gain) {
+-                    if let Some((number, code)) = sink.place(&format, dir, dirty, ci, &page)? {
+-                        if number == 0 || number > format.cap
+-                            || code == 0 || code >= layout::CODE_LIMIT
+-                        {
+-                            return Err(Fault::Pool);
+-                        }
+-                        e.page = number;
+-                        e.seal |= code << 2;
+-                    } else {
+-                        // An absent refinement cannot open the optional
+-                        // residual shortcut. A valid coarse bound survives.
+-                        near = None;
++                    pending[count] = Some(Pending { ci, page, near });
++                    count += 1;
++                    if count == N {
++                        flush(&mut pending, &format, dir, dirty, &mut sink)?;
++                        count = 0;
+                     }
++                } else {
++                    // A known empty, a uniform bound or an explicit SOLO
++                    // mask breaks adjacency. It consumes no physical slot.
++                    if count != 0 {
++                        flush(&mut pending[..count], &format, dir, dirty, &mut sink)?;
++                        count = 0;
++                    }
++                    format.store(dir, ci as usize, &page, page.coarse, near, solo)?;
+                 }
+-                // Store into the private DIR only after writing the complete
+-                // pool page. Missing pages leave the coarse proof intact.
+-                format.store(dir, ci as usize, &page, e, near, solo);
+             }
++            if count != 0 {
++                flush(&mut pending[..count], &format, dir, dirty, &mut sink)?;
++            }
+         }
+         Ok(())
+     };
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R5 S3. M2 pins both regular files before loading this assembly step."""
++"""R6 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,8 +16,8 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R5 S3.') or not data.startswith(b"//! R02 / 07 / R5 / S3."):
+-        raise ValueError("S3 requires adjacent R5 sources")
++    if not step.startswith(b'"""R6 S3.') or not data.startswith(b"//! R02 / 07 / R6 / S3."):
++        raise ValueError("S3 requires adjacent R6 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 

@@ -1,0 +1,156 @@
+--- a/lean_patch.py
++++ b/lean_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional R5 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
++"""Optional R6 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
+ from pathlib import Path
+ import os
+ import runpy
+@@ -62,7 +62,7 @@
+         before, after = after, before
+     for name, data in before.items():
+         if (apple/name).read_bytes() != data:
+-            raise ValueError('R5 I1 source mismatch or duplicate operation: '+name)
++            raise ValueError('R6 I1 source mismatch or duplicate operation: '+name)
+     publish({apple/name:(before[name],after[name]) for name in CHANGED})
+ 
+ 
+--- a/lean/runtime.sha256
++++ b/lean/runtime.sha256
+@@ -1,4 +1,4 @@
+-3a6d0e71a67aa5b3fbb4e5d263cfddded3502a5b0ecff1f6d30bd718b09d591b  full/graphics/src/apple/meter.rs
++9231786d0311e2d0fd5cdf3e5799a46b85bac1dea0fb7523a50d703d6bdd3f0a  full/graphics/src/apple/meter.rs
+ 0d6e706e98e476b7f223d9dc4b6f71f2138c47820534e1230d949adcbb14f21f  full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  full/graphics/src/apple/meter/platform.rs
+ 3443ad40090c1901d3de6241d036893c35b723e0d243081f8f1fccff90d534e5  full/graphics/src/apple/meter/verify.rs
+@@ -7,7 +7,7 @@
+ c303b6cdc828f2c5c2ed8b91610f93381aa77c5490200916bad176eae4a9252f  full/graphics/src/apple/meter/panel.rs
+ cec2f9e30f0c87b2e3c5048bd558495bf3e80498b4ff85c6c191e3c9cf05f802  full/graphics/src/apple/meter/meter.metal
+ 63ef3f770aac3400c8fe77e17687f3a3cf6591fa8fc819ceae16a131fffbb509  full/graphics/src/apple/meter/sha.in
+-22f2aa2766d0ae035d6bb4cb40ef65971b323a6f05d145ad714ab66bd3d7411e  lean/full/graphics/src/apple/meter.rs
++4a78aaea5901a7a97a95a6ebf32a68e72185a89a68025c0e76386fc8ef26e977  lean/full/graphics/src/apple/meter.rs
+ 37167cadde8563f02546ef3798bdc4a30b373db697201073c197dd22c4527a84  lean/full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  lean/full/graphics/src/apple/meter/platform.rs
+ 37df440e8483920770737a8bba350826a1133dc1df5417a654070f318bbba01d  lean/full/graphics/src/apple/meter/verify.rs
+--- a/lean/full/graphics/src/apple/meter.rs
++++ b/lean/full/graphics/src/apple/meter.rs
+@@ -55,7 +55,35 @@
+ }
+ impl Notice {
+     // Low two bits: 0 ready to request, 1 attached, 2 confirmed, 3 backoff.
+-    // Reuse the upper bits only while the same page and epoch are current.
++    // Bits 2..3 count failed attempts. Higher bits identify the foreground
++    // generation. One CAS consumes an attempt and invalidates its callback.
++    // MAX closes the page to every retry, including natural redraws.
++    const LIMIT: u64 = 3;
++    fn failed(state: &AtomicU64, value: u64) {
++        let attempts = ((value >> 2) & 3) + 1;
++        let terminal = attempts >= Self::LIMIT;
++        let next = if terminal {
++            u64::MAX
++        } else {
++            (value & !3) + 4 + 3
++        };
++        if state
++            .compare_exchange(value, next, Ordering::AcqRel, Ordering::Acquire)
++            .is_ok()
++            && terminal
++        {
++            eprintln!("Duo meter menu unconfirmed attempts={attempts} worker=false");
++        }
++    }
++    fn defer(&self) {
++        // A pressure notification by itself is not a draw attempt.
++        let v = self.state.load(Ordering::Acquire);
++        if v & 3 == 0 {
++            let _ = self
++                .state
++                .compare_exchange(v, v | 3, Ordering::AcqRel, Ordering::Acquire);
++        }
++    }
+     fn request(&self) -> bool {
+         let value = self.state.load(Ordering::Acquire);
+         match value & 3 {
+@@ -68,7 +96,7 @@
+                 }
+                 self.retry_ticks.set(0);
+                 self.state
+-                    .compare_exchange(value, value + 1, Ordering::AcqRel, Ordering::Acquire)
++                    .compare_exchange(value, value & !3, Ordering::AcqRel, Ordering::Acquire)
+                     .is_ok()
+             }
+             _ => false,
+@@ -81,7 +109,7 @@
+             match self.state.compare_exchange_weak(
+                 v,
+                 // Exhaustion permanently closes this notice instead of reusing an old epoch.
+-                (v & !3).saturating_add(4),
++                (v & !3).saturating_add(16),
+                 Ordering::AcqRel,
+                 Ordering::Acquire,
+             ) {
+@@ -93,9 +121,7 @@
+     pub(super) fn unsubmitted(&self) {
+         let v = self.state.load(Ordering::Acquire);
+         if v & 3 == 0 {
+-            let _ = self
+-                .state
+-                .compare_exchange(v, v + 3, Ordering::AcqRel, Ordering::Acquire);
++            Self::failed(&self.state, v);
+         }
+     }
+     fn begin(&self) -> Option<u64> {
+@@ -104,7 +130,7 @@
+         // can carry the receipt immediately, but under a fresh epoch.
+         let epoch = match v & 3 {
+             0 => v.checked_add(1)?,
+-            3 => v.checked_add(2)?,
++            3 if v != u64::MAX => (v & !3) + 1,
+             _ => return None,
+         };
+         self.state
+@@ -114,17 +140,16 @@
+         Some(epoch)
+     }
+     fn presented(state: &AtomicU64, epoch: u64, t: f64) -> bool {
+-        let valid = t.is_finite() && t > 0.;
+-        epoch & 3 == 1
+-            && state
+-                .compare_exchange(
+-                    epoch,
+-                    if valid { epoch + 1 } else { epoch + 2 },
+-                    Ordering::AcqRel,
+-                    Ordering::Acquire,
+-                )
+-                .is_ok()
+-            && valid
++        if epoch & 3 != 1 {
++            return false;
++        }
++        if !t.is_finite() || t <= 0. {
++            Self::failed(state, epoch);
++            return false;
++        }
++        state
++            .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
++            .is_ok()
+     }
+     pub(super) fn attach(&self, drawable: &metal::MetalDrawableRef, out: [u32; 2]) {
+         let Some(epoch) = self.begin() else { return };
+@@ -343,7 +368,15 @@
+                     "background" => notice.invalidate(),
+                     // Preserve an attached handler. Pressure must not issue
+                     // a fresh frame or invalidate a valid pending receipt.
+-                    "memory" if self.gpu.ready() => notice.unsubmitted(),
++                    "memory" if self.gpu.ready() => {
++                        // A failed drawable acquisition leaves redraw pending.
++                        // Account for it before pressure can defer the retry.
++                        if self.redraw && !self.dirty {
++                            notice.unsubmitted();
++                        } else {
++                            notice.defer();
++                        }
++                    }
+                     _ => {}
+                 }
+             }

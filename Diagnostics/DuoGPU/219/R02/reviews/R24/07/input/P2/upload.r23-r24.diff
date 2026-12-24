@@ -1,0 +1,264 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R23/P2/upload.rs	2026-12-20 08:35:30
++++ upload.rs	2026-12-20 08:52:43
+@@ -1,4 +1,11 @@
+-//! 07 / P2 · R23 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R24 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R24 (D/reviews/R23/07/development.md): S3 `bind_target` on all four
++//! production paths (Writer / Exact × Whole / Direct, incl. explicit-empty
++//! Exact) with the job's real plan, frozen source and ticket; full builds
++//! export the writer's real occupancy (`finish_into`, pre-allocated) and
++//! validate with it (`validate_into`) plus a count cross-check; Solar-free
++//! `gather_free_route(RouteAsk, day)` for M2; the kept map is budgeted.
+ //!
+ //! R23 (D/reviews/R22/07/development.md + R15 N07/J07/decision): the large
+ //! binning leaves `begin` (Solar lock) and is built in `run`, only after
+@@ -1168,7 +1175,10 @@
+         opts.batched,
+         spec.authorised_cells,
+     )?;
+-    let resident = [dir_gpu, pool_gpu, dir_cpu, dir, mirror, items.ledger, meta, keep]
++    // R24: a full build keeps its exported real occupancy (finish_into)
++    // with the candidate until activation / discard — one more map.
++    let held_map = if spec.authorised_cells.is_none() { items.claimed } else { 0 };
++    let resident = [dir_gpu, pool_gpu, dir_cpu, dir, mirror, items.ledger, meta, keep, held_map]
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+     let ws = ck_add(items.planes, items.gather)?;
+@@ -1346,6 +1356,9 @@
+     plan: Option<Arc<dirty::Plan>>,
+     /// R8: Paths bits of the path that actually produced this candidate.
+     actual: u32,
++    /// R24: the validated real occupancy of a full build (empty for
++    /// partial builds); kept with the candidate only, never across tickets.
++    claims: Vec<u64>,
+ }
+ 
+ #[derive(Default)]
+@@ -3179,6 +3192,7 @@
+         if let Some(s) = &self.staged {
+             staged = ck_add(staged, ck_mul(s.dir.words.capacity() as u64, 4)?)?;
+             staged = ck_add(staged, index::stage_list_bytes(&s.written, &s.retired)?)?;
++            staged = ck_add(staged, ck_mul(s.claims.capacity() as u64, 8)?)?; // R24 map
+             allocs = ck_add(allocs, 3)?;
+         }
+         current = ck_add(current, ck_mul(allocs, oh.per_alloc_meta)?)?;
+@@ -3231,6 +3245,7 @@
+             total = ck_add(total, ck_mul(s.dir.words.capacity() as u64, 4)?)?;
+             // S3 R15: the stage's written / retired lists (real capacity).
+             total = ck_add(total, index::stage_list_bytes(&s.written, &s.retired)?)?;
++            total = ck_add(total, ck_mul(s.claims.capacity() as u64, 8)?)?; // R24 map
+         }
+         // R16 (S6 R16): a Direct pool's ledger — in hand, or lent (owner
+         // credential bound); never skipped as zero, refused if unknowable.
+@@ -3687,6 +3702,7 @@
+             full_seal: None,
+             bin_tag: tag,
+             need_bin,
++            claims: Vec::new(),
+         })
+     }
+ 
+@@ -3717,6 +3733,7 @@
+             local,
+             day_charge,
+             full_seal,
++            mut claims,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -3863,9 +3880,21 @@
+         // a seal is refused — never the old validation as a fallback.
+         // Partial builds keep R17: Local double seal, then P1 validation.
+         let checked = if full {
+-            full_seal
+-                .ok_or(Fault::Snapshot)
+-                .and_then(|s| s.validate(&mut dir, self.pool_words(), view.s, ticket, self.abi()))
++            // R24 (S3 R24 `validate_into`): the second seal consumes the
++            // writer's REAL exported occupancy with the job's own external
++            // plan; then P2 cross-checks the count against what it wrote
++            // (Whole: its new page list; Direct: the S6 staged count).
++            let pl: Option<&dirty::Plan> = match plan.as_deref() {
++                Some(p) => Some(p),
++                None => handle.local_plan(),
++            };
++            let staged = self.ledger.as_ref().map(|l| l.staged_count());
++            match (full_seal, pl) {
++                (Some(s), Some(pl)) => s
++                    .validate_into(&mut dir, self.pool_words(), view.s, ticket, self.abi(), pl, &mut claims)
++                    .and_then(|()| occupancy_matches(&claims, dirty.pages.len(), self.direct, staged)),
++                _ => Err(Fault::Snapshot),
++            }
+         } else {
+             // R22: already sealed and validated by S6 `finish_checked`.
+             drop(full_seal);
+@@ -3899,6 +3928,7 @@
+             live: handle,
+             plan,
+             actual,
++            claims: if full { claims } else { Vec::new() },
+         });
+         // Best effort now; `activate` retries before calling S6.
+         let _ = self.stage_upload();
+@@ -4315,6 +4345,9 @@
+     /// whether `run` still has to build it (lock-free).
+     bin_tag: BinTag,
+     need_bin: bool,
++    /// R24 (S3 R23 `finish_into`): the full build's exported real
++    /// occupancy map (exactly `claim_words(cap)`; this job only).
++    claims: Vec<u64>,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4707,8 +4740,18 @@
+             if !guard.live() || !job.live.live() {
+                 return Err(Outcome::Cancelled);
+             }
++            // R24 (S3 R23): the explicit-empty Exact is bound too (source
++            // None) to the job's real plan before its seals.
++            let zero_plan: &dirty::Plan = match job.plan.as_deref() {
++                Some(pl) => pl,
++                None => match job.live.local_plan() {
++                    Some(pl) => pl,
++                    None => return Err(Outcome::Rejected(Fault::Snapshot)),
++                },
++            };
+             let mut exact = index::Exact::begin(ticket, &job.strips, &job.dir, direct)
+                 .map_err(Outcome::Rejected)?;
++            exact.bind_target(zero_plan, None, &job.dir).map_err(Outcome::Rejected)?;
+             if !guard.live() || !job.live.live() {
+                 exact.interrupt();
+                 return Err(Outcome::Cancelled);
+@@ -4805,19 +4848,8 @@
+             job.scratch.bins = Some(tag);
+             job.need_bin = false;
+         }
+-        // R10 (S3 R10): one exact-commit state per partial job, begun over
+-        // the very slices S6 authorised (borrowed from `job.strips`, not
+-        // copied); a lazy placeholder for full builds (never used for local
+-        // submit / seal). Begun before the scratch vectors are taken below,
+-        // so a refusal here leaves them in `job` for `end` to return.
+-        let mut exact = if job.full {
+-            index::Exact::default()
+-        } else {
+-            match index::Exact::begin(ticket, &job.strips, &job.dir, job.ledger.is_some()) {
+-                Ok(e) => e,
+-                Err(f) => return Err(Outcome::Rejected(f)),
+-            }
+-        };
++        // R24: the Exact state is now begun AFTER the Indexed source (S3 R23:
++        // the source must outlive what is bound to it) — see below.
+         let threads = plan.threads.clamp(1, 64).min(n);
+         let window = plan.window.max(threads);
+         let row_band = plan.strip_rows;
+@@ -4895,14 +4927,50 @@
+         if job.plan.as_deref().is_some_and(|pl| pl.layout_ticket() != ticket) {
+             return Err(Outcome::Rejected(Fault::Snapshot));
+         }
++        // R24 (S3 R23 `bind_target`): the real external plan of this job —
++        // Direct: its S6 plan; Whole: the guard's Plan. No plan → refuse
++        // (M2 passes `Arc<Plan>` as Live for Whole). Bound together with the
++        // frozen source (Indexed borrow, None on the gather path) and the
++        // job's ticket before the first band; a refusal ends the job and
++        // `end` revokes (Whole `reject_build`, Direct checked discard).
++        let bind_plan: &dirty::Plan = match job.plan.as_deref() {
++            Some(pl) => pl,
++            None => match job.live.local_plan() {
++                Some(pl) => pl,
++                None => return Err(Outcome::Rejected(Fault::Snapshot)),
++            },
++        };
++        if bind_plan.layout_ticket() != ticket {
++            return Err(Outcome::Rejected(Fault::Snapshot));
++        }
++        // R10 (S3 R10): one exact-commit state per partial job over the very
++        // slices S6 authorised; a lazy placeholder for full builds. R24:
++        // created after the source and bound BEFORE `&mut job.dir` is lent.
++        let mut exact = if job.full {
++            index::Exact::default()
++        } else {
++            let mut e = index::Exact::begin(ticket, &job.strips, &job.dir, job.ledger.is_some())
++                .map_err(Outcome::Rejected)?;
++            e.bind_target(bind_plan, source, &job.dir).map_err(Outcome::Rejected)?;
++            e
++        };
++        if job.full {
++            // R24: the exported-occupancy destination, allocated up front
++            // (never after the build; an allocation failure is Budget).
++            let cap = u32::try_from(job.pool_words / layout::PAGE_WORDS)
++                .map_err(|_| Outcome::Rejected(Fault::Pool))?;
++            let words = layout::claim_words(cap);
++            job.claims.clear();
++            job.claims
++                .try_reserve_exact(words)
++                .map_err(|_| Outcome::Rejected(Fault::Budget))?;
++            job.claims.resize(words, 0);
++        }
+         let (mut writer, mut local_dir) = if job.full {
+-            (
+-                Some(
+-                    index::Writer::begin(ticket, &mut job.dir, &job.strips, job.ledger.is_some())
+-                        .map_err(Outcome::Rejected)?,
+-                ),
+-                None,
+-            )
++            let mut w = index::Writer::begin(ticket, &mut job.dir, &job.strips, job.ledger.is_some())
++                .map_err(Outcome::Rejected)?;
++            w.bind_target(bind_plan, source).map_err(Outcome::Rejected)?;
++            (Some(w), None)
+         } else {
+             (None, Some(&mut job.dir))
+         };
+@@ -5177,7 +5245,10 @@
+             // the DIR stays private, nothing is staged, the map dies here.
+             (false, None) => match writer.take() {
+                 Some(w) if job.live.live() => {
+-                    let seal = w.finish().map_err(Outcome::Rejected)?;
++                    // R24 (S3 R23 `finish_into`): the writer's REAL occupancy
++                    // map goes into this job's own exactly-sized buffer
++                    // (zeroed by S3 on failure); `end` validates with it.
++                    let seal = w.finish_into(&mut job.claims).map_err(Outcome::Rejected)?;
+                     job.full_seal = Some(seal);
+                     Ok(())
+                 }
+@@ -5201,8 +5272,40 @@
+     } else {
+         common && lower::PAGE_DUSK && lower::STRIP_REUSE
+     }
++}
++/// R24: the exported real occupancy must account for exactly what this
++/// full build wrote — Whole: its new page list (fresh DIR, all named pages
++/// are new); Direct: the S6 ledger's staged count. Count only (the map's
++/// bit order is S3 / P1's); any mismatch rejects the candidate.
++fn occupancy_matches(claims: &[u64], whole_pages: usize, direct: bool, staged: Option<usize>) -> Result<(), Fault> {
++    let set: u64 = claims.iter().map(|w| u64::from(w.count_ones())).sum();
++    let wrote = if direct { staged.ok_or(Fault::Check)? } else { whole_pages };
++    if set != wrote as u64 {
++        return Err(Fault::Check);
++    }
++    Ok(())
++}
++
++/// R24 (M2, no Solar): recipe facts for the gather-free route.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RouteAsk {
++    pub flags: u32,
++    pub full: bool,
++    pub fused: bool,
++    pub quad_off: bool,
++    /// A projection is configured or has fallen back (either forbids it).
++    pub projection: bool,
+ }
+ 
++/// R24 (M2): per direction, for the ACTUAL recipe, without a Solar — the
++/// same pre-plan `Job::run` and S3 `borrow_for` use. True only when that
++/// direction certainly makes no gather copy; the conservative entries
++/// (`Solar::gather_free*`, `SplitOpts.dusk_indexed = false`) stay.
++pub fn gather_free_route(ask: &RouteAsk, day: bool) -> bool {
++    indexed_route(day, ask.flags, ask.full, ask.fused, ask.quad_off, ask.projection)
++}
++
++
+ /// R22 (N07-R8-02 / R10-06 / R14-07): the projection already fell back
+ /// (its cache was dropped first). When the registered path carries the
+ /// dayproj bit, the actual path can no longer match — refuse NOW with the

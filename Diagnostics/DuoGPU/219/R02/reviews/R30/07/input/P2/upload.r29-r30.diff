@@ -1,0 +1,147 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R29/P2/upload.rs	2026-12-20 10:07:02
++++ upload.rs	2026-12-20 10:20:30
+@@ -1,4 +1,11 @@
+-//! 07 / P2 · R29 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R30 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R30 (R29 N07-01/02/04, closing round): `BuildCharge` carries the real
++//! original ticket and backend (M2 accepts only its own), measured plain
++//! workers and exported map, and an `unmeasured` mask (S3 writer-internal,
++//! S6 Local) that must never absorb other items; `total_peak` holds only
++//! measured items; the plain-worker fee is always reserved (day workers
++//! were reported 0 with the dusk page path on).
+ //!
+ //! R29 (R28 N07-01/02, J07-01): `arm_budget` arms every limit of a ticket
+ //! at once; `begin` refuses a budgeted ticket missing any of its direction's
+@@ -789,11 +796,10 @@
+     // R29 (N07-R28-02): workers off the dusk page path still instantiate a
+     // plain, idle DuskScratch — ordinary worker storage (S2
+     // `dusk_plain_worker_base`), charged here, outside the dusk receipt.
+-    let plain_workers = if lower::PAGE_DUSK && !plan.fused {
+-        0
+-    } else {
+-        ck_mul(threads, lower::dusk_plain_worker_base())?
+-    };
++    // R30 (N07-R29-04): always reserved — day workers are plain even when
++    // the dusk page path is on (R29 reported 0 there); a dusk page worker
++    // that is metered instead is over-reserved here (conservative).
++    let plain_workers = ck_mul(threads, lower::dusk_plain_worker_base())?;
+     let claimed = ck_mul(cap.div_ceil(64), 8)?;
+     let local = ck_mul(spec.authorised_cells.unwrap_or(cells).min(cells), 20)?;
+     let bins_or_projection = bins.max(projection);
+@@ -1126,6 +1132,16 @@
+     /// R28 (N07-R27-03): gated workspace high-waters (planes / gather).
+     pub planes_peak: u64,
+     pub gather_peak: u64,
++    /// R30 (N07-R29-01/02): the real layout ticket of the job that produced
++    /// this receipt (M2 accepts it only for its own ticket) and its backend.
++    pub ticket: Option<Ticket>,
++    pub direct: bool,
++    /// R30 (N07-R29-04): measured plain-worker storage and exported
++    /// occupancy map; `unmeasured` bits = items P2 cannot measure (1: S3
++    /// writer-internal claimed / work, 2: S6 Local ids) — reserved only.
++    pub plain_actual: u64,
++    pub claims_actual: u64,
++    pub unmeasured: u32,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -3953,6 +3969,7 @@
+             work_limit: armed_work,
+             planes_peak: 0,
+             gather_peak: 0,
++            plain_workers: 0,
+         })
+     }
+ 
+@@ -3993,6 +4010,7 @@
+             work_limit,
+             planes_peak,
+             gather_peak,
++            plain_workers,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -4033,6 +4051,11 @@
+         let planes_actual = scratch.planes_bytes();
+         let gather_actual = scratch.gather_bytes();
+         let direction_day = super::light07::day_of(view.s);
++        // R30 (N07-R29-04): measured plain workers and exported map; the
++        // items P2 cannot measure are flagged, never silently "paid".
++        let plain_actual = plain_workers.saturating_mul(lower::dusk_plain_worker_base());
++        let claims_actual = (claims.capacity() as u64).saturating_mul(8);
++        let unmeasured: u32 = 1 | if full { 0 } else { 2 };
+         // R26 (N07-R25-03): with an armed admission-time plan the receipt
+         // is S1 `FrozenDay::finish` (frozen bins / exclusive / workers /
+         // ticket checked); without one it is the plain receipt and the
+@@ -4050,6 +4073,10 @@
+                     .checked_add(dusk_peak)
+                     .and_then(|v| v.checked_add(planes_peak.max(planes_actual)))
+                     .and_then(|v| v.checked_add(gather_peak.max(gather_actual)))
++                    // R30: + the other MEASURED items only (unmeasured ones are
++                    // flagged in `unmeasured`, never folded in).
++                    .and_then(|v| v.checked_add(plain_actual))
++                    .and_then(|v| v.checked_add(claims_actual))
+                     .unwrap_or(u64::MAX);
+                 BuildCharge {
+                     projection_reserved: r.projection_reserved,
+@@ -4082,6 +4109,11 @@
+                     direction_day,
+                     planes_peak,
+                     gather_peak,
++                    ticket: Some(ticket),
++                    direct: self.direct,
++                    plain_actual,
++                    claims_actual,
++                    unmeasured,
+                 }
+             }
+             // An unreadable receipt is charged as over, never as fit.
+@@ -4094,6 +4126,11 @@
+                 dusk_peak,
+                 frozen,
+                 total_peak: u64::MAX,
++                ticket: Some(ticket),
++                direct: self.direct,
++                plain_actual,
++                claims_actual,
++                unmeasured,
+                 planes_actual,
+                 gather_actual,
+                 direction_day,
+@@ -4683,6 +4720,8 @@
+     /// R28: workspace high-waters recorded by the growth gates.
+     planes_peak: u64,
+     gather_peak: u64,
++    /// R30: plain (unmetered) dusk scratches actually built by workers.
++    plain_workers: u64,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -5392,6 +5431,9 @@
+         let (planes_bytes, gather_bytes) = (&planes_cell, &gather_cell);
+         let (planes_hw, gather_hw) = (&planes_peak, &gather_peak);
+         let dusk_total = &dusk_total_cell;
++        // R30: count of plain (unmetered) workers really instantiated.
++        let plain_count_cell = AtomicU64::new(0);
++        let plain_count = &plain_count_cell;
+         // R27 (N07-R26-01): the same condition under which `raster` / S3
+         // Indexed really use the dusk page scratch (and S2 prices it).
+         let dusk_page = !plan.fused
+@@ -5419,6 +5461,7 @@
+                         &mut *metered
+                     } else {
+                         plain = lower::DuskScratch::default();
++                        plain_count.fetch_add(1, Ordering::AcqRel);
+                         &mut plain
+                     };
+                     let mut gather = gathers
+@@ -5658,6 +5701,8 @@
+         // R28 (N07-R27-03): workspace high-waters (counters only grow).
+         job.planes_peak = planes_peak.load(Ordering::Acquire);
+         job.gather_peak = gather_peak.load(Ordering::Acquire);
++        // R30 (N07-R29-04): plain workers actually built (measured).
++        job.plain_workers = plain_count.load(Ordering::Acquire);
+         *gather = gathers.into_inner().unwrap_or_default();
+         match (cancelled || !guard.live(), fatal) {
+             (true, _) => Err(Outcome::Cancelled),

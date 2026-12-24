@@ -1,0 +1,937 @@
+--- a/api.md
++++ b/api.md
+@@ -1,40 +1,21 @@
+-# M5 R5 · 与 M1 同步的最小收件字段
++# M5 R6 离线入口
+ 
+-M1 独占 grade.py 定义。M5 拷贝同轮真本，直接调用唯一 receipt_grade(r) 或 M1 公布的新签名，不在 proof.py 另定静态等级。以 M1 同轮接口为准。
+-
+-- 保留 tool、mode、package、night_policy、cand_sha256、frozen、waive、allow_missing、allow_bind、allow_ray_kernel、findings。五槽 hardware/daylight/clear_dusk/nocturnal/night 各 64 位小写十六进制，frozen 必须与 cand_sha256 完整相符。五条形状及四条特化链 INFO 完整。R4 一律无效，留存原文及两端实读结果，frozen=null 不能用候选自身补齐，也不降成有效诊断。按真实 arm 匹配 split 仅 FS/GS，on 给其他臂。night_policy=a1 仅逐库回退，不得升成整组同源。M5 另核预先锁定的独立五槽及目标臂，未提供外部绑定不当作已绑定。
+-- 硬矛盾、重复覆盖、stale、根四件或 data 文件脱封、CRC 不符拒收。缺原始材料单列缺证，不进可比组。M5 保留 ROLLBACK_A 优先，绝不以退出 0 表示实测批准。
+-- 共同实读语料为 D/reviews/R4/MSL/input 的 M1/evidence 和 M5/evidence/receipts 中全部真实 tool 收据。M5 列文件名、哈希、两端等级和理由，核对冲突。
+-- Nora 原图、fixed 照片、stage 遥测三路分列。颜色层键只取原始三表的 streaming、累计 uploads、累计 charged、planar。同帧必备效果 main、mirror、shadow、foliage、as、hit、geometry、materials、lights。时段清单仅作离线预期，实际部署未签发。
+-
+-已确认 M1 同轮接口，见 [字段](sync/receipt-fields.md) 与 [回复](sync/m5-confirm.md)。
+-
+-## 离线复现
+-
+-顶层为独立稿，使用 Python 3.9+、NumPy、Pillow 和只读的 D/baseline/A1。在本目录执行，输出目录必须是新目录。以下命令只读冻结材料与本稿，不调用原判分工具。M1 的检查器仅在重新生成静态收据时需要。
++使用 Python 3.9+、NumPy、Pillow。本目录自含执行代码。只读依赖为 D 下 baseline/A1、reviews/R4 和 reviews/R5 的冻结输入。evidence/peer 为对方的比较数据，未作为脚本或数据源路径执行。只在本稿目录中运行，输出须为新文件。
+ 
+ ```sh
+ export D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
+ export TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
+ mkdir -p "$TMPDIR"
++shasum -a 256 -c manifest.sha256
+ sh run_checks.sh
+-X="$TMPDIR/recheck"
+-mkdir "$X"
+-cp -R evidence/receipts "$X/receipts"
+-sh replay_r4.sh "$X/real" "$X/receipts"
+-zsh color_r4.sh "$X/color"
+-python3 -B stratify.py --frames "$D/frames" --out "$X/strata"
+-python3 -B color_ledger.py "$X/strata" "$X/colors.csv"
+-python3 -B masking_example.py "$X/color" "$X/masking.json"
+-python3 -B regrade.py "$X" "$X/regrade.json"
+-python3 -B capture_inventory.py "$D/frames" "$X/coverage.json"
++X=$(mktemp -d "$TMPDIR/again.XXXXXX")
++python3 -B crossread.py "$X/cross.json"
++python3 -B evidence_scope.py "$X/scope.json"
++cmp "$X/cross.json" evidence/crossread.json
++cmp "$X/scope.json" evidence/scope.json
+ ```
+ 
+-- replay_r4.sh 与 color_r4.sh 保留原入口名，调用当前目录的 R5 代码。批处理返回 0 只表示生成了预期的待审或无效报告。stratify.py 回读两版时有已证差异返回 1，其他实物结果返回 2。当前 221 GS 触发 1，不能当作脚本故障或跳过后续汇总。用 `python3 -B stratify.py --plan "$X/color/220-1.json" --out "$X/one"` 可只复算单个 Nora 计划。
+-- 需要重新出静态收据时先核 evidence/receipts/checker.json，用 `python3 -B static_receipts.py ../M1/msl219.py "$X/another-set"` 在新目录出具。它读取冻结 GI、GC3 的独立五槽，五库逐字还原后让同轮 M1 检查。仅回读。用 `python3 -B crossread.py ../M1/grade.py "$D/reviews/R4/MSL/input" evidence/receipts ../M1/evidence/regrade-081445 "$X/cross.json"` 对照 48 份历史原件与双方 30 份新收据。没有同版 M1 时不代造对端结果。
+-- 四平面仍按 A-E、G-E、A-C、G-C 启动根或 data 顺序。220 用 --variant GI --build 220，221 用 --variant GC3 --build 221。五张 Nora 和 29 张东岸补帧加 --east，只有五张则不加。固定单号用 --shots 21 等完整列表。用 --xy x y 或 --winner 5 --primitive 36 定位，命中按原生网格，PNG 按 2853×2007，坐标从左上角 0 开始。只复原 20 份源码用 --prove-only。新增确定性差异返回 1，冲突或缺证返回 2。无独立包身份与发布证据时不批准。
+-- 官方颜色计划由 prepare.py --gi220 或 --gc3-221 搭配 --nora --plane color 创建。--a 恰五趟，--b 为正式 G 原件，没有正式 G 只能 --floor。verify.py 重新查原件，报告中 cross 是未分层观测，strata 是同层判定。固定实采没有 photos219.json 时只进历史库存，不能进正式计划。stage 无图，仅核三表、封签和日志，不取耗时值。
+-- 归档批量分层按 build、设备、系统、画质、时段、天气、锁、资源、内容和 690 行轨迹指纹分组。内部按 streaming、累计上传次数、累计上传字节、planar 分层，逐次从首行累加到本帧。对当前分组全部独立 A 求同层像素一致性，少于五趟不判候选。同层仅一张参考标 SINGLE_REFERENCE，不能证明本层可重复。不同状态下出现相同 PNG 不合并状态。同层 A 冲突或候选无层则缺证。只比较五个原号，不把 Motion 补帧混入。
+-- G1 独立审批文件必须含 candidate_slots 五槽、活跃槽与包指纹、m1_sha 等。registry.py 用 --approval、--approval-sha256、--m1、--source、--candidate、--out 登记。重读 G1 时通过任务级 M5_G1_APPROVAL_SHA256 环境变量传入独立核定的原审批文件 SHA，不从计划取。登记内含审批原文及 M1 原文，不得替换未激活槽。M5-ID 直接从冻结变体还原五槽。两者都不能证明未激活槽的实际运行。
+-- `python3 -B period_lock.py --variant GC3 --mask 4 --m1 evidence/receipts/GC3-formal.json --out "$X/dusk.json"` 仅计算预期，不改五库文本。bit 0 至 4 依次对应 hardware、daylight、clear_dusk、nocturnal、night。0 和 4 同主，零掩码不是候选。weather = 0/1/2 分别是晴朗、海雾、阵风。离线观测另需 --stamp、--witness、--witness-sha256，独立记录格式见 r5_controls.py 的 masks。即使字段全同也不签发运行期或物理同代证据。
+-- 局部 Trace 重建保留 installed.objects.trace 初始值。sources.trace_commit 另带 install_serial、world、resources、content、trace、trace_generation、scene_snapshot_id。读者见 gc3_sources.py。冻结实采未提供该扩展，历史无戳记录只供诊断。
++- 单跑本轮小型负控用 `python3 -B r6_controls.py`。crossread.py 另可指定 `--peer-grade "$D/jobs/MSL/R6/M1/grade.py" --peer "$D/jobs/MSL/R6/M1/evidence/reread-1/reread.json"`。只读并校验版本。路径变化或数据更新须另立审查，当前比较快照不能就地替换。退出零只说明一致。
++- grade_pin.py 只加载与冻结 M1 终稿完整 SHA 相等的字节。共享分级接口见 sync/receipt-fields.md。外层 JSON 必须先用 frozen_inputs.parse 读原始字节。proof.classify(r, expected, formal, arm, source) 中 expected 是另行锁定的五槽，source 是 check 首次回读原件字节。空 tool 的五槽映射按 R5 固定格式从 expected 复原。apply 报告不可代替 check。包装与发布始终为 false。GI、GC3 的历史四平面和 formal 用 proof.archived，逐文件绑定 R5 清单。事后重出收据不允许替换。
++- evidence/scope.json 的 diagnostics 按构建和时段编号，0 为白天，1 为黄昏。frames 每行的 profile 是 profiles 的零基下标，展开 archived_proved 和 archived_missing 即得当时的逐帧字段。conflicts 单列。Nora 按构建、画质、时段、臂汇总，保留逐图原账哈希。不读帧目录或运行旧判分器。
++- 全量稿保留 R5 的 verify.py、gi220.py、registry.py、period_lock.py、patch.py 及变体原件。仅离线收件链有变化。旧批处理、原始组、发布接口均不属于本轮复现。补丁基于冻结 M5 顶层源码、api.md、impact.csv 及 sync，证据为独立交付物。重建时在空目录复制父本的上述文件，用 patch -p1 应用补丁，另带本稿 evidence/peer。
+--- a/crossread.py
++++ b/crossread.py
+@@ -1,82 +1,138 @@
+-"""Exercise both endpoints on real frozen receipts. No repair or downgrade of stale input."""
++"""Walk frozen R4/R5 independently, then join the M1 author's output by path and SHA."""
+ import argparse
+ from collections import Counter
+ from pathlib import Path
+-import importlib.util
++import re
+ 
+-import grade
++import grade_pin as grade
+ import proof
+-from verify import check,digest,read_json,save
++from frozen_inputs import Archive, PINS, parse, sha
+ from gi_protocol import family
++from verify import check, save, unique
++
++OLD = "7786c394da29c247a41b5b38ef890d5e214bdcce3f0fce4205e00c1a9b17c648"
++PEER_SHA = "48feee734c0d62f1d613c07c750f12c4463cc334388b36ed87efb7b95edfa435"
++PEER = Path(__file__).resolve().parent / "evidence/peer/reread.json"
+ 
+ 
+-def read_both(peer,archive,new,peer_receipts):
+-    local=Path(__file__).with_name("grade.py")
+-    check(digest(peer)==digest(local),"M1 and M5 are not using identical grade.py")
+-    spec=importlib.util.spec_from_file_location("m1_peer_grade",peer)
+-    module=importlib.util.module_from_spec(spec)
+-    spec.loader.exec_module(module)
+-    folders=[archive/"M1/evidence",archive/"M5/evidence/receipts",new]
+-    results=[]
+-    for folder in folders:
+-        old=folder!=new
+-        hits=0
+-        for file in sorted(folder.glob("*.json")):
+-            r=read_json(file)
+-            if "tool" not in r:
+-                continue
+-            hits+=1
+-            g1=module.receipt_grade(read_json(file))
+-            g5=grade.receipt_grade(read_json(file))
+-            check(g1==g5,"endpoints disagree "+file.name)
+-            if old:
+-                check(g5[0]=="无效","stale receipt accepted")
+-                try:
+-                    proof.classify(r,None)
+-                except ValueError as exc:
+-                    check("M1 grade:" in str(exc),"incorrect rejection reason")
+-                else:
+-                    raise ValueError("stale usable by M5")
+-            else:
+-                variant,plane=file.stem.split("-",1)
+-                raw,_,prod=family(variant=variant)
+-                formal=plane=="formal"
+-                slots=proof.named(prod[variant] if formal else raw[plane])
+-                scope=proof.receipt(file,slots,formal)
+-                check(g5[0]==scope["static_grade"]==("受限准入" if formal else "诊断"),
+-                      "unexpected readback scope")
+-            results.append(dict(path=str(file),sha256=digest(file),old=old,m1=g1,m5=g5))
+-        check(hits,"empty input "+str(folder))
+-    for prefix in ("adm","diag","plane"):
+-        paths=sorted(peer_receipts.glob(prefix+"*.json"))
+-        check(len(paths)=={"adm":10,"diag":2,"plane":8}[prefix],"incomplete R5 peer "+prefix)
+-        for file in paths:
+-            name,arm=file.stem[len(prefix):].split("-",1)
+-            raw=read_json(file)
+-            observed=module.receipt_grade(read_json(file))
+-            frozen=peer_receipts/(("read-plane" if prefix=="plane" else "read")+name+"-"+arm+".json")
+-            check(digest(frozen)==raw["frozen_from"]["sha256"],"changed peer freeze")
+-            if prefix=="plane":
+-                slots=proof.named(family(variant={"220":"GI","221":"GC3"}[name])[0][arm])
+-            else:
+-                slots=read_json(archive/"M1/evidence"/("pkg"+name+"-"+arm+".json"))["cand_sha256"]
+-            result=proof.receipt(file,slots,prefix=="adm",arm)
+-            local_grade=grade.receipt_grade(raw)
+-            check(observed==local_grade and observed[0]==result["static_grade"]==
+-                  ("受限准入" if prefix=="adm" else "诊断"),"peer scope drift")
+-            results.append(dict(path=str(file),sha256=digest(file),old=False,m1=observed,m5=local_grade,
+-                                archive_slot_match=True))
+-    check(digest(peer)==digest(local),"shared grade changed")
+-    return dict(checker_sha256=digest(local),records=results,
+-                totals=dict(Counter(("R4 " if x["old"] else "R5 ")+x["m1"][0] for x in results)),
+-                package_approved=False,release_approved=False)
++def names(archive):
++    return sorted(n for n in archive.files if
++                  re.fullmatch(r"M1/evidence/(?:regrade-\d+/)?[^/]+\.json", n)
++                  or re.fullmatch(r"M5/evidence/receipts/(?:GI|GC3)-[^/]+\.json", n))
+ 
+ 
+-if __name__=="__main__":
+-    a=argparse.ArgumentParser(description=__doc__)
+-    for name in ("grade","archive","new","peer_receipts","out"):
+-        a.add_argument(name,type=Path)
+-    args=a.parse_args()
+-    result=read_both(args.grade,args.archive,args.new,args.peer_receipts)
+-    save(args.out,result)
+-    print(result["totals"])
++def observe(name, r, archives, level):
++    """Any undiagnosed mismatch is a hard error. Never recover an old grade from new material."""
++    if level == "无效":
++        return "不可达", "unusable"
++    a = archives["R5"]
++    p = Path(name)
++    if proof.entry(r) == "apply":
++        check(name == "M1/evidence/demo-split.json" and not r["package"]
++              and r["patch_sha256"] == sha(a.raw("M1/template_patch.py")), "unexpected apply receipt")
++        return "诊断观测", "example_only"
++    source = None
++    if name.startswith("M5/"):
++        variant, arm = p.stem.split("-", 1)
++        raw, _, prod = family(variant=variant)
++        formal = arm == "formal"
++        slots = proof.named(prod[variant] if formal else raw[arm])
++    else:
++        prefix, build, arm = re.fullmatch(r"(adm|diag|plane)(220|221)-(.+)", p.stem).groups()
++        formal = prefix == "adm"
++        stem = "read" + ("-plane" if prefix == "plane" else "")
++        source = a.raw(str(p.with_name(stem + build + "-" + arm + ".json")))
++        if prefix == "plane":
++            variant = {"220":"GI","221":"GC3"}[build]
++            slots = proof.named(family(variant=variant)[0][arm])
++        else:
++            # R4 inventory provides slot identities only. Never import its grade.
++            slots = archives["R4"].read("M1/evidence/pkg" + build + "-" + arm + ".json")["cand_sha256"]
++    view = proof.classify(r, slots, formal, arm, source)
++    check(r["package"] is formal and level == ("受限准入" if formal else "诊断"), "unexpected role")
++    return view["evidence_class"], view["source_check"]
++
++
++def compare(rows, peer):
++    check(peer["final"] == grade.FINAL and peer["old"] == OLD, "peer grade identity mismatch")
++    other = unique(((r["root"], r["file"]), r) for r in peer["rows"])
++    for row in rows:
++        key = (row["root"], row["file"])
++        check(key in other, "missing peer row " + str(key))
++        m1 = other.pop(key)
++        check(all(m1[k] == row[k] for k in ("sha256", "tool", "class"))
++              and row["m5"] == m1["final"] and "；".join(row["why"])[:160] == m1["final_why"],
++              "peer disagreement " + str(key))
++        row.update(m1=m1["final"], old_m1_record=m1["old"], changed=m1["old"] != row["m5"])
++    check(not other, "unexpected peer row")
++
++
++def read_both(peer_file, peer_grade=None):
++    archives = {k:Archive(k) for k in PINS}
++    a = archives["R5"]
++    check(a.raw("M1/grade.py") == grade.verified(grade.LOCAL), "M1 final mismatch")
++    check(a.files["M5/grade.py"] == OLD, "historical grade identity mismatch")
++    if peer_grade is not None:
++        grade.verified(peer_grade)
++    reference = grade.load(a.root / "M1/grade.py")
++    rows = []
++    for rev, archive in archives.items():
++        for name in names(archive):
++            raw = archive.raw(name)
++            r = parse(raw)
++            result = grade.receipt_grade(r)
++            check(result == reference.receipt_grade(archive.read(name)), "different reference result")
++            level, why = result
++            check(rev != "R4" or level == "无效", "stale R4 receipt")
++            cls, binding = observe(name, r, archives, level)
++            folder = archive.root / name.split("/")[0] / "evidence"
++            rows.append(dict(revision=rev, root=str(folder), file=name.split("/",2)[2],
++                             sha256=sha(raw), tool=r["tool"], m5=level, why=why,
++                             source_check=binding, **{"class":cls}))
++    check(Counter(r["revision"] for r in rows) == {"R4":48,"R5":132}, "receipt count mismatch")
++    # The peer file is comparison data only, never an executable or a list of paths to open.
++    peer = peer_file.read_bytes()
++    check(sha(peer) == PEER_SHA, "unrecognized M1 readout")
++    compare(rows, parse(peer))
++    old = a.read("M5/evidence/crossread.json")
++    check(old["checker_sha256"] == OLD and len(old["records"]) == 78, "wrong prior record")
++    # Join the previously published subset separately. Never follow old live/relative paths.
++    prior = {}
++    for item in old["records"]:
++        path = item["path"]
++        if item["old"]:
++            key = ("R4", str(Path(path).relative_to(archives["R4"].root)))
++        elif path.startswith("../M1/"):
++            key = ("R5", path[3:])
++        else:
++            key = ("R5", "M5/" + path)
++        check(key not in prior and item["m1"] == item["m5"], "ambiguous prior grade")
++        prior[key] = item
++    for row in rows:
++        key = row["revision"], Path(row["root"]).parent.name + "/evidence/" + row["file"]
++        if key in prior:
++            item = prior.pop(key)
++            check(item["sha256"] == row["sha256"] and item["m5"][0] == row["old_m1_record"],
++                  "prior M5 claim not traceable")
++            row["old_m5_record"] = item["m5"][0]
++    check(not prior, "missing prior rows")
++    grade.verified(grade.LOCAL)
++    return dict(final=grade.FINAL, prior=OLD, peer_sha256=PEER_SHA, manifests=PINS,
++                totals=dict(Counter(r["m5"] for r in rows)),
++                classes=dict(Counter(r["class"] for r in rows)), independent_signatures=0,
++                distinct_bytes=len({r["sha256"] for r in rows}),
++                provenance=dict(Counter(r["source_check"] for r in rows)),
++                previous_subset=dict(Counter(r["old_m5_record"] for r in rows if "old_m5_record" in r)),
++                changes=sum(r["changed"] for r in rows), rows=rows,
++                package_approved=False, release_approved=False)
++
++
++if __name__ == "__main__":
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("out", type=Path)
++    p.add_argument("--peer", type=Path, default=PEER)
++    p.add_argument("--peer-grade", type=Path, help="also verify installed peer bytes, never execute them")
++    args = p.parse_args()
++    report = read_both(args.peer, args.peer_grade)
++    save(args.out, report)
++    print({k:v for k,v in report.items() if k != "rows"})
+--- /dev/null
++++ b/evidence_scope.py
+@@ -0,0 +1,126 @@
++"""Index only frozen offline evidence. No device export, picture replay or old scoring tools."""
++import argparse
++from collections import Counter
++import csv
++from pathlib import Path
++
++from frozen_inputs import Archive, D, parse, sha
++from grade_pin import FINAL, LIBS, A1_HARDWARE, A1_NIGHT
++from verify import check, save, unique
++
++F1_MANIFEST = "1e8a3cf9519290909d8979f5a62c510ba5c2a1ff54f20d80b7914b117ba691ad"
++HERE = Path(__file__).resolve().parent
++
++
++def frozen_f1():
++    root = D / "reviews/R4/F1"
++    raw = (root / "input.sha256").read_bytes()
++    check(sha(raw) == F1_MANIFEST, "F1 manifest mismatch")
++    pins = unique((n,h) for h,n in (s.split("  ",1) for s in raw.decode().splitlines()))
++    def read(name):
++        p = root / "input" / name
++        raw = p.read_bytes()
++        check(p.resolve() == p and sha(raw) == pins[name], "F1 frozen bytes mismatch")
++        return raw
++    gates = list(csv.DictReader(read("F1/evidence/m1/gates.csv").decode().splitlines()))
++    check(len(gates)==24 and sum(int(x["failures"]) for x in gates)==13, "F1 prior gates changed")
++    hardware, night = [(D/"baseline/A1"/(n+".metal")).read_bytes() for n in ("hardware","night")]
++    check(sha(hardware)==A1_HARDWARE and sha(night)==A1_NIGHT, "A1 mismatch")
++    def definition(src):
++        marker = b"\nbool at_night(\n"
++        check(src.count(marker)==1, "ambiguous at_night")
++        i = src.index(marker)
++        return src[i:src.index(b"\n}\n",i)+2]
++    def relation(h,n):
++        # Exact byte relation for these frozen texts only. No generated library and no semantic inference.
++        a,b = definition(hardware), definition(night)
++        check(h.count(a) == n.count(b) == 1, "not the A1 definitions")
++        before = h.split(a)
++        after = n.split(b)
++        check(all(x.split(b"at_night(g)") == y.split(b"at_night()") for x,y in zip(before,after)),
++              "unexplained night bytes")
++        return h.count(b"at_night(g)")
++    rows=[]
++    for g in gates:
++        name, mode = g["family"], g["mode"]
++        if mode == "off":
++            continue
++        folder = {"F":"F1", "page":"F1/page"}.get(name, "F1/jf1/"+name)
++        patch = "F1/page_patch.py" if name=="page" else folder+"/patch.py"
++        sources = {k:read(folder+"/"+mode+"/"+k+".metal") for k in LIBS}
++        slots = {k:sha(v) for k,v in sources.items()}
++        calls = relation(sources["hardware"],sources["night"])
++        row = dict(family=name, mode=mode, old_failures=int(g["failures"]), slots=slots,
++                   exact_A1_definition_and_call_delta=True, at_night_calls=calls,
++                   patch_sha256=sha(read(patch)), independent_signature=False,
++                   peer_entry="not_in_snapshot")
++        if name != "page":
++            prefix = "" if name == "F" else "jf1-" + name + "-"
++            path = HERE/"evidence/peer"/("f1-entry-"+prefix+mode+".json")
++            peer = path.read_bytes()
++            data = parse(peer)
++            check(data["tool"]=="entrycheck R6" and data["tools"]["grade.py"]==FINAL
++                  and data["mode"]==mode and data["verdict"] is True and data["night_a1"] is False
++                  and data["patch_sha256"]==row["patch_sha256"] and data["out_sha256"]==slots,
++                  "M1 F1 snapshot and frozen slots disagree")
++            row.update(peer_entry="M1_static_only", peer_sha256=sha(peer),
++                       peer_function_differences=data["night_diff_functions"])
++        rows.append(row)
++    return dict(manifest=F1_MANIFEST, original_gates=24, A1_calls=relation(hardware,night), rows=rows)
++
++
++def summarize():
++    a = Archive("R5")
++    root = "M5/evidence/"
++    base = a.read(root+"regrade.json")
++    coverage = a.read(root+"coverage.json")
++    check(base["package_approved"] is False and base["release_approved"] is False, "unexpected signature")
++    diagnostics, profiles = {}, []
++    for key,d in base["diagnostic"].items():
++        build,period = key.split("-")
++        run = "01-GP-d1q1" if period=="1" else "02-GP-d0q1"
++        path = root+"real/"+build+"-"+run+"/report.json"
++        raw = a.raw(path)
++        report = parse(raw)
++        check(sha(raw)==d["report_sha256"] and report["status"]==d["status"]
++              and report["release_approved"] is False and report["package_approved"] is False,
++              "incorrect report binding")
++        frames=[]
++        for serial,row in enumerate(report["timeline"],1):
++            missing, proved = row["missing"], row["proved"]
++            check(row["serial"]==serial and not set(missing).intersection(proved)
++                  and {"independent_package_identity","committed_snapshot","primary_draw_hit",
++                       "production_equivalence","all_lights_versions"} <= set(missing),
++                  "unexpected archived frame claim")
++            profile = dict(archived_proved=proved, archived_missing=missing)
++            if profile not in profiles:
++                profiles.append(profile)
++            frame = {k:row[k] for k in ("serial","shot","status","conflicts") if k in row}
++            frames.append(dict(frame, profile=profiles.index(profile)))
++        check(len(frames)==690 and Counter(x["status"] for x in frames)==d["states"],"timeline changed")
++        diagnostics[key] = dict(path=path, frames=frames, frozen_summary=d)
++    rows = list(csv.DictReader(a.raw(root+"colors.csv").decode().splitlines()))
++    check(len(rows)==400 and len({(r["build"],r["run"],r["shot"]) for r in rows})==400, "Nora keys")
++    by_arm={}
++    for r in rows:
++        key = "/".join(r[k] for k in ("build","quality","period","arm"))
++        item = by_arm.setdefault(key, dict(counts=Counter(),different_pixels=0,peak=0))
++        item["counts"][r["status"]]+=1
++        item["different_pixels"]+=int(r["pixels"] or 0)
++        item["peak"]=max(item["peak"],int(r["peak"] or 0))
++    return dict(source="R5 M5 frozen reports only", raw_replayed=False, profiles=profiles,
++                diagnostics=diagnostics, colors_sha256=a.files[root+"colors.csv"], by_arm=by_arm,
++                candidate_G={k:v["candidate_G"] for k,v in coverage.items()},
++                strata={k:v["totals"] for k,v in base["archive_by_series"].items()},
++                independent_signatures=0, release_approved=False, package_approved=False,
++                NF1_R4_04=frozen_f1())
++
++
++if __name__=="__main__":
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("out",type=Path)
++    args=p.parse_args()
++    obj=summarize()
++    save(args.out,obj)
++    print(len(obj["profiles"]), "frame profiles", obj["candidate_G"],obj["strata"])
++    print(Counter(r["peer_entry"] for r in obj["NF1_R4_04"]["rows"]))
+--- /dev/null
++++ b/frozen_inputs.py
+@@ -0,0 +1,42 @@
++"""Immutable receipt corpus. No use of live jobs, device data, recorded paths or timestamps."""
++from hashlib import sha256
++import json
++from pathlib import Path
++from verify import check, unique
++
++D = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
++PINS = {
++    "R4": "99def3efaea9e160dc2c31e55b4c4417ce0e74cd1938bd23a7ed95b49f189cfa",
++    "R5": "83483c01c7e1b1f8dd4409d85599f10f1ddf064cca118b5366a3d240713dc5f4",
++}
++
++
++def sha(raw):
++    return sha256(raw).hexdigest()
++
++
++def parse(raw):
++    return json.loads(raw, object_pairs_hook=unique,
++                      parse_constant=lambda x: check(False, "non-finite " + x))
++
++
++class Archive:
++    def __init__(self, revision):
++        self.root = D / "reviews" / revision / "MSL" / "input"
++        manifest = self.root.parent / "input.sha256"
++        raw = manifest.read_bytes()
++        check(not manifest.is_symlink() and sha(raw) == PINS[revision], "archive manifest mismatch")
++        self.files = unique((name, h) for h, name in
++                            (line.split("  ", 1) for line in raw.decode().splitlines()))
++
++    def raw(self, name):
++        check(name in self.files, "not in frozen inventory " + name)
++        file = self.root / name
++        check(file.is_file() and not file.is_symlink() and file.resolve() == file,
++              "missing or linked input " + name)
++        raw = file.read_bytes()
++        check(sha(raw) == self.files[name], "archive bytes mismatch " + name)
++        return raw
++
++    def read(self, name):
++        return parse(self.raw(name))
+--- a/gi220.py
++++ b/gi220.py
+@@ -274,7 +274,7 @@
+     result["review"].append("no independently authenticated package and effect publication")
+     result["dispatch_variation_rows"]=sum(bool(r["dispatch_differences"]) for r in result["timeline"])
+     if not result.get("static_receipts"):
+-        result["review"].append("no complete R4 M1 receipt set")
++        result["review"].append("no complete frozen R5 M1 receipt set")
+     if not runs[0]["sealed_export"] or "device" not in runs[0]["identity"]:
+         result["review"].append("missing complete export or device evidence")
+     def compare_one(shot):
+--- a/grade.py
++++ b/grade.py
+@@ -27,12 +27,19 @@
+ _HEX = re.compile(r'[0-9a-f]{64}')
+ 
+ 
++def _no_dup(pairs):
++    keys = [k for k, _ in pairs]
++    if len(keys) != len(set(keys)):
++        raise ValueError('重复键')
++    return dict(pairs)
++
++
+ def _shas(d):
+     return isinstance(d, dict) and set(d) == set(LIBS) and all(isinstance(v, str) and _HEX.fullmatch(v) for v in d.values())
+ 
+ 
+ def receipt_grade(r):
+-    if not isinstance(r, dict) or r.get('tool') not in TOOLS or r.get('schema') != SCHEMA:
++    if not isinstance(r, dict) or r.get('tool') not in TOOLS or type(r.get('schema')) is not int or r.get('schema') != SCHEMA:
+         return '无效', ['不是 R5 工具出的收据（tool=%r schema=%r）' % ((r.get('tool'), r.get('schema')) if isinstance(r, dict) else (None, None))]
+     why = []
+     if r.get('mode') not in ('on', 'split'):
+@@ -48,6 +55,10 @@
+     ff = r.get('frozen_from')
+     if not (isinstance(ff, dict) and ff.get('kind') in ('apply', 'readback') and isinstance(ff.get('sha256'), str) and _HEX.fullmatch(ff['sha256'])):
+         why.append('frozen_from 缺失或不合格')
++    elif ff['kind'] == 'apply' and ff.get('tool') != 'apply219 R5':
++        why.append('frozen_from.kind=apply 但冻结文件不是 apply219 R5 出的')
++    if not (type(r.get('blind')) is list and all(type(x) is str for x in r['blind'])):
++        why.append('blind 不是字符串列表')
+     for k in ('waive', 'allow_missing', 'allow_bind', 'allow_ray_kernel'):
+         if type(r.get(k)) is not list:
+             why.append('%s 不是列表' % k)
+@@ -65,18 +76,21 @@
+         if any('【已豁免】' in f['msg'] for f in fs):
+             why.append('含已豁免项')
+         for cat, slots in (('形状', LIBS), ('链', CHAINED)):
+-            rows = [f for f in fs if f['cat'] == cat and f['lib'] in LIBS]
++            rows = [f for f in fs if f['cat'] == cat and f['lib'] != '*']      # 未知库名的记录不过滤，留下来让计数不符
+             if sorted(f['lib'] for f in rows) != sorted(slots) or any(f['level'] != 'INFO' or f['where'] != f['lib'] for f in rows):
+                 why.append('%s 记录不是每库恰好一条 INFO' % cat)
+             elif cat == '形状':
+                 for f in rows:
+                     try:
+-                        obj = json.loads(f['msg'])
+-                        good = set(obj) == {'added', 'removed', 'changed'} and all(type(v) is list and all(type(x) is str for x in v) for v in obj.values())
+-                    except ValueError:
++                        obj = json.loads(f['msg'], object_pairs_hook=_no_dup)
++                        good = type(obj) is dict and set(obj) == {'added', 'removed', 'changed'} and all(
++                            type(v) is list and all(type(x) is str for x in v) for v in obj.values())
++                    except (ValueError, TypeError):
+                         good = False
+                     if not good:
+                         why.append('形状记录 %s 不是合格 JSON' % f['lib'])
++    if r.get('night_policy') == 'a1' and _shas(r.get('cand_sha256')) and r['cand_sha256']['night'] != A1_NIGHT:
++        why.append('night_policy=a1 但 night 指纹不是 A1 原文')          # 进包与非进包都核
+     if why:
+         return '无效', why
+     if not r['package']:
+@@ -85,8 +99,6 @@
+         return '无效', ['进包口径不得放行求交核']
+     limits = []
+     if r['night_policy'] == 'a1':
+-        if r['cand_sha256']['night'] != A1_NIGHT:
+-            return '无效', ['night_policy=a1 但 night 指纹不是 A1 原文']
+         if r['cand_sha256']['hardware'] != A1_HARDWARE:
+             limits.append('night 逐库原文回退而 hardware 为候选：混源，禁夜间混态，需 C03 运行时锁定后才可用于夜间')
+     if r['mode'] == 'split':
+--- /dev/null
++++ b/grade_pin.py
+@@ -0,0 +1,38 @@
++"""Only execute the final frozen M1 bytes, never a cached or search-path grade module."""
++from hashlib import sha256
++from pathlib import Path
++from types import ModuleType
++
++FINAL = "1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146"
++LOCAL = Path(__file__).resolve().with_name("grade.py")
++
++
++def verified(path):
++    if path.is_symlink() or not path.is_file():
++        raise ValueError("missing or linked grade.py")
++    raw = path.read_bytes()
++    if sha256(raw).hexdigest() != FINAL:
++        raise ValueError("grade.py is not the frozen M1 final")
++    return raw
++
++
++def load(path):
++    module = ModuleType("frozen_m1_grade")
++    exec(verified(path), module.__dict__)
++    return module
++
++
++_shared = load(LOCAL)
++LIBS = _shared.LIBS
++A1_NIGHT = _shared.A1_NIGHT
++A1_HARDWARE = _shared.A1_HARDWARE
++
++
++def receipt_grade(record):
++    verified(LOCAL)
++    return _shared.receipt_grade(record)
++
++
++def lowest(grades):
++    verified(LOCAL)
++    return _shared.lowest(grades)
+--- a/impact.csv
++++ b/impact.csv
+@@ -1,11 +1,6 @@
+-change,receiver,impact,action,reuse,evidence,owner,unverified
+-M4-R4-01,hardware and night,mixed ownership,require canonical five-slot policy and coupled owners,A1 only on both fallback slots,evidence/dusk-only.json,M1 M5 C03,runtime fallback
+-M4-R4-02..03,facade glass and derivatives,tie order and early exit,consume M1 static grade only,frozen MSL family,evidence/crossread.json,M1 M5,compiler and hardware behavior
+-M4-R4-04,all five MSL slots,stale records and contamination,one grade and independent external slots,no R4 grade reuse,evidence/crossread.json,M1 M5,independent production freeze
+-M4-R4-05,archive and assembler,221 fixed pair failed,retain locked rejection and apply private patch,only exact frozen source,evidence/patch-proof.log,M1 M5,independent review
+-M4-R4-06,fixed images and libraries,RT GPU CRC or selector mismatch,reject incomplete formal evidence and compare five slots,no inferred app state,evidence/selftest.log,M5 I2,no original fixed app receipt
+-M4-R4-07,main mirror shadow foliage AS hit geometry materials lights,stale readers and callbacks,bind immutable install and separate live commit,only equal current scene and effect stamps,evidence/selftest.log,M5 C05 C03,dynamic scene edit and publication
+-JM-R4-01,material ALU and rays,semantic ambiguity,leave as static clue only,no promotion from lexical shape,report.md,M1,compiled equivalence
+-JM-R4-02,Nora primary RGBA,streaming changes across runs,split by cumulative dispatch state,exact matching layers only,evidence/colors.csv,M5 I2,page identities and hit equivalence
+-JM-R4-02,stage and fixed records,noncomparable workloads,separate inventory,never substitute for Nora,evidence/strata,M5 M1,stage selection rule outside M5
+-JM-R4-03,slot changes and weather,wrong ownership,offline observation with separate witness,zero deployment changes,evidence/zero-mask.json,C03 M5,seal v3 and in-flight revocation
++item,affected,action,reuse,evidence,owner,unverified
++R6-1,all static receipt consumers,pin M1 final bytes on load and use,only exact final,evidence/intake.sha256,M1 M5,external signer identity
++R6-2,check apply and archive,bind archive and original source,only exact slots and original role,evidence/crossread.json,M5,pre-package signature
++R6-2,GI GC3 and Nora,carry frozen observations with gaps,matched state and original serial only,evidence/scope.json,M5 I2,frame publication and formal G on 221
++NF1-R4-04,night and extracted functions,compare immutable text and entry reports,no change to F1 inputs,evidence/scope.json,M1 F1 M5,vertex guard and page dual-entry receipt
++R6-4,geometry materials lights AS main shadow mirror foliage hit,require current dependency versions and publication,unchanged dependencies only,evidence/scope.json,C03 C05,live switch and callback lifetime
+--- a/proof.py
++++ b/proof.py
+@@ -1,40 +1,93 @@
+-"""Scope a shared M1 static grade to independently pinned slots. Never sign releases."""
+-from grade import LIBS, receipt_grade
+-from verify import check, read_json, digest
++"""Scope a static M1 check to five known slots. Historical evidence cannot be issued here."""
++import json
++from grade_pin import LIBS, receipt_grade
++from frozen_inputs import Archive, parse, sha
++from verify import check
++
++APPLY_ONLY = {"patch", "patch_sha256", "out_sha256", "written"}
+ 
+ 
+ def named(row):
+     return {name:row[str(i)] for i,name in enumerate(LIBS,1)}
+ 
+ 
+-def classify(r,expected,formal=False,arm=None):
++def slot_digest(expected):
++    # R5 static_receipts.py wrote this exact five-slot JSON using verify.save.
++    ordered = {name:expected[name] for name in LIBS}
++    return sha((json.dumps(ordered, indent=2) + "\n").encode())
++
++
++def entry(r):
++    ff = r["frozen_from"]
++    check(set(ff) == {"kind", "sha256", "tool"}, "unexpected freeze metadata")
++    check(r["blind"] and all(s.strip() for s in r["blind"]), "empty blind disclosure")
++    if r["tool"] == "apply219 R5":
++        check(APPLY_ONLY <= r.keys() and "cand_dir" not in r, "mixed apply/check fields")
++        check(type(r["patch"]) is str and r["patch"].strip() and r["written"] is True
++              and r["out_sha256"] == r["cand_sha256"] and ff["kind"] == "apply"
++              and r["patch_sha256"] == ff["sha256"], "incomplete apply output")
++        return "apply"
++    check(not APPLY_ONLY.intersection(r) and type(r.get("cand_dir")) is str
++          and r["cand_dir"].strip(), "mixed check/apply fields or missing cand_dir")
++    return "check"
++
++
++def readback(r, expected, source):
++    ff = r["frozen_from"]
++    check(ff["kind"] == "readback", "no independent pre-package freeze for historical use")
++    if ff["tool"] is None:
++        check(ff["sha256"] == slot_digest(expected), "wrong readback map digest")
++        if source is not None:
++            check(sha(source) == ff["sha256"], "wrong readback map bytes")
++        return "reconstructed_map"
++    check(ff["tool"] == "msl219 R5", "unexpected readback producer")
++    check(source is not None and sha(source) == ff["sha256"], "missing or wrong readback source")
++    original = parse(source)
++    # This is a first pass without a freeze, not another admissible receipt.
++    first = dict(r, frozen_from=None, frozen=None, package=False)
++    check(json.dumps(original, sort_keys=True) == json.dumps(first, sort_keys=True),
++          "readback is not the same first-pass check")
++    return "first_pass_bytes"
++
++
++def classify(r, expected, formal=False, arm=None, source=None):
+     level,why=receipt_grade(r)
+     check(level!="无效","M1 grade: "+str(why))
++    check(entry(r) == "check", "apply output cannot stand in for check")
+     check(expected is not None and expected==r["cand_sha256"],"M1 five-slot SHA mismatch")
+     check((r["mode"]=="split")== (arm in ("GS","FS")),"arm and split mode mismatch")
+     if formal:
+         check(level in ("准入","受限准入"),"diagnostic cannot supply production source")
+-    # A source grade and a deployable set of owners are deliberately separate.
++    provenance = readback(r, expected, source)
+     fallback=r["night_policy"]=="a1"
+     if fallback:
+         from gi_protocol import family
+         check(expected["night"]==family()[2]["A"]["5"],"night fallback is not A1")
+     scope="FORMAL_STATIC_ONLY" if formal else "DIAGNOSTIC_ONLY"
+     return dict(static_grade=level,reasons=why,scope="PER_SLOT_FALLBACK" if fallback else scope,
++                evidence_class="诊断观测" if level=="诊断" else "同版资料",
+                 night_policy=r["night_policy"],night_manual_review="UNVERIFIED",
+-                fallback_slots=["night"] if fallback else [],
++                fallback_slots=["night"] if fallback else [],source_check=provenance,
+                 frozen_from=r["frozen_from"],independent_freeze_verified=False,
+                 warnings=sum(v["level"]=="WARN" for v in r["findings"]),
+                 ray_allow=r["allow_ray_kernel"],release_approved=False,package_approved=False)
+ 
+ 
+-def receipt(path,expected,formal=False,arm=None):
++def receipt(path, expected, formal=False, arm=None, source=None, pinned=None):
+     check(path.is_file() and not path.is_symlink(),"missing independent M1 receipt")
+-    h=digest(path)
+-    result=classify(read_json(path),expected,formal,arm)
+-    check(digest(path)==h,"M1 changed while reading")
+-    return dict(result,sha256=h,slots=expected)
++    raw = path.read_bytes()
++    if pinned is not None:
++        check(sha(raw) == pinned, "historical receipt substitution")
++    result=classify(parse(raw), expected, formal, arm, source)
++    check(path.read_bytes()==raw,"M1 changed while reading")
++    return dict(result,sha256=sha(raw),slots=expected)
++
++
++def archived(folder, key, expected, formal=False):
++    name = key + ".json"
++    pin = Archive("R5").files["M5/evidence/receipts/" + name]
++    return receipt(folder / name, expected, formal, pinned=pin)
+ 
+ 
+ def planes(folder,variant,table):
+-    return {key:receipt(folder/(variant+"-"+key+".json"),named(row)) for key,row in table.items()}
++    return {key:archived(folder,variant+"-"+key,named(row)) for key,row in table.items()}
+--- a/r4_controls.py
++++ b/r4_controls.py
+@@ -13,7 +13,7 @@
+ import gi_protocol as wire
+ import gi220 as gi
+ import gi_negative as fixture
+-from grade import LIBS
++from grade_pin import LIBS
+ import period_lock
+ import prepare
+ import proof
+@@ -27,8 +27,8 @@
+                          msg=json.dumps(dict(added=[],changed=["toy"],removed=[]))))
+         if k!="hardware":
+             rows.append(dict(cat="链",level="INFO",lib=k,where=k,msg="synthetic"))
+-    return dict(tool="msl219 R5",schema=5,blind=["synthetic"],mode="on",
+-                frozen_from=dict(kind="readback",sha256="a"*64,tool="msl219 R5"),package=True,night_policy="chain",cand_sha256=hashes,
++    return dict(tool="msl219 R5",cand_dir="toy",schema=5,blind=["synthetic"],mode="on",
++                frozen_from=dict(kind="readback",sha256=proof.slot_digest(hashes),tool=None),package=True,night_policy="chain",cand_sha256=hashes,
+                 frozen=hashes,waive=[],allow_missing=[],allow_bind=[],allow_ray_kernel=[],findings=rows)
+ 
+ 
+--- a/r5_controls.py
++++ b/r5_controls.py
+@@ -11,7 +11,7 @@
+ import gc3_sources
+ import gi_negative as fixture
+ import gi_protocol as wire
+-import grade
++import grade_pin as grade
+ import period_lock
+ import pixels
+ import prepare
+--- /dev/null
++++ b/r6_controls.py
+@@ -0,0 +1,118 @@
++"""R6 offline controls. Use one real check, its source, an apply demo and a GP plane."""
++from copy import deepcopy
++import json
++from pathlib import Path
++from tempfile import mkdtemp
++
++from crossread import compare
++from frozen_inputs import Archive, D, parse, sha
++import grade_pin as grade
++from gi_protocol import family
++import proof
++from verify import check, digest
++
++
++def blocked(label, reason, fn):
++    try:
++        fn()
++    except ValueError as e:
++        check(reason in str(e), label + " missed target: " + str(e))
++        print("BLOCK", label, reason)
++        return
++    raise AssertionError("accepted " + label)
++
++
++def run(tmp):
++    a = Archive("R5")
++    check(grade.verified(grade.LOCAL) == a.raw("M1/grade.py"), "bad local grade")
++    blocked("superseded copy", "not the frozen", lambda:grade.load(a.root / "M5/grade.py"))
++    for name in ("local", "peer"):
++        path = tmp / name
++        path.write_bytes(grade.LOCAL.read_bytes() + b"\n")
++        blocked("equal drift " + name, "not the frozen", lambda:grade.load(path))
++    check((tmp/"local").read_bytes() == (tmp/"peer").read_bytes(), "wrong drift fixture")
++    base = "M1/evidence/regrade-082913/"
++    r = a.read(base + "adm220-F.json")
++    slots = Archive("R4").read("M1/evidence/pkg220-F.json")["cand_sha256"]
++    raw = a.raw(base + "read220-F.json")
++    def admission(obj, source=raw):
++        return proof.classify(obj, slots, True, "F", source)
++    check(admission(r)["source_check"] == "first_pass_bytes", "positive first pass failed")
++    for name, value in (("float",5.0),("bool",True),("digits","5"),("other",4)):
++        blocked("schema " + name, "不是 R5", lambda:admission(dict(r, schema=value)))
++    for name, value in (("null",None),("number",[7]),("object",{}),("string","one")):
++        blocked("blind " + name, "blind 不是字符串列表", lambda:admission(dict(r, blind=value)))
++    absent = dict(r)
++    del absent["blind"]
++    blocked("blind absent", "blind 不是字符串列表", lambda:admission(absent))
++    blocked("blind empty", "empty blind", lambda:admission(dict(r,blind=[])))
++    for value in ('{"schema":5.0,"schema":5}', '{"frozen":{"night":1,"night":1}}'):
++        blocked("duplicate key", "duplicate JSON key", lambda:parse(value))
++    for msg in ('null','[]','{"added":[],"added":[],"changed":[],"removed":[]}'):
++        obj = deepcopy(r)
++        next(f for f in obj["findings"] if f["cat"]=="形状")["msg"] = msg
++        blocked("shape " + msg, "不是合格 JSON", lambda:admission(obj))
++    for cat in ("形状","链"):
++        row = dict(next(f for f in r["findings"] if f["cat"]==cat),lib="unknown",where="unknown")
++        blocked("extra " + cat, cat+" 记录不是", lambda:admission(dict(r,findings=r["findings"]+[row])))
++    ff = r["frozen_from"]
++    def freeze(**kw):
++        return dict(r, frozen_from=dict(ff, **kw))
++    blocked("unknown freeze", "frozen_from 缺失", lambda:admission(freeze(kind="retro")))
++    blocked("wrong producer", "不是 apply219 R5", lambda:admission(freeze(kind="apply")))
++    blocked("mixed producer", "unexpected readback", lambda:admission(freeze(tool="apply219 R5")))
++    blocked("absent freeze", "wrong readback source", lambda:admission(r,None))
++    blocked("wrong frozen bytes", "wrong readback source", lambda:admission(r,raw+b" "))
++    swapped = a.raw(base+"read221-F2.json")
++    blocked("rehash wrong arm", "not the same first-pass", lambda:admission(freeze(sha256=sha(swapped)),swapped))
++    late = freeze(tool="apply219 R5", kind="apply")
++    check(grade.receipt_grade(late)[0]=="准入", "late claim must reach outer guard")
++    blocked("self-declared prior signature", "no independent pre-package", lambda:admission(late))
++    demo = a.read("M1/evidence/demo-split.json")
++    check(proof.entry(demo) == "apply", "valid example")
++    blocked("apply in check slot", "cannot stand in", lambda:proof.classify(demo,demo["cand_sha256"],arm="FS"))
++    blocked("apply plus cand_dir", "mixed apply/check", lambda:proof.entry(dict(demo,cand_dir="x")))
++    blocked("apply no write", "incomplete apply", lambda:proof.entry(dict(demo,written=False)))
++    blocked("check missing directory", "mixed check/apply", lambda:admission(dict(r,cand_dir="")))
++    for k in sorted(proof.APPLY_ONLY):
++        blocked("check plus " + k, "mixed check/apply", lambda:admission(dict(r,**{k:demo[k]})))
++    a1 = D / "baseline/A1"
++    actual = {k:digest(a1/(k+".metal")) for k in grade.LIBS}
++    check(actual == proof.named(family()[2]["A"]) and actual["night"] == grade.A1_NIGHT
++          and actual["hardware"] == grade.A1_HARDWARE, "A1 byte mismatch")
++    print("A1", actual)
++    plane = a.read("M5/evidence/receipts/GI-A-E.json")
++    expected = proof.named(family()[0]["A-E"])
++    view = proof.classify(plane, expected)
++    check(view["source_check"] == "reconstructed_map" and not view["independent_freeze_verified"],
++          "map promoted")
++    blocked("map hash", "wrong readback map digest", lambda:proof.classify(
++        dict(plane,frozen_from=dict(plane["frozen_from"],sha256="0"*64)),expected))
++    blocked("unsupported night policy","不在 chain",lambda:admission(dict(r,night_policy="auto")))
++    for package in (False,True):
++        blocked("fake A1 night package=" + str(package),"night 指纹不是 A1",lambda:proof.classify(
++            dict(plane,night_policy="a1",package=package),expected,package))
++    mixed = dict(expected, night=actual["night"])
++    obj = dict(plane,night_policy="a1",package=True,cand_sha256=mixed,frozen=mixed,
++               frozen_from=dict(plane["frozen_from"],sha256=proof.slot_digest(mixed)))
++    v = proof.classify(obj,mixed,True)
++    check(v["static_grade"]=="受限准入" and v["scope"]=="PER_SLOT_FALLBACK"
++          and not v["release_approved"] and any("混源" in x for x in v["reasons"]), "mixed A1 elevated")
++    # No actual historical byte may be replaced, even by a passing check with identical slots.
++    (tmp/"GI-A-E.json").write_text(json.dumps(dict(plane,cand_dir="late")))
++    blocked("late check", "historical receipt substitution", lambda:proof.archived(tmp,"GI-A-E",expected))
++    from crossread import OLD
++    peer = dict(final=grade.FINAL, old=OLD, rows=[])
++    row = dict(root="a", file="b", sha256="c", tool="d", m5="诊断", why=[], **{"class":"诊断观测"})
++    blocked("missing peer", "missing peer", lambda:compare([row],peer))
++    peer["rows"] = [dict(row, final="准入", final_why="")]
++    blocked("peer promotion", "peer disagreement", lambda:compare([row],peer))
++    peer["rows"] *= 2
++    blocked("peer duplicate", "duplicate JSON key", lambda:compare([row],peer))
++    print("OK R6 pinned grade, real A1, provenance, entry and historical scope")
++
++
++if __name__ == "__main__":
++    tmp = Path(__file__).resolve().parent / "tmp"
++    tmp.mkdir(exist_ok=True)
++    run(Path(mkdtemp(dir=tmp, prefix="r6-")))
+--- a/registry.py
++++ b/registry.py
+@@ -14,10 +14,10 @@
+ 
+ 
+ def bound_receipt(reg):
+-    from verify import unique
++    from frozen_inputs import parse
+     text=reg.get("m1_text","")
+     require(text and hashlib.sha256(text.encode()).hexdigest()==reg["m1_sha"],"missing or mismatched M1 bytes")
+-    r=json.loads(text,object_pairs_hook=unique)
++    r=parse(text)
+     names=("hardware","daylight","clear_dusk","nocturnal","night")
+     hashes=r.get("cand_sha256",{})
+     require(set(hashes)==set(names) and all(re.fullmatch("[0-9a-f]{64}",v) for v in hashes.values())
+--- a/regrade.py
++++ b/regrade.py
+@@ -96,7 +96,7 @@
+         planes,_,prod=wire.family(variant=variant)
+         folder=base/"receipts"
+         receipts=proof.planes(folder,variant,planes)
+-        receipts["formal"]=proof.receipt(folder/(variant+"-formal.json"),proof.named(prod[variant]),True)
++        receipts["formal"]=proof.archived(folder,variant+"-formal",proof.named(prod[variant]),True)
+         data["static"][variant]=receipts
+         for p,job in [(1,"01-GP-d1q1"),(0,"02-GP-d0q1")]:
+             key=f"{build}-{p}"
+--- a/run_checks.sh
++++ b/run_checks.sh
+@@ -14,3 +14,5 @@
+ python3 -B r4_controls.py
+ 
+ python3 -B r5_controls.py
++
++python3 -B r6_controls.py
+--- a/selftest.py
++++ b/selftest.py
+@@ -64,7 +64,7 @@
+             source,row=next((k,r) for k,r in patch.frozen("sources.json")["variants"].items()
+                             if r["arm"]=="G" and r["library"]==3)
+             from r4_controls import toy_receipt
+-            from grade import LIBS
++            from grade_pin import LIBS
+             hashes={LIBS[v["library"]-1]:v["M5-ID"] for v in patch.frozen("sources.json")["variants"].values()
+                     if v["arm"]=="G"}
+             text=json.dumps(toy_receipt(hashes))
+--- a/static_receipts.py
++++ b/static_receipts.py
+@@ -1,14 +1,15 @@
+-"""Optional reproduction of frozen receipt inputs. Runs the M1 text checker only."""
++"""Prospective static observations only. Cannot replace frozen historical receipts."""
+ from pathlib import Path
+ import subprocess
+ import sys
+ import gi_protocol as wire
+ from gi220 import A1
+ from verify import save,digest,check
+-from grade import LIBS
++from grade_pin import LIBS
+ 
+ 
+ def generate(m1,out):
++    check(digest(m1)=="2e2809960339000b93a3d12d1e0cf57321a646d1141917d8517e565d987c38d1","wrong check entry")
+     out.mkdir()
+     tmp=wire.HERE/"tmp"/out.name
+     tmp.mkdir(parents=True)
+--- a/sync/m5-confirm.md
++++ b/sync/m5-confirm.md
+@@ -1,9 +1,7 @@
+-# M5 已读并确认 M1 R5 sync/receipt-fields.md · 08:14 PST 前
++# M5 R6 收件回复
+ 
+-1. 确认。只用同版 grade.py 的 receipt_grade 分级，R4 真收据两端实读均须无效，绝不补写 R4。重发的 R5 收据分开列，readback 只记受限或诊断，split 仅 GS/FS。M5 另核来源槽、完整冻结及原始证据。night 原文不得冒充整组候选，策略只离线。
+-2. 确认。town_sha256 是实际 town 槽的精确库哈希，same_command 必须布尔真，seal 是按 C03 枚举序重算的选择封签，M5 核对这三项。均不证明独立发布，M1 可保留缺证。
+-3. 确认。221 两组 m5east 原样保留。result.json 要求 pass_authorized=false，files 指纹覆盖 fixed.log、east.log、m5.log、m5/report.json、pair-fixed.json、pair-east.json。原 pair-fixed 为零字节，m5/report.json 的 status=INVALID，禁止补造。pair-east 仅 30 帧，不覆盖 Nora-05 序号 610 的冲突。M1 只转述，不替代独立判分。
++R5 双方交稿时文件不同。撤回 M5 R5 对最终两份实现相同的描述，保留当时 78 份原件的判读记录。R6 同步冻结 R5 M1 的 receipt-fields.md 和 grade.py，后者只认 1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146。M5 自有检查只决定能否用于指定档案、用途与五槽，不重定义静态等级。
+ 
+-静读首份 grade.py 补充边界。请 M1 视情况合并到唯一实现。建议在非进包返回前同样核 a1 夜库，schema 必须 int；形状 msg 为 null/list/non-dict 不得抛出，重复键拒收；frozen_from.kind=apply 要求 tool 为 apply219 R5；额外未知库形状/链不得被过滤；blind 类型与 sync 对齐。M5 将核验外部冻结来源，绝不用自填 apply 身份替代母本。
+-
+-08:20 PST 前双端实读完成。R4 冻结两端共 48 份收据均无效，R5 的 M1/evidence/regrade-081445 中 20 份加 M5/evidence/receipts 中 10 份，18 诊断、12 受限，未授予正式批准。M5 已按 221 m5east 失败原件保留 serial 610 冲突。两版原件累计上传状态并非一图一键，优先保留同键匹配与缺证，不跨键判通过。
++* M1 同轮独立复读文件取自 D/jobs/MSL/R6/M1/evidence/reread-1/reread.json。本稿 evidence/peer 保存时点副本，供比对，不运行其中任何路径。M5 用 R4、R5 已锁清单另行枚举并重新读入。双方按来源、相对路径、SHA、工具、等级、理由摘要和证据类别比对。原始双端核对与真正的独立签章是两件事。
++* 真实 first pass 收据缺冻结，只能作后一份 readback 的来源。M5 的五槽 JSON 以锁定五槽和当时的序列化格式复原，只能证明哈希关系。无受信封包前签发记录，不对旧包补发证明。
++* M5 仍负责 town_sha256、same_command、seal、同层像素和命中定位。221 m5east 的两个失败和空 pair-fixed 均不修补。M1 不代判，M5 不代签。PSO 同主锁、资源发布与撤回仍未验。
+--- a/sync/receipt-fields.md
++++ b/sync/receipt-fields.md
+@@ -44,3 +44,7 @@
+ 1. `proof.py` 的 `tool`、`mode`、`frozen` 判断改为调用共用 `grade.py`，不再各写一份。
+ 2. gp219 元数据里 `town_sha256`、`same_command`、`seal` 的含义与校验归 M5，M1 只标缺证。
+ 3. 221 `images/b221/m5east/` 的失败回执由 M5 定义字段；M1 只读取其 `result.json`、`pair-*.json` 的自报状态并原样转述。
++
++## 五、08:27 更新（合并 M5 在 sync/m5-confirm.md 提的边界）
++
++grade.py 已更新，sha256 `1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146`，请 M5 重新复制。改动只收紧、不放宽：schema 必须是 int 5；形状 msg 为 null、列表、非对象或有重复键一律无效且不抛异常；frozen_from.kind=apply 要求冻结文件的 tool 为 apply219 R5；未知库名的形状、链记录不过滤，计数不符即无效；blind 必须是字符串列表；非进包口径同样核 night_policy=a1 时 night 是否为 A1 原文。旧版（7786c394…）不再使用。

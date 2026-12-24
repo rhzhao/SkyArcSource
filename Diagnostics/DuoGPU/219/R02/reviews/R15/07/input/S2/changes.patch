@@ -1,0 +1,300 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R14 S2. Single opaque city-AS face over an expanded closed cell.
++//! R15 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -511,7 +511,7 @@
+ }
+ 
+ // Two explicit contenders and a conservative ceiling for the rest.
+-// Source indices address only the immutable gather of this invocation.
++// Source indices address the immutable AS stream (or legacy gather).
+ #[derive(Clone, Copy)]
+ struct Lead {
+     id: u32,
+@@ -577,46 +577,137 @@
+     if max_pages > MAX_PAGES {
+         return Err(Fault::Budget);
+     }
+-    if max_pages <= INLINE_PAGES || (TIGHT_DUSK && max_pages <= MAX_WORDS * 64) {
++    if max_pages <= INLINE_PAGES || mask_words(max_pages) != 0 {
+         return Ok(0);
+     }
+     max_pages.checked_next_power_of_two().ok_or(Fault::Size)?
+         .min(MAX_PAGES).checked_mul(PAGE_STRIDE).ok_or(Fault::Size)
+ }
+ 
+-/// PeakSpec::dusk_bytes_per_thread for a non-fused dusk page worker.
+-/// Includes the scratch object and a bound on the named tight scan data.
+-/// Excludes P2's separate planes/gather, the shared CSR and ordinary stack.
+-pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault> {
++// The same class selects the const-generic stack frame and prices it.
++const FULL_MASK: usize = MAX_WORDS + MAX_WORDS / 64;
++
++fn mask_words(pages: usize) -> usize {
++    if !TIGHT_DUSK || pages == 0 || pages > MAX_WORDS * 64 {
++        return 0;
++    }
++    match pages.div_ceil(64) {
++        1 => 2,
++        2..=4 => 5,
++        5..=16 => 17,
++        17..=128 => 130,
++        _ => FULL_MASK,
++    }
++}
++
++fn check_bands(grid: [u32; 2], strip_rows: u32) -> Result<(), Fault> {
+     if strip_rows == 0 || strip_rows % PAGE_SIDE != 0
+         || grid.iter().any(|&n| n == 0 || n % PAGE_SIDE != 0 || n / PAGE_SIDE > COARSE_AXIS_MAX)
+     {
+         return Err(Fault::Grid);
++    }
++    Ok(())
++}
++
++/// P2 owns the complete CSR and its generation. Never clip a crossing
++/// rect to just its first band or treat missing offsets as an empty band.
++pub fn dusk_band<'a>(
++    grid: [u32; 2], strip_rows: u32, rect: Rect, start: &[u32], list: &'a [u32],
++) -> Result<&'a [u32], Fault> {
++    check_bands(grid, strip_rows)?;
++    if !rect.aligned() || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
++        || rect.x1 > grid[0] || rect.y1 > grid[1]
++        || rect.y0 / strip_rows != (rect.y1 - 1) / strip_rows
++    {
++        return Err(Fault::Grid);
++    }
++    let count = grid[1].div_ceil(strip_rows) as usize;
++    if start.len() != count + 1 || start[0] != 0 || start[count] as usize != list.len() {
++        return Err(Fault::Size);
++    }
++    let i = (rect.y0 / strip_rows) as usize;
++    if (i > 0 && start[i - 1] > start[i])
++        || (i + 1 < count && start[i + 1] > start[i + 2])
++    {
++        return Err(Fault::Check);
+     }
++    list.get(start[i] as usize..start[i + 1] as usize).ok_or(Fault::Size)
++}
++
++const WORKER: usize = std::mem::size_of::<DuskScratch>();
++// Both contenders live during resolution, including the ordinary page path.
++// Only the S3 wrapper without reuse creates a second DuskScratch object.
++const RESOLVE: usize = std::mem::size_of::<[FaceSlot<'static>; 2]>()
++    + if STRIP_REUSE { 0 } else { WORKER };
++
++fn scan_bytes(pages: usize) -> Result<usize, Fault> {
++    let words = mask_words(pages);
++    if words == 0 {
++        return Ok(0);
++    }
++    let mask = words.checked_mul(std::mem::size_of::<u64>()).ok_or(Fault::Size)?;
++    std::mem::size_of::<LocalScan<'static>>().checked_add(mask).ok_or(Fault::Size)
++}
++
++/// Preflight one non-fused dusk page worker, before bins or strips exist.
++/// A large ordinary strip may leave heap capacity live for a smaller run.
++/// X and Y are layout axes, never sorted by pitch or physical distance.
++pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault> {
++    check_bands(grid, strip_rows)?;
+     let pages = ((grid[0] / PAGE_SIDE) as usize)
+         .checked_mul((grid[1].min(strip_rows) / PAGE_SIDE) as usize).ok_or(Fault::Size)?;
+     let heap = dusk_peak_bytes_checked(pages)?;
+-    // Without reuse, S3 creates a call-local scratch in addition to the
+-    // unused object owned by the worker. Only one vector is allocated.
+-    let objects = std::mem::size_of::<DuskScratch>()
+-        .checked_mul(if STRIP_REUSE { 1 } else { 2 }).ok_or(Fault::Size)?;
+-    let scan = if TIGHT_DUSK {
+-        let words = match pages.div_ceil(64) {
+-            1 => 2,
+-            2..=4 => 5,
+-            5..=16 => 17,
+-            17..=128 => 130,
+-            _ => MAX_WORDS + MAX_WORDS / 64,
+-        };
+-        let mask = words.checked_mul(std::mem::size_of::<u64>()).ok_or(Fault::Size)?;
+-        std::mem::size_of::<LocalScan<'static>>().checked_add(mask).ok_or(Fault::Size)?
+-    } else {
+-        0
+-    };
+-    let bytes = heap.checked_add(objects).and_then(|n| n.checked_add(scan)).ok_or(Fault::Size)?;
++    let scan = scan_bytes(pages.min(MAX_WORDS * 64))?;
++    let bytes = WORKER.checked_add(RESOLVE).and_then(|n| n.checked_add(heap))
++        .and_then(|n| n.checked_add(scan)).ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
++/// Bound the whole indexed job given P2's actual strips and complete CSR.
++/// Fresh scratch per worker. Do not multiply this result by threads again.
++/// Excludes P2 planes, old gather capacity, CSR, point stream and ordinary
++/// stack. This is payload accounting, not a measurement of thread stacks.
++pub fn dusk_workers_bytes(
++    grid: [u32; 2], strip_rows: u32, threads: usize, strips: &[Rect],
++    start: &[u32], list: &[u32],
++) -> Result<u64, Fault> {
++    check_bands(grid, strip_rows)?;
++    // Only P2 may accept an explicitly empty S6 grant. It spawns no workers.
++    if strips.is_empty() {
++        return Ok(0);
++    }
++    if !PAGE_DUSK || !STRIP_REUSE || start.windows(2).any(|pair| pair[0] > pair[1]) {
++        return Err(Fault::Check);
++    }
++    let workers = threads.clamp(1, 64).min(strips.len());
++    let mut active = 0usize;
++    let mut heap = (0usize, 0usize);
++    let mut scan = (0usize, 0usize);
++    for &rect in strips {
++        if dusk_band(grid, strip_rows, rect, start, list)?.is_empty() {
++            continue;
++        }
++        active += 1;
++        let r = rect.pages();
++        let pages = r.w().checked_mul(r.h()).ok_or(Fault::Size)?;
++        // Each strip runs at most once. For each class the sum of per-worker
++        // maxima is bounded by both the total requests and T times the max.
++        for (bound, bytes) in [(&mut heap, dusk_peak_bytes_checked(pages)?),
++                               (&mut scan, scan_bytes(pages)?)] {
++            bound.0 = bound.0.checked_add(bytes).ok_or(Fault::Size)?;
++            bound.1 = bound.1.max(bytes);
++        }
++    }
++    let slots = RESOLVE.checked_mul(active.min(workers)).ok_or(Fault::Size)?;
++    let mut bytes = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
++        .ok_or(Fault::Size)?;
++    for (sum, largest) in [heap, scan] {
++        let cap = largest.checked_mul(workers).ok_or(Fault::Size)?;
++        bytes = bytes.checked_add(sum.min(cap)).ok_or(Fault::Size)?;
++    }
++    u64::try_from(bytes).map_err(|_| Fault::Size)
++}
++
+ #[derive(Default)]
+ pub struct DuskScratch {
+     pages: Vec<DuskPage>,
+@@ -723,7 +814,10 @@
+             // No live entries survive a call. Drop the old storage before
+             // growth so realloc never needs two live page arrays.
+             self.pages = Vec::new();
+-            let bytes = dusk_peak_bytes(n);
++            let bytes = dusk_peak_bytes_checked(n)?;
++            if bytes / PAGE_STRIDE < n {
++                return Err(Fault::Budget);
++            }
+             self.pages.try_reserve_exact(bytes / PAGE_STRIDE).map_err(|_| Fault::Budget)?;
+             if self.bytes() > bytes {
+                 self.pages = Vec::new();
+@@ -881,20 +975,18 @@
+     // The CSR path retains original AS ids for both the hot slots and
+     // subsequent plane reconstruction. Never use a list offset as an id.
+     let faces = tris.len() / 3;
+-    let count_ids = ids.map_or(faces, |list| list.len());
+-    if count_ids == 0 || count_ids > faces {
+-        return Err(Fault::Size);
+-    }
+-    for ordinal in 0..count_ids {
+-        let id = if let Some(list) = ids {
+-            let id = list[ordinal];
+-            if id as usize >= faces || (ordinal != 0 && list[ordinal - 1] >= id) {
++    // Exactly one half is nonempty. The dense legacy path uses ordinal
++    // ids. The indexed path streams the borrowed CSR once, without a
++    // second list for X filtering or a packed vertex copy.
++    let dense = if ids.is_none() { faces as u32 } else { 0 };
++    let mut previous = None;
++    for id in (0..dense).chain(ids.unwrap_or_default().iter().copied()) {
++        if ids.is_some() {
++            if id as usize >= faces || previous.is_some_and(|last| last >= id) {
+                 return Err(Fault::Check);
+             }
+-            id
+-        } else {
+-            ordinal as u32
+-        };
++            previous = Some(id);
++        }
+         let start = id as usize * 3;
+         let tri = &tris[start..start + 3];
+         let p = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])
+@@ -1546,7 +1638,7 @@
+     raster_source(view, tris, None, rect, hi, lo, all_min, scratch)
+ }
+ 
+-/// Low-memory P2 alternative. Borrow a complete, ordered, nonempty band
++/// Borrow a complete, ordered, nonempty P2 band (see dusk_band)
+ /// of original triangle ids and the immutable AS stream directly. Only
+ /// the owner can establish band completeness and the live ticket. Empty
+ /// authorised bands must take P2::empty_planes, not this entry.
+@@ -1567,22 +1659,33 @@
+         // owner must check dusk_ready(view, active) at the ticket boundary.
+         let n = dusk_shape(view, rect, tris.len(), hi.len(), lo.len(),
+                            all_min.as_ref().map(|m| m.len()))?;
+-        if ids.is_some() && !PAGE_DUSK {
+-            return Err(Fault::Check);
++        if let Some(order) = ids {
++            if !PAGE_DUSK {
++                return Err(Fault::Check);
++            }
++            // Reject empty, oversized and out-of-bounds tails before
++            // allocating pages. Only P2 can attest to completeness.
++            if order.is_empty() || order.len() > tris.len() / 3 {
++                return Err(Fault::Size);
++            }
++            if order[order.len() - 1] as usize >= tris.len() / 3 {
++                return Err(Fault::Check);
++            }
+         }
+-        let tight = TIGHT_DUSK && n <= MAX_WORDS * 64;
++        let storage = mask_words(n);
+         let mut dst = Strip {
+             rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
+             pad: dusk_pad(view), pitch: [view.dx, view.dy],
+         };
+-        if tight {
++        if storage != 0 {
+             let floor = all_min.as_deref_mut();
+-            match n.div_ceil(64) {
+-                1 => dst.tight::<2>(view, tris, ids, floor)?,
+-                2..=4 => dst.tight::<5>(view, tris, ids, floor)?,
+-                5..=16 => dst.tight::<17>(view, tris, ids, floor)?,
+-                17..=128 => dst.tight::<130>(view, tris, ids, floor)?,
+-                _ => dst.tight::<{ MAX_WORDS + MAX_WORDS / 64 }>(view, tris, ids, floor)?,
++            match storage {
++                2 => dst.tight::<2>(view, tris, ids, floor)?,
++                5 => dst.tight::<5>(view, tris, ids, floor)?,
++                17 => dst.tight::<17>(view, tris, ids, floor)?,
++                130 => dst.tight::<130>(view, tris, ids, floor)?,
++                FULL_MASK => dst.tight::<FULL_MASK>(view, tris, ids, floor)?,
++                _ => return Err(Fault::Size),
+             }
+         } else {
+             let pages = scratch.prepare(n)?;
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R14 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R15 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -18,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R14 S2.') or not body.startswith(b"//! R14 S2."):
+-        raise ValueError("S2 requires both R14 sources")
++    if not code.startswith(b'"""R15 S2.') or not body.startswith(b"//! R15 S2."):
++        raise ValueError("S2 requires both R15 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-4212723f0127988d1df3ab33d8496835638d4298abf3262e897a6f82ebbc02de patch.py
+-9e3ee0ed893ca4e0bc7c68f115c74d7708da21204832fff11306e3cf3463b71c lower.rs
++57ad2fb7133a92a92cece24eebe791f6773f2d397d6bdfcec837b62d66201570 patch.py
++87be1b3fd43f7dc71e3b6463745fe48b69537f37b1b49202ad591232de97a113 lower.rs

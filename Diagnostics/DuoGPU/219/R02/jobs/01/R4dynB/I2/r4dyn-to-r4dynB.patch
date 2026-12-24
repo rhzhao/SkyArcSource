@@ -1,0 +1,330 @@
+--- a/platform/Apple/duo-dynamic.py
++++ b/platform/Apple/duo-dynamic.py
+@@ -16,6 +16,23 @@
+ PIN221 = 'b2b642ee55cb8e516457ce1dc959b483e4850dceddef0aa1ca7afbf85f1079c6'
+ PARENT = '0bd916d503e48ef5eb2ad9d4164f5606e6b528a26c8319cd251f1edb428a5ca2'
+ ATTEST221 = '844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7'
++# Exact R4dynB C03 patch against dev221c, including frozen C01/C05 R4dyn sources.
++ENGINE = {
++    'graphics/src/apple/dyn219.rs': '6c20cf128bfbad1837980b6997b469a72f216695f9e84b421284f5e3b766e0f5',
++    'graphics/src/apple/dyn219_evidence.rs': 'c0e1cf78632bb39e1e2cb2b9c8af74a3ea91327e65d9010b930dd31ef6b9db52',
++    'graphics/src/apple/mod.rs': '630a7453e61215eb524aa4b740b67b91506c20c16e0670824a1b69252bab9cdf',
++    'graphics/src/apple/scene.rs': 'bde0e14fa4834a42d7c51d6134882e7e71bfd096cdccde91eab7ca3323b40e7c',
++    'graphics/src/apple/trace.rs': 'dbaadc6cb412401a04c779f7ed1a20c2afca88c774af7ff3dbf18b4addd8c9d9',
++    'graphics/src/apple/trial.rs': '24eb4951085f3810380537acb9d9370796f9da0d4553cf24ecd69447e4b55ff5',
++    'graphics/src/world.rs': '62077600bafce5a8a1b62d2e28dd6e2cebf1c63580c7318f78db85d571cb2478',
++    'graphics/src/world/dyn219.rs': '8daa8e52fdceebf617df5447696fa720546f4a1cd3300212367ce0e680512f4a',
++    'graphics/src/world/kovik.rs': '98a5202d839892332cb540dc01e7847c4486dd952fbdfc5ae864a682f5883ba7',
++}
++
++VERSIONS = {
++    'graphics/src/apple/host.rs': ('SkyArc 221 · Metal check'.encode(), 'SkyArc 222 · Metal check'.encode()),
++    'platform/Apple/build-native.sh': (b'CFBundleVersion="221"', b'CFBundleVersion="222"'),
++}
+ BUNDLE = 'org.skyarc.flightlab'
+ APP = dict(bundleIdentifier=BUNDLE, bundleVersion='222', version='0.10.32')
+ GPU = 'Apple A20 Pro GPU'
+@@ -37,6 +54,7 @@
+ 
+ def matches(record, **fields):
+     for key, expected in fields.items():
++        require(key in record, 'missing ' + key)
+         require(type(record[key]) is type(expected) and record[key] == expected, 'wrong ' + key)
+ 
+ 
+@@ -84,6 +102,13 @@
+                 and '..' not in Path(name).parts and str(Path(name)) == name, 'manifest entry')
+         result[name] = digest
+     return result
++
++
++def version_bytes(name, original, actual):
++    old, new = VERSIONS[name]
++    require(original.count(old) == 1 and new not in original and actual.count(new) == 1
++            and old not in actual and actual == original.replace(old, new, 1),
++            'expected one exact 221 to 222 substitution only: ' + name)
+ 
+ 
+ def release(archive, source_manifest=None):
+@@ -113,29 +138,34 @@
+     path = source_manifest or d / 'work' / ('mix-' + tag) / 'src.sha256'
+     new = manifest(read(path), proof['source'])
+     changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
+-    required = {'graphics/src/' + k for k in (
+-        'world.rs', 'world/kovik.rs', 'world/dyn219.rs', 'apple/mod.rs', 'apple/scene.rs',
+-        'apple/trial.rs', 'apple/dyn219.rs', 'apple/dyn219_evidence.rs')}
+-    required.add('graphics/src/apple/trace.rs')
+-    allowed = required | {'platform/Apple/duo-dynamic.py'}
++    required = set(ENGINE) | set(VERSIONS)
++    host_tool = 'platform/Apple/duo-dynamic.py'
++    allowed = required | {host_tool}
+     # C05 may include its two byte-identical rollback copies in the source manifest.
+     for name in ('graphics/src/world.rs', 'graphics/src/world/kovik.rs'):
+         backup = name + '.c05r4.orig'
+         if new.get(backup) == old[name]:
+             allowed.add(backup)
+-    require(old.keys() <= new.keys() and required <= changed <= allowed,
++    require(old.keys() <= new.keys(), 'deleted parent files: ' + str(sorted(old.keys() - new.keys())))
++    require(required <= changed <= allowed,
+             'unexpected changes from dev221c: ' + str(sorted((required - changed) | (changed - allowed))))
+-    for k in changed:
+-        require(sha(read(root / 'src' / k)) == new[k], 'diagnostic source mismatch: ' + k)
+-    trial = read(root / 'src/graphics/src/apple/trial.rs').decode()
+-    origin = re.findall(r'dyn219::photo_frame\(\s*self\.cursor,\s*self\.frames\.len\(\)\s*(\+\s*1)?\s*,', trial)
+-    require(len(origin) == 1, 'unknown photo frame indexing')
++    for k in sorted(changed):
++        actual = read(root / 'src' / k)
++        require(sha(actual) == new[k], 'diagnostic source mismatch: ' + k)
++        if k in VERSIONS:
++            original = read(d / 'packages/dev221c/proof/src' / k)
++            require(sha(original) == old[k], 'changed parent bytes: ' + k)
++            version_bytes(k, original, actual)
++        elif k in ENGINE:
++            require(new[k] == ENGINE[k], 'unapproved R4dynB implementation: ' + k)
++        elif k == host_tool:
++            require(actual == read(Path(__file__)), 'host intake differs from package')
+     libs = proof['libs']
+     matches(libs, ok=True, errors=[])
+     require(libs['A1'] == parent['libs']['A1'], '221c A/post changed')
+     return dict(pin=pin, lock=lock, source=cert['source'],
+                 exe=cert['input_exe'], signed=cert['signed_exe'], tag=tag, libs=libs,
+-                parent=parent['libs'], row0=int(bool(origin[0])))
++                parent=parent['libs'], versions={k:new[k] for k in VERSIONS})
+ 
+ 
+ def host(meta, before, after, cert):
+@@ -157,6 +187,9 @@
+     require(meta.get('dynamic219', mode) in (mode, dict(mode=mode, shots=6))
+             and meta.get('model', 'Arc07') == 'Arc07'
+             and meta.get('ids', list(IDS)) in (list(IDS), [k[-2:] for k in IDS]), 'host labels')
++    for field in ('version', 'bundle_build'):
++        if field in meta:
++            matches(meta, **{field: APP['version'] if field == 'version' else '222'})
+     if 'q' in meta:
+         matches(meta, q=q)
+     for rec in (before, after):
+@@ -369,7 +402,69 @@
+     return result + ' post={post} res={resources} table={table} rt=[{rt}]'.format(**lab)
+ 
+ 
+-def publication(lines, mode, row0):
++def light_tables(content):
++    # C03::city hashes the same two arrays passed to render::buffer. Empty means None.
++    counts = {}
++    for key, name, stride in (('light/avenues', 'city/street_trees', 44),
++                              ('light/beacons', 'city/lights', 16)):
++        tables = [x for x in content if x['ch'] == 'light' and x['name'] == name]
++        require(len(tables) == 1, 'missing or duplicate ' + name)
++        table = tables[0]
++        matches(table, what='table', row=stride)
++        n = table['all']['n']
++        require(type(n) is int and n >= 0 and table['bytes'] == n*stride, 'bad count: ' + name)
++        counts[key] = n
++    return counts
++
++
++def states(i, obs, triangles, lights, frame):
++    """No silent promotion of missing data to an observed 'no'."""
++    def need(key, expected, count=0):
++        value = obs.get(key)
++        where = IDS[i] + ' ' + key
++        require(isinstance(value, dict) and value.get('s') in ('yes', 'no'),
++                'missing or unknown observation: ' + where)
++        yes = value['s'] == 'yes'
++        require(expected is None or yes == expected, 'contradictory observation: ' + where)
++        require((yes and set(value) == {'s', 'n'} and type(value['n']) is int and value['n'] == count)
++                or (not yes and set(value) == {'s'}), 'wrong count: ' + where)
++
++    # Only Day and Dusk are accepted. Both have direct sun. The main RT path
++    # suppresses district depth rendering; foliage may reuse a valid key.
++    need('rt', True, triangles)
++    need('shadow/rt', True, triangles)
++    need('light/sun', True)
++    need('shadow/district', False)
++    need('shadow/district_drawn', False)
++    need('shadow/foliage', True)
++    need('shadow/foliage_drawn', None)
++    need('shadow/aircraft', True)
++    need('mirror/planar', frame['mirror'])
++    need('light/cars', False)  # 221c headlights are gated by Night.
++    for key, n in lights.items():
++        need(key, n > 0, n)
++    need('library', True, frame['library'])
++    need('fx', frame['fx'])
++    for key in ('light/flame', 'light/lightning'):
++        require(obs.get(key) == {'s':'unknown'}, IDS[i] + ' invalid unobserved marker: ' + key)
++
++
++def frustum(content, shots):
++    # C01::triangles stores a centre for each counted triangle in the first
++    # matching region. The frustum denominator is the sum over those same streams.
++    for ch in ('main', 'shadow', 'blas'):
++        geometry = [x for x in content if x['ch'] == ch and x['what'] == 'triangles']
++        require(geometry, 'no geometry for ' + ch)
++        for region in ('old', 'near', 'far'):
++            total = sum(x['regions'][region]['n'] for x in geometry)
++            for i, shot in enumerate(shots):
++                counts = shot['in_frustum'][ch][region]
++                require(isinstance(counts, list) and len(counts) == 2
++                        and all(type(x) is int for x in counts) and 0 <= counts[0] <= counts[1] == total,
++                        f'{IDS[i]} inconsistent frustum {ch}/{region}')
++
++
++def publication(lines, mode, frames):
+     parsed = [obj(line[len('PUB219 '):]) for line in lines]
+     require(len(parsed) > 8, 'missing publication')
+     for n, event in enumerate(parsed):
+@@ -389,23 +484,24 @@
+     require(len(gpu) == 1 and gpu[0]['what'] == 'triangles' and type(gpu[0]['bytes']) is int
+             and gpu[0]['bytes'] > 0, 'missing RT build count')
+     sites = [x for x in inner if x['kind'] == 'view' and x['name'].startswith('site/')]
+-    require(tuple(x['name'][5:] for x in sites) in (IDS, LABELS), 'missing frozen views')
++    require(tuple(x['name'][5:] for x in sites) == LABELS, 'missing frozen views')
+     for i, site in enumerate(sites):
+         v = frozen(i)
+         matches(site, all=digest(struct.pack('<f', z) for z in v[:3] + v[5:]))
++    lights = light_tables(content)
+     stamp = digest(lines[x['seq']].encode() for x in content)
+     matches(parsed[-1], kind='end', lines=len(parsed)-1, content=len(content), shots=6,
+             pub=stamp, all=digest(x.encode() for x in lines[:-1]))
+     shots = [x for x in inner if x['kind'] == 'shot']
+     require(len(shots) == 6 and content[-1]['seq'] < shots[0]['seq'], 'late content or missing shot')
+-    require(tuple(x['view'] for x in shots) in (IDS, LABELS), 'wrong PUB219 view sequence')
++    require(tuple(x['view'] for x in shots) == LABELS, 'wrong PUB219 view sequence')
+     for i, shot in enumerate(shots):
+-        matches(shot, pub=stamp, serial=i+row0, image=i+1)
++        matches(shot, pub=stamp, serial=i, image=i+1, view=LABELS[i])
+         # frame.rs::Uniforms (768 bytes). The C03 CPU harness uses an eight-float stub.
+         require(shot['uniform_floats'] == 192 and shot['uniforms']['n'] == shot['uniform_floats']
+                 and all(hexd(shot['uniforms'][k], 16) for k in ('h', 'm')), 'missing uniform digest')
+-        rt = shot['obs']['rt']
+-        matches(rt, s='yes', n=gpu[0]['bytes'])
++        states(i, shot['obs'], gpu[0]['bytes'], lights, frames[i])
++    frustum(content, shots)
+     return shots, signature
+ 
+ 
+@@ -418,6 +514,13 @@
+             detail0=843, prescan_fnv='12290b54ac5ee058')
+     matches(verdict, mode=mode, ok=True, errors=[])
+     checks = verdict['checks']
++    if mode in ('undo', 'redo'):
++        matches(checks, undo_from_zero_refused=True,
++                **{'restored_bitexact' if mode == 'undo' else 'redo_bitexact':True})
++    if mode == 'reject':
++        matches(checks, refused=True, stream_equal=True)
++    else:
++        matches(checks, applied=True)
+     require({'prescan', 'shell_seen', 'k06_seen', 'no_errors'} <= checks.keys()
+             and all(v is True for v in checks.values()) and len(views['views']) == 6,
+             'incomplete C05 checks or views')
+@@ -446,7 +549,7 @@
+     return views['views'], stream
+ 
+ 
+-def console(raw, app, json_crc, row0):
++def console(raw, app, json_crc):
+     lines = raw.decode().splitlines()
+     lab, mode = app['lab'], app['mode']
+     def tagged(s):
+@@ -458,6 +561,11 @@
+             and not tagged('Duo save error') and not tagged('Duo219 stale ')
+             and tagged('Duo219 requested=') == [summary(lab)],
+             'wrong, failed or duplicate launch')
++    arm = lab['actual']
++    require(tagged('Duo219 arm=') == [f'Duo219 arm={arm} requested={arm} libraries={arm} table=on'],
++            'wrong launch arm')
++    require(tagged('SkyArc219 device ') == ['SkyArc219 device ' + lab['rt']],
++            'RT capability log missing or different')
+     first, last = lines.index(start), lines.index(done)
+     for n, line in enumerate(lines):
+         if line.startswith(('DYN219', 'DYNPHOTO219', 'PUB219')):
+@@ -477,11 +585,17 @@
+         matches(event, seq=n, src='C03', case=mode)
+     matches(events[0], shots=6, saves='untouched')
+     matches(events[2], ok=True)
+-    require(tuple(events[2]['views']) in (IDS, LABELS), 'revision names')
++    require(tuple(events[2]['views']) == IDS and type(events[2]['pages']) is int
++            and events[2]['pages'] > 0, 'revision views or pages')
++    matches(events[-1], why='six DYN photos written')
+     for event, frame in zip(events[4:10], app['frames']):
+         require({k:v for k, v in event.items() if k not in ('event', 'seq', 'src', 'case')} == frame,
+                 'shot log differs from metadata')
+-    shots, signature = publication(tagged('PUB219 '), mode, row0)
++    shots, signature = publication(tagged('PUB219 '), mode, app['frames'])
++    triangles = shots[0]['obs']['rt']['n']
++    require(tagged('SkyArc A1 Metal hardware RT') ==
++            [f'SkyArc A1 Metal hardware RT • {triangles} triangles'] and not tagged('SkyArc A1 RT OFF'),
++            'different or missing RT build')
+     return views, stream, shots, signature
+ 
+ 
+@@ -503,7 +617,8 @@
+     label, mode, p, q, arm = host(meta, before, after, cert)
+     raw = take('data/dynamic219.json')
+     app = obj(raw)
+-    matches(app, schema=1, run=label, build=222, mode=mode, q=q, period=p)
++    matches(app, schema=1, run=label, build=222, mode=mode, q=q, period=p,
++            version=APP['version'], bundle_build=APP['bundleVersion'])
+     for key, value in [('model', before['product']), ('os', before['os']), ('gpu', GPU)]:
+         require(app[key] in (value, 'unavailable'), 'identity mismatch: ' + key)
+     lab, frames = app['lab'], app['frames']
+@@ -519,30 +634,29 @@
+     require((lab['content'] == '9000037dfb342b05') == restored, 'unexpected 221c mesh generation')
+     if restored:
+         matches(lab, resources='b7223c8befd5f07a')
+-    views, stream, shots, signature = console(take('launch.log', 32 << 20), app, crc(raw), cert['row0'])
++    views, stream, shots, signature = console(take('launch.log', 32 << 20), app, crc(raw))
+     flight = rows(take('data/flight.csv'), FLIGHT)
+     route = rows(take('data/route218.csv'), ROUTE)
+-    require(tuple(f['name'] for f in frames) in (IDS, LABELS), 'dynamic frame order')
++    require(tuple(f['name'] for f in frames) == LABELS, 'dynamic frame order')
+     pictures = []
+     for i, name in enumerate(FILES):
+         frame, shot = frames[i], shots[i]
+         image = take('data/' + name, 32 << 20)
+         check = png(image)
+         del image
+-        matches(frame, serial=i+1, row=i+cert['row0'], file=name, camera=8,
++        matches(frame, serial=i+1, row=i, image=IDS[i], name=LABELS[i], file=name, camera=8,
+                 period=p, q=q, rt=True, fx=q == 1, library=library, crc32=check,
+                 resources=lab['resources'], content=lab['content'], seal=lab['seal'])
+         matches(shot, crc32=check)
+-        matches(shot['obs']['library'], s='yes', n=library)
+         require(type(frame['mirror']) is bool, 'missing mirror state')
+-        matches(shot['obs']['mirror/planar'], s='yes' if frame['mirror'] else 'no')
+         pose_hash = pose(i, views[i], frame, shot)
+         telemetry(i, flight[i], route[i], p, q, arm, library, shader, lab['resources'], frame['mirror'])
+         pictures.append(dict(**frame, label=LABELS[i], sha256=fingerprints['data/' + name],
+                              pose_sha256=pose_hash, input_size=[int(flight[i][k]) for k in ('w', 'h')],
+                              output_size=list(SIZE), gpu_status=int(flight[i]['status']), post_sha256=lab['post'],
+                              publication=shot['pub'], uniform_digest=shot['uniforms'],
+-                             states=shot['obs'], library_sha256=shader, uploads=int(route[i]['uploads']),
++                             states=shot['obs'], in_frustum=shot['in_frustum'], library_sha256=shader,
++                             uploads=int(route[i]['uploads']),
+                              uploaded_bytes=int(route[i]['charged'])))
+     require(len({x['sha256'] for x in pictures}) == 6, 'same PNG reused at different viewpoints')
+     complete = path / 'complete.json'
+@@ -556,20 +670,10 @@
+             require(re.fullmatch(r'(?:data/)?[a-zA-Z0-9_.-]+', k) and hexd(h), 'unsafe archive entry')
+             require((fingerprints[k] if k in fingerprints else sha(read(path/k))) == h,
+                     'archive mismatch: ' + k)
+-    required = ('shadow/district', 'shadow/district_drawn', 'shadow/rt', 'mirror/planar',
+-                'rt', 'light/sun', 'light/beacons', 'light/cars')
+-    missing = {IDS[i]: [key for key in required if
+-                        s['obs'].get(key, {}).get('s') not in ('yes', 'no')]
+-               for i, s in enumerate(shots)}
+-    notes = []
+-    if any(missing.values()):
+-        notes.append('C01 required observations missing')
+-    if tuple(s['view'] for s in shots) != LABELS:
+-        notes.append('PUB219 uses DYN IDs instead of C01 v4.2 view labels')
+     return dict(run=label, mode=mode, period=p, q=q, arm=arm, build=222, parent=PARENT,
+-                c01_notes=notes,
+-                c01_missing={k:v for k, v in missing.items() if v},
++                c01_notes=['light/flame and light/lightning remain unobserved'], c01_missing={},
+                 c01_view_keys=[s['view'] for s in shots], publication_sha256=signature,
++                version=app['version'], bundle_build=app['bundle_build'], version_files=cert['versions'],
+                 package=cert['tag'], source=cert['source'], exe=cert['exe'], signed_exe=cert['signed'],
+                 lock=cert['lock'], devicePin=sha(cert['pin'].encode()), product=before['product'], os=before['os'],
+                 osBuild=before['osBuild'], gpu=GPU, identity_source='before+after+lab.rt',

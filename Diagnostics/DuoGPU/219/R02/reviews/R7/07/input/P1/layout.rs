@@ -1,0 +1,3626 @@
+//! SkyArc 219 · 07 · P1 · sun-space index layout, R7 (v7).
+//!
+//! R7 on top of R6, no new format. (A) Every entry that reads, checks or
+//! builds a table has a variant with an explicit `abi`; the bare entries
+//! accept the base ABI only, `frame_fits` now included; `abi_agree` states
+//! the rule that all sources must name the same ABI. (B) Three contracts are
+//! functions now: exclusive allocation (`claimed`, `claim`, `unclaim`, used
+//! inside every commit), scrubbing wrong rows (`rows_justified`,
+//! `scrub_rows`, `drop_row`, `clear_rows`) and retirement (`retire_entry`,
+//! `names_slot`, `retirable`).
+//! R7 was written by hand and has NOT been formatted, compiled or run.
+//!
+//! R6 on top of R5. (A) An optional ABI variant, `MAGIC_ROWS`, keeps an 8-bit
+//! mask of rows known to be empty in the free high byte of the coarse page
+//! word, so a query on such a row is lit without touching its page. A table
+//! of one ABI is refused by every reader of the other. (B) The direct seam
+//! `commit_strip_with` never records `dirty.pages` or `dirty.retired` and
+//! refuses a candidate that brings any. (C) One page encoder, `page_words`,
+//! behind `encode_page`, `write_page_to` and `PoolBuf::write`.
+//! The base layout is unchanged and remains the default.
+//! R6 was written by hand and has NOT been formatted, compiled or run.
+//!
+//! R5 on top of R4, formats and gates unchanged: a mirror-free, fallible page
+//! write (`PageSink`, `write_page_to`, `clear_private`, `page_at`) and a
+//! layout seam (`commit_strip_with` and its `PageWrite` callback) so the
+//! two-level commit no longer needs a CPU copy of the pool. The original
+//! `PoolBuf` and its commit entries remain and behave as before. Nothing here
+//! reads the page destination. Not using the new functions switches them off.
+//! R5 was written by hand and has NOT been formatted, compiled or run.
+//!
+//! R4 on top of R3, base ABI still unchanged: one bit-level sun gate
+//! (`sun_ok`, `is_day`); a fine lower bound of -inf is a bad value that falls
+//! back, never "no cover"; a (0, 0) pair is zero fill, never a proof; s, u, v
+//! orthonormal within 4e-6 with `View::new` working in f64; an optional
+//! `COL_AUX_SOLO` lets a whole entry that needs no page keep its mask;
+//! `encode_page` and `take_code` serve a mirrorless slot ledger.
+//! R4 was written by hand and has NOT been formatted, compiled or run.
+//!
+//! R3 on top of R2, base ABI still unchanged: every depth is strictly inside
+//! +/-65536; the aux column is written only beside an allocated, fully valid
+//! page and validated value by value; the near column follows the S3/S4/S5
+//! rule for whole entries; a third optional column `super` (header word 30)
+//! summarises 4x4 coarse cells and is accepted by `validate` only when it is
+//! silent or bit-identical to the canonical reduction of the coarse table;
+//! `frame_fits` separates logical capacity from bound buffer length.
+//! R3 was written by hand and has NOT been formatted, compiled or run.
+//!
+//! Base ABI is unchanged from R1: MAGIC, 32-word header, 16-byte coarse entry,
+//! 528-byte fine page and every value convention. R2 closes the validation
+//! gaps found by N07, takes its ticket only from S6, and adds two optional
+//! columns at the tail of DIR, located by formerly reserved header words:
+//!   near  one word per coarse cell, the complete all-caster minimum (S5),
+//!   aux   four words per coarse cell, the J07-01 mask trial.
+//! A zero header word means the column does not exist.
+//!
+//! DIR  = header + coarse table [+ near column] [+ aux column]. Immutable once published.
+//! POOL = sparse 8x8 fine pages, copy-on-write across generations.
+//!
+//! A physically missing or zero page, word or entry is never a proof.
+//! No external crates. Thresholds belong to C02 (`light07`).
+#![allow(dead_code)]
+
+const _: () = assert!(cfg!(target_endian = "little"));
+
+pub type V = [f32; 3];
+
+pub const PAGE_SHIFT: u32 = 3;
+pub const PAGE_SIDE: u32 = 8;
+pub const PAGE_CELLS: usize = 64;
+pub const HEAD_WORDS: usize = 32;
+pub const COARSE_WORDS: usize = 4;
+pub const AUX_WORDS: usize = 4;
+pub const PAGE_HEAD_WORDS: usize = 4;
+pub const PAGE_WORDS: usize = PAGE_HEAD_WORDS + 2 * PAGE_CELLS;
+pub const PAGE_BYTES: usize = PAGE_WORDS * 4;
+pub const MAGIC: u32 = 0x0721_9001;
+/// R6 row-mask ABI: same header, pages and columns, but the high byte of the
+/// coarse page word carries the mask of rows known to be empty.
+pub const MAGIC_ROWS: u32 = 0x0721_9002;
+/// Low 24 bits of the coarse page word: 0 = no page, otherwise slot + 1.
+pub const PAGE_MASK: u32 = 0x00ff_ffff;
+/// High 8 bits of the coarse page word under `MAGIC_ROWS`: bit r = row r of
+/// the page (fy & 7 == r) is completely valid and completely EMPTY.
+pub const ROWS_SHIFT: u32 = 24;
+// Words of a fine page, the same for both ABIs.
+pub const P_CODE: usize = 0;
+pub const P_OWNER: usize = 1;
+pub const P_VALID: usize = 2;
+pub const P_CELLS: usize = 4;
+/// Fragment buffer slots fixed by binding.md. The control block belongs to M2.
+pub const DIR_SLOT: u64 = 8;
+pub const POOL_SLOT: u64 = 9;
+pub const CONTROL_SLOT: u64 = 10;
+/// Header word 23. Only 2 or 3 are legal.
+pub const FLAG_LOWER: u32 = 1;
+pub const FLAG_UPPER: u32 = 2;
+/// Optional tail columns requested from `DirBuf::with_columns`.
+pub const COL_NEAR: u32 = 1;
+pub const COL_AUX_EMPTY: u32 = 2;
+pub const COL_AUX_COVER: u32 = 4;
+/// J07-R2-01: one four-word summary per 4x4 block of coarse cells.
+pub const COL_SUPER: u32 = 8;
+pub const SUPER_WORDS: usize = 4;
+pub const SUPER_SHIFT: u32 = 2;
+/// J07-R3-03 modifier of an aux column: a whole entry that never needed a
+/// page may carry its mask without one. A page lost to the budget may not.
+pub const COL_AUX_SOLO: u32 = 32;
+/// R6 request bit, not a tail column: build the directory under `MAGIC_ROWS`.
+pub const COL_ROWS: u32 = 64;
+pub const AUX_EMPTY: u32 = 1;
+pub const AUX_COVER: u32 = 2;
+/// Modifier bit of header word 29. Legal aux modes are 0, 1, 2, 5 and 6.
+pub const AUX_SOLO: u32 = 4;
+/// Stored near word = f32 bits ^ NEAR_XOR. A zero word decodes to -inf, no proof.
+pub const NEAR_XOR: u32 = 0xff80_0000;
+/// Not built, dirty, failed or missing. Neither test of `classify` can pass.
+pub const UNKNOWN: [f32; 2] = [f32::INFINITY, f32::NEG_INFINITY];
+/// Built, and no caster projects into the cell. Same value as SS07.
+pub const EMPTY: [f32; 2] = [-100000.0, -100000.0];
+/// Every finite projected depth lies inside this magnitude.
+pub const DEPTH_MAX: f32 = 65536.0;
+/// Cell size limits per axis, in metres. The two axes are independent.
+pub const STEP_MIN: f32 = 0.125;
+pub const STEP_MAX: f32 = 16.0;
+pub const COARSE_AXIS_MAX: u32 = 2048;
+
+// Header word indices.
+pub const H_SUN: usize = 0;
+pub const H_BASE: usize = 3;
+pub const H_U: usize = 4;
+pub const H_V: usize = 8;
+pub const H_W: usize = 12;
+pub const H_H: usize = 13;
+pub const H_DX: usize = 14;
+pub const H_DY: usize = 15;
+pub const H_SNAPSHOT: usize = 16;
+pub const H_EPOCH: usize = 17;
+pub const H_CW: usize = 18;
+pub const H_CH: usize = 19;
+pub const H_MAGIC: usize = 20;
+pub const H_PAGE_CAP: usize = 21;
+pub const H_PAGE_WORDS: usize = 22;
+pub const H_FLAGS: usize = 23;
+/// Always 32 + 4 * CW * CH. Tail columns are not counted here.
+pub const H_DIR_WORDS: usize = 24;
+pub const H_PAGES_USED: usize = 25;
+pub const H_NEAR_BASE: usize = 26;
+pub const H_AUX_BASE: usize = 27;
+/// 0 without columns, otherwise the number of words DIR really uses.
+pub const H_TAIL_WORDS: usize = 28;
+pub const H_AUX_MODE: usize = 29;
+/// 0 = no J07-R2-01 summary column, otherwise its first word.
+pub const H_SUPER_BASE: usize = 30;
+pub const H_CHECK: usize = 31;
+
+// C02 constants. Replace with `light07::*` once both modules share a tree.
+const LIT_MARGIN: f32 = 0.49;
+const DARK_NEAR: f32 = 0.67;
+const DARK_FAR: f32 = 965.85;
+const DOMAIN: f32 = 32768.0;
+const DIR_UNIT_EPS: f64 = 4e-6;
+/// Unit length and mutual orthogonality of s, u, v: the value C02 unified in
+/// R4 (`ORTHO_EPS`, equal to `DIR_UNIT_EPS`). P1, S1 and S6 use the same one.
+pub const BASIS_EPS: f64 = 4e-6;
+const INF_BITS: u32 = 0x7f80_0000;
+const NEG_INF_BITS: u32 = 0xff80_0000;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Fault {
+    Grid,
+    Sun,
+    NonFinite,
+    Size,
+    Magic,
+    Check,
+    Pool,
+    Snapshot,
+    Budget,
+}
+
+#[repr(u32)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum State {
+    /// Bounds, page and columns must not be used.
+    Unknown = 0,
+    /// Built and no caster in the whole page.
+    Empty = 1,
+    /// `hi` valid for the whole page, no complete cover proof.
+    Upper = 2,
+    /// `hi` and `lo` valid for the whole page.
+    Cover = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Coarse {
+    pub hi: f32,
+    pub lo: f32,
+    /// 0 = no fine page, otherwise slot + 1.
+    pub page: u32,
+    /// bits 0..1 state, bits 2..31 page code.
+    pub seal: u32,
+}
+impl Coarse {
+    pub const UNKNOWN: Coarse = Coarse {
+        hi: UNKNOWN[0],
+        lo: UNKNOWN[1],
+        page: 0,
+        seal: 0,
+    };
+    pub fn state(&self) -> State {
+        match self.seal & 3 {
+            1 => State::Empty,
+            2 => State::Upper,
+            3 => State::Cover,
+            _ => State::Unknown,
+        }
+    }
+    pub fn code(&self) -> u32 {
+        self.seal >> 2
+    }
+    /// A page with at least one unknown cell. The coarse entry makes no claim.
+    pub fn partial(&self) -> bool {
+        self.seal & 3 == 2 && self.hi.to_bits() == INF_BITS && self.lo.to_bits() == NEG_INF_BITS
+    }
+}
+
+/// Issued only by S6. `snapshot` is the scene generation the seven published
+/// parts share, `epoch` the 07 publication S6 authorised. Zero is never valid.
+/// P1 neither creates nor increments either number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket {
+    pub snapshot: u32,
+    pub epoch: u32,
+}
+impl Ticket {
+    pub fn live(self) -> bool {
+        self.snapshot != 0 && self.epoch != 0
+    }
+}
+
+/// Fine cells, half open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+impl Rect {
+    pub fn w(self) -> usize {
+        (self.x1 - self.x0) as usize
+    }
+    pub fn h(self) -> usize {
+        (self.y1 - self.y0) as usize
+    }
+    pub fn aligned(self) -> bool {
+        (self.x0 | self.y0 | self.x1 | self.y1) & (PAGE_SIDE - 1) == 0
+    }
+    /// Coarse cells touched by this fine rectangle.
+    pub fn pages(self) -> Rect {
+        let up = PAGE_SIDE - 1;
+        Rect {
+            x0: self.x0 >> PAGE_SHIFT,
+            y0: self.y0 >> PAGE_SHIFT,
+            x1: (self.x1 + up) >> PAGE_SHIFT,
+            y1: (self.y1 + up) >> PAGE_SHIFT,
+        }
+    }
+    /// Smallest page aligned fine rectangle that contains this one.
+    pub fn snap(self) -> Rect {
+        let p = self.pages();
+        Rect {
+            x0: p.x0 << PAGE_SHIFT,
+            y0: p.y0 << PAGE_SHIFT,
+            x1: p.x1 << PAGE_SHIFT,
+            y1: p.y1 << PAGE_SHIFT,
+        }
+    }
+    pub fn union(self, o: Rect) -> Rect {
+        Rect {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+}
+
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn wide(a: V) -> [f64; 3] {
+    [a[0] as f64, a[1] as f64, a[2] as f64]
+}
+/// Finite and inside the projected depth domain. False for NaN and both infinities.
+#[inline(always)]
+pub fn depth(x: f32) -> bool {
+    x.abs() < DEPTH_MAX
+}
+/// R7: the two layout versions that exist. Anything else is refused everywhere.
+pub fn abi_known(abi: u32) -> bool {
+    abi == MAGIC || abi == MAGIC_ROWS
+}
+/// R7: the ABI a column configuration asks for. The column configuration (part
+/// of the S6 key) is the single source of the ABI; the directory header, the
+/// control block and every `abi` argument must equal this value.
+pub fn columns_abi(columns: u32) -> u32 {
+    if columns & COL_ROWS != 0 {
+        MAGIC_ROWS
+    } else {
+        MAGIC
+    }
+}
+/// R7: all sources must agree. Some(abi) when the list is not empty, every
+/// element is the same and that value is a known ABI. Typical call:
+/// `abi_agree(&[columns_abi(columns), dir.abi(), control_version])`.
+/// None means: bind nothing, use the original path.
+pub fn abi_agree(sources: &[u32]) -> Option<u32> {
+    let first = *sources.first()?;
+    (abi_known(first) && sources.iter().all(|s| *s == first)).then_some(first)
+}
+/// Both values are zero of either sign. Real planes never produce such a pair
+/// (hi >= lo + 2 PAD), so it is treated as zero fill: no proof.
+#[inline(always)]
+pub fn zero_pair(hi: f32, lo: f32) -> bool {
+    hi == 0.0 && lo == 0.0
+}
+/// C02 `comp_ok`: zero of either sign, or a normal finite number. A subnormal
+/// component is refused because it may flush to zero under fast-math.
+pub fn comp_ok(x: f32) -> bool {
+    let m = x.to_bits() & 0x7fff_ffff;
+    m == 0 || (m >= 0x0080_0000 && m < 0x7f80_0000)
+}
+/// C02 `normal_pos`: positive, normal and finite, on the bit pattern.
+pub fn normal_pos(x: f32) -> bool {
+    let b = x.to_bits();
+    b >= 0x0080_0000 && b < 0x7f80_0000
+}
+/// Shared bit-level sun gate (N07-R3-02), the rule C02 fixed for R4 and the
+/// same integer tests as M2 and S2 to S6: every component `comp_ok`, and y
+/// `normal_pos`. A sun at or below the horizon, a zero, subnormal, infinite
+/// or NaN y all fail.
+pub fn sun_ok(s: V) -> bool {
+    comp_ok(s[0]) && comp_ok(s[2]) && normal_pos(s[1])
+}
+/// Day when the sun is above 30 degrees (y > 0.5), dusk otherwise. None for a
+/// sun that fails `sun_ok`, which includes every sun at or below the horizon.
+pub fn is_day(s: V) -> Option<bool> {
+    sun_ok(s).then_some(s[1].to_bits() > 0x3f00_0000)
+}
+/// Writes one fine page into `dst`, exactly PAGE_WORDS long, in the order a
+/// reader of shared memory needs: clear the code, 64 pairs, valid mask, owner,
+/// then the code. Returns false and writes nothing for a zero code or a wrong
+/// length. Only a slot that no published or in-flight directory names may be
+/// written this way.
+pub fn encode_page(
+    dst: &mut [u32],
+    code: u32,
+    owner: u32,
+    valid: u64,
+    hi: &[f32; PAGE_CELLS],
+    lo: &[f32; PAGE_CELLS],
+) -> bool {
+    if dst.len() != PAGE_WORDS {
+        return false;
+    }
+    let Some(page) = page_words(code, owner, valid, hi, lo) else {
+        return false;
+    };
+    dst[P_CODE] = 0;
+    dst[P_CELLS..].copy_from_slice(&page[P_CELLS..]);
+    dst[P_VALID] = page[P_VALID];
+    dst[P_VALID + 1] = page[P_VALID + 1];
+    dst[P_OWNER] = page[P_OWNER];
+    dst[P_CODE] = page[P_CODE];
+    true
+}
+/// R6: the one place a fine page is encoded, for both ABIs. 132 words:
+/// [P_CODE] stamp in 1..CODE_LIMIT, [P_OWNER] owner coarse index, [P_VALID]
+/// and the next word the 64-bit valid mask (low word first, bit k for cell
+/// k = (fy & 7) * 8 + (fx & 7)), then from [P_CELLS] the pairs hi, lo of cells
+/// 0..64. None for a stamp outside its range. Nothing is written anywhere.
+pub fn page_words(
+    code: u32,
+    owner: u32,
+    valid: u64,
+    hi: &[f32; PAGE_CELLS],
+    lo: &[f32; PAGE_CELLS],
+) -> Option<[u32; PAGE_WORDS]> {
+    if code == 0 || code >= CODE_LIMIT {
+        return None;
+    }
+    let mut page = [0u32; PAGE_WORDS];
+    page[P_CODE] = code;
+    page[P_OWNER] = owner;
+    page[P_VALID] = valid as u32;
+    page[P_VALID + 1] = (valid >> 32) as u32;
+    for k in 0..PAGE_CELLS {
+        page[P_CELLS + 2 * k] = hi[k].to_bits();
+        page[P_CELLS + 2 * k + 1] = lo[k].to_bits();
+    }
+    Some(page)
+}
+/// R6 row mask: bit r is set when the eight cells of row r are all valid and
+/// all EMPTY, that is, when the row certainly has no caster. Rows with any
+/// caster, any unknown cell or any other value keep a zero bit.
+pub fn empty_rows(valid: u64, hi: &[f32; PAGE_CELLS]) -> u8 {
+    let mut rows = 0u8;
+    for r in 0..8usize {
+        let all_valid = (valid >> (8 * r)) & 0xff == 0xff;
+        if all_valid && (0..8usize).all(|c| hi[8 * r + c].to_bits() == EMPTY[0].to_bits()) {
+            rows |= 1 << r;
+        }
+    }
+    rows
+}
+/// Page stamps live in 1..CODE_LIMIT: thirty bits, never zero.
+pub const CODE_LIMIT: u32 = 1 << 30;
+
+/// R5: a write-only destination for fine pages, for example shared memory that
+/// a GPU also maps. There is deliberately no read method: nothing in this
+/// module ever reads the destination back. `at` is a word offset.
+/// Every method returns false on failure and must then have written nothing
+/// beyond the destination's own guarantees.
+pub trait PageSink {
+    /// Length of the destination in u32 words, known to the host. Not read
+    /// from the destination.
+    fn sink_words(&self) -> usize;
+    /// Writes the single word `at`, the stamp word of a page.
+    fn put_code(&mut self, at: usize, code: u32) -> bool;
+    /// Writes `body.len()` consecutive words starting at `at`.
+    fn put_body(&mut self, at: usize, body: &[u32]) -> bool;
+}
+
+/// Reference sink over memory the caller provides. Write only.
+pub struct SliceSink<'a> {
+    pub words: &'a mut [u32],
+}
+impl PageSink for SliceSink<'_> {
+    fn sink_words(&self) -> usize {
+        self.words.len()
+    }
+    fn put_code(&mut self, at: usize, code: u32) -> bool {
+        match self.words.get_mut(at) {
+            Some(w) => {
+                *w = code;
+                true
+            }
+            None => false,
+        }
+    }
+    fn put_body(&mut self, at: usize, body: &[u32]) -> bool {
+        let Some(end) = at.checked_add(body.len()) else {
+            return false;
+        };
+        match self.words.get_mut(at..end) {
+            Some(dst) => {
+                dst.copy_from_slice(body);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// First word of a slot, or None for every extreme: no capacity at all, a
+/// capacity beyond the 24-bit page index, a slot outside the capacity, an
+/// offset that overflows, or a destination too short to hold the whole page.
+/// A destination longer than `cap` pages is fine.
+pub fn page_at(slot: u32, cap: u32, sink_words: usize) -> Option<usize> {
+    if cap == 0 || cap >= 1 << 24 || slot >= cap {
+        return None;
+    }
+    let at = (slot as usize).checked_mul(PAGE_WORDS)?;
+    let end = at.checked_add(PAGE_WORDS)?;
+    (end <= sink_words).then_some(at)
+}
+
+/// Mirror-free, fallible write of one whole page (132 words) into a PRIVATE
+/// slot: one that no published or in-flight directory names. The owner of the
+/// slots guarantees that, not this function. Nothing is read back.
+/// Order: every check first, then stamp := 0, then the 131 body words, and
+/// the stamp LAST. On any failure the function returns false, the slot stays
+/// private with an undefined body, and the caller neither retries it nor
+/// refers to it. The page is encoded on the stack, no heap memory is used.
+pub fn write_page_to(
+    sink: &mut dyn PageSink,
+    cap: u32,
+    slot: u32,
+    code: u32,
+    owner: u32,
+    valid: u64,
+    hi: &[f32; PAGE_CELLS],
+    lo: &[f32; PAGE_CELLS],
+) -> bool {
+    if code == 0 || code >= CODE_LIMIT {
+        return false;
+    }
+    let Some(at) = page_at(slot, cap, sink.sink_words()) else {
+        return false;
+    };
+    let Some(page) = page_words(code, owner, valid, hi, lo) else {
+        return false;
+    };
+    if !sink.put_code(at, 0) {
+        return false;
+    }
+    if !sink.put_body(at + 1, &page[1..]) {
+        return false;
+    }
+    if !sink.put_code(at, code) {
+        // Best effort: leave the slot hidden rather than half stamped.
+        let _ = sink.put_code(at, 0);
+        return false;
+    }
+    true
+}
+
+/// Revocation: hides every listed private slot by writing a zero stamp, and
+/// returns how many could not be reached or written. Call it for the slots of
+/// a cancelled, failed or refused candidate before they return to the free
+/// list. Never call it for a slot a published or in-flight directory names.
+/// A failure here cannot make a query wrong, because nothing names the slot.
+pub fn clear_private(sink: &mut dyn PageSink, cap: u32, slots: &[u32]) -> u32 {
+    let words = sink.sink_words();
+    let mut failed = 0u32;
+    for slot in slots {
+        let ok = match page_at(*slot, cap, words) {
+            Some(at) => sink.put_code(at, 0),
+            None => false,
+        };
+        if !ok {
+            failed = failed.saturating_add(1);
+        }
+    }
+    failed
+}
+
+/// Worst-case CPU bytes of the page store for one light profile, the shared
+/// pool itself (cap * 528 bytes, one copy either way) not counted.
+/// Mirrored: the `PoolBuf` words plus its free stack. Direct: one page on the
+/// stack per writer, and nothing in this module that grows with `cap`. The
+/// owner's slot ledger is counted by its owner.
+pub fn pool_cpu_bytes(cap: u32, mirrored: bool, writers: u32) -> u64 {
+    if mirrored {
+        cap as u64 * (PAGE_BYTES as u64 + 4)
+    } else {
+        writers as u64 * PAGE_BYTES as u64
+    }
+}
+
+/// Layout limit of one cell size. Not an accuracy claim: S1 and S2 own their
+/// error envelopes, which already scale with the cell through `pad / step`.
+pub fn step_ok(step: f32) -> bool {
+    step >= STEP_MIN && step <= STEP_MAX
+}
+
+/// Light-space projection. Same arithmetic as the SS07 `View`: coefficients are
+/// the f32 values stored in the header, evaluated in f64 on the CPU. `dx` and
+/// `dy` are independent, so a low sun may use a long and a short axis.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub grid: [u32; 2],
+    pub dx: f64,
+    pub dy: f64,
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub d: [f64; 3],
+    pub u0: f64,
+    pub v0: f64,
+    pub s: V,
+    pub uf: V,
+    pub vf: V,
+}
+impl View {
+    /// Explicit coefficients, for callers that already hold the SS07 values.
+    pub fn from_parts(
+        s: V,
+        uf: V,
+        vf: V,
+        u0: f32,
+        v0: f32,
+        grid: [u32; 2],
+        dx: f32,
+        dy: f32,
+    ) -> Result<View, Fault> {
+        let all = [
+            s[0], s[1], s[2], uf[0], uf[1], uf[2], vf[0], vf[1], vf[2], u0, v0, dx, dy,
+        ];
+        if !all.iter().all(|x| x.is_finite()) {
+            return Err(Fault::NonFinite);
+        }
+        let (sw, uw, vw) = (wide(s), wide(uf), wide(vf));
+        // The sun passes the shared bit-level gate (positive normal y, no
+        // subnormal component) and the three axes are orthonormal. The axes
+        // obey the same component rule.
+        if !(uf.iter().all(|x| comp_ok(*x)) && vf.iter().all(|x| comp_ok(*x))) {
+            return Err(Fault::Sun);
+        }
+        let unit = (dot64(sw, sw) - 1.0).abs() <= DIR_UNIT_EPS
+            && (dot64(uw, uw) - 1.0).abs() <= BASIS_EPS
+            && (dot64(vw, vw) - 1.0).abs() <= BASIS_EPS;
+        let square = dot64(sw, uw).abs() <= BASIS_EPS
+            && dot64(sw, vw).abs() <= BASIS_EPS
+            && dot64(uw, vw).abs() <= BASIS_EPS;
+        if !sun_ok(s) || !unit || !square {
+            return Err(Fault::Sun);
+        }
+        let [w, h] = grid;
+        let axis = COARSE_AXIS_MAX << PAGE_SHIFT;
+        let bad = w == 0 || h == 0 || (w | h) & (PAGE_SIDE - 1) != 0 || w > axis || h > axis;
+        if bad || !step_ok(dx) || !step_ok(dy) {
+            return Err(Fault::Grid);
+        }
+        // The table spans no more than the depth domain on either axis.
+        if w as f64 * dx as f64 > DEPTH_MAX as f64 || h as f64 * dy as f64 > DEPTH_MAX as f64 {
+            return Err(Fault::Grid);
+        }
+        Ok(View {
+            grid,
+            dx: dx as f64,
+            dy: dy as f64,
+            u: uw,
+            v: vw,
+            d: sw,
+            u0: u0 as f64,
+            v0: v0 as f64,
+            s,
+            uf,
+            vf,
+        })
+    }
+    /// u = normalize(Y x s), v = normalize(s x u), table centred on `centre`.
+    /// Both axes are computed and normalised in f64 and only then rounded to
+    /// f32, so they meet `BASIS_EPS` even when `s` is off unit length by the
+    /// permitted 4e-6. The low bits differ from glam and from R3. Only self
+    /// consistency is required, because the header carries exactly the
+    /// coefficients used here.
+    pub fn new(s: V, centre: [f64; 3], grid: [u32; 2], dx: f32, dy: f32) -> Result<View, Fault> {
+        if !sun_ok(s) || !centre.iter().all(|x| x.is_finite()) {
+            return Err(Fault::Sun);
+        }
+        let sw = wide(s);
+        let n = (sw[2] * sw[2] + sw[0] * sw[0]).sqrt();
+        if !(n > 1e-3) {
+            return Err(Fault::Sun);
+        }
+        let uw = [sw[2] / n, 0.0, -sw[0] / n];
+        let cross = [
+            sw[1] * uw[2] - sw[2] * uw[1],
+            sw[2] * uw[0] - sw[0] * uw[2],
+            sw[0] * uw[1] - sw[1] * uw[0],
+        ];
+        let m = dot64(cross, cross).sqrt();
+        if !(m > 0.5) {
+            return Err(Fault::Sun);
+        }
+        let uf = [uw[0] as f32, 0.0, uw[2] as f32];
+        let vf = [
+            (cross[0] / m) as f32,
+            (cross[1] / m) as f32,
+            (cross[2] / m) as f32,
+        ];
+        let u0 = (dot64(centre, wide(uf)) - grid[0] as f64 * 0.5 * dx as f64) as f32;
+        let v0 = (dot64(centre, wide(vf)) - grid[1] as f64 * 0.5 * dy as f64) as f32;
+        View::from_parts(s, uf, vf, u0, v0, grid, dx, dy)
+    }
+    /// (cell x, cell y, depth along the sun).
+    #[inline(always)]
+    pub fn project(&self, a: V) -> [f64; 3] {
+        let p = wide(a);
+        [
+            (dot64(self.u, p) - self.u0) / self.dx,
+            (dot64(self.v, p) - self.v0) / self.dy,
+            dot64(self.d, p),
+        ]
+    }
+    /// Conservative fine rectangle of a point set, clipped to the table.
+    /// `pad` is in world metres. `Ok(None)` only when nothing can touch the
+    /// table. A non-finite point is an error: the caller must invalidate the
+    /// whole profile, it may not skip the object.
+    pub fn footprint(&self, pts: &[V], pad: f64) -> Result<Option<Rect>, Fault> {
+        if !(pad >= 0.0) || !pad.is_finite() {
+            return Err(Fault::NonFinite);
+        }
+        let (w, h) = (self.grid[0] as f64, self.grid[1] as f64);
+        let (rx, ry) = (pad / self.dx, pad / self.dy);
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in pts {
+            let q = self.project(*p);
+            if !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite()) {
+                return Err(Fault::NonFinite);
+            }
+            lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+            hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+        }
+        if pts.is_empty() || hi[0] < -rx || hi[1] < -ry || lo[0] >= w + rx || lo[1] >= h + ry {
+            return Ok(None);
+        }
+        let x0 = (lo[0] - rx).floor().max(0.0) as u32;
+        let y0 = (lo[1] - ry).floor().max(0.0) as u32;
+        let x1 = (((hi[0] + rx).floor().max(0.0) as u64) + 1).min(self.grid[0] as u64) as u32;
+        let y1 = (((hi[1] + ry).floor().max(0.0) as u64) + 1).min(self.grid[1] as u64) as u32;
+        Ok((x0 < x1 && y0 < y1).then_some(Rect { x0, y0, x1, y1 }))
+    }
+    pub fn whole(&self) -> Rect {
+        Rect {
+            x0: 0,
+            y0: 0,
+            x1: self.grid[0],
+            y1: self.grid[1],
+        }
+    }
+}
+
+fn fnv(words: &[u32]) -> u32 {
+    let mut h = 0x811c_9dc5_u32;
+    for w in words {
+        for b in w.to_le_bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+    }
+    h
+}
+fn as_bytes(w: &[u32]) -> &[u8] {
+    // SAFETY: u32 has no padding and u8 has alignment 1.
+    unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) }
+}
+fn zeroed(words: usize) -> Option<Vec<u32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(words).ok()?;
+    v.resize(words, 0);
+    Some(v)
+}
+fn fl(w: u32) -> f32 {
+    f32::from_bits(w)
+}
+fn dot32(a: V, b: V) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// No proof encodes as the zero word.
+pub fn near_encode(v: f32) -> u32 {
+    if depth(v) {
+        v.to_bits() ^ NEAR_XOR
+    } else {
+        0
+    }
+}
+/// None for the zero word and for anything outside the depth domain.
+pub fn near_decode(word: u32) -> Option<f32> {
+    if word == 0 {
+        return None;
+    }
+    let v = f32::from_bits(word ^ NEAR_XOR);
+    depth(v).then_some(v)
+}
+
+/// Words of the optional columns for a coarse grid of `cw` x `ch` entries,
+/// in their fixed order: near, aux, super.
+fn column_words(cw: u32, ch: u32, columns: u32) -> usize {
+    let cells = cw as usize * ch as usize;
+    let near = if columns & COL_NEAR != 0 { cells } else { 0 };
+    let aux = if columns & (COL_AUX_EMPTY | COL_AUX_COVER) != 0 {
+        AUX_WORDS * cells
+    } else {
+        0
+    };
+    let [mw, mh] = super_grid(cw, ch);
+    let sup = if columns & COL_SUPER != 0 {
+        SUPER_WORDS * mw as usize * mh as usize
+    } else {
+        0
+    };
+    near + aux + sup
+}
+fn columns_legal(flags: u32, columns: u32) -> bool {
+    let both = COL_AUX_EMPTY | COL_AUX_COVER;
+    columns & !(COL_NEAR | both | COL_SUPER | COL_AUX_SOLO | COL_ROWS) == 0
+        && (columns & COL_AUX_SOLO == 0 || columns & both != 0)
+        && columns & both != both
+        && (columns & COL_AUX_COVER == 0 || flags & FLAG_LOWER != 0)
+}
+fn flags_legal(flags: u32) -> bool {
+    flags & !FLAG_LOWER == FLAG_UPPER
+}
+
+/// Header, coarse table and optional columns. Immutable once published.
+pub struct DirBuf {
+    pub words: Vec<u32>,
+}
+impl DirBuf {
+    /// R1 signature, no columns. Every coarse entry starts as all zero, which
+    /// decodes as `State::Unknown`.
+    pub fn new(
+        view: &View,
+        snapshot: u32,
+        epoch: u32,
+        page_cap: u32,
+        flags: u32,
+    ) -> Result<DirBuf, Fault> {
+        DirBuf::with_columns(view, Ticket { snapshot, epoch }, page_cap, flags, 0)
+    }
+    pub fn with_columns(
+        view: &View,
+        ticket: Ticket,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<DirBuf, Fault> {
+        if !ticket.live() {
+            return Err(Fault::Snapshot);
+        }
+        if !flags_legal(flags) || !columns_legal(flags, columns) {
+            return Err(Fault::Check);
+        }
+        let [w, h] = view.grid;
+        let (cw, ch) = (w >> PAGE_SHIFT, h >> PAGE_SHIFT);
+        if page_cap >= 1 << 24 || cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX
+        {
+            return Err(Fault::Size);
+        }
+        let cells = cw as usize * ch as usize;
+        let table = HEAD_WORDS + COARSE_WORDS * cells;
+        let total = table + column_words(cw, ch, columns);
+        let mut a = zeroed(total).ok_or(Fault::Size)?;
+        for i in 0..3 {
+            a[H_SUN + i] = view.s[i].to_bits();
+            a[H_U + i] = view.uf[i].to_bits();
+            a[H_V + i] = view.vf[i].to_bits();
+        }
+        a[H_BASE] = (HEAD_WORDS as f32).to_bits();
+        a[H_U + 3] = (view.u0 as f32).to_bits();
+        a[H_V + 3] = (view.v0 as f32).to_bits();
+        a[H_W] = (w as f32).to_bits();
+        a[H_H] = (h as f32).to_bits();
+        a[H_DX] = (view.dx as f32).to_bits();
+        a[H_DY] = (view.dy as f32).to_bits();
+        a[H_SNAPSHOT] = ticket.snapshot;
+        a[H_EPOCH] = ticket.epoch;
+        a[H_CW] = cw;
+        a[H_CH] = ch;
+        // The row-mask ABI changes only this word and the meaning of the high
+        // byte of each coarse page word. It is a request bit, not a column.
+        a[H_MAGIC] = if columns & COL_ROWS != 0 { MAGIC_ROWS } else { MAGIC };
+        let columns = columns & !COL_ROWS;
+        a[H_PAGE_CAP] = page_cap;
+        a[H_PAGE_WORDS] = PAGE_WORDS as u32;
+        a[H_FLAGS] = flags;
+        a[H_DIR_WORDS] = table as u32;
+        if columns != 0 {
+            let mut next = table;
+            if columns & COL_NEAR != 0 {
+                a[H_NEAR_BASE] = next as u32;
+                next += cells;
+            }
+            if columns & (COL_AUX_EMPTY | COL_AUX_COVER) != 0 {
+                a[H_AUX_BASE] = next as u32;
+                let mode = if columns & COL_AUX_EMPTY != 0 {
+                    AUX_EMPTY
+                } else {
+                    AUX_COVER
+                };
+                let solo = if columns & COL_AUX_SOLO != 0 { AUX_SOLO } else { 0 };
+                a[H_AUX_MODE] = mode | solo;
+                next += AUX_WORDS * cells;
+            }
+            if columns & COL_SUPER != 0 {
+                a[H_SUPER_BASE] = next as u32;
+            }
+            a[H_TAIL_WORDS] = total as u32;
+        }
+        let mut d = DirBuf { words: a };
+        d.seal_header();
+        Ok(d)
+    }
+    /// R7: construction with an explicit ABI. `columns` may or may not carry
+    /// `COL_ROWS`, but it may not contradict `abi`: the base ABI with
+    /// `COL_ROWS` set, or an unknown ABI, is `Fault::Magic`. The header of the
+    /// result always carries exactly `abi`.
+    pub fn with_abi(
+        view: &View,
+        ticket: Ticket,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+        abi: u32,
+    ) -> Result<DirBuf, Fault> {
+        if !abi_known(abi) || (abi == MAGIC && columns & COL_ROWS != 0) {
+            return Err(Fault::Magic);
+        }
+        let columns = if abi == MAGIC_ROWS { columns | COL_ROWS } else { columns };
+        let dir = DirBuf::with_columns(view, ticket, page_cap, flags, columns)?;
+        if dir.abi() != abi {
+            return Err(Fault::Magic);
+        }
+        Ok(dir)
+    }
+    /// R7: `validate_abi` on this directory. The gate before publication, with
+    /// the ABI taken from the caller's configuration, never from `self`.
+    pub fn check(&self, pool_words: usize, sun: V, ticket: Ticket, abi: u32) -> Result<(), Fault> {
+        DirBuf::validate_abi(&self.words, pool_words, sun, ticket, abi)
+    }
+    /// R7: withdraws the whole row mask of an entry. Page number, stamp and
+    /// state stay. A no-op under the base ABI, where the byte is zero anyway.
+    pub fn clear_rows(&mut self, ci: usize) {
+        if ci < self.cells() {
+            self.words[HEAD_WORDS + COARSE_WORDS * ci + 2] &= PAGE_MASK;
+        }
+    }
+    /// Private copy for the next ticket. Untouched entries and their columns
+    /// keep their proofs, the caller invalidates every footprint that changed
+    /// before publishing. The ticket comes from S6, never from this table.
+    pub fn fork(&self, snapshot: u32, epoch: u32) -> Result<DirBuf, Fault> {
+        if snapshot == 0 || epoch == 0 {
+            return Err(Fault::Snapshot);
+        }
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(self.words.len())
+            .map_err(|_| Fault::Size)?;
+        words.extend_from_slice(&self.words);
+        words[H_SNAPSHOT] = snapshot;
+        words[H_EPOCH] = epoch;
+        let mut d = DirBuf { words };
+        d.seal_header();
+        Ok(d)
+    }
+    /// What the table was built for. For comparison with the S6 ticket only,
+    /// never a source of authority.
+    pub fn ticket(&self) -> Ticket {
+        Ticket {
+            snapshot: self.words[H_SNAPSHOT],
+            epoch: self.words[H_EPOCH],
+        }
+    }
+    pub fn coarse_grid(&self) -> [u32; 2] {
+        [self.words[H_CW], self.words[H_CH]]
+    }
+    pub fn fine_grid(&self) -> [u32; 2] {
+        [
+            self.words[H_CW] << PAGE_SHIFT,
+            self.words[H_CH] << PAGE_SHIFT,
+        ]
+    }
+    pub fn cells(&self) -> usize {
+        self.words[H_CW] as usize * self.words[H_CH] as usize
+    }
+    /// `page` is always the page number alone (low 24 bits). Under the base
+    /// ABI the high byte is zero anyway; under `MAGIC_ROWS` the row mask is
+    /// read with `rows`.
+    pub fn get(&self, ci: usize) -> Coarse {
+        let e = &self.words[HEAD_WORDS + COARSE_WORDS * ci..][..COARSE_WORDS];
+        Coarse {
+            hi: f32::from_bits(e[0]),
+            lo: f32::from_bits(e[1]),
+            page: e[2] & PAGE_MASK,
+            seal: e[3],
+        }
+    }
+    /// Writes the entry with an empty row mask. A caller that knows nothing of
+    /// row masks therefore withdraws the mask whenever it rewrites an entry,
+    /// which is always safe.
+    pub fn set(&mut self, ci: usize, c: Coarse) {
+        let e = &mut self.words[HEAD_WORDS + COARSE_WORDS * ci..][..COARSE_WORDS];
+        e.copy_from_slice(&[c.hi.to_bits(), c.lo.to_bits(), c.page & PAGE_MASK, c.seal]);
+    }
+    /// The ABI this directory was built under: `MAGIC` or `MAGIC_ROWS`.
+    pub fn abi(&self) -> u32 {
+        self.words[H_MAGIC]
+    }
+    /// Mask of rows known to be empty. Always zero under the base ABI.
+    pub fn rows(&self, ci: usize) -> u8 {
+        if self.words[H_MAGIC] != MAGIC_ROWS {
+            return 0;
+        }
+        (self.words[HEAD_WORDS + COARSE_WORDS * ci + 2] >> ROWS_SHIFT) as u8
+    }
+    /// Stores the mask of rows known to be empty beside the page number.
+    /// Only under `MAGIC_ROWS` and only for a built, non-empty entry
+    /// (state >= 2). A mask of all eight rows is refused: that is an empty
+    /// entry, not a mask. Returns whether the word was written; when it was
+    /// not, the entry keeps an empty mask.
+    pub fn set_rows(&mut self, ci: usize, rows: u8) -> bool {
+        if self.words[H_MAGIC] != MAGIC_ROWS || rows == 0xff {
+            return false;
+        }
+        let e = &mut self.words[HEAD_WORDS + COARSE_WORDS * ci..][..COARSE_WORDS];
+        if e[3] & 3 < 2 {
+            return false;
+        }
+        e[2] = (e[2] & PAGE_MASK) | (rows as u32) << ROWS_SHIFT;
+        true
+    }
+    /// The complete all-caster minimum of a coarse cell, when one was proven.
+    pub fn near(&self, ci: usize) -> Option<f32> {
+        let base = self.words[H_NEAR_BASE] as usize;
+        if base == 0 || ci >= self.cells() {
+            return None;
+        }
+        let e = self.get(ci);
+        let v = near_decode(*self.words.get(base + ci)?)?;
+        (e.seal & 3 >= 2 && !e.partial() && v <= e.hi).then_some(v)
+    }
+    fn set_near(&mut self, ci: usize, word: u32) {
+        let base = self.words[H_NEAR_BASE] as usize;
+        if base != 0 {
+            self.words[base + ci] = word;
+        }
+    }
+    fn set_aux(&mut self, ci: usize, a: [u32; AUX_WORDS]) {
+        let base = self.words[H_AUX_BASE] as usize;
+        if base != 0 {
+            self.words[base + AUX_WORDS * ci..][..AUX_WORDS].copy_from_slice(&a);
+        }
+    }
+    /// Last step before publishing. Counts pages and writes the header check.
+    pub fn seal_header(&mut self) {
+        let end = (self.words[H_DIR_WORDS] as usize).min(self.words.len());
+        let used = self.words[HEAD_WORDS..end]
+            .chunks_exact(COARSE_WORDS)
+            .filter(|e| e[3] & 3 != 0 && e[2] & PAGE_MASK != 0)
+            .count();
+        self.words[H_PAGES_USED] = used as u32;
+        self.words[H_CHECK] = fnv(&self.words[..H_CHECK]);
+    }
+    /// CPU gate on the private mirror before the frame gate of S6. Necessary,
+    /// not sufficient: S6 must still accept the frame. On any error the host
+    /// selects the original library, nothing of 07 is bound.
+    /// `ticket` is the S6 ticket of the request, `sun` the frame's sun vector.
+    /// This entry accepts the base ABI only: a `MAGIC_ROWS` table is refused
+    /// here, as an old table is refused by `validate_abi(.., MAGIC_ROWS)`.
+    pub fn validate(words: &[u32], pool_words: usize, sun: V, ticket: Ticket) -> Result<(), Fault> {
+        DirBuf::validate_abi(words, pool_words, sun, ticket, MAGIC)
+    }
+    /// R6: the same gate for an explicit ABI. `abi` comes from the caller's
+    /// configuration (the S6 key and the control block), never from the table.
+    /// Only a table whose magic is exactly `abi` passes, so switching ABI
+    /// rejects every table built under the other one. Under `MAGIC_ROWS` the
+    /// high byte of each coarse page word is a row mask: zero unless the entry
+    /// is built and non-empty, and never all eight rows. Under the base ABI it
+    /// must be zero.
+    pub fn validate_abi(
+        words: &[u32],
+        pool_words: usize,
+        sun: V,
+        ticket: Ticket,
+        abi: u32,
+    ) -> Result<(), Fault> {
+        if words.len() < HEAD_WORDS {
+            return Err(Fault::Size);
+        }
+        if (abi != MAGIC && abi != MAGIC_ROWS)
+            || words[H_MAGIC] != abi
+            || words[H_BASE] != (HEAD_WORDS as f32).to_bits()
+        {
+            return Err(Fault::Magic);
+        }
+        if words[H_CHECK] != fnv(&words[..H_CHECK]) {
+            return Err(Fault::Check);
+        }
+        if !ticket.live() || words[H_SNAPSHOT] != ticket.snapshot || words[H_EPOCH] != ticket.epoch
+        {
+            return Err(Fault::Snapshot);
+        }
+        if !words[..16].iter().all(|x| f32::from_bits(*x).is_finite()) {
+            return Err(Fault::NonFinite);
+        }
+        if (0..3).any(|i| words[H_SUN + i] != sun[i].to_bits()) {
+            return Err(Fault::Sun);
+        }
+        let read = |i: usize| [fl(words[i]), fl(words[i + 1]), fl(words[i + 2])];
+        let (cw, ch) = (words[H_CW], words[H_CH]);
+        if cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX {
+            return Err(Fault::Grid);
+        }
+        let grid = [cw << PAGE_SHIFT, ch << PAGE_SHIFT];
+        if fl(words[H_W]) != grid[0] as f32 || fl(words[H_H]) != grid[1] as f32 {
+            return Err(Fault::Grid);
+        }
+        // Sun above the horizon, orthonormal axes, legal steps: the same rules as `View`.
+        View::from_parts(
+            read(H_SUN),
+            read(H_U),
+            read(H_V),
+            fl(words[H_U + 3]),
+            fl(words[H_V + 3]),
+            grid,
+            fl(words[H_DX]),
+            fl(words[H_DY]),
+        )?;
+        let flags = words[H_FLAGS];
+        if !flags_legal(flags) {
+            return Err(Fault::Check);
+        }
+        let cells = cw as usize * ch as usize;
+        let table = HEAD_WORDS + COARSE_WORDS * cells;
+        let (near, aux, raw_mode) = (
+            words[H_NEAR_BASE] as usize,
+            words[H_AUX_BASE] as usize,
+            words[H_AUX_MODE],
+        );
+        // Mode 1 or 2, optionally with the page-less modifier. Nothing else.
+        let (mode, solo) = (raw_mode & 3, raw_mode & AUX_SOLO != 0);
+        if raw_mode & !(3 | AUX_SOLO) != 0 || mode == 3 || (solo && mode == 0) {
+            return Err(Fault::Check);
+        }
+        let mut total = table;
+        if near != 0 {
+            if near != total {
+                return Err(Fault::Check);
+            }
+            total += cells;
+        }
+        let lower = flags & FLAG_LOWER != 0;
+        if (aux != 0) != (mode != 0) || (mode == AUX_COVER && !lower) {
+            return Err(Fault::Check);
+        }
+        if aux != 0 {
+            if aux != total {
+                return Err(Fault::Check);
+            }
+            total += AUX_WORDS * cells;
+        }
+        let sup = words[H_SUPER_BASE] as usize;
+        let [mw, mh] = super_grid(cw, ch);
+        if sup != 0 {
+            if sup != total {
+                return Err(Fault::Check);
+            }
+            total += SUPER_WORDS * mw as usize * mh as usize;
+        }
+        let tail = words[H_TAIL_WORDS] as usize;
+        let expect = if total == table { 0 } else { total };
+        if words[H_DIR_WORDS] as usize != table || tail != expect || words.len() != total {
+            return Err(Fault::Size);
+        }
+        let cap = words[H_PAGE_CAP];
+        if words[H_PAGE_WORDS] != PAGE_WORDS as u32
+            || cap >= 1 << 24
+            || cap as usize * PAGE_WORDS > pool_words
+        {
+            return Err(Fault::Pool);
+        }
+        // Each slot belongs to at most one coarse cell of a directory.
+        let mut seen = zeroed((cap as usize + 31) / 32).ok_or(Fault::Size)?;
+        let empty = EMPTY[0].to_bits();
+        for (ci, e) in words[HEAD_WORDS..table]
+            .chunks_exact(COARSE_WORDS)
+            .enumerate()
+        {
+            let (state, page, code) = (e[3] & 3, e[2] & PAGE_MASK, e[3] >> 2);
+            let rows = e[2] >> ROWS_SHIFT;
+            // Base ABI: the high byte is zero. Row ABI: a mask only on a built
+            // non-empty entry, and never all eight rows (that is an empty entry).
+            if rows != 0 && (abi != MAGIC_ROWS || state < 2 || rows == 0xff) {
+                return Err(Fault::Check);
+            }
+            let (hi, lo) = (fl(e[0]), fl(e[1]));
+            let partial = state == 2 && e[0] == INF_BITS && e[1] == NEG_INF_BITS;
+            let shape = match state {
+                // Unknown never keeps a page or a code alive.
+                0 => page == 0 && e[3] == 0,
+                1 => e[0] == empty && e[1] == empty && page == 0 && e[3] == 1,
+                2 => (partial && page != 0) || (depth(hi) && e[1] == NEG_INF_BITS),
+                // A (0, 0) cover pair is zero fill, not a caster at depth zero.
+                _ => lower && depth(hi) && depth(lo) && lo <= hi && !zero_pair(hi, lo),
+            };
+            if !shape || page > cap || (page != 0) != (code != 0) {
+                return Err(Fault::Check);
+            }
+            if page != 0 {
+                let slot = (page - 1) as usize;
+                if seen[slot / 32] >> (slot % 32) & 1 != 0 {
+                    return Err(Fault::Check);
+                }
+                seen[slot / 32] |= 1 << (slot % 32);
+            }
+            if near != 0 && words[near + ci] != 0 {
+                // A proof needs a whole built entry and a depth not above its bound.
+                match near_decode(words[near + ci]) {
+                    Some(v) if state >= 2 && !partial && v <= hi => {}
+                    _ => return Err(Fault::Check),
+                }
+            }
+            if aux != 0 {
+                let a = &words[aux + AUX_WORDS * ci..][..AUX_WORDS];
+                let none = a.iter().all(|x| *x == 0);
+                let (a0, a1) = (fl(a[0]), fl(a[1]));
+                let bits = a[2] | a[3];
+                // Every aux number is tested as a depth. No infinity, NaN or
+                // out-of-domain value passes, in either mode.
+                // Without a page the mask is legal only under the page-less
+                // modifier (J07-R3-03). A dropped page must have left zeros.
+                let sane = if none {
+                    true
+                } else if state < 2 || partial || (page == 0 && !solo) {
+                    false
+                } else if mode == AUX_COVER {
+                    bits != 0 && depth(a0) && depth(a1) && a0 <= a1 && !zero_pair(a0, a1)
+                } else {
+                    depth(a0) && (a[1] == empty || depth(a1))
+                };
+                if !sane {
+                    return Err(Fault::Check);
+                }
+            }
+        }
+        // J07-R2-01: a summary tile is either silent or exactly the canonical
+        // reduction of the coarse table. A stale, forged or independently
+        // miscomputed tile can therefore never certify anything.
+        if sup != 0 {
+            for my in 0..mh {
+                for mx in 0..mw {
+                    let at = sup + SUPER_WORDS * (my as usize * mw as usize + mx as usize);
+                    let t = &words[at..at + SUPER_WORDS];
+                    let want = super_reduce(words, mx, my);
+                    if t.iter().any(|x| *x != 0) && t != &want[..] {
+                        return Err(Fault::Check);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn bytes(&self) -> &[u8] {
+        as_bytes(&self.words)
+    }
+}
+
+/// Fine pages. A slot is rewritten only while no in-flight directory names it.
+/// `next_code` is a page stamp, not a publication epoch: it only keeps a reused
+/// slot from being mistaken for the page an older directory expects.
+pub struct PoolBuf {
+    pub words: Vec<u32>,
+    pub free: Vec<u32>,
+    pub next_code: u32,
+}
+impl PoolBuf {
+    pub fn new(page_cap: u32) -> Result<PoolBuf, Fault> {
+        if page_cap >= 1 << 24 {
+            return Err(Fault::Budget);
+        }
+        let words = zeroed(page_cap as usize * PAGE_WORDS).ok_or(Fault::Budget)?;
+        let mut free = Vec::new();
+        free.try_reserve_exact(page_cap as usize)
+            .map_err(|_| Fault::Budget)?;
+        free.extend((0..page_cap).rev());
+        Ok(PoolBuf {
+            words,
+            free,
+            next_code: 1,
+        })
+    }
+    pub fn page_cap(&self) -> u32 {
+        (self.words.len() / PAGE_WORDS) as u32
+    }
+    /// None when the budget is exhausted. The coarse cell then stays page-less.
+    pub fn alloc(&mut self) -> Option<u32> {
+        self.free.pop()
+    }
+    /// Order matters for a mirror in GPU-visible memory: clear the code, write
+    /// the body, then the code. Returns the code for the coarse seal.
+    pub fn write(
+        &mut self,
+        slot: u32,
+        owner: u32,
+        valid: u64,
+        hi: &[f32; PAGE_CELLS],
+        lo: &[f32; PAGE_CELLS],
+    ) -> u32 {
+        // R6: a slot outside the mirror no longer panics. It returns 0, which
+        // is not a stamp, and every commit treats a zero stamp as a breach.
+        let Some(at) = (slot as usize).checked_mul(PAGE_WORDS) else {
+            return 0;
+        };
+        let Some(end) = at.checked_add(PAGE_WORDS) else {
+            return 0;
+        };
+        if end > self.words.len() {
+            return 0;
+        }
+        let code = self.take_code();
+        if encode_page(&mut self.words[at..end], code, owner, valid, hi, lo) {
+            code
+        } else {
+            0
+        }
+    }
+    /// True when the slot exists in the mirror and its code word is zero: free
+    /// or never written. Lets a builder check a slot without touching `words`.
+    pub fn slot_blank(&self, slot: u32) -> bool {
+        self.words.get(slot as usize * PAGE_WORDS) == Some(&0)
+    }
+    /// The next page stamp, never zero, without writing any page. For a ledger
+    /// that writes pages straight into shared memory with `encode_page`.
+    pub fn take_code(&mut self) -> u32 {
+        let code = if self.next_code == 0 || self.next_code >= 1 << 30 {
+            1
+        } else {
+            self.next_code
+        };
+        self.next_code = if code >= (1 << 30) - 1 { 1 } else { code + 1 };
+        code
+    }
+    /// Only after the last GPU use of the last directory that names the slot.
+    pub fn release(&mut self, slot: u32) {
+        let p = slot as usize * PAGE_WORDS;
+        if p < self.words.len() && !self.free.contains(&slot) {
+            self.words[p] = 0;
+            self.free.push(slot);
+        }
+    }
+    pub fn page_bytes(slot: u32) -> std::ops::Range<usize> {
+        let a = slot as usize * PAGE_BYTES;
+        a..a + PAGE_BYTES
+    }
+    pub fn bytes(&self) -> &[u8] {
+        as_bytes(&self.words)
+    }
+}
+
+pub struct Policy {
+    /// Metres by which the page must tighten a coarse bound to deserve memory.
+    pub min_gain: f32,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Policy { min_gain: 0.0 }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Dirty {
+    /// Slots written by this job. P2 uploads `PoolBuf::page_bytes` of each.
+    pub pages: Vec<u32>,
+    /// Slots the replaced entries named, each exactly once. Release after the
+    /// last GPU use of the generation that still names them.
+    pub retired: Vec<u32>,
+    /// Coarse cells written.
+    pub coarse: Option<Rect>,
+    /// Pages wanted but not allocated.
+    pub dropped: u32,
+}
+
+/// One caster object under one light profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Footprint {
+    pub object: u64,
+    pub version: u32,
+    pub rect: Rect,
+}
+
+/// R1 entry, no all-caster minimum.
+pub fn commit_strip(
+    ticket: Ticket,
+    rect: Rect,
+    hi: &[f32],
+    lo: &[f32],
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    commit_strip_with_min(ticket, rect, hi, lo, None, dir, pool, policy, dirty)
+}
+
+/// Reference two-level commit of one page-aligned strip of fine planes.
+/// `hi` and `lo` are row major over `rect`, produced by S1 and S2 from the
+/// points of the ticket's snapshot. `all_min` is row major over `rect.pages()`,
+/// +inf for a coarse cell without casters, anything else non-finite for failure.
+/// The ticket is the one S6 issued for this job. A stale, zero or foreign
+/// ticket is rejected before any write.
+///
+/// Plane domain. hi: EMPTY[0] or a depth. lo: EMPTY[1] (built, no cover proof)
+/// or a depth not above hi. Any other value makes that cell unknown, never
+/// empty. -inf in `lo` is a failure, not "no proof".
+pub fn commit_strip_with_min(
+    ticket: Ticket,
+    rect: Rect,
+    hi: &[f32],
+    lo: &[f32],
+    all_min: Option<&[f32]>,
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    // The original mirror path, unchanged in behaviour: pages go into
+    // `PoolBuf.words` and the slots written are listed in `dirty.pages`.
+    let cap = dir.words[H_PAGE_CAP];
+    if pool.page_cap() < cap {
+        return Err(Fault::Pool);
+    }
+    let mut written: Vec<u32> = Vec::new();
+    let result = {
+        let mut write = |ci: u32,
+                         valid: u64,
+                         ph: &[f32; PAGE_CELLS],
+                         pl: &[f32; PAGE_CELLS]|
+         -> Result<Option<(u32, u32)>, Fault> {
+            match pool.alloc() {
+                Some(slot) if slot < cap => {
+                    let code = pool.write(slot, ci, valid, ph, pl);
+                    written.push(slot);
+                    Ok(Some((slot + 1, code)))
+                }
+                Some(slot) => {
+                    pool.free.push(slot);
+                    Ok(None)
+                }
+                None => Ok(None),
+            }
+        };
+        commit_core(ticket, rect, hi, lo, all_min, dir, &mut write, policy, dirty, true)
+    };
+    // Whole pool only: every page written is registered, one by one.
+    dirty.pages.extend_from_slice(&written);
+    result
+}
+
+/// Page-write callback of the layout seam, the same shape as S3's direct
+/// entry. Arguments: owner coarse index, valid mask, 64 upper and 64 lower
+/// bounds. Results:
+///   Ok(Some((page, code)))  the whole page is written; page = slot + 1,
+///                           code is its nonzero 30-bit stamp
+///   Ok(None)                no free slot, and only that: the page is not
+///                           built and the coarse entry keeps its bounds
+///   Err(fault)              cancelled, out of memory, truncated, failed
+///                           write or wrong ticket: the whole candidate is void
+pub type PageWrite<'a> =
+    dyn FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS]) -> Result<Option<(u32, u32)>, Fault> + 'a;
+
+/// The two-level commit behind the seam (R5). It no longer knows where pages
+/// live: every page it wants is handed to `write`. With a direct, mirror-free
+/// writer the slots it obtains are private to the job, `dirty.pages` stays
+/// empty (the only page record is the owner's ledger) and an `Err` from the
+/// callback is returned at once, leaving a partly written private directory
+/// that the caller must discard together with its private slots.
+/// A reference outside the table's page capacity or a stamp outside
+/// 1..CODE_LIMIT breaks the contract and yields `Fault::Pool`.
+///
+/// R6, direct mode is strict about the page record: the candidate's
+/// `dirty.pages` and `dirty.retired` must be empty on entry (`Fault::Check`,
+/// nothing written) and stay empty, because the owner's ledger (S6) is the
+/// only record of direct pages. An entry that still names a page when it is
+/// about to be rewritten yields `Fault::Pool`: the caller must invalidate
+/// through the ledger first, the layout neither records nor silently drops
+/// the old slot. Only the whole-pool path registers pages one by one.
+pub fn commit_strip_with(
+    ticket: Ticket,
+    rect: Rect,
+    hi: &[f32],
+    lo: &[f32],
+    all_min: Option<&[f32]>,
+    dir: &mut DirBuf,
+    write: &mut PageWrite<'_>,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
+        return Err(Fault::Check);
+    }
+    commit_core(ticket, rect, hi, lo, all_min, dir, write, policy, dirty, false)
+}
+
+/// Shared body of the whole-pool and the direct commit. `whole` selects who
+/// keeps the record of replaced pages: the candidate's `dirty.retired`
+/// (whole pool) or nobody here (direct, where a replaced page is an error).
+fn commit_core(
+    ticket: Ticket,
+    rect: Rect,
+    hi: &[f32],
+    lo: &[f32],
+    all_min: Option<&[f32]>,
+    dir: &mut DirBuf,
+    write: &mut PageWrite<'_>,
+    policy: &Policy,
+    dirty: &mut Dirty,
+    whole: bool,
+) -> Result<(), Fault> {
+    if !ticket.live() || ticket != dir.ticket() {
+        return Err(Fault::Snapshot);
+    }
+    let [gw, gh] = dir.fine_grid();
+    let n = rect.x1 > rect.x0 && rect.y1 > rect.y0 && rect.x1 <= gw && rect.y1 <= gh;
+    if !n || !rect.aligned() || hi.len() != rect.w() * rect.h() || lo.len() != hi.len() {
+        return Err(Fault::Grid);
+    }
+    let pages = rect.pages();
+    if all_min.is_some_and(|m| m.len() != pages.w() * pages.h()) {
+        return Err(Fault::Grid);
+    }
+    // R7 exclusive allocation: the slots this directory already names. Every
+    // page the callback returns must claim a slot nobody in this directory
+    // holds, in the whole-pool and in the direct path alike.
+    let mut held = claimed(&dir.words)?;
+    let cw = dir.words[H_CW] as usize;
+    let lower = dir.words[H_FLAGS] & FLAG_LOWER != 0;
+    let mode = dir.words[H_AUX_MODE] & 3;
+    let solo = dir.words[H_AUX_MODE] & AUX_SOLO != 0;
+    let w = rect.w();
+    for py in pages.y0..pages.y1 {
+        for px in pages.x0..pages.x1 {
+            let mut ph = [UNKNOWN[0]; PAGE_CELLS];
+            let mut pl = [UNKNOWN[1]; PAGE_CELLS];
+            let mut valid = 0u64;
+            let (mut top, mut least) = (f32::NEG_INFINITY, f32::INFINITY);
+            let (mut floor, mut best) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut empty = true;
+            // J07-01 column. Only cells written as valid can set a mask bit.
+            let mut mask = 0u64;
+            let (mut a0, mut a1) = (f32::INFINITY, f32::NEG_INFINITY);
+            for k in 0..PAGE_CELLS {
+                let x = (px << PAGE_SHIFT) as usize + (k & 7) - rect.x0 as usize;
+                let y = (py << PAGE_SHIFT) as usize + (k >> 3) - rect.y0 as usize;
+                let (h, raw) = (hi[y * w + x], lo[y * w + x]);
+                // Without a lower plane the value is ignored, not trusted.
+                let l = if lower { raw } else { EMPTY[1] };
+                // Anything unexpected becomes an unknown cell, never an empty one.
+                let good = (h == EMPTY[0] || depth(h))
+                    && (l == EMPTY[1] || (depth(l) && l <= h))
+                    && !zero_pair(h, l);
+                let (h, proof) = if good {
+                    (h, if l != EMPTY[1] { l } else { f32::NEG_INFINITY })
+                } else {
+                    (UNKNOWN[0], UNKNOWN[1])
+                };
+                if good {
+                    valid |= 1 << k;
+                    ph[k] = h;
+                    pl[k] = l;
+                    if mode == AUX_EMPTY {
+                        if h == EMPTY[0] {
+                            mask |= 1 << k;
+                        } else {
+                            a0 = a0.min(h);
+                        }
+                        a1 = a1.max(l);
+                    } else if mode == AUX_COVER && l != EMPTY[1] {
+                        mask |= 1 << k;
+                        a0 = a0.min(l);
+                        a1 = a1.max(h);
+                    }
+                }
+                empty &= good && h == EMPTY[0];
+                top = top.max(h);
+                least = least.min(h);
+                floor = floor.min(proof);
+                best = best.max(proof);
+            }
+            let ci = py as usize * cw + px as usize;
+            let old = dir.get(ci);
+            // An invalidated entry no longer names a page. Whole pool: a page
+            // still named here is reported exactly once. Direct: the ledger
+            // owns old pages, so a page still named here is a breach.
+            if old.page != 0 {
+                if !whole {
+                    return Err(Fault::Pool);
+                }
+                dirty.retired.push(old.page - 1);
+                // This entry is about to be rewritten and no longer holds it.
+                unclaim(&mut held, old.page - 1);
+            }
+            // A page was wanted and the budget refused it.
+            let mut missed = false;
+            let entry = if empty {
+                Coarse {
+                    hi: EMPTY[0],
+                    lo: EMPTY[1],
+                    page: 0,
+                    seal: State::Empty as u32,
+                }
+            } else {
+                let g1 = if top > least { top - least } else { 0.0 };
+                let g2 = if best > floor { best - floor } else { 0.0 };
+                let mut page = 0;
+                let mut code = 0;
+                let wanted = valid != 0 && g1.max(g2) > policy.min_gain;
+                if wanted {
+                    match write(ci as u32, valid, &ph, &pl)? {
+                        Some((p, c)) => {
+                            if p == 0 || p > dir.words[H_PAGE_CAP] || c == 0 || c >= CODE_LIMIT {
+                                return Err(Fault::Pool);
+                            }
+                            // A slot another entry of this directory holds is a breach.
+                            if !claim(&mut held, dir.words[H_PAGE_CAP], p - 1) {
+                                return Err(Fault::Pool);
+                            }
+                            page = p;
+                            code = c;
+                        }
+                        None => dirty.dropped += 1,
+                    }
+                }
+                missed = wanted && page == 0;
+                if top == f32::INFINITY && page == 0 {
+                    Coarse::UNKNOWN
+                } else if top == f32::INFINITY {
+                    // Some cell is unknown. The entry makes no claim, the page decides.
+                    Coarse {
+                        hi: UNKNOWN[0],
+                        lo: UNKNOWN[1],
+                        page,
+                        seal: State::Upper as u32 | code << 2,
+                    }
+                } else {
+                    let state = if floor > f32::NEG_INFINITY {
+                        State::Cover
+                    } else {
+                        State::Upper
+                    };
+                    let lo = if state == State::Cover {
+                        floor
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    Coarse {
+                        hi: top,
+                        lo,
+                        page,
+                        seal: state as u32 | code << 2,
+                    }
+                }
+            };
+            dir.set(ci, entry);
+            // R6 row mask, only under MAGIC_ROWS (a no-op otherwise): rows whose
+            // eight cells were all seen valid and EMPTY in this very commit.
+            // The reference writer keeps it only beside the page it has just
+            // written, the rule S4 reads by and S6 accepts in direct mode.
+            // An entry without a page therefore keeps an empty mask: a missing
+            // page stays ambiguous and can never look like an empty row.
+            if entry.seal & 3 >= 2 && entry.page != 0 {
+                // R7: through the checked setter, the same one S3 may use.
+                let _ = set_rows_checked(dir, ci, empty_rows(valid, &ph), valid, &ph);
+            }
+            // Built, non-empty and without a single unknown cell.
+            let complete = entry.seal & 3 >= 2 && !entry.partial();
+            // The mask needs all 64 cells valid, and then either an allocated
+            // page (same rule as S3) or, under the page-less modifier, an entry
+            // that never asked for one. A page the budget refused leaves zeros.
+            // In both cases a0 is a depth.
+            let masked = complete
+                && valid == u64::MAX
+                && (entry.page != 0 || (solo && !missed))
+                && !(mode == AUX_COVER && zero_pair(a0, a1));
+            let aux = if !masked || mode == 0 || (mode == AUX_COVER && mask == 0) {
+                [0; AUX_WORDS]
+            } else {
+                [a0.to_bits(), a1.to_bits(), mask as u32, (mask >> 32) as u32]
+            };
+            dir.set_aux(ci, aux);
+            // The all-caster minimum is kept for a whole entry that either has
+            // its page or never needed one. A page lost to the budget, a
+            // partial page, an empty or unknown entry keep no near word.
+            let near = match all_min {
+                Some(m) if complete && !missed => {
+                    let v = m[(py - pages.y0) as usize * pages.w() + (px - pages.x0) as usize];
+                    // The nearest caster cannot lie beyond the farthest one.
+                    if v <= entry.hi {
+                        near_encode(v)
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            dir.set_near(ci, near);
+        }
+    }
+    // Rebuild the 4x4 summaries this strip touches, neighbours included.
+    write_super(dir, pages, false);
+    dirty.coarse = Some(dirty.coarse.map_or(pages, |r| r.union(pages)));
+    Ok(())
+}
+
+/// Withdraws every proof of the coarse cells touched by a fine rectangle:
+/// the entry becomes `Coarse::UNKNOWN` with no page and no code, its near word
+/// and aux entry are cleared, and the slot it named is listed once in
+/// `retired`. Run on a forked private directory, then `seal_header`.
+pub fn invalidate(dir: &mut DirBuf, rect: Rect, retired: &mut Vec<u32>) -> Rect {
+    let [cw, ch] = dir.coarse_grid();
+    let p = rect.pages();
+    let p = Rect {
+        x0: p.x0.min(cw),
+        y0: p.y0.min(ch),
+        x1: p.x1.min(cw),
+        y1: p.y1.min(ch),
+    };
+    for y in p.y0..p.y1 {
+        for x in p.x0..p.x1 {
+            let ci = (y * cw + x) as usize;
+            let e = dir.get(ci);
+            if e.page != 0 {
+                retired.push(e.page - 1);
+            }
+            dir.set(ci, Coarse::UNKNOWN);
+            dir.set_near(ci, 0);
+            dir.set_aux(ci, [0; AUX_WORDS]);
+        }
+    }
+    // Every summary tile that intersects the rectangle makes no claim until a
+    // commit rebuilds it. A caster spanning several tiles clears all of them.
+    write_super(dir, p, true);
+    p
+}
+
+// ---- R7 contracts as functions: exclusive allocation -----------------------
+
+/// Bitmap, one bit per slot, of the slots the entries of one directory name.
+/// `Fault::Check` when two entries name the same slot, a page number exceeds
+/// the header capacity, or the capacity itself is out of range; `Fault::Size`
+/// for a truncated table. Page numbers are the low 24 bits of the page word.
+/// Exclusive inside ONE directory. Whether an older directory still names a
+/// slot is the retirement question, see `retirable`.
+pub fn claimed(words: &[u32]) -> Result<Vec<u64>, Fault> {
+    if words.len() < HEAD_WORDS {
+        return Err(Fault::Size);
+    }
+    let cap = words[H_PAGE_CAP];
+    let cells = (words[H_CW] as usize)
+        .checked_mul(words[H_CH] as usize)
+        .ok_or(Fault::Size)?;
+    let end = cells
+        .checked_mul(COARSE_WORDS)
+        .and_then(|n| n.checked_add(HEAD_WORDS))
+        .ok_or(Fault::Size)?;
+    if end > words.len() {
+        return Err(Fault::Size);
+    }
+    if cap >= 1 << 24 {
+        return Err(Fault::Check);
+    }
+    let n = (cap as usize + 63) / 64;
+    let mut held: Vec<u64> = Vec::new();
+    held.try_reserve_exact(n).map_err(|_| Fault::Size)?;
+    held.resize(n, 0);
+    for e in words[HEAD_WORDS..end].chunks_exact(COARSE_WORDS) {
+        let page = e[2] & PAGE_MASK;
+        if page != 0 && !claim(&mut held, cap, page - 1) {
+            return Err(Fault::Check);
+        }
+    }
+    Ok(held)
+}
+/// Takes a slot for one entry. False when the slot is already held, lies
+/// outside the capacity or outside the bitmap. The caller must treat false
+/// as a breach and must not write that slot into an entry.
+pub fn claim(held: &mut [u64], cap: u32, slot: u32) -> bool {
+    if slot >= cap {
+        return false;
+    }
+    let bit = 1u64 << (slot % 64);
+    match held.get_mut((slot / 64) as usize) {
+        Some(w) if *w & bit == 0 => {
+            *w |= bit;
+            true
+        }
+        _ => false,
+    }
+}
+/// Gives a slot back inside the bitmap, when the entry that held it is
+/// rewritten or retired. Says nothing about when the slot may be reused.
+pub fn unclaim(held: &mut [u64], slot: u32) {
+    if let Some(w) = held.get_mut((slot / 64) as usize) {
+        *w &= !(1u64 << (slot % 64));
+    }
+}
+
+// ---- R7 contracts as functions: scrubbing wrong rows -----------------------
+
+/// A row bit is justified by one thing only: the eight cells of that row were
+/// all valid and all EMPTY when the page was written. True when `rows` claims
+/// nothing beyond that.
+pub fn rows_justified(rows: u8, valid: u64, hi: &[f32; PAGE_CELLS]) -> bool {
+    rows & !empty_rows(valid, hi) == 0
+}
+/// The checked way to set a row mask: only bits that `valid` and `hi` of the
+/// page justify, only on an entry that already names its page, and under the
+/// rules of `set_rows` (row ABI, built non-empty entry, never all eight rows).
+/// Returns whether the mask was written. On false the entry keeps its mask.
+pub fn set_rows_checked(
+    dir: &mut DirBuf,
+    ci: usize,
+    rows: u8,
+    valid: u64,
+    hi: &[f32; PAGE_CELLS],
+) -> bool {
+    if ci >= dir.cells() || !rows_justified(rows, valid, hi) || dir.get(ci).page == 0 {
+        return false;
+    }
+    dir.set_rows(ci, rows)
+}
+/// Keeps only the justified bits of an entry's row mask, given the valid mask
+/// and upper bounds of its page as written. Clears, never sets. Returns the
+/// mask that remains. Zero and no write under the base ABI or out of range.
+pub fn scrub_rows(dir: &mut DirBuf, ci: usize, valid: u64, hi: &[f32; PAGE_CELLS]) -> u8 {
+    if dir.abi() != MAGIC_ROWS || ci >= dir.cells() {
+        return 0;
+    }
+    let keep = dir.rows(ci) & empty_rows(valid, hi);
+    let at = HEAD_WORDS + COARSE_WORDS * ci + 2;
+    dir.words[at] = (dir.words[at] & PAGE_MASK) | (keep as u32) << ROWS_SHIFT;
+    keep
+}
+/// Withdraws one row: a cell of it is no longer certain, so the shortcut for
+/// the whole row is void. Returns whether the bit was set. Never sets a bit.
+pub fn drop_row(dir: &mut DirBuf, ci: usize, row: u32) -> bool {
+    if dir.abi() != MAGIC_ROWS || ci >= dir.cells() || row >= 8 {
+        return false;
+    }
+    let at = HEAD_WORDS + COARSE_WORDS * ci + 2;
+    let bit = 1u32 << (ROWS_SHIFT + row);
+    let was = dir.words[at] & bit != 0;
+    dir.words[at] &= !bit;
+    was
+}
+
+// ---- R7 contracts as functions: retirement ---------------------------------
+
+/// Retires one coarse entry of a PRIVATE directory: the entry becomes
+/// `Coarse::UNKNOWN` with no page and no stamp, its row mask, near word and
+/// aux entry are cleared, and the summary tile above it makes no claim until
+/// a commit rebuilds it. Returns the slot the entry named, once. The pool is
+/// not touched and nothing here decides when the slot may be reused.
+pub fn retire_entry(dir: &mut DirBuf, ci: usize) -> Option<u32> {
+    if ci >= dir.cells() {
+        return None;
+    }
+    let page = dir.get(ci).page;
+    dir.set(ci, Coarse::UNKNOWN);
+    dir.set_near(ci, 0);
+    dir.set_aux(ci, [0; AUX_WORDS]);
+    let cw = dir.words[H_CW];
+    let (x, y) = (ci as u32 % cw, ci as u32 / cw);
+    let cell = Rect {
+        x0: x,
+        y0: y,
+        x1: x + 1,
+        y1: y + 1,
+    };
+    write_super(dir, cell, true);
+    if page != 0 {
+        Some(page - 1)
+    } else {
+        None
+    }
+}
+/// Whether any entry of a directory names the slot. The state of the entry is
+/// not consulted: a named slot counts even on an entry that claims nothing.
+pub fn names_slot(words: &[u32], slot: u32) -> bool {
+    if words.len() < HEAD_WORDS || slot >= PAGE_MASK {
+        return false;
+    }
+    let cells = (words[H_CW] as usize).saturating_mul(words[H_CH] as usize);
+    let end = HEAD_WORDS
+        .saturating_add(cells.saturating_mul(COARSE_WORDS))
+        .min(words.len());
+    words[HEAD_WORDS..end]
+        .chunks_exact(COARSE_WORDS)
+        .any(|e| e[2] & PAGE_MASK == slot + 1)
+}
+/// Half of the retirement rule: true when none of the listed directories
+/// names the slot any more. The caller lists every directory that is live,
+/// kept as previous, or still referenced by a frame in flight. The other
+/// half, that the last GPU use of the last directory naming the slot has
+/// completed, is the owner's completion watermark. Both must hold before a
+/// slot returns to the free list or its stamp is cleared.
+pub fn retirable(slot: u32, in_flight: &[&[u32]]) -> bool {
+    !in_flight.iter().any(|w| names_slot(w, slot))
+}
+
+/// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+/// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+/// checked before the comparisons, so the result does not rely on how NaN or
+/// infinity compare.
+#[inline(always)]
+pub fn classify(range: [f32; 2], z: f32) -> i32 {
+    let [hi, lo] = range;
+    let known = (hi == EMPTY[0] || depth(hi)) && (lo == EMPTY[1] || depth(lo)) && lo <= hi;
+    if !(z.abs() < DEPTH_MAX) || !known || zero_pair(hi, lo) {
+        return 0;
+    }
+    if hi < z + LIT_MARGIN {
+        1
+    } else if lo > z + DARK_NEAR && hi < z + DARK_FAR {
+        2
+    } else {
+        0
+    }
+}
+
+fn total_max(a: f32, b: f32) -> f32 {
+    if a.total_cmp(&b) == std::cmp::Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+fn total_min(a: f32, b: f32) -> f32 {
+    if b.total_cmp(&a) == std::cmp::Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+
+/// [ceil(cw / 4), ceil(ch / 4)] summary tiles for a coarse grid.
+pub fn super_grid(cw: u32, ch: u32) -> [u32; 2] {
+    let up = (1 << SUPER_SHIFT) - 1;
+    [(cw + up) >> SUPER_SHIFT, (ch + up) >> SUPER_SHIFT]
+}
+
+/// Canonical J07-R2-01 summary of one 4x4 block of coarse cells, taken from
+/// the header and the coarse table alone, the same for day and dusk.
+///   [0] maximum coarse hi over built cells (state >= 2); +inf bits when one of
+///       them is a partial page; 0 when there is none
+///   [1] minimum coarse lo over cover cells (state == 3); 0 when there is none
+///   [2] state map, two bits per cell, sub = ((cy & 3) << 2) | (cx & 3)
+///   [3] maximum coarse hi over cover cells; 0 when there is none
+/// Maximum and minimum follow IEEE totalOrder, so two independent builders
+/// agree bit for bit, and every word is the unchanged bit pattern of a stored
+/// coarse value. A tile whose state map is zero is all zero: no claim.
+pub fn super_reduce(words: &[u32], mx: u32, my: u32) -> [u32; SUPER_WORDS] {
+    let (cw, ch) = (words[H_CW], words[H_CH]);
+    let mut map = 0u32;
+    let mut partial = false;
+    let mut top: Option<f32> = None;
+    let mut floor: Option<f32> = None;
+    let mut roof: Option<f32> = None;
+    for sub in 0..16u32 {
+        let cx = (mx << SUPER_SHIFT) + (sub & 3);
+        let cy = (my << SUPER_SHIFT) + (sub >> 2);
+        if cx >= cw || cy >= ch {
+            continue;
+        }
+        let at = HEAD_WORDS + COARSE_WORDS * (cy as usize * cw as usize + cx as usize);
+        let Some(e) = words.get(at..at + COARSE_WORDS) else {
+            continue;
+        };
+        let state = e[3] & 3;
+        map |= state << (2 * sub);
+        if state < 2 {
+            continue;
+        }
+        if state == 2 && e[0] == INF_BITS && e[1] == NEG_INF_BITS {
+            partial = true;
+            continue;
+        }
+        let (hi, lo) = (fl(e[0]), fl(e[1]));
+        top = Some(top.map_or(hi, |t| total_max(t, hi)));
+        if state == 3 {
+            floor = Some(floor.map_or(lo, |t| total_min(t, lo)));
+            roof = Some(roof.map_or(hi, |t| total_max(t, hi)));
+        }
+    }
+    if map == 0 {
+        return [0; SUPER_WORDS];
+    }
+    let s0 = if partial {
+        INF_BITS
+    } else {
+        top.map_or(0, |t| t.to_bits())
+    };
+    [
+        s0,
+        floor.map_or(0, |t| t.to_bits()),
+        map,
+        roof.map_or(0, |t| t.to_bits()),
+    ]
+}
+
+/// Rewrites every summary tile that intersects a coarse rectangle: zero when
+/// `clear`, otherwise the canonical reduction of the table as it stands,
+/// neighbours of the rectangle inside those tiles included.
+fn write_super(dir: &mut DirBuf, coarse: Rect, clear: bool) {
+    let base = dir.words[H_SUPER_BASE] as usize;
+    if base == 0 {
+        return;
+    }
+    let [mw, mh] = super_grid(dir.words[H_CW], dir.words[H_CH]);
+    let up = (1 << SUPER_SHIFT) - 1;
+    let x1 = ((coarse.x1 + up) >> SUPER_SHIFT).min(mw);
+    let y1 = ((coarse.y1 + up) >> SUPER_SHIFT).min(mh);
+    for my in (coarse.y0 >> SUPER_SHIFT)..y1 {
+        for mx in (coarse.x0 >> SUPER_SHIFT)..x1 {
+            let tile = if clear {
+                [0; SUPER_WORDS]
+            } else {
+                super_reduce(&dir.words, mx, my)
+            };
+            let at = base + SUPER_WORDS * (my as usize * mw as usize + mx as usize);
+            if let Some(dst) = dir.words.get_mut(at..at + SUPER_WORDS) {
+                dst.copy_from_slice(&tile);
+            }
+        }
+    }
+}
+/// Recomputes the summary tiles that intersect a rectangle of coarse cells.
+/// A no-op without the column. Call after any direct change to coarse entries.
+pub fn refresh_super(dir: &mut DirBuf, coarse: Rect) {
+    write_super(dir, coarse, false);
+}
+
+/// J07-R2-01 column. Every `Some` equals what the coarse entry of this very
+/// cell would answer: 0 for an unknown entry, 1 for an empty one or a bound
+/// below the ray, 2 only for a cover entry. `None`: read the coarse entry.
+fn super_verdict(dir: &[u32], cx: u32, cy: u32, z: f32) -> Option<i32> {
+    let base = dir[H_SUPER_BASE] as usize;
+    if base == 0 || base < dir[H_DIR_WORDS] as usize {
+        return None;
+    }
+    let [mw, _] = super_grid(dir[H_CW], dir[H_CH]);
+    let mi = (cy >> SUPER_SHIFT) as usize * mw as usize + (cx >> SUPER_SHIFT) as usize;
+    let at = base + SUPER_WORDS * mi;
+    let t = dir.get(at..at + SUPER_WORDS)?;
+    if t[2] == 0 {
+        return None;
+    }
+    let sub = ((cy & 3) << 2) | (cx & 3);
+    let st = (t[2] >> (2 * sub)) & 3;
+    if st == 0 {
+        return Some(0);
+    }
+    if st == 1 {
+        return Some(1);
+    }
+    let (s0, s1, s3) = (fl(t[0]), fl(t[1]), fl(t[3]));
+    if depth(s0) && s0 < z + LIT_MARGIN {
+        return Some(1);
+    }
+    let cover = st == 3
+        && dir[H_FLAGS] & FLAG_LOWER != 0
+        && depth(s1)
+        && depth(s3)
+        && s1 <= s3
+        && !zero_pair(s3, s1);
+    (cover && s1 > z + DARK_NEAR && s3 < z + DARK_FAR).then_some(2)
+}
+
+/// J07-01 column. `Some(1)` and `Some(2)` equal what the fine cell would say.
+/// `Some(0)` proves the fine cell cannot certify. `None`: read the page.
+fn aux_verdict(dir: &[u32], ci: u32, k: usize, z: f32) -> Option<i32> {
+    // The low two bits select the mask kind, bit 2 only permits page-less entries.
+    let (base, mode) = (dir[H_AUX_BASE] as usize, dir[H_AUX_MODE] & 3);
+    if base == 0 || base < dir[H_DIR_WORDS] as usize {
+        return None;
+    }
+    let at = base + AUX_WORDS * ci as usize;
+    let a = dir.get(at..at + AUX_WORDS)?;
+    // A zero entry makes no claim at all.
+    if a.iter().all(|x| *x == 0) {
+        return None;
+    }
+    let bit = (a[2] as u64 | (a[3] as u64) << 32) >> k & 1 != 0;
+    let (a0, a1) = (fl(a[0]), fl(a[1]));
+    if mode == AUX_EMPTY {
+        if bit {
+            return Some(1);
+        }
+        let never = a0 >= z + LIT_MARGIN && (a1 <= z + DARK_NEAR || a0 >= z + DARK_FAR);
+        return never.then_some(0);
+    }
+    let cover = mode == AUX_COVER
+        && dir[H_FLAGS] & FLAG_LOWER != 0
+        && bit
+        && depth(a0)
+        && depth(a1)
+        && a0 <= a1
+        && !zero_pair(a1, a0);
+    (cover && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
+}
+
+/// CPU reference of the shader lookup, in f32. `frame` is what the host gives:
+/// [snapshot, epoch, DIR words really bound, POOL words really bound]. Nothing
+/// read from the table is trusted for a length. `o` already includes the
+/// 0.12 m lift. -1 outside, 0 ambiguous, 1 lit, 2 dark.
+pub fn query(dir: &[u32], pool: &[u32], frame: [u32; 4], o: V, ray: V) -> i32 {
+    query_abi(dir, pool, frame, MAGIC, o, ray)
+}
+
+/// R6: the same reference lookup for an explicit ABI. `abi` is what the host
+/// put into the control block, `MAGIC` or `MAGIC_ROWS`. A table whose magic is
+/// not exactly `abi` is outside (-1), so an old table is refused after an ABI
+/// switch and a row-mask table is refused by a base reader.
+pub fn query_abi(dir: &[u32], pool: &[u32], frame: [u32; 4], abi: u32, o: V, ray: V) -> i32 {
+    if abi != MAGIC && abi != MAGIC_ROWS {
+        return -1;
+    }
+    let [snapshot, epoch, dir_words, pool_words] = frame;
+    let Some(dir) = dir.get(..dir_words as usize) else {
+        return -1;
+    };
+    let Some(pool) = pool.get(..pool_words as usize) else {
+        return -1;
+    };
+    if dir.len() < HEAD_WORDS
+        || snapshot == 0
+        || epoch == 0
+        || dir[H_SNAPSHOT] != snapshot
+        || dir[H_EPOCH] != epoch
+    {
+        return -1;
+    }
+    if dir[H_MAGIC] != abi
+        || dir[H_BASE] != (HEAD_WORDS as f32).to_bits()
+        || dir[H_PAGE_WORDS] != PAGE_WORDS as u32
+        || !flags_legal(dir[H_FLAGS])
+    {
+        return -1;
+    }
+    let (cw, ch) = (dir[H_CW], dir[H_CH]);
+    if cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX {
+        return -1;
+    }
+    let table = HEAD_WORDS as u32 + COARSE_WORDS as u32 * cw * ch;
+    if dir[H_DIR_WORDS] != table
+        || table > dir_words
+        || dir[H_PAGE_CAP] > pool_words / PAGE_WORDS as u32
+    {
+        return -1;
+    }
+    if (0..3).any(|i| ray[i].to_bits() != dir[H_SUN + i])
+        || !sun_ok(ray)
+        || !o.iter().all(|x| x.abs() < DOMAIN)
+    {
+        return -1;
+    }
+    if !dir[..16].iter().all(|x| fl(*x).is_finite())
+        || !(fl(dir[H_DX]) > 0.0 && fl(dir[H_DY]) > 0.0)
+    {
+        return -1;
+    }
+    let u = [fl(dir[H_U]), fl(dir[H_U + 1]), fl(dir[H_U + 2])];
+    let v = [fl(dir[H_V]), fl(dir[H_V + 1]), fl(dir[H_V + 2])];
+    let cx = (dot32(o, u) - fl(dir[H_U + 3])) / fl(dir[H_DX]);
+    let cy = (dot32(o, v) - fl(dir[H_V + 3])) / fl(dir[H_DY]);
+    if !(cx >= 0.0 && cy >= 0.0 && cx < fl(dir[H_W]) && cy < fl(dir[H_H])) {
+        return -1;
+    }
+    let z = dot32(o, ray);
+    if !(z.abs() < DEPTH_MAX) {
+        return -1;
+    }
+    let (fx, fy) = (cx as u32, cy as u32);
+    let ci = (fy >> PAGE_SHIFT) * cw + (fx >> PAGE_SHIFT);
+    // Optional 4x4 summary. Each of its answers equals the coarse answer below.
+    if let Some(c) = super_verdict(dir, fx >> PAGE_SHIFT, fy >> PAGE_SHIFT, z) {
+        return c;
+    }
+    let at = HEAD_WORDS + COARSE_WORDS * ci as usize;
+    let Some(e) = dir.get(at..at + COARSE_WORDS) else {
+        return -1;
+    };
+    let state = e[3] & 3;
+    if state == 0 {
+        return 0;
+    }
+    let empty = EMPTY[0].to_bits();
+    if state == 1 {
+        return (e[0] == empty && e[1] == empty && e[2] == 0 && e[3] == 1) as i32;
+    }
+    let lower = dir[H_FLAGS] & FLAG_LOWER != 0;
+    let partial = state == 2 && e[0] == INF_BITS && e[1] == NEG_INF_BITS;
+    if !partial {
+        // A built, non-empty coarse entry carries a real depth, never EMPTY.
+        let (hi, lo) = (fl(e[0]), fl(e[1]));
+        let cover = state == 3 && lower;
+        if !depth(hi) || (cover && !depth(lo)) {
+            return 0;
+        }
+        let c = classify([hi, if cover { lo } else { EMPTY[1] }], z);
+        if c != 0 {
+            return c;
+        }
+    }
+    // R6 row mask. Base ABI: the high byte of the page word must be zero, a
+    // set bit is a malformed entry and falls back. Row ABI: a row known to be
+    // empty is lit without its page, exactly what any cell of that row would
+    // answer. A zero bit claims nothing: the row needs its page, and without
+    // a page it is ambiguous. A missing page is never an empty row.
+    let rows = e[2] >> ROWS_SHIFT;
+    if abi == MAGIC {
+        if rows != 0 {
+            return 0;
+        }
+    } else if rows == 0xff {
+        // All eight rows would be an empty entry, never a mask: malformed.
+        return 0;
+    } else if (rows >> (fy & 7)) & 1 == 1 {
+        return 1;
+    }
+    let k = ((fy & 7) * 8 + (fx & 7)) as usize;
+    if let Some(c) = aux_verdict(dir, ci, k, z) {
+        return c;
+    }
+    // A page fault is ambiguous, never empty. The page number is the low 24
+    // bits only: offset, capacity, stamp and owner are all checked below.
+    let (page, code) = (e[2] & PAGE_MASK, e[3] >> 2);
+    if page == 0 || page > dir[H_PAGE_CAP] || code == 0 {
+        return 0;
+    }
+    let base = (page - 1) as usize * PAGE_WORDS;
+    let Some(p) = pool.get(base..base + PAGE_WORDS) else {
+        return 0;
+    };
+    let valid = (p[2] as u64 | (p[3] as u64) << 32) >> k & 1;
+    if p[0] != code || p[1] != ci || valid == 0 {
+        return 0;
+    }
+    let (hi, lo) = (p[PAGE_HEAD_WORDS + 2 * k], p[PAGE_HEAD_WORDS + 2 * k + 1]);
+    // N07-R3-03: the stored lower bound goes to `classify` unchanged. -inf is a
+    // failed bound and falls back, it is never read as "no cover". Without a
+    // lower plane the word is not read at all.
+    let lo = if lower { fl(lo) } else { EMPTY[1] };
+    classify([fl(hi), lo], z)
+}
+
+pub struct Budget {
+    pub grid: [u32; 2],
+    pub page_cap: u32,
+    /// Fine rows rasterised at once by each worker.
+    pub strip_rows: u32,
+    pub threads: u32,
+    /// Pages copied through a staging area. 0 when written straight to shared memory.
+    pub staging_pages: u32,
+    /// Directory generations alive at once. 2 while a light or scene switch is in flight.
+    pub generations: u32,
+}
+/// Header and coarse table only.
+pub fn dir_bytes(grid: [u32; 2]) -> u64 {
+    4 * (HEAD_WORDS as u64
+        + COARSE_WORDS as u64 * (grid[0] >> PAGE_SHIFT) as u64 * (grid[1] >> PAGE_SHIFT) as u64)
+}
+/// Bytes the optional columns add to every directory generation.
+pub fn column_bytes(grid: [u32; 2], columns: u32) -> u64 {
+    4 * column_words(grid[0] >> PAGE_SHIFT, grid[1] >> PAGE_SHIFT, columns) as u64
+}
+/// Host-side length gate shared by P2, S6 and M2. `words` is the private CPU
+/// mirror of the directory with all its columns, `frame` what will be handed
+/// to the shader: [snapshot, epoch, DIR words bound, POOL words bound].
+/// Logical capacity and bound length are separate things: a buffer may be
+/// longer than the table, a pool of zero pages is legal with any placeholder,
+/// and nothing is taken modulo the page size.
+pub fn frame_fits(words: &[u32], frame: [u32; 4]) -> bool {
+    // R7: the bare entry accepts the base ABI only. A row-mask table fits
+    // nothing here and needs `frame_fits_abi(.., MAGIC_ROWS)`.
+    frame_fits_abi(words, frame, MAGIC)
+}
+/// R7: the same length gate for an explicit ABI. `abi` comes from the caller's
+/// configuration. A directory whose header does not carry exactly `abi`, or
+/// an unknown `abi`, fits nothing.
+pub fn frame_fits_abi(words: &[u32], frame: [u32; 4], abi: u32) -> bool {
+    let [snapshot, epoch, dir_words, pool_words] = frame;
+    abi_known(abi)
+        && words.len() >= HEAD_WORDS
+        && words[H_MAGIC] == abi
+        && snapshot != 0
+        && epoch != 0
+        && words[H_SNAPSHOT] == snapshot
+        && words[H_EPOCH] == epoch
+        && words.len() <= dir_words as usize
+        && words[H_PAGE_CAP] <= pool_words / PAGE_WORDS as u32
+}
+/// Upper bound of the bytes this design holds at once for one light profile,
+/// without columns. Add `generations * column_bytes` when columns are on.
+pub fn peak_bytes(b: &Budget) -> u64 {
+    b.generations as u64 * dir_bytes(b.grid)
+        + b.page_cap as u64 * PAGE_BYTES as u64
+        + b.threads as u64 * b.strip_rows as u64 * b.grid[0] as u64 * 8
+        + b.staging_pages as u64 * PAGE_BYTES as u64
+}
+
+// R3 to R7: written by hand, never formatted, compiled or run. Only the R1
+// file ever ran tests (its own nine). Treat everything below as unverified.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Sun straight up: u = X, v = Z, depth = Y. Exact arithmetic for every probe.
+    const S: V = [0.0, 1.0, 0.0];
+    const T: Ticket = Ticket {
+        snapshot: 7,
+        epoch: 1,
+    };
+    fn view(grid: [u32; 2]) -> View {
+        View::from_parts(
+            S,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            grid,
+            1.0,
+            1.0,
+        )
+        .unwrap()
+    }
+    fn at(x: u32, y: u32, z: f32) -> V {
+        [x as f32 + 0.5, z, y as f32 + 0.5]
+    }
+    fn frame(dir: &DirBuf, pool: &PoolBuf) -> [u32; 4] {
+        let t = dir.ticket();
+        [
+            t.snapshot,
+            t.epoch,
+            dir.words.len() as u32,
+            pool.words.len() as u32,
+        ]
+    }
+    fn ask(dir: &DirBuf, pool: &PoolBuf, o: V) -> i32 {
+        query(&dir.words, &pool.words, frame(dir, pool), o, S)
+    }
+    fn dense(h: f32, l: f32, z: f32) -> i32 {
+        classify([h, l], z)
+    }
+    const ZS: [f32; 9] = [-2000.0, -990.0, -3.0, 0.0, 4.4, 7.0, 9.52, 20.0, 5000.0];
+
+    fn build_with(
+        grid: [u32; 2],
+        cap: u32,
+        columns: u32,
+        hi: &[f32],
+        lo: &[f32],
+        min: Option<&[f32]>,
+    ) -> (DirBuf, PoolBuf, Dirty) {
+        let v = view(grid);
+        let mut dir = DirBuf::with_columns(&v, T, cap, FLAG_LOWER | FLAG_UPPER, columns).unwrap();
+        let mut pool = PoolBuf::new(cap).unwrap();
+        let mut dirty = Dirty::default();
+        commit_strip_with_min(
+            T,
+            v.whole(),
+            hi,
+            lo,
+            min,
+            &mut dir,
+            &mut pool,
+            &Policy::default(),
+            &mut dirty,
+        )
+        .unwrap();
+        dir.seal_header();
+        (dir, pool, dirty)
+    }
+    fn build(grid: [u32; 2], cap: u32, hi: &[f32], lo: &[f32]) -> (DirBuf, PoolBuf, Dirty) {
+        build_with(grid, cap, 0, hi, lo, None)
+    }
+    /// Every answer is either the dense SS07 answer or AMBIG. With a page and a
+    /// valid cell it is exactly the dense answer.
+    fn sound(grid: [u32; 2], dir: &DirBuf, pool: &PoolBuf, hi: &[f32], lo: &[f32]) -> [u32; 3] {
+        let mut stats = [0u32; 3];
+        for y in 0..grid[1] {
+            for x in 0..grid[0] {
+                let i = (y * grid[0] + x) as usize;
+                let e = dir.get(((y >> 3) * (grid[0] >> 3) + (x >> 3)) as usize);
+                for z in ZS {
+                    let want = dense(hi[i], lo[i], z);
+                    let got = ask(dir, pool, at(x, y, z));
+                    assert!(
+                        got == want || got == 0,
+                        "cell {x},{y} z {z} got {got} want {want}"
+                    );
+                    if e.page != 0 {
+                        assert_eq!(got, want, "paged cell {x},{y} z {z}");
+                    }
+                    stats[0] += 1;
+                    stats[1] += (got != 0) as u32;
+                    stats[2] += (want != 0) as u32;
+                }
+            }
+        }
+        stats
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<Coarse>(), 16);
+        assert_eq!(PAGE_BYTES, 528);
+        assert_eq!(HEAD_WORDS * 4, 128);
+        assert_eq!((DIR_SLOT, POOL_SLOT, CONTROL_SLOT), (8, 9, 10));
+        assert_eq!(dir_bytes([2048, 2048]), 1_048_704);
+        assert_eq!(column_bytes([2048, 2048], 0), 0);
+        assert_eq!(column_bytes([2048, 2048], COL_NEAR), 262_144);
+        assert_eq!(
+            column_bytes([2048, 2048], COL_NEAR | COL_AUX_EMPTY),
+            262_144 + 1_048_576
+        );
+        assert_eq!(column_bytes([3072, 1024], COL_NEAR), 196_608);
+        let b = Budget {
+            grid: [2048, 2048],
+            page_cap: 16384,
+            strip_rows: 64,
+            threads: 4,
+            staging_pages: 0,
+            generations: 2,
+        };
+        assert_eq!(peak_bytes(&b), 14_942_464);
+        assert_eq!(PoolBuf::page_bytes(3), 1584..2112);
+    }
+
+    #[test]
+    fn classify_guards() {
+        assert_eq!(classify([10.0, 5.0], 20.0), 1);
+        assert_eq!(classify([10.0, 5.0], 0.0), 2);
+        assert_eq!(classify([10.0, 5.0], 7.0), 0);
+        assert_eq!(classify(EMPTY, -2000.0), 1);
+        // Reversed pair, infinities, NaN and a depth outside the domain never certify.
+        assert_eq!(classify([0.0, 100.0], 0.0), 0);
+        assert_eq!(classify([f32::NEG_INFINITY, f32::NEG_INFINITY], 0.0), 0);
+        assert_eq!(classify([10.0, f32::NEG_INFINITY], 20.0), 0);
+        assert_eq!(classify(UNKNOWN, 0.0), 0);
+        assert_eq!(classify([f32::NAN, 5.0], 0.0), 0);
+        assert_eq!(classify([10.0, 5.0], f32::INFINITY), 0);
+        assert_eq!(classify([10.0, 5.0], f32::NAN), 0);
+        assert_eq!(classify([10.0, 5.0], 70000.0), 0);
+        assert_eq!(classify([-80000.0, EMPTY[1]], 0.0), 0);
+    }
+
+    #[test]
+    fn zero_is_never_a_proof() {
+        let v = view([16, 16]);
+        let dir = DirBuf::new(&v, 7, 1, 4, 3).unwrap();
+        let pool = PoolBuf::new(4).unwrap();
+        for z in ZS {
+            assert_eq!(ask(&dir, &pool, at(3, 3, z)), 0);
+        }
+        // A zero buffer, a zero ticket and a short host length are outside.
+        let zero = vec![0u32; dir.words.len()];
+        assert_eq!(
+            query(&zero, &pool.words, frame(&dir, &pool), at(1, 1, 0.0), S),
+            -1
+        );
+        let f = frame(&dir, &pool);
+        assert_eq!(
+            query(
+                &dir.words,
+                &pool.words,
+                [0, f[1], f[2], f[3]],
+                at(1, 1, 0.0),
+                S
+            ),
+            -1
+        );
+        assert_eq!(
+            query(
+                &dir.words,
+                &pool.words,
+                [f[0], 0, f[2], f[3]],
+                at(1, 1, 0.0),
+                S
+            ),
+            -1
+        );
+        assert_eq!(
+            query(
+                &dir.words,
+                &pool.words,
+                [f[0], f[1] + 1, f[2], f[3]],
+                at(1, 1, 0.0),
+                S
+            ),
+            -1
+        );
+        assert_eq!(
+            query(
+                &dir.words,
+                &pool.words,
+                [f[0], f[1], f[2] - 1, f[3]],
+                at(1, 1, 0.0),
+                S
+            ),
+            -1
+        );
+        assert_eq!(
+            query(
+                &dir.words,
+                &pool.words,
+                [f[0], f[1], f[2], f[3] - 1],
+                at(1, 1, 0.0),
+                S
+            ),
+            -1
+        );
+        // A longer host buffer (alignment tail) is fine.
+        let mut long = dir.words.clone();
+        long.extend_from_slice(&[0; 5]);
+        assert_eq!(
+            query(
+                &long,
+                &pool.words,
+                [f[0], f[1], f[2] + 5, f[3]],
+                at(1, 1, 0.0),
+                S
+            ),
+            0
+        );
+        // An entry that names a zero page with a valid-looking seal still fails.
+        let mut d = DirBuf {
+            words: dir.words.clone(),
+        };
+        d.set(
+            0,
+            Coarse {
+                hi: 50.0,
+                lo: f32::NEG_INFINITY,
+                page: 1,
+                seal: State::Upper as u32 | 9 << 2,
+            },
+        );
+        assert_eq!(ask(&d, &pool, at(3, 3, 0.0)), 0);
+        // Outside the table, wrong sun, bad origin.
+        assert_eq!(ask(&dir, &pool, [-0.5, 0.0, 1.0]), -1);
+        assert_eq!(ask(&dir, &pool, [16.0, 0.0, 1.0]), -1);
+        assert_eq!(
+            query(&dir.words, &pool.words, f, at(1, 1, 0.0), [0.0, 0.0, 1.0]),
+            -1
+        );
+        assert_eq!(ask(&dir, &pool, [f32::NAN, 0.0, 1.0]), -1);
+        assert_eq!(ask(&dir, &pool, [1.0, 40000.0, 1.0]), -1);
+        // Zero tickets and illegal flags are refused at construction.
+        assert_eq!(DirBuf::new(&v, 0, 1, 4, 3).err(), Some(Fault::Snapshot));
+        assert_eq!(DirBuf::new(&v, 7, 0, 4, 3).err(), Some(Fault::Snapshot));
+        assert_eq!(DirBuf::new(&v, 7, 1, 4, 1).err(), Some(Fault::Check));
+        assert_eq!(DirBuf::new(&v, 7, 1, 4, 7).err(), Some(Fault::Check));
+        assert_eq!(
+            DirBuf::with_columns(&v, T, 4, 2, COL_AUX_COVER).err(),
+            Some(Fault::Check)
+        );
+        assert_eq!(
+            DirBuf::with_columns(&v, T, 4, 3, COL_AUX_COVER | COL_AUX_EMPTY).err(),
+            Some(Fault::Check)
+        );
+        assert_eq!(dir.fork(0, 2).err(), Some(Fault::Snapshot));
+        assert_eq!(near_decode(0), None);
+        assert_eq!(near_encode(f32::NEG_INFINITY), 0);
+        assert_eq!(near_encode(f32::INFINITY), 0);
+        assert_eq!(near_encode(f32::NAN), 0);
+        assert_eq!(near_decode(near_encode(-12.5)), Some(-12.5));
+        assert_eq!(near_decode(near_encode(0.0)), Some(0.0));
+    }
+
+    fn scene() -> (Vec<f32>, Vec<f32>) {
+        // 16 x 16 fine cells, four pages.
+        let mut hi = vec![EMPTY[0]; 256];
+        let mut lo = vec![EMPTY[1]; 256];
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = y * 16 + x;
+                if x >= 8 && y < 8 {
+                    hi[i] = 10.0; // uniform cover
+                    lo[i] = 5.0;
+                } else if x < 8 && y >= 8 && x >= 4 {
+                    hi[i] = 10.0; // half a page covered
+                    lo[i] = 5.0;
+                } else if x >= 8 && y >= 8 {
+                    hi[i] = 3.0 + x as f32; // varied roofs, cover only on the left
+                    lo[i] = if x < 12 { 2.0 } else { EMPTY[1] };
+                }
+            }
+        }
+        (hi, lo)
+    }
+
+    #[test]
+    fn three_states_and_pages() {
+        let (hi, lo) = scene();
+        let (dir, pool, dirty) = build([16, 16], 8, &hi, &lo);
+        assert_eq!(dir.get(0).state(), State::Empty);
+        assert_eq!(
+            dir.get(1),
+            Coarse {
+                hi: 10.0,
+                lo: 5.0,
+                page: 0,
+                seal: State::Cover as u32
+            }
+        );
+        assert_eq!(dir.get(2).state(), State::Upper);
+        assert_eq!(dir.get(2).lo.to_bits(), NEG_INF_BITS);
+        assert!(dir.get(2).page != 0 && dir.get(2).code() != 0);
+        assert_eq!(dir.get(3).state(), State::Upper);
+        assert_eq!((dirty.pages.len(), dirty.dropped), (2, 0));
+        let q = |x, y, z| ask(&dir, &pool, at(x, y, z));
+        assert_eq!(q(1, 1, -50000.0), -1);
+        assert_eq!(q(1, 1, -2000.0), 1);
+        assert_eq!(q(9, 1, 20.0), 1);
+        assert_eq!(q(9, 1, 0.0), 2);
+        assert_eq!(q(9, 1, 7.0), 0);
+        assert_eq!(q(1, 9, 0.0), 1);
+        assert_eq!(q(5, 9, 0.0), 2);
+        assert_eq!(q(5, 9, 9.52), 1);
+        assert_eq!(q(5, 9, 9.5), 0);
+        assert_eq!(q(13, 9, 0.0), 0);
+        assert_eq!(q(9, 9, 0.0), 2);
+        assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+        let s = sound([16, 16], &dir, &pool, &hi, &lo);
+        assert_eq!(s[1], s[2]);
+        // Budget: a dropped page is ambiguous, never empty.
+        let (dir, pool, dirty) = build([16, 16], 1, &hi, &lo);
+        assert_eq!((dirty.pages.len(), dirty.dropped), (1, 1));
+        let s = sound([16, 16], &dir, &pool, &hi, &lo);
+        assert!(s[1] < s[2]);
+        let (dir, pool, _) = build([16, 16], 0, &hi, &lo);
+        sound([16, 16], &dir, &pool, &hi, &lo);
+        assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+    }
+
+    #[test]
+    fn bad_planes_are_unknown() {
+        let (mut hi, mut lo) = scene();
+        hi[0] = f32::NAN;
+        hi[9 * 16 + 5] = f32::INFINITY;
+        lo[16 + 9] = 11.0; // lower above upper
+        lo[16 + 12] = f32::NEG_INFINITY; // a failed lower bound is not "no proof"
+        hi[2] = -80000.0; // below the depth domain and not EMPTY
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        assert!(dir.get(0).partial());
+        let q = |x, y, z| ask(&dir, &pool, at(x, y, z));
+        assert_eq!(q(0, 0, 0.0), 0);
+        assert_eq!(q(2, 0, 0.0), 0);
+        assert_eq!(q(1, 0, 0.0), 1);
+        assert_eq!(q(5, 9, 0.0), 0);
+        assert_eq!(q(9, 1, 0.0), 0);
+        assert_eq!(q(12, 1, 20.0), 0);
+        assert_eq!(q(10, 1, 0.0), 2);
+        assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+        // Without a page the same coarse cell is wholly unknown.
+        let (dir, pool, _) = build([16, 16], 0, &hi, &lo);
+        assert_eq!(dir.get(0), Coarse::UNKNOWN);
+        assert_eq!(ask(&dir, &pool, at(1, 0, 0.0)), 0);
+    }
+
+    #[test]
+    fn page_fault_code_owner_valid() {
+        let (hi, lo) = scene();
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        let e = dir.get(2);
+        let base = (e.page as usize - 1) * PAGE_WORDS;
+        let probe = |d: &DirBuf, p: &PoolBuf| ask(d, p, at(5, 9, 0.0));
+        assert_eq!(probe(&dir, &pool), 2);
+        for word in [0usize, 1] {
+            let mut p = PoolBuf {
+                words: pool.words.clone(),
+                free: vec![],
+                next_code: 99,
+            };
+            p.words[base + word] ^= 1;
+            assert_eq!(probe(&dir, &p), 0);
+        }
+        let mut p = PoolBuf {
+            words: pool.words.clone(),
+            free: vec![],
+            next_code: 99,
+        };
+        p.words[base + 2] &= !(1 << 13); // cell (5, 1) of the page, k = 13
+        assert_eq!(probe(&dir, &p), 0);
+        let mut d = DirBuf {
+            words: dir.words.clone(),
+        };
+        d.words[H_PAGE_CAP] = e.page - 1;
+        assert_eq!(probe(&d, &pool), 0);
+    }
+
+    #[test]
+    fn validate_rejects() {
+        let (hi, lo) = scene();
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        let n = pool.words.len();
+        let check = |edit: &dyn Fn(&mut DirBuf)| {
+            let mut d = DirBuf {
+                words: dir.words.clone(),
+            };
+            edit(&mut d);
+            d.seal_header();
+            DirBuf::validate(&d.words, n, S, T)
+        };
+        assert_eq!(check(&|_| {}), Ok(()));
+        let other = Ticket {
+            snapshot: 7,
+            epoch: 2,
+        };
+        assert_eq!(
+            DirBuf::validate(&dir.words, n, S, other),
+            Err(Fault::Snapshot)
+        );
+        assert_eq!(
+            DirBuf::validate(
+                &dir.words,
+                n,
+                S,
+                Ticket {
+                    snapshot: 0,
+                    epoch: 1
+                }
+            ),
+            Err(Fault::Snapshot)
+        );
+        assert_eq!(
+            DirBuf::validate(&dir.words, n, [1.0, 0.0, 0.0], T),
+            Err(Fault::Sun)
+        );
+        assert_eq!(DirBuf::validate(&dir.words, 10, S, T), Err(Fault::Pool));
+        assert_eq!(
+            DirBuf::validate(&dir.words[..40], n, S, T),
+            Err(Fault::Size)
+        );
+        let mut raw = dir.words.clone();
+        raw[H_EPOCH] += 1;
+        assert_eq!(DirBuf::validate(&raw, n, S, T), Err(Fault::Check));
+        // N07-07: malformed coarse entries.
+        let up = State::Upper as u32;
+        let cover = State::Cover as u32;
+        let bad = [
+            Coarse {
+                hi: f32::NEG_INFINITY,
+                lo: f32::NEG_INFINITY,
+                page: 0,
+                seal: up,
+            },
+            Coarse {
+                hi: 10.0,
+                lo: f32::NEG_INFINITY,
+                page: 0,
+                seal: cover,
+            },
+            Coarse {
+                hi: f32::INFINITY,
+                lo: f32::INFINITY,
+                page: 0,
+                seal: cover,
+            },
+            Coarse {
+                hi: 5.0,
+                lo: 10.0,
+                page: 0,
+                seal: cover,
+            },
+            Coarse {
+                hi: EMPTY[0],
+                lo: f32::NEG_INFINITY,
+                page: 0,
+                seal: up,
+            },
+            Coarse {
+                hi: f32::INFINITY,
+                lo: f32::NEG_INFINITY,
+                page: 0,
+                seal: up,
+            },
+            Coarse {
+                hi: 10.0,
+                lo: f32::NEG_INFINITY,
+                page: 3,
+                seal: up,
+            },
+            Coarse {
+                hi: 10.0,
+                lo: f32::NEG_INFINITY,
+                page: 0,
+                seal: up | 5 << 2,
+            },
+            Coarse {
+                hi: f32::INFINITY,
+                lo: f32::NEG_INFINITY,
+                page: 4,
+                seal: 0,
+            },
+            Coarse {
+                hi: 10.0,
+                lo: f32::NEG_INFINITY,
+                page: dir.get(2).page,
+                seal: up | 5 << 2,
+            },
+        ];
+        for c in bad {
+            assert_eq!(check(&|d| d.set(1, c)), Err(Fault::Check), "{c:?}");
+        }
+        assert_eq!(check(&|d| d.words[H_FLAGS] = 7), Err(Fault::Check));
+        assert_eq!(
+            check(&|d| d.words[H_SUN + 1] = (-1.0f32).to_bits()),
+            Err(Fault::Sun)
+        );
+    }
+
+    #[test]
+    fn stale_ticket_writes_nothing() {
+        let (hi, lo) = scene();
+        let (dir, mut pool, _) = build([16, 16], 8, &hi, &lo);
+        let mut next = dir.fork(8, 2).unwrap();
+        let mut dirty = Dirty::default();
+        let v = view([16, 16]);
+        let before = next.words.clone();
+        for t in [
+            T,
+            Ticket {
+                snapshot: 8,
+                epoch: 0,
+            },
+            Ticket {
+                snapshot: 0,
+                epoch: 2,
+            },
+        ] {
+            let r = commit_strip(
+                t,
+                v.whole(),
+                &hi,
+                &lo,
+                &mut next,
+                &mut pool,
+                &Policy::default(),
+                &mut dirty,
+            );
+            assert_eq!(r, Err(Fault::Snapshot));
+        }
+        assert_eq!(before, next.words);
+        assert!(dirty.pages.is_empty() && dirty.retired.is_empty());
+        assert_eq!(
+            DirBuf::validate(
+                &next.words,
+                pool.words.len(),
+                S,
+                Ticket {
+                    snapshot: 8,
+                    epoch: 2
+                }
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn invalidate_cuts_page_and_columns() {
+        let (hi, lo) = scene();
+        let min = [f32::INFINITY, 4.0, -1.0, 1.5];
+        let (dir, mut pool, _) =
+            build_with([16, 16], 8, COL_NEAR | COL_AUX_EMPTY, &hi, &lo, Some(&min));
+        let v = view([16, 16]);
+        assert_eq!(dir.near(0), None); // empty cell: nothing to prove
+        assert_eq!(dir.near(1), Some(4.0));
+        assert_eq!(dir.near(2), Some(-1.0));
+        let foot = v
+            .footprint(&[[4.2, 5.0, 9.0], [7.9, 10.0, 15.5]], 0.05)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            foot,
+            Rect {
+                x0: 4,
+                y0: 8,
+                x1: 8,
+                y1: 16
+            }
+        );
+        assert_eq!(v.footprint(&[[-9.0, 0.0, 1.0]], 0.05), Ok(None));
+        assert_eq!(
+            v.footprint(&[[f32::NAN, 0.0, 1.0]], 0.05),
+            Err(Fault::NonFinite)
+        );
+        let slot = dir.get(2).page - 1;
+        let t2 = Ticket {
+            snapshot: 8,
+            epoch: 2,
+        };
+        let mut next = dir.fork(8, 2).unwrap();
+        let mut retired = Vec::new();
+        let touched = invalidate(&mut next, foot, &mut retired);
+        next.seal_header();
+        assert_eq!(
+            touched,
+            Rect {
+                x0: 0,
+                y0: 1,
+                x1: 1,
+                y1: 2
+            }
+        );
+        assert_eq!(retired, vec![slot]);
+        assert_eq!(next.get(2), Coarse::UNKNOWN);
+        assert_eq!(next.near(2), None);
+        let aux = next.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
+        assert_eq!(next.words[aux..aux + AUX_WORDS], [0; AUX_WORDS]);
+        assert_eq!(
+            DirBuf::validate(&next.words, pool.words.len(), S, t2),
+            Ok(())
+        );
+        for z in ZS {
+            assert_eq!(ask(&next, &pool, at(5, 9, z)), 0);
+            assert_eq!(ask(&next, &pool, at(1, 9, z)), 0);
+            for (x, y) in [(1, 1), (9, 1), (9, 9), (13, 9)] {
+                assert_eq!(
+                    ask(&next, &pool, at(x, y, z)),
+                    ask(&dir, &pool, at(x, y, z))
+                );
+            }
+        }
+        assert_eq!(next.near(1), Some(4.0));
+        // Rebuilding the cell retires nothing a second time.
+        let strip = Rect {
+            x0: 0,
+            y0: 8,
+            x1: 8,
+            y1: 16,
+        };
+        let mut dirty = Dirty::default();
+        let (h2, l2) = (vec![EMPTY[0]; 64], vec![EMPTY[1]; 64]);
+        commit_strip(
+            t2,
+            strip,
+            &h2,
+            &l2,
+            &mut next,
+            &mut pool,
+            &Policy::default(),
+            &mut dirty,
+        )
+        .unwrap();
+        next.seal_header();
+        assert!(dirty.retired.is_empty() && dirty.pages.is_empty());
+        assert_eq!(next.get(2).state(), State::Empty);
+        assert_eq!(ask(&next, &pool, at(5, 9, 0.0)), 1);
+        // The old generation still answers from its untouched page.
+        assert_eq!(ask(&dir, &pool, at(5, 9, 0.0)), 2);
+    }
+
+    #[test]
+    fn near_column() {
+        let (hi, lo) = scene();
+        // Beyond the upper bound, failed, and out of the domain: no proof.
+        let min = [0.0, 11.0, f32::NEG_INFINITY, 70000.0];
+        let (dir, pool, _) = build_with([16, 16], 8, COL_NEAR, &hi, &lo, Some(&min));
+        for ci in 0..4 {
+            assert_eq!(dir.near(ci), None);
+        }
+        assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+        assert_eq!(dir.words[H_TAIL_WORDS] as usize, dir.words.len());
+        assert_eq!(dir.words[H_DIR_WORDS], 32 + 16);
+        // No strip minimum given: the column stays zero.
+        let (dir, pool, _) = build_with([16, 16], 8, COL_NEAR, &hi, &lo, None);
+        assert!(dir.words[dir.words[H_NEAR_BASE] as usize..]
+            .iter()
+            .all(|x| *x == 0));
+        // A near word on a cell that is not built and non-empty is refused by validate.
+        let mut d = DirBuf {
+            words: dir.words.clone(),
+        };
+        let base = d.words[H_NEAR_BASE] as usize;
+        d.words[base] = near_encode(1.0);
+        d.seal_header();
+        assert_eq!(
+            DirBuf::validate(&d.words, pool.words.len(), S, T),
+            Err(Fault::Check)
+        );
+        // Base queries ignore the column.
+        sound([16, 16], &dir, &pool, &hi, &lo);
+    }
+
+    #[test]
+    fn aux_masks_agree_with_pages() {
+        let (hi, lo) = scene();
+        for columns in [COL_AUX_EMPTY, COL_AUX_COVER] {
+            for cap in [8, 1, 0] {
+                let (dir, pool, _) = build_with([16, 16], cap, columns, &hi, &lo, None);
+                assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+                sound([16, 16], &dir, &pool, &hi, &lo);
+            }
+        }
+        // R3: the mask exists only beside an allocated, fully valid page.
+        // Without a page there is no aux entry and therefore no claim.
+        for columns in [COL_AUX_EMPTY, COL_AUX_COVER] {
+            let (dir, pool, _) = build_with([16, 16], 0, columns, &hi, &lo, None);
+            let base = dir.words[H_AUX_BASE] as usize;
+            assert!(dir.words[base..].iter().all(|x| *x == 0));
+            assert_eq!(ask(&dir, &pool, at(1, 9, 0.0)), 0);
+            assert_eq!(ask(&dir, &pool, at(5, 9, 0.0)), 0);
+        }
+        // An infinite or out-of-domain aux value never passes the gate.
+        let (dir, pool, _) = build_with([16, 16], 8, COL_AUX_EMPTY, &hi, &lo, None);
+        let at2 = dir.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
+        for (word, bits) in [(0, INF_BITS), (0, NEG_INF_BITS), (1, INF_BITS), (0, 70000.0f32.to_bits())] {
+            let mut d = DirBuf { words: dir.words.clone() };
+            d.words[at2 + word] = bits;
+            d.seal_header();
+            assert_eq!(DirBuf::validate(&d.words, pool.words.len(), S, T), Err(Fault::Check));
+        }
+    }
+
+    #[test]
+    fn super_summary_equals_coarse() {
+        let (hi, lo) = scene();
+        for cap in [8, 1, 0] {
+            let (dir, pool, _) = build_with([16, 16], cap, COL_SUPER, &hi, &lo, None);
+            assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+            // One 4x4 tile covers the 2x2 coarse grid.
+            let base = dir.words[H_SUPER_BASE] as usize;
+            assert_eq!(dir.words.len(), base + SUPER_WORDS);
+            assert_eq!(dir.words[base..], super_reduce(&dir.words, 0, 0));
+            sound([16, 16], &dir, &pool, &hi, &lo);
+            // Same answers as the table without the column.
+            let (plain, pool2, _) = build([16, 16], cap, &hi, &lo);
+            for y in 0..16 {
+                for x in 0..16 {
+                    for z in ZS {
+                        assert_eq!(ask(&dir, &pool, at(x, y, z)), ask(&plain, &pool2, at(x, y, z)));
+                    }
+                }
+            }
+        }
+        let (dir, mut pool, _) = build_with([16, 16], 8, COL_SUPER, &hi, &lo, None);
+        let base = dir.words[H_SUPER_BASE] as usize;
+        // State map: cell 0 empty, 1 cover, 2 upper, 3 upper.
+        assert_eq!(dir.words[base + 2], 1 | 3 << 2 | 2 << 8 | 2 << 10);
+        assert_eq!(dir.words[base], 18.0f32.to_bits());
+        assert_eq!(dir.words[base + 1], 5.0f32.to_bits());
+        assert_eq!(dir.words[base + 3], 10.0f32.to_bits());
+        // A stale or forged summary is refused before it can reach a shader.
+        for (word, bits) in [(2, 3u32 | 3 << 2 | 3 << 8 | 3 << 10), (1, 9.0f32.to_bits()), (3, 6.0f32.to_bits()), (0, 1.0f32.to_bits())] {
+            let mut d = DirBuf { words: dir.words.clone() };
+            d.words[base + word] = bits;
+            d.seal_header();
+            assert_eq!(DirBuf::validate(&d.words, pool.words.len(), S, T), Err(Fault::Check));
+        }
+        // Changing a coarse entry without touching its tile is caught too.
+        let mut d = DirBuf { words: dir.words.clone() };
+        d.set(1, Coarse::UNKNOWN);
+        d.seal_header();
+        assert_eq!(DirBuf::validate(&d.words, pool.words.len(), S, T), Err(Fault::Check));
+        // invalidate clears the whole tile, a commit rebuilds it from the table.
+        let t2 = Ticket { snapshot: 8, epoch: 2 };
+        let mut next = dir.fork(8, 2).unwrap();
+        let mut retired = Vec::new();
+        invalidate(&mut next, Rect { x0: 4, y0: 8, x1: 8, y1: 16 }, &mut retired);
+        next.seal_header();
+        assert_eq!(next.words[base..], [0; SUPER_WORDS]);
+        assert_eq!(DirBuf::validate(&next.words, pool.words.len(), S, t2), Ok(()));
+        assert_eq!(ask(&next, &pool, at(9, 1, 0.0)), 2);
+        assert_eq!(ask(&next, &pool, at(5, 9, 0.0)), 0);
+        let mut dirty = Dirty::default();
+        let (h2, l2) = (vec![EMPTY[0]; 64], vec![EMPTY[1]; 64]);
+        let strip = Rect { x0: 0, y0: 8, x1: 8, y1: 16 };
+        commit_strip(t2, strip, &h2, &l2, &mut next, &mut pool, &Policy::default(), &mut dirty).unwrap();
+        next.seal_header();
+        assert_eq!(next.words[base + 2], 1 | 3 << 2 | 1 << 8 | 2 << 10);
+        assert_eq!(DirBuf::validate(&next.words, pool.words.len(), S, t2), Ok(()));
+        assert_eq!(ask(&next, &pool, at(5, 9, 0.0)), 1);
+    }
+
+    #[test]
+    fn r4_gates() {
+        // Sun: positive normal y only, no subnormal component.
+        assert!(sun_ok(S));
+        assert_eq!(is_day(S), Some(true));
+        assert_eq!(is_day([0.0, 0.4, 0.9165151]), Some(false));
+        for bad in [
+            [0.0, 0.0, 1.0],
+            [0.0, -0.5, 0.8660254],
+            [0.0, f32::from_bits(1), 1.0],
+            [0.0, f32::NAN, 1.0],
+            [0.0, f32::INFINITY, 0.0],
+            [f32::from_bits(5), 0.5, 0.8660254],
+            [0.8660254, 0.5, f32::NAN],
+        ] {
+            assert!(!sun_ok(bad));
+            assert_eq!(is_day(bad), None);
+        }
+        // Zero fill is never a proof.
+        assert!(zero_pair(0.0, -0.0));
+        assert_eq!(classify([0.0, 0.0], -5.0), 0);
+        assert_eq!(classify([0.0, EMPTY[1]], 5.0), 1);
+        // A fine lower bound of -inf falls back, even where the upper bound
+        // alone would have been lit. Cell (9, 9): page of coarse cell 3, k = 9.
+        let (hi, lo) = scene();
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        let e = dir.get(3);
+        let cell = (e.page as usize - 1) * PAGE_WORDS + PAGE_HEAD_WORDS + 2 * 9;
+        let mut p = PoolBuf {
+            words: pool.words.clone(),
+            free: vec![],
+            next_code: 99,
+        };
+        assert_eq!(ask(&dir, &p, at(9, 9, 11.6)), 1);
+        assert_eq!(ask(&dir, &p, at(9, 9, 0.0)), 2);
+        p.words[cell + 1] = NEG_INF_BITS;
+        assert_eq!(ask(&dir, &p, at(9, 9, 11.6)), 0);
+        assert_eq!(ask(&dir, &p, at(9, 9, 0.0)), 0);
+        // encode_page: a zero code or a wrong length writes nothing.
+        let mut page = [7u32; PAGE_WORDS];
+        assert!(!encode_page(&mut page, 0, 1, !0, &[1.0; 64], &[0.5; 64]));
+        assert!(!encode_page(&mut page[..100], 3, 1, !0, &[1.0; 64], &[0.5; 64]));
+        assert!(page.iter().all(|x| *x == 7));
+        assert!(encode_page(&mut page, 3, 9, !0, &[1.0; 64], &[0.5; 64]));
+        assert_eq!((page[0], page[1], page[2], page[3]), (3, 9, !0, !0));
+        let mut ledger = PoolBuf::new(1).unwrap();
+        ledger.next_code = 0;
+        assert_eq!(ledger.take_code(), 1);
+        assert_eq!(ledger.take_code(), 2);
+    }
+
+    #[test]
+    fn aux_solo_is_not_a_dropped_page() {
+        let (hi, lo) = scene();
+        let v = view([16, 16]);
+        // A policy that never asks for a page: every whole entry may keep its mask.
+        let never = Policy {
+            min_gain: f32::INFINITY,
+        };
+        let kinds = [
+            (COL_AUX_EMPTY | COL_AUX_SOLO, AUX_EMPTY | AUX_SOLO),
+            (COL_AUX_COVER | COL_AUX_SOLO, AUX_COVER | AUX_SOLO),
+        ];
+        for (columns, mode) in kinds {
+            let mut dir = DirBuf::with_columns(&v, T, 0, 3, columns).unwrap();
+            let mut pool = PoolBuf::new(0).unwrap();
+            let mut dirty = Dirty::default();
+            commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool, &never, &mut dirty).unwrap();
+            dir.seal_header();
+            assert_eq!(dir.words[H_AUX_MODE], mode);
+            assert_eq!(dirty.dropped, 0);
+            assert_eq!(DirBuf::validate(&dir.words, 0, S, T), Ok(()));
+            sound([16, 16], &dir, &pool, &hi, &lo);
+            let a = dir.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
+            assert!(dir.words[a..a + AUX_WORDS].iter().any(|x| *x != 0));
+            // Day: an empty cell of the mixed entry. Dusk: a covered one.
+            let lit = ask(&dir, &pool, at(1, 9, 0.0));
+            let dark = ask(&dir, &pool, at(5, 9, 0.0));
+            assert_eq!((lit, dark), if mode & 3 == AUX_EMPTY { (1, 0) } else { (0, 2) });
+        }
+        // A page the budget refused keeps zeros, with or without the modifier.
+        let (lost, pool, d) = build_with([16, 16], 0, COL_AUX_EMPTY | COL_AUX_SOLO, &hi, &lo, None);
+        assert_eq!(d.dropped, 2);
+        let aux = |ci: usize| {
+            let b = lost.words[H_AUX_BASE] as usize + AUX_WORDS * ci;
+            lost.words[b..b + AUX_WORDS].to_vec()
+        };
+        assert_eq!(aux(2), vec![0; AUX_WORDS]);
+        assert_eq!(aux(3), vec![0; AUX_WORDS]);
+        assert!(aux(1).iter().any(|x| *x != 0));
+        assert_eq!(ask(&lost, &pool, at(1, 9, 0.0)), 0);
+        assert_eq!(DirBuf::validate(&lost.words, 0, S, T), Ok(()));
+        // The modifier needs an aux column.
+        assert_eq!(DirBuf::with_columns(&v, T, 0, 3, COL_AUX_SOLO).err(), Some(Fault::Check));
+        // A page-less mask without the modifier is refused.
+        let mut dir = DirBuf::with_columns(&v, T, 0, 3, COL_AUX_EMPTY | COL_AUX_SOLO).unwrap();
+        let mut pool0 = PoolBuf::new(0).unwrap();
+        let mut dirty = Dirty::default();
+        commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool0, &never, &mut dirty).unwrap();
+        dir.words[H_AUX_MODE] = AUX_EMPTY;
+        dir.seal_header();
+        assert_eq!(DirBuf::validate(&dir.words, 0, S, T), Err(Fault::Check));
+    }
+
+    /// A sink that records every call and fails on the n-th one (1 based, 0 = never).
+    struct Flaky {
+        ops: Vec<(usize, u32, usize)>,
+        fail_at: usize,
+    }
+    impl PageSink for Flaky {
+        fn sink_words(&self) -> usize {
+            4 * PAGE_WORDS
+        }
+        fn put_code(&mut self, at: usize, code: u32) -> bool {
+            self.ops.push((at, code, 0));
+            self.ops.len() != self.fail_at
+        }
+        fn put_body(&mut self, at: usize, body: &[u32]) -> bool {
+            self.ops.push((at, 0, body.len()));
+            self.ops.len() != self.fail_at
+        }
+    }
+
+    #[test]
+    fn direct_page_writes() {
+        // Extreme capacities are refused before any word is written.
+        assert_eq!(page_at(0, 0, 1 << 20), None);
+        assert_eq!(page_at(0, 1 << 24, usize::MAX), None);
+        assert_eq!(page_at(4, 4, usize::MAX), None);
+        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS - 1), None);
+        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS), Some(3 * PAGE_WORDS));
+        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS + 37), Some(3 * PAGE_WORDS));
+        let mut mem = vec![0xdead_beef_u32; 2 * PAGE_WORDS];
+        let (h, l) = ([1.0f32; 64], [0.5f32; 64]);
+        {
+            let mut sink = SliceSink { words: &mut mem };
+            assert!(!write_page_to(&mut sink, 2, 1, 0, 9, !0, &h, &l));
+            assert!(!write_page_to(&mut sink, 2, 1, CODE_LIMIT, 9, !0, &h, &l));
+            assert!(!write_page_to(&mut sink, 2, 2, 5, 9, !0, &h, &l));
+            assert!(!write_page_to(&mut sink, 0, 0, 5, 9, !0, &h, &l));
+        }
+        assert!(mem.iter().all(|x| *x == 0xdead_beef));
+        {
+            let mut sink = SliceSink { words: &mut mem };
+            assert!(write_page_to(&mut sink, 2, 1, 5, 9, !0, &h, &l));
+        }
+        // Word for word what the mirror path writes, and the other slot untouched.
+        let mut pool = PoolBuf::new(2).unwrap();
+        pool.next_code = 5;
+        assert_eq!(pool.write(1, 9, !0, &h, &l), 5);
+        assert_eq!(mem[PAGE_WORDS..], pool.words[PAGE_WORDS..]);
+        assert!(mem[..PAGE_WORDS].iter().all(|x| *x == 0xdead_beef));
+        // Revocation hides the private slot and reports what it could not reach.
+        {
+            let mut sink = SliceSink { words: &mut mem };
+            assert_eq!(clear_private(&mut sink, 2, &[1, 7]), 1);
+            assert_eq!(clear_private(&mut sink, 0, &[]), 0);
+        }
+        assert_eq!(mem[PAGE_WORDS], 0);
+        assert_eq!(pool_cpu_bytes(16384, true, 1), 8_716_288);
+        assert_eq!(pool_cpu_bytes(16384, false, 1), 528);
+        // Order: hide, body, stamp last. A failure never leaves a stamp behind.
+        let at = 2 * PAGE_WORDS;
+        let run = |fail_at: usize| {
+            let mut s = Flaky { ops: Vec::new(), fail_at };
+            let ok = write_page_to(&mut s, 4, 2, 77, 9, !0, &h, &l);
+            (ok, s.ops)
+        };
+        assert_eq!(run(0), (true, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1), (at, 77, 0)]));
+        assert_eq!(run(1), (false, vec![(at, 0, 0)]));
+        assert_eq!(run(2), (false, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1)]));
+        assert_eq!(
+            run(3),
+            (false, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1), (at, 77, 0), (at, 0, 0)])
+        );
+    }
+
+    #[test]
+    fn seam_callback() {
+        let (hi, lo) = scene();
+        let v = view([16, 16]);
+        let fresh = || DirBuf::new(&v, 7, 1, 8, 3).unwrap();
+        type Out = Result<Option<(u32, u32)>, Fault>;
+        // Direct pages into caller memory through the callback.
+        let mut mem = vec![0u32; 8 * PAGE_WORDS];
+        let mut dir = fresh();
+        let mut dirty = Dirty::default();
+        let mut next = 0u32;
+        {
+            let mut sink = SliceSink { words: &mut mem };
+            let mut write = |ci: u32, valid: u64, h: &[f32; PAGE_CELLS], l: &[f32; PAGE_CELLS]| -> Out {
+                let slot = next;
+                next += 1;
+                if write_page_to(&mut sink, 8, slot, slot + 1, ci, valid, h, l) {
+                    Ok(Some((slot + 1, slot + 1)))
+                } else {
+                    Err(Fault::Pool)
+                }
+            };
+            commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut write, &Policy::default(), &mut dirty).unwrap();
+        }
+        dir.seal_header();
+        // The direct path leaves the page record to the owner's ledger.
+        assert!(dirty.pages.is_empty());
+        assert_eq!(DirBuf::validate(&dir.words, mem.len(), S, T), Ok(()));
+        // Same answers as the mirror path.
+        let (plain, pool, _) = build([16, 16], 8, &hi, &lo);
+        let f = [7, 1, dir.words.len() as u32, mem.len() as u32];
+        for y in 0..16 {
+            for x in 0..16 {
+                for z in ZS {
+                    let direct = query(&dir.words, &mem, f, at(x, y, z), S);
+                    assert_eq!(direct, ask(&plain, &pool, at(x, y, z)));
+                }
+            }
+        }
+        // No free slot: the pages are not built, the coarse proofs survive.
+        let mut dir = fresh();
+        let mut dirty = Dirty::default();
+        let mut none = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(None) };
+        commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut none, &Policy::default(), &mut dirty).unwrap();
+        assert_eq!(dirty.dropped, 2);
+        assert_eq!(dir.get(1).state(), State::Cover);
+        assert_eq!((dir.get(2).state(), dir.get(2).page), (State::Upper, 0));
+        // A failed write voids the whole candidate with the writer's own fault.
+        let mut dir = fresh();
+        let mut dirty = Dirty::default();
+        let mut fail = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Err(Fault::Budget) };
+        let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut fail, &Policy::default(), &mut dirty);
+        assert_eq!(r, Err(Fault::Budget));
+        // A reference outside the capacity or a stamp outside its range breaks the contract.
+        for bad in [(0u32, 1u32), (9, 1), (1, 0), (1, CODE_LIMIT)] {
+            let mut dir = fresh();
+            let mut dirty = Dirty::default();
+            let mut breach = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(Some(bad)) };
+            let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut breach, &Policy::default(), &mut dirty);
+            assert_eq!(r, Err(Fault::Pool));
+        }
+    }
+
+    #[test]
+    fn row_mask_abi() {
+        let (mut hi, mut lo) = scene();
+        let v = view([16, 16]);
+        // Coarse cell 2 (x < 8, y >= 8): make rows 0 and 5 of its page empty
+        // and put one unknown cell into the otherwise empty row 6.
+        for r in [0usize, 5, 6] {
+            for x in 0..8 {
+                hi[(8 + r) * 16 + x] = EMPTY[0];
+                lo[(8 + r) * 16 + x] = EMPTY[1];
+            }
+        }
+        // `clean` keeps row 6 wholly empty, `hi` gets an unknown cell there.
+        let clean = hi.clone();
+        hi[(8 + 6) * 16 + 3] = f32::NAN;
+        let make = |h: &[f32], cap: u32, columns: u32| {
+            let mut dir = DirBuf::with_columns(&v, T, cap, 3, columns).unwrap();
+            let mut pool = PoolBuf::new(cap).unwrap();
+            let mut dirty = Dirty::default();
+            commit_strip(T, v.whole(), h, &lo, &mut dir, &mut pool, &Policy::default(), &mut dirty).unwrap();
+            dir.seal_header();
+            (dir, pool)
+        };
+        let (rows, rpool) = make(&hi, 8, COL_ROWS);
+        let (base, bpool) = make(&hi, 8, 0);
+        assert_eq!((rows.abi(), base.abi()), (MAGIC_ROWS, MAGIC));
+        // A request bit, not a column: same size, no tail.
+        assert_eq!(rows.words.len(), base.words.len());
+        assert_eq!(rows.words[H_TAIL_WORDS], 0);
+        // Rows 0 and 5 are known empty. Row 6 holds an unknown cell and is not.
+        assert_eq!(rows.rows(2), 0b0010_0001);
+        assert_eq!(base.rows(2), 0);
+        assert_eq!(rows.rows(0), 0); // the wholly empty entry uses its state, not a mask
+        assert_eq!(rows.get(2).page, base.get(2).page);
+        assert!(rows.get(2).page != 0 && rows.get(2).page <= PAGE_MASK);
+        let n = rpool.words.len();
+        assert_eq!(DirBuf::validate_abi(&rows.words, n, S, T, MAGIC_ROWS), Ok(()));
+        // Each ABI refuses the other one's table, and an unknown ABI refuses all.
+        assert_eq!(DirBuf::validate(&rows.words, n, S, T), Err(Fault::Magic));
+        assert_eq!(DirBuf::validate_abi(&base.words, n, S, T, MAGIC_ROWS), Err(Fault::Magic));
+        assert_eq!(DirBuf::validate_abi(&rows.words, n, S, T, 5), Err(Fault::Magic));
+        let f = [7, 1, rows.words.len() as u32, n as u32];
+        assert_eq!(query(&rows.words, &rpool.words, f, at(1, 8, 0.0), S), -1);
+        assert_eq!(query_abi(&base.words, &bpool.words, f, MAGIC_ROWS, at(1, 8, 0.0), S), -1);
+        assert_eq!(query_abi(&rows.words, &rpool.words, f, 5, at(1, 8, 0.0), S), -1);
+        // With pages present the mask changes no answer at all.
+        for y in 0..16 {
+            for x in 0..16 {
+                for z in ZS {
+                    let a = query_abi(&rows.words, &rpool.words, f, MAGIC_ROWS, at(x, y, z), S);
+                    assert_eq!(a, ask(&base, &bpool, at(x, y, z)), "cell {x},{y} z {z}");
+                }
+            }
+        }
+        // A missing page is never read as empty. Built from `clean`: all 64
+        // cells valid, the page was wanted and the budget refused it. The
+        // entry keeps its coarse bound, the reference writer keeps no mask,
+        // and every cell of it is ambiguous, the rows that were empty included.
+        let (lean, lpool) = make(&clean, 0, COL_ROWS);
+        assert_eq!((lean.get(2).state(), lean.get(2).page), (State::Upper, 0));
+        assert_eq!(lean.rows(2), 0);
+        let f0 = [7, 1, lean.words.len() as u32, 0];
+        let q = |d: &DirBuf, x, y| query_abi(&d.words, &lpool.words, f0, MAGIC_ROWS, at(x, y, 0.0), S);
+        assert_eq!((q(&lean, 1, 8), q(&lean, 6, 13), q(&lean, 1, 9), q(&lean, 5, 9)), (0, 0, 0, 0));
+        assert_eq!(DirBuf::validate_abi(&lean.words, 0, S, T, MAGIC_ROWS), Ok(()));
+        // The layout itself permits a mask on a page-less built entry (a
+        // stricter writer or reader may refuse it). The reference reader then
+        // lights exactly the masked rows and nothing else.
+        let mut kept = DirBuf { words: lean.words.clone() };
+        assert!(kept.set_rows(2, 0b0110_0001));
+        kept.seal_header();
+        assert_eq!(DirBuf::validate_abi(&kept.words, 0, S, T, MAGIC_ROWS), Ok(()));
+        assert_eq!((q(&kept, 1, 8), q(&kept, 6, 13), q(&kept, 3, 14)), (1, 1, 1));
+        assert_eq!((q(&kept, 1, 9), q(&kept, 5, 9), q(&kept, 1, 10)), (0, 0, 0));
+        // With an unknown cell and no page the whole entry is unknown: no mask.
+        let (dark, _) = make(&hi, 0, COL_ROWS);
+        assert_eq!((dark.get(2), dark.rows(2)), (Coarse::UNKNOWN, 0));
+        // Malformed masks are refused: on an empty entry, all eight rows, or
+        // any set high byte under the base ABI.
+        let e2 = |ci: usize| HEAD_WORDS + COARSE_WORDS * ci + 2;
+        for (ci, byte) in [(0usize, 1u32), (2, 0xff)] {
+            let mut d = DirBuf { words: rows.words.clone() };
+            d.words[e2(ci)] = (d.words[e2(ci)] & PAGE_MASK) | byte << ROWS_SHIFT;
+            d.seal_header();
+            assert_eq!(DirBuf::validate_abi(&d.words, n, S, T, MAGIC_ROWS), Err(Fault::Check));
+        }
+        let mut d = DirBuf { words: base.words.clone() };
+        d.words[e2(2)] |= 1 << ROWS_SHIFT;
+        d.seal_header();
+        assert_eq!(DirBuf::validate(&d.words, n, S, T), Err(Fault::Check));
+        assert_eq!(ask(&d, &bpool, at(1, 9, 0.0)), 0);
+        // Accessors: `set` withdraws the mask, `set_rows` refuses what `validate` would.
+        let mut d = DirBuf { words: rows.words.clone() };
+        assert!(!d.set_rows(0, 1));
+        assert!(!d.set_rows(2, 0xff));
+        assert!(d.set_rows(2, 0b1000_0001));
+        assert_eq!(d.rows(2), 0b1000_0001);
+        let e = d.get(2);
+        d.set(2, e);
+        assert_eq!((d.rows(2), d.get(2)), (0, e));
+        let mut b = DirBuf { words: base.words.clone() };
+        assert!(!b.set_rows(2, 1));
+        assert_eq!(rows.fork(8, 2).unwrap().abi(), MAGIC_ROWS);
+        assert_eq!(empty_rows(!0, &[EMPTY[0]; 64]), 0xff);
+        assert_eq!(empty_rows(!0 ^ 1, &[EMPTY[0]; 64]), 0xfe);
+        assert_eq!(empty_rows(!0, &[1.0; 64]), 0);
+    }
+
+    #[test]
+    fn direct_keeps_no_page_record() {
+        let (hi, lo) = scene();
+        let v = view([16, 16]);
+        type Out = Result<Option<(u32, u32)>, Fault>;
+        let mut none = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(None) };
+        // A candidate that already lists pages or retired slots is refused untouched.
+        for (pages, retired) in [(vec![1u32], vec![]), (vec![], vec![2u32])] {
+            let mut dir = DirBuf::new(&v, 7, 1, 8, 3).unwrap();
+            let before = dir.words.clone();
+            let mut dirty = Dirty {
+                pages,
+                retired,
+                coarse: None,
+                dropped: 0,
+            };
+            let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut none, &Policy::default(), &mut dirty);
+            assert_eq!(r, Err(Fault::Check));
+            assert_eq!(dir.words, before);
+        }
+        // Rewriting an entry that still names a page is a breach in direct mode,
+        // and still nothing is recorded.
+        let (mut dir, _pool, _) = build([16, 16], 8, &hi, &lo);
+        let mut dirty = Dirty::default();
+        let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut none, &Policy::default(), &mut dirty);
+        assert_eq!(r, Err(Fault::Pool));
+        assert!(dirty.pages.is_empty() && dirty.retired.is_empty());
+        // The whole-pool path registers both lists, page by page.
+        let (mut dir, mut pool, first) = build([16, 16], 8, &hi, &lo);
+        assert_eq!((first.pages.len(), first.retired.len()), (2, 0));
+        let mut dirty = Dirty::default();
+        commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool, &Policy::default(), &mut dirty).unwrap();
+        assert_eq!((dirty.pages.len(), dirty.retired.len()), (2, 2));
+        // One encoder. A stamp outside its range encodes nothing, and a slot
+        // outside the mirror returns the zero stamp instead of panicking.
+        let (h, l) = ([1.0f32; 64], [0.5f32; 64]);
+        assert_eq!(page_words(0, 1, !0, &h, &l), None);
+        assert_eq!(page_words(CODE_LIMIT, 1, !0, &h, &l), None);
+        let p = page_words(3, 9, 1 << 63 | 5, &h, &l).unwrap();
+        assert_eq!((p[P_CODE], p[P_OWNER], p[P_VALID], p[P_VALID + 1]), (3, 9, 5, 1 << 31));
+        assert_eq!((p[P_CELLS], p[P_CELLS + 1]), (1.0f32.to_bits(), 0.5f32.to_bits()));
+        let mut small = PoolBuf::new(1).unwrap();
+        assert_eq!(small.write(1, 0, !0, &h, &l), 0);
+        assert_eq!(small.write(0, 0, !0, &h, &l), 1);
+        assert_eq!(small.words[..], p_as(&small, 1, 0, !0, &h, &l)[..]);
+    }
+    fn p_as(_: &PoolBuf, code: u32, owner: u32, valid: u64, h: &[f32; 64], l: &[f32; 64]) -> [u32; PAGE_WORDS] {
+        page_words(code, owner, valid, h, l).unwrap()
+    }
+
+    #[test]
+    fn explicit_abi_everywhere() {
+        let (hi, lo) = scene();
+        let v = view([16, 16]);
+        assert!(abi_known(MAGIC) && abi_known(MAGIC_ROWS) && !abi_known(0) && !abi_known(MAGIC + 2));
+        assert_eq!((columns_abi(0), columns_abi(COL_NEAR | COL_ROWS)), (MAGIC, MAGIC_ROWS));
+        assert_eq!(abi_agree(&[MAGIC_ROWS, MAGIC_ROWS, MAGIC_ROWS]), Some(MAGIC_ROWS));
+        assert_eq!(abi_agree(&[MAGIC, MAGIC_ROWS]), None);
+        assert_eq!(abi_agree(&[]), None);
+        assert_eq!(abi_agree(&[5, 5]), None);
+        // Construction: the header always carries exactly the requested ABI.
+        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap().abi(), MAGIC_ROWS);
+        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, COL_ROWS, MAGIC_ROWS).unwrap().abi(), MAGIC_ROWS);
+        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC).unwrap().abi(), MAGIC);
+        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, COL_ROWS, MAGIC).err(), Some(Fault::Magic));
+        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, 5).err(), Some(Fault::Magic));
+        // Every gate takes the ABI from the caller. The bare gates are base only.
+        let mut rows = DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap();
+        let mut pool = PoolBuf::new(8).unwrap();
+        let mut dirty = Dirty::default();
+        commit_strip(T, v.whole(), &hi, &lo, &mut rows, &mut pool, &Policy::default(), &mut dirty).unwrap();
+        rows.seal_header();
+        let n = pool.words.len();
+        let f = [7, 1, rows.words.len() as u32, n as u32];
+        assert_eq!(rows.check(n, S, T, MAGIC_ROWS), Ok(()));
+        assert_eq!(rows.check(n, S, T, MAGIC), Err(Fault::Magic));
+        assert!(frame_fits_abi(&rows.words, f, MAGIC_ROWS));
+        assert!(!frame_fits(&rows.words, f));
+        assert!(!frame_fits_abi(&rows.words, f, MAGIC));
+        assert!(!frame_fits_abi(&rows.words, f, 5));
+        let (base, bpool, _) = build([16, 16], 8, &hi, &lo);
+        let fb = frame(&base, &bpool);
+        assert!(frame_fits(&base.words, fb) && frame_fits_abi(&base.words, fb, MAGIC));
+        assert!(!frame_fits_abi(&base.words, fb, MAGIC_ROWS));
+        // All sources must agree before anything is bound.
+        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), rows.abi(), MAGIC_ROWS]), Some(MAGIC_ROWS));
+        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), base.abi(), MAGIC_ROWS]), None);
+        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), rows.abi(), MAGIC]), None);
+    }
+
+    #[test]
+    fn contracts_as_functions() {
+        let (hi, lo) = scene();
+        let v = view([16, 16]);
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        // Exclusive allocation inside one directory.
+        let mut held = claimed(&dir.words).unwrap();
+        assert_eq!(held, vec![0b11u64]);
+        assert!(!claim(&mut held, 8, 0) && !claim(&mut held, 8, 1));
+        assert!(claim(&mut held, 8, 5) && !claim(&mut held, 8, 5));
+        assert!(!claim(&mut held, 8, 8));
+        unclaim(&mut held, 5);
+        assert!(claim(&mut held, 8, 5));
+        let mut twice = DirBuf { words: dir.words.clone() };
+        let e = twice.get(2);
+        twice.set(
+            1,
+            Coarse {
+                hi: 10.0,
+                lo: f32::NEG_INFINITY,
+                page: e.page,
+                seal: State::Upper as u32 | 9 << 2,
+            },
+        );
+        assert_eq!(claimed(&twice.words).err(), Some(Fault::Check));
+        // A callback that hands out a slot the directory already holds is refused.
+        type Out = Result<Option<(u32, u32)>, Fault>;
+        let mut part = DirBuf::new(&v, 7, 1, 8, 3).unwrap();
+        let mut dirty = Dirty::default();
+        let mut same = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(Some((1, 7))) };
+        let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut part, &mut same, &Policy::default(), &mut dirty);
+        assert_eq!(r, Err(Fault::Pool));
+        // Retirement of an entry, and when its slot may go back.
+        assert!(names_slot(&dir.words, 0) && names_slot(&dir.words, 1) && !names_slot(&dir.words, 2));
+        let mut next = dir.fork(8, 2).unwrap();
+        assert_eq!(retire_entry(&mut next, 2), Some(0));
+        assert_eq!(retire_entry(&mut next, 2), None);
+        assert_eq!(retire_entry(&mut next, 99), None);
+        assert_eq!(next.get(2), Coarse::UNKNOWN);
+        next.seal_header();
+        let t2 = Ticket { snapshot: 8, epoch: 2 };
+        assert_eq!(DirBuf::validate(&next.words, pool.words.len(), S, t2), Ok(()));
+        // The old generation still names the slot: not retirable until it is gone.
+        assert!(!retirable(0, &[&dir.words[..], &next.words[..]]));
+        assert!(retirable(0, &[&next.words[..]]));
+        assert!(!retirable(1, &[&next.words[..]]));
+        assert!(retirable(0, &[]));
+        // Scrubbing rows: clears, never sets.
+        let mut r = DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap();
+        let mut rp = PoolBuf::new(8).unwrap();
+        let mut d = Dirty::default();
+        commit_strip(T, v.whole(), &hi, &lo, &mut r, &mut rp, &Policy::default(), &mut d).unwrap();
+        assert!(r.set_rows(2, 0b0000_0111));
+        let mut cells = [10.0f32; 64];
+        for cell in cells.iter_mut().take(16) {
+            *cell = EMPTY[0]; // rows 0 and 1 are empty
+        }
+        assert!(rows_justified(0b11, !0, &cells) && !rows_justified(0b111, !0, &cells));
+        assert!(!rows_justified(0b11, !0 ^ 1, &cells)); // one unknown cell voids row 0
+        assert_eq!(scrub_rows(&mut r, 2, !0, &cells), 0b11);
+        assert_eq!(r.rows(2), 0b11);
+        assert!(drop_row(&mut r, 2, 0) && !drop_row(&mut r, 2, 0) && !drop_row(&mut r, 2, 8));
+        assert_eq!(r.rows(2), 0b10);
+        let page = r.get(2).page;
+        r.clear_rows(2);
+        assert_eq!((r.rows(2), r.get(2).page), (0, page));
+        // Under the base ABI these do nothing.
+        let mut b = DirBuf { words: dir.words.clone() };
+        assert_eq!(scrub_rows(&mut b, 2, !0, &cells), 0);
+        assert!(!drop_row(&mut b, 2, 0));
+        b.clear_rows(2);
+        assert_eq!(b.words, dir.words);
+    }
+
+    #[test]
+    fn frame_lengths() {
+        let (hi, lo) = scene();
+        // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.
+        let (dir, _, _) = build([16, 16], 0, &hi, &lo);
+        let n = dir.words.len() as u32;
+        assert!(frame_fits(&dir.words, [7, 1, n, 4]));
+        assert!(frame_fits(&dir.words, [7, 1, n + 1000, 4]));
+        assert!(!frame_fits(&dir.words, [7, 1, n - 1, 4]));
+        assert!(!frame_fits(&dir.words, [0, 1, n, 4]));
+        assert!(!frame_fits(&dir.words, [7, 2, n, 4]));
+        let placeholder = [0u32; 4];
+        assert_eq!(query(&dir.words, &placeholder, [7, 1, n, 4], at(9, 1, 0.0), S), 2);
+        // Pages: the bound pool may be longer than cap * 132 and need not divide.
+        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
+        let n = dir.words.len() as u32;
+        let mut long = pool.words.clone();
+        long.extend_from_slice(&[0; 37]);
+        assert!(frame_fits(&dir.words, [7, 1, n, long.len() as u32]));
+        assert!(!frame_fits(&dir.words, [7, 1, n, 8 * 132 - 1]));
+        assert_eq!(query(&dir.words, &long, [7, 1, n, long.len() as u32], at(5, 9, 0.0), S), 2);
+    }
+
+    #[test]
+    fn random_planes_are_sound() {
+        let mut seed = 0x2191_0707_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for round in 0..300 {
+            let grid = [32u32, 24];
+            let n = (grid[0] * grid[1]) as usize;
+            let mut hi = vec![EMPTY[0]; n];
+            let mut lo = vec![EMPTY[1]; n];
+            for i in 0..n {
+                let page = (i as u32 / grid[0] / 8) * 4 + (i as u32 % grid[0]) / 8;
+                match (next() % 8, page % 3) {
+                    (_, 0) if round % 2 == 0 => {}
+                    (0, _) => {}
+                    (1, _) => {
+                        hi[i] = [f32::NAN, f32::INFINITY, -200000.0, f32::NEG_INFINITY]
+                            [(next() % 4) as usize]
+                    }
+                    (2 | 3, _) => hi[i] = (next() % 1200) as f32 * 0.37 - 20.0,
+                    _ => {
+                        hi[i] = (next() % 1200) as f32 * 0.37 - 20.0;
+                        lo[i] = hi[i] - (next() % 40) as f32 * 0.25
+                            + if next() % 31 == 0 { 30.0 } else { 0.0 };
+                    }
+                }
+            }
+            let cap = [0u32, 3, 12][round % 3];
+            let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
+            let columns = [0, COL_AUX_EMPTY, COL_AUX_COVER, COL_NEAR, COL_SUPER, all][round / 3 % 6];
+            let (dir, pool, dirty) = build_with(grid, cap, columns, &hi, &lo, None);
+            assert!(dirty.pages.len() as u32 <= cap);
+            assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+            sound(grid, &dir, &pool, &hi, &lo);
+        }
+    }
+}

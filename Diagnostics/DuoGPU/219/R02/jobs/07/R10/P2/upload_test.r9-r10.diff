@@ -1,0 +1,45 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R9/P2/upload_test.rs	2026-12-20 05:17:09
++++ upload_test.rs	2026-12-20 05:47:49
+@@ -3,6 +3,9 @@
+ //! type-checked or run in R2–R4 (round rule). Build with
+ //! tmp/harness/harness.rs once the main thread allows it.
+ //! K = layout::Ticket here; the host uses S6 `Key`.
++//! R10: n07_08 now asserts the R10 refusal (Whole partial without an S6
++//! Plan guard → Rejected(Snapshot), no slot moved); other tests unchanged.
++//! No positive local test: it needs a live S6 Plan/Local (static round).
+ use super::layout::{Fault, Policy, Ticket, View, V};
+ use super::upload::*;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+@@ -248,20 +251,19 @@
+         base: s.resident(),
+         scope: Scope::Coarse(&ids),
+         live: yes(),
+-    };
+-    assert!(matches!(s.build(&v, &scene(9.0), &g, &plan(), &Policy::default()), Outcome::Staged { .. }));
+-    assert!(matches!(s.activate(t(2, 2), |_, _| true), Activate::Live { .. }));
+-    s.acquire(2, 2).unwrap();
+-    s.complete(2);
+-    let named = {
+-        let b = s.acquire(3, 2).unwrap();
+-        b.cpu.words[32..b.cpu.words[24] as usize]
+-            .chunks_exact(4)
+-            .filter(|e| e[2] != 0)
+-            .count()
+     };
+-    s.complete(3);
+-    assert_eq!(s.free_slots() + named, CAP as usize);
++    // R10: a Whole partial build needs the S6 Plan as its guard
++    // (`Guard::local_plan`) and an `AsKey` resident; `yes()` / K = Ticket
++    // supply neither, so it is refused before `prepare_local` — nothing is
++    // invalidated, no slot moves, the resident table stays served. The
++    // exact-retirement path itself now lives in S6 `prepare_local` and needs
++    // a live S6 Plan to exercise (not constructible in this static round).
++    let free = s.free_slots();
++    assert_eq!(
++        s.build(&v, &scene(9.0), &g, &plan(), &Policy::default()),
++        Outcome::Rejected(Fault::Snapshot)
++    );
++    assert_eq!(s.free_slots(), free);
+     s.audit().unwrap();
+ }
+ 

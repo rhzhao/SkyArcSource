@@ -1,0 +1,301 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R27/P2/upload.rs	2026-12-20 09:36:51
++++ upload.rs	2026-12-20 09:49:34
+@@ -1,5 +1,12 @@
+-//! 07 / P2 · R27 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R28 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R28 (R27 N07-03/04): every plane / gather growth is gated BEFORE it
++//! allocates against the same-ticket approved split (`arm_work_limits`)
++//! and recorded after (`BuildCharge.planes_peak / gather_peak`, also in
++//! `complete`); gather counts first and reserves exactly; dusk metering
++//! no longer requires STRIP_REUSE and the page path always uses the
++//! worker's metered scratch (`raster_dusk_with_scratch`).
++//!
+ //! R27 (R26 N07-01/02/05/06 + R16 replies): metered dusk workers only on
+ //! the dusk page path; armed FrozenDay / dusk limits consumed at `begin`
+ //! (same S6 ticket only, dropped on any refusal) and a per-direction
+@@ -1096,6 +1103,9 @@
+     pub gather_actual: u64,
+     /// R27 (N07-R26-02): which direction this receipt is for.
+     pub direction_day: Option<bool>,
++    /// R28 (N07-R27-03): gated workspace high-waters (planes / gather).
++    pub planes_peak: u64,
++    pub gather_peak: u64,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -1536,6 +1546,8 @@
+     frozen_day: Option<upper::FrozenDay>,
+     /// R27: same-ticket dusk limits armed by M2 for the next build.
+     dusk_limit: Option<(dirty::Ticket, u64, u64)>,
++    /// R28: same-ticket planes / gather limits armed by M2 for the next build.
++    work_limit: Option<(dirty::Ticket, u64, u64)>,
+     /// R15: post-build accounting of the last `end` (see `BuildCharge`).
+     last_charge: Option<BuildCharge>,
+     /// R7: serials completed out of order, above the contiguous watermark.
+@@ -1821,6 +1833,7 @@
+             low_memory: false,
+             frozen_day: None,
+             dusk_limit: None,
++            work_limit: None,
+             last_charge: None,
+             done_ahead: std::collections::BTreeSet::new(),
+             order: PageOrder::Row,
+@@ -3413,6 +3426,13 @@
+     /// Consumed (and ticket-checked) at `begin`; dropped on any refusal.
+     pub fn arm_dusk_limit(&mut self, ticket: &dirty::Ticket, dusk: u64, csr: u64) {
+         self.dusk_limit = Some((ticket.clone(), dusk, csr));
++    }
++
++    /// R28 (N07-R27-03): M2 arms, for the NEXT build of THIS S6 ticket, the
++    /// approved planes / gather split; workers gate every growth against it
++    /// before allocating. Consumed and ticket-checked at `begin`.
++    pub fn arm_work_limits(&mut self, ticket: &dirty::Ticket, planes: u64, gather: u64) {
++        self.work_limit = Some((ticket.clone(), planes, gather));
+     }
+ 
+     /// R15: accounting of the last finished build (None before the first).
+@@ -3587,17 +3607,20 @@
+         // ticket's own S6 plan.
+         let armed_day = self.frozen_day.take();
+         let armed_dusk = self.dusk_limit.take();
+-        if armed_day.is_some() || armed_dusk.is_some() {
++        let armed_work = self.work_limit.take();
++        if armed_day.is_some() || armed_dusk.is_some() || armed_work.is_some() {
+             let Some(pl) = local_plan else {
+                 return Err(Outcome::Rejected(Fault::Snapshot));
+             };
+             if armed_day.as_ref().is_some_and(|f| !f.matches_ticket(pl.ticket()))
+                 || armed_dusk.as_ref().is_some_and(|(t, _, _)| !t.same(pl.ticket()))
++                || armed_work.as_ref().is_some_and(|(t, _, _)| !t.same(pl.ticket()))
+             {
+                 return Err(Outcome::Rejected(Fault::Snapshot));
+             }
+         }
+         let armed_dusk = armed_dusk.map(|(_, d, c)| (d, c));
++        let armed_work = armed_work.map(|(_, p, g)| (p, g));
+         // R13: surrendering pool (both entry points).
+         if self.surrender {
+             self.stats.pool_rejects += 1;
+@@ -3881,6 +3904,9 @@
+             csr_during_projection: 0,
+             frozen_day: armed_day,
+             dusk_limit: armed_dusk,
++            work_limit: armed_work,
++            planes_peak: 0,
++            gather_peak: 0,
+         })
+     }
+ 
+@@ -3918,6 +3944,9 @@
+             csr_during_projection,
+             frozen_day,
+             dusk_limit,
++            work_limit,
++            planes_peak,
++            gather_peak,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -3973,8 +4002,8 @@
+                 let total_peak = r
+                     .peak
+                     .checked_add(dusk_peak)
+-                    .and_then(|v| v.checked_add(planes_actual))
+-                    .and_then(|v| v.checked_add(gather_actual))
++                    .and_then(|v| v.checked_add(planes_peak.max(planes_actual)))
++                    .and_then(|v| v.checked_add(gather_peak.max(gather_actual)))
+                     .unwrap_or(u64::MAX);
+                 BuildCharge {
+                     projection_reserved: r.projection_reserved,
+@@ -3993,7 +4022,9 @@
+                     // R27 (N07-R26-02): per direction — day needs the frozen
+                     // plan; dusk needs its same-ticket limits met. Neither
+                     // armed / direction unknown → never complete.
++                    // R28 (N07-R27-03): armed workspace limits must hold too.
+                     complete: !over
++                        && work_limit.map_or(true, |(p, g)| planes_peak <= p && gather_peak <= g)
+                         && total_peak != u64::MAX
+                         && match direction_day {
+                             Some(true) => frozen,
+@@ -4003,6 +4034,8 @@
+                     planes_actual,
+                     gather_actual,
+                     direction_day,
++                    planes_peak,
++                    gather_peak,
+                 }
+             }
+             // An unreadable receipt is charged as over, never as fit.
+@@ -4599,6 +4632,11 @@
+     /// R27 (N07-R26-02): same-ticket dusk limits armed by M2 (dusk worker
+     /// peak, CSR) — the dusk direction's completion criterion.
+     dusk_limit: Option<(u64, u64)>,
++    /// R28 (N07-R27-03): same-ticket approved planes / gather split.
++    work_limit: Option<(u64, u64)>,
++    /// R28: workspace high-waters recorded by the growth gates.
++    planes_peak: u64,
++    gather_peak: u64,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4647,7 +4685,9 @@
+     // contract as S3's raster; S3 still commits.
+     if !fused
+         && lower::PAGE_DUSK
+-        && lower::STRIP_REUSE
++        // R28 (N07-R27-04): the page path always runs on the worker's
++        // METERED scratch, also when STRIP_REUSE is off (S3's own path
++        // would use an unmetered local scratch).
+         && super::light07::day_of(view.s) == Some(false)
+     {
+         let all_min = if min { Some(am.as_mut_slice()) } else { None };
+@@ -5166,6 +5206,9 @@
+                 return Err(Outcome::Rejected(Fault::Snapshot));
+             }
+         }
++        // R28: what the workspace holds before any band grows it.
++        let ws_planes0 = job.scratch.planes_bytes();
++        let ws_gather0 = job.scratch.gather_bytes();
+         let Scratch {
+             band,
+             start,
+@@ -5282,12 +5325,19 @@
+         let mut cancelled = false;
+         // R25 (S2 R24): one shared high-water counter per job.
+         let dusk_total_cell = AtomicU64::new(0);
++        // R28 (N07-R27-03): job-level workspace counters, seeded with what
++        // the workspace already holds; gated limits from `arm_work_limits`.
++        let planes_cell = AtomicU64::new(ws_planes0);
++        let gather_cell = AtomicU64::new(ws_gather0);
++        let (planes_bytes, gather_bytes) = (&planes_cell, &gather_cell);
++        let (planes_limit, gather_limit) = job.work_limit.unwrap_or((u64::MAX, u64::MAX));
+         let dusk_total = &dusk_total_cell;
+         // R27 (N07-R26-01): the same condition under which `raster` / S3
+         // Indexed really use the dusk page scratch (and S2 prices it).
+         let dusk_page = !plan.fused
+             && lower::PAGE_DUSK
+-            && lower::STRIP_REUSE
++            // R28 (N07-R27-04): no STRIP_REUSE term — metering matches the
++            // pricing condition (PAGE_DUSK, non-fused, dusk).
+             && super::light07::day_of(view.s) == Some(false);
+         std::thread::scope(|sc| {
+             for _ in 0..threads {
+@@ -5338,15 +5388,30 @@
+                         }
+                         let rect = strips[i];
+                         gather.clear();
++                        // R28 (N07-R27-03): every workspace growth is gated
++                        // BEFORE it happens against the approved split and
++                        // recorded after; a refused growth rejects the job.
++                        let mut grow: Result<(), Fault> = Ok(());
+                         // R7: with the S1 DayProjection the bin lists were
+                         // not built for this job; never index them then.
+                         if day.is_none() && !indexed {
+                             let band = (rect.y0 / row_band) as usize;
+                             let full = rect.x0 == 0 && rect.x1 == view.grid[0];
+-                            for &t in &list[start[band] as usize..start[band + 1] as usize] {
++                            let ids = &list[start[band] as usize..start[band + 1] as usize];
++                            let take = |t: u32| {
+                                 let p = &tris[3 * t as usize..3 * t as usize + 3];
+-                                if full || touches_x(view, p, rect) {
+-                                    gather.extend_from_slice(p);
++                                full || touches_x(view, p, rect)
++                            };
++                            // Count first, reserve exactly, then copy.
++                            let need = ids.iter().filter(|&&t| take(t)).count() * 3;
++                            grow = gate_growth(&mut gather, need, 12, gather_bytes, gather_limit);
++                            if grow.is_ok() {
++                                for &t in ids {
++                                    if take(t) {
++                                        gather.extend_from_slice(
++                                            &tris[3 * t as usize..3 * t as usize + 3],
++                                        );
++                                    }
+                                 }
+                             }
+                         }
+@@ -5357,12 +5422,19 @@
+                             .flatten()
+                             .unwrap_or_default();
+                         let len = rect.w() * rect.h();
+-                        buf.0.resize(len, 0.0);
+-                        buf.1.resize(len, 0.0);
+                         let pages = rect.pages();
+-                        buf.2
+-                            .resize(if min { pages.w() * pages.h() } else { 0 }, f32::INFINITY);
+-                        let r = if let Some(dp) = day {
++                        let floor_len = if min { pages.w() * pages.h() } else { 0 };
++                        if grow.is_ok() {
++                            grow = gate_planes(&mut buf, len, floor_len, planes_bytes, planes_limit);
++                        }
++                        if grow.is_ok() {
++                            buf.0.resize(len, 0.0);
++                            buf.1.resize(len, 0.0);
++                            buf.2.resize(floor_len, f32::INFINITY);
++                        }
++                        let r = if let Err(f) = grow {
++                            Err(f)
++                        } else if let Some(dp) = day {
+                             // Upper-only day planes from the shared read-only
+                             // projection; lo is finite EMPTY[1] (S1 R6). All
+                             // non-empty coarse blocks refined.
+@@ -5523,6 +5595,9 @@
+         *planes = plane_pool.into_inner().unwrap_or_default();
+         // R25 (S2): every worker has dropped by now (scope joined).
+         job.dusk_peak = dusk_total_cell.load(Ordering::Acquire);
++        // R28 (N07-R27-03): workspace high-waters (counters only grow).
++        job.planes_peak = planes_cell.load(Ordering::Acquire);
++        job.gather_peak = gather_cell.load(Ordering::Acquire);
+         *gather = gathers.into_inner().unwrap_or_default();
+         match (cancelled || !guard.live(), fatal) {
+             (true, _) => Err(Outcome::Cancelled),
+@@ -5655,6 +5730,48 @@
+     }
+ }
+ 
++/// R28 (N07-R27-03): gate one workspace growth BEFORE it happens — charge
++/// the predicted new bytes to the job counter and refuse over the approved
++/// split (no allocation then) — then reserve exactly and record any extra
++/// capacity the allocator really gave. `limit = u64::MAX` = no budget.
++fn gate_growth<T>(
++    v: &mut Vec<T>,
++    target: usize,
++    elem: u64,
++    counter: &AtomicU64,
++    limit: u64,
++) -> Result<(), Fault> {
++    let old = v.capacity();
++    let add = (target.saturating_sub(old) as u64).checked_mul(elem).ok_or(Fault::Size)?;
++    if add != 0 {
++        let before = counter.fetch_add(add, Ordering::AcqRel);
++        if before.checked_add(add).map_or(true, |t| t > limit) {
++            return Err(Fault::Budget);
++        }
++    }
++    v.try_reserve_exact(target.saturating_sub(v.len()))
++        .map_err(|_| Fault::Budget)?;
++    let extra = (v.capacity().saturating_sub(old.max(target)) as u64).saturating_mul(elem);
++    if extra != 0 {
++        counter.fetch_add(extra, Ordering::AcqRel);
++    }
++    Ok(())
++}
++
++/// R28: the three strip planes of one band (hi, lo: `len`; all_min:
++/// `floor_len`), each through `gate_growth` (4 B per element).
++fn gate_planes(
++    buf: &mut Planes,
++    len: usize,
++    floor_len: usize,
++    counter: &AtomicU64,
++    limit: u64,
++) -> Result<(), Fault> {
++    gate_growth(&mut buf.0, len, 4, counter, limit)?;
++    gate_growth(&mut buf.1, len, 4, counter, limit)?;
++    gate_growth(&mut buf.2, floor_len, 4, counter, limit)
++}
++
+ /// R27 (N07-R26-05): the approved CSR bound of this job — the day's frozen
+ /// `csr_bound`, else the dusk limit armed for this ticket; None = no budget.
+ fn csr_limit_of(frozen: Option<&upper::FrozenDay>, dusk: Option<(u64, u64)>) -> Option<u64> {

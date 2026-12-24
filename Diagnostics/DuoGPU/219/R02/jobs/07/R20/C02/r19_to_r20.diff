@@ -1,0 +1,227 @@
+--- R19/C02/api.md	2026-12-20 07:37:02
++++ R20/C02/api.md	2026-12-20 07:50:55
+@@ -1,59 +1,35 @@
+-# 07 C02 · R19 api.md（按 reviews/R18/07/development.md 与 reviews/R4/07/decision.md）
++# 07 C02 · R20 api.md（按 reviews/R19/07/development.md）
+ 
+-父本 `reviews/R18/07/input/C02`，与 jobs/07/R18/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R18 稿不改，旧接口全部保留。
+-已读 R4 原件：N07 `84bfeacf…`、J07 `5e4affea…`（与 decision 所记一致）。
+-不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。
++父本 `reviews/R19/07/input/C02`，与 jobs/07/R19/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R19 稿不改，旧接口全部保留，日昏原始算式（A 返回式、`l07_direct_a`、`l07_direct_fast`）一字不动。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md、patch.py 的逻辑（只更新 admit07 哈希）。
+ 
+-## 1. frame_scene 的独立世界戳从何而来
+-- **218 现状**：当前世界只有一个可信来源，就是 Scene::build 时 S6 发的 `dirty::new_snapshot()`（M2 R18 m2.rs:419–420，日昏共用）。AS 与 blocks 在同一次 build 中生成（scene.rs:518–524），信标等光源来自 uniform 和静态几何。所以 M2 应在 **Slot**（每次 Scene::build 新建）上保存这个号，以 `current = Some(SceneStamps07 { publisher: s, accel: s, blocks: s, lights: s })` 传入。它与 pair 的 `p.frame` 无关：pair 是在构造时拷贝的同一个号。
+-- 实话：在 218 中这两个来源数值相同，`frame_scene` 只能拦截"Slot 与 pair 来自不同 build"这一种情况（例如延迟落地的旧 pair）。
+-- **动态宿主**（将来）：`publisher` 取 C05 `Publisher::frame()` 的 gen，`accel` 取实际绑定的 AS 部件代号，`blocks` 取实际绑定的 blocks 部件代号，`lights` 取独立光源缓冲代号（没有独立缓冲时等于 publisher）。四者分别由各自所有者记录，不能从 pair 或表头反推。
+-
+-## 2. 同一处状态优先级（admit07.rs 新增）
++## 1. 全帧唯一优先级（admit07.rs 新增；交 M2，取代 R19 `frame_state` 的可选世界参数）
+ ```rust
+-pub enum Rebuild07 { Idle, Returned(PublishGate07) }      // 本帧 settle 时是否有重建返回（并已算出 publish_gate）
+-pub struct FrameIn07 {
+-    pub drawable: bool,                       // 宿主本帧有 drawable
+-    pub current: Option<SceneStamps07>,       // §1 独立世界戳
+-    pub pair: Option<SceneStamps07>,          // 所选 pair 的帧戳；无 pair 为 None
+-    pub rebuild: Rebuild07,
+-    pub revoked: bool,                        // 只在 S6 invalidate_before / cancel 返回 Ok 后才为 true（N07-R4-02）
+-    pub encoded: bool,                        // 撤销时本 command buffer 是否已编码
+-    pub table_live: bool,                     // acquire 成功、容量够、ABI 对、checked_binding Some
+-    pub table_current: bool,                  // 绑定的票就是该 pair 当前已发布的票（不是旧代或在途重建的旧表）
+-    pub dir_ok: bool,                         // bind_canon 为真、且 blocks 当前字段方向与 uniform 一致
++pub enum World07 { Known(SceneStamps07), Unknown }        // 必填，无默认值，不能省略
++pub struct FrameInput07 {
++    pub drawable: bool, pub world: World07, pub pair: Option<SceneStamps07>, pub rebuild: Rebuild07,
++    pub revoked: bool, pub encoded: bool, pub table_live: bool, pub table_current: bool, pub dir_ok: bool,
+ }
+-#[must_use] pub enum FrameState07 { Abandon, NoCommit(Reject), Original(Why07), Consult }
+-pub fn frame_state(i: &FrameIn07) -> FrameState07;
++pub fn frame_state_world(i: &FrameInput07) -> FrameState07;   // Abandon | NoCommit | Original | Consult
+ ```
+-固定次序，先命中先返回：
+-1. `!drawable` → **Abandon**：不提交，宿主调用 `abandon`（M2 R18 已有，只在 NotEnqueued 时记完成）。选择器状态不变。
+-2. `rebuild == Returned(NoCommit)` 或 `frame_scene(current, pair) == NoCommit` → **NoCommit**：世界不齐，先判真实世界代，再处理撤销（N07-R4-02）。
+-3. `revoked && !encoded` → **Original(NoTable)**；`revoked && encoded` → 继续往下（已编码的帧用的是一致的旧快照，资源保活）。
+-4. `frame_scene == OriginalOnly`（无 pair、无 07 信息、pair 属于别的世界）→ **Original(NoTable)**：无表时 A 同代，可提交，**不是旧帧**。
+-5. `!table_live` → **Original(NoTable)**。
+-6. `!table_current`（旧表）→ **Original(NoTable)**。`Returned(KeepOld)` 不影响这一步：旧对仍是该 pair 当前已发布的票。
+-7. `!dir_ok`（方向错，含日昏不符）→ **Original(BlocksStale)**。
+-8. 否则 → **Consult**：调用 `Selector07::decide`，它可能返回 Table、Original 或 NoCommit。
+-撤销请求被 S6 拒绝（Stale/InvalidInput）时，`revoked` 必须保持 false，不得提前永久关表（N07-R4-02）。
++- **每帧第一步就调用**，在挑选 pair、判断方向之前。没有 pair、两个方向都没有、甚至没有任何 07 资源时也照样调用：`pair = None`。
++- **无世界戳不可误入**：`world` 是必填枚举，没有 `Option` 与默认值。`World07::Unknown` 的效果固定为：世界无法验证 → **只回原（A，可提交），永不 Consult**，不管有没有 pair。R17/R18 那条"只凭 pair 自身帧戳就放行"的兼容分支在本入口中**被删除**。误传 Unknown 只会少用表，不会错用表。
++- 判序：① `!drawable` → Abandon；② `rebuild == Returned(NoCommit)` → NoCommit；③ `world = Known(c)` 且 c 不一致 → NoCommit（无 pair 时同样适用：世界不齐就不提交）；④ `revoked && !encoded` → Original；⑤ `world = Unknown` → Original；⑥ `pair = None` → Original（无表 A，同代，可提交）；⑦ `pair != c` → Original（别的世界的表）；⑧ `!table_live || !table_current` → Original；⑨ `!dir_ok` → Original；⑩ → Consult（`Selector07::decide`）。
++- M2 世界戳来源：218 中取 Slot 上的 Scene::build 快照（R19 api §1）；Slot 尚未建成或宿主确实不知道时传 `World07::Unknown`。
++- R19 `frame_state(&FrameIn07)` 保留以便兼容，文档标注"改用 `frame_state_world`"。
+ 
+-## 3. 完整光向与非正规数分类（R4 起已实现，本版列证；日昏各自独立）
+-| 输入 | 类别 | Rust（light07.rs） | MSL（light07.metal） | 结论 |
+-|---|---|---|---|---|
+-| sun.x / sun.z | ±0 或正规有限 | `comp_ok` :157 | `l07_comp_ok` :37 | 合法 |
+-| sun.x / sun.z | 次正规、NaN、±Inf | `comp_ok` 拒 | 同 | 不发票；片元门关 → 原查询 |
+-| sun.y | 正规正 | `normal_pos` :151 | `l07_normal_pos` :32 | 合法 |
+-| sun.y | ±0、次正规、负、NaN、±Inf | `normal_pos` 拒（`guard_build` :379 → SunBelowHorizon/SunSubnormal/SunNonFinite） | 同 | 地平线以下或无效，不判昏 |
+-| ‖s‖² | 偏离超过 4e-6 | `guard_build` → SunNotUnit | 片元依赖票键逐位相同 | 不发票 |
+-| 日 / 昏 | `bits(y) > 0x3f000000`（y > 0.5）为日，`0x00800000 ≤ bits ≤ 0x3f000000` 为昏 | `day_of` :364 | `l07_day` :51 | 两向分开判，y=0.5 精确值归昏 |
+-| sun.w | 正规正 | `sun_gate` :352 | `l07_sun_w_on` :62 | 合法；`w > 0.5` 读日字段 |
+-| sun.w | ±0、次正规、负、NaN、±Inf | `sun_gate` 拒 | 同 | 无直射 → 原查询 |
+-| 剖面与字段 | `day_of(y)` 与 `w > 0.5` 必须一致 | `canon`（admit07） | 由票键逐位相同保证 | 不一致 → PeriodMismatch，不发票 |
+-| optics.x | 正、有限且 > 0.5 | `rt_gate` :346 | `l07_rt_gate_bits` :56 | 其余（含次正规、NaN）→ 原查询 |
+-| 零权乘 | 恰为 ±0 才可跳过（次正规不跳） | `zero_weight_ok` :316 | `l07_zero_weight` :109 | M2 零权门须用位判（N07-R4-01） |
+-- 日、昏各有自己的 `CanonLight07`、`BudgetGrant07` 与票；一个方向撤回不影响另一方向，也不继承另一方向的准入。
+-
+-## 4. 链接前置拒绝（patch.py，N07-R4-04 与本轮"十岗统一"）
+-- 在解析任何路径之前，先拒绝脚本自身或其任一上级目录是软链接（不调用 `resolve()`，逐级检查 `is_symlink`）。
+-- 可写目的：`root`、`graphics`、`graphics/src`、`graphics/src/apple`、`solar219` 任一为软链接即拒绝；目标文件必须不存在（因此不可能是已有硬链接）。全部检查在第一次写入之前完成，任何一项失败都不写。
+-- 载荷源文件：除原有的软链接与 sha256 检查外，`st_nlink != 1` 也拒绝（与 S1/S2/S3/S4/S6 口径一致）。
++## 2. 旧轮逐项回应（只列 C02 相关）
++| 来源条目 | 状态 | 新版位置与证据 / 缺口 |
++|---|---|---|
++| R5 N07-R5-03（撤销拒绝不得先关表、混代拒提交） | 已解决（C02 侧） | admit07 `frame_state`（R19）与 `frame_state_world`（R20）：世界先于撤销；`revoked` 只认 S6 已接受的撤销。缺口：M2 仍需按此改 `invalidate_before` |
++| R5 N07-R5-05（C02 自身软链接、硬链接口径） | 已解决 | patch.py `_self_check`（R19，第 28 行起，载荷读取与 apply 前均调用）、`st_nlink != 1` 拒绝（第 142 行）、可写路径各级拒软链接（第 309 行） |
++| R5 J07-R5-03（detail_sun 联证） | 否决 | 不实现；detail_sun 与 town_sun 原点区间不同，不混用 |
++| R5 JM-R5-01（fast_ret 接缝） | 并行试 | C02 已提供 `l07_direct_fast` 与 `m2_embed()['fast_ret_line']`（R6/R7 起）。**缺口：M2 尚未接入**，默认关 |
++| R6 N07-R6-03（先判世界再撤，无表不跳过世界检查） | 已解决（C02 侧） | R18 `frame_scene`、R19 `frame_state`、R20 `frame_state_world`（`pair=None` 也先判世界）。缺口：M2 仍需在 `pairs.is_empty()` 提前返回之前调用 |
++| R6 N07-R6-05（M2 传 blocks None） | 已解决 | C02 R7 起 None → `BlocksUnknown`（admit07 `preflight` 第 7 步、`bind_why`）；M2 R9 起传 `blocks_dirs_typed`（M2 m2.rs 中 `blocks_dirs_typed` 调用处） |
++| R6 N07-R6-07（C02 自身软链接） | 已解决 | 同 R5-05 |
++| R6 N07-R6-08（三分量位门、日昏强度） | 已解决（C02 侧） | light07 `comp_ok`/`normal_pos`/`day_of`/`sun_gate`（R4）；admit07 `canon`（R16，要求 `day_of == (w > 0.5)`）。缺口：M2 `m2core::period_of` 是否改转调，待 M2 |
++| R6 JM-R6-01（`l07_gate` 单次内联） | 并行试 | C02 R9 起 `site_block`/`l07_site_open` 是唯一域门，M2 R9 起已嵌入。**缺口：M2/S4 的 `m2_lookup07` 仍重复检查 optics、sun.w、ray.y** |
++| R6 J07-R6-03（按视角降画质） | 暂缓 | 不涉及；C02 从不按视角调整 |
++| CORE R3 JC-R3-02（投影范围与可视证据离线检查） | 并行试 | C02 可提供 `town_shadow_bounds`/`blocks_dirty`（shadow07）作为影区核对的离线依据；不接 GPU 探针 |
++| CORE R3 JC-R3-01 / 03、C06-R3-01..09 | C01/C05 | 无 C02 动作（C06 R3 报告未点名 C02） |
+--- R19/C02/admit07.rs	2026-12-20 07:38:38
++++ R20/C02/admit07.rs	2026-12-20 07:51:34
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1231,7 +1231,70 @@
+         return FrameState07::Original(Why07::NoTable);
+     }
+     if let FrameScene07::OriginalOnly(_) = scene {
++        return FrameState07::Original(Why07::NoTable);
++    }
++    if !i.table_live || !i.table_current {
++        return FrameState07::Original(Why07::NoTable);
++    }
++    if !i.dir_ok {
++        return FrameState07::Original(Why07::BlocksStale);
++    }
++    FrameState07::Consult
++}
++
++// ---------------------------------------------------------------------------
++// R20: the whole-frame priority with a mandatory world input (prefer over frame_state)
++
++/// The current world as the host knows it. Mandatory, no default: `Unknown` always
++/// means "cannot verify the world" and can only lead to A (never to a table).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum World07 {
++    Known(SceneStamps07),
++    Unknown,
++}
++
++/// Same facts as FrameIn07, but the world is a required enum (not an Option), so a
++/// missing world stamp cannot silently fall into the pair-only path.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FrameInput07 {
++    pub drawable: bool,
++    pub world: World07,
++    pub pair: Option<SceneStamps07>,
++    pub rebuild: Rebuild07,
++    pub revoked: bool,
++    pub encoded: bool,
++    pub table_live: bool,
++    pub table_current: bool,
++    pub dir_ok: bool,
++}
++
++/// Call FIRST every frame, before choosing a pair or a direction, also with no pair
++/// and no direction at all. Order: no drawable; rebuild NoCommit; a known but mixed
++/// world (also without any pair); revoke before encoding; unknown world; no pair;
++/// foreign pair; no live / old table; wrong direction; then Selector07::decide.
++pub fn frame_state_world(i: &FrameInput07) -> FrameState07 {
++    if !i.drawable {
++        return FrameState07::Abandon;
++    }
++    if let Rebuild07::Returned(PublishGate07::NoCommit(why)) = i.rebuild {
++        return FrameState07::NoCommit(why);
++    }
++    if let World07::Known(c) = i.world {
++        if let Decision07::NoCommit(why) = scene_decision(&c) {
++            return FrameState07::NoCommit(why);
++        }
++    }
++    if i.revoked && !i.encoded {
+         return FrameState07::Original(Why07::NoTable);
++    }
++    let c = match i.world {
++        World07::Known(c) => c,
++        World07::Unknown => return FrameState07::Original(Why07::NoTable), // never Consult
++    };
++    match i.pair {
++        None => return FrameState07::Original(Why07::NoTable),
++        Some(p) if p != c => return FrameState07::Original(Why07::NoTable),
++        Some(_) => {}
+     }
+     if !i.table_live || !i.table_current {
+         return FrameState07::Original(Why07::NoTable);
+@@ -1831,6 +1894,39 @@
+         assert_eq!(
+             frame_state(&FrameIn07 { rebuild: Rebuild07::Returned(PublishGate07::KeepOld(Reject::GenMismatch)), ..ok }),
+             FrameState07::Consult
++        );
++    }
++
++    #[test]
++    fn r20_world_mandatory() {
++        let w5 = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let w6 = SceneStamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6 };
++        let torn = SceneStamps07 { accel: 4, ..w5 };
++        let ok = FrameInput07 {
++            drawable: true,
++            world: World07::Known(w5),
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        assert_eq!(frame_state_world(&ok), FrameState07::Consult);
++        // no pair and no direction: the world is still checked first
++        let none = FrameInput07 { pair: None, table_live: false, table_current: false, dir_ok: false, ..ok };
++        assert_eq!(frame_state_world(&FrameInput07 { world: World07::Known(torn), ..none }), FrameState07::NoCommit(Reject::SceneStale));
++        assert_eq!(frame_state_world(&none), FrameState07::Original(Why07::NoTable)); // table-less A, same world
++        // unknown world: never a table, even with a perfectly self-consistent pair
++        assert_eq!(frame_state_world(&FrameInput07 { world: World07::Unknown, ..ok }), FrameState07::Original(Why07::NoTable));
++        // known world beats a revoke; foreign pair is original
++        assert_eq!(
++            frame_state_world(&FrameInput07 { world: World07::Known(torn), revoked: true, ..ok }),
++            FrameState07::NoCommit(Reject::SceneStale)
+         );
++        assert_eq!(frame_state_world(&FrameInput07 { world: World07::Known(w6), ..ok }), FrameState07::Original(Why07::NoTable));
++        assert_eq!(frame_state_world(&FrameInput07 { drawable: false, world: World07::Known(torn), ..ok }), FrameState07::Abandon);
++        assert_eq!(frame_state_world(&FrameInput07 { dir_ok: false, ..ok }), FrameState07::Original(Why07::BlocksStale));
+     }
+ }
+--- R19/C02/patch.py	2026-12-20 07:38:38
++++ R20/C02/patch.py	2026-12-20 07:51:34
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R19). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R20). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -39,7 +39,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '5b83049ded38a2cded6ecc621cfc459112d7826042d0bc8a9457b2fc382b9604',
++    'admit07.rs': '1d91b2253f719fd887db1db8131af45f031a03d07befd1d866e22b9fec283e69',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

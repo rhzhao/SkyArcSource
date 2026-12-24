@@ -1,0 +1,786 @@
+--- R3/C01/budget219.rs
++++ R4/C01/budget219.rs
+@@ -1,4 +1,4 @@
+-//! Duo219 R3 · C01 · allocation leases, submission tickets and physical reclamation.
++//! Duo219 R4 · C01 · allocation leases, submission tickets and physical reclamation.
+ //!
+ //! std only, no Metal types. This module never publishes a world: versions
+ //! come from C05's `Publisher` as plain integers in a `Snap`. Modules ask
+@@ -181,6 +181,9 @@
+     /// A frame on a confirmed snapshot failed. Its candidates are off for
+     /// the rest of the process.
+     Sticky,
++    /// A frame of a commit that is no longer in use failed. Counted, and
++    /// nothing else: no rollback, no candidate is switched off.
++    Late,
+     /// A build or meter job failed on the GPU. Do not deliver its output.
+     JobFailed,
+ }
+@@ -197,7 +200,8 @@
+ /// Why `advance_with` is called.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum How {
+-    /// A new commit. Parts are new, or inherited from a published snapshot.
++    /// A new commit. Parts are new, inherited from the snapshot in use, or
++    /// removed (C05 `change_parts`). It is on probation like any commit.
+     Publish,
+     /// C05 re-issued its last good snapshot under a new commit number.
+     Rollback,
+@@ -349,6 +353,14 @@
+     pub id: LeaseId,
+     pub owner: Owner,
+     pub bytes: Bytes,
++}
++
++/// Result of `retire_part`.
++#[derive(Clone, PartialEq, Eq, Debug, Default)]
++pub struct Retire {
++    pub retired: Vec<LeaseId>,
++    /// Still referenced by the snapshot in use or the kept one.
++    pub refused: Vec<LeaseId>,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -537,8 +549,11 @@
+     starved: bool,
+     /// The snapshot frames use now. May still be on probation.
+     seen: Option<Snap>,
+-    /// The last snapshot a completed frame has proven, or a rollback target.
++    /// The snapshot to keep besides the one in use: the last proven one, a
++    /// rollback target, a drop, or the one in use after a forfeit.
+     good: Option<Snap>,
++    /// Commit number whose first completed frame has been reported.
++    proven: Option<u64>,
+     slots: Vec<Slot>,
+     next_id: u32,
+     tickets: [Option<Live>; MAX_TICKETS],
+@@ -567,6 +582,7 @@
+             starved: false,
+             seen: None,
+             good: None,
++            proven: None,
+             slots: Vec::new(),
+             next_id: 1,
+             tickets: [None; MAX_TICKETS],
+@@ -597,8 +613,24 @@
+     /// C05 gave up its hot standby under pressure: there is no older
+     /// snapshot to return to. The snapshot in use becomes the one to keep,
+     /// and the parts it replaced can be retired.
+-    pub fn forfeit_rollback(&mut self) {
++    ///
++    /// `retired` is what `Publisher::pressure` returned, as (part, version)
++    /// pairs. Forfeiting and retiring are one call so the order cannot be
++    /// wrong: the old snapshot stops being protected first, then its parts
++    /// are retired. Anything in `refused` is still in use and stays live.
++    ///
++    /// The snapshot in use is now the one to keep. If no frame has proven it
++    /// yet, the first completed frame still reports `Confirmed`. A GPU error
++    /// on it is `Sticky`: there is nothing to roll back to.
++    pub fn forfeit_rollback(&mut self, retired: &[(u8, u64)]) -> Retire {
+         self.good = self.seen;
++        let mut out = Retire::default();
++        for &(part, gen) in retired {
++            let one = self.retire_part(part, gen);
++            out.retired.extend(one.retired);
++            out.refused.extend(one.refused);
++        }
++        out
+     }
+ 
+     fn cap(&self, owner: Owner) -> Bytes {
+@@ -763,21 +795,38 @@
+     /// and can be retired later through its id or its part version.
+     pub fn retire(&mut self, lease: Lease) -> Result<(), Fault> {
+         self.retire_id(lease.id())
++    }
++
++    /// `retire_part` for every (part, version) pair of a `take_retired` list.
++    pub fn retire_parts(&mut self, retired: &[(u8, u64)]) -> Retire {
++        let mut out = Retire::default();
++        for &(part, gen) in retired {
++            let one = self.retire_part(part, gen);
++            out.retired.extend(one.retired);
++            out.refused.extend(one.refused);
++        }
++        out
+     }
+ 
+     /// C05 `Retired { part, gen }`: retire every live lease bound to that
+-    /// part version. Returns what was retired. Leases of a part version that
+-    /// is still in use are left alone.
+-    pub fn retire_part(&mut self, part: u8, gen: u64) -> Vec<LeaseId> {
++    /// part version. Leases of a part version that a kept snapshot still
++    /// references are left alone and listed in `refused`, so a caller that
++    /// has already emptied `take_retired` can see that nothing was lost.
++    pub fn retire_part(&mut self, part: u8, gen: u64) -> Retire {
+         let ids: Vec<LeaseId> = self
+             .slots
+             .iter()
+             .filter(|s| s.retiring.is_none() && s.bind.names(part, gen))
+             .map(|s| LeaseId(s.id))
+             .collect();
+-        ids.into_iter()
+-            .filter(|id| self.retire_id(*id).is_ok())
+-            .collect()
++        let mut out = Retire::default();
++        for id in ids {
++            match self.retire_id(id) {
++                Ok(()) => out.retired.push(id),
++                Err(_) => out.refused.push(id),
++            }
++        }
++        out
+     }
+ 
+     fn slot_busy(&self, s: &Slot) -> bool {
+@@ -838,7 +887,7 @@
+             return Err(Fault::BadSnapshot("part newer than its snapshot"));
+         }
+         let Some(seen) = self.seen else {
+-            if how == How::Rollback || snap.parts.iter().any(|v| *v != 0 && *v != snap.gen) {
++            if how != How::Publish || snap.parts.iter().any(|v| *v != 0 && *v != snap.gen) {
+                 return Err(Fault::BadSnapshot("first snapshot inherits from nothing"));
+             }
+             return Ok(false);
+@@ -851,23 +900,32 @@
+             });
+         }
+         if snap.gen == seen.gen {
+-            return match *snap == seen {
+-                true => Ok(true),
+-                false => Err(Fault::BadSnapshot("same commit number, different content")),
++            // Only a plain re-statement is idempotent. A rollback or a drop
++            // under the commit number in use would promote it unproven.
++            return match (how, *snap == seen) {
++                (How::Publish, true) => Ok(true),
++                (How::Publish, false) => {
++                    Err(Fault::BadSnapshot("same commit number, different content"))
++                }
++                _ => Err(Fault::BadSnapshot("a rollback needs a new commit number")),
+             };
+         }
+         let good = self.good;
+-        let published = |i: usize, v: u64| match how {
+-            How::Rollback => good.is_some_and(|g| g.parts[i] == v),
+-            How::Publish => {
+-                v == 0
+-                    || v == snap.gen
+-                    || v == seen.parts[i]
+-                    || good.is_some_and(|g| g.parts[i] == v)
+-            }
++        let ok = match how {
++            // New parts, or inherited from the snapshot in use. Nothing else.
++            How::Publish => snap
++                .parts
++                .iter()
++                .zip(seen.parts)
++                .all(|(v, used)| *v == 0 || *v == snap.gen || *v == used),
++            // Exactly the kept snapshot, which must differ from the one in use.
++            How::Rollback => good.is_some_and(|g| g.gen != seen.gen && g.parts == snap.parts),
+         };
+-        if !snap.parts.iter().enumerate().all(|(i, v)| published(i, *v)) {
+-            return Err(Fault::BadSnapshot("part version was never published"));
++        if !ok {
++            return Err(Fault::BadSnapshot(match how {
++                How::Publish => "part version is not new and not in use",
++                How::Rollback => "not the kept snapshot, or nothing to roll back",
++            }));
+         }
+         Ok(false)
+     }
+@@ -947,14 +1005,25 @@
+             }
+         };
+         if let Some(fault) = fault {
+-            for l in rearm.iter().flat_map(|r| &r.leases) {
+-                self.mark_retiring(l.id);
++            // Give up only what was offered and is nobody else's: never a
++            // part a kept snapshot uses, never a running candidate's lease.
++            let mine: Vec<u32> = rearm
++                .iter()
++                .flat_map(|r| &r.leases)
++                .filter_map(|l| self.slots.iter().find(|s| s.id == l.id))
++                .filter(|s| !self.active(s) && s.feature.is_none() && s.class != Class::Snapshot)
++                .map(|s| s.id)
++                .collect();
++            for id in mine {
++                self.mark_retiring(id);
+             }
+             return Err(fault);
+         }
+         self.seen = Some(*snap);
+         if how == How::Rollback {
++            // Re-issued proven content: nothing to confirm.
+             self.good = Some(*snap);
++            self.proven = Some(snap.gen);
+         }
+         let listed: Vec<u8> = rearm.iter().map(|r| r.feature.0).collect();
+         for r in rearm {
+@@ -1176,7 +1245,8 @@
+             (_, Outcome::Suspended) => Verdict::Done,
+             (Kind::Frame, Outcome::Completed) => {
+                 self.cooling = self.cooling.saturating_sub(1);
+-                if current && self.good != self.seen {
++                if current && self.proven != Some(p.gen) {
++                    self.proven = Some(p.gen);
+                     self.good = self.seen;
+                     Verdict::Confirmed
+                 } else {
+@@ -1184,6 +1254,9 @@
+                 }
+             }
+             (_, Outcome::Completed) => Verdict::Done,
++            // The commit this frame drew is no longer in use. Its failure
++            // says nothing about what is in use now.
++            (Kind::Frame, Outcome::GpuError) if !current => Verdict::Late,
+             (Kind::Frame, Outcome::GpuError)
+                 if p.probation && self.good.is_some_and(|g| g.gen != p.gen) =>
+             {
+@@ -1302,6 +1375,8 @@
+     pub fn pressure(&mut self, level: Level) -> Vec<LeaseId> {
+         self.level = self.level.max(level);
+         self.cooling = self.limits.cooldown;
++        // Act at the level now in force, not at the one just asked for.
++        let level = self.level;
+         if level >= Level::Shed {
+             let mut order: Vec<usize> = (0..self.features.len())
+                 .filter(|&i| matches!(self.features[i].state, State::On(_)))
+@@ -1860,14 +1935,17 @@
+         assert_eq!(l.jobs_in_flight(1), 0);
+         assert!(l.lease_in_flight(rt1.id()));
+         // Until a frame proves commit 2, commit 1 is the last good snapshot.
+-        assert!(l.retire_part(SHADOW, 1).is_empty());
++        assert!(l.retire_part(SHADOW, 1).retired.is_empty());
+         assert_eq!(l.end(b, Outcome::Completed), Ok(Verdict::Confirmed));
+         // C05 take_retired() -> Retired { Shadow, 1 }.
+-        assert_eq!(l.retire_part(SHADOW, 1), vec![shadow1.id()]);
+-        assert!(l.retire_part(RT, 1).is_empty(), "inherited, still in use");
++        assert_eq!(l.retire_part(SHADOW, 1).retired, vec![shadow1.id()]);
++        assert!(
++            l.retire_part(RT, 1).retired.is_empty(),
++            "inherited, still in use"
++        );
+         assert_eq!(ids(l.collect()), vec![shadow1.id()]);
+         // Retiring a running candidate's part switches the candidate off.
+-        assert_eq!(l.retire_part(SEGMENTS, 1), vec![mask_id]);
++        assert_eq!(l.retire_part(SEGMENTS, 1).retired, vec![mask_id]);
+         assert_eq!(l.state(seg), State::Failed(Cause::Stale));
+         assert_eq!(l.collect().len(), 1);
+         assert!(!l.lease_in_flight(rt1.id()));
+@@ -2054,7 +2132,7 @@
+         l.advance_with(&s3, How::Rollback, Vec::new()).unwrap();
+         assert_eq!(l.last_good(), Some(s3));
+         // The failed commit's BLAS can go. The restored one cannot.
+-        assert_eq!(l.retire_part(RT, 2), vec![rt2.id()]);
++        assert_eq!(l.retire_part(RT, 2).retired, vec![rt2.id()]);
+         assert_eq!(l.retire_id(rt1.id()), Err(Fault::Active));
+         let t = l.begin_frame(&s3, false).unwrap();
+         assert!(t.candidate(steady) && !t.candidate(sun));
+@@ -2164,7 +2242,7 @@
+         frame(&mut l, &s2, false, Outcome::Completed);
+         frame(&mut l, &s2, false, Outcome::Completed);
+         assert_eq!(l.relax(), Ok(Level::Normal));
+-        assert_eq!(l.retire_part(RT, 1), vec![rt1.id()]);
++        assert_eq!(l.retire_part(RT, 1).retired, vec![rt1.id()]);
+         assert_eq!(l.collect().len(), 1);
+         l.settled().unwrap();
+ 
+@@ -2356,4 +2434,193 @@
+             ("solar07.dusk", State::On(sun_table(1, 1)), 1)
+         );
+     }
++
++    #[test]
++    fn c06_r3_01_under_pressure_forfeit_comes_before_retire_and_nothing_is_lost() {
++        let mut l = flying("VS");
++        let (s1, s2) = (snap(1, 1, 1), snap(2, 1, 2));
++        let shadow1 = core(&mut l, SHADOW, 1, 2);
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        let shadow2 = core(&mut l, SHADOW, 2, 2);
++        l.advance(&s2).unwrap();
++        // Wrong order, retire first: nothing is retired and the caller is told.
++        let early = l.retire_part(SHADOW, 1);
++        assert_eq!(
++            (early.retired.len(), early.refused),
++            (0, vec![shadow1.id()])
++        );
++        // One call does both in the right order: forfeit, then retire.
++        let now = l.forfeit_rollback(&[(SHADOW, 1)]);
++        assert_eq!((now.retired, now.refused.len()), (vec![shadow1.id()], 0));
++        assert_eq!(l.last_good(), Some(s2));
++        assert_eq!(l.collect().len(), 1);
++        // Commit 2 is kept already, proven or not. Its first completed frame
++        // is still reported once, and a GPU error has nowhere to roll back to.
++        assert_eq!(
++            frame(&mut l, &s2, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        assert_eq!(frame(&mut l, &s2, true, Outcome::Completed), Verdict::Done);
++        assert_eq!(frame(&mut l, &s2, true, Outcome::GpuError), Verdict::Sticky);
++        assert_eq!(l.retire_id(shadow2.id()), Err(Fault::Active));
++        // The next edit is not blocked.
++        l.advance(&snap(3, 3, 3)).unwrap();
++    }
++
++    #[test]
++    fn c06_r3_02_a_late_failure_of_an_old_commit_rolls_nothing_back() {
++        let mut l = flying("VS");
++        let (s1, s2) = (snap(1, 1, 1), snap(2, 2, 2));
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        l.advance(&s2).unwrap();
++        // Two probation frames of commit 2 are in flight.
++        let a = l.begin_frame(&s2, true).unwrap();
++        let a = l.submit(a).unwrap();
++        let b = l.begin_frame(&s2, true).unwrap();
++        let b = l.submit(b).unwrap();
++        assert_eq!(l.end(a, Outcome::GpuError), Ok(Verdict::Rollback));
++        let s3 = Snap {
++            gen: 3,
++            vv: [3, 3, 1],
++            parts: s1.parts,
++        };
++        l.advance_with(&s3, How::Rollback, Vec::new()).unwrap();
++        // A new edit starts, with a candidate armed for it.
++        let s4 = snap(4, 4, 4);
++        let f = l.feature("segments").unwrap();
++        let rearm = vec![Rearm {
++            feature: f,
++            bind: Bind::part(RT, 4),
++            leases: Vec::new(),
++        }];
++        l.advance_with(&s4, How::Publish, rearm).unwrap();
++        // The second frame of commit 2 fails only now.
++        assert_eq!(l.end(b, Outcome::GpuError), Ok(Verdict::Late));
++        assert_eq!(l.state(f), State::On(Bind::part(RT, 4)));
++        assert_eq!(l.last_good(), Some(s3));
++        // Variant: commit 4 is confirmed, commit 5 replaces it and is
++        // confirmed, then a probation frame of commit 4 fails.
++        let c = l.begin_frame(&s4, true).unwrap();
++        let c = l.submit(c).unwrap();
++        let d = l.begin_frame(&s4, true).unwrap();
++        let d = l.submit(d).unwrap();
++        assert_eq!(l.end(c, Outcome::Completed), Ok(Verdict::Confirmed));
++        let s5 = snap(5, 5, 5);
++        l.advance(&s5).unwrap();
++        assert_eq!(
++            frame(&mut l, &s5, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        assert_eq!(l.end(d, Outcome::GpuError), Ok(Verdict::Late));
++        assert_eq!(l.last_good(), Some(s5));
++        let r = l.report();
++        assert_eq!(
++            (r.gpu_errors, r.fault_fallbacks, r.run_valid),
++            (3, 0, false)
++        );
++    }
++
++    #[test]
++    fn c06_r3_03_removed_parts_are_held_until_the_new_snapshot_is_proven() {
++        let mut l = flying("VS");
++        let s1 = snap(1, 1, 1);
++        let rt1 = core(&mut l, RT, 1, 20);
++        let geo1 = core(&mut l, GEOMETRY, 1, 4);
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        // RT is switched off: commit 2 is commit 1 without Rt and GlassMask,
++        // published like any other commit.
++        let mut s2 = Snap { gen: 2, ..s1 };
++        (s2.parts[RT as usize], s2.parts[5]) = (0, 0);
++        l.advance(&s2).unwrap();
++        // Until a frame proves commit 2 the BLAS is the way back. Asking to
++        // retire it is refused, and the refusal is visible.
++        let early = l.retire_part(RT, 1);
++        assert_eq!((early.retired.len(), early.refused), (0, vec![rt1.id()]));
++        assert_eq!(
++            frame(&mut l, &s2, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        let gone = l.retire_part(RT, 1);
++        assert_eq!((gone.retired, gone.refused.len()), (vec![rt1.id()], 0));
++        assert_eq!(l.collect().len(), 1);
++        assert_eq!(l.retire_id(geo1.id()), Err(Fault::Active));
++        l.settled().unwrap();
++        // A removed part cannot come back under its old version.
++        let revived = Snap { gen: 3, ..s1 };
++        assert!(matches!(l.advance(&revived), Err(Fault::BadSnapshot(_))));
++    }
++
++    #[test]
++    fn c06_r3_06_a_refused_transaction_gives_up_nothing_that_is_protected() {
++        let mut l = flying("VS");
++        let s1 = snap(1, 1, 1);
++        let rt1 = core(&mut l, RT, 1, 20);
++        let rt_id = rt1.id();
++        let f = l.feature("solar07.dusk").unwrap();
++        let g = l.feature("hiz").unwrap();
++        let t1 = table(&mut l, sun_table(1, 1));
++        l.arm(f, sun_table(1, 1), vec![t1]).unwrap();
++        // A core part of the snapshot in use is offered by mistake.
++        let offered = l.arm(g, Bind::part(RT, 1), vec![rt1]);
++        assert_eq!(offered, Err(Fault::WrongClass(Class::Snapshot)));
++        let t = l.begin_frame(&s1, false).unwrap();
++        l.touch(&t, rt_id).unwrap();
++        l.touch_feature(&t, f).unwrap();
++        l.cancel(t).unwrap();
++        assert!(l.collect().is_empty());
++        assert_eq!(l.retire_id(rt_id), Err(Fault::Active));
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        let s2 = snap(2, 2, 2);
++        l.advance(&s2).unwrap();
++        // A rollback under the commit number in use would promote commit 2
++        // without a single completed frame.
++        let same = l.advance_with(&s2, How::Rollback, Vec::new());
++        assert!(matches!(same, Err(Fault::BadSnapshot(_))));
++        assert_eq!(l.last_good(), Some(s1));
++        // A publish cannot bring back a part only the kept snapshot has.
++        let revived = Snap {
++            gen: 3,
++            vv: [2, 2, 1],
++            parts: [3, 1, 3, 3, 3, 3, 3, 0],
++        };
++        assert!(matches!(l.advance(&revived), Err(Fault::BadSnapshot(_))));
++        // Nor can a rollback name anything but the kept snapshot, or run twice.
++        let s3 = Snap {
++            gen: 3,
++            vv: [3, 3, 1],
++            parts: s1.parts,
++        };
++        l.advance_with(&s3, How::Rollback, Vec::new()).unwrap();
++        let again = Snap {
++            gen: 4,
++            vv: [4, 4, 1],
++            parts: s1.parts,
++        };
++        assert!(matches!(
++            l.advance_with(&again, How::Rollback, Vec::new()),
++            Err(Fault::BadSnapshot(_))
++        ));
++    }
++
++    #[test]
++    fn c06_r3_09_pressure_acts_at_the_level_in_force() {
++        let mut l = flying("VS");
++        let rt2 = core(&mut l, RT, 2, 20);
++        assert_eq!(l.pressure(Level::Emergency), vec![rt2.id()]);
++        // A later, milder call does not shrink what must be given up.
++        assert_eq!(l.pressure(Level::Trim), vec![rt2.id()]);
++        assert_eq!(l.level(), Level::Emergency);
++    }
+ }
+--- R3/C01/audit219.py
++++ R4/C01/audit219.py
+@@ -1,4 +1,4 @@
+-"""Duo219 R3 · C01 · 只读静态合并检查。
++"""Duo219 R4 · C01 · 只读静态合并检查。
+ 
+ 用法（不写入被检查的目录，不运行 cargo、GPU 或设备）：
+     python3 -I -B audit219.py <root> [--base <src218>] [--owners owners.json]
+@@ -18,6 +18,7 @@
+ any(..) 里的 test 不算仅测试：那段代码在正式构建里也会编译。
+ 退出码 0 表示没有 FAIL。REVIEW 需要人工确认，MEASURE 只是量出的数，都不代表通过。
+ """
++import collections
+ import difflib
+ import json
+ import os
+@@ -145,6 +146,22 @@
+     }
+ 
+ 
++FN = re.compile(r"\bfn\s+(\w+)")
++
++
++def sites(code):
++    """分配点的多重集，键为（所在函数名, 去空白后的该行）。"""
++    out, current = collections.Counter(), ""
++    for line in code.splitlines():
++        m = FN.search(line)
++        if m:
++            current = m.group(1)
++        hits = len(ALLOC.findall(line))
++        if hits:
++            out[(current, line.strip())] += hits
++    return out
++
++
+ def owner_of(rel, owners):
+     for name, spec in owners.items():
+         for f in spec.get("files", ()):
+@@ -164,8 +181,11 @@
+             for j in range(j1, j2):
+                 if new[j].strip():
+                     k = j
+-                    while ";" not in new[k] and k + 1 < len(new) and k < j + 8:
++                    # 语句取到括号配平且见到分号为止，最多 60 行。
++                    depth = new[k].count("(") - new[k].count(")")
++                    while (depth > 0 or ";" not in new[k]) and k + 1 < len(new) and k < j + 60:
+                         k += 1
++                        depth += new[k].count("(") - new[k].count(")")
+                     out.append((j + 1, new[j], " ".join(new[j : k + 1])))
+     return out, gone
+ 
+@@ -211,7 +231,20 @@
+         who = owner_of(rel, owners)
+         lines, gone = added(code, before) if code != before else ([], [])
+         # 净增数和“新写的分配行”取大者：删一个旧的、加一个新的，净增为 0 也要有负责人。
+-        fresh = sum(len(ALLOC.findall(line)) for _, line, _ in lines if line.strip() not in gone)
++        # 新写的分配点要有负责人。按“所在函数 + 语句文本”认点：文本相同但换了函数的算移动，
++        # 不算新增，单独报 REVIEW，因为同一句分配换了位置可能换了执行时机。
++        new_sites, old_sites = sites(code) - sites(before), sites(before) - sites(code)
++        gone_text = collections.Counter()
++        for (_, text), n in old_sites.items():
++            gone_text[text] += n
++        fresh = moved = 0
++        for (_, text), n in new_sites.items():
++            same_text = min(n, gone_text[text])
++            gone_text[text] -= same_text
++            moved += same_text
++            fresh += n - same_text
++        if moved and who is None:
++            add("REVIEW", "owner", f"{rel} 有 {moved} 个分配点被移动，确认执行时机没有变")
+         grew = max(len(ALLOC.findall(code)) - len(ALLOC.findall(before)), fresh)
+         # 别人文件里对已登记分配函数的调用，按 owners.json 的 calls 归到分配者名下。
+         for name, spec in owners.items():
+@@ -340,12 +373,17 @@
+         "#[cfg(all(any(test, feature = \"x\"), target_os = \"ios\"))]\nfn real() {\n    let q = d.new_command_queue();\n    helper::count(q);\n}\n"
+     )
+     table["owners"]["probe"]["calls"][APPLE + "/cfgs.rs"] = ["helper::count("]
++    # C06-R3-09：同一句分配换了位置、超过 8 行的分配语句。
++    (base / APPLE / "moved.rs").write_text("fn early() {\n    let a = d.new_buffer(n, o);\n}\nfn late() {\n}\n")
++    (root / APPLE / "moved.rs").write_text("fn early() {\n}\nfn late() {\n    let a = d.new_buffer(n, o);\n}\n")
++    (root / APPLE / "long.rs").write_text("fn make() {\n    let b = d.new_buffer(\n" + "        a,\n" * 12 + "    ).unwrap();\n}\n")
+     bad = audit(root, base, table)
+     assert levels(bad, "FAIL") == [
+         "libs 约定外的库 G/apple.metal",
+         "libs 约定外的条目 ZZ",
+         f"owner {APPLE}/cfgs.rs 新增 1 个分配点，没有登记负责人",
+         f"owner {APPLE}/hiz.rs 新增 3 个分配点，没有登记负责人",
++        f"owner {APPLE}/long.rs 新增 1 个分配点，没有登记负责人",
+         f"owner {APPLE}/render.rs 新增 1 个分配点，没有登记负责人",
+         f"owner {APPLE}/scene.rs 新增 1 个分配点，没有登记负责人",
+         f"owner {APPLE}/swap.rs 新增 1 个分配点，没有登记负责人",
+@@ -354,10 +392,12 @@
+     ], levels(bad, "FAIL")
+     assert levels(bad, "REVIEW") == [
+         f"abort {APPLE}/hiz.rs:7 分配失败会直接中止",
++        f"abort {APPLE}/long.rs:2 分配失败会直接中止",
+         f"abort {APPLE}/render.rs:6 分配失败会直接中止",
+         f"abort {APPLE}/wide.rs:2 分配失败会直接中止",
+         "libs 约定外的文件 README.md，确认没有被嵌入",
+         f"owner {APPLE}/cfgs.rs 的登记调用 helper::count( 不是分配写法，不抵扣",
++        f"owner {APPLE}/moved.rs 有 1 个分配点被移动，确认执行时机没有变",
+         f"startup {APPLE}/pipeline.rs 库与管线编译点相对母本 -1",
+         f"startup {APPLE}/scene.rs 库与管线编译点相对母本 +1",
+     ], levels(bad, "REVIEW")
+--- R3/C01/patch.py
++++ R4/C01/patch.py
+@@ -1,10 +1,10 @@
+-"""Duo219 R3 · C01 · 可插拔补丁（最小：每个入口只新增一个文件）。
++"""Duo219 R4 · C01 · 可插拔补丁（最小：只新增一个文件）。静态主稿，本轮仍不接线。
+ 
+-apply(root)        只新增 graphics/src/apple/budget219.rs，不碰任何已有文件。静态稿，本轮不接线。
+-apply_dynamic(root) 只新增 graphics/src/apple/dyn219_evidence.rs（--dynamic219 发布证据）。
+-                   mod 声明和调用点由 C03 按 dynamic/hooks.md 接，本脚本不写。
++222 诊断用的采集模块已锁定在 dry222a，本脚本不碰它；诊断目录只有离线工具，不需要补丁。
++
++apply(root)        只新增 graphics/src/apple/budget219.rs，不碰任何已有文件。
+ apply_hooks(root)  可选，本轮裁定为不接入。只加一行 `#[cfg(test)] mod budget219;`，仅测试编译。
+-revert(root)       撤掉以上各步。
++revert(root)       撤掉上面两步。
+ 
+ root 必须是 D/work/ 下的母本克隆。D 取环境变量 D；没有时从本文件位置向上找同时含
+ baseline/src218 和 work 的目录，所以本文件被复制到 D/reviews/ 之类的位置也能用。
+@@ -19,8 +19,6 @@
+ MOD = "graphics/src/apple/mod.rs"
+ ANCHOR = "mod lab218;\n"
+ HOOK = "#[cfg(test)]\nmod budget219;\n"
+-DYNAMIC_SOURCE = HERE / "dynamic" / "dyn219_evidence.rs"
+-DYNAMIC_TARGET = "graphics/src/apple/dyn219_evidence.rs"
+ 
+ 
+ def work():
+@@ -38,31 +36,25 @@
+     allowed = work()
+     if allowed not in root.parents:
+         raise RuntimeError(f"拒绝：{root} 不在 {allowed} 下")
++    if root == allowed / "app":
++        raise RuntimeError("拒绝：D/work/app 是固定的 dry222a 树，请用独立克隆")
+     if not (root / MOD).is_file():
+         raise RuntimeError(f"拒绝：{root} 不是母本克隆，缺少 {MOD}")
+     return root
+ 
+ 
+-def _add(root, source, rel):
++def apply(root):
+     root = _root(root)
+-    target = root / rel
+-    wanted = source.read_bytes()
++    target = root / TARGET
++    wanted = SOURCE.read_bytes()
+     if target.exists():
+         if target.read_bytes() != wanted:
+-            raise RuntimeError(f"拒绝：{rel} 已存在且内容不同")
+-        return f"C01 {target.name} 已在"
++            raise RuntimeError(f"拒绝：{TARGET} 已存在且内容不同")
++        return "C01 budget219.rs 已在"
+     target.write_bytes(wanted)
+-    return f"C01 {target.name} 已新增"
++    return "C01 budget219.rs 已新增"
+ 
+ 
+-def apply(root):
+-    return _add(root, SOURCE, TARGET)
+-
+-
+-def apply_dynamic(root):
+-    return _add(root, DYNAMIC_SOURCE, DYNAMIC_TARGET)
+-
+-
+ def apply_hooks(root):
+     root = _root(root)
+     if not (root / TARGET).is_file():
+@@ -85,10 +77,9 @@
+         path.write_text(text.replace(ANCHOR + HOOK, ANCHOR), encoding="utf-8")
+     elif text.count("mod budget219;"):
+         raise RuntimeError(f"拒绝：{MOD} 中的 hook 不在原位置")
+-    for source, rel in ((SOURCE, TARGET), (DYNAMIC_SOURCE, DYNAMIC_TARGET)):
+-        target = root / rel
+-        if target.exists() and target.read_bytes() != source.read_bytes():
+-            raise RuntimeError(f"拒绝：{rel} 已被改动，不删除")
+-    for rel in (TARGET, DYNAMIC_TARGET):
+-        (root / rel).unlink(missing_ok=True)
++    target = root / TARGET
++    if target.exists():
++        if target.read_bytes() != SOURCE.read_bytes():
++            raise RuntimeError(f"拒绝：{TARGET} 已被改动，不删除")
++        target.unlink()
+     return "C01 已撤回"
+--- R3/C01/api.md
++++ R4/C01/api.md
+@@ -1,80 +1,49 @@
+-# CORE / C01 R3 · 接口 v3.1（03:40 PST 起草，03:46 按 C05 v3.0 对齐后冻结）
++# CORE / C01 R4 · 接口 v5.1（07:36 起草，07:44 按 C05 v5.0 与其 R4 源码对齐后冻结）
+ 
+-母本 218 不变。R1、R2 文件不动。本轮两部分：**A 静态稿**（`budget219.rs` 全量修订，仍未接线），**B 独立诊断**（`dynamic/`，给 220 诊断包用，由 C03 接线）。
++母本 218 不变。前版、dry222a、work/app、各包都不动。两部分：**A 静态主稿** `budget219.rs`（仍未接线），**B 诊断** `diagnostic/`（222 的离线补充决策工具，不改已锁定的采集模块）。
+ 
+----
++对齐方式：C05 R4 源码（static/src/c05_world.rs）与本稿已经直接合编联测，5 项通过，见 report.md。下面写的顺序以联测跑通的为准。
+ 
+-## A 静态稿：相对 R2 v2.1 的改动
++## A 静态主稿：相对 R3 v3.1 的改动
+ 
+-分工不变：C05::Publisher 唯一发布者，失败保旧的唯一入口是 C05 的两阶段提交与回滚（JC-R2-02）。C01 只管租约、票据、物理放行、候选降级。边界仍是整数镜像 `Snap { gen, vv: [u64; 3], parts: [u64; 8] }`。
+-
+-| 条目 | 接口改动 |
++| 裁定 | C01 的改动 |
+ |---|---|
+-| C06-R2-02 | 新增 `Class::Snapshot`：C05 发布的核心部件租约，必须 `Bind::part(..)`。**任何压力级别都不返回现役快照和最后确认快照引用的 `Snapshot` 租约** |
+-| C06-R2-03 | `advance_with(&Snap, how: How, rearm: Vec<Rearm>)` 是唯一的换代事务：先全部校验，再切换，随快照提供了新绑定的候选原子换绑且不计故障，没提供的才按 `Stale` 关闭。同一快照重复调用是空操作。`arm` 在首个快照之前一律拒绝。`advance(&Snap)` 等于 `advance_with(snap, How::Publish, vec![])`。**“可省略 advance” 的说法作废**：`begin_frame` 只接受已经 `advance` 过的那份快照 |
+-| C06-R2-04 | 持有者只有 `LeaseId` 也能退役：`retire_id(LeaseId)`、`retire_part(part: u8, gen: u64) -> Vec<LeaseId>`（把 C05 `Retired{part, gen}` 直接对到租约）。`in_flight(tag)` 删除，改为 `jobs_in_flight(tag)`（只数建表作业）和 `lease_in_flight(LeaseId)`（该租约是否还被在途提交触达或可能触达） |
+-| C06-R2-05 | `Report` 新增 `gpu_errors`、`fault_fallbacks`、`stale_drops`。`run_valid` 还要求两者为 0，且有变体库的 arm 至少登记过一个光追库 |
+-| C06-R2-07 | 快照校验：`gen == 0` 拒绝；同 `gen` 必须逐字段相同；`parts[i] <= gen`；`parts[7] == 0`；**每个部件版本只能是本次提交号、现役快照的版本或最后确认快照的版本**（继承只取已发布者）。`Bind` 的部件键收紧到 0..=6 |
+-| C06-R2-09、JC-R2-01 | `Bind` 扩到 4 项，`and` 追加而不是覆盖，超过 4 项整个绑定无效（`Fault::BadBind`） |
+-| JC-R2-02 | `begin_frame(&Snap, probation: bool)`。`end(Pending, Outcome) -> Result<Verdict, Fault>`：试用帧 `Completed` → `Verdict::Confirmed`（该快照成为最后确认快照）；试用帧 `GpuError` → `Verdict::Rollback`，只关闭随这份快照换绑的候选，不粘住其他候选；非试用帧 `GpuError` → `Verdict::Sticky`。回滚快照用 `advance_with(lkg_snap, How::Rollback, ..)` 送入，新 `gen`、旧部件版本 |
+-| JC-R2-02 补充 | `forfeit_rollback()`：C05 在压力下放弃热备（`Publisher::pressure(L1)`）之后调用。此后被替换的旧部件可以退役，试用帧出错不再有回滚目标，按 `Sticky` 处理 |
+-| JC-R2-03 | `pressure(Level::{Trim, Shed, Emergency}) -> Vec<LeaseId>`，`relax() -> Result<Level, Fault>`（按完成帧数冷却，一次降一级）。`feature_with(name, Priority)`。`Phase::Quiesce` 只在核心部件准入因预算或压力被拒之后才能进入，期间不开新帧，只清候选、暂存和待回收，**不释放现役快照**；仍不够则拒绝本次编辑，保旧 |
++| C06-R3-01 压力下的顺序 | `forfeit_rollback(retired: &[(u8, u64)]) -> Retire`：**放弃回滚和移交退役清单合成一次调用**，内部先解除对旧快照的保护，再逐项退役，顺序写不反。返回 `Retire { retired, refused }` |
++| 同上 | `retire_part` 也返回 `Retire`，被保护而没退掉的租约列在 `refused` 里，不再静默。另有 `retire_parts(&[(u8, u64)])` 处理整张清单 |
++| 同上 | 放弃之后，该快照的第一张完成帧仍报一次 `Confirmed`（C05 用它 `confirm(gen)` 重新建立 LKG）；出错报 `Sticky`，因为已经没有回滚目标 |
++| C06-R3-02 | `end` 只在完成票的提交号等于现役时才可能返回 `Rollback`。过期提交号的帧出错返回 `Verdict::Late`：计入 `gpu_errors`，不回滚，不关任何候选 |
++| C06-R3-03 | **C01 不设单独的 drop 入口。** C05 的 `change_parts` 产生的快照和普通提交一样进试用，用 `How::Publish` 送入。被去掉的部件在新快照被一帧证明之前受保护（`retire_part` 返回 `refused`），证明之后才退役。部件只能以新版本回来，不能用旧版本号复活 |
++| C06-R3-06 | `advance_with` 出错时只退役“不受保护、未挂在候选上、不是核心部件”的租约；`How::Rollback` 必须是新提交号，部件必须与保留快照逐项相同，且保留快照不能就是现役快照；`How::Publish` 的继承只认现役快照 |
++| C06-R3-09 | `pressure` 按抬升后的实际级别执行；联合单测直接 `#[path]` 引用 C05 R4 源码和真实夹具，不内嵌副本 |
+ 
+-**与 C05 v3.0 的对齐结果。** 下面三点与 C05 R3/api.md D 节一致，并已用 C05 的 R3 静态稿实际合编跑通（`evidence/joint.rs`，见 report.md）。C05 的失败入口名是 `Publisher::fail(gen, Fail::{Retry, Revert})`，返回的 `Fallback.snapshot` 即回滚快照：
+-1. 核心部件（Geometry、Rt、Material、Shadow、Lighting）的租约由场景表持有，用 `Class::Snapshot` 准入；`take_retired()` 的每一项对应一次 `ledger.retire_part(part as u8, gen.0)`。GlassMask、Segments 这类可选件走 `arm`，同样可用 `retire_part`。
+-2. 试用与回滚由 C05 决定，C01 只回报 `Verdict`。回滚快照的部件版本取自最后确认快照，`gen` 取新号。
+-3. `mirror()` 的三个返回值不变。
++`Verdict`：`Done | Confirmed | Rollback | Sticky | Late | JobFailed`。
+ 
+-## A 调用顺序（给 C03，本轮不接线）
++## A 固定调用顺序（给 C03，本轮不接线）
+ 
+ ```
+-edit → publisher.target → [begin_job(Build) → touch → submit → end] → deliver … → commit
+-     → ledger.advance_with(&snap, How::Publish, rearm)        // 一次事务
+-     → begin_frame(&snap, probation = true) … submit … end → Verdict::Confirmed → publisher.confirm(gen)
+-                                                          或 Verdict::Rollback  → publisher.fail(gen, Fail::Revert)
+-                                                              → ledger.advance_with(&fallback.snapshot 的镜像, How::Rollback, vec![])
+-     → publisher.take_retired → ledger.retire_part(part, gen) → ledger.collect → 真正释放
++发布      commit → advance_with(&snap, How::Publish, rearm) → begin_frame(&snap, probation)
++帧结束    Confirmed → publisher.confirm(gen)，World::mark_published()
++          Rollback  → publisher.fail(gen, Fail::Revert) → world.revert_to(rev)
++                      → advance_with(&fallback 的镜像, How::Rollback, [])
++          Late      → 什么都不做
++退役      publisher.take_retired() → ledger.retire_parts(..)，检查 refused 为空 → ledger.collect()
++压力      ① given_up = publisher.pressure(level)
++          ② r = ledger.forfeit_rollback(&given_up 的 (part, gen))，检查 r.refused 为空
++          ③ ledger.collect()
++部件组    publisher.change_parts(drop, enable)（构建或试用期间 C05 拒绝）→ 与“发布”同一条路径
+ ```
+ 
+----
++**与 C05 v5.0 文字的一处出入。** C05 api.md A 节第一条写的是“`publisher.pressure` → 逐个 `ledger.retire_part` → `ledger.forfeit_rollback`”。在 C01 这一侧，放弃之前旧快照仍受保护，先 `retire_part` 会全部进 `refused`。C05 源码 `pressure` 的注释写的是先放弃后退役，与我一致，联测也是这个顺序。为了不让接线的人写反，我把两步合成了上面的 ②。`publisher.pressure` 返回的项同时还留在 `take_retired()` 里，之后再交一次不会重复退役，也不会报错。
+ 
+-## B 独立诊断：`dynamic/dyn219_evidence.rs`（行前缀 `PUB219 `）
++## B 诊断：`diagnostic/`
+ 
+-用途：`--dynamic219 base|remove|move|rebuild|paint|undo|reject`，只在 `--duo photos` 或 `--duo nora-photos` 的诊断启动里有效，每次启动整景重建。**参数由 C05 的 `Mode::parse` 解析**，我只接收模式名。C05 在解码处修订源网格，C01 在**真实上传点**采集证据。关闭时不构造任何对象，原路径不变。不读写任何文件，不碰存档，只产出字符串，由 C03 `eprintln!`。
++dry222a 锁定的采集模块（`dyn219_evidence.rs` c0e1cf78…）和 C03 R4dynB 胶水（6c20cf12…）不改。按 JC-R3-01 的裁定，修订只进离线检查器：
+ 
+-### B1 与 C05 的边界（整数和数组，互不 import）
++| 文件 | 用途 |
++|---|---|
++| `compare222.py` | **222 的判定请用它，不要用 R4dyn 的 `compare219.py`。** 用法和输出格式相同。新增：几何通道跨页归并后再判；换材质时顶点颜色表与命中表面表分别必须变化；投影者和 BLAS 的期望面数按保留档位判（同号、非零、不超过全档期望） |
++| `frame222.py` | JC-R3-02 并行试的离线部分：用 `dynamic219.json` 里每张图的 vp 把三个区域盒投到屏幕上，检查六张图是否各自对着该拍的地方、占画面多大，并与采集模块的入镜面数交叉核对 |
++| `unsupported.md` | 不支持的条件，以及 222 上线前的硬阻断 |
++| `samples/` | 样例日志与生成程序，`compare222.py --self-test samples` 不需要 Rust |
+ 
+-```rust
+-pub struct Region { pub name: &'static str, pub lo: [f32; 3], pub hi: [f32; 3] }   // C05 给：旧址、新址的包围盒
+-```
+-C05 修订函数另给每条通道的期望面数（旧址应减少多少、新址应增加多少、涉及哪些材质类），C03 用 `Collector::expect(..)` 原样记进日志，离线比对工具据此判定。**我不用 C05 的自报代号做判据。**
+-
+-### B2 采集接口（std only）
+-
+-```rust
+-pub enum Channel { Main, Mirror, Shadow, Blas, Material, Light, View, Stream }
+-impl Collector {
+-  pub fn new(edit: &str, build: u32, regions: &[Region]) -> Result<Self, String>;  // edit = C05 Mode::name()，七个名字之外拒绝
+-  pub fn triangles(&mut self, ch: Channel, name: &str, pos: &[[f32; 3]], indices: &[u32], class: Option<&[u8]>);
+-        // 真实内容：上传前的 CPU 数组。逐区域（旧址、新址、其余）和逐材质类给出 面数 + 两个独立摘要
+-  pub fn soup(&mut self, ch: Channel, name: &str, pos: &[[f32; 3]], class: Option<&[u8]>);  // 每三点一面、无索引：光追构建输入的布局
+-  pub fn table(&mut self, ch: Channel, name: &str, bytes: &[u8], row: usize);          // 整表内容：表面表、灯表、镜像标志
+-  pub fn gpu(&mut self, ch: Channel, name: &str, what: &str, bytes: u64, dims: [u32; 2]); // 真实 GPU 对象事实：缓冲长度、加速结构大小、纹理尺寸
+-  pub fn view(&mut self, name: &str, floats: &[f32]);                                   // 视角、镜像矩阵、太阳方向等，逐位摘要
+-  pub fn stream(&mut self, active: &[(u32, u64)], pending: bool, uploaded: (u32, u64));
+-  pub fn unavailable(&mut self, ch: Channel, name: &str, why: &str);                    // 暂不可得的字段明说
+-  pub fn claimed(&mut self, name: &str, values: &[u64]);                                // 自报号单列，不参与判定
+-  pub fn expect(&mut self, ch: Channel, region: &str, delta_faces: i64);
+-  pub fn lines(&self) -> Vec<String>;                                                   // 每行 "PUB219 {json}"，末行带行数和总摘要
+-}
+-```
+-
+-### B3 输出与离线判定
+-
+-- 每行前缀 `PUB219 `，与 C05 的 `DYN219 `、原有的 `Duo219`、`Duo start` 互不干扰。每行带 `edit` 字段（= 模式名）。C05 要对的 `k06_faces`、`rt_tier0` 通过 `expect` 行进入判定；`stream_fnv` 是 C05 在解码层算的签名，上传点的数据表示不同，我无法独立重算出同一个值，所以只走 `claimed` 行展示。字段 `kind` 取 `content`（真实内容摘要）、`gpu`（真实对象事实）、`view`、`stream`、`unavailable`、`claimed`、`expect`、`end`。
+-- `dynamic/compare219.py base.log run.log` 逐通道、逐区域、逐材质类比对，输出逐对象变更表。`claimed` 只展示，不作为通过依据；若一份日志只有 `claimed` 而没有 `content`，直接判不成立。
+-- 判据：`remove` 旧址面数按期望减少、其余区域摘要不变；`move`、`rebuild` 旧址减少、新址增加、其余不变；`paint` 位置摘要全不变、只有期望的材质类变化；`undo`、`reject` 与 `base` 全部相同。主、镜、影、BLAS、材质五条通道分别判，缺一条即不成立。
+-
+-### B4 真实字段与暂不可得（按 dev220a 源码）
+-
+-见 `dynamic/inventory220.md`。要点：上传前的顶点、索引、光追顶点、表面表、灯表都能取到真实内容；加速结构、阴影和镜像纹理的**内容**在不回读 GPU 的前提下暂不可得，只能给构建输入摘要和对象尺寸，日志里明确标 `unavailable`。
++与 C05 `decide222.py` 的分工：它读 `DYN219 ` 行，判修订本身和机位；我读 `PUB219 ` 行，判上传内容和每图凭据。两边都用相对 `base` 的变化量，不用绝对的 −3245。

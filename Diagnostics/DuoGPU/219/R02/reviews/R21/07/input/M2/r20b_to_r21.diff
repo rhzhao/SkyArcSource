@@ -1,0 +1,352 @@
+--- tmp/parent/patch.py	2026-12-20 08:02:53
++++ patch.py	2026-12-20 08:06:30
+@@ -1,4 +1,4 @@
+-"""07/M2 R20b aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R21 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -858,7 +858,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R20b',
++        'job': '07/M2 R21',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+--- tmp/parent/m2.rs	2026-12-20 08:02:53
++++ m2.rs	2026-12-20 08:06:30
+@@ -360,6 +360,8 @@
+     source: Option<PointSource>,
+     /// R20b: a shared-workspace re-activation was deferred (serial chain).
+     deferred: bool,
++    /// R21: confirmed world floor (highest accepted invalidate_before snapshot).
++    floor: u32,
+ }
+ 
+ /// One per `Trace`, i.e. per immutable city AS.
+@@ -412,6 +414,7 @@
+                     stamp,
+                     source: None,
+                     deferred: false,
++                    floor: 0,
+                 }),
+                 mask,
+                 hold: None,
+@@ -449,7 +452,6 @@
+         // SAFETY. Shared storage, written once by `concatenate`, no GPU user yet;
+         // the AS build that follows reads the same immutable bytes.
+         let tris = unsafe { std::slice::from_raw_parts(points.contents().cast::<V>(), total * 3) };
+-        let shared = cfg.share.then(|| Arc::new(Mutex::new(SharedScratch::default())));
+         use crate::period::TimeOfDay;
+         let mut pairs = Vec::new();
+         // Current direction first (active, else S6 profile order), then the other.
+@@ -500,6 +502,13 @@
+                 eprintln!("SkyArc 07 budget not reserved: original hardware RT for this scene");
+             }
+         }
++        // R21 (S6 R20b): the shared workspace is charged even while only this
++        // local holds it: take a SceneUse clone BEFORE allocating it, drop the
++        // workspace after every direction tried, then that clone. A clone
++        // permanently closes shrinking, so a shared scene keeps its full
++        // reservation (no shrink_to below).
++        let shared_use = if cfg.share { root_use.clone() } else { None };
++        let shared = cfg.share.then(|| Arc::new(Mutex::new(SharedScratch::default())));
+         // What each direction holds once built (for the other's re-admission).
+         let mut held: Vec<Option<Reserve>> = vec![None; dirs.len()];
+         for (k, &(period, sun)) in dirs.iter().enumerate() {
+@@ -544,6 +553,9 @@
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+         }
++        drop(shared); // the Solars still hold their own Arc of the workspace
++        let shrink_ok = shared_use.is_none();
++        drop(shared_use);
+         if let Some(mut h) = hold.take() {
+             if pairs.is_empty() {
+                 // Nothing built: release the token first, then seal with no
+@@ -559,7 +571,7 @@
+                 let held_split = |p: u32| {
+                     dirs.iter().position(|x| x.0 == p).and_then(|k| held[k]).map(|r| r.held()).unwrap_or(zero)
+                 };
+-                if let Ok(actual) = upload::pair_total(&held_split(DAY), &held_split(DUSK), cfg.share, 0, 0) {
++                if let (true, Ok(actual)) = (shrink_ok, upload::pair_total(&held_split(DAY), &held_split(DUSK), cfg.share, 0, 0)) {
+                     if actual > 0 && actual < h.bytes() && !h.shrink_to(actual) {
+                         eprintln!("SkyArc 07 budget shrink refused; full reservation kept");
+                     }
+@@ -601,29 +613,10 @@
+         let mut s = self.lock();
+         let mut hit = false;
+         for p in &mut s.pairs {
+-            // R20b (N07-R7-02): sticky for EVERY state — live, already revoked,
+-            // or with a Running / Staged re-activation (that one is aborted
+-            // here and can never be published; S6 cannot revive it).
+-            if !core::uses(p.attempt, bit) {
+-                continue;
+-            }
+-            match p.rebuild.take() {
+-                Some(Rebuild::Running { plan, handle }) => {
+-                    let _ = p.tracker.abort(plan.ticket());
+-                    // The job stops at its next live check; its RebuildCarry keeps
+-                    // the SceneUse until it really exits (refund waits for it).
+-                    drop(handle);
+-                }
+-                Some(Rebuild::Staged { plan }) => {
+-                    let _ = p.tracker.abort(plan.ticket());
+-                }
+-                None => {}
++            if core::uses(p.attempt, bit) {
++                withdraw_pair(p);
++                hit = true;
+             }
+-            p.revoked = true;
+-            p.tracker.cancel();
+-            p.memo = None;
+-            p.selector.revoke();
+-            hit = true;
+         }
+         if hit {
+             release(&mut s);
+@@ -658,11 +651,25 @@
+     #[allow(dead_code)]
+     pub(crate) fn invalidate_before(&self, snapshot: u32) {
+         let mut s = self.lock();
++        // R21 (S6 R20b): two passes under the Slot lock. First every direction
++        // previews (`would_invalidate`): any Err ⇒ nothing changes at all. Then
++        // only directions that answered Ok(true) invalidate; the confirmed world
++        // floor is recorded for freeze_scene.
++        let mut verdict = Vec::with_capacity(s.pairs.len());
++        for p in &s.pairs {
++            match p.tracker.would_invalidate(snapshot) {
++                Ok(v) => verdict.push(v),
++                Err(e) => {
++                    eprintln!("SkyArc 07 invalidate_before({snapshot}) refused in preview, nothing changed: {e:?}");
++                    return;
++                }
++            }
++        }
+         let mut changed = false;
+-        for p in &mut s.pairs {
+-            // R19 (N07-R4-02): only a change S6 ACCEPTED revokes the pair. A
+-            // refused notice (InvalidInput / Stale: old or zero snapshot) changes
+-            // nothing, so a valid table is never switched off for good.
++        for (p, go) in s.pairs.iter_mut().zip(verdict) {
++            if !go {
++                continue;
++            }
+             match p.tracker.invalidate_before(snapshot) {
+                 Ok(()) => {
+                     p.revoked = true;
+@@ -670,10 +677,11 @@
+                     p.selector.revoke();
+                     changed = true;
+                 }
+-                Err(e) => eprintln!("SkyArc 07 invalidate_before({snapshot}) refused, table unchanged: {e:?}"),
++                Err(e) => eprintln!("SkyArc 07 invalidate_before({snapshot}) refused after preview: {e:?}"),
+             }
+         }
+         if changed {
++            s.floor = s.floor.max(snapshot);
+             release(&mut s); // in-flight old frames keep retiring by the contiguous watermark
+         }
+     }
+@@ -783,18 +791,41 @@
+         // buffer before any pair is chosen — also with no pair at all. World =
+         // the actual AS this Slot registered (one Scene::build: publisher,
+         // accel, blocks, lights); nothing registered ⇒ World07::Unknown (A only).
+-        let world = match s.stamp.as_ref() {
+-            Some(st) => admit07::World07::Known(admit07::SceneStamps07 {
+-                publisher: st.snapshot,
+-                accel: st.snapshot,
+-                blocks: st.snapshot,
+-                lights: st.snapshot,
+-            }),
+-            None => admit07::World07::Unknown,
+-        };
++        // R21 (S6 R20b freeze_scene): the world is frozen once per command
++        // buffer from the registered AS stamp, the confirmed floor and every
++        // direction's tracker, BEFORE no-table / revoke / per-direction exits.
++        // Ok(None) = untracked world with no table ⇒ Unknown (A); Err = tracked
++        // but stamp lost or below the floor ⇒ whole-frame NoCommit (never an
++        // invented stamp from an old table).
++        let current = s.stamp.as_ref().map(|st| admit07::SceneStamps07 {
++            publisher: st.snapshot,
++            accel: st.snapshot,
++            blocks: st.snapshot,
++            lights: st.snapshot,
++        });
++        let frozen = dirty::freeze_scene(current, s.floor, s.pairs.iter().map(|p| &p.tracker));
+         s.serial += 1;
+         let serial = s.serial;
+         s.inflight.push_back((serial, Some(cmd.to_owned()), false));
++        let world = match frozen {
++            Ok(Some(c)) => admit07::World07::Known(c),
++            Ok(None) => admit07::World07::Unknown,
++            Err(e) => {
++                if let Some(back) = s.inflight.back_mut() {
++                    back.2 = true;
++                }
++                // Real buffers stay bound for variant libraries; the buffer is dropped.
++                s.current = s.pairs.first().map(|p| Frame07 {
++                    dir: p.dir.clone(),
++                    pool: p.pool.clone(),
++                    control: Control { version: core::ABI_BASE, ..Control::default() },
++                    reason: Reason::NoCommit,
++                    stamp: [p.key.snapshot, p.key.epoch],
++                });
++                eprintln!("SkyArc 07 frame no-commit (previous frame kept): world not frozen ({e:?})");
++                return;
++            }
++        };
+         if s.pairs.is_empty() {
+             // No table: original library (no 07 slots declared). A mixed world
+             // still must not be committed (R19 returned early without asking).
+@@ -826,7 +857,13 @@
+         let p = &mut s.pairs[i];
+         let pair_stamps = scene_stamps(&p.frame);
+         // R20b (N07-R7-02): frame routing re-checks the sticky withdrawal too.
+-        let barred = p.revoked || core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire));
++        let gone = core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire));
++        if gone && !p.tracker.withdrawn() {
++            // R21: a withdrawal seen first here is made physical (S6 withdraw)
++            // before memo / table selection; a Running job stays for settle.
++            withdraw_pair_tracker_only(p);
++        }
++        let barred = p.revoked || gone;
+         // A publish_gate refusal returned by a re-activation this frame (once).
+         let rebuild = p.gate.take().map_or(admit07::Rebuild07::Idle, admit07::Rebuild07::Returned);
+         // Pre-check with the table assumed usable: world / rebuild / revoke /
+@@ -1255,10 +1292,37 @@
+         Err(e) => {
+             let _ = p.tracker.abort(plan.ticket());
+             Err(format!("spawn {e}"))
++        }
++    }
++}
++
++
++/// R21 (S6 R20b): physical, permanent withdrawal of one pair: S6
++/// `Tracker::withdraw` (current, previous, every ticket of this Tracker; no
++/// further begin / publish / old-table loan), selector and memo cleared, a
++/// Staged candidate's ticket aborted. A Running re-activation is NOT dropped:
++/// its JoinHandle stays in `p.rebuild` until `settle` sees it finished and
++/// joins it (proof of exit); it can never be published. Idempotent.
++fn withdraw_pair(p: &mut Pair) {
++    p.tracker.withdraw();
++    if matches!(p.rebuild, Some(Rebuild::Staged { .. })) {
++        if let Some(Rebuild::Staged { plan }) = p.rebuild.take() {
++            let _ = p.tracker.abort(plan.ticket());
+         }
+     }
++    p.revoked = true;
++    p.memo = None;
++    p.selector.revoke();
+ }
+ 
++/// R21: the tracker / selector / memo half of `withdraw_pair`, for callers that
++/// already own the rebuild state.
++fn withdraw_pair_tracker_only(p: &mut Pair) {
++    p.tracker.withdraw();
++    p.revoked = true;
++    p.memo = None;
++    p.selector.revoke();
++}
+ 
+ /// R20b (N07-R8-02): which withdrawable feature a P2 PathMismatch is about
+ /// (P2 Paths bit order: 0 direct, 1 rows, 2 runs, 3 day_projection, 11 cluster).
+@@ -1286,15 +1350,25 @@
+     let Some(state) = p.rebuild.take() else {
+         return;
+     };
+-    // R20b (N07-R7-02): re-check the sticky withdrawal right before any
+-    // publication; a withdrawn recipe is aborted, never activated.
+-    if core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire)) {
+-        let plan = match &state {
+-            Rebuild::Running { plan, .. } | Rebuild::Staged { plan } => plan.clone(),
+-        };
+-        let _ = p.tracker.abort(plan.ticket());
+-        p.revoked = true;
+-        eprintln!("SkyArc 07 re-activation dropped: its recipe was withdrawn");
++    // R20b/R21 (N07-R7-02, S6 R20b): a withdrawn recipe is never activated. A
++    // Running job is consumed only when it has really finished (joined: the
++    // proof of exit); until then it stays here. Staged is aborted at once.
++    if core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire)) || p.tracker.withdrawn() {
++        withdraw_pair_tracker_only(p);
++        match state {
++            Rebuild::Running { plan, handle } => {
++                if !handle.is_finished() {
++                    p.rebuild = Some(Rebuild::Running { plan, handle });
++                    return;
++                }
++                let _ = handle.join();
++                let _ = p.tracker.abort(plan.ticket());
++            }
++            Rebuild::Staged { plan } => {
++                let _ = p.tracker.abort(plan.ticket());
++            }
++        }
++        eprintln!("SkyArc 07 re-activation dropped: its recipe was withdrawn (job exited)");
+         return;
+     }
+     let plan = match state {
+@@ -1338,6 +1412,13 @@
+         Rebuild::Staged { plan } => plan,
+     };
+     let frame = Frame { key: plan.key(), ..p.frame };
++    // R21 (S6 R20b): under the Slot lock, the candidate's ticket must still be
++    // this Tracker's current one (no later cancel / withdraw / re-issue).
++    if !p.tracker.current(plan.ticket()) {
++        let _ = p.tracker.abort(plan.ticket());
++        eprintln!("SkyArc 07 re-activation dropped: ticket no longer current");
++        return;
++    }
+     // R13 C02 publish_gate: the candidate was built for `p.built_for` (stamps
+     // captured when the rebuild started); only Publish may swap the live pair.
+     // KeepOld / NoCommit: drop the candidate (S6 abort), keep the old pair and
+@@ -1363,7 +1444,11 @@
+             p.key = plan.key();
+             p.frame = frame;
+             p.memo = None;
+-            p.revoked = false;
++            // R21 (S6 R20b): Live alone does not restore the pair: the ticket
++            // must still be authorized and the recipe not withdrawn meanwhile.
++            p.revoked = !(plan.ticket().authorized()
++                && !p.tracker.withdrawn()
++                && !core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire)));
+             // New ticket: the C02 frozen light ticket is re-made next frame.
+             p.selector.revoke();
+             eprintln!("SkyArc 07 re-activated snapshot={} epoch={}", p.key.snapshot, p.key.epoch);
+@@ -1839,9 +1924,12 @@
+         eprintln!("SkyArc 07 P2 constrained paths requested={:#x} selected={:#x}", pc.requested, pc.selected);
+     }
+     solar.register_paths(Some(pc.selected));
++    // R21: S6 algorithm_r20_code — same layout as ALGORITHM (0x0710 + lean code,
++    // assembly << 16), rejecting an over-wide assembly or unknown code.
++    debug_assert_eq!(ALGORITHM >> 48, 0x0710 + u64::from(super::S07_LEAN_PAGE));
+     let algorithm = pc
+-        .algorithm(ALGORITHM | (super::S07_ASSEMBLY & 0xff_ffff) << 16, columns)
+-        .map_err(|e| format!("S6 PathChoice::algorithm {e:?}"))?;
++        .algorithm_r20_code(super::S07_ASSEMBLY, columns, super::S07_LEAN_PAGE)
++        .map_err(|e| format!("S6 PathChoice::algorithm_r20_code {e:?}"))?;
+     let bits = sun.map(f32::to_bits);
+     let request = Key {
+         inputs: Inputs {
+@@ -1873,6 +1961,17 @@
+         runs: selected.runs,
+     };
+     let mut tracker = Tracker::default();
++    // R21 (S6 R20b): register the sticky-withdrawal source ONCE, before the
++    // first ticket: every later ticket of this Tracker (re-activation included)
++    // observes the same only-growing atomic and the recipe's feature mask
++    // (P2 selected paths plus what the attempt itself depends on).
++    let mut mask = pc.withdrawal_mask();
++    for bit in [core::F_ROWS, core::F_RUNS, core::F_DAYPROJ, core::F_DIRECT, core::F_QUAD2] {
++        if core::uses(a, bit) {
++            mask |= bit;
++        }
++    }
++    tracker.watch_withdrawal(&WITHDRAWN, mask).map_err(|e| format!("S6 watch_withdrawal {e:?}"))?;
+     // 218 has no stable object IDs: always a full build of the final stream.
+     let plan = Arc::new(
+         tracker

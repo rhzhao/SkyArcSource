@@ -1,0 +1,381 @@
+--- R10/C02/api.md	2026-12-20 05:38:24
++++ R11/C02/api.md	2026-12-20 06:04:08
+@@ -1,51 +1,65 @@
+-# 07 C02 · R10 api.md（05:56 前冻结，按 reviews/R9/07/development.md）
++# 07 C02 · R11 api.md（06:18 前冻结，按 reviews/R10/07/development.md）
+ 
+-父本 `reviews/R9/07/input/C02`，与 jobs/07/R9/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读，**未编译**，不声称可编译。
+-保留 C02 一处域门（`l07_site_open`，由 `site_block` 嵌入）与 A 原返回式，均不变。R9 的公开名字与签名全部保留。
++父本 `reviews/R10/07/input/C02`，与 jobs/07/R10/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读，**未编译**，不声称可编译。
++R10 的全部公开名字与签名保留（兼容其余九岗与 M2 R10 现有调用）；本版只新增。唯一域门 `l07_site_open` 与 A 返回式不变。
+ 
+-## 0. 核对 R9（位级门禁、预设方向例外、M2 实际调用）
++## 1. 核对 R10 传播链（Selector07 → admit07 → M2）
++| 环节 | 实况（R10 稿） | 缺口 |
++|---|---|---|
++| C02 `Selector07::select` | 快照不齐 → HoldPrevious（不缓存）；07 不可用 → Original | 只返回 `Route`，"不得提交本帧"没有类型保证 |
++| M2 `admit_frame`（m2.rs:713） | 仅在 `binding.is_some()` 时调用 | **没有表时根本不判场景一致性**：世界、AS、blocks 不同代的帧照常以 A 提交（混帧） |
++| M2 Frame07（m2.rs:604–620） | HoldPrevious ⇒ 只把 flags 置 0，`Reason::Admit` 记录 | **只关 flags，本帧仍提交**，与"整帧保留上一完整场景"相反 |
+ 
+-| 项 | 结论 |
+-|---|---|
+-| 位级门禁 | `l07_site_open` = RT 位门 + w 正规正 + 光向（±0/正规，y 正规正）+ 视程 + \|o\|<32768，全是整数判定，保持不变 |
+-| 预设方向例外 | M2 R9 用 `BlocksDayDir/BlocksDuskDir::from_sun_bounds_input(TimeOfDay::{Day,Dusk}.sun())` 构造，与 218 `sun_bounds` 同源。**接得上** |
+-| M2 `issue` / `freeze` / `frame_check` / `Stamps07` / `site_block(LOOKUP)` | 签名与 C02 R9 一致（已逐字段对照 m2.rs:705–734、1054–1062，patch.py:315–345）。**接得上** |
+-| **缺陷 1（C02 自身，本版修正）** | blocks 方向与当前 uniform 不符时，R7–R9 判为 HoldPrevious。只要上传的 sun 与 `TimeOfDay::sun()` 差一位，就会一直保留旧帧（画面冻结）。218 本身用同一份 blocks 渲染 A，所以这种情况的"原始一致帧"就是 A，**应判 Original**。R10 改为 `(Original, BlocksStale)` |
+-| **缺陷 2（M2 自身，报 M2 修）** | M2 `admit_frame` 的拒收缓存只记键、不记路由，第二帧起把 HoldPrevious 也变成 Original。R10 提供 `Selector07`，帧内只选一次，缓存连同路由一起记下；M2 可以直接替换自己的 `admit_frame` |
+-| lights | M2 传 `lights = publisher`。按 218，信标与车灯、火焰、闪电均由本帧 uniform 或静态几何算出，没有单独上传的光源代号，所以这样传成立（见 §2 边界）。如果将来有独立光源缓冲，必须传它自己的代号 |
+-
+-## 1. 一致帧选择器（admit07.rs，新增，帧首调用一次，结果给全部 pass）
+-
++## 2. 显式不可提交返回（admit07.rs，新增）
+ ```rust
+-pub struct Selector07 { /* 私有：frozen: Option<Frozen07>，refused: Option<(Probe07, Route)> */ }
+-impl Selector07 {
+-    pub fn new() -> Selector07;
+-    /// 帧首唯一选择。顺序：场景一致性 → 冻结票轻查 → 必要时重新 freeze（同键的拒收结果按原路由复用）。
+-    pub fn select(&mut self, t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32,
+-                  blocks: &BlocksDirs, s: &Stamps07, passes: &[(PassKind, PassBind)]) -> Route;
+-    pub fn revoke(&mut self);            // 撤票、换场景、重新激活时调用：清空冻结与拒收缓存
+-    pub fn frozen(&self) -> Option<&Frozen07>;
++#[must_use = "NoCommit means this frame must not be committed / presented"]
++pub enum Decision07 { Table, Original, NoCommit(Reject) }
++impl Decision07 {
++    pub fn committable(&self) -> bool;     // Table | Original
++    pub fn flags_allowed(&self) -> bool;   // 只有 Table
++    pub fn route(&self) -> Route;          // NoCommit → HoldPrevious（R10 兼容）
+ }
+-pub fn scene_consistent(s: &Stamps07) -> Result<(), Reject>;   // 整数判定，供宿主单独用
++pub struct SceneStamps07 { pub publisher: u32, pub accel: u32, pub blocks: u32, pub lights: u32 }
++/// 无票、无表时也必须每帧调用一次：世界不完整时返回 NoCommit。
++pub fn scene_decision(s: &SceneStamps07) -> Decision07;           // Original 或 NoCommit
++impl Selector07 { pub fn decide(&mut self, …与 select 同参…) -> Decision07; }
+ ```
++M2 必须的调用顺序（每个 command buffer 一次，在任何绑定判断之前）：
++```rust
++let scene = admit07::scene_decision(&SceneStamps07 { publisher, accel, blocks, lights });
++if !scene.committable() { return Frame07Decision::NoCommit; }     // 不编码、不提交、不呈现，保留上一完整帧
++let d = if binding.is_some() { p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes) }
++        else { admit07::Decision07::Original };
++if !d.committable() { return Frame07Decision::NoCommit; }
++flags = if d.flags_allowed() { control.flags } else { 0 };
++```
++- NoCommit 只表示"本帧不提交"。是否已有上一完整帧、如何呈现由宿主决定；不得用 flags=0 的 A 帧替代。
++- 218 只有一个 Scene 快照，正常运行时不会出现 NoCommit；它只在动态更新或切换途中出现。
+ 
+-**何时保留整帧（HoldPrevious）**：只在**世界、实际 AS、blocks、光源快照代号互不一致**时，即 `publisher/accel/blocks` 有为零或不相等，或 `lights != publisher`。此时连 A 也会把不同版本的数据混在一帧里。宿主保留上一份完整一致帧；尚无一致帧时不出新帧。HoldPrevious 不缓存，下一帧重新判断。
++## 3. 原点与 direction 的严格同源核对
++**Rust（宿主，冻结时与每次换票时调用）**：
++```rust
++/// ticket key、冻结 uniform、DIR 键（来自 P2 Bound / S6 plan 的 CPU 记录，禁止 GPU 回读）三者方向逐位相同。
++pub fn same_source(t: &Ticketed, fz: &Frozen07, dir_key_sun: [u32; 3], uniform: UniformSun) -> Result<(), Reject>;
++```
++**MSL 静态（M2 在全部改写之后、S5 之后调用）**：`patch.check_site(lib_text) -> None`，不符则抛异常。town_sun 内须满足：
++- `metal::float4 _e57 = g.sun;` 恰好一次，且 `_e57` 不再被赋值（方向即本帧 uniform）；
++- `l07_origin(p_24)` 恰好一次，`const metal::float3 o07 = ` 恰好一次；town_sun 内没有其他 `0.12`；
++- `l07_site_open(o07, _e57, g.optics.x, dist_5)` 恰好一次；
++- 查表调用与 `city_query(o07, _e57.xyz, …)` 都用同一个 `o07` 与 `_e57.xyz`；没有 `p_24 + metal::float3(0.0, 0.12, 0.0)` 残留。
++S4 的 `m2_lookup07` 收到的 `ray` 就是 `_e57.xyz`，与 DIR 表头方向逐位比较；表头方向由 P2/S6 以 `t.admit.key_sun` 写入，`same_source` 保证三者同源。
+ 
+-**何时只能回原查询（Original，A 画面）**：场景一致，但 07 不能用：
+-- 太阳无效：非有限、次正规、y≤0、‖s‖² 偏离、w 非正规正（暮光/夜间）、未发票（低太阳 y<0.0523、时段不符、视图精度未证、blocks 记录缺失）；
+-- blocks 方向与当前 uniform 不符（**R10 由 HoldPrevious 改为 Original**）；
+-- 连续换光（uniform 任一位与冻结值不同，先回原，再重新冻结；同一新值的拒收结果复用）；
+-- RT 关、视程/原点越界（片元内由 `l07_site_open` 判）；
+-- 票、DIR、pass 不一致，binding 未核。
++## 4. 何时可以继承（跨帧复用）
++| 对象 | 可继承条件 | 必须失效 |
++|---|---|---|
++| 街区头 `.z`（blocks） | 几何代相同，且当前 w 字段的预设方向与 uniform 逐位相同 | 几何代变化 → 整体重建（218 无稳定 ID，只能整建）；方向不符 → 本帧走 A，不重建 |
++| 街区头 `.x/.y/.w`、尾部灯/盒记录 | 几何代相同；与光照无关（`DirFreeComponent`） | 几何代变化 |
++| 边带格 `.z`（`GuardCell`） | 任何方向 | 几何代变化 |
++| 光源 | 由本帧 uniform 或静态几何算出的：每帧现算，无需继承，代号同 publisher；独立上传的缓冲：同一光源代号 | 光源代号与 publisher 不等 → NoCommit |
++| 投影（07 DIR/POOL、视图 s/u/v） | 同一 `LightKey`（sun 位、snapshot、epoch），且 AS 代相同 | sun 任一位、AS 代、epoch 变化 → 新票整建 |
++| 相机 | 07 表与相机无关（建表不用相机）；相机移动从不使表失效 | 只影响片元视程门 `dist_5`，逐片元判定 |
++| 世代/冻结票 | `Frozen07` 在 uniform 位、四个场景代号、票对都相等时可以逐帧继承 | 任一不等 → 先 Original 再重新冻结；场景代号互不相等 → NoCommit |
+ 
+-**Table**：以上全部通过；每帧只做整数比较。
+-
+-## 2. 冻结的无效太阳与多光源边界
+-- 无效太阳集合（固定）：见 §1。合法太阳只有一种：位级合法、单位、在地平线以上、w 正规正，已发票（含低太阳下限与视图精度），且与 blocks 当前字段的预设方向逐位相同。
+-- 多光源边界：07 只决定 town_sun 中城市太阳阴影的 d；信标、车灯、火焰、爆炸、闪电、机载灯都在 town_sun 外独立累加，07 不读、不改、不缓存它们。代号规则：由本帧 uniform 或静态几何算出的光源，与 publisher 同代（传 publisher）；有独立上传缓冲的光源，必须传该缓冲自己的代号，不等于 publisher 即 HoldPrevious。
+-- 树影、天光、反弹以及 A 可见度公式都不动。
+-
+-## 3. 其他文件的签名变化
+-- admit07：`bind_why`、`freeze` 中 blocks 方向不符改为 `(Original, BlocksStale)`；新增 `Selector07`、`scene_consistent`。
+-- shadow07：`route_c05` 中 blocks 方向不符同样改为 `(Original, BlocksStale)`；代号不符仍是 HoldPrevious。
+-- light07 / light07.metal：不变。patch.py：只更新载荷哈希。
++## 5. 新增签名汇总
++admit07：`Decision07`、`SceneStamps07`、`scene_decision`、`Selector07::decide`、`same_source`、`Frozen07::key_sun`。
++patch.py：`check_site`。light07 / light07.metal / shadow07：不变（只更新载荷哈希）。
+--- R10/C02/admit07.rs	2026-12-20 05:39:57
++++ R11/C02/admit07.rs	2026-12-20 06:05:34
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R10; R10: Selector07, blocks direction mismatch -> Original).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R11; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -363,6 +363,10 @@
+     pub fn binding(&self) -> PassBind {
+         PassBind { snapshot: self.snapshot, epoch: self.epoch }
+     }
++    /// R11: the frozen uniform direction bits (xyz), for the same-source check.
++    pub fn key_sun(&self) -> [u32; 3] {
++        [self.sun[0], self.sun[1], self.sun[2]]
++    }
+ }
+ 
+ /// Full check (R7 `bind_why`) at scene configuration or light-key change; the result is
+@@ -566,6 +570,102 @@
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// R11: explicit non-committable decision, scene check without a ticket, same source
++
++/// Frame decision for M2. NoCommit = this frame must not be encoded / committed /
++/// presented; the host keeps its previous complete scene. Never replace it by a
++/// flags-0 A frame (that would mix world versions).
++#[must_use = "NoCommit means this frame must not be committed / presented"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Decision07 {
++    Table,
++    Original,
++    NoCommit(Reject),
++}
++impl Decision07 {
++    pub fn committable(&self) -> bool {
++        !matches!(self, Decision07::NoCommit(_))
++    }
++    pub fn flags_allowed(&self) -> bool {
++        matches!(self, Decision07::Table)
++    }
++    /// R10-compatible view: NoCommit -> HoldPrevious.
++    pub fn route(&self) -> Route {
++        match self {
++            Decision07::Table => Route::Table,
++            Decision07::Original => Route::Original,
++            Decision07::NoCommit(_) => Route::HoldPrevious,
++        }
++    }
++    fn from_route(r: Route, why: Reject) -> Decision07 {
++        match r {
++            Route::Table => Decision07::Table,
++            Route::Original => Decision07::Original,
++            Route::HoldPrevious => Decision07::NoCommit(why),
++        }
++    }
++}
++
++/// The four scene stamps, available every frame with or without a table/ticket.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SceneStamps07 {
++    pub publisher: u32,
++    pub accel: u32,
++    pub blocks: u32,
++    pub lights: u32,
++}
++
++/// Must run once per frame BEFORE any binding decision, even when no table exists:
++/// an incomplete world (mixed world / AS / blocks / lights versions) is NoCommit.
++pub fn scene_decision(s: &SceneStamps07) -> Decision07 {
++    let probe = Stamps07 {
++        publisher: s.publisher,
++        accel: s.accel,
++        blocks: s.blocks,
++        lights: s.lights,
++        dir_snapshot: 0,
++        dir_epoch: 0,
++        ticket_snapshot: 0,
++        ticket_epoch: 0,
++        binding_ok: false,
++        pass: PassBind { snapshot: 0, epoch: 0 },
++    };
++    match scene_consistent(&probe) {
++        Ok(()) => Decision07::Original,
++        Err(why) => Decision07::NoCommit(why),
++    }
++}
++
++impl Selector07 {
++    /// `select` with an explicit non-committable result (same arguments, same order).
++    pub fn decide(
++        &mut self,
++        t: &Ticketed,
++        sun: UniformSun,
++        optics_x: f32,
++        period: u32,
++        blocks: &BlocksDirs,
++        s: &Stamps07,
++        passes: &[(PassKind, PassBind)],
++    ) -> Decision07 {
++        let why = scene_consistent(s).err().unwrap_or(Reject::SceneStale);
++        Decision07::from_route(self.select(t, sun, optics_x, period, blocks, s, passes), why)
++    }
++}
++
++/// Strict same-source check of the light direction: the admitted ticket key, the frozen
++/// uniform, the DIR key recorded on the CPU by P2/S6 (never read back from the GPU) and
++/// this frame's uniform carry identical xyz bits.
++pub fn same_source(t: &Ticketed, fz: &Frozen07, dir_key_sun: [u32; 3], uniform: UniformSun) -> Result<(), Reject> {
++    let u = uniform.bits();
++    let now = [u[0], u[1], u[2]];
++    if t.admit.key_sun != fz.key_sun() || dir_key_sun != fz.key_sun() || now != fz.key_sun() {
++        return Err(Reject::KeyMismatch);
++    }
++    Ok(())
++}
++
+ pub fn frame_check(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Route {
+     match frame_check_why(f, sun, optics_x, s) {
+         Ok(()) => Route::Table,
+@@ -809,4 +909,57 @@
+         sel.revoke();
+         assert!(sel.frozen().is_none());
+     }
++
++    #[test]
++    fn r11_no_commit_and_same_source() {
++        // scene check without any ticket or table
++        let ok = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        assert_eq!(scene_decision(&ok), Decision07::Original);
++        let torn = SceneStamps07 { accel: 6, ..ok };
++        let d = scene_decision(&torn);
++        assert!(!d.committable() && !d.flags_allowed() && d.route() == Route::HoldPrevious);
++        assert_eq!(scene_decision(&SceneStamps07 { blocks: 4, ..ok }), Decision07::NoCommit(Reject::BlocksStale));
++        assert_eq!(scene_decision(&SceneStamps07 { lights: 0, ..ok }), Decision07::NoCommit(Reject::LightsStale));
++        assert!(Decision07::Table.flags_allowed() && Decision07::Original.committable());
++        assert!(!Decision07::Original.flags_allowed());
++        // decide maps a hold to NoCommit and keeps Table / Original
++        let up = [0.0f32, 1.0, 0.0];
++        let bd = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
++        let t = issue(&Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&bd) }).unwrap();
++        let pb = PassBind { snapshot: 5, epoch: 9 };
++        let s = Stamps07 {
++            publisher: 5,
++            accel: 5,
++            blocks: 5,
++            lights: 5,
++            dir_snapshot: 5,
++            dir_epoch: 9,
++            ticket_snapshot: 5,
++            ticket_epoch: 9,
++            binding_ok: true,
++            pass: pb,
++        };
++        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb)];
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        let mut sel = Selector07::new();
++        assert_eq!(sel.decide(&t, u, 1.0, 0, &bd, &s, &passes), Decision07::Table);
++        assert_eq!(
++            sel.decide(&t, u, 1.0, 0, &bd, &Stamps07 { accel: 6, ..s }, &passes),
++            Decision07::NoCommit(Reject::SceneStale)
++        );
++        // same source: ticket key, frozen uniform, CPU DIR key and this frame's uniform
++        let fz = *sel.frozen().unwrap();
++        let key = up.map(f32::to_bits);
++        assert_eq!(same_source(&t, &fz, key, u), Ok(()));
++        let other = [0u32, 0x3f80_0001, 0];
++        assert_eq!(same_source(&t, &fz, other, u), Err(Reject::KeyMismatch));
++        let moved = UniformSun::from_uniform([0.0, f32::from_bits(0x3f80_0001), 0.0, 1.0]);
++        assert_eq!(same_source(&t, &fz, key, moved), Err(Reject::KeyMismatch));
++        // w is not a direction bit: same source still holds (frame_check handles w)
++        assert_eq!(same_source(&t, &fz, key, UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9])), Ok(()));
++    }
+ }
+--- R10/C02/patch.py	2026-12-20 05:40:07
++++ R11/C02/patch.py	2026-12-20 06:05:44
+@@ -1,8 +1,8 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R10). No top-level side effects.
+-Standalone and relocatable: works unchanged from jobs/07/R10/C02, a frozen same-round
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R11). No top-level side effects.
++Standalone and relocatable: works unchanged from jobs/07/R11/C02, a frozen same-round
+ copy (review input/C02), or a published copy, because it reads ONLY its own directory's
+ payload files and verifies each by sha256 first (never a previous round, never a sibling
+-directory). NOT executed in R3-R10 (static rounds).
++directory). NOT executed in R3-R11 (static rounds). R11: check_site().
+ M2's ONE embed point is site_block(lookup) (template also in m2_embed()['site_block']):
+ it lifts the origin once (l07_origin), applies the single folded domain gate
+ (l07_site_open), keeps the city_query line verbatim (S5 anchor) and A's return line
+@@ -29,6 +29,7 @@
+   symlinked or escaping targets. No wiring (M2 aggregates, C03 wires).
+ """
+ import hashlib
++import re
+ from pathlib import Path
+ 
+ D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+@@ -39,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'cd7d77e79658aba26e93f4ca361b0f9334abb30b44de37c117def894b4446d7b',
++    'admit07.rs': '928124eef1cef3d5dfe08bcc943aabb20883fad08ae1e89c5dbfd43979c422c2',
+ }
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+ ORIGIN = '    const metal::float3 o07 = l07_origin(p_24);\n'
+@@ -117,6 +118,38 @@
+     return SITE_BLOCK.replace('{LOOKUP}', lookup)
+ 
+ 
++def check_site(lib):
++    """R11: static same-source check on the FULLY assembled library (after M2 and S5).
++    Inside town_sun: the direction is this frame's uniform (_e57 = g.sun, declared once,
++    never reassigned); the origin is lifted exactly once (l07_origin(p_24) -> o07,
++    no other 0.12); the one domain gate is present once; every call taking o07 takes
++    _e57.xyz next (lookup, city_query, nativeHit), except l07_site_open which takes _e57.
++    Raises RuntimeError on any drift; returns None. Pure: no file access, no state."""
++    if not isinstance(lib, str) or lib.count(HEAD) != 1:
++        raise RuntimeError('C02 check_site: town_sun not found exactly once')
++    body = lib[lib.index(HEAD):]
++    end = body.find('\n}\n')
++    if end < 0:
++        raise RuntimeError('C02 check_site: town_sun has no end')
++    body = body[:end]
++    once = ('metal::float4 _e57 = g.sun;', ORIGIN.strip(), GATE)
++    for k in once:
++        if body.count(k) != 1:
++            raise RuntimeError('C02 check_site: expected exactly once: %r' % k)
++    if '0.12' in body:
++        raise RuntimeError('C02 check_site: origin lifted more than once (extra 0.12)')
++    if len(re.findall(r'\b_e57\s*=(?!=)', body)) != 1:
++        raise RuntimeError('C02 check_site: _e57 (uniform sun) reassigned')
++    if len(re.findall(r'\bo07\s*=(?!=)', body)) != 1:
++        raise RuntimeError('C02 check_site: o07 reassigned')
++    nxt = re.findall(r'\bo07\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)', body)
++    if not nxt or any(a not in ('_e57.xyz', '_e57') for a in nxt) or nxt.count('_e57') != 1:
++        raise RuntimeError('C02 check_site: a call pairs o07 with another direction: %r' % nxt)
++    if body.count('city_query(o07, _e57.xyz,') != 1 or 'city_query(p_24' in body:
++        raise RuntimeError('C02 check_site: city_query must take o07 and _e57.xyz exactly once')
++    return None
++
++
+ def m2_embed():
+     """R7: everything M2 needs to embed C02 in its own single rewrite, as data.
+     Same strings as Rust admit07::M2_CONTRACT. 'header' is the hash-checked
+--- R10/C02/selftest.py	2026-12-20 05:39:58
++++ R11/C02/selftest.py	2026-12-20 06:05:57
+@@ -1,4 +1,4 @@
+-"""C02 v10 minimal offline repro. Written only; NOT run in R3-R10 (static rounds).
++"""C02 v11 minimal offline repro. Written only; NOT run in R3-R11 (static rounds).
+ PYTHONDONTWRITEBYTECODE=1 python3 -I -B selftest.py <A1 dir> <out dir>"""
+ import sys
+ import importlib.util
+@@ -40,6 +40,12 @@
+                 assert 'int c07 = ' + m.GATE in t and m.GATE.startswith('l07_site_open(o07,')
+                 assert 'L07_SEMANTICS 9' in t and 'l07_direct_fast' in t and 'l07_direct_a' in t
+                 assert t.count('l07_origin(p_24)') == 1  # origin lifted once at the site
++                m.check_site(t)  # R11 same-source check on the assembled library
++                try:
++                    m.check_site(t.replace('l07_origin(p_24)', 'p_24 + metal::float3(0.0, 0.12, 0.0)'))
++                    raise AssertionError('double lift accepted')
++                except RuntimeError:
++                    pass
+                 f = m.transform(s, mode, fast_ret=True)
+                 assert f.count(m.RET) == 0 and f.count(m.FAST_RET) == 1  # independent switch
+                 assert ('L07_CERT(o07' in t) == (mode == 'on')

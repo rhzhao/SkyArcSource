@@ -1,0 +1,18 @@
+--- A1/hardware.metal
++++ Sand-on/hardware.metal
+@@ -4009,6 +4009,9 @@
+     metal::sampler repeat_samp
+ ) {
+     if (((((p_53.x < -805.0) || (p_53.x > 429.0)) || (p_53.z < -2410.0)) || (p_53.z > -1210.0)) || (p_53.y > 6.8)) {
++        return base;
++    }
++    if ((n_21.y <= 0.924) || (p_53.y <= -0.42)) {
+         return base;
+     }
+     float _e25 = noise(p_53.xz * 0.043, noise_tex, repeat_samp);
+@@ -9978,3 +9981,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R6 Sand on

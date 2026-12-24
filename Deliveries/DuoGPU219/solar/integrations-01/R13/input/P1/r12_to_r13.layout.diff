@@ -1,0 +1,514 @@
+--- ../../../../reviews/R12/07/input/P1/layout.rs	2026-12-20 06:24:00
++++ layout.rs	2026-12-20 06:31:02
+@@ -1,4 +1,18 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R12 (v12).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R13 (v13).
++//!
++//! R13 on top of R12: a close-out, no new format, no new switch, no signature
++//! changed. (A) One withdrawal order everywhere, also for a misshapen entry:
++//! summary tile, then the entry in one write, then near and aux, and the old
++//! slot is handed out last and only when it lies below the header capacity
++//! (`retire_entry`, `invalidate`, `invalidate_ids`, `invalidate_cursor`,
++//! `withdraw_rect`; `entry_ref` names what is wrong with a reference).
++//! (B) `page_agrees`: a whole entry needs every cell of its page valid;
++//! `pages_intact` checks it. (C) Shared counters cannot overflow
++//! (`peak_bytes`, `named_slots`, `truncate_pages`, `Dirty::dropped`).
++//! (D) Fewer repeated reads on the paths S3 and S6 really use
++//! (`withdrawn_run`, `invalidate_cursor`, one tile clear per tile).
++//! (E) `handoff_bytes`, the physical tally term by term with P2.
++//! R13 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R12 on top of R11, additions only, no existing function body changed and
+ //! no new switch. Checks that P2 and S3 carried privately now have one home:
+@@ -1646,7 +1660,7 @@
+                             page = p;
+                             code = c;
+                         }
+-                        None => dirty.dropped += 1,
++                        None => dirty.dropped = dirty.dropped.saturating_add(1),
+                     }
+                 }
+                 missed = wanted && page == 0;
+@@ -1743,21 +1757,25 @@
+         x1: p.x1.min(cw),
+         y1: p.y1.min(ch),
+     };
++    // Every summary tile that intersects the rectangle makes no claim until a
++    // commit rebuilds it. A caster spanning several tiles clears all of them.
++    // R13: the tiles go first, then each entry in one write, then its
++    // columns, and the old slot is reported last and only when the page
++    // number lies inside the header capacity.
++    write_super(dir, p, true);
++    let cap = dir.words[H_PAGE_CAP];
+     for y in p.y0..p.y1 {
+         for x in p.x0..p.x1 {
+             let ci = (y * cw + x) as usize;
+-            let e = dir.get(ci);
+-            if e.page != 0 {
+-                retired.push(e.page - 1);
+-            }
++            let page = dir.get(ci).page;
+             dir.set(ci, Coarse::UNKNOWN);
+             dir.set_near(ci, 0);
+             dir.set_aux(ci, [0; AUX_WORDS]);
++            if page != 0 && page <= cap {
++                retired.push(page - 1);
++            }
+         }
+     }
+-    // Every summary tile that intersects the rectangle makes no claim until a
+-    // commit rebuilds it. A caster spanning several tiles clears all of them.
+-    write_super(dir, p, true);
+     p
+ }
+ 
+@@ -1877,16 +1895,15 @@
+ /// Retires one coarse entry of a PRIVATE directory: the entry becomes
+ /// `Coarse::UNKNOWN` with no page and no stamp, its row mask, near word and
+ /// aux entry are cleared, and the summary tile above it makes no claim until
+-/// a commit rebuilds it. Returns the slot the entry named, once. The pool is
++/// a commit rebuilds it. Returns the slot the entry named, once; R13: None
++/// when the page number lies above the header capacity. The pool is
+ /// not touched and nothing here decides when the slot may be reused.
+ pub fn retire_entry(dir: &mut DirBuf, ci: usize) -> Option<u32> {
+     if ci >= dir.cells() {
+         return None;
+     }
+     let page = dir.get(ci).page;
+-    dir.set(ci, Coarse::UNKNOWN);
+-    dir.set_near(ci, 0);
+-    dir.set_aux(ci, [0; AUX_WORDS]);
++    let cap = dir.words[H_PAGE_CAP];
+     let cw = dir.words[H_CW];
+     let (x, y) = (ci as u32 % cw, ci as u32 / cw);
+     let cell = Rect {
+@@ -1895,8 +1912,14 @@
+         x1: x + 1,
+         y1: y + 1,
+     };
++    // R13 order, whatever shape the entry had: the summary above it first,
++    // then the entry in one write, then its columns. The slot comes last and
++    // only when it is one: a page number above the capacity names no slot.
+     write_super(dir, cell, true);
+-    if page != 0 {
++    dir.set(ci, Coarse::UNKNOWN);
++    dir.set_near(ci, 0);
++    dir.set_aux(ci, [0; AUX_WORDS]);
++    if page != 0 && page <= cap {
+         Some(page - 1)
+     } else {
+         None
+@@ -2380,14 +2403,42 @@
+ pub fn invalidate_ids(dir: &mut DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> Result<u32, Fault> {
+     let [cw, ch] = dir.coarse_grid();
+     dirty_check(ids, cw, ch)?;
++    Ok(retire_sorted(dir, ids, retired))
++}
++/// R13: the loop behind `invalidate_ids` and `invalidate_cursor`. `ids` must
++/// already be a validated list for this directory's grid (ascending, in
++/// range). Same order as `retire_entry` for every entry; a summary tile is
++/// cleared once per stretch of ids below it instead of once per id. Returns
++/// the number of slots reported.
++fn retire_sorted(dir: &mut DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> u32 {
++    let cw = dir.words[H_CW];
++    let cap = dir.words[H_PAGE_CAP];
++    let mut last_tile = None;
+     let mut slots = 0u32;
+     for id in ids {
+-        if let Some(slot) = retire_entry(dir, *id as usize) {
+-            retired.push(slot);
++        let ci = *id as usize;
++        let (x, y) = (*id % cw, *id / cw);
++        let tile = (x >> SUPER_SHIFT, y >> SUPER_SHIFT);
++        if last_tile != Some(tile) {
++            let cell = Rect {
++                x0: x,
++                y0: y,
++                x1: x + 1,
++                y1: y + 1,
++            };
++            write_super(dir, cell, true);
++            last_tile = Some(tile);
++        }
++        let page = dir.get(ci).page;
++        dir.set(ci, Coarse::UNKNOWN);
++        dir.set_near(ci, 0);
++        dir.set_aux(ci, [0; AUX_WORDS]);
++        if page != 0 && page <= cap {
++            retired.push(page - 1);
+             slots += 1;
+         }
+     }
+-    Ok(slots)
++    slots
+ }
+ 
+ // ---- R10: an ordered cursor over the exact dirty region --------------------
+@@ -2557,7 +2608,9 @@
+     if cursor.consumed() != 0 {
+         return Err(Fault::Check);
+     }
+-    invalidate_ids(dir, cursor.ids(), retired)
++    // R13: the list was validated when the cursor was made, for this very
++    // grid, and cannot have changed while borrowed. No second validation.
++    Ok(retire_sorted(dir, cursor.ids(), retired))
+ }
+ 
+ /// Shared gate of the exact commits: the rectangle is the next piece of the
+@@ -2695,6 +2748,8 @@
+     }
+     let cells = dir.cells();
+     let beyond = (0..cells).filter(|ci| dir.get(*ci).page > new_cap).count();
++    // R13: the count is checked before anything changes.
++    let count = u32::try_from(beyond).map_err(|_| Fault::Size)?;
+     detached.try_reserve(beyond).map_err(|_| Fault::Size)?;
+     for ci in 0..cells {
+         if dir.get(ci).page > new_cap {
+@@ -2704,7 +2759,7 @@
+         }
+     }
+     dir.words[H_PAGE_CAP] = new_cap;
+-    Ok(beyond as u32)
++    Ok(count)
+ }
+ /// Whole-pool mode only, where a CPU mirror of the pool exists: every page a
+ /// coarse entry names is present in `pool`, carries the stamp of the entry's
+@@ -2756,6 +2811,17 @@
+         let valid = p[P_VALID] as u64 | (p[P_VALID + 1] as u64) << 32;
+         if p[P_CODE] != code || p[P_OWNER] as usize != ci || valid == 0 {
+             return Err(Fault::Pool);
++        }
++        // R13: the entry and the valid mask of its page must agree. A whole
++        // entry bounds all 64 cells, so every one of them must be valid.
++        let entry = Coarse {
++            hi: fl(e[0]),
++            lo: fl(e[1]),
++            page,
++            seal: e[3],
++        };
++        if !page_agrees(entry, valid) {
++            return Err(Fault::Check);
+         }
+         if rows != 0 {
+             if abi != MAGIC_ROWS {
+@@ -2968,6 +3034,8 @@
+             n += 1;
+         }
+     }
++    // R13: the count is checked before anything is appended.
++    let count = u32::try_from(n).map_err(|_| Fault::Size)?;
+     out.try_reserve(n).map_err(|_| Fault::Size)?;
+     for e in table.chunks_exact(COARSE_WORDS) {
+         let page = e[2] & PAGE_MASK;
+@@ -2975,7 +3043,7 @@
+             out.push(page - 1);
+         }
+     }
+-    Ok(n as u32)
++    Ok(count)
+ }
+ 
+ /// The per-cell rule of every commit in this file, for writers that build a
+@@ -3055,11 +3123,29 @@
+     if run.x1 <= run.x0 || run.x1 > cw || run.cy >= ch {
+         return false;
+     }
+-    for x in run.x0..run.x1 {
+-        if !withdrawn(dir, (run.cy * cw + x) as usize) {
+-            return false;
+-        }
++    // R13: the header is read once and each table is scanned as one
++    // contiguous slice, instead of `withdrawn` per cell. Same answer.
++    let first = run.cy as usize * cw as usize + run.x0 as usize;
++    let n = (run.x1 - run.x0) as usize;
++    let at = HEAD_WORDS + COARSE_WORDS * first;
++    let Some(records) = dir.words.get(at..at + COARSE_WORDS * n) else {
++        return false;
++    };
++    let unknown = [INF_BITS, NEG_INF_BITS, 0, 0];
++    if records.chunks_exact(COARSE_WORDS).any(|e| e != &unknown[..]) {
++        return false;
+     }
++    let zero = |a: usize, len: usize| {
++        matches!(dir.words.get(a..a + len), Some(s) if s.iter().all(|x| *x == 0))
++    };
++    let near = dir.words[H_NEAR_BASE] as usize;
++    if near != 0 && !zero(near + first, n) {
++        return false;
++    }
++    let aux = dir.words[H_AUX_BASE] as usize;
++    if aux != 0 && !zero(aux + AUX_WORDS * first, AUX_WORDS * n) {
++        return false;
++    }
+     let base = dir.words[H_SUPER_BASE] as usize;
+     if base == 0 {
+         return true;
+@@ -3078,29 +3164,93 @@
+     }
+     true
+ }
+-/// `invalidate` with its result checked. The rectangle of fine cells must be
+-/// non-empty and inside the table (`Fault::Grid`; `invalidate` alone clips
+-/// silently). Afterwards every entry of the page rectangle must be
+-/// `withdrawn`, else `Fault::Check` and the private directory is to be
+-/// discarded. Old slots go to `retired` once each, as `invalidate` does.
++/// The withdrawal of a rectangle that also reports a bad directory. The
++/// rectangle of fine cells must be non-empty and inside the table
++/// (`Fault::Grid`; `invalidate` alone clips silently), and `retired` must be
++/// able to grow (`Fault::Size`); in both cases nothing was changed.
++/// R13: one pass in the order of `retire_entry`, nothing is read back. Every
++/// entry of the page rectangle ends `withdrawn` whatever shape it had, and a
++/// slot below the header capacity goes to `retired`. Only after that:
++/// `Fault::Pool` when some entry named a page above the capacity,
++/// `Fault::Check` when some entry was misshapen in another way (`entry_ref`).
++/// On those two errors the withdrawal is complete and the legal slots were
++/// reported; the private directory is to be discarded all the same.
+ /// Returns the withdrawn rectangle in coarse cells.
+ pub fn withdraw_rect(dir: &mut DirBuf, rect: Rect, retired: &mut Vec<u32>) -> Result<Rect, Fault> {
+     let [gw, gh] = dir.fine_grid();
+     if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 || rect.x1 > gw || rect.y1 > gh {
+         return Err(Fault::Grid);
+     }
+-    let p = invalidate(dir, rect, retired);
+-    let cw = dir.coarse_grid()[0];
++    let p = rect.pages();
++    let (cw, cap) = (dir.words[H_CW], dir.words[H_PAGE_CAP]);
++    retired
++        .try_reserve(p.w() * p.h())
++        .map_err(|_| Fault::Size)?;
++    write_super(dir, p, true);
++    let (mut beyond, mut misshapen) = (false, false);
+     for y in p.y0..p.y1 {
+         for x in p.x0..p.x1 {
+-            if !withdrawn(dir, (y * cw + x) as usize) {
+-                return Err(Fault::Check);
++            let ci = (y * cw + x) as usize;
++            let at = HEAD_WORDS + COARSE_WORDS * ci;
++            let shape = entry_ref(&dir.words[at..at + COARSE_WORDS], cap);
++            let page = dir.words[at + 2] & PAGE_MASK;
++            dir.set(ci, Coarse::UNKNOWN);
++            dir.set_near(ci, 0);
++            dir.set_aux(ci, [0; AUX_WORDS]);
++            match shape {
++                Ok(_) => {}
++                Err(Fault::Pool) => beyond = true,
++                Err(_) => misshapen = true,
+             }
++            if page != 0 && page <= cap {
++                retired.push(page - 1);
++            }
+         }
+     }
+-    Ok(p)
++    if beyond {
++        Err(Fault::Pool)
++    } else if misshapen {
++        Err(Fault::Check)
++    } else {
++        Ok(p)
++    }
+ }
+ 
++/// R13: the reference part of one raw coarse entry (its four words) against a
++/// capacity. Ok(None): names no page. Ok(Some(slot)): a sound reference.
++/// `Fault::Pool`: the page number lies above the capacity and names no slot.
++/// `Fault::Check`: a page without a stamp, a stamp without a page, or a page
++/// on an entry whose state is Unknown or Empty. `Fault::Size`: not four words.
++/// The row mask in the high byte of the page word is not part of this.
++pub fn entry_ref(entry: &[u32], cap: u32) -> Result<Option<u32>, Fault> {
++    if entry.len() != COARSE_WORDS {
++        return Err(Fault::Size);
++    }
++    let (page, state, code) = (entry[2] & PAGE_MASK, entry[3] & 3, entry[3] >> 2);
++    if page > cap {
++        return Err(Fault::Pool);
++    }
++    if (page != 0) != (code != 0) || (page != 0 && state < 2) {
++        return Err(Fault::Check);
++    }
++    Ok(if page != 0 { Some(page - 1) } else { None })
++}
++/// R13: whether an entry and the valid mask of the page it names agree.
++/// No page: true when there is no stamp either (`valid` is not consulted).
++/// A partial entry (it claims nothing, the page decides): at least one valid
++/// cell. A whole Upper or Cover entry: all 64 cells valid, because its bounds
++/// speak for every cell and an invalid cell would leave them without basis.
++/// An Unknown or Empty entry with a page never agrees.
++pub fn page_agrees(entry: Coarse, valid: u64) -> bool {
++    if entry.page == 0 {
++        return entry.code() == 0;
++    }
++    if entry.seal & 3 < 2 || entry.code() == 0 || valid == 0 {
++        return false;
++    }
++    entry.partial() || valid == !0
++}
++
+ /// Logical bytes of several directions and generations alive at once.
+ /// Logical = declared words x 4: no allocator rounding, no page alignment,
+ /// no placeholder buffer for a pool of zero pages.
+@@ -3163,6 +3313,43 @@
+         pool,
+         cpu_dir: dir,
+         cpu_pool: if mirrored { pool } else { 0 },
++    })
++}
++/// R13: the physical tally, term by term with the GPU and CPU lines of P2's
++/// two-generation peak, on the same base as `switch_bytes` (one DIR, one
++/// pool per direction shared by its generations, 132-word pages).
++///   dir      = directions x ring x DIR            (P2 RING_MAX = 4)
++///   pool     = directions x max(16, page_cap x 528)   (placeholder included)
++///   cpu_dir  = directions x cpu_dirs x DIR        (ring copies plus the staged one)
++///   cpu_pool = directions x (mirror: the pool; direct: writers x 528, one
++///              encoded page per writer)
++/// Two generations do not double the pool; they show only in how many ring
++/// entries are held. Not counted: raster planes, binning, claim bitmaps, the
++/// ledger, the control block, `PoolBuf::free`. None for an illegal grid or
++/// capacity or on overflow. A definition, not a measurement.
++pub fn handoff_bytes(
++    grid: [u32; 2],
++    columns: u32,
++    page_cap: u32,
++    directions: u32,
++    ring: u32,
++    cpu_dirs: u32,
++    mirrored: bool,
++    writers: u32,
++) -> Option<Tally> {
++    let one = switch_bytes(grid, columns, page_cap, 1, 1, false)?;
++    let n = directions as u64;
++    let pool_one = one.pool.max(16);
++    let cpu_one = if mirrored {
++        pool_one
++    } else {
++        writers as u64 * PAGE_BYTES as u64
++    };
++    Some(Tally {
++        dir: one.dir.checked_mul(ring as u64)?.checked_mul(n)?,
++        pool: pool_one.checked_mul(n)?,
++        cpu_dir: one.dir.checked_mul(cpu_dirs as u64)?.checked_mul(n)?,
++        cpu_pool: cpu_one.checked_mul(n)?,
+     })
+ }
+ 
+@@ -3561,13 +3748,19 @@
+ /// Upper bound of the bytes this design holds at once for one light profile,
+ /// without columns. Add `generations * column_bytes` when columns are on.
+ pub fn peak_bytes(b: &Budget) -> u64 {
+-    b.generations as u64 * dir_bytes(b.grid)
+-        + b.page_cap as u64 * PAGE_BYTES as u64
+-        + b.threads as u64 * b.strip_rows as u64 * b.grid[0] as u64 * 8
+-        + b.staging_pages as u64 * PAGE_BYTES as u64
++    // R13: saturating. Three u32 factors times 8 can exceed u64.
++    let planes = (b.threads as u64)
++        .saturating_mul(b.strip_rows as u64)
++        .saturating_mul(b.grid[0] as u64)
++        .saturating_mul(8);
++    (b.generations as u64)
++        .saturating_mul(dir_bytes(b.grid))
++        .saturating_add(b.page_cap as u64 * PAGE_BYTES as u64)
++        .saturating_add(planes)
++        .saturating_add(b.staging_pages as u64 * PAGE_BYTES as u64)
+ }
+ 
+-// R3 to R12: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R13: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -5298,6 +5491,95 @@
+     }
+ 
+     #[test]
++    fn r13_closeout() {
++        let (hi, lo) = scene();
++        // A page number above the capacity is not a slot, and the entry is withdrawn anyway.
++        let (mut dir, _, _) = build([16, 16], 8, &hi, &lo);
++        let at = HEAD_WORDS + COARSE_WORDS;
++        dir.words[at + 2] = 200;
++        dir.words[at + 3] = 3 | 5 << 2;
++        assert_eq!(entry_ref(&dir.words[at..at + 4], 8), Err(Fault::Pool));
++        assert_eq!(entry_ref(&dir.words[at..at + 3], 8), Err(Fault::Size));
++        assert_eq!(retire_entry(&mut dir, 1), None);
++        assert!(withdrawn(&dir, 1));
++        assert_eq!(entry_ref(&dir.words[at..at + 4], 8), Ok(None));
++
++        // A misshapen entry (Empty, yet naming a page): withdrawn, reported, then the fault.
++        let (mut dir, _, _) = build([16, 16], 8, &hi, &lo);
++        let paged = (0..4).filter(|ci| dir.get(*ci).page != 0).count();
++        dir.words[HEAD_WORDS + 2] = 8;
++        dir.words[HEAD_WORDS + 3] = 1 | 7 << 2;
++        assert_eq!(entry_ref(&dir.words[HEAD_WORDS..HEAD_WORDS + 4], 8), Err(Fault::Check));
++        let mut retired = Vec::new();
++        let all = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 16,
++            y1: 16,
++        };
++        assert_eq!(withdraw_rect(&mut dir, all, &mut retired), Err(Fault::Check));
++        assert!((0..4).all(|ci| withdrawn(&dir, ci)));
++        assert_eq!(retired.len(), paged + 1);
++        assert!(retired.contains(&7));
++        // The same with a page above the capacity: nothing out of range is reported.
++        let (mut dir, _, _) = build([16, 16], 8, &hi, &lo);
++        dir.words[at + 2] = 9;
++        dir.words[at + 3] = 3 | 5 << 2;
++        let mut retired = Vec::new();
++        assert_eq!(withdraw_rect(&mut dir, all, &mut retired), Err(Fault::Pool));
++        assert!((0..4).all(|ci| withdrawn(&dir, ci)));
++        assert!(retired.iter().all(|s| *s < 8));
++        let mut retired = Vec::new();
++        let (mut dir, _, _) = build([16, 16], 8, &hi, &lo);
++        dir.words[at + 2] = 9;
++        dir.words[at + 3] = 3 | 5 << 2;
++        invalidate(&mut dir, all, &mut retired);
++        assert!(retired.iter().all(|s| *s < 8));
++
++        // Entry and valid mask.
++        let whole = Coarse {
++            hi: 10.0,
++            lo: 5.0,
++            page: 1,
++            seal: 3 | 4 << 2,
++        };
++        let partial = Coarse {
++            hi: UNKNOWN[0],
++            lo: UNKNOWN[1],
++            page: 1,
++            seal: 2 | 4 << 2,
++        };
++        assert!(page_agrees(whole, !0));
++        assert!(!page_agrees(whole, !0 ^ 1));
++        assert!(page_agrees(partial, 1));
++        assert!(page_agrees(partial, !0));
++        assert!(!page_agrees(partial, 0));
++        assert!(page_agrees(Coarse { page: 0, seal: 3, ..whole }, 0));
++        assert!(!page_agrees(Coarse { page: 0, ..whole }, !0));
++        assert!(!page_agrees(Coarse { seal: 1 | 4 << 2, ..whole }, !0));
++
++        // Physical tally, 16384 pages, two directions, ring of four, five CPU directories.
++        let w = handoff_bytes([1024, 1024], 0, 16384, 2, 4, 5, true, 0).unwrap();
++        assert_eq!((w.dir, w.pool), (2_098_176, 17_301_504));
++        assert_eq!((w.cpu_dir, w.cpu_pool), (2_622_720, 17_301_504));
++        assert_eq!((w.gpu(), w.cpu()), (19_399_680, 19_924_224));
++        let d = handoff_bytes([1024, 1024], 0, 16384, 2, 4, 5, false, 4).unwrap();
++        assert_eq!((d.cpu_pool, d.cpu()), (4_224, 2_626_944));
++        assert_eq!(handoff_bytes([16, 16], 0, 0, 1, 1, 1, true, 0).map(|t| t.pool), Some(16));
++        assert_eq!(handoff_bytes([16, 12], 0, 0, 1, 1, 1, true, 0), None);
++        // Counters saturate instead of wrapping.
++        let b = Budget {
++            grid: [u32::MAX & !7, 8],
++            page_cap: 0,
++            strip_rows: u32::MAX,
++            threads: u32::MAX,
++            staging_pages: 0,
++            generations: 1,
++        };
++        assert_eq!(peak_bytes(&b), u64::MAX);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

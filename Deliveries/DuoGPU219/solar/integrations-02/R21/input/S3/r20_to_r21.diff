@@ -1,0 +1,558 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,9 +1,10 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R20 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
++//! R21 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+-//! Exact requires a future stable inventory and a separate S6 local grant.
++//! Exact requires a stable inventory and a separate S6 local grant.
++//! Its single claim map moves into S6 through the ExactSeal contract.
+ use super::layout::{
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, State, Ticket, View,
+     AUX_COVER, AUX_EMPTY, AUX_SOLO, AUX_WORDS, COARSE_AXIS_MAX, EMPTY, FLAG_LOWER, FLAG_UPPER,
+@@ -69,6 +70,8 @@
+     if full {
+         staging = staging.checked_add(size_of::<[u64; ROW_WORDS]>())?
+             .checked_add(size_of::<Claims<'_>>())?;
++    } else {
++        staging = staging.checked_add(size_of::<[u64; SUMMARY_WORDS]>())?;
+     }
+     if page_cap != 0 {
+         // One Body in flush, and one synchronous P1 encoder page while
+@@ -180,14 +183,27 @@
+     page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>,
+ ) -> Result<(u64, u64), Fault> {
+     let b = writer_budget(page_cap, direct, batched, local_cells)?;
+-    if direct {
++    let (lists, work) = if direct {
+         // prepare_local drops its retirement vector before Exact::begin.
+-        return Ok((0, b.scratch.max(b.retired)));
++        (0, b.scratch.max(b.retired))
++    } else {
++        let kept = b.written.checked_add(b.retired)
++            .and_then(|bytes| bytes.checked_add(b.named)).ok_or(Fault::Size)?;
++        (kept, b.write_peak().ok_or(Fault::Size)?)
++    };
++    if local_cells.is_none() {
++        return Ok((lists, work));
+     }
+-    let retained = b.written.checked_add(b.retired)
+-        .and_then(|bytes| bytes.checked_add(b.named)).ok_or(Fault::Size)?;
+-    let exclusive = b.write_peak().ok_or(Fault::Size)?;
+-    Ok((retained, exclusive))
++    // Local outlives the scratch loan. Its original map can overlap
++    // another direction AND the compatibility gate's uniqueness check.
++    // Restamp has no original map but must check inherited pages.
++    let gate = layout::validate_scratch_bytes(page_cap)
++        .checked_add(std::mem::size_of::<[u64; FULL_WORDS]>() as u64).ok_or(Fault::Size)?;
++    let end = b.claims.checked_add(gate).ok_or(Fault::Size)?;
++    // P2 adds claimed to the exclusive side. Shift as much of that
++    // build envelope as possible to the non-shareable end reservation.
++    // end + (work - end).max(0) + claimed >= work + claimed.
++    Ok((lists.checked_add(end).ok_or(Fault::Size)?, work.saturating_sub(end)))
+ }
+ 
+ /// Old or pinned Stage only. Measure the two actual backing allocations,
+@@ -204,7 +220,8 @@
+ /// Ambig never authorises a missing or mismatched physical page.
+ pub fn coarse_route(entry: Coarse, z: f32, lower: bool) -> super::light07::Cert {
+     use super::light07::{classify_coarse, Cert};
+-    if entry.page > layout::PAGE_MASK || (entry.page == 0) != (entry.code() == 0) {
++    if entry.page > layout::PAGE_MASK || (entry.page == 0) != (entry.code() == 0)
++        || z.is_subnormal() || entry.hi.is_subnormal() || entry.lo.is_subnormal() {
+         return Cert::Ambig;
+     }
+     match entry.state() {
+@@ -596,7 +613,10 @@
+                 let no_cover = witness.to_bits() == EMPTY[1].to_bits();
+                 // Validate BOTH source planes even on an upper-only target.
+                 // Passing use_lower here could hide an unfinished witness.
+-                if !layout::cell_good(h, witness, true) || (empty && !no_cover) {
++                // S4 refuses subnormal depths even if P1 accepted the
++                // magnitude. Never hide one behind a different extremum.
++                if !layout::cell_good(h, witness, true) || (empty && !no_cover)
++                    || h.is_subnormal() || witness.is_subnormal() {
+                     return Err(Fault::NonFinite);
+                 }
+                 // Validate the source pair before suppressing a lower bound.
+@@ -872,7 +892,7 @@
+             // degenerate faces. A complete coarse-only entry can carry it.
+             // Pool exhaustion passes None; no missing page is a witness.
+             if let Some(z) = floor.filter(|&z| {
+-                page.empty != u64::MAX && zok(z) && zok(page.min_occupied_hi)
++                page.empty != u64::MAX && zok(z) && !z.is_subnormal() && zok(page.min_occupied_hi)
+                     && z <= page.min_occupied_hi
+                     && (page.covered == 0
+                         || (zok(page.min_covered_lo) && z <= page.min_covered_lo))
+@@ -922,6 +942,9 @@
+     }
+ }
+ 
++// At most one bit per tile column, independent of the number of runs.
++const SUMMARY_WORDS: usize = (COARSE_AXIS_MAX as usize + 255) / 256;
++
+ /// Optional P1 tail. Coordinates here are coarse cells, never fine pixels.
+ /// Each record covers 4x4 cells; a partial last row retains the same bit
+ /// positions and leaves out-of-domain cells at state zero.
+@@ -954,30 +977,61 @@
+         }
+     }
+ 
+-    fn rebuild(self, dir: &mut DirBuf, p: Rect, format: &Format, exact: bool) {
++    fn silent(self, dir: &DirBuf, p: Rect) -> bool {
++        (p.y0 / 4..p.y1.div_ceil(4)).all(|y| {
++            let span = self.offset(p.x0 / 4, y)..self.offset(p.x1.div_ceil(4), y);
++            dir.words.get(span).is_some_and(|t| t.iter().all(|&v| v == 0))
++        })
++    }
++
++    fn rebuild(self, dir: &mut DirBuf, p: Rect, format: &Format) {
+         for y in p.y0 / 4..p.y1.div_ceil(4) {
+             for x in p.x0 / 4..p.x1.div_ceil(4) {
+-                // Reduce from the updated private DIR, never by merging
+-                // previous extrema. A deletion can lower the maximum or
+-                // remove the only cover. A later strip may touch us again.
+-                // clear() already withdrew this tile before the writer.
+-                // No intermediate path can recreate a partial summary.
+-                if let Some(words) = self.reduce(dir, 4 * x, 4 * y, format, exact) {
+-                    let i = self.offset(x, y);
+-                    dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
++                self.refresh(dir, x, y, format);
++            }
++        }
++    }
++
++    // Exact::begin proved sorted, non-overlapping one-page rows. S6
++    // accepted every run before this pass. Gaps do not authorise the
++    // bounding rectangle: visit just the tiles intersecting these runs.
++    fn finish_runs(self, dir: &mut DirBuf, strips: &[Rect], format: &Format) {
++        let mut seen = [0u64; SUMMARY_WORDS];
++        let mut row = None;
++        for &rect in strips {
++            let p = rect.pages();
++            let y = p.y0 / 4;
++            if row != Some(y) {
++                seen.fill(0);
++                row = Some(y);
++            }
++            for x in p.x0 / 4..p.x1.div_ceil(4) {
++                let bit = 1u64 << (x % 64);
++                let word = &mut seen[(x / 64) as usize];
++                if *word & bit == 0 {
++                    *word |= bit;
++                    self.refresh(dir, x, y, format);
+                 }
+             }
+         }
+     }
+ 
++    fn refresh(self, dir: &mut DirBuf, x: u32, y: u32, format: &Format) {
++        // Never merge an old extremum after a move or deletion. Clearing
++        // preceded the first write, so an unsupported tile stays silent.
++        if let Some(words) = self.reduce(dir, 4 * x, 4 * y, format) {
++            let i = self.offset(x, y);
++            dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
++        }
++    }
++
+     // Independent of P1's reference reducer. Read the stored coarse words
+     // only. No POOL scan, no use of near/AUX and no dependence on strip order.
+-    // The caller clears the whole record when any member is malformed.
++    // The record stays silent when any member is malformed.
+     fn reduce(
+-        self, dir: &DirBuf, x0: u32, y0: u32, format: &Format, exact: bool,
++        self, dir: &DirBuf, x0: u32, y0: u32, format: &Format,
+     ) -> Option<[u32; SUPER_WORDS]> {
+         let mut states = 0u32;
+-        let mut partial = false;
+         let mut ceiling: Option<f32> = None;
+         let mut cover: Option<[f32; 2]> = None;
+         // Both extrema must preserve the input bits, including signed zero.
+@@ -986,23 +1040,18 @@
+         for y in y0..(y0 + 4).min(self.ch) {
+             for x in x0..(x0 + 4).min(self.cw) {
+                 let e = dir.get((y * self.cw + x) as usize);
+-                if e.page > format.cap || (e.page == 0) != (e.code() == 0) {
++                if e.page > format.cap || (e.page == 0) != (e.code() == 0)
++                    || e.hi.is_subnormal() || e.lo.is_subnormal() {
+                     return None;
+                 }
+                 let sub = (y - y0) * 4 + (x - x0);
+                 states |= (e.seal & 3) << (2 * sub);
+                 match e.state() {
+-                    // A later local run may still own this member. Keep
+-                    // the whole record silent until its last edit lands.
+-                    State::Unknown if exact => return None,
+-                    State::Unknown if e.page == 0 => continue,
++                    // An unproved neighbour cannot lend this tile an
++                    // empty row, a maximum or a complete cover.
++                    State::Unknown => return None,
+                     State::Empty if e.page == 0 && [e.hi, e.lo] == EMPTY => continue,
+-                    State::Upper if e.page != 0 && e.partial() => {
+-                        // The tag disables the whole group's LIT bound.
+-                        // A partial member can never contribute to DARK.
+-                        partial = true;
+-                        continue;
+-                    }
++                    State::Upper if e.partial() => return None,
+                     State::Upper if zok(e.hi)
+                         && e.lo.to_bits() == f32::NEG_INFINITY.to_bits() => {}
+                     State::Cover if format.lower && zok(e.hi) && zok(e.lo)
+@@ -1018,7 +1067,7 @@
+                 ceiling = Some(ceiling.map_or(e.hi, |prior| max(prior, e.hi)));
+             }
+         }
+-        let top = if partial { f32::INFINITY } else { ceiling.unwrap_or(0.0) };
++        let top = ceiling.unwrap_or(0.0);
+         let [lo, hi] = cover.unwrap_or([0.0; 2]);
+         Some([top.to_bits(), lo.to_bits(), states, hi.to_bits()])
+     }
+@@ -1191,14 +1240,18 @@
+ // references, rows, stamps, columns and intersecting summaries, never
+ // ownership. The mirror's dirty list or S6 ledger already owns cleanup.
+ fn reject_strip(dir: &mut DirBuf, p: Rect) {
+-    // Format::read proved all three offsets and the rectangle is in
+-    // coarse coordinates. No read of a suspect page number, no new
++    // Rejecting a malformed input is never authority to clip it and
++    // erase a neighbouring run. Recheck all offsets on the error path.
++    let Ok(format) = Format::read(dir) else { return };
++    let [cw, ch] = dir.coarse_grid();
++    if p.x0 >= p.x1 || p.y0 >= p.y1 || p.x1 > cw || p.y1 > ch {
++        return;
++    }
++    // No read of a suspect page number, no new
+     // retirement vector. Silence each affected tile once, before its
+     // members. A tile shared with another strip stays unproved on error.
+-    let [cw, ch] = dir.coarse_grid();
+-    let summary = dir.words[H_SUPER_BASE] as usize;
+-    if summary != 0 {
+-        SummaryGrid::new(summary, cw, ch).clear(dir, p);
++    if let Some(grid) = format.summary {
++        grid.clear(dir, p);
+     }
+     clear_rejected_cells(dir, p, cw);
+ }
+@@ -1254,7 +1307,7 @@
+         }
+         let ok = match e.state() {
+             State::Empty => [e.hi, e.lo].map(f32::to_bits) == EMPTY.map(f32::to_bits),
+-            State::Upper => zok(e.hi) && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
++            State::Upper => zok(e.hi) && !e.hi.is_subnormal() && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
+             _ => false,
+         };
+         if !ok || e.code() != 0 || e.page != 0 {
+@@ -1332,6 +1385,9 @@
+         let table = dir.words.get(HEAD_WORDS..end).ok_or(Fault::Size)?;
+         for entry in table.chunks_exact(layout::COARSE_WORDS) {
+             let slot = layout::entry_ref(entry, cap)?;
++            if f32::from_bits(entry[0]).is_subnormal() || f32::from_bits(entry[1]).is_subnormal() {
++                return Err(Fault::NonFinite);
++            }
+             let rows = entry[2] >> layout::ROWS_SHIFT;
+             let partial = entry[3] & 3 == State::Upper as u32
+                 && entry[0] == f32::INFINITY.to_bits() && entry[1] == f32::NEG_INFINITY.to_bits();
+@@ -1563,9 +1619,8 @@
+     plan: &'job super::dirty::Plan,
+     ledger: &'job mut super::dirty::SlotLedger,
+     clusters: bool,
+-    // None inherits the run bit for local or legacy cluster calls.
+-    // Writer always supplies the actual selection, including single.
+-    runs: Option<bool>,
++    // Single-page and cluster adapters cannot inherit a row-run grant.
++    runs: bool,
+     pool_words: usize,
+     destination: Destination<'job, 'page>,
+ }
+@@ -1586,10 +1641,10 @@
+         let bits = self.plan.paths().ok_or(Fault::Snapshot)?.selected;
+         let runs = bits & 4 != 0;
+         let cluster = bits & (1 << 11) != 0;
+-        if bits >> 12 != 0 || bits & (3 << 4) != 0 || bits & 1 == 0
++        if bits >> 12 != 0 || bits & (3 << 4) != 0 || bits & 1 == 0 || (runs && cluster)
+             || (bits & 2 != 0) != format.rows
+-            || ((self.plan.all() || self.clusters) && cluster != self.clusters)
+-            || self.runs.is_some_and(|selected| selected != runs)
++            || (!self.plan.all() && (runs || cluster))
++            || cluster != self.clusters || runs != self.runs
+             || self.ledger.page_cap() != format.cap
+             || !self.plan.matches_backend(format.columns(), true, runs)
+         {
+@@ -1599,16 +1654,9 @@
+     }
+ 
+     fn settled(&mut self) -> Result<(), Fault> {
+-        // S6 checks ownership, live ticket, failure and open reservations
+-        // before the short-cluster exit. This must not take a single slot.
+-        // Check both sides of the strip, including zero-capacity output.
+-        if self.ledger.cleanup_pending() || self.ledger.abandoned() {
+-            return Err(Fault::Snapshot);
+-        }
+-        if self.ledger.reserve_cluster(self.plan, &[]).map_err(ledger_fault)? {
+-            return Err(Fault::Pool);
+-        }
+-        Ok(())
++        // Read-only even for a zero-member tile. Never call this in the
++        // middle of a reserved run: write_with checks each member there.
++        self.ledger.check_writer(self.plan).map_err(ledger_fault)
+     }
+ 
+     fn reserve_run(&mut self, _: &Format, count: usize) -> Result<bool, Fault> {
+@@ -1694,7 +1742,7 @@
+         return Err(Fault::Pool);
+     }
+     let target = LedgerRuns {
+-        plan, ledger, pool_words: words, clusters: false, runs: Some(false),
++        plan, ledger, pool_words: words, clusters: false, runs: false,
+         destination: Destination::Pool(sink),
+     };
+     let result = commit::<1>(ticket, rect, hi, lo, all_min, dir, target, policy, dirty);
+@@ -1920,18 +1968,18 @@
+         {
+             return Err(Fault::Snapshot);
+         }
+-        if cluster && SCORE_CAP {
++        if (cluster && runs) || (SCORE_CAP && (cluster || runs)) {
+             return Err(Fault::Check);
+         }
+         // A short reborrow of the same seeded storage. Never attach a
+         // self-reference to a movable Writer or reseed on the first page.
+         let mut claims = Claims::Seeded(self.bits.slice(self.format.cap)?);
+         if cluster || (runs && !SCORE_CAP) {
+-            commit_prepared::<RUN_MAX, false>(
++            commit_prepared::<RUN_MAX, false, true>(
+                 self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims,
+             )
+         } else {
+-            commit_prepared::<1, false>(
++            commit_prepared::<1, false, true>(
+                 self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims,
+             )
+         }
+@@ -1986,7 +2034,7 @@
+         // Single slots also pass through LedgerRuns: the first claim
+         // happens inside S6's reservation, before mapping the destination.
+         let sink = LedgerRuns {
+-            plan, ledger: &mut *ledger, pool_words, clusters: cluster, runs: Some(runs),
++            plan, ledger: &mut *ledger, pool_words, clusters: cluster, runs,
+             destination: Destination::Page(&mut destination),
+         };
+         let result = self.submit(rect, hi, lo, all_min, sink, policy, dirty, owner, runs, cluster);
+@@ -2005,6 +2053,11 @@
+         // Finish the expensive structural check inside the scratch loan.
+         // P2 returns that loan before its final staging gate. Carrying a
+         // bitmap into end would allow two shared jobs' maps to overlap.
++        // Full coverage was checked before the first reservation. No
++        // schedule order (including camera-first) can split this pass.
++        if let Some(grid) = self.format.summary {
++            grid.rebuild(self.dir, Rect { x0: 0, y0: 0, x1: grid.cw, y1: grid.ch }, &self.format);
++        }
+         let bits = self.bits.slice(self.format.cap)?;
+         let words = (self.format.cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Size)?;
+         let abi = self.dir.abi();
+@@ -2163,11 +2216,22 @@
+         })
+     }
+ 
+-    /// Called by Local::finish_exact, never a publication grant on its own.
++    /// Legacy standalone completion can only discard the map. It cannot
++    /// advance Local, even for a zero-run restamp.
+     pub fn finish(self) -> Result<(), Fault> {
+-        self.completed().map(|_| ()).ok_or(Fault::Snapshot)
++        self.finish_claims().map(drop)
+     }
+ 
++    fn finish_claims(self) -> Result<Option<Vec<u64>>, Fault> {
++        let cap = self.completed().ok_or(Fault::Snapshot)?.format.cap;
++        match (self.progress, self.claims) {
++            (Progress::Restamp, Claims::Fresh) => Ok(None),
++            (Progress::Complete, Claims::Owned(bits)) if bits.len() == layout::claim_words(cap)
++                && self.staged <= cap as usize => Ok(Some(bits)),
++            _ => Err(Fault::Check),
++        }
++    }
++
+     fn submit(
+         &mut self, local: &mut super::dirty::Local, source: LocalSource<'_>,
+         rect: Rect, hi: &[f32], lo: &[f32],
+@@ -2215,7 +2279,7 @@
+             if ticket != binding.ticket {
+                 return Err(Fault::Snapshot);
+             }
+-            commit_prepared::<1, true>(
++            commit_prepared::<1, true, true>(
+                 binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims,
+             )?;
+             wrote = true;
+@@ -2227,8 +2291,8 @@
+             Ok(())
+         });
+         if let Err(fault) = result {
+-            // A post-write revocation may arrive after the DIR and SUPER
+-            // were rebuilt. Never scrub a rectangle denied before entry.
++            // A revocation can still deny the private write. Never
++            // scrub a rectangle denied before entry.
+             if wrote {
+                 reject_strip(dir, rect.pages());
+             }
+@@ -2247,6 +2311,13 @@
+                 return Err(Fault::Check);
+             }
+         };
++        // No failed Local submission can reach the reduction. Every
++        // changed cell is now present, even in a tile shared by four rows.
++        if progress == Progress::Complete {
++            if let Some(grid) = binding.format.summary {
++                grid.finish_runs(dir, self.strips, &binding.format);
++            }
++        }
+         self.remaining_pages = remaining;
+         self.next = next;
+         if !binding.direct {
+@@ -2258,6 +2329,19 @@
+     }
+ }
+ 
++// S6 owns the trait and independently verifies the authorised set. It
++// may only consume the exact job's owned map, never Writer's short loan.
++impl super::dirty::ExactSeal for Exact<'_> {
++    fn seal(
++        self, ticket: Ticket, dir: &DirBuf, direct: bool, runs: usize,
++    ) -> Result<Option<Vec<u64>>, Fault> {
++        if !self.matches_local(ticket, dir, direct, runs) {
++            return Err(Fault::Snapshot);
++        }
++        self.finish_claims()
++    }
++}
++
+ /// P2 passes exactly one S6 prepare_local run after withdrawing the
+ /// entire closure on a private fork. A Ticket alone carries no ID set.
+ pub fn index_strip_exact(
+@@ -2296,7 +2380,7 @@
+         return Err(Fault::Snapshot);
+     }
+     let sink = LedgerRuns {
+-        plan, ledger: &mut *ledger, pool_words, clusters: false, runs: None,
++        plan, ledger: &mut *ledger, pool_words, clusters: false, runs: false,
+         destination: Destination::Page(&mut destination),
+     };
+     exact.submit(local, LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)?;
+@@ -2319,7 +2403,7 @@
+     }
+     let ticket = plan_ticket(plan, dir, rect)?;
+     let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: false, runs: Some(true), destination: Destination::Page(&mut destination),
++        plan, ledger, pool_words, clusters: false, runs: true, destination: Destination::Page(&mut destination),
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     // Even a pure Empty strip can lose its authority during construction.
+@@ -2339,7 +2423,7 @@
+         return Err(Fault::Snapshot);
+     }
+     let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: true, runs: None, destination: Destination::Page(&mut destination),
++        plan, ledger, pool_words, clusters: true, runs: false, destination: Destination::Page(&mut destination),
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     finish_direct_strip(plan, dir, rect, result)
+@@ -2653,7 +2737,7 @@
+     if layout::claim_words(format.cap) == FULL_WORDS {
+         return commit_fixed::<N>(format, rect, hi, lo, floor, dir, sink, policy, dirty);
+     }
+-    commit_prepared::<N, false>(
++    commit_prepared::<N, false, false>(
+         format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut Claims::default(),
+     )
+ }
+@@ -2667,12 +2751,12 @@
+ ) -> Result<(), Fault> {
+     let mut bits = [0u64; FULL_WORDS];
+     let mut claims = Claims::Unseeded(&mut bits);
+-    commit_prepared::<N, false>(
++    commit_prepared::<N, false, false>(
+         format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut claims,
+     )
+ }
+ 
+-fn commit_prepared<const N: usize, const EXACT: bool>(
++fn commit_prepared<const N: usize, const EXACT: bool, const DEFER: bool>(
+     format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+     claims: &mut Claims<'_>,
+@@ -2691,12 +2775,18 @@
+     if !fin(policy.min_gain) || policy.min_gain < 0.0 {
+         return Err(Fault::NonFinite);
+     }
++    // A foreign ledger must not even trigger a stale-entry scrub.
++    sink.prepare(&format, dirty)?;
+     let p = rect.pages();
+     let cw = dir.coarse_grid()[0];
+     // No partial writes if a destination still carries an old proof.
+     if EXACT {
+         let run = layout::PageRun { cy: p.y0, x0: p.x0, x1: p.x1 };
+-        if !layout::withdrawn_run(dir, run) {
++        // S6 withdrew the complete closure once. No earlier piece of
++        // this job may have silently reinstated a tile shared with us.
++        if format.summary.is_some_and(|g| !g.silent(dir, p))
++            || !layout::withdrawn_run(dir, run)
++        {
+             reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+@@ -2710,14 +2800,15 @@
+             }
+         }
+     }
+-    sink.prepare(&format, dirty)?;
+     // A strip can cut a 4x4 group on any edge. Withdraw its whole old
+     // summary before changing even the first member. Failed writes leave
+     // the group cleared, including old extrema from unaffected neighbours.
+     // P1 also accepts a canonical reduction over unaffected neighbours.
+     // Keep even that record silent until this writer has finished.
+-    if let Some(grid) = format.summary {
+-        grid.clear(dir, p);
++    if !EXACT {
++        if let Some(grid) = format.summary {
++            grid.clear(dir, p);
++        }
+     }
+     let mut write = || -> Result<(), Fault> {
+         // Raster workers may finish out of order. Only the job owner
+@@ -2775,8 +2866,11 @@
+         clear_rejected_cells(dir, p, cw);
+         return Err(fault);
+     }
+-    if let Some(grid) = format.summary {
+-        grid.rebuild(dir, p, &format, EXACT);
++    if !DEFER {
++        // Legacy single-strip callers have no separate job finalizer.
++        if let Some(grid) = format.summary {
++            grid.rebuild(dir, p, &format);
++        }
+     }
+     dirty.coarse = Some(dirty.coarse.map_or(p, |old| old.union(p)));
+     Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R20 keeps the two frozen host profiles and exclusive output."""
++"""R12 S3. R21 keeps the two frozen host profiles and exclusive output."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -45,9 +45,9 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R20 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R20 "):
+-        raise ValueError("S3 requires adjacent R20 sources")
++    if not step.startswith(b'"""R12 S3. R21 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R21 "):
++        raise ValueError("S3 requires adjacent R21 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 

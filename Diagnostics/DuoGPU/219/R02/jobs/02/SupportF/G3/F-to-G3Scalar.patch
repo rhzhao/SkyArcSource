@@ -1,0 +1,350 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2,3 +2,3 @@
+ // language: metal2.4
+-// duo219 F1 on
++// duo219 G3Scalar on
+ #include <metal_stdlib>
+@@ -4907,3 +4907,5 @@
+ struct F1Surface {
+-    metal::float4 color;
++    float red;
++    float green;
++    float blue;
+     bool complete;
+@@ -4940,3 +4942,3 @@
+             metal::float4 _e2250 = tonemap(_e2249);
+-            return F1Surface { _e2250, true };
++            return F1Surface { _e2250.x, _e2250.y, _e2250.z, true };
+         }
+@@ -4948,3 +4950,3 @@
+             metal::float4 _e2276 = tonemap(_e2275);
+-            return F1Surface { _e2276, true };
++            return F1Surface { _e2276.x, _e2276.y, _e2276.z, true };
+         }
+@@ -4955,3 +4957,3 @@
+             metal::float4 _e2300 = tonemap(_e2299);
+-            return F1Surface { _e2300, true };
++            return F1Surface { _e2300.x, _e2300.y, _e2300.z, true };
+         }
+@@ -4968,3 +4970,3 @@
+             metal::float4 _e2334 = tonemap(_e2333);
+-            return F1Surface { _e2334, true };
++            return F1Surface { _e2334.x, _e2334.y, _e2334.z, true };
+         }
+@@ -5016,3 +5018,3 @@
+             metal::float4 _e2524 = tonemap(_e2523);
+-            return F1Surface { _e2524, true };
++            return F1Surface { _e2524.x, _e2524.y, _e2524.z, true };
+         }
+@@ -5028,3 +5030,3 @@
+             metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { _e2405.x, _e2405.y, _e2405.z, true };
+         }
+@@ -5037,3 +5039,3 @@
+             metal::float4 _e2350 = tonemap(_e2349);
+-            return F1Surface { _e2350, true };
++            return F1Surface { _e2350.x, _e2350.y, _e2350.z, true };
+         }
+@@ -5046,3 +5048,3 @@
+             metal::float4 _e2368 = tonemap(_e2367);
+-            return F1Surface { _e2368, true };
++            return F1Surface { _e2368.x, _e2368.y, _e2368.z, true };
+         }
+@@ -5063,5 +5065,5 @@
+         metal::float4 _e2572 = tonemap(_e2571);
+-        return F1Surface { _e2572, true };
+-    }
+-    return F1Surface { metal::float4(c_23, 0.0), false };
++        return F1Surface { _e2572.x, _e2572.y, _e2572.z, true };
++    }
++    return F1Surface { c_23.x, c_23.y, c_23.z, false };
+ }
+@@ -5589,4 +5591,4 @@
+                                     const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-                                    if (valueF1.complete) { return valueF1.color; }
+-                                    c_23 = valueF1.color.xyz;
++                                    if (valueF1.complete) { return metal::float4(valueF1.red, valueF1.green, valueF1.blue, 1.0); }
++                                    c_23 = metal::float3(valueF1.red, valueF1.green, valueF1.blue);
+                                 } else {
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2,3 +2,3 @@
+ // language: metal2.4
+-// duo219 F1 on
++// duo219 G3Scalar on
+ #include <metal_stdlib>
+@@ -4903,3 +4903,5 @@
+ struct F1Surface {
+-    metal::float4 color;
++    float red;
++    float green;
++    float blue;
+     bool complete;
+@@ -4936,3 +4938,3 @@
+             metal::float4 _e2250 = tonemap(_e2249);
+-            return F1Surface { _e2250, true };
++            return F1Surface { _e2250.x, _e2250.y, _e2250.z, true };
+         }
+@@ -4944,3 +4946,3 @@
+             metal::float4 _e2276 = tonemap(_e2275);
+-            return F1Surface { _e2276, true };
++            return F1Surface { _e2276.x, _e2276.y, _e2276.z, true };
+         }
+@@ -4951,3 +4953,3 @@
+             metal::float4 _e2300 = tonemap(_e2299);
+-            return F1Surface { _e2300, true };
++            return F1Surface { _e2300.x, _e2300.y, _e2300.z, true };
+         }
+@@ -4964,3 +4966,3 @@
+             metal::float4 _e2334 = tonemap(_e2333);
+-            return F1Surface { _e2334, true };
++            return F1Surface { _e2334.x, _e2334.y, _e2334.z, true };
+         }
+@@ -5012,3 +5014,3 @@
+             metal::float4 _e2524 = tonemap(_e2523);
+-            return F1Surface { _e2524, true };
++            return F1Surface { _e2524.x, _e2524.y, _e2524.z, true };
+         }
+@@ -5024,3 +5026,3 @@
+             metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { _e2405.x, _e2405.y, _e2405.z, true };
+         }
+@@ -5033,3 +5035,3 @@
+             metal::float4 _e2350 = tonemap(_e2349);
+-            return F1Surface { _e2350, true };
++            return F1Surface { _e2350.x, _e2350.y, _e2350.z, true };
+         }
+@@ -5042,3 +5044,3 @@
+             metal::float4 _e2368 = tonemap(_e2367);
+-            return F1Surface { _e2368, true };
++            return F1Surface { _e2368.x, _e2368.y, _e2368.z, true };
+         }
+@@ -5059,5 +5061,5 @@
+         metal::float4 _e2572 = tonemap(_e2571);
+-        return F1Surface { _e2572, true };
+-    }
+-    return F1Surface { metal::float4(c_23, 0.0), false };
++        return F1Surface { _e2572.x, _e2572.y, _e2572.z, true };
++    }
++    return F1Surface { c_23.x, c_23.y, c_23.z, false };
+ }
+@@ -5585,4 +5587,4 @@
+                                     const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-                                    if (valueF1.complete) { return valueF1.color; }
+-                                    c_23 = valueF1.color.xyz;
++                                    if (valueF1.complete) { return metal::float4(valueF1.red, valueF1.green, valueF1.blue, 1.0); }
++                                    c_23 = metal::float3(valueF1.red, valueF1.green, valueF1.blue);
+                                 } else {
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2,3 +2,3 @@
+ // language: metal2.4
+-// duo219 F1 on
++// duo219 G3Scalar on
+ #include <metal_stdlib>
+@@ -4903,3 +4903,5 @@
+ struct F1Surface {
+-    metal::float4 color;
++    float red;
++    float green;
++    float blue;
+     bool complete;
+@@ -4936,3 +4938,3 @@
+             metal::float4 _e2250 = tonemap(_e2249);
+-            return F1Surface { _e2250, true };
++            return F1Surface { _e2250.x, _e2250.y, _e2250.z, true };
+         }
+@@ -4944,3 +4946,3 @@
+             metal::float4 _e2276 = tonemap(_e2275);
+-            return F1Surface { _e2276, true };
++            return F1Surface { _e2276.x, _e2276.y, _e2276.z, true };
+         }
+@@ -4951,3 +4953,3 @@
+             metal::float4 _e2300 = tonemap(_e2299);
+-            return F1Surface { _e2300, true };
++            return F1Surface { _e2300.x, _e2300.y, _e2300.z, true };
+         }
+@@ -4964,3 +4966,3 @@
+             metal::float4 _e2334 = tonemap(_e2333);
+-            return F1Surface { _e2334, true };
++            return F1Surface { _e2334.x, _e2334.y, _e2334.z, true };
+         }
+@@ -5012,3 +5014,3 @@
+             metal::float4 _e2524 = tonemap(_e2523);
+-            return F1Surface { _e2524, true };
++            return F1Surface { _e2524.x, _e2524.y, _e2524.z, true };
+         }
+@@ -5024,3 +5026,3 @@
+             metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { _e2405.x, _e2405.y, _e2405.z, true };
+         }
+@@ -5033,3 +5035,3 @@
+             metal::float4 _e2350 = tonemap(_e2349);
+-            return F1Surface { _e2350, true };
++            return F1Surface { _e2350.x, _e2350.y, _e2350.z, true };
+         }
+@@ -5042,3 +5044,3 @@
+             metal::float4 _e2368 = tonemap(_e2367);
+-            return F1Surface { _e2368, true };
++            return F1Surface { _e2368.x, _e2368.y, _e2368.z, true };
+         }
+@@ -5059,5 +5061,5 @@
+         metal::float4 _e2572 = tonemap(_e2571);
+-        return F1Surface { _e2572, true };
+-    }
+-    return F1Surface { metal::float4(c_23, 0.0), false };
++        return F1Surface { _e2572.x, _e2572.y, _e2572.z, true };
++    }
++    return F1Surface { c_23.x, c_23.y, c_23.z, false };
+ }
+@@ -5585,4 +5587,4 @@
+                                     const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-                                    if (valueF1.complete) { return valueF1.color; }
+-                                    c_23 = valueF1.color.xyz;
++                                    if (valueF1.complete) { return metal::float4(valueF1.red, valueF1.green, valueF1.blue, 1.0); }
++                                    c_23 = metal::float3(valueF1.red, valueF1.green, valueF1.blue);
+                                 } else {
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2,3 +2,3 @@
+ // language: metal2.4
+-// duo219 F1 on
++// duo219 G3Scalar on
+ #include <metal_stdlib>
+@@ -4904,3 +4904,5 @@
+ struct F1Surface {
+-    metal::float4 color;
++    float red;
++    float green;
++    float blue;
+     bool complete;
+@@ -4937,3 +4939,3 @@
+             metal::float4 _e2250 = tonemap(_e2249);
+-            return F1Surface { _e2250, true };
++            return F1Surface { _e2250.x, _e2250.y, _e2250.z, true };
+         }
+@@ -4945,3 +4947,3 @@
+             metal::float4 _e2276 = tonemap(_e2275);
+-            return F1Surface { _e2276, true };
++            return F1Surface { _e2276.x, _e2276.y, _e2276.z, true };
+         }
+@@ -4952,3 +4954,3 @@
+             metal::float4 _e2300 = tonemap(_e2299);
+-            return F1Surface { _e2300, true };
++            return F1Surface { _e2300.x, _e2300.y, _e2300.z, true };
+         }
+@@ -4965,3 +4967,3 @@
+             metal::float4 _e2334 = tonemap(_e2333);
+-            return F1Surface { _e2334, true };
++            return F1Surface { _e2334.x, _e2334.y, _e2334.z, true };
+         }
+@@ -5013,3 +5015,3 @@
+             metal::float4 _e2524 = tonemap(_e2523);
+-            return F1Surface { _e2524, true };
++            return F1Surface { _e2524.x, _e2524.y, _e2524.z, true };
+         }
+@@ -5025,3 +5027,3 @@
+             metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { _e2405.x, _e2405.y, _e2405.z, true };
+         }
+@@ -5034,3 +5036,3 @@
+             metal::float4 _e2350 = tonemap(_e2349);
+-            return F1Surface { _e2350, true };
++            return F1Surface { _e2350.x, _e2350.y, _e2350.z, true };
+         }
+@@ -5043,3 +5045,3 @@
+             metal::float4 _e2368 = tonemap(_e2367);
+-            return F1Surface { _e2368, true };
++            return F1Surface { _e2368.x, _e2368.y, _e2368.z, true };
+         }
+@@ -5060,5 +5062,5 @@
+         metal::float4 _e2572 = tonemap(_e2571);
+-        return F1Surface { _e2572, true };
+-    }
+-    return F1Surface { metal::float4(c_23, 0.0), false };
++        return F1Surface { _e2572.x, _e2572.y, _e2572.z, true };
++    }
++    return F1Surface { c_23.x, c_23.y, c_23.z, false };
+ }
+@@ -5586,4 +5588,4 @@
+                                     const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-                                    if (valueF1.complete) { return valueF1.color; }
+-                                    c_23 = valueF1.color.xyz;
++                                    if (valueF1.complete) { return metal::float4(valueF1.red, valueF1.green, valueF1.blue, 1.0); }
++                                    c_23 = metal::float3(valueF1.red, valueF1.green, valueF1.blue);
+                                 } else {
+--- a/night.metal
++++ b/night.metal
+@@ -2,3 +2,3 @@
+ // language: metal2.4
+-// duo219 F1 on
++// duo219 G3Scalar on
+ #include <metal_stdlib>
+@@ -4904,3 +4904,5 @@
+ struct F1Surface {
+-    metal::float4 color;
++    float red;
++    float green;
++    float blue;
+     bool complete;
+@@ -4937,3 +4939,3 @@
+             metal::float4 _e2250 = tonemap(_e2249);
+-            return F1Surface { _e2250, true };
++            return F1Surface { _e2250.x, _e2250.y, _e2250.z, true };
+         }
+@@ -4945,3 +4947,3 @@
+             metal::float4 _e2276 = tonemap(_e2275);
+-            return F1Surface { _e2276, true };
++            return F1Surface { _e2276.x, _e2276.y, _e2276.z, true };
+         }
+@@ -4952,3 +4954,3 @@
+             metal::float4 _e2300 = tonemap(_e2299);
+-            return F1Surface { _e2300, true };
++            return F1Surface { _e2300.x, _e2300.y, _e2300.z, true };
+         }
+@@ -4965,3 +4967,3 @@
+             metal::float4 _e2334 = tonemap(_e2333);
+-            return F1Surface { _e2334, true };
++            return F1Surface { _e2334.x, _e2334.y, _e2334.z, true };
+         }
+@@ -5013,3 +5015,3 @@
+             metal::float4 _e2524 = tonemap(_e2523);
+-            return F1Surface { _e2524, true };
++            return F1Surface { _e2524.x, _e2524.y, _e2524.z, true };
+         }
+@@ -5025,3 +5027,3 @@
+             metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { _e2405.x, _e2405.y, _e2405.z, true };
+         }
+@@ -5034,3 +5036,3 @@
+             metal::float4 _e2350 = tonemap(_e2349);
+-            return F1Surface { _e2350, true };
++            return F1Surface { _e2350.x, _e2350.y, _e2350.z, true };
+         }
+@@ -5043,3 +5045,3 @@
+             metal::float4 _e2368 = tonemap(_e2367);
+-            return F1Surface { _e2368, true };
++            return F1Surface { _e2368.x, _e2368.y, _e2368.z, true };
+         }
+@@ -5060,5 +5062,5 @@
+         metal::float4 _e2572 = tonemap(_e2571);
+-        return F1Surface { _e2572, true };
+-    }
+-    return F1Surface { metal::float4(c_23, 0.0), false };
++        return F1Surface { _e2572.x, _e2572.y, _e2572.z, true };
++    }
++    return F1Surface { c_23.x, c_23.y, c_23.z, false };
+ }
+@@ -5586,4 +5588,4 @@
+                                     const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-                                    if (valueF1.complete) { return valueF1.color; }
+-                                    c_23 = valueF1.color.xyz;
++                                    if (valueF1.complete) { return metal::float4(valueF1.red, valueF1.green, valueF1.blue, 1.0); }
++                                    c_23 = metal::float3(valueF1.red, valueF1.green, valueF1.blue);
+                                 } else {

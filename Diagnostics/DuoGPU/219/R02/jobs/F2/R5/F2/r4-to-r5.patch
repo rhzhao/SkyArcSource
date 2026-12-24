@@ -1,0 +1,281 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 218 A1 -> F2 R4. No generated MSL is loaded at import time."""
++"""Build 218 A1 -> F2 R5. No generated MSL is loaded at import time."""
+ import tempfile
+ import json
+ from hashlib import sha256
+@@ -158,6 +158,89 @@
+         out = _replace(out, "window_sky("+key, "f2_window_sky("+key)
+     return out
+ 
++def _part35(a, part):
++    """Prove the only traversable 218 arm. Reject new guards or intervening writes."""
++    if type(part) is not float or part != 3.5:
++        raise ValueError("unproven part")
++    # The airport, normal and control tests are unconstrained. The conjunction
++    # needs base or part 1, neither possible for either fixed entry.
++    required = (
++        "bool base_5 = s_22.part < 0.5;",
++        "if ((base_5 && (dist_16 >= 5180.0)) && !(airport_2)) {",
++        "bool landing_1 = (((airport_2 && (base_5 || ((s_22.part == 1.0) && (_e99 > 0.9)))) && (_e108 < 0.5)) && (_e115 > 0.9)) && (_e122 < 12.0);",
++        "if ((((((base_5 || (s_22.part == 1.0)) || (s_22.part == 7.0)) || (s_22.part == 86.0)) || (s_22.part == 89.0)) || (s_22.part == 90.0)) || (s_22.part == 3.0)) {",
++        "if (((s_22.part == 7.0) || (s_22.part == 86.0)) || (s_22.part == 89.0)) {",
++        "if (landing_1) {\n            jet_1 = _e128;\n        }",
++        "if (landing_1) {\n        float _e3030 = gear_contact(s_22.p, g);\n        contact_1 = _e3030;\n    }",
++    )
++    if any(a.count(line)!=1 for line in required) or part < .5 or part in (1.,7.,86.,89.,90.,3.):
++        raise ValueError("unknown landing, detail or occlusion dependence")
++    # Follow the else side of each rejected arm and require an immediate
++    # nested guard. Nothing may execute between two guards.
++    guards = (("==",7.),("<",.5),(">=",90.),("==",88.),("==",87.),
++              ("==",86.),("==",85.),("==",3.5))
++    rows = _between(a,"    if (s_22.part == 7.0)", "    if (landing_1) {\n        float _e3030").splitlines(True)
++    for i,(op,k) in enumerate(guards):
++        pad = "    "*(i+1)
++        if rows[0]!=f"{pad}if (s_22.part {op} {k}) {{\n" or rows[-1]!=pad+"}\n":
++            raise ValueError("changed part tree")
++        sep=pad+"} else {\n"
++        if rows.count(sep)!=1:
++            raise ValueError("ambiguous part arm")
++        j=rows.index(sep)
++        chosen={"==":part==k, "<":part<k, ">=":part>=k}[op]
++        if chosen != (i==len(guards)-1):
++            raise ValueError("unexpected reachable arm")
++        rows=rows[1:j] if chosen else rows[j+1:-1]
++    # The reviewed bodies pin all skipped spans, including
++    # writes inside unreachable arms. No newly inserted assignment is allowed.
++    if sha256(a.encode()).hexdigest() not in (
++        "3d3a093901313dcc55c99d74038f40b51e7feaa8a823d15c6ea2896b7f9dcc9b",
++        "b3300a8f0614dba463daf955b247e7c93c931691a42acd7fbc404ac640f36ad4",  # M1 in-memory chain
++        "a15b4440b5ac93020562ec288137879cffded4c6edecc33a0b10490fdcf915d2",
++    ):
++        raise ValueError("unreviewed landscape body")
++    return "".join(rows)
++
++
++_UNUSED = ("    float foam_1 = {};\n",
++           "    metal::float3 froth_color = metal::float3(0.62, 0.75, 0.76);\n",
++           "    metal::float3 surface = {};\n", "    float exposed = 1.0;\n",
++           "    metal::float3 reflectedSky = metal::float3(0.0);\n")
++
++
++def _fog(src, mode):
++    # Two exits in the original part 3.5 arm. No new shader entry or query.
++    a = _between(src,"metal::float4 landscape(\n","\n}\n")+"\n}"
++    arm = _part35(a, 3.5)
++    pad = " " * 36
++    start = pad+"if (((material_1 == 32.0)"
++    before = arm[:arm.index(start)]
++    old = arm[len(before):]
++    block = "".join(row[len(pad):] for row in old.splitlines(True))
++    tower = block[:block.index("    metal::float3 _e2367 = fog(")]
++    other = _between(block,"if (((s_22.paint.w >= 38.0)", "if ((((material_1 >= 1.0)")
++    side = "if (((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) {\n"
++    water = ("if (s_22.paint.w == 31.0) {\n" + block[block.index("    metal::float3 _e2569 ="):])
++    # The equality uses the original unsnapped paint code. Both builds give
++    # water its own exit. A side and water can never be true simultaneously.
++    def finish(rgb):
++        return (f"    metal::float3 f2Haze = fog({rgb}, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);\n"
++                "    metal::float4 f2Mapped = tonemap(f2Haze);\n    return f2Mapped;\n}\n")
++    side += "    metal::float3 _e2569 = c_23;\n"
++    if mode=="split":
++        new = tower+"    metal::float3 f2Tower = _e2365;\n"+finish("f2Tower").removesuffix("}\n")
++        fallback = other+water+side+"    metal::float3 f2Side = _e2569;\n"+finish("f2Side")
++    else:
++        new = "metal::float3 f2Rgb = {};\nbool f2Ready = false;\n"+tower
++        new += "    f2Rgb = _e2365;\n    f2Ready = true;\n"
++        fallback = other+water+side+"    f2Rgb = _e2569;\n    f2Ready = true;\n}\n"
++    new += "} else {\n"+"".join("    "+row for row in fallback.splitlines(True))+"}\n"
++    if mode=="on":
++        new += "if (f2Ready) {\n"+finish("f2Rgb")
++    return _replace(src,old,"".join(pad+l for l in new.splitlines(True)))
++
++
+ def _entry(src, mode):
+     # Only the two entries with a literal, overriding assignment of 3.5.
+     a = _between(src,"metal::float4 landscape(\n","\n}\n")+"\n}"
+@@ -167,23 +250,22 @@
+     if mode=="split":
+         entry += "    return landscape(" + args + ");\n}"
+     else:
+-        # Use the hardware at_night expression verbatim, with this library's
+-        # frozen gain. Specialized libraries may run only on their locked preset.
++        for fid, arg, result in (("2","_e4","_e5"),("3","_e13","_e14")):
++            pair = f"    f_{fid}.part = 3.5;\n    Surface {arg} = f_{fid};\n"
++            pair += f"    metal::float4 {result} = landscape({arg},"
++            if src.count(pair)!=1:
++                raise ValueError("unproven facade part")
++        arm = _part35(a, 3.5)
+         entry += _between(a,"    metal::float3 n_27 =", "    metal::float4 _e70 =")
+-        gain = _line(a,"float _e2294 =").strip().split(" = ")[1].rstrip(";")
+-        entry = _replace(entry,_line(entry,"bool _e60 ="),f"""    float f2Gain = {gain};
+-    bool f2Sunset = sunset(g);
+-    bool _e60 = (f2Gain == 0.0) && !(f2Sunset);
+-""")
++        for unused in _UNUSED:
++            entry = _replace(entry,unused,"")
+         direct = _line(a,"bool _e90 =")
+         direct += _between(a,"    if (!(_e90)) {","        if (landing_1)")
+         direct += _between(a,"        float _e131 =","        if ((((((base_5").replace("(landing_1 ? 1.0 : _e128)","_e128")
+         direct += _between(a,"        float _e163 =", "        if (((s_22.part == 7.0)")
+         direct += _between(a,"        bool _e199 =","    c_23 = s_22.paint.xyz;")
+         direct += _between(a,"    float _e226 = fbm(", "    if (s_22.part == 7.0)")
+-        materials = _between(a,"                                    if (s_22.paint.w == 51.0)",
+-                             "                                } else {\n                                    float _e2577")
+-        materials = "".join(l[32:] for l in materials.splitlines(True))
++        materials = "".join(l[32:] for l in arm.splitlines(True))
+         at = materials.index("    float material_1 =")
+         unlit,lit = materials[:at],materials[at:]
+         if any(t in unlit for t in ("vis_3","light_5","dist_16","_e90")) or unlit.count("return ")!=4:
+@@ -198,14 +280,18 @@
+     return out
+ 
+ 
+-def _build(src, mode, variant):
++def _build(src, mode, variant, *, m1_chain=False):
+     if mode=="off":
+         return src
+-    builders={"probe":_probe,"strict":_strict,"power":_power,"entry":_entry}
++    builders={"probe":_probe,"strict":_strict,"power":_power,"entry":_entry,"fog":_fog}
+     if mode not in ("split","on") or variant not in builders:
+         raise ValueError("unknown F2 build")
+     if sha256(src.encode()).hexdigest() not in _SHA:
+         raise ValueError("F2 requires unmodified A1 input")
++    # ID 5 is an independently generated A1 fallback. No experimental
++    # entry or fog code in this library, including in split controls.
++    if not m1_chain and variant in ("entry","fog") and sha256(src.encode()).hexdigest()==_SHA[4]:
++        return src
+     return builders[variant](src,mode)
+ 
+ 
+@@ -232,7 +318,7 @@
+     return p
+ 
+ 
+-PIN = "78869a6afba14fc3d05cfdb5325a65229938333b589fa8e0cac342a8375d1467"
++PIN = "f85a2a8714c9ba12ea594da86112a999f4fdc9e809f95da9265374242f41c252"
+ 
+ 
+ def reference(variant, mode):
+--- a/group_gate.py
++++ b/group_gate.py
+@@ -92,7 +92,7 @@
+     states = STATE.get(platform, ()) if type(platform) is str else ()
+     if not states or observed.get("platform") != platform:
+         failures.append("platform")
+-    if (variant not in ("probe", "strict", "power", "entry") or mode not in ("on", "split")
++    if (variant not in ("probe", "strict", "power", "entry", "fog") or mode not in ("on", "split")
+             or observed.get("variant") != variant or observed.get("mode") != mode):
+         failures.append("build")
+     else:
+@@ -113,6 +113,10 @@
+     except (ValueError,TypeError,KeyError):
+         required_id=None
+         failures.append("plan")
++    # Source receipts alone cannot establish that this frame ran to completion.
++    if not same(dict(completed=True, foreground=True, cancelled=False, gpu_error=False),
++                observed.get("execution")):
++        failures.append("execution")
+     if not same(FROZEN,observed.get("fixed_sha256")):
+         failures.append("raster_post")
+     if (type(scene_epoch) is not int or scene_epoch<=0
+--- a/groups.json
++++ b/groups.json
+@@ -1,18 +1,34 @@
+ {
+   "entry": {
+     "on": {
+-      "clear_dusk.metal": "08e354523528f8ae7083241e7d0b5d9352d49a1f150dc73de2b8ec933e9e8a62",
+-      "daylight.metal": "98a4085fa2d12f9dc64e0fb366a77751f85eb1b6b3a639594e2fc52f83c8240c",
+-      "hardware.metal": "3e3a1802e0c7a333748d135b6a70e2704f78ef68a43c3e1d65324102b778ef6b",
+-      "night.metal": "8ed5c3c61c25491c96f526613bb7088c11cfac73a5b840dd38bc400bd0e2900f",
+-      "nocturnal.metal": "c7cb05ae708c8df9ba2cec2836f710b7adcf6e69e67e6e35d08f0dd4800cad99"
++      "clear_dusk.metal": "a4c039b7f9a91c648ae5227b42281cb9581f28b03f1d505205021e11e85dd379",
++      "daylight.metal": "dc7cb22a4bd5676af453d068feecd60950d5b19ac6763171c30ad4b54e865299",
++      "hardware.metal": "7f36653d0fb6a971205feab3da3e548a5000fc488b3598352cd3a6b1a50dd63d",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "e43eee900599ea7d2b6dd8bb6820f6dac47d2b1290a3ad9ffb9427a94d775320"
+     },
+     "split": {
+       "clear_dusk.metal": "dbc23850de4ad055557cfbed689a5d5ca679ad5a2ed41e42b37734b5dbef43ba",
+       "daylight.metal": "15d0e931472c7477aced44474c6661d398203ea6d084f3a383e6922aecf6c1e4",
+       "hardware.metal": "5ad151c3c3aa4355156ca7768a2690a8d99a210e50d024a7a53f99a59aef8aee",
+-      "night.metal": "c3fd41cb779d01d6ba510b08085f643117019302d0fd6cf4c1647dcd515178ac",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+       "nocturnal.metal": "bb11be7d2777e6f252853f121f155d3367f62e0410929acf7d080feea3ebf882"
++    }
++  },
++  "fog": {
++    "on": {
++      "clear_dusk.metal": "7c5f49d15764be071be50c3b29d1fb4650cb07cc951febc73c4869a42bfc11e8",
++      "daylight.metal": "a0451936cef566335bd7a9bf5ca01112cffeabf3ae9dd10ace90752a86e39148",
++      "hardware.metal": "b28c2055734e533fc4dd38a4d783139803d2743db036fcbad310750585bb2a51",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "cbc20861d5a7d6ad2b623fbb726c0457852b6094a77c44ffeff3490ba8656cc3"
++    },
++    "split": {
++      "clear_dusk.metal": "507c7ea18faa650a10af8c330a5a42fad39f1be647e7beb1ac6f9c86823ffe0e",
++      "daylight.metal": "8ebafd9211fded8cd75eb8d12477e2fac3a5ebd27651a8ac6918ec0d1d895c81",
++      "hardware.metal": "a179baba6549255db36153ca5dee3756997c08bda8df5ef9bbb193a83bdf5048",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "1d7f64b3f9e2383b55465e82953f28fd3ed288b27d64a966b6792f936beacea2"
+     }
+   },
+   "power": {
+--- /dev/null
++++ b/fog_patch.py
+@@ -0,0 +1,18 @@
++"""Independent F2 fog build. Imports the adjacent generator only when invoked."""
++import importlib.util
++from pathlib import Path
++
++
++def _core():
++    spec = importlib.util.spec_from_file_location("f2_generator", Path(__file__).with_name("patch.py"))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def transform(src, mode="on"):
++    return _core()._build(src, mode, "fog")
++
++
++def apply(root: Path, mode="on", slot="F2", *, baseline_dir=None):
++    return _core()._install(root, mode, slot, transform, baseline_dir, "fog")
+--- /dev/null
++++ b/m1_fog.py
+@@ -0,0 +1,14 @@
++"""M1 apply219 --night-a1 input only. Never install this intermediate chain."""
++import importlib.util
++from pathlib import Path
++
++
++def _core():
++    spec = importlib.util.spec_from_file_location("f2_generator", Path(__file__).with_name("patch.py"))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def transform(src, mode="on"):
++    return _core()._build(src, mode, "fog", m1_chain=True)
+--- /dev/null
++++ b/m1_entry.py
+@@ -0,0 +1,14 @@
++"""M1 apply219 --night-a1 input only. Never install this intermediate chain."""
++import importlib.util
++from pathlib import Path
++
++
++def _core():
++    spec = importlib.util.spec_from_file_location("f2_generator", Path(__file__).with_name("patch.py"))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def transform(src, mode="on"):
++    return _core()._build(src, mode, "entry", m1_chain=True)

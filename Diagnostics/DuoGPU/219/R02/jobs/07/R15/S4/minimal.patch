@@ -1,0 +1,218 @@
+--- a/period07.metal
++++ b/period07.metal
+@@ -1,3 +1,3 @@
+-// R14. The shared reader already consumed SUPER. Both period branches
++// R15. The shared reader already consumed SUPER. Both period branches
+ // enter with a checked projection and the same raw record contract.
+ // Upper and explicit Empty have no covering witness. Read the upper
+@@ -25,4 +25,7 @@
+     }
+     if (lit || s4_row_empty07(rows, q.k)) return 1;
++    // Upper caps every admissible fine hi. Losing a floor consumer does
++    // not settle visibility: AUX and POOL still use the original bounds.
++    if (q.nearBase != 0u && as_type<float>(h) <= q.z + 966.15f) q.nearBase = 0u;
+     q.complete = true;
+     q.coarseHiBits = h;
+@@ -31,4 +34,15 @@
+ }
+ 
++// Cover caps the independent floor at lo. Below the far boundary it
++// cannot pass the stricter floor cut, but a cell can still prove a hit.
++// At or beyond the boundary only a potential floor needs the page.
++inline bool s4_defer_cover07(float lo, thread S4Work07& q) {
++    if (lo < q.z + 965.85f) {
++        q.nearBase = 0u;
++        return false;
++    }
++    return q.nearBase == 0u || lo <= q.z + 966.15f;
++}
++
+ // Only complete Cover reaches these two readers. The caller consumes
+ // e[2] once before accepting a verdict or continuing to a page.
+@@ -41,6 +55,9 @@
+     const uint l = e[1];
+     if (!s4_depth07(l) || s4_zero_pair07(h, l)) return -1;
+-    const int verdict = s4_pair07(hi, as_type<float>(l), q.z, true);
++    const float lo = as_type<float>(l);
++    const int verdict = s4_pair07(hi, lo, q.z, true);
+     if (verdict != 0 || q.code == 0u) return verdict;
++    if (s4_defer_cover07(lo, q)) return 0;
++    if (lo >= q.z + 0.49f && hi <= q.z + 0.67f) return 0;
+     q.coarseHiBits = h;
+     q.coarseLoBits = l;
+@@ -55,15 +72,14 @@
+     // the far edge every fine upper is >= lo. No bright/near proof can
+     // exist. Keep the page when S5 could still use an independent floor.
+-    if (lo >= q.z + 965.85f &&
+-        (q.code == 0u || q.nearBase == 0u || lo <= q.z + 966.15f)) return 0;
++    if (s4_defer_cover07(lo, q)) return 0;
+     if (q.code == 0u && lo >= q.z + 0.49f && lo <= q.z + 0.67f) return 0;
+-    const bool nearRange = lo > q.z + 0.67f && lo < q.z + 965.85f;
+     const uint h = e[0];
+     if (!s4_depth07(h) || s4_zero_pair07(h, l)) return -1;
+     const float hi = as_type<float>(h);
+     if (lo > hi) return -1;
+-    if (nearRange && hi < q.z + 965.85f) return 2;
++    if (lo > q.z + 0.67f && hi < q.z + 965.85f) return 2;
+     if (hi < q.z + 0.49f) return 1;
+     if (q.code == 0u) return 0;
++    if (lo >= q.z + 0.49f && hi <= q.z + 0.67f) return 0;
+     q.coarseHiBits = h;
+     q.coarseLoBits = l;
+@@ -90,16 +106,6 @@
+     if (verdict != 4) return verdict;
+ 
+-    // Only an ordered, finite Cover with a tagged page reaches here.
+-    // Every valid cell has lo <= cell.lo <= cell.hi <= coarse.hi.
+-    // A span wholly in the near bias gap cannot prove either verdict.
+-    // Return unresolved, never a visibility or a floor certificate.
+-    const float lo = as_type<float>(q.coarseLoBits);
+-    if (lo >= q.z + 0.49f && as_type<float>(q.coarseHiBits) <= q.z + 0.67f) return 0;
+-
+-    // For Cover, shared export caps allMin at coarse.lo (not cell.hi).
+-    // An empty admissible interval needs neither an address nor a load.
+-    // Dusk already defers on the far side before fetching the upper.
+-    if (q.nearBase != 0u && lo <= q.z + 966.15f) q.nearBase = 0u;
+-    if (day && q.nearBase == 0u && lo >= q.z + 965.85f) return 0;
++    // Both readers reject the closed bias gap before storing a span.
++    // Every positive verdict and continuation required the page word.
+     q.complete = true;
+     // For a full Cover the dusk AUX mask is all ones and its min/max
+--- a/order07.metal
++++ b/order07.metal
+@@ -132,24 +132,41 @@
+ }
+ 
+-// 5 here means that both fine words were valid but undecided. The
+-// caller may use hi for a floor candidate. Never issue a one-word hit.
++// An Upper can only export the checked fine hi. Cover eligibility is
++// already known from the coarse lo. No DIR or POOL reads in this gate.
++inline bool s4_keep_cell07(bool keep, bool trimUpper, uint bottom, float top, float z) {
++    return keep && (!trimUpper || bottom != 0xff800000u || top > z + 966.15f);
++}
++
++// Only a checked, undecided pair with a consumer writes the output.
++inline int s4_finish_cell07(float top, uint l, float z, bool day, bool keep,
++                            thread float& hi) {
++    if (l == as_type<uint>(-100000.0f)) {
++        if (top < z + 0.49f) return 1;
++    } else {
++        const int verdict = s4_pair07(top, as_type<float>(l), z, day);
++        if (verdict != 0) return verdict;
++    }
++    if (!keep) return 0;
++    hi = top;
++    return 5;
++}
++
+ inline int s4_day_cell07(device const uint* cell, metal::uint2 span, float z, bool lower,
+-                         bool keep, thread float& hi) {
++                         bool keep, bool trimUpper, thread float& hi) {
+     const uint h = cell[0];
+     const uint emptyBits = as_type<uint>(-100000.0f);
+     if (h == emptyBits) return span.y == 0xff800000u && cell[1] == emptyBits ? 1 : 0;
+     if (!s4_hi_fits07(span.x, h)) return 0;
+-    hi = as_type<float>(h);
+-    if (!keep && (lower ? s4_excludes07(hi, z) : hi >= z + 0.49f)) return 0;
++    const float top = as_type<float>(h);
++    keep = s4_keep_cell07(keep, trimUpper, span.y, top, z);
++    if (!keep && (lower ? s4_excludes07(top, z) : top >= z + 0.49f)) return 0;
+     const uint l = cell[1];
+     if (!s4_lo_fits07(span.y, l) || s4_zero_pair07(h, l)) return 0;
+-    if (l == emptyBits) return hi < z + 0.49f ? 1 : 5;
+-    if (!lower) return 0;
+-    const int verdict = s4_pair07(hi, as_type<float>(l), z, true);
+-    return verdict == 0 ? 5 : verdict;
++    if (l != emptyBits && !lower) return 0;
++    return s4_finish_cell07(top, l, z, true, keep, hi);
+ }
+ 
+ inline int s4_dusk_cell07(device const uint* cell, metal::uint2 span, float z, bool lower,
+-                          bool keep, thread float& hi) {
++                          bool keep, bool trimUpper, thread float& hi) {
+     const uint l = cell[1];
+     const uint emptyBits = as_type<uint>(-100000.0f);
+@@ -162,8 +179,7 @@
+     if (h == emptyBits) return l == emptyBits ? 1 : 0;
+     if (!s4_hi_fits07(span.x, h) || s4_zero_pair07(h, l)) return 0;
+-    hi = as_type<float>(h);
+-    if (l == emptyBits) return hi < z + 0.49f ? 1 : 5;
+-    const int verdict = s4_pair07(hi, as_type<float>(l), z, false);
+-    return verdict == 0 ? 5 : verdict;
++    const float top = as_type<float>(h);
++    keep = s4_keep_cell07(keep, trimUpper, span.y, top, z);
++    return s4_finish_cell07(top, l, z, false, keep, hi);
+ }
+ 
+@@ -213,6 +229,6 @@
+         int result;
+         const metal::uint2 span = s4_span07(q);
+-        if (day) result = s4_day_cell07(pool + addr, span, q.z, q.lower, keep, hi);
+-        else result = s4_dusk_cell07(pool + addr, span, q.z, q.lower, keep, hi);
++        if (day) result = s4_day_cell07(pool + addr, span, q.z, q.lower, keep, false, hi);
++        else result = s4_dusk_cell07(pool + addr, span, q.z, q.lower, keep, false, hi);
+         if (result != 5) return result;
+     }
+--- a/shared07.metal
++++ b/shared07.metal
+@@ -12,6 +12,8 @@
+                             thread float& hi, bool day) {
+     const bool keep = f.nearWord != 0u;
+-    if (day) return s4_day_cell07(pool + addr, f.span, f.z, f.lower, keep, hi);
+-    return s4_dusk_cell07(pool + addr, f.span, f.z, f.lower, keep, hi);
++    if (day) return s4_day_cell07(pool + addr, f.span, f.z, f.lower, keep,
++                                  false /* S4_DAY_UPPER */, hi);
++    return s4_dusk_cell07(pool + addr, f.span, f.z, f.lower, keep,
++                          false /* S4_DUSK_UPPER */, hi);
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R14 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R15 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -8,7 +8,7 @@
+     "lookup07.metal": "c95592689c35ab13ffb41281a6430282f65949aa61641b70fd456defbea86c60",
+     "tiered07.metal": "3ac1eac7a1a5c8510ced8c90376719130224e41be22c60cc947c0912f1df9bf9",
+-    "order07.metal": "92de1caaa1e4c6e31e91a707049c0c55454287ba8227a74384b4fc537dfec7d1",
+-    "shared07.metal": "3655d45e8dcf8505232db5c7d644453dc571c87d79257ba6ec3f6b03715b6188",
+-    "period07.metal": "641ab410e18ec838a3518ccbef3cbc05e60d9b738c7c83b047ecf7bb55880dee",
++    "order07.metal": "7d23a99ca3bcc05971177f183054beee4d61ef01106a313148661fc0ba569a22",
++    "shared07.metal": "4a63d088f0126c9cffd6afd61b9028c31bba13ff24557e05e9b24de95c31cf18",
++    "period07.metal": "06f56d61fe33894348a03d993ef3c2799988cea01ad67728ed79d3a396d6b208",
+     "rows07.metal": "9793617b43ce604abaff99c8d62868e4a31504191919c1eeeec9b5ed59bf37ad",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+@@ -111,7 +111,13 @@
+ 
+ def _periods(reader, day_empty, dusk_range):
+-    """Replace only the selected coarse read, after projection and before AUX."""
++    """Select matching coarse and fine gates for each enabled period."""
+     if not (day_empty or dusk_range):
+         return reader
++    # Specialize the two existing call sites. No new runtime selector,
++    # second cell read, or change to the unselected period's floor gate.
++    if day_empty:
++        reader = _one(reader, "false /* S4_DAY_UPPER */", "true")
++    if dusk_range:
++        reader = _one(reader, "false /* S4_DUSK_UPPER */", "true")
+     begin = "        // S4_PERIOD_BEGIN"
+     end = "        // S4_PERIOD_END"
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R14 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R15 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "08705c7a76beec66cb8f6b964dcc52644708ee90643b1d67caf652a62da8ed40":
++    if sha256(data).hexdigest() != "14047b081735c9e572f8ae0dfa166b82773a3ab92fcfefbb55e589a992587e50":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r14_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r15_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

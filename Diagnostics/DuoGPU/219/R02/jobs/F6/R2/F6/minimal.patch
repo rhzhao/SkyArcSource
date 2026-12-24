@@ -1,0 +1,521 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,120 +1,234 @@
+-"""Build 218 A1 F6. Pure per-library splice, no file writes or driver state."""
++"""F6 R2. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
++import json
+ from pathlib import Path
+ import re
+ 
+-# Source hashes, not path names. Both nighttime libraries specialize the
+-# predicate, but only one removes its Globals parameter.
+-_SOURCES = {
+-    '20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9': 'generic',
+-    '390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d': 'daylight',
+-    'ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877': 'clear_dusk',
+-    '89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896': 'nocturnal',
+-    '231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6': 'night',
+-}
+ ENTRIES = ('air_fs', 'skin_fs', 'canopy_fs', 'rotor_fs', 'deck_fs', 'glass_fs', 'windscreen_fs')
++LIBS = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
++FIXED = ('graphics/shaders/air.wgsl', 'graphics/shaders/deck.wgsl',
++         'graphics/external_aircraft.rs', 'graphics/native_shaders.rs',
++         'graphics/src/apple/frame.rs', 'graphics/src/apple/trace.rs')
++FROZEN = ('37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
++          '799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9')
++_SPECIAL = (('g.sun.w', '0.24f'), ('g.climate.x', '0.0f'), ('g.atmosphere.x', '0.0f'))
++_TRIVIA = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
++
++
++def _require(ok, msg):
++    if not ok:
++        raise ValueError('F6 ' + msg)
++
++
++def _mask(src):
++    return _TRIVIA.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), src)
++
++
++def _one(pattern, code, label):
++    hits = list(re.finditer(pattern, code, re.M))
++    _require(len(hits) == 1, f'{label} count {len(hits)}')
++    return hits[0]
++
++
++def _end(code, opening):
++    depth = 0
++    for token in re.finditer(r'[{}]', code[opening:]):
++        depth += 1 if token[0] == '{' else -1
++        if depth == 0:
++            return opening + token.end()
++    raise ValueError('F6 unclosed block')
++
++
++def block(src, name, masked=None, struct=False):
++    """Find one top-level Naga declaration and balance braces outside comments."""
++    code = _mask(src) if masked is None else masked
++    typ = r'struct ' if struct else r'(?:fragment |inline |vertex )?[\w:]+[ \t]+'
++    suffix = r'\s*\{' if struct else r'\s*\([^;{}]*\)\s*\{'
++    match = _one('^' + typ + re.escape(name) + suffix, code, name)
++    return src[match.start():_end(code, match.end()-1)]
++
++
++def aircraft(src):
++    masked = _mask(src)
++    data = {n: block(src, n, masked) for n in ENTRIES + ('brdf', 'at_night', 'no_direct_sun', 'air_vs', 'articulate')}
++    for n in ('Surface','air_vsInput','air_vsOutput') + tuple(e + t for e in ENTRIES for t in ('Input', 'Output')):
++        data[n] = block(src, n, masked, True)
++    return data
++
++
++def variant_of(data):
++    night = data['at_night']
++    air = data['air_fs']
++    if re.search(r'at_night\(\s*\)', night):
++        return 'night'
++    if 'return true;' in night:
++        return 'nocturnal'
++    if 'return false;' in night:
++        clear = ('float _e148 = 0.24f;' in air, 'float _e96 = 0.0f;' in air)
++        _require(clear[0] == clear[1], 'inconsistent dusk constants')
++        return 'clear_dusk' if clear[0] else 'daylight'
++    return 'hardware'
++
++
++def validate(src):
++    _require('#include <metal_raytracing>' in src, 'hardware library required')
++    _require('f6_air_fs(' not in src and '// duo219 F6 ' not in src, 'already applied')
++    data = aircraft(src)
++    variant = variant_of(data)
++    manifest = json.loads(Path(__file__).with_name('anchors.json').read_text())
++    expected = {**manifest['common'], **manifest[variant]}
++    for name, code in data.items():
++        _require(sha256(code.encode()).hexdigest() == expected[name], 'anchor drift: ' + name)
++    _require(len(re.findall(r'\bbrdf\s*\(', _mask(src))) == 3, 'unexpected BRDF consumer')
++    return data, variant
+ 
+ 
+ def _source(name):
+     return Path(__file__).with_name(name + '.msl').read_text(encoding='utf-8').rstrip()
+ 
+ 
+-def _entry(src, name, variant, mode):
+-    head = f'fragment {name}Output {name}(\n'
+-    if src.count(head) != 1:
+-        raise ValueError(f'F6 entry drift: {name}')
+-    start = src.index(head)
+-    end = src.index('\n}', start) + 2
+-    original = src[start:end]
++def parameters(signature):
++    # End each parameter at its attribute. Commas inside texture2d<...>
++    # do not delimit function arguments.
++    tail = signature.split('(', 1)[1].strip()
++    parsed = []
++    while tail:
++        m = re.match(r'([^\[\]]+?)\s+([A-Za-z_]\w*)\s*\[\[(stage_in|position|(?:texture|buffer|sampler)\(\d+\))\]\]\s*(,|$)', tail)
++        _require(m, 'unrecognised stage parameter')
++        parsed.append((m[1].strip(), m[2], m[3]))
++        tail = tail[m.end():].lstrip()
++        _require(bool(tail) == bool(m[4]), 'bad parameter separator')
++    attrs = [a for _, _, a in parsed]
++    _require(len(attrs) == len(set(attrs)) and {'stage_in', 'position'} <= set(attrs),
++             'missing or duplicate stage attribute')
++    return parsed
++
++
++def _entry(original, name, variant, mode):
+     signature, lines = original.split(') {\n', 1)
+     init, body = lines[:-2].split('\n', 1)
+     surface = re.fullmatch(r'    const Surface (s_\d+) = \{ .+ \};', init)
+-    if not surface:
+-        raise ValueError(f'F6 varying drift: {name}')
++    _require(surface, 'surface drift: ' + name)
+     arg = surface[1]
+-    # Pass the original interpolated Surface by value. Resources and address
+-    # spaces come directly from this entry, omitting only stage attributes.
+-    params = ['const Surface ' + arg]
++    params = ['const Surface ' + (arg if mode == 'split' else 's')]
+     args = [arg]
+-    for line in signature.splitlines()[3:]:
+-        decl, mark, _ = line.removeprefix(', ').partition(' [[')
+-        if not mark:
+-            raise ValueError(f'F6 binding drift: {name}')
+-        params.append(decl)
+-        args.append(decl.split()[-1])
+-    if mode == 'on':
+-        code = _source('air_fs' if name == 'skin_fs' else name)
+-        if name == 'air_fs':
+-            cut = _source('discard')
+-        else:
+-            cut = ''
+-        body = code.replace('@DISCARD@', cut).replace('@OUT@', name + 'Output')
+-        body = re.sub(r'\bs\b', arg, body)
++    for typ, param, attr in parameters(signature):
++        if attr in ('stage_in', 'position'):
++            _require(re.search(r'\b' + param + r'\b', init), 'unused varying: ' + param)
++            continue
++        params.append(typ + ' ' + param)
++        args.append(param)
++    if mode == 'split':
++        # Leave all computations and return expressions unchanged.
++        count = len(re.findall(r'\breturn\b', _mask(body)))
++        body, found = re.subn(r'\breturn ' + name + r'Output \{ ([^;{}]+) \};', r'return \1;', body)
++        _require(count == found and count > 0, 'split return drift: ' + name)
++    else:
++        body = _source('air_fs' if name == 'skin_fs' else name)
++        if name in ('skin_fs', 'air_fs'):
++            _require(body.count('@DISCARD@') == 1, 'cutout template drift')
++            body = body.replace('@DISCARD@', _source('discard') if name == 'air_fs' else '')
+         if variant == 'clear_dusk':
+-            body = body.replace('g.sun.w', '0.24f').replace('g.climate.x', '0.0f')
++            for old, new in _SPECIAL:
++                body = body.replace(old, new)
+         if variant == 'night':
+             body = body.replace('at_night(g)', 'at_night()')
+-        if '@' in body:
+-            raise ValueError(f'F6 unresolved template: {name}')
+-    params_text = ',\n    '.join(params)
+-    helper = (f'inline {name}Output f6_{name}(\n    {params_text}\n) {{\n'
+-              f'{body}\n}}\n\n')
+-    entry = signature + ') {\n' + init + '\n    return f6_' + name + '(' + ', '.join(args) + ');\n}'
+-    return src[:start] + helper + entry + src[end:]
++    _require(not re.search(r'@|\b\w+_fsOutput\b|\[\[|\.local\s*\.', _mask(body)),
++             'helper type or packed access: ' + name)
++    _require(body.count('metal::discard_fragment(') == {'air_fs': 2, 'canopy_fs': 1}.get(name, 0),
++             'unexpected discard count: ' + name)
++    declaration = ',\n    '.join(params)
++    helper = f'inline metal::float4 f6_{name}(\n    {declaration}\n) {{\n{body}\n}}'
++    call = f'f6_{name}(' + ', '.join(args) + ')'
++    entry = signature + ') {\n' + init + f'\n    return {name}Output {{ {call} }};\n}}'
++    return helper + '\n\n' + entry
+ 
+ 
+ def transform(src: str, mode='on') -> str:
+     if mode == 'off':
+         return src
+-    if mode not in ('split', 'on'):
+-        raise ValueError('F6 expects off, split or on')
+-    if 'f6_air_fs(' in src:
+-        raise ValueError('F6 already applied')
+-    digest = sha256(src.encode('utf-8')).hexdigest()
+-    if digest in ('37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
+-                  '799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9'):
++    _require(mode in ('split', 'on'), 'expects off, split or on')
++    if sha256(src.encode()).hexdigest() in FROZEN:
+         return src
+-    variant = _SOURCES.get(digest)
+-    if variant is None:
+-        raise ValueError('F6 requires an intact Build 218 A1 hardware library')
++    data, variant = validate(src)
+     if mode == 'on':
+-        if src.count('brdf(') != 3:
+-            raise ValueError('F6 unexpected BRDF consumer')
+-        start = src.index('metal::float3 brdf(\n')
+-        end = src.index('\n}', start) + 2
+-        src = src[:start] + _source('brdf') + src[end:]
++        _require(src.count(data['brdf']) == 1, 'ambiguous BRDF')
++        src = src.replace(data['brdf'], _source('brdf'), 1)
+     for name in ENTRIES:
+-        src = _entry(src, name, variant, mode)
++        original = data[name]
++        _require(src.count(original) == 1, 'ambiguous block: ' + name)
++        src = src.replace(original, _entry(original, name, variant, mode), 1)
+     anchor = '// language: metal2.4\n'
+-    if src.count(anchor) != 1:
+-        raise ValueError('F6 language marker drift')
+-    return src.replace(anchor, anchor + '// duo219 F6 ' + mode + '\n')
++    _require(src.count(anchor) == 1, 'language marker drift')
++    # Keep the single M1 unit marker when another, disjoint module owns it.
++    marker = '// F6 R2 ' if '// duo219 ' in src else '// duo219 F6 '
++    return src.replace(anchor, anchor + marker + mode + '\n')
++
++
++def _compact(rust):
++    return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*.*?\*/', '', rust, flags=re.S))
++
++
++def dispatch(scene, pipeline, reference):
++    """Check every dispatch copy, including the V1 split encoder."""
++    src, pipes, ref = map(_compact, (scene, pipeline, reference))
++    start = 'letaircraft=!map&&!(quad&&v.camera==0)'
++    draw = ref[ref.index(start):ref.index('letdetail=ifv.preview', ref.index(start))]
++    copies = src.count('plane.mid.draw(')
++    _require(copies > 0 and all(src.count(p) == copies for p in
++             (start, draw, '&pipes.skin', 'letshock_visible=', 'plane.outfit.draw(')),
++             'cabin/ordinary/shock dispatch drift')
++    for start, stop in [('fnbind_rays(', '#[allow(clippy::too_many_arguments)]fntraffic('),
++                        ('letquad=session.is_some_and(Session::is_quad);', 'self.effects.prepare('),
++                        ('letproxy=ifquad{', 'letmist=if'),
++                        ('ifaircraft&&!cabin{', 'self.effects.eddies(')]:
++        first = ref.index(start)
++        expected = ref[first:ref.index(stop, first)]
++        _require(src.count(expected) == 1, 'scene dispatch drift: ' + start)
++    for token in ('letrev=u.mirror();', 'self.bind(e,&rev,t);',
++                  'if!map&&(hardware.is_none()||night)&&sides.iter().all(|p|p.w>=-15.){e.set_render_pipeline_state(&pipes.air);proxy.draw(e,0..end);}',
++                  'triangle(e,&pipes.windscreen,6*56*20);triangle(e,&pipes.glass,6);',
++                  'world::skin_finish(v.paint[3])<9.75'):
++        _require(src.count(token) == 1, 'mirror, overlay or skin drift: ' + token)
++    pairs = {'air': 'air', 'skin': 'air', 'canopy': 'air', 'rotor': 'air',
++             'deck': 'deck', 'glass': 'glass', 'windscreen': 'windscreen'}
++    for fs, vs in pairs.items():
++        style = 'pipe' if fs in ('air', 'skin', 'deck') else 'alpha'
++        binding = f'{fs}:{style}("{vs}_vs","{fs}_fs")?'
++        _require(pipes.count(binding) == 1, 'pipeline drift: ' + fs)
++        for rhs in re.findall(r'raw\.' + fs + r'=([^;]+);', pipes):
++            _require(rhs == f'make219(d,&shader,"{vs}_vs","{fs}_fs",false,true)?'
++                     and style == 'pipe', 'alternate pipeline: ' + fs)
++    _require('ifmatches!(fs,"plume_fs"|"glass_fs"|"windscreen_fs"){One}else{SourceAlpha}' in pipes,
++             'premultiplied overlay drift')
++    region = pipes.partition('fnnight_town(')[2].partition('fncompile(')[0]
++    _require(region.count('make(d,&shader,"settlement_vs","land_fs",false)') == 1
++             and not any(f'"{n}"' in region for n in ENTRIES), 'night_town drift')
++    return copies
+ 
+ 
+ def apply(root: Path):
+-    """Read-only assembly for the integrator. F6 has no reserved arm."""
+-    batch = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+-    work = (batch / 'work').resolve(strict=True)
++    """No I/O beyond reads. Assemble from this work clone's frozen sibling."""
+     root = Path(root).resolve(strict=True)
+-    if work not in root.parents:
+-        raise ValueError('F6 requires a clone below R02/work')
+-    baseline = batch / 'baseline'
+-    frozen = (baseline / '218.sha256').read_bytes()
+-    if sha256(frozen).hexdigest() != '82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6':
+-        raise ValueError('F6 source manifest drift')
+-    fingerprints = {name: digest for digest, name in
+-                    (line.split('  ', 1) for line in frozen.decode().splitlines())}
+-    for name in ('graphics/shaders/air.wgsl', 'graphics/shaders/deck.wgsl',
+-                 'graphics/external_aircraft.rs', 'graphics/native_shaders.rs',
+-                 'graphics/src/apple/frame.rs', 'graphics/src/apple/trace.rs'):
+-        if sha256((root / name).read_bytes()).hexdigest() != fingerprints[name]:
+-            raise ValueError('F6 clone drift: ' + name)
+-    out = {'split': {}, 'on': {}}
+-    for key, variant in _SOURCES.items():
+-        name = ('hardware' if variant == 'generic' else variant) + '.metal'
+-        data = (baseline / 'A1' / name).read_bytes()
+-        if sha256(data).hexdigest() != key:
+-            raise ValueError('F6 library drift: ' + name)
+-        for mode in out:
+-            out[mode][name] = transform(data.decode(), mode)
+-    return out
++    work = next((p for p in root.parents if p.name == 'work' and (p.parent/'baseline').is_dir()), None)
++    _require(work is not None, 'expected clone below work/')
++    base = work.parent / 'baseline'
++    hashes = {}
++    for file, digest in [('218', '82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6'),
++                         ('A1', '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513')]:
++        raw = (base / (file+'.sha256')).read_bytes()
++        _require(sha256(raw).hexdigest() == digest, 'frozen manifest drift')
++        hashes[file] = {n:h for h,n in (line.split('  ', 1) for line in raw.decode().splitlines())}
++
++    def checked(directory, name, group='218'):
++        data = (directory / name).read_bytes()
++        _require(sha256(data).hexdigest() == hashes[group][name], 'input drift: ' + name)
++        return data
++
++    for name in FIXED:
++        checked(root, name)
++    scene = 'graphics/src/apple/scene.rs'
++    pipeline = 'graphics/src/apple/pipeline.rs'
++    dispatch((root/scene).read_text(), (root/pipeline).read_text(), checked(base/'src218', scene).decode())
++    sources = {f: checked(base/'A1', f, 'A1').decode() for f in (n+'.metal' for n in LIBS)}
++    return {m: {n: transform(t,m) for n,t in sources.items()} for m in ('split', 'on')}
+--- /dev/null
++++ b/anchors.json
+@@ -0,0 +1,79 @@
++{
++  "common": {
++    "brdf": "0ed89e740dcdc56199fa5a6643f959308df69f216b87fa8b759af17e09ed7e6f",
++    "Surface": "bf49f059502f35e851cd1b45be7ef5f07659139788454a4b28c70646e082b40e",
++    "air_fsInput": "83e09116477d3d572b37d004fafdd16248318d8018b32f85653d539cf42b5c24",
++    "air_fsOutput": "317e1c1d025b945a9deafb5b4c97ba640775d0c91a6daa7f3d096b8efc28c1aa",
++    "skin_fsInput": "b6750fe653415b7738630b46c2346a05c34ffe55138f3fd3a444c5c138e82ca9",
++    "skin_fsOutput": "97c6d3e16ca70526f6f59c35d250bcd0edeee275072188c04534007d0ca6e461",
++    "canopy_fsInput": "449518c905440e1d1dfe4eed79f08a028be6f02315d5ebda5bdd84f75f738964",
++    "canopy_fsOutput": "7fcd294043c72a6d1eb4dcbec52f0e7356a61678a481de67d94ff44902a82088",
++    "rotor_fsInput": "fdcd8fecf899fdf39180144c6339a9f8fb0213ce81af7c432366820b4b2bc580",
++    "rotor_fsOutput": "4b714cdf72421a22679b0e52f65ffd1383603447231e57f965c270757be3ffd8",
++    "deck_fsInput": "7927c8aead9ce3af884d90022e742ec474c1a1e23bf8acd402b17ebb3fd24027",
++    "deck_fsOutput": "3985187ef9cac06503270afae3227a21cbbe3e68f913df603bba1bd507624061",
++    "glass_fsInput": "e915ed2eb39141e74fb5da4e08306b24eb99faaee074fa2bc421900b3224191f",
++    "glass_fsOutput": "8a34f1fcaec9fe08146ca59a16cf125a46c5d6aa42b36dc0ac70b9c4b452218f",
++    "windscreen_fsInput": "eda47e93c326866df6026c86261b8b360b0e6f5bdbd25b0c7f368ad6d1979b3c",
++    "windscreen_fsOutput": "49758aeb78d2b9a276cf122546e3ee253030d2ea9dbcbddaaebfbd02a710a498",
++    "air_vs": "0efc81165b0ad9b4cf6983b5dd593a200c8311af5ed17162bec1b72a2a1879c9",
++    "articulate": "c7a57ab06426642e72b7350d47be23312c34947ad5860abbedba43b1abd1171b",
++    "air_vsInput": "1fc91a4fa0672fc6263b59111f1937a1d2b10a35a837eeac8a3c59ca22923f15",
++    "air_vsOutput": "11f81302ea96801eb73038d7e36785dfa6759a2bbd12890d8160a32c8019ccc1"
++  },
++  "hardware": {
++    "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
++    "skin_fs": "93694420666db323896124ec7aa0289d3e817b2d9d333f97be40dce82eb9e386",
++    "canopy_fs": "0c4053fe98e41fc7b3bd8e09607f84a7d720ffb92aadf17bcf6c15c4c1bc00c1",
++    "rotor_fs": "c22372d305dc5f4a70216610e7a067b1360875294be283b464ae58e4e9f1be89",
++    "deck_fs": "e358dcbf2b55f8f419a0963734362ae50099d95a603e6a523e9d2b92b0179d31",
++    "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
++    "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
++    "at_night": "dd66fdf1a6ada7a82747773b54711ee664a70419c1f1e209274c92f26b673c75",
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++  },
++  "daylight": {
++    "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
++    "skin_fs": "93694420666db323896124ec7aa0289d3e817b2d9d333f97be40dce82eb9e386",
++    "canopy_fs": "0c4053fe98e41fc7b3bd8e09607f84a7d720ffb92aadf17bcf6c15c4c1bc00c1",
++    "rotor_fs": "c22372d305dc5f4a70216610e7a067b1360875294be283b464ae58e4e9f1be89",
++    "deck_fs": "e358dcbf2b55f8f419a0963734362ae50099d95a603e6a523e9d2b92b0179d31",
++    "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
++    "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
++    "at_night": "014e45d86c567aaa42e1e9bcc76bcdec2b58c4351f8de17fb7a093c831d4c85c",
++    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5"
++  },
++  "clear_dusk": {
++    "air_fs": "2bc002c7cbf9e793315374addd2d6204c9ba254fe8290e0ac7c817f90926ebcc",
++    "skin_fs": "880d61f6dbeb32fbc68ecd98b2cb28fb7018dcd22ba6588e6f8acc7f31ab1cd7",
++    "canopy_fs": "0c4053fe98e41fc7b3bd8e09607f84a7d720ffb92aadf17bcf6c15c4c1bc00c1",
++    "rotor_fs": "4e7a7fbefa1cc2d537954ffb4271db5c342378aba4fec054ca5edfcbe2ecd270",
++    "deck_fs": "e358dcbf2b55f8f419a0963734362ae50099d95a603e6a523e9d2b92b0179d31",
++    "glass_fs": "600c757196c15f65f8c53005ed5f415b3ef20d6525b068afe6e7f41fd181653e",
++    "windscreen_fs": "ae76082bb70a6df91af7b980cd6f6e00379dd49129bf2dd5c725f540d2cd57ae",
++    "at_night": "014e45d86c567aaa42e1e9bcc76bcdec2b58c4351f8de17fb7a093c831d4c85c",
++    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5"
++  },
++  "nocturnal": {
++    "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
++    "skin_fs": "93694420666db323896124ec7aa0289d3e817b2d9d333f97be40dce82eb9e386",
++    "canopy_fs": "0c4053fe98e41fc7b3bd8e09607f84a7d720ffb92aadf17bcf6c15c4c1bc00c1",
++    "rotor_fs": "c22372d305dc5f4a70216610e7a067b1360875294be283b464ae58e4e9f1be89",
++    "deck_fs": "e358dcbf2b55f8f419a0963734362ae50099d95a603e6a523e9d2b92b0179d31",
++    "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
++    "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
++    "at_night": "6fe607aa19110fd24114b4d0e2a980889e2afba1d39e388f0819237d78465abc",
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++  },
++  "night": {
++    "air_fs": "52cc3ce7931c29d5cfc23b6259fe89cb9ebd206b9086c05b73cbd9ac44ce617a",
++    "skin_fs": "19a11bd0419b740c9fc1b46a40468bcc22b2cbffa4de0a366d4d41086475cfd7",
++    "canopy_fs": "676215e59998c17bffa5f9d1b75947096973cf49955e5b895ee569394545e6ee",
++    "rotor_fs": "f7ca119c78d1dcda697b16ce9eaba11dc4642c59a2f997873e777d31456244f7",
++    "deck_fs": "ca3207fbe56316c497d4eeb6a8cb87eeac9fbe000338bbfa2cb90ece86bb27e1",
++    "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
++    "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
++    "at_night": "196db6c8e0019dd71feb8c9dda9fab97ce2f246358c9cbdc50e79cde0540ebcc",
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++  }
++}
+--- a/air_fs.msl
++++ b/air_fs.msl
+@@ -22,13 +22,13 @@
+     const metal::float3 r = metal::reflect(-v, n);
+     const float nv = sat(metal::dot(n, v));
+     if (s.part >= 20.0) {
+-        if (tag > 2.5) return @OUT@ { tonemap(s.paint.xyz * 1.6) };
++        if (tag > 2.5) return tonemap(s.paint.xyz * 1.6);
+         const metal::float3 base = s.paint.xyz * s.paint.xyz;
+         const float hemi = 0.32 + 0.2 * n.y;
+         const float fresnel = metal::pow(1.0 - nv, 4.0);
+         if (night) {
+-            return @OUT@ { tonemap(base * metal::float3(0.022, 0.034, 0.065) * hemi
+-                + metal::float3(0.01, 0.019, 0.032) * fresnel) };
++            return tonemap(base * metal::float3(0.022, 0.034, 0.065) * hemi
++                + metal::float3(0.01, 0.019, 0.032) * fresnel);
+         }
+         const bool trim = tag > 0.5;
+         const metal::float3 key = metal::mix(metal::float3(1.1, 0.61, 0.32), metal::float3(1.19, 1.11, 1.0), g.sun.w);
+@@ -36,7 +36,7 @@
+         metal::float3 drone = base * (late_fill(g) * metal::float3(0.76, 0.88, 1.0) * hemi + key * nl * vis)
+             + key * spec * (trim ? 0.5 : 0.11);
+         drone += metal::float3(0.53, 0.72, 0.94) * sat(r.y + 0.2) * (fresnel * 0.14 + (tag > 1.5 ? 0.071 : 0.008));
+-        return @OUT@ { tonemap(drone) };
++        return tonemap(drone);
+     }
+ 
+@@ -256,4 +256,4 @@
+         color = metal::mix(color, mist.color.xyz, mist.color.w);
+     }
+ @DISCARD@
+-    return @OUT@ { tonemap(color) };
++    return tonemap(color);
+--- a/canopy_fs.msl
++++ b/canopy_fs.msl
+@@ -15,7 +15,7 @@
+             * metal::exp(-metal::abs(r.y - 0.18) * 32.0) * sat(n.y);
+         const metal::float3 coat = reflected + sky + sheen + metal::float3(0.54, 0.74, 1.0) * moon;
+         const float highlight = metal::smoothstep(0.027, 0.41, metal::max(coat.x, metal::max(coat.y, coat.z)));
+-        return @OUT@ { metal::float4(tonemap(coat).xyz, 0.37 + 0.42 * grazing + 0.18 * highlight) };
++        return metal::float4(tonemap(coat).xyz, 0.37 + 0.42 * grazing + 0.18 * highlight);
+     }
+     const metal::float3 sky = metal::mix(metal::float3(0.042, 0.086, 0.101),
+         skyBase(r, g, noise_tex, repeat_samp, twilight_map), metal::smoothstep(-0.12, 0.09, r.y));
+@@ -34,4 +34,4 @@
+         + sunColor(g) * (haze + 0.089 * metal::smoothstep(0.42, 0.78, cloud) * sat(r.y * 4.0));
+     const float alpha = 0.212 + 0.426 * grazing + 0.284 * edge + 0.293 * metal::smoothstep(0.82, 0.999, light);
+     const metal::float4 mapped = tonemap(coat + polish * film + tint * 0.052 * (1.0 - edge));
+-    return @OUT@ { metal::float4(mapped.xyz, sat(alpha)) };
++    return metal::float4(mapped.xyz, sat(alpha));
+--- a/deck_fs.msl
++++ b/deck_fs.msl
+@@ -10,26 +10,26 @@
+         const metal::float3 screen = display(uv, part, g, repeat_samp, height_tex, letters);
+         const float lens = 1.0 - 0.14 * bezel - 0.06 * metal::dot(uv, uv);
+         const metal::float3 edge = metal::float3(0.014, 0.074, 0.077) * g.page.w * bezel * (0.43 + 0.49 * uv.y);
+-        return @OUT@ { tonemap(screen * 1.32 * g.page.w * lens + coat * sky * 0.53 + edge) };
++        return tonemap(screen * 1.32 * g.page.w * lens + coat * sky * 0.53 + edge);
+     }
+     if (part == 25.0 || part == 26.0) {
+         const bool right = part == 26.0;
+         const metal::float2 uv = (p.xy - metal::float2(right ? 0.224 : -0.224, -0.548)) / metal::float2(0.052);
+         const metal::float3 coat = skyBase(metal::reflect(-eye, n), g, noise_tex, repeat_samp, twilight_map)
+             * 0.053 * (1.0 + 0.42 * uv.y);
+-        return @OUT@ { tonemap(standby(uv, right, g, repeat_samp, letters) + coat) };
++        return tonemap(standby(uv, right, g, repeat_samp, letters) + coat);
+     }
+-    if (part == 15.0) return @OUT@ { tonemap(s.paint.xyz * 1.53 * g.page.w) };
++    if (part == 15.0) return tonemap(s.paint.xyz * 1.53 * g.page.w);
+     if (part >= 19.0 && part <= 21.0) {
+         const bool moving = g.controls.w > 0.016 && g.controls.w < 0.985;
+         const float wheel = metal::float3(g.flap.z, g.system.xz)[static_cast<uint>(part - 19.0)];
+         const metal::float3 state = g.controls.w >= 0.985
+             ? mint * (0.77 + 0.76 * sat(wheel * 7.0)) : metal::float3(0.034, 0.07, 0.072);
+-        return @OUT@ { tonemap((moving ? amber * (0.62 + 0.42 * metal::sin(g.eye.w * 15.0)) : state) * g.page.w) };
++        return tonemap((moving ? amber * (0.62 + 0.42 * metal::sin(g.eye.w * 15.0)) : state) * g.page.w);
+     }
+     if (part == 22.0) {
+         const metal::float3 lamp = g.panel.w > 1.0 ? metal::float3(1.52, 0.68704, 0.05624) : metal::float3(0.08, 0.05, 0.025);
+-        return @OUT@ { tonemap(lamp * g.page.w) };
++        return tonemap(lamp * g.page.w);
+     }
+ 
+     // Only the remaining physical materials need a sun half vector.
+@@ -76,4 +76,4 @@
+     const metal::float3 brushed = metal::mix(metal::float3(metal::dot(environment, weights)), environment, 0.34);
+     c += metal::min(brushed, metal::float3(1.4)) * (lacquer * 0.48 + 0.009 * weave) * (1.0 - 0.85 * rough) * striation;
+     c += metal::float3(0.009, 0.021, 0.019) * g.page.w * sat(1.0 - metal::abs(p.z + 0.56) * 5.0) * sat(-p.y * 4.0);
+-    return @OUT@ { tonemap(c * (night ? metal::float3(0.21, 0.31, 0.49) : metal::float3(1.0))) };
++    return tonemap(c * (night ? metal::float3(0.21, 0.31, 0.49) : metal::float3(1.0)));
+--- a/glass_fs.msl
++++ b/glass_fs.msl
+@@ -46,4 +46,4 @@
+     const float backing = (1.0 - metal::smoothstep(0.147, 0.207, surround)) * (1.0 - metal::smoothstep(0.122, 0.19, metal::abs(q.y + 0.343)));
+     const float opacity = 0.112 + 0.078 * rim + metal::max(backing * 0.76, shade) * (0.27 + 0.26 * sky) + edge * 0.18;
+     const metal::float3 projector = metal::float3(0.055, 1.0, 0.39) * g.page.w * (1.0 + 0.115 * sky);
+-    return @OUT@ { metal::float4(tint * opacity + projector * d, opacity + (1.0 - opacity) * d * 0.94) };
++    return metal::float4(tint * opacity + projector * d, opacity + (1.0 - opacity) * d * 0.94);
+--- a/rotor_fs.msl
++++ b/rotor_fs.msl
+@@ -12,4 +12,4 @@
+     const metal::float3 color = metal::mix(metal::float3(0.018, 0.024, 0.031), metal::float3(0.87, 0.34, 0.027), stripe);
+     const float alpha = disk * (0.058 + 0.34 * sweep + 0.11 * (1.0 - metal::smoothstep(0.12, 0.38, radius)));
+     const metal::float4 mapped = tonemap(color * (at_night(g) ? 0.04 : 0.52 + 0.45 * g.sun.w));
+-    return @OUT@ { metal::float4(mapped.xyz, alpha) };
++    return metal::float4(mapped.xyz, alpha);
+--- a/windscreen_fs.msl
++++ b/windscreen_fs.msl
+@@ -43,4 +43,4 @@
+         color += coverage * metal::float3(0.65, 0.84, 1.0) * (spark * 0.43 + 0.16 * drizzle * streak * spread);
+         alpha += coverage * 0.295 * (1.0 - metal::smoothstep(0.68, 1.21, radius));
+     }
+-    return @OUT@ { metal::float4(color, alpha) * pane };
++    return metal::float4(color, alpha) * pane;

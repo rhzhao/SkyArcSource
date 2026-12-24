@@ -1,0 +1,487 @@
+"""02/M3 R3 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+
+1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+   part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+   bounds go through FP32 rounding (N02-R1-15). Aircraft: 3 parts, later part
+   wins ties, flap gate. reflectedHit: opaque first hit is an arbitrary
+   coplanar candidate (deterministic per ray), then the +-0.002 m refinement.
+   Compares final Bounce, the full ordered resolve-query log and arguments,
+   shading count (<= 1) and winner identity, record fields.
+2. Transform guards: off verifies, idempotent inject, F5/G3 composition,
+   apply never writes.
+3. Checker negatives incl. N02-R1-01 bypasses.
+4. diag adapter: G3 lib, G1 lib (A only), field mapping, compare CLI.
+No GPU, no compiler. GPU fast-math contraction is NOT modelled.
+"""
+import importlib.util
+import json
+import math
+import os
+import random
+import struct
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import patch as P  # noqa: E402
+import check_msl as C  # noqa: E402
+import diag as DG  # noqa: E402
+
+D = Path(os.environ["D"])
+A1 = D / "baseline" / "A1"
+
+
+def F32(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def up32(x):
+    b = struct.unpack("I", struct.pack("f", x))[0]
+    return struct.unpack("f", struct.pack("I", b + 1))[0]
+
+
+def down32(x):
+    b = struct.unpack("I", struct.pack("f", x))[0]
+    return struct.unpack("f", struct.pack("I", b - 1))[0]
+
+
+def smoothstep(a, b, x):
+    t = min(1.0, max(0.0, (x - a) / (b - a)))
+    return F32(t * t * (3.0 - 2.0 * t))
+
+
+def mix(a, b, t):
+    return F32(a * (1.0 - t) + b * t)
+
+
+class World:
+    def __init__(self, case):
+        self.c, self.log, self.shades = case, [], []
+
+    def air_test(self, part, best_d, flap):
+        self.log.append(("airHit", part, best_d))
+        if flap > 0.5 and part > 0:
+            return None
+        d = self.c.get("air", {}).get(part)
+        if d is None or not (d <= best_d):
+            return None
+        return (F32(d), float(100 + part))
+
+    def reflectedHit(self, bound, bias):
+        self.log.append(("reflectedHit", bound, bias))
+        hi = max(bound, F32(bias + 0.001))
+        cand = [(F32(d), i) for d, i in self.c.get("city", []) if bias <= F32(d) <= hi]
+        if not cand:
+            return (bound, -1.0)
+        d0 = min(d for d, _ in cand)
+        tied = sorted(i for d, i in cand if d == d0)
+        first = (d0, tied[hash((bound, tuple(tied))) % len(tied)])  # opaque: any coplanar face
+        win = min(((d, i) for d, i in cand if F32(first[0] - 0.002) <= d <= F32(first[0] + 0.002)),
+                  key=lambda x: (x[0], x[1]))
+        return (win[0], float(win[1]))
+
+    def material_w(self, idx):
+        self.log.append(("material", idx))
+        return self.c.get("mat", {}).get(int(idx), 1.0)
+
+    def reliefHit(self, bound, bias):
+        self.log.append(("reliefHit", bound, bias))
+        hi = max(bound, F32(bias + 0.001))
+        cand = [(F32(d), float(i)) for d, i in self.c.get("relief", []) if bias <= F32(d) <= hi]
+        return min(cand) if cand else (bound, -1.0)
+
+    def shade(self, what, *key):
+        self.shades.append((what,) + key)
+        return (what,) + key
+
+
+def ext_of(atm):
+    return F32(3.912 / max(1.0, atm)) if atm > 0.0 else 0.000035
+
+
+def shore(p, t, r, water):
+    return (not water) or F32(p[1] + F32(t * r[1])) > F32(p[1] + 0.26)
+
+
+def scene_ray_A(w, p, r, fp, dist, water, g):
+    hit = (12600.0, None, 0.0)
+    if g["optics"] < 0.5:
+        return hit
+    if g["canopy"] < 0.5 and not g.get("far_plane"):
+        for part in range(3):
+            a = w.air_test(part, hit[0], g["flap"])
+            if a is not None:
+                hit = (a[0], w.shade("air", part, a[0], a[1]), 1.0)
+    reach = mix(500.0, 1100.0, 1.0 - smoothstep(650.0, 2450.0, dist))
+    if (not water) or abs(p[2]) < 7750.0:
+        limit = min(reach, hit[0])
+        q = w.reflectedHit(limit, 0.11)
+        c = (limit, None)
+        if not (q[1] < 0.0):
+            if not (w.material_w(q[1]) < 0.5):
+                c = (q[0], q[1])
+        if c[0] < limit:
+            hit = (c[0], w.shade("city", c[0], c[1]), 1.0 - smoothstep(F32(0.8 * reach), reach, c[0]))
+    if (r[1] <= 0.78) and ((not water) or r[1] > 0.0) and hit[0] > 6.0:
+        t = w.reliefHit(hit[0], 6.0)
+        if t[1] >= 0.0 and shore(p, t[0], r, water):
+            hit = (t[0], w.shade("terrain", t[0], t[1]), 1.0 - smoothstep(8200.0, 12600.0, t[0]))
+    return (hit[0], hit[1], F32(hit[2] * math.exp(-hit[0] * ext_of(g["atm"]))))
+
+
+def m3_hit(w, p, r, fp, dist, water, g, defer_air=False):
+    """Default: A's flying() untouched (shades in place). defer_air: R2 draft."""
+    h = (12600.0, -1.0, 0, 0.0, None)
+    if g["optics"] < 0.5:
+        return (12600.0, -1.0, 6, 0.0, None)
+    if g["canopy"] < 0.5 and not g.get("far_plane"):
+        for part in range(3):
+            a = w.air_test(part, h[0], g["flap"])
+            if a is not None:
+                if defer_air:
+                    h = (a[0], a[1], part + 1, 1.0, None)
+                else:
+                    h = (a[0], -1.0, 1, 1.0, w.shade("air", part, a[0], a[1]))
+    reach = mix(500.0, 1100.0, 1.0 - smoothstep(650.0, 2450.0, dist))
+    if (not water) or abs(p[2]) < 7750.0:
+        limit = min(reach, h[0])
+        q = w.reflectedHit(limit, 0.11)
+        if not (q[1] < 0.0):
+            if not (w.material_w(q[1]) < 0.5) and q[0] < limit:
+                h = (q[0], q[1], 4, 1.0 - smoothstep(F32(0.8 * reach), reach, q[0]), None)
+    if (r[1] <= 0.78) and ((not water) or r[1] > 0.0) and h[0] > 6.0:
+        t = w.reliefHit(h[0], 6.0)
+        if t[1] >= 0.0 and shore(p, t[0], r, water):
+            h = (t[0], t[1], 5, h[3], None)
+    return h
+
+
+def m3_shade(w, p, r, fp, dist, water, g, h, defer_air=False):
+    d, idx, kind, weight, air = h
+    hit = (12600.0, None, 0.0)
+    if kind == 6:
+        return hit
+    if kind == 5:
+        hit = (d, w.shade("terrain", d, idx), 1.0 - smoothstep(8200.0, 12600.0, d))
+    elif kind == 4:
+        w.log.append(("@shade",))
+        w.material_w(idx)
+        hit = (d, w.shade("city", d, idx), weight)
+    elif kind >= 1 and defer_air:
+        hit = (d, w.shade("air", kind - 1, d, idx), 1.0)
+    elif kind == 1:
+        hit = (d, air, weight)
+    return (hit[0], hit[1], F32(hit[2] * math.exp(-hit[0] * ext_of(g["atm"]))))
+
+
+def run_case(case, defer_air=False):
+    p = case.get("p", (0.0, 10.0, 0.0))
+    r = case.get("r", (0.6, 0.3, 0.74))
+    fp, dist, water = case.get("fp", 0.7), case.get("dist", 900.0), case.get("water", False)
+    g = dict(optics=case.get("optics", 1.0), canopy=case.get("canopy", 0.0),
+             atm=case.get("atm", 0.0), flap=case.get("flap", 0.0))
+    wa, wm = World(case), World(case)
+    a = scene_ray_A(wa, p, r, fp, dist, water, g)
+    h = m3_hit(wm, p, r, fp, dist, water, g, defer_air)
+    m = m3_shade(wm, p, r, fp, dist, water, g, h, defer_air)
+    errs = []
+    if a != m:
+        errs.append(f"result A={a} M3={m}")
+    cut = wm.log.index(("@shade",)) if ("@shade",) in wm.log else len(wm.log)
+    if wa.log != wm.log[:cut]:
+        errs.append(f"resolve log A={wa.log} M3={wm.log[:cut]}")
+    if wm.log[cut + 1:] not in ([], [("material", h[1])]):
+        errs.append(f"shade-stage reads {wm.log[cut + 1:]}")
+    deferred = [x for x in wm.shades if defer_air or x[0] != "air"]
+    if len(deferred) > 1:
+        errs.append(f"M3 shaded {len(deferred)} deferred winners")
+    if wa.shades and (not wm.shades or wm.shades[-1] != wa.shades[-1]):
+        errs.append("M3 shaded a different winner")
+    if h[2] in ((1, 2, 3, 4, 5) if defer_air else (4, 5)) and h[1] < 0:
+        errs.append("winner without primitive ID")
+    return errs, max(0, len(wa.shades) - len(wm.shades)), h
+
+
+EDGE = [
+    dict(name="sky"),
+    dict(name="optics off", optics=0.0, city=[(50.0, 3)]),
+    dict(name="canopy set skips aircraft", canopy=1.0, air={0: 10.0}),
+    dict(name="aircraft part 0 only", air={0: 12.0}),
+    dict(name="aircraft parts tie: later part wins", air={0: 9.0, 1: 9.0, 2: 9.0}),
+    dict(name="aircraft parts improve 2>1>0", air={0: 11.0, 1: 10.0, 2: 9.5}),
+    dict(name="flap gate drops parts 1,2", flap=1.0, air={0: 11.0, 1: 3.0, 2: 2.0}),
+    dict(name="aircraft behind city", air={0: 80.0}, city=[(40.0, 2)]),
+    dict(name="aircraft in front of city", air={1: 20.0}, city=[(40.0, 2)]),
+    dict(name="city then terrain wins", city=[(300.0, 5)], relief=[(120.0, 9)]),
+    dict(name="terrain behind city", city=[(100.0, 5)], relief=[(400.0, 9)]),
+    dict(name="coplanar equal distance lowest ID, opaque picks any", city=[(70.0, 8), (70.0, 4), (70.0, 6)]),
+    dict(name="coplanar +0.0015 nearer wins", city=[(70.0015, 1), (70.0, 8)]),
+    dict(name="nearest invalid material -> miss", city=[(60.0, 3), (90.0, 4)], mat={3: 0.0}),
+    dict(name="city d == limit is a miss", dist=3000.0, city=[(500.0, 2)]),
+    dict(name="city just below limit", dist=3000.0, city=[(down32(500.0), 2)]),
+    dict(name="limit < bias+0.001", air={0: 0.105}, city=[(0.1105, 1)]),
+    dict(name="terrain exactly 6.0", air={0: 6.0}, relief=[(6.0, 1)]),
+    dict(name="terrain bound just above 6", air={0: up32(6.0)}, relief=[(6.0005, 1)]),
+    dict(name="6.001 near object", city=[(6.001, 3)], relief=[(6.0005, 1)]),
+    dict(name="r.y = 0.78 boundary", r=(0.3, 0.78, 0.55), relief=[(30.0, 1)]),
+    dict(name="r.y just above 0.78", r=(0.3, up32(0.78), 0.55), relief=[(30.0, 1)]),
+    dict(name="water r.y = 0", water=True, r=(0.8, 0.0, 0.6), relief=[(30.0, 1)]),
+    dict(name="water shore exactly 0.26", water=True, p=(0.0, 0.0, 0.0), r=(0.0, 0.026, 1.0), relief=[(10.0, 1)]),
+    dict(name="water shore large y FP32", water=True, p=(0.0, 1800.0, 0.0), r=(0.0, 0.026, 1.0), relief=[(10.0, 1)]),
+    dict(name="water |z| = 7750", water=True, p=(0.0, 1.0, 7750.0), city=[(40.0, 2)]),
+    dict(name="water |z| < 7750", water=True, p=(0.0, 1.0, -7749.9), r=(0.1, 0.2, 0.97), city=[(40.0, 2)], relief=[(20.0, 4)]),
+    dict(name="extinction", atm=900.0, city=[(200.0, 3)]),
+    dict(name="far terrain fade", r=(0.99, 0.01, 0.1), relief=[(12000.0, 1)]),
+    dict(name="removed building -> terrain behind", city=[], relief=[(150.0, 2)]),
+]
+
+
+def model_tests():
+    bad, wasted, kinds = 0, 0, {}
+    for c in EDGE:
+        errs2, _, _ = run_case(c, True)
+        for e in errs2:
+            bad += 1
+            print("FAIL edge (defer_air model)", c["name"], e)
+        errs, w, h = run_case(c)
+        wasted += w
+        kinds[h[2]] = kinds.get(h[2], 0) + 1
+        for e in errs:
+            bad += 1
+            print("FAIL edge", c["name"], e)
+    rng = random.Random(219)
+    n = 20000
+    for _ in range(n):
+        base = F32(rng.uniform(0.0, 1300.0))
+        c = dict(water=rng.random() < 0.5, optics=0.0 if rng.random() < 0.03 else 1.0,
+                 canopy=1.0 if rng.random() < 0.3 else 0.0, flap=1.0 if rng.random() < 0.2 else 0.0,
+                 atm=rng.choice([0.0, 0.0, 300.0, 4000.0]), dist=rng.uniform(1.0, 3900.0))
+        c["r"] = (rng.uniform(-1, 1), rng.choice([rng.uniform(-0.3, 0.9), 0.0, 0.78, up32(0.78)]), rng.uniform(-1, 1))
+        c["p"] = (0.0, rng.choice([rng.uniform(-2, 40), 1800.0]), rng.choice([0.0, 7750.0, -7749.99, rng.uniform(-9000, 9000)]))
+        if rng.random() < 0.4:
+            c["air"] = {k: rng.choice([rng.uniform(0.0, 60.0), 6.0, 9.0, base]) for k in range(3) if rng.random() < 0.6}
+        c["city"] = [(rng.choice([base, F32(base + rng.choice([0.0, 0.001, 0.0019, 0.0021])), up32(base), rng.uniform(0, 1300)]),
+                      rng.randrange(0, 40)) for _ in range(rng.randrange(0, 5))]
+        c["mat"] = {i: rng.choice([1.0, 1.0, 0.0]) for i in range(40)}
+        c["relief"] = [(rng.choice([rng.uniform(0, 13000), 6.0, up32(6.0), 6.001, base]), rng.randrange(0, 9))
+                       for _ in range(rng.randrange(0, 3))]
+        errs, w, h = run_case(c)
+        errs += run_case(c, True)[0]
+        wasted += w
+        kinds[h[2]] = kinds.get(h[2], 0) + 1
+        if errs:
+            bad += 1
+            if bad < 8:
+                print("FAIL fuzz", c, errs[0])
+    print(f"model: {len(EDGE)} edge + {n} fuzz (FP32), failures={bad}, discarded A shades avoided={wasted}, kinds={dict(sorted(kinds.items()))}")
+    return bad == 0
+
+
+def raises(fn, what):
+    try:
+        fn()
+    except ValueError:
+        return True
+    print("FAIL guard did not raise:", what)
+    return False
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def guard_tests():
+    ok = True
+    for name in P.NAMES:
+        s = (A1 / name).read_text()
+        ok &= P.transform(s, "off") == s
+        dirty = s.replace("p_20.y + 0.26", "p_20.y + 0.25", 1)
+        ok &= raises(lambda: P.transform(dirty, "off"), f"off dirty {name}")
+        ok &= raises(lambda: P.transform(dirty, "on"), f"on dirty {name}")
+        ok &= raises(lambda: P.transform(s, "bogus"), f"mode {name}")
+        on = P.transform(s, "on")
+        ok &= raises(lambda: P.transform(on, "on"), f"re-entry {name}")
+        ok &= P.inject(on) == on                              # N02-R1-07 idempotent after on
+        sp = P.transform(s, "split")
+        ok &= P.inject(sp) == sp
+        ok &= raises(lambda: P.inject(sp, "f3_building_light"), f"different block {name}")
+        ok &= raises(lambda: P.inject(sp.replace(P.END, "", 1)), f"partial {name}")
+        f5 = s.replace("(1.0 - metal::smoothstep(2350.0, 3900.0, dist_4))", "(1.0 - metal::smoothstep(2350.0, 3901.0, dist_4))", 1)
+        ok &= P.BEGIN in P.inject(f5)                         # F5 edited water_radiance: still composes
+        for mode in ("split", "on", "sea"):
+            out = P.transform(s, mode)
+            for head in ("metal::float3 city_reflection", "Bounce scene_ray", "Bounce flying"):
+                ok &= P.function(out, head) == P.function(s, head)
+            ok &= P.block(s) in out
+    for name in ("apple.metal", "post.metal"):
+        s = (A1 / name).read_text()
+        for mode in P.MODES:
+            ok &= P.transform(s, mode) == s
+    ok &= raises(lambda: P.apply(Path("/tmp")), "apply outside")
+    ok &= P.apply(D / "work" / "app") == []
+    g3 = D / "jobs/02/R1/G3/patch.py"
+    s = (A1 / "hardware.metal").read_text()
+    G3 = load("g3patch", g3)
+    ok &= P.BEGIN in P.inject(G3.transform(s, "on"))
+    print("guards:", "PASS" if ok else "FAIL")
+    return ok
+
+
+def checker_negatives():
+    s = (A1 / "hardware.metal").read_text()
+    on = P.transform(s, "on")
+    ok = True
+    evil = "\nvoid evil_write(device float* bad, device type_15 const& ok) { bad[0] = 1.0f; }\n"
+    cases = {
+        "coplanar window widened": (on.replace("hit.distance - 0.002f", "hit.distance - 0.003f", 1), ("water_radiance",), ()),
+        "unallowed glass edit": (on.replace("dist_15 >= 3200.0", "dist_15 >= 3100.0", 1), ("water_radiance",), ()),
+        "M3 block tampered": (on.replace("(p_20.y + 0.26)))) {\n            // reliefHit", "(p_20.y + 0.25)))) {\n            // reliefHit", 1), ("water_radiance",), ()),
+        "new binding": (on.replace("    M3SceneHit h\n) {", "    M3SceneHit h,\n    device float* spill [[buffer(9)]]\n) {", 1), ("water_radiance",), ()),
+        "writable device hidden by later const (N02-R1-01)": (on + evil, ("water_radiance",), ("evil_write",)),
+        "const device but writable other": (on + "\nvoid w2(const device float* a, device float& b) { b = a[0]; }\n", ("water_radiance",), ("w2",)),
+        "water edit without allow": (on, (), ()),
+        "allowed reflectedHit drops lowest-ID tie rule (M4)": (on.replace("(distance == closest && candidate < index)", "(distance == closest && candidate > index)", 1), ("water_radiance", "reflectedHit"), ()),
+    }
+    cases["device T* const p (N02-R2-02)"] = (on + "\nvoid evil_const_ptr(device float* const p) { p[0] = 1.0f; }\n", ("water_radiance",), ("evil_const_ptr",))
+    bad_rh = on
+    for rule, repl in zip(C._COPLANAR, ("hit.distance", "hit.distance", "(distance < closest)", ";")):
+        bad_rh = bad_rh.replace(rule, repl, 1)
+    cases["allowed reflectedHit with all coplanar rules removed (N02-R2-01)"] = (bad_rh, ("water_radiance", "reflectedHit"), ())
+    expect = {
+        "allowed reflectedHit drops lowest-ID tie rule (M4)": "reflectedHit lost coplanar rule",
+        "allowed reflectedHit with all coplanar rules removed (N02-R2-01)": "reflectedHit lost coplanar rule",
+        "device T* const p (N02-R2-02)": "writable device",
+        "writable device hidden by later const (N02-R1-01)": "writable device",
+        "const device but writable other": "writable device",
+        "new binding": "[[...]]",
+    }
+    for label, (txt, allow, add) in cases.items():
+        if txt == on and allow:
+            print("FAIL negative fixture did not apply:", label)
+            ok = False
+            continue
+        errs, _ = C.check(s, txt, allow, add, True)
+        if not errs or (label in expect and not any(expect[label] in e for e in errs)):
+            print("FAIL checker accepted or wrong reason:", label, errs)
+            ok = False
+    names = [k for k, _ in C.items(s)]
+    if "reflectedHit" not in names or "__attribute__" in names:
+        print("FAIL _name() still mis-parses reflectedHit")
+        ok = False
+    G1 = load("g1r1", D / "jobs/02/R1/G1/patch.py")
+    errs, _ = C.check(s, G1.transform(s, "on"), ("reflectedHit", "city_query", "city_ray", "scene_ray", "water_radiance",
+                      "city_reflection", "facade_glass", "district_paving", "kovik_surface", "night_scene", "hills",
+                      "landscape", "#", ), ("GP219", "gp219_pack"), False)
+    if any("lost coplanar" in e for e in errs):
+        print("FAIL legit G1 GP219 counters flagged as coplanar loss", errs)
+        ok = False
+    errs, _ = C.check(s, on, ("water_radiance",), (), True)
+    ok &= not errs
+    f3 = P.inject(s, "f3_building_light").replace(P.END, P.END, 1)
+    f3 = f3.replace("\nCityHit surface_hit(", "\nmetal::float3 f3_building_light(int x) { return metal::float3(0.0); }\n\nCityHit surface_hit(", 1)
+    errs, _ = C.check(s, f3, (), ("f3_building_light",), True)
+    if errs:
+        print("FAIL --m3 --add f3_building_light rejected:", errs)
+        ok = False
+    print("checker negatives:", "PASS" if ok else "FAIL")
+    return ok
+
+
+def diag_tests():
+    """Independent A plane (N02-R2-04): manifest-locked, retired parents refused."""
+    ok = True
+    G3dir = D / "jobs/02/R2/G3"
+    sys.path.insert(0, str(G3dir))
+    GI = load("gi_inplace", G3dir / "inplace.py")
+    G3 = load("g3r2", G3dir / "patch.py")
+    add = ("M3SceneHit", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray", "m3_air_test", "m3_flying",
+           "m3_land", "m3_a_observe")
+    s = (A1 / "hardware.metal").read_text()
+    for pay in ("M5-ID", "G3-MAT"):
+        gi = GI.diagnostic(s, "A", pay)
+        o = DG.m3_plane(gi, s, pay, G3dir / "gi.json")
+        errs, _ = C.check(gi, o, ("city_reflection",), add, False)
+        ok &= not errs
+        ok &= o.count("m3_a_observe(obs, _e41.d,") == 1 and DG.M3_MARK in o
+        obs = P.function(o, "void m3_a_observe")
+        # UB guard: no table read with an unproven aircraft / city ID.
+        ok &= "(p.id >= 0.0f) && (p.id < 16777216.0f)" in obs and "inRange ? material(" in obs
+        ok &= obs.index("bool ok =") < obs.index("vehiclePaint(")
+        fake = HERE / "tmp" / "fake_parent.json"
+        fake.write_text('{"A-E": {"1": "%s"}, "A-C": {"1": "%s"}}' % (sha256(gi.encode()).hexdigest(), sha256(gi.encode()).hexdigest()))
+        ok &= raises(lambda: DG.m3_plane(gi, s, pay, fake), "GI plane mixed into another parent")
+        g = G3.diagnostic(s, "A", pay)
+        ok &= raises(lambda: DG.m3_plane(g, s, pay, G3dir / "gi.json"), "old G with GI manifest")
+        ok &= raises(lambda: DG.m3_plane(o, s, pay, G3dir / "gi.json"), "double apply")
+    ok &= raises(lambda: DG.m3_plane(GI.diagnostic(s, "A", "M5-ID"), s, "G3-MAT", G3dir / "gi.json"), "payload mismatch")
+    # New parent GC3 (02/R3/G3): manifest-locked, committed via the parent's g3_commit.
+    N3 = D / "jobs/02/R3/G3"
+    if (N3 / "probe.py").exists() and (N3 / "gc3.json").exists():
+        sys.path.insert(0, str(N3))
+        PR = load("gc3probe", N3 / "probe.py")
+        man = json.loads((N3 / "gc3.json").read_text())
+        add3 = add[:-1] + ("m3_a_candidate",)
+        for idx, name in enumerate(P.NAMES, 1):
+            src = (A1 / name).read_text()
+            for pay, key in (("M5-ID", "A-E"), ("G3-MAT", "A-C")):
+                g = PR.diagnostic(src, "A", pay)
+                ok &= sha256(g.encode()).hexdigest() == man[key][str(idx)]
+                o = DG.m3_plane(g, src, pay, N3 / "gc3.json")
+                ok &= not C.check(g, o, ("city_reflection",), add3, False)[0]
+                cand = P.function(o, "G3Candidate m3_a_candidate")
+                ok &= "inRange ? material(" in cand and cand.index("bool ok =") < cand.index("vehiclePaint(")
+                ok &= P.function(o, "metal::float3 city_reflection").count("g3_commit(obs, m3_a_candidate(") == 1
+        gi = GI.diagnostic(s, "A", "M5-ID")
+        ok &= raises(lambda: DG.m3_plane(gi, s, "M5-ID", N3 / "gc3.json"), "GI plane under GC3 manifest")
+        print("diag GC3: 5 libs x 2 planes checked")
+    else:
+        print("diag GC3: parent probe not present (not checked)")
+    print("diag:", "PASS" if ok else "FAIL")
+    return bool(ok)
+
+
+def api_tests():
+    """Locked public entry points + R2 96e544bd inheritance + valid_fn hook."""
+    import inspect
+    ok = True
+    for name, sig in P.PUBLIC.items():
+        got = str(inspect.signature(getattr(P, name)))
+        if got != sig:
+            print("FAIL API drift", name, got)
+            ok = False
+    R2 = load("m3r2core", D / "jobs/02/R2/M3/patch.py")
+    ok &= sha256((D / "jobs/02/R2/M3/patch.py").read_bytes()).hexdigest().startswith("96e544bd")
+    for name in P.NAMES:
+        s = (A1 / name).read_text()
+        ok &= P.block(s) == R2.block(s)
+        for mode in P.MODES:
+            ok &= P.transform(s, mode) == R2.transform(s, mode)
+    s = (A1 / "hardware.metal").read_text()
+    helper = ("\ninline bool m3_test_valid(float id, device type_15 const& surfaceColors, "
+              "constant _mslBufferSizes& _buffer_sizes) { return !(material(id, surfaceColors, _buffer_sizes).w < 0.5); }\n")
+    t = s.replace("\nBounce scene_ray(\n", helper + "\nBounce scene_ray(\n", 1)
+    o = P.inject(t, valid_fn="m3_test_valid")
+    ok &= o.count("if (m3_test_valid(_e39.y, surfaceColors, _buffer_sizes) && (_e39.x < limit_6)) {") == 1
+    ok &= P.inject(o, valid_fn="m3_test_valid") == o
+    ok &= raises(lambda: P.inject(s, valid_fn="m3_test_valid"), "valid_fn missing")
+    ok &= raises(lambda: P.inject(o), "default block over valid_fn block")
+    ok &= raises(lambda: P.block(s, defer_air=True, valid_fn="m3_test_valid"), "valid_fn with defer_air")
+    errs, _ = C.check(s, o, (), ("m3_test_valid",), True, "m3_test_valid")
+    ok &= not errs or print("FAIL --m3-valid", errs)
+    errs, _ = C.check(s, o, (), ("m3_test_valid",), True)
+    ok &= bool(errs)
+    print("api:", "PASS" if ok else "FAIL")
+    return bool(ok)
+
+
+if __name__ == "__main__":
+    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests()]
+    print("ALL PASS" if all(r) else "SOME FAIL")
+    sys.exit(0 if all(r) else 1)

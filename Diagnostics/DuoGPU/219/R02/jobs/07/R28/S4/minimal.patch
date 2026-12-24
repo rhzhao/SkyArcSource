@@ -1,0 +1,171 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R27 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R28 S4. Stage one ABI-aware fragment and bind S5 to M2's final triplet."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -500,5 +500,5 @@
+         raise ValueError("S4 emitted reader disagrees with its recipe")
+     record = {
+-        "schema": "S4-R27",
++        "schema": "S4-R28",
+         "p1_depth": depth_fingerprints(),
+         "depth_sha256": _DEPTH_SHA,
+@@ -571,5 +571,5 @@
+ 
+ 
+-def _post_output(text, digest):
++def _post_output(text, digest, header, branch, split_site, call):
+     """S5 checks the incoming glue. Its site edits must preserve the reader."""
+     footer, glue = "// ---- end light07 v9 ----\n", "// 07/M2 "
+@@ -579,11 +579,23 @@
+     start = text.index(footer) + len(footer)
+     stop = text.index(glue)
+-    if not start < stop < text.index(town) or sha256(text[start:stop].encode()).hexdigest() != digest:
++    if (not start < stop < text.index(town) or not text.endswith(header, 0, start) or
++            sha256(text[start:stop].encode()).hexdigest() != digest):
+         raise ValueError("S4 embedded reader differs from the selected source")
++    near = int(branch == "near")
+     if (text.count("inline bool p1_depth_read07(") != 1 or
+             text.count("inline bool s4_depth07(") != 1 or
+-            ("inline bool s5_depth07(" in text and
+-             text.count("inline bool s5_depth07(uint bits) { return p1_depth_read07(bits); }") != 1)):
++            text.count("inline bool s5_depth07(") != near or
++            text.count("inline bool s5_depth07(uint bits) { return p1_depth_read07(bits); }") != near):
+         raise ValueError("S4 requires a single P1 depth predicate for all active readers")
++    # S5's local proof failure can legitimately leave the entire site on A.
++    # Only the explicit split recipe may sign that text as its intended path.
++    sun = text[text.index(town):]
++    if branch == "split":
++        if call in text or sun.count(split_site) != 1:
++            raise ValueError("S4 split must preserve the original query at the C02 site")
++        return "original"
++    if sun.count(call) != 1 or text.count(call) != 1:
++        raise ValueError("S4 active reader lost its lookup; select split or A")
++    return "near" if near else "visibility"
+ 
+ 
+@@ -652,4 +664,6 @@
+     else:
+         pinned = host_manifest(s5_branch=branch, **x4)
++        if pinned["header_code"]:
++            raise ValueError("S4 independent headers have no production receipt")
+         _assembly_selection(expected_assembly, x4, x5)
+         if type(expected_version) is not int or expected_version != pinned["version_tag"]:
+@@ -663,9 +677,23 @@
+     if not callable(getattr(s5, "make_post", None)):
+         raise ValueError("S4 needs S5's final-library callback")
++    # S5.finish re-reads the joint source inventory once. Here bind the
++    # actual C02 bytes at the splice and the M2 chain to those same pins.
+     m2_pin = manifest_sources["M2"]["patch.py"]
++    glue_pin = manifest_sources["M2"]["m2_219.metal"]
++    header_pin = manifest_sources["C02"]["light07.metal"]
++    raw_header = c02.m2_embed()["header"]
++    if (sha256(raw_header.encode()).hexdigest() != header_pin or
++            _digest(here / "M2" / "m2_219.metal") != glue_pin):
++        raise ValueError("S4 foreign C02 header or M2 glue")
++    header = raw_header.rstrip("\n") + "\n"
++    call = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
++    split_site = c02.site_block(call).rstrip("\n").replace(call, "0")
+     process = s5.make_post(s4=s4, c02=c02, s4_options=x4, s5_options=x5,
+                            manifest_sources=manifest_sources, reader=pinned,
+                            **({"period": period} if period else {}))
+-    outputs = {}
++    consume = getattr(process, "finish", None)
++    if not callable(consume):
++        raise ValueError("S4 requires S5's final triplet receipt")
++    outputs, paths = {}, {}
+     closed = False
+ 
+@@ -682,22 +710,14 @@
+             raise ValueError("S4 unexpected or repeated A1 library")
+         result = process(text, a_lib=a_lib)
+-        _post_output(result, pinned["msl_sha256"])
+-        if (period or pinned["header_code"]) and branch != "split":
+-            # S5 may replace a locally unproven site with 0. Never issue
+-            # an independent reader receipt for that fallback library.
+-            call = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
+-            if result.count(call, result.index("float town_sun(\n")) != 1:
+-                raise ValueError("S4 alternate reader lost its proven site")
+-            if period:
+-                site = c02.site_block(call, period=period).rstrip("\n")
+-                if site == c02.site_block(call).rstrip("\n") or result.count(site) != 1:
+-                    raise ValueError("S4 trial missing the C02 same-library field gate")
+-                # The host's table direction and the blocks selector must
+-                # independently agree. Require both even on a fallback edit.
+-                ray = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
+-                flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
+-                glue = result[result.index("inline int m2_lookup07("):result.index("float town_sun(\n")]
+-                if " ".join(glue.split()).count(" ".join((ray, _PERIOD_GUARD[period], flags))) != 1:
+-                    raise ValueError("S4 trial missing the direction exit before flags")
++        paths[name] = _post_output(result, pinned["msl_sha256"], header, branch, split_site, call)
++        if period:
++            site = c02.site_block(call, period=period).rstrip("\n")
++            if site == c02.site_block(call).rstrip("\n") or result.count(site) != 1:
++                raise ValueError("S4 trial missing the C02 same-library field gate")
++            ray = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
++            flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++            glue = result[result.index("inline int m2_lookup07("):result.index("float town_sun(\n")]
++            if " ".join(glue.split()).count(" ".join((ray, _PERIOD_GUARD[period], flags))) != 1:
++                raise ValueError("S4 trial missing the direction exit before flags")
+         outputs[name] = sha256(result.encode()).hexdigest()
+         closed = False
+@@ -718,17 +738,20 @@
+         script = here / "M2" / "patch.py"
+         if (getattr(chain, "__name__", None) != "chain" or
+-                Path(chain.__code__.co_filename).absolute() != script or
+-                _digest(script) != m2_pin or depth_fingerprints() != pinned["p1_depth"]):
+-            raise ValueError("S4 batch no longer matches its M2 or P1 source")
++                Path(chain.__code__.co_filename).absolute() != script or _digest(script) != m2_pin):
++            raise ValueError("S4 needs the same M2 expansion")
+         chain(dict(libraries))
+-        depth = {"p1_depth": dict(pinned["p1_depth"]), "depth_sha256": _DEPTH_SHA}
++        sub = consume(dict(libraries))
++        fields = dict(libraries=dict(outputs), a1_sha256=dict(_SUN), paths=dict(paths),
++                      s5_branch=branch, period=period, msl_sha256=pinned["msl_sha256"],
++                      recipe_sha256=pinned["recipe_sha256"])
++        if (type(sub) is not dict or sub.get("m2_sha256") != m2_pin or type(sub.get("period")) is not int or
++                any(sub.get(k) != v for k, v in fields.items())):
++            raise ValueError("S4 and S5 disagree on the final libraries or selected path")
++        receipt = dict(**fields, s5=sub, p1_depth=dict(pinned["p1_depth"]), depth_sha256=_DEPTH_SHA,
++                       lean_code=pinned["lean_code"], header_code=pinned["header_code"],
++                       row_mask=x4["row_mask"], c02_header_sha256=header_pin, glue_sha256=glue_pin)
+         if period:
+-            return {**depth, "period": period, "issuable": False,
+-                    "recipe_sha256": pinned["recipe_sha256"],
+-                    "msl_sha256": pinned["msl_sha256"], "libraries": dict(outputs),
+-                    "a1_sha256": dict(_SUN)}
+-        return {**depth, "version_tag": expected_version, "assembly": expected_assembly,
+-                "recipe_sha256": pinned["recipe_sha256"],
+-                "s5_branch": branch, "a1_sha256": dict(_SUN), "libraries": dict(outputs)}
++            return {**receipt, "issuable": False}
++        return {**receipt, "version_tag": expected_version, "assembly": expected_assembly}
+ 
+     post.finish = finish
+@@ -838,6 +861,6 @@
+                                     dusk_range=dusk_range, lean_page=lean_page,
+                                     lazy_head=lazy_head, no_tail=no_tail))
+-    if record["header_code"] and (expected_version is None or expected_recipe is None):
+-        raise ValueError("S4 independent head needs a preflight version and recipe")
++    if record["header_code"]:
++        raise ValueError("S4 independent headers are source-only")
+     if expected_version is not None and (type(expected_version) is not int or
+                                          expected_version != record["version_tag"]):
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R27 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R28 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "03d42ee6c97477d2db74cb64f6336e54c9db62735300593aefcdab171c6ca431":
++    if sha256(data).hexdigest() != "ed45c5b7b290091f9ecc76018f491081c1bbc54abcd6c201857bdf02e7d016c7":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r27_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r28_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

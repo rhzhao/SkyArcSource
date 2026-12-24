@@ -1,0 +1,2561 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -228,9 +228,7 @@
+                                      [self.v.length(), self.i.length()]) {
+             return Err("V1 stale witness binding or length");
+         }
+-        enc.set_vertex_buffer(0, Some(&self.v), 0);
+-        enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
+-        Ok(())
++        Self::v3_emit(enc,&self.v,ty,buf,ix,None)
+     }
+ 
+     pub(super) fn index_bytes219(&self) -> u32 {
+@@ -287,6 +285,56 @@
+         self.hiz_solid219.query(if self.facade { self.generation219() } else { 0 },
+             self.len, [self.main_index_bytes219(), self.index_bytes219()], first, count, bounds)
+     }
++    pub(super) fn v3_emit(e:&RenderCommandEncoderRef,v:&metal::BufferRef,ty:MTLIndexType,
++        buf:&metal::BufferRef,ix:Range<u32>,indirect:Option<(&metal::BufferRef,usize,u64)>)->Result<(),&'static str> {
++        let width=match ty {MTLIndexType::UInt32=>4u64,MTLIndexType::UInt16=>2u64};
++        let offset=u64::from(ix.start)*width;
++        if ix.is_empty() || ix.start%3!=0 || ix.end%3!=0 || offset%4!=0
++            || u64::from(ix.end)*width>buf.length() || v.length()<24 {
++            return Err("invalid indexed witness");
++        }
++        e.set_vertex_buffer(0,Some(v),0);
++        if let Some((args,slot,at))=indirect {
++            if args.contents().is_null() || args.length()%20!=0
++                || (slot as u64).checked_mul(20)!=Some(at)
++                || at.checked_add(20).is_none_or(|end|end>args.length()) {
++                return Err("invalid static argument binding")
++            }
++            // SAFETY: private immutable CPU-written full/control buffer only.
++            // The GPU-written proposal buffer never enters this interface.
++            let words=unsafe{args.contents().cast::<[u32;5]>().add(slot).read_unaligned()};
++            if words != [ix.end-ix.start,1,ix.start,0,0] {
++                return Err("static argument differs from expected index range")
++            }
++            e.draw_indexed_primitives_indirect(MTLPrimitiveType::Triangle,ty,buf,0,args,at);
++        }else{
++            e.draw_indexed_primitives(MTLPrimitiveType::Triangle,ix.len() as u64,ty,buf,offset);
++        }
++        Ok(())
++    }
++
++    pub(super) fn v3_indirect(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>, args:&metal::BufferRef,slot:usize,at:u64)
++        -> Result<(), &'static str> {
++        let (ty, buf) = self.witness_indices219();
++        let offset = u64::from(ix.start) * u64::from(self.index_bytes219());
++        if ix.is_empty() || ix.start % 3 != 0 || ix.end % 3 != 0
++            || ix.end > self.len || offset % 4 != 0 {
++            return Err("V1 invalid witness range or alignment");
++        }
++        let (ids, table) = self.cuts219.as_deref().ok_or("V1 missing witness page")?;
++        let width = match ty { MTLIndexType::UInt16 => 2u64, MTLIndexType::UInt32 => 4u64 };
++        // The caller preflights all parents once. Recheck the actual immutable
++        // bindings here in O(1), including the widened short-page companion.
++        if !self.facade || width != u64::from(self.index_bytes219())
++            || buf.length() != width * u64::from(self.len)
++            || ids.contains(&0)
++            || *ids != [self.v.contents() as usize, self.i.contents() as usize, buf.contents() as usize]
++            || !table.matches_upload(self.len, self.generation219, self.main_index_bytes219(),
++                                     [self.v.length(), self.i.length()]) {
++            return Err("V1 stale witness binding or length");
++        }
++        Self::v3_emit(enc,&self.v,ty,buf,ix,Some((args,slot,at)))
++    }
+     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
+         if ix.is_empty() {
+             return;
+@@ -303,6 +351,7 @@
+             &self.i,
+             u64::from(ix.start) * width,
+         );
++        super::v3::observe_draw(self,width,&ix);
+     }
+     pub(super) fn has_trees(&self) -> bool {
+         self.tail != 0
+--- /dev/null
++++ b/graphics/src/apple/indirect.metal
+@@ -0,0 +1,28 @@
++// V-B proposal ONLY. The executed indirect buffer is immutable and bound
++// read-only. Never compact or scatter counts into another geometry slot.
++#include <metal_stdlib>
++using namespace metal;
++struct V3Row { uint4 stamp; uint4 meta; float4 z; };
++struct V3Args { uint count, instances, first; int baseVertex; uint baseInstance; };
++struct V3Batch { uint4 stamp; uint4 limits; };
++static_assert(sizeof(V3Args) == 20, "indexed indirect ABI");
++static_assert(sizeof(V3Row) == 48, "V2 row ABI");
++kernel void v3_propose(device const V3Args *original [[buffer(0)]],
++                       device V3Args *proposal [[buffer(1)]],
++                       device const V3Row *rows [[buffer(2)]],
++                       constant V3Batch &batch [[buffer(3)]],
++                       uint i [[thread_position_in_grid]]) {
++    if (i >= batch.limits.x) return;
++    V3Row r = rows[i];
++    float nearZ = r.z.x, farZ = r.z.y, bias = r.z.z;
++    // limits.yz is the half-open span of protected u16 slots. The table
++    // is never submitted. Even a damaged Hi-Z row cannot zero this span.
++    bool eligible = batch.limits.y <= batch.limits.z && batch.limits.z <= batch.limits.x
++                 && (i < batch.limits.y || i >= batch.limits.z);
++    bool hidden = eligible && all(r.stamp == batch.stamp) && all(batch.stamp != 0u)
++               && r.meta.x == i && r.meta.y == 1u && r.meta.z == 1u
++               && r.meta.w >= 1u && r.meta.w <= 13u
++               && nearZ > 0.f && nearZ < 1.f && farZ <= 1.f
++               && bias == max(farZ*(1.f/32768.f),1.e-9f) && farZ > nearZ+bias && r.z.w == 0.f;
++    proposal[i].count = hidden ? 0u : original[i].count;
++}
+--- /dev/null
++++ b/graphics/src/apple/indirect.rs
+@@ -0,0 +1,218 @@
++//! Metal DrawIndexedPrimitivesIndirectArguments: indexStart is in elements,
++//! indexBufferOffset is always zero. One argument per original, unsorted slot.
++pub type Args = [u32; 5];
++pub const STRIDE: u64 = std::mem::size_of::<Args>() as u64;
++const _: () = assert!(STRIDE == 20);
++
++pub fn full(first: u32, count: u32) -> Args {
++    [count, 1, first, 0, 0]
++}
++
++// Only index width in the original draw governs eligibility. A u32 copy
++// fixes the proof draw's alignment but cannot legalize an original u16 draw.
++pub const SHORT_PAGE: usize = 3;
++pub fn protected_slots(
++    pages: impl Iterator<Item = (usize, u32, u32, bool)>,
++) -> Result<[u32; 2], String> {
++    let mut interval = [0, 0];
++    let mut previous = 0;
++    for (i, (page, main, witness, target)) in pages.enumerate() {
++        let short = page == SHORT_PAGE;
++        if page == 0
++            || page < previous
++            || main != if short { 2 } else { 4 }
++            || witness != 4
++            || short && target
++        {
++            return Err(format!("V-B page, width or short target at slot {i}"));
++        }
++        if short {
++            let index = u32::try_from(i).map_err(|_| "slot overflow")?;
++            if previous != page {
++                interval[0] = index;
++            }
++            interval[1] = index.checked_add(1).ok_or("slot overflow")?;
++        }
++        previous = page;
++    }
++    Ok(interval)
++}
++
++pub fn verify_short(
++    page: usize,
++    target: bool,
++    meta: [u32; 4],
++    z: [f32; 4],
++    expected: Args,
++    proposal: Args,
++) -> Result<(), String> {
++    if page == SHORT_PAGE
++        && (target || meta[1..] != [0, 2, 0] || z != [0.; 4] || proposal != expected)
++    {
++        return Err("V-B short page must be exempt and unchanged".into());
++    }
++    Ok(())
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn verify(
++    stamp: [u32; 4],
++    row_stamp: [u32; 4],
++    slot: u32,
++    meta: [u32; 4],
++    z: [f32; 4],
++    solid: bool,
++    expected: Args,
++    submitted: Args,
++    proposal: Args,
++    direct: u64,
++    indirect: u64,
++) -> Result<(), String> {
++    let [id, bit, reason, level] = meta;
++    let [near, far, bias, pad] = z;
++    if stamp.contains(&0)
++        || stamp != row_stamp
++        || slot != id
++        || bit > 1
++        || !(1..=6).contains(&reason)
++        || (bit == 1) != (reason == 1)
++        || submitted != expected
++        || expected[0] == 0
++        || direct != indirect
++    {
++        return Err(format!("slot={slot} stale, wrong command or divergent replay {meta:?} {submitted:?} {expected:?} {direct} vs {indirect}"));
++    }
++    let mut predicted = expected;
++    if bit != 0 {
++        if !solid
++            || !(1..=13).contains(&level)
++            || !(near > 0.
++                && near < 1.
++                && far <= 1.
++                && far > near + bias
++                && bias == (far / 32768.).max(1e-9)
++                && pad == 0.)
++            || direct != 0
++        {
++            return Err(format!(
++                "V-B unsafe slot={slot} depth={z:?} passed={direct}"
++            ));
++        }
++        predicted[0] = 0;
++    }
++    if proposal != predicted {
++        return Err(format!(
++            "slot={slot} corrupt proposal {proposal:?} vs {predicted:?}"
++        ));
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn short_page_keeps_all_even_and_odd_ranges() {
++        let short = (3, 2, 4, false);
++        let long = (2, 4, 4, true);
++        let after = (4, 4, 4, true);
++        assert_eq!(
++            protected_slots([long, short, short, after].into_iter()).unwrap(),
++            [1, 3]
++        );
++        assert_eq!(protected_slots([short].into_iter()).unwrap(), [0, 1]);
++        assert_eq!(protected_slots([long, after].into_iter()).unwrap(), [0, 0]);
++        assert!(protected_slots([short, after, short].into_iter()).is_err());
++        for malformed in [
++            (3, 2, 4, true),
++            (3, 4, 4, false),
++            (3, 2, 2, false),
++            (2, 2, 4, false),
++        ] {
++            assert!(protected_slots([malformed].into_iter()).is_err());
++        }
++        for first in [0, 44313, 48639] {
++            let args = full(first, 6);
++            let exempt = [1, 0, 2, 0];
++            assert!(verify_short(3, false, exempt, [0.; 4], args, args).is_ok());
++            assert!(verify_short(3, true, exempt, [0.; 4], args, args).is_err());
++            assert!(verify_short(3, false, C, Z, args, args).is_err());
++            assert!(verify_short(3, false, exempt, [0.; 4], args, full(first, 0)).is_err());
++            assert!(verify_short(3, false, [1, 0, 4, 0], [0.; 4], args, args).is_err());
++        }
++    }
++    const STAMP: [u32; 4] = [1, 2, 3, 4];
++    const Z: [f32; 4] = [0.25, 0.5, 0.5 / 32768., 0.];
++    const C: [u32; 4] = [3, 1, 1, 3];
++    const F: Args = [12, 1, 6, 0, 0];
++    const P: Args = [0, 1, 6, 0, 0];
++    #[test]
++    fn frozen_offsets_and_every_field() {
++        assert_eq!(full(6, 12), F);
++        assert_eq!(STRIDE * 3, 60);
++        assert!(verify(STAMP, STAMP, 3, C, Z, true, F, F, P, 0, 0).is_ok());
++        for k in 0..5 {
++            let mut f = F;
++            f[k] += 1;
++            let mut p = P;
++            p[k] += 1;
++            assert!(verify(STAMP, STAMP, 3, C, Z, true, F, f, P, 0, 0).is_err());
++            assert!(verify(STAMP, STAMP, 3, C, Z, true, F, F, p, 0, 0).is_err());
++        }
++    }
++    #[test]
++    fn stale_partial_and_reordered_rows() {
++        for k in 0..4 {
++            let mut stamp = STAMP;
++            stamp[k] += 1;
++            assert!(verify(STAMP, stamp, 3, C, Z, true, F, F, P, 0, 0).is_err());
++        }
++        for m in [
++            [4, 1, 1, 3],
++            [3, 0, 1, 3],
++            [3, 1, 6, 3],
++            [3, 1, 1, 0],
++            [3, 2, 1, 3],
++        ] {
++            assert!(verify(STAMP, STAMP, 3, m, Z, true, F, F, P, 0, 0).is_err());
++        }
++    }
++    #[test]
++    fn slit_tie_behind_camera_glass_and_unmatched_samples() {
++        for far in [0., 0.25, 0.25 + 1e-7, f32::NAN, 1.1] {
++            assert!(verify(
++                STAMP,
++                STAMP,
++                3,
++                C,
++                [0.25, far, (far / 32768.).max(1e-9), 0.],
++                true,
++                F,
++                F,
++                P,
++                0,
++                0
++            )
++            .is_err());
++        }
++        assert!(verify(
++            STAMP,
++            STAMP,
++            3,
++            C,
++            [-0.01, 0.5, Z[2], 0.],
++            true,
++            F,
++            F,
++            P,
++            0,
++            0
++        )
++        .is_err());
++        assert!(verify(STAMP, STAMP, 3, C, Z, false, F, F, P, 0, 0).is_err());
++        assert!(verify(STAMP, STAMP, 3, C, Z, true, F, F, P, 1, 1).is_err());
++        let keep = [3, 0, 2, 0];
++        assert!(verify(STAMP, STAMP, 3, keep, [0.; 4], false, F, F, F, 12, 12).is_ok());
++        assert!(verify(STAMP, STAMP, 3, keep, [0.; 4], false, F, F, F, 12, 0).is_err());
++    }
++}
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -23,6 +23,7 @@
+ mod review;
+ mod route;
+ mod scene;
++mod v3;
+ mod stages;
+ mod trace;
+ mod trial;
+@@ -305,6 +306,7 @@
+         };
+         let trial = trial::Trial::new(&args);
+         lab218::init(&args, trial.is_some());
++        let trial=if v3::init(&args,trial.is_some()){trial}else{None};
+         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
+         let arc49 = cfg!(feature = "arc49") && !drone && trial.as_ref().map_or_else(
+             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+@@ -378,6 +380,7 @@
+         self.last = Instant::now();
+         self.dirty = true;
+         if !on {
++            self.gpu.abort_v3("background");
+             if let Some(t) = self.trial.as_mut() {
+                 t.interrupt();
+             }
+@@ -1085,11 +1088,16 @@
+         }
+         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
+             let Some(s) = self.session.as_mut() else {
+-                self.trial = None;
++                self.gpu.abort_v3("lost session"); self.trial = None;
+                 return;
+             };
+             if !t.advance(s, now) {
+                 if t.finished(now) {
++                    if matches!(lab218::arm(), lab218::Arm::VS | lab218::Arm::VO) {
++                        let v1_ok = geometry::v219::finish();
++                        lab218::close_part("V1", v1_ok);
++                        self.gpu.finalize_v3(v1_ok);
++                    }
+                     self.trial = None;
+                     lab218::trial_closed(); // C03 R4: last statement after all finalizers
+                     self.action(Action::Home);
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -141,6 +141,7 @@
+     pub district: Pipe,
+     pub land: Pipe,
+     pub town: Pipe,
++    pub v3_depth: Option<(Pipe,Pipe)>,
+     pub facade: Pipe,
+     pub facade_depth: Pipe,
+     pub facade_mirror: Pipe,
+@@ -268,6 +269,11 @@
+             solar: rt.then(|| pipe("sky_vs", "solar_depth")).transpose()?,
+             district: pipe("district_vs", "")?,
+             land: pipe("land_vs", "terrain_fs")?,
++            v3_depth: if rt && super::v3::requested() {
++                pipe("facade_vs","").and_then(|facade|
++                    pipe("sky_vs","").map(|sky|(facade,sky)))
++                    .map_err(|e|eprintln!("V3 depth PSO unavailable: {e}")).ok()
++            } else {None},
+             facade: pipe("facade_vs", "facade_fs")?,
+             facade_depth: pipe("facade_depth_vs", "")?,
+             facade_mirror: pipe("facade_vs", "facade_clip_fs")?,
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -378,6 +378,32 @@
+             no_fx: false,
+         })
+     }
++    pub(super) fn finalize_v3(&mut self,v1_ok:bool) {
++        use super::lab218::{arm, Arm};
++        if !matches!(arm(),Arm::VO|Arm::VS){return;}
++        let mut valid=v1_ok && !super::v3::launched();
++        if super::v3::requested() {
++            if let Some(scene)=self.scene.as_mut() {
++                if let Some(mut probe)=scene.v3_probe.take() {
++                    match probe.publish(v1_ok) {
++                        Ok(())=>valid=true,
++                        Err(why)=>probe.fail(&why),
++                    }
++                }
++                scene.v3_close("missing final proof");
++            }else{super::v3::abort("no scene at finalization");}
++        }
++        eprintln!("V219 closed valid={valid}");
++        if super::v3::launched() {
++            super::lab218::close_part("V3", valid);
++        }
++    }
++    pub(super) fn abort_v3(&mut self,why:&str) {
++        if super::v3::launched() {
++            if let Some(scene)=self.scene.as_mut(){scene.v3_close(why);}
++            else {super::v3::abort(why);}
++        }
++    }
+     pub fn foreground(&mut self, active: bool) {
+         self.gate.set_active(active);
+         if !active {
+@@ -517,6 +543,9 @@
+             );
+             let Some(targets) = Targets::new(&self.d, input) else {
+                 eprintln!("Metal render target allocation failed {input:?}");
++                if super::v3::launched() {
++                    self.abort_v3("render target allocation failed");
++                }
+                 // V1 target failure in fixed diagnostics.
+                 if matches!(super::lab218::arm(), super::lab218::Arm::VS | super::lab218::Arm::VO) {
+                     if let Some(t) = trial.as_mut() { t.interrupt(); }
+@@ -546,6 +575,10 @@
+             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
+             if let Some(gp) = &s.targets.gp219 {
+                 gp.request(cmd, trial.as_ref().is_some_and(|t| t.wants_gp219()));
++            }
++            scene.v3_active = super::v3::requested() && trial.as_ref().is_some_and(|t| t.diagnostic);
++            if scene.v3_active && scene.v3_probe.is_none() {
++                scene.v3_probe = super::v3::Probe::open(&self.d).map(Box::new);
+             }
+             scene.encode(
+                 &self.d,
+@@ -597,6 +630,10 @@
+             if let Some(scene) = &mut self.scene {
+                 scene.cancel_uploads(cmd);
+                 scene.invalidate_shadows();
++            }
++            if super::v3::launched() {
++                self.abort_v3("drawable canceled before submission");
++                if let Some(t) = trial.as_mut() { t.interrupt(); }
+             }
+             return false;
+         };
+@@ -654,6 +691,26 @@
+         self.ui.used_by(cmd);
+         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
+             t.diagnostic_finished(cmd);
++            // V3-219: include the very last submitted frame. No extra waits.
++            if super::v3::launched() {
++                if let Some(scene) = &mut self.scene {
++                    if let Some(mut probe) = scene.v3_probe.take() {
++                        if let Err(why) = probe.finish(cmd, scene.experiment218, scene.v3_city()) {
++                            probe.fail(&why);
++                            scene.v3_close(&why);
++                            t.interrupt();
++                        } else {
++                            scene.v3_probe=Some(probe);
++                        }
++                    } else {
++                        scene.v3_close("missing probe or interrupted setup");
++                        t.interrupt();
++                    }
++                } else {
++                    super::v3::abort("missing scene");
++                    t.interrupt();
++                }
++            }
+         }
+         if let Some(t) = trial.as_mut().filter(|t| t.photos) {
+             if let Err(e) = t.save_photo(cmd, s.targets.gp219.as_ref()) {
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -165,6 +165,8 @@
+     pub(super) full_mirror: bool,
+     proof218: Option<sea_proof::Relief>,
+     pub(super) experiment218: super::lab218::Stats,
++    pub(super) v3_probe: Option<Box<super::v3::Probe>>,
++    pub(super) v3_active: bool,
+     pub(super) receipt219: Option<geometry::v219::Receipt>,
+     edges219: geometry::v219::Edges,
+     pub(super) planar_encoded: bool,
+@@ -784,6 +786,8 @@
+             full_mirror: false,
+             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
+             experiment218: Default::default(),
++            v3_probe: None,
++            v3_active: false,
+             receipt219: None,
+             edges219: geometry::v219::Edges::new(matches!(super::lab218::arm(), super::lab218::Arm::V)
+                 && geometry::v219::EDGE_ENABLED && geometry::v219::edge_photo(std::env::args())),
+@@ -1583,6 +1587,67 @@
+                 }
+             }
+         }
++        // V3-219 observer: no state from the witness encoder flows into the main pass.
++        if measured && self.v3_active && !map && !v.map && !v.preview {
++            if let Some(mut probe) = self.v3_probe.take() {
++                probe.pending = Some((|| {
++                    if !v.vp.is_finite() || !v.rays || hardware.is_none() ||
++                        geometry::v219::View::new(&u.vp,&u.origin).is_none() {
++                        return Err("invalid VO camera or missing hardware RT".to_owned());
++                    }
++                    let mut slots = Vec::new();
++                    let mut parents=Vec::new();
++                    let mut expected=Vec::new();
++                    let mut summary=super::v3::Summary::default();
++                    let mut bad_parent = false;
++                    for (page, m) in self.city.iter().enumerate() {
++                        let runs=summary.page(page,m.generation219(),m.main_index_bytes219(),
++                            m.scenery.iter().enumerate().filter_map(|(i,tile)| {
++                                if !visible(&clip,tile) || !range(tile,1.) {return None;}
++                                if page!=0 {parents.push((page,i,tile.far.clone()));}
++                                Some((i,tile.far.clone(),tile.reach.to_bits()))
++                            }))?;
++                        expected.extend(runs.into_iter().map(|ix|super::v3::Draw {
++                            object:m as *const Geometry as usize, generation:m.generation219(),
++                            width:u64::from(m.main_index_bytes219()), range:ix,
++                        }));
++                        if page==0 && !m.facade {continue;}
++                        if !m.facade || m.cuts219().is_none() {
++                            return Err(format!("V3 missing cuts on page {page}"));
++                        }
++                        if !m.visit219(page, &u.vp, &u.origin,
++                            |tile| visible(&clip, tile) && range(tile, 1.),
++                            |parent, r| {
++                                if page != r.page || !m.facade || parent.end > m.len ||
++                                    m.scenery.get(r.tile).is_none_or(|t| t.far != parent) {
++                                    bad_parent = true;
++                                    return;
++                                }
++                                slots.push(super::v3::Slot {
++                                    page, tile:r.tile, parent, first:r.first, count:r.count,
++                                    bounds:r.bounds, plane:r.plane,
++                                });
++                            }) {
++                            return Err(format!("V3 invalid visit page {page}"));
++                        }
++                    }
++                    if bad_parent { return Err("V3 wrong parent or PSO".to_owned()); }
++                    probe.issue(d, cmd, &u, t.size, v.period, self.experiment218.library, slots, summary, expected, &parents, &self.city, pipes, &self.alpha, |e| {
++                        // Same VS globals, ridge sampler, block table and lengths.
++                        // No fragment execution, acceleration structure or RT lookup.
++                        send(e,&u);
++                        self.inputs.bind(e);
++                        let sizes=hardware.unwrap().1.sizes_for(self.block_count,
++                            u.flap[3]>0.5,u.seat[2]< -5.0);
++                        e.set_vertex_bytes(20,12,sizes.as_ptr().cast());
++                    }, |observer, stamp, queries| {
++                        self.hiz_observe219(observer, d, cmd, t, &u, pipes, focus,
++                            |tile| visible(&clip, tile), stamp, queries)
++                    }, )
++                })());
++                self.v3_probe = Some(probe);
++            }
++        }
+         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+         self.bind(e, &u, t);
+         e.set_fragment_texture(8, Some(&t.mirror));
+@@ -1637,6 +1702,8 @@
+         } else {
+             town
+         };
++        let v3_tap = measured && self.v3_active && self.v3_probe.as_ref().is_some_and(|p| p.pending.is_some());
++        if v3_tap { geometry::v219::v3_begin(); super::v3::begin_calls(); }
+         // V219 city begin
+         use super::lab218::Arm;
+         use geometry::v219::{self, Mode as CityMode};
+@@ -1711,6 +1778,13 @@
+                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+             }
+         }
++        if v3_tap {
++            let observed = geometry::v219::v3_end();
++            let calls=super::v3::end_calls();
++            if let Some(probe) = self.v3_probe.as_mut() {
++                probe.check_visit(observed.as_deref(),calls.as_deref());
++            }
++        }
+         // V219 city end
+         let traffic = if map {
+             None
+@@ -2418,3 +2492,18 @@
+         }
+     }
+ }
++
++impl Scene {
++    pub(super) fn v3_city(&self)->&[Geometry]{ &self.city }
++    pub(super) fn v3_close(&mut self,why:&str) {
++        self.v3_active=false;
++        if let Some(mut probe)=self.v3_probe.take() {probe.fail(why);}
++        super::v3::abort(why);
++        if let Some((p,_))=self.rt.as_mut(){p.v3_depth=None; p.hiz_depth219=None;}
++        for p in self.daylight.iter_mut().chain(self.clear_dusk.iter_mut()) {
++            p.v3_depth=None; p.hiz_depth219=None;
++        }
++        #[cfg(any(target_os = "ios", test))]
++        if let Some(p)=self.nocturnal.as_mut(){p.v3_depth=None; p.hiz_depth219=None;}
++    }
++}
+--- /dev/null
++++ b/graphics/src/apple/tail_io.rs
+@@ -0,0 +1,169 @@
++//! Offline diagnostics. Reject stale identities, including replacement of a
++//! partial file while publishing. Only the owner can remove its own partial.
++use std::io::{self, Read, Write};
++use std::os::unix::fs::MetadataExt;
++use std::path::Path;
++
++pub(crate) fn directory(dir: &Path) -> io::Result<()> {
++    if !dir.is_absolute()
++        || dir
++            .components()
++            .any(|c| c == std::path::Component::ParentDir)
++    {
++        return Err(io::Error::other("unsafe diagnostic directory"));
++    }
++    for p in dir.ancestors() {
++        if !p.symlink_metadata()?.is_dir() {
++            return Err(io::Error::other("linked diagnostic directory"));
++        }
++    }
++    Ok(())
++}
++
++fn same(path: &Path, file: &std::fs::Metadata) -> io::Result<()> {
++    let current = path.symlink_metadata()?;
++    if !current.is_file()
++        || current.dev() != file.dev()
++        || current.ino() != file.ino()
++        || current.len() != file.len()
++    {
++        return Err(io::Error::other("replaced evidence file"));
++    }
++    Ok(())
++}
++
++pub(crate) fn small(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
++    directory(dir)?;
++    if !matches!(
++        name,
++        "flight.csv"
++            | "nora.csv"
++            | "route218.csv"
++            | "nora219.json"
++            | "v1.frames.csv"
++            | "v3.frames.csv"
++    ) {
++        return Err(io::Error::other("unexpected ledger name"));
++    }
++    let path = dir.join(name);
++    const MAX: u64 = 4 * 1024 * 1024;
++    let metadata = path.symlink_metadata()?;
++    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX {
++        return Err(io::Error::other("unsafe or oversized ledger"));
++    }
++    let file = std::fs::File::open(&path)?;
++    let opened = file.metadata()?;
++    same(&path, &opened)?;
++    same(&path, &metadata)?;
++    let mut bytes = Vec::new();
++    file.take(MAX + 1).read_to_end(&mut bytes)?;
++    directory(dir)?;
++    same(&path, &opened)?;
++    if bytes.len() as u64 != metadata.len() {
++        return Err(io::Error::other("ledger changed while reading"));
++    }
++    Ok(bytes)
++}
++
++pub(crate) fn publish(
++    dir: &Path,
++    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
++) -> io::Result<()> {
++    directory(dir)?;
++    let tmp = dir.join("v3.seal.part");
++    let dst = dir.join("v3.seal");
++    let mut file = std::fs::File::create_new(&tmp)?;
++    let result = (|| {
++        write(&mut file)?;
++        file.flush()?;
++        file.sync_all()?;
++        directory(dir)?;
++        same(&tmp, &file.metadata()?)?;
++        for name in ["v3.invalid", "v1.frames.csv.part", "nora219.json.part"] {
++            match dir.join(name).symlink_metadata() {
++                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
++                _ => return Err(io::Error::other("pending or invalid before seal")),
++            }
++        }
++        std::fs::hard_link(&tmp, &dst)?;
++        same(&dst, &file.metadata()?)
++    })();
++    directory(dir)?;
++    same(&tmp, &file.metadata()?)?;
++    std::fs::remove_file(tmp)?;
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::os::unix::fs::symlink;
++    fn fresh(tag: &str) -> std::path::PathBuf {
++        let d = std::env::temp_dir().join(format!("v3-{}-{}", std::process::id(), tag));
++        fs::create_dir(&d).unwrap();
++        d
++    }
++    #[test]
++    fn exclusive() {
++        let d = fresh("publish");
++        let tmp = d.join("v3.seal.part");
++        let dst = d.join("v3.seal");
++        let seal = || publish(&d, |f| writeln!(f, "new"));
++        fs::write(&tmp, "old").unwrap();
++        assert!(seal().is_err());
++        assert_eq!(fs::read(&tmp).unwrap(), b"old");
++        fs::remove_file(&tmp).unwrap();
++        assert!(publish(&d, |f| {
++            writeln!(f, "partial")?;
++            Err(io::Error::other("injected"))
++        })
++        .is_err());
++        assert!(!tmp.exists() && !dst.exists());
++        fs::write(&dst, "previous").unwrap();
++        assert!(seal().is_err());
++        assert_eq!(fs::read(&dst).unwrap(), b"previous");
++        assert!(!tmp.exists());
++        fs::remove_file(&dst).unwrap();
++        for name in ["v3.invalid", "v1.frames.csv.part", "nora219.json.part"] {
++            let path = d.join(name);
++            symlink("absent", &path).unwrap();
++            assert!(seal().is_err());
++            assert!(!tmp.exists() && !dst.exists());
++            fs::remove_file(path).unwrap();
++        }
++        seal().unwrap();
++        assert_eq!(fs::read(&dst).unwrap(), b"new\n");
++        assert!(!tmp.exists());
++    }
++    #[test]
++    fn replacement() {
++        let d = fresh("race");
++        let tmp = d.join("v3.seal.part");
++        assert!(publish(&d, |file| {
++            writeln!(file, "owned")?;
++            fs::rename(&tmp, d.join("moved"))?;
++            fs::write(&tmp, b"other\n")
++        })
++        .is_err());
++        assert_eq!(fs::read(&tmp).unwrap(), b"other\n");
++        assert!(!d.join("v3.seal").exists());
++    }
++    #[test]
++    fn bounded() {
++        let d = fresh("read");
++        let path = d.join("nora.csv");
++        fs::write(&path, "ok").unwrap();
++        assert_eq!(small(&d, "nora.csv").unwrap(), b"ok");
++        symlink("nora.csv", d.join("flight.csv")).unwrap();
++        symlink(&d, d.join("via")).unwrap();
++        assert!(small(&d, "flight.csv").is_err());
++        assert!(small(&d.join("via"), "nora.csv").is_err());
++        assert!(small(&d, "../nora.csv").is_err());
++        fs::File::create(&path)
++            .unwrap()
++            .set_len(4 * 1024 * 1024 + 1)
++            .unwrap();
++        assert!(small(&d, "nora.csv").is_err());
++    }
++}
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -14,7 +14,22 @@
+ }
+ 
+ #[inline]
+-fn observe(_record: Record) {}
++fn observe(record: Record) {
++    V3_RECORDS.with(|r| {
++        if let Some(out) = r.borrow_mut().as_mut() { out.push(record); }
++    });
++}
++// Only the synchronous CPU visit between the two V1 markers is tapped.
++std::thread_local! {
++    static V3_RECORDS: std::cell::RefCell<Option<Vec<Record>>> =
++        const { std::cell::RefCell::new(None) };
++}
++pub(crate) fn v3_begin() {
++    V3_RECORDS.with(|r| *r.borrow_mut() = Some(Vec::new()));
++}
++pub(crate) fn v3_end() -> Option<Vec<Record>> {
++    V3_RECORDS.with(|r| r.borrow_mut().take())
++}
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(crate) enum Mode {
+--- /dev/null
++++ b/graphics/src/apple/v3.rs
+@@ -0,0 +1,751 @@
++//! Untimed VO only, installed separately from V1. No draw decisions escape.
++use super::{
++    geometry::Geometry,
++    lab218::{arm, Arm, Stats},
++    pipeline::{Programs, DEPTH},
++    render::{buffer, texture},
++};
++use metal::*;
++use std::{
++    fs::File,
++    io::{BufWriter, Write},
++    path::PathBuf,
++};
++#[path = "v3_core.rs"]
++mod audit;
++#[path = "v3_close.rs"]
++mod close;
++pub(super) use audit::{Draw, Slot, Summary};
++use audit::{Page, Totals, FRAMES, GROUP};
++use std::sync::{
++    atomic::{AtomicBool, Ordering},
++    OnceLock,
++};
++#[path = "v3_vb.rs"] mod vb;
++use super::hiz219;
++
++// Object addresses only disambiguate owners during a synchronous city
++// loop. No address is persisted, dereferenced, or reused as a generation.
++std::thread_local! {
++    static CALLS:std::cell::RefCell<Option<Vec<Draw>>>=const{std::cell::RefCell::new(None)};
++}
++pub(super) fn begin_calls() {
++    CALLS.with(|r| *r.borrow_mut() = Some(Vec::new()));
++}
++pub(super) fn end_calls() -> Option<Vec<Draw>> {
++    CALLS.with(|r| r.borrow_mut().take())
++}
++#[inline]
++pub(super) fn observe_draw(m: &Geometry, width: u64, ix: &std::ops::Range<u32>) {
++    if !requested() {
++        return;
++    }
++    CALLS.with(|r| {
++        if let Some(out) = r.borrow_mut().as_mut() {
++            out.push(Draw {
++                object: m as *const Geometry as usize,
++                generation: m.generation219(),
++                width,
++                range: ix.clone(),
++            });
++        }
++    });
++}
++
++pub(super) struct Pending {
++    owner: CommandBuffer,
++    visit_matched: bool,
++    summary: Summary,
++    expected: Vec<Draw>,
++    pages: Vec<Page>,
++    selected: Vec<usize>,
++    draws: Vec<usize>,
++    slots: Vec<Slot>,
++    totals: Totals,
++    batches: Vec<Buffer>,
++    size: [u32; 2],
++    period: u8,
++    library: u8,
++    vb:Option<vb::Frame>,
++}
++pub(super) struct Probe {
++    pub(super) pending: Option<Result<Pending, String>>,
++    serial: u32,
++    seal: String,
++    dir: PathBuf,
++    label: String,
++    evidence: audit::Evidence,
++    uploads: Vec<Page>,
++    frames: BufWriter<File>,
++    pages: BufWriter<File>,
++    rows: BufWriter<File>,
++    groups: BufWriter<File>,
++    controls: BufWriter<File>,
++    vb:Option<vb::State>,
++}
++
++fn io(e: std::io::Error) -> String {
++    e.to_string()
++}
++
++struct Run {
++    label: String,
++    dir: PathBuf,
++    hiz: usize,
++}
++static RUN: OnceLock<Run> = OnceLock::new();
++static CLOSED: AtomicBool = AtomicBool::new(false);
++const HAS_VB: bool = true;
++
++fn invalid(dir: &std::path::Path, why: &str) {
++    eprintln!("V3 INVALID {why}");
++    if close::tail::directory(dir).is_err() {
++        return;
++    }
++    if let Err(e) = File::create_new(dir.join("v3.invalid")).and_then(|mut f| writeln!(f, "{why}"))
++    {
++        eprintln!("V3 invalidation: {e}");
++    }
++}
++
++pub(super) fn init(args: &[String], trial: bool) -> bool {
++    let count = |flag: &str| args.iter().filter(|s| s.as_str() == flag).count();
++    let value = |flag: &str| {
++        args.windows(2)
++            .find(|p| p[0] == flag)
++            .map(|p| p[1].as_str())
++    };
++    let hiz = count("--v3-hiz");
++    if count("--v3-proof") == 0 && hiz == 0 {
++        return true;
++    }
++    let Some(label) = value("--run").filter(|s| {
++        count("--run") == 1
++            && !s.is_empty()
++            && s.len() <= 48
++            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
++    }) else {
++        eprintln!("V3 INVALID need unique --run");
++        return false;
++    };
++    let Some(home) = std::env::var_os("HOME") else {
++        return false;
++    };
++    let dir = PathBuf::from(home).join("Documents/SkyTrials").join(label);
++    // Only touch a fresh directory just created by Trial. Never invalidate a previous run.
++    if !trial
++        || close::tail::directory(&dir).is_err()
++        || !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none())
++    {
++        eprintln!("V3 INVALID missing trial or reused run directory");
++        return false;
++    }
++    if arm() != Arm::VO
++        || count("--experiment219") != 1
++        || value("--experiment219") != Some("VO")
++        || count("--duo") != 1
++        || value("--duo") != Some("nora-stages")
++        || count("--v3-proof") != 1
++        || hiz > usize::from(HAS_VB)
++    {
++        invalid(
++            &dir,
++            "need VO nora-stages --v3-proof, optional --v3-hiz on V-B build only",
++        );
++        return false;
++    }
++    RUN.set(Run {
++        label: label.to_owned(),
++        dir,
++        hiz,
++    })
++    .is_ok()
++}
++pub(super) fn launched() -> bool {
++    RUN.get().is_some()
++}
++pub(super) fn requested() -> bool {
++    RUN.get().is_some() && !CLOSED.load(Ordering::Acquire)
++}
++pub(super) fn abort(why: &str) {
++    if let Some(run) = RUN.get() {
++        if !CLOSED.swap(true, Ordering::AcqRel) {
++            invalid(&run.dir, why);
++        }
++    }
++}
++
++// The PSO comes from the actual Programs instance chosen for this frame.
++// Refuse any loaded fallback, even if an active file happens to match.
++fn verified_library(id: u8) -> bool {
++    use super::lab218 as lab;
++    let sha = match id {
++        1 => "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++        2 => "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++        3 => "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++        _ => return false,
++    };
++    lab::lib_origin(id) == "A"
++        && lab::lib_sha(id) == sha
++        && lab::lib_note(id).is_empty()
++        && lab::partial().is_empty()
++}
++
++fn snapshot(city: &[Geometry]) -> Result<Vec<Page>, String> {
++    if city.first().is_none_or(|m| m.facade) {
++        return Err("missing base survey".into());
++    }
++    let mut out = Vec::with_capacity(audit::FROZEN.len());
++    for (page, m) in city.iter().enumerate().skip(1) {
++        if !m.facade || m.cuts219().is_none() {
++            return Err(format!("invalid compact page {page}"));
++        }
++        out.push(Page {
++            generation: m.generation219(),
++            tiles: m.scenery.len(),
++            indices: m.len,
++            width: m.index_bytes219(),
++            main_width: m.main_index_bytes219(),
++        });
++    }
++    audit::inventory(&out)?;
++    Ok(out)
++}
++
++impl Drop for Probe {
++    fn drop(&mut self) {
++        if requested() {
++            self.fail("probe dropped before seal");
++        }
++    }
++}
++
++impl Probe {
++    pub(super) fn open(d: &DeviceRef) -> Option<Self> {
++        if !requested() {
++            return None;
++        }
++        let run = RUN.get()?;
++        let open = || -> Result<Self, String> {
++            let dir = run.dir.clone();
++            close::tail::directory(&dir).map_err(io)?;
++            let label = &run.label;
++            let hiz = run.hiz;
++            let vb = match hiz {
++                0 => None,
++                1 => Some(vb::State::new(d,&dir)?),
++                _ => return Err("duplicate --v3-hiz".into()),
++            };
++            let mut frames =
++                BufWriter::new(File::create_new(dir.join("v3.frames.csv")).map_err(io)?);
++            writeln!(
++                frames,
++                "serial,pages,parents,draws,uploads,parent_hash,a_hash"
++            )
++            .map_err(io)?;
++            let mut pages = BufWriter::new(File::create_new(dir.join("v3.pages.csv")).map_err(io)?);
++            writeln!(
++                pages,
++                "serial,page,generation,parents,indices,width,main_width,selected,draws"
++            )
++            .map_err(io)?;
++            let mut rows = BufWriter::new(File::create_new(dir.join("v3.rows.csv")).map_err(io)?);
++            let mut groups =
++                BufWriter::new(File::create_new(dir.join("v3.groups.csv")).map_err(io)?);
++            writeln!(
++                rows,
++                "serial,slot,page,tile,parent,end,first,count,plane,samples,generation"
++            )
++            .map_err(io)?;
++            writeln!(
++                groups,
++                "serial,period,w,h,library,group,first,len,head,tail"
++            )
++            .map_err(io)?;
++            let mut controls =
++                BufWriter::new(File::create_new(dir.join("v3.controls.csv")).map_err(io)?);
++            writeln!(controls, "serial,lane,group,first,len,head,indexed,tail").map_err(io)?;
++            Ok(Self {
++                controls,
++                pending: None,
++                serial: 0,
++                seal: super::lab218::seal(),
++                dir,
++                label: label.to_owned(),
++                evidence: Default::default(),
++                uploads: Vec::new(),
++                frames,
++                pages,
++                rows,
++                groups, vb,
++            })
++        };
++        open().map_err(|e| abort(&format!("setup: {e}"))).ok()
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn issue(
++        &self,
++        d: &DeviceRef,
++        cmd: &CommandBufferRef,
++        u: &super::frame::Uniforms,
++        size: [u32; 2],
++        period: u8,
++        library: u8,
++        slots: Vec<Slot>,
++        summary: Summary,
++        expected: Vec<Draw>,
++        parents: &[(usize, usize, std::ops::Range<u32>)],
++        city: &[Geometry],
++        pipes: &Programs,
++        readonly: &DepthStencilStateRef,
++        bind: impl Fn(&RenderCommandEncoderRef),
++        replay:impl FnOnce(&hiz219::Observer,[u32;4],&[hiz219::Query])->Result<hiz219::Observation,String>,
++    ) -> Result<Pending, String> {
++        if self.pending.is_some()
++            || !verified_library(library)
++            || super::lab218::seal() != self.seal
++            || self.serial >= FRAMES
++            || period > 1
++            || size[0] < 2
++            || size[1] == 0
++            || size.iter().any(|&v| v > 8192)
++        {
++            return Err("stale/unsupported snapshot".into());
++        }
++        let pages = snapshot(city)?;
++        if self.serial != 0 && pages != self.uploads {
++            return Err("upload changed within frozen run".into());
++        }
++        let totals = audit::coverage(&pages, parents, &slots)?;
++        let mut selected = vec![0usize; pages.len()];
++        let mut draws = vec![0usize; pages.len()];
++        let mut last = None;
++        for (page, _, range) in parents {
++            selected[*page - 1] += 1;
++            if last != Some((*page, range.start)) {
++                draws[*page - 1] += 1;
++            }
++            last = Some((*page, range.end));
++        }
++        let depth = texture(d, size, DEPTH, false).ok_or("probe depth")?;
++        let batches = count_samples(
++            d,
++            cmd,
++            size,
++            &slots,
++            pipes,
++            readonly,
++            &bind,
++            &depth,
++            false,
++            u,
++            false,
++            |e, _, s| city[s.page].witness_draw219(e, s.first..s.first + s.count),
++        )?;
++        let vb=if let Some(state)=&self.vb {
++            state.issue(d,cmd,u,size,self.serial+1,&slots,city,pipes,readonly,&bind,replay)?
++        }else{None};
++        Ok(Pending {
++            owner: cmd.to_owned(),
++            visit_matched: false,
++            summary,
++            expected,
++            pages,
++            selected,
++            draws,
++            slots,
++            totals,
++            batches,
++            size,
++            library,
++            period, vb,
++        })
++    }
++
++    // Match actual VO by identity, not just the total number of segments.
++    pub(super) fn check_visit(
++        &mut self,
++        observed: Option<&[super::geometry::v219::Record]>,
++        calls: Option<&[Draw]>,
++    ) {
++        let Some(Ok(p)) = self.pending.as_ref() else {
++            return;
++        };
++        if let Err(why) = audit::actual(&p.expected, calls) {
++            self.pending = Some(Err(why));
++            return;
++        }
++        if !observed.is_some_and(|rows| {
++            rows.len() == p.slots.len()
++                && rows.iter().zip(&p.slots).all(|(r, s)| {
++                    r.page == s.page
++                        && r.tile == s.tile
++                        && r.first == s.first
++                        && r.count == s.count
++                        && r.plane == s.plane
++                        && r.bounds.map(f32::to_bits) == s.bounds.map(f32::to_bits)
++                })
++        }) {
++            self.pending = Some(Err("different V1 submission and proof records".into()));
++        } else if let Some(Ok(p)) = self.pending.as_mut() {
++            p.visit_matched = true;
++        }
++    }
++
++    pub(super) fn finish(
++        &mut self,
++        cmd: &CommandBufferRef,
++        stats: Stats,
++        city: &[Geometry],
++    ) -> Result<(), String> {
++        let p = self
++            .pending
++            .take()
++            .ok_or("missing measured VO snapshot")??;
++        if !p.visit_matched
++            || !std::ptr::eq(&*p.owner, cmd)
++            || cmd.status() != MTLCommandBufferStatus::Completed
++        {
++            return Err("wrong or uncompleted command".into());
++        }
++        let serial = self.serial + 1;
++        if snapshot(city)? != p.pages
++            || stats.library != p.library
++            || !verified_library(stats.library)
++            || super::lab218::seal() != self.seal
++        {
++            return Err(format!("stale geometry or wrong library at {serial}"));
++        }
++        if self.serial == 0 {
++            self.uploads = p.pages.clone();
++        }
++        let a = &p.summary;
++        if a.pages != p.pages.len() + 1
++            || a.parents < p.selected.iter().sum::<usize>()
++            || a.draws < p.draws.iter().sum::<usize>()
++        {
++            return Err("incomplete A ledger".into());
++        }
++        writeln!(
++            self.frames,
++            "{serial},{},{},{},{:016x},{:016x},{:016x}",
++            a.pages, a.parents, a.draws, a.uploads, a.parent_hash, a.a_hash
++        )
++        .map_err(io)?;
++        for (i, page) in p.pages.iter().enumerate() {
++            writeln!(
++                self.pages,
++                "{serial},{},{},{},{},{},{},{},{}",
++                i + 1,
++                page.generation,
++                page.tiles,
++                page.indices,
++                page.width,
++                page.main_width,
++                p.selected[i],
++                p.draws[i]
++            )
++            .map_err(io)?;
++        }
++        let actual = Totals {
++            batches: stats.batches,
++            rejected: stats.rejected,
++            selected: stats.selected,
++            triangles: stats.triangles,
++        };
++        if p.totals != actual || p.batches.len() != groups(p.slots.len()) {
++            return Err(format!(
++                "V1 count mismatch at {serial}: {:?} vs {actual:?}",
++                p.totals
++            ));
++        }
++        for (g, buf) in p.batches.iter().enumerate() {
++            let start = g * GROUP;
++            let records = &p.slots[start..(start + GROUP).min(p.slots.len())];
++            let words = readback(buf, records.len() + 3)?;
++            record_controls(&mut self.controls, serial, "VA", g, records.len(), &words)?;
++            let pass = audit::controls(&words, records.len())?;
++            writeln!(
++                self.groups,
++                "{serial},{},{},{},{},{g},{start},{},{},{}",
++                p.period,
++                p.size[0],
++                p.size[1],
++                stats.library,
++                records.len(),
++                words[0],
++                words[records.len() + 2]
++            )
++            .map_err(io)?;
++            for (j, (s, n)) in records.iter().zip(pass).enumerate() {
++                writeln!(
++                    self.rows,
++                    "{serial},{},{},{},{},{},{},{},{},{n},{}",
++                    start + j,
++                    s.page,
++                    s.tile,
++                    s.parent.start,
++                    s.parent.end,
++                    s.first,
++                    s.count,
++                    s.plane,
++                    p.pages[s.page - 1].generation
++                )
++                .map_err(io)?;
++                let limit = u64::from(p.size[0]) * u64::from(p.size[1]) * u64::from(s.count / 3);
++                if *n > limit {
++                    return Err(format!(
++                        "impossible frame={serial} slot={} samples={n}",
++                        start + j
++                    ));
++                }
++                self.evidence.note(serial, s.plane != 0, *n);
++                audit::reject_hit(s, *n)
++                    .map_err(|why| format!("frame={serial} slot={} {why}", start + j))?;
++            }
++        }
++        if let Some(state)=&mut self.vb {
++            state.finish(cmd,serial,&p.slots,&p.batches,p.vb,&mut self.controls)?;
++        }
++        self.frames.flush().map_err(io)?;
++        self.pages.flush().map_err(io)?;
++        self.groups.flush().map_err(io)?;
++        self.controls.flush().map_err(io)?;
++        self.rows.flush().map_err(io)?;
++        if serial == FRAMES {
++            if !self.evidence.complete() {
++                return Err("no V-A port candidate or positive port geometry control".into());
++            }
++        }
++        self.serial = serial;
++        Ok(())
++    }
++
++    // Called only after Trial::finished has flushed and V1 has published its
++    // own final ledger. Neither encoding nor a last-frame count seals a run.
++    pub(super) fn publish(&mut self, v1_ok: bool) -> Result<(), String> {
++        if !requested()
++            || !v1_ok
++            || self.pending.is_some()
++            || self.serial != FRAMES
++            || !self.evidence.complete()
++            || RUN.get().is_none_or(|r| r.hiz != usize::from(self.vb.is_some())) || self.vb.as_ref().is_some_and(|state| !state.complete())
++            || super::lab218::seal() != self.seal
++            || self.dir.join("v3.invalid").exists()
++            || self.dir.join("v3.seal").exists()
++        {
++            return Err("unclosed V1/V3 or stale scene".into());
++        }
++        let meta: serde_json::Value =
++            serde_json::from_slice(&close::tail::small(&self.dir, "nora219.json").map_err(io)?)
++                .map_err(|e| e.to_string())?;
++        if meta["mode"] != "nora-stages"
++            || meta["run"] != self.label.as_str()
++            || meta["interrupted"] != false
++            || meta["rows"] != FRAMES
++            || meta["lab"]["seal_version"].as_u64() != Some(2)
++            || meta["lab"]["seal"] != self.seal.as_str()
++            || meta["lab"]["partial"] != ""
++            || meta["lab"]["actual"] != "VO"
++            || meta["lab"]["requested"] != "VO"
++        {
++            return Err("I2 did not close this VO run".into());
++        }
++        super::geometry::v219::verify_final219(&self.dir,"nora-stages","VO")?;
++        close::join(&self.dir, &meta)?;
++        let serial = self.serial;
++        let mode = if self.vb.is_some(){"VB"}else{"VO"};
++        close::tail::publish(&self.dir, |file| {
++            writeln!(file, "{mode},{serial},{}", self.label)
++        })
++        .map_err(io)?;
++        CLOSED.store(true, Ordering::Release);
++        Ok(())
++    }
++
++    pub(super) fn fail(&mut self, why: &str) {
++        let _ = self.frames.flush();
++        let _ = self.pages.flush();
++        if let Some(state)=&mut self.vb {state.flush();}
++        let _ = self.rows.flush();
++        let _ = self.groups.flush();
++        let _ = self.controls.flush();
++        abort(&format!("after={} {why}", self.serial));
++        self.pending = None;
++    }
++}
++
++fn record_controls(
++    w: &mut impl Write,
++    serial: u32,
++    lane: &str,
++    g: usize,
++    len: usize,
++    words: &[u64],
++) -> Result<(), String> {
++    audit::controls(words, len)?;
++    writeln!(
++        w,
++        "{serial},{lane},{g},{},{len},{},{},{}",
++        g * GROUP,
++        words[0],
++        words[len + 1],
++        words[len + 2]
++    )
++    .map_err(io)
++}
++
++fn groups(n: usize) -> usize {
++    n.div_ceil(GROUP).max(1)
++}
++
++// Private allocations, always read after the matching command has completed.
++fn readback(buf: &BufferRef, n: usize) -> Result<Vec<u64>, String> {
++    if n > GROUP + 3 || buf.length() != n as u64 * 8 || buf.contents().is_null() {
++        return Err("bad visibility buffer".into());
++    }
++    let ptr = buf.contents().cast::<u64>();
++    Ok((0..n)
++        .map(|i| unsafe { ptr.add(i).read_unaligned() })
++        .collect())
++}
++
++#[allow(clippy::too_many_arguments)]
++fn count_samples(
++    d: &DeviceRef,
++    cmd: &CommandBufferRef,
++    size: [u32; 2],
++    slots: &[Slot],
++    pipes: &Programs,
++    readonly: &DepthStencilStateRef,
++    bind: &impl Fn(&RenderCommandEncoderRef),
++    depth: &TextureRef,
++    load: bool,
++    u: &super::frame::Uniforms,
++    indirect: bool,
++    mut draw: impl FnMut(&RenderCommandEncoderRef, usize, &Slot) -> Result<(), &'static str>,
++) -> Result<Vec<Buffer>, String> {
++    let (facade, sky) = pipes.v3_depth.as_ref().ok_or("missing V3 depth pipeline")?;
++    if depth.width() != u64::from(size[0])
++        || depth.height() != u64::from(size[1])
++        || depth.pixel_format() != DEPTH
++        || depth.sample_count() != 1
++    {
++        return Err("invalid depth witness".into());
++    }
++    // A compact survey triangle through the same facade_vs PSO and indexed
++    // encoder used for this lane. Reset only this private encoder's globals.
++    let vertex = |x: f32, y: f32| {
++        [
++            x.to_bits(),
++            y.to_bits(),
++            0.5f32.to_bits(),
++            u32::from_ne_bytes([0, 127, 0, 33]),
++            0,
++            0,
++        ]
++    };
++    let vertices = [vertex(-1., -1.), vertex(3., -1.), vertex(-1., 3.)];
++    let v = buffer(d, bytemuck::cast_slice(&vertices)).ok_or("control vertex")?;
++    let ix = buffer(d, bytemuck::cast_slice(&[0u32, 1, 2])).ok_or("control indices")?;
++    let args = if indirect {
++        Some(buffer(d, bytemuck::cast_slice(&[3u32, 1, 0, 0, 0])).ok_or("control args")?)
++    } else {
++        None
++    };
++    let mut control_u = *u;
++    control_u.vp = glam::Mat4::IDENTITY.to_cols_array();
++    control_u.origin = [0.; 4];
++    let bytes = bytemuck::bytes_of(&control_u);
++    let mut buffers = Vec::new();
++    for g in 0..groups(slots.len()) {
++        let start = g * GROUP;
++        let records = &slots[start..(start + GROUP).min(slots.len())];
++        let result = buffer(d, &vec![0u8; 8 * (records.len() + 3)]).ok_or("probe visibility")?;
++        let pass = RenderPassDescriptor::new();
++        let z = pass.depth_attachment().ok_or("probe depth attachment")?;
++        z.set_texture(Some(depth));
++        z.set_clear_depth(0.);
++        z.set_load_action(if load {
++            MTLLoadAction::Load
++        } else {
++            MTLLoadAction::Clear
++        });
++        z.set_store_action(if load {
++            MTLStoreAction::Store
++        } else {
++            MTLStoreAction::DontCare
++        });
++        pass.set_visibility_result_buffer(Some(&result));
++        let e = cmd.new_render_command_encoder(pass);
++        e.set_label(if load {
++            "V3 terrain depth witnesses"
++        } else {
++            "V3 uncluttered coverage"
++        });
++        bind(e);
++        // Same GreaterEqual as opaque. Disable depth writes to prevent any
++        // candidate (or the controls) hiding a hole in the next candidate.
++        e.set_depth_stencil_state(readonly);
++        let viewport = |near: f64| MTLViewport {
++            originX: 0.,
++            originY: 0.,
++            width: size[0] as f64,
++            height: size[1] as f64,
++            znear: near,
++            zfar: 1.,
++        };
++        let rect = |w: u64, h: u64| MTLScissorRect {
++            x: 0,
++            y: 0,
++            width: w,
++            height: h,
++        };
++        let query = |i: usize| {
++            e.set_visibility_result_mode(MTLVisibilityResultMode::Counting, 8 * i as u64)
++        };
++        // sky_vs emits a fullscreen triangle at z=0. Map to depth 1 so it
++        // passes even loaded terrain, including a tie exactly on the near plane.
++        let control = |slot: usize, w: u64| {
++            e.set_viewport(viewport(1.));
++            e.set_scissor_rect(rect(w, 1));
++            e.set_render_pipeline_state(sky);
++            query(slot);
++            e.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
++        };
++        control(0, 1);
++        e.set_viewport(viewport(0.));
++        e.set_scissor_rect(rect(size[0] as u64, size[1] as u64));
++        e.set_render_pipeline_state(facade);
++        for (j, s) in records.iter().enumerate() {
++            query(j + 1);
++            if let Err(why) = draw(e, start + j, s) {
++                e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
++                e.end_encoding();
++                return Err(format!("witness {}: {why}", start + j));
++            }
++        }
++        e.set_vertex_bytes(1, bytes.len() as u64, bytes.as_ptr().cast());
++        e.set_viewport(viewport(1.));
++        e.set_scissor_rect(rect(1, 1));
++        query(records.len() + 1);
++        if let Err(why) = Geometry::v3_emit(
++            e,
++            &v,
++            MTLIndexType::UInt32,
++            &ix,
++            0..3,
++            args.as_deref().map(|a| (a, 0, 0)),
++        ) {
++            e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
++            e.end_encoding();
++            return Err(why.into());
++        }
++        control(records.len() + 2, 2);
++        e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
++        e.end_encoding();
++        buffers.push(result);
++    }
++    Ok(buffers)
++}
+--- /dev/null
++++ b/graphics/src/apple/v3_close.rs
+@@ -0,0 +1,121 @@
++//! Joins only final, immutable CSV snapshots after Trial::flush. I2 still owns
++//! the route, stage checks, metadata, device receipts and file checksums.
++use std::path::Path;
++#[path = "tail_io.rs"]
++pub(super) mod tail;
++const FRAME: &str = "serial,pages,parents,draws,uploads,parent_hash,a_hash";
++const LEDGER:&str="serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid";
++const ROUTE:&str="serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin";
++const FLIGHT:&str="id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather";
++const NORA:&str="serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen,displayed";
++fn read(
++    dir: &Path,
++    name: &str,
++    header: &str,
++    meta: Option<&serde_json::Value>,
++) -> Result<Vec<Vec<String>>, String> {
++    let bytes = tail::small(dir, name).map_err(|e| format!("{name}: {e}"))?;
++    if let Some(m) = meta {
++        let mut crc = flate2::Crc::new();
++        crc.update(&bytes);
++        if m["files_crc32"][name] != format!("{:08x}", crc.sum()) {
++            return Err(format!("CRC {name}"));
++        }
++    }
++    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
++    let mut lines = text.lines();
++    if !text.ends_with('\n') || lines.next() != Some(header) {
++        return Err(format!("incomplete {name}"));
++    }
++    let width = header.split(',').count();
++    let rows: Vec<Vec<String>> = lines
++        .map(|s| s.split(',').map(String::from).collect())
++        .collect();
++    if rows.len() != 690 || rows.iter().any(|r| r.len() != width) {
++        return Err(format!("wrong shape {name}"));
++    }
++    Ok(rows)
++}
++pub(super) fn join(dir: &Path, meta: &serde_json::Value) -> Result<(), String> {
++    let v1 = read(dir, "v1.frames.csv", LEDGER, None)?;
++    let v3 = read(dir, "v3.frames.csv", FRAME, None)?;
++    let flight = read(dir, "flight.csv", FLIGHT, Some(meta))?;
++    let nora = read(dir, "nora.csv", NORA, Some(meta))?;
++    let route = read(dir, "route218.csv", ROUTE, Some(meta))?;
++    let (mut submit, mut gpu, mut presented) = (0., 0., 0.);
++    for i in 0..690 {
++        let (a, b, f, t, r) = (&v1[i], &v3[i], &flight[i], &nora[i], &route[i]);
++        let serial = (i + 1).to_string();
++        let number = |v: &String| {
++            v.parse::<f64>()
++                .ok()
++                .filter(|v| v.is_finite())
++                .ok_or_else(|| format!("invalid stamp {serial}"))
++        };
++        let (sub, start, end, show) = (
++            number(&t[14])?,
++            number(&f[30])?,
++            number(&f[31])?,
++            number(&f[29])?,
++        );
++        if t[0] == serial && t[20] != "1" {
++            return Err(if i == 689 {
++                "missing final presentation callback 690".to_owned()
++            } else {
++                format!("missing presentation callback {serial}")
++            });
++        }
++        if t[0] != serial
++            || t[1] != f[0]
++            || t[2] != f[4]
++            || t[3..6] != r[3..6]
++            || f[32] != "4"
++            || f[33] != "0"
++            || !(submit < sub && sub <= start && gpu < start && start < end)
++            || !((show == 0. && t[21] == "0") || (t[21] == "1" && show >= end && show > presented))
++        {
++            return Err(format!(
++                "missing submit, completion or presentation callback {serial}"
++            ));
++        }
++        submit = sub;
++        gpu = start;
++        if show > 0. {
++            presented = show;
++        }
++        let count = |v: &String| {
++            v.parse::<u64>()
++                .map_err(|_| format!("invalid route count {serial}"))
++        };
++        let (n, rejected, tris, removed) =
++            (count(&r[7])?, count(&r[8])?, count(&r[9])?, count(&r[10])?);
++        if a[0] != serial
++            || b[0] != serial
++            || r[0] != serial
++            || a[1] != "VO"
++            || r[1] != "VO"
++            || a[2] != b[1]
++            || a[3] != "22"
++            || a[2] != "23"
++            || count(&a[5])? > count(&a[4])?
++            || a[4..6] != b[2..4]
++            || a[6..10] != r[7..11]
++            || a[10..13] != b[4..7]
++            || a[13] != a[12]
++            || a[14] != "1"
++            || b[4] != v3[0][4]
++            || b[4..]
++                .iter()
++                .any(|x| x.len() != 16 || !x.bytes().all(|c| c.is_ascii_hexdigit()))
++            || r[11] != "VO"
++            || r[12] != "VO"
++            || r[15] != "A"
++            || rejected > n
++            || rejected >= u64::from(u32::MAX)
++            || removed > tris
++        {
++            return Err(format!("V1/V3/route mismatch {serial}"));
++        }
++    }
++    Ok(())
++}
+--- /dev/null
++++ b/graphics/src/apple/v3_core.rs
+@@ -0,0 +1,559 @@
++//! No Metal dependencies. These checks never authorize an omission.
++use std::ops::Range;
++
++// 64 KiB maximum result buffer per encoder. One u64 at each end is a control.
++pub const GROUP: usize = 8192 - 3;
++pub const FRAMES: u32 = 690;
++
++#[derive(Clone, Debug)]
++pub struct Slot {
++    pub page: usize,
++    pub tile: usize,
++    pub parent: Range<u32>,
++    pub first: u32,
++    pub count: u32,
++    pub plane: u8,
++    pub bounds: [f32; 6],
++}
++
++#[derive(Default, Clone, Copy, Eq, PartialEq, Debug)]
++pub struct Totals {
++    pub batches: u32,
++    pub rejected: u32,
++    pub selected: u64,
++    pub triangles: u64,
++}
++
++// 218 embeds eight KOVIK005 packets. Page zero is an unrelated dynamic
++// survey mesh. No missing or noncompact packet is an acceptable proof.
++pub const FROZEN: &[(usize, u32)] = &[
++    (39, 594294),
++    (21, 1492548),
++    (19, 59772),
++    (19, 372507),
++    (12, 1499892),
++    (36, 1493970),
++    (15, 1497126),
++    (18, 1497288),
++    (20, 1497768),
++    (42, 429333),
++    (13, 454611),
++    (18, 1496943),
++    (21, 1497147),
++    (6, 1497219),
++    (21, 1496796),
++    (9, 1497534),
++    (6, 1498164),
++    (26, 1428537),
++    (32, 1492560),
++    (14, 1489896),
++    (4, 412869),
++    (44, 401946),
++];
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Page {
++    pub generation: u64,
++    pub tiles: usize,
++    pub indices: u32,
++    pub width: u32,
++    pub main_width: u32,
++}
++
++// Independent reconstruction of the 218 subset calls, including the base
++// survey page. Compare with the real draw sequence and V1 frame ledger.
++#[derive(Default, Debug, PartialEq, Eq)]
++pub struct Summary {
++    pub pages: usize,
++    pub parents: usize,
++    pub draws: usize,
++    pub uploads: u64,
++    pub parent_hash: u64,
++    pub a_hash: u64,
++}
++fn append(h: &mut u64, fields: &[u64]) {
++    for x in fields {
++        *h = (*h ^ *x).wrapping_mul(0x100000001b3);
++    }
++}
++impl Summary {
++    pub fn page(
++        &mut self,
++        page: usize,
++        generation: u64,
++        width: u32,
++        entries: impl Iterator<Item = (usize, Range<u32>, u32)>,
++    ) -> Result<Vec<Range<u32>>, String> {
++        if self.pages != page || !matches!(width, 2 | 4) || (generation == 0) != (page == 0) {
++            return Err("wrong A page sequence".into());
++        }
++        self.pages += 1;
++        append(&mut self.uploads, &[page as u64, generation, width.into()]);
++        let mut runs: Vec<Range<u32>> = Vec::new();
++        let mut last = None;
++        for (tile, ix, reach) in entries {
++            if ix.is_empty()
++                || ix.start % 3 != 0
++                || ix.end % 3 != 0
++                || last.is_some_and(|i| i >= tile)
++            {
++                return Err("invalid A parent".into());
++            }
++            last = Some(tile);
++            self.parents += 1;
++            append(
++                &mut self.parent_hash,
++                &[
++                    page as u64,
++                    tile as u64,
++                    ix.start.into(),
++                    ix.end.into(),
++                    reach.into(),
++                ],
++            );
++            match runs.last_mut() {
++                Some(r) if r.end > ix.start => return Err("overlapping A parents".into()),
++                Some(r) if r.end == ix.start => r.end = ix.end,
++                _ => runs.push(ix),
++            }
++        }
++        self.draws += runs.len();
++        append(
++            &mut self.a_hash,
++            &[page as u64, width.into(), runs.len() as u64],
++        );
++        for r in &runs {
++            append(&mut self.a_hash, &[r.start.into(), r.end.into()]);
++        }
++        Ok(runs)
++    }
++}
++
++#[derive(Debug, PartialEq, Eq, Clone)]
++pub struct Draw {
++    pub object: usize,
++    pub generation: u64,
++    pub width: u64,
++    pub range: Range<u32>,
++}
++pub fn actual(planned: &[Draw], observed: Option<&[Draw]>) -> Result<(), String> {
++    let seen = observed.ok_or("no draw tap")?;
++    if seen == planned {
++        return Ok(());
++    }
++    let ix = planned.iter().zip(seen).take_while(|(a, b)| a == b).count();
++    Err(format!(
++        "A draw mismatch at {ix}, planned {} actual {}",
++        planned.len(),
++        seen.len()
++    ))
++}
++
++pub fn inventory(pages: &[Page]) -> Result<(), String> {
++    if pages.len() != FROZEN.len() {
++        return Err("incomplete compact page set".into());
++    }
++    for (i, p) in pages.iter().enumerate() {
++        if p.generation == 0
++            // atlas150/02 page 1 is short in A. VO uses a separate aligned
++            // u32 witness copy for its odd starts. Never widen the main draw.
++            || p.main_width != if i==2 {2} else {4}
++            || p.width!=4
++            || (p.tiles, p.indices) != FROZEN[i]
++            || pages[..i].iter().any(|x| x.generation == p.generation)
++        {
++            return Err(format!("bad upload/shape page={} {p:?}", i + 1));
++        }
++    }
++    Ok(())
++}
++
++pub fn coverage(
++    pages: &[Page],
++    expected: &[(usize, usize, Range<u32>)],
++    slots: &[Slot],
++) -> Result<Totals, String> {
++    inventory(pages)?;
++    // A fully checked view may legitimately select no compact parents.
++    // Never let empty observation alone stand in for a successful visit.
++    if expected.is_empty() && slots.is_empty() {
++        return Ok(Totals::default());
++    }
++    let t = validate(slots)?;
++    let mut parents = expected.iter();
++    let mut last = None;
++    let (mut kept, mut suffix) = (false, false);
++    for s in slots {
++        // Exactly one kept interval (possibly empty) per A draw. A
++        // contiguous pair of selected parents is still a single draw.
++        if last != Some((s.page, s.first)) {
++            kept = false;
++            suffix = false;
++        }
++        if s.plane == 0 {
++            if suffix {
++                return Err("interior hole in A draw".into());
++            }
++            kept = true;
++        } else if kept {
++            suffix = true;
++        }
++        last = Some((s.page, s.first + s.count));
++        let Some(p) = s.page.checked_sub(1).and_then(|i| pages.get(i)) else {
++            return Err("missing page".into());
++        };
++        if s.tile >= p.tiles
++            || s.parent.end > p.indices
++            || (p.width == 2 && s.first % 2 != 0)
++            || (p.main_width == 2 && s.plane != 0)
++        {
++            return Err("invalid tile or unaligned index".into());
++        }
++        if s.parent.start == s.first && parents.next() != Some(&(s.page, s.tile, s.parent.clone()))
++        {
++            return Err("skipped or substituted selected parent".into());
++        }
++    }
++    if parents.next().is_some() {
++        return Err("missing last selected parent".into());
++    }
++    Ok(t)
++}
++
++pub fn validate(slots: &[Slot]) -> Result<Totals, String> {
++    if slots.is_empty() {
++        return Err("empty VO frame".into());
++    }
++    let mut t = Totals::default();
++    let mut prev: Option<&Slot> = None;
++    for (i, s) in slots.iter().enumerate() {
++        if s.count == 0
++            || s.first % 3 != 0
++            || s.count % 3 != 0
++            || s.plane > 4
++            || s.first < s.parent.start
++            || s.first
++                .checked_add(s.count)
++                .is_none_or(|end| end > s.parent.end)
++            || (s.plane != 0
++                && (0..3).any(|k| {
++                    let (lo, hi) = (s.bounds[k], s.bounds[k + 3]);
++                    !lo.is_finite() || !hi.is_finite() || lo > hi
++                }))
++        {
++            return Err(format!("invalid range/plane/bounds slot={i} {s:?}"));
++        }
++        let mut first = s.parent.start;
++        if let Some(p) = prev {
++            let end = p.first + p.count;
++            if (s.page, s.tile) == (p.page, p.tile) {
++                if s.parent != p.parent {
++                    return Err(format!("changed parent slot={i}"));
++                }
++                first = end;
++            } else if (s.page, s.tile) < (p.page, p.tile)
++                || end != p.parent.end
++                || (s.page == p.page && s.parent.start < end)
++            {
++                return Err(format!("reorder/overlap/truncated parent slot={i}"));
++            }
++        }
++        if s.first != first {
++            return Err(format!(
++                "hole/overlap slot={i} expected={first} got={}",
++                s.first
++            ));
++        }
++        t.batches = t.batches.checked_add(1).ok_or("slot overflow")?;
++        t.selected += u64::from(s.count / 3);
++        if s.plane != 0 {
++            t.rejected += 1;
++            t.triangles += u64::from(s.count / 3);
++        }
++        prev = Some(s);
++    }
++    if prev.is_some_and(|p| p.first + p.count != p.parent.end) {
++        return Err("truncated last parent".into());
++    }
++    Ok(t)
++}
++
++// Lead frames occupy [1,60]. 6.18 <= (serial-61)/30 < 7.18.
++pub fn port(serial: u32) -> bool {
++    (247..=276).contains(&serial)
++}
++
++#[derive(Default)]
++pub struct Evidence {
++    port_visible: bool,
++    port_candidate: bool,
++}
++impl Evidence {
++    pub fn note(&mut self, serial: u32, proposal: bool, samples: u64) {
++        self.port_visible |= port(serial) && samples > 0;
++        self.port_candidate |= port(serial) && proposal;
++    }
++    pub fn complete(&self) -> bool {
++        self.port_visible && self.port_candidate
++    }
++}
++
++pub fn controls(words: &[u64], len: usize) -> Result<&[u64], String> {
++    if len > GROUP || words.len() != len + 3 || words[0] != 1 || words[len + 1..] != [1, 2] {
++        return Err(format!(
++            "bad visibility controls: len={len} head={:?} tail={:?}",
++            words.first(),
++            words.last()
++        ));
++    }
++    Ok(&words[1..len + 1])
++}
++
++pub fn reject_hit(s: &Slot, samples: u64) -> Result<(), String> {
++    if s.plane != 0 && samples != 0 {
++        return Err(format!("V-A unsafe: passed={samples} {s:?}"));
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn rows() -> Vec<Slot> {
++        [0, 3, 6]
++            .into_iter()
++            .map(|first| Slot {
++                page: 1,
++                tile: 2,
++                first,
++                count: 3,
++                parent: 0..9,
++                bounds: [0.; 6],
++                plane: u8::from(first == 3),
++            })
++            .collect()
++    }
++    #[test]
++    fn missing_or_invalid_upload() {
++        let mut pages: Vec<_> = FROZEN
++            .iter()
++            .enumerate()
++            .map(|(i, &(tiles, indices))| Page {
++                generation: i as u64 + 1,
++                tiles,
++                indices,
++                width: 4,
++                main_width: if i == 2 { 2 } else { 4 },
++            })
++            .collect();
++        let mut r = rows();
++        let one = [(1, 2, 0..9)];
++        assert!(coverage(&pages, &one, &r).is_err());
++        r[0].plane = 1;
++        r[1].plane = 0;
++        pages[2].main_width = 4;
++        assert!(coverage(&pages, &one, &r).is_err());
++        pages[2].main_width = 2;
++        r[2].plane = 2;
++        let mut adjacent = r.clone();
++        adjacent.push(Slot {
++            tile: 3,
++            parent: 9..12,
++            first: 9,
++            plane: 0,
++            ..r[2].clone()
++        });
++        assert!(coverage(&pages, &[(1, 2, 0..9), (1, 3, 9..12)], &adjacent).is_err());
++        adjacent[3].first = 12;
++        adjacent[3].parent = 12..15;
++        assert!(coverage(&pages, &[(1, 2, 0..9), (1, 3, 12..15)], &adjacent).is_ok());
++        assert!(coverage(&pages, &one, &r).is_ok());
++        assert_eq!(coverage(&pages, &[], &[]).unwrap(), Totals::default());
++        assert!(coverage(&pages, &one, &[]).is_err());
++        assert!(coverage(&pages[1..], &[], &[]).is_err());
++        assert!(actual(&[], None).is_err());
++        assert!(actual(&[], Some(&[])).is_ok());
++        assert!(coverage(&pages, &[], &r).is_err());
++        assert!(coverage(&pages, &[(1, 2, 0..9), (3, 0, 0..3)], &r).is_err());
++        pages[0].width = 2;
++        assert!(coverage(&pages, &one, &r).is_err());
++        pages[0].width = 4;
++        pages[0].generation = 0;
++        assert!(coverage(&pages, &one, &r).is_err());
++        pages[0].generation = 2;
++        assert!(coverage(&pages, &one, &r).is_err());
++        pages[0].generation = 1;
++        pages[5].indices += 3;
++        assert!(coverage(&pages, &one, &r).is_err());
++        pages[5].indices -= 3;
++        pages.pop();
++        assert!(coverage(&pages, &one, &r).is_err());
++    }
++    #[test]
++    fn physical_split_rejected_even_with_identical_elements() {
++        let d = Draw {
++            object: 1,
++            generation: 3,
++            width: 2,
++            range: 0..9,
++        };
++        let plan = std::slice::from_ref(&d);
++        let split = [
++            Draw {
++                range: 0..3,
++                ..d.clone()
++            },
++            Draw {
++                range: 3..9,
++                ..d.clone()
++            },
++        ];
++        assert!(actual(plan, Some(plan)).is_ok());
++        assert!(actual(plan, None).is_err());
++        assert!(actual(plan, Some(&split)).is_err());
++        for wrong in [
++            Draw {
++                width: 4,
++                ..d.clone()
++            },
++            Draw {
++                object: 8,
++                ..d.clone()
++            },
++            Draw {
++                generation: 4,
++                ..d.clone()
++            },
++        ] {
++            assert!(actual(plan, Some(&[wrong])).is_err());
++        }
++    }
++    #[test]
++    fn parent_lod_and_draw_identity() {
++        let make = |reach: u32, segments: &[(usize, Range<u32>)]| {
++            let mut out = Summary::default();
++            out.page(0, 0, 4, std::iter::empty()).unwrap();
++            out.page(
++                1,
++                9,
++                4,
++                segments.iter().map(|(i, r)| (*i, r.clone(), reach)),
++            )
++            .unwrap();
++            out
++        };
++        let a = make(5, &[(0, 0..6), (1, 6..12), (3, 15..18)]);
++        let b = make(5, &[(0, 0..12), (3, 15..18)]);
++        let c = make(6, &[(0, 0..6), (1, 6..12), (3, 15..18)]);
++        assert_eq!((a.pages, a.parents, a.draws), (2, 3, 2));
++        assert_ne!(a.parent_hash, b.parent_hash);
++        assert_ne!(a.parent_hash, c.parent_hash);
++        assert_eq!(a.a_hash, b.a_hash);
++        assert_eq!(a.a_hash, c.a_hash);
++        assert_ne!(
++            a.a_hash,
++            make(5, &[(0, 0..6), (1, 9..12), (3, 15..18)]).a_hash
++        );
++    }
++    #[test]
++    fn no_vacuous_seal() {
++        assert_eq!((1..=FRAMES).filter(|&i| port(i)).count(), 30);
++        let mut e = Evidence::default();
++        e.note(246, true, 0);
++        e.note(277, true, 0);
++        e.note(247, false, 20);
++        assert!(!e.complete());
++        e.note(276, true, 0);
++        assert!(e.complete());
++        let mut no_visible = Evidence::default();
++        no_visible.note(247, true, 0);
++        no_visible.note(246, false, 8);
++        no_visible.note(277, false, 8);
++        assert!(!no_visible.complete());
++    }
++    #[test]
++    fn order_gaps_between_visible_parents_only() {
++        let mut r = rows();
++        assert_eq!(
++            validate(&r).unwrap(),
++            Totals {
++                batches: 3,
++                rejected: 1,
++                selected: 3,
++                triangles: 1
++            }
++        );
++        r.push(Slot {
++            tile: 4,
++            parent: 12..15,
++            first: 12,
++            ..r[0].clone()
++        });
++        r.push(Slot {
++            page: 2,
++            tile: 0,
++            parent: 0..3,
++            ..r[0].clone()
++        });
++        assert!(validate(&r).is_ok());
++        r.swap(3, 4);
++        assert!(validate(&r).is_err());
++    }
++    #[test]
++    fn truncated_duplicate_and_shifted() {
++        for i in 0..3 {
++            let mut r = rows();
++            r.remove(i);
++            assert!(validate(&r).is_err());
++            let mut r = rows();
++            r.insert(i, r[i].clone());
++            assert!(validate(&r).is_err());
++            let mut r = rows();
++            r[i].parent.end += 3;
++            assert!(validate(&r).is_err());
++        }
++    }
++    #[test]
++    fn malformed_range_or_proof() {
++        let mut r = rows();
++        r[1].bounds[0] = f32::NAN;
++        assert!(validate(&r).is_err());
++        r[1].plane = 0;
++        assert!(validate(&r).is_ok());
++        for n in [0, 2, 4, u32::MAX] {
++            r[1].count = n;
++            assert!(validate(&r).is_err());
++        }
++        let mut r = rows();
++        r[1].plane = 5;
++        assert!(validate(&r).is_err());
++    }
++    #[test]
++    fn three_controls_even_for_empty_batch() {
++        assert!(controls(&[1, 1, 2], 0).unwrap().is_empty());
++        assert_eq!(controls(&[1, 0, 19, 1, 2], 2).unwrap(), &[0, 19]);
++        for words in [
++            &[0, 0, 2][..],
++            &[1, 0, 0],
++            &[2, 0, 1],
++            &[1, 0],
++            &[1, 0, 0, 2],
++        ] {
++            assert!(controls(words, 1).is_err());
++        }
++        assert!(controls(&[], usize::MAX).is_err());
++        let mut words = vec![0; GROUP + 3];
++        words[0] = 1;
++        words[GROUP + 1] = 1;
++        words[GROUP + 2] = 2;
++        assert_eq!(controls(&words, GROUP).unwrap().len(), GROUP);
++        assert_eq!((GROUP + 2) * 8, 65528);
++    }
++    #[test]
++    fn one_passing_sample_stops() {
++        let r = rows();
++        assert!(reject_hit(&r[0], 1).is_ok());
++        assert!(reject_hit(&r[1], 0).is_ok());
++        assert!(reject_hit(&r[1], 1).is_err());
++        assert!(reject_hit(&r[1], u64::MAX).is_err());
++    }
++}
+--- /dev/null
++++ b/graphics/src/apple/v3_vb.rs
+@@ -0,0 +1,300 @@
++//! Separate adapter for V2; absence of this module leaves the plain VO path.
++use super::super::hiz219::{Observation, Observer, Query};
++use super::super::{geometry::Geometry, pipeline::Programs, render::buffer};
++use super::{audit, count_samples, groups, io, readback, Slot, GROUP};
++use metal::*;
++use std::{
++    fs::File,
++    io::{BufWriter, Write},
++    path::Path,
++    sync::atomic::{AtomicU32, Ordering},
++};
++#[path = "indirect.rs"]
++mod indirect;
++use indirect::{Args, STRIDE};
++
++pub(super) struct State {
++    evidence: audit::Evidence,
++    observer: Observer,
++    propose: ComputePipelineState,
++    generation: u32,
++    log: BufWriter<File>,
++}
++pub(super) struct Frame {
++    observation: Observation,
++    stamp: [u32; 4],
++    queries: Vec<Query>,
++    full: Buffer,
++    proposed: Buffer,
++    direct: Vec<Buffer>,
++    indirect: Vec<Buffer>,
++    issued: Vec<(usize, u64)>,
++}
++
++fn ticket() -> Result<u32, String> {
++    static NEXT: AtomicU32 = AtomicU32::new(1);
++    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
++        .map_err(|_| "V3 ticket exhaustion".into())
++}
++
++impl State {
++    pub(super) fn new(d: &DeviceRef, dir: &Path) -> Result<Self, String> {
++        let observer = Observer::new(d)?;
++        let options = CompileOptions::new();
++        options.set_fast_math_enabled(false);
++        let lib = d.new_library_with_source(include_str!("indirect.metal"), &options)?;
++        let propose =
++            d.new_compute_pipeline_state_with_function(&*lib.get_function("v3_propose", None)?)?;
++        let generation = ticket()?;
++        let mut log = BufWriter::new(File::create_new(dir.join("v3.vb.csv")).map_err(io)?);
++        writeln!(log,"generation,serial,view,table,slot,solid,hide,reason,level,near,far,bias,proposed,instances,first,base_vertex,base_instance,direct,indirect,d_head,d_tail,i_head,i_tail,bound_slot,byte_offset,full_count,full_instances,full_first,full_base,full_instance,proposal_executed").map_err(io)?;
++        Ok(Self {
++            evidence: Default::default(),
++            observer,
++            propose,
++            generation,
++            log,
++        })
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn issue(
++        &self,
++        d: &DeviceRef,
++        cmd: &CommandBufferRef,
++        u: &super::super::frame::Uniforms,
++        size: [u32; 2],
++        serial: u32,
++        slots: &[Slot],
++        city: &[Geometry],
++        pipes: &Programs,
++        readonly: &DepthStencilStateRef,
++        bind: &impl Fn(&RenderCommandEncoderRef),
++        replay: impl FnOnce(&Observer, [u32; 4], &[Query]) -> Result<Observation, String>,
++    ) -> Result<Option<Frame>, String> {
++        if slots.is_empty() {
++            return Ok(None); // Full-page/selection checks and both V-A controls still apply.
++        }
++        let stamp = [self.generation, serial, ticket()?, ticket()?];
++        let queries: Vec<_> = slots
++            .iter()
++            .map(|s| city[s.page].hiz_query219(s.first, s.count, s.bounds))
++            .collect();
++        if slots.iter().zip(&queries).any(|(s, q)| {
++            q.generation == 0
++                || q.generation != city[s.page].generation219()
++                || q.bounds.map(f32::to_bits) != s.bounds.map(f32::to_bits)
++        }) {
++            return Err("wrong V-B target upload or bounds".into());
++        }
++        let [lo, hi] = indirect::protected_slots(slots.iter().zip(&queries).map(|(s, q)| {
++            let page = &city[s.page];
++            (
++                s.page,
++                page.main_index_bytes219(),
++                page.index_bytes219(),
++                q.opaque_static,
++            )
++        }))?;
++        let observation = replay(&self.observer, stamp, &queries)?;
++        let n = slots.len();
++        if observation.stamp != stamp
++            || observation.count as usize != n
++            || observation.rows.length() != 48 * n as u64
++            || observation.depth.width() != u64::from(size[0])
++            || observation.depth.height() != u64::from(size[1])
++            || observation.depth.pixel_format() != super::DEPTH
++            || observation.depth.sample_count() != 1
++        {
++            return Err("different V2 snapshot or layout".into());
++        }
++        let mut cpu: Vec<_> = slots
++            .iter()
++            .map(|s| indirect::full(s.first, s.count))
++            .collect();
++        // Only this immutable, full table can be consumed by drawIndirect.
++        let full = buffer(d, bytemuck::cast_slice(&cpu)).ok_or("indirect original")?;
++        for args in &mut cpu {
++            args[0] = u32::MAX;
++        }
++        let proposed = buffer(d, bytemuck::cast_slice(&cpu)).ok_or("indirect proposal")?;
++        let params = [stamp, [observation.count, lo, hi, 0]];
++        let c = cmd.new_compute_command_encoder();
++        c.set_label("V3 isolated count proposals");
++        c.set_compute_pipeline_state(&self.propose);
++        c.set_buffer(0, Some(&full), 0);
++        c.set_buffer(1, Some(&proposed), 0);
++        c.set_buffer(2, Some(&observation.rows), 0);
++        c.set_bytes(3, 32, params.as_ptr().cast());
++        c.dispatch_thread_groups(
++            MTLSize::new(n.div_ceil(64) as u64, 1, 1),
++            MTLSize::new(64, 1, 1),
++        );
++        c.end_encoding();
++
++        // Every batch loads the exact same immutable V2 depth. No writes,
++        // no intervening city/aircraft occluders, no cross-frame fallback.
++        let direct = count_samples(
++            d,
++            cmd,
++            size,
++            slots,
++            pipes,
++            readonly,
++            bind,
++            &observation.depth,
++            true,
++            u,
++            false,
++            |e, _, s| city[s.page].witness_draw219(e, s.first..s.first + s.count),
++        )?;
++        let mut issued = Vec::with_capacity(n);
++        let indirect = count_samples(
++            d,
++            cmd,
++            size,
++            slots,
++            pipes,
++            readonly,
++            bind,
++            &observation.depth,
++            true,
++            u,
++            true,
++            |e, i, s| {
++                let offset = (i as u64).checked_mul(STRIDE).ok_or("argument overflow")?;
++                if i != issued.len() {
++                    return Err("wrong static argument ordinal");
++                }
++                city[s.page].v3_indirect(e, s.first..s.first + s.count, &full, i, offset)?;
++                issued.push((i, offset));
++                Ok(())
++            },
++        )?;
++        Ok(Some(Frame {
++            observation,
++            stamp,
++            queries,
++            full,
++            proposed,
++            direct,
++            indirect,
++            issued,
++        }))
++    }
++
++    pub(super) fn finish(
++        &mut self,
++        cmd: &CommandBufferRef,
++        serial: u32,
++        slots: &[Slot],
++        clear: &[Buffer],
++        frame: Option<Frame>,
++        controls: &mut impl Write,
++    ) -> Result<(), String> {
++        let Some(f) = frame else {
++            if !slots.is_empty() || clear.len() != 1 {
++                return Err("missing V-B frame".into());
++            }
++            return self.close_frame(serial);
++        };
++        let [generation, index, view, table] = f.stamp;
++        let n = slots.len();
++        if generation != self.generation
++            || index != serial
++            || view == 0
++            || table == 0
++            || n == 0
++            || f.queries.len() != n
++            || f.direct.len() != groups(n)
++            || f.indirect.len() != groups(n)
++            || f.issued.len() != n
++        {
++            return Err("stale V-B ticket or truncated batch".into());
++        }
++        let rows = f.observation.read(cmd, f.stamp)?;
++        if rows.len() != n {
++            return Err("missing V2 rows".into());
++        }
++        let args = |b: &BufferRef, i: usize| -> Result<Args, String> {
++            if b.length() != n as u64 * STRIDE || i >= n || b.contents().is_null() {
++                return Err("invalid indirect map".into());
++            }
++            // SAFETY: fresh shared buffers kept alive by Frame, no shared writers,
++            // matching cmd completed, lengths checked. Args permits all bit patterns.
++            Ok(unsafe { b.contents().cast::<Args>().add(i).read_unaligned() })
++        };
++        for (g, chunk) in slots.chunks(GROUP).enumerate() {
++            let a = readback(&f.direct[g], chunk.len() + 3)?;
++            let b = readback(&f.indirect[g], chunk.len() + 3)?;
++            let all = readback(&clear[g], chunk.len() + 3)?;
++            super::record_controls(controls, serial, "VB-D", g, chunk.len(), &a)?;
++            super::record_controls(controls, serial, "VB-I", g, chunk.len(), &b)?;
++            let raw = audit::controls(&all, chunk.len())?;
++            let da = audit::controls(&a, chunk.len())?;
++            let db = audit::controls(&b, chunk.len())?;
++            for (j, s) in chunk.iter().enumerate() {
++                let i = g * GROUP + j;
++                let row = rows[i];
++                let keep = args(&f.full, i)?;
++                let proposal = args(&f.proposed, i)?;
++                let target = f.queries[i].opaque_static;
++                let [_, hide, reason, level] = row.meta;
++                let [near, far, bias, _] = row.z;
++                let [count, instances, first, base, base_instance] = proposal;
++                let (bound, offset) = f.issued[i];
++                if bound != i || offset != i as u64 * STRIDE {
++                    return Err("static command drift".into());
++                }
++                let [fc, fi, ff, fb, finst] = keep;
++                writeln!(self.log,"{generation},{serial},{view},{table},{i},{},{hide},{reason},{level},{near},{far},{bias},{count},{instances},{first},{base},{base_instance},{},{},{},{},{},{},{bound},{offset},{fc},{fi},{ff},{fb},{finst},0",
++                    target as u8,da[j],db[j],a[0],a[chunk.len()+2],b[0],b[chunk.len()+2]).map_err(io)?;
++                if da[j] > raw[j] {
++                    return Err(format!(
++                        "V-B more samples than clear depth serial={serial} slot={i}"
++                    ));
++                }
++                indirect::verify_short(
++                    s.page,
++                    target,
++                    row.meta,
++                    row.z,
++                    indirect::full(s.first, s.count),
++                    proposal,
++                )
++                .map_err(|why| format!("serial={serial} slot={i}: {why}"))?;
++                self.evidence.note(serial, hide != 0, da[j]);
++                indirect::verify(
++                    f.stamp,
++                    row.stamp,
++                    i as u32,
++                    row.meta,
++                    row.z,
++                    target,
++                    indirect::full(s.first, s.count),
++                    keep,
++                    proposal,
++                    da[j],
++                    db[j],
++                )
++                .map_err(|why| format!("serial={serial} {why} {s:?}"))?;
++            }
++        }
++        self.close_frame(serial)
++    }
++
++    fn close_frame(&mut self, serial: u32) -> Result<(), String> {
++        if serial == audit::FRAMES && !self.evidence.complete() {
++            return Err("no V-B port candidate or positive port geometry control".into());
++        }
++        self.log.flush().map_err(io)
++    }
++
++    pub(super) fn complete(&self) -> bool {
++        self.evidence.complete()
++    }
++
++    pub(super) fn flush(&mut self) {
++        let _ = self.log.flush();
++    }
++}

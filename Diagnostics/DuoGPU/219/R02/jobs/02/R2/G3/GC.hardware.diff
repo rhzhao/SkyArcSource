@@ -1,0 +1,60 @@
+--- A/hardware.metal
++++ GC/hardware.metal
+@@ -1894,6 +1894,7 @@
+     return Bounce {hi, {}, metal::mix(_e213, _e214, haze_4), 1.0 - metal::smoothstep(8200.0, 12600.0, hi)};
+ }
+ 
++// duo219 G3 GC glass city only
+ Bounce scene_ray(
+     metal::float3 p_20,
+     metal::float3 r_3,
+@@ -1926,13 +1927,27 @@
+         hit_3 = _e25;
+     }
+     float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
++    const bool g3Glass = !water_1;
++    float gcCity = -1.0f;
+     if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
+-        float _e41 = hit_3.d;
+-        float limit_6 = metal::min(reach_5, _e41);
+-        CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
+-        if (_e43.d < limit_6) {
+-            metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+-            hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++        if (g3Glass) {
++            float limit_6 = metal::min(reach_5, hit_3.d);
++            metal::float2 city = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
++            if (!(city.y < 0.0)) {
++                float tag = material(city.y, surfaceColors, _buffer_sizes).w;
++                if (!(tag < 0.5) && (city.x < limit_6)) {
++                    gcCity = city.y;
++                    hit_3.d = city.x;
++                }
++            }
++        } else {
++            float _e41 = hit_3.d;
++            float limit_6 = metal::min(reach_5, _e41);
++            CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
++            if (_e43.d < limit_6) {
++                metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++                hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++            }
+         }
+     }
+     float _e65 = hit_3.d;
+@@ -1942,7 +1957,14 @@
+         if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
+             Bounce _e89 = terrainReturn(p_20, r_3, _e72.x, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+             hit_3 = _e89;
+-        }
++            if (g3Glass) { gcCity = -1.0f; }
++        }
++    }
++    if (g3Glass && (gcCity >= 0.0)) {
++        metal::float4 tint = material(gcCity, surfaceColors, _buffer_sizes);
++        CityHit _e43 = surface_hit(hit_3.d, r_3, tint);
++        metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++        hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
+     }
+     float _e95 = g.atmosphere.x;
+     float _e102 = g.atmosphere.x;

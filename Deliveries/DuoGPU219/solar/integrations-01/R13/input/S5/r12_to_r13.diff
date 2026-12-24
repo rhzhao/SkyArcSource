@@ -1,0 +1,54 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R12. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R13. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -173,7 +173,9 @@
+     frozen = _directory(d / _TRACES[key])
+     if _digest(frozen / trace) != key:
+         raise ValueError("S5: frozen trace drift")
++    # native_shaders.rs includes the nativeAny/nativeHit bodies separately.
+     for rel in ("graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
++                "graphics/src/apple/intersection.metal",
+                 "graphics/src/apple/ray.rs", "graphics/native_shaders.rs"):
+         if _digest(root / rel) != _digest(frozen / rel):
+             raise ValueError(f"S5: mixed or changed input: {rel}")
+@@ -326,6 +328,15 @@
+     if state != "split":
+         _binding(code, near)
+     return block
++
++
++def _s4_anchor(code, anchor):
++    # Mirror S4._linked on whitespace, including wrapped record members.
++    pattern = re.escape(anchor).replace(r"\ ", r"\s+")
++    hits = list(re.finditer(r"(?<![\w.])" + pattern, code))
++    if len(hits) != 1:
++        raise ValueError("S5: expected one S4 anchor " + anchor[:48])
++    return hits[0].start()
+ 
+ 
+ def _binding(code, near):
+@@ -341,10 +352,17 @@
+     if not checked < control < lookup:
+         raise ValueError("S5: missing versioned S4 before M2")
+     if near:
+-        record = _one(code, "struct S07NearMin { uint address; float ceiling, z; };")
++        # Only near injects a direct nearest call. Require the frozen A1
++        # definition to precede the original query and the inserted helper.
++        native = _declaration(code, "metal::float2 nativeHit(metal::float3 rayStart_2, "
++                              "metal::float3 rayVector_2, float rayBound_2, float rayBias_2, "
++                              "metal::raytracing::primitive_acceleration_structure nativeScene)")
++        if native >= _one(code, "CityHit city_query(\n"):
++            raise ValueError("S5: nearest hardware definition out of order")
++        record = _s4_anchor(code, "struct S07NearMin { uint address; float ceiling, z; };")
+         # R8 could export a coarse-only address. Require the R9 no-op
+         # overload before accepting three words, even with lazy disabled.
+-        page = _one(code, "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}")
++        page = _s4_anchor(code, "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}")
+         reader = _declaration(code, "inline int sun219_residual_min_abi(" + args +
+                               ", thread S07NearMin& outMin)")
+         if not record < page < checked < reader < control:

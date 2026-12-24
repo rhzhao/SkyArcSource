@@ -1,0 +1,351 @@
+--- a/jf1_route.rs
++++ b/jf1_route.rs
+@@ -1,6 +1,6 @@
+ // CPU-only model. Public C03 stays A. There is no application-facing switch.
+ #[cfg(not(test))]
+-compile_error!("R7 does not install JF1-01");
++compile_error!("R8 does not install JF1-01");
+ use super::lab218 as lab;
+ use lab::{Lib, Pick};
+ use std::sync::{Mutex, OnceLock};
+@@ -261,7 +261,7 @@
+     };
+     let plain = Programs::plain(a, resource);
+     if lab::resources().is_empty() {
+-        return Ok(plain);
++        return Ok(Programs::plain(a, (0, 0)));
+     }
+     let sealed = a.scene_seal.get_or_init(lab::seal);
+     healthy(a)?;
+@@ -374,7 +374,16 @@
+         }
+         let p = self.view?;
+         let entry = p.companion_seal[self.selected as usize - 1]?;
+-        bound(entry).then_some(entry)
++        if entry.library != self.selected || entry.resource != p.resource || !bound(entry) {
++            return None;
++        }
++        // A valid binding in the wrong view/slot is still a broken group.
++        ACTIVE
++            .lock()
++            .ok()?
++            .as_ref()
++            .is_some_and(|x| x.view == p)
++            .then_some(entry)
+     }
+ }
+ 
+@@ -429,10 +438,49 @@
+     }
+ }
+ 
+-// Absence of any service or a rejected plan means a full ordinary draw.
+-// No action escapes from this check before the complete plan exists.
+-enum Decision {
+-    A,
++// Only a verified, available ordinary selection can back either draw plan.
++// A missing companion is recoverable. Loss of ordinary trust is not.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) struct OrdinaryUse {
++    resource: Epoch,
++    library: u8,
++    sha: &'static str,
++    pass: Pass,
++    quality: u8,
++}
++impl OrdinaryUse {
++    pub(super) fn matches(&self, permit: &Permit) -> bool {
++        self.pass == Pass::Main
++            && self.quality == permit.quality
++            && self.library == permit.binding.library
++            && self.resource == permit.binding.resource
++            && self.sha == permit.binding.ordinary_sha
++    }
++
++    pub(super) fn valid_for(&self, scene: &super::jf1_caps::Publication) -> bool {
++        let Some(a) = ORDINARY.get() else {
++            return false;
++        };
++        let id = self.library as usize;
++        if a.available.get(id) != Some(&true)
++            || self.sha != A_INPUT[id].1
++            || a.scene_seal.get().is_none()
++            || lab::resources().is_empty()
++            || healthy(a).is_err()
++        {
++            return false;
++        }
++        ACTIVE.lock().is_ok_and(|state| {
++            state.is_some_and(|x| x.view.resource == self.resource)
++                && scene.epoch() == Some(self.resource)
++        })
++    }
++}
++
++#[must_use]
++pub(super) enum Decision {
++    Reject,
++    A(super::jf1_caps::PlainPlan),
+     Short(super::jf1_caps::Plan),
+ }
+ 
+@@ -443,11 +491,21 @@
+         command: Option<super::jf1_caps::Command>,
+         visible: impl FnMut(super::jf1_caps::PageKey, &super::world::Tile) -> bool,
+     ) -> Decision {
+-        let (Some(world), Some(token), Some(permit)) = (publication, command, self.permit()) else {
+-            return Decision::A;
++        let (Some(world), Some(token), Some(view), Some(a)) =
++            (publication, command, self.view, ORDINARY.get())
++        else {
++            return Decision::Reject;
+         };
+-        world
+-            .stage(permit, token, visible)
+-            .map_or(Decision::A, Decision::Short)
+-    }
+-}
++        if view.available != a.available || a.available.get(self.selected as usize) != Some(&true) {
++            return Decision::Reject;
++        }
++        let ordinary = OrdinaryUse {
++            resource: view.resource,
++            library: self.selected,
++            sha: lab::lib_sha(self.selected),
++            pass: self.pass,
++            quality: self.quality,
++        };
++        world.choose(ordinary, self.permit(), token, visible)
++    }
++}
+--- a/jf1_caps.rs
++++ b/jf1_caps.rs
+@@ -1,7 +1,7 @@
+ //! Immutable facade-page proof. No screen-space, visibility or lighting cache.
+ //! CPU-only. No accessible flags without world, page and command evidence.
+ #[cfg(not(test))]
+-compile_error!("R7 is an offline publication model only");
++compile_error!("R8 is an offline publication model only");
+ use crate::world::{Tile, Vertex};
+ use std::ops::Range;
+ 
+@@ -204,7 +204,7 @@
+     }
+ }
+ 
+-use super::route::{bound, Binding, Permit};
++use super::route::{bound, Binding, Decision, OrdinaryUse, Permit};
+ use std::collections::BTreeSet;
+ use std::sync::{atomic::AtomicBool, Arc};
+ 
+@@ -273,20 +273,25 @@
+     pub world: u64,
+     pub table: u64,
+     pub serial: u64,
+-    pub command: u64,
++    pub command: CommandId,
+     pub quality: u8,
+     pub binding: Binding,
+ }
+ 
+-// Unique, non-cloneable CPU stand-in for the command completion owner.
+-pub(super) struct Command(u64);
++// Command is single-use. Its immutable identity can also be held by the callback.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct CommandId(u64);
++pub(super) struct Command(CommandId);
+ impl Command {
++    pub(super) fn id(&self) -> CommandId {
++        self.0
++    }
+     pub(super) fn register(callback_installed: bool) -> Option<Self> {
+         if !callback_installed {
+             return None;
+         }
+         let id = generation();
+-        (id != 0).then_some(Self(id))
++        (id != 0).then_some(Self(CommandId(id)))
+     }
+ }
+ 
+@@ -363,12 +368,12 @@
+             && self.table == k.table
+             && self.serial == k.serial
+             && self.resources.iter().all(|&v| v == self.world)
+-            && k.command != 0
++            && k.command.0 != 0
+             && !self.revoked.load(Ordering::Acquire)
+     }
+ 
+-    // Build an offline plan, not a partial stream of side effects. Failure
+-    // anywhere drops the lot and leaves the original full-A draw path.
++    // Failure discards every staged range. Only choose() may separately
++    // authorize an ordinary plan after rechecking the live publication.
+     pub(super) fn stage(
+         self: &Arc<Self>,
+         permit: Permit,
+@@ -436,15 +441,121 @@
+     }
+ }
+ 
+-pub(super) struct Pending {
++// A committed ordinary scene is required even if there is no sidecar.
++// Both plans are provisional until submission on that exact publication.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct PlainKey {
++    pub command: CommandId,
++    serial: u64,
++    ordinary: OrdinaryUse,
++}
++pub(super) struct PlainPlan {
++    owner: Arc<Publication>,
++    key: PlainKey,
++}
++impl Publication {
++    pub(super) fn choose(
++        self: &Arc<Self>,
++        ordinary: OrdinaryUse,
++        permit: Option<Permit>,
++        command: Command,
++        visible: impl FnMut(PageKey, &Tile) -> bool,
++    ) -> Decision {
++        if !ordinary.valid_for(self) {
++            return Decision::Reject;
++        }
++        let key = PlainKey {
++            command: command.0,
++            serial: self.serial,
++            ordinary,
++        };
++        if let Some(permit) = permit.filter(|p| ordinary.matches(p)) {
++            if let Some(plan) = self.stage(permit, command, visible) {
++                return Decision::Short(plan);
++            }
++        }
++        // stage may have invoked arbitrary visibility callbacks.
++        if !ordinary.valid_for(self) {
++            return Decision::Reject;
++        }
++        Decision::A(PlainPlan {
++            owner: Arc::clone(self),
++            key,
++        })
++    }
++}
++
++impl PlainPlan {
++    pub(super) fn key(&self) -> PlainKey {
++        self.key
++    }
++    pub(super) fn submit(
++        self,
++        actual: PlainKey,
++        current: &Publication,
++    ) -> Option<Pending<PlainKey>> {
++        if self.key != actual
++            || !std::ptr::eq(&*self.owner, current)
++            || actual.serial != current.serial
++            || !actual.ordinary.valid_for(current)
++        {
++            return None;
++        }
++        Some(Pending {
++            command: self.key.command,
++            owner: self.owner,
++            receipt: self.key,
++        })
++    }
++}
++
++pub(super) struct ShortReceipt {
+     key: Key,
++    counts: Frame,
++}
++
++// The command-specific completion owner must retain this slot until the
++// matching terminal event. Readback, even a plausible key, is not an event.
++#[must_use]
++pub(super) struct Pending<T = ShortReceipt> {
++    command: CommandId,
+     owner: Arc<Publication>,
+-    counts: Frame,
++    receipt: T,
++}
++
++impl<T> Pending<T> {
++    fn retire(slot: &mut Option<Self>, terminal: CommandId) -> Option<Self> {
++        if slot.as_ref()?.command != terminal {
++            return None;
++        }
++        slot.take()
++    }
++}
++
++impl Pending<PlainKey> {
++    pub(super) fn complete_plain(
++        slot: &mut Option<Self>,
++        terminal: CommandId,
++        success: bool,
++        readback: Option<(PlainKey, &Publication)>,
++    ) -> bool {
++        let Some(p) = Self::retire(slot, terminal) else {
++            return false;
++        };
++        success
++            && readback.is_some_and(|(actual, current)| {
++                p.receipt == actual
++                    && std::ptr::eq(&*p.owner, current)
++                    && actual.serial == current.serial
++                    && actual.ordinary.valid_for(current)
++            })
++    }
+ }
+ 
+ impl Pending {
+     pub(super) fn submit(plan: Plan, actual: Key, current: &Publication) -> Option<Self> {
+-        if !bound(actual.binding)
++        if !std::ptr::eq(&*plan.owner, current)
++            || !bound(actual.binding)
+             || actual != plan.key
+             || !current.current(actual)
+             || !plan.owner.current(actual)
+@@ -458,25 +569,30 @@
+             return None;
+         }
+         Some(Self {
+-            key: actual,
++            command: plan.key.command,
+             owner: plan.owner,
+-            counts: plan.counts,
++            receipt: ShortReceipt {
++                key: actual,
++                counts: plan.counts,
++            },
+         })
+     }
+ 
+     pub(super) fn complete(
+         slot: &mut Option<Self>,
+-        actual: Key,
+-        current: &Publication,
++        terminal: CommandId,
+         success: bool,
++        readback: Option<(Key, &Publication)>,
+     ) -> Option<Frame> {
+-        let p = slot.take()?;
++        let p = Self::retire(slot, terminal)?;
++        let (actual, current) = readback?;
+         (success
+-            && p.key == actual
++            && p.receipt.key == actual
++            && std::ptr::eq(&*p.owner, current)
+             && p.owner.current(actual)
+             && current.current(actual)
+             && p.owner.expected == current.expected
+             && bound(actual.binding))
+-        .then_some(p.counts)
+-    }
+-}
++        .then_some(p.receipt.counts)
++    }
++}

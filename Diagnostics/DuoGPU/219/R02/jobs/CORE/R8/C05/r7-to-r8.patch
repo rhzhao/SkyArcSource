@@ -1,0 +1,835 @@
+--- ../../R7/C05/static/src/c05_world.rs	2026-12-20 09:36:57
++++ static/src/c05_world.rs	2026-12-20 09:48:10
+@@ -1,4 +1,4 @@
+-//! C05 R7 (Duo 219 R02) · world edits, per-part versioned publish and
++//! C05 R8 (Duo 219 R02) · world edits, per-part versioned publish and
+ //! save isolation for dynamic-world fixtures. Unwired prototype: compiled
+ //! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+@@ -586,8 +586,11 @@
+                 (Some(l), true) => l.clone(),
+                 _ => {
+                     // First commit (or LKG lost): no good snapshot to return to.
++                    // C06-R7-02: no early retire here. The ledger still sees
++                    // this generation; its parts (fresh included) go to the
++                    // quarantine and are handed over once, on the rebuild's
++                    // confirm.
+                     let p = self.probation.take().expect("checked");
+-                    self.retired.extend(p.fresh);
+                     if let Some(r) = p.required_before {
+                         self.required = r;
+                     }
+@@ -849,17 +852,38 @@
+     }
+ }
+ 
+-/// Every resource a frame bound must match the frame's snapshot; every part
+-/// of the snapshot is either bound or explicitly skipped this frame (user
+-/// switched RT off temporarily). Skipped parts must exist and not be bound.
+-pub fn check_frame(s: &Snapshot, used: &[(Part, Gen)], skipped: &[Part]) -> Result<(), String> {
++/// Same-frame binding closure (C06-R7-03). `used` lists what ONE ticket
++/// actually bound, as (ticket, part, version). The required set comes from
++/// the snapshot and the RT switch: with RT off, Rt and GlassMask must both be
++/// unbound; every other part must be bound once at its snapshot version.
++/// Empty frames, missing core geometry, GlassMask without Rt, foreign or
++/// mixed tickets are refused.
++pub fn check_frame(
++    s: &Snapshot,
++    ticket: u64,
++    used: &[(u64, Part, Gen)],
++    rt_on: bool,
++) -> Result<(), String> {
++    if used.is_empty() {
++        return Err(format!("frame of gen {}: nothing bound", s.gen.0));
++    }
++    if let Some(&(t, p, _)) = used.iter().find(|u| u.0 != ticket) {
++        return Err(format!(
++            "frame of gen {}: {p:?} bound by ticket {t}, not {ticket}",
++            s.gen.0
++        ));
++    }
++    let rt_parts = [Part::Rt, Part::GlassMask];
++    let mut need: BTreeSet<Part> = s.parts.iter().map(|(p, _)| *p).collect();
++    if !rt_on {
++        for p in rt_parts {
++            need.remove(&p);
++        }
++    }
+     let mut seen = BTreeSet::new();
+-    for &(p, g) in used {
+-        if skipped.contains(&p) {
+-            return Err(format!(
+-                "frame of gen {}: {p:?} both bound and skipped",
+-                s.gen.0
+-            ));
++    for &(_, p, g) in used {
++        if !rt_on && rt_parts.contains(&p) {
++            return Err(format!("frame of gen {}: RT off but {p:?} bound", s.gen.0));
+         }
+         match s.version(p) {
+             Some(v) if v == g => {
+@@ -876,17 +900,11 @@
+             None => return Err(format!("frame of gen {}: {p:?} not in snapshot", s.gen.0)),
+         }
+     }
+-    for p in skipped {
+-        if s.version(*p).is_none() {
+-            return Err(format!(
+-                "frame of gen {}: skipped {p:?} not in snapshot",
+-                s.gen.0
+-            ));
+-        }
+-        seen.insert(*p);
+-    }
+-    match s.parts.iter().find(|(p, _)| !seen.contains(p)) {
+-        Some((p, _)) => Err(format!("frame of gen {}: {p:?} not checked", s.gen.0)),
++    match need.iter().find(|p| !seen.contains(p)) {
++        Some(p) => Err(format!(
++            "frame of gen {}: {p:?} required but not bound",
++            s.gen.0
++        )),
+         None => Ok(()),
+     }
+ }
+@@ -1943,6 +1961,12 @@
+ mod tests {
+     use super::*;
+ 
++    /// R7-style call mapped onto the R8 check: one ticket, RT off iff skipped.
++    fn cf(s: &Snapshot, used: &[(Part, Gen)], skipped: &[Part]) -> Result<(), String> {
++        let u: Vec<(u64, Part, Gen)> = used.iter().map(|&(p, g)| (1, p, g)).collect();
++        check_frame(s, 1, &u, skipped.is_empty())
++    }
++
+     const ALLP: &[Part] = &ALL_PARTS;
+ 
+     fn fixture() -> Stream {
+@@ -2435,7 +2459,7 @@
+                 }
+             ]
+         );
+-        check_frame(&d, &d.parts, &[]).unwrap();
++        cf(&d, &d.parts, &[]).unwrap();
+         p.enable_parts(&[Part::Rt, Part::GlassMask]).unwrap();
+         p.target(Delta::LIGHT, 2, &[]).unwrap();
+         let n = p.needed();
+@@ -2464,16 +2488,13 @@
+             .copied()
+             .filter(|(q, _)| !matches!(q, Part::Rt | Part::GlassMask))
+             .collect();
+-        check_frame(&s, &bound, &[Part::Rt, Part::GlassMask]).unwrap();
+-        assert!(check_frame(&s, &bound, &[]).is_err());
+-        assert!(
+-            check_frame(&s, &s.parts, &[Part::Rt]).is_err(),
+-            "bound and skipped"
+-        );
+-        assert!(check_frame(&s, &[], &[]).is_err());
++        cf(&s, &bound, &[Part::Rt, Part::GlassMask]).unwrap();
++        assert!(cf(&s, &bound, &[]).is_err());
++        assert!(cf(&s, &s.parts, &[Part::Rt]).is_err(), "bound and skipped");
++        assert!(cf(&s, &[], &[]).is_err());
+         let mut twice = s.parts.clone();
+         twice.push(s.parts[0]);
+-        assert!(check_frame(&s, &twice, &[]).is_err());
++        assert!(cf(&s, &twice, &[]).is_err());
+     }
+ 
+     #[test]
+@@ -2847,7 +2868,10 @@
+         q.target(Delta::ALL, 1, &[]).unwrap();
+         let f = deliver_all(&mut q);
+         assert!(q.fail(f.gen, Fail::Revert).is_err() && q.needs_rebuild());
+-        assert_eq!(q.take_retired().len(), 7, "its fresh parts are retired");
++        assert!(
++            q.take_retired().is_empty(),
++            "R8 (C06-R7-02): nothing handed over at fail; quarantined"
++        );
+     }
+ 
+     #[test]
+@@ -3090,4 +3114,211 @@
+             7
+         );
+     }
++    // ---- R8: C06-R7 counterexamples and JC-R7-03 enumeration ----
++
++    #[test]
++    fn r7_02_no_backup_failure_hands_nothing_then_each_part_once() {
++        // Trajectory 1: first commit fails.
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        p.target(Delta::ALL, 1, &[]).unwrap();
++        let s1 = deliver_all(&mut p);
++        assert!(p.fail(s1.gen, Fail::Revert).is_err());
++        assert!(
++            p.take_retired().is_empty(),
++            "drained right after fail: 0 items"
++        );
++        p.target(Delta::ALL, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        p.confirm(s2.gen).unwrap();
++        let r = p.take_retired();
++        assert_eq!(r.iter().filter(|x| x.gen == s1.gen).count(), 7);
++        assert_eq!(r.len(), 7, "each failed part exactly once");
++        // Trajectory 2: forfeited S2 fails, rebuilt S3 fails on its first
++        // frame without pressure, S4 succeeds.
++        let mut q = Publisher::new(ALLP, false).unwrap();
++        published(&mut q, Delta::ALL, 1);
++        q.target(Delta::GEOM, 2, &[]).unwrap();
++        let t2 = deliver_all(&mut q);
++        let _ = q.pressure(Pressure::L1, false);
++        let _ = q.take_retired(); // S1 standby
++        assert!(q.fail(t2.gen, Fail::Revert).is_err());
++        assert!(q.take_retired().is_empty());
++        q.target(Delta::LIGHT, 3, &[]).unwrap();
++        let t3 = deliver_all(&mut q);
++        assert!(q.fail(t3.gen, Fail::Revert).is_err());
++        assert!(
++            q.take_retired().is_empty(),
++            "S3 parts quarantined, not handed early"
++        );
++        q.target(Delta::LIGHT, 4, &[]).unwrap();
++        let t4 = deliver_all(&mut q);
++        q.confirm(t4.gen).unwrap();
++        let r = q.take_retired();
++        let mut keys: Vec<(Part, Gen)> = r.iter().map(|x| (x.part, x.gen)).collect();
++        keys.sort();
++        let n = keys.len();
++        keys.dedup();
++        assert_eq!(n, keys.len(), "no part handed twice");
++        assert_eq!(r.iter().filter(|x| x.gen == t2.gen).count(), 7);
++        assert_eq!(r.iter().filter(|x| x.gen == t3.gen).count(), 7);
++    }
++
++    #[test]
++    fn r7_03_frame_binding_closure() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s = published(&mut p, Delta::ALL, 1);
++        let all: Vec<(u64, Part, Gen)> = s.parts.iter().map(|&(q, g)| (7, q, g)).collect();
++        check_frame(&s, 7, &all, true).unwrap();
++        assert!(check_frame(&s, 7, &[], true).is_err(), "empty frame");
++        let no_geo: Vec<_> = all
++            .iter()
++            .copied()
++            .filter(|u| u.1 != Part::Geometry)
++            .collect();
++        assert!(
++            check_frame(&s, 7, &no_geo, true).is_err(),
++            "missing core geometry"
++        );
++        let no_rt: Vec<_> = all.iter().copied().filter(|u| u.1 != Part::Rt).collect();
++        assert!(
++            check_frame(&s, 7, &no_rt, true).is_err(),
++            "GlassMask bound, Rt skipped"
++        );
++        assert!(
++            check_frame(&s, 7, &no_rt, false).is_err(),
++            "RT off but GlassMask bound"
++        );
++        let rt_off: Vec<_> = all
++            .iter()
++            .copied()
++            .filter(|u| u.1 != Part::Rt && u.1 != Part::GlassMask)
++            .collect();
++        check_frame(&s, 7, &rt_off, false).unwrap();
++        let mut two = all.clone();
++        two[0].0 = 8;
++        assert!(
++            check_frame(&s, 7, &two, true).is_err(),
++            "two tickets spliced"
++        );
++        assert!(check_frame(&s, 8, &all, true).is_err(), "foreign ticket");
++    }
++
++    /// JC-R7-03: every Publisher event sequence of length <= 5 from a
++    /// confirmed start. Invariants after each step: no panic; each (part,
++    /// gen) handed over at most once; the shown snapshot and the LKG are
++    /// never handed over; a failed generation is never the LKG; no snapshot
++    /// is shown while a rebuild is needed; quiescent => quarantine empty.
++    #[test]
++    fn jc_r7_03_event_enumeration() {
++        fn step(p: &mut Publisher, rev: &mut u64, e: u8) {
++            *rev += 1;
++            let cur = p
++                .in_probation()
++                .or(p.forfeited())
++                .or(p.snapshot().map(|s| s.gen));
++            match e {
++                0 | 1 => {
++                    let d = if e == 0 { Delta::GEOM } else { Delta::LIGHT };
++                    if p.target(d, *rev, &[]).is_ok() {
++                        let (g, vv) = p.building().unwrap();
++                        for part in p.needed() {
++                            p.deliver(g, part, vv).unwrap();
++                        }
++                        p.commit();
++                    }
++                }
++                2 => {
++                    if let Some(g) = p.in_probation().or(p.forfeited()) {
++                        let _ = p.confirm(g);
++                    }
++                }
++                3 => {
++                    if let Some(g) = cur {
++                        let _ = p.fail(g, Fail::Revert);
++                    }
++                }
++                4 => {
++                    let _ = p.pressure(Pressure::L1, false);
++                }
++                5 => {
++                    let _ = p.pressure(Pressure::L2, true);
++                }
++                _ => {
++                    if p.required().contains(&Part::Rt) {
++                        let _ = p.change_parts(&[Part::Rt], &[]);
++                    } else {
++                        let _ = p.change_parts(&[], &[Part::Rt, Part::GlassMask]);
++                    }
++                }
++            }
++        }
++        let mut sequences = 0u64;
++        let events = 7u32;
++        for len in 1..=5u32 {
++            for code in 0..events.pow(len) {
++                let mut p = Publisher::new(ALLP, false).unwrap();
++                let s0 = published(&mut p, Delta::ALL, 1);
++                let mut handed: BTreeSet<(Part, Gen)> = BTreeSet::new();
++                let mut rev = 1;
++                let mut c = code;
++                for _ in 0..len {
++                    let e = (c % events) as u8;
++                    c /= events;
++                    step(&mut p, &mut rev, e);
++                    for r in p.take_retired() {
++                        assert!(
++                            handed.insert((r.part, r.gen)),
++                            "seq {code}/{len}: {r:?} handed twice"
++                        );
++                    }
++                    if let Some(s) = p.snapshot() {
++                        for pv in &s.parts {
++                            assert!(
++                                !handed.contains(pv),
++                                "seq {code}/{len}: shown part {pv:?} handed over"
++                            );
++                        }
++                    }
++                    if let Some(l) = p.lkg() {
++                        assert!(
++                            !p.failed.contains(&l.gen),
++                            "seq {code}/{len}: failed gen is LKG"
++                        );
++                        for pv in &l.parts {
++                            assert!(
++                                !handed.contains(pv),
++                                "seq {code}/{len}: LKG part {pv:?} handed over"
++                            );
++                        }
++                    }
++                    if p.needs_rebuild() {
++                        // Only the rebuild's own probation commit may be shown,
++                        // and every part in it must be fresh (no quarantined
++                        // version reaches a frame).
++                        if let Some(sn) = p.snapshot() {
++                            assert_eq!(
++                                p.in_probation().or(p.forfeited()),
++                                Some(sn.gen),
++                                "seq {code}/{len}: non-probation snapshot shown during rebuild"
++                            );
++                            assert!(
++                                sn.parts.iter().all(|&(_, g)| g == sn.gen),
++                                "seq {code}/{len}: rebuild shows an inherited part"
++                            );
++                        }
++                    }
++                }
++                if !p.needs_rebuild() && p.in_probation().is_none() && p.forfeited().is_none() {
++                    assert!(
++                        p.quarantine.is_empty(),
++                        "seq {code}/{len}: quarantine left after quiescence"
++                    );
++                }
++                let _ = s0;
++                sequences += 1;
++            }
++        }
++        assert_eq!(sequences, 7 + 49 + 343 + 2401 + 16807);
++        println!("JC-R7-03: {sequences} sequences, invariants held");
++    }
+ }
+--- ../../R7/C05/static/joint_test.rs	2026-12-20 09:37:26
++++ static/joint_test.rs	2026-12-20 09:50:54
+@@ -1,7 +1,7 @@
+ //! C05 R5 · joint test (R6): this round static Publisher with the newest real
+ //! C01 budget219.rs (C01 R5), in place. CPU only.
+ //!   rustc --edition 2021 --test static/joint_test.rs -o tmp/joint && tmp/joint --nocapture
+-#[path = "../../../R7/C01/budget219.rs"]
++#[path = "../../../R8/C01/budget219.rs"]
+ #[allow(dead_code)]
+ mod c01;
+ #[path = "src/c05_world.rs"]
+@@ -340,4 +340,156 @@
+     // A later edit can still be committed.
+     p.target(Delta::LIGHT, 4, &[]).unwrap();
+     println!("r6_05 joint: ok");
++}
++
++/// R8: pressure through C01's permit (JC-R7-03 ①); the bool is permit.is_none().
++fn pressure_with_permit(l: &mut Ledger, p: &mut Publisher, level: Pressure) -> (usize, bool) {
++    let permit = l.forfeit_permit();
++    let pending = permit.is_none();
++    let _ = p.pressure(level, pending);
++    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
++    match permit {
++        Some(pm) => {
++            let r = l.forfeit_with(pm, &items).unwrap();
++            assert!(r.refused.is_empty(), "refused {:?}", r.refused);
++            (r.retired.len(), pending)
++        }
++        None => {
++            assert!(items.is_empty() || l.try_forfeit(&items).is_err());
++            (0, pending)
++        }
++    }
++}
++
++#[test]
++fn r8_success_then_error_on_a_confirmed_commit_condemn_then_fail() {
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    // A later frame on the confirmed S1 fails.
++    let v = frame(&mut l, &s1, false, &leases, Outcome::GpuError);
++    println!("confirmed S1 later frame error: {v:?}");
++    // Order (api v9.0): condemn first, then fail only on Ok.
++    let c = l.condemn().unwrap();
++    assert_eq!(c, s1.gen.0);
++    assert!(p.fail(s1.gen, Fail::Revert).is_err() && p.needs_rebuild());
++    assert!(p.take_retired().is_empty(), "S1 quarantined, still protected");
++    let s2 = build(&mut p, Delta::LIGHT, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s2, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s2.gen).unwrap();
++    let mut retired = 0;
++    for r in p.take_retired() {
++        let x = l.retire_part(r.part as u8, r.gen.0);
++        assert!(x.refused.is_empty());
++        retired += x.retired.len();
++    }
++    assert_eq!(retired, 7, "every S1 lease retired once after the rebuild is proven");
++    frame(&mut l, &s2, false, &leases, Outcome::Completed);
++    assert_eq!(l.collect().len(), 7);
++    println!("r8 condemn->fail joint: ok");
++}
++
++#[test]
++fn r8_rebuild_probation_fails_then_next_rebuild_hands_each_part_once() {
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    let s2 = build(&mut p, Delta::GEOM, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    let (n, pending) = pressure_with_permit(&mut l, &mut p, Pressure::L1);
++    assert!(!pending && n == 7);
++    let v2 = frame(&mut l, &s2, false, &leases, Outcome::GpuError);
++    println!("forfeited S2 error: {v2:?}");
++    assert!(p.fail(s2.gen, Fail::Revert).is_err());
++    assert!(p.take_retired().is_empty());
++    let s3 = build(&mut p, Delta::LIGHT, 3);
++    admit_new(&mut l, &s3, &mut leases);
++    l.advance_with(&snap(&s3), How::Publish, vec![]).unwrap();
++    let v3 = frame(&mut l, &s3, true, &leases, Outcome::GpuError);
++    println!("rebuild S3 probation error: {v3:?}");
++    assert!(p.fail(s3.gen, Fail::Revert).is_err());
++    assert!(p.take_retired().is_empty(), "C06-R7-02: drained right after fail, nothing handed");
++    let s4 = build(&mut p, Delta::LIGHT, 4);
++    admit_new(&mut l, &s4, &mut leases);
++    l.advance_with(&snap(&s4), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s4, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s4.gen).unwrap();
++    let (mut retired, mut refused) = (0, 0);
++    for r in p.take_retired() {
++        let x = l.retire_part(r.part as u8, r.gen.0);
++        retired += x.retired.len();
++        refused += x.refused.len();
++    }
++    println!("after S4 confirm: retired {retired}, refused {refused}");
++    assert_eq!(refused, 0);
++    assert_eq!(retired, 14, "S2 and S3 parts, each exactly once");
++    println!("r8 rebuild-fail joint: ok");
+ }
++
++#[test]
++fn r8_pressure_before_rollback_uses_the_permit() {
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    let s2 = build(&mut p, Delta::GEOM, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    // A build in flight as well (JC-R7-03 uncovered combination).
++    p.target(Delta::LIGHT, 3, &[]).unwrap_err(); // probation blocks new edits
++    assert_eq!(frame(&mut l, &s2, true, &leases, Outcome::GpuError), Verdict::Rollback);
++    let (n, pending) = pressure_with_permit(&mut l, &mut p, Pressure::L2);
++    assert!(pending && n == 0, "no permit while the rollback is owed");
++    let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++    assert_eq!(fb.snapshot.parts, s1.parts);
++    l.advance_with(&snap(&fb.snapshot), How::Rollback, vec![]).unwrap();
++    for r in p.take_retired() {
++        assert!(l.retire_part(r.part as u8, r.gen.0).refused.is_empty());
++    }
++    let v = frame(&mut l, &fb.snapshot, false, &leases, Outcome::Completed);
++    println!("after rollback: {v:?}");
++    println!("r8 permit joint: ok");
++}
++
++#[test]
++fn r8_cross_ledger_same_number_tickets_are_refused() {
++    let mut a = ledger();
++    let mut b = ledger();
++    let mut pa = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut pb = Publisher::new(&ALL_PARTS, false).unwrap();
++    let (mut la, mut lb) = (BTreeMap::new(), BTreeMap::new());
++    let sa = build(&mut pa, Delta::ALL, 1);
++    let sb = build(&mut pb, Delta::ALL, 1);
++    admit_new(&mut a, &sa, &mut la);
++    admit_new(&mut b, &sb, &mut lb);
++    a.advance_with(&snap(&sa), How::Publish, vec![]).unwrap();
++    b.advance_with(&snap(&sb), How::Publish, vec![]).unwrap();
++    let ta = a.begin_frame(&snap(&sa), true).unwrap();
++    let tb = b.begin_frame(&snap(&sb), true).unwrap();
++    for &(part, g) in &sb.parts {
++        b.touch(&tb, lb[&(part as u8, g.0)].id()).unwrap();
++    }
++    assert!(b.touch(&ta, lb[&(0u8, sb.gen.0)].id()).is_err(), "foreign ticket touch refused");
++    let pa_ = a.submit(ta).unwrap();
++    let _pb_ = b.submit(tb).unwrap();
++    assert!(b.end(pa_, Outcome::Completed).is_err(), "ledger A's receipt refused by ledger B");
++    assert!(b.collect().is_empty(), "nothing released by the foreign receipt");
++    println!("r8 cross-ledger joint: ok");
++}
+--- ../../R7/C05/diagnostic/decide222.py	2026-12-20 09:36:02
++++ diagnostic/decide222.py	2026-12-20 09:49:05
+@@ -1,4 +1,4 @@
+-"""C05 R7 · offline decision tool (DYN219 stage only; PUB219 publication is judged by check222/compare222) for the 222 --dynamic219 diagnostic (read only).
++"""C05 R8 · offline decision tool (DYN219 stage only; PUB219 publication is judged by check222/compare222) for the 222 --dynamic219 diagnostic (read only).
+ 
+ Usage (R4-compatible): python3 -I -B decide222.py LOG [LOG ...] [--dyn219 PATH] [--json]
+        python3 -I -B decide222.py --self-test
+@@ -184,7 +184,7 @@
+     S = lambda m: runs[m]['stream']
+     T = lambda m: runs[m]['sites']
+     for m, r in runs.items():
+-        if S(m)['digest_in'] != S('base')['digest_in'] or S(m)['tris_in'] != S('base')['tris_in']:
++        if (S(m)['digest_in'], S(m)['tris_in'], S(m)['rt0_in']) != (S('base')['digest_in'], S('base')['tris_in'], S('base')['rt0_in']):
+             hard.append(f'{m}: input differs from base (other package or packet)')
+         if r['views'] != b['views']:
+             hard.append(f'{m}: views differ from base')
+@@ -308,6 +308,7 @@
+         run('paint applied missing -> BLOCKED', var('paint', '"applied":true,', '', 'noapplied'), 1)
+         run('paint note key missing -> BLOCKED', var('paint', ',"note":""', '', 'nonote'), 1)
+         run('verdict ok as string -> BLOCKED', var('undo', '"ok":true', '"ok":"true"', 'okstr'), 1)
++        run('move rt0_in differs from base (C06-R7-07) -> BLOCKED', var('move', '"rt0_in":', '"rt0_in":1', 'rt0'), 1)
+     for name, good, dec, why in cases:
+         print('ok  ' if good else 'BAD ', name, '·', dec, '' if good else why)
+     return all(c[1] for c in cases)
+--- ../../R7/C05/diagnostic/check222.py	2026-12-20 09:35:52
++++ diagnostic/check222.py	2026-12-20 09:50:05
+@@ -1,13 +1,14 @@
+-"""C05 R7 (R6 + C06-R6-02/06, JC-R6-02: recomputed seals, launch binding, observed RT, six shots, exit 0/3/2/1) · offline check of one batch of 222 logs against C05's
++"""C05 R8 (R7 + C06-R7-05/06, JC-R7-02: single-tool maximum 3, full DYN shape, per-shot seals, unique launches, platform agreement, expect source) · offline check of one batch of 222 logs against C05's
+ independent expectations (evidence/expect222.json, built by expect222.py
+ from dry222a's own code). Read only; changes no package and no evidence gate.
+ 
+ Usage: python3 -I -B check222.py [--expect expect222.json] [--platform ios|mac] [--working-set BYTES] [--rt off] BASE.log MODE.log [...]
+        (flags in any order; R5/R6 command lines still accepted).
+-Exit: 0 overall consistent with every item proven by the logs; 3 evidence
+-stage consistent but some overall item unproven (no launch id, profile only
+-declared, RT not observed...); 2 required evidence missing; 1 contradiction.
+-With the current 222 capture format (no shared launch id) the best is 3.
++Exit (R8, JC-R7-02): this tool alone never returns 0. 3 = evidence stage
++consistent (every agreement here is same-source or cross-launch, so it is
++capped); 2 = required evidence missing; 1 = contradiction. 0 can only come
++from the main thread's lattice merge (1 < 2 < 3 < 0, never numeric) with an
++independent source. Items that are additionally unproven are listed.
+ R6: every log must carry exactly one complete C05 DYN219 launch AND one PUB219
+ launch: start first, end last, seq 0..n strictly increasing, end.lines and
+ end.content match, every line edit == the DYN219 mode and build == 222;
+@@ -83,6 +84,18 @@
+     mode = dyn['plan'].get('mode')
+     if mode not in SITES:
+         raise ValueError(f'{path}: unknown mode {mode!r}')
++    # C06-R7-05: full DYN structure, strict types.
++    if dyn['verdict'].get('ok') is not True and dyn['verdict'].get('ok') is not False:
++        raise ValueError(f'{path}: verdict.ok is not a boolean')
++    st = dyn['stream']
++    if not all(isinstance(st.get(k), str) for k in ('digest_in', 'digest_out')) or not all(
++            isinstance(st.get(k), int) and not isinstance(st.get(k), bool) for k in ('tris_in', 'tris_out', 'rt0_in', 'rt0_out')):
++        raise LookupError(f'{path}: DYN219 stream fields missing or mistyped')
++    if not all(isinstance(dyn['sites'].get(k), dict) for k in ('old_before', 'old_after', 'new_before', 'new_after')):
++        raise LookupError(f'{path}: DYN219 sites fields missing')
++    vw = dyn['views'].get('views')
++    if not isinstance(vw, list) or len(vw) != 6:
++        raise LookupError(f'{path}: DYN219 views not six')
+     # PUB219 launch binding and seal shape (seal hash itself: C01 compare222).
+     if not pub:
+         raise LookupError(f'{path}: no PUB219 lines (publication not recorded)')
+@@ -105,7 +118,10 @@
+         raise ValueError(f'{path}: PUB219 all-seal does not match the lines (edited or spliced)')
+     if end['pub'] != seal([l for l, e in zip(raw, pub) if e.get('kind') == 'content']):
+         raise ValueError(f'{path}: PUB219 content seal does not match the content lines')
+-    meta = {'launch': None, 'rt': None, 'platform': dyn['plan'].get('platform') or pub[0].get('platform')}
++    pa, pb_ = dyn['plan'].get('platform'), pub[0].get('platform')
++    if pa is not None and pb_ is not None and pa != pb_:
++        raise ValueError(f'{path}: plan platform {pa!r} != PUB start platform {pb_!r}')
++    meta = {'launch': None, 'rt': None, 'platform': pa or pb_, 'open': pub[0].get('open')}
+     la, lb = dyn['plan'].get('launch'), pub[0].get('launch')
+     if la is not None or lb is not None:
+         if la != lb:
+@@ -113,7 +129,7 @@
+         meta['launch'] = la
+     # C06-R6-06: an app-declared unavailable required channel is not evidence.
+     for e in pub:
+-        if e.get('kind') == 'unavailable' and e.get('ch') in ('main', 'mirror', 'shadow'):
++        if e.get('kind') == 'unavailable' and e.get('ch') in ('main', 'mirror', 'shadow', 'blas') and e.get('name') != 'structure/contents':
+             raise LookupError(f'{path}: required channel {e.get("ch")} declared unavailable ({e.get("name")})')
+     sums = {}
+     for e in pub:
+@@ -141,8 +157,16 @@
+     shots = [e for e in pub if e.get('kind') == 'shot']
+     if [e.get('image') for e in shots] != list(range(1, 7)) or [e.get('view') for e in shots] != VIEW_LABELS:
+         raise LookupError(f'{path}: shots {[e.get("image") for e in shots]} / views not exactly DYN-01..06 in order')
+-    if len({e.get('serial') for e in shots}) != 6:
++    serials = [e.get('serial') for e in shots]
++    if not all(isinstance(x, int) and not isinstance(x, bool) for x in serials):
++        raise LookupError(f'{path}: shot serial missing or not an integer')
++    if len(set(serials)) != 6:
+         raise ValueError(f'{path}: shot serials repeat')
++    for e in shots:
++        if 'pub' not in e:
++            raise LookupError(f'{path}: shot {e.get("image")} has no pub seal')
++        if e['pub'] != end['pub']:
++            raise ValueError(f'{path}: shot {e.get("image")} pub seal != end.pub (picture not of this publication)')
+     rts = set()
+     blas_tot = {r: sum(v.get(r, 0) for (ch, c), v in sums.items() if ch == 'blas') for r in ('old', 'near', 'far')}
+     for e in shots:
+@@ -166,6 +190,7 @@
+ 
+ 
+ M64 = (1 << 64) - 1
++EXPECT_SHA = '0529dd98d0bf9cf99b9aec3b42b7edd06ecae44e6bb30a78272fafdcf76cd0e2'
+ UNPROVEN = []
+ VIEW_LABELS = ['old_front', 'old_back', 'move_front', 'move_back', 'rebuild_front', 'rebuild_back']
+ 
+@@ -231,9 +256,15 @@
+         hard.append('--rt off contradicts shot.obs.rt = yes')
+     if not all(r[3]['launch'] for r in runs):
+         UNPROVEN.append('same launch for DYN219 and PUB219: no shared launch id field in the logs')
++    ids = [r[3]['launch'] for r in runs if r[3]['launch']]
++    if len(ids) != len(set(ids)):
++        hard.append(f'launch ids reused across launches/modes: {sorted(ids)} (C06-R7-05)')
+     plats = {r[3]['platform'] for r in runs}
++    if len(plats - {None}) > 1:
++        hard.append(f'platforms differ across launches: {sorted(x for x in plats if x)} (C06-R7-06)')
+     if PLATFORM['name'] and plats != {None} and plats != {PLATFORM['name']}:
+         hard.append(f'--platform {PLATFORM["name"]} contradicts logged platform {plats}')
++    opens = [r[3]['open'] for r in runs]
+     runs = [r[:3] for r in runs]
+     seen = [r[0] for r in runs]
+     for m in SITES:
+@@ -247,9 +278,20 @@
+     classes = {int(c) for (ch, c), regs in base[1].items() if ch == 'blas' and sum(regs.values()) > 0}
+     if prof in K06_BY_CLASS and 4 not in classes and plats == {None}:
+         UNPROVEN.append(f'tier profile {prof} only declared (--platform/--working-set), not proven by the log')
++    if prof in K06_BY_CLASS and 4 not in classes and not any(r_open for r_open in opens):
++        UNPROVEN.append('BLAS open level not logged: required classes are NOT derived from surviving classes (C06-R7-06); only classes that appear are compared')
+     if prof == 'unobserved':
+         undecidable.append('INCOMPLETE no BLAS content and RT not observed off: BLAS not judged')
+-    if prof in K06_BY_CLASS:
++    logged = {o for o in opens if isinstance(o, int) and not isinstance(o, bool)}
++    if len(logged) > 1:
++        hard.append(f'logged BLAS open differs across launches: {sorted(logged)}')
++    if logged:
++        lo = logged.pop()
++        if open_ is not None and open_ > lo:
++            hard.append(f'BLAS class {open_ - 1} present but logged open is {lo}')
++        open_ = lo
++    open_proven = bool(opens) and all(isinstance(o, int) for o in opens) or (prof == 'mobile' and open_ == 5)
++    if prof in K06_BY_CLASS and open_proven:
+         need = [c for c in range(open_) if K06_BY_CLASS[prof][c] > 0]
+         for mode, sums, _ in runs:
+             have = {int(c) for (ch, c) in sums if ch == 'blas'}
+@@ -310,6 +352,10 @@
+         pub = [dict(e) for e in pub if e.get('kind') != 'end']
+         for i, e in enumerate(pub):
+             e.update(seq=i, edit=mode, build=222)
++        content = ['PUB219 ' + json.dumps(e) for e in pub if e['kind'] == 'content']
++        for e in pub:
++            if e['kind'] == 'shot' and not e.pop('_forge', False):
++                e['pub'] = seal(content)
+         lines = ['PUB219 ' + json.dumps(e) for e in pub]
+         content = [l for l, e in zip(lines, pub) if e['kind'] == 'content']
+         end = {'seq': len(pub), 'edit': mode, 'build': 222, 'kind': 'end', 'lines': len(pub), 'content': len(content),
+@@ -322,8 +368,13 @@
+         pub = [json.loads(l[7:]) for l in text.splitlines() if l.startswith('PUB219 ')]
+         return dyn, pub
+ 
+-    def log(mode, prof, open_, deltas, paint=None, note='', launch='L1', rt=None):
+-        dyn = [{"event": "plan", "mode": mode, "applied": True, "note": note}, {"event": "k06"}, {"event": "sites"}, {"event": "stream"}]
++    def log(mode, prof, open_, deltas, paint=None, note='', launch='auto', rt=None):
++        if launch == 'auto':
++            launch = f'L-{mode}'  # one launch id per launch (C06-R7-05)
++        site = {'faces': 0, 'tris': 0, 'sig': '0'}
++        dyn = [{"event": "plan", "mode": mode, "applied": True, "note": note}, {"event": "k06"},
++               {"event": "sites", "old_before": site, "old_after": site, "new_before": site, "new_after": site},
++               {"event": "stream", "digest_in": "a", "digest_out": "b", "tris_in": 1, "tris_out": 1, "rt0_in": 1, "rt0_out": 1}]
+         pub = [{"kind": "start", "schema": 2}]
+         base = {'old': 3300, 'near': 0, 'far': 0, 'rest': 99}
+         tot = {r: base[r] + deltas.get(r, 0) * K for r in base}
+@@ -345,7 +396,8 @@
+             if rt == 'yes':
+                 fr['blas'] = {r: [blas[r], blas[r]] for r in blas}
+             pub.append({'kind': 'shot', 'image': i, 'view': lab, 'serial': 100 + i, 'in_frustum': fr, 'obs': {'rt': {'s': rt}}})
+-        dyn += [{"event": "shells", **(paint or {'painted_k06_faces': 0, 'painted_other_faces': 0, 'painted': 0})}, {"event": "views"}, {"event": "verdict", "ok": True}]
++        dyn += [{"event": "shells", **(paint or {'painted_k06_faces': 0, 'painted_other_faces': 0, 'painted': 0})},
++                {"event": "views", "views": [{}] * 6}, {"event": "verdict", "ok": True}]
+         return finalize(dyn, pub, mode, launch)
+ 
+     def reseal(text, extra):
+@@ -456,7 +508,7 @@
+         h, _, _ = check(variant('base', lambda t: t.replace('PUB219 {"kind": "start"', 'PUB219 [1, 2', 1)))
+         cases.append(('malformed JSON -> HARD, no crash', bool(h)))
+         rc = main(['--expect', str(Path(__file__).with_name('expect222.json')), '--platform', 'ios', *map(str, good.values())])
+-        cases.append(('--expect before --platform (C06-R5-12) -> exit 0', rc == 0))
++        cases.append(('--expect before --platform (C06-R5-12) -> exit 3 (single tool max)', rc == 3))
+         rc = main(['--platform', 'android', str(good['base'])])
+         cases.append(('bad --platform value -> exit 1', rc == 1))
+         # R7 negatives (C06-R6-02/06, JC-R6-02) and exit codes.
+@@ -471,7 +523,7 @@
+             q.write_text(f(g7[m].read_text()))
+             return [str(q if k == m else v) for k, v in g7.items()]
+         rc = main([*map(str, g7.values())])
+-        cases.append(('R7 sealed batch with launch id, class/4, RT observed -> exit 0', rc == 0))
++        cases.append(('sealed batch, unique launch ids, class/4, RT observed -> exit 3 (never 0 alone)', rc == 3))
+         def strip_seal(t):
+             d, pb = parse(t)
+             for e in pb:
+@@ -492,7 +544,7 @@
+         cases.append(('content edited, seq/counts intact -> exit 1 (seal)', main(v7('remove', edit_line, 'edit')) == 1))
+         def other_launch(t):
+             d, pb = parse(t)
+-            return finalize(d, [e for e in pb if e['kind'] != 'end'], pb[0]['edit'], launch=None).replace('"launch": "L1"', '"launch": "L2"', 1)
++            return finalize(d, [e for e in pb if e['kind'] != 'end'], pb[0]['edit'], launch=None).replace('"launch": "L-move"', '"launch": "L-other"', 1)
+         cases.append(('DYN and PUB from two launches -> exit 1', main(v7('move', other_launch, 'twolaunch')) == 1))
+         cases.append(('--rt off while shot.obs.rt = yes -> exit 1', main(['--rt', 'off', *map(str, g7.values())]) == 1))
+         def five_shots(t):
+@@ -526,6 +578,63 @@
+             q.write_text(log(m, 'mobile', 4, dict(sgn), PAINT if m == 'paint' else None))
+             decl.append(str(q))
+         cases.append(('profile only declared by --platform -> exit 3', main(['--platform', 'ios', *decl]) == 3))
++        # R8 negatives (C06-R7-05/06).
++        same = []
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r8-same-{m}.log'
++            q.write_text(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None, launch='L1'))
++            same.append(str(q))
++        cases.append(('one launch id reused by all modes (old g7) -> exit 1', main(same) == 1))
++        def vfalse(t):
++            return t.replace('"event": "verdict", "ok": true', '"event": "verdict", "ok": "false"', 1)
++        cases.append(('verdict ok as string -> exit 1', main(v7('undo', vfalse, 'okstr')) == 1))
++        def bad_shot_pub(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end']
++            for e in pb:
++                if e['kind'] == 'shot' and e['image'] == 2:
++                    e['pub'] = {'n': 0, 'h': '0', 'm': '0'}
++                    e['_forge'] = True
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('shot from another publication (pub seal) -> exit 1', main(v7('rebuild', bad_shot_pub, 'shotpub')) == 1))
++        def no_serial(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end']
++            for e in pb:
++                if e['kind'] == 'shot' and e['image'] == 4:
++                    e.pop('serial')
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('shot without serial -> exit 2', main(v7('base', no_serial, 'noserial')) == 2))
++        def plat_conflict(t):
++            d, pb = parse(t)
++            d[0]['platform'] = 'ios'
++            pb[0]['platform'] = 'mac'
++            return finalize(d, [e for e in pb if e['kind'] != 'end'], pb[0]['edit'])
++        cases.append(('plan/start platform conflict -> exit 1', main(v7('paint', plat_conflict, 'platc')) == 1))
++        mixed = []
++        for k, (m, sgn) in enumerate(SITES.items()):
++            d, pb = parse(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None))
++            d[0]['platform'] = pb[0]['platform'] = 'ios' if k % 2 else 'mac'
++            q = Path(td) / f'r8-mixed-{m}.log'
++            q.write_text(finalize(d, [e for e in pb if e['kind'] != 'end'], m))
++            mixed.append(str(q))
++        cases.append(('platforms mixed across launches -> exit 1', main(mixed) == 1))
++        drop4 = []
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r8-drop4-{m}.log'
++            q.write_text(reseal_drop(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None), 'class/4'))
++            drop4.append(str(q))
++        rc = main(['--platform', 'ios', *drop4])
++        cases.append(('class/4 dropped in all eight, open not logged -> never 0 (3 with unproven open)', rc in (2, 3)))
++        bad_exp = Path(td) / 'expect-edited.json'
++        bad_exp.write_text(Path(__file__).with_name('expect222.json').read_text().replace('"triangles": 3245', '"triangles":  3245'))
++        cases.append(('--expect table from another source (sha) -> exit 1', main(['--expect', str(bad_exp), *map(str, g7.values())]) == 1))
++        def blas_unav(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end']
++            pb.insert(1, {'kind': 'unavailable', 'ch': 'blas', 'name': 'class/3', 'why': 'app says so'})
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('app-declared unavailable BLAS class -> exit 2', main(v7('move', blas_unav, 'blasunav')) == 2))
+     for name, good in cases:
+         print('ok  ' if good else 'BAD ', name)
+     return all(g for _, g in cases)
+@@ -552,7 +661,11 @@
+                         raise ValueError(f'--rt {v}')
+                     PLATFORM['rt_off'] = True
+                 else:
+-                    exp = json.loads(Path(v).read_text())
++                    raw_e = Path(v).read_bytes()
++                    import hashlib
++                    if hashlib.sha256(raw_e).hexdigest() != EXPECT_SHA:
++                        raise ValueError(f'expect222.json sha256 is not the R4proof table {EXPECT_SHA[:16]}...')
++                    exp = json.loads(raw_e)
+                     k = exp['k06']['by_detail']
+                     if (k['0'], k['1'], k['2']) != (843, 2222, 180):
+                         raise ValueError('expect222.json does not match the constants')
+@@ -579,11 +692,8 @@
+     if und:
+         print('decision: INCOMPLETE (never a pass)')
+         return 2
+-    if UNPROVEN:
+-        print('decision: STAGE-CONSISTENT (evidence stage only; overall unproven; not a pass)')
+-        return 3
+-    print('decision: CONSISTENT with C05 expectations, all items proven by the logs')
+-    return 0
++    print('decision: STAGE-CONSISTENT (single tool, capped at 3; not a pass)' + (' · unproven items listed' if UNPROVEN else ''))
++    return 3
+ 
+ 
+ if __name__ == '__main__':

@@ -1,0 +1,679 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R4. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -194,6 +194,7 @@
+     pub fn of(v: &View) -> Result<Self, Error> {
+         let exact = |x: f64| x.is_finite() && (x as f32) as f64 == x;
+         guard_build(v.s).map_err(|_| Error::InvalidInput)?;
++        light07::view_ok(v.s, v.uf, v.vf).map_err(|_| Error::InvalidInput)?;
+         // Use the same coefficient, pitch, grid and extent checks as DIR
+         // publication before a malformed request could supersede a live job.
+         View::from_parts(
+@@ -207,9 +208,10 @@
+             v.dy as f32,
+         )
+         .map_err(|_| Error::InvalidInput)?;
+-        if v.d != v.s.map(f64::from)
+-            || v.u != v.uf.map(f64::from)
+-            || v.v != v.vf.map(f64::from)
++        let wide_bits = |x: f32| f64::from(x).to_bits();
++        if v.d.map(f64::to_bits) != v.s.map(wide_bits)
++            || v.u.map(f64::to_bits) != v.uf.map(wide_bits)
++            || v.v.map(f64::to_bits) != v.vf.map(wide_bits)
+             || !v
+                 .u
+                 .into_iter()
+@@ -219,23 +221,14 @@
+                 .into_iter()
+                 .all(|x| exact(x) && x.abs() <= 131072.)
+             || ![v.dx, v.dy].into_iter().all(exact)
+-        {
+-            return Err(Error::InvalidInput);
+-        }
+-        // Do not allow a malformed custom basis to move a solar ray
+-        // between columns by more than the SS07 padding.
+-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+-        if [v.u, v.v]
+-            .iter()
+-            .any(|&a| (dot(a, a) - 1.).abs() > 1e-5 || dot(a, v.d).abs() > 1e-6)
+-            || dot(v.u, v.v).abs() > 1e-6
+         {
+             return Err(Error::InvalidInput);
+         }
++        // Preserve *every* shader bit, including the sign of a zero axis.
+         let bits = |x: f64| (x as f32).to_bits();
+         Ok(Self {
+             sun: v.s.map(f32::to_bits),
+-            axes: [v.u.map(bits), v.v.map(bits)],
++            axes: [v.uf.map(f32::to_bits), v.vf.map(f32::to_bits)],
+             origin: [v.u0, v.v0].map(bits),
+             pitch: [v.dx, v.dy].map(bits),
+             fine: v.grid,
+@@ -291,6 +284,8 @@
+ /// separate from the per-upload binding generation. Never key by pointer.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Inputs {
++    /// Period and logical light generation. Never pack direction into a
++    /// generation: Projection keeps all three unabridged IEEE words.
+     pub light: Resource,
+     pub projection: Projection,
+     pub resource: Resource,
+@@ -306,8 +301,36 @@
+     pub city: u64, // version of the final opaque caster stream
+     pub snapshot: u32,
+     pub epoch: u32,
++}
++
++/// A profile is identified by the exact projection AND this resource.
++/// The publisher may intentionally inherit the same light generation
++/// through a geometry-only edit. Sky direction is always checked as well.
++pub fn solar_light(period: u32, sun: [f32; 3], light_gen: u64) -> Result<Resource, Error> {
++    guard_build(sun).map_err(|_| Error::InvalidInput)?;
++    let expected = match light07::day_of(sun) {
++        Some(true) => 1,
++        Some(false) => 2,
++        None => return Err(Error::InvalidInput),
++    };
++    if period != expected || light_gen == 0 {
++        return Err(Error::InvalidInput);
++    }
++    Ok(Resource { id: u64::from(period), version: light_gen })
+ }
+ 
++impl Key {
++    fn valid_light(&self) -> bool {
++        let light = self.inputs.light;
++        let Ok(period) = u32::try_from(light.id) else {
++            return false;
++        };
++        light.version <= self.world
++            && solar_light(period, self.inputs.projection.sun.map(f32::from_bits), light.version)
++                == Ok(light)
++    }
++}
++
+ /// C05 Snapshot::mirror(). Indices 0..7 are Geometry, Rt, Material, Shadow,
+ /// Lighting, GlassMask, Segments. Index 7 is reserved and must stay empty.
+ pub type CoreMirror = (u64, [u64; 3], [u64; 8]);
+@@ -354,6 +377,7 @@
+             .fold(0u8, |mask, (i, &g)| mask | (u8::from(g != 0) << i));
+         const SOLAR_REQUIRED: u8 = 0b0001_1111;
+         if key.world != world
++            || !key.valid_light()
+             || key.snapshot == 0
+             || world == 0
+             || u32::try_from(world).ok() != Some(key.snapshot)
+@@ -627,6 +651,11 @@
+ pub struct Tracker {
+     published: Option<Arc<Scene>>,
+     published_header: Option<[u32; layout::HEAD_WORDS]>,
++    published_words: usize,
++    minimum_snapshot: u32,
++    // After a frame-boundary edit the old table is unbindable. Only a
++    // complete, uninterrupted edit log may still use it as a COW base.
++    fork_for: Option<u32>,
+     owner: Option<Ticket>,
+     latest: Option<Key>,
+     latest_columns: Option<u32>,
+@@ -659,10 +688,44 @@
+     /// edit uses begin() which performs its own invalidation.
+     /// No late worker can restore eligibility; resume needs a fresh epoch.
+     pub fn cancel(&mut self) {
++        self.fork_for = None;
+         Self::revoke(&mut self.owner);
+         Self::revoke(&mut self.previous);
+     }
+ 
++    /// Advance on a committed edit notification, never on a speculative
++    /// request. A duplicate notification must not cancel the replacement.
++    /// CPU metadata can remain as a clean base; the old ticket cannot bind.
++    pub fn invalidate_before(&mut self, snapshot: u32) -> Result<(), Error> {
++        if snapshot == 0 {
++            return Err(Error::InvalidInput);
++        }
++        if snapshot < self.minimum_snapshot
++            || self.published.as_ref().is_some_and(|s| s.key.snapshot > snapshot)
++        {
++            return Err(Error::Stale);
++        }
++        if snapshot == self.minimum_snapshot {
++            return Ok(());
++        }
++        self.minimum_snapshot = snapshot;
++        if self.owner.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
++            self.fork_for = self.owner.as_ref()
++                .filter(|t| t.authorized())
++                .map(|_| snapshot);
++            Self::revoke(&mut self.owner);
++        } else {
++            // A skipped edit may have supplied the only motion envelope.
++            self.fork_for = None;
++        }
++        // A newer pending candidate must not shield the older retained
++        // authorization from an intervening committed edit.
++        if self.previous.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
++            Self::revoke(&mut self.previous);
++        }
++        Ok(())
++    }
++
+     /// Completion-side failure only revokes its own in-progress request.
+     /// A late failure must not tear down the new binding.
+     pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
+@@ -674,7 +737,9 @@
+     }
+ 
+     pub fn current(&self, t: &Ticket) -> bool {
+-        self.owner.as_ref().is_some_and(|p| p.same(t)) && t.live()
++        t.stamp.snapshot >= self.minimum_snapshot
++            && self.owner.as_ref().is_some_and(|p| p.same(t))
++            && t.live()
+     }
+ 
+     fn ready(&self) -> bool {
+@@ -718,9 +783,12 @@
+         motion: &[Motion],
+         columns: Option<u32>,
+     ) -> Result<Plan, Error> {
+-        if key.epoch != 0 || key.snapshot == 0 || key.world == 0 {
++        if key.epoch != 0 || key.snapshot == 0 || key.world == 0 || !key.valid_light() {
+             return Err(Error::InvalidInput);
+         }
++        if key.snapshot < self.minimum_snapshot {
++            return Err(Error::Stale);
++        }
+         if let Some(last) = self.latest {
+             // Undo/redo and relighting are new scene submissions. Same-world
+             // retry is only for the original inputs after explicit abort.
+@@ -764,7 +832,11 @@
+             {
+                 return Err(Error::Stale)
+             }
+-            Some(s) if !self.ready() || self.latest != Some(s.key) => Some(Reason::Interrupted),
++            Some(s) if self.latest != Some(s.key)
++                || (!self.ready() && self.fork_for != Some(key.snapshot)) =>
++            {
++                Some(Reason::Interrupted)
++            }
+             Some(s) if s.key.inputs != key.inputs || s.columns != columns => {
+                 Some(Reason::InputsChanged)
+             }
+@@ -793,6 +865,7 @@
+         let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
+         next.key.epoch = issue(&LAST_EPOCH)?;
+         plan.ticket.stamp.epoch = next.key.epoch;
++        self.fork_for = None;
+         if self.keep_previous && self.owner.as_ref().is_some_and(Ticket::authorized) {
+             self.previous = self.owner.take();
+         } else {
+@@ -866,6 +939,7 @@
+         }
+         Self::revoke(&mut self.previous);
+         self.published_header = Some(header);
++        self.published_words = dir.words.len();
+         self.published = Some(plan.next.clone());
+         plan.ticket.state.store(PUBLISHED, Ordering::Release);
+         Ok(())
+@@ -884,26 +958,43 @@
+     ) -> Option<[u32; 4]> {
+         let dir_words = dir_words.try_into().ok()?;
+         let pool_words = pool_words.try_into().ok()?;
+-        let header = self.published_header.as_ref()?;
+-        // Logical capacity was checked at activation. Hardware buffers
+-        // may have alignment padding; a zero-page pool still binds 16 B.
++        let control = self.checked_binding_header(
++            frame, bound, dir.words.get(..layout::HEAD_WORDS)?, dir_words, pool_words,
++        )?;
++        check_dir(dir, bound, pool_words).ok()?;
++        layout::frame_fits(&dir.words, control).then_some(control)
++    }
++
++    /// Optional compact ring. The caller pins the exact immutable resource
++    /// pair that supplied this header. Publication still validates the full
++    /// directory, including tail columns. Never take sizes from the header.
++    pub fn checked_binding_header(
++        &self,
++        frame: &Frame,
++        bound: Key,
++        header: &[u32],
++        dir_words: impl TryInto<usize>,
++        pool_words: impl TryInto<usize>,
++    ) -> Option<[u32; 4]> {
++        let dir_words = dir_words.try_into().ok()?;
++        let pool_words = pool_words.try_into().ok()?;
++        let approved = self.published_header.as_ref()?;
+         if self.route(frame) != Route::UseTable
+             || bound != frame.key
+-            || dir.words.len() > dir_words
++            || header != approved.as_slice()
++            || self.published_words < layout::HEAD_WORDS
++            || dir_words < self.published_words
+             || pool_words < 4
+-            || dir.words.get(..layout::HEAD_WORDS) != Some(header.as_slice())
+-            || header[layout::H_PAGE_CAP] as usize > pool_words / layout::PAGE_WORDS
++            || approved[layout::H_PAGE_CAP] as usize > pool_words / layout::PAGE_WORDS
+         {
+             return None;
+         }
+-        check_dir(dir, bound, pool_words).ok()?;
+-        let control = [
++        Some([
+             frame.acceleration,
+             bound.epoch,
+             u32::try_from(dir_words).ok()?,
+             u32::try_from(pool_words).ok()?,
+-        ];
+-        layout::frame_fits(&dir.words, control).then_some(control)
++        ])
+     }
+ 
+     /// Optional C02 light gate, invoked with actual per-frame uniforms and
+@@ -962,7 +1053,7 @@
+     }
+ 
+     pub fn route(&self, frame: &Frame) -> Route {
+-        if !frame.coherent() {
++        if !frame.coherent() || frame.key.snapshot < self.minimum_snapshot {
+             return Route::HoldPreviousScene;
+         }
+         if self.ready() && self.published.as_ref().is_some_and(|s| s.key == frame.key) {
+@@ -995,16 +1086,16 @@
+ /// Check the requested direction and column set before allocating a DIR.
+ /// Reject unknown bits, both AUX modes at once, and non-finite directions.
+ pub fn columns_match(sun: [f32; 3], columns: u32) -> bool {
+-    let y = sun[1].to_bits();
+-    if !(0x0080_0000..0x7f80_0000).contains(&y) || guard_build(sun).is_err() {
++    if guard_build(sun).is_err() {
+         return false;
+     }
+-    let aux = if y > 0x3f00_0000 {
+-        layout::COL_AUX_EMPTY
+-    } else {
+-        layout::COL_AUX_COVER
++    let aux = match light07::day_of(sun) {
++        Some(true) => layout::COL_AUX_EMPTY,
++        Some(false) => layout::COL_AUX_COVER,
++        None => return false,
+     };
+-    columns & !(layout::COL_NEAR | layout::COL_SUPER | aux) == 0
++    columns & !(layout::COL_NEAR | layout::COL_SUPER | aux | layout::COL_AUX_SOLO) == 0
++        && (columns & layout::COL_AUX_SOLO == 0 || columns & aux != 0)
+ }
+ 
+ // Interpret only a validated CPU header.
+@@ -1015,7 +1106,13 @@
+     } else {
+         0
+     };
+-    let aux = match w[layout::H_AUX_MODE] {
++    let mode = w[layout::H_AUX_MODE];
++    let solo = if mode & layout::AUX_SOLO != 0 {
++        layout::COL_AUX_SOLO
++    } else {
++        0
++    };
++    let aux = match mode & !layout::AUX_SOLO {
+         0 if w[layout::H_AUX_BASE] == 0 => 0,
+         layout::AUX_EMPTY if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_EMPTY,
+         layout::AUX_COVER if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_COVER,
+@@ -1026,7 +1123,7 @@
+     } else {
+         0
+     };
+-    Ok(near | aux | summary)
++    Ok(near | aux | summary | solo)
+ }
+ 
+ fn check_dir(dir: &DirBuf, key: Key, pool_words: usize) -> Result<(), Error> {
+@@ -1332,5 +1429,299 @@
+             return None;
+         }
+         Some(&self.data)
++    }
++}
++
++impl Plan {
++    /// A candidate directory is still private. Only its coarse entries own
++    /// physical slots. In particular, AUX_SOLO, NEAR and SUPER never own any.
++    pub fn held_slots(&self, dir: &DirBuf, logical_pool_words: usize) -> Result<Vec<u64>, Error> {
++        if !self.ticket.live() {
++            return Err(Error::Stale);
++        }
++        check_dir(dir, self.key(), logical_pool_words)?;
++        self.check_columns(column_flags(dir)?)?;
++        let cap = dir.words[layout::H_PAGE_CAP] as usize;
++        if cap.checked_mul(layout::PAGE_WORDS) != Some(logical_pool_words) {
++            return Err(Error::Mismatch);
++        }
++        let n = cap.div_ceil(64);
++        let mut held = reserved::<u64>(n)?;
++        held.resize(n, 0);
++        for (_, slot, _) in named_pages(dir) {
++            let bit = 1u64 << (slot % 64);
++            if slot >= cap || held[slot / 64] & bit != 0 {
++                return Err(Error::Mismatch);
++            }
++            held[slot / 64] |= bit;
++        }
++        if !self.ticket.live() {
++            return Err(Error::Stale);
++        }
++        Ok(held)
+     }
+ }
++
++// Only after check_dir. The main table ends before the optional columns.
++fn named_pages(dir: &DirBuf) -> impl Iterator<Item = (u32, usize, u32)> + '_ {
++    let end = dir.words[layout::H_DIR_WORDS] as usize;
++    dir.words[layout::HEAD_WORDS..end]
++        .chunks_exact(layout::COARSE_WORDS)
++        .enumerate()
++        .filter_map(|(ci, e)| Some((ci as u32, e[2].checked_sub(1)? as usize, e[3] >> 2)))
++}
++
++fn held_indices(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
++    bits.iter().copied().enumerate().flat_map(|(word, mut mask)| {
++        std::iter::from_fn(move || {
++            if mask == 0 {
++                return None;
++            }
++            let bit = mask.trailing_zeros() as usize;
++            mask &= mask - 1;
++            Some(word * 64 + bit)
++        })
++    })
++}
++
++// Optional P2 backend. Use INSTEAD OF PoolBuf on one fresh physical pool.
++// There is no second publication counter and no CPU copy of page contents.
++// code == 0: FREE. code != 0 and refs == 0: STAGING. refs > 0: read-only,
++// even when only a retired, in-flight directory still holds the slot.
++#[derive(Clone, Copy, Default)]
++struct Slot {
++    code: u32,
++    owner: u32,
++    refs: u32,
++    last_epoch: u32,
++}
++
++pub struct SlotLedger {
++    identity: Arc<()>,
++    slots: Vec<Slot>,
++    free: Vec<u32>,
++    staged: Vec<u32>,
++    job: Option<Ticket>,
++    next_code: u32,
++}
++
++/// Exactly one per published physical ring entry, never cloned. Keep this
++/// together with its immutable DIR and POOL until retire succeeds.
++#[must_use]
++pub struct SlotLease {
++    identity: Arc<()>,
++    ticket: Ticket,
++    held: Vec<u64>,
++    header: [u32; layout::HEAD_WORDS],
++    last_use: u64,
++    retired: bool,
++}
++
++impl SlotLease {
++    pub fn ticket(&self) -> &Ticket {
++        &self.ticket
++    }
++
++    /// Called once for a whole frame, before encoding any pass. The owner
++    /// also registers an abandoned submission in the same serial queue.
++    pub fn pin(&mut self, serial: u64) -> Result<&[u32; layout::HEAD_WORDS], Error> {
++        if self.retired || !self.ticket.authorized() || serial == 0 || serial <= self.last_use {
++            return Err(Error::Stale);
++        }
++        self.last_use = serial;
++        Ok(&self.header)
++    }
++}
++
++impl SlotLedger {
++    pub fn new(cap: u32) -> Result<Self, Error> {
++        if cap >= 1 << 24 {
++            return Err(Error::InvalidInput);
++        }
++        let mut slots = reserved(cap as usize)?;
++        slots.resize(cap as usize, Slot::default());
++        let mut free = reserved(cap as usize)?;
++        free.extend((0..cap).rev());
++        Ok(Self {
++            identity: Arc::new(()),
++            slots,
++            free,
++            staged: Vec::new(),
++            job: None,
++            next_code: 1,
++        })
++    }
++
++    pub fn begin(&mut self, plan: &Plan) -> Result<(), Error> {
++        if self.job.is_some() || !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        self.job = Some(plan.ticket.clone());
++        Ok(())
++    }
++
++    fn owns(&self, plan: &Plan) -> bool {
++        self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
++    }
++
++    /// P2 supplies only the exclusive, zero-based FREE slot, never an alias
++    /// to the entire shared allocation. The result is (one-based page, code)
++    /// for S3. None means budget drop: no page, no AUX/NEAR on that entry.
++    /// On Err, discard the private job before trying a fallback.
++    pub fn write<'a>(
++        &mut self,
++        plan: &Plan,
++        ci: u32,
++        valid: u64,
++        hi: &[f32; layout::PAGE_CELLS],
++        lo: &[f32; layout::PAGE_CELLS],
++        destination: impl FnOnce(u32) -> Option<&'a mut [u32]>,
++    ) -> Result<Option<(u32, u32)>, Error> {
++        if !self.owns(plan) || !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        if ci as usize >= plan.mask.len() || valid == 0 {
++            return Err(Error::InvalidInput);
++        }
++        for k in 0..layout::PAGE_CELLS {
++            if valid & (1u64 << k) == 0 {
++                continue;
++            }
++            let (a, b) = (hi[k], lo[k]);
++            let no_lower = b.to_bits() == layout::EMPTY[1].to_bits();
++            let empty = a.to_bits() == layout::EMPTY[0].to_bits() && no_lower;
++            if !empty && (!light07::depth_ok(a) || light07::zero_pair(a, b)
++                || !(no_lower || (light07::depth_ok(b) && b <= a)))
++            {
++                return Err(Error::InvalidInput);
++            }
++        }
++        let Some(&index) = self.free.last() else {
++            return Ok(None);
++        };
++        if self.next_code >= 1 << 30 {
++            return Err(Error::Exhausted);
++        }
++        self.staged.try_reserve(1).map_err(|_| Error::Allocation)?;
++        let dst = destination(index).ok_or(Error::Allocation)?;
++        let code = self.next_code;
++        if !layout::encode_page(dst, code, ci, valid, hi, lo) {
++            return Err(Error::Mismatch);
++        }
++        if !plan.ticket.live() {
++            dst[0] = 0;
++            return Err(Error::Stale);
++        }
++        self.next_code += 1;
++        let _ = self.free.pop();
++        self.slots[index as usize] = Slot { code, owner: ci, refs: 0, last_epoch: 0 };
++        self.staged.push(index);
++        Ok(Some((index + 1, code)))
++    }
++
++    /// Called by the owner on cancellation, upload failure or replacement.
++    /// Clear only the first word of each private page before returning it.
++    /// A late callback cannot roll back a different job or a live page.
++    pub fn discard(&mut self, plan: &Plan, mut clear_code: impl FnMut(u32)) -> Result<(), Error> {
++        if !self.owns(plan) {
++            return Err(Error::Stale);
++        }
++        while let Some(&index) = self.staged.last() {
++            clear_code(index);
++            self.slots[index as usize] = Slot::default();
++            self.free.push(index);
++            let _ = self.staged.pop();
++        }
++        self.job = None;
++        Ok(())
++    }
++
++    fn candidate(&self, plan: &Plan, dir: &DirBuf, words: usize) -> Result<SlotLease, Error> {
++        if self.slots.len().checked_mul(layout::PAGE_WORDS) != Some(words) {
++            return Err(Error::Mismatch);
++        }
++        let held = plan.held_slots(dir, words)?;
++        let mut fresh = 0;
++        for (ci, index, code) in named_pages(dir) {
++            let slot = self.slots[index];
++            if slot.owner != ci || slot.code != code || slot.refs == u32::MAX {
++                return Err(Error::Mismatch);
++            }
++            if slot.refs == 0 {
++                fresh += 1;
++            } else if plan.all() || plan.mask[ci as usize]
++                || plan.base_key().map(|key| key.epoch) != Some(slot.last_epoch)
++            {
++                return Err(Error::Mismatch);
++            }
++        }
++        // P1 and held_slots reject duplicates. A stray STAGING page cannot
++        // disappear silently on a partial upload or a changed slot budget.
++        if fresh != self.staged.len() {
++            return Err(Error::Mismatch);
++        }
++        let mut header = [0; layout::HEAD_WORDS];
++        header.copy_from_slice(&dir.words[..layout::HEAD_WORDS]);
++        Ok(SlotLease {
++            identity: self.identity.clone(),
++            ticket: plan.ticket.clone(),
++            held,
++            header,
++            last_use: 0,
++            retired: false,
++        })
++    }
++
++    /// After the private DIR upload, under P2's exclusive activation lock.
++    /// Success requires an infallible ring flip before unlocking. On error
++    /// only this job's writes are discarded. The caller aborts its S6 ticket.
++    pub fn publish(
++        &mut self,
++        tracker: &mut Tracker,
++        plan: &Plan,
++        frame: &Frame,
++        dir: &DirBuf,
++        logical_pool_words: usize,
++        clear_code: impl FnMut(u32),
++    ) -> Result<SlotLease, Error> {
++        if !self.owns(plan) {
++            return Err(Error::Stale);
++        }
++        let result = self.candidate(plan, dir, logical_pool_words).and_then(|lease| {
++            tracker.publish_with(plan, frame, dir, logical_pool_words, || {
++                for i in held_indices(&lease.held) {
++                    self.slots[i].refs += 1;
++                    self.slots[i].last_epoch = plan.key().epoch;
++                }
++                self.staged.clear();
++                self.job = None;
++                true
++            })?;
++            Ok(lease)
++        });
++        if result.is_err() {
++            self.discard(plan, clear_code)?;
++        }
++        result
++    }
++
++    /// completed is a contiguous completion watermark, never the largest
++    /// serial observed out of order. Keep the lease on any refusal.
++    pub fn retire(&mut self, lease: &mut SlotLease, completed: u64) -> Result<(), Error> {
++        if !Arc::ptr_eq(&self.identity, &lease.identity)
++            || lease.retired || lease.ticket.authorized() || completed < lease.last_use
++        {
++            return Err(Error::Stale);
++        }
++        for i in held_indices(&lease.held) {
++            let slot = &mut self.slots[i];
++            slot.refs -= 1;
++            if slot.refs == 0 {
++                *slot = Slot::default();
++                self.free.push(i as u32);
++            }
++        }
++        lease.retired = true;
++        Ok(())
++    }
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,27 +1,36 @@
+-"""Stage S6 from this R3 snapshot only, before host aggregation by M2."""
++"""Stage the sibling S6 R4 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
++PAYLOAD = "19a507815c361b49972415f47486f02de6f5d5991cadd23422a5d0c0f1d6e6bd"
++
++
+ def apply(root: Path):
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    root = Path(root).resolve(strict=True)
++    root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+-    if work not in root.parents or apple.resolve(strict=True) != apple:
++    if (work not in root.parents or ".." in root.parts or root.resolve(strict=True) != root
++            or not apple.is_dir() or apple.resolve(strict=True) != apple):
+         raise ValueError("S6 requires a private 218 clone below R02/work")
+     script = Path(__file__).absolute()
+     source = script.with_name("dirty.rs")
+-    if (script.parent.name != "S6" or script.is_symlink() or script.parent.is_symlink()
+-            or source.is_symlink() or source.resolve(strict=True).parent != script.parent.resolve(strict=True)):
+-        raise ValueError("S6 requires a local source in the same snapshot")
++    if script.parent.name != "S6" or ".." in script.parts:
++        raise ValueError("S6 requires its own snapshot directory")
++    for path in (script, source):
++        if (not path.is_file() or path.resolve(strict=True) != path
++                or path.stat().st_nlink != 1):
++            raise ValueError("S6 requires regular local files, without links")
++    module = source.read_bytes()
++    if not module.startswith(b"//! 07/S6 R4.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R4 payload drift")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+     ):
+         anchor = apple / name
+-        if anchor.is_symlink() or sha256(anchor.read_bytes()).hexdigest() != digest:
++        if not anchor.is_file() or anchor.is_symlink() or sha256(anchor.read_bytes()).hexdigest() != digest:
+             raise ValueError(f"S6: 218 anchor drift in {name}")
+-    module = source.read_bytes()
+     target = apple / "solar219"
+     if target.is_symlink():
+         raise ValueError("S6 refuses symlink target")

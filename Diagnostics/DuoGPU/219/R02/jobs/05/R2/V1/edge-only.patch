@@ -1,0 +1,11 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -37,7 +37,7 @@
+ #[path = "c04b219.rs"]
+ mod c04b219;
+ 
+-pub(crate) const EDGE_ENABLED: bool = false;
++pub(crate) const EDGE_ENABLED: bool = true;
+ const WORLD: f32 = 32768.;
+ type Box3 = [f32; 6];
+ 

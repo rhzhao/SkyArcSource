@@ -1,0 +1,680 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R5 offline diagnostics only, ordered after I2/I1 and before C03. No filesystem effects on import."""
++"""R6 offline diagnostics only, ordered after I2/I1 and before C03. No filesystem effects on import."""
+ from __future__ import annotations
+ 
+ import hashlib
+@@ -346,15 +346,64 @@
+                 }""")
+ 
+ 
+-def finish_hook(src: str) -> str:
+-    """C03-only alternate hook when V3 is absent. V3 otherwise owns this point."""
++# The public writer belongs to C03. V1 and V3 must register their own
++# verdicts before it runs. Freeze both accepted I2/218 finished() bodies
++# apart from an increase in the presentation grace.
++_FINISHED = """    pub fn finished(&mut self, now: Instant) -> bool {
++        if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
++            return false;
++        }
++        super::stages::reset();
++        match self.flush() {
++            Ok(()) => eprintln!(
++                "Duo done rows={} interrupted={}",
++                self.frames.len(),
++                self.interrupted
++            ),
++            Err(e) => eprintln!("Duo save error {e}"),
++        }
++        true
++    }
++"""
++_I2_POWER = """        if self.end.is_none() {
++            if let Some(probe) = &mut self.probe219 { probe.finish_power(); }
++        }
++"""
++
++
++def check_grace(trial: str) -> int:
++    import re
++    begin = _FINISHED.splitlines(keepends=True)[0]
++    end = "    fn flush(&self) -> io::Result<()> {"
++    if trial.count(begin) != 1 or trial.count(end) != 1:
++        raise ValueError("V1: ambiguous trial finalizer")
++    body = trial[trial.index(begin):trial.index(end)]
++    match = re.search(r"Duration::from_millis\(([1-9][0-9]*)\)", body)
++    if not match or not 800 <= int(match[1]) < 2**64:
++        raise ValueError("V1: missing or short callback grace")
++    normalized = body[:match.start(1)] + "800" + body[match.end(1):]
++    if normalized not in (_FINISHED, _FINISHED.replace(begin, begin + _I2_POWER)):
++        raise ValueError("V1: callback wait, flush or terminal order changed")
++    return int(match[1])
++
++
++def finish_hook(src: str, trial: str | None = None) -> str:
++    """C03 only. V3 owns the joint endpoint when installed."""
++    if trial is None:
++        trial = (D/'reviews/R5/01/input/I2/full'/APPLE/'trial.rs').read_text()
++    check_grace(trial)
+     target = "                if t.finished(now) {\n                    self.trial = None;"
+-    if "geometry::v219::finish()" in src or "mod v3;" in src:
+-        raise ValueError("V1: duplicate finalizer or V3 installed")
++    public = "                    lab218::trial_closed();"
++    if (src.count(public) != 1 or src.count("lab218::trial_closed(") != 1
++            or target+"\n"+public not in src
++            or any(token in src for token in ("geometry::v219::finish(", "mod v3;", "V219 closed",
++                                             'lab218::close_part("V1"', 'lab218::close_part_artifacts("V1"'))):
++        raise ValueError("V1: missing C03 endpoint, already registered or joint hook")
+     return _once(src, target, """                if t.finished(now) {
+                     if matches!(lab218::arm(), lab218::Arm::VS | lab218::Arm::VO) {
+-                        let valid = geometry::v219::finish();
+-                        eprintln!("V219 closed valid={valid}");
++                        let v1_ok = geometry::v219::finish();
++                        lab218::close_part("V1", v1_ok);
++                        eprintln!("V219 closed valid={v1_ok}");
+                     }
+                     self.trial = None;""")
+ 
+@@ -368,6 +417,10 @@
+         f = root / rel
+         if f.resolve(strict=True) != f or hashlib.sha256(f.read_bytes()).hexdigest() != expected:
+             raise ValueError(f"V1: expected frozen 218 {rel}")
++    trial = root / APPLE / "trial.rs"
++    if trial.resolve(strict=True) != trial:
++        raise ValueError("V1: linked trial input")
++    check_grace(trial.read_text())
+     geom, scene = transform((root / GEOM).read_text(), (root / SCENE).read_text())
+     result = {}
+     for mod in MODULES:
+@@ -377,13 +430,13 @@
+         data = src.read_bytes()
+         if mod == CUTTER and hashlib.sha256(data).hexdigest() != (
+                 "4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07"):
+-            raise ValueError("V1: C04 frozen R4/R5 source mismatch")
++            raise ValueError("V1: C04 frozen R5 source mismatch")
+         result[mod] = data.decode("utf-8")
+     return {**result, GEOM: geom, SCENE: scene, RENDER: render_hook((root / RENDER).read_text())}
+ 
+ 
+ def apply_edge_candidate(root: Path, *, vs_passed=False, vo_passed=False) -> list[str]:
+-    raise ValueError("V1: archived, no edge variant in R5")
++    raise ValueError("V1: archived, no edge variant in R6")
+ 
+ 
+ def apply(root: Path) -> list[str]:
+--- a/v219.rs
++++ b/v219.rs
+@@ -965,9 +965,16 @@
+                 || n[5] != r[5]
+                 || f[32] != "4"
+                 || f[33] != "0"
+-                || n[20] != "1"
+             {
+                 return Err(bad());
++            }
++            if n[20] != "1" {
++                let reason = if i + 1 == FRAMES {
++                    "V1 missing final presentation callback"
++                } else {
++                    "V1 missing presentation callback"
++                };
++                return Err(io::Error::other(format!("{reason} at {}", i + 1)));
+             }
+             let number = |s: &str| {
+                 s.parse::<f64>()
+--- a/frames.py
++++ b/frames.py
+@@ -4,7 +4,7 @@
+ import argparse
+ import zlib
+ import hashlib
+-import json
++from types import SimpleNamespace
+ import os
+ import math
+ from pathlib import Path
+@@ -17,8 +17,8 @@
+ 
+ 
+ LIMIT=4*1024*1024
+-I2_SHA='f81ba750c7e517772c2874348963ab57232bdafc346926764ee2da2c5b833399'
+-barrier=runpy.run_path(str(HERE/'collector.py'))['barrier']
++I2_SHA='08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1'
++guard=runpy.run_path(str(HERE/'collector.py'))
+ SCHEMAS=dict(re.findall(r'self.csv\(&meta,"(\w+.csv)","([^"]+)"\)',(HERE/'v219.rs').read_text()))
+ if set(SCHEMAS)!={'nora.csv','route218.csv','flight.csv'}:
+     raise ValueError('V1 join schema drift')
+@@ -101,7 +101,7 @@
+ 
+ 
+ def small(path):
+-    require(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=LIMIT,
++    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink==1 and 0<path.stat().st_size<=LIMIT,
+             'missing, linked or oversized '+path.name)
+     with path.open('rb') as f:
+         raw=f.read(LIMIT+1)
+@@ -109,7 +109,7 @@
+     return raw
+ 
+ 
+-def preflight(run):
++def preflight(run,*,unprobed=False,c03=None):
+     """Only a prerequisite. I2 and (for VO stages) V3 still own full validation."""
+     run=Path(run).absolute()
+     data=run/'data'
+@@ -117,22 +117,32 @@
+     for folder in (run,data):
+         require(not any(p.is_symlink() or p.name.endswith('.part') or p.name=='v3.invalid'
+                         for p in folder.iterdir()),'invalid, linked or partial receipt')
+-    index=json.loads(small(run/'complete.json'))
++    index=guard['ledger_json'](small(run/'complete.json'))
+     def signed(name):
+         raw=small(run/name)
+         require(hashlib.sha256(raw).hexdigest()==index['hashes'].get(name),'receipt mismatch '+name)
+         return raw
+-    meta=json.loads(signed('run.json'))
++    meta=guard['ledger_json'](signed('run.json'))
+     arm,mode,label=meta['arm'],meta['mode'],meta['run']
+     require(meta['build']>=221 and not meta.get('recovery') and index['run']==label and
+             mode in ('nora-stages','nora-photos') and arm in ('VS','VO'),"need fresh VS/VO fixed replay")
+-    console=signed('launch.log').decode('utf-8')
+-    require(console.endswith('\n') and barrier(console,mode,label,0.,exited=True)[0],'no terminal receipt')
+-    app=json.loads(signed('data/nora219.json'))
++    require(type(unprobed) is bool and (not unprobed or (arm,mode)==('VO','nora-stages')),'unexpected unprobed override')
++    proof=(arm,mode)==('VO','nora-stages') and not unprobed
++    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_c03_revision=c03,
++                         period=meta['period'],quality=meta['quality'],motion219=meta.get('motion219'))
++    console=signed('launch.log')
++    # The signed log proves order only. There is no clock evidence in the bytes.
++    seal,_=guard['ledger_receipt'](console,opts,label,0,exited=True)
++    require(console.endswith(b'\n') and seal is not None,'no terminal receipt')
++    app=guard['ledger_json'](signed('data/nora219.json'))
++    require(app['build']==str(meta['build']) and meta['quality']==app['quality']
++            and meta['period']==app['period'] and type(meta['build']) is int,'mixed builds or settings')
++    state=guard['ledger_state'](console)
++    guard['ledger_files'](data,opts,label,seal,state)
+     lab=app['lab']
+     require((app['run'],app['mode'],app['rows'])==(label,mode,690) and app['interrupted'] is False
+             and lab['partial']=='' and lab['actual']==lab['requested']==arm,'partial or mixed route')
+-    if arm=='VO' and mode=='nora-stages':
++    if proof:
+         require(signed('data/v3.seal')==f'VO,690,{label}\n'.encode(),'wrong VO proof seal')
+     else:
+         require(not any(data.glob('v3.*')),'unexpected proof on unprobed capture')
+@@ -144,29 +154,37 @@
+         ledgers[name]=rows(raw,header)
+     route=ledgers['route218.csv']
+     callbacks(ledgers['flight.csv'],ledgers['nora.csv'],route,arm)
+-    return check(table,route,arm),table,meta
+-
+-
+-def verify(run, i2=None, v3=None):
+-    result=preflight(run)
++    result=check(table,route,arm)
++    require(all(re.fullmatch('[0-9a-f]{16}',lab[k]) and meta.get(k) in (None,lab[k])
++                for k in ('content','resources')),'different scene identity')
++    result.update(deadline_proven_by_archived_log=False,v_allowed=False,image_equivalence_proven=False,
++                  v3_required=proof,build_scope=lab['build_scope'],build_manifest=lab['build_manifest'],
++                  c03_revision=6 if 'unexpected' in state else 5,resources=lab['resources'],content=lab['content'])
++    return result,table,meta
++
++
++def verify(run, i2=None, v3=None,*,unprobed=False,c03=None):
++    result=preflight(run,unprobed=unprobed,c03=c03)
+     meta=result[2]
+     arm,mode=meta['arm'],meta['mode']
+     supplied=i2 or os.getenv('V3_I2')
+     require(supplied,'supply matching frozen I2 via --i2')
+     path=matching_tool(supplied,None,'duo-nora.py')
+     require(hashlib.sha256(path.read_bytes()).hexdigest()==I2_SHA,'wrong frozen I2 validator')
+-    if arm=='VO' and mode=='nora-stages':
++    if result[0]['v3_required']:
+         peer=load_v3(v3)
+         require(peer['I2_SHA']==I2_SHA,'wrong V3 contract')
+-        peer['verify'](Path(run),i2=path)
++        peer['verify'](Path(run),i2=path,c03=result[0]['c03_revision'])
+     else:
+         runpy.run_path(str(path))['validate'](Path(run),mode=mode,arm=arm)
+     return result
+ 
+ 
+ def compare(first,second):
+-    _,a,ma=first
+-    _,b,mb=second
++    x,a,ma=first
++    y,b,mb=second
++    require(all(x[k]==y[k] for k in ('build_scope','build_manifest','content','resources','c03_revision')),'different build provenance')
++    require((x if ma['arm']=='VO' else y)['v3_required'],'VO proof required for a pair')
+     require({ma['arm'],mb['arm']}=={'VS','VO'},"need VS and VO")
+     require(all(ma[k]==mb[k] for k in ('build','quality','period','model','library_sha256','resources','weather','content')),"different A controls")
+     require(all((k in ma)==(k in mb) and ma.get(k)==mb.get(k) for k in ('lock','ids','motion219')),
+@@ -184,10 +202,14 @@
+     parser.add_argument("--pair",type=Path)
+     parser.add_argument("--i2",type=Path)
+     parser.add_argument("--v3",type=Path)
++    parser.add_argument('--unprobed',action='store_true',help='only for standalone VO stages, no proof or pair')
++    parser.add_argument('--c03',type=int,choices=(5,6),required=True,help='expected public terminal revision')
+     opts=parser.parse_args()
+-    first=verify(opts.run,opts.i2,opts.v3)
++    if opts.unprobed and (opts.pair or opts.v3):
++        parser.error('unprobed VO is standalone only')
++    first=verify(opts.run,opts.i2,opts.v3,unprobed=opts.unprobed,c03=opts.c03)
+     print(first[0])
+     if opts.pair:
+-        second=verify(opts.pair,opts.i2,opts.v3)
++        second=verify(opts.pair,opts.i2,opts.v3,c03=opts.c03)
+         compare(first,second)
+         print(second[0],"matched VS/VO parent and draw sequences")
+--- a/collector.py
++++ b/collector.py
+@@ -1,75 +1,341 @@
+-"""I2 handoff. No runner, file IO, device or clock. after_flush returns text only."""
+-import inspect
+-import textwrap
+-
+-
+-def barrier(text, mode, run, now, expires=None, exited=False):
+-    """Inspect a cumulative console snapshot. Return (may_copy, deadline).
+-    The host supplies monotonic values. No incomplete line counts as a marker.
+-    """
++"""V1 fixed diagnostics only. Pure checks and reversible I2 source transformation.
++
++Adapted from reviews/R5/01/input/I2/ledger_guard.py and ledger_patch.py.
++Only the two-terminal entry points below authorize the copy. No activity
++on import and no device, clock or client in this module.
++"""
++from pathlib import Path
++
++# BEGIN FIXED CHECKS
++def _v219_only(lines, mode, run, now, expires=None, exited=False):
++    """Pure transition on complete log lines. Caller owns the clock and process."""
+     import math
+     import re
+-    if not re.fullmatch('[A-Za-z0-9-]{1,48}', run) or mode not in ('nora-stages','nora-photos'):
+-        raise ValueError('invalid V219 fixed run identity')
+     if not math.isfinite(now) or (expires is not None and
+-            not (math.isfinite(expires) and expires-5.0 <= now < expires)):
+-        raise TimeoutError('V219 final marker absent, clock regressed or late')
+-    starts = done = closed = 0
+-    for line in text.rpartition('\n')[0].splitlines():
+-        if line.startswith(('Duo save error','Duo photo error','Duo219 stale',
+-                            'Metal submission error','Metal render target allocation failed',
+-                            'V1 invalid','V1 staging rejected','V1 receipt unavailable',
+-                            'V1 plan rejected','V3 INVALID','Duo capture allocation failed')):
+-            raise RuntimeError('V219 rejected or interrupted trial')
+-        if line.startswith('Duo start'):
+-            if starts or not re.fullmatch(fr'Duo start mode={mode} run={run} legs=[1-9][0-9]*',line):
+-                raise RuntimeError('V219 wrong or duplicate start')
+-            starts = 1
+-        elif line.startswith('Duo done'):
+-            if not starts or done or line!='Duo done rows=690 interrupted=false':
+-                raise RuntimeError('V219 invalid completion')
+-            done = 1
+-        elif line.startswith('V219 closed'):
+-            if not done or closed or line!='V219 closed valid=true':
+-                raise RuntimeError('V219 invalid ledger close')
+-            closed = 1
+-    if expires is not None and not done:
+-        raise RuntimeError('V219 truncated console')
+-    if closed:
+-        return True,expires
++            (not math.isfinite(expires) or not 0 < expires-now <= 5)):
++        raise TimeoutError("V219 terminal marker missing or late")
++    if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
++        raise ValueError("invalid fixed V219 request")
++    starts = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo start")]
++    done = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo done")]
++    close = [(i,s) for i,s in enumerate(lines) if s.startswith("V219 closed")]
++    if (len(starts)>1 or len(done)>1 or len(close)>1 or
++            starts and not re.fullmatch(fr"Duo start mode={mode} run={run} legs=1", starts[0][1]) or
++            done and (not starts or starts[0][0]>=done[0][0] or done[0][1]!="Duo done rows=690 interrupted=false") or
++            close and (not done or done[0][0]>=close[0][0] or close[0][1]!="V219 closed valid=true") or
++            expires is not None and not done):
++        raise RuntimeError("V219 conflicting, missing or out-of-order receipt")
++    if close:
++        return True, expires
+     if exited:
+-        raise RuntimeError('V219 console exited without ledger close')
+-    return False,now+5.0 if done and expires is None else expires
+-
+-
+-def after_flush(flight):
+-    """I2 may use this *or* V3's hook, once. Non-ledger captures are unchanged."""
+-    def one(s,a,b):
+-        if s.count(a)!=1:
+-            raise ValueError('I2 collector anchor missing or ambiguous')
+-        return s.replace(a,b)
+-    if 'V219 closed' in flight or 'def barrier(' in flight:
+-        raise ValueError('another final ledger barrier is installed')
++        raise RuntimeError("console exited before terminal receipt")
++    return False, now+5 if done and expires is None else expires
++
++
++def ledger_json(raw):
++    import json
++    def fields(items):
++        obj=dict(items)
++        if len(obj)!=len(items):
++            raise ValueError('Duplicate ledger key')
++        return obj
++    def invalid(s):
++        raise ValueError('Non-finite ledger value')
++    return json.loads(raw,object_pairs_hook=fields,parse_constant=invalid)
++
++
++def _i2_check(raw,opts,run,now,expires=None,exited=False):
++    import re
++    proof=getattr(opts,'v3_proof',False)
++    ledger_variant(opts)
++    if opts.arm not in ('VS','VO') or proof and (opts.arm!='VO' or opts.mode!='nora-stages'):
++        raise ValueError('Invalid ledger mode')
++    # Split only on LF. A trailing CR alone is never a completed record.
++    parts=raw.split(b'\n')
++    lines=[s.removesuffix(b'\r').decode(errors='replace') for s in parts[:-1]]
++    markers=('Duo start','Duo done','V219 closed','Duo219 closed','Duo219 stale')
++    if any(any(m in line and not line.startswith(m) for m in markers) for line in lines):
++        raise RuntimeError('Embedded terminal marker')
++    # A split last line starts the short deadline but never authorizes copy.
++    partial_done=parts[-1].startswith(b'Duo done') and not any(s.startswith('Duo done') for s in lines)
++    if partial_done and expires is not None and not 0 < expires-now <= 5:
++        raise TimeoutError('Incomplete Duo done record')
++    ready,deadline=_v219_only(lines,opts.mode,run,now,None if partial_done else expires,exited)
++    expires=(now+5 if expires is None else expires) if partial_done else deadline
++    closed=[(i,s) for i,s in enumerate(lines) if s.startswith('Duo219 closed')]
++    if not closed:
++        if exited:
++            raise RuntimeError('Console exited before public close')
++        return None,expires if expires is not None or not ready else now+5
++    if len(closed)!=1 or not ready or closed[0][0]<=lines.index('V219 closed valid=true'):
++        raise RuntimeError('Duplicate or premature public close')
++    line=closed[0][1]
++    if not line.startswith('Duo219 closed ') or '\r' in line or parts[-1]:
++        raise RuntimeError('Broken or conflicting public close')
++    state=ledger_json(line[len('Duo219 closed '):])
++    keys=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split())
++    if type(state) is not dict or set(state) not in (keys,keys|{'unexpected'}) or state.get('unexpected',[])!=[]:
++        raise ValueError('Wrong public close fields')
++    revision=getattr(opts,'v3_c03_revision',None)
++    if revision is not None and (type(revision) is not int or revision!=(6 if 'unexpected' in state else 5)):
++        raise ValueError('Wrong C03 terminal revision')
++    expected=['V1','V3'] if proof else ['V1']
++    if not (type(state['schema']) is int and state['schema']==2 and state['valid'] is True
++            and state['lock']=='ok' and state['late']==state['missing']==state['duplicate']==[]
++            and type(state['expected']) is list and state['expected']==expected
++            and type(state['parts']) is list and all(type(p) is dict and set(p)=={'name','ok','artifacts'} and type(p.get('artifacts')) is list for p in state['parts'])
++            and state['requested']==state['actual']==opts.arm
++            and re.fullmatch('[a-f0-9]{16}',state['seal'])
++            and type(state['registered']) is int and state['registered']==len(state['parts'])
++            and all(p['ok'] is True for p in state['parts'])
++            and [p['name'] for p in state['parts']]==expected):
++        raise RuntimeError('Invalid registration, verdict or arm')
++    ledger_artifacts(state,opts)
++    return state['seal'],expires if expires is not None else now+5
++
++
++def ledger_state(raw):
++    return ledger_json(next(s for s in raw.split(b'\n') if s.startswith(b'Duo219 closed '))[14:])
++
++
++def ledger_variant(opts):
++    if any(type(getattr(opts,name,False)) is not bool for name in ('v3_proof','v3_hiz','v3_merge')):
++        raise ValueError('Non-boolean probe option')
++    hiz=getattr(opts,'v3_hiz',False)
++    merge=getattr(opts,'v3_merge',False)
++    if (hiz and merge) or ((hiz or merge) and not getattr(opts,'v3_proof',False)):
++        raise ValueError('Require exactly one declared proof variant')
++    return ('VB','vb') if hiz else ('VM','merge') if merge else ('VO',None)
++
++
++def ledger_artifacts(state,opts=None):
++    import re
++    groups={'V1':{'v1.frames.csv'},'V3':{'v3.'+k+'.csv' for k in
++            ('controls','frames','pages','rows','groups')}|{'v3.seal'}}
++    _,extra=ledger_variant(opts)
++    if extra:
++        groups['V3'].add('v3.'+extra+'.csv')
++    records={}
++    for part in state['parts']:
++        items=part['artifacts']
++        for item in items:
++            if type(item) is not dict or set(item)!={'file','bytes','crc32'}:
++                raise ValueError('Wrong artifact fields')
++            name=item['file']
++            if (name not in groups[part['name']] or name in records or type(item['bytes']) is not int
++                    or item['bytes']<=0 or not re.fullmatch('[0-9a-f]{8}',item['crc32'])):
++                raise ValueError('Invalid ledger artifact')
++            records[name]=item
++        if items and len(items)!=len(groups[part['name']]):
++            raise ValueError('Partial artifact list')
++    return records
++
++
++def _i2_files(data,opts,run,seal,state=None):
++    import csv,io,math,re,zlib
++    def check(ok):
++        if not ok:
++            raise ValueError('Missing, stale or incomplete final ledger')
++    check(data.is_dir() and data.resolve(strict=True)==data.absolute())
++    variant,extra=ledger_variant(opts)
++    targets={'nora219.json','flight.csv','route218.csv','nora.csv','v1.frames.csv'}
++    if opts.mode=='nora-stages':
++        targets.add('stages.csv')
++    else:
++        targets.update(f'Nora-{i:02}.png' for i in range(1,6))
++    if getattr(opts,'v3_proof',False):
++        targets.update('v3.'+k+'.csv' for k in ('controls','frames','pages','rows','groups'))
++        targets.add('v3.seal')
++        if extra:
++            targets.add('v3.'+extra+'.csv')
++    window=getattr(opts,'motion219',None)
++    if window is not None:
++        check(opts.mode=='nora-photos' and re.fullmatch(r'[0-9]+-[0-9]+',window))
++        lo,hi=map(int,window.split('-'))
++        check(0<=lo<=hi<=629 and hi-lo<32)
++        targets.update(f'Motion/frame-{i:04}.png' for i in range(lo,hi+1))
++    paths=list(data.rglob('*'))
++    check(not any(p.is_symlink() for p in paths))
++    check({str(p.relative_to(data)) for p in paths}==targets|({'Motion'} if window else set()))
++    for name in targets:
++        p=data/name
++        check(p.is_file() and p.stat().st_nlink==1 and p.stat().st_size>0)
++    if state is not None:
++        check(state['seal']==seal)
++        for name,item in ledger_artifacts(state,opts).items():
++            path=data/name
++            check(path.stat().st_size==item['bytes'])
++            crc=0
++            with path.open('rb') as f:
++                for chunk in iter(lambda:f.read(262144),b''):
++                    crc=zlib.crc32(chunk,crc)
++            check(item['crc32']==f'{crc:08x}')
++    def plain(name):
++        p=data/name
++        check(p.is_file() and not p.is_symlink() and p.stat().st_size>0)
++        if name in ('nora219.json','v1.frames.csv','flight.csv','nora.csv','route218.csv','v3.seal'):
++            check(p.stat().st_size<=4*1024*1024)
++        return p.read_bytes()
++    meta=ledger_json(plain('nora219.json'))
++    lab=meta['lab']
++    check(all(type(v) is int and v==1 for v in (lab['schema'],meta['schema'])))
++    check(type(meta['quality']) is int and meta['quality'] in (1,2))
++    check(type(meta['period']) is int and meta['period'] in (0,1) and type(meta['rows']) is int)
++    check(meta['recovery'] is False and isinstance(meta['build'],str) and meta['build'].isdigit() and int(meta['build'])>=221)
++    check(lab['build_scope'] in ('strict','legacy') and re.fullmatch('[0-9a-f]{64}',lab['build_manifest']))
++    check(meta['run']==run and meta['mode']==opts.mode and meta['rows']==690 and
++          meta['interrupted'] is False and not meta['recovery'] and
++          lab['requested']==lab['actual']==opts.arm and lab['partial']=='' and lab['seal']==seal)
++    for control in ('quality','period'):
++        expected=getattr(opts,control,None)
++        check(expected is None or (type(expected) is int and meta[control]==expected))
++    tables=[]
++    for name in ('flight.csv','nora.csv','route218.csv'):
++        body=plain(name)
++        check(body.count(b'\n')==691 and body.endswith(b'\n') and
++              meta['files_crc32'][name]==f'{zlib.crc32(body):08x}')
++        reader=csv.DictReader(io.StringIO(body.decode('utf8'),newline=''))
++        check(reader.fieldnames and len(set(reader.fieldnames))==len(reader.fieldnames))
++        table=list(reader)
++        check(len(table)==690 and all(None not in row and None not in row.values() for row in table))
++        tables.append(table)
++    for i,(f,t,x) in enumerate(zip(*tables),1):
++        check(f['quality']==str(meta['quality']) and f['period']==str(meta['period']))
++        show=float(f['present_s'])
++        if t['present_seen']!='1':
++            raise ValueError('Missing '+('final ' if i==690 else '')+'presentation callback at '+str(i))
++        check(t['serial']==x['serial']==str(i) and f['status']=='4'
++              and math.isfinite(show) and show>=0 and t['displayed']==str(int(show>0)))
++    v1=plain('v1.frames.csv').decode('ascii').split('\n')
++    check(len(v1)==692 and not v1[-1] and v1[0]==
++          'serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid')
++    for i,line in enumerate(v1[1:-1],1):
++        cells=line.split(',')
++        check(len(cells)==15 and cells[:2]==[str(i),opts.arm] and cells[-1]=='1')
++    if getattr(opts,'v3_proof',False):
++        check(plain('v3.seal')==f'{variant},690,{run}\n'.encode())
++        for p in data.glob('v3.*.csv'):
++            with p.open('rb') as stream:
++                stream.seek(-1,2)
++                check(stream.read()==b'\n')
++    else:
++        check(not any(data.glob('v3.*')))
++
++
++def ledger_receipt(raw,opts,run,now,expires=None,exited=False):
++    """Validate the cumulative byte stream using the caller's one deadline."""
++    if not isinstance(raw,bytes) or len(raw)>4194304 or not isinstance(run,str) or type(exited) is not bool:
++        raise ValueError('Expected raw console bytes, run identity and exit flag')
++    if getattr(opts,'recover_run',None):
++        raise ValueError('No recovered trial')
++    if any(token in raw for token in (b'Duo save error',b'Duo photo error',b'Duo219 stale',b'Metal submission error',
++            b'Metal render target allocation failed',b'V3 INVALID',b'V1 invalid',b'V1 staging rejected',
++            b'V1 receipt unavailable',b'V1 plan rejected',b'Duo capture allocation failed')):
++        raise RuntimeError('Invalidated before collection')
++    if b'\x00' in raw or b'\r' in raw.removesuffix(b'\r').replace(b'\r\n',b''):
++        raise ValueError('Console control character')
++    try:
++        return _i2_check(raw,opts,run,now,expires,exited)
++    except (KeyError,TypeError,AttributeError,OverflowError,RecursionError) as exc:
++        raise ValueError('Invalid terminal fields') from exc
++
++
++def ledger_files(data,opts,run,seal,state):
++    """Check the exact I2 inventory including the declared proof variant."""
++    if not isinstance(state,dict) or state.get('seal')!=seal:
++        raise ValueError('Missing console seal')
++    _i2_files(data,opts,run,seal,state)
++    lab=ledger_json((data/'nora219.json').read_bytes())['lab']
++    if type(lab.get('seal_version')) is not int or lab['seal_version']!=2:
++        raise ValueError('Unsupported generation seal')
++# END FIXED CHECKS
++
++
++def barrier(text,mode,run,now,expires=None,exited=False,*,arm,proof=False,hiz=False,merge=False,c03=None):
++    """The caller must declare the arm and the actual probe request."""
++    from types import SimpleNamespace
++    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_hiz=hiz,v3_merge=merge,v3_c03_revision=c03)
++    raw=text.encode('utf8') if isinstance(text,str) else text
++    seal,end=ledger_receipt(raw,opts,run,now,expires,exited)
++    return seal is not None,end
++
++
++def _helpers():
++    s=Path(__file__).read_text()
++    return s.split('# BEGIN FIXED CHECKS\n',1)[1].split('# END FIXED CHECKS\n',1)[0]
++
++
++def one(src,a,b):
++    if src.count(a)!=1:
++        raise ValueError('V1 flight anchor drift: '+a[:60])
++    return src.replace(a,b)
++
++
++def transform(src,undo=False,*,c03=None):
++    if c03 is not None and (type(c03) is not int or c03 not in (5,6)):
++        raise ValueError('Unknown C03 revision')
++    start='def record(device, output, run, opts):'
+     deadline='            deadline = time.monotonic() + 700'
+     read="                lines = log.read_text(errors='replace').splitlines()"
+-    done=r"""                if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
+-                    break"""
+-    if not (flight.index(deadline)<flight.index(read)<flight.index(done)<
+-            flight.index('# Keep the console attached')<flight.index("device', 'copy', 'from",flight.index(done))):
+-        raise ValueError('I2 collector order changed')
+-    setup=textwrap.indent(inspect.getsource(barrier),' '*12)+"""
+-            expires219 = None
+-            fixed219 = (opts.mode in ('nora-stages','nora-photos')
+-                        and getattr(opts,'arm','') in ('VS','VO'))
+-"""
+-    flight=one(flight,deadline,setup+deadline)
+-    flight=one(flight,read,"""                console219 = log.read_text(errors='replace')
+-                lines = console219.splitlines()""")
+-    return one(flight,done,"""                if fixed219:
+-                    ready219, expires219 = barrier(console219,opts.mode,run,time.monotonic(),
+-                                                  expires219,proc.poll() is not None)
+-                    if ready219:
++    detach='            if proc.poll() is None:'
++    waited='                proc.wait(timeout=15)'
++    copied="                            str(output / 'data'), '--timeout', '220'], check=True)"
++    if not undo and ('Duo219 closed' in src or 'def ledger_receipt(' in src or 'V219 closed' in src or 'def barrier(' in src or '--experiment219' not in src):
++        raise ValueError('Apply after I2 and without another ledger collector')
++    if not (src.index(start)<src.index(deadline)<src.index(read)<src.index("# Keep the console attached")<
++            src.index("device', 'copy', 'from",src.index(start))<src.index(copied)<src.index('proc.wait(timeout=15)')):
++        raise ValueError('Unexpected collector copy order')
++    guard="""    if opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO'):
++        raise RuntimeError('Install I2 ledger_patch before fixed VS/VO capture')"""
++    edits=[
++        (guard,"""    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
++    if getattr(opts,'v3_proof',False) and (not ledger or opts.mode!='nora-stages' or opts.arm!='VO'):
++        raise ValueError('V3 requires a fixed VO run')
++    ledger_variant(opts)"""+('' if c03 is None else f'\n    if ledger: opts.v3_c03_revision={c03}')),
++        (start,_helpers()+'\n\n'+start),
++        (deadline,deadline+"""
++            expires = None
++            snapshot = b''"""),
++        (read,"""                if ledger:
++                    status=proc.poll()
++                    if status not in (None,0):
++                        raise RuntimeError('Console exited with error')
++                    latest=log.read_bytes()
++                    if not latest.startswith(snapshot):
++                        raise RuntimeError('Log replaced before collection')
++                    snapshot=latest
++                    seal,expires=ledger_receipt(snapshot,opts,run,time.monotonic(),expires,status==0)
++                    if seal is not None:
+                         break
+-                    time.sleep(1)
++                    time.sleep(.1 if expires is not None else 1)
+                     continue
+-"""+done)
++"""+read),
++        (copied,copied+"""
++            if ledger:
++                status=proc.poll()
++                tail=log.read_bytes()
++                again,_=ledger_receipt(tail,opts,run,time.monotonic(),exited=status==0)
++                if status not in (None,0) or again!=seal or not tail.startswith(snapshot):
++                    raise RuntimeError('Ledger changed during collection')
++                ledger_files(output/'data',opts,run,seal,ledger_state(tail))"""),
++        (detach,"""            console_status=proc.poll()
++            if console_status is None:"""),
++        (waited,"""                console_status=proc.wait(timeout=15)
++    if ledger:
++        # The logger has now closed its file descriptor. Do not overlook a
++        # duplicate or stale terminal message emitted during file inspection.
++        final=log.read_bytes()
++        if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)
++                or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
++            raise RuntimeError('Invalid final console state')""")]
++    for a,b in (reversed(edits) if undo else edits):
++        src=one(src,b if undo else a,a if undo else b)
++    compile(src,'duo-flight.py','exec')
++    return src
++
++
++def after_flush(flight,*,c03=None):
++    result=transform(flight,c03=c03)
++    if transform(result,True,c03=c03)!=flight:
++        raise ValueError('Non-reversible V1 collector')
++    return result

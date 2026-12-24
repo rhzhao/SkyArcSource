@@ -1,0 +1,286 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R4. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R5. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+@@ -111,8 +111,9 @@
+     ) -> bool {'''),
+         ('        cmd.present_drawable(drawable);',
+          '''        #[cfg(target_os = "ios")]
+-        if let Some(notice) = meter_notice {
+-            if self.ui.pending.is_none() && self.scene.is_some() && session.is_none() && !v.map {
++        if let Some(notice) = meter_notice.filter(|_| self.scene.is_some() && session.is_none() && !v.map) {
++            // Loading shells never arm or defer the first 3D receipt.
++            if self.ui.pending.is_none() {
+                 notice.attach(drawable, out);
+             } else {
+                 // A submitted drawable with a pending HUD is not a menu receipt.
+@@ -133,7 +134,8 @@
+         'self.meter.as_ref().and_then(|p| p.notice.as_ref())'],
+     str(APPLE/'host.rs'): ['// I1 meter memory','c.meter_stop("memory")'],
+     str(APPLE/'render.rs'): ['fn meter_streaming(', 'meter_notice: Option<&super::meter::Notice>',
+-        'notice.attach(drawable, out);', 'notice.unsubmitted();'],
++        'notice.attach(drawable, out);', 'notice.unsubmitted();',
++        'meter_notice.filter(|_| self.scene.is_some() && session.is_none() && !v.map)'],
+ }
+ 
+ def sha(data):
+@@ -249,6 +251,7 @@
+                 f.write(data)
+         for path, staging in tmp.items():
+             os.replace(staging, path)
++            tmp[path] = None  # rename consumed this name, another owner can reuse it
+             replaced.append(path)
+     except BaseException:
+         for path in reversed(replaced):
+@@ -258,14 +261,16 @@
+             if originals[path] is None:
+                 path.unlink()
+             else:
+-                staging = tmp[path]
++                staging = path.with_name(path.name+'.i1-new')
+                 with staging.open('xb') as f:
++                    tmp[path] = staging
+                     f.write(originals[path])
+                 os.replace(staging, path)
++                tmp[path] = None
+         raise
+     finally:
+         for staging in tmp.values():
+-            if staging.exists() and not staging.is_symlink():
++            if staging is not None and staging.exists() and not staging.is_symlink():
+                 staging.unlink()
+     if not hooks and undo:
+         for name in sources:
+--- a/meter.rs
++++ b/meter.rs
+@@ -80,7 +80,8 @@
+         while v & 3 != 2 && v != u64::MAX {
+             match self.state.compare_exchange_weak(
+                 v,
+-                (v & !3) + 4,
++                // Exhaustion permanently closes this notice instead of reusing an old epoch.
++                (v & !3).saturating_add(4),
+                 Ordering::AcqRel,
+                 Ordering::Acquire,
+             ) {
+@@ -99,13 +100,18 @@
+     }
+     fn begin(&self) -> Option<u64> {
+         let v = self.state.load(Ordering::Acquire);
+-        if v & 3 != 0 {
+-            return None;
+-        }
++        // Backoff only limits *requests*. A naturally drawn, eligible HUD
++        // can carry the receipt immediately, but under a fresh epoch.
++        let epoch = match v & 3 {
++            0 => v.checked_add(1)?,
++            3 => v.checked_add(2)?,
++            _ => return None,
++        };
+         self.state
+-            .compare_exchange(v, v + 1, Ordering::AcqRel, Ordering::Acquire)
+-            .ok()
+-            .map(|_| v + 1)
++            .compare_exchange(v, epoch, Ordering::AcqRel, Ordering::Acquire)
++            .ok()?;
++        self.retry_ticks.set(0);
++        Some(epoch)
+     }
+     fn presented(state: &AtomicU64, epoch: u64, t: f64) -> bool {
+         let valid = t.is_finite() && t > 0.;
+@@ -330,7 +336,7 @@
+                     "background" => notice.invalidate(),
+                     // Preserve an attached handler. Pressure must not issue
+                     // a fresh frame or invalidate a valid pending receipt.
+-                    "memory" => notice.unsubmitted(),
++                    "memory" if self.gpu.ready() => notice.unsubmitted(),
+                     _ => {}
+                 }
+             }
+@@ -392,10 +398,15 @@
+             }
+             return;
+         }
++        if b == Back {
++            // Consume the panel once, after retirement. Discard any queued
++            // screenshot request. The normal dirty home draw is sufficient.
++            self.meter = None;
++            self.redraw = false;
++            self.meter_refresh();
++            return;
++        }
+         match b {
+-            Back => {
+-                self.meter = None;
+-            }
+             Open if m.developer => {
+                 m.developer = false;
+             }
+--- a/slope.py
++++ b/slope.py
+@@ -29,7 +29,7 @@
+     return finite(a) and finite(b) and math.isclose(a, b, abs_tol=1e-9)
+ 
+ 
+-def load(path):
++def load(path, *, drift_v4=False):
+     raw = {name: (path / name).read_bytes() for name in ("checks.json", "device.json", "meter.csv")}
+     c = json.loads(raw["checks.json"])
+     d = json.loads(raw["device.json"])
+@@ -46,7 +46,10 @@
+                 text = "" if expected is None else str(expected)
+                 require(v == (text.lower() if type(expected) is bool else text), "CSV mismatch " + k)
+     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+-    return analyse(c, d, hashes)
++    result = analyse(c, d, hashes)
++    if drift_v4:
++        diagnose_v4(result, timeline(c, c["status"] == "passed"))
++    return result
+ 
+ 
+ def same_time(a, b):
+@@ -420,11 +423,138 @@
+     return out
+ 
+ 
++def q20(values):
++    """Linear empirical quantile on all six independent controls per block."""
++    if not values or any(not finite(v) or not v for v in values):
++        return None
++    seq = sorted(values)
++    i, fraction = divmod(len(seq) - 1, 5)
++    return seq[i] if not fraction else seq[i] + (seq[i + 1] - seq[i]) * fraction / 5
++
++
++def kendall_ordinal(values):
++    """Kendall tau-b against the (strictly ordered) dispatch ordinal."""
++    signs = [(y > x) - (y < x) for x, y in combinations(values, 2)]
++    non_ties = sum(abs(s) for s in signs)
++    return sum(signs) / math.sqrt(len(signs) * non_ties) if non_ties else None
++
++
++def bracket_step(bracket):
++    # Normalize the two kinds of work separately. Only fit homogeneous
++    # relative deviations. No duration or control in the source is changed.
++    work = [s["gpu_ms"] for s in bracket if s["role"] == "sample"]
++    ref = [s["gpu_ms"] for s in bracket if s["role"] != "sample"]
++    centers = {True: math.log(median(work)), False: math.log(median(ref))}
++    values = [math.log(s["gpu_ms"]) - centers[s["role"] == "sample"] for s in bracket]
++
++    def sse(part):
++        avg = math.fsum(part) / len(part)
++        return math.fsum((x - avg) ** 2 for x in part)
++
++    # Select the minimum once, independently of the gaps. Do not move the
++    # split to a less optimal timestamp until it happens to match a gap.
++    fits = sorted((sse(values[:i]) + sse(values[i:]), i) for i in range(2, len(values) - 1))
++    score, k = fits[0]
++    if math.isclose(score, fits[1][0], rel_tol=1e-12, abs_tol=1e-15):
++        return None
++    gap = bracket[k]["_gap"]
++    change = median(values[k:]) - median(values[:k])
++    if gap is None or gap <= 5 or abs(change) + 1e-14 < math.log(1.25):
++        return None
++    return dict(command=bracket[k]["_id"], role=bracket[k]["role"],
++                ordinal=bracket[k]["ordinal"], gap_ms=gap, log_shift=change)
++
++
++def signature_v4(block, group, anchor, prior_slow):
++    """Observational labels only. Do not replace v3 classifications or warnings."""
++    diag = dict(drift_signature_v4=[], step_command=None, step=None, regime_coherence=None,
++                kendall_tau_b=None, prior_slow=prior_slow, reason=None, log_work_ratio=None,
++                log_control_ratio=None)
++    if block["thermal"] or block["run_thermal_drift"]:
++        diag["reason"] = "thermal_change"
++    elif not block["writes_drift"]:
++        diag["reason"] = "no_control_drift"
++    elif block["pstate_unsettled"]:
++        diag["reason"] = "unsettled_guard"
++    elif anchor is None or block["incomplete"] or block["bracket_max_gap_ms"] is None:
++        diag["reason"] = "incomplete_reference"
++    if diag["reason"]:
++        return diag
++    bracket = [s for s in group if s["role"] in ("before", "sample", "check", "after")]
++    if (not all(finite(s["gpu_ms"]) and s["gpu_ms"] > 0 for s in bracket)
++            or not all(y["_id"] == x["_id"] + 1 and finite(y["_gap"])
++                       for x, y in zip(bracket, bracket[1:]))):
++        diag["reason"] = "missing_or_discontinuous"
++        return diag
++    a, b = block["before_ms"], block["after_ms"]
++    labels = diag["drift_signature_v4"]
++    gap = block["pre_warmup_gap_ms"]
++    if (not block["settle_count"] and a >= 1.8 * anchor and b <= 1.35 * anchor
++            and (prior_slow or (gap is not None and gap > 5))):
++        labels.append("carryover_recovery")
++    work = [s["gpu_ms"] for s in bracket if s["role"] == "sample" and s["valid"]]
++    if len(work) < 4 or len(work) % 2 or len(bracket) != len(work) + 6:
++        diag["reason"] = "no_complete_measured_series"
++        return diag
++    step = bracket_step(bracket)
++    if step is not None:
++        labels.append("intra_bracket_step")
++        diag.update(step=step, step_command=step["command"])
++    tau = kendall_ordinal(work)
++    if tau is not None and abs(tau) >= .60 and (b - a) * tau > 0:
++        labels.append("subtier_trend_kendall")
++    half = len(work) // 2
++    work_log = math.log(median(work[half:])) - math.log(median(work[:half]))
++    ctrl_log = math.log(b) - math.log(a)
++    same = work_log * ctrl_log > 0 and abs(work_log - ctrl_log) <= .25
++    diag.update(kendall_tau_b=tau, log_work_ratio=work_log, log_control_ratio=ctrl_log,
++                regime_coherence="global_power_or_clock_signature" if same else "workload_divergent_shift")
++    return diag
++
++
++def diagnose_v4(out, items):
++    """Run-local, additive analysis, invoked only after the original validator."""
++    modern = out["drift_version"] == 3
++    background = dict(version=4, frequency="unknown", fps_adjusted=False,
++                      sample_selection=False, q20_reference_ms=None, controls=0,
++                      command_source="recorded" if modern else "inferred_after_blas",
++                      scope="serial meter only, descriptive evidence, no hardware attribution")
++    out["drift_diag"] = background
++    if out["status"] != "passed":
++        background.update(reason="outcome_only", command_source=None)
++        return
++    first = 3 if out["mode"] == "full" else 2
++    if out["submitted"] != len(items) + first - 1:
++        background.update(reason="unverified_order", command_source=None)
++        return
++    controls, groups = [], {}
++    for number, s in enumerate(items, first):
++        if s["role"] == "reference_warmup":
++            continue
++        key = s["block"], s["block_n"]
++        groups.setdefault(key, []).append(dict(s, _id=s.get("command", number)))
++        if s["role"] in ("before", "after"):
++            controls.append(s["gpu_ms"])
++    anchor = q20(controls)
++    background.update(q20_reference_ms=anchor, controls=len(controls))
++    previous = None
++    for block in out["blocks"]:
++        group = groups[block["test"], block["n"]]
++        linked = (previous is not None and group[0]["_gap"] is not None
++                  and not block["settle_count"] and group[0]["_id"] == previous[0] + 1)
++        block["drift_diag"] = signature_v4(block, group, anchor, previous[1] if linked else None)
++        usable = (anchor is not None and not block["thermal"] and not block["run_thermal_drift"]
++                  and not block["pstate_unsettled"] and block["bracket_max_gap_ms"] is not None)
++        previous = (group[-1]["_id"], block["after_ms"] >= 1.8 * anchor) if usable else None
++
++
+ def main():
+-    ap = argparse.ArgumentParser(description=__doc__)
++    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+     ap.add_argument("exports", nargs="+", type=Path, help="directories containing the three files")
++    ap.add_argument("--drift-v4", action="store_true",
++                    help="append read-only per-run/per-block signatures, never rescale or select")
+     args = ap.parse_args()
+-    runs = [load(p) for p in args.exports]
++    runs = [load(p, drift_v4=args.drift_v4) for p in args.exports]
+     require(len({r["run"] for r in runs}) == len(runs), "duplicate run")
+     print(json.dumps(dict(schema=1, runs=runs, scope=[
+         "Each run stands alone. No FPS correction or ranking.",

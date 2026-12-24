@@ -1,0 +1,114 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R2 in-place correction. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -51,7 +51,21 @@
+         "vehicleColors", "nativeVehicle", "nativeScene", "surfaceColors", "nativeRelief",
+         "ridge_mask", "blocks", "_buffer_sizes")
+ _START = "                                if (s_22.part == 3.5) {\n"
+-_END = "                                } else {\n                                    float _e2577 = n_27.y;"
++_END = "                                } else {\n"
++
++
++def _arm(land):
++    """Cut at the matching outer else. Never infer the end from a temporary."""
++    _, rest = _cut(land, _START)
++    depth = 1
++    for i, line in enumerate(rest.splitlines(keepends=True)):
++        if depth == 1 and line == _END:
++            return "".join(rest.splitlines(keepends=True)[:i])
++        depth += line.count("{") - line.count("}")
++        _check(depth >= 1, "facade block ended without its else")
++    raise ValueError("F1: unclosed 3.5 dispatch")
++
++
+ _RESULT = """struct F1Surface {
+     metal::float4 color;
+     bool complete;
+@@ -65,8 +79,7 @@
+     params = signature.splitlines()[2:]
+     resources = [s.rstrip(",") for s in params if s.rstrip(",").split()[-1] in _RES]
+     _check(tuple(s.split()[-1] for s in resources) == _RES, "forward resources")
+-    _, rest = _cut(land, _START)
+-    branch, _ = _cut(rest, _END)
++    branch = _arm(land)
+     _check(branch.count("district_paving(") == branch.count("wall_finish(") == 1,
+            "material coverage")
+     moved, n = re.subn(r"return (_e\d+);", r"return F1Surface { \1, true };", branch)
+@@ -94,39 +107,27 @@
+     return function, common
+ 
+ 
+-
+-def _schedule(fs):
+-    """Only group existing mutually exclusive tests. Never duplicate a leaf.
+-
+-    All four literal exits (51, 52, 47/53 and 49) need raw in [47,53].
+-    The next four exits imply rint(raw) >= 32, including wall's raw 38..45,
+-    metal's raw 33/34/35 and rounded 63/64. The dominant 0 falls straight
+-    through. Preserve the rint and all raw comparisons at their old precision.
+-    """
+-    number = "    float material_1 = metal::rint(s_22.paint.w);\n"
+-    first = "    if (s_22.paint.w == 51.0) {\n"
+-    end = "    metal::float3 _e2526 = n_27;\n"
+-    before, tail = _cut(fs, first)
+-    literals, tail = _cut(first + tail, number)
+-    materials, after = _cut(tail, end)
+-    arms = re.findall(r"(?ms)^    if \([^\n]+\) \{\n.*?^    \}\n", materials)
+-    _check(len(arms) == 4 and "".join(arms) == materials, "four disjoint exits")
+-    _check(all(token in arm for arm, token in zip(arms, (
+-        "kovik_surface(", "facade_glass(", "wall_finish(", "bool metal_ ="))), "material order")
+-    _check(literals.count("return F1Surface") == 4, "literal exits")
+-    literal_guard = "    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {\n"
+-    material_guard = "    if (material_1 >= 32.0) {\n"
+-    # Metal first, then wall. No new illumination, fog or texture call.
+-    ordered = "".join(arms[i] for i in (3, 2, 0, 1))
+-    result = (before + literal_guard + textwrap.indent(literals, "    ") + "    }\n" +
+-              number + material_guard + textwrap.indent(ordered, "    ") + "    }\n" + end + after)
+-    _check(result.count("return F1Surface") == 10 and
+-           result.count("fog(") == result.count("tonemap(") == 9, "identical exits")
+-    return result
++def _project(common):
++    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
++    start = "    if (s_22.part == 7.0) {\n"
++    end = "    if (landing_1) {\n        float "
++    left, rest = _cut(common, start)
++    dispatch, right = _cut(rest, end)
++    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
++    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
++                         "== 86.0", "== 85.0", "== 3.5"], "part path")
++    invoke = _arm(dispatch)
++    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
++           "forward dispatch")
++    # Drop only the five declarations used exclusively by eliminated arms.
++    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
++        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
++        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
++    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+-    """Build R1 FS exactly or reschedule its branch tests in place."""
++    """Preserve FS bytes or project its only reachable geometry arm."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,7 +136,7 @@
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
+     if mode == "on":
+-        forward = _schedule(forward)
++        common = _project(common)
+     functions = _RESULT + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+@@ -146,4 +147,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")

@@ -1,0 +1,536 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R11. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R12. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -58,4 +58,5 @@
+     uint k;
+     uint slot;
++    uint pageCap;
+     uint code;
+     float z;
+@@ -72,5 +73,7 @@
+     const bool allowRows = false; // S4_ABI_ROWS
+     if (version != 0x07219001u && !(allowRows && version == 0x07219002u)) return false;
+-    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;
++    // At least one 4-word coarse record follows the header. An empty
++    // physical page set still has the four-word M2 placeholder binding.
++    if (frame.x == 0u || frame.y == 0u || frame.z < 36u || frame.w < 4u) return false;
+     return dir[20] == version;
+ }
+@@ -92,6 +95,18 @@
+ }
+ 
++// The cap already fits the actual POOL binding. Require a tagged slot
++// and a cell in this page before multiplying an offset or fetching a word.
++inline bool s4_slot07(uint slot, uint cap, uint code, uint k) {
++    return slot < cap && code != 0u && k < 64u;
++}
++
++// Internal continuations (4, 5) and S5's far-only result (3) cannot be
++// observed through a public S4 call, even if a reader declines a record.
++inline int s4_public07(int c) {
++    return c == 0 || c == 1 || c == 2 ? c : -1;
++}
++
+ inline void s4_candidate07(thread S07NearCtx& ctx, S4Work07 q, float hi) {
+-    if (!q.complete || q.nearBase == 0u || !s4_depth07(q.coarseHiBits) ||
++    if (!q.complete || q.code == 0u || q.nearBase < 36u || !s4_depth07(q.coarseHiBits) ||
+         !s4_depth07(as_type<uint>(hi)) || hi > as_type<float>(q.coarseHiBits)) return;
+     ctx.ci = q.ci;
+@@ -127,9 +142,7 @@
+ inline void s4_candidate07(thread uint&, S4Work07, float) {}
+ 
+-// Coarse-only certificates are retained solely for the old diagnostic
+-// context. They do not prove a current page for the compact S5 handoff.
+-inline void s4_coarse_only07(thread S07NearCtx& ctx, S4Work07 q, float hi) {
+-    s4_candidate07(ctx, q, hi);
+-}
++// Preserve the S5 anchor. No caller, including the old diagnostic path,
++// may inherit an address or a cell id from a skipped fine read.
++inline void s4_coarse_only07(thread S07NearCtx&, S4Work07, float) {}
+ inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}
+ inline void s4_coarse_only07(thread uint&, S4Work07, float) {}
+@@ -223,6 +236,6 @@
+ 
+ // S4_SHARED_AUX
+-// 0 is a rejected record. Only a valid negative shortcut returns 5:
+-// it skips the fine read but may still allow S5's independent floor.
++// 0 is a rejected record. Only a valid negative shortcut returns 5.
++// Both outcomes skip the fine read and prohibit a residual address.
+ inline int s4_summary07(metal::uint4 aux, S4Work07 q, uint state, float ceiling, bool day) {
+     const uint a = aux[0], b = aux[1];
+@@ -300,8 +313,8 @@
+         const int summary = s4_summary07(s4_record07(dir, auxBase + 4u * q.ci), q,
+                                          state, as_type<float>(entry.x), day);
+-        if (summary == 5) return q.nearBase != 0u ? 5 : 0;
++        if (summary == 5) return 0;
+         if (summary != 4) return summary;
+     }
+-    if (page == 0u) return q.complete && q.nearBase != 0u ? 5 : 0;
++    if (page == 0u) return 0;
+     q.slot = page - 1u;
+     q.code = code;
+@@ -314,5 +327,4 @@
+ inline bool s4_decode07(device const uint* dir, metal::float3 ray,
+                         metal::uint4 frame, thread S4Head07& head) {
+-    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;
+     if (dir[16] != frame.x || dir[17] != frame.y ||
+         dir[3] != as_type<uint>(32.0f) ||
+@@ -389,4 +401,5 @@
+         !metal::all((cell >= metal::float2(0.0f)) & (cell < dim.xy))) return -1;
+     const metal::uint2 fine = static_cast<metal::uint2>(cell);
++    if (metal::any(fine >= static_cast<metal::uint2>(dim.xy))) return -1;
+     q.z = metal::dot(o, ray);
+     if (!s4_depth07(as_type<uint>(q.z))) return -1;
+@@ -395,4 +408,5 @@
+     q.ci = coarse.y * cw + coarse.x;
+     q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
++    q.pageCap = head.grid.y;
+     q.lower = (head.grid.z & 1u) != 0u;
+     q.nearBase = head.grid.w;
+@@ -404,4 +418,5 @@
+ template<typename Evidence>
+ inline int s4_fine07(device const uint* pool, S4Work07 q, thread Evidence& ctx, bool day) {
++    if (!s4_slot07(q.slot, q.pageCap, q.code, q.k)) return 0;
+     const uint base = q.slot * 132u;
+     const metal::uint4 page = s4_record07(pool, base);
+@@ -433,8 +448,4 @@
+     }
+     const int stage = s4_coarse07(dir, head.grid.y, head.columns.x, head.columns.z != 0u, q, day);
+-    if (stage == 5) {
+-        s4_coarse_only07(ctx, q, as_type<float>(q.coarseHiBits));
+-        return 0;
+-    }
+     // S4_WAVE_POINT
+     if (stage != 4) return stage;
+@@ -457,9 +468,12 @@
+ }
+ 
++// S4_PUBLIC_ABI
+ inline int sun219_residual_min(device const uint* dir, device const uint* pool,
+                                metal::float3 o, metal::float3 ray, metal::uint4 frame,
+                                thread S07NearMin& outMin) {
+     outMin = S07NearMin{};
+-    return s4_lookup07(dir, pool, o, ray, frame, outMin, 0x07219001u);
++    const int c = s4_public07(s4_lookup07(dir, pool, o, ray, frame, outMin, 0x07219001u));
++    if (c != 0 || outMin.address < 36u || outMin.address >= frame.z) outMin = S07NearMin{};
++    return c;
+ }
+ 
+@@ -475,5 +489,5 @@
+     ctx = S07NearCtx{};
+     ctx.ci = 0xffffffffu;
+-    return s4_lookup07(dir, pool, o, ray, frame, ctx, 0x07219001u);
++    return s4_public07(s4_lookup07(dir, pool, o, ray, frame, ctx, 0x07219001u));
+ }
+ 
+@@ -492,5 +506,5 @@
+                           metal::float3 o, metal::float3 ray, metal::uint4 frame) {
+     uint unused = 0u;
+-    return s4_lookup07(dir, pool, o, ray, frame, unused, 0x07219001u);
++    return s4_public07(s4_lookup07(dir, pool, o, ray, frame, unused, 0x07219001u));
+ }
+ 
+--- a/tiered07.metal
++++ b/tiered07.metal
+@@ -58,4 +58,5 @@
+ inline int s4_tier_fine07(device const uint* pool, S4Work07 q,
+                           thread Evidence& ctx, bool day) {
++    if (!s4_slot07(q.slot, q.pageCap, q.code, q.k)) return 0;
+     const uint base = 132u * q.slot;
+     if (pool[base] != q.code) return 0;
+@@ -156,5 +157,4 @@
+             if (aux != 4 && aux != 5) return aux;
+         }
+-        if (q.nearBase != 0u) s4_coarse_only07(ctx, q, as_type<float>(h));
+         return 0;
+     }
+@@ -162,8 +162,5 @@
+     if (q.complete && head.columns.x != 0u) {
+         const int aux = s4_tier_aux07(dir, head.columns.x, q, day);
+-        if (aux == 5) {
+-            if (q.nearBase != 0u) s4_coarse_only07(ctx, q, as_type<float>(h));
+-            return 0;
+-        }
++        if (aux == 5) return 0;
+         if (aux != 4) return aux;
+     }
+--- a/order07.metal
++++ b/order07.metal
+@@ -124,5 +124,6 @@
+ // Called only for a validated nonzero page. The page index, stamp,
+ // owner and validity word are dead before the first depth is requested.
+-inline uint s4_cell_address07(device const uint* pool, uint page, uint code, uint ci, uint k) {
++inline uint s4_cell_address07(device const uint* pool, uint page, uint cap, uint code, uint ci, uint k) {
++    if (page == 0u || !s4_slot07(page - 1u, cap, code, k)) return 0u;
+     const uint base = 132u * (page - 1u);
+     if (pool[base] != code || pool[base + 1u] != ci) return 0u;
+@@ -167,4 +168,5 @@
+ }
+ 
++// S4_ORDER_EVAL
+ template<typename Evidence>
+ inline int s4_eval07(device const uint* dir, device const uint* pool,
+@@ -200,17 +202,11 @@
+     if (q.complete && head.columns.x != 0u && (page != 0u || head.columns.z != 0u)) {
+         const int aux = s4_order_aux07(dir + head.columns.x + 4u * q.ci, q, day);
+-        if (aux == 5) {
+-            if (q.nearBase != 0u) s4_coarse_only07(ctx, q, as_type<float>(q.coarseHiBits));
+-            return 0;
+-        }
++        if (aux == 5) return 0;
+         if (aux != 4) return aux;
+     }
+-    if (page == 0u) {
+-        if (q.nearBase != 0u) s4_coarse_only07(ctx, q, as_type<float>(q.coarseHiBits));
+-        return 0;
+-    }
++    if (page == 0u) return 0;
+     float hi;
+     {
+-        const uint addr = s4_cell_address07(pool, page, q.code, q.ci, q.k);
++        const uint addr = s4_cell_address07(pool, page, q.pageCap, q.code, q.ci, q.k);
+         if (addr == 0u) return 0;
+         const bool keep = q.nearBase != 0u;
+--- a/shared07.metal
++++ b/shared07.metal
+@@ -65,4 +65,5 @@
+         if (verdict != 4) return verdict;
+ 
++        // S4_PERIOD_END
+         if (q.complete && head.columns.x != 0u && (page != 0u || head.columns.z != 0u)) {
+             const int aux = s4_order_aux07(dir + head.columns.x + 4u * q.ci, q, day);
+@@ -71,5 +72,5 @@
+         }
+         if (page == 0u) return 0;
+-        addr = s4_cell_address07(pool, page, q.code, q.ci, q.k);
++        addr = s4_cell_address07(pool, page, q.pageCap, q.code, q.ci, q.k);
+         if (addr == 0u) return 0;
+         f.span = s4_span07(q);
+--- a/rows07.metal
++++ b/rows07.metal
+@@ -6,5 +6,5 @@
+                               uint version) {
+     uint unused = 0u;
+-    return s4_lookup07(dir, pool, o, ray, frame, unused, version);
++    return s4_public07(s4_lookup07(dir, pool, o, ray, frame, unused, version));
+ }
+ 
+@@ -13,4 +13,6 @@
+                                    uint version, thread S07NearMin& outMin) {
+     outMin = S07NearMin{};
+-    return s4_lookup07(dir, pool, o, ray, frame, outMin, version);
++    const int c = s4_public07(s4_lookup07(dir, pool, o, ray, frame, outMin, version));
++    if (c != 0 || outMin.address < 36u || outMin.address >= frame.z) outMin = S07NearMin{};
++    return c;
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,16 +1,15 @@
+-"""R11 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R12 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+-import os
+ import re
+ 
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "f03b87e763281887ee9315dcd436580a0fcbf3bfdf81c0252a7335de8144fa87",
+-    "tiered07.metal": "c185b16d027dd204bc047836aa0dc40c5bc310ea066d738390f9ff4a469f0f9e",
+-    "order07.metal": "df53b8d9304a30ace333c8f41e2f37c644458fdfe01c38f1e69e86a07c717584",
+-    "shared07.metal": "49e07457386f73fb19291200ee842133577922f1e551770988bc8bdf4f6c8f59",
++    "lookup07.metal": "06b2a65d2a9051dd3c4c03f26564cfbc2d8eb5e412e784a1b93b52b112049fbc",
++    "tiered07.metal": "3ac1eac7a1a5c8510ced8c90376719130224e41be22c60cc947c0912f1df9bf9",
++    "order07.metal": "92de1caaa1e4c6e31e91a707049c0c55454287ba8227a74384b4fc537dfec7d1",
++    "shared07.metal": "3655d45e8dcf8505232db5c7d644453dc571c87d79257ba6ec3f6b03715b6188",
+     "period07.metal": "1ace293e4aa35d40e21d2f8322cb6e850f7ae8f93857dbb06d7528a253694fa5",
+-    "rows07.metal": "b97ddf715dbdf3443de7dd6e7afb8cbd9a28500df3fbb5095e684e5681855f58",
++    "rows07.metal": "9793617b43ce604abaff99c8d62868e4a31504191919c1eeeec9b5ed59bf37ad",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+ }
+@@ -75,9 +74,9 @@
+ 
+ 
+-def _tiered(src, order):
++def _tiered(src, order, shared_reader=None):
+     """Keep the common proof rules, projection and public ABI exactly once."""
+     alt = _read("order07.metal" if order else "tiered07.metal")
+     anchors = ("BASE_READERS", "SHARED_AUX", "BASE_COARSE",
+-               "SHARED_PROJECTION", "BASE_EVAL", "SHARED_ABI")
++               "SHARED_PROJECTION", "BASE_EVAL", "SHARED_ABI", "PUBLIC_ABI")
+     offsets = []
+     for key in anchors:
+@@ -88,5 +87,13 @@
+     if offsets != sorted(offsets):
+         raise ValueError("S4 tiered section order changed")
+-    readers, aux, coarse, projection, evaluator, abi = offsets
++    readers, aux, coarse, projection, evaluator, abi, public = offsets
++    if shared_reader is not None:
++        # Select the ordered predicates only. Never construct a second
++        # lookup or a second evaluator and remove it by signature later.
++        marker = "// S4_ORDER_EVAL\n"
++        if not order or alt.count(marker) != 1:
++            raise ValueError("S4 missing ordered predicate boundary")
++        alt = alt.partition(marker)[0] + shared_reader
++        abi = public
+     # Ordered reads consume the selected AUX half directly.
+     return (src[:readers] + ("" if order else src[aux:coarse]) + src[projection:evaluator]
+@@ -99,5 +106,5 @@
+         return reader
+     begin = "        // S4_PERIOD_BEGIN"
+-    end = "        if (q.complete && head.columns.x != 0u &&"
++    end = "        // S4_PERIOD_END"
+     if reader.count(begin) != 1 or reader.count(end) != 1 or reader.index(begin) >= reader.index(end):
+         raise ValueError("S4 period reader boundaries changed")
+@@ -116,14 +123,4 @@
+ def _shared(src, mono_period, day_empty, dusk_range):
+     """Reuse the ordered predicates, replace the entire evaluator and lookup."""
+-    src = _tiered(src, True)
+-    begin = "template<typename Evidence>\ninline int s4_eval07("
+-    end = "inline int sun219_residual_min("
+-    if src.count(begin) != 1 or src.count(end) != 1 or src.index(begin) >= src.index(end):
+-        raise ValueError("S4 shared reader boundaries changed")
+-    prefix = src[:src.index(begin)]
+-    # s4_binding07 guards capacity before the very first DIR access.
+-    duplicate = ("metal::uint4 frame, thread S4Head07& head) {\n"
+-                 "    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;")
+-    prefix = _one(prefix, duplicate, duplicate.splitlines()[0])
+     reader = _periods(_read("shared07.metal"), day_empty, dusk_range)
+     if mono_period:
+@@ -135,8 +132,66 @@
+                       "if (day) return s4_shared_tail07<true>(pool, addr, f, hi);\n"
+                       "    return s4_shared_tail07<false>(pool, addr, f, hi);")
+-    return prefix + reader.rstrip() + "\n\n" + src[src.index(end):]
++    return _tiered(src, True, shared_reader=reader)
+ 
+ 
+-def _entries(src, row_mask):
++def _linked(fragment, shared, periods):
++    """Fail closed at the S4 splice, before writing any owner output.
++
++    Pinned S4 source has inline definitions and no prototypes. Require a
++    preceding definition for each local call, including mono specializations.
++    Only the three known evidence types may supply overloads.
++    """
++    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", fragment, flags=re.S)
++    if re.search(r"\b(?:scene_ray|town_sun|city_query|m2_lookup07|M2Control07|"
++                 r"dir07|pool07|k07|l07_\w+|s5_\w+)\b|\[\[buffer\(", code):
++        raise ValueError("S4 owns no caller, binding, or foreign lookup")
++    names = r"(?:s4_\w+|sun219\w*)"
++    decl = re.compile(r"^inline\s+[\w:]+\s+(" + names + r")\(([^();{}]*)\)\s*\{", re.M)
++    overloads = {"s4_candidate07", "s4_coarse_only07", "s4_order_near07", "s4_export07"}
++    first, signatures = {}, set()
++    for match in decl.finditer(code):
++        name, args = match.groups()
++        kind = None
++        if name in overloads:
++            arg = re.match(r"thread (uint|S07NearCtx|S07NearMin)&", args)
++            if not arg:
++                raise ValueError(f"S4 unknown evidence signature: {name}")
++            kind = arg[1]
++        if (name, kind) in signatures:
++            raise ValueError(f"S4 duplicate definition: {name}")
++        signatures.add((name, kind))
++        first.setdefault(name, match.start(1))
++    for use in re.finditer(r"\b(" + names + r")\s*(?:<(?:day|true|false)>)?\(", code):
++        if use[1] not in first or first[use[1]] > use.start(1):
++            raise ValueError(f"S4 missing or late definition: {use[1]}")
++    for name in overloads.intersection(first):
++        if any((name, kind) not in signatures for kind in ("uint", "S07NearCtx", "S07NearMin")):
++            raise ValueError(f"S4 incomplete overload set: {name}")
++    required = ("s4_binding07", "s4_prepare07", "s4_slot07", "s4_coarse_only07",
++                "s4_lookup07", "sun219_checked", "sun219", "sun219_checked_abi",
++                "sun219_residual_min_abi")
++    if (any(n not in first for n in required) or
++            ("s4_shared_read07" in first) != shared or ("s4_eval07" in first) == shared or
++            ("s4_period_coarse07" in first) != periods):
++        raise ValueError("S4 selected reader or public ABI missing")
++    records = re.findall(r"^struct\s+(\w+)\s*\{", code, re.M)
++    if len(records) != len(set(records)):
++        raise ValueError("S4 duplicate record")
++    args = ("device const uint* dir, device const uint* pool, metal::float3 o, "
++            "metal::float3 ray, metal::uint4 frame, uint version")
++    cursor = 0
++    for anchor in ("struct S07NearMin { uint address; float ceiling, z; };",
++                   "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}",
++                   "inline int sun219_checked_abi(" + args + ") {",
++                   "inline int sun219_residual_min_abi(" + args + ", thread S07NearMin& outMin) {"):
++        pattern = re.escape(anchor).replace(r"\ ", r"\s+")
++        hits = list(re.finditer(pattern, code))
++        if len(hits) != 1 or hits[0].start() < cursor:
++            raise ValueError(f"S4/S5 anchor drift: {anchor}")
++        cursor = hits[0].end()
++    return fragment
++
++
++def _entries(src, row_mask, shared, periods):
+     """Every build exports the same two versioned calls. The switch permits
+     COL_ROWS; it neither changes the control argument nor selects tiered."""
+@@ -144,5 +199,5 @@
+         src = _one(src, "const bool allowRows = false; // S4_ABI_ROWS",
+                    "const bool allowRows = true; // S4_ABI_ROWS")
+-    return src.rstrip() + "\n\n" + _read("rows07.metal")
++    return _linked(src.rstrip() + "\n\n" + _read("rows07.metal"), shared, periods)
+ 
+ 
+@@ -189,16 +244,14 @@
+     if (day_empty or dusk_range) and not shared:
+         raise ValueError("S4 day_empty and dusk_range require explicit shared=True")
+-    if shared and (order or tiered or coalesce or wave):
+-        raise ValueError("S4 shared selects a separate scalar reader")
+-    if order and (tiered or coalesce or wave):
+-        raise ValueError("S4 order selects a separate scalar reader")
+-    if sum((tiered or row_mask, coalesce, wave)) > 1:
+-        raise ValueError("S4 SIMD drafts require the base scalar layout and exclude one another")
++    if sum((shared, order, tiered, coalesce, wave)) > 1:
++        raise ValueError("S4 select only one reader")
++    if row_mask and (coalesce or wave):
++        raise ValueError("S4 SIMD drafts require the base layout")
+     if type(fine_rounds) is not int or fine_rounds not in (2, 4):
+         raise ValueError("S4 fine_rounds must be 2 or 4")
+     src = _read("lookup07.metal")
+     if shared:
+-        return _entries(_shared(src, mono_period, day_empty, dusk_range), row_mask)
+-    if tiered or order:
++        src = _shared(src, mono_period, day_empty, dusk_range)
++    elif tiered or order:
+         src = _tiered(src, order)
+     elif coalesce:
+@@ -206,7 +259,7 @@
+     elif wave:
+         src = _wave(src)
+-    if mono_period:
++    if mono_period and not shared:
+         src = _mono(src, coalesce, tiered, order)
+-    return _entries(src, row_mask)
++    return _entries(src, row_mask, shared, day_empty or dusk_range)
+ 
+ 
+@@ -218,4 +271,33 @@
+ 
+ 
++def _digest(path):
++    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++        raise ValueError(f"S4 requires a regular unlinked file: {path}")
++    return sha256(path.read_bytes()).hexdigest()
++
++
++_TARGETS = {
++    "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
++    "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": "packages/dev221c/proof/src",
++}
++
++
++def _family(root, d):
++    # One trace chooses the frozen family for BOTH the reflection and
++    # shadow paths. No editing or generating shader sources in this step.
++    trace = "graphics/src/apple/trace.rs"
++    key = _digest(root / trace)
++    if key not in _TARGETS:
++        raise ValueError("S4 unknown trace source")
++    frozen = _directory(d / _TARGETS[key])
++    if _digest(frozen / trace) != key:
++        raise ValueError("S4 frozen trace drift")
++    for rel in ("graphics/native_shaders.rs", "graphics/shaders/city_rays.wgsl",
++                "graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
++                "graphics/src/apple/intersection.metal", "graphics/src/apple/reflected_hit.metal"):
++        if _digest(root / rel) != _digest(frozen / rel):
++            raise ValueError(f"S4 mixed or changed shader input: {rel}")
++
++
+ def _clone(root, work, src, d):
+     owner = _directory(Path(__file__).absolute().parent)
+@@ -223,20 +305,16 @@
+     if owner.name != "S4" or (src is not None and _directory(src) != snapshot):
+         raise ValueError("S4 source must be the loaded same-round tree")
+-    if work is not None:
+-        work = _directory(work)
+-        if d is None:
+-            d = work.parent
+     if d is None:
+-        d = os.environ.get("SKYARC_S07_D") or next(
+-            (p for p in owner.parents if (p / "baseline/A1.sha256").is_file()), None)
++        d = next((p for p in owner.parents if (p / "baseline/A1.sha256").is_file()), None)
+     if d is None:
+-        raise ValueError("S4 detached snapshot requires D or work")
++        raise ValueError("S4 detached snapshot requires d")
+     d = _directory(d)
+-    marker = d / "baseline/A1.sha256"
+-    if marker.resolve(strict=True) != marker or not marker.is_file():
+-        raise ValueError("S4 missing baseline manifest")
++    if (_digest(d / "baseline/A1.sha256") !=
++            "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513" or
++            _digest(d / "baseline/218.sha256") !=
++            "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
++        raise ValueError("S4 unexpected baseline manifests")
+     base = _directory(d / "work")
+-    if work is None:
+-        work = base
++    work = base if work is None else _directory(work)
+     root = _directory(root)
+     if (work != base and base not in work.parents) or work not in root.parents:
+@@ -248,26 +326,19 @@
+     if root == snapshot or root in snapshot.parents or snapshot in root.parents:
+         raise ValueError("S4 source overlaps destination")
++    _family(root, d)
+     return root
+ 
+ 
+-def apply(root: Path, *, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+-          row_mask=False, order=False, shared=False, work=None, src=None, d=None,
++def apply(root: Path, *, work=None, src=None, d=None, tiered=False, mono_period=False,
++          coalesce=False, wave=False, fine_rounds=2, row_mask=False, order=False, shared=False,
+           day_empty=False, dusk_range=False):
+     """Add source only to the designated research clone, before S5 and M2."""
+     root = _clone(root, work, src, d)
+-    apple = root / "graphics/src/apple"
+-    if apple.resolve(strict=True) != apple:
+-        raise ValueError("unsafe staging directory")
+-    for path, expected in (
+-        (apple / "lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-        (root / "graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+-    ):
+-        if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != expected:
+-            raise ValueError(f"218 shader drift: {path.name}")
++    apple = _directory(root / "graphics/src/apple")
+     fragment = msl(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+                    wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
+                    day_empty=day_empty, dusk_range=dusk_range)
+     folder = apple / "solar219"
+-    if folder.is_symlink():
++    if folder.is_symlink() or folder.resolve() != folder:
+         raise ValueError("unsafe solar219 directory")
+     folder.mkdir(exist_ok=True)
+@@ -300,6 +371,9 @@
+         raise ValueError("S4 requires pristine A1 source (drift or duplicate)")
+     anchor = "float town_sun(\n"
+-    if src.count(anchor) != 1:
+-        raise ValueError("S4: missing or duplicate town_sun")
++    chain = ("CityHit city_query(\n", "CityHit city_ray(\n", "Bounce scene_ray(\n", anchor)
++    if any(src.count(name) != 1 for name in chain):
++        raise ValueError("S4: missing or duplicate full ray / solar definitions")
++    if not src.index(chain[0]) < src.index(chain[1]) < src.index(chain[2]) < src.index(anchor):
++        raise ValueError("S4: unexpected full ray / solar declaration order")
+     fragment = msl(tiered=tiered, mono_period=mono_period, row_mask=row_mask, order=order,
+                    shared=shared, day_empty=day_empty, dusk_range=dusk_range) if mode == "on" else """
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R11 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R12 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "65519216f9356502b30b4b5ee46950ad37bb9d34ec2ec39d41eb1d6b36466ae7":
++    if sha256(data).hexdigest() != "e8667b84ea08211992a6b6a7f8161b18d0b496876e1945597a7452a0e93f2026":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r11_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r12_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

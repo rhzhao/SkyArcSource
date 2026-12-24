@@ -1,0 +1,26 @@
+--- Runway-split/hardware.metal
++++ Runway-on/hardware.metal
+@@ -5035,9 +5035,14 @@
+     c_23 = _e1775;
+     metal::float3 _e1776 = c_23;
+     metal::float4 _e1781 = g.pavement.inner[0];
+-    float _e1787 = noise(p_72.xz * 0.84, noise_tex, repeat_samp);
+-    metal::float3 _e1788 = runway(_e1776, p_72.xz - _e1781.xy, _e1787, dist_16, footprint_1, g, noise_tex, repeat_samp);
+-    c_23 = _e1788;
++    metal::float2 q_7 = p_72.xz - _e1781.xy;
++    metal::float4 cs = g.parallel_field;
++    metal::float2 p_69 = metal::float2(metal::min(metal::abs(q_7.x), metal::abs(q_7.x + cs.x)), metal::abs(q_7.y));
++    if (!(((p_69.x > 550.0) || (p_69.y > 2180.0)))) {
++        float _e1787 = noise(p_72.xz * 0.84, noise_tex, repeat_samp);
++        metal::float3 _e1788 = runway(_e1776, p_72.xz - _e1781.xy, _e1787, dist_16, footprint_1, g, noise_tex, repeat_samp);
++        c_23 = _e1788;
++    }
+     if (dist_16 < 380.0) {
+         float _e1794 = noise(p_72.xz * 3.31, noise_tex, repeat_samp);
+         metal::float3 _e1799 = c_23;
+@@ -9988,4 +9993,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R7 Runway split
++// duo219 F4-R7 Runway on

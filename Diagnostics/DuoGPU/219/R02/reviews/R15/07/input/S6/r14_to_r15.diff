@@ -1,0 +1,559 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R14. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R15. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -78,6 +78,7 @@
+     MissingSweep,
+     DirtyBudget,
+     MergeFailed,
++    MissingImpact,
+ }
+ 
+ /// Old/new object records stay in the plan's two inventories, including
+@@ -1116,10 +1117,121 @@
+             ]
+             .iter()
+             .all(|&s| s == self.key.snapshot)
++    }
++}
++
++/// Frozen by the frame owner for ONE direction. The log is retained
++/// outside the worker and may be read again after a rejected publication.
++pub struct StableBatch<'a> {
++    pub base: Option<Key>,
++    pub target: Key,
++    pub floor: f32,
++    pub dirs: super::shadow07::BlocksDirs,
++    pub complete: bool,
++    pub log: &'a super::admit07::ImpactAcc07,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct ImpactDomain {
++    floor: u32,
++    dirs: super::shadow07::BlocksDirs,
++}
++
++impl StableBatch<'_> {
++    fn domain(&self, key: Key, deps: Dependencies, inventory: &Inventory) -> Option<ImpactDomain> {
++        use super::{admit07, shadow07};
++        let sun = key.inputs.projection.sun.map(f32::from_bits);
++        let day = self.dirs.day.map(f32::from_bits);
++        let dusk = self.dirs.dusk.map(f32::from_bits);
++        // This opt-in protocol reserves zero for missing identity/version.
++        // AsStamp describes a nonempty opaque stream, so it cannot be
++        // certified by an empty caster inventory.
++        if !self.complete || self.target != key || !self.floor.is_finite()
++            || key.inputs.resource.id == 0 || !inventory.complete
++            || !inventory.objects.iter().any(|o| o.caster)
++            || inventory.objects.iter().any(|o|
++                o.id == 0 || o.revision == 0 || o.mesh.id == 0 || o.mesh.version == 0
++                    || o.material.id == 0 || o.material.version == 0
++                    || (o.receiver && o.bounds.lo[1] < self.floor))
++            || admit07::blocks_dirs(day, dusk) != Some(self.dirs)
++            || light07::day_of(day) != Some(true) || light07::day_of(dusk) != Some(false)
++            || !shadow07::blocks_dir_ok(&self.dirs, sun, f32::from_bits(deps.sun_w))
++        {
++            return None;
++        }
++        Some(ImpactDomain { floor: self.floor.to_bits(), dirs: self.dirs })
++    }
++
++    /// Region07 contains no object ID. A nonempty list alone is insufficient.
++    /// Consume the exact multiset of both endpoints and every segment,
++    /// independently of insertion order. Reorder only the private result.
++    fn impact(
++        &self, base: &Scene, next: &Inventory, motion: &[Motion], left: &mut usize,
++    ) -> Result<super::admit07::Impact07, Reason> {
++        use super::admit07::{Impact07, Region07};
++        use super::shadow07::{blocks_dirty, town_shadow_bounds};
++        if self.base != Some(base.key) || motion.iter().any(|p| p.id == 0) {
++            return Err(Reason::MissingImpact);
++        }
++        // C02 emits at most three records per Move. Allow for Vec growth
++        // and the preceding allocation while it grows. Its input belongs
++        // to the publisher. Only the resulting capacity survives take().
++        let entries = self.log.len().checked_mul(3).ok_or(Reason::DirtyBudget)?;
++        let reserve = if entries == 0 { 0 } else {
++            entries.max(4).checked_next_power_of_two()
++                .and_then(|n| n.checked_mul(std::mem::size_of::<Region07>()))
++                .and_then(|n| n.checked_mul(2)).ok_or(Reason::DirtyBudget)?
++        };
++        if reserve > *left || reserve > isize::MAX as usize {
++            return Err(Reason::DirtyBudget);
++        }
++        let sun = self.target.inputs.projection.sun.map(f32::from_bits);
++        let mut impact = self.log.take(self.floor, sun, &self.dirs);
++        let regions = match &mut impact {
++            Impact07::Whole(_) => return Err(Reason::MissingImpact),
++            Impact07::Nothing if base.inventory.objects == next.objects && motion.is_empty() =>
++                return Ok(Impact07::Nothing),
++            Impact07::Nothing => return Err(Reason::MissingImpact),
++            Impact07::Regions(r) if !r.is_empty() => r,
++            Impact07::Regions(_) => return Err(Reason::MissingImpact),
++        };
++        let bytes = regions.capacity().checked_mul(std::mem::size_of::<Region07>())
++            .ok_or(Reason::DirtyBudget)?;
++        *left = (*left).checked_sub(bytes).ok_or(Reason::DirtyBudget)?;
++        let mut at = 0usize;
++        let mut consume = |b: Bounds| -> Result<(), Reason> {
++            let a = [b.lo[0], b.lo[1], b.lo[2], b.hi[0], b.hi[1], b.hi[2]];
++            let expected = Region07 {
++                town: town_shadow_bounds(a, self.floor, sun).ok_or(Reason::MissingImpact)?,
++                blocks_day: blocks_dirty(a, self.dirs.day.map(f32::from_bits)),
++                blocks_dusk: blocks_dirty(a, self.dirs.dusk.map(f32::from_bits)),
++            };
++            let offset = regions[at..].iter().position(|r| *r == expected)
++                .ok_or(Reason::MissingImpact)?;
++            regions.swap(at, at + offset);
++            at += 1;
++            Ok(())
++        };
++        for (_, old, new, path) in edit_stream(&base.inventory.objects, &next.objects, motion) {
++            if old == new && path.is_empty() {
++                continue;
++            }
++            for o in [old, new].into_iter().flatten() {
++                consume(o.bounds)?;
++            }
++            for p in path {
++                consume(p.swept)?;
++            }
++        }
++        if at != regions.len() {
++            return Err(Reason::MissingImpact);
++        }
++        Ok(impact)
+     }
+ }
+ 
+ struct Scene {
++    domain: Option<ImpactDomain>,
+     view: View,
+     key: Key,
+     inventory: Inventory,
+@@ -1130,6 +1242,7 @@
+ }
+ 
+ pub struct Plan {
++    impact: Option<super::admit07::Impact07>,
+     ticket: Ticket,
+     path_state: AtomicU8,
+     local: Option<Arc<LocalGate>>,
+@@ -1330,6 +1443,28 @@
+ 
+     pub fn authorised_cells(&self) -> Option<u64> {
+         (self.ticket.live() && !self.all()).then_some(self.ids.len() as u64)
++    }
++
++    /// Town and blocks invalidations only. Caller must recheck the ticket
++    /// on publication. Neither set can narrow the light-space dirty pages.
++    pub fn local_impact(&self) -> Option<&super::admit07::Impact07> {
++        if self.all() || !self.ticket.live() {
++            return None;
++        }
++        self.impact.as_ref()
++    }
++
++    /// Retained lists only, also while cancelled but still held. Upload
++    /// shares ids with this plan. Count them once until both owners exit.
++    pub fn dirty_heap_bytes(&self) -> Option<u64> {
++        let regions = match self.impact.as_ref() {
++            Some(super::admit07::Impact07::Regions(r)) => r.capacity(),
++            _ => 0,
++        };
++        payload::<super::admit07::Region07>(regions)?
++            .checked_add(payload::<Impact>(self.changes.capacity())?)?
++            .checked_add(payload::<u32>(self.ids.capacity())?)?
++            .checked_add(payload::<u64>(self.receivers.capacity())?)
+     }
+ 
+     /// Resolve edits lazily, including otherwise unchanged casters on a
+@@ -1844,11 +1979,7 @@
+         self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, Some(paths), None)
+     }
+ 
+-    /// Future stable-ID publisher only. Group every edit of a snapshot by
+-    /// ID, in motion order. Each swept segment must enclose its full path.
+-    /// Zero forces global scope (also use for a C02 Whole decision).
+-    /// The limit covers variable planner scratch and retained dirty lists,
+-    /// excluding the caller's inventory and subsequent upload workspaces.
++    /// Compatibility entry without a stamped C02 log. Full rebuild only.
+     pub fn begin_paths_budgeted(
+         &mut self,
+         key: Key,
+@@ -1863,14 +1994,12 @@
+         if !deps.valid(key, &view) || !paths.permits(key, deps) {
+             return Err(Error::Mismatch);
+         }
+-        let limit = if source.is_some() { dirty_bytes } else { 0 };
+         self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps),
+-            source, Some(paths), Some(limit))
++            source, Some(paths), Some((dirty_bytes, None)))
+     }
+ 
+-    /// For a confirmed commit only, once per direction. C02's receiver
+-    /// and block regions stay with their owners; they cannot clip the
+-    /// caster columns. Never let a Whole veto become an empty local job.
++    /// A detached Impact07 cannot prove which commit produced its regions.
++    /// Retain the R14 signature, but never grant local writes from it.
+     pub fn begin_edit_batch(
+         &mut self,
+         key: Key,
+@@ -1881,20 +2010,33 @@
+         source: Option<AsStamp>,
+         paths: PathChoice,
+         dirty_bytes: usize,
+-        impact: &super::admit07::Impact07,
++        _impact: &super::admit07::Impact07,
+     ) -> Result<Plan, Error> {
+-        use super::admit07::Impact07;
++        self.begin_stable_batch(key, view, inventory, motion, deps, source, paths,
++            dirty_bytes, None)
++    }
++
++    /// One confirmed snapshot, once per direction. Advance all directions'
++    /// fences first. On retry keep the same frozen inputs and reset epoch
++    /// to zero. The earlier ticket must already be revoked.
++    pub fn begin_stable_batch(
++        &mut self,
++        key: Key,
++        view: View,
++        inventory: Inventory,
++        motion: &[Motion],
++        deps: Dependencies,
++        source: Option<AsStamp>,
++        paths: PathChoice,
++        dirty_bytes: usize,
++        batch: Option<StableBatch<'_>>,
++    ) -> Result<Plan, Error> {
+         self.invalidate_before(key.snapshot)?;
+-        let edited = !motion.is_empty() || self.published.as_ref().is_some_and(|s| {
+-            s.inventory.objects != inventory.objects
+-        });
+-        let force_full = match impact {
+-            Impact07::Whole(_) => true,
+-            Impact07::Regions(regions) => regions.is_empty() || !edited,
+-            Impact07::Nothing => edited,
+-        };
+-        let limit = if force_full { 0 } else { dirty_bytes };
+-        self.begin_paths_budgeted(key, view, inventory, motion, deps, source, paths, limit)
++        if !deps.valid(key, &view) || !paths.permits(key, deps) {
++            return Err(Error::Mismatch);
++        }
++        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps),
++            source, Some(paths), Some((dirty_bytes, batch)))
+     }
+ 
+     /// Same committed snapshot only. A pending replacement, even one for
+@@ -1921,8 +2063,10 @@
+         deps: Option<Dependencies>,
+         source: Option<AsStamp>,
+         paths: Option<PathChoice>,
+-        budget: Option<usize>,
++        edit: Option<(usize, Option<StableBatch<'_>>)>,
+     ) -> Result<Plan, Error> {
++        let mut budget = edit.as_ref().map(|(bytes, _)| *bytes);
++        let batch = edit.and_then(|(_, batch)| batch);
+         if source.is_some_and(|s| !s.matches(key)) {
+             return Err(Error::Mismatch);
+         }
+@@ -1952,20 +2096,30 @@
+         if !columns_match(view.s, columns.unwrap_or(0))
+             || Projection::of(&view)? != key.inputs.projection
+             || inventory.objects.iter().any(|o| !o.bounds.valid())
+-            || inventory.objects.windows(2).any(|w| w[0].id >= w[1].id)
+             || motion.iter().any(|p| !p.swept.valid())
+             || (budget.is_none() && motion.windows(2).any(|w| w[0].id >= w[1].id))
+         {
+             return Err(Error::InvalidInput);
+         }
++        let unordered = inventory.objects.windows(2).any(|w| w[0].id >= w[1].id);
++        if budget.is_some() && (!inventory.complete || unordered
++            || inventory.objects.iter().any(|o| o.id == 0))
++        {
++            // An unusable ID map cannot survive as a future fork base.
++            // Only the separately stamped final AS can rebuild this scene.
++            inventory = Inventory::default();
++        } else if unordered {
++            return Err(Error::InvalidInput);
++        }
+         check_references(&mut inventory, budget)?;
++        let domain = batch.as_ref().and_then(|b| b.domain(key, deps?, &inventory));
+         let [width, height] = view.grid.map(|n| n / PAGE_SIDE);
+         let count = width.checked_mul(height).ok_or(Error::InvalidInput)?;
+         // A v1 DIR is addressed in u32 words. Full builds allocate no IDs.
+         if count > (u32::MAX - layout::HEAD_WORDS as u32) / layout::COARSE_WORDS as u32 {
+             return Err(Error::InvalidInput);
+         }
+-        let reason = match self.published.as_deref() {
++        let mut reason = match self.published.as_deref() {
+             None => Some(Reason::Initial),
+             Some(s)
+                 if key.world < s.key.world
+@@ -1990,6 +2144,8 @@
+                 Some(Reason::InputsChanged)
+             }
+             Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
++            Some(s) if budget.is_some() && (domain.is_none() || domain != s.domain
++                || source.is_none()) => Some(Reason::MissingImpact),
+             _ if budget == Some(0) => Some(Reason::DirtyBudget),
+             _ if budget.is_some() && motion.windows(2).any(|w| w[0].id > w[1].id) =>
+                 Some(Reason::MissingSweep),
+@@ -1997,7 +2153,20 @@
+                 Some(Reason::InputsChanged),
+             _ => None,
+         };
++        let mut impact = None;
++        if let Some(left) = budget.as_mut() {
++            if reason.is_none() {
++                match (batch.as_ref(), self.published.as_deref()) {
++                    (Some(b), Some(base)) => match b.impact(base, &inventory, motion, left) {
++                        Ok(result) => impact = Some(result),
++                        Err(why) => reason = Some(why),
++                    },
++                    _ => reason = Some(Reason::MissingImpact),
++                }
++            }
++        }
+         let mut plan = Plan {
++            impact,
+             path_state: AtomicU8::new(UNREPORTED),
+             local: None,
+             ticket: Ticket {
+@@ -2006,6 +2175,7 @@
+             },
+             base: self.published.clone(),
+             next: Arc::new(Scene {
++                domain,
+                 view,
+                 key,
+                 inventory,
+@@ -2034,6 +2204,7 @@
+             // A global scope carries no partial evidence, including when
+             // the receiver pass ran out of budget after building the IDs.
+             plan.global_only = true;
++            plan.impact = None;
+             plan.ids = Arc::new(Vec::new());
+             plan.changes = Vec::new();
+             plan.world_sweep = None;
+@@ -2896,12 +3067,72 @@
+     direct_heap_bytes(page_cap, leases)?
+         .checked_add(payload::<SlotLedger>(1)?)?
+         .checked_add(payload::<SlotLease>(leases)?)
++}
++
++/// One physical pool, including the transient lease before publication.
++/// Budget the maximum number of retirees during this admission window.
++/// This bounds requests, not allocator overhead or storage owned by P2.
++pub fn direct_bound(page_cap: u32, ring_max: usize, retiring: usize) -> Option<u64> {
++    direct_bytes(page_cap, ring_max.checked_add(retiring)?.checked_add(1)?)
+ }
+ 
++pub fn direct_allocations(page_cap: u32, leases: usize) -> Option<u64> {
++    direct_heap_bytes(page_cap, leases)?;
++    if page_cap == 0 {
++        Some(1)
++    } else {
++        4u64.checked_add(u64::try_from(leases).ok()?)
++    }
++}
++
++/// Snapshot between mutations under the sole writer. Heap sizes use Vec
++/// capacity. Inline sizes only cover occupied records, not P2 container
++/// slack. Abandoned bytes are a subset of total_bytes, never a surcharge.
++#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DirectUsage {
++    pub pools: u64,
++    pub abandoned_pools: u64,
++    pub leases: u64,
++    pub page_cap: u64,
++    pub held_pages: u64,
++    pub staged_pages: u64,
++    pub reserved_pages: u64,
++    pub free_pages: u64,
++    pub ledger_heap: u64,
++    pub lease_heap: u64,
++    pub heap_bytes: u64,
++    pub total_bytes: u64,
++    pub abandoned_bytes: u64,
++}
++
++impl DirectUsage {
++    /// Combine disjoint pools only, including those awaiting destruction.
++    pub fn checked_add(self, other: Self) -> Option<Self> {
++        Some(Self {
++            pools: self.pools.checked_add(other.pools)?,
++            abandoned_pools: self.abandoned_pools.checked_add(other.abandoned_pools)?,
++            leases: self.leases.checked_add(other.leases)?,
++            page_cap: self.page_cap.checked_add(other.page_cap)?,
++            held_pages: self.held_pages.checked_add(other.held_pages)?,
++            staged_pages: self.staged_pages.checked_add(other.staged_pages)?,
++            reserved_pages: self.reserved_pages.checked_add(other.reserved_pages)?,
++            free_pages: self.free_pages.checked_add(other.free_pages)?,
++            ledger_heap: self.ledger_heap.checked_add(other.ledger_heap)?,
++            lease_heap: self.lease_heap.checked_add(other.lease_heap)?,
++            heap_bytes: self.heap_bytes.checked_add(other.heap_bytes)?,
++            total_bytes: self.total_bytes.checked_add(other.total_bytes)?,
++            abandoned_bytes: self.abandoned_bytes.checked_add(other.abandoned_bytes)?,
++        })
++    }
++}
++
+ #[derive(Debug)]
+ pub struct SlotLedger {
+     identity: Arc<PoolIdentity>,
+     leases: usize,
++    // Moved ring -> retiring leases retain their heap charge. Only a
++    // successful retirement frees a bitmap and removes its charge.
++    lease_heap: u64,
+     // Distinct physical pages, not the sum of references across leases.
+     held_pages: usize,
+     slots: Vec<Slot>,
+@@ -3038,8 +3269,48 @@
+ }
+ 
+ impl SlotLedger {
+-    pub fn heap_bytes(&self) -> Option<u64> {
++    /// R14 component only. Use this when summing individually visited leases.
++    pub fn ledger_heap_bytes(&self) -> Option<u64> {
+         ledger_storage(self.slots.capacity(), self.free.capacity(), self.staged.capacity())
++    }
++
++    /// R15 retained_bytes consumes this as the entire pool's heap charge.
++    /// Includes every ring and retiring bitmap. Do not add them again.
++    pub fn heap_bytes(&self) -> Option<u64> {
++        Some(self.usage()?.heap_bytes)
++    }
++
++    pub fn usage(&self) -> Option<DirectUsage> {
++        let closed = self.abandoned();
++        let available = self.free.len().checked_sub(self.remaining)?;
++        let accounted = self.held_pages.checked_add(self.staged.len())?
++            .checked_add(self.free.len())?;
++        // A closed pool never requeues a page when its final reader leaves.
++        let min_maps = payload::<u64>(self.slots.len().div_ceil(64).checked_mul(self.leases)?)?;
++        if accounted > self.slots.len() || (!closed && accounted != self.slots.len())
++            || self.lease_heap < min_maps || (self.leases == 0 && self.lease_heap != 0)
++        {
++            return None;
++        }
++        let ledger_heap = self.ledger_heap_bytes()?;
++        let heap_bytes = ledger_heap.checked_add(self.lease_heap)?;
++        let total_bytes = heap_bytes.checked_add(payload::<SlotLedger>(1)?)?
++            .checked_add(payload::<SlotLease>(self.leases)?)?;
++        Some(DirectUsage {
++            pools: 1,
++            abandoned_pools: u64::from(closed),
++            leases: u64::try_from(self.leases).ok()?,
++            page_cap: u64::from(self.page_cap()),
++            held_pages: u64::try_from(self.held_pages).ok()?,
++            staged_pages: u64::try_from(self.staged.len()).ok()?,
++            reserved_pages: u64::try_from(self.remaining).ok()?,
++            free_pages: if closed { 0 } else { u64::try_from(available).ok()? },
++            ledger_heap,
++            lease_heap: self.lease_heap,
++            heap_bytes,
++            total_bytes,
++            abandoned_bytes: if closed { total_bytes } else { 0 },
++        })
+     }
+ 
+     pub fn new(cap: u32) -> Result<Self, Error> {
+@@ -3056,6 +3327,7 @@
+         Ok(Self {
+             identity: Arc::new(PoolIdentity::default()),
+             leases: 0,
++            lease_heap: 0,
+             held_pages: 0,
+             slots,
+             free,
+@@ -3136,7 +3408,8 @@
+     /// Includes leases for a header with no fine pages. An uncleared
+     /// private page can die with its allocation, never on a free list.
+     pub fn drained(&self) -> bool {
+-        self.abandoned() && self.outstanding_leases() == 0 && self.held_pages == 0
++        self.abandoned() && self.outstanding_leases() == 0 && self.lease_heap == 0
++            && self.held_pages == 0
+             && self.job.is_none() && self.resident.is_none() && self.fork_epoch.is_none()
+             && self.cleanup.is_none() && self.remaining == 0 && self.cluster.is_none()
+     }
+@@ -3808,6 +4081,11 @@
+                     result = Err(error);
+                     return false;
+                 }
++            };
++            let Some(next_heap) = lease.heap_bytes().and_then(|n| self.lease_heap.checked_add(n))
++            else {
++                result = Err(Error::Exhausted);
++                return false;
+             };
+             for i in held_indices(&lease.held) {
+                 let slot = &mut self.slots[i];
+@@ -3828,6 +4106,7 @@
+             self.job = None;
+             self.fork_epoch = None;
+             self.leases += 1;
++            self.lease_heap = next_heap;
+             self.resident = Some((lease.key, lease.ticket.clone()));
+             result = Ok(lease);
+             true
+@@ -3892,6 +4171,11 @@
+         {
+             return Err(Error::Mismatch);
+         }
++        let next_heap = lease.heap_bytes().and_then(|n| self.lease_heap.checked_sub(n))
++            .ok_or(Error::Mismatch)?;
++        if self.leases == 1 && next_heap != 0 {
++            return Err(Error::Mismatch);
++        }
+         let reuse = !self.abandoned();
+         if reuse && final_refs != 0 {
+             self.search.fill(0);
+@@ -3908,6 +4192,8 @@
+         }
+         self.held_pages -= final_refs;
+         self.leases -= 1;
++        lease.held = Vec::new();
++        self.lease_heap = next_heap;
+         lease.retired = true;
+         self.identity.retired_through.store(completed, Ordering::Release);
+         Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R14 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R15 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "f44863ee0c2fefa872bf3246a58b4f7411a4b5e587adba38eacd7eaa8f22f698"
++PAYLOAD = "7c1bcc83e2f4836051cf73a42b2c2ec01b4fda41f5617477b02c5a76cb20fd86"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R14 snapshot")
++        raise ValueError("S6 must be loaded from the selected R15 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R14.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R14 payload drift")
++    if not module.startswith(b"//! 07/S6 R15.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R15 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

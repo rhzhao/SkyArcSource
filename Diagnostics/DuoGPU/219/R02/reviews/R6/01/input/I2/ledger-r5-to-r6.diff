@@ -1,0 +1,159 @@
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -112,7 +112,7 @@
+     return len(rows)
+ 
+ 
+-def barrier(lines, mode, run, now, expires=None, exited=False):
++def _v_prefix(lines, mode, run, now, expires=None, exited=False):
+     """Pure transition on complete log lines. Caller owns the clock and process."""
+     import math
+     import re
+@@ -121,10 +121,10 @@
+         raise TimeoutError("V219 terminal marker missing or late")
+     if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
+         raise ValueError("invalid fixed V219 request")
+-    if any(s.startswith(("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
++    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
+                          "Metal render target allocation failed","V3 INVALID","V1 invalid",
+                          "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
+-                         "Duo capture allocation failed")) for s in lines):
++                         "Duo capture allocation failed")):
+         raise RuntimeError("V219 error precedes collection")
+     starts = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo start")]
+     done = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo done")]
+@@ -149,11 +149,17 @@
+         if len(obj)!=len(items):
+             raise ValueError('Duplicate ledger key')
+         return obj
+-    return json.loads(raw,object_pairs_hook=fields)
++    def invalid(_):
++        raise ValueError('Nonfinite receipt')
++    return json.loads(raw,object_pairs_hook=fields,parse_constant=invalid)
+ 
+ 
+ def ledger_receipt(raw,opts,run,now,expires=None,exited=False):
+     import re
++    if (not isinstance(raw,bytes) or len(raw)>4194304 or type(exited) is not bool
++            or not isinstance(run,str) or getattr(opts,'recover_run',None)
++            or b'\x00' in raw or b'\r' in raw.removesuffix(b'\r').replace(b'\r\n',b'')):
++        raise ValueError('Bad log, state or recovered run')
+     proof=getattr(opts,'v3_proof',False)
+     ledger_variant(opts)
+     if opts.arm not in ('VS','VO') or proof and (opts.arm!='VO' or opts.mode!='nora-stages'):
+@@ -168,7 +174,7 @@
+     partial_done=parts[-1].startswith(b'Duo done') and not any(s.startswith('Duo done') for s in lines)
+     if partial_done and expires is not None and not 0 < expires-now <= 5:
+         raise TimeoutError('Incomplete Duo done record')
+-    ready,deadline=barrier(lines,opts.mode,run,now,None if partial_done else expires,exited)
++    ready,deadline=_v_prefix(lines,opts.mode,run,now,None if partial_done else expires,exited)
+     expires=(now+5 if expires is None else expires) if partial_done else deadline
+     closed=[(i,s) for i,s in enumerate(lines) if s.startswith('Duo219 closed')]
+     if not closed:
+@@ -181,21 +187,26 @@
+     if not line.startswith('Duo219 closed ') or '\r' in line or parts[-1]:
+         raise RuntimeError('Broken or conflicting public close')
+     state=ledger_json(line[len('Duo219 closed '):])
+-    if type(state) is not dict or set(state)!=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split()):
++    keys=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split())
++    if (type(state) is not dict or set(state) not in (keys,keys|{'unexpected'})
++            or state.get('unexpected',[])!=[]):
+         raise ValueError('Wrong public close fields')
++    revision=getattr(opts,'v3_c03_revision',None)
++    if revision is not None and (type(revision) is not int or revision!=(6 if 'unexpected' in state else 5)):
++        raise ValueError('Wrong terminal revision')
+     expected=['V1','V3'] if proof else ['V1']
+     if not (type(state['schema']) is int and state['schema']==2 and state['valid'] is True
+             and state['lock']=='ok' and state['late']==state['missing']==state['duplicate']==[]
+-            and type(state['expected']) is list and sorted(state['expected'])==expected
++            and state['expected']==expected
+             and type(state['parts']) is list and all(type(p) is dict and set(p)=={'name','ok','artifacts'} and type(p.get('artifacts')) is list for p in state['parts'])
+             and state['requested']==state['actual']==opts.arm
+             and re.fullmatch('[a-f0-9]{16}',state['seal'])
+             and type(state['registered']) is int and state['registered']==len(state['parts'])
+             and all(p['ok'] is True for p in state['parts'])
+-            and sorted(p['name'] for p in state['parts'])==expected):
++            and [p['name'] for p in state['parts']]==expected):
+         raise RuntimeError('Invalid registration, verdict or arm')
+     ledger_artifacts(state,opts)
+-    return state['seal'],expires
++    return state['seal'],now+5 if expires is None else expires
+ 
+ 
+ def ledger_state(raw):
+@@ -203,6 +214,8 @@
+ 
+ 
+ def ledger_variant(opts):
++    if any(type(getattr(opts,k,False)) is not bool for k in ('v3_proof','v3_hiz','v3_merge')):
++        raise ValueError('Invalid probe flag type')
+     hiz=getattr(opts,'v3_hiz',False)
+     merge=getattr(opts,'v3_merge',False)
+     if (hiz and merge) or ((hiz or merge) and not getattr(opts,'v3_proof',False)):
+@@ -280,9 +293,10 @@
+         return p.read_bytes()
+     meta=ledger_json(plain('nora219.json'))
+     lab=meta['lab']
++    check(type(lab.get('seal_version')) is int and lab['seal_version']==2)
+     check(lab['build_scope'] in ('strict','legacy') and re.fullmatch('[0-9a-f]{64}',lab['build_manifest']))
+-    check(meta['run']==run and meta['mode']==opts.mode and meta['rows']==690 and
+-          meta['interrupted'] is False and not meta['recovery'] and
++    check(meta['run']==run and meta['mode']==opts.mode and type(meta['rows']) is int and meta['rows']==690 and
++          meta['interrupted'] is False and meta['recovery'] is False and
+           lab['requested']==lab['actual']==opts.arm and lab['partial']=='' and lab['seal']==seal)
+     tables=[]
+     for name in ('flight.csv','nora.csv','route218.csv'):
+@@ -304,6 +318,10 @@
+     for i,line in enumerate(v1[1:-1],1):
+         cells=line.split(',')
+         check(len(cells)==15 and cells[:2]==[str(i),opts.arm] and cells[-1]=='1')
++        # write_row emits eight unsigned counts, then four padded hex IDs.
++        for count,width in zip(cells[2:10],(64,64,64,64,32,32,64,64)):
++            check(re.fullmatch(r'0|[1-9][0-9]{0,19}',count) and int(count)<1<<width)
++        check(all(re.fullmatch('[0-9a-f]{16}',key) for key in cells[10:14]))
+     if getattr(opts,'v3_proof',False):
+         check(plain('v3.seal')==f'{variant},690,{run}\n'.encode())
+         for p in data.glob('v3.*.csv'):
+@@ -319,6 +337,9 @@
+             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
+             '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
+     ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
++    ledger_variant(opts)
++    if getattr(opts,'v3_proof',False) and (opts.mode!='nora-stages' or not ledger or opts.arm!='VO'):
++        raise ValueError('Proof requires fixed VO stages')
+     if hasattr(opts,'arm'):
+         args += ['--experiment219', opts.arm]
+     if getattr(opts,'motion219',None):
+@@ -340,6 +361,7 @@
+         try:
+             deadline = time.monotonic() + 700
+             expires = None
++            previous = b''
+             last = ''
+             while time.monotonic() < deadline:
+                 if ledger:
+@@ -347,6 +369,9 @@
+                     if status not in (None,0):
+                         raise RuntimeError('Console exited with error')
+                     snapshot=log.read_bytes()
++                    if not snapshot.startswith(previous):
++                        raise RuntimeError('Truncated or replaced console')
++                    previous=snapshot
+                     seal,expires=ledger_receipt(snapshot,opts,run,time.monotonic(),expires,status==0)
+                     if seal is not None:
+                         break
+@@ -387,12 +412,12 @@
+             console_status=proc.poll()
+             if console_status is None:
+                 proc.terminate()   # Detach the Mac logging process only.
+-                proc.wait(timeout=15)
++                console_status=proc.wait(timeout=15)
+     if ledger:
+         # The logger has now closed its file descriptor. Do not overlook a
+         # duplicate or stale terminal message emitted during file inspection.
+         final=log.read_bytes()
+-        if (console_status not in (None,0) or not final.startswith(tail)
++        if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)
+                 or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
+             raise RuntimeError('Invalid final console state')
+ 

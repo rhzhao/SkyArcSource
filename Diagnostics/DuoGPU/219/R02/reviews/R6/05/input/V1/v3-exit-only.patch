@@ -1,0 +1,17 @@
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -430,12 +430,12 @@
+             console_status=proc.poll()
+             if console_status is None:
+                 proc.terminate()   # Detach the Mac logging process only.
+-                proc.wait(timeout=15)
++                console_status=proc.wait(timeout=15)
+     if ledger:
+         # The logger has now closed its file descriptor. Do not overlook a
+         # duplicate or stale terminal message emitted during file inspection.
+         final=log.read_bytes()
+-        if (console_status not in (None,0) or not final.startswith(tail)
++        if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)
+                 or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
+             raise RuntimeError('Invalid final console state')
+ 

@@ -1,0 +1,461 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,4 @@
+-//! R02 / 07 / R8 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R9 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+@@ -373,6 +373,7 @@
+ // Only the CPU mirror of an unpublished directory is accepted.
+ // Its checksum and pages_used are finalised by P2 after all strips. The
+ // optional columns follow, and never change, the original four-word entry.
++#[derive(Clone, Copy)]
+ struct Format {
+     lower: bool,
+     day: bool,
+@@ -485,6 +486,19 @@
+         bits
+     }
+ 
++    // Local writes require P1's canonical invalidation, including raw
++    // tails. vacant() separately rejects a stale high byte in the page.
++    fn withdrawn(&self, dir: &DirBuf, ci: usize) -> bool {
++        if dir.get(ci) != Coarse::UNKNOWN || (self.near != 0 && dir.words[self.near + ci] != 0) {
++            return false;
++        }
++        if self.aux != 0 {
++            let offset = self.aux + AUX_WORDS * ci;
++            return dir.words[offset..offset + AUX_WORDS].iter().all(|&v| v == 0);
++        }
++        true
++    }
++
+     fn clear_columns(&self, dir: &mut DirBuf, ci: usize) {
+         if self.near != 0 {
+             dir.words[self.near + ci] = 0;
+@@ -588,14 +602,14 @@
+         }
+     }
+ 
+-    fn rebuild(self, dir: &mut DirBuf, p: Rect, format: &Format) {
++    fn rebuild(self, dir: &mut DirBuf, p: Rect, format: &Format, exact: bool) {
+         for y in p.y0 / 4..p.y1.div_ceil(4) {
+             for x in p.x0 / 4..p.x1.div_ceil(4) {
+                 // Reduce from the updated private DIR, never by merging
+                 // previous extrema. A deletion can lower the maximum or
+                 // remove the only cover. A later strip may touch us again.
+                 let words = self
+-                    .reduce(dir, 4 * x, 4 * y, format)
++                    .reduce(dir, 4 * x, 4 * y, format, exact)
+                     .unwrap_or([0; SUPER_WORDS]);
+                 let i = self.offset(x, y);
+                 dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
+@@ -607,7 +621,7 @@
+     // only. No POOL scan, no use of near/AUX and no dependence on strip order.
+     // The caller clears the whole record when any member is malformed.
+     fn reduce(
+-        self, dir: &DirBuf, x0: u32, y0: u32, format: &Format,
++        self, dir: &DirBuf, x0: u32, y0: u32, format: &Format, exact: bool,
+     ) -> Option<[u32; SUPER_WORDS]> {
+         let mut states = 0u32;
+         let mut partial = false;
+@@ -625,6 +639,9 @@
+                 let sub = (y - y0) * 4 + (x - x0);
+                 states |= (e.seal & 3) << (2 * sub);
+                 match e.state() {
++                    // A later local run may still own this member. Keep
++                    // the whole record silent until its last edit lands.
++                    State::Unknown if exact => return None,
+                     State::Unknown if e.page == 0 => continue,
+                     State::Empty if e.page == 0 && [e.hi, e.lo] == EMPTY => continue,
+                     State::Upper if e.page != 0 && e.partial() => {
+@@ -859,7 +876,8 @@
+ // a page reference until the backend has completed that entire page.
+ type Placement = Result<Option<(u32, u32)>, Fault>;
+ 
+-// One transient bit per logical slot, only in strips acquiring pages.
++// One transient bit per logical slot, only when acquiring pages. Local
++// strips share it for the lifetime of the single writer's private fork.
+ // This checks DIR uniqueness, not ownership across tickets. It contains
+ // neither a slot list for retirement nor any POOL data. S6 owns Direct.
+ #[derive(Default)]
+@@ -1054,6 +1072,7 @@
+     plan: &'job super::dirty::Plan,
+     ledger: &'job mut super::dirty::SlotLedger,
+     clusters: bool,
++    exact: bool,
+     pool_words: usize,
+     destination: &'job mut dyn FnMut(u32) -> Option<&'page mut [u32]>,
+ }
+@@ -1074,18 +1093,21 @@
+         let runs = match self.plan.paths() {
+             Some(paths) => {
+                 let bits = paths.selected;
+-                // P2 may dispatch a local edit via the runs adapter
+-                // when both options are on. It always uses commit::<1>.
++                // Runs and clusters describe the selected full layout.
++                // The local writer always commits a single slot at a time.
+                 let cluster = bits & (1 << 11) != 0;
+                 if bits & 1 == 0 || (bits & 2 != 0) != format.rows
+                     || ((self.plan.all() || self.clusters) && cluster != self.clusters)
+-                    || (!self.clusters && bits & 4 == 0)
++                    || (!self.exact && !self.clusters && bits & 4 == 0)
+                 {
+                     return Err(Fault::Snapshot);
+                 }
+                 bits & 4 != 0
+             }
+             None if self.clusters => return Err(Fault::Snapshot),
++            // Legacy plans can pin horizontal runs without a PathChoice.
++            // Exact submits only single slots under either selection.
++            None if self.exact => self.plan.matches_backend(format.columns(), true, true),
+             None => true, // R7 runs ticket
+         };
+         if self.ledger.page_cap() != format.cap
+@@ -1136,7 +1158,7 @@
+     dir: &mut DirBuf, ledger: &mut super::dirty::SlotLedger, sink: &mut dyn layout::PageSink,
+     policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+-    let ticket = plan_ticket(plan, dir)?;
++    let ticket = plan_ticket(plan, dir, rect)?;
+     let cap = ledger.page_cap();
+     let words = (cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Pool)?;
+     let physical = sink.sink_words();
+@@ -1153,11 +1175,14 @@
+     result
+ }
+ 
+-fn plan_ticket(plan: &super::dirty::Plan, dir: &DirBuf) -> Result<Ticket, Fault> {
++fn plan_ticket(plan: &super::dirty::Plan, dir: &DirBuf, rect: Rect) -> Result<Ticket, Fault> {
+     use super::layout::{H_DX, H_DY, H_SUN, H_U, H_V};
+ 
+     let ticket = plan.layout_ticket();
+-    if !plan.ticket().live() || dir.words.len() < HEAD_WORDS
++    // Even a page-less result changes the coarse certificate. Check the
++    // whole local run before handing any page to the physical allocator.
++    if !plan.ticket().live() || (!plan.all() && !plan.allows_strip(rect))
++        || dir.words.len() < HEAD_WORDS
+         || ticket != dir.ticket() || layout::abi_agree(&[plan.abi(), dir.abi()]).is_none()
+     {
+         return Err(Fault::Snapshot);
+@@ -1176,8 +1201,121 @@
+         return Err(Fault::Snapshot);
+     }
+     Ok(ticket)
++}
++
++/// One local job, one writer. No reference to the worker planes or the
++/// pool survives a call. The addresses below identify stable host storage
++/// during this job only. They are never dereferenced or used as a grant.
++#[derive(Default)]
++pub struct Exact {
++    binding: Option<(ExactBinding, Format)>,
++    claims: Claims,
++    staged: usize,
++    dropped: u32,
++    failed: bool,
+ }
+ 
++#[derive(PartialEq, Eq)]
++struct ExactBinding {
++    ticket: Ticket,
++    header: [u32; HEAD_WORDS],
++    directory: usize,
++    words: usize,
++    mirror: Option<usize>,
++    gain: u32,
++}
++
++#[derive(Clone, Copy)]
++enum LocalSource<'a> {
++    Whole(Ticket, usize),
++    Direct(&'a super::dirty::Plan),
++}
++
++impl Exact {
++    fn submit(
++        &mut self, source: LocalSource<'_>, rect: Rect, hi: &[f32], lo: &[f32],
++        floor: Option<&[f32]>, dir: &mut DirBuf, sink: impl Admission,
++        policy: &Policy, dirty: &mut Dirty,
++    ) -> Result<(), Fault> {
++        // A failed page can already own a staging lease. Never retry it
++        // or continue with a different strip of the damaged candidate.
++        if self.failed {
++            return Err(Fault::Snapshot);
++        }
++        self.failed = true;
++        let (ticket, mirror) = match source {
++            LocalSource::Whole(ticket, ptr) => (ticket, Some(ptr)),
++            LocalSource::Direct(plan) => {
++                if plan.all() {
++                    return Err(Fault::Snapshot);
++                }
++                (plan_ticket(plan, dir, rect)?, None)
++            }
++        };
++        if self.staged != dirty.pages.len() || self.dropped != dirty.dropped {
++            return Err(Fault::Snapshot);
++        }
++        // Format::read depends only on the header and the backing length.
++        // Pin both, including projection bits and column offsets, so the
++        // short runs need not reconstruct the same View for every page.
++        let key = ExactBinding {
++            ticket,
++            header: dir.words.get(..HEAD_WORDS).ok_or(Fault::Size)?
++                .try_into().map_err(|_| Fault::Size)?,
++            directory: dir.words.as_ptr() as usize,
++            words: dir.words.len(),
++            mirror,
++            gain: policy.min_gain.to_bits(),
++        };
++        let format = match &self.binding {
++            Some((previous, format)) if previous == &key => *format,
++            Some(_) => return Err(Fault::Snapshot),
++            None => {
++                let format = candidate(ticket, dir)?;
++                self.binding = Some((key, format));
++                format
++            }
++        };
++        // Deliberately single-slot for every local layout. No 2x2
++        // rounding, group reservation, or replacement of clean neighbours.
++        commit_prepared::<1>(
++            format, rect, hi, lo, floor, dir, sink, policy, dirty, Some(&mut self.claims),
++        )?;
++        if let LocalSource::Direct(plan) = source {
++            if !plan.ticket().live() {
++                return Err(Fault::Snapshot);
++            }
++        }
++        self.staged = dirty.pages.len();
++        self.dropped = dirty.dropped;
++        self.failed = false;
++        Ok(())
++    }
++}
++
++/// P2 passes exactly one S6 prepare_local run after withdrawing the
++/// entire closure on a private fork. A Ticket alone carries no ID set.
++pub fn index_strip_exact(
++    exact: &mut Exact, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    let source = LocalSource::Whole(ticket, pool.words.as_ptr() as usize);
++    exact.submit(source, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty)
++}
++
++/// Direct keeps all leases in the S6 ledger, including on failure.
++pub fn index_strip_direct_exact<'a>(
++    exact: &mut Exact, plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
++    all_min: Option<&[f32]>, dir: &mut DirBuf, pool_words: usize, policy: &Policy,
++    dirty: &mut Dirty, ledger: &mut super::dirty::SlotLedger,
++    mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
++) -> Result<(), Fault> {
++    let sink = LedgerRuns {
++        plan, ledger, pool_words, clusters: false, exact: true, destination: &mut destination,
++    };
++    exact.submit(LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)
++}
++
+ /// S6 owns all reservations. P2 must check the physical backing and
+ /// supply only the named private slot, never a mutable whole-pool slice.
+ pub fn index_strip_direct_runs<'a>(
+@@ -1186,8 +1324,10 @@
+     ledger: &mut super::dirty::SlotLedger,
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+-    let ticket = plan_ticket(plan, dir)?;
+-    let sink = LedgerRuns { plan, ledger, pool_words, clusters: false, destination: &mut destination };
++    let ticket = plan_ticket(plan, dir, rect)?;
++    let sink = LedgerRuns {
++        plan, ledger, pool_words, clusters: false, exact: false, destination: &mut destination,
++    };
+     let result = if plan.all() {
+         commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+     } else {
+@@ -1208,8 +1348,13 @@
+     ledger: &mut super::dirty::SlotLedger,
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+-    let ticket = plan_ticket(plan, dir)?;
+-    let sink = LedgerRuns { plan, ledger, pool_words, clusters: true, destination: &mut destination };
++    let ticket = plan_ticket(plan, dir, rect)?;
++    if plan.all() && !plan.allows_cluster() {
++        return Err(Fault::Snapshot);
++    }
++    let sink = LedgerRuns {
++        plan, ledger, pool_words, clusters: true, exact: false, destination: &mut destination,
++    };
+     let result = if plan.all() {
+         commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+     } else {
+@@ -1234,7 +1379,7 @@
+     commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+ }
+ 
+-/// Whole, full rebuild only. Local edits use the R5 single-page entries.
++/// Whole, full rebuild only. Local edits use index_strip_exact.
+ pub fn index_strip_runs(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+     dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+@@ -1445,21 +1590,48 @@
+ 
+ fn commit<const N: usize>(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+-    dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
++    dir: &mut DirBuf, sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
++    commit_prepared::<N>(format, rect, hi, lo, floor, dir, sink, policy, dirty, None)
++}
++
++fn commit_prepared<const N: usize>(
++    format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
++    dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
++    shared: Option<&mut Claims>,
++) -> Result<(), Fault> {
+     shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
+     if !fin(policy.min_gain) || policy.min_gain < 0.0 {
+         return Err(Fault::NonFinite);
+     }
+     let p = rect.pages();
+     let cw = dir.coarse_grid()[0];
++    let exact = shared.is_some();
++    if exact {
++        // shape() has checked alignment and bounds. Use P1's exact
++        // half-open row convention, including the last odd coarse row.
++        let run = layout::PageRun { cy: p.y0, x0: p.x0, x1: p.x1 };
++        if N != 1 || run.fine() != rect || sink.cluster_budget().is_some() {
++            return Err(Fault::Grid);
++        }
++        // S6 withdraws the entire closure first. A record shared with
++        // another short run remains zero while any member is UNKNOWN.
++        if let Some(grid) = format.summary {
++            let start = grid.offset(p.x0 / 4, p.y0 / 4);
++            let end = grid.offset(p.x1.div_ceil(4), p.y0 / 4);
++            if dir.words[start..end].iter().any(|&v| v != 0) {
++                return Err(Fault::Snapshot);
++            }
++        }
++    }
+     // Reject duplicate/overlapping commits BEFORE touching a prior winner.
+     // Invalidation detaches old pages while the mirror retirement set
+     // or direct lease still protects them. Never count them as new slots.
+     for y in p.y0..p.y1 {
+         for x in p.x0..p.x1 {
+-            if !vacant(dir, (y * cw + x) as usize) {
++            let ci = (y * cw + x) as usize;
++            if !vacant(dir, ci) || (exact && !format.withdrawn(dir, ci)) {
+                 return Err(Fault::Snapshot);
+             }
+         }
+@@ -1468,14 +1640,17 @@
+     // A strip can cut a 4x4 group on any edge. Withdraw its whole old
+     // summary before changing even the first member. Failed writes leave
+     // the group cleared, including old extrema from unaffected neighbours.
+-    if let Some(grid) = format.summary {
+-        grid.clear(dir, p);
++    if !exact {
++        if let Some(grid) = format.summary {
++            grid.clear(dir, p);
++        }
+     }
++    let mut local = Claims::default();
++    let claims = shared.unwrap_or(&mut local);
+     let mut write = || -> Result<(), Fault> {
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
+         let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+-        let mut claims = Claims::default();
+         let read = |x: u32, y: u32| -> Result<Pending, Fault> {
+             let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
+             let base = (y * PAGE_SIDE - rect.y0) as usize * rect.w()
+@@ -1488,7 +1663,7 @@
+         };
+         if let Some(free) = sink.cluster_budget() {
+             return write_clusters(
+-                p, free, &read, policy, &mut pending, &format, dir, dirty, &mut sink, &mut claims,
++                p, free, &read, policy, &mut pending, &format, dir, dirty, &mut sink, claims,
+             );
+         }
+         for y in p.y0..p.y1 {
+@@ -1500,21 +1675,21 @@
+                     pending[count] = Some(Pending { ci, page, near });
+                     count += 1;
+                     if count == N {
+-                        flush(&mut pending, &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
++                        flush(&mut pending, &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+                         count = 0;
+                     }
+                 } else {
+                     // A known empty, a uniform bound or an explicit SOLO
+                     // mask breaks adjacency. It consumes no physical slot.
+                     if count != 0 {
+-                        flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
++                        flush(&mut pending[..count], &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+                         count = 0;
+                     }
+                     format.store(dir, ci as usize, &page, page.coarse, near, demand == Demand::Solo)?;
+                 }
+             }
+             if count != 0 {
+-                flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
++                flush(&mut pending[..count], &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+             }
+         }
+         Ok(())
+@@ -1533,7 +1708,7 @@
+         return Err(fault);
+     }
+     if let Some(grid) = format.summary {
+-        grid.rebuild(dir, p, &format);
++        grid.rebuild(dir, p, &format, exact);
+     }
+     dirty.coarse = Some(dirty.coarse.map_or(p, |old| old.union(p)));
+     Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R8 S3. M2 pins both regular files before loading this assembly step."""
++"""R9 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,12 +16,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R8 S3.') or not data.startswith(b"//! R02 / 07 / R8 / S3."):
+-        raise ValueError("S3 requires adjacent R8 sources")
++    if not step.startswith(b'"""R9 S3.') or not data.startswith(b"//! R02 / 07 / R9 / S3."):
++        raise ValueError("S3 requires adjacent R9 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 
+-def apply(root: Path, *, score_cap=False):
++def apply(root: Path, *, work=None, score_cap=False):
+     if type(score_cap) is not bool:
+         raise ValueError("S3 score_cap must be boolean")
+     data, pinned = _sources()
+@@ -30,13 +30,18 @@
+         raise ValueError("S3 admission switch drift")
+     if score_cap:
+         data = data.replace(switch, b"pub const SCORE_CAP: bool = true;")
+-    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++    if work is None:
++        work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++    work = Path(work).absolute()
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+     if (work not in root.parents or ".." in root.parts or work.resolve(strict=True) != work
++            or not work.is_dir() or work.name != "work"
++            or root.relative_to(work).parts[0].casefold() == "app"
++            or any(part.casefold() == "packages" for part in root.parts)
+             or root.resolve(strict=True) != root or apple.resolve(strict=True) != apple
+             or not apple.is_dir()):
+-        raise ValueError("S3 requires a real 218 clone inside R02/work")
++        raise ValueError("S3 requires a private 218 clone beneath the selected work directory")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

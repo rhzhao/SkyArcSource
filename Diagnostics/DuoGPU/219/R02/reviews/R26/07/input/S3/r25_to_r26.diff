@@ -1,0 +1,399 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R25 seals private exports structurally, then validates the actual map and DIR together.
++//! R26 shares P1 proof gates and withdraws failed private strip transactions.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -11,7 +11,7 @@
+     HEAD_WORDS, H_SUPER_BASE, PAGE_CELLS, PAGE_SIDE, PAGE_WORDS, P_CELLS, P_CODE,
+     P_OWNER, P_VALID, SUPER_WORDS, UNKNOWN, V,
+ };
+-use super::light07::{day_of, fin, view_ok, zero_pair, zok, PAD};
++use super::light07::{day_of, fin, view_ok, zero_pair, PAD};
+ use super::lower::{self, Lower};
+ use super::upper::{self, ProjectedFace, Upper, MAX_VISITS};
+ 
+@@ -261,7 +261,8 @@
+ pub fn coarse_route(entry: Coarse, z: f32, lower: bool) -> super::light07::Cert {
+     use super::light07::{classify_coarse, Cert};
+     if entry.page > layout::PAGE_MASK || (entry.page == 0) != (entry.code() == 0)
+-        || z.is_subnormal() || entry.hi.is_subnormal() || entry.lo.is_subnormal() {
++        || !layout::depth_read(z) || layout::subnormal(entry.hi.to_bits())
++        || layout::subnormal(entry.lo.to_bits()) {
+         return Cert::Ambig;
+     }
+     match entry.state() {
+@@ -695,7 +696,9 @@
+             // The entire padded outer AABB participates, even for unstable
+             // faces and faces rejected by a later cell/edge intersection.
+             let z = face.all_min();
+-            if !zok(z) {
++            // This is a reduction input, not a near certificate. Preserve
++            // the true minimum even when it would suppress the final proof.
++            if !layout::depth(z) {
+                 return Err(Fault::NonFinite);
+             }
+             let p = span.pages();
+@@ -718,14 +721,14 @@
+                 let b = [f64::from(x + 1) + rx, high_y];
+                 let ceiling = upper.upper(a, b);
+                 if let Some(z) = ceiling {
+-                    if !zok(z) {
++                    if !layout::depth_read(z) {
+                         return Err(Fault::NonFinite);
+                     }
+                     hi[k] = hi[k].max(z);
+                 }
+                 if row.is_some_and(|r| x >= r.x0 && x < r.x1) {
+                     if let Some(z) = lower.lower(a, b) {
+-                        if !(zok(z) && ceiling.is_some_and(|h| z <= h)) {
++                        if !(layout::depth_read(z) && ceiling.is_some_and(|h| z <= h)) {
+                             return Err(Fault::NonFinite);
+                         }
+                         lo[k] = lo[k].max(z);
+@@ -780,7 +783,7 @@
+                 // S4 refuses subnormal depths even if P1 accepted the
+                 // magnitude. Never hide one behind a different extremum.
+                 if !layout::cell_good(h, witness, true) || (empty && !no_cover)
+-                    || h.is_subnormal() || witness.is_subnormal() {
++                    || layout::subnormal(h.to_bits()) || layout::subnormal(witness.to_bits()) {
+                     return Err(Fault::NonFinite);
+                 }
+                 // Validate the source pair before suppressing a lower bound.
+@@ -861,7 +864,9 @@
+     // A single predicate for the reference order, the short-budget
+     // count, and the actual writes. A SOLO decision precedes admission.
+     fn demand(&self, format: &Format, policy: &Policy) -> Demand {
+-        if format.solo && self.aux_solo_ok(format.mode) {
++        if format.solo && self.aux_solo_ok(format.mode)
++            && self.aux_record(format, self.coarse, true).is_some()
++        {
+             Demand::Solo
+         } else if self.refine(policy.min_gain) {
+             Demand::Fine
+@@ -885,6 +890,22 @@
+         }
+     }
+ 
++    // The exact words used for a page-less admission and for the eventual
++    // write must meet the same P1 gate. EMPTY[1] is the day no-cover
++    // sentinel, not a projected depth. Never round a tiny bound to zero.
++    fn aux_record(&self, format: &Format, e: Coarse, solo: bool) -> Option<[u32; AUX_WORDS]> {
++        let (a, b, mask) = match format.mode {
++            AUX_EMPTY => (self.min_occupied_hi,
++                if self.covered == 0 { EMPTY[1] } else { self.max_lo }, self.empty),
++            AUX_COVER if self.covered != 0 =>
++                (self.min_covered_lo, self.max_covered_hi, self.covered),
++            _ => return None,
++        };
++        let record = [a.to_bits(), b.to_bits(), mask as u32, (mask >> 32) as u32];
++        layout::aux_usable(format.mode, format.lower, format.solo && solo, e, record)
++            .then_some(record)
++    }
++
+     // Ranking affects admission only. Positive f64 bit order gives an
+     // exact total priority for these finite, non-negative stored results.
+     // For equal priorities the lower global directory index wins.
+@@ -1063,45 +1084,27 @@
+             // degenerate faces. A complete coarse-only entry can carry it.
+             // Pool exhaustion passes None; no missing page is a witness.
+             if let Some(z) = floor.filter(|&z| {
+-                page.empty != u64::MAX && zok(z) && !z.is_subnormal() && zok(page.min_occupied_hi)
++                page.empty != u64::MAX && layout::near_usable(e, z)
++                    && layout::depth_read(page.min_occupied_hi)
+                     && z <= page.min_occupied_hi
+                     && (page.covered == 0
+-                        || (zok(page.min_covered_lo) && z <= page.min_covered_lo))
++                        || (layout::depth_read(page.min_covered_lo) && z <= page.min_covered_lo))
+             }) {
+                 dir.words[self.near + ci] = layout::near_encode(z);
+             }
+         }
+-        if self.aux != 0 {
++        if self.aux != 0 && (e.page != 0 || solo) {
+             // A solo mask is a deliberate pre-allocation decision based
+             // on 64 validated cells. Exhaustion never grants this bit.
+-            let values = match (self.mode, e.page != 0 || (self.solo && solo)) {
+-                (AUX_EMPTY, true) if zok(page.min_occupied_hi)
+-                    && (page.covered == 0 || (zok(page.max_lo)
+-                        && !zero_pair(page.min_occupied_hi, page.max_lo))) => {
+-                    let max_lo = if page.covered == 0 { EMPTY[1] } else { page.max_lo };
+-                    Some((page.min_occupied_hi, max_lo, page.empty))
+-                }
+-                (AUX_COVER, true) if page.covered != 0
+-                    && zok(page.min_covered_lo) && zok(page.max_covered_hi)
+-                    && page.min_covered_lo <= page.max_covered_hi
+-                    && !zero_pair(page.min_covered_lo, page.max_covered_hi) => {
+-                    Some((page.min_covered_lo, page.max_covered_hi, page.covered))
+-                }
+-                _ => None,
+-            };
+-            if let Some((a, b, bits)) = values {
++            if let Some(record) = page.aux_record(self, e, solo) {
+                 let offset = self.aux + AUX_WORDS * ci;
+-                let out = &mut dir.words[offset..offset + AUX_WORDS];
+-                out.copy_from_slice(&[a.to_bits(), b.to_bits(), bits as u32, (bits >> 32) as u32]);
++                dir.words[offset..offset + AUX_WORDS].copy_from_slice(&record);
+             }
+         }
+         // Publish to the private DIR only after the slot is stamped.
+         // set() drops the old high byte even on a page-less replacement.
+         dir.set(ci, e);
+-        if self.rows && e.page != 0 && page.empty != 0 {
+-            if e.state() != State::Upper || e.partial() || e.code() == 0 {
+-                return Err(Fault::Check);
+-            }
++        if self.rows && page.empty != 0 && layout::rows_usable(e) {
+             // flush already checked this exact mask against the materialised
+             // upper plane via P1 rows_justified. No page body survives here.
+             let rows = page.empty_rows();
+@@ -1213,8 +1216,7 @@
+         for y in y0..(y0 + 4).min(self.ch) {
+             for x in x0..(x0 + 4).min(self.cw) {
+                 let e = dir.get((y * self.cw + x) as usize);
+-                if e.page > format.cap || (e.page == 0) != (e.code() == 0)
+-                    || e.hi.is_subnormal() || e.lo.is_subnormal() {
++                if e.page > format.cap || (e.page == 0) != (e.code() == 0) {
+                     return None;
+                 }
+                 let sub = (y - y0) * 4 + (x - x0);
+@@ -1225,9 +1227,9 @@
+                     State::Unknown => return None,
+                     State::Empty if e.page == 0 && [e.hi, e.lo] == EMPTY => continue,
+                     State::Upper if e.partial() => return None,
+-                    State::Upper if zok(e.hi)
++                    State::Upper if layout::depth_read(e.hi)
+                         && e.lo.to_bits() == f32::NEG_INFINITY.to_bits() => {}
+-                    State::Cover if format.lower && zok(e.hi) && zok(e.lo)
++                    State::Cover if format.lower && layout::depth_read(e.hi) && layout::depth_read(e.lo)
+                         && e.lo <= e.hi && !zero_pair(e.hi, e.lo) => {
+                         // Only actual Cover members enter the two dark bounds.
+                         cover = Some(match cover {
+@@ -1491,7 +1493,7 @@
+         }
+         let ok = match e.state() {
+             State::Empty => [e.hi, e.lo].map(f32::to_bits) == EMPTY.map(f32::to_bits),
+-            State::Upper => zok(e.hi) && !e.hi.is_subnormal() && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
++            State::Upper => layout::depth_read(e.hi) && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
+             _ => false,
+         };
+         if !ok || e.code() != 0 || e.page != 0 {
+@@ -1577,7 +1579,7 @@
+         let table = dir.words.get(HEAD_WORDS..end).ok_or(Fault::Size)?;
+         for entry in table.chunks_exact(layout::COARSE_WORDS) {
+             let slot = layout::entry_ref(entry, cap)?;
+-            if f32::from_bits(entry[0]).is_subnormal() || f32::from_bits(entry[1]).is_subnormal() {
++            if layout::subnormal(entry[0]) || layout::subnormal(entry[1]) {
+                 return Err(Fault::NonFinite);
+             }
+             let rows = entry[2] >> layout::ROWS_SHIFT;
+@@ -1645,6 +1647,9 @@
+ 
+ trait Admission {
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault>;
++    // Only after prepare matched this private job. Revocation is not
++    // reclamation: every claimed slot must stay on its owner's list.
++    fn reject_prepared(&self);
+     // No unfinished run or cluster may survive a successful strip.
+     fn settled(&mut self) -> Result<(), Fault> { Ok(()) }
+     // Only a full build with an exclusive allocator may reorder writes.
+@@ -1687,6 +1692,12 @@
+ }
+ 
+ impl Admission for Mirror<'_> {
++    fn reject_prepared(&self) {
++        if let Some(ticket) = self.grant {
++            let _ = ticket.reject_build();
++        }
++    }
++
+     // The Whole route has no ledger callback. Bound writers still check
+     // revocation at the same page-less tile and strip boundaries.
+     fn settled(&mut self) -> Result<(), Fault> {
+@@ -1831,6 +1842,10 @@
+ }
+ 
+ impl Admission for LedgerRuns<'_, '_> {
++    fn reject_prepared(&self) {
++        let _ = self.plan.reject_build();
++    }
++
+     fn cluster_budget(&self) -> Option<usize> {
+         (self.clusters && self.plan.all()).then(|| self.ledger.free_count())
+     }
+@@ -2298,13 +2313,16 @@
+     }
+ 
+     fn advance(&mut self, dirty: &Dirty, staged: usize) -> Result<(), Fault> {
+-        if self.grant.as_ref().is_some_and(|g| !g.live()) {
+-            return Err(Fault::Snapshot);
+-        }
+-        if staged < self.staged || staged > self.format.cap as usize
++        // enter admitted this exact strip and submit has already written
++        // it. A late accounting failure must not wait for Writer::drop.
++        let grant = self.grant.as_ref().ok_or(Fault::Snapshot)?;
++        let live = grant.live();
++        if !live || staged < self.staged || staged > self.format.cap as usize
+             || (self.direct && (!dirty.pages.is_empty() || !dirty.retired.is_empty()))
+         {
+-            return Err(Fault::Pool);
++            let _ = grant.reject_build();
++            reject_strip(self.dir, self.strips[self.next].pages());
++            return Err(if live { Fault::Pool } else { Fault::Snapshot });
+         }
+         self.staged = staged;
+         self.dropped = dirty.dropped;
+@@ -2780,6 +2798,9 @@
+             return Err(fault);
+         }
+         if !wrote || !target.is_some_and(|t| t.plan.ticket().live()) {
++            if wrote {
++                reject_strip(dir, rect.pages());
++            }
+             return Err(Fault::Snapshot);
+         }
+         let next = self.next + 1;
+@@ -2788,6 +2809,9 @@
+             (true, Some(0)) => (0, Progress::Complete),
+             (false, Some(n)) if n > 0 => (n, Progress::Open),
+             _ => {
++                if let Some(t) = target {
++                    let _ = t.plan.reject_build();
++                }
+                 reject_strip(dir, rect.pages());
+                 return Err(Fault::Check);
+             }
+@@ -2976,6 +3000,13 @@
+         let width = self.rect.w();
+         let base = (y * PAGE_SIDE - self.rect.y0) as usize * width
+             + (x * PAGE_SIDE - self.rect.x0) as usize;
++        // +inf is the untouched all-caster minimum. -inf is the worker
++        // failure marker, even beside two apparently empty planes. Check
++        // it here, before demand can drop the page or skip the near word.
++        // A tiny finite minimum is a valid reduction input, never a hint.
++        if self.near(base).is_some_and(|v| v != f32::INFINITY && !layout::depth(v)) {
++            return Err(Fault::NonFinite);
++        }
+         let page = Page::reduce(self.lower, |dx, dy| {
+             let i = base + dy * width + dx;
+             (self.hi[i], self.lo[i])
+@@ -3243,12 +3274,25 @@
+ // empty, zero-filled or unfinished planes cannot authorize this path.
+ // Exact sentinel words on BOTH complete planes are sufficient even if
+ // a valid segment contained faces that missed the requested rectangle.
+-fn dense_empty(hi: &[f32], lo: &[f32], floor: Option<&[f32]>) -> bool {
++// Retain the proved prefix if a later row is mixed. The planes are
++// aligned and sized by plane_sizes before entry, including Exact cuts.
++fn dense_empty_rows(p: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>) -> u32 {
+     let same = |values: &[f32], word: f32| {
+         values.iter().all(|v| v.to_bits() == word.to_bits())
+     };
+-    !hi.is_empty() && same(hi, EMPTY[0]) && same(lo, EMPTY[1])
+-        && floor.map_or(true, |z| same(z, f32::INFINITY))
++    let width = p.w();
++    let cells = width * PAGE_CELLS;
++    for row in 0..p.h() {
++        let base = row * cells;
++        let at = row * width;
++        if !same(&hi[base..base + cells], EMPTY[0])
++            || !same(&lo[base..base + cells], EMPTY[1])
++            || floor.is_some_and(|z| !same(&z[at..at + width], f32::INFINITY))
++        {
++            return row as u32;
++        }
++    }
++    p.h() as u32
+ }
+ 
+ // Called only inside the regular commit transaction, with dimensions,
+@@ -3313,6 +3357,7 @@
+         if format.summary.is_some_and(|g| !g.silent(dir, p))
+             || !layout::withdrawn_run(dir, run)
+         {
++            sink.reject_prepared();
+             reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+@@ -3320,6 +3365,7 @@
+         for y in p.y0..p.y1 {
+             for x in p.x0..p.x1 {
+                 if !vacant(&format, dir, (y * cw + x) as usize) {
++                    sink.reject_prepared();
+                     reject_strip(dir, p);
+                     return Err(Fault::Snapshot);
+                 }
+@@ -3337,15 +3383,25 @@
+         }
+     }
+     let mut write = || -> Result<(), Fault> {
+-        if empty.is_some() || dense_empty(hi, lo, floor) {
+-            return store_empty(dir, p, cw, &mut sink, format.cap);
++        let first = if empty.is_some() { p.y1 } else {
++            p.y0 + dense_empty_rows(p, hi, lo, floor)
++        };
++        if first > p.y0 {
++            store_empty(dir, Rect { y1: first, ..p }, cw, &mut sink, format.cap)?;
++            if first == p.y1 {
++                return Ok(());
++            }
+         }
++        // Only trim the iteration window. Preserve the original strip
++        // origin for addressing, accounting, rollback and SUPER.
++        let p = Rect { y0: first, ..p };
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
+         let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+         let strip = Strip {
+-            rect, cw, lower: format.lower, hi, lo,
+-            floor: if format.near == 0 { None } else { floor },
++            // Even a legacy caller supplying an unused column may not
++            // hide a worker failure. Format::store controls emission.
++            rect, cw, lower: format.lower, hi, lo, floor,
+         };
+         if let Some(free) = sink.cluster_budget() {
+             return write_clusters(
+@@ -3395,6 +3451,7 @@
+         }
+         Ok(())
+     }) {
++        sink.reject_prepared();
+         // The writer cannot restore SUPER. Leave it silent and withdraw
+         // just the members. S6/P2 still have the complete cleanup record.
+         clear_rejected_cells(dir, p, cw);
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R25 pins the source payload before applying any selection."""
++"""R12 S3. R26 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "8bb214274c51d72c6396fcb3f79032233b46c7452170174f6f592d7c56fac0b1"
++INDEX_SHA256 = "77cce115f06ec68f731ba1d9e2cb1d43bdd8e6f53548b62c961d28ef648f0393"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R25 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R25 "):
+-        raise ValueError("S3 requires adjacent R25 sources")
++    if not step.startswith(b'"""R12 S3. R26 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R26 "):
++        raise ValueError("S3 requires adjacent R26 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R25 payload")
++        raise ValueError("S3 index.rs differs from the R26 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 

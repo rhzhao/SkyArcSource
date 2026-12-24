@@ -1,0 +1,422 @@
+--- ../../../../reviews/R4/07/input/P1/layout.rs	2026-12-20 04:11:54
++++ layout.rs	2026-12-20 04:19:14
+@@ -1,5 +1,13 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R4 (v4).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R5 (v5).
+ //!
++//! R5 on top of R4, formats and gates unchanged: a mirror-free, fallible page
++//! write (`PageSink`, `write_page_to`, `clear_private`, `page_at`) and a
++//! layout seam (`commit_strip_with` and its `PageWrite` callback) so the
++//! two-level commit no longer needs a CPU copy of the pool. The original
++//! `PoolBuf` and its commit entries remain and behave as before. Nothing here
++//! reads the page destination. Not using the new functions switches them off.
++//! R5 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R4 on top of R3, base ABI still unchanged: one bit-level sun gate
+ //! (`sun_ok`, `is_day`); a fine lower bound of -inf is a bad value that falls
+ //! back, never "no cover"; a (0, 0) pair is zero fill, never a proof; s, u, v
+@@ -309,8 +317,144 @@
+     dst[3] = (valid >> 32) as u32;
+     dst[1] = owner;
+     dst[0] = code;
++    true
++}
++/// Page stamps live in 1..CODE_LIMIT: thirty bits, never zero.
++pub const CODE_LIMIT: u32 = 1 << 30;
++
++/// R5: a write-only destination for fine pages, for example shared memory that
++/// a GPU also maps. There is deliberately no read method: nothing in this
++/// module ever reads the destination back. `at` is a word offset.
++/// Every method returns false on failure and must then have written nothing
++/// beyond the destination's own guarantees.
++pub trait PageSink {
++    /// Length of the destination in u32 words, known to the host. Not read
++    /// from the destination.
++    fn sink_words(&self) -> usize;
++    /// Writes the single word `at`, the stamp word of a page.
++    fn put_code(&mut self, at: usize, code: u32) -> bool;
++    /// Writes `body.len()` consecutive words starting at `at`.
++    fn put_body(&mut self, at: usize, body: &[u32]) -> bool;
++}
++
++/// Reference sink over memory the caller provides. Write only.
++pub struct SliceSink<'a> {
++    pub words: &'a mut [u32],
++}
++impl PageSink for SliceSink<'_> {
++    fn sink_words(&self) -> usize {
++        self.words.len()
++    }
++    fn put_code(&mut self, at: usize, code: u32) -> bool {
++        match self.words.get_mut(at) {
++            Some(w) => {
++                *w = code;
++                true
++            }
++            None => false,
++        }
++    }
++    fn put_body(&mut self, at: usize, body: &[u32]) -> bool {
++        let Some(end) = at.checked_add(body.len()) else {
++            return false;
++        };
++        match self.words.get_mut(at..end) {
++            Some(dst) => {
++                dst.copy_from_slice(body);
++                true
++            }
++            None => false,
++        }
++    }
++}
++
++/// First word of a slot, or None for every extreme: no capacity at all, a
++/// capacity beyond the 24-bit page index, a slot outside the capacity, an
++/// offset that overflows, or a destination too short to hold the whole page.
++/// A destination longer than `cap` pages is fine.
++pub fn page_at(slot: u32, cap: u32, sink_words: usize) -> Option<usize> {
++    if cap == 0 || cap >= 1 << 24 || slot >= cap {
++        return None;
++    }
++    let at = (slot as usize).checked_mul(PAGE_WORDS)?;
++    let end = at.checked_add(PAGE_WORDS)?;
++    (end <= sink_words).then_some(at)
++}
++
++/// Mirror-free, fallible write of one whole page (132 words) into a PRIVATE
++/// slot: one that no published or in-flight directory names. The owner of the
++/// slots guarantees that, not this function. Nothing is read back.
++/// Order: every check first, then stamp := 0, then the 131 body words, and
++/// the stamp LAST. On any failure the function returns false, the slot stays
++/// private with an undefined body, and the caller neither retries it nor
++/// refers to it. The page is encoded on the stack, no heap memory is used.
++pub fn write_page_to(
++    sink: &mut dyn PageSink,
++    cap: u32,
++    slot: u32,
++    code: u32,
++    owner: u32,
++    valid: u64,
++    hi: &[f32; PAGE_CELLS],
++    lo: &[f32; PAGE_CELLS],
++) -> bool {
++    if code == 0 || code >= CODE_LIMIT {
++        return false;
++    }
++    let Some(at) = page_at(slot, cap, sink.sink_words()) else {
++        return false;
++    };
++    let mut page = [0u32; PAGE_WORDS];
++    if !encode_page(&mut page, code, owner, valid, hi, lo) {
++        return false;
++    }
++    if !sink.put_code(at, 0) {
++        return false;
++    }
++    if !sink.put_body(at + 1, &page[1..]) {
++        return false;
++    }
++    if !sink.put_code(at, code) {
++        // Best effort: leave the slot hidden rather than half stamped.
++        let _ = sink.put_code(at, 0);
++        return false;
++    }
+     true
+ }
++
++/// Revocation: hides every listed private slot by writing a zero stamp, and
++/// returns how many could not be reached or written. Call it for the slots of
++/// a cancelled, failed or refused candidate before they return to the free
++/// list. Never call it for a slot a published or in-flight directory names.
++/// A failure here cannot make a query wrong, because nothing names the slot.
++pub fn clear_private(sink: &mut dyn PageSink, cap: u32, slots: &[u32]) -> u32 {
++    let words = sink.sink_words();
++    let mut failed = 0u32;
++    for slot in slots {
++        let ok = match page_at(*slot, cap, words) {
++            Some(at) => sink.put_code(at, 0),
++            None => false,
++        };
++        if !ok {
++            failed = failed.saturating_add(1);
++        }
++    }
++    failed
++}
++
++/// Worst-case CPU bytes of the page store for one light profile, the shared
++/// pool itself (cap * 528 bytes, one copy either way) not counted.
++/// Mirrored: the `PoolBuf` words plus its free stack. Direct: one page on the
++/// stack per writer, and nothing in this module that grows with `cap`. The
++/// owner's slot ledger is counted by its owner.
++pub fn pool_cpu_bytes(cap: u32, mirrored: bool, writers: u32) -> u64 {
++    if mirrored {
++        cap as u64 * (PAGE_BYTES as u64 + 4)
++    } else {
++        writers as u64 * PAGE_BYTES as u64
++    }
++}
++
+ /// Layout limit of one cell size. Not an accuracy claim: S1 and S2 own their
+ /// error envelopes, which already scale with the cell through `pad / step`.
+ pub fn step_ok(step: f32) -> bool {
+@@ -1036,6 +1180,69 @@
+     all_min: Option<&[f32]>,
+     dir: &mut DirBuf,
+     pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    // The original mirror path, unchanged in behaviour: pages go into
++    // `PoolBuf.words` and the slots written are listed in `dirty.pages`.
++    let cap = dir.words[H_PAGE_CAP];
++    if pool.page_cap() < cap {
++        return Err(Fault::Pool);
++    }
++    let mut written: Vec<u32> = Vec::new();
++    let result = {
++        let mut write = |ci: u32,
++                         valid: u64,
++                         ph: &[f32; PAGE_CELLS],
++                         pl: &[f32; PAGE_CELLS]|
++         -> Result<Option<(u32, u32)>, Fault> {
++            match pool.alloc() {
++                Some(slot) if slot < cap => {
++                    let code = pool.write(slot, ci, valid, ph, pl);
++                    written.push(slot);
++                    Ok(Some((slot + 1, code)))
++                }
++                Some(slot) => {
++                    pool.free.push(slot);
++                    Ok(None)
++                }
++                None => Ok(None),
++            }
++        };
++        commit_strip_with(ticket, rect, hi, lo, all_min, dir, &mut write, policy, dirty)
++    };
++    dirty.pages.extend_from_slice(&written);
++    result
++}
++
++/// Page-write callback of the layout seam, the same shape as S3's direct
++/// entry. Arguments: owner coarse index, valid mask, 64 upper and 64 lower
++/// bounds. Results:
++///   Ok(Some((page, code)))  the whole page is written; page = slot + 1,
++///                           code is its nonzero 30-bit stamp
++///   Ok(None)                no free slot, and only that: the page is not
++///                           built and the coarse entry keeps its bounds
++///   Err(fault)              cancelled, out of memory, truncated, failed
++///                           write or wrong ticket: the whole candidate is void
++pub type PageWrite<'a> =
++    dyn FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS]) -> Result<Option<(u32, u32)>, Fault> + 'a;
++
++/// The two-level commit behind the seam (R5). It no longer knows where pages
++/// live: every page it wants is handed to `write`. With a direct, mirror-free
++/// writer the slots it obtains are private to the job, `dirty.pages` stays
++/// empty (the only page record is the owner's ledger) and an `Err` from the
++/// callback is returned at once, leaving a partly written private directory
++/// that the caller must discard together with its private slots.
++/// A reference outside the table's page capacity or a stamp outside
++/// 1..CODE_LIMIT breaks the contract and yields `Fault::Pool`.
++pub fn commit_strip_with(
++    ticket: Ticket,
++    rect: Rect,
++    hi: &[f32],
++    lo: &[f32],
++    all_min: Option<&[f32]>,
++    dir: &mut DirBuf,
++    write: &mut PageWrite<'_>,
+     policy: &Policy,
+     dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+@@ -1051,9 +1258,6 @@
+     if all_min.is_some_and(|m| m.len() != pages.w() * pages.h()) {
+         return Err(Fault::Grid);
+     }
+-    if pool.page_cap() < dir.words[H_PAGE_CAP] {
+-        return Err(Fault::Pool);
+-    }
+     let cw = dir.words[H_CW] as usize;
+     let lower = dir.words[H_FLAGS] & FLAG_LOWER != 0;
+     let mode = dir.words[H_AUX_MODE] & 3;
+@@ -1130,15 +1334,13 @@
+                 let mut code = 0;
+                 let wanted = valid != 0 && g1.max(g2) > policy.min_gain;
+                 if wanted {
+-                    match pool.alloc() {
+-                        Some(slot) if slot < dir.words[H_PAGE_CAP] => {
+-                            code = pool.write(slot, ci as u32, valid, &ph, &pl);
+-                            page = slot + 1;
+-                            dirty.pages.push(slot);
+-                        }
+-                        Some(slot) => {
+-                            pool.free.push(slot);
+-                            dirty.dropped += 1;
++                    match write(ci as u32, valid, &ph, &pl)? {
++                        Some((p, c)) => {
++                            if p == 0 || p > dir.words[H_PAGE_CAP] || c == 0 || c >= CODE_LIMIT {
++                                return Err(Fault::Pool);
++                            }
++                            page = p;
++                            code = c;
+                         }
+                         None => dirty.dropped += 1,
+                     }
+@@ -1608,8 +1810,8 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 and R4: written by hand, never formatted, compiled or run. Only the R1
+-// file ever ran tests (its own nine). Treat everything below as unverified.
++// R3, R4 and R5: written by hand, never formatted, compiled or run. Only the
++// R1 file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -2485,9 +2687,145 @@
+         dir.words[H_AUX_MODE] = AUX_EMPTY;
+         dir.seal_header();
+         assert_eq!(DirBuf::validate(&dir.words, 0, S, T), Err(Fault::Check));
++    }
++
++    /// A sink that records every call and fails on the n-th one (1 based, 0 = never).
++    struct Flaky {
++        ops: Vec<(usize, u32, usize)>,
++        fail_at: usize,
++    }
++    impl PageSink for Flaky {
++        fn sink_words(&self) -> usize {
++            4 * PAGE_WORDS
++        }
++        fn put_code(&mut self, at: usize, code: u32) -> bool {
++            self.ops.push((at, code, 0));
++            self.ops.len() != self.fail_at
++        }
++        fn put_body(&mut self, at: usize, body: &[u32]) -> bool {
++            self.ops.push((at, 0, body.len()));
++            self.ops.len() != self.fail_at
++        }
+     }
+ 
+     #[test]
++    fn direct_page_writes() {
++        // Extreme capacities are refused before any word is written.
++        assert_eq!(page_at(0, 0, 1 << 20), None);
++        assert_eq!(page_at(0, 1 << 24, usize::MAX), None);
++        assert_eq!(page_at(4, 4, usize::MAX), None);
++        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS - 1), None);
++        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS), Some(3 * PAGE_WORDS));
++        assert_eq!(page_at(3, 4, 4 * PAGE_WORDS + 37), Some(3 * PAGE_WORDS));
++        let mut mem = vec![0xdead_beef_u32; 2 * PAGE_WORDS];
++        let (h, l) = ([1.0f32; 64], [0.5f32; 64]);
++        {
++            let mut sink = SliceSink { words: &mut mem };
++            assert!(!write_page_to(&mut sink, 2, 1, 0, 9, !0, &h, &l));
++            assert!(!write_page_to(&mut sink, 2, 1, CODE_LIMIT, 9, !0, &h, &l));
++            assert!(!write_page_to(&mut sink, 2, 2, 5, 9, !0, &h, &l));
++            assert!(!write_page_to(&mut sink, 0, 0, 5, 9, !0, &h, &l));
++        }
++        assert!(mem.iter().all(|x| *x == 0xdead_beef));
++        {
++            let mut sink = SliceSink { words: &mut mem };
++            assert!(write_page_to(&mut sink, 2, 1, 5, 9, !0, &h, &l));
++        }
++        // Word for word what the mirror path writes, and the other slot untouched.
++        let mut pool = PoolBuf::new(2).unwrap();
++        pool.next_code = 5;
++        assert_eq!(pool.write(1, 9, !0, &h, &l), 5);
++        assert_eq!(mem[PAGE_WORDS..], pool.words[PAGE_WORDS..]);
++        assert!(mem[..PAGE_WORDS].iter().all(|x| *x == 0xdead_beef));
++        // Revocation hides the private slot and reports what it could not reach.
++        {
++            let mut sink = SliceSink { words: &mut mem };
++            assert_eq!(clear_private(&mut sink, 2, &[1, 7]), 1);
++            assert_eq!(clear_private(&mut sink, 0, &[]), 0);
++        }
++        assert_eq!(mem[PAGE_WORDS], 0);
++        assert_eq!(pool_cpu_bytes(16384, true, 1), 8_716_288);
++        assert_eq!(pool_cpu_bytes(16384, false, 1), 528);
++        // Order: hide, body, stamp last. A failure never leaves a stamp behind.
++        let at = 2 * PAGE_WORDS;
++        let run = |fail_at: usize| {
++            let mut s = Flaky { ops: Vec::new(), fail_at };
++            let ok = write_page_to(&mut s, 4, 2, 77, 9, !0, &h, &l);
++            (ok, s.ops)
++        };
++        assert_eq!(run(0), (true, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1), (at, 77, 0)]));
++        assert_eq!(run(1), (false, vec![(at, 0, 0)]));
++        assert_eq!(run(2), (false, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1)]));
++        assert_eq!(
++            run(3),
++            (false, vec![(at, 0, 0), (at + 1, 0, PAGE_WORDS - 1), (at, 77, 0), (at, 0, 0)])
++        );
++    }
++
++    #[test]
++    fn seam_callback() {
++        let (hi, lo) = scene();
++        let v = view([16, 16]);
++        let fresh = || DirBuf::new(&v, 7, 1, 8, 3).unwrap();
++        type Out = Result<Option<(u32, u32)>, Fault>;
++        // Direct pages into caller memory through the callback.
++        let mut mem = vec![0u32; 8 * PAGE_WORDS];
++        let mut dir = fresh();
++        let mut dirty = Dirty::default();
++        let mut next = 0u32;
++        {
++            let mut sink = SliceSink { words: &mut mem };
++            let mut write = |ci: u32, valid: u64, h: &[f32; PAGE_CELLS], l: &[f32; PAGE_CELLS]| -> Out {
++                let slot = next;
++                next += 1;
++                if write_page_to(&mut sink, 8, slot, slot + 1, ci, valid, h, l) {
++                    Ok(Some((slot + 1, slot + 1)))
++                } else {
++                    Err(Fault::Pool)
++                }
++            };
++            commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut write, &Policy::default(), &mut dirty).unwrap();
++        }
++        dir.seal_header();
++        // The direct path leaves the page record to the owner's ledger.
++        assert!(dirty.pages.is_empty());
++        assert_eq!(DirBuf::validate(&dir.words, mem.len(), S, T), Ok(()));
++        // Same answers as the mirror path.
++        let (plain, pool, _) = build([16, 16], 8, &hi, &lo);
++        let f = [7, 1, dir.words.len() as u32, mem.len() as u32];
++        for y in 0..16 {
++            for x in 0..16 {
++                for z in ZS {
++                    let direct = query(&dir.words, &mem, f, at(x, y, z), S);
++                    assert_eq!(direct, ask(&plain, &pool, at(x, y, z)));
++                }
++            }
++        }
++        // No free slot: the pages are not built, the coarse proofs survive.
++        let mut dir = fresh();
++        let mut dirty = Dirty::default();
++        let mut none = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(None) };
++        commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut none, &Policy::default(), &mut dirty).unwrap();
++        assert_eq!(dirty.dropped, 2);
++        assert_eq!(dir.get(1).state(), State::Cover);
++        assert_eq!((dir.get(2).state(), dir.get(2).page), (State::Upper, 0));
++        // A failed write voids the whole candidate with the writer's own fault.
++        let mut dir = fresh();
++        let mut dirty = Dirty::default();
++        let mut fail = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Err(Fault::Budget) };
++        let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut fail, &Policy::default(), &mut dirty);
++        assert_eq!(r, Err(Fault::Budget));
++        // A reference outside the capacity or a stamp outside its range breaks the contract.
++        for bad in [(0u32, 1u32), (9, 1), (1, 0), (1, CODE_LIMIT)] {
++            let mut dir = fresh();
++            let mut dirty = Dirty::default();
++            let mut breach = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(Some(bad)) };
++            let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut dir, &mut breach, &Policy::default(), &mut dirty);
++            assert_eq!(r, Err(Fault::Pool));
++        }
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

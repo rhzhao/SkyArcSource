@@ -1,0 +1,287 @@
+"""Opt-in V2 VO sources and scene helpers. No default-arm or draw-loop patch."""
+from pathlib import Path
+from hashlib import sha256
+import re
+
+BASE = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+APPLE = Path('graphics/src/apple')
+SOURCES = ('hiz219.rs', 'hiz_math.rs', 'hiz219.metal')
+HERE = Path(__file__).parent
+
+
+def _require(valid, message):
+    if not valid:
+        raise ValueError('V2: ' + message)
+
+
+def _target(root):
+    root = Path(root).absolute()
+    _require('..' not in root.parts and root.resolve(strict=True) == root, 'linked root')
+    work = BASE / 'work'
+    _require(work in root.parents, 'must be a clone below D/work')
+    apple = root / APPLE
+    _require(apple.resolve(strict=True) == apple, 'linked Apple directory')
+    for name in ('scene.rs', 'geometry.rs', 'mod.rs', 'pipeline.rs', 'render.rs', 'v219.rs'):
+        f = apple / name
+        _require(f.is_file() and not f.is_symlink() and f.stat().st_nlink == 1, 'missing or linked ' + name)
+    return apple
+
+
+def _one(src, anchor, replacement):
+    _require(src.count(anchor) == 1, 'anchor drift: ' + anchor[:92])
+    return src.replace(anchor, replacement)
+
+
+def apply(root: Path):
+    """Stage three files only. No public hook until apply_adapter."""
+    apple = _target(root)
+    audit_shaders()
+    data = {name: (HERE / name).read_bytes() for name in SOURCES}
+    for name in data:
+        file = apple / name
+        _require(not file.exists() and not file.is_symlink(), 'already present: ' + name)
+    for name, raw in data.items():
+        with (apple / name).open('xb') as out:
+            out.write(raw)
+    return {name: sha256(raw).hexdigest() for name, raw in data.items()}
+
+
+LIBS = ('hardware', 'daylight', 'clear_dusk')
+
+
+def _coverage(msl):
+    """Static check of the known, hash-pinned Naga output format only."""
+    heads = re.finditer(r'(?m)^(?:(?:fragment|vertex|inline|static)\s+)*[\w:<>]+\s+(\w+)\s*\([^;{}]*\)\s*\{', msl)
+    funcs = {}
+    for h in heads:
+        name = h[1]
+        _require(name not in funcs, 'duplicate shader definition ' + name)
+        funcs[name] = msl[h.start():msl.index('\n}', h.end())]
+    counts = {}
+    for entry in ('facade_fs', 'ridge_fs', 'terrain_fs'):
+        out = re.search(r'struct ' + entry + r'Output\s*\{([^{}]*)\};', msl)
+        _require(out and out[1].count('[[') == 1 and '[[color(0)]]' in out[1], 'fragment output ' + entry)
+        seen, todo = set(), [entry]
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            _require(name in funcs, 'missing function ' + name)
+            body = funcs[name]
+            _require(not re.search(r'discard_fragment|\[\[\s*(?:depth|sample_mask)', body),
+                     'coverage-changing function ' + name)
+            todo.extend(n for n in re.findall(r'\b(\w+)\s*\(', body) if n in funcs)
+        _require(len(seen) > 1, 'empty shader graph ' + entry)
+        counts[entry] = len(seen)
+    for name in ('ridge_vs', 'land_vs', 'facade_vs'):
+        _require(name in funcs and '[[position]]' in msl, 'missing vertex ' + name)
+    return counts
+
+
+def audit_shaders():
+    manifest = BASE / 'baseline/A1.sha256'
+    _require(sha256(manifest.read_bytes()).hexdigest() ==
+             '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513', 'A1 manifest drift')
+    hashes = {n: h for h, n in (line.split() for line in manifest.read_text().splitlines())}
+    checked = {}
+    for i, name in enumerate(LIBS, 1):
+        file = name + '.metal'
+        data = (manifest.parent / 'A1' / file).read_bytes()
+        _require(sha256(data).hexdigest() == hashes[file], 'A1 library drift ' + file)
+        checked[i] = hashes[file], _coverage(data.decode())
+    return checked
+
+
+def _v1_classes(src):
+    """Diagnostic clone only. Carry inherited vetoes from C04's existing run."""
+    _require('hiz_veto219' not in src and 'fn visit(' in src, 'V1 overlay drift')
+    src = _one(src, '    retain: bool,\n', '    retain: bool,\n    hiz_veto219: bool,\n')
+    key = '                    retain: r.class.keep_r2(),\n'
+    src = _one(src, key, key + """                    hiz_veto219: r.class.wet || r.class.water
+                        || r.class.ribbon || r.class.ground,
+""")
+    return src + """
+impl Page {
+    pub(super) fn hiz_veto219(&self) -> impl Iterator<Item=std::ops::Range<u32>> + '_ {
+        self.segments.iter().filter(|s| s.hiz_veto219).map(|s| s.ix.clone())
+    }
+}
+"""
+
+
+MASK = """
+        let hiz_solid219 = if let Some(page) = cuts219.as_ref().filter(|_| facade && super::hiz219::enabled()) {
+            // C04 can split a long structure into smaller pieces, all
+            // carrying the original water/ribbon/ground veto. Never promote
+            // a locally dry piece of a wet structure. Linear ordered scan.
+            let mut vetoes = page.hiz_veto219().peekable();
+            super::hiz219::Targets219::build(generation219, m.indices.len(), |tri| {
+                let first = (tri*3) as u32;
+                while vetoes.peek().is_some_and(|r| r.end <= first) { vetoes.next(); }
+                if vetoes.peek().is_some_and(|r| r.contains(&first)) { return false; }
+                m.indices[tri*3..tri*3+3].iter().all(|&i| m.vertices.get(i as usize).is_some_and(|v| {
+                    if !super::hiz219::target(v.part, v.paint[3]) || !v.p.iter().all(|x| x.is_finite()) {
+                        return false;
+                    }
+                    let level = sky_world::kovik::stage(v.p[0] as f64, v.p[2] as f64)
+                        .unwrap_or(0.).max(0.);
+                    // Preserve both exact and V1-rounded waterline vetoes.
+                    v.p[1] > level as f32 + 1. && (v.p[1] as f64) > level + 1.
+                }))
+            })
+        } else {
+            Default::default()
+        };
+"""
+
+QUERY = """
+    pub(super) fn hiz_ready219(&self) -> bool {
+        self.facade && self.cuts219().is_some()
+            && matches!(self.index_bytes219(), 2 | 4)
+            && self.hiz_solid219.matches(self.generation219(), self.len)
+    }
+
+    pub(super) fn hiz_query219(&self, first: u32, count: u32, bounds: [f32;6])
+        -> super::hiz219::Query {
+        self.hiz_solid219.query(if self.facade { self.generation219() } else { 0 },
+            self.len, self.index_bytes219() == 2, first, count, bounds)
+    }
+"""
+
+DEPTH_PSOS = """            hiz_depth219: (rt && super::hiz219::enabled()).then(||
+                pipe("ridge_vs", "").and_then(|ridge|
+                    pipe("land_vs", "").map(|land| (ridge, land)))),
+"""
+
+REPLAY = """
+    #[allow(clippy::too_many_arguments)]
+    fn hiz_observe219(
+        &self,
+        observer: &super::hiz219::Observer, d: &DeviceRef, cmd: &CommandBufferRef,
+        t: &Targets, u: &Uniforms, pipes: &Programs, focus: Vec3,
+        in_view: impl Fn(&Tile) -> bool, stamp: [u32; 4], queries: &[super::hiz219::Query],
+    ) -> Result<super::hiz219::Observation, String> {
+        let lib = self.experiment218.library;
+        let sha = match lib {
+__HASHES__
+            _ => return Err("V2 unknown library".into()),
+        };
+        if super::lab218::lib_origin(lib) != "A" || super::lab218::lib_sha(lib) != sha
+            || !super::lab218::lib_note(lib).is_empty() || !super::lab218::partial().is_empty() {
+            return Err("V2 unverified coverage".into());
+        }
+        let mut pages = std::collections::BTreeSet::new();
+        if self.city.first().is_none_or(|m| m.facade) {
+            return Err("V2 missing base survey".into());
+        }
+        for m in self.city.iter().skip(1) {
+            if !m.hiz_ready219() || !pages.insert(m.generation219()) {
+                return Err("V2 stale or unbound compact page".into());
+            }
+        }
+        if pages.is_empty() || queries.iter().any(|q| !pages.contains(&q.generation)) {
+            return Err("V2 missing compact coverage".into());
+        }
+        let (ridge_depth, land_depth) = pipes.hiz_depth219.as_ref()
+            .ok_or("V2 depth disabled")?.as_ref().map_err(|e| e.clone())?;
+        observer.encode(d, cmd, t.size, u, stamp, queries, |e| {
+            send(e, u);
+            self.inputs.bind(e);
+            e.set_depth_stencil_state(&self.opaque);
+__TERRAIN__
+        })
+    }
+"""
+
+
+def _terrain(scene):
+    main = '        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));'
+    _require(scene.count(main) == 1, 'main pass drift')
+    scene = scene.split(main, 1)[1]  # Exclude G1's earlier, distinct replay.
+    first = '        e.set_render_pipeline_state(&pipes.ridge);\n        subset(&self.land, e, &self.land.scenery,'
+    last = '        e.set_render_pipeline_state(&pipes.sea);'
+    _require(scene.count(first) == 1 and scene.count(last) == 1, 'terrain anchor drift')
+    block = scene[scene.index(first):scene.index(last)]
+    _require(block.count('visible(&clip, t)') == 2 and 'm.draw(e, 0..m.cut);' in block,
+             'unexpected terrain selection')
+    return block
+
+
+def _adapter(mod, geom, scene, pipeline, render, v1=None):
+    if v1 is None:  # Backwards-compatible in-memory V3 static harness only.
+        v1 = (HERE.parent / 'V1/v219.rs').read_text()
+    overlay = _v1_classes(v1)
+    hashes = '\n'.join(f'            {i} => "{h}",' for i, (h, _) in audit_shaders().items())
+    for src in (mod, geom, scene, pipeline):
+        _require('hiz219' not in src and 'hiz_solid219' not in src, 'adapter already installed')
+    _require('pub(super) const DEPTH: MTLPixelFormat = MTLPixelFormat::Depth32Float;' in pipeline
+             and 'ridge: pipe("ridge_vs", "ridge_fs")?' in pipeline
+             and 'land: pipe("land_vs", "terrain_fs")?' in pipeline
+             and 'facade: pipe("facade_vs", "facade_fs")?' in pipeline,
+             'pipeline drift')
+    _require('MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead' in render,
+             'texture usage drift')
+    _require('opaque: depth(d, true, true)' in scene and 'MTLCompareFunction::GreaterEqual' in scene
+             and 'z.set_depth_write_enabled(write)' in scene, 'reverse depth drift')
+    original = (BASE / 'baseline/src218' / APPLE / 'pipeline.rs').read_text()
+    shape = original[original.index('fn descriptors('):original.index('pub(super) struct Programs')]
+    # G1 wraps make with a non-probe route. Its only other difference
+    # inside this span selects the GP color format for fragment PSOs.
+    gp = _one(shape, '    let p = RenderPipelineDescriptor::new();', """    make219(d, lib, vs, fs, alpha, false)
+}
+fn make219(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, probe: bool)
+    -> Result<Pipe, String> {
+    let p = RenderPipelineDescriptor::new();""")
+    gp = _one(gp, '        a.set_pixel_format(if matches!(fs, "cloud_fs" | "shock_fs") {',
+              """        a.set_pixel_format(if probe {
+            super::gp219::FORMAT
+        } else if matches!(fs, "cloud_fs" | "shock_fs") {""")
+    _require((shape in pipeline or gp in pipeline)
+             and pipeline.count('let pipe = |vs, fs| make(d, &shader, vs, fs, false);') == 1,
+             'PSO drift')
+    field = '    pub ridge: Pipe,\n'
+    pipeline = _one(pipeline, field, '    pub(super) hiz_depth219: Option<Result<(Pipe, Pipe), String>>,\n' + field)
+    anchor = '            ridge: pipe("ridge_vs", "ridge_fs")?,\n'
+    pipeline = _one(pipeline, anchor, DEPTH_PSOS + anchor)
+    block = _terrain(scene)
+    _require(block == _terrain((BASE / 'baseline/src218' / APPLE / 'scene.rs').read_text()),
+             'main terrain differs from 218')
+    block = block.replace('&pipes.ridge', 'ridge_depth').replace('&pipes.land', 'land_depth')
+    _require('pipes.' not in block and 'land_depth' in block and 'ridge_depth' in block, 'terrain PSOs')
+    body = '\n'.join('    ' + line for line in block.replace('visible(&clip, t)', 'in_view(t)').splitlines())
+    scene = _one(scene, 'impl Scene {\n', 'impl Scene {\n' + REPLAY.replace('__TERRAIN__', body).replace('__HASHES__', hashes))
+    mod = _one(mod, 'mod geometry;\n', 'mod geometry;\nmod hiz219;\n')
+    geom = _one(geom, '    pub facade: bool,\n', '    pub facade: bool,\n    hiz_solid219: super::hiz219::Targets219,\n')
+    anchor = '        let v = if facade {\n'
+    _require('let cuts219 = if split219' in geom.split(anchor)[0], 'V1 build order')
+    geom = _one(geom, anchor, MASK + anchor)
+    geom = _one(geom, '            above_water,\n', '            above_water,\n            hiz_solid219,\n')
+    invalid = '        self.generation219 = 0;\n        self.cuts219 = None;\n'
+    geom = _one(geom, invalid, invalid + '        self.hiz_solid219 = Default::default();\n')
+    anchor = '    pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {'
+    geom = _one(geom, anchor, QUERY + anchor)
+    return {'mod.rs': mod, 'geometry.rs': geom, 'scene.rs': scene, 'pipeline.rs': pipeline, 'v219.rs': overlay}
+
+
+def apply_adapter(root: Path):
+    """Opt-in hooks, after V1, C03 and apply; V3 owns the only actual call."""
+    apple = _target(root)
+    for name in SOURCES:
+        file = apple / name
+        _require(not file.is_symlink() and file.stat().st_nlink == 1 and file.read_bytes() == (HERE / name).read_bytes(),
+                 'source mismatch: ' + name)
+    files = ['mod.rs', 'geometry.rs', 'scene.rs', 'pipeline.rs', 'render.rs', 'v219.rs']
+    texts = [(apple / name).read_text() for name in files]
+    _require(all(hook in texts[1] for hook in ('fn visit219','fn index_bytes219','fn generation219','fn cuts219')), 'V1 R2 missing')
+    edits = _adapter(*texts)
+    for name in edits:
+        f = apple / (name + '.v2-new')
+        _require(not f.exists() and not f.is_symlink(), 'staged adapter exists')
+    # Replace each path instead of modifying a potentially shared hardlink.
+    for name, data in edits.items():
+        with (apple / (name + '.v2-new')).open('x') as out:
+            out.write(data)
+    for name in edits:
+        (apple / (name + '.v2-new')).replace(apple / name)
+    return {name: sha256(data.encode()).hexdigest() for name, data in edits.items()}

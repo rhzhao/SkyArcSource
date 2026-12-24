@@ -1,0 +1,106 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 facade-only projection. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -147,4 +147,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 part " if mode == "on" else "") + mode + "\n")
+--- a/jf1_patch.py
++++ b/jf1_patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -169,4 +169,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 bed " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 bed " if mode == "on" else "") + mode + "\n")
+--- a/jf1/bed/patch.py
++++ b/jf1/bed/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -169,4 +169,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 bed " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 bed " if mode == "on" else "") + mode + "\n")
+--- a/jf1/wall/patch.py
++++ b/jf1/wall/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 wall. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 wall. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -167,4 +167,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 wall " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 wall " if mode == "on" else "") + mode + "\n")
+--- a/jf1/paving/patch.py
++++ b/jf1/paving/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 paving. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 paving. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -172,4 +172,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 paving " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 paving " if mode == "on" else "") + mode + "\n")
+--- a/jf1/contact/patch.py
++++ b/jf1/contact/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -156,4 +156,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 contact " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 contact " if mode == "on" else "") + mode + "\n")
+--- a/jf1/corner/patch.py
++++ b/jf1/corner/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 corner. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 corner. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -158,4 +158,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 corner " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 corner " if mode == "on" else "") + mode + "\n")
+--- a/jf1/vs_closure/patch.py
++++ b/jf1/vs_closure/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 independent JF1-R3-01 vertex control. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 independent JF1-R3-01 vertex control. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """

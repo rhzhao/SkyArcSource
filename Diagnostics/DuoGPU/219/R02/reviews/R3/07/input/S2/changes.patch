@@ -1,0 +1,306 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,16 +1,24 @@
+-//! R2 S2. A lower bound on the depth of ONE opaque city-AS triangle covering
++//! R3 S2. A lower bound on the depth of ONE opaque city-AS triangle covering
+ //! the entire expanded cell. Never combine partial coverage across triangles.
+ //! S3 must independently accumulate S1's upper bound for EVERY possible hit.
++use super::dirty::Upload;
+ use super::layout::{Coarse, Rect, State, View, V};
+-use super::light07::{self, Cert, FrameGen, LightKey, PAD, Z_LIMIT};
++use super::light07::{self, Cert, FrameGen, LightKey, Route, SceneExtra, PAD};
+ // One preflight for separate and fused paths. It applies P1 STEP_MIN/MAX,
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+-use super::upper::{supported, ProjectedFace, MAX_VISITS};
++use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, MAX_VISITS};
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
+ 
+ type Point = [f64; 3];
+ 
++// M2 rejects subnormal light inputs before fast-math can flush them to zero.
++#[inline]
++fn dusk_sun(sun: V) -> bool {
++    (0x0080_0000..=0x3f00_0000).contains(&sun[1].to_bits())
++        && light07::guard_build(sun).is_ok()
++}
++
+ #[derive(Clone, Copy)]
+ struct Plane {
+     x: f64,
+@@ -164,11 +172,17 @@
+             return None;
+         }
+         let min_z = face.depth.minimum(lo, hi);
+-        if !min_z.is_finite() || min_z > face.ceiling {
++        if !min_z.is_finite() {
++            return Some(light07::UNKNOWN[1]);
++        }
++        if min_z > face.ceiling {
+             return None;
+         }
+         // Both the global vertex minimum and local plane minimum bound z.
+-        Some(light07::conservative_down(min_z.max(face.floor) - PAD))
++        let bound = light07::conservative_down(min_z.max(face.floor) - PAD);
++        // Propagate a numeric failure through both rasterizers. None here
++        // means a geometric miss only, never an unusable encoded depth.
++        Some(if light07::zok(bound) { bound } else { light07::UNKNOWN[1] })
+     }
+ }
+ 
+@@ -182,12 +196,30 @@
+     let Some([upper, lower]) = range else {
+         return false;
+     };
+-    light07::zok(upper)
++    light07::rt_gate(frame.optics_x)
++        && (0x0080_0000..0x7f80_0000).contains(&frame.sun_w.to_bits())
++        && dusk_sun(frame.sun)
++        && light07::zok(upper)
+         && light07::zok(lower)
+         && lower <= upper
+-        && light07::guard_build(frame.sun).is_ok()
+-        && frame.sun[1] <= 0.5
+         && light07::certify(key, frame, p, range, None) == Cert::Dark
++}
++
++/// Final CPU decision for an actual receiver. Keep a stale scene distinct
++/// from an unavailable shortcut, even for an absent range or disabled RT.
++/// scene.passes must describe every actual consumer, including mirrors.
++pub fn scene_dark(
++    key: &LightKey,
++    frame: &FrameGen,
++    scene: &SceneExtra<'_>,
++    p: V,
++    range: Option<[f32; 2]>,
++) -> Result<(), Route> {
++    match light07::route_scene(frame, scene) {
++        Route::Table if !scene.passes.is_empty() && near_blocked(key, frame, p, range) => Ok(()),
++        Route::HoldPrevious => Err(Route::HoldPrevious),
++        _ => Err(Route::Original),
++    }
+ }
+ 
+ /// A completed coarse proof can settle the ray before any fine-page read.
+@@ -195,8 +227,11 @@
+ #[inline]
+ pub fn coarse_dark(key: &LightKey, frame: &FrameGen, p: V, entry: Option<Coarse>) -> bool {
+     let Some(e) = entry else { return false };
+-    e.state() == State::Cover
+-        && (e.page == 0) == (e.code() == 0)
++    // page == code == 0 is a valid *coarse* proof even with a zero
++    // logical pool. Never derive a capacity from an aligned byte length.
++    let page_ok = if e.page == 0 { e.code() == 0 } else { e.code() != 0 };
++    page_ok
++        && e.state() == State::Cover
+         && near_blocked(key, frame, p, Some([e.hi, e.lo]))
+ }
+ 
+@@ -205,28 +240,139 @@
+ /// even on incremental rebuild: deletion may reveal a different blocker.
+ /// None means the entire strip (including coarse entries) must be UNKNOWN.
+ pub fn lower(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64> {
+-    let visits = raster(view, tris, rect, lo);
+-    if visits.is_none() {
+-        lo.fill(light07::UNKNOWN[1]);
+-    }
+-    visits
++    let visits = if tris.is_empty() || tris.len() % 3 != 0 {
++        None
++    } else {
++        let faces = tris.chunks_exact(3).map(|t| Some([t[0], t[1], t[2]]));
++        raster(view, faces, rect, lo)
++    };
++    finish(visits, lo)
+ }
+ 
+ /// Optional low-sun profile for the shared S6 request, never a private
+ /// S2 remap. Preserve the 3072 m by 1024 m footprint and number of cells.
+ /// At low elevation the V axis is nearly vertical. Spend more cells on V.
+ pub fn dusk_view(sun: V, centre: [f64; 3]) -> Option<View> {
+-    if light07::guard_build(sun).is_err() || sun[1] > 0.5 {
++    if !dusk_sun(sun) {
+         return None;
+     }
+     let view = View::new(sun, centre, [1536, 2048], 2.0, 0.5).ok()?;
+     supported(&view).then_some(view)
+ }
+ 
+-fn raster(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64> {
+-    if tris.is_empty()
+-        || tris.len() % 3 != 0
+-        || !supported(view)
++/// Optional JC-R2-02 split path. A single live upload owns the projection.
++/// Scratch holds only S1's conservative outer intervals. All mutable slots
++/// are filled before any bin is exposed, including out-of-grid triangles.
++/// Do not carry this object over to another request, even at equal sizes.
++pub struct DuskBins<'a> {
++    req: &'a Upload,
++    rows: u32,
++    points: &'a [V],
++    bins: &'a [FaceBin],
++    counts: Vec<i64>,
++}
++
++impl<'a> DuskBins<'a> {
++    pub fn prepare(
++        req: &'a Upload,
++        active: V,
++        rows: u32,
++        points: &'a [V],
++        scratch: &'a mut [FaceBin],
++    ) -> Option<Self> {
++        req.bin_key(points.len(), rows)?;
++        if !dusk_sun(active) || scratch.len().checked_mul(3)? != points.len() {
++            return None;
++        }
++        let grid = BinGrid::active(req.view(), rows, active)?;
++        // Independent cardinalities for detecting truncated CSR slices.
++        // One signed difference per band plus an end sentinel. At most
++        // u32::MAX faces, thus the i64 prefix sum cannot overflow.
++        let n = req.view().grid[1].div_ceil(rows) as usize;
++        let mut counts = Vec::new();
++        counts.try_reserve_exact(n + 1).ok()?;
++        counts.resize(n + 1, 0_i64);
++        for (i, (dst, tri)) in scratch.iter_mut().zip(points.chunks_exact(3)).enumerate() {
++            if i % 1024 == 0 && !req.live() {
++                return None;
++            }
++            *dst = grid.project([tri[0], tri[1], tri[2]])?;
++            let [first, last] = dst.bands();
++            if first <= last {
++                *counts.get_mut(usize::from(first))? += 1;
++                *counts.get_mut(usize::from(last) + 1)? -= 1;
++            }
++        }
++        let mut sum = 0_i64;
++        for c in &mut counts {
++            sum += *c;
++            *c = sum;
++        }
++        req.live().then_some(Self { req, rows, points, bins: scratch, counts })
++    }
++
++    /// P2 builds the full row-band CSR from bands(), in source order.
++    /// Same list for every dirty X run in a band, including offscreen faces.
++    pub fn bins(&self) -> Option<&[FaceBin]> {
++        self.req.live().then_some(self.bins)
++    }
++
++    /// Read only this upload's immutable points. Reject malformed band
++    /// lists. Strict order, membership and exact cardinality together
++    /// prove completeness. A genuinely empty CSR band is handled by P2.
++    pub fn lower(&self, rect: Rect, ids: &[u32], lo: &mut [f32]) -> Option<u64> {
++        let visits = self.raster_band(rect, ids, lo).filter(|_| self.req.live());
++        finish(visits, lo)
++    }
++
++    fn raster_band(&self, rect: Rect, ids: &[u32], lo: &mut [f32]) -> Option<u64> {
++        let bins = self.bins()?;
++        let band = rect.y0 / self.rows;
++        if ids.is_empty()
++            || rect.y0 >= rect.y1
++            || (rect.y1 - 1) / self.rows != band
++            || usize::try_from(*self.counts.get(band as usize)?).ok()? != ids.len()
++        {
++            return None;
++        }
++        let mut previous = None;
++        let faces = ids.iter().enumerate().filter_map(|(i, &id)| {
++            if (i % 1024 == 0 && !self.req.live()) || previous.is_some_and(|p| p >= id) {
++                return Some(None);
++            }
++            previous = Some(id);
++            let Some(&bin) = bins.get(id as usize) else { return Some(None) };
++            let [first, last] = bin.bands();
++            if band < u32::from(first) || band > u32::from(last) {
++                return Some(None);
++            }
++            if !bin.touches_x(rect) {
++                return None;
++            }
++            // id < bins.len(), and 3 * bins.len() == points.len().
++            let k = 3 * id as usize;
++            Some(Some([self.points[k], self.points[k + 1], self.points[k + 2]]))
++        });
++        raster(self.req.view(), faces, rect, lo)
++    }
++}
++
++fn finish(visits: Option<u64>, lo: &mut [f32]) -> Option<u64> {
++    if visits.is_none() {
++        lo.fill(light07::UNKNOWN[1]);
++    }
++    visits
++}
++
++// A missing item signals invalid input, distinct from skipping a disjoint
++// face. Both sources share the same numerical path and visit accounting.
++fn raster(
++    view: &View,
++    faces: impl Iterator<Item = Option<[V; 3]>>,
++    rect: Rect,
++    lo: &mut [f32],
++) -> Option<u64> {
++    if !supported(view)
+         || rect.x0 >= rect.x1
+         || rect.y0 >= rect.y1
+         || rect.x1 > view.grid[0]
+@@ -241,8 +387,8 @@
+     let rx = PAD / view.dx;
+     let ry = PAD / view.dy;
+     let mut visits = 0_u64;
+-    for t in tris.chunks_exact(3) {
+-        let projected = ProjectedFace::project(view, [t[0], t[1], t[2]])?;
++    for tri in faces {
++        let projected = ProjectedFace::project(view, tri?)?;
+         let face = Lower::from_face(&projected);
+         let Some(Rect { x0, y0, x1, y1 }) = face.span(view, rect) else {
+             continue;
+@@ -260,7 +406,7 @@
+                 let a = [f64::from(i) - rx, bottom];
+                 let b = [f64::from(i + 1) + rx, top];
+                 if let Some(bound) = face.lower(a, b) {
+-                    if !(bound.abs() < Z_LIMIT) {
++                    if !light07::zok(bound) {
+                         return None;
+                     }
+                     *dst = (*dst).max(bound);
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Stage R2 S2 in the 07 development clone only. M2 owns module wiring."""
++"""Stage R3 S2 from one snapshot only. M2 owns module wiring."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -7,18 +7,25 @@
+ def apply(root: Path):
+     base = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+     root = Path(root).resolve(strict=True)
+-    if base not in root.parents:
++    if base not in root.parents or base.resolve(strict=True) != base:
+         raise ValueError("S2 only stages in a development clone below D/work/")
++    here = Path(__file__).absolute()
++    src = here.with_name("lower.rs")
++    if (here.parent.name != "S2" or here.resolve(strict=True) != here
++            or src.resolve(strict=True) != src or not src.is_file()):
++        raise ValueError("S2 requires local snapshot sources")
++    body = src.read_bytes()
++    if not body.startswith(b"//! R3 S2."):
++        raise ValueError("S2 requires R3 lower.rs")
+     apple = root / "graphics/src/apple"
+     if apple.resolve(strict=True) != apple:
+         raise ValueError("unexpected symlink in 07 staging path")
+     anchor = apple / "lighting.wgsl"
+-    if sha256(anchor.read_bytes()).hexdigest() != "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0":
++    if anchor.resolve(strict=True) != anchor or sha256(anchor.read_bytes()).hexdigest() != "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0":
+         raise ValueError("changed 218 city_query reference")
+     sun = root / "graphics/shaders/sun.wgsl"
+-    if sha256(sun.read_bytes()).hexdigest() != "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d":
++    if sun.resolve(strict=True) != sun or sha256(sun.read_bytes()).hexdigest() != "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d":
+         raise ValueError("changed 218 town_sun reference")
+-    body = Path(__file__).with_name("lower.rs").read_bytes()
+     target = apple / "solar219"
+     target.mkdir(exist_ok=True)
+     if target.resolve(strict=True) != target:

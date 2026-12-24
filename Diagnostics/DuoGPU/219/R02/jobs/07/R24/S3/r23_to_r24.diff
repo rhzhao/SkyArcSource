@@ -1,0 +1,448 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R23 binds the S6 target and immutable CSR before committing any strip.
++//! R24 requires the frozen target through completion and pairs exports with P1 verification.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -54,8 +54,8 @@
+     } else { 0 };
+     let writer = size_of::<Option<Writer<'_>>>().checked_sub(overlap)?;
+     // P2 holds an Exact (default on full jobs) outside the strip loop.
+-    // P2 charges the one slot bitmap separately through finish(). The Job
+-    // also has space for the receipt even while it is None.
++    // P2 pays for the work bitmap through finish() and, independently,
++    // the exported payload until Stage releases it. Count the receipt here.
+     let mut staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
+         .checked_add(size_of::<Exact<'_>>())?
+         .checked_add(size_of::<Option<FullSeal>>())?
+@@ -186,7 +186,8 @@
+ }
+ 
+ /// (direction-specific, exclusive build) for PeakItems, before P2 adds
+-/// claimed. Only the second component can share a single-writer maximum.
++/// claimed and the full job's exported payload. Only the second component
++/// can share a single-writer maximum.
+ /// Activation may overlap a build in the other direction. Include named
+ /// on the non-shareable side unless P2 streams it without an allocation.
+ /// Do not also charge these same lists through S6 or Stage accounting.
+@@ -217,7 +218,16 @@
+         (kept, b.write_peak().ok_or(Fault::Size)?)
+     };
+     if local_cells.is_none() {
+-        return Ok((lists, work));
++        // P2 releases its scratch loan before validate_into. Reserve the
++        // receipt and P1's fixed validate_gate local per direction across
++        // that boundary, instead of sharing them with the next borrower.
++        // Both are already in work at the first seal. P2's held_map pays
++        // for the second payload, not the Vec descriptor.
++        use std::mem::size_of;
++        let end = (size_of::<Option<FullSeal>>() + size_of::<[u64; FULL_WORDS]>()) as u64;
++        let keep = lists.checked_add(end)
++            .and_then(|n| n.checked_add(size_of::<Vec<u64>>() as u64)).ok_or(Fault::Size)?;
++        return Ok((keep, work.saturating_sub(end)));
+     }
+     // Local outlives the scratch loan. Its original map can overlap
+     // another direction AND the compatibility gate's uniqueness check.
+@@ -340,8 +350,7 @@
+     day: Option<bool>, full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool,
+ ) -> bool {
+     let daylight = upper::day_indexed_ok(full, flags, fused, quad_off, projection);
+-    let dusk = (flags == FLAG_UPPER || flags == (FLAG_UPPER | FLAG_LOWER))
+-        && lower::PAGE_DUSK && lower::STRIP_REUSE && !fused && quad_off && !projection;
++    let dusk = lower::dusk_indexed_ok(flags, fused, quad_off, projection);
+     match day {
+         Some(true) => daylight,
+         Some(false) => dusk,
+@@ -397,7 +406,9 @@
+         let runs = bits & 4 != 0;
+         let cluster = bits & (1 << 11) != 0;
+         let columns = format.columns();
++        let selection = u64::from(format.cap) | (u64::from(dir.words[layout::H_FLAGS]) << 32);
+         if plan.all() != full || !plan.matches_backend(columns, direct, runs)
++            || plan.key().inputs.selection != selection
+             || (bits & 2 != 0) != format.rows || (bits & 1 != 0) != direct
+             || bits >> 12 != 0 || bits & (3 << 4) != 0
+             || (runs && cluster) || (!full && (runs || cluster || bits & (1 << 7) != 0))
+@@ -1446,10 +1457,17 @@
+     pool: &PoolBuf, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
++    write_coarse_day(format, rect, entries, dir, pool, dirty)
++}
++
++fn write_coarse_day(
++    format: Format, rect: Rect, entries: &[Coarse], dir: &mut DirBuf,
++    pool: &PoolBuf, dirty: &mut Dirty,
++) -> Result<(), Fault> {
+     check_mirror(&format, pool)?;
+     if !format.day || format.lower || format.rows || format.cap != 0 || format.near != 0
+         || format.aux != 0 || format.summary.is_some()
+-        || !dirty.pages.is_empty() || dirty.dropped != 0
++        || !dirty.pages.is_empty() || !dirty.retired.is_empty() || dirty.dropped != 0
+     {
+         return Err(Fault::Check);
+     }
+@@ -2018,6 +2036,13 @@
+     runs: bool,
+     cluster: bool,
+     floor: bool,
++    coarse_day: bool,
++}
++
++/// Zero fine pages. Direct must still prove ownership via its real ledger.
++pub enum DuskPool<'p> {
++    Whole(&'p mut PoolBuf),
++    Direct(&'p mut super::dirty::SlotLedger),
+ }
+ 
+ /// P2's sole committer. Worker planes are lent synchronously, in the
+@@ -2043,21 +2068,51 @@
+ 
+ /// Only this type owns the finished words between run and end. No
+ /// mutation or publication is possible before the independent frame
+-/// inputs match. The occupancy map dies before the workspace is returned.
++/// inputs match. The optional exported map stays private to this job.
+ #[must_use]
+ pub struct FullSeal {
+     private: DirBuf,
+     grant: Option<super::dirty::Ticket>,
++    exported: Option<usize>,
+ }
+ 
++// P2 can move the Job but must not exchange its allocation with another
++// direction's equal-looking bitmap. An empty slice has no storage identity.
++// The address is never read through and never substitutes for either gate.
++fn claim_storage(words: &[u64]) -> usize {
++    if words.is_empty() { 0 } else { words.as_ptr() as usize }
++}
++
+ impl FullSeal {
+     pub fn validate(
++        self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
++    ) -> Result<(), Fault> {
++        self.complete(dir, pool_words, sun, ticket, abi, None)
++    }
++
++    /// The job owns the map, not a new scratch borrower. Even a zero-word
++    /// export has to pass the same strong ticket and sealed-directory gates.
++    pub fn validate_into(
++        self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
++        plan: &super::dirty::Plan, held: &mut [u64],
++    ) -> Result<(), Fault> {
++        let result = self.complete(dir, pool_words, sun, ticket, abi, Some((plan, &mut *held)));
++        if result.is_err() {
++            held.fill(0);
++        }
++        result
++    }
++
++    fn complete(
+         mut self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
++        export: Option<(&super::dirty::Plan, &mut [u64])>,
+     ) -> Result<(), Fault> {
+         // Only the empty destination left by finish may receive the DIR.
+         // P2 checks its live handle and base generation independently.
++        let grant = self.grant.as_ref().ok_or(Fault::Snapshot)?;
+         if !dir.words.is_empty() || self.private.ticket() != ticket
+-            || self.grant.as_ref().is_some_and(|g| !g.live() || g.layout_ticket() != ticket)
++            || self.exported != export.as_ref().map(|(_, held)| claim_storage(held))
++            || !grant.live() || grant.layout_ticket() != ticket
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -2084,7 +2139,15 @@
+         if !layout::frame_fits_abi(words, frame, abi) {
+             return Err(Fault::Pool);
+         }
+-        if self.grant.as_ref().is_some_and(|g| !g.live()) {
++        if let Some((plan, held)) = export {
++            if !plan.all() || !grant.same(plan.ticket()) || plan.abi() != abi {
++                return Err(Fault::Snapshot);
++            }
++            // Reconcile every slot, including unused tail bits, in place.
++            // P1 restores the exact set from the still-private sealed DIR.
++            self.private.verify_claims(pool_words, sun, ticket, abi, held)?;
++        }
++        if !grant.live() {
+             return Err(Fault::Snapshot);
+         }
+         dir.words = std::mem::take(&mut self.private.words);
+@@ -2181,7 +2244,8 @@
+         }
+         self.stopped = true;
+         if direct != self.direct || self.strips.get(self.next) != Some(&rect)
+-            || self.dir.ticket() != self.ticket || self.grant.as_ref().is_some_and(|t| !t.live())
++            || self.dir.ticket() != self.ticket || self.target.is_none()
++            || !self.grant.as_ref().is_some_and(|t| t.live())
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -2195,7 +2259,7 @@
+     ) -> Result<(), Fault> {
+         let route = FullRoute {
+             owner, dirty: &*dirty as *const Dirty as usize, gain: policy.min_gain.to_bits(),
+-            runs, cluster, floor: all_min.is_some(),
++            runs, cluster, floor: all_min.is_some(), coarse_day: false,
+         };
+         if self.format.near != 0 && all_min.is_none() {
+             return Err(Fault::Size);
+@@ -2209,9 +2273,9 @@
+             return Err(Fault::Check);
+         }
+         let empty = self.empty.take();
+-        if self.target.is_some_and(|t| !t.permits(rect, runs, cluster)
+-            || (self.format.near != 0) != all_min.is_some())
+-            || empty.as_ref().is_some_and(|p| !self.target.is_some_and(|t| t.owns(p)))
++        let target = self.target.ok_or(Fault::Snapshot)?;
++        if !target.permits(rect, runs, cluster) || (self.format.near != 0) != all_min.is_some()
++            || empty.as_ref().is_some_and(|p| !target.owns(p))
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -2243,8 +2307,84 @@
+         self.next += 1;
+         self.stopped = false;
+         Ok(())
++    }
++
++    /// S1 build_coarse_only_charged submits only after FrozenFaces::visit
++    /// completed and the direction was charged. Borrow the one reduced row
++    /// in place. Never mix this route with dense or zero-plane strips.
++    pub(super) fn coarse_day(
++        &mut self, rect: Rect, entries: &[Coarse], pool: &PoolBuf, dirty: &mut Dirty,
++    ) -> Result<(), Fault> {
++        self.enter(false, rect)?;
++        let target = self.target.ok_or(Fault::Snapshot)?;
++        let route = FullRoute {
++            owner: pool as *const PoolBuf as usize, dirty: &*dirty as *const Dirty as usize,
++            gain: 0, runs: false, cluster: false, floor: false, coarse_day: true,
++        };
++        if target.source.is_some() || self.empty.is_some() || !target.permits(rect, false, false)
++            || target.plan.paths().map(|p| p.selected) != Some(0)
++            || !pool.words.is_empty() || !pool.free.is_empty()
++            || *self.route.get_or_insert(route) != route
++        {
++            return Err(Fault::Snapshot);
++        }
++        write_coarse_day(self.format, rect, entries, self.dir, pool, dirty)?;
++        self.advance(dirty, 0)
+     }
+ 
++    /// Opt-in, complete S2 reduction before the first band. No parallel
++    /// plane queue, second directory, fine pool or CSR in this route.
++    /// Preserve the caller's peak even when the last source check fails.
++    pub fn coarse_dusk(
++        &mut self, req: &super::dirty::Upload, actual: super::dirty::AsStamp, points: &[V],
++        rows: u32, grant: Option<u64>, peak: &mut u64, mut pool: DuskPool<'_>,
++        policy: &Policy, dirty: &mut Dirty,
++    ) -> Result<([u64; 2], lower::DuskCoarseBytes), Fault> {
++        let open = !self.stopped;
++        self.stopped = true;
++        let target = self.target.ok_or(Fault::Snapshot)?;
++        if !open || self.next != 0 || self.route.is_some() || self.empty.is_some()
++            || target.source.is_some() || !target.plan.ticket().same(req.ticket())
++            || !req.live() || self.format.day || !self.format.lower || self.format.cap != 0
++            || self.direct != matches!(&pool, DuskPool::Direct(_))
++        {
++            return Err(Fault::Snapshot);
++        }
++        match &pool {
++            DuskPool::Whole(p) if !p.words.is_empty() || !p.free.is_empty() => return Err(Fault::Pool),
++            DuskPool::Direct(l) => l.check_writer(target.plan).map_err(ledger_fault)?,
++            _ => {}
++        }
++        let strips = self.strips;
++        let flags = self.dir.words[layout::H_FLAGS];
++        let columns = self.format.columns();
++        let ticket = self.ticket;
++        let receipt = lower::raster_dusk_coarse_charged(
++            target.plan, req, actual, points, rows, flags, columns, strips, grant, peak,
++            |rect, hi, lo, floor| {
++                // S2 propagates each rejection immediately. Keep the
++                // writer closed between callbacks and through final checks.
++                self.stopped = false;
++                let result = match &mut pool {
++                    DuskPool::Whole(p) => self.whole(ticket, rect, hi, lo, floor,
++                        &mut **p, policy, dirty, target.runs, target.cluster),
++                    DuskPool::Direct(l) => self.direct(target.plan, rect, hi, lo, floor,
++                        0, policy, dirty, &mut **l, target.runs, target.cluster, |_| None),
++                };
++                self.stopped = true;
++                result
++            },
++        )?;
++        if self.next != strips.len() || !req.live() || !target.plan.ticket().live() {
++            return Err(Fault::Snapshot);
++        }
++        if receipt.0.iter().any(|&n| n > MAX_VISITS.min(super::upload::DIRECTION_BUDGET)) {
++            return Err(Fault::Budget);
++        }
++        self.stopped = false;
++        Ok(receipt)
++    }
++
+     pub fn whole(
+         &mut self, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+         pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty, runs: bool, cluster: bool,
+@@ -2268,19 +2408,12 @@
+     ) -> Result<(), Fault> {
+         self.enter(true, rect)?;
+         if !plan.all() || (cluster && !plan.allows_cluster())
+-            || (self.grant.is_none() && plan_ticket(plan, self.dir, rect)? != self.ticket)
++            || !self.grant.as_ref().is_some_and(|g| g.same(plan.ticket()))
+             || ledger.staged_count() != self.staged
+         {
+             return Err(Fault::Snapshot);
+         }
+-        // In the dense compatibility path confirm the physical owner
+-        // before retaining a ticket which Drop can revoke.
+-        if self.grant.is_none() {
+-            ledger.check_writer(plan).map_err(ledger_fault)?;
+-        }
+-        if !self.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket())
+-            || !self.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
+-        {
++        if !self.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger) {
+             return Err(Fault::Snapshot);
+         }
+         let owner = &*ledger as *const super::dirty::SlotLedger as usize;
+@@ -2300,7 +2433,7 @@
+     }
+ 
+     /// P2 can supply already charged, private storage for the resulting
+-    /// slots. The output is provisional until FullSeal::validate succeeds.
++    /// slots. The output is provisional until FullSeal::validate_into succeeds.
+     /// It never authorizes publication, writes or early retirement.
+     pub fn finish_into(self, held: &mut [u64]) -> Result<FullSeal, Fault> {
+         let result = self.seal(Some(&mut *held));
+@@ -2313,16 +2446,14 @@
+     fn seal(mut self, held: Option<&mut [u64]>) -> Result<FullSeal, Fault> {
+         if self.stopped || self.next != self.strips.len() || self.route.is_none()
+             || self.dir.ticket() != self.ticket || self.empty.is_some()
+-            || (held.is_some() && self.target.is_none())
+-            || (self.direct && self.grant.is_none())
++            || self.target.is_none() || self.grant.is_none()
+             || self.pool_id.is_some() != self.direct
+             || self.grant.as_ref().is_some_and(|g| !g.live())
+         {
+             return Err(Fault::Snapshot);
+         }
+         // Finish the expensive structural check inside the scratch loan.
+-        // P2 returns that loan before its final staging gate. Carrying a
+-        // bitmap into end would allow two shared jobs' maps to overlap.
++        // Only the separately charged, job-owned output may cross end.
+         // Full coverage was checked before the first reservation. No
+         // schedule order (including camera-first) can split this pass.
+         if let Some(grid) = self.format.summary {
+@@ -2331,6 +2462,7 @@
+         let bits = self.bits.slice(self.format.cap)?;
+         // P1 consumes bits while checking the table bijection. Do not
+         // reconstruct it from DIR in a second pass or share the live map.
++        let exported = held.as_deref().map(claim_storage);
+         if let Some(out) = held {
+             if out.len() != bits.len() {
+                 return Err(Fault::Size);
+@@ -2348,7 +2480,7 @@
+             return Err(Fault::Snapshot);
+         }
+         let private = DirBuf { words: std::mem::take(&mut self.dir.words) };
+-        Ok(FullSeal { private, grant: self.grant.take() })
++        Ok(FullSeal { private, grant: self.grant.take(), exported })
+     }
+ }
+ 
+@@ -2504,7 +2636,7 @@
+ 
+     fn completed(&self) -> Option<&ExactBinding> {
+         if self.next != self.strips.len() || self.remaining_pages != 0 || self.empty.is_some()
+-            || self.target.is_some_and(|t| !t.plan.ticket().live())
++            || !self.target.is_some_and(|t| t.plan.ticket().live())
+         {
+             return None;
+         }
+@@ -2579,10 +2711,11 @@
+         // S6 can still reject a cancelled ticket after the final write.
+         let result = local.submit(dir, rect, |dir| {
+             let gain = policy.min_gain.to_bits();
++            let bound = target.ok_or(Fault::Snapshot)?;
+             if !expected || !binding.same_fork(dir)
+-                || target.is_some_and(|t| !t.permits(rect, false, false)
+-                    || (binding.format.near != 0) != floor.is_some())
+-                || empty.as_ref().is_some_and(|p| !target.is_some_and(|t| t.owns(p)))
++                || !bound.permits(rect, false, false)
++                || (binding.format.near != 0) != floor.is_some()
++                || empty.as_ref().is_some_and(|p| !bound.owns(p))
+                 || *binding.gain.get_or_insert(gain) != gain
+             {
+                 return Err(Fault::Snapshot);
+@@ -2594,11 +2727,8 @@
+                     }
+                     ticket
+                 }
+-                LocalSource::Direct(plan) if !plan.all() => match target {
+-                    Some(t) if t.plan.ticket().same(plan.ticket()) => binding.ticket,
+-                    Some(_) => return Err(Fault::Snapshot),
+-                    None => plan_ticket(plan, dir, rect)?,
+-                },
++                LocalSource::Direct(plan) if !plan.all() && bound.plan.ticket().same(plan.ticket())
++                    => binding.ticket,
+                 LocalSource::Direct(_) => return Err(Fault::Snapshot),
+             };
+             if ticket != binding.ticket {
+@@ -2623,7 +2753,7 @@
+             }
+             return Err(fault);
+         }
+-        if !wrote || target.is_some_and(|t| !t.plan.ticket().live()) {
++        if !wrote || !target.is_some_and(|t| t.plan.ticket().live()) {
+             return Err(Fault::Snapshot);
+         }
+         let next = self.next + 1;
+@@ -2701,7 +2831,9 @@
+             && b.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket())
+             && b.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
+     });
+-    if !same || ledger.staged_count() != exact.staged {
++    if !same || ledger.staged_count() != exact.staged
++        || !exact.target.is_some_and(|t| t.plan.ticket().same(plan.ticket()))
++    {
+         exact.interrupt();
+         return Err(Fault::Snapshot);
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R23 pins the source payload before applying any selection."""
++"""R12 S3. R24 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "f2c6278b52f07a09fd4e7979073738cc4a2dd7c762e993454431f70421e99cd0"
++INDEX_SHA256 = "445457ea9a04c3c5b7a3b239974fd93bc2e4723a56f2ccafc13ee2ee42c20a8f"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R23 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R23 "):
+-        raise ValueError("S3 requires adjacent R23 sources")
++    if not step.startswith(b'"""R12 S3. R24 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R24 "):
++        raise ValueError("S3 requires adjacent R24 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R23 payload")
++        raise ValueError("S3 index.rs differs from the R24 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 

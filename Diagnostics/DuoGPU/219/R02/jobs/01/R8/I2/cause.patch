@@ -1,0 +1,310 @@
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -314,7 +314,7 @@
+     surface: Option<Surface>,
+     ui: Hud,
+     scene: Option<Scene>,
+-    pending: Receiver<Scene>,
++    pending: Receiver<(Scene, u64)>,
+     gate: Gate,
+     pub failed: bool,
+     pub disable_rt: bool,
+@@ -348,7 +348,7 @@
+                 objc::rc::autoreleasepool(|| {
+                     match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
+                         Ok(scene) => {
+-                            let _ = tx.send(scene);
++                            let _ = tx.send((scene, map_cut219::built()));
+                         }
+                         Err(e) => eprintln!("A1 scene error: {e}"),
+                     }
+@@ -425,12 +425,13 @@
+         changed |= self.ui.retry(&self.d);
+         if self.scene.is_none() && !self.failed {
+             match self.pending.try_recv() {
+-                Ok(s) => {
++                Ok((s, _build219)) => {
+                     self.scene = Some(s);
+                     map_cut219::ready();
+                     #[cfg(target_os = "ios")]
+                     if let Some(scene) = &mut self.scene {
+                         scene.display_queue(&self.q);
++                        map_cut219::installed(_build219);
+                     }
+                     changed = true
+                 }
+@@ -482,6 +483,7 @@
+     ) -> bool {
+         let map_start = map_cut219::draw(v.map && trial.is_none() && session.is_none(),
+             !v.map && trial.is_none() && session.is_some_and(|s|s.live && s.demo==0 && !s.is_quad() && !s.is_arc49()));
++        let mut map_seed = None;
+         let mut map_encode_ms = 0.;
+         if self.submitted.len() >= IN_FLIGHT {
+             if map_start.is_some() { map_cut219::event(map_cut219::Event::Skip{reason:"in_flight"}); }
+@@ -555,7 +557,11 @@
+                 t.nora_stats.2 = scene.planar_encoded;
+                 t.sample218=scene.experiment218;
+             }
+-            if map_start.is_some() { map_encode_ms=before.elapsed().as_secs_f64()*1000.; }
++            if map_start.is_some() {
++                map_encode_ms=before.elapsed().as_secs_f64()*1000.;
++                let p = scene.experiment218;
++                map_seed = map_cut219::encoded(v.map,p.gen,p.seq,p.library);
++            }
+         } else {
+             let pass = RenderPassDescriptor::new();
+             let dst = pass.color_attachments().object_at(0).unwrap();
+@@ -609,7 +615,7 @@
+                 self.scene.as_ref().is_some_and(Scene::streaming),
+             );
+         }
+-        let mut map_row = map_start.and_then(|start|map_cut219::capture(start,self.scene.as_ref(),
++        let mut map_row = map_start.and_then(|start|map_cut219::capture(start,map_seed,self.scene.as_ref(),
+             cmd,drawable,&v,input,out,fx.is_some(),self.d.current_allocated_size(),map_encode_ms,map_wait.unwrap_or_default()));
+         map_cut219::stamp(&mut map_row);
+         cmd.present_drawable(drawable);
+@@ -779,7 +785,127 @@
+     static MAP: AtomicBool = AtomicBool::new(false);
+     static FRAMES: AtomicUsize = AtomicUsize::new(0);
+ 
++    // I2 R8. Private map-load recorder only. All edges are created at source.
++    fn startup_id() -> String {
++        extern "C" { fn arc4random_buf(p: *mut std::ffi::c_void, n: usize); }
++        let mut id = [0u8; 16];
++        unsafe { arc4random_buf(id.as_mut_ptr().cast(), id.len()); }
++        format!("{:032x}", u128::from_be_bytes(id))
++    }
++
++    #[derive(Clone,Copy,Serialize)]
++    pub(super) struct Seed {
++        launch: &'static str,
++        gen: u64,
++        program: u64,
++        library: u8,
++        map: bool,
++        id: u8,
++        parent: u8,
++    }
++    #[derive(Clone,Copy,Serialize)]
++    pub(super) struct Edge {
++        #[serde(flatten)]
++        seed: Seed,
++        epoch: usize,
++        drawable_id: u64,
++        settle_epoch: u64,
++        serial: usize,
++    }
++    impl Edge {
++        fn child(mut self, id: u8) -> Self {
++            self.seed.parent = self.seed.id;
++            self.seed.id = id;
++            self
++        }
++    }
++    static BUILD: OnceLock<Value> = OnceLock::new();
++    static INSTALLED: OnceLock<Value> = OnceLock::new();
++    static ENCODED: OnceLock<Edge> = OnceLock::new();
++    static FIRST: OnceLock<Edge> = OnceLock::new();
++    static COMMIT: OnceLock<Edge> = OnceLock::new();
++    static GPU: OnceLock<Edge> = OnceLock::new();
++    static SHOW: OnceLock<Edge> = OnceLock::new();
++    static BAD: AtomicBool = AtomicBool::new(false);
++    static MAP_TRIED: AtomicBool = AtomicBool::new(false);
++    fn keep<T>(slot: &OnceLock<T>, value: T) {
++        if slot.set(value).is_err() {
++            BAD.store(true, Release);
++            invalid("duplicate cause");
++        }
++    }
++    pub(super) fn built() -> u64 {
++        let Some(r) = RUN.get() else { return 0 };
++        let g = lab218::build_gen(); // The worker that just dropped BuildScope.
++        if g != 1 || lab218::building_gen() != 0 || lab218::latest_started() != g {
++            BAD.store(true, Release);
++        }
++        let roster = serde_json::from_str::<Value>(&lab218::roster_json(g)).unwrap_or_default();
++        keep(&BUILD,json!({"launch":r.launch,"run":r.run,"entry":if r.flight {"flight"} else {"cold"},
++             "build":r.build,"id":1,"parent":null,"gen":g,"seal":lab218::seal(),"roster":roster}));
++        g
++    }
++    pub(super) fn installed(g: u64) {
++        let Some(r) = RUN.get() else { return };
++        if BUILD.get().and_then(|b|b["gen"].as_u64()) != Some(g) || g != 1 {
++            BAD.store(true, Release);
++        }
++        keep(&INSTALLED,json!({"launch":r.launch,"gen":g,"id":2,"parent":1,
++                              "clock":"ca_mach_seconds","installed_s":now()}));
++    }
++    pub(super) fn encoded(map: bool, gen: u64, program: u64, library: u8) -> Option<Seed> {
++        let r = RUN.get()?;
++        if map {
++            if FRAMES.load(Acquire) != 0 || MAP_TRIED.swap(true,AcqRel) { return None; }
++        } else if FIRST.get().is_some() { return None; }
++        if INSTALLED.get().and_then(|i|i["gen"].as_u64()) != Some(gen) || program == 0 {
++            BAD.store(true, Release);
++        }
++        Some(Seed{launch:&r.launch,gen,program,library,map,id:if map {3} else {7},parent:2})
++    }
++    fn bind(seed: Option<Seed>, map: bool, serial: usize, epoch: usize,
++            drawable_id: u64, settle_epoch: u64) -> Option<Edge> {
++        if serial != 1 { return None; }
++        let Some(seed) = seed.filter(|s|s.map == map) else {
++            BAD.store(true, Release);
++            return None;
++        };
++        let e = Edge{seed,epoch,drawable_id,settle_epoch,serial};
++        if map { keep(&ENCODED,e); }
++        Some(e)
++    }
++    fn committed(e: Edge, flight: bool) {
++        if e.seed.map { keep(&COMMIT,e.child(4)); }
++        if e.seed.map != flight {
++            let mut first = e;
++            first.seed.id = 7;
++            first.seed.parent = 2;
++            keep(&FIRST,first);
++        }
++    }
++    fn annotate(r: &Recorder,e: &Event,v: &mut Value) {
++        v["launch"] = r.launch.as_str().into();
++        match e {
++            Event::Ready => {
++                v["cause_build"] = json!(BUILD.get());
++                v["cause_installed"] = json!(INSTALLED.get());
++            }
++            Event::Frame(row) if row.serial == 1 => {
++                if row.map != r.flight { v["cause_first"] = json!(FIRST.get()); }
++                if row.map {
++                    v["cause_encoded"] = json!(ENCODED.get());
++                    v["cause_committed"] = json!(COMMIT.get());
++                }
++            }
++            Event::Complete{map:true,serial:1,..} => v["cause_complete"] = json!(GPU.get()),
++            Event::Present{map:true,serial:1,..} => v["cause_present"] = json!(SHOW.get()),
++            _ => {}
++        }
++    }
++
+     struct Recorder {
++        launch: String,
++        build: u64,
+         run: String,
+         flight: bool,
+         next: AtomicUsize,
+@@ -1189,6 +1315,7 @@
+                 }
+                 _ => {}
+             }
++            annotate(r,e,&mut v);
+             v["s"] = (*s).into();
+             v["seq"] = i.into();
+             v["run"] = r.run.as_str().into();
+@@ -1203,14 +1330,14 @@
+         } else {
+             stop
+         };
+-        let end = json!({"s":now(),"event":"end","run":r.run,"seq":count.min(LIMIT),
++        let end = json!({"s":now(),"event":"end","run":r.run,"launch":r.launch,"build_count":lab218::latest_started(),"cause_bad":BAD.load(Acquire),"seq":count.min(LIMIT),
+                          "reserved":count,"stop":stop,"handoff":handoff.summary(stop)});
+         body.extend_from_slice(end.to_string().as_bytes());
+         body.push(b'\n');
+         let mut crc = flate2::Crc::new();
+         crc.update(&body);
+         let commit = json!({
+-            "schema":2,"run":r.run,"build":build,
++            "schema":3,"run":r.run,"build":build,"launch":r.launch,
+             "entry":if r.flight { "flight" } else { "cold" },
+             "bytes":body.len(),"lines":lines+1,"crc32":format!("{:08x}",crc.sum()),
+             "stop":stop,"reserved":count
+@@ -1325,7 +1452,9 @@
+         {
+             return;
+         }
++        let build = bundle_build();
+         let recorder = Recorder {
++            launch: startup_id(), build,
+             run: run.into(),
+             flight,
+             next: AtomicUsize::new(0),
+@@ -1341,7 +1470,7 @@
+         MAP.store(!flight, Release);
+         OPEN.store(true, Release);
+         event(Event::Renderer {
+-            build: bundle_build(),
++            build,
+             entry: if flight { "flight" } else { "cold" },
+         });
+         if !flight {
+@@ -1393,6 +1522,7 @@
+     }
+     pub(super) fn capture(
+         start: f64,
++        seed: Option<Seed>,
+         scene: Option<&Scene>,
+         cmd: &CommandBufferRef,
+         drawable: &MetalDrawableRef,
+@@ -1403,7 +1533,7 @@
+         allocated: u64,
+         encode_ms: f64,
+         drawable_ms: f64,
+-    ) -> Option<Row> {
++    ) -> Option<(Row, Option<Edge>)> {
+         let Some(scene) = scene else {
+             event(Event::Shell {
+                 start_s: start,
+@@ -1426,12 +1556,14 @@
+         let epoch = claim(&RUN.get()?.next, false, map && serial == 60)? + 1;
+         let settle_epoch = if map { lab218::settle_begin() } else { 0 };
+         let drawable_id: u64 = unsafe { msg_send![drawable, drawableID] };
++        let edge = bind(seed,map,serial,epoch,drawable_id,settle_epoch);
+         if map || serial == 60 {
+             let shown = RcBlock::new(move |raw: *mut std::ffi::c_void| {
+                 let obj = raw.cast::<Object>();
+                 let t: f64 = unsafe { msg_send![obj, presentedTime] };
+                 let drawable_id: u64 = unsafe { msg_send![obj, drawableID] };
+                 if map { lab218::settle_presented(settle_epoch,t); }
++                if let Some(e) = edge { keep(&SHOW,e.child(6)); }
+                 event(Event::Present {
+                     epoch, settle_epoch, drawable_id,
+                     map,
+@@ -1444,6 +1576,7 @@
+                 let a: f64 = unsafe { msg_send![obj, GPUStartTime] };
+                 let b: f64 = unsafe { msg_send![obj, GPUEndTime] };
+                 let status: isize = unsafe { msg_send![obj, status] };
++                if let Some(e) = edge { keep(&GPU,e.child(5)); }
+                 event(Event::Complete {
+                     epoch,
+                     map,
+@@ -1461,7 +1594,7 @@
+             }
+         }
+         let (uploads, charged_bytes) = scene.uploaded();
+-        Some(Row {
++        Some((Row {
+             epoch, settle_epoch, drawable_id,
+             serial,
+             start_s: start,
+@@ -1488,15 +1621,16 @@
+             x: v.pose.p.x,
+             y: v.pose.p.y,
+             z: v.pose.p.z,
+-        })
+-    }
+-    pub(super) fn stamp(row: &mut Option<Row>) {
+-        if let Some(row) = row { row.submit_s = now(); }
+-    }
+-    pub(super) fn submitted(row: Option<Row>) {
+-        if let Some(row) = row {
++        },edge))
++    }
++    pub(super) fn stamp(row: &mut Option<(Row, Option<Edge>)>) {
++        if let Some((row,_)) = row { row.submit_s = now(); }
++    }
++    pub(super) fn submitted(row: Option<(Row, Option<Edge>)>) {
++        if let Some((row,edge)) = row {
+             let (map, i) = (row.map, row.serial);
+             let Some(rec) = RUN.get() else { return };
++            if let Some(e) = edge { committed(e,rec.flight); }
+             let slot = &rec.slots[row.epoch - 1];
+             if slot.set((now(),Event::Frame(row))).is_err() {
+                 invalid("duplicate frame ticket");

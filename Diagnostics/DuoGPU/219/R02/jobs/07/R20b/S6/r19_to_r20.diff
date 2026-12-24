@@ -1,0 +1,193 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R19. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R20. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -855,6 +855,17 @@
+ const CLOSED: u8 = 3;
+ 
+ impl PathChoice {
++    /// Automatic, forced lean and forced regular have different recipes.
++    /// Call this before truncating either generated assembly or mode.
++    pub fn algorithm_r20_code(
++        self, assembly: u64, columns: u32, code: u8,
++    ) -> Result<u64, Error> {
++        if assembly > 0xff_ffff || code > 2 {
++            return Err(Error::Mismatch);
++        }
++        self.algorithm(((0x0710 + u64::from(code)) << 48) | (assembly << 16), columns)
++    }
++
+     /// R18 already used every assembly bit. Give all three lean-page
+     /// selections distinct recipe versions, including Auto vs legacy 070A.
+     /// Preserve the low path field, column byte and fit/quality policy.
+@@ -907,13 +918,12 @@
+     fn permits(self, key: Key, deps: Dependencies) -> bool {
+         let p = self.selected;
+         let algorithm = key.inputs.algorithm;
+-        if algorithm >> 48 == 0x070e {
+-            // Compatibility layout is frozen to M2 period_view 1..=3
+-            // and the complete u8 selection in 16..23. No alias bits.
+-            let quality = key.inputs.quality;
+-            if !(1..=3).contains(&(quality & 0xffff)) || quality >> 16 > 2 {
+-                return false;
+-            }
++        // Historical encoders remain available for reading provenance.
++        // No R18/R19 ticket, including Auto, can authorize a fresh build.
++        if !(0x0710..=0x0712).contains(&(algorithm >> 48))
++            || !(1..=3).contains(&key.inputs.quality)
++        {
++            return false;
+         }
+         self.algorithm(algorithm & RECIPE_MASK, deps.columns) == Ok(algorithm)
+             && (p & PATH_DIRECT != 0) == deps.direct
+@@ -1008,6 +1018,34 @@
+         Ok(result)
+     }
+ 
++    /// Visit the exact post-fit source in bounded, complete triangle slices.
++    /// The visitor can only mutate private work. Discard it on any error.
++    /// An unfinished visitor cannot claim a successful upload via this API.
++    pub fn with_as_chunks(
++        &self,
++        actual: AsStamp,
++        points: &[[f32; 3]],
++        triangles_per_chunk: usize,
++        mut visit: impl FnMut(usize, &[[f32; 3]]) -> Result<(), Error>,
++    ) -> Result<(), Error> {
++        self.require_source(actual)?;
++        if self.next.source != Some(actual) || points.len() != actual.vertex_count()?
++            || triangles_per_chunk == 0 || triangles_per_chunk > 65_536
++        {
++            return Err(Error::Mismatch);
++        }
++        let mut first = 0;
++        for chunk in points.chunks(triangles_per_chunk * 3) {
++            self.require_source(actual)?;
++            if chunk.iter().flatten().any(|v| !v.is_finite()) {
++                return Err(Error::InvalidInput);
++            }
++            visit(first, chunk)?;
++            first += chunk.len() / 3;
++        }
++        self.require_source(actual)
++    }
++
+     /// Producer replays fit and the exact class/primitive order on demand.
+     /// Never infer a stream from the compacted acceleration structure.
+     pub fn with_rebuilt_points<T>(
+@@ -3401,7 +3439,9 @@
+     /// submitter. The caller checks command identity and status before pop.
+     pub fn complete_next(&mut self, serial: u64) -> bool {
+         let Some(last) = self.last else { return false };
+-        if self.bytes == 0 || serial > last || self.completed.checked_add(1) != Some(serial) {
++        if serial == 0 || self.bytes == 0 || serial > last
++            || self.completed.checked_add(1) != Some(serial)
++        {
+             return false;
+         }
+         self.completed = serial;
+@@ -3716,7 +3756,7 @@
+         serial: u64,
+         abi: u32,
+     ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+-        if !self.matches_abi(key, ticket, abi) || serial <= self.last_use
++        if serial == 0 || !self.matches_abi(key, ticket, abi) || serial <= self.last_use
+             || serial <= self.identity.retired_through.load(Ordering::Acquire)
+         {
+             return Err(Error::Stale);
+@@ -3957,12 +3997,32 @@
+ 
+     fn owns(&self, plan: &Plan) -> bool {
+         self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
++    }
++
++    /// S3 strip entry, including strips with no admitted fine page.
++    /// No reservation, no poisoned state, no change to an existing run.
++    pub fn check_writer(&self, plan: &Plan) -> Result<(), Error> {
++        if !self.owns(plan) || !plan.ticket.live()
++            || plan.ticket.state.load(Ordering::Acquire) != STAGING
++            || self.abandoned() || self.identity.lost.load(Ordering::Acquire)
++            || self.cleanup_pending()
++        {
++            return Err(Error::Stale);
++        }
++        if self.failed || self.remaining != 0 || self.cluster.is_some() {
++            return Err(Error::InvalidInput);
++        }
++        Ok(())
+     }
+ 
+     /// S3 has already frozen admission in ordinary row order. Only the
+     /// physical slots of that admitted subset may change. A sparse cluster
+     /// is passed as ordered global coarse indices, without placeholders.
+     pub fn reserve_cluster(&mut self, plan: &Plan, cis: &[u32]) -> Result<bool, Error> {
++        if cis.is_empty() {
++            self.check_writer(plan)?;
++            return Ok(false);
++        }
+         if !self.owns(plan) || !plan.ticket.live() {
+             return Err(Error::Stale);
+         }
+@@ -4651,7 +4711,8 @@
+             return Err(Error::Stale);
+         }
+         lease.last_use = lease.last_use.max(ring_last_use);
+-        if self.remaining != 0 || lease.ticket.state.load(Ordering::Acquire) != REVOKED
++        if self.identity.lost.load(Ordering::Acquire) || self.remaining != 0
++            || lease.ticket.state.load(Ordering::Acquire) != REVOKED
+             || completed < lease.last_use
+             || completed < self.identity.retired_through.load(Ordering::Acquire)
+             || self.fork_epoch == Some(lease.key.epoch)
+@@ -4703,7 +4764,11 @@
+         self.lease_heap = next_heap;
+         lease.retired = true;
+         self.identity.published.store(self.leases, Ordering::Release);
+-        self.identity.retired_through.store(completed, Ordering::Release);
++        // A revoked directory that never escaped may be released at (0,0).
++        // There is no frame zero and it cannot advance a queue watermark.
++        if completed != 0 {
++            self.identity.retired_through.store(completed, Ordering::Release);
++        }
+         Ok(())
+     }
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R19 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R20 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "4d95ef6aa2ffc699d8603e22e574c7be763fae2257e45c0748599c262bfd0cde"
++PAYLOAD = "20366570d1e8b84640421fc63123c001d1bedcf0ad8df83f77f4d54276151cb0"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R19 snapshot")
++        raise ValueError("S6 must be loaded from the selected R20 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R19.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R19 payload drift")
++    if not module.startswith(b"//! 07/S6 R20.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R20 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

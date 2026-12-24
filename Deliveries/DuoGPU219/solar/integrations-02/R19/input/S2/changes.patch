@@ -1,0 +1,491 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R18 S2. Single opaque city-AS face over an expanded closed cell.
++//! R19 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -779,18 +779,18 @@
+ }
+ 
+ const WORKER: usize = std::mem::size_of::<DuskScratch>();
+-// The stage descriptor, the current page value and the collection OR
+-// resolution view. Neither view owns another array.
+-const STAGING: usize = std::mem::size_of::<Stage>() + PAGE_STRIDE + {
++// The stage descriptor and the collection OR resolution view are only
++// needed on ranked strips. Neither view owns another array.
++const STAGING: usize = std::mem::size_of::<Stage>() + {
+     let write = std::mem::size_of::<PageStore<'static>>();
+     let read = std::mem::size_of::<PageInput<'static>>();
+     if write > read { write } else { read }
+ };
+ // Both contenders live during resolution, including the ordinary page path.
+ // Only the S3 wrapper without reuse creates a second DuskScratch object.
+-const RESOLVE: usize = std::mem::size_of::<[FaceSlot<'static>; 2]>()
+-    + std::mem::size_of::<DuskSource<'static>>() + STAGING
+-    + if STRIP_REUSE { 0 } else { WORKER };
++const SINGLE: usize = std::mem::size_of::<[FaceSlot<'static>; 2]>()
++    + std::mem::size_of::<DuskSource<'static>>() + PAGE_STRIDE;
++const RESOLVE: usize = SINGLE + STAGING + if STRIP_REUSE { 0 } else { WORKER };
+ 
+ fn scan_bytes(pages: usize) -> Result<usize, Fault> {
+     let words = mask_words(pages);
+@@ -839,6 +839,7 @@
+     }
+     let workers = threads.clamp(1, 64).min(strips.len());
+     let mut active = 0usize;
++    let mut ranked = 0usize;
+     let mut heap = (0usize, 0usize);
+     let mut scan = (0usize, 0usize);
+     for &rect in strips {
+@@ -852,14 +853,24 @@
+         // Each strip runs at most once. For each class the sum of per-worker
+         // maxima is bounded by both the total requests and T times the max.
+         let wide_heap = dusk_peak_bytes_checked(pages)?;
+-        let charge = if BandIds::select(Some(ids)).compact() { 0 } else { wide_heap };
++        let coding = BandIds::select(Some(ids));
++        // Same dispatch as raster_source. One face needs the slots, but
++        // never enters tight or allocates a page array, even on a long run.
++        if coding.single(ids.len()) {
++            continue;
++        }
++        ranked += 1;
++        let charge = if coding.compact() { 0 } else { wide_heap };
+         for (bound, bytes) in [(&mut heap, charge),
+                                (&mut scan, scan_bytes(pages)?)] {
+             bound.0 = bound.0.checked_add(bytes).ok_or(Fault::Size)?;
+             bound.1 = bound.1.max(bytes);
+         }
+     }
+-    let slots = RESOLVE.checked_mul(active.min(workers)).ok_or(Fault::Size)?;
++    // Every nonempty strip resolves a page. Only ranked strips stage it.
++    let staged = STAGING.checked_mul(ranked.min(workers)).ok_or(Fault::Size)?;
++    let slots = SINGLE.checked_mul(active.min(workers))
++        .and_then(|n| n.checked_add(staged)).ok_or(Fault::Size)?;
+     let fixed = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
+         .ok_or(Fault::Size)?;
+     let mut extra = 0usize;
+@@ -912,6 +923,10 @@
+         !matches!(self, Self::Wide)
+     }
+ 
++    fn single(self, len: usize) -> bool {
++        self.compact() && len == 1
++    }
++
+     fn write(self, out: &mut [f32], a: u32, b: u32) -> Result<(), Fault> {
+         let lane = |id: u32, mask: u32| {
+             if id == u32::MAX { Ok(mask) }
+@@ -973,6 +988,7 @@
+ #[derive(Clone, Copy)]
+ struct Stage {
+     width: usize,
++    count: u32,
+     ids: BandIds,
+     masked: bool,
+ }
+@@ -1008,6 +1024,20 @@
+ }
+ 
+ impl Stage {
++    fn new(width: usize, count: usize, ids: BandIds, masked: bool) -> Result<Self, Fault> {
++        let count = u32::try_from(count).map_err(|_| Fault::Size)?;
++        if width == 0 || count == 0 {
++            return Err(Fault::Size);
++        }
++        Ok(Self { width, count, ids, masked })
++    }
++
++    // Encoding width alone does not authenticate an ordinal. Check the
++    // actual band on both sides of staging, before a later rank can hide it.
++    fn valid_pair(self, a: u32, b: u32) -> bool {
++        a < self.count && (b == u32::MAX || (b < self.count && b != a))
++    }
++
+     fn clear_tags(self, lo: &mut [f32], n: usize) -> Result<(), Fault> {
+         if self.masked || !self.ids.compact() {
+             return Err(Fault::Check);
+@@ -1030,7 +1060,7 @@
+     fn put(self, lo: &mut [f32], k: usize, page: DuskPage) -> Result<(), Fault> {
+         let s = lo.get_mut(stage_range(k, self.width)?).ok_or(Fault::Size)?;
+         // No write may turn an occupied tag back into an untouched page.
+-        if page.possible == 0 || page.first.cursor == u32::MAX {
++        if page.possible == 0 || !self.valid_pair(page.first.cursor, page.second.cursor) {
+             return Err(Fault::Check);
+         }
+         self.ids.write(&mut s[4..], page.first.cursor, page.second.cursor)?;
+@@ -1053,7 +1083,7 @@
+         let possible = (s[3] - light07::Z_LIMIT) as u8;
+         let empty = light07::EMPTY[0];
+         if possible == 0 || light07::Z_LIMIT + f32::from(possible) != s[3]
+-            || first.cursor == u32::MAX || first.cursor == second.cursor || !light07::zok(first.hi)
++            || !self.valid_pair(a, b) || !light07::zok(first.hi)
+             || (second.cursor == u32::MAX) != (second.hi == empty)
+             || (second.hi != empty && !light07::zok(second.hi))
+             || (rest != empty && !light07::zok(rest))
+@@ -1256,6 +1286,30 @@
+         *written = end;
+     }
+     Ok(())
++}
++
++// Both one-face and ranked bands charge the entire projected rectangle,
++// and retain every floor contribution even when the tighter roof misses.
++fn outer_span(
++    p: &ProjectedFace, rect: Rect, pad: [f64; 2], count: &mut u64,
++) -> Result<Option<(Rect, f32, f32)>, Fault> {
++    let Some(span) = dusk_span(p, rect, pad) else { return Ok(None) };
++    let grid = rect.pages();
++    let region = span.pages();
++    if region.x0 < grid.x0 || region.x1 > grid.x1
++        || region.y0 < grid.y0 || region.y1 > grid.y1
++        || region.x0 >= region.x1 || region.y0 >= region.y1
++    {
++        return Err(Fault::Grid);
++    }
++    let cells = region.w().checked_mul(region.h()).ok_or(Fault::Size)?;
++    charge_visits(count, u64::try_from(cells).map_err(|_| Fault::Size)?)?;
++    let min = storage_lo(p.all_min());
++    let cap = storage_hi(light07::conservative_up(p.max[2] + PAD));
++    if !light07::zok(min) || !light07::zok(cap) || min > cap {
++        return Err(Fault::NonFinite);
++    }
++    Ok(Some((span, min, cap)))
+ }
+ 
+ // One complete outer-span reduction precedes ANY lower work. Even a slab
+@@ -1287,19 +1341,8 @@
+         }
+         previous = Some(id);
+         let p = project_id(view, source.tris, id)?;
+-        let Some(span) = dusk_span(&p, rect, pad) else { continue };
++        let Some((span, min, cap)) = outer_span(&p, rect, pad, count)? else { continue };
+         let region = span.pages();
+-        if region.x0 < grid.x0 || region.x1 > grid.x1
+-            || region.y0 < grid.y0 || region.y1 > grid.y1
+-        {
+-            return Err(Fault::Grid);
+-        }
+-        charge_visits(count, region.w() as u64 * region.h() as u64)?;
+-        let min = storage_lo(p.all_min());
+-        let cap = storage_hi(light07::conservative_up(p.max[2] + PAD));
+-        if !light07::zok(min) || !light07::zok(cap) {
+-            return Err(Fault::NonFinite);
+-        }
+         let mut roof = None;
+         let mut weight = 0_u32;
+         for y in region.y0..region.y1 {
+@@ -1500,7 +1543,71 @@
+         }
+         if cursor < page.y1 {
+             self.store(Rect { y0: cursor, ..page }, light07::EMPTY[0], light07::EMPTY[1]);
++        }
++        Ok(())
++    }
++
++    // Only an entire authenticated one-id band may omit rank staging.
++    // Filtering a many-id band to one local hit does not qualify. The
++    // same slots, row support, upper and witness resolver handle each page.
++    #[inline(never)]
++    fn single_band(&mut self, view: &View, all_min: Option<&mut [f32]>) -> Result<(), Fault> {
++        if !matches!(self.source.ids, Some([_])) {
++            return Err(Fault::Check);
++        }
++        let id = self.source.id_at(0)?;
++        let grid = self.rect.pages();
++        let tris = self.source.tris;
++        let mut slots: [FaceSlot<'_>; 2] = std::array::from_fn(|_| {
++            FaceSlot::new(view, tris, self.rect, self.pad, &[])
++        });
++        slots[0].select(id);
++        let outer = outer_span(slots[0].face()?, self.rect, self.pad, &mut self.visits[0])?;
++        let Some((span, min, _)) = outer else {
++            // A valid face may miss this authorised local X interval.
++            self.empty_rows(grid.y0, grid.y1);
++            if let Some(m) = all_min {
++                m.fill(f32::INFINITY);
++            }
++            return Ok(());
++        };
++        let region = span.pages();
++        // Finish the independent floor first. Its extent is the broad
++        // span, even for rows on which every subsequent roof test misses.
++        if let Some(m) = all_min {
++            let mut written = 0;
++            for y in region.y0..region.y1 {
++                let begin = ((y - grid.y0) as usize).checked_mul(grid.w())
++                    .and_then(|base| base.checked_add((region.x0 - grid.x0) as usize))
++                    .ok_or(Fault::Size)?;
++                let end = begin.checked_add(region.w()).ok_or(Fault::Size)?;
++                floor_run(m, &mut written, begin, end, min)?;
++            }
++            m[written..].fill(f32::INFINITY);
++        }
++        self.empty_rows(grid.y0, region.y0);
++        for y in region.y0..region.y1 {
++            let possible = possible_rows(span, y)?;
++            let mut next = grid.x0;
++            for x in region.x0..region.x1 {
++                let r = page_rect(x, y);
++                let (a, b) = support(r, self.pad);
++                let hi = roof_at(slots[0].roof()?, a, b)?;
++                if hi == light07::EMPTY[0] {
++                    continue;
++                }
++                if next < x {
++                    self.empty_run(y, next, x);
++                }
++                let first = Lead { cursor: 0, hi };
++                self.page(&mut slots, r, &DuskPage { first, possible, ..DuskPage::EMPTY })?;
++                next = x + 1;
++            }
++            if next < grid.x1 {
++                self.empty_run(y, next, grid.x1);
++            }
+         }
++        self.empty_rows(region.y1, grid.y1);
+         Ok(())
+     }
+ 
+@@ -1528,7 +1635,7 @@
+             marked: 0,
+             hot: std::array::from_fn(|_| None),
+         };
+-        let stage = Stage { width: grid.w(), ids, masked: true };
++        let stage = Stage::new(grid.w(), self.source.len(), ids, true)?;
+         {
+             let mut pages = PageStore::Staged(&mut *self.lo, stage);
+             collect_pages(view, &self.source, self.rect, self.pad, &mut pages, all_min,
+@@ -1965,6 +2072,9 @@
+         // owner must check dusk_ready(view, active) at the ticket boundary.
+         let n = dusk_shape(view, rect, tris.len(), hi.len(), lo.len(),
+                            all_min.as_ref().map(|m| m.len()))?;
++        if n > MAX_PAGES {
++            return Err(Fault::Budget);
++        }
+         if let Some(order) = ids {
+             if !PAGE_DUSK || !STRIP_REUSE {
+                 return Err(Fault::Check);
+@@ -1991,7 +2101,9 @@
+             rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
+             pad: dusk_pad(view), pitch: [view.dx, view.dy],
+         };
+-        if storage != 0 {
++        if coding.single(dst.source.len()) {
++            dst.single_band(view, all_min.as_deref_mut())?;
++        } else if storage != 0 {
+             // No page or cursor is borrowed here. End ownership of any
+             // retained wide-strip vector BEFORE entering tight (noinline).
+             // clear() alone would keep both payloads live on this worker.
+@@ -2012,10 +2124,7 @@
+         } else if coding.compact() {
+             // The unmasked path preserves the R17 page order and its
+             // page-count admission limit. No second page array is live.
+-            if n > MAX_PAGES {
+-                return Err(Fault::Budget);
+-            }
+-            let stage = Stage { width: rect.pages().w(), ids: coding, masked: false };
++            let stage = Stage::new(rect.pages().w(), dst.source.len(), coding, false)?;
+             stage.clear_tags(dst.lo, n)?;
+             collect_pages(view, &dst.source, rect, dst.pad,
+                           &mut PageStore::Staged(&mut *dst.lo, stage),
+@@ -2308,15 +2417,23 @@
+     pub watertight_shared_edges: bool,
+ }
+ 
++// N07-R4-03. No current input proves the hardware seam rule, material
++// eligibility, LOWER permission and exact generation together. Do not
++// let a bare enum, a historical evidence struct or a backup face opt in.
++// Refuse before touching geometry or charging any lower visits.
++fn refuse_quad(lo: &mut [f32]) -> Result<(), Fault> {
++    lo.fill(light07::UNKNOWN[1]);
++    Err(Fault::Check)
++}
++
+ pub fn quad_cover_for_upload(
+     mode: QuadMode, _req: &Upload, _evidence: &QuadEvidence<'_>, _rect: Rect,
+     _hi: &[f32], lo: &mut [f32], _visits: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    if mode == QuadMode::Off {
+-        return Ok(());
++    match mode {
++        QuadMode::Off => Ok(()),
++        QuadMode::Guarded | QuadMode::Exact => refuse_quad(lo),
+     }
+-    lo.fill(light07::UNKNOWN[1]);
+-    Err(Fault::Check)
+ }
+ 
+ /// A bare P2 enum cannot attest AS or seam rules. Explicitly reject an
+@@ -2325,14 +2442,13 @@
+     _view: &View, _tris: &[V], _rect: Rect, _hi: &[f32], lo: &mut [f32],
+     _visits: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    lo.fill(light07::UNKNOWN[1]);
+-    Err(Fault::Check)
++    refuse_quad(lo)
+ }
+ 
+ /// A backup face does not waive the attestation requirement either.
+ pub fn quad_cover_guarded(
+-    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
+-    visits: &mut [u64; 2],
++    _view: &View, _tris: &[V], _rect: Rect, _hi: &[f32], lo: &mut [f32],
++    _visits: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    quad_cover(view, tris, rect, hi, lo, visits)
++    refuse_quad(lo)
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,12 +1,16 @@
+-"""R18 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R19 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
++import os
++import stat
++from contextlib import ExitStack
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+ def _local(path: Path) -> bytes:
+-    if (path.resolve(strict=True) != path or not path.is_file()
+-            or path.stat().st_nlink != 1):
++    info = path.lstat()
++    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
++            or path.resolve(strict=True) != path):
+         raise ValueError(f"S2 refuses redirected or linked source {path}")
+     return path.read_bytes()
+ 
+@@ -18,8 +22,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R18 S2.') or not body.startswith(b"//! R18 S2."):
+-        raise ValueError("S2 requires both R18 sources")
++    if not code.startswith(b'"""R19 S2.') or not body.startswith(b"//! R19 S2."):
++        raise ValueError("S2 requires both R19 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -32,13 +36,16 @@
+ 
+ def _directory(path):
+     p = Path(path).absolute()
+-    if ".." in p.parts or p.resolve(strict=True) != p or not p.is_dir():
++    if (".." in p.parts or p.is_symlink() or any(q.is_symlink() for q in p.parents)
++            or p.resolve(strict=True) != p or not p.is_dir()):
+         raise ValueError(f"S2 refuses a redirected directory {p}")
+     return p
+ 
+ 
+ def _clone(root, work, src, d):
+     script = Path(__file__).absolute()
++    if script.is_symlink():
++        raise ValueError("S2 refuses a linked patch module")
+     source = _directory(script.parent.parent if src is None else src)
+     if source / "S2" / "patch.py" != script:
+         raise ValueError("S2 requires the common input root of this snapshot")
+@@ -87,9 +94,28 @@
+     return apple
+ 
+ 
+-def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
+-          strip_reuse: bool = False, legacy_dusk_scratch: bool = False,
+-          wide_dusk_ids: bool = False):
++def _destination(apple):
++    target = apple / "solar219"
++    dest = target / "lower.rs"
++    # lstat also catches dangling links. Never overwrite any existing
++    # object, including a regular file linked into another checkout.
++    try:
++        info = target.lstat()
++    except FileNotFoundError:
++        return dest
++    if not stat.S_ISDIR(info.st_mode):
++        raise ValueError("S2 requires a local solar219 directory")
++    _directory(target)
++    try:
++        dest.lstat()
++    except FileNotFoundError:
++        return dest
++    raise ValueError("S2 refuses existing or linked lower.rs")
++
++
++def preflight(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False,
++              page_dusk: bool = False, strip_reuse: bool = False,
++              legacy_dusk_scratch: bool = False, wide_dusk_ids: bool = False):
+     if strip_reuse and not page_dusk:
+         raise ValueError("S2 strip_reuse requires page_dusk")
+     if legacy_dusk_scratch and not (local_dusk and page_dusk and strip_reuse):
+@@ -100,12 +126,7 @@
+     snapshot = _snapshot()
+     body = snapshot[1]
+     apple = _anchors(d, root)
+-    target = apple / "solar219"
+-    dest = target / "lower.rs"
+-    if target.is_symlink() or dest.is_symlink() or dest.exists():
+-        raise ValueError("S2 requires an unoccupied, local destination")
+-    if _snapshot() != snapshot:
+-        raise ValueError("S2 changed during assembly")
++    dest = _destination(apple)
+     for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk),
+                           (b"STRIP_REUSE", strip_reuse),
+                           (b"LEGACY_DUSK_SCRATCH", legacy_dusk_scratch),
+@@ -115,9 +136,42 @@
+             raise ValueError("S2 requires unique default-off dusk selectors")
+         if enabled:
+             body = body.replace(marker, marker.replace(b"false", b"true"), 1)
+-    target.mkdir(exist_ok=True)
+-    if target.resolve(strict=True) != target or not target.is_dir():
+-        raise ValueError("S2 refuses a redirected solar219 directory")
+-    with dest.open("xb") as out:
+-        out.write(body)
++    if _snapshot() != snapshot:
++        raise ValueError("S2 changed during assembly")
++    return dest, body
++
++
++def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
++          strip_reuse: bool = False, legacy_dusk_scratch: bool = False,
++          wide_dusk_ids: bool = False):
++    dest, body = preflight(root, work=work, src=src, d=d, local_dusk=local_dusk,
++                           page_dusk=page_dusk, strip_reuse=strip_reuse,
++                           legacy_dusk_scratch=legacy_dusk_scratch, wide_dusk_ids=wide_dusk_ids)
++    apple = dest.parent.parent
++    # Walk from the root without following a substituted path component.
++    # Pin the parent across exclusive creation. No write through a prior file.
++    with ExitStack() as stack:
++        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++        parent = None
++        for part in apple.parts:
++            parent = os.open(part, flags, dir_fd=parent)
++            stack.callback(os.close, parent)
++        if not os.path.samestat(os.fstat(parent), apple.lstat()) or _destination(apple) != dest:
++            raise ValueError("S2 destination changed before creation")
++        try:
++            os.mkdir(dest.parent.name, dir_fd=parent)
++        except FileExistsError:
++            pass
++        folder = os.open(dest.parent.name, flags, dir_fd=parent)
++        stack.callback(os.close, folder)
++        if not os.path.samestat(os.fstat(folder), _directory(dest.parent).lstat()):
++            raise ValueError("S2 destination directory changed")
++        fd = os.open(dest.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
++                     0o644, dir_fd=folder)
++        with os.fdopen(fd, "wb") as out:
++            info = os.fstat(fd)
++            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
++                    or not os.path.samestat(info, dest.lstat())):
++                raise ValueError("S2 requires a private single-link output")
++            out.write(body)
+     return [dest]
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-f99dd8739c3be0744bb1b94a3791858e91422aca19d64812a5f91c2b166c5dce patch.py
+-1be3df1ba3521e0499fb7c9ee502ef5396e4490eb94de6b34febc00b1d9c5bd1 lower.rs
++8cdff19583be98f0208f184d77fd259d5966c912453a8aaf726e6d881d304195 patch.py
++1fc0668f74dc7539df861c5ea37c0f5997606fcc53d9e69d7c6f412d1df68cbd lower.rs

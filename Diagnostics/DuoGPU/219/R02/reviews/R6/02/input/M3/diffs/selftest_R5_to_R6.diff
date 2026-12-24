@@ -1,0 +1,102 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R5/M3/selftest.py	2026-12-20 09:21:39
++++ selftest.py	2026-12-20 09:38:38
+@@ -1,4 +1,4 @@
+-"""02/M3 R5 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R6 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -73,14 +73,15 @@
+ 
+     def reflectedHit(self, bound, bias):
+         self.log.append(("reflectedHit", bound, bias))
+-        hi = max(bound, F32(bias + 0.001))
++        bias = F32(bias)  # N02-R5-01: MSL 0.11f literal, FP32 interval arithmetic
++        hi = max(bound, F32(bias + F32(0.001)))
+         cand = [(F32(d), i) for d, i in self.c.get("city", []) if bias <= F32(d) <= hi]
+         if not cand:
+             return (bound, -1.0)
+         d0 = min(d for d, _ in cand)
+         tied = sorted(i for d, i in cand if d == d0)
+         first = (d0, tied[hash((bound, tuple(tied))) % len(tied)])  # opaque: any coplanar face
+-        win = min(((d, i) for d, i in cand if F32(first[0] - 0.002) <= d <= F32(first[0] + 0.002)),
++        win = min(((d, i) for d, i in cand if F32(first[0] - F32(0.002)) <= d <= F32(first[0] + F32(0.002))),
+                   key=lambda x: (x[0], x[1]))
+         return (win[0], float(win[1]))
+ 
+@@ -90,7 +91,8 @@
+ 
+     def reliefHit(self, bound, bias):
+         self.log.append(("reliefHit", bound, bias))
+-        hi = max(bound, F32(bias + 0.001))
++        bias = F32(bias)
++        hi = max(bound, F32(bias + F32(0.001)))
+         cand = [(F32(d), float(i)) for d, i in self.c.get("relief", []) if bias <= F32(d) <= hi]
+         return min(cand) if cand else (bound, -1.0)
+ 
+@@ -104,7 +106,9 @@
+ 
+ 
+ def shore(p, t, r, water):
+-    return (not water) or F32(p[1] + F32(t * r[1])) > F32(p[1] + 0.26)
++    # FP32 inputs and the MSL 0.26f literal (N02-R5-05 / J02-R5-02 item 3).
++    py = F32(p[1])
++    return (not water) or F32(py + F32(F32(t) * F32(r[1]))) > F32(py + F32(0.26))
+ 
+ 
+ def scene_ray_A(w, p, r, fp, dist, water, g):
+@@ -629,11 +633,53 @@
+     import j02_r4_01 as J
+     ok = J.main() == 0
+     print("j02-r4-01:", "PASS" if ok else "FAIL")
++    return ok
++
++
++def r6_diag_tests():
++    """N02-R5-02: only approved diagnostic expressions are stripped."""
++    ok = True
++    good = ("    gp.bits |= 1u << 11u;", "        gp.candidates = metal::min(15u, gp.candidates + 1u);",
++            "    if (index != hit.primitive_id) gp.bits |= 1u << 14u;", "    thread GP219& gp,")
++    bad = ("    gp.bits |= ++index;", "        gp.candidates = metal::min(15u, query.next() ? 1u : 0u);",
++           "    gp.bits |= index;", "    if (query.next()) gp.bits |= 1u;", "    if ((index = 0u) == 0u) gp.bits |= 1u;",
++           "    gp.bits |= closest = 0.0f;", "    obs.tag = hit.distance;")
++    ok &= all(C._diag_only(l) for l in good) and not any(C._diag_only(l) for l in bad)
++    hw = (A1 / "hardware.metal").read_text()
++    G1 = load("g1r1d", D / "jobs/02/R1/G1/patch.py")
++    g = G1.transform(hw, "on")
++    head = "__attribute__((noinline)) metal::float2 reflectedHit"
++    ok &= C._restore(P.function(g, head)) == C._restore(P.function(hw, head))
++    for label, inj in (("++index before return", ("    return metal::float2(closest, float(index));", "    gp.bits |= ++index;\n    return metal::float2(closest, float(index));")),
++                       ("query.next() in diagnostic rhs", ("        uint candidate = query.get_candidate_primitive_id();", "        uint candidate = query.get_candidate_primitive_id();\n        gp.candidates = metal::min(15u, query.next() ? 1u : 0u);"))):
++        evil = g.replace(inj[0], inj[1], 1)
++        errs = [e for e in C.check(hw, evil, ("reflectedHit",), (), False)[0] if "verbatim restoration" in e]
++        ok &= bool(errs) or print("FAIL", label)
++    print("r6 diag strip:", "PASS" if ok else "FAIL")
++    return bool(ok)
++
++
++def bias_endpoint_tests():
++    """N02-R5-01: the model's city interval starts at FP32(0.11), not double 0.11."""
++    b = F32(0.11)
++    ok = True
++    for d, expect in ((down32(b), False), (0.0625, False), (b, True), (up32(b), True)):
++        w = World({"city": [(d, 3)]})
++        got = w.reflectedHit(500.0, 0.11)[1] >= 0.0
++        if got != expect:
++            print("FAIL bias endpoint", d, got, expect)
++            ok = False
++    # terrain at exactly 6 m and its successor go through the original gate
++    w = World({"relief": [(6.0, 1)]})
++    ok &= w.reliefHit(6.0, 6.0)[1] >= 0.0          # interval [6, 6.001]
++    w = World({"relief": [(up32(6.0), 1)]})
++    ok &= w.reliefHit(6.0, 6.0)[1] >= 0.0
++    print("bias endpoints:", "PASS" if ok else "FAIL")
+     return ok
+ 
+ 
+ if __name__ == "__main__":
+     r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests(),
+-         r4_checker_tests(), j02_r3_03_eval(), j02_r4_01_tests()]
++         r4_checker_tests(), j02_r3_03_eval(), j02_r4_01_tests(), bias_endpoint_tests(), r6_diag_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

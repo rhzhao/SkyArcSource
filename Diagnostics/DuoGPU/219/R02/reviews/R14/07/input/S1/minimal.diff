@@ -1,0 +1,323 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R13. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R14. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -478,9 +478,13 @@
+ 
+ // The single projection pass owns the complete coarse result. It never
+ // keeps the original AS alive, nor asks workers to reproject a triangle.
+-// Allocate blocks on demand. Pre-reserve the block directory so growth
+-// cannot temporarily duplicate a large array behind the caller's budget.
++// Defer both levels of the directory until the first retained run.
++// A group indexes at most 64 blocks; none of the three Vecs grows
++// beyond its original reservation. No transient reallocation copy.
+ const CACHE_BLOCK: usize = 256;
++const CACHE_GROUP: usize = 64;
++const ROW_WORDS: usize = (COARSE_AXIS_MAX as usize + 63) / 64;
++pub const DAY_ROW_BYTES: usize = std::mem::size_of::<[u64; ROW_WORDS]>();
+ const NO_LINK: u32 = u32::MAX;
+ // Source-level rollback inside the opt-in dayproj path. Neither the
+ // ordered local grant nor the floating point solver depends on this.
+@@ -499,35 +503,70 @@
+ }
+ 
+ struct DayCache<T> {
+-    blocks: Vec<Vec<T>>,
++    groups: Vec<Vec<Vec<T>>>,
+     len: usize,
+     limit: usize,
++    bytes: usize,
+ }
+ 
+ impl<T> DayCache<T> {
+-    fn new(max: usize, left: &mut usize) -> Result<Self, Fault> {
+-        let limit = max.min(*left / std::mem::size_of::<T>()).min(NO_LINK as usize);
+-        let blocks = day_storage(limit.div_ceil(CACHE_BLOCK), left)?;
+-        Ok(Self { blocks, len: 0, limit })
++    fn new(max: usize, left: usize) -> Self {
++        let limit = max.min(left / std::mem::size_of::<T>()).min(NO_LINK as usize);
++        Self { groups: Vec::new(), len: 0, limit, bytes: 0 }
+     }
+ 
++    fn start_block(&mut self, left: &mut usize) -> Result<(), Fault> {
++        let block = self.len / CACHE_BLOCK;
++        let group = block / CACHE_GROUP;
++        let remaining = self.limit - self.len;
++        if self.groups.is_empty() {
++            self.groups = day_storage(self.limit.div_ceil(CACHE_BLOCK * CACHE_GROUP), left)?;
++        }
++        if group == self.groups.len() {
++            if self.groups.len() == self.groups.capacity() {
++                return Err(Fault::Check);
++            }
++            let count = remaining.div_ceil(CACHE_BLOCK).min(CACHE_GROUP);
++            self.groups.push(day_storage(count, left)?);
++        }
++        let blocks = self.groups.get_mut(group).ok_or(Fault::Check)?;
++        if blocks.len() != block % CACHE_GROUP || blocks.len() == blocks.capacity() {
++            return Err(Fault::Check);
++        }
++        blocks.push(day_storage(remaining.min(CACHE_BLOCK), left)?);
++        Ok(())
++    }
++
+     fn push(&mut self, value: T, left: &mut usize) -> Result<u32, Fault> {
+         let i = self.len;
+         if i >= self.limit {
+             return Err(Fault::Budget);
+         }
+         if i % CACHE_BLOCK == 0 {
+-            let count = CACHE_BLOCK.min(self.limit - i);
+-            self.blocks.push(day_storage(count, left)?);
++            let before = *left;
++            let reserved = self.start_block(left);
++            // Optional geometry can stop after a partially allocated
++            // directory. Charge those retained headers on that path too.
++            let used = before.checked_sub(*left).ok_or(Fault::Check)?;
++            self.bytes = self.bytes.checked_add(used).ok_or(Fault::Size)?;
++            reserved?;
+         }
+-        self.blocks[i / CACHE_BLOCK].push(value);
++        let block = i / CACHE_BLOCK;
++        let dst = self.groups.get_mut(block / CACHE_GROUP)
++            .and_then(|g| g.get_mut(block % CACHE_GROUP)).ok_or(Fault::Check)?;
++        if dst.len() != i % CACHE_BLOCK || dst.len() == dst.capacity() {
++            return Err(Fault::Check);
++        }
++        dst.push(value);
+         self.len += 1;
+         Ok(i as u32)
+     }
+ 
+     fn get_mut(&mut self, id: u32) -> Result<&mut T, Fault> {
+         let i = id as usize;
+-        self.blocks.get_mut(i / CACHE_BLOCK)
++        let block = i / CACHE_BLOCK;
++        self.groups.get_mut(block / CACHE_GROUP)
++            .and_then(|g| g.get_mut(block % CACHE_GROUP))
+             .and_then(|b| b.get_mut(i % CACHE_BLOCK))
+             .ok_or(Fault::Check)
+     }
+@@ -535,7 +574,9 @@
+     #[inline]
+     fn get(&self, id: u32) -> Result<&T, Fault> {
+         let i = id as usize;
+-        self.blocks.get(i / CACHE_BLOCK)
++        let block = i / CACHE_BLOCK;
++        self.groups.get(block / CACHE_GROUP)
++            .and_then(|g| g.get(block % CACHE_GROUP))
+             .and_then(|b| b.get(i % CACHE_BLOCK))
+             .ok_or(Fault::Check)
+     }
+@@ -562,13 +603,13 @@
+ impl DayLinks {
+     const END: u32 = 0x00ff_ffff;
+ 
+-    fn new(columns: u32, max: usize, left: &mut usize) -> Result<Self, Fault> {
++    fn new(columns: u32, max: usize, left: usize) -> Self {
+         // Keep the old directory bound even when little scratch remains.
+-        let limit = max.min(*left / std::mem::size_of::<DayLink>());
++        let limit = max.min(left / std::mem::size_of::<DayLink>());
+         if columns <= 256 && max <= Self::END as usize {
+-            return Ok(Self::Compact(DayCache::new(limit, left)?));
++            return Self::Compact(DayCache::new(limit, left));
+         }
+-        Ok(Self::Wide(DayCache::new(limit, left)?))
++        Self::Wide(DayCache::new(limit, left))
+     }
+ 
+     fn len(&self) -> usize {
+@@ -917,6 +958,17 @@
+ }
+ 
+ impl DayOrder {
++    fn resident_bytes(&self) -> Result<usize, Fault> {
++        match self {
++            Self::Chain(DayLinks::Wide(v)) => Ok(v.bytes),
++            Self::Chain(DayLinks::Compact(v)) => Ok(v.bytes),
++            Self::Narrow { runs, shared } => runs.capacity()
++                .checked_mul(std::mem::size_of::<DayRun>())
++                .and_then(|n| n.checked_add(shared.bytes))
++                .ok_or(Fault::Size),
++        }
++    }
++
+     // Reserve all indices before changing a segment. A refusal keeps
+     // every R9 chain intact. Geometry blocks can then grow on demand,
+     // with the retained three-point path available for every run.
+@@ -956,10 +1008,7 @@
+         let limit = (link_count / 2)
+             .min(room / size_of::<DayGeometry>())
+             .min(spare / (2 * delta.max(1)));
+-        let Ok(mut shared) = DayCache::<DayGeometry>::new(limit, &mut room) else {
+-            *left = room;
+-            return Ok(Self::Chain(links));
+-        };
++        let mut shared = DayCache::<DayGeometry>::new(limit, room);
+         let mut admit = shared.limit != 0;
+         last.resize(entries, NO_LINK);
+         let mut row_y: Option<u32> = None;
+@@ -1075,6 +1124,18 @@
+         }
+         Ok(g)
+     }
++}
++
++/// Owned heap capacities for one successful build. Peak already includes
++/// resident. Host points, worker planes and DAY_ROW_BYTES are separate.
++#[derive(Clone, Copy, Debug)]
++pub struct DayMemory {
++    pub plan: usize,
++    pub tiles: usize,
++    pub triangles: usize,
++    pub bins: usize,
++    pub resident: usize,
++    pub peak: usize,
+ }
+ 
+ /// One private daylight upper envelope, immutable after build. The full
+@@ -1086,14 +1147,24 @@
+     plan: DayPlan,
+     triangles: DayCache<[Point; 3]>,
+     links: DayOrder,
+-    bytes: usize,
++    memory: DayMemory,
+ }
+ 
+ impl DayProjection {
+     pub fn scratch_bytes(&self) -> usize {
+-        self.bytes
++        self.memory.peak
+     }
+ 
++    pub fn memory(&self) -> DayMemory {
++        self.memory
++    }
++
++    /// P2 PeakSpec.projection_bytes for this build only. Before the
++    /// first allocation reserve the configured limit, not a prior peak.
++    pub fn projection_bytes(&self) -> Result<u64, Fault> {
++        u64::try_from(self.memory.peak).map_err(|_| Fault::Size)
++    }
++
+     /// Charge the returned pair once for this direction, before strip work.
+     /// No partial object escapes cancellation, bad geometry or allocation
+     /// failure. In particular a truncated cache cannot create empty cells.
+@@ -1157,15 +1228,19 @@
+         let mut left = scratch_bytes;
+         let n = shape.0;
+         let mut plan = DayPlan::new(view, strips, local, shape, &mut left, &live)?;
++        let plan_bytes = scratch_bytes.checked_sub(left).ok_or(Fault::Check)?;
++        let before_tiles = left;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
++        let tile_bytes = before_tiles.checked_sub(left).ok_or(Fault::Check)?;
+         let count = tris.len() / 3;
+         // Each retained run belongs to exactly one scheduled segment.
+         // Charge a link and one f64 triple of points for each such run.
+         let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+-        let max_links = count.saturating_mul(n).min(MAX_VISITS as usize).min(scratch_bytes / fetch);
+-        let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), &mut left)?;
+-        let mut links = DayLinks::new(w / PAGE_SIDE, max_links, &mut left)?;
++        let max_links = count.checked_mul(n).ok_or(Fault::Size)?
++            .min(MAX_VISITS as usize).min(scratch_bytes / fetch);
++        let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), left);
++        let mut links = DayLinks::new(w / PAGE_SIDE, max_links, left);
+         let mut fine = 0u64;
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+@@ -1248,6 +1323,7 @@
+             }
+         }
+         // Publish no empty interval until the last caster has contributed.
++        let mut needs_faces = false;
+         for s in &mut plan.segments {
+             if !live() {
+                 return Err(Fault::Snapshot);
+@@ -1272,11 +1348,23 @@
+             {
+                 return Err(Fault::Check);
+             }
++            if class == DayClass::Boundary {
++                needs_faces = true;
++            } else {
++                s.chain = DayRow::EMPTY;
++            }
+             s.class = class;
+         }
+         // Nothing from the transient AS traversal is visible to a worker
+         // before the final face and every requested boundary have sealed.
+-        let links = if local && DAY_NARROW && plan.segments.len() > 1 && links.len() > 1 {
++        let links = if !needs_faces {
++            // A late uniform ceiling may have superseded every boundary.
++            // Release both arenas before the workers borrow their planes.
++            // Do not refund peak or reinterpret a ceiling as an empty cell.
++            drop(links);
++            triangles = DayCache::new(0, 0);
++            DayOrder::Chain(DayLinks::new(w / PAGE_SIDE, 0, 0))
++        } else if local && DAY_NARROW && plan.segments.len() > 1 && links.len() > 1 {
+             DayOrder::pack(
+                 view, whole, &mut plan, &tiles, &triangles, links, scratch_bytes, &mut left, &live,
+             )?
+@@ -1286,9 +1374,18 @@
+         if !live() {
+             return Err(Fault::Snapshot);
+         }
+-        Ok((Self {
+-            view: *view, ticket, tiles, plan, triangles, links, bytes: scratch_bytes - left,
+-        }, [visits, 0]))
++        let bins = links.resident_bytes()?;
++        let peak = scratch_bytes.checked_sub(left).ok_or(Fault::Check)?;
++        let resident = plan_bytes.checked_add(tile_bytes)
++            .and_then(|n| n.checked_add(triangles.bytes))
++            .and_then(|n| n.checked_add(bins)).ok_or(Fault::Size)?;
++        if resident > peak {
++            return Err(Fault::Check);
++        }
++        let memory = DayMemory {
++            plan: plan_bytes, tiles: tile_bytes, triangles: triangles.bytes, bins, resident, peak,
++        };
++        Ok((Self { view: *view, ticket, tiles, plan, triangles, links, memory }, [visits, 0]))
+     }
+ 
+     fn region(&self, v: &View, ticket: Ticket, r: Rect) -> Result<Rect, Fault> {
+@@ -1416,7 +1513,7 @@
+                 let mut expected = 0u64;
+                 // One worker-local row, never a grid bitmap. In particular
+                 // a one-page dirty strip does not clear 2048 byte flags.
+-                let mut active = [0u64; (COARSE_AXIS_MAX as usize + 63) / 64];
++                let mut active = [0u64; ROW_WORDS];
+                 let mut x = p.x0;
+                 while x < p.x1 {
+                     let ci = y * stride + x;
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R13 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R14 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "cd68bd95a838496bb7947ca6a4b37a3d00dd00032a8f1da0786f8b7bbfc12a56"
++PAYLOAD_SHA = "4839e49bb301a1e9a763e1a4b9bfb94dddacb671f79052b9acf1769563e1a03e"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -26,10 +26,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R13 S1.') or not src.startswith(b"//! R02 07/S1 R13."):
+-        raise ValueError("S1 requires the R13 pair")
++    if not body.startswith(b'"""R14 S1.') or not src.startswith(b"//! R02 07/S1 R14."):
++        raise ValueError("S1 requires the R14 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R13 patch")
++        raise ValueError("S1 payload differs from this R14 patch")
+     return src, sha256(body).digest()
+ 
+ 

@@ -1,0 +1,833 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R5. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R6. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -85,6 +85,16 @@
+     pub old: Option<Footprint>,
+     pub new: Option<Footprint>,
+     pub affected: Option<Rect>,
++}
++
++/// Each half-open envelope is expressed in its own grid. Never combine
++/// an old page index with the row stride of the replacement table.
++pub struct EditFootprint {
++    pub old_region: Option<u64>,
++    pub new_region: Option<u64>,
++    pub swept: Bounds,
++    pub prior: Option<Rect>,
++    pub target: Option<Rect>,
+ }
+ 
+ // The isolated 218 host has no C05 publisher. Issue one ID per complete
+@@ -301,8 +311,94 @@
+     pub city: u64, // version of the final opaque caster stream
+     pub snapshot: u32,
+     pub epoch: u32,
++}
++
++/// Issued by the producer of the *actual*, immutable, post-fit AS stream.
++/// No pointer, Buffer, or geometry copy is retained in a plan or a lease.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct AsStamp {
++    pub snapshot: u32,
++    pub city: u64,
++    pub resource: Resource,
++    pub triangles: usize,
++}
++
++impl AsStamp {
++    pub fn vertex_count(self) -> Result<usize, Error> {
++        // Same city limit as trace::finish_fleet, before any slice creation.
++        if self.triangles == 0 || self.triangles > (1 << 24) {
++            return Err(Error::InvalidInput);
++        }
++        self.triangles.checked_mul(3).ok_or(Error::InvalidInput)
++    }
++
++    pub fn byte_len(self) -> Result<usize, Error> {
++        self.vertex_count()?
++            .checked_mul(std::mem::size_of::<[f32; 3]>())
++            .filter(|&n| n <= isize::MAX as usize)
++            .ok_or(Error::InvalidInput)
++    }
++
++    pub fn matches(self, key: Key) -> bool {
++        self.snapshot != 0 && self.snapshot == key.snapshot
++            && self.city != 0 && self.city == key.city
++            && self.resource.version != 0 && self.resource == key.inputs.resource
++            && self.byte_len().is_ok()
++    }
+ }
+ 
++impl Plan {
++    fn require_source(&self, actual: AsStamp) -> Result<(), Error> {
++        if !self.ticket.live() {
++            return Err(Error::Stale);
++        }
++        if !actual.matches(self.key()) || self.source.is_some_and(|s| s != actual) {
++            return Err(Error::Mismatch);
++        }
++        Ok(())
++    }
++
++    /// Borrow only during a private build. P2 must discard a staged result
++    /// if the ticket dies while building. Publication is a separate step.
++    /// The result cannot borrow the callback's slice.
++    pub fn with_as_points<T>(
++        &self,
++        actual: AsStamp,
++        points: &[[f32; 3]],
++        build: impl FnOnce(&[[f32; 3]]) -> T,
++    ) -> Result<T, Error> {
++        self.require_source(actual)?;
++        if points.len() != actual.vertex_count()? {
++            return Err(Error::Mismatch);
++        }
++        let result = build(points);
++        self.require_source(actual)?;
++        Ok(result)
++    }
++
++    /// Producer replays fit and the exact class/primitive order on demand.
++    /// Never infer a stream from the compacted acceleration structure.
++    pub fn with_rebuilt_points<T>(
++        &self,
++        expected: AsStamp,
++        acquire: impl FnOnce() -> Result<(AsStamp, Vec<[f32; 3]>), Error>,
++        build: impl FnOnce(&[[f32; 3]]) -> T,
++    ) -> Result<T, Error> {
++        self.require_source(expected)?;
++        let (actual, points) = acquire()?;
++        if actual != expected {
++            return Err(Error::Mismatch);
++        }
++        self.require_source(actual)?;
++        if points.len() != actual.vertex_count()?
++            || points.iter().flatten().any(|v| !v.is_finite())
++        {
++            return Err(Error::InvalidInput);
++        }
++        self.with_as_points(actual, &points, build)
++    }
++}
++
+ /// A profile is identified by the exact projection AND this resource.
+ /// The publisher may intentionally inherit the same light generation
+ /// through a geometry-only edit. Sky direction is always checked as well.
+@@ -447,6 +543,7 @@
+ 
+ pub struct Plan {
+     ticket: Ticket,
++    source: Option<AsStamp>,
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+     reason: Option<Reason>,
+@@ -511,6 +608,36 @@
+         &self.receivers
+     }
+ 
++    /// Resolve edits lazily, including otherwise unchanged casters on a
++    /// global relight. No second city-size array of footprints is needed.
++    pub fn edit_footprint(&self, id: u64) -> Result<Option<EditFootprint>, Error> {
++        let old = self.old();
++        let new = self.new_objects();
++        let a = old.binary_search_by_key(&id, |o| o.id).ok().map(|i| &old[i]);
++        let b = new.binary_search_by_key(&id, |o| o.id).ok().map(|i| &new[i]);
++        let change = self.changes.binary_search_by_key(&id, |c| c.id)
++            .ok().map(|i| &self.changes[i]);
++        let swept = match change {
++            Some(c) => c.swept,
++            None if self.all() => match a.or(b) {
++                Some(o) => o.bounds,
++                None => return Ok(None),
++            },
++            None => return Ok(None),
++        };
++        let prior = match &self.base {
++            Some(s) => rect(&s.view, swept, false)?,
++            None => None,
++        };
++        Ok(Some(EditFootprint {
++            old_region: a.map(|o| o.region),
++            new_region: b.map(|o| o.region),
++            swept,
++            prior,
++            target: rect(&self.next.view, swept, false)?,
++        }))
++    }
++
+     /// Report the sources to revisit, including *unchanged* buildings behind
+     /// a removal. None means the whole final stream, never an empty district.
+     /// S3 still bins the full final AS: IDs are not triangle ownership proof.
+@@ -877,6 +1004,25 @@
+         self.begin_with_columns(key, view, inventory, motion, columns)
+     }
+ 
++    /// Bind an independent AS publication stamp *before* superseding a
++    /// worker. Reacquiring this job's stream may not change its point count.
++    pub fn begin_for_stream(
++        &mut self,
++        key: Key,
++        view: View,
++        inventory: Inventory,
++        motion: &[Motion],
++        columns: u32,
++        source: AsStamp,
++    ) -> Result<Plan, Error> {
++        if !source.matches(key) {
++            return Err(Error::Mismatch);
++        }
++        let mut plan = self.begin_with_columns(key, view, inventory, motion, columns)?;
++        plan.source = Some(source);
++        Ok(plan)
++    }
++
+     fn prepare(
+         &mut self,
+         key: Key,
+@@ -946,6 +1092,7 @@
+             _ => None,
+         };
+         let mut plan = Plan {
++            source: None,
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
+                 stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
+@@ -1008,7 +1155,7 @@
+         let mut header = [0u32; layout::HEAD_WORDS];
+         if !frame.coherent()
+             || frame.key != plan.key()
+-            || check_dir(dir, frame.key, pool_words).is_err()
++            || check_dir(dir, frame.key, pool_words, plan.abi()).is_err()
+             || (dir.words[layout::H_PAGE_CAP] as usize).checked_mul(layout::PAGE_WORDS)
+                 != Some(pool_words)
+             || plan.next.columns.is_some_and(|c| column_flags(dir) != Ok(c))
+@@ -1022,6 +1169,7 @@
+         // for a legacy caller that didn't pin columns at begin time.
+         if !plan.all() && !self.published_header.as_ref().is_some_and(|old| {
+             [
++                layout::H_MAGIC,
+                 layout::H_PAGE_CAP,
+                 layout::H_FLAGS,
+                 layout::H_NEAR_BASE,
+@@ -1058,12 +1206,25 @@
+         dir_words: impl TryInto<usize>,
+         pool_words: impl TryInto<usize>,
+     ) -> Option<[u32; 4]> {
++        self.checked_binding_abi(frame, bound, dir, dir_words, pool_words, layout::MAGIC)
++    }
++
++    /// abi comes from the selected control/shader interface, never DIR.
++    pub fn checked_binding_abi(
++        &self,
++        frame: &Frame,
++        bound: Key,
++        dir: &DirBuf,
++        dir_words: impl TryInto<usize>,
++        pool_words: impl TryInto<usize>,
++        abi: u32,
++    ) -> Option<[u32; 4]> {
+         let dir_words = dir_words.try_into().ok()?;
+         let pool_words = pool_words.try_into().ok()?;
+-        let control = self.checked_binding_header(
+-            frame, bound, dir.words.get(..layout::HEAD_WORDS)?, dir_words, pool_words,
++        let control = self.binding_header_abi(
++            frame, bound, dir.words.get(..layout::HEAD_WORDS)?, dir_words, pool_words, abi,
+         )?;
+-        check_dir(dir, bound, pool_words).ok()?;
++        check_dir(dir, bound, pool_words, abi).ok()?;
+         layout::frame_fits(&dir.words, control).then_some(control)
+     }
+ 
+@@ -1078,11 +1239,24 @@
+         dir_words: impl TryInto<usize>,
+         pool_words: impl TryInto<usize>,
+     ) -> Option<[u32; 4]> {
++        self.binding_header_abi(frame, bound, header, dir_words, pool_words, layout::MAGIC)
++    }
++
++    fn binding_header_abi(
++        &self,
++        frame: &Frame,
++        bound: Key,
++        header: &[u32],
++        dir_words: impl TryInto<usize>,
++        pool_words: impl TryInto<usize>,
++        abi: u32,
++    ) -> Option<[u32; 4]> {
+         let dir_words = dir_words.try_into().ok()?;
+         let pool_words = pool_words.try_into().ok()?;
+         let approved = self.published_header.as_ref()?;
+         if self.route(frame) != Route::UseTable
+             || bound != frame.key
++            || abi != approved[layout::H_MAGIC]
+             || header != approved.as_slice()
+             || self.published_words < layout::HEAD_WORDS
+             || dir_words < self.published_words
+@@ -1108,10 +1282,22 @@
+         dir_words: impl TryInto<usize>,
+         pool_words: impl TryInto<usize>,
+     ) -> Option<[u32; 4]> {
+-        if lease.retired || !self.authorized_ticket(frame.key)?.same(lease.ticket()) {
++        self.checked_lease_abi(frame, lease, dir_words, pool_words, layout::MAGIC)
++    }
++
++    pub fn checked_lease_abi(
++        &self,
++        frame: &Frame,
++        lease: &SlotLease,
++        dir_words: impl TryInto<usize>,
++        pool_words: impl TryInto<usize>,
++        abi: u32,
++    ) -> Option<[u32; 4]> {
++        let ticket = self.authorized_ticket(frame.key)?;
++        if !lease.matches(frame.key, ticket.layout_ticket()) || !ticket.same(lease.ticket()) {
+             return None;
+         }
+-        self.checked_binding_header(frame, lease.key(), lease.header(), dir_words, pool_words)
++        self.binding_header_abi(frame, lease.key(), lease.header(), dir_words, pool_words, abi)
+     }
+ 
+     /// Optional C02 light gate, invoked with actual per-frame uniforms and
+@@ -1170,6 +1356,24 @@
+         }
+     }
+ 
++    /// Compare the desired scene with the actual frame before resolving a
++    /// pending activation. A coherent AS for that geometry can always run A.
++    /// A different AS may only be presented with its entire previous scene.
++    pub fn route_pending(&self, frame: &Frame, requested: Key) -> Route {
++        let actual = frame.key;
++        if !frame.coherent() || actual.snapshot < self.minimum_snapshot
++            || requested.snapshot == 0 || requested.world == 0
++            || requested.city == 0 || actual.city != requested.city
++            || actual.inputs.resource != requested.inputs.resource
++        {
++            return Route::HoldPreviousScene;
++        }
++        if actual != requested || requested.epoch == 0 {
++            return Route::Original;
++        }
++        self.route(frame)
++    }
++
+     pub fn route(&self, frame: &Frame) -> Route {
+         if !frame.coherent() || frame.key.snapshot < self.minimum_snapshot {
+             return Route::HoldPreviousScene;
+@@ -1212,7 +1416,8 @@
+         Some(false) => layout::COL_AUX_COVER,
+         None => return false,
+     };
+-    columns & !(layout::COL_NEAR | layout::COL_SUPER | aux | layout::COL_AUX_SOLO) == 0
++    columns & !(layout::COL_NEAR | layout::COL_SUPER | aux | layout::COL_AUX_SOLO
++        | layout::COL_ROWS) == 0
+         && (columns & layout::COL_AUX_SOLO == 0 || columns & aux != 0)
+ }
+ 
+@@ -1241,10 +1446,15 @@
+     } else {
+         0
+     };
+-    Ok(near | aux | summary | solo)
++    let rows = match w[layout::H_MAGIC] {
++        layout::MAGIC => 0,
++        layout::MAGIC_ROWS => layout::COL_ROWS,
++        _ => return Err(Error::Mismatch),
++    };
++    Ok(near | aux | summary | solo | rows)
+ }
+ 
+-fn check_dir(dir: &DirBuf, key: Key, pool_words: usize) -> Result<(), Error> {
++fn check_dir(dir: &DirBuf, key: Key, pool_words: usize, abi: u32) -> Result<(), Error> {
+     if key.snapshot == 0
+         || key.epoch == 0
+         || dir.words.len() < layout::HEAD_WORDS
+@@ -1254,7 +1464,7 @@
+         return Err(Error::Mismatch);
+     }
+     let p = key.inputs.projection;
+-    DirBuf::validate(
++    DirBuf::validate_abi(
+         &dir.words,
+         pool_words,
+         p.sun.map(f32::from_bits),
+@@ -1262,9 +1472,18 @@
+             snapshot: key.snapshot,
+             epoch: key.epoch,
+         },
++        abi,
+     )
+     .map_err(|_| Error::Mismatch)?;
+     let w = &dir.words;
++    // Never interpret a missing page as an empty row. Require physical
++    // backing even if an optional writer would otherwise allow a mask.
++    if abi == layout::MAGIC_ROWS && w[layout::HEAD_WORDS..w[layout::H_DIR_WORDS] as usize]
++        .chunks_exact(layout::COARSE_WORDS)
++        .any(|e| e[2] != 0 && e[2] & layout::PAGE_MASK == 0)
++    {
++        return Err(Error::Mismatch);
++    }
+     if w[layout::H_SNAPSHOT] != key.snapshot
+         || w[layout::H_EPOCH] != key.epoch
+         || w[layout::H_U..layout::H_U + 3] != p.axes[0]
+@@ -1340,6 +1559,29 @@
+         flags: u32,
+         columns: u32,
+     ) -> Result<(DirBuf, layout::Dirty), Error> {
++        self.make_directory(base, page_cap, flags, columns, false)
++    }
++
++    /// Only SlotLedger owns Direct references. The returned Dirty never
++    /// includes a release or upload list, even on a partial fork.
++    pub fn directory_direct(
++        &self,
++        base: Option<(&DirBuf, Key)>,
++        page_cap: u32,
++        flags: u32,
++        columns: u32,
++    ) -> Result<(DirBuf, layout::Dirty), Error> {
++        self.make_directory(base, page_cap, flags, columns, true)
++    }
++
++    fn make_directory(
++        &self,
++        base: Option<(&DirBuf, Key)>,
++        page_cap: u32,
++        flags: u32,
++        columns: u32,
++        direct: bool,
++    ) -> Result<(DirBuf, layout::Dirty), Error> {
+         if self.ticket.cancelled() {
+             return Err(Error::Stale);
+         }
+@@ -1369,7 +1611,7 @@
+         let words = (page_cap as usize)
+             .checked_mul(layout::PAGE_WORDS)
+             .ok_or(Error::InvalidInput)?;
+-        check_dir(src, old, words)?;
++        check_dir(src, old, words, self.abi())?;
+         if src.words[layout::H_PAGE_CAP] != page_cap
+             || src.words[layout::H_FLAGS] != flags
+             || column_flags(src)? != columns
+@@ -1379,11 +1621,14 @@
+         let mut dir = src
+             .fork(k.snapshot, k.epoch)
+             .map_err(|_| Error::Allocation)?;
+-        delta.retired = reserved(self.dirty().count())?;
++        let mut detached = reserved(self.dirty().count())?;
+         for r in self.strips() {
+-            let pages = layout::invalidate(&mut dir, r, &mut delta.retired);
++            let pages = layout::invalidate(&mut dir, r, &mut detached);
+             delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+         }
++        if !direct {
++            delta.retired = detached;
++        }
+         // P1 clears the coarse item and near/aux plus each intersected
+         // 4x4 summary. S3 reduces all 16 children after rebuilding strips.
+         // P2 alone retires the old slots, once the last reference completes.
+@@ -1404,8 +1649,17 @@
+ }
+ 
+ impl Plan {
++    pub fn abi(&self) -> u32 {
++        if self.next.columns.unwrap_or(0) & layout::COL_ROWS != 0 {
++            layout::MAGIC_ROWS
++        } else {
++            layout::MAGIC
++        }
++    }
++
+     fn check_columns(&self, columns: u32) -> Result<(), Error> {
+         if !columns_match(self.next.view.s, columns)
++            || (columns & layout::COL_ROWS != 0 && self.next.columns.is_none())
+             || self.next.columns.is_some_and(|pinned| pinned != columns)
+         {
+             return Err(Error::Mismatch);
+@@ -1557,7 +1811,7 @@
+         if !self.ticket.live() {
+             return Err(Error::Stale);
+         }
+-        check_dir(dir, self.key(), logical_pool_words)?;
++        check_dir(dir, self.key(), logical_pool_words, self.abi())?;
+         self.check_columns(column_flags(dir)?)?;
+         let cap = dir.words[layout::H_PAGE_CAP] as usize;
+         if cap.checked_mul(layout::PAGE_WORDS) != Some(logical_pool_words) {
+@@ -1598,7 +1852,10 @@
+     dir.words[layout::HEAD_WORDS..end]
+         .chunks_exact(layout::COARSE_WORDS)
+         .enumerate()
+-        .filter_map(|(ci, e)| Some((ci as u32, e[2].checked_sub(1)? as usize, e[3] >> 2)))
++        .filter_map(|(ci, e)| {
++            let page = e[2] & layout::PAGE_MASK;
++            Some((ci as u32, page.checked_sub(1)? as usize, e[3] >> 2))
++        })
+ }
+ 
+ fn held_indices(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+@@ -1614,6 +1871,17 @@
+     })
+ }
+ 
++/// A borrowed, fully reduced cell. No page data is retained by the ledger.
++#[derive(Clone, Copy)]
++pub struct PageInput<'a> {
++    pub ci: u32,
++    pub valid: u64,
++    pub hi: &'a [f32; layout::PAGE_CELLS],
++    pub lo: &'a [f32; layout::PAGE_CELLS],
++}
++
++const MAX_RUN: usize = 64;
++
+ // Optional P2 backend. Use INSTEAD OF PoolBuf on one fresh physical pool.
+ // There is no second publication counter and no CPU copy of page contents.
+ // code == 0: FREE. code != 0 and refs == 0: STAGING. refs > 0: read-only,
+@@ -1621,6 +1889,9 @@
+ #[derive(Clone, Copy, Default, Debug)]
+ struct Slot {
+     code: u32,
++    // While FREE this is the inverse index in free[]. While STAGING or
++    // referenced it is the coarse cell (low 24) plus proven empty rows
++    // (high 8). Neither field is packed into the actual POOL owner word.
+     owner: u32,
+     refs: u32,
+     last_epoch: u32,
+@@ -1636,6 +1907,10 @@
+     fork_epoch: Option<u32>,
+     failed: bool,
+     next_code: u32,
++    // Until another release, all earlier starts for that length have
++    // already been ruled out. No rescanning a fragmented full pool.
++    search: [u32; MAX_RUN + 1],
++    remaining: usize,
+ }
+ 
+ /// Exactly one per published physical ring entry, never cloned. Keep this
+@@ -1669,15 +1944,33 @@
+         self.last_use
+     }
+ 
+-    /// Called once for a whole frame, before encoding any pass. The owner
+-    /// also registers an abandoned submission in the same serial queue.
+-    pub fn pin(&mut self, serial: u64) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+-        if self.retired || !self.ticket.authorized() || serial == 0 || serial <= self.last_use {
++    pub fn matches(&self, key: Key, ticket: layout::Ticket) -> bool {
++        !self.retired && self.ticket.authorized()
++            && key == self.key && key.snapshot != 0 && key.epoch != 0
++            && self.ticket.layout_ticket() == ticket
++            && ticket.snapshot == key.snapshot && ticket.epoch == key.epoch
++            && self.header[layout::H_SNAPSHOT] == key.snapshot
++            && self.header[layout::H_EPOCH] == key.epoch
++    }
++
++    pub fn pin_for(
++        &mut self,
++        key: Key,
++        ticket: layout::Ticket,
++        serial: u64,
++    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
++        if !self.matches(key, ticket) || serial == 0 || serial <= self.last_use {
+             return Err(Error::Stale);
+         }
+         self.last_use = serial;
+         Ok(&self.header)
+     }
++
++    /// Called once for a whole frame, before encoding any pass. The owner
++    /// also registers an abandoned submission in the same serial queue.
++    pub fn pin(&mut self, serial: u64) -> Result<&[u32; layout::HEAD_WORDS], Error> {
++        self.pin_for(self.key, self.ticket.layout_ticket(), serial)
++    }
+ }
+ 
+ impl SlotLedger {
+@@ -1689,6 +1982,9 @@
+         slots.resize(cap as usize, Slot::default());
+         let mut free = reserved(cap as usize)?;
+         free.extend((0..cap).rev());
++        for (i, &slot) in free.iter().enumerate() {
++            slots[slot as usize].owner = i as u32;
++        }
+         Ok(Self {
+             identity: Arc::new(()),
+             slots,
+@@ -1698,6 +1994,8 @@
+             fork_epoch: None,
+             failed: false,
+             next_code: 1,
++            search: [0; MAX_RUN + 1],
++            remaining: 0,
+         })
+     }
+ 
+@@ -1733,6 +2031,141 @@
+         self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
+     }
+ 
++    /// One writer holds this ledger until end(). Arrange the next 'count'
++    /// pops in ascending physical order. No DIR can name a FREE slot. A miss
++    /// changes neither free order nor page data, so single writes can follow.
++    pub fn reserve_run(&mut self, plan: &Plan, count: usize) -> Result<bool, Error> {
++        if !self.owns(plan) || !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        if self.failed || self.remaining != 0 || !(1..=MAX_RUN).contains(&count) {
++            self.failed = true;
++            return Err(Error::InvalidInput);
++        }
++        if self.free.len() < count || (count > 1 && !plan.all()) {
++            return Ok(false);
++        }
++        if self.next_code > layout::CODE_LIMIT - count as u32 {
++            self.failed = true;
++            return Err(Error::Exhausted);
++        }
++        let top = self.free.len() - 1;
++        let first = self.free[top];
++        // Fresh pool: no search and no stack shuffling.
++        if (1..count).all(|i| self.free[top - i] == first + i as u32) {
++            self.remaining = count;
++            return Ok(true);
++        }
++        let mut len = 0;
++        let mut start = None;
++        for i in self.search[count] as usize..self.slots.len() {
++            let s = self.slots[i];
++            len = if s.code == 0 && s.refs == 0 { len + 1 } else { 0 };
++            if len == count {
++                start = Some(i + 1 - count);
++                break;
++            }
++        }
++        let Some(start) = start else {
++            self.search[count] = self.page_cap();
++            return Ok(false);
++        };
++        if !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        for i in 0..count {
++            let index = start + i;
++            let from = self.slots[index].owner as usize;
++            let to = top - i;
++            if from > to || self.free[from] as usize != index {
++                self.failed = true;
++                return Err(Error::Mismatch);
++            }
++            let displaced = self.free[to] as usize;
++            self.free.swap(from, to);
++            self.slots[displaced].owner = from as u32;
++            self.slots[index].owner = to as u32;
++        }
++        self.search[count] = (start + count) as u32;
++        self.remaining = count;
++        Ok(true)
++    }
++
++    fn return_slot(&mut self, index: u32) {
++        self.slots[index as usize] = Slot {
++            owner: self.free.len() as u32,
++            ..Slot::default()
++        };
++        self.free.push(index);
++    }
++
++    fn batch(
++        &mut self,
++        plan: &Plan,
++        pages: &[PageInput<'_>],
++        out: &mut [(u32, u32)],
++        mut write: impl FnMut(&mut Self, &PageInput<'_>) -> Result<Option<(u32, u32)>, Error>,
++    ) -> Result<bool, Error> {
++        if !self.owns(plan) || !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        if pages.len() != out.len() || pages.len() > MAX_RUN
++            || pages.iter().enumerate().any(|(i, p)| {
++                p.ci as usize >= plan.mask.len() || p.valid == 0
++                    || pages[..i].iter().any(|other| other.ci == p.ci)
++            })
++        {
++            self.failed = true;
++            return Err(Error::InvalidInput);
++        }
++        if !self.reserve_run(plan, pages.len())? {
++            return Ok(false);
++        }
++        // Only publish page/code pairs to the caller after the entire run
++        // succeeds. On partial failure every touched slot stays in staged.
++        let mut pairs = [(0u32, 0u32); MAX_RUN];
++        for (i, page) in pages.iter().enumerate() {
++            let Some(pair) = write(self, page)? else {
++                self.failed = true;
++                return Err(Error::Mismatch);
++            };
++            if i > 0 && pair.0 != pairs[i - 1].0 + 1 {
++                self.failed = true;
++                return Err(Error::Mismatch);
++            }
++            pairs[i] = pair;
++        }
++        if !plan.ticket.live() {
++            return Err(Error::Stale);
++        }
++        out.copy_from_slice(&pairs[..pages.len()]);
++        Ok(true)
++    }
++
++    pub fn write_run<'a>(
++        &mut self,
++        plan: &Plan,
++        pages: &[PageInput<'_>],
++        out: &mut [(u32, u32)],
++        mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
++    ) -> Result<bool, Error> {
++        self.batch(plan, pages, out, |ledger, p| {
++            ledger.write(plan, p.ci, p.valid, p.hi, p.lo, &mut destination)
++        })
++    }
++
++    pub fn write_run_to(
++        &mut self,
++        plan: &Plan,
++        pages: &[PageInput<'_>],
++        out: &mut [(u32, u32)],
++        sink: &mut dyn layout::PageSink,
++    ) -> Result<bool, Error> {
++        self.batch(plan, pages, out, |ledger, p| {
++            ledger.write_to(plan, p.ci, p.valid, p.hi, p.lo, sink)
++        })
++    }
++
+     /// P2 supplies only the exclusive, zero-based FREE slot, never an alias
+     /// to the entire shared allocation. The result is (one-based page, code)
+     /// for S3. None means budget drop: no page, no AUX/NEAR on that entry.
+@@ -1803,7 +2236,7 @@
+             return Err(Error::Mismatch);
+         }
+         self.failed = true;
+-        if ci as usize >= plan.mask.len() || valid == 0 {
++        if ci as usize >= plan.mask.len() || ci > layout::PAGE_MASK || valid == 0 {
+             return Err(Error::InvalidInput);
+         }
+         for k in 0..layout::PAGE_CELLS {
+@@ -1820,9 +2253,16 @@
+             }
+         }
+         let Some(&index) = self.free.last() else {
++            if self.remaining != 0 {
++                return Err(Error::Mismatch);
++            }
+             self.failed = false;
+             return Ok(None);
+         };
++        let slot = self.slots[index as usize];
++        if slot.code != 0 || slot.refs != 0 || slot.owner as usize != self.free.len() - 1 {
++            return Err(Error::Mismatch);
++        }
+         if self.next_code >= layout::CODE_LIMIT {
+             return Err(Error::Exhausted);
+         }
+@@ -1831,7 +2271,13 @@
+         let code = self.next_code;
+         self.next_code += 1;
+         let _ = self.free.pop();
+-        self.slots[index as usize] = Slot { code, owner: ci, refs: 0, last_epoch: 0 };
++        self.remaining = self.remaining.saturating_sub(1);
++        let owner = if plan.abi() == layout::MAGIC_ROWS {
++            ci | (u32::from(layout::empty_rows(valid, hi)) << 24)
++        } else {
++            ci
++        };
++        self.slots[index as usize] = Slot { code, owner, refs: 0, last_epoch: 0 };
+         self.staged.push(index);
+         if !emit(index, code) {
+             return Err(Error::Allocation);
+@@ -1874,12 +2320,13 @@
+         }
+         self.failed = true;
+         self.fork_epoch = None;
++        self.remaining = 0;
++        self.search.fill(0);
+         while let Some(&index) = self.staged.last() {
+             if !clear_code(index) {
+                 return Err(Error::Allocation);
+             }
+-            self.slots[index as usize] = Slot::default();
+-            self.free.push(index);
++            self.return_slot(index);
+             let _ = self.staged.pop();
+         }
+         self.job = None;
+@@ -1888,13 +2335,16 @@
+     }
+ 
+     fn validated_lease(&self, plan: &Plan, dir: &DirBuf) -> Result<SlotLease, Error> {
+-        if self.failed || self.page_cap() != dir.words[layout::H_PAGE_CAP] {
++        if self.failed || self.remaining != 0 || self.page_cap() != dir.words[layout::H_PAGE_CAP] {
+             return Err(Error::Mismatch);
+         }
+         let mut fresh = 0;
+         let held = plan.checked_pages(dir, |ci, index, code| {
+             let slot = self.slots[index];
+-            if slot.owner != ci || slot.code != code || slot.refs == u32::MAX {
++            if slot.owner & layout::PAGE_MASK != ci || slot.code != code || slot.refs == u32::MAX
++                || (plan.abi() == layout::MAGIC_ROWS
++                    && dir.rows(ci as usize) & !((slot.owner >> 24) as u8) != 0)
++            {
+                 return Err(Error::Mismatch);
+             }
+             if slot.refs == 0 {
+@@ -2014,6 +2464,7 @@
+     /// serial observed out of order. Keep the lease on any refusal.
+     pub fn retire(&mut self, lease: &mut SlotLease, completed: u64) -> Result<(), Error> {
+         if !Arc::ptr_eq(&self.identity, &lease.identity)
++            || self.remaining != 0
+             || lease.retired || lease.ticket.authorized() || completed < lease.last_use
+             || self.fork_epoch == Some(lease.key.epoch)
+         {
+@@ -2023,12 +2474,12 @@
+         if held_indices(&lease.held).any(|i| self.slots[i].refs == 0) {
+             return Err(Error::Mismatch);
+         }
++        self.search.fill(0);
+         for i in held_indices(&lease.held) {
+             let slot = &mut self.slots[i];
+             slot.refs -= 1;
+             if slot.refs == 0 {
+-                *slot = Slot::default();
+-                self.free.push(i as u32);
++                self.return_slot(i as u32);
+             }
+         }
+         lease.retired = true;
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R5 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R6 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "0e6d2637950e4b5449f4cedc96fc7658c791fd404f6eb39c008b1dc721359ab1"
++PAYLOAD = "26386c1f1b2b332021482ef2db03aa49f3f1553eb74fcc82b5aca706de8b9e56"
+ 
+ 
+ def apply(root: Path):
+@@ -22,8 +22,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R5.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R5 payload drift")
++    if not module.startswith(b"//! 07/S6 R6.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R6 payload drift")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

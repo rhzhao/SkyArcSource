@@ -1,0 +1,272 @@
+--- /dev/null
++++ b/intake.py
+@@ -0,0 +1,226 @@
++"""Read-only closed-case intake for 221c. Exit 1 = V stopped, 2 = invalid archive.
++No launch, device, timeline measurement, image transformation or approval route.
++"""
++import csv
++import hashlib
++import json
++import sys
++from pathlib import Path
++
++ROOT = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
++PIN = "804b5faf129a06acbb61fae14427e492d30968ed1bddac660efa818ffff56ffd"
++IM = "images/b221/"
++RUN = "frames/b221/images/"
++POSE = "t x y z speed mach bank yaw pitch".split()
++SETTING = "period quality rt fx w h out_w out_h mist_test full_mirror weather".split()
++SHOTS = (211, 325, 490, 565, 610)
++CASES = (("fixed01","A","photos"), ("vsFixed","VS","photos"),
++         ("vFixed","V","photos"), ("voProof","VO","nora-stages"),
++         ("VS01","VS","nora-photos"))
++
++
++def require(ok, detail):
++    if not ok:
++        raise ValueError(detail)
++
++
++def sha(path):
++    require(path.is_file() and not path.is_symlink(), str(path))
++    h = hashlib.sha256()
++    with path.open("rb") as f:
++        for chunk in iter(lambda: f.read(1048576), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def document(path):
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++def rows(path):
++    with path.open(encoding="utf-8", newline="") as f:
++        return list(csv.DictReader(f, strict=True))
++
++
++def picture_result(a, v, changed, *, vo_zero):
++    """Only an observed A/V pair can describe this particular output.
++    VO is an independent observation, deliberately absent from image logic.
++    """
++    del vo_zero
++    if not a or not v or changed is None:
++        return "MISSING_A_V_PAIR"
++    require(all(isinstance(d,str) and len(d)==64 and all(c in "0123456789abcdef" for c in d)
++                for d in (a,v)), "invalid image digest")
++    require(type(changed) is int and 0<=changed<=2853*2007, "invalid pixel count")
++    if changed:
++        require(a != v, "reported change against identical image bytes")
++        return "CHANGED"
++    return "EXACT_THIS_PAIR_ONLY" if a == v else "UNRESOLVED_BYTES"
++
++
++def bind(root):
++    pin = Path(__file__).with_name("inputs.json")
++    require(sha(pin)==PIN, "changed input inventory")
++    hashes = document(pin)
++    for k, expected in hashes.items():
++        require(sha(root/k)==expected, k)
++    installed = document(root/"device/build-221/receipt.json")
++    pkg = document(root/"packages/dev221c/proof/valid.json")
++    ev = document(root/IM/"evV1/verify.json")
++    lock = installed["attest"]
++    require(installed["verified"] is True and installed["tag"]=="dev221c" and
++            installed["build"]==pkg["build"]==ev["build"]==221 and
++            installed["source"]==pkg["source"]==ev["source"] and
++            lock==hashes["packages/dev221c/proof/valid.json"]==ev["lock"], "221c identity")
++    require(all(ev["evidence"][k]==hashes[IM+k+".csv"] for k in ("vsFixed","VS01")), "VS references")
++    require(ev["stats"]==hashes[IM+"evV1/stats.csv"] and ev["V"]=="not eligible for timing"
++            and ev["VO"]=="no winning samples among proposed edges", "receipt scope")
++    permits=[]
++    for period in (0,1):
++        auth=document(root/f"device/v-allowed-221-{period}-1.json")
++        require((auth["period"],auth["q"],auth["build"],auth["lock"])==(period,1,221,lock)
++                and auth["for_photos_only"] is True, "photo-only boundary")
++        for k,digest in auth["evidence"].items():
++            if k in hashes:
++                require(hashes[k]==digest,k)
++        permits.append(auth)
++    return lock,ev,permits
++
++
++def run(root,folder,period,arm,mode,lock,ev,auth):
++    base=root/RUN/folder
++    plan=document(base/"plan.json")
++    done=document(base/"finished.json")["runs"]
++    require(plan["sha"]==lock and len(plan["cases"])==len(done)==2,folder)
++    ix,=[i for i,c in enumerate(plan["cases"]) if c["period"]==period]
++    c=plan["cases"][ix]
++    require((c["mode"],c["q"],c["arm"])==(mode,1,arm),folder)
++    path=base/f"{ix+1:02}-{arm}-d{period}q1"
++    rel=str(path.relative_to(root))
++    require(sha(path/"complete.json")==done[ix],rel)
++    if arm!="V":
++        require(auth["evidence"][rel+"/complete.json"]==done[ix],rel)
++    if folder in ("voProof","VS01"):
++        require(ev["evidence"][folder+"/"+path.name]==done[ix],rel)
++    receipt=document(path/"complete.json")
++    hashes=receipt["hashes"]
++    for k,value in hashes.items():
++        obj=path/k
++        require(obj.resolve()==obj and path in obj.parents and sha(obj)==value,rel+"/"+k)
++    meta=document(path/"run.json")
++    require({"run.json","data/flight.csv","data/route218.csv"}<=set(hashes),rel)
++    require((meta["arm"],meta["mode"],meta["run"],meta["period"],meta["quality"],meta["weather"],
++             meta["model"],meta["build"],meta["lock"])==
++            (arm,mode,receipt["run"],period,1,0,"Arc07",221,lock),rel)
++    require(("--v3-proof" in meta["args"])==(arm=="VO") and "--v3-hiz" not in meta["args"],rel)
++    flight=rows(path/"data/flight.csv")
++    route=rows(path/"data/route218.csv")
++    require(len(flight)==len(route)==(14 if mode=="photos" else 690),rel)
++    for i,(f,r) in enumerate(zip(flight,route),1):
++        require(r["serial"]==str(i) and r["requested"]==r["actual"]==r["arm"]==arm and
++                r["library_origin"]=="A" and 0<=int(r["candidates"])<=int(r["batches"]) and
++                f["status"]=="4" and f["interrupted"]=="0" and
++                [int(f[k]) for k in SETTING]==[period,1,1,1,1536,1081,2853,2007,0,0,0],
++                (rel,i))
++    return path, meta["run"], hashes, flight, route
++
++
++def vo_receipt(root,obs,auth):
++    path,name,h,flight,route=obs
++    key=str((path/"vo-verdict.json").relative_to(root))
++    require(sha(path/"vo-verdict.json")==auth["evidence"][key], key)
++    verdict=document(path/"vo-verdict.json")
++    require({"data/"+n for n in ("v3.rows.csv","v3.pages.csv","v3.frames.csv","v3.groups.csv",
++                "v3.seal","v1.frames.csv","nora.csv","nora219.json")}<=set(h), name)
++    require(not any(k.endswith(".png") for k in h),name)
++    require((path/"data/v3.seal").read_text()==f"VO,690,{name}\n",name)
++    app=document(path/"data/nora219.json")
++    require(app["run"]==name and app["rows"]==690 and app["interrupted"] is False and
++            app["lab"]["content"] in auth["content"] and auth["callback_audit"][name]["count"]==690,name)
++    empty=[i for i,r in enumerate(route,1) if int(r["batches"])==0]
++    require(verdict["frames"]==690 and verdict["slots"]==sum(int(r["batches"]) for r in route)
++            and verdict["va_candidates"]==sum(int(r["candidates"]) for r in route)
++            and empty==verdict["independent_empty_frames"]==list(range(652,691))
++            and verdict["vb_candidates"] is None,name)
++    return {"run":name,"frames":690,"slots":verdict["slots"],"proposals":verdict["va_candidates"],
++            "empty":"652-690","recorded_proposal_winners":0,"color_pairs":0}
++
++
++def receive(root=ROOT):
++    lock,ev,permits=bind(root)
++    fixed=rows(root/IM/"vFixed.csv")
++    delta={r["image"]:r for r in rows(root/IM/"edgeDiag1/coverage.csv")}
++    require(len(fixed)==56 and len(delta)==28,"incomplete fixed targets")
++    registered=set()
++    evidence=[]
++    targets=[]
++    for period in (0,1):
++        auth=permits[period]
++        a,vs,v,vo,nvs=[run(root,k,period,arm,mode,lock,ev,auth) for k,arm,mode in CASES]
++        registered.update((vo[0],v[0]))
++        evidence.append(vo_receipt(root,vo,auth))
++        require(not any(k.startswith(("data/v3.","data/v1.")) for k in v[2]),"V receipt changed")
++        vo_xyz={tuple(f[k] for k in ("x","y","z")) for f in vo[3]}
++        for i,f in enumerate(v[3]):
++            image=f"{period*14+i+1:02}"
++            file=image+".png"
++            key="data/"+file
++            require(f["id"]==image and all(all(f[k]==pair[3][i][k] for k in POSE+SETTING+["id","scene"])
++                    for pair in (a,vs)),image)
++            require(tuple(f[k] for k in ("x","y","z")) not in vo_xyz,"unexpected shared position "+image)
++            r=v[4][i]
++            require(all(r[k]==pair[4][i][k] for pair in (a,vs) for k in
++                        ("library_sha256","resources","library","planar","hidden_sea")),image)
++            require(a[2][key]==vs[2][key],image)
++            d=delta[image]
++            x,=[x for x in fixed if x["image"]==file and x["arm"]=="V"]
++            require(x["run"]==v[1] and x["reference"]==a[1] and x["base_sha"]==a[2][key]==d["original"]
++                    and x["sha256"]==v[2][key]==d["candidate"] and int(x["period"])==int(d["period"])==period
++                    and all(x[k]==d[k] for k in ("changed","peak","over8"))
++                    and r["candidates"]==d["rejected"] and r["candidate_tris"]==d["candidate_tris"],image)
++            outcome=picture_result(a[2][key],v[2][key],int(x["changed"]),vo_zero=True)
++            same_t="|".join(str(j) for j,z in enumerate(vo[3],1) if z["t"]==f["t"])
++            targets.append(dict(period=period,target=file,serial=i+1,scene=f["scene"],t=f["t"],
++                xyz=" ".join(f[k] for k in ("x","y","z")),same_t_nora_serial=same_t,
++                same_view_vo="absent",actual_v=v[1],v_candidates=r["candidates"],v_candidate_tris=r["candidate_tris"],
++                changed=int(x["changed"]),peak=int(x["peak"]),over8=int(x["over8"]),image_evidence=outcome))
++        shots=[int(t["serial"]) for t in rows(nvs[0]/"data/nora.csv") if t["shot"]=="1"]
++        require(tuple(shots)==SHOTS,"Nora markers")
++        for j,serial in enumerate(shots,1):
++            f=vo[3][serial-1]
++            file=f"Nora-{j:02}.png"
++            require("data/"+file in nvs[2] and all(f[k]==nvs[3][serial-1][k] for k in POSE+SETTING),file)
++            targets.append(dict(period=period,target=file,serial=serial,scene=f["scene"],t=f["t"],
++                xyz=" ".join(f[k] for k in ("x","y","z")),same_view_vo=vo[1],
++                image_evidence=picture_result(None,None,None,vo_zero=True)))
++    observed={p.parent for p in (root/"frames/b221").rglob("run.json")
++              if document(p).get("arm") in ("VO","V")}
++    require(observed==registered,"changed V/VO run inventory")
++    targets.sort(key=lambda x: (x["target"].startswith("Nora"),x["period"],x["serial"]))
++    changed=[t["target"] for t in targets if t["image_evidence"]=="CHANGED"]
++    require(len(targets)==38 and bool(changed),"archive no longer matches stop event")
++    return {"decision":"STOP_V_221","image_equivalence":False,"timing_allowed":False,"default":"A",
++            "vo_archived_only":evidence,"fixed_missing_matching_vo":28,"fixed_changed":changed,
++            "changed_pixels":sum(t.get("changed",0) for t in targets),
++            "over8":sum(t.get("over8",0) for t in targets),"nora_v_photos_missing":10,
++            "nora_v_frame_ranges_missing":{"0":"1-690","1":"1-690"}}, targets
++
++
++def main():
++    try:
++        require(sys.argv[1:] in ([],["--targets"]), "use no argument or --targets")
++        decision,targets=receive()
++        if sys.argv[1:]:
++            writer=csv.DictWriter(sys.stdout,fieldnames=list(targets[0]),lineterminator="\n")
++            writer.writeheader()
++            writer.writerows(targets)
++        else:
++            print(json.dumps(decision,ensure_ascii=False,indent=2))
++        return 1
++    except (ValueError,KeyError,TypeError,OSError,IndexError,AttributeError,csv.Error) as e:
++        print(json.dumps({"decision":"REJECT_INCOMPLETE","error":str(e)},ensure_ascii=False),file=sys.stderr)
++        return 2
++
++
++if __name__=="__main__":
++    sys.exit(main())
+--- /dev/null
++++ b/inputs.json
+@@ -0,0 +1,40 @@
++{
++  "device/build-221/receipt.json": "5026967d98980b76ceca86dbe4ce1e34bbc14831d9138c93b1767fc9c650bd18",
++  "device/v-allowed-221-0-1.json": "c1bc0829df2c68408d1a44ecf9032c5d4a7bcfe939d59b1209c60e2d1260d248",
++  "device/v-allowed-221-1-1.json": "c3ca7dee7489d971370a689b21b96e10a5f1979418442e7e951f20497435536a",
++  "frames/b221/images/VS01/finished.json": "78d9a002d2143bd677d08db8ab87e194f58d5028ea708ffc2d4efcc08a376b8d",
++  "frames/b221/images/VS01/plan.json": "281c00cfa03bdc8c1aa8492e296bb1dfa068a4025b356db612e63580150e2f19",
++  "frames/b221/images/fixed01/finished.json": "48590c451025549566caebadb732c4b58ef779b15305ae6401cf2e049af83253",
++  "frames/b221/images/fixed01/plan.json": "a25ebdd5bfea64af8a09c59fd39924303f81a0dc4a1221adc3f020f97b5d37bd",
++  "frames/b221/images/vFixed/finished.json": "9c771afebd3cc1e42d2565b7f1e7f39d23e3993dcbd4c19097488eeaac40760e",
++  "frames/b221/images/vFixed/plan.json": "ab94337adc1218ae9ad3ae6ed058c757d956a8a4622e7eb644bdf4233a4429b3",
++  "frames/b221/images/voProof/finished.json": "275507d5d3697a6725699275c54b53c12d0107fb0b04c37af1becaa2947b65ff",
++  "frames/b221/images/voProof/plan.json": "7741b7370310dcfa3b7ee430e1b106fb45c31fee47b7d18aa5bb0be4c0993cdf",
++  "frames/b221/images/vsFixed/finished.json": "356442cdc8f12a28954d4a7d6781b1183d37184597f571b031f258281e02e924",
++  "frames/b221/images/vsFixed/plan.json": "7f5fc1a8a0262f5688e21a0a155f492cae9297c54baebaec919f2bef436b3757",
++  "images/b221/VS01.csv": "e8f9bc95be526996ccd16704e726740b9139558a58f5ee657017b58701120651",
++  "images/b221/edgeDiag1/coordinates.csv": "ec31ffa46e3af1491363c8699fad06af10d85e9e7645f339adf353a8808bfd44",
++  "images/b221/edgeDiag1/coverage.csv": "f7d195e4920d8ac72afe3b548d021583488f293d1200f59445ff822a6be5b4e4",
++  "images/b221/edgeDiag1/matched.csv": "77a3952f4ca5754a1dedeb8f83112812f2bb51ee21544bd6cd70aa4b09038ee0",
++  "images/b221/evV1/stats.csv": "aff05dd153022804e75632da27a1934e1553728c17cc4b10f88362c42653a665",
++  "images/b221/evV1/verify.json": "a1110d053df3e65f90a01a1cf6551ac1d4881a1cc6e787e58dd5257ef095764e",
++  "images/b221/vFixed-old.csv": "868a018a4b1ff60dfbc974cd1ff38ad7e13c03700e4743b9e8e987a6ffe10422",
++  "images/b221/vFixed.csv": "4f908e88a41f5040fcede67ccedc774d1c363d4b400357b1d2c73aa8ca9173e4",
++  "images/b221/vsFixed.csv": "2d7274db146dd64022c563a8943c98e1105c303ea0e871c676fa5cd4925975e0",
++  "packages/dev221c/proof/src/graphics/native_shaders.rs": "8619135e6736196115d7cda7f8f3ed228b464945a66de0db9b2042724fe4b6f9",
++  "packages/dev221c/proof/src/graphics/shaders/district.wgsl": "60cd3366c65ef02021a84c095485d145943e42f0175b4487a4ee4c4e15253b0f",
++  "packages/dev221c/proof/src/graphics/shaders/facade.wgsl": "ae708257428a263bb82a2e7f65d103003d15cb76c4a03a8163a6bd35bada1067",
++  "packages/dev221c/proof/src/graphics/shaders/scene.wgsl": "d2dbe24f5cb619be96ebd0b6208405f20aa6c7073dae9d78dda37cf3d8e82d07",
++  "packages/dev221c/proof/src/graphics/src/apple/geometry.rs": "f7f42a2071d7574ecc823dbbbc2f8bc456231610118cd7bf47a84d9bccdf5922",
++  "packages/dev221c/proof/src/graphics/src/apple/pipeline.rs": "e4ebf2512cff8717156d74c5785602e2419a058f5f00b66d02c970ef180ccd8a",
++  "packages/dev221c/proof/src/graphics/src/apple/render.rs": "6d2d5ac34bb9e507fb451c28d076edc583367db720f6f832ce41a933dffc9ba5",
++  "packages/dev221c/proof/src/graphics/src/apple/route.rs": "f2113093268d3284f35eac6fdb260ff97ca33cd7120797907987bd63936527a3",
++  "packages/dev221c/proof/src/graphics/src/apple/route/nora.rs": "839a09f55e9a00cda46158e625908d022d5d803f7495ce7620b86f6e5ca4677b",
++  "packages/dev221c/proof/src/graphics/src/apple/scene.rs": "24cb33e537ec0cff93c900d84b7c685992e0cb2e49dca90c3a2e5b6cf60e5016",
++  "packages/dev221c/proof/src/graphics/src/apple/trial.rs": "6b16d727037e5f794e6301e0ece49b57725efa2954ac9ce7ce39b68a9bf9a115",
++  "packages/dev221c/proof/src/graphics/src/apple/v219.rs": "2ebeb9aaf3b006ded6026ac1d8a98e35b89bca830725398b4a20abbfe4e54950",
++  "packages/dev221c/proof/src/graphics/src/apple/v3.rs": "dccc0428c82f11d9677938f9031bf043d262256bd5ca7ed0feee1df6317e9093",
++  "packages/dev221c/proof/src/graphics/src/apple/v3_core.rs": "2119978fddd8f05a34423e80abde9f87622e705237cde65abbd7f25b4fc3001a",
++  "packages/dev221c/proof/valid.json": "844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7",
++  "reviews/measure/edge-stop-221.md": "753dc1b2417074ff0cb55cb5b952e103eb052672abc93528b04164efb2ee8fc4"
++}

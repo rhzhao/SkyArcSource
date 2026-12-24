@@ -1,0 +1,442 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R17 keeps the R12 assembly marker, R16 signatures and on-device ABI.
++//! R18 keeps the R12 assembly marker, R17 signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -46,16 +46,20 @@
+     use std::mem::size_of;
+     let n = if batched { RUN_MAX } else { 1 };
+     // P2 holds an Exact (default on full jobs) outside the strip loop.
+-    // P2 charges the bitmap separately, including the fixed-capacity
+-    // full writer. Workers borrow a single shared CSR view.
++    // P2 charges the one slot bitmap separately through finish(). The Job
++    // also has space for the receipt even while it is None.
+     let mut staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
+         .checked_add(size_of::<Exact<'_>>())?
++        .checked_add(size_of::<Option<FullSeal>>())?
++        .checked_add(size_of::<Option<Writer<'_>>>())?
++        .checked_add(size_of::<Option<&mut DirBuf>>())?
+         .checked_add(size_of::<Option<Indexed<'_>>>())?
+         .checked_add(size_of::<Strip<'_>>())?
+         .checked_add(size_of::<Page>())?;
+-    // The local descriptor is already inside Exact.
++    // The writer borrows the existing strip list. Its temporary row
++    // proof dies before the first page, but include it conservatively.
+     if full {
+-        staging = staging.checked_add(size_of::<Claims<'_>>())?;
++        staging = staging.checked_add(size_of::<[u64; ROW_WORDS]>())?;
+     }
+     if page_cap != 0 {
+         // One Body in flush, and one synchronous P1 encoder page while
+@@ -67,6 +71,17 @@
+         staging = staging.checked_add(size_of::<[u32; RUN_MAX]>())?
+             .checked_add(size_of::<[Option<u32>; RUN_MAX]>())?
+             .checked_add(size_of::<[usize; 2]>())?;
++    }
++    // P1's validate_gate uses zero seen words on this path. Its source
++    // still declares a fixed local of 16,384 bits. Do not assume compiler
++    // elision or overlap that stack frame with the earlier strip frame.
++    if full {
++        let seal = size_of::<Option<FullSeal>>()
++            .checked_add(size_of::<Option<Writer<'_>>>())?
++            .checked_add(size_of::<Exact<'_>>())?
++            .checked_add(size_of::<Option<Indexed<'_>>>())?
++            .checked_add(size_of::<[u64; FULL_WORDS]>())?;
++        staging = staging.max(seal);
+     }
+     u64::try_from(staging).ok()
+ }
+@@ -657,7 +672,7 @@
+ type Rank = (u64, u32);
+ 
+ // Only the CPU mirror of an unpublished directory is accepted.
+-// Its checksum and pages_used are finalised by P2 after all strips. The
++// P2 invokes P1's final gate after all strips, via FullSeal on full jobs. The
+ // optional columns follow, and never change, the original four-word entry.
+ #[derive(Clone, Copy)]
+ struct Format {
+@@ -1198,9 +1213,8 @@
+ // a page reference until the backend has completed that entire page.
+ type Placement = Result<Option<(u32, u32)>, Fault>;
+ 
+-// P2 owns the DIR between full-strip calls. Never reuse the contents of
+-// a bitmap across that boundary. M2's 16,384 slots fit the same 2 KiB
+-// that PeakItems.claimed already reserves. No retained per-thread heap.
++// Only the legacy one-shot calls return the DIR between strips. Keep
++// their bounded scratch separate from Writer and Exact.
+ const FULL_WORDS: usize = 16_384 / u64::BITS as usize;
+ 
+ #[derive(Default)]
+@@ -1225,8 +1239,8 @@
+     }
+ 
+     // Exact owns its map across the whole authorised run list. Even
+-    // Owned(empty) is a completed scan. Full commits seed lazily, once
+-    // for all batches in this call, after candidate validated the DIR.
++    // Owned(empty) is a completed scan. Writer seeds once for the job,
++    // and one-shot calls seed lazily for all batches within a strip.
+     fn ensure(&mut self, dir: &DirBuf) -> Result<&mut [u64], Fault> {
+         if matches!(self, Self::Fresh) {
+             let mut held = Vec::new();
+@@ -1237,18 +1251,7 @@
+             Self::Owned(held) => Ok(held.as_mut_slice()),
+             Self::Fixed(bits, seeded) => {
+                 if !*seeded {
+-                    let cap = dir.words[layout::H_PAGE_CAP];
+-                    if bits.len() != layout::claim_words(cap) {
+-                        return Err(Fault::Size);
+-                    }
+-                    // DirBuf::get masks the row byte on both ABIs.
+-                    // Like P1 claimed_into, visit even Unknown entries.
+-                    for ci in 0..dir.cells() {
+-                        let page = dir.get(ci).page;
+-                        if page != 0 && !layout::claim(bits, cap, page - 1) {
+-                            return Err(Fault::Check);
+-                        }
+-                    }
++                    layout::claimed_slice(&dir.words, bits)?;
+                     *seeded = true;
+                 }
+                 Ok(&mut **bits)
+@@ -1469,7 +1472,9 @@
+     plan: &'job super::dirty::Plan,
+     ledger: &'job mut super::dirty::SlotLedger,
+     clusters: bool,
+-    exact: bool,
++    // None inherits the run bit for local or legacy cluster calls.
++    // Writer always supplies the actual selection, including single.
++    runs: Option<bool>,
+     pool_words: usize,
+     destination: &'job mut dyn FnMut(u32) -> Option<&'page mut [u32]>,
+ }
+@@ -1495,7 +1500,7 @@
+                 let cluster = bits & (1 << 11) != 0;
+                 if bits & 1 == 0 || (bits & 2 != 0) != format.rows
+                     || ((self.plan.all() || self.clusters) && cluster != self.clusters)
+-                    || (!self.exact && !self.clusters && bits & 4 == 0)
++                    || self.runs.is_some_and(|selected| selected != (bits & 4 != 0))
+                 {
+                     return Err(Fault::Snapshot);
+                 }
+@@ -1504,8 +1509,7 @@
+             None if self.clusters => return Err(Fault::Snapshot),
+             // Legacy plans can pin horizontal runs without a PathChoice.
+             // Exact submits only single slots under either selection.
+-            None if self.exact => self.plan.matches_backend(format.columns(), true, true),
+-            None => true, // R7 runs ticket
++            None => self.runs.unwrap_or_else(|| self.plan.matches_backend(format.columns(), true, true)),
+         };
+         if self.ledger.page_cap() != format.cap
+             || !self.plan.matches_backend(format.columns(), true, runs)
+@@ -1630,8 +1634,280 @@
+         return Err(Fault::Snapshot);
+     }
+     Ok(ticket)
++}
++
++const ROW_WORDS: usize = (COARSE_AXIS_MAX as usize + 63) / 64;
++
++// P2 prioritises the camera band. Do not sort its dispatch list. One
++// transient bit per coarse row proves an exact disjoint full partition.
++fn full_partition(grid: [u32; 2], strips: &[Rect]) -> Result<(), Fault> {
++    let rows = grid[1] / PAGE_SIDE;
++    if strips.is_empty() || strips.len() > rows as usize {
++        return Err(Fault::Grid);
++    }
++    let mut covered = [0u64; ROW_WORDS];
++    let mut count = 0;
++    for &rect in strips {
++        bounds(rect, grid)?;
++        if rect.x0 != 0 || rect.x1 != grid[0] {
++            return Err(Fault::Grid);
++        }
++        for y in rect.y0 / PAGE_SIDE..rect.y1 / PAGE_SIDE {
++            if !layout::claim(&mut covered, rows, y) {
++                return Err(Fault::Grid);
++            }
++            count += 1;
++        }
++    }
++    if count != rows {
++        return Err(Fault::Grid);
++    }
++    Ok(())
++}
++
++// Addresses only catch accidental changes of checkout during one job.
++// The same exclusive DIR, partition, live grant and S6 leases are required.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct FullRoute {
++    owner: usize,
++    dirty: usize,
++    gain: u32,
++    runs: bool,
++    cluster: bool,
++    floor: bool,
++}
++
++/// P2's sole committer. Worker planes are lent synchronously, in the
++/// original dispatch order. No map can be supplied by another writer.
++#[must_use]
++pub struct Writer<'a> {
++    dir: &'a mut DirBuf,
++    strips: &'a [Rect],
++    next: usize,
++    ticket: Ticket,
++    direct: bool,
++    grant: Option<super::dirty::Ticket>,
++    format: Format,
++    claims: Claims<'a>,
++    route: Option<FullRoute>,
++    staged: usize,
++    dropped: u32,
++    stopped: bool,
++}
++
++/// Only this type owns the finished words between run and end. No
++/// mutation or publication is possible before the independent frame
++/// inputs match. The occupancy map dies before the workspace is returned.
++#[must_use]
++pub struct FullSeal {
++    private: DirBuf,
++    grant: Option<super::dirty::Ticket>,
++}
++
++impl FullSeal {
++    pub fn validate(
++        self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
++    ) -> Result<(), Fault> {
++        // Only the empty destination left by finish may receive the DIR.
++        // P2 checks its live handle and base generation independently.
++        if !dir.words.is_empty() || self.private.ticket() != ticket
++            || self.grant.as_ref().is_some_and(|g| !g.live() || g.layout_ticket() != ticket)
++        {
++            return Err(Fault::Snapshot);
++        }
++        // The structural seal cannot authenticate its own light, ABI or
++        // pool. Check P2's actual inputs against the immutable words.
++        // These are all external parameters of P1's validate_gate.
++        let words = &self.private.words;
++        if abi != self.private.abi() || !layout::abi_known(abi) {
++            return Err(Fault::Magic);
++        }
++        if (0..3).any(|i| words[layout::H_SUN + i] != sun[i].to_bits()) {
++            return Err(Fault::Sun);
++        }
++        // P2 passes a logical zero for a zero-page pool. A caller
++        // supplying the physical placeholder must supply all four words.
++        if (1..4).contains(&pool_words) {
++            return Err(Fault::Pool);
++        }
++        let frame = [
++            ticket.snapshot, ticket.epoch,
++            u32::try_from(words.len()).map_err(|_| Fault::Size)?,
++            u32::try_from(pool_words).map_err(|_| Fault::Pool)?,
++        ];
++        if !layout::frame_fits_abi(words, frame, abi) {
++            return Err(Fault::Pool);
++        }
++        if self.grant.as_ref().is_some_and(|g| !g.live()) {
++            return Err(Fault::Snapshot);
++        }
++        *dir = self.private;
++        Ok(())
++    }
++}
++
++impl Drop for Writer<'_> {
++    fn drop(&mut self) {
++        // On success finish has already moved the words into FullSeal.
++        // On any other exit poison only the private header. Keep all
++        // slot references and both owners' cleanup records undisturbed.
++        if let Some(magic) = self.dir.words.get_mut(layout::H_MAGIC) {
++            *magic = 0;
++        }
++    }
+ }
+ 
++impl<'a> Writer<'a> {
++    pub fn begin(
++        ticket: Ticket, dir: &'a mut DirBuf, strips: &'a [Rect], direct: bool,
++    ) -> Result<Self, Fault> {
++        let format = candidate(ticket, dir)?;
++        let mut writer = Self {
++            dir, strips, next: 0, ticket, direct, grant: None, format,
++            claims: Claims::Fresh, route: None, staged: 0, dropped: 0, stopped: true,
++        };
++        if direct && SCORE_CAP {
++            return Err(Fault::Check);
++        }
++        full_partition(writer.dir.fine_grid(), strips)?;
++        // One scan before the first reservation, including a zero-slot
++        // build. A live or partially populated fork belongs to Exact.
++        if writer.dir.words[layout::H_PAGES_USED] != 0
++            || writer.claims.ensure(writer.dir)?.iter().any(|&word| word != 0)
++        {
++            return Err(Fault::Snapshot);
++        }
++        writer.stopped = false;
++        Ok(writer)
++    }
++
++    // Mark stopped before every fallible step. Only a completed commit
++    // with matching accounting advances the cursor and reopens the gate.
++    fn enter(&mut self, direct: bool, rect: Rect) -> Result<(), Fault> {
++        if self.stopped {
++            return Err(Fault::Snapshot);
++        }
++        self.stopped = true;
++        if direct != self.direct || self.strips.get(self.next) != Some(&rect)
++            || self.dir.ticket() != self.ticket || !self.claims.ready()
++        {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }
++
++    fn submit(
++        &mut self, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++        sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
++        owner: usize, runs: bool, cluster: bool,
++    ) -> Result<(), Fault> {
++        let route = FullRoute {
++            owner, dirty: &*dirty as *const Dirty as usize, gain: policy.min_gain.to_bits(),
++            runs, cluster, floor: all_min.is_some(),
++        };
++        if self.format.near != 0 && all_min.is_none() {
++            return Err(Fault::Size);
++        }
++        if *self.route.get_or_insert(route) != route || dirty.dropped != self.dropped
++            || !dirty.retired.is_empty() || (!self.direct && dirty.pages.len() != self.staged)
++        {
++            return Err(Fault::Snapshot);
++        }
++        if cluster && SCORE_CAP {
++            return Err(Fault::Check);
++        }
++        if cluster || (runs && !SCORE_CAP) {
++            commit_prepared::<RUN_MAX, false>(
++                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut self.claims,
++            )
++        } else {
++            commit_prepared::<1, false>(
++                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut self.claims,
++            )
++        }
++    }
++
++    fn advance(&mut self, dirty: &Dirty, staged: usize) -> Result<(), Fault> {
++        if staged < self.staged || staged > self.format.cap as usize
++            || (self.direct && (!dirty.pages.is_empty() || !dirty.retired.is_empty()))
++        {
++            return Err(Fault::Pool);
++        }
++        self.staged = staged;
++        self.dropped = dirty.dropped;
++        self.next += 1;
++        self.stopped = false;
++        Ok(())
++    }
++
++    pub fn whole(
++        &mut self, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++        pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty, runs: bool, cluster: bool,
++    ) -> Result<(), Fault> {
++        self.enter(false, rect)?;
++        if ticket != self.ticket {
++            return Err(Fault::Snapshot);
++        }
++        let owner = pool.words.as_ptr() as usize;
++        let sink = Mirror { clusters: cluster, ..Mirror::new(pool) };
++        self.submit(rect, hi, lo, all_min, sink, policy, dirty, owner, runs, cluster)?;
++        self.advance(dirty, dirty.pages.len())
++    }
++
++    pub fn direct<'p>(
++        &mut self, plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
++        all_min: Option<&[f32]>, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
++        ledger: &mut super::dirty::SlotLedger, runs: bool, cluster: bool,
++        mut destination: impl FnMut(u32) -> Option<&'p mut [u32]>,
++    ) -> Result<(), Fault> {
++        self.enter(true, rect)?;
++        if !plan.all() || (cluster && !plan.allows_cluster())
++            || plan_ticket(plan, self.dir, rect)? != self.ticket
++            || ledger.staged_count() != self.staged || ledger.cleanup_pending() || ledger.abandoned()
++        {
++            return Err(Fault::Snapshot);
++        }
++        if !self.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket()) {
++            return Err(Fault::Snapshot);
++        }
++        let owner = &*ledger as *const super::dirty::SlotLedger as usize;
++        // Single slots also pass through LedgerRuns: the first claim
++        // happens inside S6's reservation, before mapping the destination.
++        let sink = LedgerRuns {
++            plan, ledger: &mut *ledger, pool_words, clusters: cluster, runs: Some(runs),
++            destination: &mut destination,
++        };
++        let result = self.submit(rect, hi, lo, all_min, sink, policy, dirty, owner, runs, cluster);
++        finish_direct_strip(plan, self.dir, rect, result)?;
++        self.advance(dirty, ledger.staged_count())
++    }
++
++    pub fn finish(mut self) -> Result<FullSeal, Fault> {
++        if self.stopped || self.next != self.strips.len() || self.route.is_none()
++            || self.dir.ticket() != self.ticket || self.grant.is_some() != self.direct
++            || self.grant.as_ref().is_some_and(|g| !g.live())
++        {
++            return Err(Fault::Snapshot);
++        }
++        // Finish the expensive structural check inside the scratch loan.
++        // P2 returns that loan before its final staging gate. Carrying a
++        // bitmap into end would allow two shared jobs' maps to overlap.
++        let Claims::Owned(bits) = &mut self.claims else { return Err(Fault::Check) };
++        let words = (self.format.cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Size)?;
++        let abi = self.dir.abi();
++        let sun: V = std::array::from_fn(|i| f32::from_bits(self.dir.words[layout::H_SUN + i]));
++        let used = self.dir.seal_validated(words, sun, self.ticket, abi, bits)?;
++        if used as usize != self.staged {
++            return Err(Fault::Pool);
++        }
++        if self.grant.as_ref().is_some_and(|g| !g.live()) {
++            return Err(Fault::Snapshot);
++        }
++        let private = DirBuf { words: std::mem::take(&mut self.dir.words) };
++        Ok(FullSeal { private, grant: self.grant.take() })
++    }
++}
++
+ /// The interrupted state is also the default and the state during writes.
+ /// Only a successful return from S6 may reopen a job or mark it complete.
+ #[derive(Clone, Copy, Default, PartialEq, Eq)]
+@@ -1884,7 +2160,7 @@
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+     let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: false, exact: true, destination: &mut destination,
++        plan, ledger, pool_words, clusters: false, runs: None, destination: &mut destination,
+     };
+     exact.submit(local, LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)
+ }
+@@ -1902,7 +2178,7 @@
+     }
+     let ticket = plan_ticket(plan, dir, rect)?;
+     let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: false, exact: false, destination: &mut destination,
++        plan, ledger, pool_words, clusters: false, runs: Some(true), destination: &mut destination,
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     // Even a pure Empty strip can lose its authority during construction.
+@@ -1922,7 +2198,7 @@
+         return Err(Fault::Snapshot);
+     }
+     let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: true, exact: false, destination: &mut destination,
++        plan, ledger, pool_words, clusters: true, runs: None, destination: &mut destination,
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     finish_direct_strip(plan, dir, rect, result)

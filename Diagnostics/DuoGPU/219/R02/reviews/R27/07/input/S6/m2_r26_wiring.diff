@@ -1,0 +1,540 @@
+--- a/M2/m2.rs
++++ b/M2/m2.rs
+@@ -371,6 +371,7 @@
+     inflight: VecDeque<(u64, Option<CommandBuffer>, bool)>,
+     serial: u64,
+     current: Option<Frame07>,
++    encoded: bool,
+     /// Last logged (reason, stamp): transitions only, never per frame.
+     last: Option<(Reason, [u32; 2])>,
+     /// R6: stamp of the actual AS this Slot's tables were built from.
+@@ -422,18 +423,19 @@
+     pub(crate) fn build(d: &DeviceRef, points: &BufferRef, total: usize) -> Slot {
+         let empty = |pairs: Vec<Pair>, stamp: Option<dirty::AsStamp>| {
+             let mask = pairs.iter().fold(0, |a, p| a | p.period);
+-            let stamp = if pairs.is_empty() { None } else { stamp };
++            let floor = stamp.map_or(0, |a| a.snapshot);
+             Slot {
+                 inner: Mutex::new(Inner {
+                     pairs,
+                     inflight: VecDeque::new(),
+                     serial: 0,
+                     current: None,
++                    encoded: false,
+                     last: None,
+                     stamp,
+                     source: None,
+                     deferred: false,
+-                    floor: 0,
++                    floor,
+                 }),
+                 mask,
+                 hold: None,
+@@ -503,9 +505,18 @@
+                 if pl.iter().all(Option::is_none) {
+                     break; // nothing admissible: A
+                 }
+-                // Net new peak of this scene: both planned directions, the shared
+-                // workspace once, the build-time point stream; never `observed`.
+-                let Ok(want) = upload::pair_total(&split_of(&pl, DAY), &split_of(&pl, DUSK), cfg.share, bytes as u64, 0) else {
++                // Use execution order, including dusk first. Search may
++                // conservatively miss a serial-only fit; never expand the CAS.
++                let quote = if SERIAL_PHASES && !cfg.share && dirs.len() == 2
++                    && pl.iter().all(Option::is_some)
++                {
++                    dirty::SerialBuild::private_peak(
++                        &split_of(&pl, dirs[0].0), &split_of(&pl, dirs[1].0), bytes as u64)
++                } else {
++                    upload::pair_total(&split_of(&pl, DAY), &split_of(&pl, DUSK),
++                        cfg.share, bytes as u64, 0).ok()
++                };
++                let Some(want) = quote else {
+                     break;
+                 };
+                 if let Some((h, u)) = dirty::SceneHold::reserve(&LIVE_BYTES, observed, want, limit) {
+@@ -526,11 +537,21 @@
+         // workspace after every direction tried, then that clone. A clone
+         // permanently closes shrinking, so a shared scene keeps its full
+         // reservation (no shrink_to below).
++        // Independent serial trial. Each actual attempt must fit again before try_pair.
++        const SERIAL_PHASES: bool = false;
++        let mut phases = if SERIAL_PHASES && budgeted {
++            hold.as_mut().and_then(|h| h.serial_build(stamp, cfg.share).ok())
++        } else {
++            None
++        };
+         let shared_use = if cfg.share { root_use.clone() } else { None };
+         let shared = cfg.share.then(|| Arc::new(Mutex::new(SharedScratch::default())));
+         // What each direction holds once built (for the other's re-admission).
+         let mut held: Vec<Option<Reserve>> = vec![None; dirs.len()];
+         for (k, &(period, sun)) in dirs.iter().enumerate() {
++            if SERIAL_PHASES && budgeted && phases.is_none() {
++                break;
++            }
+             let time = if period == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk };
+             let admit = match budget {
+                 None if budgeted => {
+@@ -539,19 +560,31 @@
+                 }
+                 None => None,
+                 Some(b) => {
+-                    let Some((start, first)) = plan.get(k).copied().flatten() else {
++                    let Some((start, _)) = plan.get(k).copied().flatten() else {
+                         eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
+                         continue;
+                     };
+-                    // The other direction: held if already built, else its plan.
++                    // An earlier rung is never authority for this allocation.
++                    // The second side always locks the first's actual split.
+                     let j = 1 - k.min(1);
+                     let built = held.get(j).copied().flatten();
+-                    let other = if dirs.len() < 2 { None } else { built.or(plan.get(j).copied().flatten().map(|(_, r)| r)) };
+-                    Some(Admit { budget: b, other, start, first, need_both: built.is_some() })
++                    let other = if k == 0 {
++                        plan.get(j).copied().flatten().map(|(_, r)| r)
++                    } else if SERIAL_PHASES && !cfg.share && built.is_some() {
++                        let Some(keep) = phases.as_ref().and_then(|g| g.private_retained(period)) else {
++                            continue;
++                        };
++                        // A fixed peer debit, never a recipe or a grant.
++                        let fixed = upload::PeakSplit { resident: keep, ..zero };
++                        Some(Reserve { normal: fixed, low_split: fixed, low: false, gather_free: false })
++                    } else {
++                        built
++                    };
++                    Some(Admit { budget: b, other, start, need_both: built.is_some() })
+                 }
+             };
+             let start = std::time::Instant::now();
+-            match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit) {
++            match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit, phases.as_mut()) {
+                 // R23 (C02 init_world): the CURRENT external world (the AS this
+                 // Scene::build registers) decides activation, not the pair's own
+                 // stamps. Activate keeps it; DropOriginal = A for this world;
+@@ -583,8 +616,9 @@
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+         }
++        drop(phases);
+         drop(shared); // the Solars still hold their own Arc of the workspace
+-        let shrink_ok = shared_use.is_none();
++        let shrink_ok = shared_use.is_none() && !SERIAL_PHASES;
+         drop(shared_use);
+         if let Some(mut h) = hold.take() {
+             if pairs.is_empty() {
+@@ -648,12 +682,14 @@
+     /// already frozen keeps its value. Any running rebuild is cancelled too.
+     pub(crate) fn cancel(&self, why: &str) {
+         let mut s = self.lock();
++        s.deferred = false;
+         let mut first = false;
+         for p in &mut s.pairs {
+             first |= !p.revoked;
+             p.revoked = true;
+             p.drained = false; // R23: a new revocation must be drained again
+             p.tracker.cancel();
++            p.fault = None;
+             p.backoff.on_revoke_all(); // R26 (C02 R25): every started ticket is dead
+             p.memo = None;
+             p.selector.revoke();
+@@ -670,6 +706,7 @@
+     #[allow(dead_code)]
+     pub(crate) fn invalidate_before(&self, snapshot: u32) {
+         let mut s = self.lock();
++        if snapshot <= s.floor { return; }
+         // R21 (S6 R20b): two passes under the Slot lock. First every direction
+         // previews (`would_invalidate`): any Err ⇒ nothing changes at all. Then
+         // only directions that answered Ok(true) invalidate; the confirmed world
+@@ -684,7 +721,15 @@
+                 }
+             }
+         }
+-        let mut changed = false;
++        s.floor = snapshot;
++        s.deferred = false;
++        // The previous immutable world can finish submitted work. A not-yet
++        // submitted command must instead be abandoned by the submitter.
++        for (_, cmd, denied) in &mut s.inflight {
++            if cmd.as_ref().is_some_and(|c| c.status() == MTLCommandBufferStatus::NotEnqueued) {
++                *denied = true;
++            }
++        }
+         for (p, go) in s.pairs.iter_mut().zip(verdict) {
+             if !go {
+                 continue;
+@@ -696,15 +741,12 @@
+                     p.backoff.on_revoke_all(); // R26: only after S6 accepted the revoke
+                     p.memo = None;
+                     p.selector.revoke();
+-                    changed = true;
++                    p.fault = None;
+                 }
+                 Err(e) => eprintln!("SkyArc 07 invalidate_before({snapshot}) refused after preview: {e:?}"),
+             }
+         }
+-        if changed {
+-            s.floor = s.floor.max(snapshot);
+-            release(&mut s); // in-flight old frames keep retiring by the contiguous watermark
+-        }
++        release(&mut s);
+     }
+ 
+     /// Host re-activation after a cancel (default off): a full rebuild of the
+@@ -737,14 +779,21 @@
+         // R20b (N07-R8-03): with a shared workspace the two directions rebuild
+         // one after the other (the lend is exclusive); a Busy is not a failure.
+         let serial_only = config().share;
++        let cred = admit07::frame_cred(wf, s.serial);
+         let mut running = s.pairs.iter().any(|p| p.rebuild.is_some());
+         let mut deferred = false;
+         for p in &mut s.pairs {
+             // A pair built with a withdrawn feature is not rebuilt with it (same
+             // Solar / ABI / backend); it waits for the next scene build.
+-            if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) || !wf.may_rebuild(&p.backoff, caps07(p)) {
++            if !p.revoked || p.drain_dead || p.held.is_some() || core::uses(p.attempt, withdrawn) {
+                 continue;
+             }
++            p.backoff.want();
++            let caps = caps07(p);
++            if p.rebuild.is_some() || !matches!(p.backoff.step_intent(&cred, caps), admit07::BackoffOut07::Request) {
++                deferred = true;
++                continue;
++            }
+             if serial_only && running {
+                 deferred = true;
+                 continue;
+@@ -792,8 +841,8 @@
+             // that produced it; a stale one (reissued, cancelled, pool changed)
+             // is dropped by take_pair_fault. NoCommit / Unknown: pending faults
+             // are dropped (S6 R25), never acted on.
+-            let faults: Vec<u32> = if known(&wf).is_some() {
+-                s.pairs.iter_mut().filter_map(take_pair_fault).collect()
++            let faults: Vec<u32> = if let Some(now) = wf.stamps() {
++                s.pairs.iter_mut().filter_map(|p| take_pair_fault(p, now)).collect()
+             } else {
+                 for p in &mut s.pairs {
+                     p.fault = None;
+@@ -840,8 +889,10 @@
+         // Ok(None) = untracked world with no table ⇒ Unknown (A); Err = tracked
+         // but stamp lost or below the floor ⇒ whole-frame NoCommit (never an
+         // invented stamp from an old table).
++        s.encoded = false;
+         s.serial += 1;
+         let serial = s.serial;
++        let cred = admit07::frame_cred(frozen, serial);
+         s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         let world = match frozen.world() {
+             Some(w) => w, // R25: Known(now) or Unknown (A only)
+@@ -880,7 +931,7 @@
+         let _ = drain_revoked_pairs(s); // R23: keep draining revoked pairs every frame
+         // R20b (N07-R8-03): under a shared workspace re-activations run one at a
+         // time; when none is running, the next deferred direction starts here.
+-        restart_deferred(s, &frozen); // R26: the same C02 token
++        restart_deferred(s, &cred);
+         if s.pairs.is_empty() {
+             // No table: original library (no 07 slots declared). A mixed world
+             // still must not be committed (R19 returned early without asking).
+@@ -983,7 +1034,8 @@
+                     if p.attempt.rows {
+                         // R26 (S6 R25): a published table is never abort_fault-ed; the fault is
+                         // bound to its ORIGINAL authorized ticket (authorized_ticket(p.key)).
+-                        if let Some(t) = p.tracker.authorized_ticket(p.key).cloned() {
++                        if let Some(t) = p.tracker.authorized_ticket(p.key)
++                            .filter(|t| t.layout_ticket() == b.ticket).cloned() {
+                             p.fault = Some(Fault07::Live(core::F_ROWS, t));
+                         }
+                     }
+@@ -1041,10 +1093,12 @@
+                 };
+                 let extra = admit07::Extra07 { init: None, caps: caps07(p), canon_ok };
+                 let mut backoff = p.backoff; // Copy: the consult closure borrows p
+-                let exit = frozen.exit(&facts, &extra, &mut backoff, false, |_| admit_frame(p, b.ticket, sun, optics, period));
++                let wants = backoff.wants();
++                let (outcome, _) = admit07::frame_exit_cred(&cred, &facts, &extra, &mut backoff, wants,
++                    |_| admit_frame(p, b.ticket, sun, optics, period));
+                 p.backoff = backoff;
+                 let _ = world; // R26: the token, not a loose World07, decides
+-                let decision = match exit.outcome {
++                let decision = match outcome {
+                     admit07::Outcome07::Table => admit07::Decision07::Table,
+                     admit07::Outcome07::Original(_) => admit07::Decision07::Original,
+                     admit07::Outcome07::NoCommit(why) => admit07::Decision07::NoCommit(why),
+@@ -1119,7 +1173,28 @@
+     /// Same encoder, same call as the AS binding (scene.rs `bind_rays`):
+     /// binds the frame frozen by `begin`, never a new selection.
+     pub(crate) fn bind(&self, enc: &RenderCommandEncoderRef) {
+-        if let Some(f) = self.lock().current.as_ref() {
++        let mut s = self.lock();
++        if !s.encoded {
++            let denied = freeze_world(&s).world().is_none();
++            let live = s.current.as_ref().is_some_and(|f| {
++                f.control.flags == 0 || s.pairs.iter().any(|p| {
++                    !p.revoked && f.stamp == [p.key.snapshot, p.key.epoch]
++                        && p.tracker.authorized_ticket(p.key).is_some()
++                })
++            });
++            if denied {
++                if let Some(e) = s.inflight.back_mut() { e.2 = true; }
++            }
++            if denied || !live {
++                if let Some(f) = s.current.as_mut() {
++                    f.control.flags = 0;
++                    if denied { f.reason = Reason::NoCommit; }
++                    else if f.reason == Reason::Table { f.reason = Reason::Revoked; }
++                }
++            }
++            s.encoded = true;
++        }
++        if let Some(f) = s.current.as_ref() {
+             f.bind(enc);
+         }
+     }
+@@ -1292,11 +1367,12 @@
+ /// restart a rebuild). Unchanged R20b/R22 body otherwise.
+ /// R26: each pair additionally needs C02 `may_rebuild` (Known, RT, ABI,
+ /// backoff over, nothing in flight) — M2 no longer decides reissue alone.
+-fn restart_deferred(s: &mut Inner, wf: &admit07::WorldFreeze07) {
++fn restart_deferred(s: &mut Inner, cred: &admit07::FrameCred07) {
++    let wf = cred.world();
+     if known(wf).is_none() {
+         return;
+     }
+-    if !(s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some())) {
++    if !s.deferred && !s.pairs.iter().any(|p| p.backoff.wants()) {
+         return;
+     }
+     s.deferred = false;
+@@ -1304,13 +1380,15 @@
+         return;
+     };
+     let withdrawn = WITHDRAWN.load(Ordering::Acquire);
+-    let mut started = false;
++    let mut started = s.pairs.iter().any(|p| p.rebuild.is_some());
+     let mut more = false;
+     for p in &mut s.pairs {
+-        if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) || !wf.may_rebuild(&p.backoff, caps07(p)) {
++        if !p.revoked || p.held.is_some() || p.drain_dead || core::uses(p.attempt, withdrawn)
++            || !p.backoff.wants() {
+             continue;
+         }
+-        if started {
++        let caps = caps07(p);
++        if !matches!(p.backoff.step_intent(cred, caps), admit07::BackoffOut07::Request) || started {
+             more = true;
+             continue;
+         }
+@@ -1447,6 +1525,12 @@
+ /// this thread, full P2 build on a background thread inside S6
+ /// `with_rebuilt_points` (the producer's Vec lives only for that callback).
+ fn start_rebuild(p: &mut Pair, stamp: dirty::AsStamp, source: PointSource) -> Result<Rebuild, String> {
++    if p.held.is_some() || !p.drained || p.drain_dead || !stamp.matches(p.request)
++        || scene_stamps(&p.frame) != admit07::SceneStamps07::single(stamp.snapshot) {
++        // No fresh priced recovery stream + per-job grant in the R26 host.
++        // Never charge a second generation against the first construction.
++        return Err("S6 recovery needs a fresh complete reservation and drained pool".into());
++    }
+     // S6 R8: start and re-issue go through the same begin_paths with the same
+     // dependencies, the same PathChoice and the real stamp (new epoch, same
+     // ABI, backend and paths); activation again needs confirm_paths(actual).
+@@ -1518,7 +1602,9 @@
+     });
+     match spawned {
+         Ok(handle) => {
+-            p.built_for = Some(scene_stamps(&p.frame));
++            p.built_for = Some(admit07::SceneStamps07::single(stamp.snapshot));
++            p.fault = None;
++            p.drained = false;
+             Ok(Rebuild::Running { plan, handle })
+         }
+         Err(e) => {
+@@ -1577,7 +1663,7 @@
+     } else if lost & (1 << 1) != 0 && a.rows {
+         Some(core::F_ROWS)
+     } else {
+-        core::next_withdraw(a)
++        None
+     }
+ }
+ 
+@@ -1620,7 +1706,8 @@
+                 Ok(Ok(Outcome::Staged { actual, .. })) => match plan.confirm_paths(actual) {
+                     Ok(()) => plan,
+                     Err(e) => {
+-                        abort_with_fault(p, plan.ticket(), core::next_withdraw(p.attempt));
++                        let lost = mismatch_feature(p.paths.selected, actual, p.attempt);
++                        abort_with_fault(p, plan.ticket(), lost);
+                         p.backoff.on_rebuild_finished(plan.key().epoch, false); // R26
+                         eprintln!("SkyArc 07 re-activation path not confirmed ({e:?}), actual={actual:#x}");
+                         return;
+@@ -1640,7 +1727,10 @@
+                     // (A, current world); Direct is withdrawn so the next scene build
+                     // uses a new Whole Solar. In-flight pages are never reused here.
+                     if p.attempt.direct && matches!(other, Ok(Ok(Outcome::Rejected(layout::Fault::Pool)))) {
+-                        bit = Some(core::F_DIRECT);
++                        let h = lock_solar(&p.solar).health();
++                        if h.abandoned || h.surrendering {
++                            bit = Some(core::F_DIRECT);
++                        }
+                     }
+                     // R25: only a genuine fault of the attempt this Tracker still
+                     // owns is recorded (with its ticket); otherwise a plain abort.
+@@ -1699,7 +1789,7 @@
+     // aborted and nothing of it goes live.
+     if let Some(held) = p.held {
+         let receipt = lock_solar(&p.solar).last_charge();
+-        if let Err(e) = charge_fits(receipt.as_ref(), &held) {
++        if let Err(e) = charge_fits(receipt.as_ref(), &held, p.period) {
+             let _ = p.tracker.abort(plan.ticket());
+             p.backoff.on_rebuild_finished(epoch, false);
+             eprintln!("SkyArc 07 re-activation receipt refused: {e}");
+@@ -1728,9 +1818,8 @@
+         }
+         Activate::RingBusy => p.rebuild = Some(Rebuild::Staged { plan }),
+         other => {
+-            // R8: refused (NoMemory / Refused / ...): drop the next ladder feature.
+-            // R25: bound to this ticket through S6 abort_fault.
+-            abort_with_fault(p, plan.ticket(), core::next_withdraw(p.attempt));
++            // A generic refusal alone cannot identify a broken feature.
++            abort_with_fault(p, plan.ticket(), None);
+             p.backoff.on_rebuild_finished(epoch, false); // R26
+             eprintln!("SkyArc 07 re-activation refused: {other:?}");
+         }
+@@ -1764,10 +1853,14 @@
+ /// attempt fault needs S6 `take_fault(&ticket)` (fails once a reissue, cancel,
+ /// invalidation, drain or pool change made it stale); a live fault needs the
+ /// same live generation. Anything else is dropped, never carried to a new table.
+-fn take_pair_fault(p: &mut Pair) -> Option<u32> {
+-    match p.fault.take()? {
+-        Fault07::Attempt(bit, t) => p.tracker.take_fault(&t).then_some(bit),
+-        Fault07::Live(bit, t) => p.tracker.authorized_ticket(p.key).is_some_and(|a| a.same(&t)).then_some(bit),
++fn take_pair_fault(p: &mut Pair, now: admit07::SceneStamps07) -> Option<u32> {
++    let fault = p.fault.take()?;
++    if p.rebuild.is_some() || scene_stamps(&p.frame) != now { return None; }
++    match fault {
++        Fault07::Attempt(bit, t) => (p.built_for == Some(now)
++            && t.layout_ticket().snapshot == now.publisher && p.tracker.take_fault(&t)).then_some(bit),
++        Fault07::Live(bit, t) => (!p.revoked
++            && p.tracker.authorized_ticket(p.key).is_some_and(|a| a.same(&t))).then_some(bit),
+     }
+ }
+ 
+@@ -1851,7 +1944,6 @@
+     other: Option<Reserve>,
+     /// First admitted rung and P2's admission for it.
+     start: usize,
+-    first: Reserve,
+     /// The other direction is already built: a recipe change must fit BOTH.
+     need_both: bool,
+ }
+@@ -1963,23 +2055,9 @@
+ /// projection, mutually exclusive class) ≤ exclusive; dusk workers' summed
+ /// peak ≤ dusk; projection actual ≤ its reservation. No estimate is passed as
+ /// a receipt; a zero bound with a non-zero peak refuses.
+-fn charge_fits(c: Option<&upload::BuildCharge>, held: &upload::PeakSplit) -> Result<(), String> {
++fn charge_fits(c: Option<&upload::BuildCharge>, held: &upload::PeakSplit, period: u32) -> Result<(), String> {
+     let c = c.ok_or("no P2 build receipt")?;
+-    if c.over {
+-        return Err(format!("P2 receipt over: {c:?}"));
+-    }
+-    let checks = [
+-        ("csr_peak", c.csr_peak, held.items.bins),
+-        ("day_peak", c.day_peak, held.exclusive),
+-        ("dusk_peak", c.dusk_peak, held.items.dusk),
+-        ("projection_actual", c.projection_actual, c.projection_reserved),
+-    ];
+-    for (name, got, bound) in checks {
+-        if got > bound {
+-            return Err(format!("{name} {got} > admitted {bound}"));
+-        }
+-    }
+-    Ok(())
++    dirty::SerialBuild::receipt_fits(period, held, c).map_err(|e| format!("P2 receipt {e:?}"))
+ }
+ 
+ /// R25: marker of a refused actual route; build_pair re-admits the same rung
+@@ -2127,6 +2205,7 @@
+     cfg: &Config,
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+     admit: Option<Admit>,
++    mut phases: Option<&mut dirty::SerialBuild<'_>>,
+ ) -> Result<(Pair, Option<Reserve>), String> {
+     if core::period_of(sun) != Some(period) {
+         return Err("preset sun disagrees with the shader period selector".into());
+@@ -2152,14 +2231,11 @@
+     }
+     let mut last = String::from("no attempt");
+     for (i, a) in core::ladder(*cfg, period, super::S07_ROW_MASK, !capped).into_iter().enumerate() {
+-        // R16: with a budget, the admitted rung uses P2's admission as made;
+-        // ANY other rung (a recipe change) is re-admitted through P2 against the
+-        // other direction's held / planned split, and gets a new Solar and a new
+-        // ticket. `need_both`: the other direction is already built and must stay.
++        // Reprice every rung, including the first. The first direction's
++        // actual debit, if present, is mandatory in every combination.
+         let reserve = match admit {
+             None => None,
+             Some(ad) if i < ad.start => continue,
+-            Some(ad) if i == ad.start => Some(ad.first),
+             Some(ad) => {
+                 let cand = match attempt_splits(period, sun, a, cfg, tris.len() / 3, false) {
+                     Ok(c) => c,
+@@ -2181,7 +2257,18 @@
+                 }
+             }
+         };
+-        match try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks, reserve) {
++        let mut attempt = |r: Option<Reserve>| {
++            let run = || try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks, r);
++            let Some(phase) = phases.as_deref_mut() else { return run() };
++            phase.attempt(period, r.ok_or("S6 missing split")?.held(), || {
++                let p = run()?;
++                let key = p.key;
++                let ticket = p.tracker.authorized_ticket(key).cloned().ok_or("S6 stale receipt")?;
++                let c = lock_solar(&p.solar).last_charge().ok_or("S6 missing receipt")?;
++                Ok((p, key, ticket, c))
++            })
++        };
++        match attempt(reserve) {
+             Ok(p) => return Ok((p, reserve)),
+             // R25: admitted gather-free, but the configured Solar's actual route
+             // gathers (refused before any ticket). Re-admit THIS rung with the
+@@ -2203,7 +2290,7 @@
+                     }
+                 });
+                 match readmit {
+-                    Ok(Some(r)) => match try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks, Some(r)) {
++                    Ok(Some(r)) => match attempt(Some(r)) {
+                         Ok(p) => return Ok((p, Some(r))),
+                         Err(e2) => {
+                             eprintln!("SkyArc 07 attempt {a:?} failed after gathering re-admission: {e2}");
+@@ -2423,6 +2510,22 @@
+     if req.coarse().is_some() {
+         let _ = tracker.abort(plan.ticket());
+         return Err("S6 issued a local grant for a first build".into());
++    }
++    if let Some(r) = reserve {
++        let split = r.held();
++        if period == DAY {
++            let frozen = match super::upper::freeze_day(&plan, &req, stamp, tris, &schedule,
++                flags, (a.dayproj_mib as usize) << 20).and_then(|f| f.admitted(plan.ticket(), &split)) {
++                Ok(f) => f,
++                _ => {
++                    let _ = tracker.abort(plan.ticket());
++                    return Err("S6 day freeze outside approved split".into());
++                }
++            };
++            solar.arm_frozen_day(frozen);
++        } else {
++            solar.arm_dusk_limit(plan.ticket(), split.items.dusk, split.items.bins);
++        }
+     }
+     // R23 (S6/P2): the plan itself is the Guard (credentialed, gives Whole its
+     // local_plan); no anonymous liveness closure.
+@@ -2466,7 +2569,7 @@
+             // ACTUAL high-waters are checked item by item against this ticket's
+             // admitted split (charge_fits).
+             if let Some(r) = reserve {
+-                if let Err(e) = charge_fits(solar.last_charge().as_ref(), &r.held()) {
++                if let Err(e) = charge_fits(solar.last_charge().as_ref(), &r.held(), period) {
+                     let _ = tracker.abort(plan.ticket());
+                     return Err(format!("budget post-build accounting refused: {e}"));
+                 }

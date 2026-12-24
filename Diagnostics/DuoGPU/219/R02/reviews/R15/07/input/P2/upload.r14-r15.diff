@@ -1,0 +1,575 @@
+--- ../../R14/P2/upload.rs	2026-12-20 06:37:44
++++ upload.rs	2026-12-20 06:54:23
+@@ -1,4 +1,15 @@
+-//! 07 / P2 · R14 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R15 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R15 (D/reviews/R14/07/development.md): `peer_spec` fills PeakSpec from
++//! the owners' checked items (S1 cap, S2 dusk_bytes_per_thread, S3
++//! s3_staging_bytes, S6 direct_bytes, P1 dir/column bytes); `peak_split`
++//! classes one direction (resident incl. alignment + metadata / retained
++//! workspace / exclusive bins-or-projection / build-only); `pair_total` and
++//! `admit_pair` charge both directions against ONE budget (residents,
++//! point stream and retained old pool add; only mutually exclusive classes
++//! take a max under an exclusive lend), current direction first, else A;
++//! `retained_bytes` and `last_charge` (post-build accounting). R14 entries
++//! kept.
+ //!
+ //! R14 (D/reviews/R13/07/development.md, separate low-memory copy):
+ //! checked per-owner peak `peak_items(plan, PeakSpec) -> PeakItems` (DIR
+@@ -593,6 +604,302 @@
+         ck_add(a.transient, b.transient)?
+     };
+     ck_add(ck_add(ck_add(a.resident, b.resident)?, transient)?, stream_bytes)
++}
++
++/// R15 (M2): profile shape known before any Solar exists.
++#[derive(Clone, Copy, Debug)]
++pub struct Shape {
++    pub page_cap: u32,
++    pub flags: u32,
++    pub columns: u32,
++    pub direct: bool,
++    pub slim: bool,
++}
++
++/// R15 (M2): the R14 per-owner peak, computed from a `Shape` before any
++/// large allocation (no Solar, no allocation). The projection term is
++/// `spec.projection_bytes` as given (M2 passes S1 `projection_bound` only
++/// for an eligible day build, else None). `Solar::peak_items` resolves
++/// eligibility and its cap, then calls this — one formula for both.
++pub fn peak_items_for(shape: &Shape, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault> {
++    let [w, h] = spec.base.grid;
++    let (w, h) = (w as u64, h as u64);
++    let cells = ck_mul(w / 8, h / 8)?;
++    let dir = ck_add(
++        ck_add(128, ck_mul(cells, 16)?)?,
++        ck_mul(spec.base.columns_words as u64, 4)?,
++    )?;
++    let cap = shape.page_cap as u64;
++    let pool = ck_mul(cap, layout::PAGE_BYTES as u64)?.max(16);
++    let ring = RING_MAX as u64;
++    let cpu_dirs = if shape.slim { 3 } else { ring };
++    let dir_gpu = ck_mul(ring, dir)?;
++    let dir_cpu = ck_mul(cpu_dirs, dir)?;
++    let staged_dir = dir;
++    let pool_mirror = if shape.direct { 0 } else { pool };
++    let ledger = if shape.direct { spec.ledger_bytes } else { 0 };
++    let threads = plan.threads.clamp(1, 64) as u64;
++    let window = (plan.window as u64).max(threads);
++    let rows = plan.strip_rows as u64;
++    let lanes = ck_add(threads, window)?;
++    let mut planes = ck_mul(ck_mul(ck_mul(lanes, w)?, rows)?, 8)?;
++    if shape.columns & layout::COL_NEAR != 0 {
++        planes = ck_add(planes, ck_mul(ck_mul(ck_mul(lanes, w / 8)?, rows / 8)?, 4)?)?;
++    }
++    let tris = spec.base.triangles as u64;
++    let bands = spec.base.bands_per_tri.max(1) as u64;
++    let bins = ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?;
++    let projection = spec.projection_bytes.unwrap_or(0);
++    let dusk = if lower::PAGE_DUSK && !plan.fused {
++        let per = spec
++            .dusk_bytes_per_thread
++            .unwrap_or(lower::DUSK_PAGE_BUDGET as u64);
++        ck_mul(threads, per)?
++    } else {
++        0
++    };
++    let gather = ck_mul(ck_mul(threads, tris)?, 36)?;
++    let claimed = ck_mul(cap.div_ceil(64), 8)?;
++    let local = ck_mul(spec.authorised_cells.unwrap_or(cells).min(cells), 20)?;
++    let bins_or_projection = bins.max(projection);
++    let resident = [dir_gpu, dir_cpu, staged_dir, pool, pool_mirror, ledger]
++        .into_iter()
++        .try_fold(0u64, ck_add)?;
++    let transient = [
++        planes,
++        bins_or_projection,
++        dusk,
++        gather,
++        claimed,
++        spec.s3_staging_bytes,
++        local,
++    ]
++    .into_iter()
++    .try_fold(0u64, ck_add)?;
++    Ok(PeakItems {
++        dir_gpu,
++        dir_cpu,
++        staged_dir,
++        pool_gpu: pool,
++        pool_mirror,
++        ledger,
++        planes,
++        bins,
++        projection,
++        bins_or_projection,
++        dusk,
++        gather,
++        claimed,
++        s3_staging: spec.s3_staging_bytes,
++        local,
++        resident,
++        transient,
++        total: ck_add(resident, transient)?,
++    })
++}
++
++/// R15: allocation granularity and per-allocation metadata (M2 supplies;
++/// 0 = none). Each GPU buffer is rounded up to `gpu_align` separately.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Overheads {
++    pub gpu_align: u64,
++    pub per_alloc_meta: u64,
++}
++
++/// R15: one direction's peak by lifetime class.
++/// resident  — held for the whole life of the profile (rounded, + meta);
++/// workspace — retained capacity of planes + gather (0 with low_memory);
++/// exclusive — max(binning, projection): never both (R14 order);
++/// build     — exists only while this direction builds.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct PeakSplit {
++    pub resident: u64,
++    pub workspace: u64,
++    pub exclusive: u64,
++    pub build: u64,
++    pub items: PeakItems,
++}
++
++impl PeakSplit {
++    fn alone(&self) -> Result<u64, Fault> {
++        ck_add(ck_add(ck_add(self.resident, self.workspace)?, self.exclusive)?, self.build)
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Direction {
++    Day,
++    Dusk,
++}
++
++/// R15: both directions against ONE budget (no per-direction share of the
++/// total). Residents always add; the point stream and any retained old
++/// pool (pinned / surrendering, `retained_bytes`) are charged once. With a
++/// shared workspace the lend is exclusive and builds are serial, so only
++/// the mutually exclusive classes take a max; otherwise everything adds.
++pub fn pair_total(
++    day: &PeakSplit,
++    dusk: &PeakSplit,
++    shared_scratch: bool,
++    stream_bytes: u64,
++    retained_old: u64,
++) -> Result<u64, Fault> {
++    let fixed = ck_add(ck_add(ck_add(day.resident, dusk.resident)?, stream_bytes)?, retained_old)?;
++    let moving = if shared_scratch {
++        ck_add(
++            ck_add(day.workspace.max(dusk.workspace), day.exclusive.max(dusk.exclusive))?,
++            day.build.max(dusk.build),
++        )?
++    } else {
++        ck_add(
++            ck_add(ck_add(day.workspace, dusk.workspace)?, ck_add(day.exclusive, dusk.exclusive)?)?,
++            ck_add(day.build, dusk.build)?,
++        )?
++    };
++    ck_add(fixed, moving)
++}
++
++/// R15: inputs of the pair admission (all computed without allocation).
++#[derive(Clone, Copy, Debug)]
++pub struct PairInput {
++    pub day: PeakSplit,
++    pub dusk: PeakSplit,
++    pub day_low: PeakSplit,
++    pub dusk_low: PeakSplit,
++    pub shared_scratch: bool,
++    pub stream_bytes: u64,
++    pub retained_old: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PairAdmit {
++    Both { day_low: bool, dusk_low: bool, total: u64 },
++    /// The other direction runs the original query (A). If its Solar still
++    /// holds memory, the caller must have charged it in `retained_old`.
++    Only { dir: Direction, low: bool, total: u64 },
++    Original { need: u64, budget: u64 },
++}
++
++/// R15: revocable pair admission, current direction first. Order: both
++/// normal → current normal + other low → both low → current alone normal →
++/// current alone low → Original (A). Nothing is reserved or allocated.
++pub fn admit_pair(p: &PairInput, current: Direction, budget: u64) -> Result<PairAdmit, Fault> {
++    let (cur, cur_low, oth, oth_low) = match current {
++        Direction::Day => (&p.day, &p.day_low, &p.dusk, &p.dusk_low),
++        Direction::Dusk => (&p.dusk, &p.dusk_low, &p.day, &p.day_low),
++    };
++    let both = |c: &PeakSplit, o: &PeakSplit| -> Result<u64, Fault> {
++        match current {
++            Direction::Day => pair_total(c, o, p.shared_scratch, p.stream_bytes, p.retained_old),
++            Direction::Dusk => pair_total(o, c, p.shared_scratch, p.stream_bytes, p.retained_old),
++        }
++    };
++    let pick = |cl: bool, ol: bool, total: u64| match current {
++        Direction::Day => PairAdmit::Both { day_low: cl, dusk_low: ol, total },
++        Direction::Dusk => PairAdmit::Both { day_low: ol, dusk_low: cl, total },
++    };
++    for (c, o, cl, ol) in [(cur, oth, false, false), (cur, oth_low, false, true), (cur_low, oth_low, true, true)] {
++        let total = both(c, o)?;
++        if total <= budget {
++            return Ok(pick(cl, ol, total));
++        }
++    }
++    let fixed = ck_add(p.stream_bytes, p.retained_old)?;
++    let mut need = u64::MAX;
++    for (c, low) in [(cur, false), (cur_low, true)] {
++        let total = ck_add(c.alone()?, fixed)?;
++        if total <= budget {
++            return Ok(PairAdmit::Only { dir: current, low, total });
++        }
++        need = need.min(total);
++    }
++    Ok(PairAdmit::Original { need, budget })
++}
++
++/// R15: post-build accounting (S1 actual projection vs reservation, real
++/// workspace size at return). `over` = actual above reservation: M2 must
++/// re-admit with the actual figure before the next build.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct BuildCharge {
++    pub projection_reserved: u64,
++    pub projection_actual: u64,
++    pub scratch_actual: u64,
++    pub over: bool,
++}
++
++fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
++    if align <= 1 {
++        return Ok(n);
++    }
++    ck_mul(n.div_ceil(align), align)
++}
++
++/// R15 (M2, Solar-free): one direction by lifetime class. Grid is checked
++/// before P1's `dir_bytes` / `column_bytes` (their plain arithmetic is safe
++/// only for legal grids). Every GPU buffer is rounded to `oh.gpu_align` and
++/// every allocation carries `oh.per_alloc_meta` (S6 `direct_allocations`
++/// for the ledger's own count). S3 R15 `writer_peak_parts`: `keep` (Whole
++/// written / retired / named lists, held while a stage waits — e.g. across
++/// RingBusy) is RESIDENT, `work` replaces the R14 `s3_staging` scalar in
++/// `build`; the claimed bitmap stays P2's item. `low_memory`: the
++/// workspace is not retained between builds and moves into `build`.
++pub fn peak_split_for(
++    shape: &Shape,
++    plan: &Plan,
++    spec: &PeakSpec,
++    oh: &Overheads,
++    low_memory: bool,
++    batched: bool,
++) -> Result<PeakSplit, Fault> {
++    let [w, h] = spec.base.grid;
++    if w == 0
++        || h == 0
++        || w % PAGE_SIDE != 0
++        || h % PAGE_SIDE != 0
++        || w / PAGE_SIDE > layout::COARSE_AXIS_MAX
++        || h / PAGE_SIDE > layout::COARSE_AXIS_MAX
++    {
++        return Err(Fault::Grid);
++    }
++    let items = peak_items_for(shape, plan, spec)?;
++    let dir = ck_add(
++        layout::dir_bytes(spec.base.grid),
++        layout::column_bytes(spec.base.grid, shape.columns),
++    )?;
++    let ring = RING_MAX as u64;
++    let cpu_dirs = if shape.slim { 3 } else { ring };
++    let dir_gpu = ck_mul(ring, round_up(dir, oh.gpu_align)?)?;
++    let pool_gpu = round_up(items.pool_gpu, oh.gpu_align)?;
++    let dir_cpu = ck_mul(cpu_dirs, dir)?;
++    let ledger_allocs = if shape.direct {
++        dirty::direct_allocations(shape.page_cap, RING_MAX + 1).ok_or(Fault::Size)?
++    } else {
++        0
++    };
++    // GPU DIR ring + POOL + CPU DIR copies + staged DIR + [Whole mirror].
++    let allocs = ck_add(ring + 1 + cpu_dirs + 1 + u64::from(!shape.direct), ledger_allocs)?;
++    let meta = ck_mul(allocs, oh.per_alloc_meta)?;
++    let (keep, work) =
++        index::writer_peak_parts(shape.page_cap, shape.direct, batched, spec.authorised_cells)?;
++    let resident = [dir_gpu, pool_gpu, dir_cpu, dir, items.pool_mirror, items.ledger, meta, keep]
++        .into_iter()
++        .try_fold(0u64, ck_add)?;
++    let ws = ck_add(items.planes, items.gather)?;
++    let rest = [items.dusk, items.claimed, work, items.local]
++        .into_iter()
++        .try_fold(0u64, ck_add)?;
++    let (workspace, build) = if low_memory {
++        (0, ck_add(rest, ws)?)
++    } else {
++        (ws, rest)
++    };
++    Ok(PeakSplit {
++        resident,
++        workspace,
++        exclusive: items.bins_or_projection,
++        build,
++        items,
++    })
+ }
+ 
+ /// Outcome of moving a stage into a ring slot (N07-R3-04).
+@@ -789,6 +1096,8 @@
+     day_scratch: usize,
+     /// R14 optional low-memory switch (default off; no Paths bit).
+     low_memory: bool,
++    /// R15: post-build accounting of the last `end` (see `BuildCharge`).
++    last_charge: Option<BuildCharge>,
+     /// R7: serials completed out of order, above the contiguous watermark.
+     done_ahead: std::collections::BTreeSet<u64>,
+     /// R8: 2×2 local page order request (default Row).
+@@ -1062,6 +1371,7 @@
+             day: false,
+             day_scratch: 0,
+             low_memory: false,
++            last_charge: None,
+             done_ahead: std::collections::BTreeSet::new(),
+             order: PageOrder::Row,
+             registered: None,
+@@ -2008,86 +2318,28 @@
+     /// other), and partial builds count the S6 id list + exact slices of
+     /// the authorised cells only.
+     pub fn peak_items(&self, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault> {
+-        let [w, h] = spec.base.grid;
+-        let (w, h) = (w as u64, h as u64);
+-        let cells = ck_mul(w / 8, h / 8)?;
+-        let dir = ck_add(
+-            ck_add(128, ck_mul(cells, 16)?)?,
+-            ck_mul(spec.base.columns_words as u64, 4)?,
+-        )?;
+-        let cap = self.page_cap as u64;
+-        let pool = ck_mul(cap, layout::PAGE_BYTES as u64)?.max(16);
+-        let ring = RING_MAX as u64;
+-        let cpu_dirs = if self.slim { 3 } else { ring };
+-        let dir_gpu = ck_mul(ring, dir)?;
+-        let dir_cpu = ck_mul(cpu_dirs, dir)?;
+-        let staged_dir = dir;
+-        let pool_mirror = if self.direct { 0 } else { pool };
+-        let ledger = if self.direct { spec.ledger_bytes } else { 0 };
+-        let threads = plan.threads.clamp(1, 64) as u64;
+-        let window = (plan.window as u64).max(threads);
+-        let rows = plan.strip_rows as u64;
+-        let lanes = ck_add(threads, window)?;
+-        let mut planes = ck_mul(ck_mul(ck_mul(lanes, w)?, rows)?, 8)?;
+-        if self.columns & layout::COL_NEAR != 0 {
+-            planes = ck_add(planes, ck_mul(ck_mul(ck_mul(lanes, w / 8)?, rows / 8)?, 4)?)?;
+-        }
+-        let tris = spec.base.triangles as u64;
+-        let bands = spec.base.bands_per_tri.max(1) as u64;
+-        let bins = ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?;
+-        let projection = if self.day_eligible(plan) {
+-            spec.projection_bytes.unwrap_or(self.day_scratch as u64)
++        // R15: resolve day eligibility and the projection reservation here,
++        // then the shared Solar-free formula (`peak_items_for`).
++        let mut s = *spec;
++        s.projection_bytes = if self.day_eligible(plan) {
++            Some(spec.projection_bytes.unwrap_or(self.day_scratch as u64))
+         } else {
+-            0
++            None
+         };
+-        let dusk = if lower::PAGE_DUSK && !plan.fused {
+-            let per = spec
+-                .dusk_bytes_per_thread
+-                .unwrap_or(lower::DUSK_PAGE_BUDGET as u64);
+-            ck_mul(threads, per)?
+-        } else {
+-            0
+-        };
+-        let gather = ck_mul(ck_mul(threads, tris)?, 36)?;
+-        let claimed = ck_mul(cap.div_ceil(64), 8)?;
+-        let local = ck_mul(spec.authorised_cells.unwrap_or(cells).min(cells), 20)?;
+-        let bins_or_projection = bins.max(projection);
+-        let resident = [dir_gpu, dir_cpu, staged_dir, pool, pool_mirror, ledger]
+-            .into_iter()
+-            .try_fold(0u64, ck_add)?;
+-        let transient = [
+-            planes,
+-            bins_or_projection,
+-            dusk,
+-            gather,
+-            claimed,
+-            spec.s3_staging_bytes,
+-            local,
+-        ]
+-        .into_iter()
+-        .try_fold(0u64, ck_add)?;
+-        Ok(PeakItems {
+-            dir_gpu,
+-            dir_cpu,
+-            staged_dir,
+-            pool_gpu: pool,
+-            pool_mirror,
+-            ledger,
+-            planes,
+-            bins,
+-            projection,
+-            bins_or_projection,
+-            dusk,
+-            gather,
+-            claimed,
+-            s3_staging: spec.s3_staging_bytes,
+-            local,
+-            resident,
+-            transient,
+-            total: ck_add(resident, transient)?,
+-        })
++        peak_items_for(&self.shape(), plan, &s)
+     }
+ 
++    /// R15 (M2): this Solar's shape for the Solar-free entries.
++    pub fn shape(&self) -> Shape {
++        Shape {
++            page_cap: self.page_cap,
++            flags: self.flags,
++            columns: self.columns,
++            direct: self.direct,
++            slim: self.slim,
++        }
++    }
++
+     /// R14: revocable budget admission for M2 (call again on any change;
+     /// nothing is reserved). Order: normal plan → low-memory plan → Whole
+     /// (only if this Direct pool is blocked) → original query (A).
+@@ -2112,9 +2364,105 @@
+         Ok(Admit::Original {
+             need: lean,
+             budget,
++        })
++    }
++
++    /// R15: fill `PeakSpec` from the owners' checked items (R14 frozen peer
++    /// code; no allocation). Any refusal propagates — never a silent
++    /// fallback to P2's own bound. Projection: the configured cap before
++    /// the first allocation (S1); the actual figure arrives in `last_charge`.
++    pub fn peer_spec(
++        &self,
++        plan: &Plan,
++        base: PeakInput,
++        authorised_cells: Option<u64>,
++        explicit_empty: bool,
++    ) -> Result<PeakSpec, Fault> {
++        // S1 R15: no-allocation bound of this build's own projection heap
++        // (rows, segments, coarse / two-level dirs, narrow conversion, ...).
++        let projection_bytes = if self.day_eligible(plan) {
++            Some(upper::projection_bound(
++                base.grid,
++                base.triangles,
++                authorised_cells,
++                self.day_scratch,
++            )?)
++        } else {
++            None
++        };
++        let dusk_bytes_per_thread = if lower::PAGE_DUSK && !plan.fused {
++            Some(lower::dusk_bytes_per_thread(base.grid, plan.strip_rows)?)
++        } else {
++            None
++        };
++        let batched = self.runs || self.order == PageOrder::Cluster2x2;
++        // S3: staging + Whole page list; the claimed bitmap is P2's item.
++        let s3_staging_bytes =
++            index::s3_staging_bytes(self.page_cap, self.direct, batched, explicit_empty)?;
++        // S6: ring leases + one publishing candidate + leases already moved
++        // to the retiring queue (each lease counted once).
++        // S6 R15 `direct_bound`: checked lease sum (ledger + inline leases).
++        let ledger_bytes = if self.direct {
++            dirty::direct_bound(self.page_cap, RING_MAX, self.retiring.len()).ok_or(Fault::Size)?
++        } else {
++            0
++        };
++        Ok(PeakSpec {
++            base,
++            authorised_cells,
++            projection_bytes,
++            dusk_bytes_per_thread,
++            s3_staging_bytes,
++            ledger_bytes,
+         })
++    }
++
++    /// R15: one direction by lifetime class. DIR bytes come from P1
++    /// (`dir_bytes` + `column_bytes`, grid checked first); every GPU buffer
++    /// is rounded to `oh.gpu_align`, every allocation carries
++    /// `oh.per_alloc_meta`. With `low_memory` the workspace is not retained
++    /// between builds and moves into `build`.
++    pub fn peak_split(&self, plan: &Plan, spec: &PeakSpec, oh: &Overheads) -> Result<PeakSplit, Fault> {
++        let mut s = *spec;
++        s.projection_bytes = if self.day_eligible(plan) {
++            Some(spec.projection_bytes.unwrap_or(self.day_scratch as u64))
++        } else {
++            None
++        };
++        let batched = self.runs || self.order == PageOrder::Cluster2x2;
++        peak_split_for(&self.shape(), plan, &s, oh, self.low_memory, batched)
++    }
++
++    /// R15: bytes this Solar really holds now (ring buffers by length, CPU
++    /// copies and workspace by capacity, Whole mirror, staged DIR) — for an
++    /// old pool still pinned or surrendering. Checked; no allocation.
++    pub fn retained_bytes(&self) -> Result<u64, Fault> {
++        let mut total = 0u64;
++        for r in &self.ring {
++            total = ck_add(total, r.mem.len() as u64)?;
++            total = ck_add(total, ck_mul(r.cpu.words.capacity() as u64, 4)?)?;
++        }
++        if let Some(s) = &self.staged {
++            total = ck_add(total, ck_mul(s.dir.words.capacity() as u64, 4)?)?;
++            // S3 R15: the stage's written / retired lists (real capacity).
++            total = ck_add(total, index::stage_list_bytes(&s.written, &s.retired)?)?;
++        }
++        // S6 R15: a Direct pool's ledger heap (held ledger only).
++        if let Some(l) = &self.ledger {
++            total = ck_add(total, l.heap_bytes().ok_or(Fault::Size)?)?;
++        }
++        if !self.direct {
++            total = ck_add(total, ck_mul(self.page_cap as u64, layout::PAGE_BYTES as u64)?)?;
++        }
++        total = ck_add(total, self.gpu_pool.len() as u64)?;
++        ck_add(total, self.scratch.bytes())
+     }
+ 
++    /// R15: accounting of the last finished build (None before the first).
++    pub fn last_charge(&self) -> Option<BuildCharge> {
++        self.last_charge
++    }
++
+     /// R6: CPU / GPU capacities right now (no GPU readback).
+     pub fn capacity(&self) -> Capacity {
+         Capacity {
+@@ -2587,6 +2935,24 @@
+         if day_fell_back {
+             self.stats.projection_fallbacks += 1;
+         }
++        // R15: post-build accounting before anything is released. S1's own
++        // checked figure for this build; an unreadable figure counts as
++        // over the reservation (M2 re-admits, never assumes it fit).
++        let projection_actual = match day.as_ref() {
++            Some(d) => d.projection_bytes().unwrap_or(u64::MAX),
++            None => 0,
++        };
++        let projection_reserved = if day.is_some() || day_fell_back {
++            self.day_scratch as u64
++        } else {
++            0
++        };
++        self.last_charge = Some(BuildCharge {
++            projection_reserved,
++            projection_actual,
++            scratch_actual: scratch.bytes(),
++            over: projection_actual > projection_reserved,
++        });
+         drop(day);
+         if let Some(p) = pool {
+             self.pool = Some(p);

@@ -1,0 +1,129 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R29. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R30. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ make_post() binds one reader and checks each final library after embedding.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -1289,13 +1289,11 @@
+     if split:
+         return glue == " ".join((prefix, flags, "return -1; }"))
+     gate = _version_gate(glue)
+-    if rows is not None and rows != ("0x07219002u" in gate):
++    if type(rows) is not bool or rows != ("0x07219002u" in gate):
+         return False
+-    # The three M2 output libraries all use 'both'. Direct R25 calls
+-    # without a recipe retain the explicitly gated day/dusk variants.
+-    periods = ("",) if rows is not None else ("", "if (!day) return -1;", "if (day) return -1;")
+-    return any(glue == " ".join(filter(None, (prefix, period, flags, gate, _READ_ABI, "}")))
+-               for period in periods)
++    # All three libraries must start from the same dual-direction glue.
++    # The isolated non-issuable trial restricts it only after this check.
++    return glue == " ".join((prefix, flags, gate, _READ_ABI, "}"))
+ 
+ 
+ _PERIOD_FIELD = {1: "(as_type<uint>(_e57.w) > 0x3f000000u)",
+@@ -1362,8 +1360,10 @@
+     if (type(src) is not str or type(a_lib) is not str or
+             sha256(a_lib.encode("utf-8")).hexdigest() not in _SUN_A1):
+         raise ValueError("S5: checked post requires this library's frozen A")
+-    if s4_rows is not None and type(s4_rows) is not bool:
+-        raise ValueError("S5: invalid row selection")
++    # Off still uses the S4 lookup. A missing request cannot be inferred
++    # from the emitted gate, even if the text would be valid in one ABI.
++    if (s4_msl_sha256 is not None or s4_rows is not None) and type(s4_rows) is not bool:
++        raise ValueError("S5: an embedded reader requires its explicit row request")
+     _period_request(period)
+     if period and (s4_msl_sha256 is None or s4_rows is not False or
+                    validate_options(**options) != "off" or options.get("s4_shared") is not True or
+@@ -1606,18 +1606,16 @@
+         return {"libraries": dict(outputs), "a1_sha256": dict(_SUN_BY_NAME),
+                 "paths": dict(paths), "s5_branch": branch, "period": period,
+                 "msl_sha256": digest, "recipe_sha256": record["recipe_sha256"],
+-                "m2_sha256": pins["M2/patch.py"], "s5_bits": _requested_bits(x5)}
++                "m2_sha256": pins["M2/patch.py"], "s5_bits": _requested_bits(x5),
++                "lean_code": lean_code, "lean_enabled": record["lean_enabled"],
++                "row_mask": rows, "version_tag": record["version_tag"]}
+ 
+     post.finish = finish
+     return post
+ 
+ 
+-def checked_split(split, *, a_libs, on_receipt, chain, on=None, expected_assembly=None):
+-    """Check S07S against the closed batch. Bind the pending write when supplied.
+-
+-    The R28 calling convention leaves the final byte and assembly comparison
+-    to M2. Supply both new keywords to perform it here without a second post.
+-    """
++def checked_split(split, *, a_libs, on_receipt, chain, on, expected_assembly):
++    """Bind both final arms to the original request after S4's single finish."""
+     r = on_receipt
+     if type(r) is not dict or type(r.get("s5")) is not dict:
+         raise ValueError("S5: incomplete terminal reader receipt")
+@@ -1633,11 +1631,15 @@
+         raise ValueError("S5: expected a regular dual-direction assembly")
+     if _receipt_branch(r["assembly"], inner.get("s5_bits")) != branch:
+         raise ValueError("S5: resolved branch differs from the request")
+-    if (on is None) != (expected_assembly is None):
+-        raise ValueError("S5: supply both pending libraries and requested assembly")
+-    if on is not None and (type(expected_assembly) is not int or expected_assembly != r["assembly"]):
++    if type(expected_assembly) is not int or expected_assembly != r["assembly"]:
+         raise ValueError("S5: assembly changed after reader preflight")
+-    for key in ("libraries", "a1_sha256", "paths", "s5_branch", "period", "msl_sha256", "recipe_sha256"):
++    if type(on) is not dict or type(split) is not dict or on.keys() != _SUN_BY_NAME.keys():
++        raise ValueError("S5: both final arm dictionaries are required")
++    if (type(r.get("lean_enabled")) is not bool or
++            (r["lean_code"] and r["lean_enabled"] != (r["lean_code"] == 1))):
++        raise ValueError("S5: actual reader disagrees with requested lean selection")
++    for key in ("libraries", "a1_sha256", "paths", "s5_branch", "period", "msl_sha256",
++                "recipe_sha256", "lean_code", "lean_enabled", "row_mask", "version_tag"):
+         if key not in r or type(inner.get(key)) is not type(r[key]) or inner[key] != r[key]:
+             raise ValueError("S5: inconsistent final receipt for " + key)
+     if (r["a1_sha256"] != _SUN_BY_NAME or type(r["libraries"]) is not dict or
+@@ -1656,22 +1658,13 @@
+             _digest(root / "M2" / "m2_219.metal") != r.get("glue_sha256") or
+             _digest(root / "C02" / "light07.metal") != r.get("c02_header_sha256")):
+         raise ValueError("S5: changed M2 chain, glue or C02 header")
+-    if on is not None:
+-        keys = chain.__globals__.get("ASSEMBLY_KEYS")
+-        request = r.get("request")
+-        if (type(keys) is not tuple or len(keys) != 24 or len(set(keys)) != 24 or
+-                type(request) is not dict or request.keys() != set(keys) or
+-                any(request[key] is not bool(expected_assembly & (1 << i))
+-                    for i, key in enumerate(keys))):
+-            raise ValueError("S5: pending assembly differs from the 24 requested switches")
+-        pending = dict(on)
+-        if pending.keys() != _SUN_BY_NAME.keys():
+-            raise ValueError("S5: incomplete final on arm")
+-        for name, text in pending.items():
+-            if type(text) is not str or sha256(text.encode()).hexdigest() != r["libraries"][name]:
+-                raise ValueError("S5: changed on library after finish: " + name)
+-        # S4 already ran the chain and S5 checked every site before finish.
+-        # Exact bytes pin those checks. Never transform those libraries again.
++    keys = chain.__globals__.get("ASSEMBLY_KEYS")
++    request = r.get("request")
++    if (type(keys) is not tuple or len(keys) != 24 or len(set(keys)) != 24 or
++            type(request) is not dict or request.keys() != set(keys) or
++            any(request[key] is not bool(expected_assembly & (1 << i))
++                for i, key in enumerate(keys))):
++        raise ValueError("S5: pending assembly differs from the 24 requested switches")
+     texts = dict(split)
+     hashes = {}
+     for name, expected in _SUN_BY_NAME.items():
+@@ -1683,7 +1676,14 @@
+         if final != text or not accepts(text):
+             raise ValueError("S5: changed S07S output for " + name)
+         hashes[name] = sha256(text.encode()).hexdigest()
+-    chain(texts)
++    chain(dict(texts))
++    # Re-read the pending dictionaries after the final external callback.
++    # No second S4 finish and no regeneration from a derived branch.
++    if split != texts or on.keys() != _SUN_BY_NAME.keys():
++        raise ValueError("S5: changed terminal library set")
++    for name, text in on.items():
++        if type(text) is not str or sha256(text.encode()).hexdigest() != r["libraries"][name]:
++            raise ValueError("S5: changed on library after finish: " + name)
+     return hashes
+ 
+ 

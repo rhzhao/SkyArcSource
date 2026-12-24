@@ -1,0 +1,94 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -107,27 +107,47 @@
+     return function, common
+ 
+ 
+-def _project(common):
+-    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
+-    start = "    if (s_22.part == 7.0) {\n"
+-    end = "    if (landing_1) {\n        float "
+-    left, rest = _cut(common, start)
+-    dispatch, right = _cut(rest, end)
+-    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
+-    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
+-                         "== 86.0", "== 85.0", "== 3.5"], "part path")
+-    invoke = _arm(dispatch)
+-    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
+-           "forward dispatch")
+-    # Drop only the five declarations used exclusively by eliminated arms.
+-    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
+-        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
+-        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
+-    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
++def _bed(src, fs, common):
++    eclipse = _function(src, "float building_eclipse")
++    ground = _function(src, "metal::float3 ground_radiance")
++    land = _function(src, "metal::float3 land_radiance")
++    pair = ", f1_height, f1_ready"
++    value = ",\n    float f1_height, bool f1_ready\n) {"
++    output = ",\n    thread float& f1_height, thread bool& f1_ready\n) {"
++    eclipse = _once(eclipse, " building_eclipse(", " f1_building_eclipse(")
++    eclipse = _once(eclipse, "\n) {", output)
++    sample = "    float _e14 = bed(p_33.xz, height_tex);\n"
++    eclipse = _once(eclipse, sample, sample + "    f1_height = _e14;\n    f1_ready = true;\n")
++    ground = _once(ground, " ground_radiance(", " f1_ground_radiance(")
++    ground = _once(ground, "\n) {", value)
++    # A miss reads at the original program point and only in the original
++    # branch. The stored scalar belongs exclusively to this invocation.
++    read = "bed(p_14.xz, height_tex)"
++    ground = _once(ground, read, "f1_ready ? f1_height : " + read)
++    land = _once(land, " land_radiance(", " f1_land_radiance(")
++    land = _once(land, "\n) {", value)
++    land = _once(land, "= ground_radiance(", "= f1_ground_radiance(")
++    land = _once(land, "g, height_tex);", "g, height_tex" + pair + ");")
++    fs = _once(fs, "\n) {", value)
++    fs, n = re.subn(r"= land_radiance\((\w+, p_72, [^;]+, g, height_tex)\);",
++                    r"= f1_land_radiance(\1" + pair + ");", fs)
++    _check(n == 2, "two p_72 land calls")
++    common = _once(common, "    float contact_1 = 1.0;\n",
++                   "    float contact_1 = 1.0;\n    float f1_height = 0.0;\n    bool f1_ready = false;\n")
++    for name, expected in (("building_eclipse", "(p_72, g, repeat_samp, height_tex,"),
++                           ("f1_forward", "(s_22, p_72,"), ("ground_radiance", "(_e3031, p_72,")):
++        # Only match the final ground tail. Other geometry positions retain A.
++        pre = "= " + name + expected
++        other = name if name == "f1_forward" else "f1_" + name
++        left, rest = _cut(common, pre)
++        args, close, right = rest.partition(");")
++        _check(close and "\n" not in args and "height_tex" in expected + args, "same height texture")
++        common = left + "= " + other + expected + args + pair + close + right
++    return "\n\n".join([eclipse,ground,land]), fs, common
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+-    """Preserve FS bytes or project its only reachable geometry arm."""
++    """Preserve FS bytes or apply the isolated bed edit."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,9 +155,11 @@
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
++    helper = ""
+     if mode == "on":
+-        common = _project(common)
+-    functions = _RESULT + forward
++        helper, forward, common = _bed(src, forward, common)
++        helper += "\n\n"
++    functions = _RESULT + helper + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+     out = _once(src, original, functions + "\n" + common + "\n\n" + original)
+@@ -147,4 +169,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 bed " if mode == "on" else "") + mode + "\n")

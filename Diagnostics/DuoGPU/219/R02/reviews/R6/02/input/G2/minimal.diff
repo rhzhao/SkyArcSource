@@ -1,0 +1,389 @@
+--- a/hit_pair.py
++++ b/hit_pair.py
+@@ -14,6 +14,10 @@
+ EFFECTS = {'main', 'shadow', 'mirror', 'as', 'hit', 'geometry', 'materials', 'lights'}
+ SIZES = {1: (1536, 1081), 2: (2853, 2007)}
+ PIXEL = struct.Struct('<II')
++# Positive finite FP32 words are ordered as unsigned integers. In particular
++# the rounded 0.11f endpoint is below the Python binary64 literal 0.11.
++CITY_MIN_BITS = 0x3de147ae  # reflectedHit rayBias = 0.11f
++AIR_MIN_BITS = 0x3d0f5c29   # nonnegative start + airHit distance >= 0.035f
+ PLANES = '0d60f2a8e4e3d47e698d778be1fe552c133e5c49c116b7b3168454dbd926679a'
+ 
+ 
+@@ -199,7 +203,7 @@
+     return runs
+ 
+ 
+-def _kinds(planes, expected):
++def _winners(planes, expected):
+     """Validate the raw words. Kind alone carries no receiver identity."""
+     for pos,(ae,ac,ge,gc) in enumerate(zip(*(PIXEL.iter_unpack(planes[k]) for k in KEYS))):
+         if ae!=ge or ac!=gc:
+@@ -216,6 +220,10 @@
+                 raise ValueError(f'pixel {pos}: dirty no-ray or miss')
+         elif not 0<v<=12600:
+             raise ValueError(f'pixel {pos}: invalid winner distance')
++        elif kind == 5 and d < CITY_MIN_BITS:
++            raise ValueError(f'pixel {pos}: city distance below FP32 bias ({d:#010x})')
++        elif 2 <= kind <= 4 and d < AIR_MIN_BITS:
++            raise ValueError(f'pixel {pos}: aircraft distance below FP32 bias ({d:#010x})')
+         elif kind==6:
+             if prim>=expected['terrain_triangles'] or v<6 or tag not in (1.,2.,3.):
+                 raise ValueError(f'pixel {pos}: invalid terrain branch')
+@@ -223,10 +231,15 @@
+                 or (kind<5 and (int(tag)>>16!=2 or prim>=expected['vehicle_triangles']))
+                 or (kind==5 and (prim>=expected['city_triangles'] or v>=1100))):
+             raise ValueError(f'pixel {pos}: invalid city or aircraft hit')
+-        yield kind
+-
+-
+-def _receiver_at(pos, receiver, kind, period):
++        yield kind, v
++
++
++def _kinds(planes, expected):
++    """Format-only projection retained for the R5 wire fixtures."""
++    return (kind for kind, _ in _winners(planes, expected))
++
++
++def _receiver_at(pos, receiver, kind, distance, period):
+     bits, weight = D_PIXEL.unpack_from(receiver, pos * D_PIXEL.size)
+     tag, win, flags = classify(bits)
+     if not (0 <= weight <= 1) or (weight and not win):
+@@ -238,6 +251,11 @@
+     emitted = bool(flags['emitted'] and tag in GLASS)
+     if emitted != bool(kind) or (emitted and win != D_WINNER[kind]):
+         raise ValueError(f'pixel {pos}: receiver emission or winner disagrees with E/C')
++    # For a surviving city or aircraft, E retains the distance that gated
++    # reliefHit. A terrain winner instead stores its own returned t, which
++    # may equal 6 even when the pre-query bound was strictly greater.
++    if 2 <= kind <= 5 and flags['terrain_issued'] and distance <= 6.0:
++        raise ValueError(f'pixel {pos}: terrain issued at retained distance <= 6 m')
+     if emitted:
+         # Procedural panes call city_reflection directly. Facades enter
+         # through facade_glass. Only curtain and window-wall count below.
+@@ -269,10 +287,10 @@
+     counts = Counter()
+     by_tag = Counter()
+     positive = Counter()
+-    for pos, kind in enumerate(_kinds(planes, expected)):
++    for pos, (kind, distance) in enumerate(_winners(planes, expected)):
+         counts[kind] += 1
+         if receiver is not None:
+-            tag, weight = _receiver_at(pos, receiver, kind, expected['period'])
++            tag, weight = _receiver_at(pos, receiver, kind, distance, expected['period'])
+             if kind == 5:
+                 by_tag[tag] += 1
+                 positive[tag] += int(weight > 0)
+--- a/check.py
++++ b/check.py
+@@ -1,4 +1,4 @@
+-"""G2 R5 — only static assembly and CPU-fixture extraction in this folder."""
++"""G2 R6 — only static assembly and CPU-fixture extraction in this folder."""
+ from pathlib import Path
+ from collections import Counter
+ from hashlib import sha256
+@@ -58,6 +58,18 @@
+         assert 'if (_e44.w < 0.5)' in function(src,'city_query')
+         assert '(_e15.w < 0.0)' in function(src,'reefHit')
+         assert 'surfaceColors[static_cast<uint>(index_2)]' in function(src,'material')
++        assert 'limit_2, 0.11, nativeScene' in function(src,'city_query')
++        assert 'r.min_distance = rayBias_3;' in function(src,'reflectedHit')
++        assert 'metal::max(rayBias_3, hit.distance - 0.002f)' in function(src,'reflectedHit')
++        assert 'r.min_distance = rayBias;' in function(src,'airHit')
++        air = function(src,'air_intersection')
++        assert 'start_1 = metal::max(0.0,' in air and 'span_2, 0.035, nativeVehicle' in air
++        assert 'd_9 = start_1 + _e87.x;' in air
++        scene = function(src,'scene_ray')
++        stages = ('metal::mix(500.0, 1100.0', '_e43.d < limit_6', 'float _e65 = hit_3.d;',
++                  '_e65 > 6.0', 'reliefHit(p_20, r_3, _e70, 6.0', 'hit_3 = _e89;')
++        offsets = [scene.index(token) for token in stages]
++        assert offsets == sorted(offsets)
+         orig=function(src,'reflectedHit')
+         on,off=patch.replay_source(target),patch.replay_source(src,'off')
+         assert function(off,'reflectedHit')==orig and 'gb219Proposal' not in off
+@@ -73,6 +85,7 @@
+             assert s in on, s
+         assert 'device metal::float4 const* surfaceColors' in on and 'table[id >> 6u]' in on
+         print(file.stem,'GC3',sha256(target.encode()).hexdigest())
++    print('PASS 5 frozen source paths: city/air biases, retained distance > 6 before terrain, terrain replaces')
+     print('PASS 5 libraries: raw material index, city <0.5 rejection, reef <0.0 predicate')
+     print('PASS 7 libraries x 3 modes + default / drift / no host / 5 A-GC3 pairs / original traversal and flying, scene, water, terrain, city and six kernels / full replay pair and minimal delta')
+ 
+--- a/verify.sh
++++ b/verify.sh
+@@ -6,6 +6,7 @@
+ python3 -B assemble.py > assembly.log
+ python3 -B check.py > static.log
+ python3 -B regression.py > regression.log
++python3 -B distance_cases.py > distance.log
+ rustfmt --edition 2021 --check cases.rs replay_cases.rs sve_cases.rs rce_cases.rs vpi_cases.rs
+ : > cases.log
+ : > counts.log
+@@ -14,4 +15,4 @@
+     rustc --edition 2021 -D warnings "$@" "$unit.rs" -o "tmp/$unit"
+     "tmp/$unit" >> cases.log 2>> counts.log
+ done
+-cat static.log regression.log cases.log
++cat static.log regression.log distance.log cases.log
+--- /dev/null
++++ b/distance_cases.py
+@@ -0,0 +1,158 @@
++"""R6 N02-R5-01. Synthetic raw E/C and D only, no intersection simulation."""
++from hashlib import sha256
++from importlib.util import module_from_spec, spec_from_file_location
++from pathlib import Path
++import struct
++import sys
++from unittest.mock import patch as substitute
++
++import audit
++import hit_pair
++import pair_words
++import patch
++from regression import d_pixel, sample
++
++
++def word(x):
++    return struct.unpack('<I', struct.pack('<f', x))[0]
++
++
++def parent():
++    path = patch.BASE / 'reviews/R5/02/input/G2/hit_pair.py'
++    if sha256(path.read_bytes()).hexdigest() != 'b3ff627f82d3b1e2d15bc9dc2e50f56c60d2bb34118f77d6d2d133053e76ef95':
++        raise ValueError('unexpected R5 parent')
++    spec = spec_from_file_location('g2_frozen_r5', path)
++    old = module_from_spec(spec)
++    spec.loader.exec_module(old)
++    return old
++
++
++def case_for(kind, distance, issued, pose):
++    # Keep one independent city pixel ahead of every non-city witness. This
++    # prevents a coverage error from hiding a bad aircraft or terrain record.
++    prefix = [] if kind == 5 else [5]
++    flags, weight = struct.unpack('<If', d_pixel(32, kind))
++    if issued:
++        flags |= 1 << 17
++    if kind == 6:
++        # A formerly accepted city was displaced by terrain. Its retained
++        # distance cannot be recovered from the final terrain t.
++        flags |= (1<<12) | (1<<13) | (1<<15) | (1<<16) | (1<<24)
++    pixels = [d_pixel(37, 5)] * len(prefix) + [struct.pack('<If', flags, weight)]
++    case = sample(prefix+[kind], pixels, **pose)
++    for key in ('A-E','G-E'):
++        payload = case['planes'][key][:-4] + struct.pack('<I', distance)
++        case['planes'][key] = payload
++        case['records'][key]['payload_sha'] = sha256(payload).hexdigest()
++    return case
++
++
++def result(module, case):
++    p = case['expected']
++    with substitute.dict(module.SIZES,{p['quality']:(p['width'],1)}):
++        try:
++            r = module.compare(**case)
++        except module.CoverageError as exc:
++            raise AssertionError('test witness lost its control city pixel') from exc
++        except ValueError as exc:
++            return str(exc)
++    assert r['status']=='DIAGNOSTIC_ONLY' and not r['release'] and r['city_on_target']==1
++    return 'accept'
++
++
++def four_words(case):
++    # G1 reads A-E, G-E, A-C, G-C. D is intentionally absent at this layer.
++    words = [struct.unpack('<II',case['planes'][k][-8:]) for k in ('A-E','G-E','A-C','G-C')]
++    p=case['expected']
++    try:
++        kind = pair_words.inspect(words, (p['city_triangles'],p['terrain_triangles'],p['vehicle_triangles']))
++    except ValueError:
++        return False
++    assert kind == (words[0][0] >> 24) & 15
++    return True
++
++
++def replay_city(distance):
++    # An independent raw city recheck has no scene-ray acceptance or reach test.
++    raw = audit.ROW.pack(13,distance,audit.MISS,0,13,distance,word(65536),0,17,17,211,45)
++    ref = bytes(16) + raw[16:]
++    try:
++        observed = audit.audit(raw,ref,45,trace_gen=17,frame=211,count=1)
++    except ValueError:
++        return False
++    return observed['hits']==1
++
++
++def witnesses():
++    # Expected status for R5, for R6's independent E/C word check, and for
++    # R6 E/C+D. The floats used to generate inputs are rounded once to f32.
++    city, air, six, reach = map(word,(.11,.035,6.,1100.))
++    for d in (word(.0625),city-1):
++        yield 5,d,False,True,False,'city distance below'
++    for d in (city,city+1,reach-1):
++        yield 5,d,False,True,True,'accept'
++    for d in (reach,reach+1):
++        yield 5,d,False,False,False,'invalid city or aircraft hit'
++    for d in (0,0x80000000,0x7f800000,0x7fc00001,word(-.0625)):
++        yield 5,d,False,False,False,'invalid winner distance'
++    for kind in (2,3,4):
++        yield kind,air-1,False,True,False,'aircraft distance below'
++        for d in (air,air+1,word(.0625)):
++            yield kind,d,False,True,True,'accept'
++    for kind in (2,3,4,5):
++        for d in (six-1,six,six+1):
++            yield kind,d,False,True,True,'accept'
++            yield kind,d,True,True,True,'terrain issued' if d<=six else 'accept'
++    yield 6,six-1,True,False,False,'invalid terrain branch'
++    for d in (six,six+1,word(6.001)):
++        yield 6,d,True,True,True,'accept'
++    # A miss stores zero but the retained pre-terrain bound was 12600.
++    yield 1,0,True,True,True,'accept'
++
++
++def main(old):
++    if not __debug__:
++        raise ValueError('run with assertions enabled')
++    print('Python',sys.version.split()[0], 'deterministic boundary words, no sampling')
++    for f in ('distance_cases.py','hit_pair.py','pair_words.py','regression.py'):
++        print(f, sha256(Path(__file__).with_name(f).read_bytes()).hexdigest())
++    assert hit_pair.CITY_MIN_BITS == word(.11) and hit_pair.AIR_MIN_BITS == word(.035)
++    assert pair_words.value(word(.11)) < .11
++    for d,ok in [(word(.0625),False),(word(.11)-1,False),(word(.11),True),(word(.11)+1,True)]:
++        assert replay_city(d)==ok
++    print('PASS raw replay audit agrees on 0.0625 and FP32(0.11) -1/0/+1 ULP')
++    poses = [
++        dict(nora=False,shot=21), # q1 clear dusk
++        dict(nora=False,shot=7,period=0,library=2,town=2,selection=[True,False,False,False]),
++        dict(quality=2,period=0,library=1,town=1,selection=[False]*4),
++        dict(quality=2,period=1,library=1,town=1,selection=[False]*4),
++    ]
++    total = rejected = changes = 0
++    for kind,d,issued,before,ec,expected in witnesses():
++        for i,pose in enumerate(poses):
++            case=case_for(kind,d,issued,pose)
++            if old is not None:
++                prior = result(old,case)
++                assert (prior=='accept') == before,(kind,d,issued,prior)
++            assert four_words(case) == ec,(kind,d,issued)
++            actual=result(hit_pair,case)
++            if expected=='accept':
++                assert actual=='accept',(kind,d,issued,actual)
++            else:
++                assert expected in actual,(kind,d,issued,expected,actual)
++                assert actual.startswith('pixel '+('0' if kind==5 else '1')+':'),actual
++            total+=1
++            rejected+=actual!='accept'
++            changes+=before and actual!='accept'
++            if i==0:
++                print(f'kind={kind} d=0x{d:08x} terrain_issued={int(issued)}',
++                      ('R5=' if old else 'R5_expected=')+('accept' if before else 'reject'),
++                      'EC='+('accept' if ec else 'reject'),'R6='+actual)
++    print('PASS 4 poses (07, 21, Nora-04 day/dusk), total',total,'rejected',rejected,
++          'new rejections',changes,'parent_executed',old is not None)
++
++
++if __name__=='__main__':
++    if sys.argv[1:] not in ([],['--against-r5']):
++        raise SystemExit('optional argument --against-r5')
++    main(parent() if sys.argv[1:] else None)
+--- /dev/null
++++ b/pair_words.py
+@@ -0,0 +1,62 @@
++"""Offline handoff fixture only. Exact value.._inspect excerpt of the
++R5 G1 pair.py text after G1-pair.diff. Four planes cannot check D events.
++No imports from the renderer, G1 host or any live diagnostic path.
++"""
++import struct
++
++
++def check(ok, msg):
++    if not ok:
++        raise ValueError(msg)
++
++
++def value(bits):
++    return struct.unpack('<f',struct.pack('<I',bits))[0]
++
++
++def bounds(limits):
++    check(type(limits) in (tuple,list) and len(limits)==3 and
++          all(type(n) is int and 0<n<=1<<24 for n in limits),'missing or invalid AS limits')
++
++
++def inspect(words,limits):
++    bounds(limits)
++    return _inspect(words,limits)
++
++
++def _inspect(words,limits):
++    """Use raw words, preserving every integer bit and both FP32 encodings."""
++    (ae,d),(ge,gd),(ac,m),(gc,gm)=words
++    if ae>>28!=14 or ge>>28!=14 or ac>>28!=12 or gc>>28!=12:
++        raise ValueError('wrong payload cookie')
++    if ae!=ge or ac!=gc or ae^ac!=0x20000000:
++        raise ValueError('receiver, winner or primitive mismatch')
++    if gd!=d or gm!=m:
++        raise ValueError('distance or material bits differ')
++    kind=(ae>>24)&15
++    if kind>=7:
++        raise ValueError('overflow, non-glass or invalid winner')
++    if kind<=1:
++        if ae&0xffffff or d or m:
++            raise ValueError('dirty no-ray/miss')
++    else:
++        v,tag=value(d),value(m)
++        primitive=ae&0xffffff
++        if not 0<v<=12600:
++            raise ValueError('invalid winner distance')
++        if kind==6:
++            if primitive>=limits[1] or v<6 or tag not in (1.,2.,3.):
++                raise ValueError('terrain ID, distance or branch out of range')
++        else:
++            if not (65536<=tag<2**24 and tag.is_integer()):
++                raise ValueError('invalid packed surface')
++            # Positive finite FP32 words. 0.11f rounds below binary64 0.11.
++            if kind==5 and d < 0x3de147ae:
++                raise ValueError('city distance below FP32 bias')
++            if kind<5 and d < 0x3d0f5c29:
++                raise ValueError('aircraft distance below FP32 bias')
++            if kind==5 and (primitive>=limits[0] or v>=1100):
++                raise ValueError('city ID or reach out of range')
++            if kind<5 and (int(tag)>>16!=2 or primitive>=limits[2]):
++                raise ValueError('invalid aircraft primitive or finish')
++    return kind
+--- a/rce_cases.rs
++++ b/rce_cases.rs
+@@ -176,6 +176,31 @@
+     // A rising narrow ridge between the endpoints must dominate the whole
+     // segment even where both endpoints lie over empty cells.
+     let ridge = Observer::build(f.snapshot, &flat(0., 20., 0.)).unwrap();
++    // Inject returned t directly, without a mock intersector pre-clipping
++    // it. These are contract checks, not a claim about hardware traversal.
++    // At d=7, py=0, ry=3/128 the exponent sum is -4. The unrounded
++    // in-range rise is 21/128, but t=14 crosses the water threshold.
++    let ry = 3.0f32 / 128.;
++    for bound in [6.0002f32, 7.] {
++        let hi = bound.max(6.0f32 + 0.001f32);
++        let mut obs = miss(f, [0.; 3], [0., ry, 1.], bound);
++        for t in [6., hi] {
++            obs.result = [t, 0.];
++            assert_eq!(one(&ridge, obs).hits, 1);
++            assert!(t * ry < 0.26f32);
++        }
++        for (t, shore) in [
++            (f32::from_bits(hi.to_bits() + 1), false),
++            (2. * hi, true),
++            (12600., true),
++        ] {
++            obs.result = [t, 0.];
++            assert_eq!(ridge.audit(f, 1, &[obs]), Err(("hit", 0)));
++            // py = 0 here. No general FMA equivalence is assumed.
++            assert_eq!(t * ry > 0.26f32, shore);
++            println!("PASS RCE injected bound={bound} hi={hi} returned={t} rejected shore={shore}");
++        }
++    }
+     let wide = miss(f, [-1000., 20., 0.], [1., 0., 0.], 2048.);
+     assert_eq!(one(&ridge, wide).proposed_misses, 0);
+     assert_eq!(

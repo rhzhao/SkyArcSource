@@ -1,0 +1,480 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R6/P2/upload.rs	2026-12-20 04:36:05
++++ upload.rs	2026-12-20 04:54:48
+@@ -1,5 +1,14 @@
+-//! 07 / P2 · R6 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R7 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R7 (D/reviews/R6/07/development.md): row-mask ABI carried end to end —
++//! ABI fixed by `columns & COL_ROWS`, private DIR checked `dir.abi() ==
++//! abi()`, `validate_abi` before staging, `frame_fits_abi` before
++//! certifying, `Bound.abi` for the control block, row-mask bits stripped
++//! (`PAGE_MASK`) wherever raw entry words are read. Optional S1
++//! DayProjection built in `Job::run` (outside the lock) with binning
++//! fallback; `Paths` / `bits()` selection key for M2 and S6;
++//! `complete_out_of_order` for non-contiguous completion.
++//!
+ //! R6 (D/reviews/R5/07/development.md): Direct keeps `dirty.pages/retired`
+ //! empty (S6 ledger is the only page account; violation rejects the
+ //! direction); GPU page views are bounded by the LOGICAL capacity (no
+@@ -68,6 +77,7 @@
+ use super::dirty;
+ use super::index;
+ use super::lower;
++use super::upper;
+ use super::layout::{
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, Ticket, View, EMPTY, PAGE_SIDE, V,
+ };
+@@ -222,6 +232,9 @@
+     pub direct_ledger_free: u64,
+     /// R6 Direct: published leases whose S6 key differed from the stage.
+     pub key_mismatch: u64,
++    /// R7 S1 DayProjection: builds that used it / fell back to binning.
++    pub projection_used: u64,
++    pub projection_fallbacks: u64,
+ }
+ 
+ /// R6: explicit CPU / GPU capacities of one profile (bytes unless noted).
+@@ -276,6 +289,9 @@
+     /// Logical POOL capacity, page_cap × 132 (0 is legal: coarse only).
+     /// N07-R2-01: hosts check capacity <= real words, never words % 132.
+     pub pool_logical_words: u32,
++    /// R7: the configured DIR ABI (`layout::MAGIC` or `MAGIC_ROWS`); M2
++    /// writes it to k07.version, the shader requires it == DIR[20].
++    pub abi: u32,
+     /// False → bind with flags 0 (the frame's AS is another snapshot).
+     pub certified: bool,
+ }
+@@ -422,6 +438,11 @@
+     quad: Quad,
+     /// R6 S3 contiguous fine-page runs (default off).
+     runs: bool,
++    /// R7 S1 DayProjection request and its scratch budget (default off).
++    day: bool,
++    day_scratch: usize,
++    /// R7: serials completed out of order, above the contiguous watermark.
++    done_ahead: std::collections::BTreeSet<u64>,
+     pub stats: Stats,
+ }
+ 
+@@ -436,7 +457,45 @@
+     Off,
+     Exact,
+     Guarded,
++}
++
++/// R7: the effective path combination of one profile, for M2's switches and
++/// the S6 algorithm key (`bits`). Any bit change requires a new S6 grant
++/// and a full rebuild. `paths()` reports what is actually in force after
++/// P2's own constraints (e.g. DayProjection off when not eligible).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Paths {
++    pub direct: bool,
++    pub rows: bool,
++    pub runs: bool,
++    pub day_projection: bool,
++    pub quad: Quad,
++    pub fused: bool,
++    pub merge_gap: bool,
++    pub share: bool,
++    pub reuse_bins: bool,
++    pub slim: bool,
+ }
++impl Paths {
++    /// Stable bit order (append-only across rounds).
++    pub fn bits(&self) -> u32 {
++        let q = match self.quad {
++            Quad::Off => 0u32,
++            Quad::Exact => 1,
++            Quad::Guarded => 2,
++        };
++        (self.direct as u32)
++            | (self.rows as u32) << 1
++            | (self.runs as u32) << 2
++            | (self.day_projection as u32) << 3
++            | q << 4
++            | (self.fused as u32) << 6
++            | (self.merge_gap as u32) << 7
++            | (self.share as u32) << 8
++            | (self.reuse_bins as u32) << 9
++            | (self.slim as u32) << 10
++    }
++}
+ 
+ /// POOL backend, fixed at construction. Whole is the default (R4 path).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -585,6 +644,9 @@
+             slim: false,
+             quad: Quad::Off,
+             runs: false,
++            day: false,
++            day_scratch: 0,
++            done_ahead: std::collections::BTreeSet::new(),
+             stats: Stats::default(),
+         })
+     }
+@@ -600,6 +662,41 @@
+         self.runs = on;
+     }
+ 
++    /// R7 switch: S1 `DayProjection` replaces binning + gather + raster for
++    /// day, upper-only tables. Effective only when flags == 2, no COL_NEAR
++    /// (all_min None), `Quad::Off` and the plan is not fused; otherwise the
++    /// original binning runs. `scratch_bytes` caps S1's temporary tables;
++    /// exceeding it (or any build failure) falls back to binning for that
++    /// build. A change must come with a new S6 grant (full rebuild).
++    pub fn day_projection(&mut self, on: bool, scratch_bytes: usize) {
++        self.day = on;
++        self.day_scratch = scratch_bytes;
++    }
++
++    /// R7: the combination actually in force for builds with `plan`.
++    pub fn paths(&self, plan: &Plan) -> Paths {
++        Paths {
++            direct: self.direct,
++            rows: self.columns & layout::COL_ROWS != 0,
++            runs: self.runs,
++            day_projection: self.day_eligible(plan),
++            quad: self.quad,
++            fused: plan.fused,
++            merge_gap: plan.merge_gap.is_some(),
++            share: self.shared.is_some(),
++            reuse_bins: self.reuse_bins,
++            slim: self.slim,
++        }
++    }
++
++    fn day_eligible(&self, plan: &Plan) -> bool {
++        self.day
++            && self.flags == 2
++            && self.columns & layout::COL_NEAR == 0
++            && self.quad == Quad::Off
++            && !plan.fused
++    }
++
+     pub fn quad_cover(&mut self, mode: Quad) {
+         self.quad = mode;
+     }
+@@ -653,6 +750,17 @@
+         }
+     }
+ 
++    /// R7: DIR ABI fixed by configuration (`columns & COL_ROWS`), never read
++    /// back from a header. MAGIC_ROWS tables are rejected by plain
++    /// `validate`, so every P2 check uses `validate_abi(.., abi())`.
++    pub fn abi(&self) -> u32 {
++        if self.columns & layout::COL_ROWS != 0 {
++            layout::MAGIC_ROWS
++        } else {
++            layout::MAGIC
++        }
++    }
++
+     fn pool_words(&self) -> usize {
+         self.page_cap as usize * layout::PAGE_WORDS
+     }
+@@ -713,6 +821,17 @@
+         let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
+         let key = self.ring[i].key?;
+         let direct = self.direct;
++        let abi = self.abi();
++        // R7: the CPU copy must be the table the shader will see, under the
++        // configured ABI, with the real bound lengths (P1 frame_fits). Pure
++        // CPU check, no readback; computed before any state changes.
++        let fits = {
++            let r = &self.ring[i];
++            let frame = [r.ticket.snapshot, r.ticket.epoch, dir_words, pool_words];
++            // P1 R7: the bare frame_fits rejects MAGIC_ROWS; the ABI form
++            // also requires DIR[20] == abi (configured, not read back).
++            layout::frame_fits_abi(&r.cpu.words, frame, abi)
++        };
+         if swapped {
+             self.prev = None;
+         }
+@@ -723,9 +842,18 @@
+         // that lost authorisation is still bound for in-flight safety but
+         // never certified (S6: no new pin after revocation).
+         let lease_ok = r.lease_ok;
++        let ticket = r.ticket;
++        // S6 R7: pin under the configured ABI. Serial 0 is M2's CPU-only
++        // first-build precheck: never pinned or encoded, only checked.
+         let certified = certified
++            && fits
+             && match r.lease.as_mut() {
+-                Some(lease) => lease_ok && lease.pin(serial).is_ok(),
++                Some(lease) if serial == 0 => {
++                    lease_ok
++                        && lease.last_use() == 0
++                        && lease.matches_abi(lease.key(), ticket, abi)
++                }
++                Some(lease) => lease_ok && lease.pin_abi(serial, abi).is_ok(),
+                 None => !direct,
+             };
+         Some(Bound {
+@@ -737,6 +865,7 @@
+             dir_words,
+             pool_words,
+             pool_logical_words,
++            abi,
+             certified,
+         })
+     }
+@@ -747,10 +876,34 @@
+     /// its slots at once instead of holding them until the next build.
+     pub fn complete(&mut self, serial: u64) {
+         self.completed = self.completed.max(serial);
++        // Anything recorded out of order now contiguous with the watermark.
++        while self.done_ahead.remove(&(self.completed + 1)) {
++            self.completed += 1;
++        }
++        let watermark = self.completed;
++        self.done_ahead.retain(|&s| s > watermark);
+         if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
+             self.discard();
+         }
+         self.reclaim();
++    }
++
++    /// R7: one command buffer `serial` completed, in any order. The
++    /// watermark (used for ring retirement and S6 `retire`, which needs a
++    /// contiguous value) only advances over a gap-free run, so a later
++    /// buffer finishing first never frees memory an earlier one still reads.
++    /// Serials must be the full contiguous sequence of registered
++    /// submissions (S6: every registered serial is completed, including
++    /// abandoned frames), starting at 1.
++    pub fn complete_out_of_order(&mut self, serial: u64) {
++        if serial == 0 || serial <= self.completed {
++            return;
++        }
++        if serial == self.completed + 1 {
++            self.complete(serial);
++        } else {
++            self.done_ahead.insert(serial);
++        }
+     }
+ 
+     /// The only path to a bindable table. Frame thread, frame boundary.
+@@ -828,8 +981,10 @@
+             if st.full {
+                 let named: Vec<u32> = coarse_words(&self.ring[l].cpu)
+                     .chunks_exact(layout::COARSE_WORDS)
+-                    .filter(|e| e[2] != 0 && e[2] <= self.page_cap)
+-                    .map(|e| e[2] - 1)
++                    // R7: MAGIC_ROWS keeps the row mask in the top 8 bits.
++                    .map(|e| e[2] & layout::PAGE_MASK)
++                    .filter(|&p| p != 0 && p <= self.page_cap)
++                    .map(|p| p - 1)
+                     .collect();
+                 self.orphan(&named, g0);
+             } else {
+@@ -1196,13 +1351,15 @@
+         let free = |s: u32| self.pool.as_ref().is_some_and(|p| p.free.contains(&s));
+         let check = |d: &DirBuf, allow: &[u32]| -> Result<(), &'static str> {
+             for e in coarse_words(d).chunks_exact(layout::COARSE_WORDS) {
+-                if e[2] == 0 {
++                // R7: strip the MAGIC_ROWS row mask (top 8 bits) first.
++                let page = e[2] & layout::PAGE_MASK;
++                if page == 0 {
+                     continue;
+                 }
+                 if e[3] & 3 == 0 {
+                     return Err("UNKNOWN entry still names a page");
+                 }
+-                let s = e[2] - 1;
++                let s = page - 1;
+                 if s >= self.page_cap || free(s) {
+                     return Err("DIR names a free slot");
+                 }
+@@ -1326,6 +1483,12 @@
+             _ => DirBuf::with_columns(view, t, self.page_cap, self.flags, self.columns),
+         };
+         let mut dir = dir.map_err(Outcome::Rejected)?;
++        // R7 (S3 / P1): the private DIR's ABI must be exactly the configured
++        // one before any commit (a fork inherits the live header; a new DIR
++        // takes it from `columns`). Mismatch → never build on it.
++        if dir.abi() != self.abi() {
++            return Err(Outcome::Rejected(Fault::Magic));
++        }
+         let strips = match &grant.scope {
+             Scope::Coarse(ids) => dirty_strips(ids, cw, ch, plan.strip_rows, plan.merge_gap)
+                 .ok_or(Outcome::Rejected(Fault::Grid))?,
+@@ -1359,11 +1522,20 @@
+             len: tris.len(),
+             snapshot: t.snapshot,
+         };
++        // R7: optional S1 DayProjection. Only the decision and its byte cap
++        // are frozen here; the projection itself is built in `Job::run`,
++        // outside the Solar lock (S1 R7; no frame-thread wait on it). Binning
++        // is skipped now and done in `run` only if that build fails.
++        let day_bytes = if !strips.is_empty() && self.day_eligible(plan) {
++            Some(self.day_scratch)
++        } else {
++            None
++        };
+         let reuse = self.reuse_bins && scratch.bins.as_ref().is_some_and(|b| b.same(&tag));
+-        if reuse && !strips.is_empty() {
++        if reuse && !strips.is_empty() && day_bytes.is_none() {
+             self.stats.bins_reused += 1;
+         }
+-        if !strips.is_empty() && !reuse {
++        if !strips.is_empty() && !reuse && day_bytes.is_none() {
+             scratch.bins = None;
+             let built = bin(&mut scratch, view, tris, plan);
+             if built.is_ok() {
+@@ -1419,6 +1591,9 @@
+             dirty: Dirty::default(),
+             retired,
+             visits: [0, 0],
++            day: None,
++            day_bytes,
++            day_fell_back: false,
+             min: self.columns & layout::COL_NEAR != 0,
+             full: !partial,
+             base_gen: self.live_generation(),
+@@ -1447,8 +1622,18 @@
+             full,
+             base_gen,
+             live: handle,
++            day,
++            day_fell_back,
+             ..
+         } = job;
++        // R7: S1 projection accounting; release its temporary tables now.
++        if day.is_some() {
++            self.stats.projection_used += 1;
++        }
++        if day_fell_back {
++            self.stats.projection_fallbacks += 1;
++        }
++        drop(day);
+         if let Some(p) = pool {
+             self.pool = Some(p);
+         }
+@@ -1489,7 +1674,9 @@
+             return o;
+         }
+         dir.seal_header();
+-        if let Err(f) = DirBuf::validate(&dir.words, self.pool_words(), view.s, ticket) {
++        if let Err(f) =
++            DirBuf::validate_abi(&dir.words, self.pool_words(), view.s, ticket, self.abi())
++        {
+             drop_new(self);
+             if let Some(pl) = plan {
+                 self.discard_plan(pl);
+@@ -1607,6 +1794,13 @@
+         if !self.direct {
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
++        // S6 R7: the grant must have been issued for exactly this backend
++        // configuration (columns incl. COL_ROWS, Direct, runs) and ABI.
++        if !grant.plan.matches_backend(self.columns, true, self.runs)
++            || grant.plan.abi() != self.abi()
++        {
++            return Err(Outcome::Rejected(Fault::Snapshot));
++        }
+         let scope = match &grant.scope {
+             Scope::All => Scope::All,
+             Scope::Coarse(ids) => Scope::Coarse(ids),
+@@ -1709,7 +1903,8 @@
+         // R6: cross-check the lease identity S6 issued against the stage.
+         // The flip itself must not fail after publish; a mismatch only makes
+         // `acquire` refuse certification for this generation.
+-        let lease_ok = lease.key() == st.key;
++        // S6 R7: key, ticket and ABI of the issued lease must all match.
++        let lease_ok = lease.matches_abi(st.key, st.ticket, self.abi());
+         if !lease_ok {
+             self.stats.key_mismatch += 1;
+         }
+@@ -1800,6 +1995,12 @@
+     quad: Quad,
+     /// R6 contiguous-runs switch captured at `begin`.
+     runs: bool,
++    /// R7: S1 DayProjection for this direction (replaces binning), built in
++    /// `run` from `day_bytes`, shared read-only by the raster workers,
++    /// dropped with the Job. `day_fell_back`: build failed, binning used.
++    day: Option<upper::DayProjection>,
++    day_bytes: Option<usize>,
++    day_fell_back: bool,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -1984,6 +2185,26 @@
+         let view = job.view;
+         let view = &view;
+         let ticket = job.ticket;
++        // R7: S1 DayProjection, built here without the Solar lock, once per
++        // job from the complete final AS stream; its cost is charged first.
++        // Any failure (budget, scratch cap, allocation, cancellation) falls
++        // back to the original binning for this build — never to "empty".
++        if let Some(bytes) = job.day_bytes.take() {
++            match upper::DayProjection::build(view, tris, ticket, bytes, || guard.live()) {
++                Ok((cache, cost)) if cost[0] <= DIRECTION_BUDGET && cost[1] <= DIRECTION_BUDGET => {
++                    job.visits = cost;
++                    job.day = Some(cache);
++                }
++                _ => {
++                    if !guard.live() {
++                        return Err(Outcome::Cancelled);
++                    }
++                    job.day_fell_back = true;
++                    job.scratch.bins = None;
++                    bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++                }
++            }
++        }
+         let threads = plan.threads.clamp(1, 64).min(n);
+         let window = plan.window.max(threads);
+         let row_band = plan.strip_rows;
+@@ -2013,6 +2234,7 @@
+         let dirty = &mut job.dirty;
+         let (fused, min, quad) = (plan.fused, job.min, job.quad);
+         let (runs, full) = (job.runs, job.full);
++        let day = job.day.as_ref();
+         let visits = &mut job.visits;
+         let mut fatal: Option<Fault> = None;
+         let mut cancelled = false;
+@@ -2048,13 +2270,17 @@
+                             break;
+                         }
+                         let rect = strips[i];
+-                        let band = (rect.y0 / row_band) as usize;
+-                        let full = rect.x0 == 0 && rect.x1 == view.grid[0];
+                         gather.clear();
+-                        for &t in &list[start[band] as usize..start[band + 1] as usize] {
+-                            let p = &tris[3 * t as usize..3 * t as usize + 3];
+-                            if full || touches_x(view, p, rect) {
+-                                gather.extend_from_slice(p);
++                        // R7: with the S1 DayProjection the bin lists were
++                        // not built for this job; never index them then.
++                        if day.is_none() {
++                            let band = (rect.y0 / row_band) as usize;
++                            let full = rect.x0 == 0 && rect.x1 == view.grid[0];
++                            for &t in &list[start[band] as usize..start[band + 1] as usize] {
++                                let p = &tris[3 * t as usize..3 * t as usize + 3];
++                                if full || touches_x(view, p, rect) {
++                                    gather.extend_from_slice(p);
++                                }
+                             }
+                         }
+                         let mut buf = plane_pool
+@@ -2069,7 +2295,20 @@
+                         let pages = rect.pages();
+                         buf.2
+                             .resize(if min { pages.w() * pages.h() } else { 0 }, f32::INFINITY);
+-                        let r = if gather.is_empty() {
++                        let r = if let Some(dp) = day {
++                            // Upper-only day planes from the shared read-only
++                            // projection; lo is finite EMPTY[1] (S1 R6). All
++                            // non-empty coarse blocks refined.
++                            dp.raster_strip(
++                                view,
++                                ticket,
++                                rect,
++                                &mut buf.0,
++                                &mut buf.1,
++                                |_, _| true,
++                                || guard.live(),
++                            )
++                        } else if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {
+                             match raster(view, &gather, rect, &mut buf, fused, min) {

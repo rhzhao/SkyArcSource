@@ -1,0 +1,731 @@
+//! R02 07/S1 R4. Conservative city caster depth in the SS07 sun basis.
+//! Cell coordinates are in fine cells, depth in metres. Both levels use
+//! the very same projected vertices (including off-screen geometry).
+use super::layout::{Coarse, Rect, State, View, COARSE_AXIS_MAX, PAGE_SIDE, V};
+use super::light07;
+
+type Point = [f64; 3];
+
+// An affine function bounded on the complete triangle by its three vertex
+// values. We use this twice: to reject a disjoint cell and to bound its z.
+// Support is evaluated at a corner of the expanded box, never at a sample.
+#[derive(Clone, Copy)]
+struct Plane {
+    x: f64,
+    y: f64,
+    bias: f64,
+}
+
+impl Plane {
+    #[inline]
+    fn max_on(self, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+        let x = if self.x >= 0.0 { hi[0] } else { lo[0] };
+        let y = if self.y >= 0.0 { hi[1] } else { lo[1] };
+        self.x * x + self.y * y + self.bias
+    }
+
+    // Treat the (possibly rounded) coefficients as given. Re-anchor on
+    // ALL vertices, so errors in a slope or winding can only loosen a bound.
+    #[inline]
+    fn edge(x: f64, y: f64, tri: &[Point; 3]) -> Self {
+        let value = |p: Point| x * p[0] + y * p[1];
+        let least = value(tri[0]).min(value(tri[1])).min(value(tri[2]));
+        Self {
+            x,
+            y,
+            bias: -least + slack(x, y) + 1e-6,
+        }
+    }
+
+    #[inline]
+    fn roof(x: f64, y: f64, tri: &[Point; 3]) -> Self {
+        let value = |p: Point| p[2] - (x * p[0] + y * p[1]);
+        let top = value(tri[0]).max(value(tri[1])).max(value(tri[2]));
+        Self {
+            x,
+            y,
+            bias: top + slack(x, y),
+        }
+    }
+}
+
+// Includes cancellation in the two dot products and residual addition.
+// The guard scales with coefficient magnitude even on a steep triangle.
+const MAX_COORD: f64 = 1_048_576.0;
+#[inline]
+fn slack(x: f64, y: f64) -> f64 {
+    32.0 * f64::EPSILON * MAX_COORD * (1.0 + x.abs() + y.abs())
+}
+
+// One set of vertex checks for the optional bin pass and both rasterizers.
+// Check all three vertices before any min/max, including out-of-grid faces.
+#[inline]
+fn project_points(view: &View, tri: [V; 3]) -> Option<[Point; 3]> {
+    if !tri.iter().flatten().all(|x| x.abs() <= light07::DOMAIN) {
+        return None;
+    }
+    Some(tri.map(|p| view.project(p)))
+}
+
+#[inline]
+fn bounds(tri: &[Point; 3]) -> Option<(Point, Point)> {
+    // Reserve enough room for both outward roundings. The predecessor of
+    // Z_LIMIT is the largest representable legal magnitude.
+    let limit = f64::from(f32::from_bits(light07::Z_LIMIT.to_bits() - 1));
+    if !tri.iter().all(|p| {
+        p[0].abs() <= MAX_COORD && p[1].abs() <= MAX_COORD
+            && p[2].abs() + light07::PAD <= limit
+    }) {
+        return None;
+    }
+    let [a, b, c] = *tri;
+    let min = [0, 1, 2].map(|i| a[i].min(b[i]).min(c[i]));
+    let max = [0, 1, 2].map(|i| a[i].max(b[i]).max(c[i]));
+    Some((min, max))
+}
+
+/// JC-R2-02. One entry per original AS face, indexed by P2's CSR face id.
+/// Both intervals are half open internally. The all-zero value misses.
+/// Refill the storage on every job, even on a same-size period switch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FaceBin {
+    x0: u16,
+    x1: u16,
+    first: u16,
+    end: u16,
+}
+
+impl FaceBin {
+    /// P2 uses an inclusive interval and [1, 0] for no band.
+    #[inline]
+    pub fn bands(self) -> [u16; 2] {
+        if self.first < self.end {
+            [self.first, self.end - 1]
+        } else {
+            [1, 0]
+        }
+    }
+
+    /// Only for strips in bands(). The caller uses the same list for
+    /// upper, allMin and lower, including triangles without a witness.
+    #[inline]
+    pub fn touches_x(self, rect: Rect) -> bool {
+        rect.x0 < rect.x1 && u32::from(self.x0) < rect.x1 && rect.x0 < u32::from(self.x1)
+    }
+}
+
+/// A worker-local projection for one granted View. No table, ticket
+/// issuance, previous-period fallback or persistent geometry cache.
+pub struct BinGrid {
+    view: View,
+    strip_rows: u32,
+    band_bits: u32,
+    x_shift: u32,
+}
+
+impl BinGrid {
+    // Distinct from zero-filled storage and the unpacked [1,0] sentinel.
+    const MISS: [u16; 2] = [u16::MAX, 0];
+
+    pub fn new(view: &View, strip_rows: u32) -> Option<Self> {
+        if strip_rows == 0 || strip_rows % PAGE_SIDE != 0 || !supported(view) {
+            return None;
+        }
+        // One-based band numbers reserve zero for an invalid endpoint.
+        // At most 2048 bands, so even the largest profile leaves 4 X bits.
+        let bands = view.grid[1].div_ceil(strip_rows);
+        let band_bits = u32::BITS - bands.leading_zeros();
+        let x_bits = u32::BITS - (view.grid[0] - 1).leading_zeros();
+        let x_shift = (x_bits + band_bits).saturating_sub(u16::BITS);
+        Some(Self { view: *view, strip_rows, band_bits, x_shift })
+    }
+
+    /// Select the exact current ray, including signed zero. The other
+    /// period can still be built explicitly with its own grant and new().
+    pub fn active(view: &View, strip_rows: u32, sun: V) -> Option<Self> {
+        if view.s.map(f32::to_bits) != sun.map(f32::to_bits) {
+            return None;
+        }
+        Self::new(view, strip_rows)
+    }
+
+    /// Optional replacement for P2's two u16 band endpoints. Encode the
+    /// inclusive leftmost and rightmost X buckets in their unused high bits.
+    /// Coarsening only admits more faces. No depth or proof is quantized.
+    #[inline]
+    pub fn packed(&self, tri: [V; 3]) -> Option<[u16; 2]> {
+        let b = self.project(tri)?;
+        if b.first == b.end {
+            return Some(Self::MISS);
+        }
+        let endpoint = |x: u16, band: u16| {
+            let bucket = u32::from(x) >> self.x_shift;
+            u16::try_from((bucket << self.band_bits) | u32::from(band)).ok()
+        };
+        Some([endpoint(b.x0, b.first + 1)?, endpoint(b.x1 - 1, b.end)?])
+    }
+
+    #[inline]
+    fn unpack(&self, word: [u16; 2]) -> Option<FaceBin> {
+        if word == Self::MISS {
+            return Some(FaceBin::default());
+        }
+        let mask = (1u32 << self.band_bits) - 1;
+        let [a, b] = word.map(u32::from);
+        let first = (a & mask).checked_sub(1)?;
+        let end = b & mask;
+        let [w, h] = self.view.grid;
+        let x0 = (a >> self.band_bits) << self.x_shift;
+        let last = (b >> self.band_bits) << self.x_shift;
+        if first >= end || end > h.div_ceil(self.strip_rows) || x0 > last || last >= w {
+            return None;
+        }
+        Some(FaceBin {
+            x0: x0 as u16,
+            x1: (last + (1 << self.x_shift)).min(w) as u16,
+            first: first as u16,
+            end: end as u16,
+        })
+    }
+
+    /// Use this in BOTH CSR passes. None rejects the candidate.
+    #[inline]
+    pub fn packed_bands(&self, word: [u16; 2]) -> Option<[u16; 2]> {
+        Some(self.unpack(word)?.bands())
+    }
+
+    /// Use on this band's CSR list before fetching the triangle vertices.
+    /// A wrong band or a malformed record invalidates the whole job.
+    #[inline]
+    pub fn packed_touches_x(&self, word: [u16; 2], rect: Rect) -> Option<bool> {
+        if !valid_rect(&self.view, rect) {
+            return None;
+        }
+        let b = self.unpack(word)?;
+        let band = rect.y0 / self.strip_rows;
+        if band != (rect.y1 - 1) / self.strip_rows
+            || band < u32::from(b.first) || band >= u32::from(b.end)
+        {
+            return None;
+        }
+        Some(b.touches_x(rect))
+    }
+
+    /// Reuse only a private scratch allocation. A failure leaves no face
+    /// ids to consume. The caller must abort on None and recheck the same
+    /// live grant before committing, including after a successful fill.
+    pub fn fill(
+        &self,
+        tris: &[V],
+        bins: &mut Vec<FaceBin>,
+        live: impl Fn() -> bool,
+    ) -> Option<()> {
+        bins.clear();
+        if !live() || tris.is_empty() || tris.len() % 3 != 0 {
+            return None;
+        }
+        let count = tris.len() / 3;
+        if count > u32::MAX as usize {
+            return None;
+        }
+        bins.try_reserve_exact(count).ok()?;
+        for (i, tri) in tris.chunks_exact(3).enumerate() {
+            if i % 1024 == 0 && !live() {
+                bins.clear();
+                return None;
+            }
+            let Some(bin) = self.project([tri[0], tri[1], tri[2]]) else {
+                bins.clear();
+                return None;
+            };
+            bins.push(bin);
+        }
+        if !live() {
+            bins.clear();
+            return None;
+        }
+        Some(())
+    }
+
+    /// None rejects the whole job. Only a successful empty FaceBin may be
+    /// omitted. P2 can retain X alongside the row bands for dirty runs.
+    #[inline]
+    pub fn project(&self, tri: [V; 3]) -> Option<FaceBin> {
+        let v = &self.view;
+        let (lo, hi) = bounds(&project_points(v, tri)?)?;
+        let axis = |k: usize, pitch: f64| {
+            let pad = light07::PAD / pitch + 1.0;
+            let start = (lo[k] - pad).floor().max(0.0) as u32;
+            let stop = ((hi[k] + pad).floor() + 1.0).clamp(0.0, f64::from(v.grid[k])) as u32;
+            (start, stop)
+        };
+        let (x0, x1) = axis(0, v.dx);
+        let (y0, y1) = axis(1, v.dy);
+        if x0 >= x1 || y0 >= y1 {
+            return Some(FaceBin::default());
+        }
+        // supported bounds each clipped axis by 16384. Divide after
+        // clipping, retaining the final, possibly incomplete row band.
+        Some(FaceBin {
+            x0: x0 as u16,
+            x1: x1 as u16,
+            first: (y0 / self.strip_rows) as u16,
+            end: ((y1 - 1) / self.strip_rows + 1) as u16,
+        })
+    }
+}
+
+/// Stack-only shared setup for one triangle. Use the same View throughout
+/// a strip. The final city AS order and point stream are never modified.
+#[derive(Debug)]
+pub struct ProjectedFace {
+    pub tri: [Point; 3],
+    pub normal: Point,
+    pub min: Point,
+    pub max: Point,
+    pub scale: f64,
+    pub edges: [[f64; 2]; 3],
+}
+
+impl ProjectedFace {
+    /// Call supported(view) once before entering the primitive loop.
+    /// A bad primitive rejects the strip even if it appears off-grid.
+    #[inline]
+    pub fn project(view: &View, tri: [V; 3]) -> Option<Self> {
+        Self::new(project_points(view, tri)?)
+    }
+
+    #[inline]
+    pub fn new(tri: [Point; 3]) -> Option<Self> {
+        let (min, max) = bounds(&tri)?;
+        let [a, b, c] = tri;
+        let scale = 1.0_f64.max(-min[0]).max(-min[1]).max(max[0]).max(max[1]);
+        let [u, v, w] = [0, 1, 2].map(|i| b[i] - a[i]);
+        let [r, s, t] = [0, 1, 2].map(|i| c[i] - a[i]);
+        let normal = [v * t - w * s, w * r - u * t, u * s - v * r];
+        let sign = normal[2].signum();
+        let edge = |p: Point, q: Point| [sign * (p[1] - q[1]), sign * (q[0] - p[0])];
+        Some(Self {
+            tri,
+            normal,
+            min,
+            max,
+            scale,
+            edges: [edge(a, b), edge(b, c), edge(c, a)],
+        })
+    }
+
+    /// Padded fine-cell AABB clipped to a validated half-open strip. This
+    /// is the only broad phase shared by hi and allMin. A cover witness
+    /// instead needs S2's *inset* candidate box.
+    #[inline]
+    pub fn span(&self, view: &View, rect: Rect) -> Option<Rect> {
+        let axis = |i: usize, pitch: f64, first: u32, end: u32| {
+            let r = light07::PAD / pitch;
+            // Inclusive left contact: if min-r is integral the cell
+            // immediately to its left also touches the closed box.
+            let a = ((self.min[i] - r).ceil() - 1.).max(f64::from(first)) as u32;
+            let b = ((self.max[i] + r).floor() + 1.).min(f64::from(end)) as u32;
+            (a, b)
+        };
+        let (x0, x1) = axis(0, view.dx, rect.x0, rect.x1);
+        let (y0, y1) = axis(1, view.dy, rect.y0, rect.y1);
+        (x0 < x1 && y0 < y1).then_some(Rect { x0, y0, x1, y1 })
+    }
+
+    /// Includes every possible caster, even a grazing triangle or a
+    /// behind-origin face. A false overlap can only lose a shortcut.
+    #[inline]
+    pub fn all_min(&self) -> f32 {
+        light07::conservative_down(self.min[2] - light07::PAD)
+    }
+}
+
+pub struct Upper {
+    min: [f64; 2],
+    max: [f64; 2],
+    low: f64,
+    high: f64,
+    planes: Option<([Plane; 3], Plane)>,
+}
+
+impl Upper {
+    #[inline]
+    pub fn new(tri: [Point; 3]) -> Option<Self> {
+        Some(Self::from_face(&ProjectedFace::new(tri)?))
+    }
+
+    #[inline]
+    pub fn from_face(face: &ProjectedFace) -> Self {
+        let [nx, ny, nz] = face.normal;
+        // Preserve SS07's grazing-face guard, even on anisotropic grids.
+        let stable = nz.abs() > 1e-5 * (nx * nx + ny * ny + nz * nz).sqrt().max(1.);
+        let planes = stable.then(|| {
+            let edges = face.edges.map(|[x, y]| Plane::edge(x, y, &face.tri));
+            (edges, Plane::roof(-nx / nz, -ny / nz, &face.tri))
+        });
+        Self {
+            min: [face.min[0], face.min[1]],
+            max: [face.max[0], face.max[1]],
+            low: face.min[2],
+            high: face.max[2],
+            planes,
+        }
+    }
+
+    /// Expanded closed box, in the SAME units as the projected vertices.
+    /// None means strictly disjoint. Positive infinity requires fallback.
+    #[inline]
+    pub fn upper(&self, lo: [f64; 2], hi: [f64; 2]) -> Option<f32> {
+        for i in 0..2 {
+            if !(lo[i] >= -MAX_COORD && lo[i] < hi[i] && hi[i] <= MAX_COORD) {
+                return Some(light07::UNKNOWN[0]);
+            }
+        }
+        // The intersection cannot extend outside the projected face AABB.
+        // Clip the support box first so a high corner beyond a narrow roof
+        // cannot inflate the bound. Keep point/line contacts on either side.
+        let lo = [0, 1].map(|i| lo[i].max(self.min[i]));
+        let hi = [0, 1].map(|i| hi[i].min(self.max[i]));
+        if lo[0] > hi[0] || lo[1] > hi[1] {
+            return None;
+        }
+        let mut z = self.high;
+        if let Some((edges, roof)) = &self.planes {
+            if edges.iter().any(|edge| edge.max_on(lo, hi) < 0.) {
+                return None;
+            }
+            // Ill-conditioned contact: keep the full vertex ceiling if
+            // the local plane falls below every vertex (e.g. SAT slack).
+            let local = roof.max_on(lo, hi);
+            if local >= self.low {
+                z = z.min(local);
+            }
+        }
+        Some(light07::conservative_up(z + light07::PAD))
+    }
+}
+
+pub const MAX_VISITS: u64 = 350_000_000;
+
+/// Check each axis in metres so day and dusk can use different pitches.
+/// Use the actual f32 header vectors, even for the long dusk axis.
+/// u = FP32 unit roundoff. Budget gamma(3) for the dot product, plus
+/// 8u for offset/division on an in-grid result (inverse error bound).
+/// This assumes the shader uses the C02 FP32 expression, never half.
+fn axis_supported(n: u32, pitch: f64, offset: f64, axis: Point, sun: Point) -> bool {
+    let exact = |v: f64| v.is_finite() && f64::from(v as f32) == v;
+    if n == 0
+        || n % PAGE_SIDE != 0
+        || n / PAGE_SIDE > COARSE_AXIS_MAX
+        || !(exact(pitch) && exact(offset))
+        || pitch <= 0.0
+        || f64::from(n) * pitch > f64::from(light07::Z_LIMIT)
+        || offset.abs() > f64::from(light07::Z_LIMIT)
+    {
+        return false;
+    }
+    let u = 0.5 * f64::from(f32::EPSILON);
+    let norm1 = axis[0].abs() + axis[1].abs() + axis[2].abs();
+    let dot_bound = norm1 * f64::from(light07::DOMAIN);
+    let dot_error = dot_bound * (3.0 * u) / (1.0 - 3.0 * u);
+    let quant = f64::from(n) * pitch * (8.0 * u) / (1.0 - 8.0 * u);
+    let along = dot(axis, sun).abs();
+    let drift = along * f64::from(light07::LIMIT);
+    // C02 checks all six basis products. This additional bound covers the
+    // actual along-ray drift and every input before clipping to the grid.
+    (dot_bound + offset.abs() + light07::PAD) / pitch <= MAX_COORD
+        && dot_error + quant + drift < light07::PAD
+}
+
+#[inline]
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Shared preflight for the split and fused strip builders. A View can be
+/// constructed from public fields, so compare CPU and upload coefficients.
+pub fn supported(view: &View) -> bool {
+    // Delegate the canonical STEP_MIN / STEP_MAX range to P1 instead of
+    // copying it. Enforce our independent error budget on the exact header.
+    View::from_parts(
+        view.s,
+        view.uf,
+        view.vf,
+        view.u0 as f32,
+        view.v0 as f32,
+        view.grid,
+        view.dx as f32,
+        view.dy as f32,
+    )
+    .is_ok()
+        && light07::guard_build(view.s).is_ok()
+        && light07::view_ok(view.s, view.uf, view.vf).is_ok()
+        && view.d.map(f64::to_bits) == view.s.map(f64::from).map(f64::to_bits)
+        && view.u.map(f64::to_bits) == view.uf.map(f64::from).map(f64::to_bits)
+        && view.v.map(f64::to_bits) == view.vf.map(f64::from).map(f64::to_bits)
+        && axis_supported(view.grid[0], view.dx, view.u0, view.u, view.d)
+        && axis_supported(view.grid[1], view.dy, view.v0, view.v, view.d)
+}
+
+#[inline]
+fn valid_rect(view: &View, r: Rect) -> bool {
+    r.x0 < r.x1 && r.y0 < r.y1 && r.x1 <= view.grid[0] && r.y1 <= view.grid[1] && r.aligned()
+}
+
+/// Independent, opt-in daylight upper-only build. Out is the caller's
+/// private page rectangle, never a live DIR. No fine/cover/aux/near claim.
+/// Test one expanded coarse box per touched page and caster. Since it
+/// contains all 64 expanded fine boxes, a disjoint box excludes the whole
+/// page. A hit is only an upper bound; it does not establish coverage.
+pub fn coarse_day(
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    out: &mut [Coarse],
+    live: impl Fn() -> bool,
+) -> Option<u64> {
+    out.fill(Coarse::UNKNOWN);
+    let result = (|| {
+        if !live() || !supported(view) || light07::day_of(view.s) != Some(true)
+            || !valid_rect(view, rect) || tris.is_empty() || tris.len() % 3 != 0
+        {
+            return None;
+        }
+        let pages = rect.pages();
+        if pages.w().checked_mul(pages.h())? != out.len() {
+            return None;
+        }
+        let rx = light07::PAD / view.dx;
+        let ry = light07::PAD / view.dy;
+        let mut visits = 0u64;
+        for (i, tri) in tris.chunks_exact(3).enumerate() {
+            if i % 1024 == 0 && !live() {
+                return None;
+            }
+            let face = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])?;
+            let Some(span) = face.span(view, rect) else {
+                continue;
+            };
+            let p = span.pages();
+            visits = visits.checked_add((p.w() as u64).checked_mul(p.h() as u64)?)?;
+            if visits > MAX_VISITS {
+                return None;
+            }
+            let top = Upper::from_face(&face);
+            for y in p.y0..p.y1 {
+                if p.h() > 1 && !live() {
+                    return None;
+                }
+                let low = f64::from(y * PAGE_SIDE) - ry;
+                let high = f64::from((y + 1) * PAGE_SIDE) + ry;
+                let base = (y - pages.y0) as usize * pages.w() + (p.x0 - pages.x0) as usize;
+                for (x, dst) in (p.x0..p.x1).zip(&mut out[base..base + p.w()]) {
+                    let a = [f64::from(x * PAGE_SIDE) - rx, low];
+                    let b = [f64::from((x + 1) * PAGE_SIDE) + rx, high];
+                    let Some(z) = top.upper(a, b) else { continue };
+                    if !light07::zok(z) {
+                        return None;
+                    }
+                    if dst.state() == State::Unknown || z.total_cmp(&dst.hi).is_gt() {
+                        *dst = Coarse {
+                            hi: z, lo: light07::UNKNOWN[1], page: 0, seal: State::Upper as u32,
+                        };
+                    }
+                }
+            }
+        }
+        // Only a complete enumeration can turn an untouched entry into
+        // Empty. Nothing from an old page, mask or visibility list survived.
+        for dst in out.iter_mut() {
+            if dst.state() == State::Unknown {
+                *dst = Coarse {
+                    hi: light07::EMPTY[0], lo: light07::EMPTY[1], page: 0, seal: State::Empty as u32,
+                };
+            }
+        }
+        live().then_some(visits)
+    })();
+    if result.is_none() {
+        out.fill(Coarse::UNKNOWN);
+    }
+    result
+}
+
+/// Build a private strip. The caller must sum the returned counts across
+/// strips with checked_add and discard the candidate on any failure.
+pub fn upper(view: &View, tris: &[V], rect: Rect, hi: &mut [f32]) -> Option<u64> {
+    build(view, tris, rect, hi, None)
+}
+
+/// Optional independent all-caster floor for S5. Coarse row-major strip,
+/// absent (+inf) and failed (-inf) are both unusable. Never derive from lo.
+pub fn upper_with_min(
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    hi: &mut [f32],
+    all_min: &mut [f32],
+) -> Option<u64> {
+    build(view, tris, rect, hi, Some(all_min))
+}
+
+fn build(
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    hi: &mut [f32],
+    mut floor: Option<&mut [f32]>,
+) -> Option<u64> {
+    let result = raster(view, tris, rect, hi, floor.as_deref_mut());
+    if result.is_none() {
+        hi.fill(light07::UNKNOWN[0]);
+        if let Some(m) = floor {
+            m.fill(f32::NEG_INFINITY);
+        }
+    }
+    result
+}
+
+fn raster(
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    hi: &mut [f32],
+    mut floor: Option<&mut [f32]>,
+) -> Option<u64> {
+    if !supported(view)
+        || !valid_rect(view, rect)
+        || tris.is_empty()
+        || tris.len() % 3 != 0
+        || hi.len() != rect.w().checked_mul(rect.h())?
+        || !hi.iter().all(|&z| z == light07::EMPTY[0])
+    {
+        return None;
+    }
+    let pages = rect.pages();
+    if let Some(m) = floor.as_deref_mut() {
+        if m.len() != pages.w().checked_mul(pages.h())? {
+            return None;
+        }
+        m.fill(f32::INFINITY);
+    }
+    let rx = light07::PAD / view.dx;
+    let ry = light07::PAD / view.dy;
+    let mut visits = 0u64;
+    for t in tris.chunks_exact(3) {
+        let face = ProjectedFace::project(view, [t[0], t[1], t[2]])?;
+        let Some(span) = face.span(view, rect) else {
+            continue;
+        };
+        visits = visits.checked_add((span.w() as u64).checked_mul(span.h() as u64)?)?;
+        if visits > MAX_VISITS {
+            return None;
+        }
+        // BEFORE any SAT or full-cover test. Include the entire expanded
+        // footprint, even a caster that has no usable cover witness.
+        if let Some(m) = floor.as_deref_mut() {
+            let touched = span.pages();
+            let lower = face.all_min();
+            if !light07::zok(lower) {
+                return None;
+            }
+            for j in touched.y0..touched.y1 {
+                let base = (j - pages.y0) as usize * pages.w() + (touched.x0 - pages.x0) as usize;
+                for entry in &mut m[base..base + touched.w()] {
+                    *entry = lower.min(*entry);
+                }
+            }
+        }
+        let top = Upper::from_face(&face);
+        for j in span.y0..span.y1 {
+            let base = (j - rect.y0) as usize * rect.w() + (span.x0 - rect.x0) as usize;
+            let row = &mut hi[base..base + span.w()];
+            let bottom = f64::from(j) - ry;
+            let end = f64::from(j + 1) + ry;
+            for (i, cell) in (span.x0..span.x1).zip(row) {
+                let lo = [f64::from(i) - rx, bottom];
+                let hi = [f64::from(i + 1) + rx, end];
+                if let Some(z) = top.upper(lo, hi) {
+                    if !light07::zok(z) {
+                        return None;
+                    }
+                    *cell = (*cell).max(z);
+                }
+            }
+        }
+    }
+    Some(visits)
+}
+
+/// Day CPU counterpart of S4's fast path. S6 must first approve a single
+/// frame and the owner must supply its matching DIR entry for this p. A
+/// false return never permits using stale blocks or an older scene.
+#[inline]
+pub fn coarse_lit(
+    key: &light07::LightKey,
+    frame: &light07::FrameGen,
+    p: V,
+    entry: Option<Coarse>,
+) -> bool {
+    light07::route(frame) == light07::Route::Table
+        && day_ready(key, frame)
+        && entry_lit(frame, p, entry)
+}
+
+#[inline]
+fn day_ready(key: &light07::LightKey, frame: &light07::FrameGen) -> bool {
+    // route / route_scene already checked the actual binding, core, lights
+    // (where provided), ticket, optics and sun.w before profile selection.
+    light07::guard_build(frame.sun).is_ok()
+        && light07::day_of(frame.sun) == Some(true)
+        && key.snapshot == frame.dir_snapshot
+        && key.epoch == frame.dir_epoch
+        && key.sun == frame.sun.map(f32::to_bits)
+}
+
+#[inline]
+fn entry_lit(
+    frame: &light07::FrameGen,
+    p: V,
+    entry: Option<Coarse>,
+) -> bool {
+    let Some(e) = entry else {
+        return false;
+    };
+    // This entry is usable even with a zero-capacity fine pool. Binding
+    // and capacity checks stay with S6, including the real buffer lengths.
+    let state = e.state();
+    if (e.page == 0) != (e.code() == 0) || (state == State::Empty && e.page != 0) {
+        return false;
+    }
+    let o = light07::origin(p);
+    if !o.iter().copied().all(light07::in_domain) {
+        return false;
+    }
+    // Only the explicit Upper state permits -inf in the metadata. Never
+    // send it through a fine-cell classifier or replace it with EMPTY.
+    let z = light07::proj(o, frame.sun);
+    light07::classify_coarse(state as u32, e.hi, e.lo, z) == light07::Cert::Lit
+}
+
+/// Entry for callers with the full pass list and moving-light generation.
+/// Keep HoldPrevious distinct from an ordinary lookup miss, even if there
+/// is no usable entry. S6 still owns the seven-part grant and DIR checks.
+pub fn scene_lit(
+    key: &light07::LightKey,
+    frame: &light07::FrameGen,
+    scene: &light07::SceneExtra<'_>,
+    p: V,
+    entry: Option<Coarse>,
+) -> Result<bool, light07::Route> {
+    let route = light07::route_scene(frame, scene);
+    if route != light07::Route::Table {
+        return Err(route);
+    }
+    // A real receiver is being queried, so it must have a recorded pass.
+    if scene.passes.is_empty() || !day_ready(key, frame) {
+        return Err(light07::Route::Original);
+    }
+    Ok(entry_lit(frame, p, entry))
+}

@@ -1,0 +1,255 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R7. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R8. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -49,7 +49,7 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R7" not in text.partition("\n")[0]:
++    if "S5 R8" not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+@@ -62,22 +62,27 @@
+ 
+ 
+ def msl(*, s5_ctx=False, s5_prune=False, s5_compact=False, s5_min=False,
+-        branch="near") -> str:
++        branch="near", live=False) -> str:
+     """Emit only the requested M2 helper. Legacy reader keys have one ABI."""
+-    _options(branch, s5_ctx, s5_prune, s5_compact, s5_min)
++    _options(branch, s5_ctx, s5_prune, s5_compact, s5_min, live)
++    if s5_prune and branch != "near":
++        raise ValueError("S5: prune needs a NEAR reader")
+     if branch in ("off", "split"):
+         return ""
+     src = _fragment("residual07.metal")
+     marker = "// S5_NEAR_BEGIN\n"
++    dispatch = "// S5_DISPATCH_BEGIN\n"
+     guard = "    // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
+-    if src.count(marker) != 1:
++    if src.count(marker) != 1 or src.count(dispatch) != 1:
+         raise ValueError("S5: residual boundary changed")
+     full, near = src.split(marker)
++    near, legacy = near.split(dispatch)
+     if branch == "full":
+         return full
+     if near.count("// S5_PRUNE ") != 1 or near.count(guard) != 1:
+         raise ValueError("S5: negative guard changed")
+-    return full + near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune else "")
++    near = near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune else "")
++    return full + near + ("" if live else legacy)
+ 
+ 
+ def enumeration_msl() -> str:
+@@ -140,14 +145,13 @@
+ # The gate requires current sun strength as well as optics. The old six-argument
+ # call does not meet the gate contract even if all other anchors still match.
+ _CALL = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
+-_READ_BASE = "return sun219_checked(dir07, pool07, o, ray, k07.frame);"
+ _READ_ABI = "return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _READ_MIN_ABI = "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _ORIGINAL = ("_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+-# C02 view gate. The caller still owns the earlier LIT and DARK gates.
+-_VIEW = "(as_type<uint>(dist_5) <= as_type<uint>(3250.0f))"
+-_DISTANCE = (f"_e60.d = s5_distance(o07, _e57.xyz, {_VIEW} ? c07 : -1, g, nativeScene, "
++# The exact, gated M2 ternary is required by _variant. A rejected lane
++# cannot yield verdict 3, including -0, a negative distance or a bad float.
++_DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+ _RT = "__attribute__((noinline)) float s07_residual_rt_outlined("
+ _CERT = "__attribute__((noinline)) int s07_certify_outlined("
+@@ -155,6 +159,7 @@
+               "surfaceColors, _buffer_sizes);")
+ _M2_GATE = "(as_type<uint>(dist_5) <= 0x454b2000u)"
+ _C02_GATE = "l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)"
++_C02_ORIGIN = "l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07)"
+ _BLOCK = ("    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n"
+           "    const int c07 = " + _M2_GATE + " ? " + _CALL + " : -1;\n"
+           "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
+@@ -205,10 +210,14 @@
+         block = _SITE
+     else:
+         block = _BLOCK.replace(_ORIGINAL, call)
+-        if _C02_GATE in code:
+-            _one(code, "inline bool l07_gate(")
+-            gate = "(" + _C02_GATE + ")" if "(" + _C02_GATE + ")" in code else _C02_GATE
+-            block = block.replace(_M2_GATE, gate)
++        for gate in (_C02_ORIGIN, _C02_GATE):
++            if gate in code:
++                definition = "inline bool " + gate.partition("(")[0] + "("
++                if _one(code, definition) >= _one(code, _HEAD):
++                    raise ValueError("S5: missing C02 gate before town_sun")
++                grouped = "(" + gate + ")"
++                block = block.replace(_M2_GATE, grouped if grouped in code else gate)
++                break
+     anchors = ["CityHit city_query(\n", "struct M2Control07 {"]
+     if attached:
+         anchors.append("inline float s5_full_query07(")
+@@ -224,7 +233,8 @@
+         raise ValueError("S5: M2 call order changed")
+     counts = {"s07_certify_outlined(": 0, "s07_residual_rt_outlined(": 0,
+               "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+-              "s5_full_query07(": 2 if attached else 0,
++              "s5_full_query07(": 3 if near else 2 if attached else 0,
++              "s5_closest07(": 2 if near else 0, "S5SunDistance07": 0,
+               "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
+               "m2_lookup07(": 1 if state == "split" else 2}
+     if any(len(_positions(code, token)) != n for token, n in counts.items()):
+@@ -268,28 +278,72 @@
+     ))
+ 
+ 
+-def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False) -> str:
++def _scoped(src, code, original, branch, fragment, outline):
++    """Consume the return value of the isolated lookup in a switch.
++
++    Keep the actual M2/C02 predicate and all seven arguments verbatim.
++    The RT bodies accept neither evidence nor a verdict. Only the distance
++    leaves this lexical scope for the unchanged FP32 return expression.
++    """
++    origin, route, _ = original.split("\n", 2)
++    prefix = "    const int c07 = "
++    if not route.startswith(prefix) or not route.endswith(" ? " + _CALL + " : -1;"):
++        raise ValueError("S5: unexpected lookup expression")
++    condition = route[len(prefix):-1]
++    result = ("    S5SunDistance07 _e60;\n"
++              "    {\n    " + origin + "\n"
++              "        switch (" + condition + ") {\n"
++              "            case 1: _e60.d = 1150.0; break;\n"
++              "            case 2: _e60.d = 0.58; break;\n")
++    if branch == "near":
++        closest = _FULL_CALL.replace("s5_full_query07(", "s5_closest07(")
++        result += "            case 3: " + closest + " break;\n"
++    result += ("            default: " + _FULL_CALL + " break;\n"
++               "        }\n"
++               "    }\n")
++
++    if outline:
++        functions = ["inline float s5_full_query07("]
++        if branch == "near":
++            functions.append("inline float s5_closest07(")
++        fragment = _edit(fragment, _mask(fragment), [
++            (fn, fn.replace("inline ", "__attribute__((noinline)) ")) for fn in functions
++        ])
++    isolate = "__attribute__((noinline)) int m2_lookup07("
++    header = "struct S5SunDistance07 { float d; };\n"
++    edits = [(_LOOKUP, header + fragment + "\n" + isolate), (original, result)]
++    if branch == "near":
++        edits.append((_READ_ABI, _READ_MIN_ABI))
++    return _edit(src, code, edits)
++
++
++def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
++                live=False, s5_scope=False) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+-    _options(branch, outline_fence, s5_prune)
++    _options(branch, outline_fence, s5_prune, live, s5_scope)
++    live = live or s5_scope
++    if branch == "off" and (live or outline_fence):
++        branch = "full"
++    if branch == "split" and (live or outline_fence):
++        raise ValueError("S5: pure split cannot isolate lookup or RT")
++    if s5_prune and branch != "near":
++        raise ValueError("S5: prune requires near")
+     if branch == "off":
+         return src
+     code = _mask(src)
+     if branch == "split" and _SITE in code:
+         _variant(code, "split")
+         return src
+-    # Transitional five-argument glue can only request base tables. Require
+-    # the R7 S4 implementation and the actual control version even here.
+-    if _READ_BASE in code:
+-        guarded = "if (k07.version != 0x07219001u) return -1;\n    " + _READ_ABI
+-        src = _edit(src, code, ((_READ_BASE, guarded),))
+-        code = _mask(src)
+     original = _variant(code, "on")
+     if branch == "split":
+         return _edit(src, code, ((original + _FADE, _SITE + _FADE),))
+-    fragment = msl(branch=branch, s5_prune=s5_prune)
+-    edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
+     if branch == "near":
+         _binding(code, True)
++    fragment = msl(branch=branch, s5_prune=s5_prune, live=live)
++    if live:
++        return _scoped(src, code, original, branch, fragment, outline_fence)
++    edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
++    if branch == "near":
+         edits.extend(((_READ_ABI, _READ_MIN_ABI), (_ORIGINAL, _DISTANCE)))
+     else:
+         edits.append((_ORIGINAL, _FULL_CALL))
+@@ -299,9 +353,13 @@
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+                s5_ctx: bool = False, s5_prune: bool = False,
+                s5_compact: bool = False, s5_min: bool = False,
+-               s5_branch: str = "off") -> str:
+-    """R6 caller compatibility. An explicit non-off branch takes precedence."""
+-    _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min)
+-    if s5_branch == "off":
+-        s5_branch = "near" if enabled else "full" if outline_fence else "off"
+-    return with_branch(src, branch=s5_branch, outline_fence=outline_fence, s5_prune=s5_prune)
++               s5_branch: str = "off", live: bool = False, s5_scope: bool = False) -> str:
++    """One M2 assembly bit. The initial API spelling is an alias of live."""
++    _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min,
++             live, s5_scope)
++    if s5_branch == "split" and (enabled or s5_ctx or s5_compact or s5_min):
++        raise ValueError("S5: pure split cannot request a reader")
++    if s5_branch == "off" and enabled:
++        s5_branch = "near"
++    return with_branch(src, branch=s5_branch, outline_fence=outline_fence,
++                       s5_prune=s5_prune, live=live or s5_scope)
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R7. Insert after city_query and S4. The reference and fallback
++// 07/S5 R8. Insert after city_query and S4. The reference and fallback
+ // both execute the original opaque any-hit, then closest-hit if needed.
+ // No certificate, table contents or unverified query API enter this call.
+ inline float s5_full_query07(
+@@ -65,16 +65,15 @@
+     return allMin > cut && allMin <= evidence.ceiling ? 3 : 0;
+ }
+ 
+-// Only the compact C02 verdict crosses the lookup/RT boundary. All other
+-// arguments are the original shadow query inputs, with the origin lifted once.
+-inline float s5_distance(
+-    metal::float3 o, metal::float3 ray, int cert,
+-    constant Globals& g,
++// The caller has already consumed verdict 3. Never accept an address, a
++// projected bound, or a lookup result as a ray interval or hit distance.
++inline float s5_closest07(
++    metal::float3 o, metal::float3 ray, constant Globals& g,
+     metal::raytracing::primitive_acceleration_structure nativeScene,
+     device type_15 const& surfaceColors,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    if (cert == 3 && s5_ray_ok(o, ray, g)) {
++    if (s5_ray_ok(o, ray, g)) {
+         const metal::float2 hit = nativeHit(o, ray, 1150.0, 0.58, nativeScene);
+         const uint raw = as_type<uint>(hit.x);
+         const uint id = as_type<uint>(hit.y);
+@@ -91,3 +90,17 @@
+     }
+     return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
+ }
++
++// S5_DISPATCH_BEGIN
++// Unscoped comparison only. Both variants share the two RT implementations.
++inline float s5_distance(
++    metal::float3 o, metal::float3 ray, int cert,
++    constant Globals& g,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    if (cert == 3)
++        return s5_closest07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
++    return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
++}

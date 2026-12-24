@@ -1,0 +1,326 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R8/P2/upload.rs	2026-12-20 05:07:33
++++ upload.rs	2026-12-20 05:20:12
+@@ -1,5 +1,12 @@
+-//! 07 / P2 · R8 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R9 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R9 (D/reviews/R8/07/development.md): partial builds use S6 exact dirty
++//! slices (no widening; failure rejects) and S3 exact commits (Whole and
++//! Direct) with one `index::Exact` per job; S1 `build_for_strips` for
++//! partial day projections; S2 per-worker `DuskScratch`; `request_bits` /
++//! `Paths::from_bits` as the single M2 encoder; shared-scratch lend guard
++//! resets on drop; peak bound adds dusk scratch and gather.
++//!
+ //! R8 (D/reviews/R7/07/development.md): optional 2×2 local page order
+ //! (`page_order`, S3 `index_strip[_direct]_clusters`, full builds; then runs,
+ //! then single pages); shared scratch lent exclusively (Busy instead of a
+@@ -164,6 +171,28 @@
+ pub struct SharedScratch {
+     ws: Scratch,
+     lent: bool,
++}
++
++/// R9: guard of one exclusive lend of a shared workspace, carried by the
++/// Job. `end` disarms it before returning the workspace (so a late drop can
++/// never clear another profile's lend). If the Job is dropped without
++/// `end` (caller gave up, poisoned owner lock), the guard only clears the
++/// `lent` flag: the workspace contents are lost and re-grown next time,
++/// but the other profile is never left Busy forever.
++struct Lend(Option<Arc<Mutex<SharedScratch>>>);
++impl Lend {
++    fn disarm(&mut self) {
++        self.0 = None;
++    }
++}
++impl Drop for Lend {
++    fn drop(&mut self) {
++        if let Some(s) = self.0.take() {
++            if let Ok(mut g) = s.lock() {
++                g.lent = false;
++            }
++        }
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -563,7 +592,41 @@
+             | (self.reuse_bins as u32) << 9
+             | (self.slim as u32) << 10
+             | (self.cluster as u32) << 11
++    }
++
++    /// R9: inverse of `bits`. None for undefined bits (12..) or quad == 3,
++    /// so a key carrying a path this P2 does not know is never accepted.
++    pub fn from_bits(bits: u32) -> Option<Paths> {
++        if bits >> 12 != 0 {
++            return None;
++        }
++        let quad = match (bits >> 4) & 3 {
++            0 => Quad::Off,
++            1 => Quad::Exact,
++            2 => Quad::Guarded,
++            _ => return None,
++        };
++        let b = |i: u32| bits >> i & 1 == 1;
++        Some(Paths {
++            direct: b(0),
++            rows: b(1),
++            runs: b(2),
++            day_projection: b(3),
++            quad,
++            fused: b(6),
++            merge_gap: b(7),
++            share: b(8),
++            reuse_bins: b(9),
++            slim: b(10),
++            cluster: b(11),
++        })
+     }
++}
++
++/// R9: the single request-bit encoder for M2 — the same bits for the
++/// intention ("requested") and, via `Solar::paths(plan)`, the selection.
++pub fn request_bits(req: &Paths) -> u32 {
++    req.bits()
+ }
+ 
+ /// POOL backend, fixed at construction. Whole is the default (R4 path).
+@@ -1414,7 +1477,20 @@
+             .saturating_add(tris.saturating_mul(4).saturating_mul(input.bands_per_tri.max(1) as u64));
+         let projection = if self.day_eligible(plan) { self.day_scratch as u64 } else { 0 };
+         let claimed = cap.div_ceil(64).saturating_mul(8);
+-        let transient = planes.saturating_add(binning.max(projection)).saturating_add(claimed);
++        // R9 (S2 R9): each worker thread's private dusk page scratch (not
++        // shareable, not offset by gather / planes / bins), and the worst
++        // case gather (every triangle in one strip: 3 vertices × 12 B).
++        let dusk = if lower::PAGE_DUSK && !plan.fused {
++            threads.saturating_mul(lower::DUSK_PAGE_BUDGET as u64)
++        } else {
++            0
++        };
++        let gather = threads.saturating_mul(tris).saturating_mul(36);
++        let transient = planes
++            .saturating_add(binning.max(projection))
++            .saturating_add(claimed)
++            .saturating_add(dusk)
++            .saturating_add(gather);
+         Peak {
+             gpu,
+             cpu,
+@@ -1637,8 +1713,16 @@
+             return Err(Outcome::Rejected(Fault::Magic));
+         }
+         let strips = match &grant.scope {
+-            Scope::Coarse(ids) => dirty_strips(ids, cw, ch, plan.strip_rows, plan.merge_gap)
+-                .ok_or(Outcome::Rejected(Fault::Grid))?,
++            // R9 (S6 R8 exact slices, S3 R9 contract): rebuild exactly the
++            // dirty coarse cells S6 derived from the old ∪ new ∪ swept impact
++            // closure — runs within one coarse row, 8 fine rows high — so no
++            // clean neighbour page is written, in both backends and both
++            // page orders. No widening fallback (an unauthorised page would
++            // be rewritten): failure rejects the candidate. `merge_gap` no
++            // longer merges write areas.
++            Scope::Coarse(ids) => {
++                dirty::exact_dirty_strips(ids, cw, ch).ok_or(Outcome::Rejected(Fault::Grid))?
++            }
+             Scope::All => (0..h)
+                 .step_by(plan.strip_rows as usize)
+                 .map(|y| Rect {
+@@ -1754,6 +1838,7 @@
+             requested,
+             registered,
+             cluster: self.order == PageOrder::Cluster2x2,
++            lend: Lend(self.shared.clone()),
+         })
+     }
+ 
+@@ -1780,8 +1865,12 @@
+             day_fell_back,
+             requested,
+             registered,
++            mut lend,
+             ..
+         } = job;
++        // R9: disarm before the workspace goes back (return_scratch clears
++        // `lent` itself); a later drop of `lend` is then a no-op.
++        lend.disarm();
+         // R8: the path that actually ran. Only the DayProjection → binning
+         // fallback changes a configuration bit (S3's single-page fallbacks
+         // inside runs / 2×2 do not: S6 keeps the configured bit).
+@@ -2188,6 +2277,8 @@
+     registered: u32,
+     /// R8: 2×2 local page order captured at `begin`.
+     cluster: bool,
++    /// R9: exclusive lend of the shared workspace (reset on drop).
++    lend: Lend,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -2222,8 +2313,20 @@
+     buf: &mut Planes,
+     fused: bool,
+     min: bool,
++    dusk: &mut lower::DuskScratch,
+ ) -> Result<[u64; 2], Fault> {
+     let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
++    // R9 (S2 R9): dusk tables reuse the worker's private page scratch
++    // (non-fused, S2 page path + strip reuse on). Same planes and failure
++    // contract as S3's raster; S3 still commits.
++    if !fused
++        && lower::PAGE_DUSK
++        && lower::STRIP_REUSE
++        && super::light07::day_of(view.s) == Some(false)
++    {
++        let all_min = if min { Some(am.as_mut_slice()) } else { None };
++        return lower::raster_dusk_with_scratch(view, tris, rect, hi, lo, all_min, dusk);
++    }
+     match (fused, min) {
+         (false, false) => index::raster_strip(view, tris, rect, hi, lo),
+         (true, false) => index::raster_strip_fused(view, tris, rect, hi, lo),
+@@ -2372,6 +2475,62 @@
+ ) -> Result<(), Fault> {
+     let all_min = if min { Some(&buf.2[..]) } else { None };
+     index::index_strip_runs(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
++}
++
++/// R9: Whole partial build, one S3 exact slice (single pages, authorised
++/// rect only, shared `Exact` state of this job).
++#[allow(clippy::too_many_arguments)]
++fn commit_exact(
++    exact: &mut index::Exact,
++    ticket: Ticket,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    dir: &mut DirBuf,
++    pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    index::index_strip_exact(exact, ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
++}
++
++/// R9: Direct partial build, one S3 exact slice through the S6 ledger.
++/// Same capacity bound and empty-P1-list rule as `commit_direct`.
++#[allow(clippy::too_many_arguments)]
++fn commit_direct_exact(
++    exact: &mut index::Exact,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    dir: &mut DirBuf,
++    pool_words: usize,
++    policy: &Policy,
++    dirty: &mut Dirty,
++    ledger: &mut dirty::SlotLedger,
++    plan: &dirty::Plan,
++    gpu: &dyn GpuMem,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
++    index::index_strip_direct_exact(
++        exact,
++        plan,
++        rect,
++        &buf.0,
++        &buf.1,
++        all_min,
++        dir,
++        pool_words,
++        policy,
++        dirty,
++        ledger,
++        |slot| page_slice(gpu, cap, slot),
++    )?;
++    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
++        return Err(Fault::Pool);
++    }
++    Ok(())
+ }
+ 
+ /// R8: Whole backend with S3 2×2 local page order (full builds only).
+@@ -2416,7 +2575,21 @@
+             // binning (and that fallback is reported as PathMismatch in
+             // `end`, never published under the dayproj key). Bad or empty
+             // input, wrong direction, revoked ticket: reject the candidate.
+-            let built = upper::DayProjection::build(view, tris, ticket, bytes, || guard.live());
++            // R9 (S1 R9): a partial build projects only for the authorised
++            // exact slices (`job.strips`, non-empty here); a full build keeps
++            // the R8 whole-direction build. Output is still per exact rect.
++            let built = if job.full {
++                upper::DayProjection::build(view, tris, ticket, bytes, || guard.live())
++            } else {
++                upper::DayProjection::build_for_strips(
++                    view,
++                    tris,
++                    ticket,
++                    bytes,
++                    &job.strips,
++                    || guard.live(),
++                )
++            };
+             let over = |c: &[u64; 2]| c[0] > DIRECTION_BUDGET || c[1] > DIRECTION_BUDGET;
+             match built {
+                 Ok((cache, cost)) if !over(&cost) => {
+@@ -2471,6 +2644,10 @@
+         let (runs, full, cluster) = (job.runs, job.full, job.cluster);
+         let day = job.day.as_ref();
+         let visits = &mut job.visits;
++        // R9 (S3 R9): one exact-commit state per job (one private DIR, one
++        // ticket, one backend), used only by the single committer for
++        // partial (`!full`) builds.
++        let mut exact = index::Exact::default();
+         let mut fatal: Option<Fault> = None;
+         let mut cancelled = false;
+         std::thread::scope(|sc| {
+@@ -2479,6 +2656,9 @@
+                 let (stop, next, committed, wake, plane_pool, gathers) =
+                     (&stop, &next, &committed, &wake, &plane_pool, &gathers);
+                 sc.spawn(move || {
++                    // R9 (S2): one private dusk page scratch per worker
++                    // thread, dropped when the thread exits.
++                    let mut dusk = lower::DuskScratch::default();
+                     let mut gather = gathers
+                         .lock()
+                         .map(|mut g| g.pop())
+@@ -2546,7 +2726,7 @@
+                         } else if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {
+-                            match raster(view, &gather, rect, &mut buf, fused, min) {
++                            match raster(view, &gather, rect, &mut buf, fused, min, &mut dusk) {
+                                 Ok(mut v) => {
+                                     quad_pass(quad, view, &gather, rect, &mut buf, &mut v).map(|()| v)
+                                 }
+@@ -2603,6 +2783,20 @@
+                                     dplan.as_deref(),
+                                     gpu.as_deref(),
+                                 ) {
++                                    // R9 partial builds: S3 exact commits only
++                                    // (single pages inside the authorised
++                                    // exact slice; no runs, clusters or
++                                    // migration of clean pages).
++                                    (Some(p), _, _, _) if !full => commit_exact(
++                                        &mut exact, ticket, strips[k], &buf, min, dir, p, policy,
++                                        dirty,
++                                    ),
++                                    (None, Some(l), Some(pl), Some(g)) if !full => {
++                                        commit_direct_exact(
++                                            &mut exact, strips[k], &buf, min, dir, pool_words,
++                                            policy, dirty, l, pl, g,
++                                        )
++                                    }
+                                     // Full builds: 2×2 clusters (R8) → runs
+                                     // (R6) → single pages (S3 R8 order).
+                                     (Some(p), _, _, _) if cluster && full => commit_clusters(
+@@ -2779,6 +2973,9 @@
+ /// span per band (R1). Some(g): dirty column runs merged across gaps <= g
+ /// (JC-01 trial). Either way each rect is a full recompute from the
+ /// complete caster set, so clean cells inside it reproduce their values.
++/// R9: no longer used for writes (S6 exact slices replace it; widening
++/// would rewrite unauthorised pages). Kept for reference only.
++#[allow(dead_code)]
+ fn dirty_strips(ids: &[u32], cw: u32, ch: u32, rows: u32, gap: Option<u32>) -> Option<Vec<Rect>> {
+     let per = rows / PAGE_SIDE;
+     if per == 0 {

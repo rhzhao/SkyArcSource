@@ -1,0 +1,55 @@
+--- ../../../../reviews/R16/07/input/P1/patch.py	2026-12-20 07:06:06
++++ patch.py	2026-12-20 07:11:31
+@@ -1,4 +1,4 @@
+-"""07 P1 R16 integration proposal. Adds the layout module to a private clone only.
++"""07 P1 R17 integration proposal. Adds the layout module to a private clone only.
+ 
+ apply(root, *, work=None, src=None, d=None) creates
+ graphics/src/apple/solar219/{layout.rs, layout219.metal} and touches no
+@@ -22,7 +22,7 @@
+ Refused before the first write, so a refusal leaves the clone as it was:
+   - this script, d, work, root, src or a payload file reached through a link,
+   - a payload file that resolves outside the payload directory,
+-  - a payload fingerprint or header mismatch (R16 only, no older round),
++  - a payload fingerprint or header mismatch (R17 only, no older round),
+   - a work directory or clone outside the rules above,
+   - a graphics/src/apple or target directory that leaves the clone by a link,
+   - an existing target file with different content,
+@@ -35,8 +35,8 @@
+ other station's file. It has never been compiled: a caller must not treat a
+ successful apply as a build result. Wiring (`mod solar219;`, bindings,
+ switches) belongs to M2 and C03.
+-No top-level side effects, no command line. NOT executed in R12 to R16.
+-R16 differs from R12 only in the round name and the layout.rs fingerprint.
++No top-level side effects, no command line. NOT executed in R12 to R17.
++R17 differs from R12 only in the round name and the layout.rs fingerprint.
+ """
+ import hashlib
+ from pathlib import Path
+@@ -44,14 +44,14 @@
+ HERE = Path(__file__).resolve().parent
+ WHO = 'P1'
+ TARGET = 'graphics/src/apple/solar219'
+-HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R16'
++HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R17'
+ # What makes a directory the frozen D.
+ MARK = ('baseline', 'A1.sha256')
+ # Below D, never a place to write, whatever `work` says.
+ NEVER = ('work/app', 'packages', 'baseline', 'jobs', 'reviews')
+-# name -> SHA-256 of the R16 payload this script was written for.
++# name -> SHA-256 of the R17 payload this script was written for.
+ PAYLOAD = {
+-    'layout.rs': '98e95da9e98e546f4a8dc5a4c739a572a1aab68cf352ca945ac5a144e1e55e5f',
++    'layout.rs': '9ec254fad5fb9eb366243160b8c076b07dadfdf7e57b34e4c88e51d8babe8589',
+     'layout219.metal': '8e3005eeccebf5a64dfb12bfd0ef96ec56fe7068325cda9245a7f0541e76c0f1',
+ }
+ 
+@@ -159,7 +159,7 @@
+     for name in PAYLOAD:
+         data = _source(name)
+         if name == 'layout.rs' and not data.decode('utf-8').startswith(HEADER):
+-            raise RuntimeError('P1: layout.rs is not the R16 payload')
++            raise RuntimeError('P1: layout.rs is not the R17 payload')
+         dst = out / name
+         if dst.is_symlink():
+             raise RuntimeError(f'P1: refusing to write through a link: {dst}')

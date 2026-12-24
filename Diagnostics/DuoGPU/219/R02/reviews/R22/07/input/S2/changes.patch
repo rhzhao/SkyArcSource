@@ -1,0 +1,396 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R21 S2. Single opaque city-AS face over an expanded closed cell.
++//! R22 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -810,7 +810,8 @@
+ const SINGLE: usize = std::mem::size_of::<FaceSlot<'static>>()
+     + std::mem::size_of::<DuskSource<'static>>()
+     + std::mem::size_of::<Witness<'static, 'static>>();
+-const RANKED: usize = std::mem::size_of::<FaceSlot<'static>>() + PAGE_STRIDE + PAGE_VIEW;
++const RANKED: usize = std::mem::size_of::<FaceSlot<'static>>() + PAGE_STRIDE + PAGE_VIEW
++    + std::mem::size_of::<BandFold>();
+ const STAGING: usize = std::mem::size_of::<Stage>();
+ const RESOLVE: usize = SINGLE + RANKED + STAGING + if STRIP_REUSE { 0 } else { WORKER };
+ 
+@@ -850,6 +851,27 @@
+     grid: [u32; 2], rows: u32, rect: Rect, start: &[u32], list: &[u32],
+ ) -> Result<u64, Fault> {
+     dusk_workers_bytes(grid, rows, 1, std::slice::from_ref(&rect), start, list)
++}
++
++/// One live no-CSR window. Named reduction payload only. Charge the
++/// original immutable points, request, output planes and ordinary stack
++/// separately. No DuskScratch, list, per-face allocation or heap growth.
++pub fn dusk_window_bytes(grid: [u32; 2], rows: u32, rect: Rect) -> Result<u64, Fault> {
++    strip_index(grid, rows, rect)?;
++    if !PAGE_DUSK || !STRIP_REUSE {
++        return Err(Fault::Check);
++    }
++    let area = rect.pages();
++    let pages = area.w().checked_mul(area.h()).ok_or(Fault::Size)?;
++    if pages > MAX_PAGES {
++        return Err(Fault::Budget);
++    }
++    // Reserve both phases even though projection and resolution alternate.
++    // Strip already contains DuskSource, which SINGLE normally prices.
++    let bytes = std::mem::size_of::<Strip<'static>>()
++        + (SINGLE - std::mem::size_of::<DuskSource<'static>>()) + RANKED + STAGING
++        + std::mem::size_of::<ProjectedFace>() + std::mem::size_of::<Upper>();
++    u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
+ /// Bound the whole indexed job given P2's actual strips and complete CSR.
+@@ -1086,7 +1108,8 @@
+         match ids {
+             BandIds::Pair12 if count > BandIds::MASK12 => return Err(Fault::Size),
+             BandIds::Pair24 if count > BandIds::MASK24 => return Err(Fault::Size),
+-            BandIds::Wide if !masked => return Err(Fault::Check),
++            // A no-CSR window can use all eight lanes of the first
++            // fine row, including four exact u16 halves for global ids.
+             _ => {}
+         }
+         Ok(Self { width, begin: 0, end: 0, count, ids, masked })
+@@ -1390,30 +1413,93 @@
+     Ok(Some((span, min, cap)))
+ }
+ 
++// One cursor over the complete immutable order. Never reset the ranking,
++// the floor frontier or the ordering check at a segment boundary.
++const SEGMENT_FACES: u32 = 2048;
++
++#[derive(Default)]
++struct BandFold {
++    next: u32,
++    previous: Option<u32>,
++    written: usize,
++}
++
+ // One complete outer-span reduction precedes ANY lower work. Even a slab
+ // with no stable normal participates in both hi and the independent all_min.
+ fn collect_pages(
+     view: &View, source: &DuskSource<'_>, rect: Rect, pad: [f64; 2], pages: &mut PageStore<'_>,
+     mut all_min: Option<&mut [f32]>, count: &mut u64, mut local: Option<&mut LocalScan<'_>>,
++    window: Option<(&super::dirty::Plan, super::dirty::AsStamp)>,
+ ) -> Result<(), Fault> {
+-    let grid = rect.pages();
+-    // Every path uses floor_run's independent initialized prefix. Finish
+-    // its suffix below, even if the entire local projection misses.
+-    let mut written = 0;
+-    // Keep the original AS id for hot slots. Only a cursor into the exact
+-    // borrowed order goes into the transient page record. Never renumber
+-    // after clipping a primitive out of this local X run.
+     let len = u32::try_from(source.len()).map_err(|_| Fault::Size)?;
+     if len == 0 {
+         return Err(Fault::Size);
+     }
+-    let mut previous = None;
+-    for cursor in 0..len {
++    let mut fold = BandFold::default();
++    if let Some((plan, actual)) = window {
++        if source.ids.is_some() || local.is_some() {
++            return Err(Fault::Check);
++        }
++        // S6 checks the pinned post-fit stamp and live ticket at each
++        // segment. Bind the visitor's slice to the global order also used
++        // by the second pass. A short middle segment is never a tail.
++        use super::dirty::Error;
++        let mut failure = None;
++        let done = plan.with_as_chunks(actual, source.tris, SEGMENT_FACES as usize, |first, chunk| {
++            let take = (len - fold.next).min(SEGMENT_FACES);
++            if first != fold.next as usize || take == 0 || chunk.len() != take as usize * 3 {
++                return Err(Error::Mismatch);
++            }
++            let end = fold.next + take;
++            // Both bounds are face offsets in a complete, validated &[V].
++            if !std::ptr::eq(chunk, &source.tris[first * 3..end as usize * 3]) {
++                return Err(Error::Mismatch);
++            }
++            feed_segment(view, source, rect, pad, pages, all_min.as_deref_mut(), count,
++                         None, &mut fold, end).map_err(|fault| {
++                failure = Some(fault);
++                Error::InvalidInput
++            })
++        });
++        if let Some(fault) = failure {
++            return Err(fault);
++        }
++        done.map_err(|_| Fault::Snapshot)?;
++    } else {
++        // Indexed jobs already hold an authenticated complete CSR.
++        while fold.next < len {
++            let end = fold.next + (len - fold.next).min(SEGMENT_FACES);
++            feed_segment(view, source, rect, pad, pages, all_min.as_deref_mut(), count,
++                         local.as_deref_mut(), &mut fold, end)?;
++        }
++    }
++    if fold.next != len {
++        return Err(Fault::Check);
++    }
++    if let Some(m) = all_min {
++        m.get_mut(fold.written..).ok_or(Fault::Size)?.fill(f32::INFINITY);
++    }
++    Ok(())
++}
++
++#[allow(clippy::too_many_arguments)]
++fn feed_segment(
++    view: &View, source: &DuskSource<'_>, rect: Rect, pad: [f64; 2], pages: &mut PageStore<'_>,
++    mut all_min: Option<&mut [f32]>, count: &mut u64, mut local: Option<&mut LocalScan<'_>>,
++    fold: &mut BandFold, end: u32,
++) -> Result<(), Fault> {
++    if end <= fold.next || end - fold.next > SEGMENT_FACES || end as usize > source.len() {
++        return Err(Fault::Size);
++    }
++    let grid = rect.pages();
++    // The cursor names the complete band or the entire original stream,
++    // never the local segment. Even a missed face participates in order.
++    for cursor in fold.next..end {
+         let id = source.id_at(cursor)?;
+-        if source.ids.is_some() && previous.is_some_and(|last| last >= id) {
++        if fold.previous.is_some_and(|last| last >= id) {
+             return Err(Fault::Check);
+         }
+-        previous = Some(id);
++        fold.previous = Some(id);
+         let p = project_id(view, source.tris, id)?;
+         let Some((span, min, cap)) = outer_span(&p, rect, pad, count)? else { continue };
+         let region = span.pages();
+@@ -1424,7 +1510,7 @@
+             let possible = possible_rows(span, y)?;
+             if let Some(m) = all_min.as_deref_mut() {
+                 let begin = row + (region.x0 - grid.x0) as usize;
+-                floor_run(m, &mut written, begin, begin + region.w(), min)?;
++                floor_run(m, &mut fold.written, begin, begin + region.w(), min)?;
+             }
+             for x in region.x0..region.x1 {
+                 let k = row + (x - grid.x0) as usize;
+@@ -1470,10 +1556,8 @@
+                 scan.remember(id, weight, p, roof);
+             }
+         }
+-    }
+-    if let Some(m) = all_min {
+-        m[written..].fill(f32::INFINITY);
+     }
++    fold.next = end;
+     Ok(())
+ }
+ 
+@@ -1696,6 +1780,24 @@
+         Ok(())
+     }
+ 
++    // Shared unmasked reduction. The output slab is private until the
++    // last cursor, the floor suffix and the caller's lifetime gate agree.
++    fn staged(
++        &mut self, view: &View, all_min: Option<&mut [f32]>, coding: BandIds,
++        window: Option<(&super::dirty::Plan, super::dirty::AsStamp)>,
++    ) -> Result<(), Fault> {
++        let grid = self.rect.pages();
++        let mut stage = Stage::new(grid.w(), self.source.len(), coding, false)?;
++        collect_pages(view, &self.source, self.rect, self.pad,
++                      &mut PageStore::Staged(&mut *self.lo, &mut stage),
++                      all_min, &mut self.visits[0], None, window)?;
++        if stage.begin == stage.end {
++            self.empty_rows(grid.y0, grid.y1);
++            return Ok(());
++        }
++        self.scan(view, PageInput::Staged(&stage))
++    }
++
+     // Size the temporary bitset from the actual authorised strip. Do
+     // not allocate the largest stack class for every single-page edit.
+     #[inline(never)]
+@@ -1724,7 +1826,7 @@
+         {
+             let mut pages = PageStore::Staged(&mut *self.lo, &mut stage);
+             collect_pages(view, &self.source, self.rect, self.pad, &mut pages, all_min,
+-                          &mut self.visits[0], Some(&mut scan))?;
++                          &mut self.visits[0], Some(&mut scan), None)?;
+         }
+         self.scan_active(view, &scan, &stage)
+     }
+@@ -1867,8 +1969,20 @@
+         let mut y = grid.y0;
+         while y < grid.y1 {
+             let pair = STRIP_REUSE && (y & 1) == 0 && y + 1 < grid.y1;
+-            let mut slots = std::array::from_fn(|_| FaceSlot::new(view, tris, self.rect, self.pad, &[]));
+             let row = (y - grid.y0) as usize * grid.w();
++            let height = if pair { 2 } else { 1 };
++            // After the complete reduction, rows outside the occupied
++            // interval contain no staged records. Overwrite both planes
++            // together, without looking at stale cells or opening slots.
++            if let PageInput::Staged(stage) = pages {
++                let end = row + height as usize * grid.w();
++                if !stage.masked && (end <= stage.begin || row >= stage.end) {
++                    self.empty_rows(y, y + height);
++                    y += height;
++                    continue;
++                }
++            }
++            let mut slots = std::array::from_fn(|_| FaceSlot::new(view, tris, self.rect, self.pad, &[]));
+             for x in grid.x0..grid.x1 {
+                 let k = row + (x - grid.x0) as usize;
+                 let down = !pair || ((x - grid.x0) & 1) == 0;
+@@ -1885,7 +1999,7 @@
+                     self.page(&mut slots, page_rect(x, y), &page)?;
+                 }
+             }
+-            y += if pair { 2 } else { 1 };
++            y += height;
+         }
+         Ok(())
+     }
+@@ -2147,6 +2261,74 @@
+     scratch: &mut DuskScratch,
+ ) -> Result<[u64; 2], Fault> {
+     raster_source(view, tris, Some(ids), rect, hi, lo, all_min, scratch)
++}
++
++/// Low-memory alternative chosen BEFORE binning, one authorised window
++/// at a time. The owner supplies the actual DIR flags and original S6
++/// request. Local callers run synchronously inside the open exact grant.
++/// Successful output still requires the owner's normal Writer and seal.
++#[allow(clippy::too_many_arguments)]
++pub fn raster_dusk_window(
++    plan: &super::dirty::Plan, req: &Upload, actual: super::dirty::AsStamp,
++    points: &[V], rows: u32, flags: u32, rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>,
++) -> Result<[u64; 2], Fault> {
++    let result = (|| {
++        let view = req.view();
++        let key = req.key();
++        let choice = plan.paths().ok_or(Fault::Snapshot)?;
++        let path = super::upload::Paths::from_bits(choice.selected).ok_or(Fault::Check)?;
++        if flags != (super::layout::FLAG_UPPER | super::layout::FLAG_LOWER)
++            || path.fused || path.quad != super::upload::Quad::Off || path.day_projection
++            || path.reuse_bins || (path.runs && path.cluster)
++        {
++            return Err(Fault::Check);
++        }
++        dusk_window_bytes(view.grid, rows, rect)?;
++        dusk_shape(view, rect, points.len(), hi.len(), lo.len(),
++                   all_min.as_ref().map(|m| m.len()))?;
++        if !req.live() || !req.ticket().same(plan.ticket()) || key != plan.key()
++            || req.bin_key(points.len(), rows).is_none()
++            || super::dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++            || !plan.matches_scope(plan.base_key(), req.coarse())
++        {
++            return Err(Fault::Snapshot);
++        }
++        let full = plan.all();
++        if full {
++            if req.coarse().is_some() || rect.x0 != 0 || rect.x1 != view.grid[0]
++                || rect.y0 % rows != 0 || rect.h() != rows.min(view.grid[1] - rect.y0) as usize
++            {
++                return Err(Fault::Grid);
++            }
++        } else if !plan.allows_strip(rect) {
++            return Err(Fault::Snapshot);
++        }
++        // Both source checks bracket the entire reduction AND resolution.
++        // A global id remains valid for the second lookup even after the
++        // segment that introduced it is no longer on the stack.
++        let visits = plan.with_as_points(actual, points, |tris| {
++            let mut dst = Strip {
++                source: DuskSource { tris, ids: None },
++                rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
++                pad: dusk_pad(view), pitch: [view.dx, view.dy],
++            };
++            dst.staged(view, all_min.as_deref_mut(), BandIds::Wide, Some((plan, actual)))?;
++            Ok::<_, Fault>(dst.visits)
++        }).map_err(|_| Fault::Snapshot)??;
++        if !req.live() || (!full && !plan.allows_strip(rect)) {
++            return Err(Fault::Snapshot);
++        }
++        Ok(visits)
++    })();
++    if result.is_err() {
++        hi.fill(light07::UNKNOWN[0]);
++        lo.fill(light07::UNKNOWN[1]);
++        if let Some(m) = all_min {
++            m.fill(f32::NEG_INFINITY);
++        }
++    }
++    result
+ }
+ 
+ fn raster_source(
+@@ -2197,8 +2379,12 @@
+             // that cannot witness coverage contributes to upper and floor.
+             let pages = scratch.prepare(n)?;
+             collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
+-                          all_min.as_deref_mut(), &mut dst.visits[0], None)?;
+-            dst.scan_run(view, PageInput::Ready(pages))?;
++                          all_min.as_deref_mut(), &mut dst.visits[0], None, None)?;
++            if pages.iter().all(DuskPage::proven_empty) {
++                dst.empty_rows(rect.pages().y0, rect.pages().y1);
++            } else {
++                dst.scan_run(view, PageInput::Ready(pages))?;
++            }
+         } else if storage != 0 {
+             // No page or cursor is borrowed here. End ownership of any
+             // retained wide-strip vector BEFORE entering tight (noinline).
+@@ -2220,20 +2406,11 @@
+         } else if coding.compact() {
+             // The unmasked path preserves the R17 page order and its
+             // page-count admission limit. No second page array is live.
+-            let grid = rect.pages();
+-            let mut stage = Stage::new(grid.w(), dst.source.len(), coding, false)?;
+-            collect_pages(view, &dst.source, rect, dst.pad,
+-                          &mut PageStore::Staged(&mut *dst.lo, &mut stage),
+-                          all_min.as_deref_mut(), &mut dst.visits[0], None)?;
+-            if stage.begin == stage.end {
+-                dst.empty_rows(grid.y0, grid.y1);
+-            } else {
+-                dst.scan(view, PageInput::Staged(&stage))?;
+-            }
++            dst.staged(view, all_min.as_deref_mut(), coding, None)?;
+         } else {
+             let pages = scratch.prepare(n)?;
+             collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
+-                          all_min.as_deref_mut(), &mut dst.visits[0], None)?;
++                          all_min.as_deref_mut(), &mut dst.visits[0], None, None)?;
+             dst.scan(view, PageInput::Ready(pages))?;
+         }
+         Ok(dst.visits)
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R21 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R22 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R21 S2.') or not body.startswith(b"//! R21 S2."):
+-        raise ValueError("S2 requires both R21 sources")
++    if not code.startswith(b'"""R22 S2.') or not body.startswith(b"//! R22 S2."):
++        raise ValueError("S2 requires both R22 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -91,8 +91,7 @@
+     for rel in ("graphics/src/apple/lighting.wgsl", "graphics/shaders/sun.wgsl"):
+         expected = reference / rel
+         _directory(expected.parent)
+-        if (expected.is_symlink() or expected.resolve(strict=True) != expected or not expected.is_file()
+-                or _local(root / rel) != expected.read_bytes()):
++        if _local(root / rel) != _local(expected):
+             raise ValueError(f"S2 drift in {profiles[trace]} shadow anchor {rel}")
+     return apple
+ 
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-d15f9fa1d3da205254e0e601375764e79fe5b98cd58d61a28288723d0f5df157 patch.py
+-36b37d0fbadcede1bdf9dc9788d74e1f8992fe8578a1449a9cb36cb004f34db9 lower.rs
++bff22398bc8452de021f18bdb112bd1a2217c804de0073b69a4d805c64362916 patch.py
++38025b5a1f1f93d6a8f19b77acab67ab0f8802cea0159178375524e4f226f454 lower.rs

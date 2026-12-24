@@ -1,0 +1,325 @@
+--- R20b/C02/api.md	2026-12-20 07:52:47
++++ R21/C02/api.md	2026-12-20 08:04:52
+@@ -1,16 +1,37 @@
+-# 07 C02 · R20b api.md（R7 P0 优先；父版 = jobs/07/R20/C02）
++# 07 C02 · R21 api.md（08:18 前同步，按 reviews/R20/07/development.md）
+ 
+-父版是 R20 新稿（jobs/07/R20/C02），未覆盖 R20。只手写和静读，未编译。
++父本 `reviews/R20/07/input/C02`，与 jobs/07/R20b/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R20/R20b 稿不改；旧签名全部保留，只新增。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md（两项预设例外 `DirFreeComponent`/`GuardCell` 的边界不变）。
+ 
+-## 唯一接口变化：公开 BlocksDirs（N07-R7-01，P0）
++## 1. 核对 R20b 同轮调用
++- M2 R20b：`frame_state_world` 在无 pair 与有 pair 时都先调用（m2.rs:786–850）；Consult 后调用 `Selector07::decide`（m2.rs:1187）；`admit07::BlocksDirs`（m2.rs:311、1641）由 R20b 的 `pub use` 解决。**签名全部吻合。**
++- S6 R20b：`ImpactAcc07`、`blocks_dirs`（dirty.rs:1260、1281），签名吻合。
++- **缺口（报 M2）**：M2 把 `world` 构造成四个字段都等于 `s.stamp.snapshot`，而 pair 戳来自 `scene_stamps(&p.frame)`（accel = `f.acceleration`，blocks = `f.blocks`）。若这两个计数不是同一个数，`pair != world` 会恒成立，表永远不用（安全但失效）。两者须用同一映射构造，即"同类型同来源"。
++
++## 2. 快路查 blocks、两方向先于选路（N07-R10-03，admit07.rs）
++- `Frozen07` 新增私有字段 `dirs: BlocksDirs`，在 `freeze` 时记下。
++- `Selector07::select` 的快路（帧内只做整数比较）在 `frame_check_why` 之外，再要求 `fz.dirs == *blocks`（逐位相等）且 `shadow07::blocks_dir_ok(blocks, sun.dir(), sun.w())`。任一不符都放弃快路，重新冻结，由 `bind_why` 判为 `(Original, BlocksStale)`。日、昏各有各的 Selector 与冻结值，方向不交叉。
++- 新增 `pub fn blocks_dirs_valid(b: &BlocksDirs) -> bool`：两方向都通过 `guard_build`，且 `day_of(day) == Some(true)`、`day_of(dusk) == Some(false)`。`Selector07::select` 在选路**之前**检查，不合法 → Original。`blocks_dirs_typed`/`blocks_dirs` 原签名不变。
++
++## 3. 前移真实世界门、消除重复核验但不跳过同源
+ ```rust
+-// admit07.rs 第 15–18 行
+-use super::shadow07;
+-pub use super::shadow07::BlocksDirs;   // admit07::BlocksDirs 就是 shadow07::BlocksDirs，同一类型，不复制结构
++pub struct WorldOk07 { /* 私有：stamps: SceneStamps07 */ }        // 只能由 frame_gate 得到
++pub fn frame_gate(i: &FrameInput07) -> Result<WorldOk07, FrameState07>;    // = frame_state_world，Consult 时给出凭证
++impl Selector07 {
++    pub fn decide_world(&mut self, ok: WorldOk07, t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32,
++                        blocks: &BlocksDirs, s: &Stamps07, passes: &[(PassKind, PassBind)]) -> Decision07;
++}
+ ```
+-- 原因：R19/R20 第 15 行为私有 `use super::shadow07::{self, BlocksDirs};`，M2（m2.rs 中 `admit07::BlocksDirs` 的各处字段与构造）与 S6 通过 `admit07::` 路径引用，联编必报 E0603。
+-- 已核：同轮及近三轮 M2/S6/P2/S1/S2/S3 源码中所有 `admit07::X` 引用，只有 `BlocksDirs` 是私有导入；其余名字（`Ticketed`、`SceneStamps07`、`Decision07`、`Selector07`、`CanonLight07`、`BudgetGrant07`、`ImpactAcc07`、`Impact07`、`Region07`、`FrameScene07`、`FrameState07`、`FrameInput07`、`Prebuild07`、`PublishGate07`、`Stamps07`、`UniformSun`、`BlocksDayDir`、`BlocksDuskDir`、`MIN_STABLE`、`ADMIT_MIN_SIN` 及各函数）都在 admit07 中以 `pub` 定义。
+-- 其余 R20 接口（`World07`、`FrameInput07`、`frame_state_world` 等）不变；不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。patch.py 只更新 admit07 哈希。
++- `decide_world` 不再重复 `scene_consistent`（世界已由 `frame_gate` 判过），但**仍核同源**：凭证中的世界戳必须与 `Stamps07` 的四个场景字段逐一相等，否则 Original。其余步骤与 `decide` 相同。`decide`/`select` 保留。
+ 
+-## R20 api 的全部内容照旧有效
+-见 jobs/07/R20/C02/api.md（世界必填的全帧优先级、旧轮逐项回应）。
++## 4. 移动重建与换光的输入合流（S6）
++```rust
++impl ImpactAcc07 { pub fn merge(&mut self, other: &ImpactAcc07); }
++```
++- 编辑批次（`record`）与光键变化（`record_relight`）可以各自累积后合并成一次提交：base 不同或任一方已混代 → 混代（`take` 恒 Whole）；含换光 → Whole。合流后由 S6 统一判断局部或整建。218/221 只整建。
++
++## 5. 各入口同类型
++blocks 一律用 `BlocksDirs`（即 `shadow07::BlocksDirs`，经 `admit07::BlocksDirs` 公开）；世界与场景一律用 `SceneStamps07`；光一律用 `UniformSun`/`CanonLight07`。
++
++## 6. patch.py 补强（N07-R9-08 / N07-R10-09 残项）
++`apply` 对未解析的 `root` 绝对路径逐级检查：root 及其任一上级目录是软链接即拒绝（覆盖 `D/work/sym/clone` 这类中间软链），在任何写入之前完成。
+--- R20b/C02/admit07.rs	2026-12-20 07:52:33
++++ R21/C02/admit07.rs	2026-12-20 08:06:32
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -355,6 +355,9 @@
+     lights: u32,
+     snapshot: u32,
+     epoch: u32,
++    /// R21 (N07-R10-03): the blocks directions this ticket was frozen with; the fast
++    /// path re-checks them every frame.
++    dirs: BlocksDirs,
+ }
+ impl Frozen07 {
+     pub fn day(&self) -> bool {
+@@ -416,9 +419,21 @@
+         lights: s.lights,
+         snapshot: s.dir_snapshot,
+         epoch: s.dir_epoch,
++        dirs: *blocks,
+     })
+ }
+ 
++/// R21 (N07-R10-03): both preset directions valid and of the right profile, checked
++/// before any route is chosen.
++pub fn blocks_dirs_valid(b: &BlocksDirs) -> bool {
++    let f = |k: [u32; 3]| [f32::from_bits(k[0]), f32::from_bits(k[1]), f32::from_bits(k[2])];
++    let (day, dusk) = (f(b.day), f(b.dusk));
++    light07::guard_build(day).is_ok()
++        && light07::guard_build(dusk).is_ok()
++        && light07::day_of(day) == Some(true)
++        && light07::day_of(dusk) == Some(false)
++}
++
+ /// Per-frame check: integer compares only (frozen ticket vs actual uniform and stamps).
+ pub fn frame_check_why(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Result<(), (Route, Reject)> {
+     let orig = Route::Original;
+@@ -523,9 +538,29 @@
+         s: &Stamps07,
+         passes: &[(PassKind, PassBind)],
+     ) -> Route {
+-        // 1. mixed snapshots: keep the previous complete frame (not cached)
+-        if scene_consistent(s).is_err() {
++        self.select_inner(false, t, sun, optics_x, period, blocks, s, passes)
++    }
++
++    /// `skip_scene` is true only from `decide_world`, whose WorldOk07 already proved the
++    /// same scene stamps (the same-source equality is checked there).
++    fn select_inner(
++        &mut self,
++        skip_scene: bool,
++        t: &Ticketed,
++        sun: UniformSun,
++        optics_x: f32,
++        period: u32,
++        blocks: &BlocksDirs,
++        s: &Stamps07,
++        passes: &[(PassKind, PassBind)],
++    ) -> Route {
++        // 1. mixed snapshots: keep the previous complete frame (not cached)
++        if !skip_scene && scene_consistent(s).is_err() {
+             return Route::HoldPrevious;
++        }
++        // 1b. R21: both blocks directions valid before any route is chosen
++        if !blocks_dirs_valid(blocks) {
++            return Route::Original;
+         }
+         // 2. passes of this frame on the one frozen binding, main present
+         let passes_ok = passes.iter().any(|(k, _)| *k == PassKind::Main) && passes.iter().all(|(_, p)| *p == s.pass);
+@@ -538,9 +573,10 @@
+             self.refused = None;
+             self.ticket = Some(*t);
+         }
+-        // 4. cheap path: frozen ticket vs actual uniform and stamps
++        // 4. cheap path: frozen ticket vs actual uniform and stamps; R21 (N07-R10-03):
++        //    the blocks directions must be the frozen ones and match the active field
+         if let Some(fz) = self.frozen {
+-            if fz.period() == period {
++            if fz.period() == period && fz.dirs == *blocks && shadow07::blocks_dir_ok(blocks, sun.dir(), sun.w()) {
+                 match frame_check_why(&fz, sun, optics_x, s) {
+                     Ok(()) => return Route::Table,
+                     Err((Route::HoldPrevious, _)) => return Route::HoldPrevious,
+@@ -1032,6 +1068,19 @@
+         self.edits.clear();
+         self.base = None;
+         self.mixed = false;
++    }
++    /// R21: merge another accumulation (e.g. an edit batch and a light-key change) into
++    /// one commit. Different bound bases or an already mixed side -> mixed (Whole).
++    pub fn merge(&mut self, other: &ImpactAcc07) {
++        self.edits.extend_from_slice(&other.edits);
++        match (self.base, other.base) {
++            (Some(a), Some(b)) if a != b => self.mixed = true,
++            (None, Some(b)) => self.base = Some(b),
++            _ => {}
++        }
++        if other.mixed {
++            self.mixed = true;
++        }
+     }
+     pub fn len(&self) -> usize {
+         self.edits.len()
+@@ -1306,6 +1355,59 @@
+         return FrameState07::Original(Why07::BlocksStale);
+     }
+     FrameState07::Consult
++}
++
++// ---------------------------------------------------------------------------
++// R21: world gate moved first with a proof token, so the selector need not repeat it
++
++/// Proof that `frame_state_world` reached Consult for a KNOWN, consistent world whose
++/// stamps equal the pair's. Only `frame_gate` can create it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WorldOk07 {
++    stamps: SceneStamps07,
++}
++impl WorldOk07 {
++    pub fn stamps(&self) -> SceneStamps07 {
++        self.stamps
++    }
++}
++
++/// `frame_state_world`, returning a proof token instead of Consult.
++pub fn frame_gate(i: &FrameInput07) -> Result<WorldOk07, FrameState07> {
++    match frame_state_world(i) {
++        FrameState07::Consult => match i.world {
++            // Consult implies Known(c) and pair == c
++            World07::Known(c) => Ok(WorldOk07 { stamps: c }),
++            World07::Unknown => Err(FrameState07::Original(Why07::NoTable)),
++        },
++        other => Err(other),
++    }
++}
++
++impl Selector07 {
++    /// `decide` without re-running the scene check already proven by `ok`, but with the
++    /// same-source check kept: the token's world stamps must equal the four scene fields
++    /// of `s`, otherwise Original.
++    pub fn decide_world(
++        &mut self,
++        ok: WorldOk07,
++        t: &Ticketed,
++        sun: UniformSun,
++        optics_x: f32,
++        period: u32,
++        blocks: &BlocksDirs,
++        s: &Stamps07,
++        passes: &[(PassKind, PassBind)],
++    ) -> Decision07 {
++        let w = ok.stamps;
++        if w.publisher != s.publisher || w.accel != s.accel || w.blocks != s.blocks || w.lights != s.lights {
++            return Decision07::Original;
++        }
++        Decision07::from_route(
++            self.select_inner(true, t, sun, optics_x, period, blocks, s, passes),
++            Reject::SceneStale,
++        )
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -1932,4 +2034,78 @@
+         assert_eq!(frame_state_world(&FrameInput07 { drawable: false, world: World07::Known(torn), ..ok }), FrameState07::Abandon);
+         assert_eq!(frame_state_world(&FrameInput07 { dir_ok: false, ..ok }), FrameState07::Original(Why07::BlocksStale));
+     }
++
++    #[test]
++    fn r21_fast_path_blocks_world_token_merge() {
++        let up = [0.0f32, 1.0, 0.0];
++        let d = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        assert!(blocks_dirs_valid(&d));
++        // both directions dusk-like / swapped: invalid before any route
++        let swapped = BlocksDirs { day: d.dusk, dusk: d.day };
++        assert!(!blocks_dirs_valid(&swapped));
++        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
++        let t = issue(&Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&d) }).unwrap();
++        let pb = PassBind { snapshot: 5, epoch: 9 };
++        let s = Stamps07 {
++            publisher: 5,
++            accel: 5,
++            blocks: 5,
++            lights: 5,
++            dir_snapshot: 5,
++            dir_epoch: 9,
++            ticket_snapshot: 5,
++            ticket_epoch: 9,
++            binding_ok: true,
++            pass: pb,
++        };
++        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb)];
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        let mut sel = Selector07::new();
++        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &passes), Route::Table); // freeze
++        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &passes), Route::Table); // fast path
++        // N07-R10-03: other directions on the fast path -> re-freeze -> blocks stale -> A
++        let moved_day = BlocksDirs { day: [0, 0x3f80_0000, 0x0000_0001 + 0x0080_0000], ..d };
++        assert_eq!(sel.select(&t, u, 1.0, 0, &moved_day, &s, &passes), Route::Original);
++        assert_eq!(sel.select(&t, u, 1.0, 0, &swapped, &s, &passes), Route::Original);
++        // world token: skips the repeated scene check but keeps the same-source check
++        let w5 = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let input = FrameInput07 {
++            drawable: true,
++            world: World07::Known(w5),
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        let ok = frame_gate(&input).unwrap();
++        assert_eq!(ok.stamps(), w5);
++        let mut sel2 = Selector07::new();
++        assert_eq!(sel2.decide_world(ok, &t, u, 1.0, 0, &d, &s, &passes), Decision07::Table);
++        assert_eq!(sel2.decide_world(ok, &t, u, 1.0, 0, &d, &Stamps07 { accel: 6, ..s }, &passes), Decision07::Original);
++        assert_eq!(frame_gate(&FrameInput07 { world: World07::Unknown, ..input }), Err(FrameState07::Original(Why07::NoTable)));
++        // merge: edit batch + light change, same base -> Whole from the relight
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let mut edits = ImpactAcc07::new();
++        assert!(edits.bind_base(7));
++        edits.record(Some(a), None, &[]);
++        let mut light = ImpactAcc07::new();
++        assert!(light.bind_base(7));
++        light.record_relight(up.map(f32::to_bits), DUSK.map(f32::to_bits));
++        edits.merge(&light);
++        assert_eq!(edits.take(0.0, sun, &d), Impact07::Whole(Reject::KeyMismatch));
++        let mut other_base = ImpactAcc07::new();
++        assert!(other_base.bind_base(8));
++        let mut e2 = ImpactAcc07::new();
++        assert!(e2.bind_base(7));
++        e2.record(Some(a), None, &[]);
++        e2.merge(&other_base);
++        assert_eq!(e2.take(0.0, sun, &d), Impact07::Whole(Reject::GenMismatch));
++    }
+ }
+--- R20b/C02/patch.py	2026-12-20 07:52:35
++++ R21/C02/patch.py	2026-12-20 08:06:32
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R20b). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R21). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -39,7 +39,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '55dc70616d5bd0835d840eaa33ffa66e5cded04beafc887b2aaa2e51b5745a38',
++    'admit07.rs': '237cd9cb5d5a35426b1e93ef5f85b1be4fcc0c9a1a991fd34e9af3a54859c362',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+@@ -300,6 +300,12 @@
+     raw = Path(root)
+     if raw.is_symlink():
+         raise RuntimeError('C02 root must not be a symlink: %s' % raw)
++    # R21 (N07-R9-08 / N07-R10-09): no symlink anywhere on the unresolved absolute path
++    # of root (e.g. D/work/sym/clone), checked before resolving and before any write.
++    ra = Path(os.path.abspath(str(raw)))
++    for q in (ra, *ra.parents):
++        if q.is_symlink():
++            raise RuntimeError('C02 root path goes through a symlink: %s' % q)
+     r = raw.resolve()
+     # R19: every writable component below root must be a real directory (no soft link);
+     # all checks happen before the first write.

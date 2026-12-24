@@ -1,0 +1,940 @@
+{
+  "schema": "F2-R7-fixture-1",
+  "status": "合成输入说明，未接运行时。局部米制坐标，y 向上。必须用同源构建并记录真实稳定 ID 与世界坐标映射。",
+  "origin": "以实际东岸玻璃楼旁可编辑地块为原点，x=0 为分区边界，z=0 为海岸侧测试线",
+  "views": [
+    "主视图背向 A 但玻璃 R 可见 A",
+    "镜像视锥看向 R 底部跨越 y=0",
+    "停手后的地图"
+  ],
+  "objects": {
+    "A": {
+      "material": 32,
+      "box": [
+        -18,
+        0,
+        14,
+        -8,
+        100,
+        24
+      ],
+      "revision": 1
+    },
+    "B": {
+      "material": 37,
+      "box": [
+        -18,
+        0,
+        30,
+        -8,
+        130,
+        40
+      ],
+      "revision": 1
+    },
+    "R": {
+      "material": 63,
+      "box": [
+        -22,
+        -1,
+        -4,
+        22,
+        120,
+        0
+      ],
+      "revision": 1
+    },
+    "W": {
+      "material": 1,
+      "box": [
+        23,
+        0,
+        14,
+        34,
+        50,
+        24
+      ],
+      "revision": 1
+    },
+    "W2": {
+      "material": 1,
+      "box": [
+        -45,
+        0,
+        14,
+        -34,
+        50,
+        24
+      ],
+      "revision": 1
+    },
+    "M": {
+      "material": "海镜与湖面接收者，独立取景",
+      "revision": 1
+    },
+    "L": {
+      "material": "低角度日照和移动灯",
+      "revision": 1
+    },
+    "P": {
+      "material": "飞行器或动态遮挡物",
+      "revision": 1
+    },
+    "A2": {
+      "material": 32,
+      "box": [
+        8,
+        0,
+        14,
+        18,
+        100,
+        24
+      ],
+      "revision": 3,
+      "born": "E02"
+    },
+    "Ground": {
+      "material": "旧址和新址地面投影",
+      "revision": 1
+    },
+    "Street": {
+      "material": "跨区街道长影",
+      "revision": 1
+    },
+    "Indirect": {
+      "material": "邻楼间接光及反射接收面",
+      "revision": 1
+    },
+    "Map": {
+      "material": "静止地图最终帧与停绘标记",
+      "revision": 1
+    },
+    "Lake": {
+      "material": "湖泊水体",
+      "revision": 1
+    },
+    "Mirror": {
+      "material": "镜像裁剪带和海面",
+      "revision": 1
+    },
+    "Tree": {
+      "material": "风动树木",
+      "revision": 1
+    },
+    "Terrain": {
+      "material": "画外山脊和高度图",
+      "revision": 1
+    },
+    "Old": {
+      "material": "part<1.5",
+      "revision": 1,
+      "box": [
+        55,
+        0,
+        25,
+        65,
+        80,
+        35
+      ],
+      "check": "普通墙窗 window_1 正值与零两侧"
+    },
+    "K": {
+      "material": 59,
+      "revision": 1,
+      "box": [
+        70,
+        0,
+        25,
+        80,
+        80,
+        35
+      ],
+      "check": "kovik_surface"
+    },
+    "Terminal": {
+      "material": "part=8",
+      "revision": 1,
+      "box": [
+        85,
+        0,
+        25,
+        95,
+        80,
+        35
+      ],
+      "check": "航站楼"
+    },
+    "Brick": {
+      "material": 3,
+      "revision": 1,
+      "box": [
+        100,
+        0,
+        25,
+        110,
+        80,
+        35
+      ],
+      "check": "砖墙窗"
+    },
+    "Low": {
+      "material": 1.375,
+      "revision": 1,
+      "box": [
+        115,
+        0,
+        25,
+        125,
+        80,
+        35
+      ],
+      "check": "低眩光塔"
+    },
+    "D2": {
+      "material": 2,
+      "revision": 1,
+      "box": [
+        130,
+        0,
+        25,
+        140,
+        80,
+        35
+      ],
+      "check": "窗墙2"
+    },
+    "D4": {
+      "material": 4,
+      "revision": 1,
+      "box": [
+        145,
+        0,
+        25,
+        155,
+        80,
+        35
+      ],
+      "check": "窗墙4"
+    },
+    "D5": {
+      "material": 5,
+      "revision": 1,
+      "box": [
+        160,
+        0,
+        25,
+        170,
+        80,
+        35
+      ],
+      "check": "窗墙5"
+    },
+    "Soft": {
+      "material": 49,
+      "revision": 1,
+      "box": [
+        175,
+        0,
+        25,
+        185,
+        80,
+        35
+      ],
+      "check": "软天空"
+    },
+    "Moving": {
+      "material": "移动灯",
+      "revision": 1,
+      "check": "逐光源核对独立版本及受影响接收者，不支持时不得记为通过"
+    },
+    "Flame": {
+      "material": "火焰",
+      "revision": 1,
+      "check": "逐光源核对独立版本及受影响接收者，不支持时不得记为通过"
+    },
+    "Flash": {
+      "material": "闪电",
+      "revision": 1,
+      "check": "逐光源核对独立版本及受影响接收者，不支持时不得记为通过"
+    },
+    "Blast": {
+      "material": "爆炸光",
+      "revision": 1,
+      "check": "逐光源核对独立版本及受影响接收者，不支持时不得记为通过"
+    },
+    "Mat47": {
+      "material": 47,
+      "revision": 1,
+      "box": [
+        200,
+        -1,
+        20,
+        210,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat51": {
+      "material": 51,
+      "revision": 1,
+      "box": [
+        215,
+        -1,
+        20,
+        225,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat52": {
+      "material": 52,
+      "revision": 1,
+      "box": [
+        230,
+        -1,
+        20,
+        240,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat53": {
+      "material": 53,
+      "revision": 1,
+      "box": [
+        245,
+        -1,
+        20,
+        255,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat33": {
+      "material": 33,
+      "revision": 1,
+      "box": [
+        260,
+        -1,
+        20,
+        270,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat38": {
+      "material": 38,
+      "revision": 1,
+      "box": [
+        275,
+        -1,
+        20,
+        285,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat64": {
+      "material": 64,
+      "revision": 1,
+      "box": [
+        290,
+        -1,
+        20,
+        300,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat31": {
+      "material": 31,
+      "revision": 1,
+      "box": [
+        305,
+        -1,
+        20,
+        315,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Mat24": {
+      "material": 24,
+      "revision": 1,
+      "box": [
+        320,
+        -1,
+        20,
+        330,
+        80,
+        30
+      ],
+      "check": "主图与镜像，材质交界、连续运动和裁剪线两侧"
+    },
+    "Near31Lo": {
+      "material": 30.999998092651367,
+      "normal_y": 0.0,
+      "box": [
+        335,
+        -1,
+        20,
+        345,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Near31Hi": {
+      "material": 31.000001907348633,
+      "normal_y": 0.0,
+      "box": [
+        350,
+        -1,
+        20,
+        360,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "SlopeLo": {
+      "material": 1.0,
+      "normal_y": 0.5799999237060547,
+      "box": [
+        365,
+        -1,
+        20,
+        375,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "SlopeEq": {
+      "material": 1.0,
+      "normal_y": 0.5799999833106995,
+      "box": [
+        380,
+        -1,
+        20,
+        390,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "SlopeHi": {
+      "material": 1.0,
+      "normal_y": 0.5800000429153442,
+      "box": [
+        395,
+        -1,
+        20,
+        405,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Mat28": {
+      "material": 28.0,
+      "normal_y": 0.0,
+      "box": [
+        410,
+        -1,
+        20,
+        420,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Mat46": {
+      "material": 46.0,
+      "normal_y": 0.0,
+      "box": [
+        425,
+        -1,
+        20,
+        435,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Mat48": {
+      "material": 48.0,
+      "normal_y": 0.0,
+      "box": [
+        440,
+        -1,
+        20,
+        450,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Mat35": {
+      "material": 35.0,
+      "normal_y": 0.0,
+      "box": [
+        455,
+        -1,
+        20,
+        465,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Mat45": {
+      "material": 45.0,
+      "normal_y": 0.0,
+      "box": [
+        470,
+        -1,
+        20,
+        480,
+        80,
+        30
+      ],
+      "revision": 1,
+      "check": "part=3.5，记录实际传入 paint.w 与处理后 n.y，跨 y=0 裁剪带，原入口与透传入口分别核销。"
+    },
+    "Quad47": {
+      "material": 47,
+      "revision": 1,
+      "part": 3.5,
+      "box": [
+        -5,
+        -2,
+        12,
+        5,
+        32,
+        14
+      ],
+      "distance_max": 620,
+      "corners": [
+        47.0,
+        46.999996185302734,
+        47.000003814697266,
+        47.0
+      ],
+      "interpolation": "center_perspective",
+      "check": "每案单独替换同一测试面。核对同一图元真实片元 paint.w、存活掩码、叶影与机影，不能从顶点值推定实际码。"
+    },
+    "Quad49": {
+      "material": 49,
+      "revision": 1,
+      "part": 3.5,
+      "box": [
+        -5,
+        -2,
+        12,
+        5,
+        32,
+        14
+      ],
+      "distance_max": 620,
+      "corners": [
+        49.0,
+        48.999996185302734,
+        49.000003814697266,
+        49.0
+      ],
+      "interpolation": "center_perspective",
+      "check": "每案单独替换同一测试面。核对同一图元真实片元 paint.w、存活掩码、叶影与机影，不能从顶点值推定实际码。"
+    },
+    "Quad51": {
+      "material": 51,
+      "revision": 1,
+      "part": 3.5,
+      "box": [
+        -5,
+        -2,
+        12,
+        5,
+        32,
+        14
+      ],
+      "distance_max": 620,
+      "corners": [
+        51.0,
+        50.999996185302734,
+        51.000003814697266,
+        51.0
+      ],
+      "interpolation": "center_perspective",
+      "check": "每案单独替换同一测试面。核对同一图元真实片元 paint.w、存活掩码、叶影与机影，不能从顶点值推定实际码。"
+    },
+    "Quad52": {
+      "material": 52,
+      "revision": 1,
+      "part": 3.5,
+      "box": [
+        -5,
+        -2,
+        12,
+        5,
+        32,
+        14
+      ],
+      "distance_max": 620,
+      "corners": [
+        52.0,
+        51.999996185302734,
+        52.000003814697266,
+        52.0
+      ],
+      "interpolation": "center_perspective",
+      "check": "每案单独替换同一测试面。核对同一图元真实片元 paint.w、存活掩码、叶影与机影，不能从顶点值推定实际码。"
+    },
+    "Quad53": {
+      "material": 53,
+      "revision": 1,
+      "part": 3.5,
+      "box": [
+        -5,
+        -2,
+        12,
+        5,
+        32,
+        14
+      ],
+      "distance_max": 620,
+      "corners": [
+        53.0,
+        52.999996185302734,
+        53.000003814697266,
+        53.0
+      ],
+      "interpolation": "center_perspective",
+      "check": "每案单独替换同一测试面。核对同一图元真实片元 paint.w、存活掩码、叶影与机影，不能从顶点值推定实际码。"
+    }
+  },
+  "requires": "先以全量参考确认画外 A 可在 R 中遮住 B，移动后露出 B。遮挡未成立则调整机位并登记，不得视为通过。 各组分别从初态开始，镜像与主图分开记录。先证实分派和命中。组内每个实际对象与每个独立光源须复制并细分核销行，集合不代签。",
+  "events": [
+    {
+      "id": "E01",
+      "from": 1,
+      "to": 2,
+      "op": "删除 A，保留旧包围盒，R 中露出 B，地面与 M 无 A 旧影",
+      "receivers": [
+        "A",
+        "B",
+        "R",
+        "M",
+        "Ground",
+        "Street",
+        "Indirect",
+        "W",
+        "W2",
+        "Lake",
+        "Mirror"
+      ]
+    },
+    {
+      "id": "E02",
+      "from": 2,
+      "to": 3,
+      "op": "另区重建 A2，生成新实例 ID，主视图、R、M、投影和命中表整组发布",
+      "box": [
+        8,
+        0,
+        14,
+        18,
+        100,
+        24
+      ],
+      "receivers": [
+        "A2",
+        "B",
+        "R",
+        "M",
+        "Ground",
+        "Street",
+        "Indirect",
+        "W",
+        "W2",
+        "Lake",
+        "Mirror"
+      ]
+    },
+    {
+      "id": "E03",
+      "from": 3,
+      "to": 4,
+      "op": "A2 跨区平移到 A 旧址，检查新旧位置、扫过区和全部受影面",
+      "sweep": [
+        -18,
+        0,
+        14,
+        18,
+        100,
+        24
+      ],
+      "receivers": [
+        "A2",
+        "B",
+        "R",
+        "M",
+        "Ground",
+        "Street",
+        "Indirect",
+        "W",
+        "W2",
+        "Lake",
+        "Mirror"
+      ]
+    },
+    {
+      "id": "E04",
+      "from": 4,
+      "to": 5,
+      "op": "W 与 W2 的共享材质共同换成低眩光标签 1.375，保持同代命中颜色",
+      "receivers": [
+        "W",
+        "W2",
+        "R",
+        "M",
+        "Indirect"
+      ]
+    },
+    {
+      "id": "E05",
+      "from": 5,
+      "to": 6,
+      "op": "撤销 E04，W 与 W2 均恢复标签 1，禁止复用版本 4 的未核验光照",
+      "receivers": [
+        "W",
+        "W2",
+        "R",
+        "M",
+        "Indirect"
+      ]
+    },
+    {
+      "id": "E06",
+      "from": 6,
+      "to": 7,
+      "op": "重做 E04，旧任务 5 迟到须拒绝",
+      "receivers": [
+        "W",
+        "W2",
+        "R",
+        "M",
+        "Indirect"
+      ]
+    },
+    {
+      "id": "E07",
+      "from": 7,
+      "to": 8,
+      "op": "白天到低角度黄昏，L 转向，树动，叠加移动灯、火焰、闪电。未支持项单列，阴影范围不按视锥截断。爆炸光与其他光源分别登记，各接收者按光源再拆行。 同图元内精确码与邻近 f32 值混排，在近处直射、飞机投影、树影边界和海镜 y=0 两侧分视图比对。",
+      "receivers": [
+        "L",
+        "W",
+        "W2",
+        "R",
+        "M",
+        "Tree",
+        "Ground",
+        "Street",
+        "Indirect",
+        "B",
+        "A2",
+        "Moving",
+        "Flame",
+        "Flash",
+        "Blast",
+        "Old",
+        "K",
+        "Terminal",
+        "Lake",
+        "Mirror",
+        "Soft",
+        "Brick",
+        "Low",
+        "D2",
+        "D4",
+        "D5",
+        "Mat47",
+        "Mat51",
+        "Mat52",
+        "Mat53",
+        "Mat33",
+        "Mat38",
+        "Mat64",
+        "Mat31",
+        "Mat24",
+        "P",
+        "Quad47",
+        "Quad49",
+        "Quad51",
+        "Quad52",
+        "Quad53"
+      ]
+    },
+    {
+      "id": "E08",
+      "from": 8,
+      "to": 9,
+      "op": "P 掠过 R 反射，另取 y=0±ε 裁切带和掠射角，检查主图与海镜、湖面独立更新",
+      "receivers": [
+        "P",
+        "R",
+        "M",
+        "Lake",
+        "Mirror",
+        "Terminal",
+        "Ground",
+        "Street"
+      ]
+    },
+    {
+      "id": "E09",
+      "from": 9,
+      "to": 10,
+      "op": "静止地图修改 W，补最终帧后停绘。模拟后台、取消、GPU 错误和晚到 8，旧资源等最后引用结束才释放",
+      "receivers": [
+        "W",
+        "W2",
+        "R",
+        "M",
+        "Map",
+        "Indirect"
+      ]
+    },
+    {
+      "id": "E10",
+      "op": "对照物逐一切换日照、视角和窗格边缘，登记独立机位及真实对象。低眩光标签覆盖0.3125两侧。 同图元内精确码与邻近 f32 值混排，在近处直射、飞机投影、树影边界和海镜 y=0 两侧分视图比对。",
+      "to": 11,
+      "from": 10,
+      "receivers": [
+        "Old",
+        "K",
+        "Terminal",
+        "Brick",
+        "Low",
+        "D2",
+        "D4",
+        "D5",
+        "Soft",
+        "Mirror",
+        "Lake",
+        "R",
+        "M",
+        "W",
+        "W2",
+        "B",
+        "A2",
+        "Mat47",
+        "Mat51",
+        "Mat52",
+        "Mat53",
+        "Mat33",
+        "Mat38",
+        "Mat64",
+        "Mat31",
+        "Mat24",
+        "P",
+        "Tree",
+        "Quad47",
+        "Quad49",
+        "Quad51",
+        "Quad52",
+        "Quad53"
+      ]
+    },
+    {
+      "id": "E11",
+      "op": "调整画外山脊和高度图，核对三点采样、地形求交及反射。",
+      "to": 12,
+      "from": 11,
+      "receivers": [
+        "Terrain",
+        "Ground",
+        "Street",
+        "Mirror",
+        "Lake",
+        "M",
+        "R",
+        "B",
+        "W",
+        "A2"
+      ]
+    },
+    {
+      "id": "E12",
+      "from": 12,
+      "to": 13,
+      "op": "混排幕墙、墙窗、斜面、原始 31 及邻近码，检查雾、色调、街道接触和地面受光各一次。四像素组跨海镜裁剪线。",
+      "receivers": [
+        "Near31Lo",
+        "Near31Hi",
+        "SlopeLo",
+        "SlopeEq",
+        "SlopeHi",
+        "Mat28",
+        "Mat46",
+        "Mat48",
+        "Mat35",
+        "Mat45",
+        "B",
+        "R",
+        "W",
+        "W2",
+        "Mat31",
+        "Mat24",
+        "Mirror",
+        "Lake",
+        "Street",
+        "Ground"
+      ]
+    }
+  ],
+  "frames": [
+    "同代全量重算",
+    "动态更新",
+    "缓存切回",
+    "稳定"
+  ],
+  "reject": "任何代际不合、陈旧回写、消失物仍被命中、确定性像素新增差、未解释闪烁或缺帧证据均阻止核销",
+  "builds": {
+    "variants": [
+      "probe",
+      "strict",
+      "power",
+      "entry",
+      "fog"
+    ],
+    "modes": [
+      "split",
+      "on"
+    ],
+    "exclusive_slot": "F2"
+  },
+  "run_requirements": [
+    "独立帧前登记摘要及完整趟次",
+    "帧号连续且场景代不减，撤销重做分配更新的发布代",
+    "成功子集也不能回填登记"
+  ]
+}

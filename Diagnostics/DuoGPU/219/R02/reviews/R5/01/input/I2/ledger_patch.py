@@ -1,0 +1,85 @@
+"""Optional fixed VS/VO collector. Based on R5/V3 barrier plus the R5/C03 close."""
+from pathlib import Path
+import runpy
+
+HERE=Path(__file__).resolve().parent
+P=runpy.run_path(str(HERE/'patch.py'))
+D=P['D']
+FLIGHT=P['FLIGHT']
+
+
+def transform(src,undo=False):
+    start='def record(device, output, run, opts):'
+    deadline='            deadline = time.monotonic() + 700'
+    read="                lines = log.read_text(errors='replace').splitlines()"
+    detach='            if proc.poll() is None:'
+    waited='                proc.wait(timeout=15)'
+    copied="                            str(output / 'data'), '--timeout', '220'], check=True)"
+    if not undo and ('V219 closed' in src or 'def barrier(' in src or '--experiment219' not in src):
+        raise ValueError('Apply after I2 and without another ledger collector')
+    guard="""    if opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO'):
+        raise RuntimeError('Install I2 ledger_patch before fixed VS/VO capture')"""
+    edits=[
+        (guard,"    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')"),
+        (start,(HERE/'ledger_guard.py').read_text()+'\n\n'+start),
+        (deadline,deadline+"""
+            expires = None"""),
+        (read,"""                if ledger:
+                    status=proc.poll()
+                    if status not in (None,0):
+                        raise RuntimeError('Console exited with error')
+                    snapshot=log.read_bytes()
+                    seal,expires=ledger_receipt(snapshot,opts,run,time.monotonic(),expires,status==0)
+                    if seal is not None:
+                        break
+                    time.sleep(.1 if expires is not None else 1)
+                    continue
+"""+read),
+        (copied,copied+"""
+            if ledger:
+                status=proc.poll()
+                tail=log.read_bytes()
+                again,_=ledger_receipt(tail,opts,run,time.monotonic(),exited=status==0)
+                if status not in (None,0) or again!=seal or not tail.startswith(snapshot):
+                    raise RuntimeError('Ledger changed during collection')
+                ledger_files(output/'data',opts,run,seal,ledger_state(tail))"""),
+        (detach,"""            console_status=proc.poll()
+            if console_status is None:"""),
+        (waited,waited+"""
+    if ledger:
+        # The logger has now closed its file descriptor. Do not overlook a
+        # duplicate or stale terminal message emitted during file inspection.
+        final=log.read_bytes()
+        if (console_status not in (None,0) or not final.startswith(tail)
+                or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
+            raise RuntimeError('Invalid final console state')""")]
+    for a,b in (reversed(edits) if undo else edits):
+        src=P['sub'](src,b if undo else a,a if undo else b)
+    compile(src,FLIGHT,'exec')
+    return src
+
+
+def after_flush(flight):
+    return transform(flight)
+
+
+def change(root,undo):
+    root=Path(root).absolute()
+    path=root/FLIGHT
+    if ((D/'work') not in root.parents or root.relative_to(D/'work').parts[0].casefold()
+            in ('app','mix-dry222a','dry222a') or path.resolve(strict=True)!=path
+            or not path.is_file() or path.stat().st_nlink!=1):
+        raise ValueError('Expected private flight script')
+    old=path.read_bytes().decode()
+    new=transform(old,undo)
+    if transform(new,not undo)!=old:
+        raise ValueError('Irreversible barrier')
+    P['atomic_write'](path,new)
+
+
+def apply(root):
+    change(root,False)
+
+
+def revert(root):
+    change(root,True)

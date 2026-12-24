@@ -1,0 +1,524 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R3. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R4. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -16,4 +16,12 @@
+ }
+ 
++// C02 comp_ok for unit vectors. Both signed zeros are valid components,
++// but a subnormal would change the projection under flush-to-zero.
++inline bool s4_axis07(metal::uint3 bits) {
++    const metal::uint3 a = bits & metal::uint3(0x7fffffffu);
++    return metal::all((a == metal::uint3(0u)) |
++                      ((a >= metal::uint3(0x00800000u)) & (a < metal::uint3(0x40000000u))));
++}
++
+ // Both lanes have been checked as integer bits. For ordered finite
+ // bounds, a near-cover proof and an empty-ray proof are disjoint.
+@@ -30,4 +38,12 @@
+ }
+ 
++// JM-R3-01. Private to this ray. All paths except a checked unresolved
++// candidate leave ci invalid and nearBase zero. S5 alone reads allMin.
++struct S07NearCtx {
++    uint ci, nearBase, coarseHiBits, coarseLoBits, state;
++    float hi, z;
++    bool lower;
++};
++
+ struct S4Work07 {
+     uint ci;
+@@ -36,13 +52,26 @@
+     uint code;
+     float z;
+-    float coarseHi;
++    uint nearBase, coarseHiBits, coarseLoBits, state;
+     bool lower;
+     bool complete;
+ };
+ 
++inline void s4_candidate07(thread S07NearCtx& ctx, S4Work07 q, float hi) {
++    if (!q.complete || q.nearBase == 0u || !s4_depth07(q.coarseHiBits) ||
++        !s4_depth07(as_type<uint>(hi)) || hi > as_type<float>(q.coarseHiBits)) return;
++    ctx.ci = q.ci;
++    ctx.nearBase = q.nearBase;
++    ctx.coarseHiBits = q.coarseHiBits;
++    ctx.coarseLoBits = q.coarseLoBits;
++    ctx.state = q.state;
++    ctx.hi = hi;
++    ctx.z = q.z;
++    ctx.lower = q.lower;
++}
++
+ struct S4Head07 {
+     metal::uint4 u, v, dim;
+     metal::uint4 grid; // cw, cap, flags, near base
+-    metal::uint2 columns; // aux base, super base
++    metal::uint3 columns; // aux base, super base, P1 AUX_SOLO bit
+ };
+ 
+@@ -97,9 +126,7 @@
+ }
+ 
+-// J07-01 P1 optional tail. A cleared summary makes no claim. The only
+-// negative shortcut is 0 (the full original query), never lit or dark.
+-// 4 means still unresolved: try a page if one exists.
+-inline int s4_summary07(metal::uint4 aux, S4Work07 q, bool day,
+-                        uint state, float ceiling) {
++// 0 is a rejected record. Only a valid negative shortcut returns 5:
++// it skips the fine read but may still allow S5's independent floor.
++inline int s4_summary07(metal::uint4 aux, S4Work07 q, uint state, float ceiling, bool day) {
+     const uint a = aux[0], b = aux[1];
+     const uint low = aux[2], high = aux[3];
+@@ -115,5 +142,5 @@
+         if (marked) return 1;
+         if (minOccupied >= q.z + 0.49f &&
+-            (maxCover <= q.z + 0.67f || minOccupied >= q.z + 965.85f)) return 0;
++            (maxCover <= q.z + 0.67f || minOccupied >= q.z + 965.85f)) return 5;
+     } else {
+         if ((low | high) == 0u || !s4_depth07(a) || !s4_depth07(b) || s4_zero_pair07(a, b)) return 0;
+@@ -128,6 +155,6 @@
+ // Only a complete coarse certificate can skip the POOL. The paired
+ // infinity sentinel in a partial page is metadata, never a float bound.
+-inline int s4_coarse07(device const uint* dir, bool day, uint cap, uint auxBase, bool nearColumn,
+-                       thread S4Work07& q) {
++inline int s4_coarse07(device const uint* dir, uint cap, uint auxBase, bool solo,
++                       thread S4Work07& q, bool day) {
+     const metal::uint4 entry = s4_record07(dir, 32u + 4u * q.ci);
+     const uint seal = entry[3];
+@@ -163,17 +190,16 @@
+         if (cert != 0) return cert;
+     }
+-    // S3 mirrors only allocated pages into AUX. No page, no child proof.
+-    if (page == 0u) {
+-        // No inference from absence. S5 must separately prove the all-caster
+-        // floor. Dropped pages have a zero floor and cannot pass that gate.
+-        if (!nearColumn || !q.complete) return 0;
+-        q.coarseHi = as_type<float>(entry.x);
+-        return 5;
+-    }
+-    if (auxBase != 0u && q.complete) {
+-        const int summary = s4_summary07(s4_record07(dir, auxBase + 4u * q.ci), q, day,
+-                                         state, as_type<float>(entry[0]));
++    q.coarseHiBits = entry.x;
++    q.coarseLoBits = entry.y;
++    q.state = state;
++    // SOLO grants access to an independently reduced DIR record, never
++    // to a missing page. Evictions clear both AUX and NEAR before publish.
++    if ((page != 0u || solo) && auxBase != 0u && q.complete) {
++        const int summary = s4_summary07(s4_record07(dir, auxBase + 4u * q.ci), q,
++                                         state, as_type<float>(entry.x), day);
++        if (summary == 5) return q.nearBase != 0u ? 5 : 0;
+         if (summary != 4) return summary;
+     }
++    if (page == 0u) return q.complete && q.nearBase != 0u ? 5 : 0;
+     q.slot = page - 1u;
+     q.code = code;
+@@ -201,5 +227,7 @@
+     // other. At most 2048^2 entries; every computed end fits in uint.
+     const uint count = cw * ch;
+-    const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], mode = dir[29];
++    const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], rawMode = dir[29];
++    const uint mode = rawMode & 3u;
++    if ((rawMode & ~7u) != 0u || (auxBase == 0u && rawMode != 0u)) return false;
+     if (nearBase != 0u && nearBase != logical) return false;
+     const uint afterNear = logical + (nearBase != 0u ? count : 0u);
+@@ -214,5 +242,5 @@
+     const metal::uint3 sun = as_type<metal::uint3>(ray);
+     if (metal::any(sun != metal::uint3(dir[0], dir[1], dir[2])) ||
+-        metal::any((sun & metal::uint3(0x7fffffffu)) >= metal::uint3(0x40000000u)) ||
++        !s4_axis07(sun) ||
+         sun.y < 0x00800000u || sun.y >= 0x40000000u) return false;
+     if (mode != (auxBase == 0u ? 0u : (sun.y > 0x3f000000u ? 1u : 2u))) return false;
+@@ -222,5 +250,6 @@
+     const metal::uint4 vb(dir[8], dir[9], dir[10], dir[11]);
+     const metal::uint4 db(dir[12], dir[13], dir[14], dir[15]);
+-    if (!s4_finite4_07(ub) || !s4_finite4_07(vb) || !s4_finite4_07(db)) return false;
++    if (!s4_axis07(ub.xyz) || !s4_axis07(vb.xyz) ||
++        !s4_finite4_07(ub) || !s4_finite4_07(vb) || !s4_finite4_07(db)) return false;
+     const metal::float4 dim = as_type<metal::float4>(db);
+     if (metal::any(dim.zw < metal::float2(0.125f)) ||
+@@ -231,5 +260,5 @@
+     head.dim = db;
+     head.grid = metal::uint4(cw, cap, dir[23], nearBase);
+-    head.columns = metal::uint2(auxBase, superBase);
++    head.columns = metal::uint3(auxBase, superBase, rawMode & 4u);
+     return true;
+ }
+@@ -237,8 +266,8 @@
+ // S4_HEADER_POINT
+ inline int s4_prepare07(device const uint* dir, metal::float3 o, metal::float3 ray,
+-                        metal::uint4 frame, thread S4Work07& q) {
++                        metal::uint4 frame, thread S4Head07& head,
++                        thread metal::uint2& coarse, thread S4Work07& q) {
+     if (metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu))
+                     >= metal::uint3(0x47000000u))) return -1;
+-    S4Head07 head = {};
+     if (!s4_decode07(dir, ray, frame, head)) return -1;
+     const metal::float4 u = as_type<metal::float4>(head.u);
+@@ -256,19 +285,14 @@
+     if (!s4_depth07(as_type<uint>(q.z))) return -1;
+     const uint cw = head.grid.x;
+-    const metal::uint2 coarse = fine >> 3u;
++    coarse = fine >> 3u;
+     q.ci = coarse.y * cw + coarse.x;
+     q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
+     q.lower = (head.grid.z & 1u) != 0u;
+-    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
+-    if (head.columns.y != 0u) {
+-        const int summary = s4_super07(dir, head.columns.y, coarse, cw, q, day);
+-        if (summary != 4) return summary;
+-    }
+-    return s4_coarse07(dir, day, head.grid.y, head.columns.x, head.grid.w != 0u, q);
++    q.nearBase = head.grid.w;
++    return 4;
+ }
+ 
+ // Only valid unresolved pairs on complete pages export a fine candidate.
+-inline int s4_fine07(device const uint* pool, S4Work07 q, bool day,
+-                     thread uint& ci, thread float& hi, thread float& z) {
++inline int s4_fine07(device const uint* pool, S4Work07 q, thread S07NearCtx& ctx, bool day) {
+     const uint base = q.slot * 132u;
+     const metal::uint4 page = s4_record07(pool, base);
+@@ -278,6 +302,8 @@
+     const uint h = pair.x, l = pair.y;
+     const uint emptyBits = as_type<uint>(-100000.0f);
+-    if (h == emptyBits) return l == emptyBits ? 1 : -1;
+-    if (!s4_depth07(h) || s4_zero_pair07(h, l)) return -1;
++    // A failed lower build (-Inf) is not the finite no-cover sentinel.
++    if (l != emptyBits && (!q.lower || !s4_depth07(l))) return 0;
++    if (h == emptyBits) return l == emptyBits ? 1 : 0;
++    if (!s4_depth07(h) || s4_zero_pair07(h, l)) return 0;
+     const float upper = as_type<float>(h);
+     int cert;
+@@ -285,34 +311,50 @@
+         cert = upper < q.z + 0.49f ? 1 : 0;
+     } else {
+-        if (!q.lower || !s4_depth07(l)) return -1;
+         cert = s4_pair07(upper, as_type<float>(l), q.z, day);
+     }
+-    if (cert == 0 && q.complete) {
+-        ci = q.ci;
+-        hi = upper;
+-        z = q.z;
+-    }
++    if (cert == 0) s4_candidate07(ctx, q, upper);
+     return cert;
+ }
+ 
+-inline int sun219_residual(device const uint* dir, device const uint* pool,
+-                           metal::float3 o, metal::float3 ray, metal::uint4 frame,
+-                           thread uint& ci, thread float& hi, thread float& z) {
+-    ci = 0xffffffffu;
+-    hi = 0.0f;
+-    z = 0.0f;
+-    S4Work07 q = {};
+-    const int stage = s4_prepare07(dir, o, ray, frame, q);
++inline int s4_eval07(device const uint* dir, device const uint* pool,
++                     S4Head07 head, metal::uint2 coarse, S4Work07 q, thread S07NearCtx& ctx, bool day) {
++    if (head.columns.y != 0u) {
++        const int summary = s4_super07(dir, head.columns.y, coarse, head.grid.x, q, day);
++        if (summary != 4) return summary;
++    }
++    const int stage = s4_coarse07(dir, head.grid.y, head.columns.x, head.columns.z != 0u, q, day);
+     if (stage == 5) {
+-        ci = q.ci;
+-        hi = q.coarseHi;
+-        z = q.z;
++        s4_candidate07(ctx, q, as_type<float>(q.coarseHiBits));
+         return 0;
+     }
+     // S4_WAVE_POINT
+     if (stage != 4) return stage;
+-    return s4_fine07(pool, q, as_type<uint>(ray.y) > 0x3f000000u, ci, hi, z);
++    return s4_fine07(pool, q, ctx, day);
+ }
+ 
++inline int sun219_residual_ctx(device const uint* dir, device const uint* pool,
++                               metal::float3 o, metal::float3 ray, metal::uint4 frame,
++                               thread S07NearCtx& ctx) {
++    ctx = S07NearCtx{};
++    ctx.ci = 0xffffffffu;
++    S4Head07 head = {};
++    S4Work07 q = {};
++    metal::uint2 coarse = metal::uint2(0u);
++    if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;
++    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
++    return s4_eval07(dir, pool, head, coarse, q, ctx, day);
++}
++
++inline int sun219_residual(device const uint* dir, device const uint* pool,
++                           metal::float3 o, metal::float3 ray, metal::uint4 frame,
++                           thread uint& ci, thread float& hi, thread float& z) {
++    S07NearCtx ctx = {};
++    const int cert = sun219_residual_ctx(dir, pool, o, ray, frame, ctx);
++    ci = ctx.ci;
++    hi = ctx.hi;
++    z = ctx.z;
++    return cert;
++}
++
+ inline int sun219_checked(device const uint* dir, device const uint* pool,
+                           metal::float3 o, metal::float3 ray, metal::uint4 frame) {
+--- a/coalesce07.metal
++++ b/coalesce07.metal
+@@ -1,3 +1,3 @@
+-// R3 / J07-R2-02. Replacement reader for the coalesced shader only.
++// R4 / J07-R2-02. Replacement reader for the coalesced shader only.
+ // Each call site has one immutable binding. Use absolute word offsets
+ // within that binding as keys. No execution width, lane index, helper
+--- a/patch.py
++++ b/patch.py
+@@ -1,21 +1,29 @@
+-"""R3 S4. Stage one checked fragment. Only M2 owns the 07 aggregate and host."""
++"""R4 S4. Stage the selected fragment once. M2 owns aggregate and host."""
+ from hashlib import sha256
+ from pathlib import Path
++import re
+ 
+ 
++_DIGESTS = {
++    "lookup07.metal": "80e2a9be469db1d3a00ddc3273e4879a66548fcfb419c35126e895593f72bb8d",
++    "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
++}
++
++
+ def _read(name):
+-    path = Path(__file__).absolute().with_name(name)
+-    if path.resolve(strict=True) != path:
+-        raise ValueError(f"S4 refuses a redirected source: {name}")
+-    return path.read_text(encoding="utf-8")
++    script = Path(__file__).absolute()
++    if (script.parent.name != "S4" or script.resolve(strict=True) != script or
++            not script.is_file() or script.stat().st_nlink != 1 or name not in _DIGESTS):
++        raise ValueError("S4 requires one local snapshot")
++    path = script.with_name(name)
++    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++        raise ValueError(f"S4 refuses linked or nonregular sources: {name}")
++    data = path.read_bytes()
++    if sha256(data).hexdigest() != _DIGESTS[name]:
++        raise ValueError(f"S4 payload drift: {name}")
++    return data.decode("utf-8")
+ 
+ 
+-def msl(*, coalesce=False, fine_rounds=2) -> str:
+-    """Build one complete shader fragment from this snapshot only."""
+-    if type(fine_rounds) is not int or fine_rounds not in (2, 4):
+-        raise ValueError("S4 fine_rounds must be 2 or 4")
+-    src = _read("lookup07.metal")
+-    if not coalesce:
+-        return src
++def _coalesced(src, fine_rounds):
+     group = _read("coalesce07.metal")
+     begin, end = "// S4_READ_BEGIN", "// S4_READ_END"
+@@ -35,9 +43,73 @@
+ 
+ 
+-def apply(root: Path):
++def _one(src, old, new):
++    if src.count(old) != 1:
++        raise ValueError(f"S4 source anchor drift: {old!r}")
++    return src.replace(old, new)
++
++
++def _wave(src):
++    # Independent R2 bypass. No export on a skipped fine read.
++    src = _one(src, "    // S4_WAVE_POINT", """
++    const uint unresolved = metal::simd_sum(uint(stage <= 0));
++    const uint pending = metal::simd_sum(uint(stage == 4));
++    const uint firstPage = metal::simd_min(stage == 4 ? q.slot : 0xffffffffu);
++    const uint lastPage = metal::simd_max(stage == 4 ? q.slot : 0u);
++    const bool spread = firstPage != lastPage;
++    const bool bypass = day
++        ? (unresolved > 0u && (pending <= 2u || (pending <= 4u && spread)))
++        : (unresolved >= 8u && pending <= 2u && spread);
++    if (stage == 4 && bypass) return 0;""")
++    return _one(src, "    const metal::uint4 page = s4_record07(pool, base);", """
++    const uint firstSlot = metal::simd_broadcast_first(q.slot);
++    const bool sharedPage = metal::simd_all(q.slot == firstSlot);
++    metal::uint4 page = metal::uint4(0u);
++    if (!sharedPage || metal::simd_is_first()) page = s4_record07(pool, base);
++    if (sharedPage) page = metal::simd_broadcast_first(page);""")
++
++
++def _mono(src, coalesce):
++    """Specialize only the checked S4 fragment, never the frozen A1 library.
++
++    Keep one projection and one public entry. Dispatch on the validated
++    ray to preserve the same source across the three period libraries.
++    """
++    src = _one(src, "    return s4_eval07(dir, pool, head, coarse, q, ctx, day);",
++               """    if (day) return s4_eval07<true>(dir, pool, head, coarse, q, ctx);
++    return s4_eval07<false>(dir, pool, head, coarse, q, ctx);""")
++    # All period-dependent functions have the same final argument. Restrict
++    # substitutions to our pinned definitions and exact call multiplicities.
++    calls = {"s4_eval07": 0, "s4_pair07": 2, "s4_coarse07": 1, "s4_summary07": 1,
++             "s4_fine07": 1, "s4_super07": 1, "s4_cell07": 1,
++             "s4_load2_07": 2 if coalesce else 1}
++    for name, expected in calls.items():
++        declaration = rf"^(inline (?:int|metal::uint2) {name}\([^;{{}}]*?), bool day\) \{{"
++        src, defs = re.subn(declaration, r"template<bool day>\n\1) {", src, flags=re.M)
++        call = rf"\b{name}\(([^;{{}}]*?), day\)"
++        src, uses = re.subn(call, rf"{name}<day>(\1)", src)
++        if defs != 1 or uses != expected:
++            raise ValueError(f"S4 period specialization drift in {name}")
++    return src
++
++
++def msl(*, coalesce=False, wave=False, mono_period=False, fine_rounds=2) -> str:
++    if any(type(k) is not bool for k in (coalesce, wave, mono_period)) or (coalesce and wave):
++        raise ValueError("S4 needs boolean switches and at most one SIMD trial")
++    if type(fine_rounds) is not int or fine_rounds not in (2, 4):
++        raise ValueError("S4 fine_rounds must be 2 or 4")
++    src = _read("lookup07.metal")
++    if coalesce:
++        src = _coalesced(src, fine_rounds)
++    elif wave:
++        src = _wave(src)
++    return _mono(src, coalesce) if mono_period else src
++
++
++def apply(root: Path, *, coalesce=False, wave=False, mono_period=False, fine_rounds=2):
+     """Add source only to the designated research clone, before S5 and M2."""
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    root = Path(root).resolve(strict=True)
+-    if work not in root.parents or work.resolve(strict=True) != work:
++    root = Path(root).absolute()
++    if (work not in root.parents or work.resolve(strict=True) != work or
++            root.resolve(strict=True) != root or not root.is_dir()):
+         raise ValueError("S4 requires a clone below R02/work")
+     apple = root / "graphics/src/apple"
+@@ -50,5 +122,5 @@
+         if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != expected:
+             raise ValueError(f"218 shader drift: {path.name}")
+-    fragment = msl()
++    fragment = msl(coalesce=coalesce, wave=wave, mono_period=mono_period, fine_rounds=fine_rounds)
+     folder = apple / "solar219"
+     if folder.is_symlink():
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,6 +1,6 @@
+-"""R3 source options. Disabled unless the same-snapshot M2 selects one."""
+-import importlib.util
+-import sys
++"""R4 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++from hashlib import sha256
+ from pathlib import Path
++import importlib.util
+ 
+ 
+@@ -11,67 +11,50 @@
+ 
+ 
+-def experimental_msl(*, wave=False, constant_header=False, coalesce=False, fine_rounds=2):
+-    """Select at source assembly, with no added runtime setting in the base ABI.
+-
+-    constant_header requires an experimental host and shader control layout
+-    with a frozen CPU copy of DIR[0..32] appended to the 32-byte control.
+-    Pass its constant uint array as the final parameter to the public entry.
+-    """
+-    if coalesce and (wave or constant_header):
+-        raise ValueError("Use the independent coalesced shader without wave or constant_header")
+-    path = Path(__file__).absolute().with_name("patch.py")
+-    if path.resolve(strict=True) != path:
+-        raise ValueError("S4 refuses a redirected patch")
+-    spec = importlib.util.spec_from_file_location("s4_r3_source", path)
++def experimental_msl(*, wave=False, constant_header=False, coalesce=False,
++                     fine_rounds=2, mono_period=False):
++    """Keep the 160-byte constant control isolated from the 32-byte M2 ABI."""
++    if type(constant_header) is not bool or (coalesce and constant_header):
++        raise ValueError("S4 constant header and coalescing are separate experiments")
++    here = Path(__file__).absolute()
++    path = here.with_name("patch.py")
++    for file in (here, path):
++        if (file.parent.name != "S4" or file.resolve(strict=True) != file or
++                not file.is_file() or file.stat().st_nlink != 1):
++            raise ValueError("S4 refuses a redirected script")
++    # Use the actual bytes we pinned, never an import path or stale pyc.
++    data = path.read_bytes()
++    if sha256(data).hexdigest() != "47c6355f2cc38b0396ac43b2fedcbd2885c7fea49ba928e177dd282b5c4fff6b":
++        raise ValueError("S4 patch drift")
++    spec = importlib.util.spec_from_file_location("s4_r4_source", path)
+     source = importlib.util.module_from_spec(spec)
+-    previous = sys.dont_write_bytecode
+-    try:
+-        sys.dont_write_bytecode = True
+-        spec.loader.exec_module(source)
+-    finally:
+-        sys.dont_write_bytecode = previous
+-    src = source.msl(coalesce=coalesce, fine_rounds=fine_rounds)
+-    if wave:
+-        # No lane can manufacture a certificate. Lanes sent back to RT keep
+-        # ci invalid, so the optional floor path must also use original RT.
+-        src = _one(src, "    // S4_WAVE_POINT", """
+-    const uint unresolved = metal::simd_sum(uint(stage <= 0));
+-    const uint pending = metal::simd_sum(uint(stage == 4));
+-    const uint firstPage = metal::simd_min(stage == 4 ? q.slot : 0xffffffffu);
+-    const uint lastPage = metal::simd_max(stage == 4 ? q.slot : 0u);
+-    const bool spread = firstPage != lastPage;
+-    const bool bypass = as_type<uint>(ray.y) > 0x3f000000u
+-        ? (unresolved > 0u && (pending <= 2u || (pending <= 4u && spread)))
+-        : (unresolved >= 8u && pending <= 2u && spread);
+-    if (stage == 4 && bypass) return 0;""")
+-        src = _one(src, "    const metal::uint4 page = s4_record07(pool, base);", """
+-    const uint firstSlot = metal::simd_broadcast_first(q.slot);
+-    const bool sharedPage = metal::simd_all(q.slot == firstSlot);
+-    metal::uint4 page = metal::uint4(0u);
+-    if (!sharedPage || metal::simd_is_first()) page = s4_record07(pool, base);
+-    if (sharedPage) page = metal::simd_broadcast_first(page);""")
+-    if constant_header:
+-        # Keep the actual bound DIR, epoch, geometry sizes and sealed digest
+-        # as a second gate. The CPU copy must be from this exact binding.
+-        start = src.index("inline bool s4_decode07(")
+-        end = src.index("\n}", start)
+-        body = src[start:end]
+-        body = _one(body, "thread S4Head07& head)", "thread S4Head07& head, constant uint* h)")
+-        body = body.replace("dir[", "h[")
+-        body = _one(body, "    if (h[16] != frame.x", """    if (dir[16] != frame.x || dir[17] != frame.y || dir[20] != h[20] ||
++    exec(compile(data, str(path), "exec"), vars(source))
++    src = source.msl(coalesce=coalesce, wave=wave, fine_rounds=fine_rounds,
++                     mono_period=mono_period)
++    if not constant_header:
++        return src
++
++    # An experimental host appends the published CPU copy of DIR[0..32]
++    # to the standard control, then passes it as the last constant argument.
++    start = src.index("inline bool s4_decode07(")
++    end = src.index("\n}", start)
++    body = src[start:end].replace("dir[", "h[")
++    body = _one(body, "    if (h[16] != frame.x", """    if (dir[16] != frame.x || dir[17] != frame.y || dir[20] != h[20] ||
+         dir[21] != h[21] || dir[24] != h[24] || dir[31] != h[31]) return false;
+     if (h[16] != frame.x""")
+-        src = src[:start] + body + src[end:]
+-        src = _one(src, "metal::uint4 frame, thread S4Work07& q)",
+-                   "metal::uint4 frame, thread S4Work07& q, constant uint* h)")
+-        src = _one(src, "s4_decode07(dir, ray, frame, head)", "s4_decode07(dir, ray, frame, head, h)")
+-        src = _one(src, "s4_prepare07(dir, o, ray, frame, q)", "s4_prepare07(dir, o, ray, frame, q, h)")
+-        for name in ("sun219_residual", "sun219_checked", "sun219"):
+-            pos = src.index("inline int " + name + "(")
+-            stop = src.index(") {", pos)
+-            src = src[:stop] + ", constant uint* h" + src[stop:]
+-        src = _one(src, "sun219_residual(dir, pool, o, ray, frame, ci, hi, z)",
+-                   "sun219_residual(dir, pool, o, ray, frame, ci, hi, z, h)")
+-        src = _one(src, "sun219_checked(dir, pool, o, ray, frame)",
+-                   "sun219_checked(dir, pool, o, ray, frame, h)")
++    src = src[:start] + body + src[end:]
++    calls = (
++        ("s4_decode07", "dir, ray, frame, head"),
++        ("s4_prepare07", "dir, o, ray, frame, head, coarse, q"),
++        ("sun219_residual_ctx", "dir, pool, o, ray, frame, ctx"),
++        ("sun219_residual", "dir, pool, o, ray, frame, ci, hi, z"),
++        ("sun219_checked", "dir, pool, o, ray, frame"),
++        ("sun219", None),
++    )
++    for name, args in calls:
++        ret = "bool" if name == "s4_decode07" else "int"
++        start = src.index(f"inline {ret} {name}(")
++        stop = src.index(") {", start)
++        src = src[:stop] + ", constant uint* h" + src[stop:]
++        if args is not None:
++            src = _one(src, f"{name}({args})", f"{name}({args}, h)")
+     return src

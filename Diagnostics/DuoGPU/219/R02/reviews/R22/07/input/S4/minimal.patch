@@ -1,0 +1,220 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R21. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R22. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -199,5 +199,5 @@
+     metal::uint4 u, v, dim;
+     metal::uint4 grid; // cw, cap, flags, near base
+-    metal::uint3 columns; // aux base, super base, P1 AUX_SOLO bit
++    metal::uint4 columns; // aux base, super base, AUX_SOLO, checked light mode
+ };
+ 
+@@ -323,4 +323,14 @@
+     const bool cover = q.state == 3u;
+     if (day && cover && mask != 0u) return 0;
++    // A dusk Cover reaching AUX was already inconclusive. A live record
++    // must repeat both checked bounds exactly, so it cannot improve that
++    // verdict. Validate the repetition even on the fine-first route.
++    if (!day && cover) {
++        if (mask != 0u && mask != 0xffffffffu) return 0;
++        if (a[3u - side] != mask) return 0;
++        if (mask == 0u) return (a[0] | a[1]) == 0u ? 4 : 0;
++        if (a[0] != q.coarseLoBits || a[1] != q.coarseHiBits) return 0;
++        return 4;
++    }
+     const uint first = a[0];
+     const uint second = a[1];
+@@ -461,6 +471,7 @@
+     if ((flags & ~1u) != 2u) return false;
+     const uint logical = dir[24], cap = dir[21];
+-    if (logical < 32u || logical > frame.z || cap >= (1u << 24u) ||
+-        cap > frame.w / 132u) return false;
++    if (logical < 32u || logical > frame.z || cap >= (1u << 24u)) return false;
++    // With the page-number cap above, 132 * cap fits a uint.
++    if (cap * 132u > frame.w) return false;
+     const uint cw = dir[18], ch = dir[19];
+     const uint widthBits = dir[12], heightBits = dir[13];
+@@ -473,4 +484,7 @@
+     // Validate the optional columns against actual capacity AND each
+     // other. At most 2048^2 entries; every computed end fits in uint.
++    // The mode belongs to this ray, including when there is no AUX column.
++    // No raw header bit selects a different period or changes the projection.
++    const uint expected = sun.y > 0x3f000000u ? 1u : 2u;
+     const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], rawMode = dir[29];
+     const uint superBase = dir[30];
+@@ -485,5 +499,4 @@
+         }
+         if (auxBase != 0u) {
+-            const uint expected = sun.y > 0x3f000000u ? 1u : 2u;
+             if (auxBase != end || (rawMode & ~4u) != expected ||
+                 (expected == 2u && (flags & 1u) == 0u)) return false;
+@@ -511,5 +524,5 @@
+     head.dim = db;
+     head.grid = metal::uint4(cw, cap, flags, nearBase);
+-    head.columns = metal::uint3(auxBase, superBase, rawMode & 4u);
++    head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected);
+     return true;
+ }
+@@ -608,5 +621,5 @@
+     if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;
+     q.readRows = version == 0x07219002u;
+-    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
++    const bool day = head.columns.w == 1u;
+     return s4_eval07(dir, pool, head, coarse, q, ctx, day);
+ }
+--- a/shared07.metal
++++ b/shared07.metal
+@@ -25,5 +25,5 @@
+                             thread float& hi) {
+     if (!s4_binding07(dir, frame, version)) return -1;
+-    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
++    bool day;
+     uint addr;
+     {
+@@ -33,4 +33,5 @@
+         metal::uint2 coarse;
+         if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;
++        day = head.columns.w == 1u;
+         if (head.columns.y != 0u) {
+             const int tile = s4_order_super07(dir, head.columns.y, coarse, head.grid.x,
+@@ -44,4 +45,5 @@
+                                                version == 0x07219002u, day, q, page);
+         if (verdict != 4) return verdict;
++        if (s4_dead_tail07(q)) return 0;
+ 
+         // S4_PERIOD_END
+--- a/period07.metal
++++ b/period07.metal
+@@ -104,30 +104,4 @@
+ 
+ // S4_LEAN_PAGE
+-// The first level consumes only the checked projection and tile fields.
+-// Delay the cell index, page cap and near base until a nonempty record.
+-inline int s4_first07(device const uint* dir, metal::float3 o, metal::float3 ray,
+-                      metal::uint4 frame, bool day, thread S4Head07& head,
+-                      thread S4Work07& q) {
+-    metal::uint2 fine;
+-    float z;
+-    if (s4_project07(dir, o, ray, frame, head, fine, z) != 4) return -1;
+-    const metal::uint2 coarse = fine >> 3u;
+-    const bool lower = (head.grid.z & 1u) != 0u;
+-    if (head.columns.y != 0u) {
+-        const int tile = s4_order_super07(dir, head.columns.y, coarse, head.grid.x, z, lower, day);
+-        if (tile != 4) return tile;
+-    }
+-    const uint ci = coarse.y * head.grid.x + coarse.x;
+-    const int entry = s4_period_entry07(dir + 32u + 4u * ci, q);
+-    if (entry != 4) return entry;
+-    q.ci = ci;
+-    q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
+-    q.z = z;
+-    q.lower = lower;
+-    q.pageCap = head.grid.y;
+-    q.nearBase = head.grid.w;
+-    return 4;
+-}
+-
+ // Complete Upper or Cover, no floor. An inconclusive cell skips AUX.
+ // Positive claims are checked against the already fetched pair.
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R21 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R22 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -7,9 +7,9 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "032d934e336085dd25249e5d2c86d2714634d32927ba1a4d4461db9007b9bb56",
++    "lookup07.metal": "26dea3a88b7f1986d0a85b305ca4512d4ad9d0d671e47075e109f4536273369d",
+     "tiered07.metal": "5e1d7a54028668b87b9f2ccb2191d26ffb95109d10a0538191e9dffa3533d3a2",
+     "order07.metal": "8a4aca42c0af57834cdc24a434f4d01ded130e900d2f5f1b038584a439051a1d",
+-    "shared07.metal": "1985595d4c3e55b92fba0dc941d5a476af6e1a841c60bc89dfc9773819000f22",
+-    "period07.metal": "9e395e9b521e86b6ddc8126d7822969043749d0ef4bb7702f71de04d742efd11",
++    "shared07.metal": "351137cf02c1b3f6d71bd6be7feca7fcf0c9e8a4971b67d482b7124b40adffe3",
++    "period07.metal": "217c4f80fedd46db4e88b9d3732ec6bdaea3b58677ff9634ecfbc849dc5fc510",
+     "rows07.metal": "556308acf46d56fe31bc63baf31a6721a3af2572bc44e05a6d6f22a7e611ff3b",
+     "coalesce07.metal": "2d3d25d37fad9b86751df6142876330685fabf82b0bab70ce56d16f2d38a2c03",
+@@ -99,10 +99,14 @@
+     if dusk_range:
+         reader = _one(reader, "false /* S4_DUSK_UPPER */", "true")
+-    begin = "        metal::uint2 coarse;" if lean_page else "        // S4_PERIOD_BEGIN"
++    # Keep binding, projection, checked light mode and SUPER above both
++    # arms. Only the coarse record and optional fine-first route differ.
++    begin = "        // S4_PERIOD_BEGIN"
+     end = "        // S4_PERIOD_END"
+     if reader.count(begin) != 1 or reader.count(end) != 1 or reader.index(begin) >= reader.index(end):
+         raise ValueError("S4 period reader boundaries changed")
+     reference = reader[reader.index(begin):reader.index(end)]
+-    selected = """        const int coarseResult = s4_period_coarse07(dir, head, day,
++    selected = """        const int entry = s4_period_entry07(dir + 32u + 4u * q.ci, q);
++        if (entry != 4) return entry;
++        const int coarseResult = s4_period_coarse07(dir, head, day,
+                                                       version == 0x07219002u, wantFloor, q, page);
+         if (coarseResult != 4) return coarseResult;
+@@ -111,15 +115,9 @@
+     if lean_page:
+         period += "\n" + lean
+-        selected = """        const int first = s4_first07(dir, o, ray, frame, day, head, q);
+-        if (first != 4) return first;
+-""" + selected + """        if (q.complete && page != 0u &&
++        selected += """        if (q.complete && page != 0u &&
+             q.nearBase == 0u && head.columns.x != 0u) {
+             return s4_lean_page07(dir, pool, head.columns.x, page, q, day);
+         }
+ """
+-    else:
+-        selected = """        const int entry = s4_period_entry07(dir + 32u + 4u * q.ci, q);
+-        if (entry != 4) return entry;
+-""" + selected
+     if not (day_empty and dusk_range):
+         condition = "day" if day_empty else "!day"
+@@ -176,5 +174,5 @@
+         if any((name, kind) not in signatures for kind in ("uint", "S07NearCtx", "S07NearMin")):
+             raise ValueError(f"S4 incomplete overload set: {name}")
+-    required = ("s4_binding07", "s4_project07", "s4_prepare07", "s4_page07", "s4_empty_record07",
++    required = ("s4_binding07", "s4_decode07", "s4_project07", "s4_prepare07", "s4_page07", "s4_empty_record07",
+                 "s4_aux_open07", "s4_claim_pair07", "s4_confirm07",
+                 "s4_upper07", "s4_row_empty07", "s4_slot07", "s4_slot_address07",
+@@ -186,4 +184,8 @@
+             ("s4_period_coarse07" in first) != periods):
+         raise ValueError("S4 selected reader or public ABI missing")
++    # One definition and one call per link, also on asymmetric lean builds.
++    for name in ("s4_binding07", "s4_decode07", "s4_project07", "s4_prepare07"):
++        if len(re.findall(rf"\b{name}\s*\(", code)) != 2:
++            raise ValueError(f"S4 expected a single checked query path through {name}")
+     records = re.findall(r"^struct\s+(\w+)\s*\{", code, re.M)
+     if len(records) != len(set(records)):
+@@ -269,4 +271,11 @@
+     if lean_page is True and not (mono_period and (day_empty or dusk_range)):
+         raise ValueError("S4 lean_page requires mono_period and a shared period")
++    # M2 calls this hook before the first owner writes. Its file list
++    # alone cannot distinguish mixed revisions of the seven fragments.
++    try:
++        for name in _DIGESTS:
++            _read(name)
++    except OSError as exc:
++        raise ValueError("S4 incomplete source snapshot") from exc
+ 
+ 
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R21 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R22 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -61,7 +61,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "83b9be936bff00894743e94576d8d93765aec983d8cc2799009ed054254aecd0":
++    if sha256(data).hexdigest() != "5174351310f0722077f78762202235a56c44c371c09a6b72c7449565e62d63ec":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r21_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r22_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

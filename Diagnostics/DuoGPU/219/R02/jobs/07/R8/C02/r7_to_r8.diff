@@ -1,0 +1,621 @@
+--- R7/C02/api.md	2026-12-20 04:51:44
++++ R8/C02/api.md	2026-12-20 05:07:13
+@@ -1,55 +1,74 @@
+-# 07 C02 · R7 api.md（05:02 前发布，按 reviews/R6/07/development.md）
++# 07 C02 · R8 api.md（05:17 前发签名，按 reviews/R7/07/development.md）
+ 
+-作者 C02。父本 `reviews/R6/07/input/C02`，与 jobs/07/R6/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读。
+-本轮目标：把 R6 的 issue/bind 入口贯通到 M2。已读同轮 M2/S4/S5 R7 api：M2 §3 已按 `blocks_dirs(TimeOfDay::Day.sun(), TimeOfDay::Dusk.sun())` 构造并传 `Some(&dirs)`，与本文一致。
++作者 C02。父本 `reviews/R7/07/input/C02`，与 jobs/07/R7/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读。
++R7 的公开名字与签名全部保留（M2 R7 现有调用照常可编）；本版只新增类型门禁和"冻结票 + 帧内轻查"入口。
+ 
+-## 1. blocks 缺失不再视为同代（issue/bind/preflight）
++## 1. 类型门禁（admit07.rs，私有字段，只能经指定构造器得到）
+ 
+-- `Preflight.blocks == None` → `preflight`/`issue` 返回 `Err(Reject::BlocksUnknown)`，不发票。
+-- `BindFacts.blocks == None` → `bind` 在场景层之后返回 `(Original, BlocksUnknown)`。若场景层已经不同代，仍先返回 HoldPrevious。
+-- 签名不变（字段仍是 `Option<&BlocksDirs>`），只改判定。M2 构造失败时整对不建（M2 §3 已如此）。
++```rust
++/// 实际上传的 g.sun（xyz + w），只能由本帧真实 uniform 构造。issue/bind 的光向只认它。
++pub struct UniformSun { /* bits: [u32; 4]，私有 */ }
++impl UniformSun { pub fn from_uniform(g_sun: [f32; 4]) -> UniformSun; pub fn dir(&self) -> [f32; 3]; pub fn w(&self) -> f32; pub fn bits(&self) -> [u32; 4]; }
+ 
+-## 2. 218 blocks 实况（直接读源证实，供 M2/S6 对齐）
++/// 唯一允许不取自当帧 uniform 的光向：218 sun_bounds 用来投影 blocks 的两个预设方向，分开成两个类型。
++pub struct BlocksDayDir  { /* [u32; 3] */ }   impl BlocksDayDir  { pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<Self>; }
++pub struct BlocksDuskDir { /* [u32; 3] */ }   impl BlocksDuskDir { pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<Self>; }
++pub fn blocks_dirs_typed(day: BlocksDayDir, dusk: BlocksDuskDir) -> BlocksDirs;   // 不能把 day/dusk 交换传入（类型不同）
++```
++shadow07 中 blocks 的两项方向无关例外也写成类型（之前是 bool 函数，保留）：
++```rust
++pub struct DirFreeComponent(usize);  impl DirFreeComponent { pub fn new(c: usize) -> Option<Self>; }   // c != 2
++pub struct GuardCell { x: i32, z: i32 }  impl GuardCell { pub fn new(x: i32, z: i32) -> Option<Self>; } // 距边 < 20 格
++```
++S6/S3 只有持有这两个类型的值时，才可以跳过对应 blocks 的失效。
+ 
+-| 项 | 218 事实（出处） | 07 语义 |
+-|---|---|---|
+-| 形状 | `Vec<[f32;4]>`：前 768×768 项为街区头，后接灯/盒记录与 128² 子格（`scene.rs:518 city.reflection_grid()`；A1 `blocks[first+…]`、`blocks[index+2].w`、`16384u+…`） | — |
+-| 受光向影响的部分 | **只有**街区头的 `.z`（component 2），由 `trace.rs:283 sun_bounds` 写入：`day | dusk<<12`，两个 12 位上限，分别沿 `TimeOfDay::Day.sun()` 和 `Dusk.sun()` 投影，step 0..=18，每步 64 m | 只对这两个预设方向成立（`blocks_dir_ok`） |
+-| 不受光向影响（**精确例外**） | 街区头 `.x/.y/.w` 与全部尾部记录（反射格、灯列表）在 `sun_bounds` 之前由 `reflection_grid()` 生成，`sun_bounds` 只写 `block[2]`；距边 20 格内的街区头 `.z` 恒为 `4095 | 4095<<12`（`guard`） | 换光不使它们失效：`blocks_component_direction_free(c)`、`blocks_cell_direction_free(x,z)` |
+-| 字段选择 | town_sun：`g.sun.w > 0.5` 读低 12 位（日），否则读高 12 位（昏）。218 预设光强 Day 1.0、Dusk 0.24，暮光/夜间为 0 | `blocks_field_day(w)` |
+-| 资源代 | 场景加载时由**城市加地形**三角流（`b.add(&city)`、`b.add(&terrain)`）一次构建；不随当前光照重建 | blocks 代 = 几何代。换光到另一个预设方向**不需要**重建；换到非预设方向时早退失效 → HoldPrevious |
+-| 无 RT | `builder` 为 None 时不调用 `sun_bounds`，`.z` 不是投影上限 | RT 关时 07 门禁本来就关，走 A |
++## 2. 核查前移：场景配置 + 光键变化 → 冻结；帧内只查冻结票和实际 uniform
+ 
+-据此修正 `shadow07::route_c05`：blocks 只要求 `blocks_geom == vv.geom` 加方向一致，**不再要求** `blocks_light == vv.light`。字段保留，但不参与比较。否则每次换光都会被误判 HoldPrevious。
+-
+ ```rust
+-pub const BLOCK_HEADERS: usize = 768 * 768;   pub const BLOCK_DIR_COMPONENT: usize = 2;
+-pub fn blocks_component_direction_free(component: usize) -> bool;  // component != 2
+-pub fn blocks_cell_direction_free(x: i32, z: i32) -> bool;          // 20 格边带，.z 恒为 4095|4095<<12
++pub struct Frozen07 { /* 私有：uniform bits[4]、period、day、publisher、accel、blocks、lights、snapshot、epoch */ }
++pub struct Stamps07 {                     // 帧内由 M2 从实际绑定记录，全是整数
++    pub publisher: u32, pub accel: u32, pub blocks: u32, pub lights: u32,
++    pub dir_snapshot: u32, pub dir_epoch: u32, pub ticket_snapshot: u32, pub ticket_epoch: u32,
++    pub binding_ok: bool,
++    pub pass: light07::PassBind,          // M2 冻结给全部 pass 的唯一绑定（主图/镜像/机体/探针同值）
++}
++pub fn freeze(t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32, blocks: &BlocksDirs,
++              stamps: &Stamps07, passes: &[(PassKind, PassBind)]) -> Result<Frozen07, (Route, Reject)>;
++pub fn frame_check(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Route;
++pub fn frame_check_why(...) -> Result<(), (Route, Reject)>;
+ ```
+-（在 shadow07.rs 中，纯函数。日昏方向**不在 C02 代码里写死**：一律由宿主从 `TimeOfDay::sun()` 传入；测试里的常量只用于测试。）
++- `freeze` 内部完整执行 R7 的 `bind_why`（场景、blocks 方向、与票一致、主镜 pass、表与票），通过后才生成 Frozen07。在**场景配置**（新票、重新激活）和**光键变化**（uniform 任一位变化）时调用一次。
++- `frame_check` 每帧调用，只做整数比较：
++  1. 场景层：`publisher/accel/blocks` 非零且相等、`lights == publisher`，否则 HoldPrevious。任一项与冻结值不同 → Original（场景已换，需重新冻结；不复用上代表）。
++  2. `UniformSun.bits() == 冻结 bits`（四个分量，含 w），否则 Original（光键变化，需重新冻结）。
++  3. optics 位门：`0x3f000000 < bits < 0x7f800000`，否则 Original。
++  4. DIR、票与冻结的 snapshot/epoch 相同，`binding_ok`，`pass` 等于该对，否则 Original。
++  5. 返回 Table。
++- 语义不变：连续换光、低太阳、多光源都已在冻结时检查，帧内 bits 一变就回原；树影、天光与 town_sun 之外的项不涉及。
+ 
+-## 3. 同一光照公式与低空多光源，经接口交给 M2
++## 3. 精度不足永不判亮（"不满足精度的输入不归类为亮"）
++- （05:10 定稿修订）`issue`/`preflight` 保持 R7 判定。`Ticketed` 新增 `view_checked: bool`（view 为 Some 且通过 `view_ok` 4e-6、s 与 sun 逐位相同时为 true）。`freeze` 在 `view_checked == false` 时返回 `(Original, ViewNotOrthonormal)`，因此没有 Frozen07，也就永远不会判亮。M2 只能构造或读取 `Ticketed`，不能伪造该字段为 true（字段公开，但约定只取 issue 的返回值）。
++- MSL 新增 `l07_gate_o(optics, sunW, ray, dist, o07)` = `l07_gate(...) && l07_in_domain(o07)`：原点超出 |o|<32768（z 精度预算之外）直接走原查询。查表之前就排除，不依赖 S4 的格边界检查。
++- `classify`、`classify_coarse` 不变：LIT 只在 z 与 hi 都是严格深度（或 EMPTY 对），且 lo 合法时成立；其他情况一律 AMBIG。
+ 
+-host 用 `admit07::m2_contract() -> M2Contract07`（常量表），M2 用 patch.py `m2_embed() -> dict`（Python），二者给出的是同一份内容：
+-- `header`：light07.metal 全文（已校验 sha256），在 town_sun 前插入一次。
+-- `gate`：`l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)`，即 RT、强度、光向/地平线、视程四项合一。
+-- `direct_a`：A 原 return 行。**默认主干不改它**（M2 §3 已同意）。
+-- `fast_ret_line`：`return l07_direct_fast(c07, _e60.d, dist_5);`。独立开关默认关；开启时排在 S5 之后、零权门之前（S5 R7 §12）。
+-- `lit_d = 1150.0`，`dark_d = 0.58`（L07_DARK_D），`near_only` 用 `nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)`。
++## 4. 给 M2 的明确调用式（Rust 宿主）
++```rust
++// 场景配置（Scene build，一次）：
++let dirs = admit07::blocks_dirs_typed(
++    admit07::BlocksDayDir::from_sun_bounds_input(TimeOfDay::Day.sun().to_array()).ok_or(..)?,
++    admit07::BlocksDuskDir::from_sun_bounds_input(TimeOfDay::Dusk.sun().to_array()).ok_or(..)?);
++// 光键变化 / 新票（发票前）：
++let t = admit07::issue(&admit07::Preflight { sun, sun_w: gain, period: time, stable_frames: admit07::MIN_STABLE,
++                                              view: Some((view.s, view.uf, view.vf)), blocks: Some(&dirs) })?;
++// S6 发票、P2 建表、激活后（拿到实际 ticket 与 binding 时）：
++let fz = admit07::freeze(&t, admit07::UniformSun::from_uniform(u.sun), u.optics[0], time, &dirs, &stamps, &passes)?;
++// 每帧（帧首一次，结果冻结给全部 pass）：
++match admit07::frame_check(&fz, admit07::UniformSun::from_uniform(u.sun), u.optics[0], &stamps) {
++    Route::Table => /* 置时段 flags */, Route::Original => /* flags = 0，若 uniform/场景变化则重新 issue/freeze */,
++    Route::HoldPrevious => /* 保留上一完整帧 */ }
++```
++MSL：`c07 = l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07) ? CERT : -1;`（`m2_embed()['gate']` 同步改为此式）。return 行默认不动。
+ 
+-**低空多光源约束**（`bind` 已检，M2 传值即可）：
+-- 07 只改 town_sun 返回的太阳可见性；车灯、火焰、爆炸、闪电、机载灯和城市信标都在 town_sun 之外独立累加，从不乘 town_sun，07 不读也不缓存它们。
+-- 运动光源：`BindFacts.lights` 必须等于 publisher，否则 HoldPrevious。
+-- 静态灯列表在同一 blocks 缓冲的尾部记录里，与 blocks 同为几何代；`frame.blocks == accel` 时一并满足。
+-- 低空（飞机贴近城市）：接收点 `p` 和 `dist` 用的仍是各 pass 原值；视程门、光向门不放宽。机体 `air_fs` 与主图、镜像同票（`passes` 含 Main）。
+-
+-## 4. 与 S4/S5 对齐
+-- S4 只给 -1/0/1/2，S5 只在 cert==0 时消费 NEAR 三字；C02 只负责 town_sun 唯一返回点与门禁，不读 NEAR，不重复投影。
+-- S5 的 `s5_branch` 在 M2 三库 on 变换之后、C02 fast_ret 和零权门之前执行；`l07_gate` 不改七参 `m2_lookup07`、五参 `sun219_checked` 与 city_query 行。
+-
+ ## 5. 新增签名汇总
+-- light07：`Reject::BlocksUnknown`（末尾追加）。
+-- shadow07：`BLOCK_HEADERS`、`BLOCK_DIR_COMPONENT`、`blocks_component_direction_free`、`blocks_cell_direction_free`；`route_c05` 去掉 blocks_light 比较。
+-- admit07：`M2Contract07`、`m2_contract()`。`preflight`/`bind` 中 blocks None 判为拒收。
+-- patch.py：`m2_embed()`。
++admit07：`UniformSun`、`BlocksDayDir`、`BlocksDuskDir`、`blocks_dirs_typed`、`Frozen07`、`Stamps07`、`freeze`、`frame_check(_why)`；`Ticketed.view_checked`（freeze 要求为 true）。
++shadow07：`DirFreeComponent`、`GuardCell`。light07.metal：`l07_gate_o`。patch.py：`GATE` 改为 `l07_gate_o(...)`。`Reject` 无新增。
+--- R7/C02/light07.rs	2026-12-20 04:51:52
++++ R8/C02/light07.rs	2026-12-20 05:06:17
+@@ -1,5 +1,6 @@
+-//! 07 C02 light semantics v7 (R02 R7). Pure, std only, no GPU. NOT compiled or run in R3-R7
++//! 07 C02 light semantics v8 (R02 R8). Pure, std only, no GPU. NOT compiled or run in R3-R8
+ //! (static rounds): every test below is written, none executed.
++//! v8 (additive only): `gate_o_ok` host mirror of `l07_gate_o` (origin precision domain).
+ //! v7 (additive only): Reject::BlocksUnknown.
+ //! Shared boundary set for S1 S2 S3 S4 S5 S6 P1. Mirror of light07.metal v6.
+ //! v6 (additive only): `direct_a` / `direct_fast` shared direct-term functions for M2,
+@@ -701,6 +702,11 @@
+         b > HALF_BITS && b < EXP_MASK
+     };
+     rt && sun_gate(sun_w) && sun_ok(sun) && view_ok_dist(dist)
++}
++/// v8 host mirror of `l07_gate_o`: plus the origin precision domain |o| < 32768.
++#[inline]
++pub fn gate_o_ok(optics_x: f32, sun_w: f32, sun: [f32; 3], dist: f32, o: [f32; 3]) -> bool {
++    gate_ok(optics_x, sun_w, sun, dist) && o.iter().all(|x| in_domain(*x))
+ }
+ 
+ /// CPU model of the original shadow city_query on a list of hit distances along the
+@@ -997,6 +1003,15 @@
+     }
+ 
+     #[test]
++    fn v8_gate_origin_domain() {
++        let sun = [0.0, 0.6, 0.8];
++        assert!(gate_o_ok(1.0, 1.0, sun, 100.0, [100.0, 20.0, -300.0]));
++        assert!(!gate_o_ok(1.0, 1.0, sun, 100.0, [32768.0, 20.0, 0.0]));
++        assert!(!gate_o_ok(1.0, 1.0, sun, 100.0, [f32::NAN, 0.0, 0.0]));
++        assert!(!gate_o_ok(0.5, 1.0, sun, 100.0, [0.0, 0.0, 0.0]));
++    }
++
++    #[test]
+     fn v6_shared_direct_and_gate() {
+         for dist in [0.0, 2250.0, 2700.0, 3250.0] {
+             for d in [0.58, 966.0, 1000.0, 1150.0] {
+--- R7/C02/light07.metal	2026-12-20 04:51:02
++++ R8/C02/light07.metal	2026-12-20 05:06:01
+@@ -1,4 +1,4 @@
+-// ---- 07 C02 light07 semantics v6 (mirror of light07.rs v6; keep in lock step) ----
++// ---- 07 C02 light07 semantics v8 (mirror of light07.rs v8; keep in lock step) ----
+ // NOT compiled in R3/R4 (static rounds). Certificates only choose the hit distance fed
+ // into the byte-identical original town_sun return expression.
+ // -1 outside, 0 ambiguous -> original city_query; 1 lit (d=1150); 2 dark (d=0.58);
+@@ -9,7 +9,7 @@
+ // fine-cell lo = -inf always falls back, coarse -inf only via state metadata
+ // (N07-R3-03); zero-pair poison (N07-R3-06); zero-weight gate helper (JM-R3-01).
+ #ifndef L07_SEMANTICS
+-#define L07_SEMANTICS 6
++#define L07_SEMANTICS 8
+ #define L07_LIT_MARGIN 0.49f
+ #define L07_DARK_NEAR 0.67f
+ #define L07_DARK_FAR 965.85f
+@@ -138,8 +138,14 @@
+ inline bool l07_gate(float optics, float sunW, metal::float3 ray, float dist) {
+     return l07_rt_gate_bits(optics) && l07_sun_w_on(sunW) && l07_sun_ok(ray) && l07_view_ok(dist);
+ }
++// v8: plus the origin precision domain |o| < 32768 on bits, so an origin outside the
++// z error budget never reaches a certificate (never classified lit or dark).
++// M2: c07 = l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07) ? CERT : -1;
++inline bool l07_gate_o(float optics, float sunW, metal::float3 ray, float dist, metal::float3 o) {
++    return l07_gate(optics, sunW, ray, dist) && l07_in_domain(o);
++}
+ #ifndef L07_CERT
+ #define L07_CERT(o, s) (-1)
+ #endif
+ #endif
+-// ---- end light07 v6 ----
++// ---- end light07 v8 ----
+--- R7/C02/shadow07.rs	2026-12-20 04:52:29
++++ R8/C02/shadow07.rs	2026-12-20 05:05:50
+@@ -74,6 +74,43 @@
+     x.min(z).min(n1 - x).min(n1 - z) < BLOCK_GUARD
+ }
+ 
++/// R8 type gate for exception 1: a blocks component proven direction-free. Only S6/S3
++/// code holding one of these may skip invalidating that component on a light change.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DirFreeComponent(usize);
++impl DirFreeComponent {
++    pub fn new(component: usize) -> Option<DirFreeComponent> {
++        if blocks_component_direction_free(component) {
++            Some(DirFreeComponent(component))
++        } else {
++            None
++        }
++    }
++    pub fn get(self) -> usize {
++        self.0
++    }
++}
++
++/// R8 type gate for exception 2: a header cell in the edge guard band whose .z is
++/// 4095 | 4095 << 12 for every direction.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct GuardCell {
++    x: i32,
++    z: i32,
++}
++impl GuardCell {
++    pub fn new(x: i32, z: i32) -> Option<GuardCell> {
++        if blocks_cell_direction_free(x, z) {
++            Some(GuardCell { x, z })
++        } else {
++            None
++        }
++    }
++    pub fn xz(self) -> (i32, i32) {
++        (self.x, self.z)
++    }
++}
++
+ /// C05 `Part` indices in `mirror().2`.
+ pub const P_GEOMETRY: usize = 0;
+ pub const P_RT: usize = 1;
+--- R7/C02/admit07.rs	2026-12-20 04:53:52
++++ R8/C02/admit07.rs	2026-12-20 05:05:33
+@@ -139,12 +139,15 @@
+ pub struct Ticketed {
+     pub admit: Admit,
+     pub period: u32,
++    /// R8: the builder view passed `view_ok` (4e-6) and equals the sun bit for bit.
++    pub view_checked: bool,
+ }
+ 
+-/// Pre-ticket checkpoint: `preflight` plus the period it was admitted for.
++/// Pre-ticket checkpoint: `preflight` plus the period it was admitted for. R8 records
++/// whether the builder view was proven orthonormal; `freeze` refuses without it.
+ pub fn issue(p: &Preflight) -> Result<Ticketed, Reject> {
+     let admit = preflight(p)?;
+-    Ok(Ticketed { admit, period: p.period })
++    Ok(Ticketed { admit, period: p.period, view_checked: p.view.is_some() })
+ }
+ 
+ /// Facts recorded by M2 at the actual binding of one frame (never read back from GPU,
+@@ -250,7 +253,8 @@
+ }
+ 
+ pub const M2_CONTRACT: M2Contract07 = M2Contract07 {
+-    gate: "l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)",
++    // R8: origin domain added so out-of-precision origins never reach a certificate
++    gate: "l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07)",
+     direct_a_line: "    return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));\n",
+     fast_ret_line: "    return l07_direct_fast(c07, _e60.d, dist_5);\n",
+     fast_ret_default: false,
+@@ -264,8 +268,197 @@
+ 
+ pub fn m2_contract() -> M2Contract07 {
+     M2_CONTRACT
++}
++
++// ---------------------------------------------------------------------------
++// R8: type gates for every light direction, frozen ticket, cheap per-frame check
++
++/// The g.sun actually uploaded this frame (xyz + w). The only direction source for
++/// freeze/frame_check: it can only be built from the real uniform value.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct UniformSun {
++    bits: [u32; 4],
++}
++impl UniformSun {
++    pub fn from_uniform(g_sun: [f32; 4]) -> UniformSun {
++        UniformSun { bits: g_sun.map(f32::to_bits) }
++    }
++    pub fn dir(&self) -> [f32; 3] {
++        [f32::from_bits(self.bits[0]), f32::from_bits(self.bits[1]), f32::from_bits(self.bits[2])]
++    }
++    pub fn w(&self) -> f32 {
++        f32::from_bits(self.bits[3])
++    }
++    pub fn bits(&self) -> [u32; 4] {
++        self.bits
++    }
++}
++
++/// Exception 1 of 2: the day direction 218 `sun_bounds` projected blocks with
++/// (TimeOfDay::Day.sun() as passed there). Not taken from the frame uniform.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BlocksDayDir {
++    bits: [u32; 3],
++}
++impl BlocksDayDir {
++    pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<BlocksDayDir> {
++        light07::guard_build(v).ok()?;
++        Some(BlocksDayDir { bits: v.map(f32::to_bits) })
++    }
++}
++/// Exception 2 of 2: the dusk direction 218 `sun_bounds` projected blocks with
++/// (TimeOfDay::Dusk.sun() as passed there). A distinct type: day/dusk cannot be swapped.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BlocksDuskDir {
++    bits: [u32; 3],
++}
++impl BlocksDuskDir {
++    pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<BlocksDuskDir> {
++        light07::guard_build(v).ok()?;
++        Some(BlocksDuskDir { bits: v.map(f32::to_bits) })
++    }
++}
++pub fn blocks_dirs_typed(day: BlocksDayDir, dusk: BlocksDuskDir) -> BlocksDirs {
++    BlocksDirs { day: day.bits, dusk: dusk.bits }
++}
++
++/// Integer stamps M2 records from the actual binding of one frame.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Stamps07 {
++    pub publisher: u32,
++    pub accel: u32,
++    pub blocks: u32,
++    pub lights: u32,
++    pub dir_snapshot: u32,
++    pub dir_epoch: u32,
++    pub ticket_snapshot: u32,
++    pub ticket_epoch: u32,
++    pub binding_ok: bool,
++    /// The one binding M2 freezes for every pass of the frame.
++    pub pass: PassBind,
+ }
+ 
++/// Lightweight ticket produced once per scene configuration / light-key change.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Frozen07 {
++    sun: [u32; 4],
++    period: u32,
++    day: bool,
++    publisher: u32,
++    accel: u32,
++    blocks: u32,
++    lights: u32,
++    snapshot: u32,
++    epoch: u32,
++}
++impl Frozen07 {
++    pub fn day(&self) -> bool {
++        self.day
++    }
++    pub fn period(&self) -> u32 {
++        self.period
++    }
++    pub fn binding(&self) -> PassBind {
++        PassBind { snapshot: self.snapshot, epoch: self.epoch }
++    }
++}
++
++/// Full check (R7 `bind_why`) at scene configuration or light-key change; the result is
++/// valid only while every frozen bit stays equal (checked by `frame_check`).
++pub fn freeze(
++    t: &Ticketed,
++    sun: UniformSun,
++    optics_x: f32,
++    period: u32,
++    blocks: &BlocksDirs,
++    s: &Stamps07,
++    passes: &[(PassKind, PassBind)],
++) -> Result<Frozen07, (Route, Reject)> {
++    if !t.view_checked {
++        // builder precision unproven: never certify (nothing may be classified lit)
++        return Err((Route::Original, Reject::ViewNotOrthonormal));
++    }
++    let d = sun.dir();
++    let frame = light07::FrameGen {
++        sun: d,
++        sun_w: sun.w(),
++        optics_x,
++        publisher: s.publisher,
++        accel: s.accel,
++        blocks: s.blocks,
++        dir_snapshot: s.dir_snapshot,
++        dir_epoch: s.dir_epoch,
++        ticket_snapshot: s.ticket_snapshot,
++        ticket_epoch: s.ticket_epoch,
++        binding_ok: s.binding_ok,
++    };
++    let facts = BindFacts { frame, period, lights: s.lights, blocks: Some(blocks), passes };
++    bind_why(t, &facts)?;
++    if s.pass != (PassBind { snapshot: s.dir_snapshot, epoch: s.dir_epoch }) {
++        return Err((Route::Original, Reject::PassSplit));
++    }
++    Ok(Frozen07 {
++        sun: sun.bits(),
++        period,
++        day: t.admit.day,
++        publisher: s.publisher,
++        accel: s.accel,
++        blocks: s.blocks,
++        lights: s.lights,
++        snapshot: s.dir_snapshot,
++        epoch: s.dir_epoch,
++    })
++}
++
++/// Per-frame check: integer compares only (frozen ticket vs actual uniform and stamps).
++pub fn frame_check_why(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Result<(), (Route, Reject)> {
++    let orig = Route::Original;
++    // 1. scene layer: incoherent -> keep the previous complete frame; coherent but
++    //    different from the frozen scene -> original query (re-freeze; no old-table reuse)
++    if s.publisher == 0 || s.accel == 0 || s.publisher != s.accel {
++        return Err((Route::HoldPrevious, Reject::SceneStale));
++    }
++    if s.blocks == 0 || s.blocks != s.accel {
++        return Err((Route::HoldPrevious, Reject::BlocksStale));
++    }
++    if s.lights == 0 || s.lights != s.publisher {
++        return Err((Route::HoldPrevious, Reject::LightsStale));
++    }
++    if s.publisher != f.publisher || s.accel != f.accel || s.blocks != f.blocks || s.lights != f.lights {
++        return Err((orig, Reject::GenMismatch));
++    }
++    // 2. light key: every uploaded bit, w included (continuous relight -> original)
++    if sun.bits() != f.sun {
++        return Err((orig, Reject::KeyMismatch));
++    }
++    // 3. RT bit gate (positive finite > 0.5)
++    let ob = optics_x.to_bits();
++    if !(ob > light07::HALF_BITS && ob < light07::EXP_MASK) {
++        return Err((orig, Reject::RtOff));
++    }
++    // 4. table and ticket exactly the frozen pair, one binding for every pass
++    let pair = f.binding();
++    if s.dir_snapshot != pair.snapshot
++        || s.dir_epoch != pair.epoch
++        || s.ticket_snapshot != pair.snapshot
++        || s.ticket_epoch != pair.epoch
++        || s.pass != pair
++    {
++        return Err((orig, Reject::GenMismatch));
++    }
++    if !s.binding_ok {
++        return Err((orig, Reject::BindingUnchecked));
++    }
++    Ok(())
++}
++
++pub fn frame_check(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Route {
++    match frame_check_why(f, sun, optics_x, s) {
++        Ok(()) => Route::Table,
++        Err((r, _)) => r,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R7.
+@@ -328,7 +521,7 @@
+         assert_eq!(c.lit_d, light07::LIMIT);
+         assert_eq!(c.dark_d, light07::DARK_D);
+         assert_eq!(c.blocks_component, shadow07::BLOCK_DIR_COMPONENT);
+-        assert!(c.gate.starts_with("l07_gate(") && c.fast_ret_line.contains("l07_direct_fast("));
++        assert!(c.gate.starts_with("l07_gate_o(") && c.gate.ends_with("o07)") && c.fast_ret_line.contains("l07_direct_fast("));
+         assert!(!c.fast_ret_default && c.lights_must_equal_publisher && c.main_pass_required);
+     }
+ 
+@@ -393,4 +586,60 @@
+         assert_eq!(bind(&t, &BindFacts { frame: light07::FrameGen { binding_ok: false, ..gen(DUSK, 0.24) }, ..ok }), Route::Original);
+         assert_eq!(bind(&t, &BindFacts { frame: light07::FrameGen { optics_x: 0.5, ..gen(DUSK, 0.24) }, ..ok }), Route::Original);
+     }
++
++    #[test]
++    fn r8_type_gates_freeze_frame_check() {
++        // zenith sun: exact orthonormal view, so the precision gate can be satisfied by hand
++        let up = [0.0f32, 1.0, 0.0];
++        let day = BlocksDayDir::from_sun_bounds_input(up).unwrap();
++        let dusk = BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap();
++        assert!(BlocksDayDir::from_sun_bounds_input([0.0, -1.0, 0.0]).is_none());
++        let d = blocks_dirs_typed(day, dusk);
++        assert_eq!(d.day, up.map(f32::to_bits));
++        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
++        let pre = Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&d) };
++        let t = issue(&pre).unwrap();
++        assert!(t.view_checked && t.admit.day);
++        let pb = PassBind { snapshot: 5, epoch: 9 };
++        let s = Stamps07 {
++            publisher: 5,
++            accel: 5,
++            blocks: 5,
++            lights: 5,
++            dir_snapshot: 5,
++            dir_epoch: 9,
++            ticket_snapshot: 5,
++            ticket_epoch: 9,
++            binding_ok: true,
++            pass: pb,
++        };
++        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb)];
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        let fz = freeze(&t, u, 1.0, 0, &d, &s, &passes).unwrap();
++        assert!(fz.day() && fz.period() == 0 && fz.binding() == pb);
++        assert_eq!(frame_check(&fz, u, 1.0, &s), Route::Table);
++        // precision unproven (no view at issue): freeze refuses, nothing can be lit
++        let t2 = issue(&Preflight { view: None, ..pre }).unwrap();
++        assert_eq!(freeze(&t2, u, 1.0, 0, &d, &s, &passes), Err((Route::Original, Reject::ViewNotOrthonormal)));
++        // per-frame: uniform bit change (direction or w) -> original, re-freeze needed
++        let w2 = UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9]);
++        assert_eq!(frame_check_why(&fz, w2, 1.0, &s), Err((Route::Original, Reject::KeyMismatch)));
++        let turn = UniformSun::from_uniform([f32::from_bits(1), 1.0, 0.0, 1.0]);
++        assert_eq!(frame_check(&fz, turn, 1.0, &s), Route::Original);
++        // RT bits
++        assert_eq!(frame_check(&fz, u, 0.5, &s), Route::Original);
++        assert_eq!(frame_check(&fz, u, f32::NAN, &s), Route::Original);
++        // scene incoherent -> hold; coherent but new -> original (no old-table reuse)
++        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { blocks: 4, ..s }), Route::HoldPrevious);
++        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { lights: 4, ..s }), Route::HoldPrevious);
++        let next = Stamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6, ..s };
++        assert_eq!(frame_check_why(&fz, u, 1.0, &next), Err((Route::Original, Reject::GenMismatch)));
++        // ticket / pass / binding
++        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { dir_epoch: 10, ..s }), Route::Original);
++        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { pass: PassBind { snapshot: 5, epoch: 8 }, ..s }), Route::Original);
++        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { binding_ok: false, ..s }), Route::Original);
++        // exceptions as types
++        assert!(shadow07::DirFreeComponent::new(0).is_some() && shadow07::DirFreeComponent::new(2).is_none());
++        assert!(shadow07::GuardCell::new(3, 400).is_some() && shadow07::GuardCell::new(384, 384).is_none());
++    }
+ }
+--- R7/C02/patch.py	2026-12-20 04:54:24
++++ R8/C02/patch.py	2026-12-20 05:06:42
+@@ -1,15 +1,15 @@
+-"""07 C02 light semantics v7 + shadow07 + admit07 (R02 R7). No top-level side effects.
+-Standalone and relocatable: works unchanged from jobs/07/R7/C02, a frozen review
++"""07 C02 light semantics v8 + shadow07 + admit07 (R02 R8). No top-level side effects.
++Standalone and relocatable: works unchanged from jobs/07/R8/C02, a frozen review
+ input/C02, or a published copy, because it reads ONLY its own directory's payload files
+ and verifies each by sha256 first (never a previous round, never a sibling directory).
+-NOT executed in R3-R7 (static rounds). M2 does not need this transform: it embeds the
+-shared functions of light07.metal (l07_gate, l07_direct_fast, l07_direct_a) in its own
++NOT executed in R3-R8 (static rounds). M2 does not need this transform: it embeds the
++shared functions of light07.metal (l07_gate_o, l07_direct_fast, l07_direct_a) in its own
+ single rewrite, taking every string from m2_embed() (same content as Rust
+ admit07::M2_CONTRACT); this transform remains C02's standalone reference assembly.
+ 
+ transform(src, mode='on', near=True, fast_ret=False) -> str
+   off   : returns src unchanged (identity, same object).
+-  split : inserts light07.metal v6 before town_sun and restructures the single native
++  split : inserts light07.metal v8 before town_sun and restructures the single native
+           shadow city_query site with cert fixed to -1 (pure interface; always original).
+   on    : same, cert = L07_CERT(o07, _e57.xyz). Default macro (-1) keeps it image-identical
+           until M2 defines L07_CERT (S4 sun219_checked on slots 8/9/10, binding.md).
+@@ -18,8 +18,8 @@
+   fast_ret : True replaces only the town_sun return line by the shared low-cost
+           l07_direct_fast(c07, _e60.d, dist_5) (day and dusk share it). Default False keeps
+           the original return line byte-identical. Independent switch.
+-The certificate gate is the single combined l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)
+-(RT, intensity, direction/horizon, view distance; same verdicts as R5's four terms).
++The certificate gate is the single combined l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07)
++(RT, intensity, direction/horizon, view distance, origin precision domain |o| < 32768).
+ Applies to hardware/daylight/clear_dusk/nocturnal/night; apple/post returned unchanged.
+ No binding change. Anchor drift, payload mismatch or double application raises.
+ 
+@@ -35,13 +35,13 @@
+ 
+ # sha256 of the payload files that must sit next to this script (N07-R3-01).
+ PAYLOAD = {
+-    'light07.rs': 'a15acf6ce03642fa69f5bd96cc2ca0111303d3fe20da5ca8711429fafce5755c',
+-    'light07.metal': '221153a54a68ae598ba25ecacf3308bece13d33e5d8858de40790200d3c600a9',
+-    'shadow07.rs': 'ee151bb9f2d48acb1ef155da39cd6d6a684ba4cd367839d3e0794c2d0b017d74',
+-    'admit07.rs': '59408aab89fb0f2a673b386ade7261913a8fa9086221694272b7a6ac3bed2204',
++    'light07.rs': 'c400159827054644431c6938e9308b89f83041c43ebe46e31674d64ad45e1866',
++    'light07.metal': '38288d45407cdc126a80c8f24c2d0fe4f4998ca03c10df51baf75a959a8aad5b',
++    'shadow07.rs': '92154e7a420d2a7da2cd8c57c8c343a0c8eaf753e0e49b0580cf58405fd47cda',
++    'admit07.rs': 'beb0ad5e8181c818356052051b3981cc2dd6d1c9e390b738d769fc1361de9f8b',
+ }
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+-GATE = 'l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)'
++GATE = 'l07_gate_o(g.optics.x, _e57.w, _e57.xyz, dist_5, o07)'
+ NEAR_ONLY_CALL = 'nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)'
+ 
+ SITE = ('    CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, '
+@@ -80,10 +80,10 @@
+                '        metal::float2 h07 = nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene);\n'
+                '        _e60 = CityHit {h07.x, ' + MISS + ';\n') if near else ''
+     return ('    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n'
+-            '    // C02 v6: one combined bit gate. RT positive finite > 0.5; sun.w positive normal\n'
++            '    // C02 v8: one combined bit gate. RT positive finite > 0.5; sun.w positive normal\n'
+             '    // (no_direct_sun above, subnormal w excluded); sun.xz ±0/normal, sun.y positive normal;\n'
+-            '    // view distance +0..3250 finite (dist > 3250 already returned above).\n'
+-            '    int c07 = l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5) ? (' + cert + ') : -1;\n'
++            '    // view distance +0..3250 finite (dist > 3250 already returned above); |o07| < 32768.\n'
++            '    int c07 = ' + GATE + ' ? (' + cert + ') : -1;\n'
+             '    CityHit _e60;\n'
+             '    if (c07 == 1) {\n'
+             '        _e60 = CityHit {1150.0, ' + MISS + ';\n'
+--- R7/C02/selftest.py	2026-12-20 04:54:35
++++ R8/C02/selftest.py	2026-12-20 05:07:00
+@@ -1,4 +1,4 @@
+-"""C02 v7 minimal offline repro. Written only; NOT run in R3-R7 (static rounds).
++"""C02 v8 minimal offline repro. Written only; NOT run in R3-R8 (static rounds).
+ PYTHONDONTWRITEBYTECODE=1 python3 -I -B selftest.py <A1 dir> <out dir>"""
+ import sys
+ import importlib.util
+@@ -26,8 +26,8 @@
+             assert (t != s) == native, n
+             if native:
+                 assert t.count(m.RET) == 1 and t.count('c07 == 3') == 1
+-                assert 'l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)' in t
+-                assert 'L07_SEMANTICS 6' in t and 'l07_direct_fast' in t and 'l07_direct_a' in t
++                assert 'int c07 = ' + m.GATE in t and m.GATE.startswith('l07_gate_o(')
++                assert 'L07_SEMANTICS 8' in t and 'l07_direct_fast' in t and 'l07_direct_a' in t
+                 f = m.transform(s, mode, fast_ret=True)
+                 assert f.count(m.RET) == 0 and f.count(m.FAST_RET) == 1  # independent switch
+                 assert ('L07_CERT(o07' in t) == (mode == 'on')

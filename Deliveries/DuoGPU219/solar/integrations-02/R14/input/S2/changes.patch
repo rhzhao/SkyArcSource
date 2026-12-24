@@ -1,0 +1,451 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R13 S2. Single opaque city-AS face over an expanded closed cell.
++//! R14 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -556,8 +556,8 @@
+     }
+ }
+ 
+-// A short dirty run uses stack storage. The sparse scan may retain
+-// initialised storage, but the next gather starts with no readable pages.
++// Ordinary scans use explicit pages. Tight scans instead borrow the
++// not-yet-written first row of each output page until its resolution.
+ const INLINE_PAGES: usize = 4;
+ const PAGE_STRIDE: usize = std::mem::size_of::<DuskPage>();
+ const MAX_PAGES: usize = DUSK_PAGE_BUDGET / PAGE_STRIDE;
+@@ -569,60 +569,133 @@
+         return 0;
+     }
+     max_pages.min(MAX_PAGES).next_power_of_two().min(MAX_PAGES) * PAGE_STRIDE
++}
++
++/// Heap payload for a fresh worker. An existing worker also retains its
++/// prior capacity. Count max(scratch.bytes(), this estimate), not their sum.
++pub fn dusk_peak_bytes_checked(max_pages: usize) -> Result<usize, Fault> {
++    if max_pages > MAX_PAGES {
++        return Err(Fault::Budget);
++    }
++    if max_pages <= INLINE_PAGES || (TIGHT_DUSK && max_pages <= MAX_WORDS * 64) {
++        return Ok(0);
++    }
++    max_pages.checked_next_power_of_two().ok_or(Fault::Size)?
++        .min(MAX_PAGES).checked_mul(PAGE_STRIDE).ok_or(Fault::Size)
+ }
+ 
++/// PeakSpec::dusk_bytes_per_thread for a non-fused dusk page worker.
++/// Includes the scratch object and a bound on the named tight scan data.
++/// Excludes P2's separate planes/gather, the shared CSR and ordinary stack.
++pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault> {
++    if strip_rows == 0 || strip_rows % PAGE_SIDE != 0
++        || grid.iter().any(|&n| n == 0 || n % PAGE_SIDE != 0 || n / PAGE_SIDE > COARSE_AXIS_MAX)
++    {
++        return Err(Fault::Grid);
++    }
++    let pages = ((grid[0] / PAGE_SIDE) as usize)
++        .checked_mul((grid[1].min(strip_rows) / PAGE_SIDE) as usize).ok_or(Fault::Size)?;
++    let heap = dusk_peak_bytes_checked(pages)?;
++    // Without reuse, S3 creates a call-local scratch in addition to the
++    // unused object owned by the worker. Only one vector is allocated.
++    let objects = std::mem::size_of::<DuskScratch>()
++        .checked_mul(if STRIP_REUSE { 1 } else { 2 }).ok_or(Fault::Size)?;
++    let scan = if TIGHT_DUSK {
++        let words = match pages.div_ceil(64) {
++            1 => 2,
++            2..=4 => 5,
++            5..=16 => 17,
++            17..=128 => 130,
++            _ => MAX_WORDS + MAX_WORDS / 64,
++        };
++        let mask = words.checked_mul(std::mem::size_of::<u64>()).ok_or(Fault::Size)?;
++        std::mem::size_of::<LocalScan<'static>>().checked_add(mask).ok_or(Fault::Size)?
++    } else {
++        0
++    };
++    let bytes = heap.checked_add(objects).and_then(|n| n.checked_add(scan)).ok_or(Fault::Size)?;
++    u64::try_from(bytes).map_err(|_| Fault::Size)
++}
++
+ #[derive(Default)]
+ pub struct DuskScratch {
+     pages: Vec<DuskPage>,
+     inline: Option<[DuskPage; INLINE_PAGES]>,
+ }
+ 
+-// A tight strip only needs storage up to its last hit. No uninitialised
+-// element is ever exposed. The presence mask, not Vec::len, grants reads.
++// The upper pass finishes before any output is resolved. A record lives
++// inside its own 8x8 page, so writing a preceding page or an empty gap
++// cannot destroy it. Only a fresh LocalScan bit authorises reading it.
+ enum PageStore<'a> {
+     Ready(&'a mut [DuskPage]),
+-    Prefix(&'a mut Vec<DuskPage>, usize),
++    Staged(&'a mut [f32], usize),
+ }
+ 
+-impl PageStore<'_> {
+-    fn len(&self) -> usize {
+-        match self {
+-            Self::Ready(p) => p.len(),
+-            Self::Prefix(_, n) => *n,
+-        }
++// Width is in coarse pages. The lo slice uses the local fine stride.
++fn stage_range(k: usize, width: usize) -> Result<std::ops::Range<usize>, Fault> {
++    if width == 0 {
++        return Err(Fault::Grid);
+     }
++    let column = (k % width).checked_mul(PAGE_SIDE as usize).ok_or(Fault::Size)?;
++    let start = (k / width).checked_mul(width)
++        .and_then(|v| v.checked_mul(PAGE_CELLS))
++        .and_then(|v| v.checked_add(column))
++        .ok_or(Fault::Size)?;
++    Ok(start..start.checked_add(8).ok_or(Fault::Size)?)
++}
+ 
+-    fn stored(&self) -> &[DuskPage] {
+-        match self {
+-            Self::Ready(p) => &p[..],
+-            Self::Prefix(p, n) => &p[..p.len().min(*n)],
++impl DuskPage {
++    // Keep the depths verbatim. Each id is two exact finite u16 values,
++    // including the NONE sentinel. No float NaN payload or pointer cast.
++    fn pack(self) -> [f32; 8] {
++        let a = self.first;
++        let b = self.second;
++        // A valid lo can never be this row tag. An unresolved record is
++        // invalid to S3 even if the eventual target is upper-only.
++        [a.hi, b.hi, self.rest, light07::Z_LIMIT + f32::from(self.possible),
++         f32::from(a.id as u16), f32::from((a.id >> 16) as u16),
++         f32::from(b.id as u16), f32::from((b.id >> 16) as u16)]
++    }
++
++    fn read_stage(lo: &[f32], width: usize, k: usize) -> Result<Self, Fault> {
++        let s = lo.get(stage_range(k, width)?).ok_or(Fault::Size)?;
++        let half = |v: f32| {
++            let h = v as u16;
++            (f32::from(h) == v).then_some(u32::from(h)).ok_or(Fault::Check)
++        };
++        let first = Lead { hi: s[0], id: half(s[4])? | (half(s[5])? << 16) };
++        let second = Lead { hi: s[1], id: half(s[6])? | (half(s[7])? << 16) };
++        let rest = s[2];
++        let possible = (s[3] - light07::Z_LIMIT) as u8;
++        let empty = light07::EMPTY[0];
++        if possible == 0 || light07::Z_LIMIT + f32::from(possible) != s[3]
++            || first.id == u32::MAX || first.id == second.id || !light07::zok(first.hi)
++            || (second.id == u32::MAX) != (second.hi == empty)
++            || (second.hi != empty && !light07::zok(second.hi))
++            || (rest != empty && !light07::zok(rest))
++            || first.hi < second.hi || second.hi < rest
++        {
++            return Err(Fault::Check);
+         }
++        Ok(Self { first, second, rest, possible })
+     }
++}
+ 
+-    // Only on the first nonempty hit of a masked page. A forward jump
+-    // fills the Vec gap for Rust validity, never as evidence of absence.
+-    fn seed(&mut self, k: usize, page: DuskPage) -> Result<(), Fault> {
++impl PageStore<'_> {
++    fn put(&mut self, k: usize, page: DuskPage) -> Result<(), Fault> {
+         match self {
+-            Self::Prefix(p, n) if k >= p.len() => {
+-                if k >= *n || k >= p.capacity() {
+-                    return Err(Fault::Size);
+-                }
+-                if k > p.len() {
+-                    p.resize(k, DuskPage::EMPTY);
+-                }
+-                p.push(page);
+-            }
+-            _ => *self.existing(k)? = page,
++            Self::Ready(p) => *p.get_mut(k).ok_or(Fault::Size)? = page,
++            Self::Staged(lo, width) => lo.get_mut(stage_range(k, *width)?)
++                .ok_or(Fault::Size)?.copy_from_slice(&page.pack()),
+         }
+         Ok(())
+     }
+ 
+-    fn existing(&mut self, k: usize) -> Result<&mut DuskPage, Fault> {
++    fn existing(&self, k: usize) -> Result<DuskPage, Fault> {
+         match self {
+-            Self::Ready(p) => p.get_mut(k),
+-            Self::Prefix(p, n) if k < *n => p.get_mut(k),
+-            _ => None,
+-        }.ok_or(Fault::Check)
++            Self::Ready(p) => p.get(k).copied().ok_or(Fault::Size),
++            Self::Staged(lo, width) => DuskPage::read_stage(lo, *width, k),
++        }
+     }
+ }
+ 
+@@ -636,17 +709,15 @@
+         self.inline = None;
+     }
+ 
+-    fn prepare(&mut self, n: usize, tight: bool) -> Result<PageStore<'_>, Fault> {
++    fn prepare(&mut self, n: usize) -> Result<&mut [DuskPage], Fault> {
+         if n == 0 || n > MAX_PAGES {
+             return Err(Fault::Budget);
+         }
+         // Unmasked scans read every page, including pages without hits.
+-        if !tight {
+-            self.reset();
+-        }
++        self.reset();
+         if n <= INLINE_PAGES {
+             let p = self.inline.get_or_insert_with(|| [DuskPage::EMPTY; INLINE_PAGES]);
+-            return Ok(PageStore::Ready(&mut p[..n]));
++            return Ok(&mut p[..n]);
+         }
+         if self.pages.capacity() < n {
+             // No live entries survive a call. Drop the old storage before
+@@ -659,11 +730,8 @@
+                 return Err(Fault::Budget);
+             }
+         }
+-        if tight {
+-            return Ok(PageStore::Prefix(&mut self.pages, n));
+-        }
+         self.pages.resize(n, DuskPage::EMPTY);
+-        Ok(PageStore::Ready(&mut self.pages[..n]))
++        Ok(&mut self.pages[..n])
+     }
+ }
+ 
+@@ -799,7 +867,7 @@
+ // One complete outer-span reduction precedes ANY lower work. Even a slab
+ // with no stable normal participates in both hi and the independent all_min.
+ fn collect_pages(
+-    view: &View, tris: &[V], rect: Rect, pad: [f64; 2], pages: &mut PageStore<'_>,
++    view: &View, tris: &[V], ids: Option<&[u32]>, rect: Rect, pad: [f64; 2], pages: &mut PageStore<'_>,
+     mut all_min: Option<&mut [f32]>, count: &mut u64, mut local: Option<&mut LocalScan<'_>>,
+ ) -> Result<(), Fault> {
+     let grid = rect.pages();
+@@ -810,7 +878,25 @@
+             written = m.len();
+         }
+     }
+-    for (id, tri) in tris.chunks_exact(3).enumerate() {
++    // The CSR path retains original AS ids for both the hot slots and
++    // subsequent plane reconstruction. Never use a list offset as an id.
++    let faces = tris.len() / 3;
++    let count_ids = ids.map_or(faces, |list| list.len());
++    if count_ids == 0 || count_ids > faces {
++        return Err(Fault::Size);
++    }
++    for ordinal in 0..count_ids {
++        let id = if let Some(list) = ids {
++            let id = list[ordinal];
++            if id as usize >= faces || (ordinal != 0 && list[ordinal - 1] >= id) {
++                return Err(Fault::Check);
++            }
++            id
++        } else {
++            ordinal as u32
++        };
++        let start = id as usize * 3;
++        let tri = &tris[start..start + 3];
+         let p = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])
+             .ok_or(Fault::NonFinite)?;
+         let Some(span) = dusk_span(&p, rect, pad) else { continue };
+@@ -844,37 +930,39 @@
+                         let (a, b) = support(page_rect(x, y), pad);
+                         let hi = roof_at(roof.get_or_insert_with(|| Upper::from_face(&p)), a, b)?;
+                         if hi != light07::EMPTY[0] {
+-                            let first = Lead { id: id as u32, hi };
+-                            pages.seed(k, DuskPage { first, possible, ..DuskPage::EMPTY })?;
++                            let first = Lead { id, hi };
++                            pages.put(k, DuskPage { first, possible, ..DuskPage::EMPTY })?;
+                             scan.mark(k);
+                             weight += 2;
+                         }
+                         continue;
+                     }
+                 }
+-                let page = pages.existing(k)?;
++                let mut page = pages.existing(k)?;
+                 // The vertex ceiling bounds even a grazing face. Retain
+                 // it in rest when skipping the tighter S1 plane test.
+                 if cap <= page.second.hi {
+                     page.possible |= possible;
+                     page.rest = page.rest.max(cap);
++                    pages.put(k, page)?;
+                     continue;
+                 }
+                 let (a, b) = support(page_rect(x, y), pad);
+                 let hi = roof_at(roof.get_or_insert_with(|| Upper::from_face(&p)), a, b)?;
+                 if hi != light07::EMPTY[0] {
+-                    let lead = Lead { id: id as u32, hi };
++                    let lead = Lead { id, hi };
+                     if local.is_some() && hi > page.second.hi {
+                         weight += if hi > page.first.hi { 2 } else { 1 };
+                     }
+                     page.possible |= possible;
+                     page.insert(lead);
++                    pages.put(k, page)?;
+                 }
+             }
+         }
+         if weight != 0 {
+             if let (Some(scan), Some(roof)) = (local.as_deref_mut(), roof) {
+-                scan.remember(id as u32, weight, p, roof);
++                scan.remember(id, weight, p, roof);
+             }
+         }
+     }
+@@ -1038,9 +1126,10 @@
+     // not allocate the largest stack class for every single-page edit.
+     #[inline(never)]
+     fn tight<const STORAGE: usize>(
+-        &mut self, view: &View, tris: &[V], pages: &mut PageStore<'_>, all_min: Option<&mut [f32]>,
++        &mut self, view: &View, tris: &[V], ids: Option<&[u32]>, all_min: Option<&mut [f32]>,
+     ) -> Result<(), Fault> {
+-        let words = pages.len().div_ceil(64);
++        let grid = self.rect.pages();
++        let words = grid.w().checked_mul(grid.h()).ok_or(Fault::Size)?.div_ceil(64);
+         let groups = words.div_ceil(64);
+         if words == 0 || words > MAX_WORDS || words + groups > STORAGE
+             || STORAGE > MAX_WORDS + MAX_WORDS / 64
+@@ -1057,9 +1146,12 @@
+             marked: 0,
+             hot: std::array::from_fn(|_| None),
+         };
+-        collect_pages(view, tris, self.rect, self.pad, pages, all_min,
+-                      &mut self.visits[0], Some(&mut scan))?;
+-        self.scan_active(view, tris, pages.stored(), &scan)
++        {
++            let mut pages = PageStore::Staged(&mut *self.lo, grid.w());
++            collect_pages(view, tris, ids, self.rect, self.pad, &mut pages, all_min,
++                          &mut self.visits[0], Some(&mut scan))?;
++        }
++        self.scan_active(view, tris, &scan)
+     }
+ 
+     // Only after the complete upper reduction. Visit set bits in linear
+@@ -1067,7 +1159,7 @@
+     // A word can span many rows. Recompute the row at each crossing, even
+     // within a word, and never read an unmarked page from the prior strip.
+     fn scan_active(
+-        &mut self, view: &View, tris: &[V], pages: &[DuskPage], scan: &LocalScan<'_>,
++        &mut self, view: &View, tris: &[V], scan: &LocalScan<'_>,
+     ) -> Result<(), Fault> {
+         let grid = self.rect.pages();
+         if scan.marked == 0 {
+@@ -1097,10 +1189,9 @@
+                 while bits != 0 {
+                     let index = word * 64 + bits.trailing_zeros() as usize;
+                     bits &= bits - 1;
+-                    let page = pages.get(index).ok_or(Fault::Check)?;
+-                    if page.first.id == u32::MAX || page.possible == 0 {
+-                        return Err(Fault::Check);
+-                    }
++                    // Own the record before the first final store to this
++                    // page, even when its very first fine row is empty.
++                    let page = DuskPage::read_stage(self.lo, width, index)?;
+                     if index >= row + width {
+                         // Finish a partial row, then clear the entire gap
+                         // in two contiguous plane writes. On the first hit
+@@ -1122,7 +1213,7 @@
+                     if cursor < x {
+                         self.empty_run(y, cursor, x);
+                     }
+-                    self.page(&mut slots, page_rect(x, y), page)?;
++                    self.page(&mut slots, page_rect(x, y), &page)?;
+                     cursor = x + 1;
+                     visited += 1;
+                 }
+@@ -1450,6 +1541,25 @@
+ /// gather for each authorised rect and holds the live ticket until commit.
+ pub fn raster_dusk_with_scratch(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++    all_min: Option<&mut [f32]>, scratch: &mut DuskScratch,
++) -> Result<[u64; 2], Fault> {
++    raster_source(view, tris, None, rect, hi, lo, all_min, scratch)
++}
++
++/// Low-memory P2 alternative. Borrow a complete, ordered, nonempty band
++/// of original triangle ids and the immutable AS stream directly. Only
++/// the owner can establish band completeness and the live ticket. Empty
++/// authorised bands must take P2::empty_planes, not this entry.
++pub fn raster_dusk_indexed(
++    view: &View, tris: &[V], ids: &[u32], rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
++    scratch: &mut DuskScratch,
++) -> Result<[u64; 2], Fault> {
++    raster_source(view, tris, Some(ids), rect, hi, lo, all_min, scratch)
++}
++
++fn raster_source(
++    view: &View, tris: &[V], ids: Option<&[u32]>, rect: Rect, hi: &mut [f32], lo: &mut [f32],
+     mut all_min: Option<&mut [f32]>, scratch: &mut DuskScratch,
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+@@ -1457,9 +1567,10 @@
+         // owner must check dusk_ready(view, active) at the ticket boundary.
+         let n = dusk_shape(view, rect, tris.len(), hi.len(), lo.len(),
+                            all_min.as_ref().map(|m| m.len()))?;
++        if ids.is_some() && !PAGE_DUSK {
++            return Err(Fault::Check);
++        }
+         let tight = TIGHT_DUSK && n <= MAX_WORDS * 64;
+-        let mut storage = scratch.prepare(n, tight)?;
+-        let pages = &mut storage;
+         let mut dst = Strip {
+             rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
+             pad: dusk_pad(view), pitch: [view.dx, view.dy],
+@@ -1467,16 +1578,17 @@
+         if tight {
+             let floor = all_min.as_deref_mut();
+             match n.div_ceil(64) {
+-                1 => dst.tight::<2>(view, tris, pages, floor)?,
+-                2..=4 => dst.tight::<5>(view, tris, pages, floor)?,
+-                5..=16 => dst.tight::<17>(view, tris, pages, floor)?,
+-                17..=128 => dst.tight::<130>(view, tris, pages, floor)?,
+-                _ => dst.tight::<{ MAX_WORDS + MAX_WORDS / 64 }>(view, tris, pages, floor)?,
++                1 => dst.tight::<2>(view, tris, ids, floor)?,
++                2..=4 => dst.tight::<5>(view, tris, ids, floor)?,
++                5..=16 => dst.tight::<17>(view, tris, ids, floor)?,
++                17..=128 => dst.tight::<130>(view, tris, ids, floor)?,
++                _ => dst.tight::<{ MAX_WORDS + MAX_WORDS / 64 }>(view, tris, ids, floor)?,
+             }
+         } else {
+-            collect_pages(view, tris, rect, dst.pad, pages, all_min.as_deref_mut(),
+-                          &mut dst.visits[0], None)?;
+-            dst.scan(view, tris, pages.stored())?;
++            let pages = scratch.prepare(n)?;
++            collect_pages(view, tris, ids, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
++                          all_min.as_deref_mut(), &mut dst.visits[0], None)?;
++            dst.scan(view, tris, pages)?;
+         }
+         Ok(dst.visits)
+     })();
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R13 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R14 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -18,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R13 S2.') or not body.startswith(b"//! R13 S2."):
+-        raise ValueError("S2 requires both R13 sources")
++    if not code.startswith(b'"""R14 S2.') or not body.startswith(b"//! R14 S2."):
++        raise ValueError("S2 requires both R14 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-ea2b129706a01dcb045076c737fd15eacf5cf9034f8e1474aab67dd681a6e7cc patch.py
+-7c5db0b35368c3699ec16db2dc0efbe3c9ed4329c3a14264fa6e691f08064768 lower.rs
++4212723f0127988d1df3ab33d8496835638d4298abf3262e897a6f82ebbc02de patch.py
++9e3ee0ed893ca4e0bc7c68f115c74d7708da21204832fff11306e3cf3463b71c lower.rs

@@ -1,0 +1,178 @@
+--- ../../R2/P1/layout219.metal	2026-12-20 02:49:06
++++ layout219.metal	2026-12-20 03:13:43
+@@ -1,13 +1,18 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v2, MSL side.
+-// Layout constants, the near-column reader for S5 and a step-by-step reference
+-// lookup that mirrors layout.rs `query`. NOT compiled, never run on a GPU.
+-// S4 owns the production kernel (`sun219_checked`). This file defines no
+-// bindings: DIR is buffer 8, POOL buffer 9, the M2 control block buffer 10.
++// SkyArc 219 · 07 · P1 · sun-space index layout v3, MSL side.
++// Layout constants, the near-column reader for S5, the two optional column
++// readers (aux, super) and a step-by-step reference lookup that mirrors
++// layout.rs `query`. NOT compiled, never run on a GPU. S4 owns the production
++// kernel (`sun219_checked`). This file defines no bindings: DIR is buffer 8,
++// POOL buffer 9, the M2 control block buffer 10.
+ //
+ // frame = (snapshot, epoch, DIR words really bound, POOL words really bound),
+-// supplied by the host from S6. No length is ever taken from the table.
+-// Every value is tested on its bit pattern before any floating point
+-// comparison, so the result does not depend on fast-math NaN or infinity rules.
++// supplied by the host from S6. No length is ever taken from the table, and
++// no length is taken modulo the page size: a pool of zero pages is legal.
++//
++// Fast-math rule of this file: a value reaches a floating point comparison
++// only after its bit pattern proved it finite and inside the depth domain
++// (|x| < 65536) or equal to the EMPTY marker. No comparison ever sees NaN or
++// an infinity, including ray.y, the aux column and the summary column.
+ 
+ static constant uint S219_MAGIC = 0x07219001u;
+ static constant uint S219_HEAD = 32u;
+@@ -25,16 +30,17 @@
+ static constant uint S219_H_NEAR_BASE = 26u;  // 0 = no all-caster minimum column
+ static constant uint S219_H_AUX_BASE = 27u;   // 0 = no J07-01 mask column
+ static constant uint S219_H_AUX_MODE = 29u;   // 1 day empty mask, 2 dusk cover mask
++static constant uint S219_H_SUPER_BASE = 30u; // 0 = no J07-R2-01 summary column
+ static constant uint S219_NEAR_XOR = 0xff800000u;
+ static constant uint S219_EMPTY = 0xc7c35000u;   // -100000.0f
+ static constant uint S219_INF = 0x7f800000u;
+ static constant uint S219_NEG_INF = 0xff800000u;
+ 
+-// Finite and |x| <= 65536.
+-inline bool s219_depth(uint bits) { return (bits & 0x7fffffffu) <= 0x47800000u; }
++// Finite and |x| < 65536, strictly.
++inline bool s219_depth(uint bits) { return (bits & 0x7fffffffu) < 0x47800000u; }
+ inline bool s219_finite(uint bits) { return (bits & 0x7fffffffu) < 0x7f800000u; }
+ 
+-// C02 classify on a pair that is already known to be EMPTY or a depth each.
++// C02 classify on a pair whose members are each EMPTY or a depth.
+ // 0 ambiguous, 1 lit, 2 dark. `cover` false ignores the lower bound.
+ inline int s219_classify(uint hiBits, uint loBits, float z, bool cover) {
+     if (!(hiBits == S219_EMPTY || s219_depth(hiBits))) return 0;
+@@ -50,27 +56,49 @@
+ 
+ // Complete all-caster minimum of coarse cell `ci`, for S5 only. Call it after
+ // the lookup returned 0 for the same ray and gave this `ci`. false: no proof.
+-// The stored zero word decodes to -inf and is refused.
++// Valid for a whole built entry, with or without a page. Never for a partial
++// page. The stored zero word decodes to -inf and is refused.
+ inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin) {
+     const uint base = dir[S219_H_NEAR_BASE];
+     const uint cw = dir[S219_H_CW], ch = dir[S219_H_CH];
+     if (base == 0u || cw == 0u || ch == 0u || cw > S219_AXIS_MAX || ch > S219_AXIS_MAX) return false;
+     const uint cells = cw * ch;
+     if (ci >= cells || base < dir[S219_H_DIR_WORDS] || base > frame.z || cells > frame.z - base) return false;
+-    const metal::uint4 e = metal::uint4(dir[S219_HEAD + 4u * ci], dir[S219_HEAD + 4u * ci + 1u],
+-                                        dir[S219_HEAD + 4u * ci + 2u], dir[S219_HEAD + 4u * ci + 3u]);
+-    if ((e.w & 3u) < 2u) return false;
++    device const uint* e = dir + S219_HEAD + 4u * ci;
++    if ((e[3] & 3u) < 2u || !s219_depth(e[0])) return false;   // unknown, empty, partial (+inf) or malformed
+     const uint word = dir[base + ci];
+     const uint bits = word ^ S219_NEAR_XOR;
+     if (word == 0u || !s219_depth(bits)) return false;
+-    const bool partial = (e.w & 3u) == 2u && e.x == S219_INF && e.y == S219_NEG_INF;
+-    if (!partial && (!s219_depth(e.x) || as_type<float>(bits) > as_type<float>(e.x))) return false;
++    if (as_type<float>(bits) > as_type<float>(e[0])) return false;
+     allMin = as_type<float>(bits);
+     return true;
+ }
+ 
+-// J07-01 trial column. 1 or 2: the same answer the fine cell would give.
++// J07-R2-01 summary column, one entry per 4x4 coarse cells. (cx, cy) is the
++// coarse cell of this very pixel. 1 / 2 / 0: exactly what its coarse entry
++// would answer. -2: no claim, read the coarse entry. Only a cover cell (map
++// value 3) can ever return 2.
++inline int super219(device const uint* dir, metal::uint4 frame, uint cx, uint cy, float z) {
++    const uint base = dir[S219_H_SUPER_BASE];
++    const uint mw = (dir[S219_H_CW] + 3u) >> 2u, mh = (dir[S219_H_CH] + 3u) >> 2u;
++    if (base == 0u || base < dir[S219_H_DIR_WORDS] || base > frame.z || 4u * mw * mh > frame.z - base) return -2;
++    device const uint* t = dir + base + 4u * ((cy >> 2u) * mw + (cx >> 2u));
++    if (t[2] == 0u) return -2;
++    const uint st = (t[2] >> (2u * (((cy & 3u) << 2u) | (cx & 3u)))) & 3u;
++    if (st == 0u) return 0;
++    if (st == 1u) return 1;
++    if (s219_depth(t[0]) && as_type<float>(t[0]) < z + 0.49f) return 1;
++    if (st == 3u && (dir[S219_H_FLAGS] & 1u) != 0u && s219_depth(t[1]) && s219_depth(t[3])) {
++        const float s1 = as_type<float>(t[1]), s3 = as_type<float>(t[3]);
++        if (s1 <= s3 && s1 > z + 0.67f && s3 < z + 965.85f) return 2;
++    }
++    return -2;
++}
++
++// J07-01 mask column. 1 or 2: the same answer the fine cell would give.
+ // 0: the fine cell cannot certify, skip the page. -2: no claim, read the page.
++// An entry exists only beside an allocated, fully valid page, so a0 and a1
++// are always a depth (a1 may be EMPTY in day mode). Anything else: no claim.
+ inline int aux219(device const uint* dir, metal::uint4 frame, uint ci, uint k, float z) {
+     const uint base = dir[S219_H_AUX_BASE], mode = dir[S219_H_AUX_MODE];
+     if (base == 0u || base < dir[S219_H_DIR_WORDS] || base > frame.z || 4u * ci + 4u > frame.z - base) return -2;
+@@ -78,9 +106,8 @@
+     if ((a[0] | a[1] | a[2] | a[3]) == 0u) return -2;
+     const bool bit = ((k < 32u ? a[2] >> k : a[3] >> (k - 32u)) & 1u) != 0u;
+     if (mode == 1u) {
++        if (!s219_depth(a[0]) || !(a[1] == S219_EMPTY || s219_depth(a[1]))) return -2;
+         if (bit) return 1;
+-        // +inf is a legal a0 here: no occupied cell. NaN must not pass.
+-        if ((a[0] & 0x7fffffffu) > S219_INF || (a[1] & 0x7fffffffu) > S219_INF) return -2;
+         const float a0 = as_type<float>(a[0]), a1 = as_type<float>(a[1]);
+         return (a0 >= z + 0.49f && (a1 <= z + 0.67f || a0 >= z + 965.85f)) ? 0 : -2;
+     }
+@@ -93,6 +120,7 @@
+ 
+ // -1 outside, 0 ambiguous, 1 certainly lit, 2 certainly dark.
+ // `o` is the shaded point already lifted by 0.12 m, `ray` is g.sun.xyz of this frame.
++// The caller (M2) has already gated optics and sun.w on their bit patterns.
+ inline int sun219_ref(device const uint* dir, device const uint* pool, metal::uint4 frame,
+                       metal::float3 o, metal::float3 ray) {
+     // 1. Host key and lengths first. Nothing below reads beyond frame.z / frame.w.
+@@ -103,26 +131,33 @@
+     const uint cw = dir[S219_H_CW], ch = dir[S219_H_CH];
+     if (cw == 0u || ch == 0u || cw > S219_AXIS_MAX || ch > S219_AXIS_MAX) return -1;
+     const uint table = S219_HEAD + 4u * cw * ch;
++    // Logical capacity against the bound length, integer division, no modulo.
+     if (dir[S219_H_DIR_WORDS] != table || table > frame.z ||
+         dir[S219_H_PAGE_CAP] > frame.w / S219_PAGE_WORDS) return -1;
+-    // 2. Sun bit for bit, above the horizon, origin inside the 32768 domain.
+-    if (metal::any(as_type<metal::uint3>(ray) != metal::uint3(dir[0], dir[1], dir[2])) ||
+-        !(ray.y > 0.0f) ||
+-        metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu)) >= metal::uint3(0x47000000u))) return -1;
++    // 2. All sixteen header floats finite BEFORE anything is compared. The sun
++    //    must match bit for bit, so ray is finite too once this passes.
+     for (uint i = 0u; i < 16u; ++i) if (!s219_finite(dir[i])) return -1;
++    if (metal::any(as_type<metal::uint3>(ray) != metal::uint3(dir[0], dir[1], dir[2]))) return -1;
++    // Above the horizon: positive, non-zero, finite, tested on the bits.
++    const uint ry = as_type<uint>(ray.y);
++    if (ry == 0u || ry >= S219_INF) return -1;
++    if (metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu)) >= metal::uint3(0x47000000u))) return -1;
+     const metal::float4 u = as_type<metal::float4>(metal::uint4(dir[4], dir[5], dir[6], dir[7]));
+     const metal::float4 v = as_type<metal::float4>(metal::uint4(dir[8], dir[9], dir[10], dir[11]));
+     const metal::float4 dim = as_type<metal::float4>(metal::uint4(dir[12], dir[13], dir[14], dir[15]));
+     if (!metal::all(dim.zw > metal::float2(0.0f))) return -1;
+     // 3. Fine cell, same expression and order as SS07 solar31. dx and dy are independent.
+     const metal::float2 cell = (metal::float2(metal::dot(o, u.xyz), metal::dot(o, v.xyz)) - metal::float2(u.w, v.w)) / dim.zw;
+-    if (metal::any((as_type<metal::uint2>(cell) & metal::uint2(0x7fffffffu)) >= metal::uint2(S219_INF)) ||
+-        !metal::all((cell >= metal::float2(0.0f)) & (cell < dim.xy))) return -1;
++    if (metal::any((as_type<metal::uint2>(cell) & metal::uint2(0x7fffffffu)) >= metal::uint2(S219_INF))) return -1;
++    if (!metal::all((cell >= metal::float2(0.0f)) & (cell < dim.xy))) return -1;
+     const metal::uint2 f = metal::uint2(cell);
+     const float z = metal::dot(o, ray);
+-    if ((as_type<uint>(z) & 0x7fffffffu) >= 0x47800000u) return -1;
+-    // 4. One 16-byte coarse read. Coarse cell = fine cell >> 3, exact.
+-    const uint ci = (f.y >> 3u) * cw + (f.x >> 3u);
++    if (!s219_depth(as_type<uint>(z))) return -1;
++    const metal::uint2 c2 = f >> metal::uint2(3u);
++    // 4. Optional summary, then one 16-byte coarse read. Coarse cell = fine cell >> 3, exact.
++    const int s = super219(dir, frame, c2.x, c2.y, z);
++    if (s != -2) return s;
++    const uint ci = c2.y * cw + c2.x;
+     device const uint* e = dir + S219_HEAD + 4u * ci;
+     const uint seal = e[3], state = seal & 3u;
+     if (state == 0u) return 0;                             // unknown: no bounds, no page, no columns
+@@ -145,7 +180,7 @@
+     device const uint* p = pool + (page - 1u) * S219_PAGE_WORDS;
+     const uint bit = (k < 32u ? p[2] >> k : p[3] >> (k - 32u)) & 1u;
+     if (p[0] != code || p[1] != ci || bit == 0u) return 0;
+-    // 6. Fine cell. -inf as a fine lower bound reads as "no cover" (R1 pages never store it).
++    // 6. Fine cell. -inf as a fine lower bound reads as "no cover" (P1 pages never store it).
+     const uint lo = p[5u + 2u * k];
+     return s219_classify(p[4u + 2u * k], lo == S219_NEG_INF ? S219_EMPTY : lo, z, lower);
+ }

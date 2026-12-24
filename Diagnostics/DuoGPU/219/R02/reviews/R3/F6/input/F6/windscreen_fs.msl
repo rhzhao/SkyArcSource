@@ -1,0 +1,46 @@
+    const metal::float3 ray = metal::normalize(s.p - g.eye.xyz);
+    const metal::float3 n = metal::normalize(s.n);
+    const float rim = metal::pow(1.0 - sat(metal::dot(n, ray)), 3.0);
+    const float spec = sat(metal::dot(metal::reflect(ray, n), -g.sun.xyz));
+    const metal::float3 sky = skyBase(metal::reflect(-ray, n), g, noise_tex, repeat_samp, twilight_map);
+    const metal::float2 uv = s.paint.xy;
+    const float scratches = noise(uv * metal::float2(18.0, 410.0) + metal::float2(uv.y, uv.x * 0.56) * 91.0, noise_tex, repeat_samp);
+    const float scuff = metal::smoothstep(0.76, 0.99, scratches);
+    const float glint = metal::pow(spec, 92.0) * (0.024 + 0.25 * scuff) + 0.1 * metal::pow(spec, 650.0);
+    const metal::float3 outside = g.origin.xyz;
+    const float ground = bed(outside.xz, height_tex);
+    const float sea = (1.0 - metal::smoothstep(1.0, 19.0, outside.y)) * (1.0 - metal::smoothstep(-0.3, 1.0, ground));
+    float wet = sea * 0.46;
+    if (outside.y > LOW && outside.y < HIGH) {
+        const float cloud = field(outside, g, noise_tex, repeat_samp);
+        wet = metal::max(wet, cloud);
+    }
+    const float drizzle = metal::smoothstep(1.2, 1.99, g.climate.x) * (1.0 - metal::smoothstep(1180.0, 1980.0, outside.y));
+    wet = metal::max(wet * metal::smoothstep(12.0, 86.0, g.panel.x), drizzle * 0.78);
+    const float pane = metal::smoothstep(-0.115, -0.064, s.local[1]);
+    const metal::float3 fresnel = metal::float3(0.22, 0.45, 0.68) * metal::min(sky, metal::float3(1.0)) * (0.05 + 0.28 * rim);
+    metal::float3 color = fresnel + glint * sunColor(g);
+    float alpha = 0.021 + 0.077 * rim;
+    if (wet > 0.002) {
+        const float angle = metal::abs(uv.x);
+        const metal::float2 cell = metal::float2(angle * 21.0, (uv.y - 0.36 * angle) * 35.0);
+        const float lane = metal::floor(cell.y);
+        const float speed = (0.73 + hash(lane + 37.0)) * (0.64 + g.panel.x * 0.004);
+        const metal::float2 grid = cell - metal::float2(g.eye.w * speed + 23.0 * hash(lane), 0.0);
+        const metal::float2 index = metal::floor(grid);
+        const float density = noise(index * 3.27, noise_tex, repeat_samp);
+        const float offset = hash(index.x + index.y * 36.0);
+        const metal::float2 bead = (metal::fract(grid) - metal::float2(0.53, 0.29 + 0.4 * offset)) * metal::float2(0.73, 1.1);
+        const float radius = metal::length(bead) / (0.038 + 0.102 * density);
+        const float coverage = metal::smoothstep(0.82 - 0.48 * wet, 1.0, density)
+            * metal::smoothstep(0.17, 0.86, angle) * (1.0 - metal::smoothstep(1.12, 1.48, angle));
+        const metal::float2 point = bead - metal::float2(0.023);
+        const float spark = metal::smoothstep(-0.08, 0.05, bead.y) * metal::exp(-9.0 * metal::abs(radius - 0.78))
+            + 0.7 * metal::exp(-69.0 * metal::dot(point, point));
+        const float streak = metal::exp(-89.0 * metal::abs(bead.y)) * metal::smoothstep(-0.35, -0.18, bead.x)
+            * (1.0 - metal::smoothstep(-0.17, 0.04, bead.x));
+        const float spread = 0.66 + 0.34 * metal::sin(g.eye.w * 2.1 + density * 9.0);
+        color += coverage * metal::float3(0.65, 0.84, 1.0) * (spark * 0.43 + 0.16 * drizzle * streak * spread);
+        alpha += coverage * 0.295 * (1.0 - metal::smoothstep(0.68, 1.21, radius));
+    }
+    return metal::float4(color, alpha) * pane;

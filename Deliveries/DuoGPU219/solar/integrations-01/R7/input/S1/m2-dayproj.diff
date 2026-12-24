@@ -1,0 +1,21 @@
+--- a/M2/m2.rs
++++ b/M2/m2.rs
+@@ -870,5 +870,11 @@
+-    let flags = FLAG_UPPER | FLAG_LOWER;
+     // MAGIC_ROWS: COL_ROWS in the columns given to S6 (ticket, DIR creation)
+     // and to P2 (DirBuf::with_columns, validate_abi), one value for both.
+     let columns = core::attempt_columns(*cfg, period, a);
++    // Preserve the requested NEAR column. The P2 raster_strip branch
++    // requires upper-only flags, no NEAR, no fused work and Quad::Off.
++    let mut a = a;
++    if period != DAY || cfg.fused || columns & layout::COL_NEAR != 0 {
++        a.dayproj_mib = 0;
++    }
++    let flags = if a.dayproj_mib != 0 { FLAG_UPPER } else { FLAG_UPPER | FLAG_LOWER };
+     let abi = core::expect_abi(columns);
+@@ -905,3 +911,4 @@
+             quality,
+-            selection: u64::from(PAGE_CAP) | u64::from(flags) << 32,
++            selection: u64::from(PAGE_CAP) | u64::from(flags) << 32
++                | u64::from(a.dayproj_mib) << 40,
+         },

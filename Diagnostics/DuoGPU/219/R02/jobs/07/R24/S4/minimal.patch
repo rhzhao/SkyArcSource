@@ -1,0 +1,263 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,5 +1,7 @@
+-"""R23 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R24 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
++from inspect import signature
+ from pathlib import Path
++import json
+ import os
+ import re
+@@ -15,9 +17,10 @@
+     "coalesce07.metal": "2d3d25d37fad9b86751df6142876330685fabf82b0bab70ce56d16f2d38a2c03",
+ }
++PAYLOADS = tuple(_DIGESTS)
+ 
+ 
+ def _read(name):
+     script = Path(__file__).absolute()
+-    if (script.parent.name != "S4" or name not in _DIGESTS or
++    if (script.name != "patch.py" or script.parent.name != "S4" or name not in _DIGESTS or
+             any(p.is_symlink() for p in reversed(script.parents)) or script.is_symlink() or
+             not script.is_file() or script.lstat().st_nlink != 1 or script.resolve(strict=True) != script):
+@@ -32,4 +35,13 @@
+ 
+ 
++def source_fingerprints():
++    """The generator and all seven pinned inputs, including dormant alternatives."""
++    result = {"patch.py": _digest(Path(__file__).absolute())}
++    for name in PAYLOADS:
++        _read(name)
++        result[name] = _DIGESTS[name]
++    return result
++
++
+ def _group_reads(src, fine_rounds, wave):
+     group = _read("coalesce07.metal")
+@@ -150,23 +162,26 @@
+ 
+ 
+-def _shared_head(src, lazy_head, no_tail):
+-    """Only the shared reader has a single SUPER and AUX continuation."""
+-    tail = _section(src, "TAIL", "    ")
+-    if no_tail:
+-        # Compile out the call sites. Do not infer the absence of a column
+-        # from a zero tail length alone. An incompatible binding returns -1.
+-        for name in ("SUPER", "AUX"):
+-            src = _one(src, _section(src, name, "        "), "")
+-        src = _one(src, "    q.nearBase = head.grid.w;", "    q.nearBase = 0u;")
+-        src = _one(src, "        f.nearWord = q.complete && q.nearBase >= 36u ? q.nearBase + q.ci : 0u;",
+-                   "        f.nearWord = 0u;")
+-        reduced = """    if (dir[28] != 0u) return false;
++def _no_tail(src):
++    """A closed layout, with no deferred header or floor producer."""
++    for name in ("SUPER", "AUX"):
++        src = _one(src, _section(src, name, "        "), "")
++    src = _one(src, "    q.nearBase = head.grid.w;", "    q.nearBase = 0u;")
++    src = _one(src, "        f.nearWord = q.complete && q.nearBase >= 36u ? q.nearBase + q.ci : 0u;",
++               "        f.nearWord = 0u;")
++    src = _one(src, "    const bool keep = f.nearWord != 0u;", "    const bool keep = false;")
++    # The no-tail S5 dispatcher admits no export, even on a private verdict.
++    src = _one(src, """    if (verdict != 5) return verdict;
++    s4_export07(ctx, f, hi);
++    return 0;""", "    return s4_public07(verdict);")
++    reduced = """    if (dir[28] != 0u) return false;
+     if ((dir[26] | dir[27] | dir[29] | dir[30]) != 0u) return false;
+     const uint nearBase = 0u, auxBase = 0u, superBase = 0u, rawMode = 0u;
+ """
+-        src = _one(src, tail, reduced)
+-        tail = reduced
+-    if not lazy_head:
+-        return src
++    return _one(src, _section(src, "TAIL", "    "), reduced)
++
++
++def _lazy_head(src):
++    """Defer the entire original tail, never the zero-column replacement."""
++    tail = _section(src, "TAIL", "    ")
+     # Move exactly the same predicate, including the raw mode and all
+     # empty-tail checks. No second DIR read for count, logical, cw or ch.
+@@ -185,7 +200,5 @@
+     const uint cw = head.grid.x, cap = head.grid.y, flags = head.grid.z;
+     const uint expected = head.columns.w;
+-"""
+-    if not no_tail:
+-        partial += """    const uint ch = head.grid.w;
++    const uint ch = head.grid.w;
+     const uint logical = head.columns.x, count = head.columns.y;
+ """
+@@ -197,5 +210,5 @@
+ 
+ 
+-def _linked(fragment, shared, periods):
++def _linked(fragment, shared, periods, lazy_head=False, no_tail=False):
+     """Fail closed at the S4 splice, before writing any owner output.
+ 
+@@ -244,10 +257,26 @@
+         if len(re.findall(rf"\b{name}\s*\(", code)) != 2:
+             raise ValueError(f"S4 expected a single checked query path through {name}")
+-    if "s4_tail07" in first:
++    if ("s4_tail07" in first) != lazy_head:
++        raise ValueError("S4 generated a different header mode")
++    if lazy_head:
+         project = code[first["s4_project07"]:first["s4_prepare07"]].partition("\n}")[0]
+-        exit_gate = "if (!s4_tail07(dir, frame, head)) return -1; return 4;"
+-        if (not shared or project.count("return 4;") != 1 or
++        exit_gate = ("if (!s4_depth07(as_type<uint>(z))) return -1; "
++                     "if (!s4_tail07(dir, frame, head)) return -1; return 4;")
++        if (not shared or no_tail or code.count("s4_tail07(") != 2 or
++                project.count("return 4;") != 1 or
+                 not " ".join(project.split()).endswith(exit_gate)):
+             raise ValueError("S4 deferred header must dominate projection success")
++    if no_tail:
++        # Definitions stay visible for the common ABI. No calls may remain.
++        if (not shared or "s4_export07" not in first or "s4_lean_page07" in first or
++                any(code.count(name + "(") != 1 for name in
++                    ("s4_order_super07", "s4_aux_open07", "s4_order_aux07")) or
++                code.count("const bool keep = false;") != 1 or
++                "s4_export07(ctx," in code or code.count("return s4_public07(verdict);") != 1 or
++                code.count("f.nearWord = 0u;") != 1 or
++                "q.nearBase + q.ci" in code[first["s4_shared_read07"]:first["s4_export07"]] or
++                code.count("if (dir[28] != 0u) return false;") != 1 or
++                code.count("if ((dir[26] | dir[27] | dir[29] | dir[30]) != 0u) return false;") != 1):
++            raise ValueError("S4 no_tail cannot name optional columns or export a floor")
+     records = re.findall(r"^struct\s+(\w+)\s*\{", code, re.M)
+     if len(records) != len(set(records)):
+@@ -270,5 +299,5 @@
+ 
+ 
+-def _entries(src, row_mask, shared, periods):
++def _entries(src, row_mask, shared, periods, lazy_head=False, no_tail=False):
+     """Every build exports the same three versioned calls. The switch permits
+     COL_ROWS; it neither changes the control argument nor selects tiered."""
+@@ -276,5 +305,6 @@
+         src = _one(src, "const bool allowRows = false; // S4_ABI_ROWS",
+                    "const bool allowRows = true; // S4_ABI_ROWS")
+-    return _linked(src.rstrip() + "\n\n" + _read("rows07.metal"), shared, periods)
++    return _linked(src.rstrip() + "\n\n" + _read("rows07.metal"), shared, periods,
++                   lazy_head, no_tail)
+ 
+ 
+@@ -314,15 +344,23 @@
+ 
+ 
++def _header_options(shared, lean_page, lazy_head, no_tail):
++    if any(type(k) is not bool for k in (shared, lazy_head, no_tail)):
++        raise ValueError("S4 requires boolean header switches")
++    if lazy_head and no_tail:
++        raise ValueError("S4 lazy_head and no_tail are mutually exclusive")
++    if (lazy_head or no_tail) and not shared:
++        raise ValueError("S4 header alternatives require shared=True")
++    if no_tail and lean_page is True:
++        raise ValueError("S4 explicit fine-first AUX requires a tail-capable reader")
++
++
+ def validate_options(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+                      row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
+                      lean_page=None, lazy_head=False, no_tail=False) -> None:
+-    """M2 R20 recipe 0x0710 auto, 0x0711 lean, 0x0712 normal. Keep None distinct."""
++    """Keep auto, lean and ordinary distinct within each header family."""
++    _header_options(shared, lean_page, lazy_head, no_tail)
+     if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order,
+-                                         shared, day_empty, dusk_range, lazy_head, no_tail)):
++                                         day_empty, dusk_range)):
+         raise ValueError("S4 requires boolean switches")
+-    if (lazy_head or no_tail) and not shared:
+-        raise ValueError("S4 header alternatives require shared=True")
+-    if no_tail and lean_page is True:
+-        raise ValueError("S4 explicit fine-first AUX requires a tail-capable reader")
+     if (day_empty or dusk_range) and not shared:
+         raise ValueError("S4 day_empty and dusk_range require explicit shared=True")
+@@ -357,6 +395,8 @@
+         lean = not no_tail and mono_period and (day_empty or dusk_range) and lean_page is not False
+         src = _shared(src, mono_period, day_empty, dusk_range, lean)
+-        if lazy_head or no_tail:
+-            src = _shared_head(src, lazy_head, no_tail)
++        if lazy_head:
++            src = _lazy_head(src)
++        elif no_tail:
++            src = _no_tail(src)
+     elif tiered or order:
+         src = _tiered(src, order)
+@@ -371,7 +411,35 @@
+     if mono_period and not shared:
+         src = _mono(src, coalesce, tiered, order)
+-    return _entries(src, row_mask, shared, day_empty or dusk_range)
++    return _entries(src, row_mask, shared, day_empty or dusk_range, lazy_head, no_tail)
+ 
+ 
++def _render(opts):
++    """Hash the very fragment returned for writing, with explicit defaults."""
++    bound = signature(msl).bind(**opts)
++    bound.apply_defaults()
++    selected = dict(bound.arguments)
++    fragment = msl(**selected)
++    header = 1 if selected["lazy_head"] else 2 if selected["no_tail"] else 0
++    lean = selected["lean_page"]
++    record = {
++        "schema": "S4-R24",
++        "header_mode": ("regular", "lazy_head", "no_tail")[header],
++        "header_code": header,
++        "lean_code": 0 if lean is None else 1 if lean else 2,
++        "lean_enabled": "inline int s4_lean_page07(" in fragment,
++        "options": selected,
++        "sources": source_fingerprints(),
++        "msl_sha256": sha256(fragment.encode("utf-8")).hexdigest(),
++    }
++    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
++    record["recipe_sha256"] = sha256(canonical).hexdigest()
++    return fragment, record
++
++
++def reader_manifest(**opts):
++    """Local identity only. M2 must also pin the target, S5 result and ticket."""
++    return _render(opts)[1]
++
++
+ def _directory(value):
+     path = Path(value).absolute()
+@@ -467,10 +535,15 @@
+ def apply(root: Path, *, work=None, src=None, d=None, tiered=False, mono_period=False,
+           coalesce=False, wave=False, fine_rounds=2, row_mask=False, order=False, shared=False,
+-          day_empty=False, dusk_range=False, lean_page=None, lazy_head=False, no_tail=False):
++          day_empty=False, dusk_range=False, lean_page=None, lazy_head=False, no_tail=False,
++          expected_recipe=None):
+     """Add source only to the designated research clone, before S5 and M2."""
+-    fragment = msl(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+-                   wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
+-                   day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page,
+-                   lazy_head=lazy_head, no_tail=no_tail)
++    fragment, record = _render(dict(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
++                                    wave=wave, fine_rounds=fine_rounds, row_mask=row_mask,
++                                    order=order, shared=shared, day_empty=day_empty,
++                                    dusk_range=dusk_range, lean_page=lean_page,
++                                    lazy_head=lazy_head, no_tail=no_tail))
++    if expected_recipe is not None and (type(expected_recipe) is not str or
++                                        expected_recipe != record["recipe_sha256"]):
++        raise ValueError("S4 recipe changed after preflight")
+     dst = preflight_destination(root, work=work, src=src, d=d)
+     # Pin each directory, opening even the last component without following
+@@ -504,4 +577,5 @@
+               lazy_head=False, no_tail=False) -> str:
+     """Source-only embedding. For actual variants pass msl() to M2 instead."""
++    _header_options(shared, lean_page, lazy_head, no_tail)
+     if mode == "off":
+         return src
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R23 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R24 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "3c0926ee2371199a7a5d2a363aaa272ce498fb05a69aa905050de32e264b5416":
++    if sha256(data).hexdigest() != "34f0a2dbc70f261728fcfa7893819f4c40a712d67374b5d3f502f66d17af17c7":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r23_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r24_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

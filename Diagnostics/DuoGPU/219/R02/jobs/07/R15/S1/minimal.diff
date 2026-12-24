@@ -1,0 +1,252 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R14. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R15. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -483,6 +483,7 @@
+ // beyond its original reservation. No transient reallocation copy.
+ const CACHE_BLOCK: usize = 256;
+ const CACHE_GROUP: usize = 64;
++const PREDECESSOR_SLOTS: usize = 2048;
+ const ROW_WORDS: usize = (COARSE_AXIS_MAX as usize + 63) / 64;
+ pub const DAY_ROW_BYTES: usize = std::mem::size_of::<[u64; ROW_WORDS]>();
+ const NO_LINK: u32 = u32::MAX;
+@@ -603,10 +604,14 @@
+ impl DayLinks {
+     const END: u32 = 0x00ff_ffff;
+ 
++    fn compact(columns: u32, max: usize) -> bool {
++        columns <= 256 && max <= Self::END as usize
++    }
++
+     fn new(columns: u32, max: usize, left: usize) -> Self {
+         // Keep the old directory bound even when little scratch remains.
+         let limit = max.min(left / std::mem::size_of::<DayLink>());
+-        if columns <= 256 && max <= Self::END as usize {
++        if Self::compact(columns, max) {
+             return Self::Compact(DayCache::new(limit, left));
+         }
+         Self::Wide(DayCache::new(limit, left))
+@@ -991,13 +996,12 @@
+         };
+         // Direct-mapped hint only. Bound the predecessor array to 8 KiB
+         // regardless of final AS length. No row stamps or epoch clearing.
+-        const SLOTS: usize = 2048;
+-        let entries = triangles.len.min(SLOTS);
++        let entries = triangles.len.min(PREDECESSOR_SLOTS);
+         let Ok(mut last) = day_storage::<u32>(entries, &mut room) else {
+             *left = room;
+             return Ok(Self::Chain(links));
+         };
+-        if last.capacity() > SLOTS {
++        if last.capacity() > PREDECESSOR_SLOTS {
+             *left = room;
+             return Ok(Self::Chain(links));
+         }
+@@ -1061,7 +1065,7 @@
+                 if face >= triangles.len {
+                     return Err(Fault::Check);
+                 }
+-                let slot = face % SLOTS;
++                let slot = face % PREDECESSOR_SLOTS;
+                 let prev = last[slot];
+                 let mut geometry = NO_LINK;
+                 // A slot collision loses only a reuse opportunity. Check
+@@ -1124,8 +1128,99 @@
+         }
+         Ok(g)
+     }
++}
++
++fn storage_bytes<T>(n: usize) -> Result<usize, Fault> {
++    n.checked_mul(std::mem::size_of::<T>()).ok_or(Fault::Size)
++}
++
++// A full cache bounds every prefix, including an unfinished last group.
++// The inline Vec at the root is not another heap allocation.
++fn cache_bound<T>(n: usize) -> Result<usize, Fault> {
++    let blocks = n.div_ceil(CACHE_BLOCK);
++    let top = storage_bytes::<Vec<Vec<T>>>(blocks.div_ceil(CACHE_GROUP))?;
++    let dirs = storage_bytes::<Vec<T>>(blocks)?;
++    let data = storage_bytes::<T>(n)?;
++    top.checked_add(dirs).and_then(|v| v.checked_add(data)).ok_or(Fault::Size)
++}
++
++struct ProjectionLimits {
++    links: usize,
++    peak: usize,
+ }
+ 
++fn projection_limits(
++    grid: [u32; 2],
++    triangles: usize,
++    authorised_cells: Option<u64>,
++    scratch_bytes: usize,
++) -> Result<ProjectionLimits, Fault> {
++    if grid.iter().any(|&n| n == 0 || n % PAGE_SIDE != 0 || n / PAGE_SIDE > COARSE_AXIS_MAX) {
++        return Err(Fault::Grid);
++    }
++    let columns = grid[0] / PAGE_SIDE;
++    let rows = (grid[1] / PAGE_SIDE) as usize;
++    let whole = (columns as usize).checked_mul(rows).ok_or(Fault::Size)?;
++    let (cells, segments) = match authorised_cells {
++        None => (whole, rows),
++        Some(0) => return Ok(ProjectionLimits { links: 0, peak: 0 }),
++        Some(k) => {
++            let cells = usize::try_from(k).map_err(|_| Fault::Size)?;
++            if cells > whole {
++                return Err(Fault::Grid);
++            }
++            // Maximal runs on one row have at least one gap between them.
++            let runs = (columns as usize).div_ceil(2).checked_mul(rows).ok_or(Fault::Size)?;
++            (cells, cells.min(runs))
++        }
++    };
++    if triangles == 0 || triangles > u32::MAX as usize {
++        return Err(Fault::Size);
++    }
++    // Keep the original wide-link fetch allowance even for compact bins.
++    // A retained run consumes at least one coarse visit. Each projected
++    // face is stored once even when referenced by several rows.
++    let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
++    let links = triangles.checked_mul(cells).ok_or(Fault::Size)?
++        .min(MAX_VISITS as usize).min(scratch_bytes / fetch);
++    let faces = triangles.min(links);
++    let bins = if DayLinks::compact(columns, links) {
++        cache_bound::<[u32; 2]>(links)?
++    } else {
++        cache_bound::<DayLink>(links)?
++    };
++    let mut peak = storage_bytes::<u32>(rows.checked_add(1).ok_or(Fault::Size)?)?;
++    let mut charge = |bytes: usize| -> Result<(), Fault> {
++        peak = peak.checked_add(bytes).ok_or(Fault::Size)?;
++        Ok(())
++    };
++    charge(storage_bytes::<DaySegment>(segments)?)?;
++    charge(storage_bytes::<DayTile>(cells)?)?;
++    charge(cache_bound::<[Point; 3]>(faces)?)?;
++    charge(bins)?;
++    if DAY_NARROW && authorised_cells.is_some() && segments > 1 && links > 1 {
++        // pack still owns the old links while constructing runs. A new
++        // geometry needs two distinct occurrences; hints never own faces.
++        charge(storage_bytes::<DayRun>(links)?)?;
++        charge(storage_bytes::<u32>(faces.min(PREDECESSOR_SLOTS))?)?;
++        charge(cache_bound::<DayGeometry>(links / 2)?)?;
++    }
++    Ok(ProjectionLimits { links, peak: peak.min(scratch_bytes) })
++}
++
++/// P2 preflight, without allocation. None means whole, Some(k) counts
++/// authorised coarse cells. Some(0) is a caller-side bypass only. A byte
++/// bound never certifies geometry, scope, eligibility or a successful build.
++pub fn projection_bound(
++    grid: [u32; 2],
++    triangles: usize,
++    authorised_cells: Option<u64>,
++    scratch_bytes: usize,
++) -> Result<u64, Fault> {
++    let limits = projection_limits(grid, triangles, authorised_cells, scratch_bytes)?;
++    u64::try_from(limits.peak).map_err(|_| Fault::Size)
++}
++
+ /// Owned heap capacities for one successful build. Peak already includes
+ /// resident. Host points, worker planes and DAY_ROW_BYTES are separate.
+ #[derive(Clone, Copy, Debug)]
+@@ -1160,7 +1255,7 @@
+     }
+ 
+     /// P2 PeakSpec.projection_bytes for this build only. Before the
+-    /// first allocation reserve the configured limit, not a prior peak.
++    /// first allocation use projection_bound with the same original quota.
+     pub fn projection_bytes(&self) -> Result<u64, Fault> {
+         u64::try_from(self.memory.peak).map_err(|_| Fault::Size)
+     }
+@@ -1225,22 +1320,26 @@
+         }
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+-        let mut left = scratch_bytes;
+         let n = shape.0;
++        let count = tris.len() / 3;
++        let grant = if local { Some(u64::try_from(n).map_err(|_| Fault::Size)?) } else { None };
++        let limits = projection_limits(view.grid, count, grant, scratch_bytes)?;
++        let mut left = limits.peak;
+         let mut plan = DayPlan::new(view, strips, local, shape, &mut left, &live)?;
+-        let plan_bytes = scratch_bytes.checked_sub(left).ok_or(Fault::Check)?;
++        let plan_bytes = limits.peak.checked_sub(left).ok_or(Fault::Check)?;
+         let before_tiles = left;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
+         let tile_bytes = before_tiles.checked_sub(left).ok_or(Fault::Check)?;
+-        let count = tris.len() / 3;
+-        // Each retained run belongs to exactly one scheduled segment.
+-        // Charge a link and one f64 triple of points for each such run.
+-        let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+-        let max_links = count.checked_mul(n).ok_or(Fault::Size)?
+-            .min(MAX_VISITS as usize).min(scratch_bytes / fetch);
+-        let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), left);
+-        let mut links = DayLinks::new(w / PAGE_SIDE, max_links, left);
++        let max_links = limits.links;
++        // R14 limits the number of links using the wide stride even on
++        // compact rows. Keep its original quota for that logical limit:
++        // dividing the tighter 8-byte reservation by 12 would lose slots.
++        // All allocations still debit only the bounded pool via &mut left.
++        let quota = scratch_bytes.checked_sub(plan_bytes)
++            .and_then(|n| n.checked_sub(tile_bytes)).ok_or(Fault::Check)?;
++        let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), quota);
++        let mut links = DayLinks::new(w / PAGE_SIDE, max_links, quota);
+         let mut fine = 0u64;
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+@@ -1375,7 +1474,7 @@
+             return Err(Fault::Snapshot);
+         }
+         let bins = links.resident_bytes()?;
+-        let peak = scratch_bytes.checked_sub(left).ok_or(Fault::Check)?;
++        let peak = limits.peak.checked_sub(left).ok_or(Fault::Check)?;
+         let resident = plan_bytes.checked_add(tile_bytes)
+             .and_then(|n| n.checked_add(triangles.bytes))
+             .and_then(|n| n.checked_add(bins)).ok_or(Fault::Size)?;
+@@ -1385,7 +1484,11 @@
+         let memory = DayMemory {
+             plan: plan_bytes, tiles: tile_bytes, triangles: triangles.bytes, bins, resident, peak,
+         };
+-        Ok((Self { view: *view, ticket, tiles, plan, triangles, links, memory }, [visits, 0]))
++        let cache = Self { view: *view, ticket, tiles, plan, triangles, links, memory };
++        if cache.projection_bytes()? > u64::try_from(limits.peak).map_err(|_| Fault::Size)? {
++            return Err(Fault::Check);
++        }
++        Ok((cache, [visits, 0]))
+     }
+ 
+     fn region(&self, v: &View, ticket: Ticket, r: Rect) -> Result<Rect, Fault> {
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R14 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R15 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "4839e49bb301a1e9a763e1a4b9bfb94dddacb671f79052b9acf1769563e1a03e"
++PAYLOAD_SHA = "8aaf07688a4640c4463757ae17d930cb6e6829b26b377755946ce95ddf77dbb7"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -26,10 +26,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R14 S1.') or not src.startswith(b"//! R02 07/S1 R14."):
+-        raise ValueError("S1 requires the R14 pair")
++    if not body.startswith(b'"""R15 S1.') or not src.startswith(b"//! R02 07/S1 R15."):
++        raise ValueError("S1 requires the R15 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R14 patch")
++        raise ValueError("S1 payload differs from this R15 patch")
+     return src, sha256(body).digest()
+ 
+ 

@@ -1,0 +1,284 @@
+--- ../../../../reviews/R17/07/input/P1/layout.rs	2026-12-20 07:19:16
++++ layout.rs	2026-12-20 07:27:46
+@@ -1,4 +1,18 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R17 (v17).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R18 (v18).
++//!
++//! R18 on top of R17: no format, ABI, addressing, shader, switch or existing
++//! signature change; the two-level index is as it was. Two entries, each in
++//! place of work that exists today. `claimed_slice` seeds a claim bitmap in a
++//! slice the caller owns (a stack array, a held buffer) and shares its loop
++//! with `claimed_into`, so a builder that keeps the bitmap for a whole build
++//! scans the table for it once. `DirBuf::seal_claims` is `seal_header` for
++//! such a builder: one pass that also proves the directory names exactly the
++//! slots the bitmap held, each once, and consumes the bitmap.
++//! `DirBuf::seal_validated` is that seal followed by every other check of
++//! `validate_abi`, for a full build, without a second duplicate bitmap: the
++//! body of `validate_abi` became the private `validate_gate` with one flag
++//! that skips the duplicate-slot check, and `validate_abi` passes false.
++//! R18 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R17 on top of R16: no format, ABI, addressing, shader, switch or signature
+ //! change, and no new abstraction. `claimed` no longer has an implementation
+@@ -1160,6 +1174,22 @@
+         ticket: Ticket,
+         abi: u32,
+     ) -> Result<(), Fault> {
++        // R18: the gate itself is `validate_gate`. This entry runs all of it.
++        DirBuf::validate_gate(words, pool_words, sun, ticket, abi, false)
++    }
++    /// R18: every check of `validate_abi`. With `unique` true the one check
++    /// "no slot is named by two entries" is skipped together with its
++    /// bitmap, because the caller has just proven it on these very words
++    /// (`seal_claims`). Nothing else changes with the flag. Private: the
++    /// only caller that may pass true is `seal_validated`.
++    fn validate_gate(
++        words: &[u32],
++        pool_words: usize,
++        sun: V,
++        ticket: Ticket,
++        abi: u32,
++        unique: bool,
++    ) -> Result<(), Fault> {
+         if words.len() < HEAD_WORDS {
+             return Err(Fault::Size);
+         }
+@@ -1259,7 +1289,8 @@
+         // R15: up to SEEN_STACK_PAGES pages the bitmap lives on the stack
+         // (2 KiB), so the gate before every publication allocates nothing
+         // for the usual capacity. A larger capacity still uses the heap.
+-        let seen_words = (cap as usize + 31) / 32;
++        // R18: no bitmap at all when uniqueness was proven by the caller.
++        let seen_words = if unique { 0 } else { (cap as usize + 31) / 32 };
+         let mut seen_small = [0u32; SEEN_STACK_PAGES / 32];
+         let mut seen_large: Vec<u32>;
+         let seen: &mut [u32] = if seen_words <= seen_small.len() {
+@@ -1293,7 +1324,7 @@
+             if !shape || page > cap || (page != 0) != (code != 0) {
+                 return Err(Fault::Check);
+             }
+-            if page != 0 {
++            if page != 0 && !unique {
+                 let slot = (page - 1) as usize;
+                 if seen[slot / 32] >> (slot % 32) & 1 != 0 {
+                     return Err(Fault::Check);
+@@ -4033,13 +4064,111 @@
+         return Err(Fault::Check);
+     }
+     reset_bitmap(held, cap)?;
++    // R18: the loop is shared with `claimed_slice`.
++    fill_claims(table, cap, &mut held[..])
++}
++/// The one loop that turns a coarse table into a claim bitmap. `bits` is
++/// zeroed and of the right length. Page numbers are the low 24 bits of the
++/// page word and the state of an entry is not consulted. `Fault::Check` for a
++/// slot named twice or a page number above the capacity.
++fn fill_claims(table: &[u32], cap: u32, bits: &mut [u64]) -> Result<(), Fault> {
+     for e in table.chunks_exact(COARSE_WORDS) {
+         let page = e[2] & PAGE_MASK;
+-        if page != 0 && !claim(&mut held[..], cap, page - 1) {
++        if page != 0 && !claim(bits, cap, page - 1) {
+             return Err(Fault::Check);
+         }
+     }
+     Ok(())
++}
++/// R18: `claimed_into` for a slice the caller owns, a stack array or a held
++/// buffer, without a `Vec`. `bits.len()` must be exactly
++/// `claim_words(page_cap)` (`Fault::Size` otherwise); the slice is zeroed
++/// first, so nothing of an earlier directory or ticket survives. The other
++/// checks and faults are those of `claimed_into`. On an error the content of
++/// `bits` is void. Afterwards `claim` and `unclaim` keep it up to date, so
++/// one build scans the table for this once.
++pub fn claimed_slice(words: &[u32], bits: &mut [u64]) -> Result<(), Fault> {
++    let table = coarse_table(words)?;
++    let cap = words[H_PAGE_CAP];
++    if cap >= 1 << 24 {
++        return Err(Fault::Check);
++    }
++    if bits.len() != claim_words(cap) {
++        return Err(Fault::Size);
++    }
++    bits.fill(0);
++    fill_claims(table, cap, bits)
++}
++impl DirBuf {
++    /// R18: `seal_header` for a builder that kept a claim bitmap for the
++    /// whole build. One pass over the coarse table, nothing allocated: every
++    /// entry's reference must be well formed (`entry_ref`), every named slot
++    /// must be set in `bits` and is cleared there, and at the end `bits` must
++    /// be all zero. So the directory names exactly the slots the bitmap held,
++    /// each once. Then `H_PAGES_USED` and the header check are written as
++    /// `seal_header` writes them, and the number of pages is returned. The
++    /// bitmap is consumed: on success it is all zero.
++    /// `Fault::Pool`: an illegal capacity, a pool shorter than it, or a page
++    /// number above it. `Fault::Size`: a truncated table, a header whose
++    /// `H_DIR_WORDS` is not the coarse table, or a bitmap of the wrong
++    /// length. `Fault::Check`: a misshapen reference (a page on an Unknown or
++    /// Empty entry, a page without a stamp or a stamp without a page), a slot
++    /// named twice, a named slot the bitmap did not hold, or a slot the
++    /// bitmap held that no entry names.
++    /// On an error the header is NOT written, so the directory cannot pass
++    /// `validate_abi`; no entry was changed; `bits` is void. No slot is
++    /// returned to anyone here: that stays with the owner of the cleanup list.
++    pub fn seal_claims(&mut self, pool_words: usize, bits: &mut [u64]) -> Result<u32, Fault> {
++        let cap = slot_bound(&self.words, pool_words)?;
++        if bits.len() != claim_words(cap) {
++            return Err(Fault::Size);
++        }
++        let table = coarse_table(&self.words)?;
++        if self.words[H_DIR_WORDS] as usize != HEAD_WORDS + table.len() {
++            return Err(Fault::Size);
++        }
++        let mut used = 0u32;
++        for e in table.chunks_exact(COARSE_WORDS) {
++            if let Some(slot) = entry_ref(e, cap)? {
++                let (w, bit) = ((slot / 64) as usize, 1u64 << (slot % 64));
++                if bits[w] & bit == 0 {
++                    return Err(Fault::Check);
++                }
++                bits[w] &= !bit;
++                used += 1;
++            }
++        }
++        if bits.iter().any(|w| *w != 0) {
++            return Err(Fault::Check);
++        }
++        self.words[H_PAGES_USED] = used;
++        self.words[H_CHECK] = fnv(&self.words[..H_CHECK]);
++        Ok(used)
++    }
++    /// R18: the whole gate of a full build in one call, in place of
++    /// `seal_header` followed by `validate_abi`. First `seal_claims` (the
++    /// bitmap is consumed, entry by entry; an unbuilt reference, a slot named
++    /// twice, a page out of range and a leftover bit are refused; the header
++    /// is sealed), then every remaining check of `validate_abi` on the sealed
++    /// words: header, ticket, sun, grid, flags, columns, each entry's shape
++    /// and values, row masks, near, aux, summary tiles. The duplicate-slot
++    /// check of `validate_abi` is the one thing not repeated, and its bitmap
++    /// is not created: `seal_claims` has just proven it on the same words.
++    /// Returns the number of pages. On an error after the seal step the
++    /// header is sealed but the directory is invalid: drop it, as after a
++    /// failed `validate_abi` today. In every error case `bits` is void.
++    pub fn seal_validated(
++        &mut self,
++        pool_words: usize,
++        sun: V,
++        ticket: Ticket,
++        abi: u32,
++        bits: &mut [u64],
++    ) -> Result<u32, Fault> {
++        let used = self.seal_claims(pool_words, bits)?;
++        DirBuf::validate_gate(&self.words, pool_words, sun, ticket, abi, true)?;
++        Ok(used)
++    }
+ }
+ /// `named_slots` without a vector: calls `f` with every named slot in coarse
+ /// order and returns how many. The whole table is checked before the first
+@@ -4425,7 +4554,7 @@
+     }
+ }
+ 
+-// R3 to R17: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R18: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6507,6 +6636,97 @@
+         assert_eq!(validate_scratch_bytes(16_384), 0);
+         assert_eq!(validate_scratch_bytes(16_385), 4 * 513);
+         assert_eq!(validate_scratch_bytes(20_000), 2_500);
++    }
++
++    #[test]
++    fn r18_bitmap_across_bands_and_seal() {
++        let (hi, lo) = scene();
++        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        let n = pool.words.len();
++        // A slice seeded once equals the vector, whatever the slice held before.
++        let mut bits = [!0u64; 1];
++        claimed_slice(&dir.words, &mut bits).unwrap();
++        assert_eq!(bits.to_vec(), claimed(&dir.words).unwrap());
++        assert_eq!(claimed_slice(&dir.words, &mut [0u64; 2]), Err(Fault::Size));
++        let paged: Vec<usize> = (0..dir.cells()).filter(|ci| dir.get(*ci).page != 0).collect();
++        assert!(paged.len() >= 2);
++
++        // The seal writes what `seal_header` writes and consumes the bitmap.
++        let mut sealed = dir.fork(7, 1).unwrap();
++        sealed.words[H_PAGES_USED] = 77;
++        sealed.words[H_CHECK] ^= 1;
++        assert_eq!(sealed.seal_claims(n, &mut bits), Ok(paged.len() as u32));
++        assert_eq!(sealed.words, dir.words);
++        assert_eq!(bits, [0u64; 1]);
++        assert_eq!(sealed.check(n, S, T, MAGIC), Ok(()));
++        // The whole gate in one call: sealed, validated, bitmap consumed.
++        let mut full = dir.fork(7, 1).unwrap();
++        full.words[H_CHECK] ^= 1;
++        claimed_slice(&dir.words, &mut bits).unwrap();
++        assert_eq!(full.seal_validated(n, S, T, MAGIC, &mut bits), Ok(paged.len() as u32));
++        assert_eq!((full.words == dir.words, bits), (true, [0u64; 1]));
++        // It still refuses what only the validation refuses: another ticket, another ABI.
++        let other = Ticket {
++            snapshot: 8,
++            epoch: 2,
++        };
++        claimed_slice(&dir.words, &mut bits).unwrap();
++        let stale = dir.fork(7, 1).unwrap().seal_validated(n, S, other, MAGIC, &mut bits);
++        assert_eq!(stale, Err(Fault::Snapshot));
++        claimed_slice(&dir.words, &mut bits).unwrap();
++        let wrong = dir.fork(7, 1).unwrap().seal_validated(n, S, T, MAGIC_ROWS, &mut bits);
++        assert_eq!(wrong, Err(Fault::Magic));
++        // The plain validation still finds a slot named twice on its own.
++        let mut dup = dir.fork(7, 1).unwrap();
++        let at = |ci: usize| HEAD_WORDS + COARSE_WORDS * ci + 2;
++        dup.words[at(paged[1])] = dup.words[at(paged[0])];
++        dup.seal_header();
++        assert_eq!(dup.check(n, S, T, MAGIC), Err(Fault::Check));
++
++        // Each refusal leaves the header unsealed and the entries as they were.
++        let refuse = |edit: &dyn Fn(&mut DirBuf, &mut [u64])| {
++            let mut d = dir.fork(7, 1).unwrap();
++            d.words[H_CHECK] ^= 1;
++            let mut b = [0u64; 1];
++            claimed_slice(&dir.words, &mut b).unwrap();
++            edit(&mut d, &mut b);
++            let before = d.words.clone();
++            let got = d.seal_claims(n, &mut b);
++            assert_eq!(d.words, before);
++            assert!(d.check(n, S, T, MAGIC).is_err());
++            got
++        };
++        let (a, b2) = (paged[0], paged[1]);
++        let page_word = |ci: usize| HEAD_WORDS + COARSE_WORDS * ci + 2;
++        // A slot the bitmap holds and nobody names; a named slot it does not hold.
++        assert_eq!(refuse(&|_, b| b[0] |= 1 << 7), Err(Fault::Check));
++        assert_eq!(refuse(&|_, b| b[0] = 0), Err(Fault::Check));
++        // The same slot twice, a page above the capacity, a page on an unknown entry.
++        let twice = |d: &mut DirBuf, _: &mut [u64]| d.words[page_word(b2)] = d.words[page_word(a)];
++        assert_eq!(refuse(&twice), Err(Fault::Check));
++        assert_eq!(refuse(&|d, _| d.words[page_word(a)] = 9), Err(Fault::Pool));
++        assert_eq!(refuse(&|d, _| d.words[page_word(a) + 1] &= !3), Err(Fault::Check));
++        // A header that counts tail words as coarse entries, a short pool.
++        assert_eq!(refuse(&|d, _| d.words[H_DIR_WORDS] += 4), Err(Fault::Size));
++        let mut short = dir.fork(7, 1).unwrap();
++        assert_eq!(short.seal_claims(8 * 132 - 1, &mut bits), Err(Fault::Pool));
++        assert_eq!(short.seal_claims(n, &mut [0u64; 2]), Err(Fault::Size));
++
++        // An empty pool behind a four-word placeholder: an empty bitmap, zero pages.
++        let (zero, _, _) = build([16, 16], 0, &hi, &lo);
++        let mut z = zero.fork(7, 1).unwrap();
++        let mut none: [u64; 0] = [];
++        claimed_slice(&z.words, &mut none).unwrap();
++        assert_eq!(z.seal_claims(4, &mut none), Ok(0));
++        assert_eq!(z.words, zero.words);
++        // Tail columns are not entries: the seal of a table with all three is its own.
++        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let (cols, cpool, _) = build_with([16, 16], 8, all, &hi, &lo, None);
++        let mut c = cols.fork(7, 1).unwrap();
++        let mut cb = [0u64; 1];
++        claimed_slice(&c.words, &mut cb).unwrap();
++        assert!(c.seal_claims(cpool.words.len(), &mut cb).is_ok());
++        assert_eq!(c.words, cols.words);
+     }
+ 
+     #[test]

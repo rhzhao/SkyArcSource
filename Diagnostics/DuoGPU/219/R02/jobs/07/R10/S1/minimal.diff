@@ -1,0 +1,495 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R9. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R10. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -482,6 +482,9 @@
+ // cannot temporarily duplicate a large array behind the caller's budget.
+ const CACHE_BLOCK: usize = 256;
+ const NO_LINK: u32 = u32::MAX;
++// Source-level rollback inside the opt-in dayproj path. Neither the
++// ordered local grant nor the floating point solver depends on this.
++const DAY_NARROW: bool = true;
+ 
+ fn day_storage<T>(n: usize, left: &mut usize) -> Result<Vec<T>, Fault> {
+     let bytes = std::mem::size_of::<T>();
+@@ -664,17 +667,19 @@
+     }
+ }
+ 
+-// Sparse row directory, independent of P2's scheduling order. The two
+-// ends of a gap never share a face chain, even for a very long caster.
++// A read-only index of P2's exact list. It grants no write or publication
++// authority. Only S6/P2 can establish that the impact closure is complete.
+ struct DayPlan {
+     offsets: Vec<u32>,
+     segments: Vec<DaySegment>,
++    local: bool,
+ }
+ 
+ impl DayPlan {
+     fn new(
+         view: &View,
+         strips: &[Rect],
++        local: bool,
+         left: &mut usize,
+         live: &impl Fn() -> bool,
+     ) -> Result<(Self, usize), Fault> {
+@@ -692,6 +697,19 @@
+             if !valid_rect(view, rect) {
+                 return Err(Fault::Grid);
+             }
++            if local {
++                if rect.y1 - rect.y0 != PAGE_SIDE {
++                    return Err(Fault::Grid);
++                }
++                if i != 0 {
++                    let prev = strips[i - 1];
++                    // S6 emits maximal runs. Even two touching pieces on
++                    // one row would disagree with the S3 exact cursor.
++                    if rect.y0 < prev.y0 || (rect.y0 == prev.y0 && rect.x0 <= prev.x1) {
++                        return Err(Fault::Grid);
++                    }
++                }
++            }
+             let p = rect.pages();
+             // Both axes <= 2048. Check the sum before allocating even
+             // when the supplied list contains duplicate rectangles.
+@@ -712,8 +730,7 @@
+                 });
+             }
+         }
+-        // Only the directory is sorted. No caster or commit order changes.
+-        segments.sort_unstable_by_key(|s| (s.y, s.x0));
++        // Never repair a bad grant by sorting or coalescing its entries.
+         let mut cursor = 0usize;
+         let mut first = 0u32;
+         for y in 0..height {
+@@ -737,24 +754,209 @@
+             return Err(Fault::Check);
+         }
+         offsets.push(cursor as u32);
+-        Ok((Self { offsets, segments }, cells))
++        Ok((Self { offsets, segments, local }, cells))
+     }
+ 
+-    // P2 supplies the original segment or a subset. Never stitch two
+-    // independent grants into a larger read or treat a missing row as air.
++    // Only the full-grid builder can supply a subrectangle of a segment.
+     fn segment(&self, y: u32, p: Rect) -> Result<&DaySegment, Fault> {
+         let start = self.offsets[y as usize] as usize;
+         let end = self.offsets[y as usize + 1] as usize;
+         let row = &self.segments[start..end];
+         let i = row.partition_point(|s| s.x1 <= p.x0);
+         let s = row.get(i).ok_or(Fault::Grid)?;
+-        if s.y != y || p.x0 < s.x0 || p.x1 > s.x1 || s.class == DayClass::Pending {
++        if s.y != y || p.x0 < s.x0 || p.x1 > s.x1 || s.class == DayClass::Pending
++            || (self.local && (p.h() != 1 || p.x0 != s.x0 || p.x1 != s.x1))
++        {
+             return Err(Fault::Grid);
+         }
+         Ok(s)
++    }
++}
++
++// The owner of this arena is a single completed projection, never a
++// direction-wide or frame-wide cache. A face number is the unique slot
++// assigned to one occurrence in that final AS stream (even for duplicates).
++// Only immutable, *unclipped* geometry is shared. No depth, empty bit, row
++// mask, caller choice or segment-local bound crosses a segment boundary.
++struct DayGeometry {
++    face: u32,
++    outer: Rect,
++    upper: Upper,
++}
++
++impl DayGeometry {
++    fn from_raw(
++        face: u32,
++        triangles: &DayCache<[Point; 3]>,
++        view: &View,
++        whole: Rect,
++    ) -> Result<Self, Fault> {
++        let projected = ProjectedFace::new(*triangles.get(face)?).ok_or(Fault::NonFinite)?;
++        let outer = projected.span(view, whole).ok_or(Fault::Check)?;
++        Ok(Self { face, outer, upper: Upper::from_face(&projected) })
++    }
++
++    fn clipped(&self, r: Rect) -> Result<Rect, Fault> {
++        // Intersect the original padded integer span. This is exactly the
++        // max/min clipping of ProjectedFace::span on a nonnegative grid.
++        let span = Rect {
++            x0: self.outer.x0.max(r.x0), x1: self.outer.x1.min(r.x1),
++            y0: self.outer.y0.max(r.y0), y1: self.outer.y1.min(r.y1),
++        };
++        if span.x0 >= span.x1 || span.y0 >= span.y1 {
++            return Err(Fault::Check);
++        }
++        Ok(span)
+     }
+ }
+ 
++struct DayRun {
++    face: u32,
++    geometry: u32,
++    x0: u16,
++    x1: u16,
++}
++
++enum DayOrder {
++    Chain(DayCache<DayLink>),
++    Narrow { runs: Vec<DayRun>, shared: DayCache<DayGeometry> },
++}
++
++impl DayOrder {
++    // Reserve all indices before changing a segment. A refusal keeps
++    // every R9 chain intact. Geometry blocks can then grow on demand,
++    // with the retained three-point path available for every run.
++    fn pack(
++        view: &View,
++        whole: Rect,
++        plan: &mut DayPlan,
++        tiles: &[DayTile],
++        triangles: &DayCache<[Point; 3]>,
++        links: DayCache<DayLink>,
++        budget: usize,
++        left: &mut usize,
++        live: &impl Fn() -> bool,
++    ) -> Result<Self, Fault> {
++        use std::mem::size_of;
++        let mut room = *left;
++        let Ok(mut runs) = day_storage::<DayRun>(links.len, &mut room) else {
++            return Ok(Self::Chain(links));
++        };
++        let Ok(mut last) = day_storage::<(u32, u32)>(triangles.len, &mut room) else {
++            *left = room;
++            return Ok(Self::Chain(links));
++        };
++        let raw = size_of::<[Point; 3]>();
++        let delta = size_of::<DayGeometry>().saturating_sub(raw);
++        let base = links.len.saturating_mul(size_of::<DayRun>() + raw);
++        let mut spare = budget.saturating_sub(base);
++        let limit = (links.len / 2)
++            .min(room / size_of::<DayGeometry>())
++            .min(spare / (2 * delta.max(1)));
++        let Ok(mut shared) = DayCache::<DayGeometry>::new(limit, &mut room) else {
++            *left = room;
++            return Ok(Self::Chain(links));
++        };
++        let mut admit = shared.limit != 0;
++        last.resize(triangles.len, (NO_LINK, NO_LINK));
++        for s in &mut plan.segments {
++            if !live() {
++                return Err(Fault::Snapshot);
++            }
++            if s.class != DayClass::Boundary {
++                s.chain = DayRow::EMPTY;
++                continue;
++            }
++            let start = runs.len() as u32;
++            let mut id = s.chain.head;
++            let mut previous_face = None;
++            for k in 0..s.chain.count {
++                if k % 256 == 0 && !live() {
++                    return Err(Fault::Snapshot);
++                }
++                let link = *links.get(id)?;
++                let x0 = u32::from(link.x0);
++                let x1 = u32::from(link.x1);
++                if x0 < s.x0 || x0 >= x1 || x1 > s.x1
++                    || previous_face.is_some_and(|f| f > link.face)
++                    || (link.next != NO_LINK && link.next <= id)
++                    || (id == s.chain.tail) != (k + 1 == s.chain.count)
++                {
++                    return Err(Fault::Check);
++                }
++                previous_face = Some(link.face);
++                id = link.next;
++                // A later flat ceiling may already dominate this whole run.
++                if !tiles[s.index(x0)..s.index(x1)].iter().any(|t| t.hi > t.uniform_hi) {
++                    continue;
++                }
++                let prev = last.get_mut(link.face as usize).ok_or(Fault::Check)?;
++                let mut geometry = NO_LINK;
++                // Match by original occurrence, never by approximate depth,
++                // a triangle hash, a buffer address or a neighbouring page.
++                if prev.0 < start && s.y.abs_diff(prev.1) == 1 && spare >= delta {
++                    let prior = runs.get_mut(prev.0 as usize).ok_or(Fault::Check)?;
++                    if prior.face != link.face {
++                        return Err(Fault::Check);
++                    }
++                    if prior.x0 <= link.x1 && link.x0 <= prior.x1 {
++                        if prior.geometry != NO_LINK {
++                            geometry = prior.geometry;
++                            spare -= delta;
++                        } else if admit && spare >= 2 * delta {
++                            let g = DayGeometry::from_raw(link.face, triangles, view, whole)?;
++                            match shared.push(g, &mut room) {
++                                Ok(slot) => {
++                                    geometry = slot;
++                                    prior.geometry = slot;
++                                    spare -= 2 * delta;
++                                    admit = shared.len < shared.limit;
++                                }
++                                Err(Fault::Budget) => admit = false,
++                                Err(f) => return Err(f),
++                            }
++                        }
++                    }
++                }
++                if runs.len() >= links.len {
++                    return Err(Fault::Check);
++                }
++                *prev = (runs.len() as u32, s.y);
++                runs.push(DayRun { face: link.face, geometry, x0: link.x0, x1: link.x1 });
++            }
++            let end = runs.len() as u32;
++            if id != NO_LINK || end <= start {
++                return Err(Fault::Check);
++            }
++            s.chain = DayRow { head: start, tail: end - 1, count: end - start };
++        }
++        *left = room;
++        Ok(Self::Narrow { runs, shared })
++    }
++
++    #[inline]
++    fn read(&self, id: u32, tail: u32) -> Result<(DayLink, u32), Fault> {
++        match self {
++            Self::Chain(links) => Ok((*links.get(id)?, NO_LINK)),
++            Self::Narrow { runs, .. } => {
++                let r = runs.get(id as usize).ok_or(Fault::Check)?;
++                let next = if id == tail { NO_LINK } else { id + 1 };
++                Ok((DayLink { face: r.face, next, x0: r.x0, x1: r.x1 }, r.geometry))
++            }
++        }
++    }
++
++    #[inline]
++    fn geometry(&self, slot: u32, face: u32) -> Result<&DayGeometry, Fault> {
++        let Self::Narrow { shared, .. } = self else { return Err(Fault::Check) };
++        let g = shared.get(slot)?;
++        if g.face != face {
++            return Err(Fault::Check);
++        }
++        Ok(g)
++    }
++}
++
+ /// One private daylight upper envelope, immutable after build. The full
+ /// AS is mandatory even when the requested output is just one page.
+ pub struct DayProjection {
+@@ -763,7 +965,7 @@
+     tiles: Vec<DayTile>,
+     plan: DayPlan,
+     triangles: DayCache<[Point; 3]>,
+-    links: DayCache<DayLink>,
++    links: DayOrder,
+     bytes: usize,
+ }
+ 
+@@ -784,7 +986,7 @@
+     ) -> Result<(Self, [u64; 2]), Fault> {
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+-        Self::build_for_strips(view, tris, ticket, scratch_bytes, &[whole], live)
++        Self::build_scoped(view, tris, ticket, scratch_bytes, &[whole], false, live)
+     }
+ 
+     /// One projection and one shared set of bins for the entire grant.
+@@ -798,6 +1000,18 @@
+         strips: &[Rect],
+         live: impl Fn() -> bool,
+     ) -> Result<(Self, [u64; 2]), Fault> {
++        Self::build_scoped(view, tris, ticket, scratch_bytes, strips, true, live)
++    }
++
++    fn build_scoped(
++        view: &View,
++        tris: &[V],
++        ticket: Ticket,
++        scratch_bytes: usize,
++        strips: &[Rect],
++        local: bool,
++        live: impl Fn() -> bool,
++    ) -> Result<(Self, [u64; 2]), Fault> {
+         if !ticket.live() || !live() {
+             return Err(Fault::Snapshot);
+         }
+@@ -820,7 +1034,7 @@
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+         let mut left = scratch_bytes;
+-        let (mut plan, n) = DayPlan::new(view, strips, &mut left, &live)?;
++        let (mut plan, n) = DayPlan::new(view, strips, local, &mut left, &live)?;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
+         let count = tris.len() / 3;
+@@ -938,6 +1152,15 @@
+             }
+             s.class = class;
+         }
++        // Nothing from the transient AS traversal is visible to a worker
++        // before the final face and every requested boundary have sealed.
++        let links = if local && DAY_NARROW && plan.segments.len() > 1 && links.len > 1 {
++            DayOrder::pack(
++                view, whole, &mut plan, &tiles, &triangles, links, scratch_bytes, &mut left, &live,
++            )?
++        } else {
++            DayOrder::Chain(links)
++        };
+         if !live() {
+             return Err(Fault::Snapshot);
+         }
+@@ -1138,7 +1361,7 @@
+             if walked % 256 == 0 && !live() {
+                 return Err(Fault::Snapshot);
+             }
+-            let link = self.links.get(id)?;
++            let (link, shared) = self.links.read(id, row.tail)?;
+             if (link.next != NO_LINK && link.next <= id)
+                 || (link.next == NO_LINK) != (id == row.tail)
+                 || walked >= row.count || link.x0 >= link.x1
+@@ -1156,11 +1379,15 @@
+             if x >= end {
+                 continue;
+             }
+-            // Fetch once for the intersecting run, even when refinement
+-            // was declined on some interior pages. No reprojection.
+-            let face = ProjectedFace::new(*self.triangles.get(link.face)?)
+-                .ok_or(Fault::NonFinite)?;
+-            let upper = Upper::from_face(&face);
++            let raw;
++            let geometry = if shared == NO_LINK {
++                let whole = Rect { x0: 0, y0: 0, x1: view.grid[0], y1: view.grid[1] };
++                raw = DayGeometry::from_raw(link.face, &self.triangles, view, whole)?;
++                &raw
++            } else {
++                self.links.geometry(shared, link.face)?
++            };
++            let upper = &geometry.upper;
+             while x < end {
+                 let first = x;
+                 while x < end && enabled(x) {
+@@ -1169,7 +1396,7 @@
+                 let run = Rect {
+                     x0: first * PAGE_SIDE, y0, x1: x * PAGE_SIDE, y1: y0 + PAGE_SIDE,
+                 };
+-                let span = face.span(view, run).ok_or(Fault::Check)?;
++                let span = geometry.clipped(run)?;
+                 *visits += span.w() as u64 * span.h() as u64;
+                 if *visits > MAX_VISITS {
+                     return Err(Fault::Budget);
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""R9 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R10 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ import os
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "e6a9a8652501da5932ee1236088690985a629a896094d67f787c884fbd90bda1"
++PAYLOAD_SHA = "1ad281cd2be29e799c549f7da33270311f9aa67555ad199211a8a6a9df4f8845"
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -13,51 +13,56 @@
+     return path.read_bytes()
+ 
+ 
+-def _inputs():
++def _inputs(source):
+     script = Path(__file__).absolute()
+     if script.name != "patch.py" or script.parent.name != "S1":
+         raise ValueError("S1 requires its own script and payload")
++    if source is not None and Path(source).absolute() / "S1" != script.parent:
++        raise ValueError("S1 must be loaded from the selected source tree")
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R9 S1.') or not src.startswith(b"//! R02 07/S1 R9."):
+-        raise ValueError("S1 requires the R9 pair")
++    if not body.startswith(b'"""R10 S1.') or not src.startswith(b"//! R02 07/S1 R10."):
++        raise ValueError("S1 requires the R10 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R9 patch")
++        raise ValueError("S1 payload differs from this R10 patch")
+     return src, sha256(body).digest()
+ 
+ 
+-def _work_dir(work):
+-    # M2 passes the destination parent explicitly for relocated snapshots.
+-    # No destination or environment variable selects the source payload.
+-    if work is None:
+-        override = os.environ.get("SKYARC_S07_D")
+-        if override:
+-            work = Path(override) / "work"
+-        else:
+-            base = next((p for p in Path(__file__).absolute().parents
+-                         if (p / "baseline/A1.sha256").is_file()),
+-                        Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02"))
+-            work = base / "work"
+-    work = Path(work).absolute()
+-    marker = work.parent / "baseline/A1.sha256"
+-    if (work.name != "work" or not work.is_dir() or work.resolve(strict=True) != work
++def _work_dir(work, d):
++    if d is None:
++        d = os.environ.get("SKYARC_S07_D") or next(
++            (p for p in Path(__file__).absolute().parents
++             if (p / "baseline/A1.sha256").is_file()), None)
++    if d is None:
++        raise ValueError("S1 requires the assembly D or a frozen tree below D")
++    base = Path(d).absolute()
++    marker = base / "baseline/A1.sha256"
++    top = base / "work"
++    work = top if work is None else Path(work).absolute()
++    if ((work != top and top not in work.parents)
++            or not work.is_dir() or work.resolve(strict=True) != work
+             or not marker.is_file() or marker.resolve(strict=True) != marker):
+-        raise ValueError("S1 requires a real D/work and baseline marker")
+-    return work
++        raise ValueError("S1 requires a real work root inside D/work")
++    return top, work
+ 
+ 
+-def apply(root: Path, *, work=None):
+-    work = _work_dir(work)
++def apply(root: Path, *, work=None, src=None, d=None, narrow=True):
++    top, work = _work_dir(work, d)
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+     if (work not in root.parents or root.resolve(strict=True) != root
+             or apple.resolve(strict=True) != apple or not apple.is_dir()):
+         raise ValueError("S1 requires a real 218 clone below D/work")
+-    parts = [part.casefold() for part in root.relative_to(work).parts]
++    parts = [part.casefold() for part in root.relative_to(top).parts]
+     if parts[0] == "app" or "packages" in parts:
+         raise ValueError("S1 refuses public package destinations")
+-    src, before = _inputs()
++    payload, before = _inputs(src)
++    switch = b"const DAY_NARROW: bool = true;"
++    if type(narrow) is not bool or payload.count(switch) != 1:
++        raise ValueError("S1 requires an explicit boolean and one narrow switch")
++    if not narrow:
++        payload = payload.replace(switch, b"const DAY_NARROW: bool = false;")
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+         ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+@@ -69,11 +74,11 @@
+     dest = target / "upper.rs"
+     if target.is_symlink() or dest.is_symlink() or dest.exists():
+         raise ValueError("S1 refuses a redirected or occupied target")
+-    if _inputs()[1] != before:
++    if _inputs(src)[1] != before:
+         raise ValueError("S1 source snapshot changed during preflight")
+     target.mkdir(exist_ok=True)
+     if target.resolve(strict=True) != target or not target.is_dir():
+         raise ValueError("S1 refuses a redirected solar219 directory")
+     with dest.open("xb") as out:
+-        out.write(src)
++        out.write(payload)
+     return [dest]

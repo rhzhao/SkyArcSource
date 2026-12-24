@@ -1,0 +1,322 @@
+--- R18/C02/api.md	2026-12-20 07:24:28
++++ R19/C02/api.md	2026-12-20 07:37:02
+@@ -1,42 +1,59 @@
+-# 07 C02 · R18 api.md（07:37 前公开，按 reviews/R17/07/development.md）
++# 07 C02 · R19 api.md（按 reviews/R18/07/development.md 与 reviews/R4/07/decision.md）
+ 
+-父本 `reviews/R17/07/input/C02`，与 jobs/07/R17/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R17 稿不改，旧接口全部保留。
++父本 `reviews/R18/07/input/C02`，与 jobs/07/R18/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R18 稿不改，旧接口全部保留。
++已读 R4 原件：N07 `84bfeacf…`、J07 `5e4affea…`（与 decision 所记一致）。
+ 不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。
+ 
+-## 1. M2 R17 整帧选择中实际可达的分歧（静读 m2.rs:636–790、930、m2core.rs:490）
+-| # | 实况 | 可达后果 | 处理 |
+-|---|---|---|---|
+-| a | `scene_decision(&scene_stamps(&p.frame))` 用的是**所选 pair 自己的**帧戳。它在构造时就自洽，从不与当前世界、AS、blocks 比较 | 将来出现动态生产者时，旧世界的表配新世界照样放行。218 换场景会 drop Slot，所以当前不触发 | 新增 `frame_scene(current, pair)`：pair ≠ current → 只能回原（flags=0），不许用表 |
+-| b | `s.pairs.is_empty()` 时直接 `return`，**不做任何场景判定** | 无表时，A 本身混代也不会被隔离 | `frame_scene(Some(current), None)`：current 不一致 → NoCommit；一致 → 只回原 |
+-| c | `lights` 恒等于 publisher | 多光源代号检查形同虚设；218 没有独立光源缓冲，因此成立 | 保留；有独立光源缓冲时必须传它自己的代号（R10 起的边界） |
+-| d | 单向撤回后 `choose(sun).unwrap_or(0)` 回落到另一方向的 pair | 该 pair 票键 ≠ 当前 uniform，`bind_canon` 为假 → Original，flags=0；撤回的 pair 自身是 `Reason::Revoked` | 无分歧，不改 |
+-| e | 无 drawable：`abandon` 只在 `NotEnqueued` 时把该 serial 记为完成；`committable()` 对 07 从未见过的 command buffer 返回 true | 前后帧各自独立判定，选择器冻结不等于提交 | 无分歧，不改 |
++## 1. frame_scene 的独立世界戳从何而来
++- **218 现状**：当前世界只有一个可信来源，就是 Scene::build 时 S6 发的 `dirty::new_snapshot()`（M2 R18 m2.rs:419–420，日昏共用）。AS 与 blocks 在同一次 build 中生成（scene.rs:518–524），信标等光源来自 uniform 和静态几何。所以 M2 应在 **Slot**（每次 Scene::build 新建）上保存这个号，以 `current = Some(SceneStamps07 { publisher: s, accel: s, blocks: s, lights: s })` 传入。它与 pair 的 `p.frame` 无关：pair 是在构造时拷贝的同一个号。
++- 实话：在 218 中这两个来源数值相同，`frame_scene` 只能拦截"Slot 与 pair 来自不同 build"这一种情况（例如延迟落地的旧 pair）。
++- **动态宿主**（将来）：`publisher` 取 C05 `Publisher::frame()` 的 gen，`accel` 取实际绑定的 AS 部件代号，`blocks` 取实际绑定的 blocks 部件代号，`lights` 取独立光源缓冲代号（没有独立缓冲时等于 publisher）。四者分别由各自所有者记录，不能从 pair 或表头反推。
+ 
+-## 2. 新增（admit07.rs）：当前世界与 pair 的整帧场景判定
++## 2. 同一处状态优先级（admit07.rs 新增）
+ ```rust
+-#[must_use] pub enum FrameScene07 { NoCommit(Reject), OriginalOnly(Reject), MayUseTable }
+-pub fn frame_scene(current: Option<&SceneStamps07>, pair: Option<&SceneStamps07>) -> FrameScene07;
++pub enum Rebuild07 { Idle, Returned(PublishGate07) }      // 本帧 settle 时是否有重建返回（并已算出 publish_gate）
++pub struct FrameIn07 {
++    pub drawable: bool,                       // 宿主本帧有 drawable
++    pub current: Option<SceneStamps07>,       // §1 独立世界戳
++    pub pair: Option<SceneStamps07>,          // 所选 pair 的帧戳；无 pair 为 None
++    pub rebuild: Rebuild07,
++    pub revoked: bool,                        // 只在 S6 invalidate_before / cancel 返回 Ok 后才为 true（N07-R4-02）
++    pub encoded: bool,                        // 撤销时本 command buffer 是否已编码
++    pub table_live: bool,                     // acquire 成功、容量够、ABI 对、checked_binding Some
++    pub table_current: bool,                  // 绑定的票就是该 pair 当前已发布的票（不是旧代或在途重建的旧表）
++    pub dir_ok: bool,                         // bind_canon 为真、且 blocks 当前字段方向与 uniform 一致
++}
++#[must_use] pub enum FrameState07 { Abandon, NoCommit(Reject), Original(Why07), Consult }
++pub fn frame_state(i: &FrameIn07) -> FrameState07;
+ ```
+-| current | pair | 结果 |
+-|---|---|---|
+-| None | None | `OriginalOnly(BindingUnchecked)`：没有 07 信息，A 照 218 原样，可提交 |
+-| None | Some(p) | 与 R17 相同：`scene_decision(p)` 为 NoCommit → NoCommit，否则 `MayUseTable`（兼容现状） |
+-| Some(c) 不一致 | 任意 | `NoCommit`（世界本身混代，保留旧帧；无表时同样适用） |
+-| Some(c) 一致 | None | `OriginalOnly(BindingUnchecked)`：无表启动，A 同代，可提交 |
+-| Some(c) 一致 | Some(p) ≠ c | `OriginalOnly(GenMismatch)`：pair 属于别的世界，只能 flags=0 回原 |
+-| Some(c) 一致 | Some(p) == c | `MayUseTable`，之后照常 `bind_canon` 与 `Selector07::decide` |
+-M2 调用点：`begin` 的 `if s.pairs.is_empty()` 之前取当前世界四个戳（若宿主可得）；`scene_decision(&scene_stamps(&p.frame))` 处改为 `frame_scene(current.as_ref(), Some(&scene_stamps(&p.frame)))`。`OriginalOnly` → flags=0（A），`NoCommit` → 沿用 M2 已有的不提交路径。
++固定次序，先命中先返回：
++1. `!drawable` → **Abandon**：不提交，宿主调用 `abandon`（M2 R18 已有，只在 NotEnqueued 时记完成）。选择器状态不变。
++2. `rebuild == Returned(NoCommit)` 或 `frame_scene(current, pair) == NoCommit` → **NoCommit**：世界不齐，先判真实世界代，再处理撤销（N07-R4-02）。
++3. `revoked && !encoded` → **Original(NoTable)**；`revoked && encoded` → 继续往下（已编码的帧用的是一致的旧快照，资源保活）。
++4. `frame_scene == OriginalOnly`（无 pair、无 07 信息、pair 属于别的世界）→ **Original(NoTable)**：无表时 A 同代，可提交，**不是旧帧**。
++5. `!table_live` → **Original(NoTable)**。
++6. `!table_current`（旧表）→ **Original(NoTable)**。`Returned(KeepOld)` 不影响这一步：旧对仍是该 pair 当前已发布的票。
++7. `!dir_ok`（方向错，含日昏不符）→ **Original(BlocksStale)**。
++8. 否则 → **Consult**：调用 `Selector07::decide`，它可能返回 Table、Original 或 NoCommit。
++撤销请求被 S6 拒绝（Stale/InvalidInput）时，`revoked` 必须保持 false，不得提前永久关表（N07-R4-02）。
+ 
+-## 3. 交 S6：移动 → 删除 → 撤销 → 改光（同一对象 X，稳定 ID 路径）
+-`record(old, new, path)` 按"本次提交的净变化"写入（旧址 → Remove，新址 → Add，每段运动盒 → Add）：
++## 3. 完整光向与非正规数分类（R4 起已实现，本版列证；日昏各自独立）
++| 输入 | 类别 | Rust（light07.rs） | MSL（light07.metal） | 结论 |
++|---|---|---|---|---|
++| sun.x / sun.z | ±0 或正规有限 | `comp_ok` :157 | `l07_comp_ok` :37 | 合法 |
++| sun.x / sun.z | 次正规、NaN、±Inf | `comp_ok` 拒 | 同 | 不发票；片元门关 → 原查询 |
++| sun.y | 正规正 | `normal_pos` :151 | `l07_normal_pos` :32 | 合法 |
++| sun.y | ±0、次正规、负、NaN、±Inf | `normal_pos` 拒（`guard_build` :379 → SunBelowHorizon/SunSubnormal/SunNonFinite） | 同 | 地平线以下或无效，不判昏 |
++| ‖s‖² | 偏离超过 4e-6 | `guard_build` → SunNotUnit | 片元依赖票键逐位相同 | 不发票 |
++| 日 / 昏 | `bits(y) > 0x3f000000`（y > 0.5）为日，`0x00800000 ≤ bits ≤ 0x3f000000` 为昏 | `day_of` :364 | `l07_day` :51 | 两向分开判，y=0.5 精确值归昏 |
++| sun.w | 正规正 | `sun_gate` :352 | `l07_sun_w_on` :62 | 合法；`w > 0.5` 读日字段 |
++| sun.w | ±0、次正规、负、NaN、±Inf | `sun_gate` 拒 | 同 | 无直射 → 原查询 |
++| 剖面与字段 | `day_of(y)` 与 `w > 0.5` 必须一致 | `canon`（admit07） | 由票键逐位相同保证 | 不一致 → PeriodMismatch，不发票 |
++| optics.x | 正、有限且 > 0.5 | `rt_gate` :346 | `l07_rt_gate_bits` :56 | 其余（含次正规、NaN）→ 原查询 |
++| 零权乘 | 恰为 ±0 才可跳过（次正规不跳） | `zero_weight_ok` :316 | `l07_zero_weight` :109 | M2 零权门须用位判（N07-R4-01） |
++- 日、昏各有自己的 `CanonLight07`、`BudgetGrant07` 与票；一个方向撤回不影响另一方向，也不继承另一方向的准入。
+ 
+-| 场景 | 本次提交 base → next | `record` 调用 | 记录盒 | `take` 结果 | S6 更新 |
+-|---|---|---|---|---|---|
+-| 四步各自提交 ① 移动 A→B（运动段 S） | A → B | `record(Some(A), Some(B), &[S])` | A、B、S | Regions(3) | 局部重建三区；旧对服务在途帧 |
+-| ② 删除 | B → 无 | `record(Some(B), None, &[])` | B | Regions(1) | 局部重建 B（显露的后楼由完整点流重算） |
+-| ③ 撤销删除 | 无 → B | `record(None, Some(B), &[])` | B | Regions(1) | 局部重建 B |
+-| ④ 改光 | 光键变化 | `record_relight(k0, k1)` | Relight | Whole | 整建新票；新帧在新表发布前走 Original |
+-| 四步同一提交 | A → B，含 S，并改光 | `record(Some(A), Some(B), &[S])` + `record_relight` | A、B、S、Relight | **Whole**（改光优先） | 整建 |
+-| 移动+删除+撤销同一提交（不改光） | A → B（净变化），S | `record(Some(A), Some(B), &[S])` | A、B、S | Regions(3) | 与 ① 相同 |
+-| 移动+删除同一提交 | A → 无，S | `record(Some(A), None, &[S])` | A、S | Regions(2) | B 从未发布，不需要区域 |
+-- 任一盒无效、base 混代（`bind_base` 失败）、改光 → Whole。218/221 没有稳定 ID，一律整建。
++## 4. 链接前置拒绝（patch.py，N07-R4-04 与本轮"十岗统一"）
++- 在解析任何路径之前，先拒绝脚本自身或其任一上级目录是软链接（不调用 `resolve()`，逐级检查 `is_symlink`）。
++- 可写目的：`root`、`graphics`、`graphics/src`、`graphics/src/apple`、`solar219` 任一为软链接即拒绝；目标文件必须不存在（因此不可能是已有硬链接）。全部检查在第一次写入之前完成，任何一项失败都不写。
++- 载荷源文件：除原有的软链接与 sha256 检查外，`st_nlink != 1` 也拒绝（与 S1/S2/S3/S4/S6 口径一致）。
+--- R18/C02/admit07.rs	2026-12-20 07:25:05
++++ R19/C02/admit07.rs	2026-12-20 07:38:38
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1166,7 +1166,80 @@
+                 Some(_) => FrameScene07::MayUseTable,
+             }
+         }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R19: one place for the frame-state priority
++
++/// Did a re-activation return this frame (publish_gate already evaluated)?
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Rebuild07 {
++    Idle,
++    Returned(PublishGate07),
++}
++
++/// Every per-frame state M2 knows, recorded independently (never read back from GPU).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FrameIn07 {
++    pub drawable: bool,
++    /// Independent world stamps (Slot / Scene::build snapshot in 218; C05 later).
++    pub current: Option<SceneStamps07>,
++    /// The selected pair's own frame stamps; None when no pair exists.
++    pub pair: Option<SceneStamps07>,
++    pub rebuild: Rebuild07,
++    /// True only after S6 accepted the invalidation / cancel (N07-R4-02).
++    pub revoked: bool,
++    /// The command buffer was already encoded when the revoke arrived.
++    pub encoded: bool,
++    /// acquire ok, capacity ok, ABI ok, checked_binding Some.
++    pub table_live: bool,
++    /// The bound ticket is the pair's currently published one (not an old generation).
++    pub table_current: bool,
++    /// bind_canon true and the blocks field direction matches the uniform.
++    pub dir_ok: bool,
++}
++
++#[must_use = "Abandon / NoCommit must not be committed; Consult means call Selector07::decide"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrameState07 {
++    /// No drawable: the host abandons this command buffer (never committed).
++    Abandon,
++    /// Mixed world generations: not committed, previous complete frame kept.
++    NoCommit(Reject),
++    /// Committable original query / A (flags 0).
++    Original(Why07),
++    /// Every precondition holds: ask Selector07::decide.
++    Consult,
++}
++
++/// Fixed order, first hit wins: no drawable, world (and rebuild NoCommit) before any
++/// revoke, revoke before encoding, no pair / foreign pair, no live table, old table,
++/// wrong direction, then the selector. A missing table is never an old frame.
++pub fn frame_state(i: &FrameIn07) -> FrameState07 {
++    if !i.drawable {
++        return FrameState07::Abandon;
++    }
++    if let Rebuild07::Returned(PublishGate07::NoCommit(why)) = i.rebuild {
++        return FrameState07::NoCommit(why);
++    }
++    let scene = frame_scene(i.current.as_ref(), i.pair.as_ref());
++    if let FrameScene07::NoCommit(why) = scene {
++        return FrameState07::NoCommit(why);
++    }
++    if i.revoked && !i.encoded {
++        return FrameState07::Original(Why07::NoTable);
++    }
++    if let FrameScene07::OriginalOnly(_) = scene {
++        return FrameState07::Original(Why07::NoTable);
++    }
++    if !i.table_live || !i.table_current {
++        return FrameState07::Original(Why07::NoTable);
++    }
++    if !i.dir_ok {
++        return FrameState07::Original(Why07::BlocksStale);
+     }
++    FrameState07::Consult
+ }
+ 
+ #[cfg(test)]
+@@ -1715,4 +1788,49 @@
+         md.record(Some(a), None, &[s]);
+         assert_eq!(n(&md), 2);
+     }
++
++    #[test]
++    fn r19_frame_state_priority() {
++        let w5 = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let w6 = SceneStamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6 };
++        let ok = FrameIn07 {
++            drawable: true,
++            current: Some(w5),
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        assert_eq!(frame_state(&ok), FrameState07::Consult);
++        // no drawable beats everything
++        let torn = SceneStamps07 { blocks: 4, ..w5 };
++        assert_eq!(frame_state(&FrameIn07 { drawable: false, current: Some(torn), ..ok }), FrameState07::Abandon);
++        // world first, before a revoke (N07-R4-02)
++        assert_eq!(
++            frame_state(&FrameIn07 { current: Some(torn), revoked: true, ..ok }),
++            FrameState07::NoCommit(Reject::BlocksStale)
++        );
++        assert_eq!(
++            frame_state(&FrameIn07 { rebuild: Rebuild07::Returned(PublishGate07::NoCommit(Reject::SceneStale)), ..ok }),
++            FrameState07::NoCommit(Reject::SceneStale)
++        );
++        // revoke: before encoding -> original; after encoding -> continue
++        assert_eq!(frame_state(&FrameIn07 { revoked: true, ..ok }), FrameState07::Original(Why07::NoTable));
++        assert_eq!(frame_state(&FrameIn07 { revoked: true, encoded: true, ..ok }), FrameState07::Consult);
++        // no pair (table-less A, same generation) and a foreign pair: committable original
++        assert_eq!(frame_state(&FrameIn07 { pair: None, ..ok }), FrameState07::Original(Why07::NoTable));
++        assert_eq!(frame_state(&FrameIn07 { current: Some(w6), ..ok }), FrameState07::Original(Why07::NoTable));
++        // no live table, old table, wrong direction
++        assert_eq!(frame_state(&FrameIn07 { table_live: false, ..ok }), FrameState07::Original(Why07::NoTable));
++        assert_eq!(frame_state(&FrameIn07 { table_current: false, ..ok }), FrameState07::Original(Why07::NoTable));
++        assert_eq!(frame_state(&FrameIn07 { dir_ok: false, ..ok }), FrameState07::Original(Why07::BlocksStale));
++        // a rebuild that keeps the old pair does not change the frame decision
++        assert_eq!(
++            frame_state(&FrameIn07 { rebuild: Rebuild07::Returned(PublishGate07::KeepOld(Reject::GenMismatch)), ..ok }),
++            FrameState07::Consult
++        );
++    }
+ }
+--- R18/C02/patch.py	2026-12-20 07:25:05
++++ R19/C02/patch.py	2026-12-20 07:38:38
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R18). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R19). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -16,17 +16,30 @@
+ apply(root, *, work=None, src=None, d=None) -> list            (M2 `_owner_kw` contract)
+ """
+ import hashlib
++import os
+ import re
+ from pathlib import Path
+ 
+ HERE = Path(__file__).resolve().parent
++# R19 (N07-R4-04): the script's own path as given, NOT resolved, for the symlink pre-check.
++_SELF = Path(os.path.abspath(__file__))
+ 
++
++def _self_check():
++    """Refuse before anything else if this script or any directory above it is a
++    symlink (checked on the unresolved path, so a link can never redirect HERE)."""
++    for q in (_SELF, *_SELF.parents):
++        if q.is_symlink():
++            raise RuntimeError('C02: script path goes through a symlink: %s' % q)
++    if _SELF.resolve().parent != HERE:
++        raise RuntimeError('C02: script location changed since import')
++
+ # sha256 of the payload files that must sit next to this script (N07-R3-01).
+ PAYLOAD = {
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'b9bd22b826d917c0347927a228f1d83762e62bf1353becd437348bd388657ab4',
++    'admit07.rs': '5b83049ded38a2cded6ecc621cfc459112d7826042d0bc8a9457b2fc382b9604',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+@@ -104,6 +117,7 @@
+ 
+ def resolve_source(src=None):
+     """The same-round source: `src` is the input root, its C02/ must be this directory."""
++    _self_check()
+     if src is None:
+         return HERE
+     s = Path(src)
+@@ -117,6 +131,7 @@
+ 
+ def payload(name, base=HERE):
+     """Read one payload file from the same-round directory after link and hash checks."""
++    _self_check()
+     if name not in PAYLOAD:
+         raise RuntimeError('C02 unknown payload %r' % name)
+     if Path(base).resolve() != HERE:
+@@ -124,6 +139,9 @@
+     p = HERE / name
+     if p.is_symlink() or not p.is_file() or p.resolve().parent != HERE:
+         raise RuntimeError('C02 payload must be a regular file in %s: %s' % (HERE, name))
++    if p.stat().st_nlink != 1:
++        # R19: same rule as S1/S2/S3/S4/S6 (N07-R4-04)
++        raise RuntimeError('C02 payload is hard-linked (st_nlink != 1): %s' % name)
+     data = p.read_bytes()
+     if hashlib.sha256(data).hexdigest() != PAYLOAD[name]:
+         raise RuntimeError('C02 payload hash mismatch: %s' % name)
+@@ -275,6 +293,7 @@
+     root: a private copy strictly below work (D/work or below), never D/work/app, never
+     packages or baseline. d: frozen D (explicit, else discovered among ancestors, else
+     refused). src: the same-round input root whose C02/ is this directory."""
++    _self_check()  # R19: before resolving anything
+     dd = resolve_d(d)
+     w = resolve_work(dd, work)
+     base = resolve_source(src)
+@@ -282,6 +301,12 @@
+     if raw.is_symlink():
+         raise RuntimeError('C02 root must not be a symlink: %s' % raw)
+     r = raw.resolve()
++    # R19: every writable component below root must be a real directory (no soft link);
++    # all checks happen before the first write.
++    for comp in (r / 'graphics', r / 'graphics/src', r / 'graphics/src/apple',
++                 r / 'graphics/src/apple/solar219'):
++        if comp.is_symlink():
++            raise RuntimeError('C02 writable path component is a symlink: %s' % comp)
+     if w not in r.parents:
+         raise RuntimeError('C02 apply only on a private copy strictly below the work root: %s' % r)
+     app = (dd / 'work' / 'app').resolve()

@@ -1,0 +1,80 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2914,12 +2914,12 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     metal::float4 _e257 = g.sun;
+     float f2Incidence = metal::dot(n_11, _e257.xyz);
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = g.sun.w;
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2910,12 +2910,12 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     metal::float4 _e257 = g.sun;
+     float f2Incidence = metal::dot(n_11, _e257.xyz);
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = g.sun.w;
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2910,12 +2910,12 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     metal::float4 _e257 = g.sun;
+     float f2Incidence = metal::dot(n_11, _e257.xyz);
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = 0.24f;
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2911,12 +2911,12 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     metal::float4 _e257 = g.sun;
+     float f2Incidence = metal::dot(n_11, _e257.xyz);
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = g.sun.w;
+--- a/night.metal
++++ b/night.metal
+@@ -2911,12 +2911,12 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     metal::float4 _e257 = g.sun;
+     float f2Incidence = metal::dot(n_11, _e257.xyz);
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = g.sun.w;

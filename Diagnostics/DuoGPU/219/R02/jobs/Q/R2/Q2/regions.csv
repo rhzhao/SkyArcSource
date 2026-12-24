@@ -1,0 +1,67 @@
+scene,time,file,a_labels,b_labels,region,xyxy_excl,diff,ge8,ge16,peak,xy,diff_bbox
+Survey,Day,03.png,KLNO,M,old_town,"(0, 1080, 680, 1210)",639,5,0,12,"(263, 1120)","(112, 1107, 640, 1207)"
+Survey,Day,03.png,KLNO,M,lagoon,"(270, 766, 1130, 886)",0,0,0,0,,
+Survey,Day,03.png,KLNO,M,pond,"(165, 1770, 525, 1910)",0,0,0,0,,
+Survey,Day,03.png,KLNO,M,canopy,"(1380, 753, 1470, 912)",0,0,0,0,,
+Survey,Day,04.png,KLMNO,=,tower_shadow_shore,"(1490, 1140, 2110, 1660)",0,0,0,0,,
+Survey,Day,04.png,KLMNO,=,long_shadow_lake,"(145, 1195, 930, 1490)",0,0,0,0,,
+Survey,Day,07.png,KLNO,M,curved_facade,"(2010, 1245, 2558, 1510)",422,60,18,68,"(2443, 1341)","(2437, 1284, 2554, 1502)"
+Survey,Day,07.png,KLNO,M,window_peak,"(2427, 1325, 2459, 1357)",125,16,7,68,"(2443, 1341)","(2437, 1335, 2450, 1351)"
+Survey,Day,07.png,KLNO,M,rear_towers,"(2430, 970, 2825, 1200)",48,0,0,7,"(2796, 1076)","(2791, 1071, 2800, 1081)"
+Survey,Day,07.png,KLNO,M,marina_water,"(1980, 1630, 2640, 2007)",0,0,0,0,,
+Survey,Day,07.png,KLNO,M,water_glint,"(1015, 452, 1340, 599)",0,0,0,0,,
+Survey,Day,07.png,KLNO,M,lower_shadows,"(250, 1420, 1360, 2007)",0,0,0,0,,
+Survey,Day,13.png,KLMNO,=,lake,"(415, 775, 1035, 975)",0,0,0,0,,
+Survey,Day,13.png,KLMNO,=,river_building_shadow,"(630, 1530, 1280, 1650)",0,0,0,0,,
+Survey,Day,13.png,KLMNO,=,coastal_glint,"(590, 200, 859, 370)",0,0,0,0,,
+Survey,Dusk,17.png,KMNO,L,old_town,"(0, 1080, 680, 1210)",171,0,0,5,"(12, 1117)","(0, 1101, 503, 1181)"
+Survey,Dusk,17.png,KMNO,L,lagoon,"(270, 766, 1130, 886)",0,0,0,0,,
+Survey,Dusk,17.png,KMNO,L,pond,"(165, 1770, 525, 1910)",0,0,0,0,,
+Survey,Dusk,17.png,KMNO,L,canopy,"(1380, 753, 1470, 912)",0,0,0,0,,
+Survey,Dusk,18.png,KLMNO,=,tower_shadow_shore,"(1490, 1140, 2110, 1660)",0,0,0,0,,
+Survey,Dusk,18.png,KLMNO,=,long_shadow_lake,"(145, 1195, 930, 1490)",0,0,0,0,,
+Survey,Dusk,21.png,KMNO,L,curved_facade,"(2010, 1245, 2558, 1510)",356,46,17,74,"(2443, 1341)","(2437, 1284, 2556, 1501)"
+Survey,Dusk,21.png,KMNO,L,window_peak,"(2427, 1325, 2459, 1357)",134,35,14,74,"(2443, 1341)","(2437, 1335, 2453, 1349)"
+Survey,Dusk,21.png,KMNO,L,rear_towers,"(2430, 970, 2825, 1200)",0,0,0,0,,
+Survey,Dusk,21.png,KMNO,L,marina_water,"(1980, 1630, 2640, 2007)",0,0,0,0,,
+Survey,Dusk,21.png,KMNO,L,water_glint,"(1015, 452, 1340, 599)",0,0,0,0,,
+Survey,Dusk,21.png,KMNO,L,lower_shadows,"(250, 1420, 1360, 2007)",0,0,0,0,,
+Survey,Dusk,27.png,KLMNO,=,lake,"(415, 775, 1035, 975)",0,0,0,0,,
+Survey,Dusk,27.png,KLMNO,=,river_building_shadow,"(630, 1530, 1280, 1650)",0,0,0,0,,
+Survey,Dusk,27.png,KLMNO,=,coastal_glint,"(590, 200, 859, 370)",0,0,0,0,,
+Nora,Day,Nora-01.png,KLMNPQ,O,lake_highrises,"(1630, 585, 1900, 725)",0,0,0,0,,
+Nora,Day,Nora-01.png,KLMNPQ,O,old_town_shadows,"(1850, 1570, 2740, 1955)",0,0,0,0,,
+Nora,Day,Nora-01.png,KLMNPQ,O,jet_canopy,"(1320, 815, 1470, 930)",0,0,0,0,,
+Nora,Day,Nora-02.png,KLMNPQ,O,tower_reflections,"(1600, 690, 1880, 908)",0,0,0,0,,
+Nora,Day,Nora-02.png,KLMNPQ,O,dome_light_shadow,"(1070, 1300, 1560, 1700)",0,0,0,0,,
+Nora,Day,Nora-02.png,KLMNPQ,O,lake_left,"(300, 916, 1000, 1020)",0,0,0,0,,
+Nora,Day,Nora-03.png,KLMNPQ,O,lake_all_below,"(0, 1180, 2853, 2007)",0,0,0,0,,
+Nora,Day,Nora-03.png,KLMNPQ,O,tower_reflections,"(2160, 1080, 2660, 1570)",0,0,0,0,,
+Nora,Day,Nora-03.png,KLMNPQ,O,canopy,"(1320, 800, 1510, 910)",0,0,0,0,,
+Nora,Day,Nora-03.png,KLMNPQ,O,tower_facade,"(646, 625, 943, 946)",123,12,0,12,"(796, 753)","(786, 747, 801, 761)"
+Nora,Day,Nora-04.png,KLMNPQ,O,road_shadow_water,"(0, 1530, 2853, 2007)",0,0,0,0,,
+Nora,Day,Nora-04.png,KLMNPQ,O,shore_reflection,"(1390, 1835, 2110, 2007)",0,0,0,0,,
+Nora,Day,Nora-04.png,KLMNPQ,O,tower_windows_left,"(0, 720, 196, 990)",145,13,4,19,"(159, 875)","(29, 859, 165, 932)"
+Nora,Day,Nora-04.png,KLMNPQ,O,tower_behind_jet,"(1240, 645, 1340, 890)",0,0,0,0,,
+Nora,Day,Nora-04.png,KLMNPQ,O,canopy_core,"(1365, 837, 1470, 909)",0,0,0,0,,
+Nora,Day,Nora-05.png,K,LMNOPQ,treeline,"(280, 0, 610, 193)",32,0,0,3,"(453, 68)","(449, 64, 457, 74)"
+Nora,Day,Nora-05.png,K,LMNOPQ,rock_slope,"(600, 410, 2130, 645)",0,0,0,0,,
+Nora,Day,Nora-05.png,K,LMNOPQ,canopy_core,"(1360, 847, 1460, 896)",0,0,0,0,,
+Nora,Dusk,Nora-01.png,KLMNOPQ,=,lake_highrises,"(1630, 585, 1900, 725)",0,0,0,0,,
+Nora,Dusk,Nora-01.png,KLMNOPQ,=,old_town_shadows,"(1850, 1570, 2740, 1955)",0,0,0,0,,
+Nora,Dusk,Nora-01.png,KLMNOPQ,=,jet_canopy,"(1320, 815, 1470, 930)",0,0,0,0,,
+Nora,Dusk,Nora-02.png,KLMOPQ,N,tower_reflections,"(1600, 690, 1880, 908)",0,0,0,0,,
+Nora,Dusk,Nora-02.png,KLMOPQ,N,dome_light_shadow,"(1070, 1300, 1560, 1700)",0,0,0,0,,
+Nora,Dusk,Nora-02.png,KLMOPQ,N,lake_left,"(300, 916, 1000, 1020)",0,0,0,0,,
+Nora,Dusk,Nora-03.png,KLMOPQ,N,lake_all_below,"(0, 1180, 2853, 2007)",0,0,0,0,,
+Nora,Dusk,Nora-03.png,KLMOPQ,N,tower_reflections,"(2160, 1080, 2660, 1570)",0,0,0,0,,
+Nora,Dusk,Nora-03.png,KLMOPQ,N,canopy,"(1320, 800, 1510, 910)",0,0,0,0,,
+Nora,Dusk,Nora-03.png,KLMOPQ,N,tower_facade,"(646, 625, 943, 946)",89,4,1,17,"(794, 759)","(788, 748, 800, 761)"
+Nora,Dusk,Nora-04.png,KLMOPQ,N,road_shadow_water,"(0, 1530, 2853, 2007)",0,0,0,0,,
+Nora,Dusk,Nora-04.png,KLMOPQ,N,shore_reflection,"(1390, 1835, 2110, 2007)",0,0,0,0,,
+Nora,Dusk,Nora-04.png,KLMOPQ,N,tower_windows_left,"(0, 720, 196, 990)",43,0,0,5,"(158, 875)","(154, 871, 165, 880)"
+Nora,Dusk,Nora-04.png,KLMOPQ,N,tower_behind_jet,"(1240, 645, 1340, 890)",34,3,1,23,"(1308, 874)","(1304, 872, 1313, 882)"
+Nora,Dusk,Nora-04.png,KLMOPQ,N,canopy_core,"(1365, 837, 1470, 909)",0,0,0,0,,
+Nora,Dusk,Nora-05.png,KLNO,MPQ,treeline,"(280, 0, 610, 193)",66,0,0,3,"(454, 66)","(409, 66, 475, 102)"
+Nora,Dusk,Nora-05.png,KLNO,MPQ,rock_slope,"(600, 410, 2130, 645)",0,0,0,0,,
+Nora,Dusk,Nora-05.png,KLNO,MPQ,canopy_core,"(1360, 847, 1460, 896)",0,0,0,0,,

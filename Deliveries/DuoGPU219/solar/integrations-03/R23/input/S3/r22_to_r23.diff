@@ -1,0 +1,734 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R22 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
++//! R23 binds the S6 target and immutable CSR before committing any strip.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -63,6 +63,8 @@
+         .checked_add(size_of::<Option<&mut DirBuf>>())?
+         .checked_add(size_of::<Option<Indexed<'_>>>())?
+         .checked_add(size_of::<Option<EmptyBand<'_>>>())?
++        .checked_add(size_of::<super::dirty::Upload>())?
++        .checked_add(size_of::<Option<super::dirty::BinKey>>())?
+         // The fixed CSR cursor is gone before the geometry check. No
+         // per-band array or per-worker copy of the complete source.
+         .checked_add(size_of::<[u32; 64]>().max(
+@@ -149,7 +151,9 @@
+     if local_cells == Some(0) {
+         // P2 takes its early restamp arm. It still constructs the Exact
+         // receipt, but no page, worker, heap bitmap or staging list.
+-        let scratch = u64::try_from(std::mem::size_of::<Exact<'_>>()).map_err(|_| Fault::Size)?;
++        let scratch = std::mem::size_of::<Exact<'_>>()
++            .checked_add(std::mem::size_of::<super::dirty::Upload>())
++            .and_then(|n| u64::try_from(n).ok()).ok_or(Fault::Size)?;
+         return Ok(WriterBudget { scratch, ..WriterBudget::default() });
+     }
+     let axis = u64::from(COARSE_AXIS_MAX);
+@@ -352,6 +356,7 @@
+ /// intervals used only while checking the partition.
+ pub struct Indexed<'a> {
+     ticket: Ticket,
++    projection: super::dirty::Projection,
+     view: &'a View,
+     tris: &'a [V],
+     rows: u32,
+@@ -368,29 +373,83 @@
+ #[must_use]
+ pub struct EmptyBand<'p> {
+     plan: &'p super::dirty::Plan,
++    source: &'p Indexed<'p>,
+     rect: Rect,
+-    flags: u32,
+ }
+ 
+-impl EmptyBand<'_> {
+-    fn check(&self, dir: &DirBuf, format: &Format, direct: bool, runs: bool, cluster: bool)
+-        -> Result<(), Fault>
+-    {
+-        // On a local grant this must run INSIDE Local::submit, even
+-        // when every corner is empty and no allocator will be called.
+-        plan_ticket(self.plan, dir, self.rect)?;
+-        let bits = self.plan.paths().ok_or(Fault::Snapshot)?.selected;
+-        if self.flags != dir.words[layout::H_FLAGS]
+-            || !self.plan.matches_backend(format.columns(), direct, runs)
+-            || (bits & 2 != 0) != format.rows
+-            || (bits & 1 != 0) != direct || (bits & 4 != 0) != runs
+-            || (bits & (1 << 11) != 0) != cluster
+-            || bits >> 12 != 0 || bits & (8 | (3 << 4) | (1 << 6)) != 0
++// The borrow pins the actual validated source (not a digest, pointer or
++// a reconstructed slice). Only this target can spend its empty receipts.
++#[derive(Clone, Copy)]
++struct Target<'a> {
++    plan: &'a super::dirty::Plan,
++    source: Option<&'a Indexed<'a>>,
++    runs: bool,
++    cluster: bool,
++}
++
++impl<'a> Target<'a> {
++    fn bind(
++        plan: &'a super::dirty::Plan, source: Option<&'a Indexed<'a>>,
++        dir: &DirBuf, format: &Format, strips: &[Rect], full: bool, direct: bool,
++    ) -> Result<Self, Fault> {
++        let ticket = target_ticket(plan, dir)?;
++        let bits = plan.paths().ok_or(Fault::Snapshot)?.selected;
++        let runs = bits & 4 != 0;
++        let cluster = bits & (1 << 11) != 0;
++        let columns = format.columns();
++        if plan.all() != full || !plan.matches_backend(columns, direct, runs)
++            || (bits & 2 != 0) != format.rows || (bits & 1 != 0) != direct
++            || bits >> 12 != 0 || bits & (3 << 4) != 0
++            || (runs && cluster) || (!full && (runs || cluster || bits & (1 << 7) != 0))
++            || (bits & 8 != 0 && (!format.day || format.lower || format.near != 0))
+         {
+             return Err(Fault::Snapshot);
+         }
+-        Ok(())
++        let request = plan.upload_with_columns(plan.base_key(), columns)
++            .map_err(|_| Fault::Snapshot)?;
++        // Exact::begin already checked bounds, order and maximal runs.
++        // Compare every authorised ID including gaps and the empty set.
++        if !full {
++            let cw = dir.coarse_grid()[0];
++            let ids = strips.iter().flat_map(|r| {
++                let p = r.pages();
++                let start = p.y0 * cw;
++                start + p.x0..start + p.x1
++            });
++            if !ids.eq(request.coarse().ok_or(Fault::Snapshot)?.iter().copied()) {
++                return Err(Fault::Snapshot);
++            }
++        }
++        if let Some(src) = source {
++            if strips.is_empty() || bits & (8 | (1 << 6)) != 0
++                || src.ticket != ticket || src.full != Some(full) || src.day != format.day
++                || src.flags != Some(dir.words[layout::H_FLAGS])
++                || src.projection != plan.key().inputs.projection
++                || request.bin_key(src.tris.len(), src.rows).is_none()
++            {
++                return Err(Fault::Snapshot);
++            }
++            // Only the offset pair and shape for each scheduled strip.
++            // No CSR replay or re-projection in the commit loop.
++            for &rect in strips {
++                src.segment(ticket, rect)?;
++            }
++        }
++        if !plan.ticket().live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(Self { plan, source, runs, cluster })
+     }
++
++    fn owns(&self, proof: &EmptyBand<'_>) -> bool {
++        self.plan.ticket().live() && self.plan.ticket().same(proof.plan.ticket())
++            && self.source.is_some_and(|src| std::ptr::eq(src, proof.source))
++    }
++
++    fn permits(&self, rect: Rect, runs: bool, cluster: bool) -> bool {
++        self.runs == runs && self.cluster == cluster && self.plan.ticket().live()
++            && (self.plan.all() || self.plan.allows_strip(rect))
++    }
+ }
+ 
+ impl<'a> Indexed<'a> {
+@@ -446,6 +505,7 @@
+                 return Err(Fault::Sun);
+             }
+         }
++        let projection = super::dirty::Projection::of(view).map_err(|_| Fault::Grid)?;
+         lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
+         // CSR replay proves membership relative to the supplied intervals.
+         // A missing face in BOTH columns (including a forged [1, 0]) still
+@@ -459,7 +519,8 @@
+             }
+         }
+         let full = recipe.map(|r| r.0).or_else(|| day.then_some(true));
+-        Ok(Self { ticket, view, tris, rows, start, list, day, full, flags: recipe.map(|r| r.1) })
++        Ok(Self { ticket, projection, view, tris, rows, start, list, day, full,
++            flags: recipe.map(|r| r.1) })
+     }
+ 
+     fn segment(&self, ticket: Ticket, rect: Rect) -> Result<&[u32], Fault> {
+@@ -480,11 +541,10 @@
+     /// The owner must have pinned the final AS point borrow and BinTag.
+     /// None means rasterize normally. Err rejects this entire job.
+     pub fn empty_band<'p>(
+-        &self, plan: &'p super::dirty::Plan, actual: super::dirty::AsStamp, rect: Rect,
++        &'p self, plan: &'p super::dirty::Plan, actual: super::dirty::AsStamp, rect: Rect,
+     ) -> Result<Option<EmptyBand<'p>>, Fault> {
+-        let flags = self.flags.ok_or(Fault::Check)?;
+-        if self.full != Some(plan.all()) || !plan.ticket().live()
+-            || super::dirty::Projection::of(self.view).ok() != Some(plan.key().inputs.projection)
++        if self.flags.is_none() || self.full != Some(plan.all()) || !plan.ticket().live()
++            || self.projection != plan.key().inputs.projection
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -492,7 +552,7 @@
+         if !self.segment(plan.layout_ticket(), rect)?.is_empty() {
+             return Ok(None);
+         }
+-        Ok(Some(EmptyBand { plan, rect, flags }))
++        Ok(Some(EmptyBand { plan, source: self, rect }))
+     }
+ 
+     pub fn raster_strip(
+@@ -914,7 +974,11 @@
+             end += n;
+         }
+         if aux != 0 {
+-            let expected = if day { AUX_EMPTY } else { AUX_COVER };
++            let expected = match layout::aux_column_for(view.s) {
++                Some(layout::COL_AUX_EMPTY) if day => AUX_EMPTY,
++                Some(layout::COL_AUX_COVER) if !day => AUX_COVER,
++                _ => return Err(Fault::Sun),
++            };
+             if aux != end || mode != expected || (mode == AUX_COVER && !lower) {
+                 return Err(Fault::Size);
+             }
+@@ -977,7 +1041,10 @@
+         // Each destination is visited once by this writer. No-proof cases
+         // leave those zeros in place. Score eviction separately clears the
+         // victim, which can already have been written in another strip.
+-        if ci >= dir.cells() || e.page > self.cap {
++        if ci >= dir.cells() || e.page > self.cap || e.partial()
++            || page.valid != u64::MAX || (e.page == 0) != (e.code() == 0)
++            || (solo && (!self.solo || e.page != 0 || !page.aux_solo_ok(self.mode)))
++        {
+             return Err(Fault::Check);
+         }
+         if self.near != 0 {
+@@ -1027,7 +1094,9 @@
+             // flush already checked this exact mask against the materialised
+             // upper plane via P1 rows_justified. No page body survives here.
+             let rows = page.empty_rows();
+-            if rows != 0 && (dir.get(ci).page != e.page || !dir.set_rows(ci, rows)) {
++            if rows == u8::MAX
++                || (rows != 0 && (dir.get(ci).page != e.page || !dir.set_rows(ci, rows)))
++            {
+                 return Err(Fault::Check);
+             }
+         }
+@@ -1431,16 +1500,24 @@
+ impl WriterBits {
+     // Called once, before any reservation. Even zero slots must visit
+     // the directory: a stray nonzero page there is a hard failure.
+-    fn seed(&mut self, dir: &DirBuf, cap: u32) -> Result<(), Fault> {
+-        let n = layout::claim_words(cap);
+-        if n <= FULL_WORDS {
+-            layout::claimed_slice(&dir.words, self.slice(cap)?)?;
+-        } else {
+-            *self = Self::Large(layout::claimed(&dir.words)?);
+-        }
+-        if self.slice(cap)?.iter().any(|&word| word != 0) {
++    fn seed(&mut self, dir: &DirBuf, format: &Format) -> Result<(), Fault> {
++        // Both accepted byte patterns prove raw page, row mask, seal,
++        // near and aux absent. Stronger than claiming slots and testing
++        // that the map is zero, and also covers a zero-slot candidate.
++        // Full partition + exclusive DIR prevent later strips from
++        // changing future cells. Score eviction can touch only past ones.
++        if !(0..dir.cells()).all(|ci| vacant(format, dir, ci)) {
+             return Err(Fault::Snapshot);
+         }
++        let n = layout::claim_words(format.cap);
++        if n > FULL_WORDS {
++            let mut words = Vec::new();
++            words.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
++            words.resize(n, 0);
++            *self = Self::Large(words);
++        }
++        // Inline starts at zero and this private method has one caller,
++        // before the first reservation. No re-seed between strips.
+         Ok(())
+     }
+ 
+@@ -1569,6 +1646,7 @@
+ 
+ struct Mirror<'a> {
+     pool: &'a mut PoolBuf,
++    grant: Option<&'a super::dirty::Ticket>,
+     previous: Option<u32>,
+     weakest: Option<Rank>,
+     clusters: bool,
+@@ -1580,18 +1658,28 @@
+ impl<'a> Mirror<'a> {
+     fn new(pool: &'a mut PoolBuf) -> Self {
+         Self {
+-            pool, previous: None, weakest: None, clusters: false,
++            pool, grant: None, previous: None, weakest: None, clusters: false,
+             list_limit: layout::SLOT_LIMIT as usize,
+         }
+     }
+ }
+ 
+ impl Admission for Mirror<'_> {
++    // The Whole route has no ledger callback. Bound writers still check
++    // revocation at the same page-less tile and strip boundaries.
++    fn settled(&mut self) -> Result<(), Fault> {
++        if self.grant.is_some_and(|g| !g.live()) {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }
++
+     fn cluster_budget(&self) -> Option<usize> {
+         self.clusters.then_some(self.pool.free.len())
+     }
+ 
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
++        self.settled()?;
+         check_mirror(format, self.pool)?;
+         self.list_limit = self.list_limit.min(format.cap as usize);
+         if dirty.pages.len() > self.list_limit {
+@@ -1602,6 +1690,7 @@
+     }
+ 
+     fn reserve_run(&mut self, format: &Format, count: usize) -> Result<bool, Fault> {
++        self.settled()?;
+         if !(2..=RUN_MAX).contains(&count) || count > self.pool.free.len() || SCORE_CAP {
+             return Ok(false);
+         }
+@@ -1643,6 +1732,7 @@
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+         body: &Body, claims: &mut Claims<'_>,
+     ) -> Placement {
++        self.settled()?;
+         // No strip-sized reservation for empty or coarse-only output.
+         // Make the cleanup record infallible BEFORE taking a free slot.
+         // A scored replacement reuses its existing list entry.
+@@ -1856,13 +1946,19 @@
+ }
+ 
+ fn plan_ticket(plan: &super::dirty::Plan, dir: &DirBuf, rect: Rect) -> Result<Ticket, Fault> {
++    if !plan.all() && !plan.allows_strip(rect) {
++        return Err(Fault::Snapshot);
++    }
++    target_ticket(plan, dir)
++}
++
++fn target_ticket(plan: &super::dirty::Plan, dir: &DirBuf) -> Result<Ticket, Fault> {
+     use super::layout::{H_DX, H_DY, H_SUN, H_U, H_V};
+ 
+     let ticket = plan.layout_ticket();
+     // Even a page-less result changes the coarse certificate. Check the
+     // whole local run before handing any page to the physical allocator.
+-    if !plan.ticket().live() || (!plan.all() && !plan.allows_strip(rect))
+-        || dir.words.len() < HEAD_WORDS
++    if !plan.ticket().live() || dir.words.len() < HEAD_WORDS
+         || ticket != dir.ticket() || layout::abi_agree(&[plan.abi(), dir.abi()]).is_none()
+     {
+         return Err(Fault::Snapshot);
+@@ -1930,6 +2026,7 @@
+ pub struct Writer<'a> {
+     dir: &'a mut DirBuf,
+     strips: &'a [Rect],
++    target: Option<Target<'a>>,
+     empty: Option<EmptyBand<'a>>,
+     next: usize,
+     ticket: Ticket,
+@@ -1955,7 +2052,7 @@
+ 
+ impl FullSeal {
+     pub fn validate(
+-        self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
++        mut self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
+     ) -> Result<(), Fault> {
+         // Only the empty destination left by finish may receive the DIR.
+         // P2 checks its live handle and base generation independently.
+@@ -1990,11 +2087,22 @@
+         if self.grant.as_ref().is_some_and(|g| !g.live()) {
+             return Err(Fault::Snapshot);
+         }
+-        *dir = self.private;
++        dir.words = std::mem::take(&mut self.private.words);
++        self.grant = None;
+         Ok(())
+     }
+ }
+ 
++impl Drop for FullSeal {
++    fn drop(&mut self) {
++        // Abandoned between run and end, or rejected by the external gate.
++        // Never release pages here. The owner still has its cleanup list.
++        if let Some(ticket) = &self.grant {
++            let _ = ticket.reject_build();
++        }
++    }
++}
++
+ impl Drop for Writer<'_> {
+     fn drop(&mut self) {
+         // On success finish has already moved the words into FullSeal.
+@@ -2003,6 +2111,9 @@
+         if let Some(magic) = self.dir.words.get_mut(layout::H_MAGIC) {
+             *magic = 0;
+         }
++        if let Some(ticket) = &self.grant {
++            let _ = ticket.reject_build();
++        }
+     }
+ }
+ 
+@@ -2012,7 +2123,7 @@
+     ) -> Result<Self, Fault> {
+         let format = candidate(ticket, dir)?;
+         let mut writer = Self {
+-            dir, strips, empty: None, next: 0, ticket, direct, grant: None, format,
++            dir, strips, target: None, empty: None, next: 0, ticket, direct, grant: None, format,
+             bits: WriterBits::Inline([0; FULL_WORDS]), pool_id: None,
+             route: None, staged: 0, dropped: 0, stopped: true,
+         };
+@@ -2025,9 +2136,26 @@
+         if writer.dir.words[layout::H_PAGES_USED] != 0 {
+             return Err(Fault::Snapshot);
+         }
+-        writer.bits.seed(writer.dir, format.cap)?;
++        writer.bits.seed(writer.dir, &format)?;
+         writer.stopped = false;
+         Ok(writer)
++    }
++
++    /// Bind before dispatch. Only a matching target becomes our grant.
++    /// A failed attempt must not revoke a foreign plan passed by mistake.
++    pub fn bind_target(
++        &mut self, plan: &'a super::dirty::Plan, source: Option<&'a Indexed<'a>>,
++    ) -> Result<(), Fault> {
++        let open = !self.stopped;
++        self.stopped = true;
++        if !open || self.next != 0 || self.target.is_some() || self.grant.is_some() {
++            return Err(Fault::Snapshot);
++        }
++        self.target = Some(Target::bind(plan, source, self.dir, &self.format,
++            self.strips, true, self.direct)?);
++        self.grant = Some(plan.ticket().clone());
++        self.stopped = false;
++        Ok(())
+     }
+ 
+     /// Arm one call to whole/direct with two zero-length planes. A
+@@ -2036,9 +2164,7 @@
+         let open = !self.stopped;
+         self.stopped = true;
+         if !open || self.empty.is_some() || self.strips.get(self.next) != Some(&band.rect)
+-            || !band.plan.all() || band.plan.layout_ticket() != self.ticket
+-            || !band.plan.ticket().live()
+-            || !self.grant.get_or_insert_with(|| band.plan.ticket().clone()).same(band.plan.ticket())
++            || !self.target.is_some_and(|target| target.owns(&band))
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -2083,8 +2209,11 @@
+             return Err(Fault::Check);
+         }
+         let empty = self.empty.take();
+-        if let Some(proof) = &empty {
+-            proof.check(self.dir, &self.format, self.direct, runs, cluster)?;
++        if self.target.is_some_and(|t| !t.permits(rect, runs, cluster)
++            || (self.format.near != 0) != all_min.is_some())
++            || empty.as_ref().is_some_and(|p| !self.target.is_some_and(|t| t.owns(p)))
++        {
++            return Err(Fault::Snapshot);
+         }
+         // A short reborrow of the same seeded storage. Never attach a
+         // self-reference to a movable Writer or reseed on the first page.
+@@ -2101,6 +2230,9 @@
+     }
+ 
+     fn advance(&mut self, dirty: &Dirty, staged: usize) -> Result<(), Fault> {
++        if self.grant.as_ref().is_some_and(|g| !g.live()) {
++            return Err(Fault::Snapshot);
++        }
+         if staged < self.staged || staged > self.format.cap as usize
+             || (self.direct && (!dirty.pages.is_empty() || !dirty.retired.is_empty()))
+         {
+@@ -2122,7 +2254,8 @@
+             return Err(Fault::Snapshot);
+         }
+         let owner = pool.words.as_ptr() as usize;
+-        let sink = Mirror { clusters: cluster, ..Mirror::new(pool) };
++        let grant = self.target.map(|t| t.plan.ticket());
++        let sink = Mirror { grant, clusters: cluster, ..Mirror::new(pool) };
+         self.submit(rect, hi, lo, all_min, sink, policy, dirty, owner, runs, cluster)?;
+         self.advance(dirty, dirty.pages.len())
+     }
+@@ -2135,11 +2268,16 @@
+     ) -> Result<(), Fault> {
+         self.enter(true, rect)?;
+         if !plan.all() || (cluster && !plan.allows_cluster())
+-            || plan_ticket(plan, self.dir, rect)? != self.ticket
++            || (self.grant.is_none() && plan_ticket(plan, self.dir, rect)? != self.ticket)
+             || ledger.staged_count() != self.staged
+         {
+             return Err(Fault::Snapshot);
+         }
++        // In the dense compatibility path confirm the physical owner
++        // before retaining a ticket which Drop can revoke.
++        if self.grant.is_none() {
++            ledger.check_writer(plan).map_err(ledger_fault)?;
++        }
+         if !self.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket())
+             || !self.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
+         {
+@@ -2157,9 +2295,25 @@
+         self.advance(dirty, ledger.staged_count())
+     }
+ 
+-    pub fn finish(mut self) -> Result<FullSeal, Fault> {
++    pub fn finish(self) -> Result<FullSeal, Fault> {
++        self.seal(None)
++    }
++
++    /// P2 can supply already charged, private storage for the resulting
++    /// slots. The output is provisional until FullSeal::validate succeeds.
++    /// It never authorizes publication, writes or early retirement.
++    pub fn finish_into(self, held: &mut [u64]) -> Result<FullSeal, Fault> {
++        let result = self.seal(Some(&mut *held));
++        if result.is_err() {
++            held.fill(0);
++        }
++        result
++    }
++
++    fn seal(mut self, held: Option<&mut [u64]>) -> Result<FullSeal, Fault> {
+         if self.stopped || self.next != self.strips.len() || self.route.is_none()
+             || self.dir.ticket() != self.ticket || self.empty.is_some()
++            || (held.is_some() && self.target.is_none())
+             || (self.direct && self.grant.is_none())
+             || self.pool_id.is_some() != self.direct
+             || self.grant.as_ref().is_some_and(|g| !g.live())
+@@ -2175,6 +2329,14 @@
+             grid.rebuild(self.dir, Rect { x0: 0, y0: 0, x1: grid.cw, y1: grid.ch }, &self.format);
+         }
+         let bits = self.bits.slice(self.format.cap)?;
++        // P1 consumes bits while checking the table bijection. Do not
++        // reconstruct it from DIR in a second pass or share the live map.
++        if let Some(out) = held {
++            if out.len() != bits.len() {
++                return Err(Fault::Size);
++            }
++            out.copy_from_slice(bits);
++        }
+         let words = (self.format.cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Size)?;
+         let abi = self.dir.abi();
+         let sun: V = std::array::from_fn(|i| f32::from_bits(self.dir.words[layout::H_SUN + i]));
+@@ -2207,6 +2369,7 @@
+ #[derive(Default)]
+ pub struct Exact<'a> {
+     strips: &'a [Rect],
++    target: Option<Target<'a>>,
+     empty: Option<EmptyBand<'a>>,
+     next: usize,
+     remaining_pages: usize,
+@@ -2299,14 +2462,32 @@
+         })
+     }
+ 
++    /// Bind the complete withdrawn set once, including the explicit
++    /// zero-run restamp. Each write still needs Local's active window.
++    pub fn bind_target(
++        &mut self, plan: &'a super::dirty::Plan, source: Option<&'a Indexed<'a>>, dir: &DirBuf,
++    ) -> Result<(), Fault> {
++        let state = self.progress;
++        self.interrupt();
++        let b = self.binding.as_ref().ok_or(Fault::Snapshot)?;
++        if !matches!(state, Progress::Open | Progress::Restamp) || self.next != 0
++            || self.target.is_some() || !b.same_fork(dir) || b.ticket != plan.layout_ticket()
++        {
++            return Err(Fault::Snapshot);
++        }
++        self.target = Some(Target::bind(plan, source, dir, &b.format,
++            self.strips, false, b.direct)?);
++        self.progress = state;
++        Ok(())
++    }
++
+     /// No receipt on a restamp, no wildcard rectangle and no advance
+     /// here. S6 still has to open this exact run under the same ticket.
+     pub fn arm_empty(&mut self, band: EmptyBand<'a>) -> Result<(), Fault> {
+         let open = self.progress == Progress::Open;
+         self.interrupt();
+         if !open || self.empty.is_some() || self.strips.get(self.next) != Some(&band.rect)
+-            || band.plan.all() || !band.plan.ticket().live()
+-            || self.binding.as_ref().map(|b| b.ticket) != Some(band.plan.layout_ticket())
++            || !self.target.is_some_and(|t| t.owns(&band))
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -2322,7 +2503,9 @@
+     }
+ 
+     fn completed(&self) -> Option<&ExactBinding> {
+-        if self.next != self.strips.len() || self.remaining_pages != 0 || self.empty.is_some() {
++        if self.next != self.strips.len() || self.remaining_pages != 0 || self.empty.is_some()
++            || self.target.is_some_and(|t| !t.plan.ticket().live())
++        {
+             return None;
+         }
+         // Zero capacity still has Some(empty bitmap) on a real run.
+@@ -2389,6 +2572,7 @@
+         // reference into Local or into the directory crosses submit.
+         let claims = &mut self.claims;
+         let empty = self.empty.take();
++        let target = self.target;
+         let mut wrote = false;
+         // S6 checks the next authorised run before invoking this closure.
+         // Keep our gate inside it so a mismatch also fails the S6 job.
+@@ -2396,6 +2580,9 @@
+         let result = local.submit(dir, rect, |dir| {
+             let gain = policy.min_gain.to_bits();
+             if !expected || !binding.same_fork(dir)
++                || target.is_some_and(|t| !t.permits(rect, false, false)
++                    || (binding.format.near != 0) != floor.is_some())
++                || empty.as_ref().is_some_and(|p| !target.is_some_and(|t| t.owns(p)))
+                 || *binding.gain.get_or_insert(gain) != gain
+             {
+                 return Err(Fault::Snapshot);
+@@ -2407,20 +2594,16 @@
+                     }
+                     ticket
+                 }
+-                LocalSource::Direct(plan) if !plan.all() => plan_ticket(plan, dir, rect)?,
++                LocalSource::Direct(plan) if !plan.all() => match target {
++                    Some(t) if t.plan.ticket().same(plan.ticket()) => binding.ticket,
++                    Some(_) => return Err(Fault::Snapshot),
++                    None => plan_ticket(plan, dir, rect)?,
++                },
+                 LocalSource::Direct(_) => return Err(Fault::Snapshot),
+             };
+             if ticket != binding.ticket {
+                 return Err(Fault::Snapshot);
+             }
+-            if let Some(proof) = &empty {
+-                if let LocalSource::Direct(plan) = source {
+-                    if !proof.plan.ticket().same(plan.ticket()) {
+-                        return Err(Fault::Snapshot);
+-                    }
+-                }
+-                proof.check(dir, &binding.format, binding.direct, false, false)?;
+-            }
+             commit_prepared::<1, true, true>(
+                 binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims, empty,
+             )?;
+@@ -2440,7 +2623,7 @@
+             }
+             return Err(fault);
+         }
+-        if !wrote {
++        if !wrote || target.is_some_and(|t| !t.plan.ticket().live()) {
+             return Err(Fault::Snapshot);
+         }
+         let next = self.next + 1;
+@@ -2498,7 +2681,8 @@
+         exact.interrupt();
+         return Err(Fault::Size);
+     };
+-    let mirror = Mirror { list_limit, ..Mirror::new(pool) };
++    let grant = exact.target.map(|t| t.plan.ticket());
++    let mirror = Mirror { grant, list_limit, ..Mirror::new(pool) };
+     exact.submit(local, source, rect, hi, lo, all_min, dir, mirror, policy, dirty)
+ }
+ 
+@@ -2941,9 +3125,8 @@
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+     claims: &mut Claims<'_>, empty: Option<EmptyBand<'_>>,
+ ) -> Result<(), Fault> {
+-    // Exact::begin already checked the ordered list once. The sole
+-    // EXACT caller compared this rectangle with the next list entry
+-    // inside Local::submit, under the unchanged private header.
++    // DEFER means Writer or Exact checked the immutable partition and
++    // matched the next rect. Exact also holds the Local write window.
+     if EXACT && (N != 1 || !claims.ready() || sink.cluster_budget().is_some()) {
+         return Err(Fault::Check);
+     }
+@@ -2953,8 +3136,7 @@
+         {
+             return Err(Fault::Size);
+         }
+-        bounds(rect, dir.fine_grid())?;
+-    } else if EXACT {
++    } else if DEFER {
+         plane_sizes(rect, hi.len(), lo.len(), floor.map(|f| f.len()))?;
+     } else {
+         shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
+@@ -2977,7 +3159,7 @@
+             reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+-    } else {
++    } else if !DEFER {
+         for y in p.y0..p.y1 {
+             for x in p.x0..p.x1 {
+                 if !vacant(&format, dir, (y * cw + x) as usize) {
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R22 pins the source payload before applying any selection."""
++"""R12 S3. R23 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "c5186a8dbb87d04a0e26de7adcca895ab73e5656c31079612d69d0893f818a14"
++INDEX_SHA256 = "f2c6278b52f07a09fd4e7979073738cc4a2dd7c762e993454431f70421e99cd0"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R22 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R22 "):
+-        raise ValueError("S3 requires adjacent R22 sources")
++    if not step.startswith(b'"""R12 S3. R23 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R23 "):
++        raise ValueError("S3 requires adjacent R23 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R22 payload")
++        raise ValueError("S3 index.rs differs from the R23 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 
+@@ -174,10 +174,28 @@
+         held.callback(os.close, directory)
+         mode = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+         fd = os.open(target.name, mode, 0o644, dir_fd=directory)
+-        with os.fdopen(fd, "wb") as stream:
+-            actual = os.fstat(fd)
+-            if not S_ISREG(actual.st_mode) or actual.st_nlink != 1:
+-                raise ValueError("S3 destination lost exclusivity")
+-            if stream.write(data) != len(data):
+-                raise OSError("S3 short source write")
++        created = None
++        try:
++            try:
++                created = os.fstat(fd)
++                if not S_ISREG(created.st_mode) or created.st_nlink != 1:
++                    raise ValueError("S3 destination lost exclusivity")
++                if os.write(fd, data) != len(data):
++                    raise OSError("S3 short source write")
++                last = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
++                if not os.path.samestat(created, last) or last.st_nlink != 1:
++                    raise ValueError("S3 destination changed during write")
++            finally:
++                os.close(fd)
++        except BaseException:
++            # Only this job's new regular file can be rolled back here.
++            # The aggregate owns the directory and all other outputs.
++            if created is not None:
++                try:
++                    item = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
++                    if os.path.samestat(created, item) and item.st_nlink == 1:
++                        os.unlink(target.name, dir_fd=directory)
++                except FileNotFoundError:
++                    pass
++            raise
+     return [target]

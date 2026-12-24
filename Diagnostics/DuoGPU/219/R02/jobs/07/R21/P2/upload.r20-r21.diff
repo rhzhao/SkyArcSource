@@ -1,0 +1,118 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R20/P2/upload.rs	2026-12-20 07:52:23
++++ upload.rs	2026-12-20 08:05:40
+@@ -1,4 +1,10 @@
+-//! 07 / P2 · R20 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R21 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R21 (D/reviews/R20/07/development.md + R7–R10 N07/J07/decision): a
++//! real frame clears `prev` only after a successful certification;
++//! `release_revoked_live` frees a revoked, drained live in the same pool
++//! (Whole orphans its pages, Direct retires its leases; quarantine stays);
++//! runs + 2×2 together are refused at `begin`.
+ //!
+ //! R20 (D/reviews/R19/07/development.md + R5/R6 N07/J07/decision):
+ //! `acquire(0)` / new `inspect` strictly read-only (no pin, last_use, prev
+@@ -1977,9 +1983,8 @@
+             // also requires DIR[20] == abi (configured, not read back).
+             layout::frame_fits_abi(&r.cpu.words, frame, abi)
+         };
+-        if swapped {
+-            self.prev = None;
+-        }
++        // R21 (N07-R7-04 / R9-03 / R10-04): `prev` is NOT touched here any
++        // more — only after a successful certification below.
+         let r = &mut self.ring[i];
+         r.last_use = r.last_use.max(serial);
+         // Direct: pin the S6 lease once for this frame, only if the lease S6
+@@ -2001,6 +2006,12 @@
+                 Some(lease) => lease_ok && lease.pin_abi(serial, abi).is_ok(),
+                 None => !direct,
+             };
++        // R21: the old pair retires only when the new live pair really
++        // certified for this frame; a refused frame keeps `prev` intact.
++        if swapped && certified {
++            self.prev = None;
++        }
++        let r = &self.ring[i];
+         Some(Bound {
+             dir: &r.mem,
+             pool: &*self.gpu_pool,
+@@ -2411,6 +2422,65 @@
+         // Queued plans now report Stale (nothing of theirs is clearable on
+         // an abandoned pool) and leave the queue; leases keep retiring.
+         self.flush_direct();
++        Ok(self.pool_release())
++    }
++
++    /// R21 (N07-R5-02 / R6-04 / R10-05): serial recovery in the SAME pool
++    /// after the live ticket was revoked and drained. All must hold, else
++    /// `Refuse` and nothing changes: `live_ticket` is the live entry's
++    /// ticket and is revoked (`!live() && !authorized()`; Direct: also the
++    /// lease's own ticket); no writer (ledger / CPU pool in hand); the
++    /// contiguous watermark covers live / prev last uses. Then: Whole
++    /// orphans every page the live DIR names at the live generation (freed
++    /// by the ordinary watermark walk); Direct leases go to the retiring
++    /// queue via `reclaim` (S6 `retire_after`). Quarantined clears stay
++    /// quarantined (no new Direct grant until clean). Afterwards `acquire`
++    /// is None (arm A) and only a full build can follow.
++    pub fn release_revoked_live(&mut self, live_ticket: &dirty::Ticket) -> Result<PoolRelease, Refuse> {
++        let Some(l) = self.live else {
++            return Ok(self.pool_release());
++        };
++        if self.ring[l].ticket != live_ticket.layout_ticket() {
++            return Err(Refuse::Ledger(dirty::Error::Mismatch));
++        }
++        if live_ticket.live() || live_ticket.authorized() {
++            return Err(Refuse::Ledger(dirty::Error::Stale));
++        }
++        if self.direct {
++            if self.ledger.is_none() {
++                return Err(Refuse::LedgerLent);
++            }
++            let same = self.ring[l].lease.as_ref().is_some_and(|x| x.ticket().same(live_ticket));
++            if !same {
++                return Err(Refuse::Ledger(dirty::Error::Mismatch));
++            }
++        } else if self.pool.is_none() {
++            return Err(Refuse::LedgerLent);
++        }
++        let need = self.pinned_until();
++        if self.completed < need {
++            return Err(Refuse::InFlight {
++                need,
++                completed: self.completed,
++            });
++        }
++        if self.staged.is_some() {
++            self.discard();
++        }
++        if !self.direct {
++            let g = self.ring[l].gen;
++            let named: Vec<u32> = coarse_words(&self.ring[l].cpu)
++                .chunks_exact(layout::COARSE_WORDS)
++                .map(|e| e[2] & layout::PAGE_MASK)
++                .filter(|&p| p != 0 && p <= self.page_cap)
++                .map(|p| p - 1)
++                .collect();
++            self.orphan(&named, g);
++        }
++        self.live = None;
++        self.prev = None;
++        self.live_view = None;
++        self.reclaim();
+         Ok(self.pool_release())
+     }
+ 
+@@ -3240,6 +3310,12 @@
+             self.stats.pool_rejects += 1;
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
++        // R21 (N07-R8-07 / R10-10): runs and 2×2 clusters together is a
++        // contradictory request (only one could run, both would be
++        // registered) — refuse before anything is borrowed.
++        if self.runs && self.order == PageOrder::Cluster2x2 {
++            return Err(Outcome::Rejected(Fault::Check));
++        }
+         self.reclaim();
+         let held = if self.direct {
+             self.ledger.is_none()

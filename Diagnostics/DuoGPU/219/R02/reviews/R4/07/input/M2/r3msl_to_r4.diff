@@ -1,0 +1,552 @@
+diff -ru -x t tmp/r3msl/m2.rs ./m2.rs
+--- tmp/r3msl/m2.rs	2026-12-20 04:05:12
++++ ./m2.rs	2026-12-20 04:08:42
+@@ -1,4 +1,4 @@
+-//! 07/M2 R3msl host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R4 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run. R3msl adds the
+ //! generation-coded fallback reason (JM-R2-03) to the frozen per-frame choice.
+ //!
+@@ -48,6 +48,7 @@
+     core::COL_NEAR == layout::COL_NEAR
+         && core::COL_AUX_EMPTY == layout::COL_AUX_EMPTY
+         && core::COL_AUX_COVER == layout::COL_AUX_COVER
++        && core::COL_SUPER == layout::COL_SUPER
+         && core::PAGE_WORDS as usize == layout::PAGE_WORDS
+         && core::MIN_DIR_WORDS as usize == layout::HEAD_WORDS
+ );
+@@ -138,6 +139,8 @@
+     Route(Route),
+     Refused,
+     Gate,
++    /// cancel / invalidate_before was called for this Slot.
++    Revoked,
+ }
+ 
+ /// The frozen per-command-buffer selection; every pass binds this one value.
+@@ -257,19 +260,47 @@
+         self.mask
+     }
+ 
+-    /// Background, resource loss, GPU error or any edit touching this AS: S6
+-    /// cancels, flags drop to 0 from the next frame. The frame already frozen
+-    /// keeps its value, so no command buffer mixes two decisions.
++    /// Map switch, background, device / resource / GPU submission error (S6 R4:
++    /// `tracker.cancel()`). Flags drop to 0 from the next frame; the frame
++    /// already frozen keeps its value, so no command buffer mixes two
++    /// decisions. Re-activation needs a new scene build (not in R4).
++    pub(crate) fn cancel(&self, why: &str) {
++        let first = !self.revoked.swap(true, Ordering::AcqRel);
++        let mut s = self.lock();
++        for p in &mut s.pairs {
++            p.tracker.cancel();
++            p.memo = None;
++        }
++        release(&mut s);
++        if first && !s.pairs.is_empty() {
++            eprintln!("SkyArc 07 cancelled ({why}); original hardware RT until the next scene build");
++        }
++    }
++
++    /// Inter-frame edit: a confirmed new scene number whose inputs are not
++    /// complete yet (S6 R4 `invalidate_before`). New bindings of the old scene
++    /// are refused from the next frame; encoded frames stay physically valid
++    /// (P2 last-use protection). No caller in 218 (no editor path).
+     #[allow(dead_code)]
+-    pub(crate) fn revoke(&self) {
++    pub(crate) fn invalidate_before(&self, snapshot: u32) {
+         self.revoked.store(true, Ordering::Release);
+         let mut s = self.lock();
+         for p in &mut s.pairs {
+-            p.tracker.cancel();
++            if let Err(e) = p.tracker.invalidate_before(snapshot) {
++                eprintln!("SkyArc 07 invalidate_before({snapshot}) refused: {e:?}");
++            }
+             p.memo = None;
+         }
+     }
+ 
++    /// Completion-side reclamation outside frame begin: called from every
++    /// `Renderer::poll`, so intermittent (map idle) drawing still retires the
++    /// last committed frames (N07-R3-04).
++    pub(crate) fn poll(&self) {
++        let mut s = self.lock();
++        release(&mut s);
++    }
++
+     /// Once per command buffer, after `u` is final and before the first pass.
+     pub(crate) fn begin(&self, sun: &[f32; 4], optics: f32, cmd: &CommandBufferRef) {
+         let mut guard = self.lock();
+@@ -323,6 +354,7 @@
+                 let bound = Bound { sun: p.sun, period: p.period, binding };
+                 let control = core::control(mode, revoked, &bound, *sun, optics);
+                 let reason = match (blocked, binding, control.flags) {
++                    _ if revoked => Reason::Revoked,
+                     (Some(r), _, _) => r,
+                     (None, None, _) => Reason::Refused,
+                     (None, Some(_), 0) => Reason::Gate,
+@@ -375,6 +407,21 @@
+     }
+ }
+ 
++/// Map switch / scene rebuild drops the old Trace and its Slot: cancel the S6
++/// tickets and retire what already finished. Frames still in flight keep their
++/// DIR/POOL alive through Metal's retained command-buffer references; the P2
++/// bookkeeping dies with the Solar, so no slot of this pool can be rewritten.
++impl Drop for Slot {
++    fn drop(&mut self) {
++        let s = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
++        for p in &mut s.pairs {
++            p.tracker.cancel();
++        }
++        release(s);
++        s.current = None;
++    }
++}
++
+ /// Release finished frames oldest first; P2 needs an in-order watermark.
+ fn release(s: &mut Inner) {
+     let runs: Vec<Run> = s
+@@ -427,7 +474,10 @@
+     let bits = sun.map(f32::to_bits);
+     let request = Key {
+         inputs: Inputs {
+-            light: Resource { id: u64::from(period), version: u64::from(bits[0]) << 32 | u64::from(bits[1]) },
++            // N07-R3-02 / S6 R4: id = period, version = real light generation
++            // (standalone 218: the scene snapshot). The full three-component sun
++            // lives in projection.sun; no sun bits or digest go into the version.
++            light: dirty::solar_light(period, sun, u64::from(snapshot)).map_err(|e| format!("S6 light {e:?}"))?,
+             projection: Projection::of(&view).map_err(|e| format!("projection {e:?}"))?,
+             resource: Resource { id: 0x07, version: 1 },
+             algorithm: ALGORITHM | u64::from(columns) << 8 | u64::from(cfg.fused),
+diff -ru -x t tmp/r3msl/patch.py ./patch.py
+--- tmp/r3msl/patch.py	2026-12-20 04:05:12
++++ ./patch.py	2026-12-20 04:07:47
+@@ -1,10 +1,16 @@
+-"""07/M2 R3msl aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R4 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
+ 
+-R3msl = R3 plus the MSL public rules (reviews/R2/MSL/decision.md, M4/JM R2)
++R4 = R3msl plus: same-round assembly with every payload hashed, links and
++path escapes refused (N07-R3-01); poll / background / GPU-error / map-switch
++lifecycle hooks and inter-frame invalidation (N07-R3-04); S4 keys passed to
++S4's own apply and the landed sun219.metal reused (N07-R3-06); S5 s5_ctx; the
++M2 zero-weight gate `zero_mul_guard` (JM-R3-01), all default off.
++
++R3msl rules kept: the MSL public rules (reviews/R2/MSL/decision.md, M4/JM R2)
+ adapted to the 07 variants M2 generates:
+   * word boundaries and comment / string protection for every search and edit;
+   * entry signatures: the frozen set of 10 fragments, slots 8/9/10 appended
+@@ -23,9 +29,10 @@
+   transform(src, mode='on', s4=None) -> str  MSL only. Pure: no file names, no state.
+   apply(root, s4=None, extra=True, work=None, post=None) -> list
+   verify(root) -> dict                        manifest re-check (read only)
+-  assemble(root, src=None, floor=False, outline_fence=False, s4_wave=False,
+-           s4_coalesce=False) -> list
+-      C02 P1 S1 S2 S3 S4 S5 S6 P2 then M2, all from ONE source tree.
++  assemble(root, src=None, floor=False, outline_fence=False, s5_ctx=False,
++           s4_wave=False, s4_coalesce=False, mono_period=False,
++           zero_mul_guard=False) -> list
++      C02 P1 S1 S2 S3 S4 S5 S6 P2 then M2, all from ONE same-round tree.
+ Any anchor drift raises before anything is written.
+ """
+ from pathlib import Path
+@@ -74,9 +81,9 @@
+                 '[[buffer(8)]]', '[[buffer(9)]]', '[[buffer(10)]]')
+ REQUIRED = ('layout.rs', 'upper.rs', 'lower.rs', 'index.rs', 'dirty.rs', 'upload.rs')
+ OPTIONAL = ()
+-# Single frozen sibling tree per assembly (N07-R2-05); see SRC / _source.
+-# Sibling tree: the frozen R3 round (all nine owners); M2 itself is HERE.
+-SRC = HERE.parent if (HERE.parent / 'C02').is_dir() else D / 'jobs/07/R3'
++# One same-round tree holding all ten owners, M2 being this directory
++# (N07-R3-01: round dir, frozen input/ or published copy; never another round).
++SRC = HERE.parent
+ ORDER = ('C02', 'P1', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'P2')
+ STAGE = {'P1': ('layout.rs', 'layout219.metal'), 'P2': ('upload.rs',)}
+ 
+@@ -442,6 +449,14 @@
+             '    /// 07/M2: the command buffer will never be committed (no drawable).\n'
+             '    pub(super) fn s07_abandon(&self, cmd: &metal::CommandBufferRef) {\n'
+             '        self.s07.abandon(cmd);\n    }\n'
++            '    /// 07/M2: retire finished frames (every Renderer::poll, also while idle).\n'
++            '    pub(super) fn s07_poll(&self) {\n        self.s07.poll();\n    }\n'
++            '    /// 07/M2: background, map switch, device / resource / GPU error (S6 cancel).\n'
++            '    pub(super) fn s07_cancel(&self, why: &str) {\n        self.s07.cancel(why);\n    }\n'
++            '    /// 07/M2: inter-frame edit, new scene number confirmed (S6 invalidate_before).\n'
++            '    #[allow(dead_code)]\n'
++            '    pub(super) fn s07_invalidate_before(&self, snapshot: u32) {\n'
++            '        self.s07.invalidate_before(snapshot);\n    }\n'
+             '    pub(super) fn s07_mask(&self) -> u32 {\n        self.s07.mask()\n    }\n'
+             '    pub fn triangles(&self) -> usize {')
+     files[a / 'trace.rs'] = t
+@@ -467,6 +482,25 @@
+             '            accel.s07_abandon(cmd);\n'
+             '        }\n'
+             '    }\n'
++            '    /// 07/M2: completion-side reclamation, called from every Renderer::poll.\n'
++            '    pub fn s07_poll(&self) {\n'
++            '        if let Some((_, accel)) = self.rt.as_ref() {\n'
++            '            accel.s07_poll();\n'
++            '        }\n'
++            '    }\n'
++            '    /// 07/M2: background, map switch, device / resource / GPU error.\n'
++            '    pub fn s07_cancel(&self, why: &str) {\n'
++            '        if let Some((_, accel)) = self.rt.as_ref() {\n'
++            '            accel.s07_cancel(why);\n'
++            '        }\n'
++            '    }\n'
++            '    /// 07/M2: inter-frame edit with a confirmed new scene number (no 218 caller).\n'
++            '    #[allow(dead_code)]\n'
++            '    pub fn s07_invalidate_before(&self, snapshot: u32) {\n'
++            '        if let Some((_, accel)) = self.rt.as_ref() {\n'
++            '            accel.s07_invalidate_before(snapshot);\n'
++            '        }\n'
++            '    }\n'
+             '    pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {\n')
+     s = rust_one(s, '        let raster = Programs::new(d, false)?;\n',
+             '        let _s07_loader = super::solar219::LoaderMask::set(trace.as_ref().map_or(0, |t| t.s07_mask()));\n'
+@@ -476,6 +510,28 @@
+     rr = rust_one(rr, '                scene.cancel_uploads(cmd);\n                scene.invalidate_shadows();\n',
+              '                scene.cancel_uploads(cmd);\n                scene.s07_abandon(cmd);\n'
+              '                scene.invalidate_shadows();\n')
++    # N07-R3-04: background revokes and retires after the drain.
++    rr = rust_one(rr, '        if !active {\n            self.drain();\n        }\n',
++             '        if !active {\n            self.drain();\n'
++             '            if let Some(scene) = &self.scene {\n'
++             '                scene.s07_cancel("background");\n'
++             '                scene.s07_poll();\n'
++             '            }\n'
++             '        }\n')
++    # N07-R3-04: retire on every poll, also while drawing is paused (map idle).
++    rr = rust_one(rr, '    pub fn poll(&mut self) -> bool {\n        let mut changed = false;\n',
++             '    pub fn poll(&mut self) -> bool {\n        let mut changed = false;\n'
++             '        if let Some(scene) = &self.scene {\n'
++             '            scene.s07_poll();\n'
++             '        }\n')
++    # N07-R3-04: any GPU submission error revokes the 07 table (code 7 included).
++    rr = rust_one(rr, '                    if let Some(scene) = &mut self.scene {\n'
++                      '                        scene.invalidate_shadows();\n'
++                      '                    }\n',
++             '                    if let Some(scene) = &mut self.scene {\n'
++             '                        scene.s07_cancel("gpu error");\n'
++             '                        scene.invalidate_shadows();\n'
++             '                    }\n')
+     files[a / 'render.rs'] = rr
+     p = (a / 'pipeline.rs').read_text()
+     hw = 'include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))'
+@@ -531,7 +587,7 @@
+     msl.update({out / 'split' / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R3msl',
++        'job': '07/M2 R4',
+         'note': 'dev copy only; not the public package',
+         'a1_sha256': {lib: _sha_text(src[lib]) for lib in S07_LIBS},
+         's4_sha256': _sha_text(s4),
+@@ -579,20 +635,49 @@
+ 
+ 
+ def _source(src):
+-    """The one tree all nine sibling owners come from. M2 is always this
+-    directory; a different M2 inside `src` is superseded and recorded by
+-    steps(), never imported (R3msl is an M2-only revision of R3)."""
+-    s = Path(src or SRC).resolve()
+-    if not all((s / who).is_dir() for who in ORDER):
+-        raise RuntimeError(f'sibling tree incomplete: {s}')
++    """The single same-round tree (round directory, frozen input/ or published
++    copy; directory names are not trusted). Its M2 must be this directory, so
++    nothing from another round is ever read (N07-R3-01)."""
++    s = Path(src or SRC)
++    if s.is_symlink():
++        raise RuntimeError(f'source tree is a symlink: {s}')
++    s = s.resolve()
++    if (s / 'M2').is_symlink() or (s / 'M2').resolve() != HERE:
++        raise RuntimeError(f'M2/patch.py must be loaded from the same tree as src: {s}')
++    for who in ORDER:
++        d = s / who
++        if d.is_symlink() or not d.is_dir():
++            raise RuntimeError(f'{who} missing or a symlink in {s}')
+     return s
+ 
+ 
++def _payload(s, who):
++    """Every regular file an owner ships (tmp/ and __pycache__/ excluded).
++    Symlinks and paths resolving outside the owner directory are refused."""
++    base = s / who
++    root = base.resolve()
++    out = []
++    for p in sorted(base.rglob('*')):
++        rel = p.relative_to(base)
++        if rel.parts and rel.parts[0] in ('tmp', '__pycache__'):
++            continue
++        if p.is_symlink():
++            raise RuntimeError(f'symlink in {who}: {rel}')
++        if p.is_dir():
++            continue
++        if root not in p.resolve().parents:
++            raise RuntimeError(f'path escape in {who}: {rel}')
++        out.append((str(p), _sha(p)))
++    return out
++
++
+ def _load(who, name='patch.py', src=None):
+     """Import an owner's script from the same tree without writing bytecode."""
+     import importlib.util
+     import sys
+     path = _source(src) / who / name
++    if path.is_symlink() or not path.is_file():
++        raise RuntimeError(f'{who}/{name} missing or a symlink')
+     spec = importlib.util.spec_from_file_location(f's07_{who.lower()}_{Path(name).stem}', path)
+     mod = importlib.util.module_from_spec(spec)
+     old = sys.dont_write_bytecode
+@@ -605,72 +690,124 @@
+ 
+ 
+ def steps(src=None):
+-    """What assemble() will do, with fingerprints, before touching anything."""
++    """Every script and payload file assemble() relies on, with sha256,
++    computed before anything is touched (N07-R3-01)."""
+     s = _source(src)
+     out = []
+-    for who in ORDER:
+-        p = s / who / 'patch.py'
+-        if p.is_file():
+-            out.append((who, 'apply', str(p), _sha(p)))
+-        elif who in STAGE:
++    for who in ORDER + ('M2',):
++        files = _payload(s, who)
++        names = {Path(p).name for p, _ in files}
++        if who != 'M2' and 'patch.py' not in names and who not in STAGE:
++            raise RuntimeError(f'{who} has no patch.py in {s}')
++        if who in STAGE and 'patch.py' not in names:
+             for f in STAGE[who]:
+-                staged = s / who / f
+-                if staged.is_file():
+-                    out.append((who, 'stage', str(staged), _sha(staged)))
+-                elif f.endswith('.rs'):
++                if f.endswith('.rs') and f not in names:
+                     raise RuntimeError(f'{who} has neither patch.py nor {f}')
+-        else:
+-            raise RuntimeError(f'{who} has no patch.py in {s}')
+-    for f in ('patch.py', 'm2.rs', 'm2core.rs', 'm2_219.metal'):
+-        out.append(('M2', 'apply' if f == 'patch.py' else 'source', str(HERE / f), _sha(HERE / f)))
+-    old = s / 'M2' / 'patch.py'
+-    if old.is_file() and old.resolve() != (HERE / 'patch.py'):
+-        out.append(('M2', 'superseded', str(old), _sha(old)))
++        for p, digest in files:
++            name = Path(p).name
++            if name == 'patch.py':
++                action = 'apply'
++            elif who in STAGE and 'patch.py' not in names and name in STAGE[who]:
++                action = 'stage'
++            else:
++                action = 'payload'
++            out.append((who, action, p, digest))
+     return out
+ 
+ 
+-def assemble(root, src=None, floor=False, outline_fence=False, s4_wave=False, s4_coalesce=False, extra=True):
++def _recheck(plan_steps, who=None):
++    for w, _, path, digest in plan_steps:
++        if (who is None or w == who) and _sha(path) != digest:
++            raise RuntimeError(f'{w} changed during assembly: {path}')
++
++
++# JM-R3-01 zero-weight gate: the six call sites share one exact naga shape.
++_SITE = re.compile(
++    r'^(?P<i>[ ]+)float (?P<t>_e\d+) = town_sun\((?P<a>dir07, pool07, k07, [^\n]*)\);\n'
++    r'(?P=i)float (?P<p>_e\d+) = (?P<v>[A-Za-z_]\w*);\n'
++    r'(?P=i)(?P=v) = (?P=p) \* (?P=t);\n', re.M)
++GUARD_SITES = 6
++
++
++def zero_guard(text):
++    """M2 switch, default off. Exact rewrite of
++        float T = town_sun(..); float P = V; V = P * T;
++    into
++        float P = V; float T = (P != 0.0) ? town_sun(..) : 1.0; V = P * T;
++    town_sun is pure and returns a finite value in [0.06, 1]: for P = ±0 the
++    result is ±0 * 1 == ±0 * t bit for bit; any other P takes the original call.
++    The return tree of town_sun is not touched. Identical text in all three
++    libraries, no period uniform: the chain is preserved."""
++    m = mask(text)
++    hits = list(_SITE.finditer(m))
++    if len(hits) != GUARD_SITES:
++        raise RuntimeError(f'zero guard: {len(hits)} call sites, expected {GUARD_SITES}')
++    out, last = [], 0
++    for h in hits:
++        if text[h.start():h.end()] != h.group(0):
++            raise RuntimeError('zero guard: call site overlaps a comment')
++        i, t, a, p, v = h.group('i', 't', 'a', 'p', 'v')
++        out += [text[last:h.start()],
++                f'{i}float {p} = {v};\n{i}float {t} = ({p} != 0.0) ? town_sun({a}) : 1.0;\n{i}{v} = {p} * {t};\n']
++        last = h.end()
++    s = ''.join(out) + text[last:]
++    if count(s, 'town_sun(') != count(text, 'town_sun(') or count(s, 'm2_lookup07(') != count(text, 'm2_lookup07('):
++        raise RuntimeError('zero guard: call count changed')
++    return s
++
++
++def assemble(root, src=None, floor=False, outline_fence=False, s5_ctx=False, s4_wave=False,
++             s4_coalesce=False, mono_period=False, zero_mul_guard=False, extra=True):
+     """Build the 07 dev copy on a clean D/work clone of src218 (any depth):
+-    every owner's apply in ORDER from the same tree, then M2. Independent,
+-    default-off source switches (runtime switches are --solar07-*):
+-      floor          S5 with_floor allMin path (needs --solar07-columns near)
+-      outline_fence  S5 noinline split of lookup and residual RT (JM-R2-01)
+-      s4_wave        S4 experimental_msl(wave=True)          } mutually
+-      s4_coalesce    S4 msl(coalesce=True)  (J07-R2-02)       } exclusive
++    every owner's apply in ORDER from the same round tree, then M2.
++    Independent, default-off source switches (runtime switches are --solar07-*):
++      floor / outline_fence / s5_ctx  S5 with_floor (s5_ctx requires floor)
++      s4_wave | s4_coalesce, mono_period  S4 apply keys (wave and coalesce exclusive)
++      zero_mul_guard                  M2 zero-weight gate (JM-R3-01)
+     Returns the step list with fingerprints."""
+     if s4_wave and s4_coalesce:
+         raise RuntimeError('s4_wave and s4_coalesce are mutually exclusive')
++    if s5_ctx and not floor:
++        raise RuntimeError('s5_ctx only changes the floor evidence source; enable floor')
+     r = Path(root).resolve()
+     if (D / 'work').resolve() not in r.parents:
+         raise RuntimeError('assemble only into a clone below D/work: ' + str(r))
+     plan_steps = steps(src)
+     s5 = None
+-    for who, action, path, digest in plan_steps:
+-        if _sha(path) != digest:
+-            raise RuntimeError(f'{who} changed during assembly: {path}')
+-        if who == 'M2':
+-            continue
+-        if action == 'apply':
++    for who in ORDER:
++        _recheck(plan_steps, who)
++        own = [x for x in plan_steps if x[0] == who]
++        if any(a == 'apply' for _, a, _, _ in own):
+             mod = _load(who, src=src)
+-            mod.apply(r)
++            if who == 'S4':
++                mod.apply(r, coalesce=s4_coalesce, wave=s4_wave, mono_period=mono_period)
++            else:
++                mod.apply(r)
+             if who == 'S5':
+                 s5 = mod
+         else:
+-            dst = r / 'graphics/src/apple/solar219' / Path(path).name
+-            dst.parent.mkdir(exist_ok=True)
+-            with dst.open('xb') as f:
+-                f.write(Path(path).read_bytes())
+-    post = None
+-    if floor or outline_fence:
+-        if s5 is None or not hasattr(s5, 'with_floor'):
+-            raise RuntimeError('S5 with_floor unavailable')
+-        post = lambda text: s5.with_floor(text, enabled=floor, outline_fence=outline_fence)  # noqa: E731
+-    if s4_wave:
+-        s4 = _load('S4', 'experimental.py', src).experimental_msl(wave=True)
+-    elif s4_coalesce:
+-        s4 = _load('S4', src=src).msl(coalesce=True)
+-    else:
+-        s4 = None
+-    name = {'floor': floor, 'outline_fence': outline_fence, 's4_wave': s4_wave, 's4_coalesce': s4_coalesce}
+-    apply(r, s4=s4, extra=extra, post=post, post_name=name)
++            for _, action, path, _ in own:
++                if action != 'stage':
++                    continue
++                dst = r / 'graphics/src/apple/solar219' / Path(path).name
++                dst.parent.mkdir(exist_ok=True)
++                with dst.open('xb') as f:
++                    f.write(Path(path).read_bytes())
++    if (floor or outline_fence) and (s5 is None or not hasattr(s5, 'with_floor')):
++        raise RuntimeError('S5 with_floor unavailable')
++
++    def post(text):
++        if floor or outline_fence:
++            text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx)
++        if zero_mul_guard:
++            text = zero_guard(text)
++        return text
++
++    keys = {'floor': floor, 'outline_fence': outline_fence, 's5_ctx': s5_ctx, 's4_wave': s4_wave,
++            's4_coalesce': s4_coalesce, 'mono_period': mono_period, 'zero_mul_guard': zero_mul_guard}
++    _recheck(plan_steps, 'M2')
++    # S4 text = the file S4's apply just landed (default or experimental), so the
++    # variants and solar219/sun219.metal never diverge (N07-R3-06).
++    apply(r, s4=None, extra=extra, post=post if any(keys.values()) else None, post_name=keys)
++    _recheck(plan_steps)
+     return plan_steps
+diff -ru -x t tmp/r3msl/selftest.py ./selftest.py
+--- tmp/r3msl/selftest.py	2026-12-20 04:05:12
++++ ./selftest.py	2026-12-20 04:08:16
+@@ -1,16 +1,14 @@
+-"""07/M2 R3msl minimal repro for the main thread. NOT run by M2 (round rule:
++"""07/M2 R4 minimal repro for the main thread. NOT run by M2 (round rule:
+ static only). Light checks only: no cargo, GPU, device or timing.
+ Usage (main thread, when allowed): python3 -I -B selftest.py   (writes only below M2/tmp).
+-J must be a tree with the sibling R3 sources (default: ../../R3), M2 itself is this dir."""
++J is the same-round tree containing this M2 (R4 or a frozen input/ copy)."""
+ from pathlib import Path
+ import importlib.util
+ import shutil
+ import sys
+ 
+ HERE = Path(__file__).resolve().parent
+-# Sibling sources for this repro only (assemble() itself never reads them from
+-# here: it requires the same tree as its own M2).
+-J = HERE.parent.parent / 'R3'
++J = HERE.parent  # same round only (N07-R3-01)
+ TMP = HERE / 'tmp'
+ 
+ 
+@@ -88,6 +86,8 @@
+     report.append('apply wrote: ' + ', '.join(written))
+     for rel, needle in (('scene.rs', 'accel.s07_begin(&u.sun, u.optics[0], cmd);'),
+                         ('scene.rs', 'accel.bind_s07(e);'), ('render.rs', 'scene.s07_abandon(cmd);'),
++                        ('render.rs', 'scene.s07_cancel("background");'), ('render.rs', 'scene.s07_cancel("gpu error");'),
++                        ('render.rs', 'scene.s07_poll();'), ('trace.rs', 'fn s07_invalidate_before('),
+                         ('trace.rs', 'fn s07_abandon('), ('solar219/mod.rs', 'LoaderMask')):
+         assert needle in (a / rel).read_text(), (rel, needle)
+     mf = m.verify(root)                                   # frozen per-library sha256
+@@ -99,7 +99,8 @@
+     except RuntimeError:
+         pass
+     for bad in (lambda: m.apply(root, work=work), lambda: m.plan(root),
+-                lambda: m.assemble(root, s4_wave=True, s4_coalesce=True)):
++                lambda: m.assemble(root, s4_wave=True, s4_coalesce=True),
++                lambda: m.assemble(root, s5_ctx=True)):
+         try:
+             bad()
+             raise AssertionError('accepted')
+@@ -112,6 +113,31 @@
+         assert s5.with_floor(t, outline_fence=True) != t
+     m.variants(s4, post=lambda t: s5.with_floor(t, enabled=True, outline_fence=True))  # chain kept
+     report.append('S5 floor/outline compose and keep the chain: ok')
++    # JM-R3-01 zero-weight gate: six exact rewrites, chain kept, idempotence refused.
++    g = m.variants(s4, post=m.zero_guard)
++    for k, t in g.items():
++        assert t.count('!= 0.0) ? town_sun(dir07, pool07, k07, ') == m.GUARD_SITES, k
++        try:
++            m.zero_guard(t)
++            raise AssertionError('double guard accepted')
++        except RuntimeError:
++            pass
++    report.append('zero guard: 6 sites per library, chain kept')
++    # N07-R3-01: every payload file hashed, symlinks refused.
++    st = m.steps()
++    assert {w for w, _, _, _ in st} == set(m.ORDER) | {'M2'}
++    assert any(a == 'payload' for _, a, _, _ in st)
++    fake = TMP / 'fake' / 'X'
++    shutil.rmtree(fake.parent, ignore_errors=True)
++    fake.mkdir(parents=True)
++    (fake / 'patch.py').write_text('')
++    (fake / 'link.rs').symlink_to(HERE / 'm2.rs')
++    try:
++        m._payload(fake.parent, 'X')
++        raise AssertionError('symlink accepted')
++    except RuntimeError:
++        pass
++    report.append('payload hashing and symlink refusal: ok')
+     (TMP / 'selftest.txt').write_text('\n'.join(report) + '\n')
+     print('\n'.join(report))
+     print('OK')

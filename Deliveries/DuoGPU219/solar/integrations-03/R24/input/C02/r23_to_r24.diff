@@ -1,0 +1,400 @@
+--- ../../R23/C02/admit07.rs	2026-12-20 08:36:40
++++ admit07.rs	2026-12-20 08:51:59
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1709,9 +1709,189 @@
+     match gate {
+         PublishGate07::Publish if !b.may_publish(ticket_epoch) => PublishGate07::KeepOld(Reject::GenMismatch),
+         other => other,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R24: one frozen world (from S6::freeze_scene) feeding settle, publish and the exit
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Wf07 {
++    Known(SceneStamps07),
++    Unknown,
++    NoCommit(Reject),
++}
++
++/// The world frozen ONCE per command buffer, before settle / rebuild / pair choice.
++/// Only `world_freeze` creates it, so settle and the exit cannot use a different world.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WorldFreeze07 {
++    state: Wf07,
++}
++
++/// Takes `S6::freeze_scene(current, confirmed, trackers)` verbatim. Err (lost stamp,
++/// below the revoke floor, mixed) -> NoCommit; Ok(None) (untracked, table-less) ->
++/// Unknown (A); Ok(Some) is re-checked here, so a mixed world is NoCommit either way.
++pub fn world_freeze<E>(r: Result<Option<SceneStamps07>, E>) -> WorldFreeze07 {
++    let state = match r {
++        Err(_) => Wf07::NoCommit(Reject::SceneStale),
++        Ok(None) => Wf07::Unknown,
++        Ok(Some(c)) => match scene_decision(&c) {
++            Decision07::NoCommit(why) => Wf07::NoCommit(why),
++            _ => Wf07::Known(c),
++        },
++    };
++    WorldFreeze07 { state }
++}
++
++impl WorldFreeze07 {
++    /// None = NoCommit (no world may be passed on).
++    pub fn world(&self) -> Option<World07> {
++        match self.state {
++            Wf07::Known(c) => Some(World07::Known(c)),
++            Wf07::Unknown => Some(World07::Unknown),
++            Wf07::NoCommit(_) => None,
++        }
++    }
++    pub fn stamps(&self) -> Option<SceneStamps07> {
++        match self.state {
++            Wf07::Known(c) => Some(c),
++            _ => None,
++        }
++    }
++    pub fn no_commit(&self) -> Option<Reject> {
++        match self.state {
++            Wf07::NoCommit(r) => Some(r),
++            _ => None,
++        }
++    }
++    pub fn committable(&self) -> bool {
++        !matches!(self.state, Wf07::NoCommit(_))
++    }
++}
++
++/// What settle knows about a finished candidate, recorded on the CPU.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PublishIn07 {
++    /// Stamps captured when the rebuild started (M2 `p.built_for`).
++    pub built_for: Option<SceneStamps07>,
++    pub ticket_epoch: u32,
++    /// S6 `tracker.current(plan.ticket())` under the Slot lock.
++    pub ticket_current: bool,
++    /// Recipe withdrawn (WITHDRAWN bit or `tracker.withdrawn()`).
++    pub withdrawn: bool,
++}
++
++#[must_use = "only Publish may activate; Drop aborts the candidate; NoCommit also blocks the frame"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Publish07 {
++    Publish,
++    /// S6 abort the candidate; keep the old pair and its in-flight pages.
++    Drop(Reject),
++    /// No publish and this frame is not committed (drain and hand back only).
++    NoCommit(Reject),
++}
++
++impl Publish07 {
++    /// For M2 `p.gate` / `Rebuild07::Returned`.
++    pub fn as_gate(&self) -> PublishGate07 {
++        match *self {
++            Publish07::Publish => PublishGate07::Publish,
++            Publish07::Drop(r) => PublishGate07::KeepOld(r),
++            Publish07::NoCommit(r) => PublishGate07::NoCommit(r),
++        }
++    }
++}
++
++/// Every branch that forbids publishing, first hit wins: frozen world NoCommit; world
++/// Unknown (never the candidate's own stamps as `now`); recipe withdrawn; ticket no
++/// longer current; no recorded built_for; built_for mixed or not the frozen world;
++/// the build revoked / superseded in flight (Backoff07). Then Publish.
++pub fn publish_frozen(wf: &WorldFreeze07, b: &Backoff07, p: &PublishIn07) -> Publish07 {
++    let c = match wf.state {
++        Wf07::NoCommit(r) => return Publish07::NoCommit(r),
++        Wf07::Unknown => return Publish07::Drop(Reject::BindingUnchecked),
++        Wf07::Known(c) => c,
++    };
++    if p.withdrawn {
++        return Publish07::Drop(Reject::BindingUnchecked);
++    }
++    if !p.ticket_current {
++        return Publish07::Drop(Reject::GenMismatch);
++    }
++    let built = match p.built_for {
++        Some(b) => b,
++        None => return Publish07::Drop(Reject::BindingUnchecked),
++    };
++    match publish_backoff(b, p.ticket_epoch, publish_world(World07::Known(c), &built, &c)) {
++        PublishGate07::Publish => Publish07::Publish,
++        PublishGate07::KeepOld(r) => Publish07::Drop(r),
++        PublishGate07::NoCommit(r) => Publish07::NoCommit(r),
++    }
++}
++
++/// FrameInput07 without the world: the world comes only from WorldFreeze07.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FrameFacts07 {
++    pub drawable: bool,
++    pub pair: Option<SceneStamps07>,
++    pub rebuild: Rebuild07,
++    pub revoked: bool,
++    pub encoded: bool,
++    pub table_live: bool,
++    pub table_current: bool,
++    pub dir_ok: bool,
++}
++
++impl FrameFacts07 {
++    fn with(&self, world: World07) -> FrameInput07 {
++        FrameInput07 {
++            drawable: self.drawable,
++            world,
++            pair: self.pair,
++            rebuild: self.rebuild,
++            revoked: self.revoked,
++            encoded: self.encoded,
++            table_live: self.table_live,
++            table_current: self.table_current,
++            dir_ok: self.dir_ok,
++        }
+     }
+ }
+ 
++#[must_use = "act on outcome; request a ticket only when request_rebuild"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Exit07 {
++    pub outcome: Outcome07,
++    /// Ask S6 for a new ticket now (then canon + prebuild_canon, on_rebuild_started).
++    pub request_rebuild: bool,
++}
++
++/// The single exit M2 calls once per direction per command buffer (no pair: a
++/// Slot-wide Backoff07). Mixed world first (also before no drawable), then exactly
++/// `frame_outcome`: no capability, no table and unknown world -> Original (A).
++/// The backoff ticks here exactly once per call, including NoCommit / Abandon frames.
++/// No ticket is requested for a NoCommit or Unknown world, without RT / ABI, while
++/// waiting, or with a rebuild in flight.
++pub fn frame_exit(
++    wf: &WorldFreeze07,
++    f: &FrameFacts07,
++    x: &Extra07,
++    b: &mut Backoff07,
++    wants_rebuild: bool,
++    consult: impl FnOnce(WorldOk07) -> Decision07,
++) -> Exit07 {
++    b.tick();
++    let outcome = match wf.state {
++        Wf07::NoCommit(r) => Outcome07::NoCommit(r),
++        Wf07::Known(c) => frame_outcome(&f.with(World07::Known(c)), x, consult),
++        Wf07::Unknown => frame_outcome(&f.with(World07::Unknown), x, consult),
++    };
++    let request_rebuild =
++        wants_rebuild && matches!(wf.state, Wf07::Known(_)) && x.caps.rt && x.caps.abi && b.may_request();
++    Exit07 { outcome, request_rebuild }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -2562,5 +2742,77 @@
+         assert!(b.on_rebuild_started(5));
+         b.on_rebuild_finished(5, false);
+         assert!(b.waiting());
++    }
++
++    // R24 (written, not executed)
++    #[test]
++    fn r24_frozen_world_publish_exit() {
++        let w5 = SceneStamps07::single(5);
++        let torn = SceneStamps07 { blocks: 4, ..w5 };
++        let known = world_freeze::<()>(Ok(Some(w5)));
++        let unknown = world_freeze::<()>(Ok(None));
++        let lost = world_freeze(Err(()));
++        let mixed = world_freeze::<()>(Ok(Some(torn)));
++        assert_eq!(known.world(), Some(World07::Known(w5)));
++        assert_eq!(unknown.world(), Some(World07::Unknown));
++        assert_eq!(lost.no_commit(), Some(Reject::SceneStale));
++        assert_eq!(mixed.no_commit(), Some(Reject::BlocksStale));
++        assert!(mixed.world().is_none() && !mixed.committable());
++
++        // publish: every forbidden branch
++        let mut b = Backoff07::new();
++        assert!(b.on_rebuild_started(7));
++        let ok = PublishIn07 { built_for: Some(w5), ticket_epoch: 7, ticket_current: true, withdrawn: false };
++        assert_eq!(publish_frozen(&known, &b, &ok), Publish07::Publish);
++        assert_eq!(publish_frozen(&mixed, &b, &ok), Publish07::NoCommit(Reject::BlocksStale));
++        assert_eq!(publish_frozen(&lost, &b, &ok), Publish07::NoCommit(Reject::SceneStale));
++        assert_eq!(publish_frozen(&unknown, &b, &ok), Publish07::Drop(Reject::BindingUnchecked));
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { withdrawn: true, ..ok }), Publish07::Drop(Reject::BindingUnchecked));
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { ticket_current: false, ..ok }), Publish07::Drop(Reject::GenMismatch));
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { built_for: None, ..ok }), Publish07::Drop(Reject::BindingUnchecked));
++        let w6 = SceneStamps07::single(6);
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { built_for: Some(w6), ..ok }), Publish07::Drop(Reject::GenMismatch));
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { built_for: Some(torn), ..ok }), Publish07::Drop(Reject::BlocksStale));
++        assert_eq!(publish_frozen(&known, &b, &PublishIn07 { ticket_epoch: 8, ..ok }), Publish07::Drop(Reject::GenMismatch));
++        b.on_revoke_accepted(8);
++        assert_eq!(publish_frozen(&known, &b, &ok), Publish07::Drop(Reject::GenMismatch));
++        assert_eq!(Publish07::Drop(Reject::GenMismatch).as_gate(), PublishGate07::KeepOld(Reject::GenMismatch));
++
++        // single exit
++        let f = FrameFacts07 {
++            drawable: true,
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let x = Extra07 { init: None, caps, canon_ok: true };
++        let mut nb = Backoff07::new();
++        let e = frame_exit(&known, &f, &x, &mut nb, false, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::Table, request_rebuild: false });
++        // mixed first, even before no drawable; never a ticket request
++        let e = frame_exit(&mixed, &FrameFacts07 { drawable: false, ..f }, &x, &mut nb, true, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::NoCommit(Reject::BlocksStale), request_rebuild: false });
++        let e = frame_exit(&known, &FrameFacts07 { drawable: false, ..f }, &x, &mut nb, false, |_| Decision07::Table);
++        assert_eq!(e.outcome, Outcome07::Abandon);
++        // unknown world, no table, no capability -> A; no request without a known world / RT
++        let e = frame_exit(&unknown, &f, &x, &mut nb, true, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::Original(Why07::NoTable), request_rebuild: false });
++        let e = frame_exit(&known, &FrameFacts07 { pair: None, ..f }, &x, &mut nb, true, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::Original(Why07::NoTable), request_rebuild: true });
++        let xr = Extra07 { caps: Caps07 { rt: false, ..caps }, ..x };
++        let e = frame_exit(&known, &f, &xr, &mut nb, true, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::Original(Why07::RtOff), request_rebuild: false });
++        // backoff ticks once per exit, also on NoCommit frames
++        let mut rb = Backoff07::new();
++        rb.on_revoke_accepted(2); // wait 2
++        let e = frame_exit(&mixed, &f, &x, &mut rb, true, |_| Decision07::Table);
++        assert!(!e.request_rebuild && rb.waiting());
++        let e = frame_exit(&known, &FrameFacts07 { revoked: true, ..f }, &x, &mut rb, true, |_| Decision07::Table);
++        assert_eq!(e, Exit07 { outcome: Outcome07::Original(Why07::NoTable), request_rebuild: true });
+     }
+ }
+--- ../../R23/C02/patch.py	2026-12-20 08:36:46
++++ patch.py	2026-12-20 08:52:14
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R23). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R24). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -12,6 +12,7 @@
+ assembled library (accepts pure A and every S5 variant; rejects double lift, reassigned
+ _e57 / o07, a foreign direction or a missing gate).
+ 
++check_variants(libs, a_lib) -> dict   (R24: real 218 + every S5 variant, same town_sun query and final expression)
+ transform(src, mode='on', near=True, fast_ret=False) -> str   (C02 standalone reference)
+ apply(root, *, work=None, src=None, d=None) -> list            (M2 `_owner_kw` contract)
+ """
+@@ -39,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '5db3ca96b0fb509a7a80dce8d9c90653f274985e58ae39931284b1b981dac003',
++    'admit07.rs': 'fce29303a8276c4ae4c034b23328226790ca3efbb120e93b1793b4305e3997c4',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+@@ -231,6 +232,98 @@
+     return 'site'
+ 
+ 
++# R24: every ray query reachable from town_sun keeps A's limits; the final expression
++# exists once, only in town_sun. Arguments with parentheses never match: conservative.
++_RAY_ARGS = {
++    'nativeHit': re.compile(r'\bnativeHit\(\s*[^,()]+?\s*,\s*[^,()]+?\s*,\s*1150\.0\s*,\s*0\.58\s*,'),
++    'city_query': re.compile(r'\bcity_query\(\s*[^,()]+?\s*,\s*[^,()]+?\s*,\s*1150\.0\s*,\s*true\s*,'),
++}
++_FORBIDDEN_IN_HELPER = (
++    (re.compile(r'\bsmoothstep\b'), 'a second fade'),
++    (re.compile(r'(?<![\d.])0\.94(?![\d])'), 'a second shadow strength'),
++    (re.compile(r'(?<![\d.])0\.12(?![\d])'), 'a second origin lift'),
++)
++
++
++_KEYWORDS = frozenset(('if', 'for', 'while', 'switch', 'return', 'sizeof', 'defined', 'do', 'else'))
++
++
++def _match(code, i, open_ch, close_ch):
++    depth = 0
++    for j in range(i, len(code)):
++        if code[j] == open_ch:
++            depth += 1
++        elif code[j] == close_ch:
++            depth -= 1
++            if depth == 0:
++                return j
++    raise RuntimeError('C02 check_variants: unbalanced %s' % open_ch)
++
++
++def _fn_bodies(code, name):
++    """Every definition body of `name` in masked code (all #if arms: conservative)."""
++    out = []
++    for m in re.finditer(r'(?m)^[^\n;{}]*\b%s\s*\(' % re.escape(name), code):
++        close = _match(code, m.end() - 1, '(', ')')
++        k = close + 1
++        while k < len(code) and code[k].isspace():
++            k += 1
++        if k < len(code) and code[k] == '{':
++            out.append(code[k:_match(code, k, '{', '}') + 1])
++    return out
++
++
++def _check_rays(where, body):
++    for fn, pat in _RAY_ARGS.items():
++        if len(pat.findall(body)) != len(re.findall(r'\b%s\s*\(' % fn, body)):
++            raise RuntimeError('C02 check_variants: %s: %s with another tMax / tMin / flag' % (where, fn))
++
++
++def _check_helpers(name, code, body):
++    """Transitively every lib-defined function called from town_sun except A's own
++    ray functions (city_query, nativeHit) and C02's l07_* (checked by hash)."""
++    seen = set()
++    todo = [body]
++    while todo:
++        b = todo.pop()
++        for fn in sorted(set(re.findall(r'\b([A-Za-z_]\w*)\s*\(', b))):
++            if fn in seen or fn in _RAY_ARGS or fn in _KEYWORDS or fn.startswith('l07_') or fn == 'town_sun':
++                continue
++            seen.add(fn)
++            for hb in _fn_bodies(code, fn):
++                where = '%s:%s' % (name, fn)
++                _check_rays(where, hb)
++                for pat, what in _FORBIDDEN_IN_HELPER:
++                    if pat.search(hb):
++                        raise RuntimeError('C02 check_variants: %s: %s' % (where, what))
++                todo.append(hb)
++    return sorted(seen)
++
++
++def check_variants(libs, a_lib):
++    """R24: the real 218 library and every S5 variant (enumerate07 / residual07 and their
++    assembled forms), each FULLY assembled, against the frozen A1 text. Per library:
++    check_site; the final expression (A's return or the fast_ret switch) exactly once and
++    only in town_sun; every reachable ray query with A's 1150 / 0.58 / true; no helper
++    with a second fade, strength or lift. Returns {name: 'A' | 'site'}. Pure, NOT run."""
++    if not isinstance(a_lib, str) or not libs:
++        raise RuntimeError('C02 check_variants: a_lib and at least one library are required')
++    out = {}
++    for name in sorted(libs):
++        lib = libs[name]
++        kind = check_site(lib, a_lib)
++        raw = _town_sun(lib)
++        if raw.count(RET.strip()) + raw.count(FAST_RET.strip()) != 1:
++            raise RuntimeError('C02 check_variants: %s: final expression not exactly once' % name)
++        code = _mask(lib)
++        body = _mask(raw)
++        if kind == 'site':
++            _check_rays(name + ':town_sun', body)
++        _check_helpers(name, code, body)
++        out[name] = kind
++    return out
++
++
+ def m2_embed():
+     """R7: everything M2 needs to embed C02 in its own single rewrite, as data.
+     Same strings as Rust admit07::M2_CONTRACT. 'header' is the hash-checked

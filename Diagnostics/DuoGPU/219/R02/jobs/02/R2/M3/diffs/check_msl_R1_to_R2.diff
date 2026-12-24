@@ -1,0 +1,61 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R1/M3/check_msl.py	2026-12-20 02:14:47
++++ check_msl.py	2026-12-20 02:44:51
+@@ -1,4 +1,4 @@
+-"""02/M3 R1 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
++"""02/M3 R2 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
+ 
+ python3 -B check_msl.py ORIG NEW [--allow name,name] [--add name,name] [--m3]
+ 
+@@ -24,7 +24,8 @@
+ 
+ _ENTRY = re.compile(r"^(vertex|fragment|kernel)\b")
+ _RT = ("reflectedHit", "nativeHit", "nativeAny", "reliefHit", "airHit")
+-_M3_ITEMS = ("M3SceneHit", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray")
++_M3_ITEMS = ("M3SceneHit", "m3_air_test", "m3_flying", "M3AirFrame", "m3_air_frame",
++             "m3_air_shade", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray")
+ 
+ 
+ def _strip(line: str) -> str:
+@@ -88,6 +89,21 @@
+     return "#" + sha256(text.strip().encode()).hexdigest()[:12]
+ 
+ 
++def _writable_device(text: str):
++    """Every `device` declaration (parameter, local or cast) must be const.
++
++    N02-R1-01: split on , ; ( ) { } so a later `const` cannot hide a writable one.
++    Accepts both `device T const&` and `const device T&`.
++    """
++    code = "\n".join(_strip(l) for l in text.split("\n"))
++    bad = []
++    for piece in re.split(r"[,;(){}]", code):
++        if re.search(r"\bdevice\b", piece):
++            if not re.search(r"\bconst\b", piece):
++                bad.append(" ".join(piece.split())[:60])
++    return bad
++
++
+ def _attrs(text: str):
+     return re.findall(r"\[\[[^\]]*\]\]", text)
+ 
+@@ -129,8 +145,9 @@
+             errs.append(f"unexpected new item {k}")
+         if _attrs(t):
+             errs.append(f"new item {k} declares [[...]] attributes")
+-        if re.search(r"\bdevice\b(?![^;]*\bconst\b)", "\n".join(_strip(l) for l in t.split("\n"))):
+-            errs.append(f"new item {k} has a writable device reference")
++        bad = _writable_device(t)
++        if bad:
++            errs.append(f"new item {k} has writable device reference(s): {bad}")
+     info = {}
+     if m3:
+         here = Path(__file__).resolve().parent
+@@ -141,7 +158,7 @@
+         else:
+             have = new[new.index(patch.BEGIN): new.index(patch.END) + len(patch.END) + 1]
+             want = None
+-            for fn in ("building_light",) + tuple(x for x in allow if x.startswith("f3_")):
++            for fn in ("building_light",) + tuple(x for x in (*allow, *add) if x.startswith("f3_")):
+                 cand = patch.block(orig, fn)
+                 if cand == have:
+                     want = cand

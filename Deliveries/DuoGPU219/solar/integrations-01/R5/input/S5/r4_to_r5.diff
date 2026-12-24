@@ -1,0 +1,250 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R4. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R5. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_floor() and with_outline() are pure source edits within M2's on variant.
+ transform() is for pristine, unbound 218 only. Never chain it with M2.
+@@ -48,13 +48,15 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R4" not in text.partition("\n")[0]:
++    if "S5 R5" not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+ 
+-def msl(*, s5_ctx=False) -> str:
+-    """Emit only one reader. The unbound specimen has no S4 types."""
++def msl(*, s5_ctx=False, s5_prune=False) -> str:
++    """Specialize the reader and its negative filters at assembly time."""
++    if type(s5_ctx) is not bool or type(s5_prune) is not bool:
++        raise ValueError("S5: expected boolean context and pruning keys")
+     src = _fragment("residual07.metal")
+     markers = ("// S5_CTX_BEGIN\n", "// S5_RECHECK_BEGIN\n", "// S5_READ_END\n")
+     if any(src.count(m) != 1 for m in markers):
+@@ -62,6 +64,14 @@
+     common, readers = src.split(markers[0])
+     context, readers = readers.split(markers[1])
+     ordinary, distance = readers.split(markers[2])
++    # Only these two negative exits are optional. Never patch the positive
++    # certificate, bounds checks, hardware query, or the fade expression.
++    guards = ("    // S5_PRUNE if (hi <= cut) return false;\n",
++              "        // S5_PRUNE if (as_type<float>(l) <= cut) return false;\n")
++    if src.count("// S5_PRUNE ") != len(guards) or any(common.count(g) != 1 for g in guards):
++        raise ValueError("S5: residual guards changed")
++    for g in guards:
++        common = common.replace(g, g.replace("// S5_PRUNE ", "") if s5_prune else "")
+     return common + (context if s5_ctx else ordinary) + distance
+ 
+ 
+@@ -90,7 +100,7 @@
+         fn, gate = "s5_distance", "0"
+         if mode == "enumerate":
+             extra += "\n" + enumeration_msl()
+-            fn, gate = "s5_enumerated_distance", "true"
++            fn, gate = "s5_enumerated_distance", _VIEW
+         src = src.replace(_HEAD, extra + "\n" + _HEAD)
+         replacement = (origin +
+                        "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
+@@ -152,7 +162,9 @@
+     return s5_checked_floor_ctx(dir07, k07.frame, c, ctx) ? 3 : 0;"""
+ _ORIGINAL = ("_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+-_DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene, "
++# C02 view gate. The caller still owns the earlier LIT and DARK gates.
++_VIEW = "(as_type<uint>(dist_5) <= as_type<uint>(3250.0f))"
++_DISTANCE = (f"_e60.d = s5_distance(o07, _e57.xyz, {_VIEW} ? c07 : -1, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+ _RT = "__attribute__((noinline)) float s07_residual_rt_outlined("
+ _CERT = "__attribute__((noinline)) int s07_certify_outlined("
+@@ -213,7 +225,7 @@
+             len(_positions(code, "m2_lookup07(")) != 2 or
+             len(_positions(code, "s5_distance(")) != (2 if floor else 0) or
+             any(len(s) != 1 for s in sites)):
+-        raise ValueError("S5: need a single R4 M2 on variant with S4")
++        raise ValueError("S5: need a single R5 M2 on variant with S4")
+     offsets = [s[0] for s in sites]
+     if offsets != sorted(offsets):
+         raise ValueError("S5: M2 call order changed")
+@@ -241,15 +253,15 @@
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+-               s5_ctx: bool = False) -> str:
+-    """M2 on variants only. Context sharing never enables NEAR by itself."""
+-    if type(s5_ctx) is not bool:
+-        raise ValueError("S5: expected a boolean context key")
++               s5_ctx: bool = False, s5_prune: bool = False) -> str:
++    """M2 on variants only. Neither reader option turns on NEAR."""
++    if type(s5_ctx) is not bool or type(s5_prune) is not bool:
++        raise ValueError("S5: expected boolean context and pruning keys")
+     if enabled is True:
+         code = _mask(src)
+         _require_variant(code, _READ)
+         src = _edit(src, code, (
+-            (_LOOKUP, msl(s5_ctx=s5_ctx) + "\n" + _LOOKUP),
++            (_LOOKUP, msl(s5_ctx=s5_ctx, s5_prune=s5_prune) + "\n" + _LOOKUP),
+             (_READ, _READ_CTX if s5_ctx else _READ_FLOOR),
+             (_ORIGINAL, _DISTANCE),
+         ))
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R4. Insert after city_query. No additional resources or tickets.
++// 07/S5 R5. Insert after city_query. No additional resources or tickets.
+ // M2 independently gates ALL table queries, even when S5 is absent.
+ inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {
+     const uint optics = as_type<uint>(g.optics.x);
+@@ -9,7 +9,10 @@
+     const metal::uint3 mask(0x7fffffffu);
+     const metal::uint3 bits = as_type<metal::uint3>(ray);
+     const metal::uint3 mag = bits & mask;
+-    if (bits.y < 0x00800000u || bits.y >= 0x40000000u ||
++    // Mirror the C02 low-sun admission and reject disagreement between
++    // the direction profile and the original blocks field selection.
++    if (bits.y < as_type<uint>(0.0523f) || bits.y >= 0x40000000u ||
++        ((bits.y > 0x3f000000u) != (power > 0x3f000000u)) ||
+         (mag.x != 0u && mag.x < 0x00800000u) ||
+         (mag.z != 0u && mag.z < 0x00800000u) ||
+         metal::any(mag >= metal::uint3(0x40000000u)) ||
+@@ -23,21 +26,32 @@
+     return (bits & 0x7fffffffu) < 0x47800000u;
+ }
+ 
++// A valid allMin must lie in (z + 966.15f, hi]. Test for an impossible
++// certificate before re-reading any DIR word. A rejection always means
++// original city_query, never an inferred miss, hit, or shorter ray.
++inline bool s5_window07(float hi, float z, thread float& cut) {
++    if (!s5_depth07(as_type<uint>(hi)) || !s5_depth07(as_type<uint>(z))) return false;
++    cut = z + 966.15f;
++    // S5_PRUNE if (hi <= cut) return false;
++    return true;
++}
++
+ // Both readers use exactly the same bounds. h/l are the original coarse
+ // bits. hi is either this lane's validated fine ceiling or the coarse
+ // ceiling on a complete AUX anti-certificate / intentionally pageless cell.
+ inline bool s5_floor_at07(device const uint* dir, uint address, uint h, uint l,
+-                          uint state, bool lower, float hi, float z) {
+-    if (!s5_depth07(h) || !s5_depth07(as_type<uint>(hi)) ||
+-        !s5_depth07(as_type<uint>(z))) return false;
++                          uint state, bool lower, float hi, float cut) {
++    if (!s5_depth07(h) || hi > as_type<float>(h)) return false;
+     if (state == 2u) {
+         // Only the tagged coarse Upper may carry this metadata.
+         if (l != 0xff800000u) return false;
+     } else if (state == 3u) {
+         if (!lower || !s5_depth07(l) || ((h | l) & 0x7fffffffu) == 0u ||
+             as_type<float>(l) > as_type<float>(h)) return false;
++        // Cover further limits allMin from above. It is never a substitute
++        // for the independent all-caster minimum, even for coplanar faces.
++        // S5_PRUNE if (as_type<float>(l) <= cut) return false;
+     } else return false;
+-    if (hi > as_type<float>(h)) return false;
+ 
+     // The only additional device read on the S4 context path. Neither
+     // an AUX rejection nor the coverage of one face is a near-free proof.
+@@ -46,7 +60,7 @@
+     if (word == 0u || !s5_depth07(bits)) return false;
+     const float allMin = as_type<float>(bits);
+     const float ceiling = as_type<float>(state == 3u ? l : h);
+-    return allMin <= ceiling && allMin <= hi && allMin > z + 966.15f;
++    return allMin <= ceiling && allMin <= hi && allMin > cut;
+ }
+ 
+ // S5_CTX_BEGIN
+@@ -55,7 +69,9 @@
+ inline bool s5_checked_floor_ctx(
+     device const uint* dir, metal::uint4 frame, int cert, thread const S07NearCtx& ctx
+ ) {
+-    if (cert != 0 || ctx.ci == 0xffffffffu || frame.x == 0u || frame.y == 0u ||
++    float cut;
++    if (cert != 0 || ctx.ci == 0xffffffffu || !s5_window07(ctx.hi, ctx.z, cut)) return false;
++    if (frame.x == 0u || frame.y == 0u ||
+         frame.w < 4u || ctx.nearBase < 36u || ctx.nearBase >= frame.z ||
+         (ctx.nearBase & 3u) != 0u) return false;
+     // The first tail starts immediately after one four-word entry per
+@@ -63,7 +79,7 @@
+     const uint count = (ctx.nearBase - 32u) >> 2u;
+     if (ctx.ci >= count || count > frame.z - ctx.nearBase) return false;
+     return s5_floor_at07(dir, ctx.nearBase + ctx.ci, ctx.coarseHiBits,
+-                         ctx.coarseLoBits, ctx.state, ctx.lower, ctx.hi, ctx.z);
++                         ctx.coarseLoBits, ctx.state, ctx.lower, ctx.hi, cut);
+ }
+ // S5_RECHECK_BEGIN
+ // Fallback reader when context sharing is disabled. S4 still establishes
+@@ -71,7 +87,9 @@
+ inline bool s5_checked_floor(
+     device const uint* dir, metal::uint4 frame, int cert, uint ci, float hi, float z
+ ) {
+-    if (cert != 0 || ci == 0xffffffffu || frame.x == 0u || frame.y == 0u ||
++    float cut;
++    if (cert != 0 || ci == 0xffffffffu || !s5_window07(hi, z, cut)) return false;
++    if (frame.x == 0u || frame.y == 0u ||
+         frame.z < 32u || frame.w < 4u) return false;
+ 
+     // Logical capacity is independent of padding in the real POOL binding.
+@@ -109,7 +127,7 @@
+     const uint h = entry[0], l = entry[1];
+     if (page > cap || (page == 0u) != (code == 0u)) return false;
+     if (page == 0u && h != as_type<uint>(hi)) return false;
+-    return s5_floor_at07(dir, base + ci, h, l, state, (dir[23] & 1u) != 0u, hi, z);
++    return s5_floor_at07(dir, base + ci, h, l, state, (dir[23] & 1u) != 0u, hi, cut);
+ }
+ // S5_READ_END
+ 
+@@ -125,7 +143,10 @@
+     if (cert == 3 && s5_ray_ok(o, ray, g)) {
+         const float d = nativeHit(o, ray, 1150.0, 0.58, nativeScene).x;
+         const uint raw = as_type<uint>(d);
+-        if (raw >= as_type<uint>(0.58f) && raw <= as_type<uint>(1150.0f))
++        // A near hit contradicts verdict 3. Defer it and malformed distances
++        // to the original query. Never compare hardware t to the padded
++        // projection cut. At exactly 1150, miss and hit feed the same d.
++        if (raw > as_type<uint>(0.84f * 1150.0f) && raw <= as_type<uint>(1150.0f))
+             return d;
+     }
+     return city_query(o, ray, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
+--- a/enumerate07.metal
++++ b/enumerate07.metal
+@@ -1,4 +1,4 @@
+-// 07 / S5 R4 independent research arm only. Requires residual07.metal.
++// 07 / S5 R5 independent research arm only. Requires residual07.metal.
+ // Only for 218's opaque, triangle-only city primitive AS. No alpha filters,
+ // reflection tie-breaking, custom intersections or instance indirection.
+ // Keep the query lifetime separate from any fallback traversal.
+@@ -20,21 +20,25 @@
+     params.force_opacity(forced_opacity::non_opaque);
+     intersection_query<triangle_data> query;
+     query.reset(r, nativeScene, params);
+-    float closest = 1150.0f;
++    const uint first = as_type<uint>(0.58f);
++    const uint last = as_type<uint>(1150.0f);
++    const uint plateau = as_type<uint>(0.84f * 1150.0f);
++    uint closest = last;
+     while (query.next()) {
+         const float d = query.get_candidate_triangle_distance();
+         const uint raw = as_type<uint>(d);
+         // Positive FP32 distances sort in unsigned bit order. Reject malformed
+         // candidates (including NaN/Inf and negative) before accepting a hit.
+-        if (raw < as_type<uint>(0.58f) || raw > as_type<uint>(1150.0f))
+-            return false;
+-        if (d <= (0.84 * 1150.0)) {
++        if (raw < first || raw > last) return false;
++        if (raw <= plateau) {
+             result = d;
+             return true;
+         }
+-        if (d < closest) closest = d;
++        // The first far candidate, an equal-distance pair and even a hit
++        // exactly at the ray limit all leave the remaining candidates live.
++        if (raw < closest) closest = raw;
+     }
+-    result = closest;
++    result = as_type<float>(closest);
+     return true;
+ }
+ 

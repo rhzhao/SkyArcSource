@@ -1,0 +1,205 @@
+--- ../../../../reviews/R26/07/input/P1/layout.rs	2026-12-20 09:28:16
++++ layout.rs	2026-12-20 09:35:30
+@@ -1,4 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R26 (v26).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R27 (v27).
++//!
++//! R27 on top of R26: no format, addressing, switch, rule or existing
++//! signature change. (A) J07-R26-01: the reader depth rule has one source,
++//! the constants `DEPTH_ABS_MASK`, `DEPTH_NORMAL_MIN`, `DEPTH_LIMIT` here and
++//! the guarded fragment `P1_DEPTH_READ07` in `layout219.metal` with the same
++//! three numbers; `depth_read`, `subnormal` and MSL `s219_depth` are defined
++//! by them. Every reader check stays: no sealed variant, no `gate_seal`.
++//! (B) J07-R16-03: `invalidate`, `invalidate_ids`, `invalidate_cursor` and
++//! `withdraw_rect` count the slots they will hand out and size `retired`
++//! once, so it never doubles while old and new storage coexist.
++//! R27 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R26 on top of R25: no format, addressing, switch or existing signature
+ //! change, and no new rule. The conditions the gate and the reference writer
+@@ -2012,6 +2023,17 @@
+     // R13: the tiles go first, then each entry in one write, then its
+     // columns, and the old slot is reported last and only when the page
+     // number lies inside the header capacity.
++    // R27 (J07-R16-03): the slots are counted first and `retired` is sized
++    // once, so it never doubles while old and new storage coexist. If it
++    // cannot be sized, nothing is withdrawn and the empty rectangle says so.
++    if retired.try_reserve_exact(rect_slots(dir, p)).is_err() {
++        return Rect {
++            x0: 0,
++            y0: 0,
++            x1: 0,
++            y1: 0,
++        };
++    }
+     write_super(dir, p, true);
+     let cap = dir.words[H_PAGE_CAP];
+     for y in p.y0..p.y1 {
+@@ -2636,8 +2658,40 @@
+     dir_shape(dir)?;
+     let [cw, ch] = dir.coarse_grid();
+     dirty_check(ids, cw, ch)?;
++    // R27 (J07-R16-03): count, size once, then withdraw.
++    reserve_for_ids(dir, ids, retired)?;
+     Ok(retire_sorted(dir, ids, retired))
++}
++/// R27 (J07-R16-03): how many slots a withdrawal of this page rectangle will
++/// hand out: entries whose page number is not zero and inside the capacity.
++/// `p` lies inside the table. Read-only.
++fn rect_slots(dir: &DirBuf, p: Rect) -> usize {
++    let (cw, cap) = (dir.words[H_CW], dir.words[H_PAGE_CAP]);
++    let mut n = 0usize;
++    for y in p.y0..p.y1 {
++        for x in p.x0..p.x1 {
++            let page = dir.get((y * cw + x) as usize).page;
++            if page != 0 && page <= cap {
++                n += 1;
++            }
++        }
++    }
++    n
+ }
++/// R27 (J07-R16-03): sizes `retired` once for the slots a validated id list
++/// will hand out, so no push in the withdrawal can make it grow.
++/// `Fault::Size` when it cannot be sized; nothing has been changed then.
++fn reserve_for_ids(dir: &DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> Result<(), Fault> {
++    let cap = dir.words[H_PAGE_CAP];
++    let n = ids
++        .iter()
++        .filter(|id| {
++            let page = dir.get(**id as usize).page;
++            page != 0 && page <= cap
++        })
++        .count();
++    retired.try_reserve_exact(n).map_err(|_| Fault::Size)
++}
+ /// R13: the loop behind `invalidate_ids` and `invalidate_cursor`. `ids` must
+ /// already be a validated list for this directory's grid (ascending, in
+ /// range). Same order as `retire_entry` for every entry; a summary tile is
+@@ -2845,6 +2899,8 @@
+     }
+     // R13: the list was validated when the cursor was made, for this very
+     // grid, and cannot have changed while borrowed. No second validation.
++    // R27 (J07-R16-03): count, size once, then withdraw.
++    reserve_for_ids(dir, cursor.ids(), retired)?;
+     Ok(retire_sorted(dir, cursor.ids(), retired))
+ }
+ 
+@@ -3423,8 +3479,9 @@
+     }
+     let p = rect.pages();
+     let (cw, cap) = (dir.words[H_CW], dir.words[H_PAGE_CAP]);
++    // R27 (J07-R16-03): the exact number, counted first, in one reservation.
+     retired
+-        .try_reserve(p.w() * p.h())
++        .try_reserve_exact(rect_slots(dir, p))
+         .map_err(|_| Fault::Size)?;
+     write_super(dir, p, true);
+     let (mut beyond, mut misshapen) = (false, false);
+@@ -3821,17 +3878,25 @@
+ /// reference reader does the same. Writers and the gate keep accepting it,
+ /// as C02 `zok` does.
+ pub fn subnormal(bits: u32) -> bool {
+-    let m = bits & 0x7fff_ffff;
+-    m != 0 && m < 0x0080_0000
++    let m = bits & DEPTH_ABS_MASK;
++    m != 0 && m < DEPTH_NORMAL_MIN
+ }
++/// R27 (J07-R26-01): the single source of the reader depth rule on the Rust
++/// side. `layout219.metal` carries the same three numbers in its
++/// `P1_DEPTH_READ07` fragment, for S4 and S5 to call instead of keeping
++/// copies. Magnitude mask, the smallest normal number, and 65536.0 as the
++/// exclusive upper limit.
++pub const DEPTH_ABS_MASK: u32 = 0x7fff_ffff;
++pub const DEPTH_NORMAL_MIN: u32 = 0x0080_0000;
++pub const DEPTH_LIMIT: u32 = 0x4780_0000;
+ /// R26: a depth a READER can use: zero of either sign, or a normal number
+ /// with |x| < 65536. A subnormal, an infinity, NaN and anything outside the
+ /// domain are not. Bit for bit S4 `s4_depth07` and MSL `s219_depth`. `depth`
+ /// stays the WRITER rule (C02 `zok`), which also accepts a subnormal: that
+ /// one says a value may be stored, this one says a reader will take it.
+ pub fn depth_read(x: f32) -> bool {
+-    let m = x.to_bits() & 0x7fff_ffff;
+-    m == 0 || (m >= 0x0080_0000 && m < 0x4780_0000)
++    let m = x.to_bits() & DEPTH_ABS_MASK;
++    m == 0 || (m >= DEPTH_NORMAL_MIN && m < DEPTH_LIMIT)
+ }
+ /// R26: may this entry carry a row mask. An Upper entry whose upper bound a
+ /// reader can use (which also rules out a partial entry, whose bound is
+@@ -5053,7 +5118,7 @@
+     }
+ }
+ 
+-// R3 to R26: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R27: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -7751,6 +7816,67 @@
+     }
+ 
+     #[test]
++    fn r27_depth_single_source_and_sized_retirement() {
++        // The three numbers of the single source, and the writer limit they share.
++        assert_eq!(DEPTH_ABS_MASK, 0x7fff_ffff);
++        assert_eq!((DEPTH_NORMAL_MIN, DEPTH_LIMIT), (0x0080_0000, 0x4780_0000));
++        assert_eq!(DEPTH_LIMIT, DEPTH_MAX.to_bits());
++        // The boundary table of J07-R26-01: bits, reader depth, subnormal.
++        let table = [
++            (0x0000_0000u32, true, false),
++            (0x8000_0000, true, false),
++            (0x0000_0001, false, true),
++            (0x007f_ffff, false, true),
++            (0x807f_ffff, false, true),
++            (0x0080_0000, true, false),
++            (0x8080_0000, true, false),
++            (0x477f_ffff, true, false),
++            (0x4780_0000, false, false),
++            (0xc780_0000, false, false),
++            (0x7f80_0000, false, false),
++            (0xff80_0000, false, false),
++            (0x7fc0_0000, false, false),
++        ];
++        for (bits, readable, sub) in table {
++            let got = (depth_read(f32::from_bits(bits)), subnormal(bits));
++            assert_eq!(got, (readable, sub), "{bits:#010x}");
++        }
++
++        // Withdrawal sizes `retired` once from a count, by every entry.
++        let (hi, lo) = scene();
++        let (dir, _, _) = build([16, 16], 8, &hi, &lo);
++        let paged = (0..dir.cells()).filter(|ci| dir.get(*ci).page != 0).count();
++        let all = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 16,
++            y1: 16,
++        };
++        let pages = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 2,
++            y1: 2,
++        };
++        let mut a = dir.fork(8, 2).unwrap();
++        let mut r1 = Vec::new();
++        assert_eq!(invalidate(&mut a, all, &mut r1), pages);
++        assert_eq!(r1.len(), paged);
++        // Nothing left to hand out: the second pass reserves nothing.
++        let held = r1.capacity();
++        assert_eq!(invalidate(&mut a, all, &mut r1), pages);
++        assert_eq!((r1.len(), r1.capacity()), (paged, held));
++        let mut b = dir.fork(8, 2).unwrap();
++        let mut r2 = Vec::new();
++        assert_eq!(invalidate_ids(&mut b, &[0, 1, 2, 3], &mut r2), Ok(paged as u32));
++        let mut c = dir.fork(8, 2).unwrap();
++        let mut r3 = Vec::new();
++        assert_eq!(withdraw_rect(&mut c, all, &mut r3), Ok(pages));
++        assert_eq!((r2 == r1, r3 == r1), (true, true));
++        assert_eq!((a.words == b.words, b.words == c.words), (true, true));
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

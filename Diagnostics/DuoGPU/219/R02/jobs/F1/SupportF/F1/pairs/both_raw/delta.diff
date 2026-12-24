@@ -1,0 +1,465 @@
+--- a/arms/GM/hardware.metal
++++ b/arms/GB/hardware.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-GM
++// duo219 F1 SupportF-GB
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4929,43 +4929,45 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     metal::float3 finish = {};
+-    if (s_22.paint.w == 51.0) {
+-        float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
+-        float _e2222 = g.eye.w;
+-        float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
+-        float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
+-        metal::float3 _e2234 = c_23;
+-        metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2250 = tonemap(_e2249);
+-        return F1Surface { _e2250, true };
+-    }
+-    if (s_22.paint.w == 52.0) {
+-        float _e2260 = g.eye.w;
+-        float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
+-        metal::float3 _e2268 = c_23;
+-        metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2276 = tonemap(_e2275);
+-        return F1Surface { _e2276, true };
+-    }
+-    if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
+-        metal::float3 _e2286 = c_23;
+-        float _e2294 = g.sun.w;
+-        metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2300 = tonemap(_e2299);
+-        return F1Surface { _e2300, true };
+-    }
+-    if (s_22.paint.w == 49.0) {
+-        metal::float4 _e2308 = g.eye;
+-        metal::float3 _e2312 = n_27;
+-        metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
+-        metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
+-        metal::float3 _e2322 = c_23;
+-        float _e2324 = n_27.y;
+-        float _e2325 = sat(_e2324);
+-        metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2334 = tonemap(_e2333);
+-        return F1Surface { _e2334, true };
++    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {
++        if (s_22.paint.w == 51.0) {
++            float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
++            float _e2222 = g.eye.w;
++            float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
++            float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
++            metal::float3 _e2234 = c_23;
++            metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2250 = tonemap(_e2249);
++            return F1Surface { _e2250, true };
++        }
++        if (s_22.paint.w == 52.0) {
++            float _e2260 = g.eye.w;
++            float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
++            metal::float3 _e2268 = c_23;
++            metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2276 = tonemap(_e2275);
++            return F1Surface { _e2276, true };
++        }
++        if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
++            metal::float3 _e2286 = c_23;
++            float _e2294 = g.sun.w;
++            metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2300 = tonemap(_e2299);
++            return F1Surface { _e2300, true };
++        }
++        if (s_22.paint.w == 49.0) {
++            metal::float4 _e2308 = g.eye;
++            metal::float3 _e2312 = n_27;
++            metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
++            metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
++            metal::float3 _e2322 = c_23;
++            float _e2324 = n_27.y;
++            float _e2325 = sat(_e2324);
++            metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2334 = tonemap(_e2333);
++            return F1Surface { _e2334, true };
++        }
+     }
+     float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {
+--- a/arms/GM/daylight.metal
++++ b/arms/GB/daylight.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-GM
++// duo219 F1 SupportF-GB
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4925,43 +4925,45 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     metal::float3 finish = {};
+-    if (s_22.paint.w == 51.0) {
+-        float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
+-        float _e2222 = g.eye.w;
+-        float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
+-        float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
+-        metal::float3 _e2234 = c_23;
+-        metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2250 = tonemap(_e2249);
+-        return F1Surface { _e2250, true };
+-    }
+-    if (s_22.paint.w == 52.0) {
+-        float _e2260 = g.eye.w;
+-        float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
+-        metal::float3 _e2268 = c_23;
+-        metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2276 = tonemap(_e2275);
+-        return F1Surface { _e2276, true };
+-    }
+-    if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
+-        metal::float3 _e2286 = c_23;
+-        float _e2294 = g.sun.w;
+-        metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2300 = tonemap(_e2299);
+-        return F1Surface { _e2300, true };
+-    }
+-    if (s_22.paint.w == 49.0) {
+-        metal::float4 _e2308 = g.eye;
+-        metal::float3 _e2312 = n_27;
+-        metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
+-        metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
+-        metal::float3 _e2322 = c_23;
+-        float _e2324 = n_27.y;
+-        float _e2325 = sat(_e2324);
+-        metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2334 = tonemap(_e2333);
+-        return F1Surface { _e2334, true };
++    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {
++        if (s_22.paint.w == 51.0) {
++            float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
++            float _e2222 = g.eye.w;
++            float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
++            float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
++            metal::float3 _e2234 = c_23;
++            metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2250 = tonemap(_e2249);
++            return F1Surface { _e2250, true };
++        }
++        if (s_22.paint.w == 52.0) {
++            float _e2260 = g.eye.w;
++            float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
++            metal::float3 _e2268 = c_23;
++            metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2276 = tonemap(_e2275);
++            return F1Surface { _e2276, true };
++        }
++        if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
++            metal::float3 _e2286 = c_23;
++            float _e2294 = g.sun.w;
++            metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2300 = tonemap(_e2299);
++            return F1Surface { _e2300, true };
++        }
++        if (s_22.paint.w == 49.0) {
++            metal::float4 _e2308 = g.eye;
++            metal::float3 _e2312 = n_27;
++            metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
++            metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
++            metal::float3 _e2322 = c_23;
++            float _e2324 = n_27.y;
++            float _e2325 = sat(_e2324);
++            metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2334 = tonemap(_e2333);
++            return F1Surface { _e2334, true };
++        }
+     }
+     float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {
+--- a/arms/GM/clear_dusk.metal
++++ b/arms/GB/clear_dusk.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-GM
++// duo219 F1 SupportF-GB
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4925,43 +4925,45 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     metal::float3 finish = {};
+-    if (s_22.paint.w == 51.0) {
+-        float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
+-        float _e2222 = g.eye.w;
+-        float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
+-        float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
+-        metal::float3 _e2234 = c_23;
+-        metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2250 = tonemap(_e2249);
+-        return F1Surface { _e2250, true };
+-    }
+-    if (s_22.paint.w == 52.0) {
+-        float _e2260 = g.eye.w;
+-        float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
+-        metal::float3 _e2268 = c_23;
+-        metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2276 = tonemap(_e2275);
+-        return F1Surface { _e2276, true };
+-    }
+-    if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
+-        metal::float3 _e2286 = c_23;
+-        float _e2294 = 0.24f;
+-        metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2300 = tonemap(_e2299);
+-        return F1Surface { _e2300, true };
+-    }
+-    if (s_22.paint.w == 49.0) {
+-        metal::float4 _e2308 = g.eye;
+-        metal::float3 _e2312 = n_27;
+-        metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
+-        metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
+-        metal::float3 _e2322 = c_23;
+-        float _e2324 = n_27.y;
+-        float _e2325 = sat(_e2324);
+-        metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2334 = tonemap(_e2333);
+-        return F1Surface { _e2334, true };
++    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {
++        if (s_22.paint.w == 51.0) {
++            float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
++            float _e2222 = g.eye.w;
++            float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
++            float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
++            metal::float3 _e2234 = c_23;
++            metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2250 = tonemap(_e2249);
++            return F1Surface { _e2250, true };
++        }
++        if (s_22.paint.w == 52.0) {
++            float _e2260 = g.eye.w;
++            float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
++            metal::float3 _e2268 = c_23;
++            metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2276 = tonemap(_e2275);
++            return F1Surface { _e2276, true };
++        }
++        if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
++            metal::float3 _e2286 = c_23;
++            float _e2294 = 0.24f;
++            metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2300 = tonemap(_e2299);
++            return F1Surface { _e2300, true };
++        }
++        if (s_22.paint.w == 49.0) {
++            metal::float4 _e2308 = g.eye;
++            metal::float3 _e2312 = n_27;
++            metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
++            metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
++            metal::float3 _e2322 = c_23;
++            float _e2324 = n_27.y;
++            float _e2325 = sat(_e2324);
++            metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2334 = tonemap(_e2333);
++            return F1Surface { _e2334, true };
++        }
+     }
+     float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {
+--- a/arms/GM/nocturnal.metal
++++ b/arms/GB/nocturnal.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-GM
++// duo219 F1 SupportF-GB
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4926,43 +4926,45 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     metal::float3 finish = {};
+-    if (s_22.paint.w == 51.0) {
+-        float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
+-        float _e2222 = g.eye.w;
+-        float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
+-        float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
+-        metal::float3 _e2234 = c_23;
+-        metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2250 = tonemap(_e2249);
+-        return F1Surface { _e2250, true };
+-    }
+-    if (s_22.paint.w == 52.0) {
+-        float _e2260 = g.eye.w;
+-        float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
+-        metal::float3 _e2268 = c_23;
+-        metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2276 = tonemap(_e2275);
+-        return F1Surface { _e2276, true };
+-    }
+-    if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
+-        metal::float3 _e2286 = c_23;
+-        float _e2294 = g.sun.w;
+-        metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2300 = tonemap(_e2299);
+-        return F1Surface { _e2300, true };
+-    }
+-    if (s_22.paint.w == 49.0) {
+-        metal::float4 _e2308 = g.eye;
+-        metal::float3 _e2312 = n_27;
+-        metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
+-        metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
+-        metal::float3 _e2322 = c_23;
+-        float _e2324 = n_27.y;
+-        float _e2325 = sat(_e2324);
+-        metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2334 = tonemap(_e2333);
+-        return F1Surface { _e2334, true };
++    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {
++        if (s_22.paint.w == 51.0) {
++            float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
++            float _e2222 = g.eye.w;
++            float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
++            float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
++            metal::float3 _e2234 = c_23;
++            metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2250 = tonemap(_e2249);
++            return F1Surface { _e2250, true };
++        }
++        if (s_22.paint.w == 52.0) {
++            float _e2260 = g.eye.w;
++            float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
++            metal::float3 _e2268 = c_23;
++            metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2276 = tonemap(_e2275);
++            return F1Surface { _e2276, true };
++        }
++        if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
++            metal::float3 _e2286 = c_23;
++            float _e2294 = g.sun.w;
++            metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2300 = tonemap(_e2299);
++            return F1Surface { _e2300, true };
++        }
++        if (s_22.paint.w == 49.0) {
++            metal::float4 _e2308 = g.eye;
++            metal::float3 _e2312 = n_27;
++            metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
++            metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
++            metal::float3 _e2322 = c_23;
++            float _e2324 = n_27.y;
++            float _e2325 = sat(_e2324);
++            metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2334 = tonemap(_e2333);
++            return F1Surface { _e2334, true };
++        }
+     }
+     float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {
+--- a/arms/GM/night.metal
++++ b/arms/GB/night.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-GM
++// duo219 F1 SupportF-GB
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4926,43 +4926,45 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     metal::float3 finish = {};
+-    if (s_22.paint.w == 51.0) {
+-        float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
+-        float _e2222 = g.eye.w;
+-        float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
+-        float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
+-        metal::float3 _e2234 = c_23;
+-        metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2250 = tonemap(_e2249);
+-        return F1Surface { _e2250, true };
+-    }
+-    if (s_22.paint.w == 52.0) {
+-        float _e2260 = g.eye.w;
+-        float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
+-        metal::float3 _e2268 = c_23;
+-        metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2276 = tonemap(_e2275);
+-        return F1Surface { _e2276, true };
+-    }
+-    if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
+-        metal::float3 _e2286 = c_23;
+-        float _e2294 = g.sun.w;
+-        metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2300 = tonemap(_e2299);
+-        return F1Surface { _e2300, true };
+-    }
+-    if (s_22.paint.w == 49.0) {
+-        metal::float4 _e2308 = g.eye;
+-        metal::float3 _e2312 = n_27;
+-        metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
+-        metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
+-        metal::float3 _e2322 = c_23;
+-        float _e2324 = n_27.y;
+-        float _e2325 = sat(_e2324);
+-        metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-        metal::float4 _e2334 = tonemap(_e2333);
+-        return F1Surface { _e2334, true };
++    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {
++        if (s_22.paint.w == 51.0) {
++            float d_17 = metal::length(p_72.xz - metal::float2(2462.0, -3302.0));
++            float _e2222 = g.eye.w;
++            float _e2229 = noise(p_72.xz * 0.77, noise_tex, repeat_samp);
++            float ripple_2 = metal::sin(((d_17 * 3.1) - (_e2222 * 3.8)) + (_e2229 * 5.0));
++            metal::float3 _e2234 = c_23;
++            metal::float3 _e2249 = fog((_e2234 * (0.86 + (0.18 * ripple_2))) + (metal::float3(0.11) * metal::pow(metal::max(0.0, ripple_2), 9.0)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2250 = tonemap(_e2249);
++            return F1Surface { _e2250, true };
++        }
++        if (s_22.paint.w == 52.0) {
++            float _e2260 = g.eye.w;
++            float _e2267 = noise3_((p_72 * 0.93) - metal::float3(0.0, 4.1 * _e2260, 0.0), noise_tex, repeat_samp);
++            metal::float3 _e2268 = c_23;
++            metal::float3 _e2275 = fog(_e2268 * (0.55 + (1.1 * _e2267)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2276 = tonemap(_e2275);
++            return F1Surface { _e2276, true };
++        }
++        if ((s_22.paint.w == 47.0) || (s_22.paint.w == 53.0)) {
++            metal::float3 _e2286 = c_23;
++            float _e2294 = g.sun.w;
++            metal::float3 _e2299 = fog(_e2286 * metal::mix(4.2, 0.79, metal::smoothstep(0.24, 0.79, _e2294)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2300 = tonemap(_e2299);
++            return F1Surface { _e2300, true };
++        }
++        if (s_22.paint.w == 49.0) {
++            metal::float4 _e2308 = g.eye;
++            metal::float3 _e2312 = n_27;
++            metal::float3 ray_12 = metal::reflect(metal::normalize(s_22.p - _e2308.xyz), _e2312);
++            metal::float3 _e2314 = sky_from(p_72, ray_12, g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 soft = (_e2314 * 0.092) + metal::float3(0.008, 0.012, 0.018);
++            metal::float3 _e2322 = c_23;
++            float _e2324 = n_27.y;
++            float _e2325 = sat(_e2324);
++            metal::float3 _e2333 = fog(soft + (_e2322 * (0.34 + (0.12 * _e2325))), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2334 = tonemap(_e2333);
++            return F1Surface { _e2334, true };
++        }
+     }
+     float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {

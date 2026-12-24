@@ -1,0 +1,283 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,9 +1,9 @@
+-//! R02 07/S1 R17. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R18. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+     Coarse, DirBuf, Dirty, Fault, PoolBuf, Rect, State, Ticket, View,
+-    COARSE_AXIS_MAX, FLAG_UPPER, PAGE_MASK, PAGE_SIDE, V,
++    COARSE_AXIS_MAX, FLAG_LOWER, FLAG_UPPER, PAGE_MASK, PAGE_SIDE, V,
+ };
+ use super::light07;
+ 
+@@ -2122,20 +2122,42 @@
+     result
+ }
+ 
+-/// Legacy upper-only borrow of P2's CSR, after any projection has been
+-/// dropped. P2 owns the live ticket and the complete band_range pass over
+-/// this exact AS, including validation of faces marked as misses. No Vec
+-/// or cache is owned here. Run the structural check once per job.
++const DAY_BAND_GROUP: usize = 128;
++
++/// One shared allocation, independent of the number of band references.
++/// Does not include the AS, plane pools, writer or retained scratch.
++pub fn day_band_bound(grid: [u32; 2], triangles: usize, rows: u32) -> Result<u64, Fault> {
++    if rows == 0 || rows % PAGE_SIDE != 0
++        || grid.iter().any(|&n| n == 0 || n % PAGE_SIDE != 0 || n / PAGE_SIDE > COARSE_AXIS_MAX)
++    {
++        return Err(Fault::Grid);
++    }
++    if triangles == 0 || triangles > u32::MAX as usize {
++        return Err(Fault::Size);
++    }
++    let n = triangles.checked_add(triangles.div_ceil(DAY_BAND_GROUP)).ok_or(Fault::Size)?;
++    u64::try_from(storage_bytes::<[u16; 2]>(n)?).map_err(|_| Fault::Size)
++}
++
++enum DaySource<'a> {
++    Csr { start: &'a [u32], list: &'a [u32] },
++    // Prefix of group envelopes, then one inclusive interval per AS face.
++    Banded { table: Vec<[u16; 2]>, both: bool },
++}
++
++/// One immutable job, shared by strip workers. P2 owns the full AS
++/// grant, current direction, DIR flags and liveness through publication.
+ pub struct DayCsr<'a> {
+     ticket: Ticket,
+     view: &'a View,
+     tris: &'a [V],
+     rows: u32,
+-    start: &'a [u32],
+-    list: &'a [u32],
++    source: DaySource<'a>,
+ }
+ 
+ impl<'a> DayCsr<'a> {
++    /// Legacy upper-only borrow. P2 first validates the exact AS, including
++    /// every miss, then lends its complete CSR for one structural check.
+     pub fn borrow(
+         ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
+         band: &[[u16; 2]], start: &'a [u32], list: &'a [u32],
+@@ -2147,7 +2169,65 @@
+             return Err(Fault::Sun);
+         }
+         super::lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
+-        Ok(Self { ticket, view, tris, rows, start, list })
++        Ok(Self { ticket, view, tris, rows, source: DaySource::Csr { start, list } })
++    }
++
++    /// Alternative to building a CSR, never an additional pass over one.
++    /// Admit the entire table before projecting even the first triangle.
++    pub fn build_banded(
++        ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32, flags: u32,
++        scratch_bytes: usize, live: impl Fn() -> bool,
++    ) -> Result<Self, Fault> {
++        if !ticket.live() || !live() {
++            return Err(Fault::Snapshot);
++        }
++        if light07::day_of(view.s) != Some(true) {
++            return Err(Fault::Sun);
++        }
++        if flags & !FLAG_LOWER != FLAG_UPPER {
++            return Err(Fault::Check);
++        }
++        if tris.len() % 3 != 0 {
++            return Err(Fault::Size);
++        }
++        let grid = BinGrid::new(view, rows).ok_or(Fault::Grid)?;
++        let count = tris.len() / 3;
++        let limit = usize::try_from(day_band_bound(view.grid, count, rows)?)
++            .map_err(|_| Fault::Size)?;
++        if limit > scratch_bytes {
++            return Err(Fault::Budget);
++        }
++        let groups = count.div_ceil(DAY_BAND_GROUP);
++        let mut budget = DayBudget { limit, peak: 0 };
++        let mut table = day_storage::<[u16; 2]>(groups + count, &mut budget)?;
++        table.resize(groups, [1, 0]);
++        for (block, points) in tris.chunks(3 * DAY_BAND_GROUP).enumerate() {
++            if !live() {
++                return Err(Fault::Snapshot);
++            }
++            let mut envelope = [u16::MAX, 0];
++            for t in points.chunks_exact(3) {
++                // A validated clipped miss alone has reversed endpoints.
++                // Keep its slot so the next index remains the real AS id.
++                let span = grid.project([t[0], t[1], t[2]]).ok_or(Fault::NonFinite)?.bands();
++                table.push(span);
++                if span[0] <= span[1] {
++                    envelope[0] = envelope[0].min(span[0]);
++                    envelope[1] = envelope[1].max(span[1]);
++                }
++            }
++            if envelope[0] <= envelope[1] {
++                table[block] = envelope;
++            }
++        }
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        if table.len() != groups + count || budget.peak != limit {
++            return Err(Fault::Check);
++        }
++        let source = DaySource::Banded { table, both: flags & FLAG_LOWER != 0 };
++        Ok(Self { ticket, view, tris, rows, source })
+     }
+ 
+     /// Caller checks liveness before and after work. A crossing rectangle
+@@ -2157,39 +2237,46 @@
+         &self, ticket: Ticket, rect: Rect, hi: &mut [f32], lo: &mut [f32],
+         all_min: Option<&mut [f32]>,
+     ) -> Result<[u64; 2], Fault> {
+-        let band = if ticket != self.ticket {
+-            Err(Fault::Snapshot)
+-        } else if rect.x0 != 0 || rect.x1 != self.view.grid[0]
++        if ticket != self.ticket {
++            reject_day(hi, lo, all_min);
++            return Err(Fault::Snapshot);
++        }
++        if !valid_rect(self.view, rect) || rect.x0 != 0 || rect.x1 != self.view.grid[0]
+             || rect.y0 % self.rows != 0
+             || rect.y1 != rect.y0.saturating_add(self.rows).min(self.view.grid[1])
+         {
+-            Err(Fault::Grid)
+-        } else {
+-            super::lower::dusk_band(self.view.grid, self.rows, rect, self.start, self.list)
+-        };
+-        let ids = match band {
+-            Ok(ids) => ids,
+-            Err(f) => {
+-                reject_day(hi, lo, all_min);
+-                return Err(f);
+-            }
+-        };
+-        if !ids.is_empty() {
+-            return day_faces::<false>(self.view, self.tris, ids, rect, hi, lo, all_min);
+-        }
+-        let pages = rect.pages();
+-        if hi.len() != rect.w() * rect.h() || lo.len() != hi.len()
+-            || all_min.as_ref().is_some_and(|m| m.len() != pages.w() * pages.h())
+-        {
+             reject_day(hi, lo, all_min);
+-            return Err(Fault::Size);
++            return Err(Fault::Grid);
+         }
+-        hi.fill(light07::EMPTY[0]);
+-        lo.fill(light07::EMPTY[1]);
+-        if let Some(m) = all_min {
+-            m.fill(f32::INFINITY);
++        match &self.source {
++            DaySource::Csr { start, list } => {
++                let band = super::lower::dusk_band(self.view.grid, self.rows, rect, start, list);
++                let ids = match band {
++                    Ok(ids) => ids,
++                    Err(f) => {
++                        reject_day(hi, lo, all_min);
++                        return Err(f);
++                    }
++                };
++                day_faces(self.view, self.tris, ids.iter().map(|&i| i as usize),
++                    rect, hi, lo, all_min, false)
++            }
++            DaySource::Banded { table, both } => {
++                // At most COARSE_AXIS_MAX bands. No cursor is carried
++                // between strips, even for out-of-order worker scheduling.
++                let row = (rect.y0 / self.rows) as u16;
++                let count = self.tris.len() / 3;
++                let (groups, ranges) = table.split_at(count.div_ceil(DAY_BAND_GROUP));
++                let ids = ranges.chunks(DAY_BAND_GROUP).enumerate().flat_map(|(block, chunk)| {
++                    let [first, last] = groups[block];
++                    let active = if first <= row && row <= last { chunk } else { &chunk[..0] };
++                    active.iter().enumerate().filter_map(move |(i, &[a, b])| {
++                        (a <= row && row <= b).then_some(block * DAY_BAND_GROUP + i)
++                    })
++                });
++                day_faces(self.view, self.tris, ids, rect, hi, lo, all_min, *both)
++            }
+         }
+-        Ok([0, 0])
+     }
+ }
+ 
+@@ -2209,12 +2296,17 @@
+     view: &View, tris: &[V], ids: &[u32], rect: Rect,
+     hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+ ) -> Result<[u64; 2], Fault> {
+-    day_faces::<true>(view, tris, ids, rect, hi, lo, all_min)
++    if ids.is_empty() || ids.len() > tris.len() / 3 {
++        reject_day(hi, lo, all_min);
++        return Err(Fault::Size);
++    }
++    day_faces(view, tris, ids.iter().map(|&i| i as usize), rect, hi, lo, all_min, true)
+ }
+ 
+-fn day_faces<const COVER: bool>(
+-    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+-    hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>,
++// Only a complete DaySource may supply an empty iterator.
++fn day_faces(
++    view: &View, tris: &[V], ids: impl Iterator<Item = usize>, rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>, both: bool,
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+         if light07::day_of(view.s) != Some(true) {
+@@ -2223,22 +2315,20 @@
+         if rect.x0 != 0 || rect.x1 != view.grid[0] {
+             return Err(Fault::Grid);
+         }
+-        if tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize
+-            || ids.is_empty() || ids.len() > tris.len() / 3 || lo.len() != hi.len()
++        if tris.is_empty() || tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize
++            || lo.len() != hi.len()
+         {
+             return Err(Fault::Size);
+         }
+-        // Both Indexed and the legacy DayCsr have already checked strict
+-        // order and membership for the entire immutable list. Consume it
+-        // forward without a second order pass or a vertex gather. A bad
+-        // access still rejects the strip rather than omitting a caster.
+-        let faces = ids.iter().map(|&id| {
+-            let i = (id as usize).checked_mul(3).ok_or(Fault::Size)?;
++        // Validated CSR or original input order. Neither producer stages
++        // points or a per-strip id list. A bad access rejects the strip.
++        let faces = ids.map(|id| {
++            let i = id.checked_mul(3).ok_or(Fault::Size)?;
+             tris.get(i..i.checked_add(3).ok_or(Fault::Size)?).ok_or(Fault::Check)
+         });
+         hi.fill(light07::EMPTY[0]);
+         lo.fill(light07::EMPTY[1]);
+-        let cover = if COVER { Some(&mut *lo) } else { None };
++        let cover = if both { Some(&mut *lo) } else { None };
+         raster(view, faces, rect, hi, all_min.as_deref_mut(), cover)
+     })();
+     if result.is_err() {
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R17 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R18 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "2febe5f1dcffead62541b87c0931108264c7b5b2e9869efa38f04a794b41c305"
++PAYLOAD_SHA = "7115eb5fec3b83471d3c0a57df177213aae105521b689bf15e311a25e52b46f6"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -26,10 +26,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R17 S1.') or not src.startswith(b"//! R02 07/S1 R17."):
+-        raise ValueError("S1 requires the R17 pair")
++    if not body.startswith(b'"""R18 S1.') or not src.startswith(b"//! R02 07/S1 R18."):
++        raise ValueError("S1 requires the R18 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R17 patch")
++        raise ValueError("S1 payload differs from this R18 patch")
+     return src, sha256(body).digest()
+ 
+ 

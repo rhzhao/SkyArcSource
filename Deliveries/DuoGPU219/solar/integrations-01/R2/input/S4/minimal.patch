@@ -1,0 +1,496 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,46 +1,23 @@
+-// R02 07/S4. P1 v1, one light per immutable binding. Insert before town_sun.
+-// M2 validates the actual buffer sizes, header checksum, projection, epoch
+-// and AS snapshot BEFORE binding. On failure use A or the zero DIR stub.
+-// Returns C02 Cert only. No table data escapes into the residual RT query.
+-#define S4_LAYOUT07 119640065u
+-inline bool s4_finite07(uint bits) {
+-    return (bits & 0x7fffffffu) < 0x7f800000u;
+-}
+-
+-// A finite projected depth is within +/-65536 (S3). Only P1's built
+-// EMPTY marker can fall below this range. Canonicalize the integer -Inf
+-// lower sentinel to "no cover" before doing any floating point work.
++// R02 07/S4 R2. The only inputs are the two immutable P1 buffers, lifted
++// origin, exact sun direction and the trusted S6 binding for this frame.
++// C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
++// 4 is private to the coarse/fine transition. It is never a ray verdict.
+ inline bool s4_depth07(uint bits) {
+-    return (bits & 0x7fffffffu) <= 0x47800000u || bits == as_type<uint>(-100000.0f);
+-}
+-
+-template<bool Day, bool Fine>
+-inline int s4_bounds07(device const uint* bounds, float z, bool cover) {
+-    // A valid ordered pair cannot be both LIT and DARK. The first lane
+-    // accessed and the first comparison depend on the active light.
+-    if (Day || !cover) {
+-        const uint hi = bounds[0];
+-        if (!s4_depth07(hi) || (!Fine && hi == as_type<uint>(-100000.0f))) return -1;
+-        const float upper = as_type<float>(hi);
+-        const bool lit = upper < z + 0.49f;
+-        if (!cover) return lit ? 1 : 0;
+-        const uint lo = bounds[1];
+-        if (lo == 0xff800000u) return Fine ? (lit ? 1 : 0) : -1;
+-        if (!s4_depth07(lo) || (!Fine && lo == as_type<uint>(-100000.0f))) return -1;
+-        const float lower = as_type<float>(lo);
+-        if (lower > upper) return -1;
+-        if (lit) return 1;
++    return (bits & 0x7fffffffu) < 0x47800000u; // |projection| < 65536
++}
++
++inline bool s4_finite4_07(metal::uint4 bits) {
++    return metal::all((bits & metal::uint4(0x7fffffffu)) < metal::uint4(0x7f800000u));
++}
++
++// Both lanes have been checked as integer bits. For ordered finite
++// bounds, a near-cover proof and an empty-ray proof are disjoint.
++inline int s4_pair07(float upper, float lower, float z, bool day) {
++    if (lower > upper) return -1;
++    if (day) {
++        if (upper < z + 0.49f) return 1;
+         if (lower > z + 0.67f && upper < z + 965.85f) return 2;
+     } else {
+-        const uint lo = bounds[1];
+-        if (!Fine && lo == as_type<uint>(-100000.0f)) return -1;
+-        if (!(Fine && lo == 0xff800000u) && !s4_depth07(lo)) return -1;
+-        const float lower = lo == 0xff800000u ? -100000.0f : as_type<float>(lo);
+-        const bool nearCover = lower > z + 0.67f;
+-        const uint hi = bounds[0];
+-        if (!s4_depth07(hi) || (!Fine && hi == as_type<uint>(-100000.0f))) return -1;
+-        const float upper = as_type<float>(hi);
+-        if (lower > upper) return -1;
+-        if (nearCover && upper < z + 965.85f) return 2;
++        if (lower > z + 0.67f && upper < z + 965.85f) return 2;
+         if (upper < z + 0.49f) return 1;
+     }
+@@ -48,69 +25,138 @@
+ }
+ 
+-template<bool Day>
+-inline int s4_walk07(device const uint* dir, device const uint* pool,
+-                     metal::uint2 fine, uint stride, float z) {
+-    const uint ci = (fine.y >> 3u) * stride + (fine.x >> 3u);
+-    device const uint* entry = dir + 32u + 4u * ci;
++struct S4Work07 {
++    uint ci;
++    uint k;
++    uint slot;
++    uint code;
++    float z;
++    bool lower;
++    bool complete;
++};
++
++// J07-01 P1 optional tail. A cleared summary makes no claim. The only
++// negative shortcut is 0 (the full original query), never lit or dark.
++// 4 means still unresolved: try a page if one exists.
++inline int s4_summary07(device const uint* aux, S4Work07 q, bool day,
++                        uint state, float ceiling) {
++    const uint a = aux[0], b = aux[1];
++    const uint low = aux[2], high = aux[3];
++    if ((a | b | low | high) == 0u) return 4;
++    const uint word = q.k < 32u ? low : high;
++    const bool marked = (word & (1u << (q.k & 31u))) != 0u;
++    if (day) {
++        if (!s4_depth07(a) || (b != as_type<uint>(-100000.0f) && !s4_depth07(b))) return 0;
++        const float minOccupied = as_type<float>(a);
++        const float maxCover = as_type<float>(b);
++        if (minOccupied > ceiling || maxCover > ceiling ||
++            (state == 3u && (low | high) != 0u)) return 0;
++        if (marked) return 1;
++        if (minOccupied >= q.z + 0.49f &&
++            (maxCover <= q.z + 0.67f || minOccupied >= q.z + 965.85f)) return 0;
++    } else if (marked && q.lower) {
++        if (!s4_depth07(a) || !s4_depth07(b) || (a | b) == 0u) return 0;
++        const float coverLo = as_type<float>(a);
++        const float coverHi = as_type<float>(b);
++        if (coverLo > coverHi || coverHi > ceiling) return 0;
++        if (coverLo > q.z + 0.67f && coverHi < q.z + 965.85f) return 2;
++    }
++    return 4;
++}
++
++// Only a complete coarse certificate can skip the POOL. The paired
++// infinity sentinel in a partial page is metadata, never a float bound.
++inline int s4_coarse07(device const uint* dir, bool day, uint cap, uint auxBase,
++                       thread S4Work07& q) {
++    device const uint* entry = dir + 32u + 4u * q.ci;
+     const uint seal = entry[3];
+     const uint state = seal & 3u;
+-    if (state == 0u) return 0; // UNKNOWN, even if an old page is still referenced
+-    if (state == 1u) {
+-        const uint emptyBits = as_type<uint>(-100000.0f);
+-        return entry[0] == emptyBits && entry[1] == emptyBits &&
+-               entry[2] == 0u && seal == 1u ? 1 : 0;
+-    }
+-    // UPPER and COVER refer to nonempty coarse cells. A mismatched
+-    // sentinel is a malformed record, not a reason to try a child page.
+-    const bool hasLower = (dir[23] & 1u) != 0u;
+-    // P1 commit_strip can keep a partially valid page: (+Inf,-Inf)
+-    // under UPPER makes no coarse claim. Only the verified child can win.
+-    const bool partial = state == 2u && entry[0] == 0x7f800000u && entry[1] == 0xff800000u;
+-    const int coarse = partial ? 0 : s4_bounds07<Day, false>(entry, z, hasLower && state == 3u);
+-    if (coarse != 0) return coarse;
+-
+-    // Only an unresolved, built coarse cell may touch POOL. Pages are
+-    // one-based in DIR. Both the code and the owner must still match.
++    if (state == 0u) return 0;
++    const uint emptyBits = as_type<uint>(-100000.0f);
+     const uint page = entry[2];
+     const uint code = seal >> 2u;
+-    if (page == 0u || page > dir[21] || code == 0u) return 0;
+-    const uint slot = page - 1u;
+-    if (slot >= 0xffffffffu / 132u) return 0;
+-    device const uint* body = pool + slot * 132u;
+-    if (body[0] != code || body[1] != ci) return 0;
+-    const uint k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
+-    if ((body[2u + (k >> 5u)] & (1u << (k & 31u))) == 0u) return 0;
+-    return s4_bounds07<Day, true>(body + 4u + 2u * k, z, hasLower);
+-}
+-
+-inline int sun219(device const uint* dir, device const uint* pool,
+-                  metal::float3 o, metal::float3 ray) {
+-    // Fail closed for NULL_DIR and non-finite values even with fast-math.
+-    if (dir[20] != S4_LAYOUT07 || dir[3] != as_type<uint>(32.0f) ||
+-        dir[17] == 0u || dir[22] != 132u || (dir[23] & ~1u) != 2u ||
+-        metal::any(as_type<metal::uint3>(ray) != metal::uint3(dir[0], dir[1], dir[2])) ||
++    if (page > cap || ((page == 0u) != (code == 0u))) return -1;
++    if (state == 1u) {
++        return page == 0u && entry[0] == emptyBits && entry[1] == emptyBits ? 1 : -1;
++    }
++
++    // Read the promising lane first. A tagged UPPER never implies cover.
++    q.complete = true;
++    if (state == 2u) {
++        const uint hi = entry[0];
++        if (entry[1] != 0xff800000u) return -1;
++        if (hi == 0x7f800000u) {
++            q.complete = false;
++        } else {
++            if (!s4_depth07(hi)) return -1;
++            if (as_type<float>(hi) < q.z + 0.49f) return 1;
++        }
++    } else {
++        if (!q.lower) return -1;
++        const uint a = entry[day ? 0u : 1u];
++        if (!s4_depth07(a)) return -1;
++        const uint b = entry[day ? 1u : 0u];
++        if (!s4_depth07(b) || (a | b) == 0u) return -1;
++        const int cert = s4_pair07(as_type<float>(day ? a : b),
++                                   as_type<float>(day ? b : a), q.z, day);
++        if (cert != 0) return cert;
++    }
++    // S3 mirrors only allocated pages into AUX. No page, no child proof.
++    if (page == 0u) return 0;
++    if (auxBase != 0u && q.complete) {
++        const int summary = s4_summary07(dir + auxBase + 4u * q.ci, q, day,
++                                         state, as_type<float>(entry[0]));
++        if (summary != 4) return summary;
++    }
++    q.slot = page - 1u;
++    q.code = code;
++    return 4;
++}
++
++// Assumes the host has validated the sealed CPU DIR including the
++// projection basis and has acquired the same pair for all frame passes.
++inline int s4_prepare07(device const uint* dir, metal::float3 o, metal::float3 ray,
++                        metal::uint4 frame, thread S4Work07& q) {
++    if (frame.x == 0u || frame.y == 0u || frame.z < 32u) return -1;
++    if (dir[16] != frame.x || dir[17] != frame.y ||
++        dir[20] != 0x07219001u || dir[3] != as_type<uint>(32.0f) ||
++        dir[22] != 132u || (dir[23] & ~1u) != 2u) return -1;
++    const uint logical = dir[24], cap = dir[21];
++    if (logical < 32u || logical > frame.z || cap >= (1u << 24u) ||
++        cap > frame.w / 132u) return -1;
++    const uint cw = dir[18], ch = dir[19];
++    if (cw == 0u || ch == 0u || cw > 2048u || ch > 2048u ||
++        logical != 32u + 4u * cw * ch ||
++        dir[12] != as_type<uint>(float(cw << 3u)) ||
++        dir[13] != as_type<uint>(float(ch << 3u))) return -1;
++
++    // Validate the optional columns against actual capacity AND each
++    // other. At most 2048^2 entries; every computed end fits in uint.
++    const uint count = cw * ch;
++    const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], mode = dir[29];
++    if (nearBase != 0u && nearBase != logical) return -1;
++    const uint afterNear = logical + (nearBase != 0u ? count : 0u);
++    if (auxBase != 0u && auxBase != afterNear) return -1;
++    const uint end = afterNear + (auxBase != 0u ? 4u * count : 0u);
++    if (mode > 2u || end > frame.z || used != (end == logical ? 0u : end) ||
++        ((auxBase == 0u) != (mode == 0u)) || dir[30] != 0u) return -1;
++
++    const metal::uint3 sun = as_type<metal::uint3>(ray);
++    if (metal::any(sun != metal::uint3(dir[0], dir[1], dir[2])) ||
++        metal::any((sun & metal::uint3(0x7fffffffu)) >= metal::uint3(0x40000000u)) ||
+         metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu))
+                     >= metal::uint3(0x47000000u))) return -1;
+-    if (!s4_finite07(dir[0]) || !s4_finite07(dir[1]) || !s4_finite07(dir[2]) ||
+-        !(ray.y > 0.0f) || !(metal::abs(metal::dot(ray, ray) - 1.0f) <= 4e-6f)) return -1;
+-
+-    // These limits make 32+4*CW*CH fit in uint and both fine sizes exact.
+-    const uint cw = dir[18], ch = dir[19];
+-    if (cw == 0u || ch == 0u || cw > 2048u || ch > 2048u ||
+-        dir[24] != 32u + 4u * cw * ch ||
+-        dir[12] != as_type<uint>(float(cw << 3u)) ||
+-        dir[13] != as_type<uint>(float(ch << 3u))) return -1;
++    if (!(ray.y > 0.0f) || !(metal::abs(metal::dot(ray, ray) - 1.0f) <= 4e-6f)) return -1;
+     const metal::uint4 ub(dir[4], dir[5], dir[6], dir[7]);
+     const metal::uint4 vb(dir[8], dir[9], dir[10], dir[11]);
+-    const metal::uint4 magnitude(0x7fffffffu), infinityBits(0x7f800000u);
+-    if (metal::any((ub & magnitude) >= infinityBits) ||
+-        metal::any((vb & magnitude) >= infinityBits)) return -1;
++    const metal::uint4 db(dir[12], dir[13], dir[14], dir[15]);
++    if (!s4_finite4_07(ub) || !s4_finite4_07(vb) || !s4_finite4_07(db)) return -1;
+     const metal::float4 u = as_type<metal::float4>(ub);
+     const metal::float4 v = as_type<metal::float4>(vb);
+-    const metal::float4 dim = as_type<metal::float4>(metal::uint4(dir[12], dir[13], dir[14], dir[15]));
+-    if (!s4_finite07(dir[14]) || !s4_finite07(dir[15]) ||
+-        !metal::all(dim.zw > metal::float2(0.0f))) return -1;
+-
+-    // SS07 FP32 order. Exactly one continuous-to-integer conversion.
++    const metal::float4 dim = as_type<metal::float4>(db);
++    if (metal::any(dim.zw < metal::float2(0.125f)) ||
++        metal::any(dim.zw > metal::float2(16.0f)) ||
++        metal::any(dim.xy * dim.zw > metal::float2(65536.0f))) return -1;
++
++    // Preserve SS07 FP32 arithmetic, including independent pitches.
+     const metal::float2 cell = (metal::float2(metal::dot(o, u.xyz), metal::dot(o, v.xyz))
+                                - metal::float2(u.w, v.w)) / dim.zw;
+@@ -119,35 +165,70 @@
+         !metal::all((cell >= metal::float2(0.0f)) & (cell < dim.xy))) return -1;
+     const metal::uint2 fine = static_cast<metal::uint2>(cell);
+-    const float z = metal::dot(o, ray);
+-    if ((as_type<uint>(z) & 0x7fffffffu) >= 0x47800000u) return -1;
+-    if (ray.y > 0.5f) return s4_walk07<true>(dir, pool, fine, cw, z);
+-    return s4_walk07<false>(dir, pool, fine, cw, z);
+-}
+-
+-// Optional checked entry for an independently supplied per-frame key.
+-// frame = (AS snapshot, publication epoch, actual DIR words, actual POOL
+-// words), never fields copied from an untrusted table. No additional slot
+-// is required for the standard four-argument, host-validated entry above.
++    q.z = metal::dot(o, ray);
++    if (!s4_depth07(as_type<uint>(q.z))) return -1;
++    q.ci = (fine.y >> 3u) * cw + (fine.x >> 3u);
++    if (q.ci >= count) return -1;
++    q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
++    q.lower = (dir[23] & 1u) != 0u;
++    const bool day = ray.y > 0.5f;
++    const uint selected = mode == (day ? 1u : 2u) ? auxBase : 0u;
++    return s4_coarse07(dir, day, cap, selected, q);
++}
++
++// S5 may consume ci/hi/z only after an unresolved, valid fine sample.
++// S4 never turns a missing page, mask shortcut or a malformed pair into
++// a near-free assertion. No lower bound for one face is exported.
++inline int s4_fine07(device const uint* pool, S4Work07 q, bool day,
++                     thread uint& ci, thread float& hi, thread float& z) {
++    device const uint* body = pool + q.slot * 132u;
++    if (body[0] != q.code || body[1] != q.ci) return 0;
++    if ((body[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;
++    device const uint* pair = body + 4u + 2u * q.k;
++    const uint a = pair[day ? 0u : 1u];
++    const uint b = pair[day ? 1u : 0u];
++    const uint h = day ? a : b;
++    const uint l = day ? b : a;
++    const uint emptyBits = as_type<uint>(-100000.0f);
++    if (h == emptyBits) return l == emptyBits ? 1 : -1;
++    if (!s4_depth07(h) || (h | l) == 0u) return -1;
++    const float upper = as_type<float>(h);
++    int cert;
++    if (l == emptyBits) {
++        cert = upper < q.z + 0.49f ? 1 : 0;
++    } else {
++        if (!q.lower || !s4_depth07(l)) return -1;
++        cert = s4_pair07(upper, as_type<float>(l), q.z, day);
++    }
++    if (cert == 0 && q.complete) {
++        ci = q.ci;
++        hi = upper;
++        z = q.z;
++    }
++    return cert;
++}
++
++inline int sun219_residual(device const uint* dir, device const uint* pool,
++                           metal::float3 o, metal::float3 ray, metal::uint4 frame,
++                           thread uint& ci, thread float& hi, thread float& z) {
++    ci = 0xffffffffu;
++    hi = 0.0f;
++    z = 0.0f;
++    S4Work07 q = {};
++    const int stage = s4_prepare07(dir, o, ray, frame, q);
++    // S4_WAVE_POINT
++    if (stage != 4) return stage;
++    return s4_fine07(pool, q, ray.y > 0.5f, ci, hi, z);
++}
++
+ inline int sun219_checked(device const uint* dir, device const uint* pool,
+                           metal::float3 o, metal::float3 ray, metal::uint4 frame) {
+-    if (frame.z < 32u || frame.y == 0u) return -1;
+-    if (dir[16] != frame.x || dir[17] != frame.y ||
+-        dir[24] != frame.z || dir[21] > frame.w / 132u) return -1;
+-    return sun219(dir, pool, o, ray);
+-}
+-
+-// M2 single-buffer transport: P1 DIR immediately followed by P1 POOL,
+-// no padding and no rebasing of page numbers. The host validates the
+-// immutable pair and gates the publication epoch before setting flags.
+-inline int s4_lookup07(device const uint* words, uint wordCount, uint snapshot, metal::float3 origin, metal::float3 ray) {
+-    if (wordCount < 32u) return -1;
+-    if (words[20] != S4_LAYOUT07 || words[16] != snapshot) return -1;
+-    const uint count = words[24];
+-    if (count < 32u || count > wordCount) return -1;
+-    const uint remaining = wordCount - count;
+-    if (words[21] != remaining / 132u || remaining % 132u != 0u) return -1;
+-    // With no pages, supply a valid address that cannot be dereferenced:
+-    // page > dir[21] is then true for every nonzero page number.
+-    device const uint* pool = remaining == 0u ? words : words + count;
+-    return sun219(words, pool, origin, ray);
+-}
++    uint ci;
++    float hi, z;
++    return sun219_residual(dir, pool, o, ray, frame, ci, hi, z);
++}
++
++// Same checked ABI for callers using the shorter name.
++inline int sun219(device const uint* dir, device const uint* pool,
++                  metal::float3 o, metal::float3 ray, metal::uint4 frame) {
++    return sun219_checked(dir, pool, o, ray, frame);
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""Standalone R1 source staging only. M2 owns the call site and bindings."""
++"""R2 S4. Stage one checked fragment. Only M2 owns the 07 aggregate and host."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -9,5 +9,5 @@
+ 
+ def apply(root: Path):
+-    """Stage an unreferenced source fragment in a frozen research clone."""
++    """Add source only to the designated research clone, before S5 and M2."""
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+     root = Path(root).resolve(strict=True)
+@@ -21,5 +21,5 @@
+         (root / "graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+     ):
+-        if sha256(path.read_bytes()).hexdigest() != expected:
++        if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != expected:
+             raise ValueError(f"218 shader drift: {path.name}")
+     fragment = msl()
+@@ -35,29 +35,27 @@
+ 
+ def transform(src: str, mode="on") -> str:
+-    """Embed the definition only, before M2 adds its gated call and arguments."""
++    """Source-only embedding. For actual variants pass msl() to M2 instead."""
+     if mode == "off":
+         return src
+     if mode not in ("split", "on"):
+         raise ValueError(mode)
+-    if "sun219(" in src or "s4_walk07" in src:
+-        raise ValueError("S4 fragment already present")
+-    if sha256(src.encode()).hexdigest() in {
++    digest = sha256(src.encode("utf-8")).hexdigest()
++    if digest in {
+         "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
+         "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+     }:
+-        return src  # frozen apple and post
++        return src  # frozen apple/post
++    if digest not in {
++        "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++        "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++        "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++        "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++        "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
++    }:
++        raise ValueError("S4 requires pristine A1 source (drift or duplicate)")
+     anchor = "float town_sun(\n"
+-    site = ("    CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), "
+-            "_e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);\n")
+-    if src.count(anchor) != 1 or src.count(site) != 1 or src.index(site) < src.index(anchor):
+-        raise ValueError("S4: 218 town_sun anchor drift")
++    if src.count(anchor) != 1:
++        raise ValueError("S4: missing or duplicate town_sun")
+     fragment = msl() if mode == "on" else """
+-#define S4_LAYOUT07 119640065u
+-inline int s4_lookup07(device const uint*, uint, uint, metal::float3, metal::float3) {
+-    return -1;
+-}
+-inline int sun219(device const uint*, device const uint*, metal::float3, metal::float3) {
+-    return -1;
+-}
+ inline int sun219_checked(device const uint*, device const uint*, metal::float3,
+                           metal::float3, metal::uint4) {
+--- /dev/null
++++ b/experimental.py
+@@ -0,0 +1,65 @@
++"""J07-02 source-only options. Not imported by patch.py or installed by apply."""
++from pathlib import Path
++
++
++def _one(src, old, new):
++    if src.count(old) != 1:
++        raise ValueError(f"S4 experiment anchor drift: {old!r}")
++    return src.replace(old, new)
++
++
++def experimental_msl(*, wave=False, constant_header=False):
++    """Select at source assembly, with no added runtime setting in the base ABI.
++
++    constant_header requires an experimental host and shader control layout
++    with a frozen CPU copy of DIR[0..32] appended to the 32-byte control.
++    Pass its constant uint array as the final parameter to the public entry.
++    """
++    src = Path(__file__).with_name("lookup07.metal").read_text(encoding="utf-8")
++    if wave:
++        # No lane can manufacture a certificate. Lanes sent back to RT keep
++        # ci invalid, so the optional floor path must also use original RT.
++        src = _one(src, "    // S4_WAVE_POINT", """
++    const uint unresolved = metal::simd_sum(uint(stage <= 0));
++    const uint pending = metal::simd_sum(uint(stage == 4));
++    const uint firstPage = metal::simd_min(stage == 4 ? q.slot : 0xffffffffu);
++    const uint lastPage = metal::simd_max(stage == 4 ? q.slot : 0u);
++    const bool spread = firstPage != lastPage;
++    const bool bypass = ray.y > 0.5f
++        ? (unresolved > 0u && (pending <= 2u || (pending <= 4u && spread)))
++        : (unresolved >= 8u && pending <= 2u && spread);
++    if (stage == 4 && bypass) return 0;""")
++        src = _one(src, """    if (body[0] != q.code || body[1] != q.ci) return 0;
++    if ((body[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;""", """
++    const uint firstSlot = metal::simd_broadcast_first(q.slot);
++    const bool sharedPage = metal::simd_all(q.slot == firstSlot);
++    metal::uint4 header = metal::uint4(0u);
++    if (!sharedPage || metal::simd_is_first()) {
++        header = metal::uint4(body[0], body[1], body[2], body[3]);
++    }
++    if (sharedPage) header = metal::simd_broadcast_first(header);
++    if (header.x != q.code || header.y != q.ci) return 0;
++    const uint valid = q.k < 32u ? header.z : header.w;
++    if ((valid & (1u << (q.k & 31u))) == 0u) return 0;""")
++    if constant_header:
++        # Keep the actual bound DIR, epoch, geometry sizes and sealed digest
++        # as a second gate. The CPU copy must be from this exact binding.
++        start = src.index("inline int s4_prepare07(")
++        end = src.index("\n}", start)
++        body = src[start:end]
++        body = _one(body, "thread S4Work07& q)", "thread S4Work07& q, constant uint* h)")
++        body = body.replace("dir[", "h[")
++        body = _one(body, "    if (h[16] != frame.x", """    if (dir[16] != frame.x || dir[17] != frame.y || dir[20] != h[20] ||
++        dir[21] != h[21] || dir[24] != h[24] || dir[31] != h[31]) return -1;
++    if (h[16] != frame.x""")
++        src = src[:start] + body + src[end:]
++        src = _one(src, "s4_prepare07(dir, o, ray, frame, q)", "s4_prepare07(dir, o, ray, frame, q, h)")
++        for name in ("sun219_residual", "sun219_checked", "sun219"):
++            pos = src.index("inline int " + name + "(")
++            stop = src.index(") {", pos)
++            src = src[:stop] + ", constant uint* h" + src[stop:]
++        src = _one(src, "sun219_residual(dir, pool, o, ray, frame, ci, hi, z)",
++                   "sun219_residual(dir, pool, o, ray, frame, ci, hi, z, h)")
++        src = _one(src, "sun219_checked(dir, pool, o, ray, frame)",
++                   "sun219_checked(dir, pool, o, ray, frame, h)")
++    return src

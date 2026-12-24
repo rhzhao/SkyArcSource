@@ -1,0 +1,1403 @@
+--- /dev/null
++++ b/artifact_cpu.rs
+@@ -0,0 +1,205 @@
++//! CPU handoff model. No filesystem scan, registration or receipt repair.
++//! Track bytes accepted by the writer, before a future C03 close_part_artifacts.
++use std::io::{self, Write};
++
++#[derive(Debug, Eq, PartialEq)]
++struct Generation<'a> {
++    run: &'a str,
++    seal: &'a str,
++    variant: &'a str,
++}
++
++struct Ledger<'a, W> {
++    owner: &'a Generation<'a>,
++    name: &'static str,
++    output: W,
++    crc: flate2::Crc,
++    bytes: u64,
++    last: Option<u8>,
++    failed: bool,
++}
++
++type Entry = (&'static str, u64, u32);
++
++impl<'a, W: Write> Ledger<'a, W> {
++    fn new(owner: &'a Generation<'a>, name: &'static str, output: W) -> Self {
++        Self {
++            owner,
++            name,
++            output,
++            crc: flate2::Crc::new(),
++            bytes: 0,
++            last: None,
++            failed: false,
++        }
++    }
++
++    fn finish(mut self, current: &Generation) -> io::Result<Entry> {
++        if self.failed || self.owner != current || self.last != Some(b'\n') {
++            return Err(io::Error::other("failed, stale or incomplete output"));
++        }
++        self.flush()?;
++        Ok((self.name, self.bytes, self.crc.sum()))
++    }
++}
++
++impl<W: Write> Write for Ledger<'_, W> {
++    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
++        if self.failed {
++            return Err(io::Error::other("prior failure"));
++        }
++        self.failed = true;
++        let n = self.output.write(data)?;
++        if n > data.len() || (n == 0 && !data.is_empty()) {
++            return Err(io::Error::other("invalid write count"));
++        }
++        self.bytes = self
++            .bytes
++            .checked_add(n as u64)
++            .ok_or(io::Error::other("overflow"))?;
++        self.crc.update(&data[..n]);
++        if n != 0 {
++            self.last = Some(data[n - 1]);
++        }
++        self.failed = false;
++        Ok(n)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        if self.failed {
++            return Err(io::Error::other("prior failure"));
++        }
++        self.failed = true;
++        self.output.flush()?;
++        self.failed = false;
++        Ok(())
++    }
++}
++
++fn inventory(g: &Generation) -> io::Result<Vec<&'static str>> {
++    if !(1..=48).contains(&g.run.len())
++        || !g
++            .run
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
++        || g.seal.len() != 16
++        || !g
++            .seal
++            .bytes()
++            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
++    {
++        return Err(io::Error::other("invalid run or seal"));
++    }
++    let mut files = vec![
++        "v3.frames.csv",
++        "v3.pages.csv",
++        "v3.rows.csv",
++        "v3.groups.csv",
++        "v3.controls.csv",
++    ];
++    match g.variant {
++        "VO" => (),
++        "VM" => files.push("v3.merge.csv"),
++        "VB" => files.push("v3.vb.csv"),
++        _ => return Err(io::Error::other("unknown proof")),
++    }
++    files.push("v3.seal");
++    Ok(files)
++}
++
++// Only the private, synthetic test tree is allowed. This independently checks the
++// writer with std::io::copy and a sink. It never adds fields to a recorded run.
++#[cfg(not(test))]
++fn main() -> io::Result<()> {
++    let args: Vec<_> = std::env::args().collect();
++    assert_eq!(args.len(), 5);
++    let root = std::path::Path::new(&args[1]);
++    let tmp = std::env::current_exe()?.parent().unwrap().to_path_buf();
++    assert!(root.canonicalize()? == root && root.parent().unwrap().parent() == Some(&tmp));
++    assert!(
++        root.ends_with("data")
++            && root
++                .parent()
++                .unwrap()
++                .file_name()
++                .unwrap()
++                .to_string_lossy()
++                .starts_with("synthetic-i2-")
++    );
++    let g = Generation {
++        run: &args[2],
++        seal: &args[3],
++        variant: &args[4],
++    };
++    assert_eq!(
++        std::fs::read_to_string(root.join("v3.seal"))?,
++        format!("{},690,{}\n", g.variant, g.run)
++    );
++    let mut result = vec![];
++    for name in inventory(&g)? {
++        let mut w = Ledger::new(&g, name, io::sink());
++        io::copy(&mut std::fs::File::open(root.join(name))?, &mut w)?;
++        result.push(w.finish(&g)?);
++    }
++    for (name, bytes, crc) in result {
++        println!("{name},{bytes},{crc:08x}");
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const G: Generation = Generation {
++        run: "one",
++        seal: "0123456789abcdef",
++        variant: "VO",
++    };
++    struct Short(bool);
++    impl Write for Short {
++        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
++            Ok(b.len().min(2))
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            if self.0 {
++                Err(io::Error::other("injected"))
++            } else {
++                Ok(())
++            }
++        }
++    }
++    #[test]
++    fn partial_write_and_failed_flush() {
++        for fail in [false, true] {
++            let mut w = Ledger::new(&G, "v3.frames.csv", Short(fail));
++            w.write_all(b"hello\n").unwrap();
++            let x = w.finish(&G);
++            if fail {
++                assert!(x.is_err())
++            } else {
++                assert_eq!(x.unwrap(), ("v3.frames.csv", 6, 0x363a3020))
++            }
++        }
++    }
++    #[test]
++    fn generation_and_partial() {
++        for other in [
++            Generation { run: "other", ..G },
++            Generation {
++                seal: "aaaaaaaaaaaaaaaa",
++                ..G
++            },
++            Generation { variant: "VM", ..G },
++        ] {
++            let mut w = Ledger::new(&G, "v3.frames.csv", io::sink());
++            w.write_all(b"row\n").unwrap();
++            assert!(w.finish(&other).is_err());
++        }
++        for bytes in [&b""[..], &b"partial"[..]] {
++            let mut w = Ledger::new(&G, "v3.frames.csv", io::sink());
++            w.write_all(bytes).unwrap();
++            assert!(w.finish(&G).is_err());
++        }
++        assert!(inventory(&Generation { variant: "V", ..G }).is_err());
++    }
++}
+--- a/check.sh
++++ b/check.sh
+@@ -8,7 +8,7 @@
+   rustc --edition 2021 --test "$name.rs" -o "$TMPDIR/$name-tests"
+   "$TMPDIR/$name-tests" | sed -E 's/; finished in [^ ]+$//'
+ done
+-for name in test_host test_joint callbacks test_shaders static_check test_aborts test_witness test_mirror test_patch test_lifecycle test_proof test_receipt; do
++for name in test_host test_joint test_page callbacks test_shaders static_check test_aborts test_witness test_mirror test_patch test_lifecycle test_proof test_receipt; do
+   echo "$name"
+   python3 -B "$name.py" 2>&1 | sed -E 's/; finished in [^ ]+$//;s/^(Ran [0-9]+ tests) in [^ ]+$/\1/'
+ done
+--- a/host_hooks.py
++++ b/host_hooks.py
+@@ -4,11 +4,11 @@
+ import runpy
+ from types import SimpleNamespace
+ 
+-I2=Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/01/input/I2')
++I2=Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R7/01/input/I2')
+ PINS={
+     'patch.py':'0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3',
+-    'ledger_patch.py':'56db602a39486e098e1b507d3e0ba94effd89df24e7eec3ba5410aef6902d3da',
+-    'ledger_guard.py':'bc32da24b4a1f8667980f7bf7e5289315582814d0b142d9dd7dd136a23af860c',
++    'ledger_patch.py':'dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85',
++    'ledger_guard.py':'61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb',
+     'duo-nora.py':'08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1',
+ }
+ 
+@@ -29,7 +29,7 @@
+ def forward(nora_source, flight_source, *, merge=False):
+     """I2 owner may apply to its *already transformed* strings in a diagnostic clone."""
+     if nora_source!=pinned('duo-nora.py').read_text() or type(merge) is not bool:
+-        raise ValueError('expected I2 R6 and explicit VM build choice')
++        raise ValueError('expected I2 R7 and explicit VM build choice')
+     if '--v3-proof' in nora_source or '--v3-proof' in flight_source:
+         raise ValueError('V3 already forwarded')
+     parse='    opts=parser.parse_args()'
+@@ -61,6 +61,46 @@
+     return c03
+ 
+ 
++# This text is emitted inside the offline collector, never executed on import.
++CONSOLE_SOURCE = """
++def ledger_close_console(proc):
++    # 'observed' means no local signal was requested. Neither a negative code
++    # nor a caught signal returning zero identifies which party caused an exit.
++    from subprocess import TimeoutExpired
++    status=proc.poll()
++    if status is not None:
++        return 'observed',status
++    try:
++        proc.terminate()
++    except ProcessLookupError:
++        pass  # raced exit, still reap and refuse
++    try:
++        return 'cleanup_terminate',proc.wait(timeout=15)
++    except (TimeoutExpired,TimeoutError):
++        try:
++            proc.kill()
++        except ProcessLookupError:
++            pass
++        try:
++            return 'cleanup_kill',proc.wait(timeout=15)
++        except (TimeoutExpired,TimeoutError):
++            return 'cleanup_unreaped',None
++
++
++def ledger_snapshot(data):
++    # Keep a local identity check for ancillary I2 files too. This complements
++    # the two full CRC passes over V1/V3 and is not an archival signature.
++    result={}
++    for path in data.rglob('*'):
++        stamp=path.lstat()
++        result[str(path.relative_to(data))]=(stamp.st_dev,stamp.st_ino,stamp.st_size,
++                                          stamp.st_mtime_ns,stamp.st_ctime_ns)
++    if not result:
++        raise ValueError('Empty collection')
++    return result
++"""
++
++
+ def guard_source():
+     """Strict version binding in the receipt and file predicates, even for direct callers."""
+     source=pinned('ledger_guard.py').read_text()
+@@ -74,12 +114,12 @@
+     check(type(state) is dict and type(rev) is int and rev==(6 if 'unexpected' in state else 5))
+     check(state.get('unexpected',[])==[] and state.get('seal')==seal)
+     check(data.is_dir() and data.resolve(strict=True)==data.absolute())""")
+-    return source
++    return source+CONSOLE_SOURCE
+ 
+ 
+ def guard():
+     scope={}
+-    exec(compile(guard_source(),'frozen-I2-R6-with-required-version','exec'),scope)
++    exec(compile(guard_source(),'frozen-I2-R7-with-required-version','exec'),scope)
+     return scope
+ 
+ 
+@@ -110,13 +150,31 @@
+     cooked=one(cooked,"if status not in (None,0):","if status is not None and (type(status) is not int or status!=0):")
+     cooked=one(cooked,"if status not in (None,0) or again!=seal or not tail.startswith(snapshot):",
+                "if (status is not None and (type(status) is not int or status!=0)) or again!=seal or not tail.startswith(snapshot):")
+-    cooked=one(cooked,"            raise RuntimeError('Invalid final console state')","""            raise RuntimeError(f'Invalid final console state, exit={console_status!r}')
++    cooked=one(cooked,"""                ledger_files(output/'data',opts,run,seal,ledger_state(tail))
++        finally:
++            console_status=proc.poll()
++            if console_status is None:
++                proc.terminate()   # Detach the Mac logging process only.
++                console_status=proc.wait(timeout=15)""","""                before_close=ledger_snapshot(output/'data')
++                ledger_files(output/'data',opts,run,seal,ledger_state(tail))
++        finally:
++            if ledger:
++                cause,console_status=ledger_close_console(proc)
++                opts.v3_console_exit=(cause,console_status)
++            elif proc.poll() is None:
++                proc.terminate()   # Detach the Mac logging process only.
++                proc.wait(timeout=15)""")
++    cooked=one(cooked,"if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)",
++               "if (cause!='observed' or type(console_status) is not int or console_status!=0 or not final.startswith(tail)")
++    cooked=one(cooked,"            raise RuntimeError('Invalid final console state')","""            raise RuntimeError(f'Invalid final console state, cause={cause}, exit={console_status!r}')
+         ledger_files(output/'data',opts,run,seal,ledger_state(final))
++        if before_close!=ledger_snapshot(output/'data'):
++            raise ValueError('Collected file identity changed during close')
+         return console_status""")
+     anchors=[f'if ledger: opts.v3_c03_revision={c03}', 'seal,expires=ledger_receipt(snapshot',
+              'if seal is not None:\n                        break',"device', 'copy', 'from",
+              'again,_=ledger_receipt(tail',"ledger_files(output/'data',opts,run,seal,ledger_state(tail))",
+-             'console_status=proc.poll()', 'console_status=proc.wait(timeout=15)',
++             'cause,console_status=ledger_close_console(proc)', 'opts.v3_console_exit=(cause,console_status)',
+              'final=log.read_bytes()', 'type(console_status) is not int or console_status!=0',
+              'ledger_receipt(final,',"ledger_files(output/'data',opts,run,seal,ledger_state(final))",
+              'return console_status']
+--- a/package_patch.py
++++ b/package_patch.py
+@@ -1,4 +1,4 @@
+-"""Export only the V3 delta over the frozen, preceding transforms (R6 V1, frozen R6 I2/I1, C03 R5 or R7, G1 R3 GC3)."""
++"""Export only the V3 delta over the frozen, preceding transforms (R7 V1, frozen R6 I2/I1, C03 R5 or R7, G1 R3 GC3)."""
+ import difflib
+ from pathlib import Path
+ from hashlib import sha256
+@@ -46,14 +46,14 @@
+         assert new.endswith('\n')
+         chunks.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),
+                       fromfile='a/'+name if old else '/dev/null',tofile='b/'+name))
+-    out=patch.HERE/'from-r6.patch'
++    out=patch.HERE/'from-r7.patch'
+     out.write_text(''.join(chunks))
+     print(out.relative_to(patch.HERE),len(chunks),'lines',sha256(out.read_bytes()).hexdigest())
+ 
+ def collector_sources(*,c03):
+     # Return text only. No recorder code is executed or installed.
+     import host_hooks as hh
+-    i2=sc.module(sc.OPS/'I2')
++    i2=sc.module(sc.OPS7/'I2')
+     files=(i2.NORA,i2.FLIGHT)
+     before={n:i2.transform(n,(sc.D/'baseline/src218'/n).read_text()) for n in files}
+     nora,flight=hh.forward(*(before[n] for n in files))
+--- /dev/null
++++ b/page_cpu.rs
+@@ -0,0 +1,354 @@
++//! Isolated command-state model for test_page.py. No renderer, shader or selector.
++use std::{cell::RefCell, ops::Range};
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum MTLIndexType {
++    UInt16,
++    UInt32,
++}
++enum MTLPrimitiveType {
++    Triangle,
++}
++type RenderCommandEncoderRef = Encoder;
++type RenderPipelineStateRef = u8;
++struct Tile {
++    far: Range<u32>,
++    visible: bool,
++}
++struct Geometry {
++    v: u32,
++    i: u32,
++    index_type: MTLIndexType,
++}
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Scope {
++    frame: u32,
++    scene: u32,
++    pass: u32,
++    encoder: u32,
++    page: u32,
++    pipe: u8,
++    layout: u8,
++}
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Binding {
++    slot: u8,
++    vertex: u32,
++    offset: u64,
++}
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Draw {
++    scope: Scope,
++    bound: Binding,
++    index: u32,
++    width: MTLIndexType,
++    offset: u64,
++    count: u64,
++}
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Mode {
++    Original,
++    Local,
++    StaleFlag,
++}
++struct State {
++    mode: Mode,
++    scope: Scope,
++    current: Option<Binding>,
++    cached: Option<(Scope, Binding)>,
++    binds: usize,
++    draws: Vec<Draw>,
++}
++struct Encoder(RefCell<State>);
++impl Encoder {
++    fn new(mode: Mode) -> Self {
++        Self(RefCell::new(State {
++            mode,
++            scope: Scope {
++                frame: 1,
++                scene: 9,
++                pass: 0,
++                encoder: 1,
++                page: 0,
++                pipe: 0,
++                layout: 1,
++            },
++            current: None,
++            cached: None,
++            binds: 0,
++            draws: vec![],
++        }))
++    }
++    fn visit(&self, page: u32) {
++        let mut s = self.0.borrow_mut();
++        s.scope.page = page;
++        s.cached = None; // even another traversal of the same page starts unbound
++    }
++    fn overwrite(&self, other: Binding) {
++        let mut s = self.0.borrow_mut();
++        s.current = Some(other);
++        if s.mode != Mode::StaleFlag {
++            s.cached = None;
++        }
++    }
++    fn set_render_pipeline_state(&self, pipe: &u8) {
++        let mut s = self.0.borrow_mut();
++        s.scope.pipe = *pipe;
++        s.cached = None; // no layout-continuity assumption, including dry/wet/dry
++    }
++    // Captures the exact set requests made by 218 draw. Only audited city
++    // requests in this fixture are eligible. Unknown writes use overwrite().
++    fn set_vertex_buffer(&self, slot: u8, v: Option<&u32>, offset: u64) {
++        let mut s = self.0.borrow_mut();
++        let b = Binding {
++            slot,
++            vertex: *v.unwrap(),
++            offset,
++        };
++        if match s.mode {
++            Mode::Original => false,
++            Mode::Local => s.cached == Some((s.scope, b)),
++            Mode::StaleFlag => s.cached.is_some(),
++        } {
++            return;
++        }
++        s.current = Some(b);
++        s.cached = Some((s.scope, b));
++        s.binds += 1;
++    }
++    fn draw_indexed_primitives(
++        &self,
++        _: MTLPrimitiveType,
++        count: u64,
++        width: MTLIndexType,
++        i: &u32,
++        offset: u64,
++    ) {
++        let mut s = self.0.borrow_mut();
++        let d = Draw {
++            scope: s.scope,
++            bound: s.current.unwrap(),
++            index: *i,
++            width,
++            offset,
++            count,
++        };
++        s.draws.push(d);
++    }
++}
++fn page(id: u32) -> Geometry {
++    Geometry {
++        v: id * 10 + 1,
++        i: id * 10 + 2,
++        index_type: if id == 3 {
++            MTLIndexType::UInt16
++        } else {
++            MTLIndexType::UInt32
++        },
++    }
++}
++// Synthetic per-sample witness. Compare the whole update trace and the final
++// sample. A reverse-Z tie is won by the later fragment, even across draws.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Sample {
++    z: u32,
++    hit: (u32, u64),
++    rgba: [u8; 4],
++}
++fn replay(draws: &[Draw]) -> (Vec<(usize, Sample, bool)>, [Option<Sample>; 3]) {
++    let mut fb = [None, None, None];
++    let mut steps = vec![];
++    for d in draws {
++        let bytes = match d.width {
++            MTLIndexType::UInt16 => 2,
++            MTLIndexType::UInt32 => 4,
++        };
++        let first = d.offset / bytes;
++        assert_eq!(d.offset % bytes, 0);
++        assert_eq!(d.count % 3, 0);
++        for t in (first..first + d.count).step_by(3) {
++            for (s, z) in [7, 9 - (t % 3) as u32, 1 + (t % 5) as u32]
++                .into_iter()
++                .enumerate()
++            {
++                let v = Sample {
++                    z,
++                    hit: (d.index, t),
++                    rgba: [
++                        d.bound.vertex as u8,
++                        t as u8,
++                        d.scope.pipe,
++                        if d.scope.pipe == 3 { 127 } else { 255 },
++                    ],
++                };
++                let won = fb[s].as_ref().is_none_or(|p: &Sample| v.z >= p.z);
++                if won {
++                    fb[s] = Some(v.clone());
++                }
++                steps.push((s, v, won));
++            }
++        }
++    }
++    (steps, fb)
++}
++fn pair(run: impl Fn(&Encoder)) -> (usize, usize, Vec<Draw>) {
++    let a = Encoder::new(Mode::Original);
++    let b = Encoder::new(Mode::Local);
++    run(&a);
++    run(&b);
++    let a = a.0.into_inner();
++    let b = b.0.into_inner();
++    assert_eq!(a.draws, b.draws);
++    assert_eq!(a.binds, a.draws.len());
++    assert!(b.binds <= a.binds);
++    assert_eq!(replay(&a.draws), replay(&b.draws));
++    (a.binds, b.binds, a.draws)
++}
++#[test]
++fn empty_page_and_original_order() {
++    let (a, b, d) = pair(|e| {
++        e.visit(1);
++        subset(&page(1), e, &[], |_| true);
++        reflected_runs(
++            &page(1),
++            e,
++            &[Tile {
++                far: 0..0,
++                visible: true,
++            }],
++            &[true],
++            &2,
++            &3,
++            |_| true,
++        );
++        assert_eq!(e.0.borrow().binds, 0);
++        for id in [3, 1, 3] {
++            e.visit(id);
++            e.set_render_pipeline_state(&1);
++            let tiles = [3..6, 6..9, 12..15].map(|far| Tile { far, visible: true });
++            subset(&page(id), e, &tiles, |t| t.visible);
++        }
++    });
++    assert_eq!((a, b), (6, 3));
++    assert_eq!(
++        d.iter()
++            .map(|x| (x.index, x.offset, x.count))
++            .collect::<Vec<_>>(),
++        vec![
++            (32, 6, 6),
++            (32, 24, 3),
++            (12, 12, 6),
++            (12, 48, 3),
++            (32, 6, 6),
++            (32, 24, 3)
++        ]
++    );
++}
++#[test]
++fn mixed_reflection_ties_and_disjoint_runs() {
++    let (a, b, d) = pair(|e| {
++        e.visit(3);
++        let tiles = [3..6, 6..9, 9..12, 15..18].map(|far| Tile { far, visible: true });
++        reflected_runs(
++            &page(3),
++            e,
++            &tiles,
++            &[true, false, true, true],
++            &2,
++            &3,
++            |t| t.visible,
++        );
++    });
++    assert_eq!((a, b), (4, 3));
++    assert_eq!(
++        d.iter().map(|x| x.scope.pipe).collect::<Vec<_>>(),
++        [2, 3, 2, 2]
++    );
++    let (steps, fb) = replay(&d);
++    assert_eq!(fb[0].as_ref().unwrap().hit, (32, 15));
++    assert_eq!(steps[3].1.rgba[3], 127);
++    let mut swapped = d.clone();
++    swapped.swap(2, 3);
++    assert_ne!(fb, replay(&swapped).1);
++    let mut merged = d.clone();
++    merged[0].count += 3;
++    merged.remove(1);
++    assert_ne!(steps, replay(&merged).0);
++}
++#[test]
++fn overwritten_slot_breaks_naive_flag() {
++    for other in [
++        Binding {
++            slot: 0,
++            vertex: 99,
++            offset: 0,
++        },
++        Binding {
++            slot: 0,
++            vertex: 31,
++            offset: 24,
++        },
++    ] {
++        let run = |e: &Encoder| {
++            e.visit(3);
++            page(3).draw(e, 3..6);
++            e.overwrite(other); // cover bytes, aircraft, alias or an unaudited call
++            page(3).draw(e, 9..12);
++        };
++        let (a, b, original) = pair(run);
++        assert_eq!((a, b), (2, 2));
++        let bad = Encoder::new(Mode::StaleFlag);
++        run(&bad);
++        assert_ne!(original, bad.0.into_inner().draws);
++    }
++}
++#[test]
++fn lifetime_and_binding_boundaries() {
++    let (a, b, _) = pair(|e| {
++        e.visit(3);
++        page(3).draw(e, 0..3);
++        for edit in 0..8 {
++            let mut s = e.0.borrow_mut();
++            match edit {
++                0 => s.scope.encoder += 1,
++                1 => s.scope.pass += 1,
++                2 => s.scope.scene += 1,
++                3 => s.scope.frame += 1,
++                4 => s.scope.layout += 1,
++                _ => (),
++            }
++            drop(s);
++            if edit == 5 {
++                e.visit(3)
++            }
++            if edit == 6 {
++                e.set_render_pipeline_state(&1)
++            }
++            page(if edit == 7 { 1 } else { 3 }).draw(e, 3..6);
++        }
++    });
++    assert_eq!((a, b), (9, 9));
++}
++#[test]
++fn visibility_and_material_matrix() {
++    let mut n = 0;
++    for id in [1, 3] {
++        for mask in 0..8 {
++            for dry in 0..8 {
++                let tiles = [0, 1, 2].map(|i| Tile {
++                    far: (3 + i * 3)..(6 + i * 3),
++                    visible: mask & (1 << i) != 0,
++                });
++                let flags = [0, 1, 2].map(|i| dry & (1 << i) != 0);
++                pair(|e| {
++                    e.visit(id);
++                    subset(&page(id), e, &tiles, |t| t.visible);
++                    e.visit(id);
++                    reflected_runs(&page(id), e, &tiles, &flags, &2, &3, |t| t.visible);
++                });
++                n += 1;
++            }
++        }
++    }
++    assert_eq!(n, 128);
++    println!("{n} synthetic visibility/dry/width combinations, no real mirror evidence");
++}
+--- a/patch.py
++++ b/patch.py
+@@ -504,7 +504,7 @@
+ 
+ 
+ def _target(root):
+-    """R7 override: never emit to a project, work clone, package or older job."""
++    """R8 override: never emit to a project, work clone, package or older job."""
+     root=Path(root).absolute()
+     apple=root/'graphics/src/apple'
+     if (HERE/'tmp' not in root.parents or '..' in root.parts or
+--- a/pin.py
++++ b/pin.py
+@@ -2,10 +2,11 @@
+ from hashlib import sha256
+ from pathlib import Path
+ import sys
+-from static_check import J, D, REAL, PEER, OPS, OPS7, G1, G1_5, C03_5
++from static_check import D, REAL, PEER, OPS, OPS7, G1, G1_5, C03_5
+ from host_hooks import PINS
+ 
+-HERE=J/'V3'
++HERE=Path(__file__).resolve().parent
++J=PEER
+ ENGINE=Path('.')
+ MANUAL=Path('/Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md')
+ def digest(p):return sha256(p.read_bytes()).hexdigest()
+@@ -26,29 +27,32 @@
+     if not __debug__ or not sys.dont_write_bytecode:
+         raise SystemExit('Use python3 -B with assertions')
+     review=PEER.parent
+-    originals=files(D/'jobs/05/R6','N05/report.md J05/report.md')
+-    inputs=originals+[review/'input.sha256',OPS.parent/'input.sha256',MANUAL]+files(D/'baseline','218.sha256 A1.sha256')
++    originals=files(D/'jobs/05/R7','N05/report.md J05/report.md')
++    inputs=originals+[review/'input.sha256',OPS7.parent/'input.sha256',MANUAL]+files(D/'baseline','218.sha256 A1.sha256')
+     assert list(map(digest,inputs))==[
+-        'd52e09771697648252444c4b02a5549e6b154dc1194bb252eb254e1a069a2781',
+-        'd6b81b24d8953860fa9f5cda45522af7eef335f93e48d06c02f7106f62624e5e',
+-        '8e86d1adfe08ca2ab07c2a8d0acf221b1f13c958b87efe999eea2063e099f6d9',
+-        '5eb2db86ee81a1792c4cb51431890b406015343be950442f219af772052f770a',
++        '662e024b061bfaefb5f64a05ba400741463f5c8b9dc3115816a636da72aad23a',
++        '101288637b45999d89b8c05f565045aacf31fd5d173b9d85ca538081df6f9153',
++        '7c39dab2dd40318a5a6efb3eed3275e1a8b821877c8cfff99ca5246fc5dd8d7c',
++        '490b72ef823f48d3e88a99efa169c4a238df6c3b7cca0395c9b3f1577f04cc20',
+         'a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc',
+         '82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6',
+         '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513']
+     assert all(digest(p) in (review/'decision.md').read_text() for p in inputs[:3])
+-    inputs+=[review/'decision.md',OPS.parent/'decision.md']
++    inputs+=[review/'decision.md',OPS7.parent/'decision.md']
+     inputs+=files(ENGINE,'AGENTS.md Architecture/DevelopmentCycle.md Architecture/DynamicWorldCache.md bench/render032/CONTRACT.md')
+-    for folder,n in [(PEER,228),(OPS,176)]:
++    for folder,n in [(PEER,333),(OPS7,191),(OPS,176)]:
+         index=read_list(folder.parent/'input.sha256')
+         assert len(index)==n
+         for name,h in index.items():
+             assert digest(folder/name)==h,name
+         print(folder,n,'original inputs checked')
+     frozen=read_list(review/'input.sha256')
++    assert digest(OPS.parent/'input.sha256')=='5eb2db86ee81a1792c4cb51431890b406015343be950442f219af772052f770a'
++    assert digest(review/'decision.md')=='5090d5eae74c982ffd9af38e752827b4bf2bfcea9e7f8093d62dc044be569a93'
+     peers=files(OPS,'I1/patch.py I2/patch.py I2/probe.rs I2/motion_patch.py I2/duo-nora.py I2/duo-meter-export.py I2/selftest.py I2/ledger_guard.py I2/ledger_patch.py C03/patch.py C03/src/lab218_tail.rs')
++    peers+=files(OPS7/'I2','ledger_guard.py ledger_patch.py duo-nora.py')+[OPS.parent/'input.sha256',PEER/'V2/g5.py']
+     peers+=list((OPS/'C03/src/edits').glob('*'))
+-    assert all(digest(OPS/'I2'/name)==sha for name,sha in PINS.items())
++    assert all(digest(OPS7/'I2'/name)==sha for name,sha in PINS.items())
+     peers+=files(G1,'patch.py gp219.rs')
+     peers+=files(G1_5,'patch.py gp219.rs host_hooks.py selector_policy.py')
+     peers+=files(OPS7,'I1/patch.py I2/patch.py I2/probe.rs I2/motion_patch.py I2/map_patch.py I2/use_patch.py C03/api.md C03/report.md')
+--- a/static_check.py
++++ b/static_check.py
+@@ -10,9 +10,9 @@
+ D=patch.WORK.parent
+ BASE=D/'baseline/src218/graphics/src/apple'
+ J=patch.HERE.parent
+-PEER=D/"reviews/R6/05/input"
++PEER=D/"reviews/R7/05/input"
+ OPS=D/"reviews/R6/01/input"
+-OPS7=D/'jobs/01/R7'
++OPS7=D/'reviews/R7/01/input'
+ C03_5=D/'reviews/R5/01/input/C03'
+ G1=D/'reviews/R3/02/input/G1'
+ G1_5=D/'reviews/R5/02/input/G1'
+@@ -68,7 +68,7 @@
+ 
+ def r7_base(vb,*,gp=True,g1_path=G1):
+     # Original input strings only. No edited anchors or shadow replacements.
+-    return before(vb,c03_path=OPS7/'C03',ops=OPS7,peers=J,gp=gp,g1_path=g1_path)
++    return before(vb,c03_path=OPS7/'C03',ops=OPS7,peers=PEER,gp=gp,g1_path=g1_path)
+ 
+ 
+ def plan(vb,merge=False,edge=False,*,r7=False):
+--- /dev/null
++++ b/test_binding.py
+@@ -0,0 +1,72 @@
++"""Mutation checks for frozen R7 I2 + V3 on a synthetic 690-frame directory."""
++from types import SimpleNamespace
++from copy import deepcopy
++from pathlib import Path
++import subprocess
++from host_hooks import guard
++from test_record import bound_trace
++from static_check import D,OUT
++
++
++def check(data,run,seal,vb,merge):
++    gate=guard()
++    raw=bound_trace(data,run=run,seal=seal,version=6)
++    state=gate['ledger_state'](raw)
++    opts=SimpleNamespace(mode='nora-stages',arm='VO',v3_proof=True,v3_hiz=vb,v3_merge=merge,v3_c03_revision=6)
++    variant=gate['ledger_variant'](opts)[0]
++    verify=gate['ledger_files']
++    verify(data,opts,run,seal,state)
++    # Independent streaming model, fed only from locally generated CPU rows.
++    expected={x['file']:(x['bytes'],x['crc32']) for x in state['parts'][1]['artifacts']}
++    assert expected
++    rows=subprocess.check_output([OUT/'artifact-fixture',data,run,seal,variant],text=True).splitlines()
++    actual=[row.split(',') for row in rows]
++    assert len(actual)==len(expected) and {f:(int(n),h) for f,n,h in actual}==expected
++    cases=[]
++    def bad(obj,label,*,label_run=run):
++        try:verify(data,opts,label_run,seal,obj)
++        except ValueError:cases.append(label)
++        else:raise AssertionError('accepted '+label)
++    bad(dict(state,parts=[]),'missing parts')
++    bad(dict(state,seal='0'*16),'seal mismatch')
++    bad(state,'wrong run',label_run='other')
++    bad(dict(state,parts=state['parts'][::-1]),'wrong owners')
++    bad(dict(state,unexpected=['V3']),'unexpected')
++    bad({k:v for k,v in state.items() if k!='unexpected'},'version')
++    for owner,part in enumerate(state['parts']):
++        def change():
++            obj=deepcopy(state)
++            return obj,obj['parts'][owner]['artifacts']
++        obj,ls=change()
++        ls.clear()
++        bad(obj,part['name']+' empty')
++        for i,original in enumerate(part['artifacts']):
++            file=original['file']
++            for action in ('missing','duplicate','wrong owner','bad count','bad CRC','boolean count'):
++                obj,ls=change()
++                if action=='missing':ls.pop(i)
++                if action=='duplicate':ls.append(ls[i])
++                if action=='wrong owner':ls[i]['file']=state['parts'][1-owner]['artifacts'][0]['file']
++                if action=='bad count':ls[i]['bytes']+=1
++                if action=='bad CRC':ls[i]['crc32']=f"{int(ls[i]['crc32'],16)^1:08x}"
++                if action=='boolean count':ls[i]['bytes']=True
++                bad(obj,file+' '+action)
++            target=data/file
++            old=target.read_bytes()
++            try:
++                target.write_bytes(bytes([old[0]^1])+old[1:])
++                bad(state,file+' same size replacement')
++            finally:target.write_bytes(old)
++    verify(data,opts,run,seal,state)
++    print(variant,'V3 streaming length and CRC match',len(actual),'files;',len(cases),'invalid bindings rejected')
++
++
++def build():
++    deps=next((D/'target').glob('native-*/release/build'))
++    src=Path(__file__).with_name('artifact_cpu.rs')
++    lib=sorted((deps/'flate2').glob('*/out/lib*.rlib'))[0]
++    cmd=['rustc','--edition','2021',src,'--extern','flate2='+str(lib)]
++    for d in deps.glob('*/*/out'):cmd+=['-L','dependency='+str(d)]
++    subprocess.run(cmd+['-o',OUT/'artifact-fixture'],check=True)
++    subprocess.run(cmd+['--test','-o',OUT/'artifact-tests'],check=True)
++    subprocess.run([OUT/'artifact-tests'],check=True)
+--- /dev/null
++++ b/test_console.py
+@@ -0,0 +1,108 @@
++"""Use only children started by this fixture. No transport, app or physical clock."""
++import signal
++import subprocess
++import sys
++from types import SimpleNamespace
++
++# One-byte handshake follows handler setup. The child can never execute a command.
++CHILD = """
++import os, signal, sys
++kind=sys.argv[1]
++if kind=='term-zero':
++    signal.signal(signal.SIGTERM,lambda *_:os._exit(0))
++elif kind=='ignore':
++    signal.signal(signal.SIGTERM,signal.SIG_IGN)
++else:
++    signal.signal(signal.SIGTERM,signal.SIG_DFL)
++os.write(1,b'R')
++os.read(0,1)
++os._exit(1 if kind=='exit-one' else 0)
++"""
++
++
++def real_children(program, raw, data, rev):
++    cases=[
++        ('natural','observed',0,True),
++        ('exit-one','observed',1,False),
++        ('external','observed',-signal.SIGTERM,False),
++        ('local','cleanup_terminate',-signal.SIGTERM,False),
++        ('term-zero','cleanup_terminate',0,False),
++        ('ignore','cleanup_kill',-signal.SIGKILL,False),
++        ('unbound','observed',0,False),
++        ('late','observed',0,False),
++    ]
++    for kind,expected,status,should_collect in cases:
++        with subprocess.Popen([sys.executable,'-I','-S','-B','-c',CHILD,kind],
++                              stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:
++            try:
++                assert child.stdout.read(1)==b'R'
++                events=[]
++                class Files:
++                    closed=False
++                    def __truediv__(self,k):
++                        assert k in ('launch.log','data')
++                        return self if k=='launch.log' else data
++                    def open(self,mode):
++                        assert mode=='xb'
++                        return self
++                    def __enter__(self):return self
++                    def __exit__(self,*_):self.closed=True
++                    def read_bytes(self):
++                        body=raw[1 if kind=='unbound' else 0]
++                        if self.closed and kind=='late':body+=b'Duo219 stale close_part V3 after close\n'
++                        return body
++                class Local:
++                    STDOUT=object()
++                    def Popen(self,args,stdout,stderr):
++                        assert stdout is files and stderr is self.STDOUT
++                        return self
++                    def run(self,args,check):
++                        assert check and 'copy' in args
++                        events.append('simulated-copy')
++                    def poll(self):
++                        events.append('poll')
++                        if events.count('poll')==3:
++                            # Trigger outside of the collector's cleanup branch.
++                            if kind=='external':
++                                child.send_signal(signal.SIGTERM)
++                                child.wait()
++                            elif kind in ('natural','exit-one','late','unbound'):
++                                child.stdin.close()
++                                child.wait()
++                        return child.poll()
++                    def terminate(self):
++                        events.append('terminate')
++                        child.terminate()
++                    def kill(self):
++                        events.append('kill')
++                        child.kill()
++                    def wait(self,timeout):
++                        assert timeout==15
++                        if kind=='ignore' and 'kill' not in events:
++                            # Real nonblocking TimeoutExpired, no 15 s wait.
++                            try:child.wait(timeout=0)
++                            except subprocess.TimeoutExpired:
++                                events.append('TimeoutExpired')
++                                raise
++                            raise AssertionError('ignored TERM unexpectedly exited')
++                        return child.wait(timeout=timeout)
++                files=Files()
++                opts=SimpleNamespace(mode='nora-stages',arm='VO',v3_proof=True,
++                    photo_weather=0,full_mirror=False,period=1,quality=1,mist_test=None,shot=None)
++                env=dict(BUNDLE='offline',subprocess=Local(),time=SimpleNamespace(monotonic=lambda:0))
++                exec(program,env)
++                try:result=env['record']('fixture',files,'fixture',opts)
++                except (RuntimeError,ValueError) as exc:
++                    assert not should_collect,(kind,exc)
++                    if kind=='unbound':assert 'incomplete final ledger' in str(exc)
++                    elif kind=='late':assert 'error precedes collection' in str(exc)
++                    else:assert 'Invalid final console state' in str(exc)
++                else:assert should_collect and type(result) is int and result==0
++                assert opts.v3_console_exit==(expected,status) and child.returncode==status
++                assert files.closed and events.count('simulated-copy')==1
++                assert events.count('terminate')==int(expected!='observed')
++                assert events.count('kill')==events.count('TimeoutExpired')==int(kind=='ignore')
++                print('child',rev,kind,expected,status,'synthetic receipt' if should_collect else 'rejected','reaped')
++            finally:
++                if child.poll() is None:child.kill()
++                child.wait()
+--- a/test_host.py
++++ b/test_host.py
+@@ -116,5 +116,5 @@
+         try:run(*args,**options)
+         except cause:pass
+         else:raise AssertionError(args)
+-    print('R6 I2 + V3 emitted loop: 9 positive,',len(invalid)+len(delayed),'rejections, 4 duplicate/drift guards')
++    print('R7 I2 + V3 emitted loop: 9 positive,',len(invalid)+len(delayed),'rejections, 4 duplicate/drift guards')
+ if __name__=='__main__':check()
+--- a/test_joint.py
++++ b/test_joint.py
+@@ -153,8 +153,10 @@
+         try:ok=host_hooks.barrier(raw,'nora-stages','fixture',0,arm=arm,proof=proof,c03=5 if name=='R5' else 6)[0]
+         except (ValueError,RuntimeError):ok=False
+         assert ok==bool(not case),(name,case,raw)
+-        if not case and proof: print(name,public[0].decode())
+-    print(name,'actual close registry + joint hooks: A unchanged, VS/VO/VO proof accepted,',11 if name=='R7' else 9,'negatives rejected')
++        if not case:
++            assert all(not p['artifacts'] for p in state['parts'])
++            if proof:print(name,public[0].decode())
++    print(name,'actual close registry + joint hooks: A unchanged, VS/VO/VO proof log only, empty artifacts block files,',11 if name=='R7' else 9,'negatives rejected')
+ 
+ def check():
+     b=sc.before(False)
+@@ -235,7 +237,7 @@
+     """Only V2's independently pinned opt-in text adapter. No fallback for _adapter."""
+     import hashlib,sys
+     from unittest.mock import patch as module_patch
+-    owner=sc.J/'V2'
++    owner=sc.PEER/'V2'
+     g5=owner/'g5.py'
+     digest=hashlib.sha256(g5.read_bytes()).hexdigest()
+     assert digest=='c8d3abaea71b355daf72f931cec95c7b71d0431c7dc6a91de85614551ab251a0'
+@@ -278,14 +280,14 @@
+         print('R7 real C03',g.relative_to(sc.D) if g else 'G1 absent')
+         b=sc.r7_base(False,gp=bool(g),g1_path=g or sc.G1)
+         if g:reversible(base,b)
+-        standalone=sc.module(sc.J/'V1').finish_hook(b['mod.rs'],b['trial.rs'])
++        standalone=sc.module(sc.PEER/'V1').finish_hook(b['mod.rs'],b['trial.rs'])
+         ordered(standalone,['geometry::v219::finish();','lab218::close_part("V1", v1_ok);',
+                             'V219 closed valid={v1_ok}','lab218::trial_closed();'])
+         variants(b,False,True)
+         try:vb=sc.r7_base(True,gp=bool(g),g1_path=g or sc.G1)
+         except ValueError as e:
+             if g!=sc.G1_5 or str(e)!='V2: main terrain differs from 218':raise
+-            terrain=sc.module(sc.J/'V2')._terrain
++            terrain=sc.module(sc.PEER/'V2')._terrain
+             diff=list(difflib.unified_diff(terrain((sc.BASE/'scene.rs').read_text()).splitlines(),
+                                           terrain(b['scene.rs']).splitlines(),n=0))
+             assert len(diff)==7 and 'gp219_pass' in diff[3] and 'gp.fine(' in diff[4]
+--- /dev/null
++++ b/test_page.py
+@@ -0,0 +1,33 @@
++"""Compile only the three 218 traversal functions and the 218 draw with a CPU encoder."""
++from pathlib import Path
++from hashlib import sha256
++import csv
++import subprocess
++from static_check import BASE, D, OUT, PEER
++
++
++def source():
++    index={name:h for h,name in (ln.split(None,1) for ln in (D/'baseline/218.sha256').read_text().splitlines())}
++    def read(path):
++        assert sha256(path.read_bytes()).hexdigest()==index[str(path.relative_to(D/'baseline/src218'))]
++        return path.read_text()
++    scene=read(BASE/'scene.rs')
++    geom=read(BASE/'geometry.rs')
++    survey=read(BASE.parent/'world/survey.rs')
++    main=scene[scene.index("fn subset<'a>("):scene.index('fn triangle(')]
++    draw=geom[geom.index('    pub fn draw(&self, enc: &RenderCommandEncoderRef'):geom.index('    pub(super) fn has_trees(')]
++    runs=survey[survey.index('pub(crate) fn mirror_runs('):].split('\n}',1)[0]+'\n}'
++    assert 'm.draw(e, ix);' in main and 'u64::from(ix.start) * width' in draw
++    assert 'e.set_vertex_bytes(0,' in scene and 'proxy.draw(e, 0..end)' in scene
++    with (PEER/'V1/evidence/pages.csv').open() as f:pages=list(csv.DictReader(f))
++    assert len(pages)==22 and [r['page'] for r in pages if r['width']=='2']==['3']
++    model=Path(__file__).with_name('page_cpu.rs').read_text()
++    return model+'\nimpl Geometry {\n'+draw+'}\nmod world {pub mod survey {use crate::{Range,Tile};\n'+runs+'}}\n'+main
++
++
++if __name__=='__main__':
++    src=OUT/'page_fixture.rs'
++    src.write_text(source())
++    exe=OUT/'page_fixture'
++    subprocess.run(['rustc','--edition','2021','--test',src,'-o',exe],check=True)
++    subprocess.run([exe,'--nocapture','--test-threads=1'],check=True)
+--- /dev/null
++++ b/test_parity.py
+@@ -0,0 +1,54 @@
++"""One-off, pure CPU comparison against the authors' R8 text. No collector runs."""
++import ast
++from hashlib import sha256
++from pathlib import Path
++import subprocess
++from host_hooks import guard
++
++root=Path(__file__).resolve().parent
++
++
++def fixture(fn,poll,waited):
++    actions=[]
++    class Local:
++        def poll(self):
++            actions.append('poll')
++            return poll
++        def terminate(self):actions.append('terminate')
++        def kill(self):actions.append('kill')
++        def wait(self,timeout):
++            assert timeout==15
++            actions.append('wait')
++            value=waited[actions.count('wait')-1]
++            if value=='timeout':raise subprocess.TimeoutExpired('fixture',15)
++            return value
++    cause,status=fn(Local())
++    return (cause,type(status),status,actions)
++
++
++def check():
++    peer=root.parent/'V1/collector.py'
++    source=peer.read_bytes()
++    h=sha256(source).hexdigest()
++    assert h=='04dedb370b8773ca8968a3db36914d98b27fbe4d492b40f1769d0a2aab825b55'
++    tree=ast.parse(source)
++    tree.body=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='ledger_close_console']
++    assert len(tree.body)==1
++    ctx={}
++    exec(compile(tree,'V1-close-only','exec'),ctx)
++    v1=ctx['ledger_close_console']
++    v3=guard()['ledger_close_console']
++    cases=[(x,[]) for x in (0,1,-15,False,0.0,'0')]
++    cases.extend((None,[x]) for x in (0,1,-15,False,0.0,'0',None))
++    cases.extend([(None,['timeout',-9]),(None,['timeout','timeout'])])
++    for poll,waited in cases:
++        expected=fixture(v1,poll,waited)
++        got=fixture(v3,poll,waited)
++        assert expected==got
++        if poll is None:assert got[0]!='observed'
++        if len(waited)==2:assert got[-1]==['poll','terminate','wait','kill','wait']
++    print('V1',h,'V3',sha256((root/'host_hooks.py').read_bytes()).hexdigest())
++    print(len(cases),'scripted close outcomes match, including timeout and failure to reap. No I2 protocol inferred.')
++
++
++if __name__=='__main__':check()
+--- a/test_patch.py
++++ b/test_patch.py
+@@ -73,7 +73,7 @@
+         except ValueError:pass
+         else:raise AssertionError('write outside scratch')
+     root=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='delta-'))
+-    delta=patch.HERE/'from-r6.patch'
++    delta=patch.HERE/'from-r7.patch'
+     names=[line.split(' b/',1)[1] for line in delta.read_text().splitlines() if line.startswith('+++ b/')]
+     for n in names:
+         src=sc.PEER/'V3'/n
+@@ -81,4 +81,9 @@
+         if src.exists():(root/n).write_bytes(src.read_bytes())
+     subprocess.run(['patch','-s','-p1','-i',str(delta)],cwd=root,check=True,stdin=subprocess.DEVNULL)
+     assert all((root/n).read_bytes()==(patch.HERE/n).read_bytes() for n in names)
+-    print('R6 source delta matches',len(names),'files. All three entry points reject external writes.')
++    subprocess.run(['patch','-s','-R','-E','-p1','-i',str(delta)],cwd=root,check=True,stdin=subprocess.DEVNULL)
++    for n in names:
++        source=sc.PEER/'V3'/n
++        assert (root/n).exists()==source.exists(),n
++        if source.exists():assert (root/n).read_bytes()==source.read_bytes(),n
++    print('R7 source delta matches in both directions',len(names),'files. All three entry points reject external writes.')
+--- a/test_receipt.py
++++ b/test_receipt.py
+@@ -19,7 +19,7 @@
+ 
+ 
+ def check(vb,merge=False):
+-    i2=static_check.OPS/'I2'
++    i2=static_check.OPS7/'I2'
+     with replace.dict(sys.modules,dict(patch=static_check.module(i2))):
+         fixture=runpy.run_path(str(i2/'selftest.py'))
+     meta,app,tables=fixture['fixture'](mode='nora-stages',period=1,q=1,arm='VO')
+@@ -56,18 +56,22 @@
+         write_rows(data/'v3.merge.csv',verify.MERGE,rows)
+     if vb: write_rows(data/'v3.vb.csv',verify.VB,src.vb)
+     (data/'v3.seal').write_text(f'{"VB" if vb else "VM" if merge else "VO"},690,{meta["run"]}\n')
+-    from test_host import trace
+-    (root/'launch.log').write_bytes(b''.join(trace(run=meta['run'],seal=lab['seal'])))
++    import test_binding
++    if not merge and not vb:test_binding.build()
++    test_binding.check(data,meta['run'],lab['seal'],vb,merge)
++    from test_record import bound_trace
++    (root/'launch.log').write_bytes(bound_trace(data,run=meta['run'],seal=lab['seal']))
+     receipt={str(p.relative_to(root)):verify.digest(p) for p in root.rglob('*') if p.is_file()}
+     (root/'complete.json').write_text(json.dumps(dict(run=meta['run'],hashes=receipt)))
+     result=verify.verify(root,vb,c03=5,merge=merge)
+     assert len(result['independent_empty_frames'])==39
+     assert result['terminal_schema']==2 and result['c03_revision']==5
++    assert result['component_lengths_and_crc_checked'] and not result['exit_proven_by_archived_log']
+     assert not any(result[k] for k in ('v_allowed','deadline_proven_by_archived_log','image_equivalence_proven','artifact_binding_proven'))
+     print('synthetic only', 'VB' if vb else 'VM' if merge else 'VA', result['frames'],'frames, 39 legitimate empty frames')
+     if merge or vb:
+         try: verify.verify(root,c03=5)
+-        except ValueError as e: assert 'extraneous' in str(e), e
++        except ValueError as e: assert 'extraneous' in str(e) or 'Invalid ledger artifact' in str(e), e
+         else: raise AssertionError('secondary proof mislabeled VA')
+     if not vb and not merge:
+         from test_record import check as record_test
+@@ -87,6 +91,9 @@
+             console.write_text(text)
+             receipt['launch.log']=verify.digest(console)
+             (root/'complete.json').write_text(json.dumps(dict(run=meta['run'],hashes=receipt)))
++        log(bound_trace(data,run=meta['run'],seal=lab['seal'],empty=True).decode())
++        rejected('incomplete final ledger')
++        log(final)
+         with replace.dict(receipt):
+             receipt['data/v3.vb.csv']='a'*64
+             log(final)
+@@ -179,7 +186,7 @@
+     code=code.replace('mod close {#[path="'+str(static_check.J/'V3/tail_io.rs')+'"] pub(super) mod tail;}','')
+     code=code.replace('mod audit{pub type Evidence=bool;}',
+            '#[path="'+str(static_check.J/'V3/v3_core.rs')+'"] mod audit; #[path="'+str(static_check.J/'V3/v3_close.rs')+'"] mod close;')
+-    # Retain the actual R6 V1 verifier, including its own read/CRC and shape checks.
++    # Retain the frozen R7 V1 verifier, including its own read/CRC and shape checks.
+     v1=static_check.plan(False)['v219.rs']
+     consts=''.join(x+'\n' for x in v1.splitlines() if x.startswith(('const FRAMES:', 'const HEADER:')))
+     snapshot=v1[v1.index('use std::os::unix::fs::MetadataExt;'):v1.index('// Close even an empty trial')]
+@@ -228,7 +235,7 @@
+         with replace.dict(tables[key][-1],values):
+             rewrite()
+             try:real['validate'](root)
+-            except ValueError as e:print('R6 I2 rejects',case,e)
++            except ValueError as e:print('R7 I2 rejects',case,e)
+             else:raise AssertionError(case)
+             run(case)
+     for at in (0,-1):
+@@ -256,7 +263,7 @@
+     with replace.dict(app,interrupted=True):
+         rewrite()
+         try:real['validate'](root)
+-        except ValueError as e:print('R6 I2 rejects interrupted',e)
++        except ValueError as e:print('R7 I2 rejects interrupted',e)
+         else:raise AssertionError('interrupted')
+         run('interrupted')
+     rewrite()
+--- a/test_record.py
++++ b/test_record.py
+@@ -1,7 +1,8 @@
+ """Entire generated record(), including finally and the log context manager.
+ Only synthetic telemetry is read. Every external operation has a local double.
+ """
+-import json
++import json, zlib, subprocess
++from test_console import real_children
+ from types import SimpleNamespace
+ from unittest.mock import patch as mock
+ from test_host import after_flush, sources, trace
+@@ -13,19 +14,30 @@
+     start=text.index('def _v_prefix(')
+     block=text[start:text.index('def main():',start)]
+     assert block.count('def record(')==1
+-    assert block.count('console_status=proc.wait(timeout=15)')==1
++    assert block.count('cause,console_status=ledger_close_console(proc)')==1
+     return compile(block,'full-record-fixture','exec')
++
++
++def bound_trace(data, *, version=5, run='fixture', seal, proof=True, arm='VO', empty=False):
++    # Synthetic fixture only. Never backfill a missing registry from an archive.
++    first,done,v,public=trace(run=run,arm=arm,proof=proof,seal=seal)
++    state=json.loads(public[14:])
++    if version==6:state['unexpected']=[]
++    for part in state['parts']:
++        if empty:continue
++        files=[data/'v1.frames.csv'] if part['name']=='V1' else sorted(data.glob('v3.*'))
++        for f in files:
++            body=f.read_bytes()
++            part['artifacts'].append(dict(file=f.name,bytes=len(body),crc32=f'{zlib.crc32(body):08x}'))
++    return first+done+v+b'Duo219 closed '+json.dumps(state).encode()+b'\n'
+ 
+ 
+ def check(data,seal):
+     programs={v:make_record(v) for v in (5,6)}
+     attempts=[]
+-    def simulate(*,version=5,shape=None,poll=None,wait=0,initial=None,mid=None,
+-                 close_append=b'',wait_append=b'',close_drop=None,fail_copy=False,arm='VO',proof=True):
+-        first,done,v,public=trace(arm=arm,proof=proof,seal=seal)
+-        if (version if shape is None else shape)==6:
+-            public=public.replace(b'"late": []',b'"late": [], "unexpected": []')
+-        raw=first+done+v+public
++    def simulate(*,version=5,shape=None,poll=0,wait=0,initial=None,mid=None,
++                 close_append=b'',wait_append=b'',close_drop=None,swap=None,fail_copy=False,arm='VO',proof=True):
++        raw=bound_trace(data,version=version if shape is None else shape,arm=arm,proof=proof,seal=seal)
+         ops=[]
+         attempts.append(ops)
+         class Log:
+@@ -39,6 +51,11 @@
+                 ops.append('close')
+                 self.closed=True
+                 self.body+=close_append
++                if swap:
++                    target=data/swap
++                    temp=data/'same-bytes.tmp'
++                    temp.write_bytes(target.read_bytes())
++                    temp.replace(target)
+             def read_bytes(self):
+                 ops.append('final' if self.closed else 'read')
+                 return self.body
+@@ -63,11 +80,13 @@
+                 ops.append('poll')
+                 return next(answers)
+             def terminate(self):ops.append('detach')
++            def kill(self):ops.append('kill')
+             def wait(self,timeout):
+                 assert timeout==15
+                 ops.append('wait')
+                 log.body+=wait_append
+-                if wait=='timeout':raise TimeoutError('no exit')
++                if 'kill' in ops and wait!='unreaped':return -9
++                if wait in ('timeout','unreaped'):raise subprocess.TimeoutExpired('inert',15)
+                 return wait
+         env=dict(BUNDLE='offline',subprocess=Transport(),time=SimpleNamespace(monotonic=lambda:0))
+         exec(programs[version],env)
+@@ -82,7 +101,12 @@
+         env['ledger_files']=observe
+         opts=SimpleNamespace(mode='nora-stages',arm=arm,v3_proof=proof,photo_weather=0,full_mirror=False,
+                              period=1,quality=1,mist_test=None,shot=None)
+-        code=env['record']('fixture',Directory(),'fixture',opts)
++        try:code=env['record']('fixture',Directory(),'fixture',opts)
++        finally:
++            if 'kill' in ops:
++                assert opts.v3_console_exit==(('cleanup_unreaped',None) if wait=='unreaped' else ('cleanup_kill',-9))
++            elif 'detach' in ops:assert opts.v3_console_exit==('cleanup_terminate',wait)
++        assert opts.v3_console_exit==('observed',0)
+         assert type(code) is int and code==0
+         assert ops.count('copy')==1 and ops.count('files')==2 and ops[-3:]==['close','final','files']
+         assert ops.count('wait')==ops.count('detach')==int(poll is None)
+@@ -95,16 +119,18 @@
+ 
+     for rev in (5,6):
+         simulate(version=rev,poll=0,initial=0,mid=0)
+-        simulate(version=rev,poll=None,wait=0)
++        refuse(version=rev,poll=None,wait=0)
++        assert 'detach' in attempts[-1]
++        real_children(programs[rev], [bound_trace(data,version=rev,seal=seal,empty=x) for x in (False,True)],data,rev)
+         refuse(version=rev,shape=11-rev)
+         assert 'copy' not in attempts[-1]
+         for bad in (1,-15,False,0.0,'0'):
+             refuse(version=rev,poll=bad)
+             assert 'wait' not in attempts[-1] and 'final' in attempts[-1]
+-            refuse(version=rev,wait=bad)
++            refuse(version=rev,poll=None,wait=bad)
+             assert 'wait' in attempts[-1] and 'final' in attempts[-1]
+-        for bad in (None,'timeout'):
+-            refuse(version=rev,wait=bad)
++        for bad in (None,'timeout','unreaped'):
++            refuse(version=rev,poll=None,wait=bad)
+             assert 'wait' in attempts[-1] and 'close' in attempts[-1]
+         for k in ('initial','mid'):
+             for bad in (False,1,-15):
+@@ -113,8 +139,11 @@
+                        b'V219 closed valid=true\n',b'Duo219 stale expect_part name=V1 after close\n',
+                        b'Verbose: Metal submission error\n',b'Duo219 closed'):
+             refuse(version=rev,close_append=suffix)
+-            refuse(version=rev,wait_append=suffix)
++            refuse(version=rev,poll=None,wait_append=suffix)
+         refuse(version=rev,fail_copy=True)
++        for name in ('stages.csv','v3.rows.csv'):
++            refuse(version=rev,swap=name)
++            assert attempts[-1][-3:]==['close','final','files']
+         for name in ('nora.csv','v1.frames.csv','v3.frames.csv','stages.csv','v3.seal','v3.controls.csv',
+                      'v3.pages.csv','v3.groups.csv','v3.rows.csv'):
+             refuse(version=rev,close_drop=name)
+@@ -138,5 +167,5 @@
+             assert 'files' in attempts[-1]
+     finally:
+         meta.write_bytes(saved)
+-    print('Full record() with simulated transport, C03 5/6:',len(attempts),'cases, 4 accepted;',
++    print('Full record() with simulated transport, C03 5/6:',len(attempts),'cases, 2 accepted;',
+           'poll/wait code, timeout, post-close log, file set and seal version checked')
+--- a/verify.py
++++ b/verify.py
+@@ -306,7 +306,7 @@
+             return reader
+         route=list(csv.DictReader(stack.enter_context((data/'route218.csv').open(newline=''))))
+         flight=list(csv.DictReader(stack.enter_context((data/'flight.csv').open(newline=''))))
+-        require(all(r['requested']==r['actual']=='VO' and r['library_origin']=='A' for r in route),
++        require(len(route)==len(flight)==COUNT and all(r['requested']==r['actual']=='VO' and r['library_origin']=='A' for r in route),
+                 'route drift')
+         require(all(c['displayed']==str(int(float(f['present_s'])>0)) and float(f['present_s'])>=0
+                 for c,f in zip(callbacks,flight)), 'wrong presentation status')
+@@ -314,7 +314,7 @@
+                     read('v3.vb.csv',VB) if vb else None,meta['period'],meta['quality'],flight,read('v3.pages.csv',PAGES),
+                     read('v3.frames.csv',FRAMES),read('v1.frames.csv',V1),controls=read('v3.controls.csv',CONTROLS),plan=plan,merged=read('v3.merge.csv',MERGE) if merge else None)
+         return dict(result,terminal_schema=state['schema'],c03_revision=6 if 'unexpected' in state else 5,
+-                    deadline_proven_by_archived_log=False,exit_proven_by_archived_log=False,artifact_binding_proven=False)
++                    component_lengths_and_crc_checked=True,deadline_proven_by_archived_log=False,exit_proven_by_archived_log=False,artifact_binding_proven=False)
+ 
+ 
+ if __name__=='__main__':
+@@ -323,7 +323,7 @@
+     mode=parser.add_mutually_exclusive_group()
+     mode.add_argument('--vb',action='store_true')
+     mode.add_argument('--merge',action='store_true')
+-    parser.add_argument('--i2',type=Path,help='Path to matching frozen R6 duo-nora.py or its directory')
++    parser.add_argument('--i2',type=Path,help='Path to matching frozen R7 duo-nora.py or its directory')
+     parser.add_argument('--c03',type=int,choices=(5,6),required=True,help='Require exact public terminal fields for this revision')
+     args=parser.parse_args()
+     print(json.dumps(verify(args.run,args.vb,args.i2,merge=args.merge,c03=args.c03),sort_keys=True))

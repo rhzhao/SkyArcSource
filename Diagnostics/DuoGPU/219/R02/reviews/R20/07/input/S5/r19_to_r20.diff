@@ -1,0 +1,181 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R19. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R20. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -38,7 +38,7 @@
+     if here.name != "patch.py" or here.parent.name != "S5" or name not in ("patch.py", *PAYLOADS):
+         raise ValueError("S5: invalid source location")
+     src = here.with_name(name)
+-    if (here.is_symlink() or src.is_symlink() or
++    if (here.is_symlink() or src.is_symlink() or any(p.is_symlink() for p in here.parents) or
+             here.resolve(strict=True) != here or src.resolve(strict=True) != src or
+             not here.is_file() or not src.is_file() or
+             here.stat().st_nlink != 1 or src.stat().st_nlink != 1):
+@@ -73,7 +73,7 @@
+                      s5_prune=False, s5_compact=False, s5_min=False,
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+                      zero_mul_guard=False, direct_residual=None, defer_nearest=None,
+-                     narrow_proof=None) -> str:
++                     narrow_proof=None, packed_s5_res=None) -> str:
+     """Resolve an S5 request without source I/O. M2 owns the zero-guard edit."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard)
+@@ -105,6 +105,10 @@
+         raise ValueError("S5: narrow_proof must be None or a boolean")
+     if narrow_proof and not ((live or s5_scope) and s5_compact and outline_fence and lazy):
+         raise ValueError("S5: narrow_proof needs live + compact + outline + lazy on near")
++    if packed_s5_res is not None and type(packed_s5_res) is not bool:
++        raise ValueError("S5: packed_s5_res must be None or a boolean")
++    if packed_s5_res and not (s5_compact and lazy):
++        raise ValueError("S5: packed_s5_res needs compact + lazy on near")
+     return branch
+ 
+ 
+@@ -176,7 +180,8 @@
+ 
+ 
+ def _digest(path):
+-    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++    if (path.is_symlink() or any(p.is_symlink() for p in path.parents) or
++            path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1):
+         raise ValueError(f"S5: expected an unlinked file: {path}")
+     return sha256(path.read_bytes()).hexdigest()
+ 
+@@ -597,7 +602,51 @@
+     _s4_anchor(code, "if (dir[16] != frame.x || dir[17] != frame.y ||")
+ 
+ 
+-def _fenced_lookup(fragment, read, narrow):
++def _tag_reader(code, requested):
++    """R19 has neither tag symbol. Never accept a partially changed ABI."""
++    if requested is False:
++        return False
++    if "sun219_residual_tag_abi" not in code and "S07Hit07" not in code:
++        if requested:
++            raise ValueError("S5: missing S4 tagged reader")
++        return False
++    record = _s4_anchor(code, "struct S07Hit07 { uint tagAddr; float ceiling, z; };")
++    reader = _s4_anchor(code, "inline S07Hit07 sun219_residual_tag_abi(device const uint* dir, "
++                        "device const uint* pool, metal::float3 o, metal::float3 ray, "
++                        "metal::uint4 frame, uint version) { S07NearMin proof = {}; "
++                        "const int result = s4_lookup07(dir, pool, o, ray, frame, proof, version); "
++                        "const int c = s4_finish_min07(result, frame.z, proof); "
++                        "if (c != 0) return S07Hit07{c == 1 || c == 2 ? uint(c) : 3u, 0.0f, 0.0f}; "
++                        "return S07Hit07{proof.address, proof.ceiling, proof.z}; }")
++    if not _one(code, "inline int sun219_residual_min_abi(") < record < reader < _one(code, _LOOKUP):
++        raise ValueError("S5: unexpected S4 tagged reader order")
++    return True
++
++
++def _tagged_lookup(fragment, narrow, args):
++    """Replace the sole residual producer. Never turn invalid tag 3 into proof 3."""
++    old = ("        S07NearMin evidence;\n"
++           "        const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);\n"
++           "        if (c != 0) return c;\n"
++           "        address = evidence.address;\n"
++           "        if (address == 0u) return 0;\n")
++    new = ("        const S07Hit07 evidence = sun219_residual_tag_abi(dir, pool, o, ray, frame, version);\n"
++           "        address = evidence.tagAddr;\n"
++           "        if (address <= 2u) return int(address);\n"
++           "        if (address < 36u || address >= frame.z) return -1;\n")
++    # The identity/field and both finite depth checks precede the cut.
++    # Run the remaining ray guard before forming the sole device address.
++    cut = "        if (ceiling <= cut) return 0;\n"
++    edits = [(old, new), (cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n")]
++    read = _READ_LAZY
++    if not narrow:
++        edits.append(("uint version, bool sameField) {",
++                      "uint version, bool sameField, float sunw, float optics) {"))
++        read = read[:-2] + ", sunw, optics);"
++    return _edit(fragment, _mask(fragment), edits), read
++
++
++def _fenced_lookup(fragment, read, narrow, tagged):
+     """Only after _variant and _shared_guards pin the seven unchanged arguments."""
+     if read not in (_READ_MIN_ABI, _READ_LAZY):
+         raise ValueError("S5: expected one residual reader")
+@@ -630,6 +679,8 @@
+         )
+         args = "o, ray, sunw, optics"
+     fragment = _edit(fragment, _mask(fragment), edits)
++    if tagged:
++        return _tagged_lookup(fragment, narrow, args)
+     # Neither the S4 record nor the allMin address crosses this call.
+     tail = ("const int proof07 = " + read[len("return "):] + "\n"
+             "    if (proof07 != 3) return proof07;\n"
+@@ -668,7 +719,7 @@
+ 
+ 
+ def _scoped(src, code, original, branch, fragment, outline, read, compact, live, gate,
+-            narrow_proof):
++            narrow_proof, packed_s5_res):
+     """Consume the return value of the lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+@@ -684,15 +735,16 @@
+         fragment = _edit(fragment, _mask(fragment), [
+             ("inline float s5_far_checked07(", _FAR_RT)
+         ])
+-    if (live and compact) or gate is not None:
++    tagged = compact and read == _READ_LAZY and _tag_reader(code, packed_s5_res)
++    if tagged or (live and compact) or gate is not None:
+         near = branch == "near"
+-        fenced = compact and outline
++        fenced = tagged or (live and compact and outline)
+         edits = []
+         if fenced:
+-            narrow = read == _READ_LAZY and narrow_proof is not False
++            narrow = live and outline and read == _READ_LAZY and narrow_proof is not False
+             if narrow:
+                 _pin_narrow_site(src, code)
+-            fragment, read = _fenced_lookup(fragment, read, narrow)
++            fragment, read = _fenced_lookup(fragment, read, narrow, tagged)
+         if gate is not None:
+             # R17 live + outline and R18 deferred near: load after the flags
+             # gate, use it for both admission and the one selected S4 read.
+@@ -740,12 +792,13 @@
+ 
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+-                direct_residual=None, defer_nearest=None, narrow_proof=None) -> str:
++                direct_residual=None, defer_nearest=None, narrow_proof=None,
++                packed_s5_res=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+                       direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                      narrow_proof=narrow_proof)
++                      narrow_proof=narrow_proof, packed_s5_res=packed_s5_res)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+@@ -753,13 +806,13 @@
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False, direct_residual=None, defer_nearest=None,
+-               narrow_proof=None) -> str:
++               narrow_proof=None, packed_s5_res=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+                               direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                              narrow_proof=narrow_proof)
++                              narrow_proof=narrow_proof, packed_s5_res=packed_s5_res)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+@@ -784,7 +837,8 @@
+         fragment = _shared_guards(code, fragment, lazy, defer)
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+-                       s5_compact, live, gate if direct or defer else None, narrow_proof)
++                       s5_compact, live, gate if direct or defer else None,
++                       narrow_proof, packed_s5_res)
+     # Apply attributes at the original splice. Never rediscover a transformed
+     # call or rename M2's seven-argument function in the post callback.
+     if outline_fence and branch == "near":

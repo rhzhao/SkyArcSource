@@ -1,0 +1,59 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R4/M3/selftest.py	2026-12-20 07:36:22
++++ selftest.py	2026-12-20 07:41:58
+@@ -1,4 +1,4 @@
+-"""02/M3 R4 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R4msl CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -621,11 +621,49 @@
+                       ("water_radiance",), ("m3_ok",), True)
+     ok &= not errs or print("FAIL explicit level rejected", errs)
+     print("msl rules:", "PASS" if ok else "FAIL")
++    return bool(ok)
++
++
++def r4msl_tests():
++    """M1/M5 interfaces: coplanar restoration (M4-R3-02 counterexamples), night
++    original text and computed receipts; JF5-R3-02 CPU slice (not wired)."""
++    import coplanar as CP
++    import evidence as EV
++    import jf5_r3_02_model as JF
++    ok = True
++    hw = (A1 / "hardware.metal").read_text()
++    rh = P.function(hw, CP.HEAD)
++    bad = {
++        "if (false) wrap": rh.replace("    query.reset(r, nativeScene, params);", "    if (false) {\n    query.reset(r, nativeScene, params);", 1)
++                             .replace("    return metal::float2(closest, float(index));", "    }\n    return metal::float2(closest, float(index));", 1),
++        "break in loop": rh.replace("    while (query.next()) {\n", "    while (query.next()) {\n        break;\n", 1),
++        "interval cleared before reset": rh.replace("    intersection_query<triangle_data> query;", "    r.max_distance = r.min_distance;\n    intersection_query<triangle_data> query;", 1),
++        "distance tampered": rh.replace("        uint candidate = query.get_candidate_primitive_id();", "        uint candidate = query.get_candidate_primitive_id();\n        distance = closest + 1.0f;", 1),
++    }
++    for label, t in bad.items():
++        if t == rh or CP.restore(t, rh)["ok"]:
++            print("FAIL coplanar accepted:", label)
++            ok = False
++    G1 = load("g1r1c", D / "jobs/02/R1/G1/patch.py")
++    ok &= CP.restore(P.function(G1.transform(hw, "on"), CP.HEAD), rh)["ok"]
++    for name in P.NAMES:
++        src = (A1 / name).read_text()
++        for mode in ("split", "on", "sea"):
++            r = EV.receipt(src, mode, A1)
++            ok &= r["output_is_frozen_production"] and not r["checks"]["check_msl_errors"] and all(r["callees"].values())
++            ok &= r["class"] == "admission-candidate" and "device image vs A five-shot floor" in r["missing"]
++            if name == "night":
++                nc = r["night_chain"]
++                ok &= nc["all_divergent_original_or_single_rename"] and not nc["block_calls_divergent"] and nc["block_equals_hardware_block"]
++                ok &= nc["divergent_changed"] == (["sea_fs"] if mode == "sea" else [])
++    ok &= raises(lambda: EV.receipt(hw.replace("0.11, nativeScene", "0.12, nativeScene", 1), "on", A1), "receipt on non-frozen input")
++    ok &= JF.main() == 0
++    print("r4msl:", "PASS" if ok else "FAIL")
+     return bool(ok)
+ 
+ 
+ if __name__ == "__main__":
+     r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests(),
+-         r4_checker_tests(), j02_r3_03_eval()]
++         r4_checker_tests(), j02_r3_03_eval(), r4msl_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

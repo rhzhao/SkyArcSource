@@ -1,0 +1,141 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R24 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R25 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -19,5 +19,12 @@
+ PAYLOADS = tuple(_DIGESTS)
+ 
++# Indexed by header_code, then the *requested* lean_code. These are the
++# high 16 bits only. An impossible no-tail + forced AUX has no encoding.
++_VERSIONS = ((0x0710, 0x0711, 0x0712),
++             (0x0714, 0x0715, 0x0716),
++             (0x0718, None, 0x071A))
++_NEAR, _EMPTY, _COVER, _SUPER, _SOLO, _ROWS = 1, 2, 4, 8, 32, 64
+ 
++
+ def _read(name):
+     script = Path(__file__).absolute()
+@@ -166,4 +173,22 @@
+     for name in ("SUPER", "AUX"):
+         src = _one(src, _section(src, name, "        "), "")
++    # The period-specific reader already declines a terminal Upper on hi.
++    # Give the remaining ordered arm that same exit only in a closed layout.
++    # A missing code can never prove light. For a positive result we still
++    # require the original page/row gate and both Upper metadata words.
++    if "s4_order_coarse07(dir," in src:
++        anchor = """    q.code = seal >> 2u;
++    uint rows;
++    if (!s4_page07(e[2], q.code, q.state, q.pageCap, rowsABI, page, rows)) return -1;"""
++        src = _one(src, anchor, """    q.code = seal >> 2u;
++    uint rows;
++    if (q.state == 2u && q.code == 0u) {
++        const uint h = e[0];
++        if (!s4_depth07(h)) return -1;
++        if (as_type<float>(h) >= q.z + 0.49f) return 0;
++        if (!s4_page07(e[2], q.code, q.state, q.pageCap, rowsABI, page, rows)) return -1;
++        return s4_upper07(h, e[1], rows, page != 0u, q);
++    }
++    if (!s4_page07(e[2], q.code, q.state, q.pageCap, rowsABI, page, rows)) return -1;""")
+     src = _one(src, "    q.nearBase = head.grid.w;", "    q.nearBase = 0u;")
+     src = _one(src, "        f.nearWord = q.complete && q.nearBase >= 36u ? q.nearBase + q.ci : 0u;",
+@@ -420,12 +445,24 @@
+     selected = dict(bound.arguments)
+     fragment = msl(**selected)
++    # M2.snippet appends exactly one LF before its glue. S5 checks that
++    # byte range and the landed file against this same digest.
++    if fragment != fragment.rstrip("\n") + "\n":
++        raise ValueError("S4 reader would change at the M2 splice")
+     header = 1 if selected["lazy_head"] else 2 if selected["no_tail"] else 0
+     lean = selected["lean_page"]
++    lean_code = 0 if lean is None else 1 if lean else 2
++    tag = _VERSIONS[header][lean_code]
++    enabled = "inline int s4_lean_page07(" in fragment
++    eligible = (header != 2 and selected["shared"] and selected["mono_period"] and
++                (selected["day_empty"] or selected["dusk_range"]))
++    if tag is None or enabled != (eligible and lean is not False):
++        raise ValueError("S4 emitted reader disagrees with its recipe")
+     record = {
+-        "schema": "S4-R24",
++        "schema": "S4-R25",
+         "header_mode": ("regular", "lazy_head", "no_tail")[header],
+         "header_code": header,
+-        "lean_code": 0 if lean is None else 1 if lean else 2,
+-        "lean_enabled": "inline int s4_lean_page07(" in fragment,
++        "lean_code": lean_code,
++        "lean_enabled": enabled,
++        "version_tag": tag,
+         "options": selected,
+         "sources": source_fingerprints(),
+@@ -437,9 +474,34 @@
+ 
+ 
+-def reader_manifest(**opts):
+-    """Local identity only. M2 must also pin the target, S5 result and ticket."""
+-    return _render(opts)[1]
++def reader_manifest(*, lazy_head=False, no_tail=False, **opts):
++    """M2 discovers both header keywords by name, even for a false value."""
++    return _render(dict(opts, lazy_head=lazy_head, no_tail=no_tail))[1]
+ 
+ 
++def host_manifest(*, s5_branch, columns=None, lazy_head=False, no_tail=False, **opts):
++    """Use the resolved S5 branch, including implicit floor and isolation.
++
++    None means assembly preflight only. A real attempt must check its own
++    P1 columns again with S6, even if the reader supports both layouts.
++    The S5 branch and columns have separate fields in the host key.
++    """
++    if type(s5_branch) is not str or s5_branch not in ("off", "split", "full", "near"):
++        raise ValueError("S4 requires the resolved S5 branch")
++    if columns is not None:
++        allowed = _NEAR | _EMPTY | _COVER | _SUPER | _SOLO | _ROWS
++        if type(columns) is not int or columns < 0 or columns & ~allowed:
++            raise ValueError("S4 unknown P1 column mask")
++        aux = columns & (_EMPTY | _COVER)
++        if aux == (_EMPTY | _COVER) or (columns & _SOLO and not aux):
++            raise ValueError("S4 inconsistent P1 AUX selection")
++    record = reader_manifest(lazy_head=lazy_head, no_tail=no_tail, **opts)
++    if record["header_mode"] == "no_tail":
++        if s5_branch == "near" or columns not in (None, 0, _ROWS):
++            raise ValueError("S4 no_tail cannot carry optional columns or near evidence")
++    if columns is not None and columns & _ROWS and not record["options"]["row_mask"]:
++        raise ValueError("S4 basic reader cannot consume row ABI")
++    return record
++
++
+ def _directory(value):
+     path = Path(value).absolute()
+@@ -536,5 +598,5 @@
+           coalesce=False, wave=False, fine_rounds=2, row_mask=False, order=False, shared=False,
+           day_empty=False, dusk_range=False, lean_page=None, lazy_head=False, no_tail=False,
+-          expected_recipe=None):
++          expected_recipe=None, expected_version=None):
+     """Add source only to the designated research clone, before S5 and M2."""
+     fragment, record = _render(dict(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+@@ -543,4 +605,7 @@
+                                     dusk_range=dusk_range, lean_page=lean_page,
+                                     lazy_head=lazy_head, no_tail=no_tail))
++    if expected_version is not None and (type(expected_version) is not int or
++                                         expected_version != record["version_tag"]):
++        raise ValueError("S4 host version differs from the selected reader")
+     if expected_recipe is not None and (type(expected_recipe) is not str or
+                                         expected_recipe != record["recipe_sha256"]):
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R24 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R25 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "34f0a2dbc70f261728fcfa7893819f4c40a712d67374b5d3f502f66d17af17c7":
++    if sha256(data).hexdigest() != "f3a841396e5cf124a4d849469000abb58f389c9a4a8937c6e96f6b6e18dd02ba":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r24_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r25_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

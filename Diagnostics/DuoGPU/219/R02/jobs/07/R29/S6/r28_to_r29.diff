@@ -1,0 +1,743 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R28. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R29. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1292,6 +1292,11 @@
+         build: impl FnOnce(&[[f32; 3]]) -> T,
+     ) -> Result<T, Error> {
+         self.require_source(expected)?;
++        // Legacy desktop-only callback. iOS and budgeted recovery must
++        // acquire RecoveryPoints before a producer is allowed to run.
++        if cfg!(target_os = "ios") || self.recovery_taken.swap(true, Ordering::AcqRel) {
++            return Err(Error::Stale);
++        }
+         let (actual, points) = acquire()?;
+         if actual != expected {
+             return Err(Error::Mismatch);
+@@ -1310,6 +1315,32 @@
+ // fixed scene holds and declare it before the allocation it protects.
+ struct RecoveryDebit(SceneHold, Option<SceneUse>);
+ 
++impl RecoveryDebit {
++    // Vertex capacity is priced independently of logical length. Extra
++    // includes the producer's maximum temporary storage and overhead.
++    fn reserve(
++        stamp: AsStamp, live: &'static AtomicU64, observed: u64, limit: u64,
++        capacity: usize, extra: u64,
++    ) -> Result<Self, Error> {
++        if stamp.snapshot == 0 || stamp.city == 0 || stamp.resource.id == 0
++            || stamp.resource.version == 0 || observed == 0 || extra == 0
++            || capacity < stamp.vertex_count()?
++            || capacity > isize::MAX as usize / std::mem::size_of::<[f32; 3]>()
++        {
++            return Err(Error::InvalidInput);
++        }
++        let bytes = u64::try_from(capacity).ok()
++            .and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 3]>() as u64))
++            .and_then(|n| n.checked_add(extra)).ok_or(Error::Exhausted)?;
++        if observed.checked_add(bytes).is_none_or(|n| n == u64::MAX) {
++            return Err(Error::Exhausted);
++        }
++        let (hold, owner) = SceneHold::reserve(live, observed, bytes, limit)
++            .ok_or(Error::Exhausted)?;
++        Ok(Self(hold, Some(owner)))
++    }
++}
++
+ impl Drop for RecoveryDebit {
+     fn drop(&mut self) {
+         drop(self.1.take());
+@@ -1321,6 +1352,66 @@
+     }
+ }
+ 
++/// Single-use CPU stream permit. Move into the worker. A failed spawn
++/// drops the guard and the debit without invoking the producer. This
++/// permit cannot refund the build, the scene, or any GPU command.
++#[must_use]
++pub struct RecoveryPoints {
++    stamp: AsStamp,
++    order: u64,
++    capacity: usize,
++    guard: BuildGuard,
++    debit: RecoveryDebit,
++}
++
++impl RecoveryPoints {
++    pub fn with_points<T>(
++        self, plan: &Plan,
++        fill: impl FnOnce(&mut [[f32; 3]], &dyn Fn() -> bool) -> Result<(AsStamp, u64), Error>,
++        build: impl FnOnce(&[[f32; 3]]) -> T,
++    ) -> Result<T, Error> {
++        // Declare the debit before everything it funds. Even an unwind in
++        // fill or build destroys the point vector before refunding it.
++        let Self { stamp, order, capacity, guard, debit: _debit } = self;
++        let (fill, build) = (fill, build);
++        if !guard.0.as_ref().is_some_and(|t| t.same(plan.ticket())) {
++            return Err(Error::Mismatch);
++        }
++        let result = with_point_buffer(stamp, capacity, order,
++            || plan.ticket.cancelled(), fill, |points| plan.with_as_points(stamp, points, build))??;
++        guard.handoff();
++        Ok(result)
++    }
++}
++
++// Fill in place, with a distinct order witness from the AS publisher.
++// Neither caller can return a borrow into this temporary allocation.
++fn with_point_buffer<T>(
++    stamp: AsStamp, capacity: usize, order: u64, stop: impl Fn() -> bool,
++    fill: impl FnOnce(&mut [[f32; 3]], &dyn Fn() -> bool) -> Result<(AsStamp, u64), Error>,
++    use_points: impl FnOnce(&[[f32; 3]]) -> T,
++) -> Result<T, Error> {
++    if stop() { return Err(Error::Stale); }
++    let count = stamp.vertex_count()?;
++    if order == 0 || count > capacity { return Err(Error::InvalidInput); }
++    let mut points = reserved::<[f32; 3]>(count)?;
++    if points.capacity() > capacity { return Err(Error::Exhausted); }
++    const CHUNK: usize = 3 * 1024;
++    while points.len() < count {
++        if stop() { return Err(Error::Stale); }
++        points.resize((points.len() + CHUNK).min(count), [f32::NAN; 3]);
++    }
++    if stop() { return Err(Error::Stale); }
++    let (actual, actual_order) = fill(&mut points, &stop)?;
++    if actual != stamp || actual_order != order { return Err(Error::Mismatch); }
++    for chunk in points.chunks(CHUNK) {
++        if stop() { return Err(Error::Stale); }
++        if chunk.iter().flatten().any(|x| !x.is_finite()) { return Err(Error::InvalidInput); }
++    }
++    if stop() { return Err(Error::Stale); }
++    Ok(use_points(&points))
++}
++
+ /// Consume one C02 batch and borrow its final post-fit AS stream twice.
+ /// The caller has already reserved both private builds, retained scenes
+ /// and workspace. capacity (vertices) and extra (producer scratch, allocator
+@@ -1365,53 +1456,24 @@
+             || p.ticket.stamp.epoch != key.epoch || p.ticket.stamp.snapshot != stamp.snapshot
+         {
+             return Err(Error::Mismatch);
+-        }
+-    }
+-    let count = stamp.vertex_count()?;
+-    if capacity < count || capacity > isize::MAX as usize / std::mem::size_of::<[f32; 3]>()
+-        || extra == 0 || observed == 0
+-    {
+-        return Err(Error::InvalidInput);
+-    }
+-    let bytes = u64::try_from(capacity).ok()
+-        .and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 3]>() as u64))
+-        .and_then(|n| n.checked_add(extra)).ok_or(Error::Exhausted)?;
+-    let (hold, owner) = SceneHold::reserve(live, observed, bytes, limit).ok_or(Error::Exhausted)?;
+-    let _debit = RecoveryDebit(hold, Some(owner));
+-    if stop() {
+-        return Err(Error::Stale);
+-    }
+-    let mut points = reserved::<[f32; 3]>(count)?;
+-    if points.capacity() > capacity {
+-        return Err(Error::Exhausted);
+-    }
+-    // An omitted triangle cannot silently become three zero vertices.
+-    const CHUNK: usize = 3 * 4096;
+-    while points.len() < count {
+-        if stop() {
+-            return Err(Error::Stale);
+-        }
+-        points.resize((points.len() + CHUNK).min(count), [f32::NAN; 3]);
+-    }
+-    if stop() {
+-        return Err(Error::Stale);
+-    }
+-    let (actual, actual_order) = fill(&mut points, &stop)?;
+-    if actual != stamp || actual_order != order[0] {
+-        return Err(Error::Mismatch);
+-    }
+-    for chunk in points.chunks(CHUNK) {
+-        if stop() {
+-            return Err(Error::Stale);
+         }
+-        if chunk.iter().flatten().any(|x| !x.is_finite()) {
+-            return Err(Error::InvalidInput);
+-        }
+     }
+-    let mut results = std::array::from_fn(|dir| {
+-        let p = plans[dir];
+-        p.with_as_points(actual, &points, |slice| build(dir, p, slice))
++    let _debit = RecoveryDebit::reserve(stamp, live, observed, limit, capacity, extra)?;
++    let claimed = plans.map(|p| {
++        if !p.ticket.live() || p.recovery_taken.swap(true, Ordering::AcqRel) { return false; }
++        p.budget_required.store(true, Ordering::Release);
++        true
+     });
++    let stop = || plans.iter().enumerate().all(|(i, p)| !claimed[i] || p.ticket.cancelled());
++    let mut results: [Result<T, Error>; 2] = with_point_buffer(
++        stamp, capacity, order[0], stop, fill, move |points| {
++            std::array::from_fn(|dir| {
++                if !claimed[dir] { return Err(Error::Stale); }
++                let p = plans[dir];
++                p.with_as_points(stamp, points, |slice| build(dir, p, slice))
++            })
++        },
++    )?;
+     // The first ticket can expire during the second callback. Never use
+     // the other ticket as its witness, even for identical AS bytes.
+     for (p, result) in plans.iter().zip(results.iter_mut()) {
+@@ -1733,6 +1795,14 @@
+     deps: Option<Dependencies>,
+     source: Option<AsStamp>,
+     paths: Option<PathChoice>,
++}
++
++// Only the private Plan holds a budget approval. RingBusy retries read
++// the very same immutable split and receipt, never a new checkout.
++struct StageBudget {
++    solar: usize,
++    split: super::upload::PeakSplit,
++    receipt: OnceLock<super::upload::BuildCharge>,
+ }
+ 
+ pub struct Plan {
+@@ -1742,6 +1812,9 @@
+     // private pages. This shares the existing physical identity only.
+     direct_pool: Option<Arc<PoolIdentity>>,
+     path_state: AtomicU8,
++    recovery_taken: AtomicBool,
++    budget: OnceLock<StageBudget>,
++    budget_required: AtomicBool,
+     local: Option<Arc<LocalGate>>,
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+@@ -1788,6 +1861,54 @@
+ 
+     pub fn paths(&self) -> Option<PathChoice> {
+         self.next.paths
++    }
++
++    /// Call inside the unique borrow of the scheduled Solar, before any
++    /// checkout. For day pass the *unapproved* freeze from the actual
++    /// point loan. No partial arming on a refusal; abandon that ticket.
++    pub fn arm_stage_budget<M: super::upload::GpuMem>(
++        &self, solar: &mut super::upload::Solar<M, Key>, split: &super::upload::PeakSplit,
++        day: Option<super::upper::FrozenDay>,
++    ) -> Result<(), Error> {
++        use super::upload::{Backend, BudgetArm};
++        let guard = self.build_guard()?;
++        self.budget_required.store(true, Ordering::Release);
++        if !self.ticket.live() || self.ticket.state.load(Ordering::Acquire) != BUILDING
++            || self.path_state.load(Ordering::Acquire) != UNREPORTED
++            || self.budget.get().is_some() || self.paths().is_none()
++            || solar.staged().is_some() || !self.key().valid_light()
++            || !self.next.deps.is_some_and(|d| d.direct == (solar.backend() == Backend::Direct))
++            || (self.key().inputs.light.id == 1) != day.is_some()
++        {
++            return Err(Error::Mismatch);
++        }
++        self.require_source(self.next.source.ok_or(Error::Mismatch)?)?;
++        SerialBuild::moving_limit(split)?;
++        let items = &split.items;
++        let frozen_day = match day {
++            Some(f) => {
++                let approved = f.admitted_with_plain(self.ticket(), split, items.plain_workers)
++                    .map_err(|_| Error::Mismatch)?;
++                if !approved.matches_work_limits(items.planes, items.gather) {
++                    return Err(Error::Mismatch);
++                }
++                Some(approved)
++            }
++            None => None,
++        };
++        let dusk = frozen_day.is_none().then_some((items.dusk, items.bins));
++        self.budget.set(StageBudget {
++            solar: std::ptr::from_ref(&*solar) as usize,
++            split: *split,
++            receipt: OnceLock::new(),
++        })
++            .map_err(|_| Error::Stale)?;
++        if !self.ticket.live() { return Err(Error::Stale); }
++        solar.arm_budget(self.ticket(), BudgetArm {
++            frozen_day, dusk, planes: items.planes, gather: items.gather,
++        });
++        guard.handoff();
++        Ok(())
+     }
+ 
+     /// A contradictory observation poisons this candidate, including
+@@ -2779,12 +2900,19 @@
+         self.fault_pending.is_some()
+     }
+ 
+-    /// A late callback with the wrong ticket cannot consume another
+-    /// attempt's notification. The decision to withdraw belongs under
+-    /// this same lock, with a fresh matching external world.
++    /// Compatibility only. An untyped host bit is never evidence for
++    /// a registered recipe. Consume its diagnostic locally, never a
++    /// verified path report; use take_attempt_mask for the latter.
+     pub fn take_fault(&mut self, t: &Ticket) -> bool {
+-        if self.fault_pending.map(|x| x.0) != Some(t.stamp) || self.owner.is_some() || !t.revoked()
+-            || !self.latest_attempt(t)
++        if self.fault_pending != Some((t.stamp, 0)) || !self.claim_fault(t) {
++            return false;
++        }
++        self.latest_paths.is_none()
++    }
++
++    fn claim_fault(&mut self, t: &Ticket) -> bool {
++        if self.fault_pending.map(|x| x.0) != Some(t.stamp) || self.owner.is_some()
++            || !t.revoked() || !self.latest_attempt(t)
+         {
+             return false;
+         }
+@@ -2822,7 +2950,7 @@
+         wf: &super::admit07::WorldFreeze07,
+     ) -> u32 {
+         let Some((stamp, bits)) = self.fault_pending else { return 0 };
+-        if bits == 0 || stamp != t.stamp || !self.take_fault(t) {
++        if bits == 0 || stamp != t.stamp || !self.claim_fault(t) {
+             return 0;
+         }
+         let Some(now) = wf.stamps() else { return 0 };
+@@ -2833,6 +2961,33 @@
+             return 0;
+         }
+         bits
++    }
++
++    /// Called only on a genuine PathMismatch in the single collection
++    /// phase. A closed frame refuses even a zero-bit addition, so a late
++    /// caller must retain its record. Stale callbacks cannot veto a new
++    /// frame. An unprovable *current* fault bars the table, not a feature.
++    pub fn collect_path_fault(
++        &mut self, t: &Ticket, registered: u32, actual: u32,
++        built_for: Option<super::admit07::SceneStamps07>,
++        cred: &super::admit07::FrameCred07, faults: &mut super::admit07::FaultFrame07,
++    ) -> Result<(), Error> {
++        let wf = cred.world();
++        if cred.serial() == 0 || !faults.add(0) { return Err(Error::Stale); }
++        if !self.owns_attempt(t) { return Ok(()); }
++        if wf.stamps().is_none() || built_for != wf.stamps()
++            || !built_for.is_some_and(|s| s.publisher == t.stamp.snapshot)
++        {
++            return self.abort(t);
++        }
++        let bits = if self.abort_path_fault(t, registered, actual) {
++            self.take_attempt_mask(t, built_for, wf)
++        } else {
++            self.abort(t)?;
++            0
++        };
++        if bits == 0 { faults.add_unattributed(); } else { faults.add(bits); }
++        Ok(())
+     }
+ 
+     /// The caller consumes exactly one stored ABI failure of the Bound
+@@ -2858,6 +3013,77 @@
+     pub fn current(&self, t: &Ticket) -> bool {
+         !self.draining && self.latest_attempt(t)
+             && self.owner.as_ref().is_some_and(|p| p.same(t)) && t.live()
++    }
++
++    fn bind_recovery(
++        &self, plan: &Plan, stamp: AsStamp, order: u64, capacity: usize, debit: RecoveryDebit,
++    ) -> Result<RecoveryPoints, Error> {
++        plan.require_source(stamp)?;
++        if order == 0 || !plan.all() || !self.current(plan.ticket())
++            || self.latest != Some(plan.key()) || self.latest_source != Some(stamp)
++            || plan.next.source != Some(stamp) || self.latest_paths.is_none()
++            || self.latest_paths != plan.paths() || self.latest_deps != plan.next.deps
++            || plan.path_state.load(Ordering::Acquire) != UNREPORTED
++            || plan.ticket.state.load(Ordering::Acquire) != BUILDING
++            || plan.recovery_taken.swap(true, Ordering::AcqRel)
++        {
++            return Err(Error::Stale);
++        }
++        plan.budget_required.store(true, Ordering::Release);
++        Ok(RecoveryPoints { stamp, order, capacity, guard: plan.build_guard()?, debit })
++    }
++
++    /// Pre-spawn adapter for an already privately issued full plan. Call
++    /// abort on refusal. A failed debit grants no right to acquire points.
++    pub fn reserve_recovery(
++        &self, plan: &Plan, stamp: AsStamp, order: u64, live: &'static AtomicU64,
++        observed: u64, limit: u64, capacity: usize, extra: u64,
++    ) -> Result<RecoveryPoints, Error> {
++        if order == 0 || !self.current(plan.ticket()) || plan.recovery_taken.load(Ordering::Acquire) {
++            return Err(Error::Stale);
++        }
++        let debit = RecoveryDebit::reserve(stamp, live, observed, limit, capacity, extra)?;
++        self.bind_recovery(plan, stamp, order, capacity, debit)
++    }
++
++    /// Strict recovery path. Only reissue the exact drained pair and
++    /// require the frozen frame's own per-direction intent. The host must
++    /// already hold both the build allocation and the source producer's
++    /// certified bounds. No point allocation or spawn in this function.
++    pub fn begin_recovery(
++        &mut self, cred: &super::admit07::FrameCred07, backoff: &mut super::admit07::Backoff07,
++        caps: super::admit07::Caps07, view: View, stamp: AsStamp, order: u64,
++        live: &'static AtomicU64, observed: u64, limit: u64, capacity: usize, extra: u64,
++    ) -> Result<(Plan, RecoveryPoints), Error> {
++        use super::admit07::{issue_gate, BackoffOut07};
++        let now = cred.world().stamps().ok_or(Error::Stale)?;
++        let mut key = self.latest.ok_or(Error::Stale)?;
++        let deps = self.latest_deps.ok_or(Error::Stale)?;
++        let paths = self.latest_paths.ok_or(Error::Stale)?;
++        if cred.serial() == 0 || order == 0 || !caps.budget || self.withdrawn()
++            || self.draining || self.drain_location.is_none() || self.fork_for.is_some()
++            || self.resident_ticket.is_some() || self.owner.is_some() || self.previous.is_some()
++            || self.fault_pending.is_some() || self.latest_source != Some(stamp)
++            || self.scene_floor() > stamp.snapshot || !stamp.matches(key)
++            || [now.publisher, now.accel, now.blocks, now.lights] != [stamp.snapshot; 4]
++            || !self.issued.as_ref().is_some_and(|t| self.latest_attempt(t) && t.revoked())
++            || backoff.step_intent(cred, caps) != BackoffOut07::Request
++        {
++            return Err(Error::Stale);
++        }
++        let debit = RecoveryDebit::reserve(stamp, live, observed, limit, capacity, extra)?;
++        // Repeated step for the same credential cannot advance the clock.
++        if !issue_gate(cred, backoff, caps, true) { return Err(Error::Stale); }
++        key.epoch = 0;
++        let plan = self.begin_paths(key, view, Inventory::default(), &[], deps, Some(stamp), paths)?;
++        let permit = self.bind_recovery(&plan, stamp, order, capacity, debit);
++        match permit {
++            Ok(points) if backoff.on_rebuild_started(plan.key().epoch) => Ok((plan, points)),
++            _ => {
++                let _ = self.abort(plan.ticket());
++                Err(Error::Stale)
++            }
++        }
+     }
+ 
+     /// Only after Outcome::Staged and confirm_paths. The sole producer
+@@ -2872,7 +3098,13 @@
+         if !self.current(plan.ticket()) || self.latest != Some(key)
+             || self.latest_paths.is_none() || self.latest_paths != plan.paths()
+             || self.latest_source != plan.next.source || self.latest_deps != plan.next.deps
+-            || !self.latest_deps.is_some_and(|d|
++        {
++            return Err(Error::Stale);
++        }
++        // Once ownership is established any incoherent retry must also
++        // invalidate the previous successful check on this same Plan.
++        let guard = plan.build_guard()?;
++        if !self.latest_deps.is_some_and(|d|
+                 d.direct == (solar.backend() == super::upload::Backend::Direct))
+             || plan.path_state.load(Ordering::Acquire) != MATCHED
+             || solar.staged().map(|(_, t, _)| t) != Some(plan.layout_ticket())
+@@ -2882,7 +3114,18 @@
+         plan.require_source(stamp)?;
+         let receipt = solar.last_charge().ok_or(Error::Mismatch)?;
+         let period = u32::try_from(key.inputs.light.id).map_err(|_| Error::Mismatch)?;
+-        SerialBuild::receipt_fits(period, split, &receipt)
++        SerialBuild::receipt_fits(period, split, &receipt)?;
++        // Checking numbers after an unarmed build cannot grant approval.
++        // The owner guard closes this ticket even on a contradictory retry.
++        let approval = plan.budget.get().ok_or(Error::Mismatch)?;
++        if approval.solar != std::ptr::from_ref(solar) as usize
++            || approval.split != *split || *approval.receipt.get_or_init(|| receipt) != receipt
++        {
++            return Err(Error::Mismatch);
++        }
++        plan.require_source(stamp)?;
++        guard.handoff();
++        Ok(())
+     }
+ 
+     fn ready(&self) -> bool {
+@@ -3317,6 +3560,9 @@
+             impact,
+             direct_pool: self.direct_owner.as_ref().map(|o| Arc::clone(&o.0)),
+             path_state: AtomicU8::new(UNREPORTED),
++            recovery_taken: AtomicBool::new(false),
++            budget: OnceLock::new(),
++            budget_required: AtomicBool::new(false),
+             local: None,
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
+@@ -3472,6 +3718,8 @@
+         let expected_state = if direct { STAGING } else { BUILDING };
+         if !frame.coherent()
+             || plan.ticket.state.load(Ordering::Acquire) != expected_state
++            || (plan.budget_required.load(Ordering::Acquire)
++                && plan.budget.get().and_then(|b| b.receipt.get()).is_none())
+             || !plan.coverage_ready(dir, direct)
+             || frame.key != plan.key()
+             || self.latest_deps != plan.next.deps
+@@ -4342,7 +4590,24 @@
+ const SCENE_BUILD: u8 = 0;
+ const SCENE_FIXED: u8 = 1;
+ const SCENE_EXITED: u8 = 2;
++const SCENE_REFUNDED: u8 = 3;
++
++/// Keep the watch with the predecessor record when moving its hold to
++/// escrow. This is not a SceneUse and never delays last-holder exit.
++/// A missing or abandoned escrow cannot signal by dropping this object.
++#[must_use]
++#[derive(Clone, Debug)]
++pub struct RefundWatch {
++    live: &'static AtomicU64,
++    owners: Arc<AtomicU8>,
++}
+ 
++impl RefundWatch {
++    pub fn refunded(&self) -> bool {
++        self.owners.load(Ordering::Acquire) == SCENE_REFUNDED
++    }
++}
++
+ #[derive(Debug)]
+ struct LastSceneUse {
+     state: Arc<AtomicU8>,
+@@ -4405,6 +4670,30 @@
+ }
+ 
+ impl SerialBuild<'_> {
++    // Work columns reside in workspace, or entirely in build for the
++    // low-memory schedule. Plain workers are a separate fixed allowance
++    // outside P2's measured dusk peak. CSR is paid in exclusive only.
++    fn moving_limit(split: &super::upload::PeakSplit) -> Result<u64, Error> {
++        let i = &split.items;
++        let columns = i.planes.checked_add(i.gather).ok_or(Error::Exhausted)?;
++        let inline = if split.workspace == 0 { columns } else {
++            if split.workspace != columns { return Err(Error::Mismatch); }
++            0
++        };
++        let minimum = [inline, i.dusk, i.plain_workers, i.claimed, i.local]
++            .into_iter().try_fold(0u64, u64::checked_add).ok_or(Error::Exhausted)?;
++        let moving = split.workspace.checked_add(split.exclusive)
++            .and_then(|n| n.checked_add(split.build)).ok_or(Error::Exhausted)?;
++        if split.resident == 0 || split.build < minimum
++            || i.bins.max(i.projection) > split.exclusive
++            || i.bins_or_projection != split.exclusive
++            || split.resident.checked_add(moving).is_none_or(|n| n == u64::MAX)
++        {
++            return Err(Error::InvalidInput);
++        }
++        Ok(moving)
++    }
++
+     /// Quote in execution order for two *private* workspaces. Keep the
+     /// first direction's whole resident bound and even low-memory scratch
+     /// until the first return tells us what actually survived. No old pool
+@@ -4416,7 +4705,7 @@
+             return None;
+         }
+         let peak = |s: &super::upload::PeakSplit| {
+-            s.resident.checked_add(s.workspace)?.checked_add(s.exclusive)?.checked_add(s.build)
++            s.resident.checked_add(Self::moving_limit(s).ok()?)
+         };
+         let scratch = first.items.planes.checked_add(first.items.gather)?;
+         let keep = first.resident.checked_add(first.workspace.max(scratch))?
+@@ -4432,20 +4721,23 @@
+         if self.closed || self.shared || self.peer.is_none() || !matches!(period, 1 | 2) {
+             return None;
+         }
+-        self.prior(period, &super::upload::PeakSplit::default())
++        self.prior(period, &super::upload::PeakSplit::default(), false)
+     }
+ 
+     // The first build has returned all workers. Its retained CSR lives in
+     // Scratch; transient fill and projection high water are not retained.
+     // A shared workspace is only counted once if every live component is
+     // covered by the NEXT allocation envelope, including its initial borrow.
+-    fn prior(&self, period: u32, split: &super::upload::PeakSplit) -> Option<u64> {
++    fn prior(&self, period: u32, split: &super::upload::PeakSplit, empty: bool) -> Option<u64> {
+         let Some(peer) = &self.peer else { return Some(0) };
+         if !peer.ticket.authorized() || peer.key.inputs.light.id == u64::from(period) {
+             return None;
+         }
+         let c = &peer.receipt;
+         let keep = peer.resident.checked_add(c.projection_held)?;
++        if empty {
++            return Some(keep);
++        }
+         if !self.shared {
+             return keep.checked_add(c.scratch_actual);
+         }
+@@ -4460,23 +4752,46 @@
+         &mut self, period: u32, split: super::upload::PeakSplit,
+         build: impl FnOnce() -> Result<(T, Key, Ticket, super::upload::BuildCharge), String>,
+     ) -> Result<T, String> {
++        self.attempt_inner(period, split, false, build)
++    }
++
++    /// Narrow alternative for the SECOND direction only. After P2 has
++    /// actually released all scratch, the prior receipt still contains
++    /// historical capacities. Keep that receipt intact. The old Solar
++    /// remains exclusively borrowed and M2 excludes all other borrowers
++    /// for this synchronous attempt. No promise based on a future trim.
++    pub fn attempt_after_empty<M: super::upload::GpuMem, T>(
++        &mut self, prior: &mut super::upload::Solar<M, Key>, period: u32,
++        split: super::upload::PeakSplit,
++        build: impl FnOnce() -> Result<(T, Key, Ticket, super::upload::BuildCharge), String>,
++    ) -> Result<T, String> {
++        let peer = self.peer.as_ref().ok_or("S6 missing first direction")?;
++        let h = prior.health();
++        if !self.shared || !peer.ticket.authorized() || prior.resident() != Some(peer.key)
++            || h.live_ticket != Some(peer.ticket.layout_ticket()) || h.prev_pinned
++            || h.staged || h.ledger_lent || h.direct_blocked || h.surrendering
++            || h.cleanup_pending || h.abandoned || h.quarantined_plans != 0
++            || prior.last_charge() != Some(peer.receipt) || prior.workspace_bytes() != Some(0)
++        {
++            return Err("S6 missing same-pool empty workspace receipt".into());
++        }
++        self.attempt_inner(period, split, true, build)
++    }
++
++    fn attempt_inner<T>(
++        &mut self, period: u32, split: super::upload::PeakSplit, empty: bool,
++        build: impl FnOnce() -> Result<(T, Key, Ticket, super::upload::BuildCharge), String>,
++    ) -> Result<T, String> {
+         if self.closed || !matches!(period, 1 | 2) || split.resident == 0
+             || self.hold.holders_exited() || self.hold.last.is_some()
+         {
+             return Err("S6 serial reservation unavailable".into());
+         }
+-        let prior = self.prior(period, &split).ok_or("S6 stale or uncovered peer")?;
+-        let moving = split.workspace.checked_add(split.exclusive)
+-            .and_then(|v| v.checked_add(split.build)).ok_or("S6 moving peak overflow")?;
+-        let items = &split.items;
+-        let work = items.planes.checked_add(items.gather)
+-            .and_then(|n| n.checked_add(items.dusk)).ok_or("S6 workspace overflow")?;
++        let prior = self.prior(period, &split, empty).ok_or("S6 stale or uncovered peer")?;
++        let moving = Self::moving_limit(&split).map_err(|_| "S6 invalid build allowance")?;
+         let need = self.stream.checked_add(prior).and_then(|n| n.checked_add(split.resident))
+             .and_then(|n| n.checked_add(moving)).ok_or("S6 pair peak overflow")?;
+-        if need > self.hold.bytes() || need == u64::MAX
+-            || split.exclusive < items.bins.max(items.projection)
+-            || split.workspace.checked_add(split.build).is_none_or(|v| v < work)
+-        {
++        if need > self.hold.bytes() || need == u64::MAX {
+             return Err("S6 pair exceeds the same scene debit".into());
+         }
+ 
+@@ -4516,27 +4831,20 @@
+         period: u32, split: &super::upload::PeakSplit, c: &super::upload::BuildCharge,
+     ) -> Result<(), Error> {
+         let items = &split.items;
+-        let moving = split.workspace.checked_add(split.exclusive)
+-            .and_then(|v| v.checked_add(split.build)).ok_or(Error::Exhausted)?;
++        let moving = Self::moving_limit(split)?;
+         let planes = c.planes_actual.checked_add(c.gather_actual).ok_or(Error::Exhausted)?;
+         // P2 counts growth before reserve; allocator capacity may be
+         // larger. Price the higher observation independently per item.
+         let high_planes = c.planes_peak.max(c.planes_actual);
+         let high_gather = c.gather_peak.max(c.gather_actual);
+         let work = high_planes.checked_add(high_gather).ok_or(Error::Exhausted)?;
+-        if !matches!(period, 1 | 2) || split.resident == 0
+-            // A shared loan can require overlap and day can reserve row
+-            // masks. A wider approved exclusive term remains valid.
+-            || items.bins.max(items.projection) > split.exclusive
+-            || items.bins_or_projection != split.exclusive
+-            || items.planes.checked_add(items.gather).and_then(|n| n.checked_add(items.dusk))
+-                .is_none_or(|n| n > moving - split.exclusive)
+-            || split.resident.checked_add(moving).is_none_or(|n| n == u64::MAX)
+-        {
++        if !matches!(period, 1 | 2) {
+             return Err(Error::InvalidInput);
+         }
+         if c.over || !c.complete || c.direction_day != Some(period == 1)
+-            || (period == 1 && !c.frozen) || c.total_peak > moving
++            || c.frozen != (period == 1)
++            || c.total_peak.checked_add(items.plain_workers).is_none_or(|n| n > moving)
++            || c.projection_held.checked_add(c.projection_transient) != Some(c.projection_actual)
+             || c.csr_peak > items.bins || c.day_peak > split.exclusive
+             || c.dusk_peak > items.dusk || c.projection_reserved > items.projection
+             || c.projection_actual > c.projection_reserved
+@@ -4556,6 +4864,31 @@
+ }
+ 
+ impl SceneHold {
++    /// Identity of this exact debit, independent of address reuse, scene
++    /// serial numbers or another reservation on the same atomic counter.
++    pub fn refund_watch(&self) -> RefundWatch {
++        RefundWatch { live: self.live, owners: Arc::clone(&self.owners) }
++    }
++
++    pub fn owns_watch(&self, watch: &RefundWatch) -> bool {
++        std::ptr::eq(self.live, watch.live) && Arc::ptr_eq(&self.owners, &watch.owners)
++    }
++
++    /// Optional serial admission after a predecessor's actual refund.
++    /// M2 retains the watch from the specific old scene, never the current
++    /// Slot's still-active hold. The existing first-build guard owns both
++    /// directions. No new same-scene handoff or shared funding is created.
++    pub fn serial_build_after(
++        &mut self, stamp: AsStamp, shared: bool, prior: &RefundWatch,
++    ) -> Result<SerialBuild<'_>, Error> {
++        if !std::ptr::eq(self.live, prior.live) || Arc::ptr_eq(&self.owners, &prior.owners)
++            || !prior.refunded()
++        {
++            return Err(Error::Stale);
++        }
++        self.serial_build(stamp, shared)
++    }
++
+     /// Start before cloning the root guard. This first-build-only option
+     /// locks the original debit until both CPU and GPU retirement. Recovery
+     /// must price its own work, never reopen an already spent admission.
+@@ -4652,7 +4985,7 @@
+     /// Host side of this reservation only. No queue or other generation
+     /// is released when a borrowed workspace guard happens to exit.
+     pub fn holders_exited(&self) -> bool {
+-        self.owners.load(Ordering::Acquire) == SCENE_EXITED
++        matches!(self.owners.load(Ordering::Acquire), SCENE_EXITED | SCENE_REFUNDED)
+     }
+ 
+     /// Only this reservation's sealed command prefix. An empty, sealed
+@@ -4668,7 +5001,14 @@
+     /// GPU retirement and last host/job exit are independent receipts.
+     /// Only the original debit and counter can be used. Failure keeps it.
+     pub fn release(&mut self) -> bool {
+-        self.ready() && self.reduce(0)
++        if !self.ready() || !self.reduce(0) {
++            return false;
++        }
++        // Publish only after the successful full checked subtraction.
++        // A partial shrink, CPU exit or a terminal GPU status alone is
++        // never observable as permission to use this debit again.
++        self.owners.store(SCENE_REFUNDED, Ordering::Release);
++        true
+     }
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R28 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R29 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "4d704d8db217414bd894cfdc0d70dd188e36a4accf57b7b001ea347b8509503e"
++PAYLOAD = "b8ac043b9f95be5ee7ba47d86bc23cc7bcf6884a8e7c26d3f4a7ed36e859efa1"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R28 snapshot")
++        raise ValueError("S6 must be loaded from the selected R29 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R28.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R28 payload drift")
++    if not module.startswith(b"//! 07/S6 R29.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R29 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

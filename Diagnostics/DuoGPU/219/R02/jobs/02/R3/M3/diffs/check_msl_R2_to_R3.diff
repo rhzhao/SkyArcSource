@@ -1,0 +1,98 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R2/M3/check_msl.py	2026-12-20 02:51:58
++++ check_msl.py	2026-12-20 03:36:38
+@@ -1,4 +1,4 @@
+-"""02/M3 R2 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
++"""02/M3 R3 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
+ 
+ python3 -B check_msl.py ORIG NEW [--allow name,name] [--add name,name] [--m3]
+ 
+@@ -13,6 +13,8 @@
+   5. reflectedHit / nativeHit / nativeAny / reliefHit / airHit are byte-identical
+      unless named in --allow (coplanar +-0.002 m, equal-distance lowest ID).
+   6. --m3: exactly one M3 block, equal to patch.block(ORIG) (hash printed).
++     --m3-valid NAME: same, for a block built with patch.block(..., valid_fn=NAME);
++     NAME itself must be listed in --add (N02-R2-05).
+ No compilation, no GPU. Pure text.
+ """
+ import re
+@@ -86,6 +88,9 @@
+     if m:
+         return m.group(1)
+     head = body.split("{", 1)[0]
++    # N02-R2-01: `__attribute__((noinline)) metal::float2 reflectedHit(` must be
++    # named reflectedHit, not __attribute__.
++    head = re.sub(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)", " ", head)
+     m = re.search(r"(\w+)\s*\(", head)
+     if m and "(" in head and not body.lstrip().startswith(("#", "typedef", "constant ", "using ")):
+         return m.group(1)
+@@ -93,16 +98,21 @@
+ 
+ 
+ def _writable_device(text: str):
+-    """Every `device` declaration (parameter, local or cast) must be const.
++    """Every `device` reference, pointer or cast must point to const memory.
+ 
+     N02-R1-01: split on , ; ( ) { } so a later `const` cannot hide a writable one.
+-    Accepts both `device T const&` and `const device T&`.
++    N02-R2-02: the const must qualify the pointee, i.e. appear before the first
++    `*` / `&` that follows `device`. Accepted: `device T const&`, `const device T*`,
++    `device const T*`. Rejected: `device T* const p`, `device T& x`, `device T x`.
+     """
+     code = "\n".join(_strip(l) for l in text.split("\n"))
+     bad = []
+     for piece in re.split(r"[,;(){}]", code):
+-        if re.search(r"\bdevice\b", piece):
+-            if not re.search(r"\bconst\b", piece):
++        for m in re.finditer(r"\bdevice\b", piece):
++            after = piece[m.start():]
++            stop = re.search(r"[*&]", after)
++            qual = piece[:m.start()] + (after[:stop.start()] if stop else after)
++            if not re.search(r"\bconst\b", qual):
+                 bad.append(" ".join(piece.split())[:60])
+     return bad
+ 
+@@ -115,7 +125,7 @@
+     return text.split("{", 1)[0]
+ 
+ 
+-def check(orig: str, new: str, allow=(), add=(), m3=False):
++def check(orig: str, new: str, allow=(), add=(), m3=False, m3_valid=None):
+     errs = []
+     a, b = items(orig), items(new)
+     an = [k for k, _ in a]
+@@ -167,7 +177,7 @@
+             have = new[new.index(patch.BEGIN): new.index(patch.END) + len(patch.END) + 1]
+             want = None
+             for fn in ("building_light",) + tuple(x for x in (*allow, *add) if x.startswith("f3_")):
+-                cand = patch.block(orig, fn)
++                cand = patch.block(orig, fn, valid_fn=m3_valid)
+                 if cand == have:
+                     want = cand
+             if want is None:
+@@ -182,7 +192,7 @@
+         return 1
+     orig = Path(argv[1]).read_text()
+     new = Path(argv[2]).read_text()
+-    allow, add, m3 = (), (), False
++    allow, add, m3, m3_valid = (), (), False, None
+     i = 3
+     while i < len(argv):
+         if argv[i] == "--allow":
+@@ -191,13 +201,16 @@
+         elif argv[i] == "--add":
+             add = tuple(x for x in argv[i + 1].split(",") if x)
+             i += 2
++        elif argv[i] == "--m3-valid":
++            m3, m3_valid = True, argv[i + 1]
++            i += 2
+         elif argv[i] == "--m3":
+             m3 = True
+             i += 1
+         else:
+             print(f"unknown argument {argv[i]}")
+             return 1
+-    errs, info = check(orig, new, allow, add, m3)
++    errs, info = check(orig, new, allow, add, m3, m3_valid)
+     nb = dict(items(new))
+     changed = sorted(k for k, t in items(orig) if nb.get(k, t) != t)
+     print(f"orig {sha256(orig.encode()).hexdigest()[:16]} new {sha256(new.encode()).hexdigest()[:16]} changed={changed} {info}")

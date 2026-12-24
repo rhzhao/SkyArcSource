@@ -1,0 +1,499 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,10 +1,15 @@
+-// R02 07/S4 R2. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R3. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+-// 4 is private to the coarse/fine transition. It is never a ray verdict.
++// 4 continues lookup. 5 exports a complete coarse candidate to S5.
++// Neither internal code is ever a ray verdict.
+ inline bool s4_depth07(uint bits) {
+     return (bits & 0x7fffffffu) < 0x47800000u; // |projection| < 65536
+ }
+ 
++inline bool s4_zero_pair07(uint a, uint b) {
++    return ((a | b) & 0x7fffffffu) == 0u;
++}
++
+ inline bool s4_finite4_07(metal::uint4 bits) {
+     return metal::all((bits & metal::uint4(0x7fffffffu)) < metal::uint4(0x7f800000u));
+@@ -31,12 +36,69 @@
+     uint code;
+     float z;
++    float coarseHi;
+     bool lower;
+     bool complete;
+ };
+ 
++struct S4Head07 {
++    metal::uint4 u, v, dim;
++    metal::uint4 grid; // cw, cap, flags, near base
++    metal::uint2 columns; // aux base, super base
++};
++
++inline metal::uint4 s4_load4_07(device const uint* p) {
++    return metal::uint4(p[0], p[1], p[2], p[3]);
++}
++
++inline metal::uint2 s4_load2_07(device const uint* p, bool day) {
++    const uint a = p[day ? 0u : 1u];
++    const uint b = p[day ? 1u : 0u];
++    return day ? metal::uint2(a, b) : metal::uint2(b, a);
++}
++
++// S4_READ_BEGIN
++inline metal::uint4 s4_record07(device const uint* base, uint offset) {
++    return s4_load4_07(base + offset);
++}
++
++inline metal::uint2 s4_cell07(device const uint* base, uint offset, bool day) {
++    return s4_load2_07(base + offset, day);
++}
++// S4_READ_END
++
++// P1 v3, COL_SUPER. Before publication P1 re-reduces every nonzero
++// summary from the same DIR. No state is inherited from a neighbour.
++inline int s4_super07(device const uint* dir, uint base, metal::uint2 c,
++                      uint cw, S4Work07 q, bool day) {
++    const uint tile = (c.y >> 2u) * ((cw + 3u) >> 2u) + (c.x >> 2u);
++    const uint sub = ((c.y & 3u) << 2u) | (c.x & 3u);
++    const metal::uint4 s = s4_record07(dir, base + 4u * tile);
++    if (s.z == 0u) return 4; // disabled tile, not sixteen known empty cells
++    const uint state = (s.z >> (2u * sub)) & 3u;
++    if (state == 0u) return 0;
++    // A partial Upper makes the all-caster max unusable. It cannot affect
++    // the separate min/max over complete Cover cells in this same tile.
++    const bool hasMax = s4_depth07(s.x);
++    if ((!hasMax && s.x != 0x7f800000u) ||
++        !s4_depth07(s.y) || !s4_depth07(s.w)) return -1;
++    if (state == 1u) return 1;
++    const float maximum = as_type<float>(hasMax ? s.x : 0u);
++    if (state == 3u) {
++        if (!q.lower) return -1;
++        const float floorCover = as_type<float>(s.y);
++        const float maxCover = as_type<float>(s.w);
++        if (floorCover > maxCover || (hasMax && maxCover > maximum)) return -1;
++        if (s4_zero_pair07(s.y, s.w)) return 4;
++        if (day && hasMax && maximum < q.z + 0.49f) return 1;
++        if (floorCover > q.z + 0.67f && maxCover < q.z + 965.85f) return 2;
++    }
++    if (hasMax && maximum < q.z + 0.49f) return 1;
++    return 4;
++}
++
+ // J07-01 P1 optional tail. A cleared summary makes no claim. The only
+ // negative shortcut is 0 (the full original query), never lit or dark.
+ // 4 means still unresolved: try a page if one exists.
+-inline int s4_summary07(device const uint* aux, S4Work07 q, bool day,
++inline int s4_summary07(metal::uint4 aux, S4Work07 q, bool day,
+                         uint state, float ceiling) {
+     const uint a = aux[0], b = aux[1];
+@@ -54,10 +116,10 @@
+         if (minOccupied >= q.z + 0.49f &&
+             (maxCover <= q.z + 0.67f || minOccupied >= q.z + 965.85f)) return 0;
+-    } else if (marked && q.lower) {
+-        if (!s4_depth07(a) || !s4_depth07(b) || (a | b) == 0u) return 0;
++    } else {
++        if ((low | high) == 0u || !s4_depth07(a) || !s4_depth07(b) || s4_zero_pair07(a, b)) return 0;
+         const float coverLo = as_type<float>(a);
+         const float coverHi = as_type<float>(b);
+         if (coverLo > coverHi || coverHi > ceiling) return 0;
+-        if (coverLo > q.z + 0.67f && coverHi < q.z + 965.85f) return 2;
++        if (marked && q.lower && coverLo > q.z + 0.67f && coverHi < q.z + 965.85f) return 2;
+     }
+     return 4;
+@@ -66,7 +128,7 @@
+ // Only a complete coarse certificate can skip the POOL. The paired
+ // infinity sentinel in a partial page is metadata, never a float bound.
+-inline int s4_coarse07(device const uint* dir, bool day, uint cap, uint auxBase,
++inline int s4_coarse07(device const uint* dir, bool day, uint cap, uint auxBase, bool nearColumn,
+                        thread S4Work07& q) {
+-    device const uint* entry = dir + 32u + 4u * q.ci;
++    const metal::uint4 entry = s4_record07(dir, 32u + 4u * q.ci);
+     const uint seal = entry[3];
+     const uint state = seal & 3u;
+@@ -96,5 +158,5 @@
+         if (!s4_depth07(a)) return -1;
+         const uint b = entry[day ? 1u : 0u];
+-        if (!s4_depth07(b) || (a | b) == 0u) return -1;
++        if (!s4_depth07(b) || s4_zero_pair07(a, b)) return -1;
+         const int cert = s4_pair07(as_type<float>(day ? a : b),
+                                    as_type<float>(day ? b : a), q.z, day);
+@@ -102,7 +164,13 @@
+     }
+     // S3 mirrors only allocated pages into AUX. No page, no child proof.
+-    if (page == 0u) return 0;
++    if (page == 0u) {
++        // No inference from absence. S5 must separately prove the all-caster
++        // floor. Dropped pages have a zero floor and cannot pass that gate.
++        if (!nearColumn || !q.complete) return 0;
++        q.coarseHi = as_type<float>(entry.x);
++        return 5;
++    }
+     if (auxBase != 0u && q.complete) {
+-        const int summary = s4_summary07(dir + auxBase + 4u * q.ci, q, day,
++        const int summary = s4_summary07(s4_record07(dir, auxBase + 4u * q.ci), q, day,
+                                          state, as_type<float>(entry[0]));
+         if (summary != 4) return summary;
+@@ -115,18 +183,18 @@
+ // Assumes the host has validated the sealed CPU DIR including the
+ // projection basis and has acquired the same pair for all frame passes.
+-inline int s4_prepare07(device const uint* dir, metal::float3 o, metal::float3 ray,
+-                        metal::uint4 frame, thread S4Work07& q) {
+-    if (frame.x == 0u || frame.y == 0u || frame.z < 32u) return -1;
++inline bool s4_decode07(device const uint* dir, metal::float3 ray,
++                        metal::uint4 frame, thread S4Head07& head) {
++    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;
+     if (dir[16] != frame.x || dir[17] != frame.y ||
+         dir[20] != 0x07219001u || dir[3] != as_type<uint>(32.0f) ||
+-        dir[22] != 132u || (dir[23] & ~1u) != 2u) return -1;
++        dir[22] != 132u || (dir[23] & ~1u) != 2u) return false;
+     const uint logical = dir[24], cap = dir[21];
+     if (logical < 32u || logical > frame.z || cap >= (1u << 24u) ||
+-        cap > frame.w / 132u) return -1;
++        cap > frame.w / 132u) return false;
+     const uint cw = dir[18], ch = dir[19];
+     if (cw == 0u || ch == 0u || cw > 2048u || ch > 2048u ||
+         logical != 32u + 4u * cw * ch ||
+         dir[12] != as_type<uint>(float(cw << 3u)) ||
+-        dir[13] != as_type<uint>(float(ch << 3u))) return -1;
++        dir[13] != as_type<uint>(float(ch << 3u))) return false;
+ 
+     // Validate the optional columns against actual capacity AND each
+@@ -134,28 +202,48 @@
+     const uint count = cw * ch;
+     const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], mode = dir[29];
+-    if (nearBase != 0u && nearBase != logical) return -1;
++    if (nearBase != 0u && nearBase != logical) return false;
+     const uint afterNear = logical + (nearBase != 0u ? count : 0u);
+-    if (auxBase != 0u && auxBase != afterNear) return -1;
+-    const uint end = afterNear + (auxBase != 0u ? 4u * count : 0u);
+-    if (mode > 2u || end > frame.z || used != (end == logical ? 0u : end) ||
+-        ((auxBase == 0u) != (mode == 0u)) || dir[30] != 0u) return -1;
++    if (auxBase != 0u && auxBase != afterNear) return false;
++    const uint afterAux = afterNear + (auxBase != 0u ? 4u * count : 0u);
++    const uint superBase = dir[30];
++    if (superBase != 0u && superBase != afterAux) return false;
++    const uint tiles = ((cw + 3u) >> 2u) * ((ch + 3u) >> 2u);
++    const uint end = afterAux + (superBase != 0u ? 4u * tiles : 0u);
++    if (end > frame.z || used != (end == logical ? 0u : end)) return false;
+ 
+     const metal::uint3 sun = as_type<metal::uint3>(ray);
+     if (metal::any(sun != metal::uint3(dir[0], dir[1], dir[2])) ||
+         metal::any((sun & metal::uint3(0x7fffffffu)) >= metal::uint3(0x40000000u)) ||
+-        metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu))
+-                    >= metal::uint3(0x47000000u))) return -1;
+-    if (!(ray.y > 0.0f) || !(metal::abs(metal::dot(ray, ray) - 1.0f) <= 4e-6f)) return -1;
++        sun.y < 0x00800000u || sun.y >= 0x40000000u) return false;
++    if (mode != (auxBase == 0u ? 0u : (sun.y > 0x3f000000u ? 1u : 2u))) return false;
++    if (mode == 2u && (dir[23] & 1u) == 0u) return false;
++    if (metal::abs(metal::dot(ray, ray) - 1.0f) > 4e-6f) return false;
+     const metal::uint4 ub(dir[4], dir[5], dir[6], dir[7]);
+     const metal::uint4 vb(dir[8], dir[9], dir[10], dir[11]);
+     const metal::uint4 db(dir[12], dir[13], dir[14], dir[15]);
+-    if (!s4_finite4_07(ub) || !s4_finite4_07(vb) || !s4_finite4_07(db)) return -1;
+-    const metal::float4 u = as_type<metal::float4>(ub);
+-    const metal::float4 v = as_type<metal::float4>(vb);
++    if (!s4_finite4_07(ub) || !s4_finite4_07(vb) || !s4_finite4_07(db)) return false;
+     const metal::float4 dim = as_type<metal::float4>(db);
+     if (metal::any(dim.zw < metal::float2(0.125f)) ||
+         metal::any(dim.zw > metal::float2(16.0f)) ||
+-        metal::any(dim.xy * dim.zw > metal::float2(65536.0f))) return -1;
++        metal::any(dim.xy * dim.zw > metal::float2(65536.0f))) return false;
++    head.u = ub;
++    head.v = vb;
++    head.dim = db;
++    head.grid = metal::uint4(cw, cap, dir[23], nearBase);
++    head.columns = metal::uint2(auxBase, superBase);
++    return true;
++}
+ 
++// S4_HEADER_POINT
++inline int s4_prepare07(device const uint* dir, metal::float3 o, metal::float3 ray,
++                        metal::uint4 frame, thread S4Work07& q) {
++    if (metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu))
++                    >= metal::uint3(0x47000000u))) return -1;
++    S4Head07 head = {};
++    if (!s4_decode07(dir, ray, frame, head)) return -1;
++    const metal::float4 u = as_type<metal::float4>(head.u);
++    const metal::float4 v = as_type<metal::float4>(head.v);
++    const metal::float4 dim = as_type<metal::float4>(head.dim);
++
+     // Preserve SS07 FP32 arithmetic, including independent pitches.
+     const metal::float2 cell = (metal::float2(metal::dot(o, u.xyz), metal::dot(o, v.xyz))
+@@ -167,29 +255,29 @@
+     q.z = metal::dot(o, ray);
+     if (!s4_depth07(as_type<uint>(q.z))) return -1;
+-    q.ci = (fine.y >> 3u) * cw + (fine.x >> 3u);
+-    if (q.ci >= count) return -1;
++    const uint cw = head.grid.x;
++    const metal::uint2 coarse = fine >> 3u;
++    q.ci = coarse.y * cw + coarse.x;
+     q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u);
+-    q.lower = (dir[23] & 1u) != 0u;
+-    const bool day = ray.y > 0.5f;
+-    const uint selected = mode == (day ? 1u : 2u) ? auxBase : 0u;
+-    return s4_coarse07(dir, day, cap, selected, q);
++    q.lower = (head.grid.z & 1u) != 0u;
++    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
++    if (head.columns.y != 0u) {
++        const int summary = s4_super07(dir, head.columns.y, coarse, cw, q, day);
++        if (summary != 4) return summary;
++    }
++    return s4_coarse07(dir, day, head.grid.y, head.columns.x, head.grid.w != 0u, q);
+ }
+ 
+-// S5 may consume ci/hi/z only after an unresolved, valid fine sample.
+-// S4 never turns a missing page, mask shortcut or a malformed pair into
+-// a near-free assertion. No lower bound for one face is exported.
++// Only valid unresolved pairs on complete pages export a fine candidate.
+ inline int s4_fine07(device const uint* pool, S4Work07 q, bool day,
+                      thread uint& ci, thread float& hi, thread float& z) {
+-    device const uint* body = pool + q.slot * 132u;
+-    if (body[0] != q.code || body[1] != q.ci) return 0;
+-    if ((body[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;
+-    device const uint* pair = body + 4u + 2u * q.k;
+-    const uint a = pair[day ? 0u : 1u];
+-    const uint b = pair[day ? 1u : 0u];
+-    const uint h = day ? a : b;
+-    const uint l = day ? b : a;
++    const uint base = q.slot * 132u;
++    const metal::uint4 page = s4_record07(pool, base);
++    if (page.x != q.code || page.y != q.ci) return 0;
++    if ((page[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;
++    const metal::uint2 pair = s4_cell07(pool, base + 4u + 2u * q.k, day);
++    const uint h = pair.x, l = pair.y;
+     const uint emptyBits = as_type<uint>(-100000.0f);
+     if (h == emptyBits) return l == emptyBits ? 1 : -1;
+-    if (!s4_depth07(h) || (h | l) == 0u) return -1;
++    if (!s4_depth07(h) || s4_zero_pair07(h, l)) return -1;
+     const float upper = as_type<float>(h);
+     int cert;
+@@ -216,7 +304,13 @@
+     S4Work07 q = {};
+     const int stage = s4_prepare07(dir, o, ray, frame, q);
++    if (stage == 5) {
++        ci = q.ci;
++        hi = q.coarseHi;
++        z = q.z;
++        return 0;
++    }
+     // S4_WAVE_POINT
+     if (stage != 4) return stage;
+-    return s4_fine07(pool, q, ray.y > 0.5f, ci, hi, z);
++    return s4_fine07(pool, q, as_type<uint>(ray.y) > 0x3f000000u, ci, hi, z);
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,38 @@
+-"""R2 S4. Stage one checked fragment. Only M2 owns the 07 aggregate and host."""
++"""R3 S4. Stage one checked fragment. Only M2 owns the 07 aggregate and host."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-def msl() -> str:
+-    return Path(__file__).with_name("lookup07.metal").read_text(encoding="utf-8")
++def _read(name):
++    path = Path(__file__).absolute().with_name(name)
++    if path.resolve(strict=True) != path:
++        raise ValueError(f"S4 refuses a redirected source: {name}")
++    return path.read_text(encoding="utf-8")
+ 
+ 
++def msl(*, coalesce=False, fine_rounds=2) -> str:
++    """Build one complete shader fragment from this snapshot only."""
++    if type(fine_rounds) is not int or fine_rounds not in (2, 4):
++        raise ValueError("S4 fine_rounds must be 2 or 4")
++    src = _read("lookup07.metal")
++    if not coalesce:
++        return src
++    group = _read("coalesce07.metal")
++    begin, end = "// S4_READ_BEGIN", "// S4_READ_END"
++    point = "// S4_HEADER_POINT"
++    call = "if (!s4_decode07(dir, ray, frame, head)) return -1;"
++    split = "// S4_GROUP_HEADER"
++    rounds = "2u /* S4_FINE_ROUNDS */"
++    for text, anchors in ((src, (begin, end, point, call)), (group, (split, rounds))):
++        for anchor in anchors:
++            if text.count(anchor) != 1:
++                raise ValueError(f"S4 coalescing anchor drift: {anchor}")
++    left = src.index(begin)
++    right = src.index(end, left) + len(end)
++    reads, header = group.replace(rounds, f"{fine_rounds}u").split(split)
++    src = src[:left] + reads.rstrip() + src[right:]
++    return src.replace(point, header.strip()).replace(call, call.replace("s4_decode07", "s4_group_head07"))
++
++
+ def apply(root: Path):
+     """Add source only to the designated research clone, before S5 and M2."""
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,5 @@
+-"""J07-02 source-only options. Not imported by patch.py or installed by apply."""
++"""R3 source options. Disabled unless the same-snapshot M2 selects one."""
++import importlib.util
++import sys
+ from pathlib import Path
+ 
+@@ -9,5 +11,5 @@
+ 
+ 
+-def experimental_msl(*, wave=False, constant_header=False):
++def experimental_msl(*, wave=False, constant_header=False, coalesce=False, fine_rounds=2):
+     """Select at source assembly, with no added runtime setting in the base ABI.
+ 
+@@ -16,5 +18,18 @@
+     Pass its constant uint array as the final parameter to the public entry.
+     """
+-    src = Path(__file__).with_name("lookup07.metal").read_text(encoding="utf-8")
++    if coalesce and (wave or constant_header):
++        raise ValueError("Use the independent coalesced shader without wave or constant_header")
++    path = Path(__file__).absolute().with_name("patch.py")
++    if path.resolve(strict=True) != path:
++        raise ValueError("S4 refuses a redirected patch")
++    spec = importlib.util.spec_from_file_location("s4_r3_source", path)
++    source = importlib.util.module_from_spec(spec)
++    previous = sys.dont_write_bytecode
++    try:
++        sys.dont_write_bytecode = True
++        spec.loader.exec_module(source)
++    finally:
++        sys.dont_write_bytecode = previous
++    src = source.msl(coalesce=coalesce, fine_rounds=fine_rounds)
+     if wave:
+         # No lane can manufacture a certificate. Lanes sent back to RT keep
+@@ -26,32 +41,29 @@
+     const uint lastPage = metal::simd_max(stage == 4 ? q.slot : 0u);
+     const bool spread = firstPage != lastPage;
+-    const bool bypass = ray.y > 0.5f
++    const bool bypass = as_type<uint>(ray.y) > 0x3f000000u
+         ? (unresolved > 0u && (pending <= 2u || (pending <= 4u && spread)))
+         : (unresolved >= 8u && pending <= 2u && spread);
+     if (stage == 4 && bypass) return 0;""")
+-        src = _one(src, """    if (body[0] != q.code || body[1] != q.ci) return 0;
+-    if ((body[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;""", """
++        src = _one(src, "    const metal::uint4 page = s4_record07(pool, base);", """
+     const uint firstSlot = metal::simd_broadcast_first(q.slot);
+     const bool sharedPage = metal::simd_all(q.slot == firstSlot);
+-    metal::uint4 header = metal::uint4(0u);
+-    if (!sharedPage || metal::simd_is_first()) {
+-        header = metal::uint4(body[0], body[1], body[2], body[3]);
+-    }
+-    if (sharedPage) header = metal::simd_broadcast_first(header);
+-    if (header.x != q.code || header.y != q.ci) return 0;
+-    const uint valid = q.k < 32u ? header.z : header.w;
+-    if ((valid & (1u << (q.k & 31u))) == 0u) return 0;""")
++    metal::uint4 page = metal::uint4(0u);
++    if (!sharedPage || metal::simd_is_first()) page = s4_record07(pool, base);
++    if (sharedPage) page = metal::simd_broadcast_first(page);""")
+     if constant_header:
+         # Keep the actual bound DIR, epoch, geometry sizes and sealed digest
+         # as a second gate. The CPU copy must be from this exact binding.
+-        start = src.index("inline int s4_prepare07(")
++        start = src.index("inline bool s4_decode07(")
+         end = src.index("\n}", start)
+         body = src[start:end]
+-        body = _one(body, "thread S4Work07& q)", "thread S4Work07& q, constant uint* h)")
++        body = _one(body, "thread S4Head07& head)", "thread S4Head07& head, constant uint* h)")
+         body = body.replace("dir[", "h[")
+         body = _one(body, "    if (h[16] != frame.x", """    if (dir[16] != frame.x || dir[17] != frame.y || dir[20] != h[20] ||
+-        dir[21] != h[21] || dir[24] != h[24] || dir[31] != h[31]) return -1;
++        dir[21] != h[21] || dir[24] != h[24] || dir[31] != h[31]) return false;
+     if (h[16] != frame.x""")
+         src = src[:start] + body + src[end:]
++        src = _one(src, "metal::uint4 frame, thread S4Work07& q)",
++                   "metal::uint4 frame, thread S4Work07& q, constant uint* h)")
++        src = _one(src, "s4_decode07(dir, ray, frame, head)", "s4_decode07(dir, ray, frame, head, h)")
+         src = _one(src, "s4_prepare07(dir, o, ray, frame, q)", "s4_prepare07(dir, o, ray, frame, q, h)")
+         for name in ("sun219_residual", "sun219_checked", "sun219"):
+--- /dev/null
++++ b/coalesce07.metal
+@@ -0,0 +1,85 @@
++// R3 / J07-R2-02. Replacement reader for the coalesced shader only.
++// Each call site has one immutable binding. Use absolute word offsets
++// within that binding as keys. No execution width, lane index, helper
++// coverage, derivative or reconvergence at the caller is assumed.
++//
++// Each participant takes all rounds. Select the next pending address and
++// elect the first *matching* active participant by exclusive prefix sum.
++// Only that participant loads. OR with zero preserves all bits, including
++// sentinel values and signed zero. Never broadcast z, k or a verdict.
++inline metal::uint4 s4_record07(device const uint* base, uint offset) {
++    bool done = false;
++    metal::uint4 result = metal::uint4(0u);
++    for (uint i = 0u; i < 2u; ++i) {
++        const uint key = metal::simd_min(done ? 0xffffffffu : offset);
++        if (key == 0xffffffffu) break;
++        const bool match = !done && offset == key;
++        const uint prior = metal::simd_prefix_exclusive_sum(uint(match));
++        const bool elected = match && prior == 0u;
++        metal::uint4 words = metal::uint4(0u);
++        if (elected) words = s4_load4_07(base + offset);
++        const uint writers = metal::simd_sum(uint(elected));
++        const uint source = metal::simd_or(elected ? offset : 0u);
++        const metal::uint4 fetched = metal::uint4(metal::simd_or(words.x), metal::simd_or(words.y),
++                                                   metal::simd_or(words.z), metal::simd_or(words.w));
++        if (match && writers == 1u && source == offset) {
++            result = fetched;
++            done = true;
++        }
++    }
++    if (!done) result = s4_load4_07(base + offset);
++    return result;
++}
++
++inline metal::uint2 s4_cell07(device const uint* base, uint offset, bool day) {
++    // slot * 132 + 4 + 2*k is injective on 0 <= k < 64. The cap and
++    // the page code, owner and valid bit have already passed per lane.
++    bool done = false;
++    metal::uint2 result = metal::uint2(0u);
++    for (uint i = 0u; i < 2u /* S4_FINE_ROUNDS */; ++i) {
++        const uint key = metal::simd_min(done ? 0xffffffffu : offset);
++        if (key == 0xffffffffu) break;
++        const bool match = !done && offset == key;
++        const uint prior = metal::simd_prefix_exclusive_sum(uint(match));
++        const bool elected = match && prior == 0u;
++        metal::uint2 words = metal::uint2(0u);
++        if (elected) words = s4_load2_07(base + offset, day);
++        const uint writers = metal::simd_sum(uint(elected));
++        const uint source = metal::simd_or(elected ? offset : 0u);
++        const metal::uint2 fetched = metal::uint2(metal::simd_or(words.x), metal::simd_or(words.y));
++        if (match && writers == 1u && source == offset) {
++            result = fetched;
++            done = true;
++        }
++    }
++    if (!done) result = s4_load2_07(base + offset, day);
++    return result;
++}
++
++// S4_GROUP_HEADER
++inline bool s4_group_head07(device const uint* dir, metal::float3 ray,
++                            metal::uint4 frame, thread S4Head07& head) {
++    // The same Metal buffer is bound for the entire draw. Even with a
++    // varying sun or binding descriptor the scalar validation remains valid.
++    const metal::uint3 bits = as_type<metal::uint3>(ray);
++    const metal::uint3 firstRay = metal::simd_broadcast_first(bits);
++    const metal::uint4 firstFrame = metal::simd_broadcast_first(frame);
++    const bool same = metal::simd_all(metal::all(bits == firstRay) &&
++                                      metal::all(frame == firstFrame));
++    if (!same) return s4_decode07(dir, ray, frame, head);
++
++    S4Head07 localHead = {};
++    uint status = 0u;
++    if (metal::simd_is_first()) {
++        status = s4_decode07(dir, ray, frame, localHead) ? 1u : 2u;
++    }
++    const uint checked = metal::simd_broadcast_first(status);
++    if (checked == 0u) return s4_decode07(dir, ray, frame, head);
++    if (checked != 1u) return false;
++    head.u = metal::simd_broadcast_first(localHead.u);
++    head.v = metal::simd_broadcast_first(localHead.v);
++    head.dim = metal::simd_broadcast_first(localHead.dim);
++    head.grid = metal::simd_broadcast_first(localHead.grid);
++    head.columns = metal::simd_broadcast_first(localHead.columns);
++    return true;
++}

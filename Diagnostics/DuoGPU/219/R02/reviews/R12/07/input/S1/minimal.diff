@@ -1,0 +1,296 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,9 +1,9 @@
+-//! R02 07/S1 R11. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R12. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+     Coarse, DirBuf, Dirty, Fault, PoolBuf, Rect, State, Ticket, View,
+-    COARSE_AXIS_MAX, FLAG_UPPER, PAGE_SIDE, V,
++    COARSE_AXIS_MAX, FLAG_UPPER, PAGE_MASK, PAGE_SIDE, V,
+ };
+ use super::light07;
+ 
+@@ -1089,7 +1089,7 @@
+         // Charge a link and one f64 triple of points for each such run.
+         let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+         let max_links = count.saturating_mul(n).min(MAX_VISITS as usize).min(scratch_bytes / fetch);
+-        let mut triangles = DayCache::new(count.min(max_links), &mut left)?;
++        let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), &mut left)?;
+         let mut links = DayCache::<DayLink>::new(max_links, &mut left)?;
+         let mut fine = 0u64;
+         let rx = light07::PAD / view.dx;
+@@ -1278,7 +1278,12 @@
+         refine: impl FnMut(u32, Coarse) -> bool,
+         live: impl Fn() -> bool,
+     ) -> Result<[u64; 2], Fault> {
+-        self.write_strip(view, ticket, rect, hi, lo, None, refine, live)
++        let result = self.write_strip(view, ticket, rect, hi, lo, refine, live);
++        if result.is_err() {
++            hi.fill(light07::UNKNOWN[0]);
++            lo.fill(light07::UNKNOWN[1]);
++        }
++        result
+     }
+ 
+     /// Compatibility entry. An allMin request requires the full bin path.
+@@ -1292,7 +1297,14 @@
+         all_min: Option<&mut [f32]>,
+         live: impl Fn() -> bool,
+     ) -> Result<[u64; 2], Fault> {
+-        self.write_strip(view, ticket, rect, hi, lo, all_min, |_, _| true, live)
++        // Reject before borrowing any worker plane for the upper-only path.
++        if let Some(m) = all_min {
++            hi.fill(light07::UNKNOWN[0]);
++            lo.fill(light07::UNKNOWN[1]);
++            m.fill(f32::NEG_INFINITY);
++            return Err(Fault::Check);
++        }
++        self.raster_strip(view, ticket, rect, hi, lo, |_, _| true, live)
+     }
+ 
+     fn write_strip(
+@@ -1302,23 +1314,19 @@
+         rect: Rect,
+         hi: &mut [f32],
+         lo: &mut [f32],
+-        all_min: Option<&mut [f32]>,
+         mut refine: impl FnMut(u32, Coarse) -> bool,
+         live: impl Fn() -> bool,
+     ) -> Result<[u64; 2], Fault> {
+-        let result = (|| {
+-            let p = self.region(view, ticket, rect)?;
+-            if hi.len() != rect.w() * rect.h() || lo.len() != hi.len() {
+-                return Err(Fault::Size);
+-            }
+-            if all_min.is_some() {
+-                return Err(Fault::Check);
+-            }
+-            if !live() {
+-                return Err(Fault::Snapshot);
+-            }
+-            hi.fill(light07::EMPTY[0]);
+-            lo.fill(light07::EMPTY[1]);
++        let p = self.region(view, ticket, rect)?;
++        if hi.len() != rect.w() * rect.h() || lo.len() != hi.len() {
++            return Err(Fault::Size);
++        }
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        hi.fill(light07::EMPTY[0]);
++        lo.fill(light07::EMPTY[1]);
++        let visits = {
+             let stride = view.grid[0] / PAGE_SIDE;
+             let mut visits = 0u64;
+             for y in p.y0..p.y1 {
+@@ -1368,19 +1376,12 @@
+                     }
+                 }
+             }
+-            if !live() {
+-                return Err(Fault::Snapshot);
+-            }
+-            Ok([visits, 0])
+-        })();
+-        if result.is_err() {
+-            hi.fill(light07::UNKNOWN[0]);
+-            lo.fill(light07::UNKNOWN[1]);
+-            if let Some(m) = all_min {
+-                m.fill(f32::NEG_INFINITY);
+-            }
++            visits
++        };
++        if !live() {
++            return Err(Fault::Snapshot);
+         }
+-        result
++        Ok([visits, 0])
+     }
+ 
+     fn refine_row(
+@@ -1507,18 +1508,16 @@
+         let grid = BinGrid::new(view, strip_rows)?;
+         let bands = view.grid[1].div_ceil(strip_rows) as usize;
+         let count = tris.len() / 3;
+-        // Every array element occupies four bytes. Budget before allocating,
+-        // then account for any extra capacity returned by the allocator.
+-        let room = scratch_bytes / 4;
+-        if count > u32::MAX as usize || count.checked_add(bands + 1)? > room {
++        // Use the same fallible capacity accounting as DayProjection.
++        // Nothing escapes until the last scatter cursor is sealed.
++        if count > u32::MAX as usize {
+             return None;
+         }
+-        let mut words = Vec::new();
+-        let mut offsets = Vec::new();
+-        words.try_reserve_exact(count).ok()?;
+-        offsets.try_reserve_exact(bands + 1).ok()?;
++        let mut left = scratch_bytes;
++        let mut offsets = day_storage::<u32>(bands + 1, &mut left).ok()?;
++        let mut words = day_storage::<[u16; 2]>(count, &mut left).ok()?;
+         offsets.resize(bands + 1, 0u32);
+-        let limit = room.checked_sub(words.capacity())?.checked_sub(offsets.capacity())?;
++        let limit = left / std::mem::size_of::<u32>();
+         let mut refs = 0usize;
+         for (i, t) in tris.chunks_exact(3).enumerate() {
+             if i % 256 == 0 && !live() {
+@@ -1552,11 +1551,7 @@
+         if end as usize != refs {
+             return None;
+         }
+-        let mut ids = Vec::new();
+-        ids.try_reserve_exact(refs).ok()?;
+-        if ids.capacity() > limit {
+-            return None;
+-        }
++        let mut ids = day_storage::<u32>(refs, &mut left).ok()?;
+         ids.resize(refs, u32::MAX);
+         for (i, &word) in words.iter().enumerate().rev() {
+             if i % 256 == 0 && !live() {
+@@ -1569,7 +1564,9 @@
+                 *ids.get_mut(*cursor as usize)? = i as u32;
+             }
+         }
+-        if offsets[0] != 0 || !live() {
++        if offsets[0] != 0 || offsets[bands] as usize != refs
++            || offsets.windows(2).any(|pair| pair[0] > pair[1]) || !live()
++        {
+             return None;
+         }
+         Some(Self { ticket, grid, tris, words, offsets, ids })
+@@ -1918,7 +1915,9 @@
+     // This entry is usable even with a zero-capacity fine pool. Binding
+     // and capacity checks stay with S6, including the real buffer lengths.
+     let state = e.state();
+-    if (e.page == 0) != (e.code() == 0) || (state == State::Empty && e.page != 0) {
++    if e.page > PAGE_MASK || (e.page == 0) != (e.code() == 0)
++        || (state == State::Empty && e.page != 0)
++    {
+         return false;
+     }
+     // Respect town_sun's receiver boundary, never use it to trim casters.
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,13 @@
+-"""R11 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R12 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+-import os
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "b9493d0383fc30a0959ea1b87df7507ac09ca03192f35715e099e5c6714a1abd"
++PAYLOAD_SHA = "bafc330c9ed63e35d4e79036e2b685f729223ed6e9ac0dc37bb2947b8c2f11e2"
++MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
++PROFILES = {
++    "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
++    "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": "packages/dev221c/proof/src",
++}
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -17,59 +21,75 @@
+     script = Path(__file__).absolute()
+     if script.name != "patch.py" or script.parent.name != "S1":
+         raise ValueError("S1 requires its own script and payload")
+-    if source is not None and Path(source).absolute() / "S1" != script.parent:
++    if source / "S1" != script.parent:
+         raise ValueError("S1 must be loaded from the selected source tree")
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+-    src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R11 S1.') or not src.startswith(b"//! R02 07/S1 R11."):
+-        raise ValueError("S1 requires the R11 pair")
++    src = _local_file(source / "S1/upper.rs")
++    if not body.startswith(b'"""R12 S1.') or not src.startswith(b"//! R02 07/S1 R12."):
++        raise ValueError("S1 requires the R12 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R11 patch")
++        raise ValueError("S1 payload differs from this R12 patch")
+     return src, sha256(body).digest()
+ 
+ 
+-def _work_dir(work, d):
++def _work_dir(work, d, src):
+     if d is None:
+-        d = os.environ.get("SKYARC_S07_D") or next(
+-            (p for p in Path(__file__).absolute().parents
+-             if (p / "baseline/A1.sha256").is_file()), None)
++        d = next((p for p in Path(__file__).absolute().parents
++                  if (p / "baseline/218.sha256").is_file()), None)
+     if d is None:
+         raise ValueError("S1 requires the assembly D or a frozen tree below D")
+     base = Path(d).absolute()
+-    marker = base / "baseline/A1.sha256"
++    if (".." in base.parts or ".." in src.parts or base not in src.parents
++            or src.relative_to(base).parts[0].casefold() in {"work", "packages", "baseline"}
++            or base.resolve(strict=True) != base or src.resolve(strict=True) != src
++            or src / "S1" != Path(__file__).absolute().parent):
++        raise ValueError("S1 requires the common source root in this frozen D")
++    if sha256(_local_file(base / "baseline/218.sha256")).hexdigest() != MANIFEST_SHA:
++        raise ValueError("S1 requires the frozen R02 manifest")
+     top = base / "work"
+     work = top if work is None else Path(work).absolute()
+-    if ((work != top and top not in work.parents)
+-            or not work.is_dir() or work.resolve(strict=True) != work
+-            or not marker.is_file() or marker.resolve(strict=True) != marker):
++    if (".." in work.parts or (work != top and top not in work.parents)
++            or not work.is_dir() or work.resolve(strict=True) != work):
+         raise ValueError("S1 requires a real work root inside D/work")
+-    return top, work
++    return base, work
+ 
+ 
++def _anchors(base, root):
++    # M2 checks the complete host fingerprint before loading the owners.
++    # Bind both lighting inputs to the SAME tree as the final city AS.
++    trace = _local_file(root / "graphics/src/apple/trace.rs")
++    profile = PROFILES.get(sha256(trace).hexdigest())
++    if profile is None or trace.count(b"let rays = Rays::build_buffer(d, q, gate, points, total)?;") != 1:
++        raise ValueError("S1 expects the plain218 or dev221c final city AS")
++    for rel, digest in (
++        ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
++        ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
++    ):
++        data = _local_file(root / rel)
++        if sha256(data).hexdigest() != digest or data != _local_file(base / profile / rel):
++            raise ValueError(f"S1: drift in {profile}/{rel}")
++
++
+ def apply(root: Path, *, work=None, src=None, d=None, narrow=False):
+-    top, work = _work_dir(work, d)
++    src = Path(__file__).absolute().parent.parent if src is None else Path(src).absolute()
++    base, work = _work_dir(work, d, src)
+     root = Path(root).absolute()
+-    apple = root / "graphics/src/apple"
+-    if (work not in root.parents or root.resolve(strict=True) != root
+-            or apple.resolve(strict=True) != apple or not apple.is_dir()):
+-        raise ValueError("S1 requires a real 218 clone below D/work")
+-    parts = [part.casefold() for part in root.relative_to(top).parts]
+-    if parts[0] == "app" or "packages" in parts:
++    if ".." in root.parts or work not in root.parents:
++        raise ValueError("S1 requires a private clone strictly below work")
++    parts = [part.casefold() for part in root.relative_to(base / "work").parts]
++    if parts[0] == "app" or "packages" in parts or "baseline" in parts:
+         raise ValueError("S1 refuses public package destinations")
++    apple = root / "graphics/src/apple"
++    if root.resolve(strict=True) != root or apple.resolve(strict=True) != apple or not apple.is_dir():
++        raise ValueError("S1 refuses a redirected clone")
+     payload, before = _inputs(src)
+     switch = b"const DAY_NARROW: bool = false;"
+     if type(narrow) is not bool or payload.count(switch) != 1:
+         raise ValueError("S1 requires an explicit boolean and one narrow switch")
+     if narrow:
+         payload = payload.replace(switch, b"const DAY_NARROW: bool = true;")
+-    for rel, digest in (
+-        ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+-        ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-    ):
+-        anchor = root / rel
+-        if anchor.resolve(strict=True) != anchor or sha256(anchor.read_bytes()).hexdigest() != digest:
+-            raise ValueError(f"S1: drift in {rel}")
++    _anchors(base, root)
+     target = apple / "solar219"
+     dest = target / "upper.rs"
+     if target.is_symlink() or dest.is_symlink() or dest.exists():

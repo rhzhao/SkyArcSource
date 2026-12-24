@@ -1,0 +1,21 @@
+--- A1/hardware.metal
++++ Fine-on/hardware.metal
+@@ -3970,10 +3970,10 @@
+     float _e68 = noise(metal::float2((q_21.x * 0.021) + (joint_3 * 0.58), (q_21.y * 0.087) + warp), noise_tex, repeat_samp);
+     float fold_2 = metal::abs(_e68 - 0.49);
+     float _e76 = noise3_((p_51 * 0.098) + metal::float3(warp), noise_tex, repeat_samp);
+-    float _e82 = noise3_(p_51 * metal::float3(0.67, 0.88, 0.59), noise_tex, repeat_samp);
++    float _e82 = ((1.0 - metal::smoothstep(0.7, 6.0, foot)) != 0.0) ? noise3_(p_51 * metal::float3(0.67, 0.88, 0.59), noise_tex, repeat_samp) : 0.0;
+     float cut_1 = metal::smoothstep(0.014, 0.108, gully);
+     float stone_2 = ((0.72 + (0.34 * cut_1)) + (0.63 * (_e76 - 0.5))) + (0.5 * (fold_2 - 0.21));
+-    float _e110 = noise(metal::float2(0.096 * q_21.x, (0.37 * q_21.y) + (1.18 * _e76)), noise_tex, repeat_samp);
++    float _e110 = ((1.0 - metal::smoothstep(0.7, 6.0, foot)) != 0.0) ? noise(metal::float2(0.096 * q_21.x, (0.37 * q_21.y) + (1.18 * _e76)), noise_tex, repeat_samp) : 0.0;
+     float fine = 1.0 + ((1.0 - metal::smoothstep(0.7, 6.0, foot)) * ((0.59 * (_e110 - 0.5)) + (0.34 * (_e82 - 0.5))));
+     float _e139 = noise3_(p_51 * 0.0037, noise_tex, repeat_samp);
+     float bedrock = (((p_51.y + (0.26 * p_51.x)) - (0.11 * p_51.z)) + (75.0 * _e139)) + (13.0 * _e43);
+@@ -9978,3 +9978,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R4 Fine on

@@ -1,0 +1,1534 @@
+--- a/host_hooks.py
++++ b/host_hooks.py
+@@ -28,21 +28,60 @@
+     return nora_source,flight_source
+ 
+ 
++def barrier(lines, mode, run, now, expires=None, exited=False):
++    """Pure transition on complete log lines. Caller owns the clock and process."""
++    import math
++    import re
++    if not math.isfinite(now) or (expires is not None and
++            (not math.isfinite(expires) or not 0 < expires-now <= 5)):
++        raise TimeoutError("V219 terminal marker missing or late")
++    if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
++        raise ValueError("invalid fixed V219 request")
++    if any(s.startswith(("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
++                         "Metal render target allocation failed","V3 INVALID","V1 invalid",
++                         "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
++                         "Duo capture allocation failed")) for s in lines):
++        raise RuntimeError("V219 error precedes collection")
++    starts = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo start")]
++    done = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo done")]
++    close = [(i,s) for i,s in enumerate(lines) if s.startswith("V219 closed")]
++    if (len(starts)>1 or len(done)>1 or len(close)>1 or
++            starts and not re.fullmatch(fr"Duo start mode={mode} run={run} legs=[1-9][0-9]*", starts[0][1]) or
++            done and (not starts or starts[0][0]>=done[0][0] or done[0][1]!="Duo done rows=690 interrupted=false") or
++            close and (not done or done[0][0]>=close[0][0] or close[0][1]!="V219 closed valid=true") or
++            expires is not None and not done):
++        raise RuntimeError("V219 conflicting, missing or out-of-order receipt")
++    if close:
++        return True, expires
++    if exited:
++        raise RuntimeError("console exited before terminal receipt")
++    return False, now+5 if done and expires is None else expires
++
++
+ def after_flush(flight):
+-    """Optional text handoff to the collector. Do not copy on I2's earlier marker."""
+-    if 'V219 closed valid=' in flight:
+-        raise ValueError('duplicate close barrier')
+-    # Keep the owning collector's existing console read, deadline, early error
+-    # handling and interruption collection. Nothing is launched by this file.
++    """I2 may apply once, only to a separate text snapshot. Never launches anything."""
++    import inspect
++    if 'V219 closed' in flight or 'def barrier(' in flight:
++        raise ValueError("duplicate close barrier")
++    start='            deadline = time.monotonic() + 700'
++    stop="                if any(s.startswith(stop) for s in lines):"
+     marker=r"""                if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
+                     break"""
+-    change=r"""                needs_ledger = (opts.mode in ('nora-stages','nora-photos')
+-                                and getattr(opts,'arm','') in ('VS','VO'))
+-                done = any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines)
+-                if done and (not needs_ledger or 'V219 closed valid=true' in lines):
+-                    break
+-                if done and needs_ledger and 'V219 closed valid=false' in lines:
+-                    raise RuntimeError(f'V219 rejected the proof. See {log}')"""
+-    guard='                if any(s.startswith(stop) for s in lines):'
+-    return one(one(flight,marker,change),guard,
+-        '                if any(s.startswith(stop) and not (needs_ledger and done and s.startswith("Duo done ")) for s in lines):')
++    if not flight.index(start)<flight.index(marker)<flight.index(stop)<flight.index("device', 'copy', 'from",flight.index(start)):
++        raise ValueError("collector copy order drift")
++    before="""            expires = None
++            ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
++            def checked_barrier(lines,mode,run,now,expires,exited):
++"""
++    body=inspect.getsource(barrier).split('\n',1)[1]
++    before+=''.join('            '+line+'\n' for line in body.splitlines())
++    flight=one(flight,start,before+start)
++    read="                lines = log.read_text(errors='replace').splitlines()"
++    flight=one(flight,read,"""                text = log.read_text(errors='replace')
++                lines = (text.rpartition('\\n')[0] if ledger else text).splitlines()""")
++    flight=one(flight,marker,"""                if ledger:
++                    ready,expires=checked_barrier(lines,opts.mode,run,time.monotonic(),expires,proc.poll() is not None)
++                    if ready:
++                        break
++                elif """+marker.split('if ',1)[1])
++    return one(flight,stop,"                if not ledger and any(s.startswith(stop) for s in lines):")
+--- a/merge_probe.py
++++ b/merge_probe.py
+@@ -21,10 +21,11 @@
+     added,changed=baseline.prepare(read)
+     s=added['v3.rs']
+     for key,value in [
++        ('/* VB complete */','|| !self.port_hit'),
+         ('// VB module','#[path = "v3_merge.rs"] mod merge;'),
+         ('// VB pending','merged: merge::Plan, merge_buffers: Vec<Buffer>,'),
+-        ('// VB device','merge_log: BufWriter<File>,'),
+-        ('/* VB init */','merge_log,'),
++        ('// VB device','merge_log: BufWriter<File>, port_hit:bool,'),
++        ('/* VB init */','merge_log,port_hit:false,'),
+         ('            Ok(Self {','''            let mut merge_log=BufWriter::new(File::create_new(dir.join("v3.merge.csv")).map_err(io)?);
+             writeln!(merge_log,"serial,group,head,tail,ordinal,lo,hi,page,tile,generation,first,end,samples").map_err(io)?;
+             Ok(Self {'''),
+@@ -38,7 +39,7 @@
+             return Err("missing merge group".into());
+         }
+         let mut original=Vec::new();
+-        if serial==250 {
++        if audit::port(serial) {
+             for (g,b) in p.batches.iter().enumerate(){
+                 let n=(p.slots.len()-g*GROUP).min(GROUP);
+                 original.extend_from_slice(audit::controls(&readback(b,n+3)?,n)?);
+@@ -52,7 +53,8 @@
+             positive|=p.merged.positives(g*GROUP,audit::controls(&words,n)?,&original)?;
+             p.merged.record(serial,g,&p.pages,&words,&mut self.merge_log)?;
+         }
+-        if serial==250 && !positive {return Err("missing VM visible port geometry".into())}
++        self.port_hit |= audit::port(serial) && positive;
++        if serial==276 && !self.port_hit {return Err("missing VM visible port geometry".into())}
+         self.merge_log.flush().map_err(io)?;'''),
+         ('let _ = self.rows.flush();','let _ = self.merge_log.flush();\n        let _ = self.rows.flush();'),
+         ('let mode = "VO";','let mode = "VM";'),
+@@ -63,18 +65,4 @@
+ 
+ 
+ def apply(root:Path):
+-    baseline=core()
+-    apple=baseline._target(root)
+-    if (baseline.WORK/'app') in apple.parents:
+-        raise ValueError('isolated merge experiment only')
+-    def read(name):
+-        f=apple/name
+-        if f.is_symlink() or f.stat().st_nlink!=1:
+-            raise ValueError('linked source '+name)
+-        return f.read_text()
+-    added,changed=prepare(read)
+-    for name in added:
+-        if (apple/name).exists() or (apple/name).is_symlink():
+-            raise ValueError('existing file '+name)
+-    baseline._publish(apple,added,changed)
+-    return list(added)+list(changed)
++    return core()._fixture(root,'VM',prepare)
+--- a/mirror/audit.rs
++++ b/mirror/audit.rs
+@@ -1,6 +1,6 @@
+ //! Independent J05-R3-01 mirror witness. All ranges are element offsets.
+ //! Original parents come from the mirror selector BEFORE planning. A and the
+-//! proposal supply their actual submitted runs independently, in call order.
++//! Observe supply actual complete submissions in call order. Neither skips.
+ use std::ops::Range;
+ pub type Check<T> = Result<T, &'static str>;
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -35,9 +35,7 @@
+ pub struct Proof {
+     pub(super) stamp: Snapshot,
+     pub(super) parents: Vec<Parent>,
+-    pub(super) skipped: Vec<bool>,
+-    pub(super) original: Vec<Run>,
+-    pub(super) kept: Vec<Run>,
++    pub(super) proposals: Vec<bool>,
+ }
+ impl Proof {
+     pub fn new(
+@@ -71,14 +69,13 @@
+                 let x = r.map(f32::from_bits);
+                 !x.iter().all(|f| f.is_finite() && f.abs() <= 1.) || x[0] >= x[2] || x[1] >= x[3]
+             })
+-            || parents.len() > 8189
++            || parents.len() > 8188
+             || proposed.is_empty()
+         {
+             return Err("missing current mirror selection, mask or proposal");
+         }
+         let mut original: Vec<Run> = Vec::new();
+-        let mut kept = Vec::new();
+-        let mut skipped = Vec::new();
++        let mut proposals = Vec::new();
+         let mut left = proposed.iter().peekable();
+         for (i, p) in parents.iter().enumerate() {
+             let r = &p.draw;
+@@ -109,54 +106,45 @@
+             }
+             if let Some(last) = original.last_mut() {
+                 if last.page == r.page && last.dry == r.dry && last.ix.end == r.ix.start {
+-                    if skipped.last() != Some(&omit) {
++                    if proposals.last() != Some(&omit) {
+                         return Err("partial original run");
+                     }
+                     last.ix.end = r.ix.end;
+-                    skipped.push(omit);
+-                    if !omit {
+-                        *kept.last_mut().ok_or("lost kept run")? = last.clone();
+-                    }
++                    proposals.push(omit);
+                     continue;
+                 }
+             }
+             original.push(r.clone());
+-            skipped.push(omit);
+-            if !omit {
+-                kept.push(r.clone())
+-            }
+-        }
+-        if original != a || kept != submitted || left.next().is_some() {
+-            return Err("mirror submission differs from whole-run proposal");
++            proposals.push(omit);
++        }
++        if original != a || a != submitted || left.next().is_some() {
++            return Err("Observe changed original mirror submission");
+         }
+         Ok(Self {
+             stamp,
+             parents,
+-            skipped,
+-            original,
+-            kept,
++            proposals,
+         })
+     }
+-    pub fn verify(self, now: &Snapshot, words: &[u64], a: &[u8], candidate: &[u8]) -> Check<usize> {
+-        let n = self.parents.len();
+-        if now != &self.stamp || words.len() != n + 2 || words[0] != 1 || words[n + 1] != 2 {
+-            return Err("stale mirror or incomplete batch");
++    pub fn verify(self, now: &Snapshot, words: &[u64], a: &[u8], observed: &[u8]) -> Check<usize> {
++        // Only proposed parents are counted. Kept parents (including odd u16
++        // starts) remain accounted for in the A/Observe submission lists.
++        let n = self.proposals.iter().filter(|&&skip| skip).count();
++        if now != &self.stamp
++            || words.len() != n + 4
++            || words[0] != 1
++            || words[n + 1..] != [1, 1, 2]
++        {
++            return Err("stale mirror, missing indexed dry/wet controls or incomplete batch");
+         }
+         let pixels = now.size[0] as usize * now.size[1] as usize;
+-        if a.len() != pixels * 4 || candidate.len() != a.len() || a != candidate {
++        if a.len() != pixels * 4 || observed.len() != a.len() || a != observed {
+             return Err("different offscreen BGRA, including alpha");
+         }
+-        let mut positives = 0;
+-        for ((p, &omit), &hits) in self.parents.iter().zip(&self.skipped).zip(&words[1..n + 1]) {
+-            if hits > pixels as u64 * (p.draw.ix.len() / 3) as u64 || (omit && hits != 0) {
+-                return Err("mirror winner or invalid sample count");
+-            }
+-            positives += usize::from(!omit && hits != 0);
+-        }
+-        if positives == 0 {
+-            return Err("no retained indexed mirror positive");
+-        }
+-        Ok(self.skipped.into_iter().filter(|x| *x).count())
++        if words[1..=n].iter().any(|&hits| hits != 0) {
++            return Err("mirror winner");
++        }
++        Ok(n)
+     }
+ }
+ #[cfg(test)]
+@@ -220,11 +208,30 @@
+         let make = |proposal: &[Parent], kept: &[Run]| {
+             Proof::new(s.clone(), p.clone(), &r, proposal, kept)
+         };
+-        assert!(make(&p[..1], &r[1..]).is_err());
+-        assert!(make(&p[..2], &r).is_err());
+-        assert!(make(&[p[1].clone(), p[0].clone()], &r[1..]).is_err());
+-        let pass = make(&p[..2], &r[1..]).unwrap();
+-        assert_eq!(pass.verify(&s, &[1, 0, 0, 1, 2], &[0; 8], &[0; 8]), Ok(2));
++        assert!(make(&p[..1], &r).is_err());
++        assert!(make(&p[..2], &r[1..]).is_err());
++        assert!(make(&[p[1].clone(), p[0].clone()], &r).is_err());
++        let pass = make(&p[..2], &r).unwrap();
++        assert_eq!(
++            pass.verify(&s, &[1, 0, 0, 1, 1, 2], &[0; 8], &[0; 8]),
++            Ok(2)
++        );
++    }
++    #[test]
++    fn retained_short_never_needs_a_widened_buffer() {
++        for start in [44313, 48639] {
++            let (s, mut p, mut r) = example();
++            r[1].page = 3;
++            r[1].upload = 9;
++            r[1].ix = start..start + 3;
++            p[2].draw = r[1].clone();
++            let proof = Proof::new(s.clone(), p.clone(), &r, &p[..2], &r).unwrap();
++            assert_eq!(
++                proof.verify(&s, &[1, 0, 0, 1, 1, 2], &[0; 8], &[0; 8]),
++                Ok(2)
++            );
++            assert!(Proof::new(s, p.clone(), &r, &p[2..], &r).is_err());
++        }
+     }
+     #[test]
+     fn clear_atmosphere() {
+@@ -232,7 +239,7 @@
+         for cutoff in [f32::NAN, f32::NEG_INFINITY, 0., -1., f32::INFINITY, 500.] {
+             s.cutoff = cutoff.to_bits();
+             assert_eq!(
+-                Proof::new(s.clone(), p.clone(), &r, &p[..2], &r[1..]).is_ok(),
++                Proof::new(s.clone(), p.clone(), &r, &p[..2], &r).is_ok(),
+                 cutoff > 0.
+             );
+         }
+@@ -240,8 +247,12 @@
+     #[test]
+     fn stale_and_hole() {
+         let (s, p, r) = example();
+-        let make = || Proof::new(s.clone(), p.clone(), &r, &p[..2], &r[1..]).unwrap();
++        let make = || Proof::new(s.clone(), p.clone(), &r, &p[..2], &r).unwrap();
+         for m in [
++            vec![1, 0, 0, 0, 1, 2],
++            vec![1, 0, 0, 1, 0, 2],
++            vec![1, 1, 0, 1, 1, 2],
++            vec![1, 0, 0, 1, 1, 1],
+             vec![1, 0, 0, 0, 2],
+             vec![1, 0, 1, 1, 2],
+             vec![1, 0, 0, 1],
+@@ -252,15 +263,15 @@
+         let mut other = s.clone();
+         other.rects.clear();
+         assert!(make()
+-            .verify(&other, &[1, 0, 0, 1, 2], &[0; 8], &[0; 8])
++            .verify(&other, &[1, 0, 0, 1, 1, 2], &[0; 8], &[0; 8])
+             .is_err());
+         let mut bytes = [0; 8];
+         bytes[7] = 1;
+         assert!(make()
+-            .verify(&s, &[1, 0, 0, 1, 2], &[0; 8], &bytes)
++            .verify(&s, &[1, 0, 0, 1, 1, 2], &[0; 8], &bytes)
+             .is_err());
+         assert!(make()
+-            .verify(&s, &[1, 0, 0, 1, 2], &[0; 4], &[0; 4])
++            .verify(&s, &[1, 0, 0, 1, 1, 2], &[0; 4], &[0; 4])
+             .is_err());
+     }
+ }
+--- /dev/null
++++ b/mirror/indices.rs
+@@ -0,0 +1,10 @@
++// Standalone fixture only. Include inside geometry, independent of VO.
++impl Geometry {
++    pub(super) fn mirror_original(&self) -> (u32, &metal::BufferRef) {
++        let width = match self.index_type {
++            metal::MTLIndexType::UInt16 => 2,
++            metal::MTLIndexType::UInt32 => 4,
++        };
++        (width, &self.i)
++    }
++}
+--- a/mirror/mod.rs
++++ b/mirror/mod.rs
+@@ -10,53 +10,98 @@
+     pipeline::{Programs, COLOR, DEPTH},
+     render::{buffer, texture},
+ };
+-use audit::{Check, Proof, Snapshot};
++use audit::{Check, Snapshot};
+ use metal::*;
++use v1::Record;
++// Owned by the mirror upload, independently of main-view diagnostic arms.
++// Upload.vertices/indices are the two immutable shared data addresses.
++pub(super) struct Source<'a> {
++    pub geometry: &'a Geometry,
++    pub upload: super::mirror_parent::Upload,
++}
+ pub(super) struct Pending {
+-    proof: Proof,
++    record: Record,
+     owner: CommandBuffer,
+     images: [Texture; 2],
+     words: Buffer,
++}
++fn sources(record: &Record, pages: &[Source<'_>]) -> Check<()> {
++    for parent in &record.proof.parents {
++        let r = &parent.draw;
++        let src = pages.get(r.page - 1).ok_or("missing page")?;
++        let page = src.geometry;
++        let u = src.upload;
++        let (width, indices) = page.mirror_original();
++        if record.uploads.get(&r.page) != Some(&u)
++            || width != u.width
++            || !page.facade
++            || u.page != r.page
++            || u.generation != r.upload
++            || u.vertices == 0
++            || u.indices == 0
++            || u.width != if r.page == 3 { 2 } else { 4 }
++            || u.vertices != page.v.contents() as usize
++            || u.indices != indices.contents() as usize
++            || u.vertex_bytes != page.v.length()
++            || u.vertex_bytes < 24
++            || u.vertex_bytes % 24 != 0
++            || u.index_bytes != indices.length()
++            || u.index_bytes != u64::from(page.len) * u64::from(u.width)
++            || r.ix.end > page.len
++            || page.scenery.get(parent.tile).is_none_or(|t| t.far != r.ix)
++            || page.above_water.scenery.get(parent.tile) != Some(&r.dry)
++        {
++            return Err("wrong mirror source or material mode");
++        }
++    }
++    Ok(())
+ }
+ pub(super) fn encode(
+     d: &DeviceRef,
+     cmd: &CommandBufferRef,
+     pipes: &Programs,
+     rev: &Uniforms,
+-    city: &[Geometry],
+-    proof: Proof,
++    pages: &[Source<'_>],
++    record: Record,
+     a: &TextureRef,
+-    candidate: &TextureRef,
++    observed: &TextureRef,
+     bind: impl FnOnce(&RenderCommandEncoderRef, &Uniforms),
+ ) -> Check<Pending> {
++    sources(&record, pages)?;
++    let proof = &record.proof;
+     let s = &proof.stamp;
+     let [w, h] = s.size.map(u64::from);
+     if rev.vp.map(f32::to_bits) != s.reflected_vp
+         || rev.origin.map(f32::to_bits) != s.origin
+-        || std::ptr::eq(a, candidate)
+-        || [a, candidate].iter().any(|t| {
++        || std::ptr::eq(a, observed)
++        || [a, observed].iter().any(|t| {
+             t.width() != w || t.height() != h || t.pixel_format() != COLOR || t.sample_count() != 1
+         })
+     {
+         return Err("different view, aliased or incomplete planar pair");
+     }
+-    for parent in &proof.parents {
+-        let r = &parent.draw;
+-        let page = city.get(r.page).ok_or("missing page")?;
+-        if !page.facade
+-            || page.generation219() != r.upload
+-            || page.cuts219().is_none()
+-            || page.scenery.get(parent.tile).is_none_or(|t| t.far != r.ix)
+-            || page.above_water.scenery.get(parent.tile) != Some(&r.dry)
+-        {
+-            return Err("wrong mirror source or material mode");
+-        }
+-    }
+     let shared = || texture(d, s.size, COLOR, true).ok_or("offscreen capture allocation");
+     let images = [shared()?, shared()?];
+     let z = texture(d, s.size, DEPTH, false).ok_or("depth allocation")?;
+     let color = texture(d, s.size, COLOR, false).ok_or("scratch color allocation")?;
+-    let words = buffer(d, &vec![0u8; 8 * (proof.parents.len() + 2)]).ok_or("count allocation")?;
++    let n = proof.proposals.iter().filter(|&&s| s).count();
++    let vertex = |x: f32, y: f32| {
++        [
++            x.to_bits(),
++            (y + 4.).to_bits(),
++            0.5f32.to_bits(),
++            u32::from_ne_bytes([0, 127, 0, 33]),
++            0,
++            0,
++        ]
++    };
++    let tri = [vertex(-1., -1.), vertex(3., -1.), vertex(-1., 3.)];
++    let v = buffer(d, bytemuck::cast_slice(&tri)).ok_or("control vertices")?;
++    let ix = buffer(d, bytemuck::cast_slice(&[0u32, 1, 2])).ok_or("control indices")?;
++    let mut u = *rev;
++    u.origin = [0., 4., 0., 0.];
++    u.vp = glam::Mat4::IDENTITY.to_cols_array();
++    let words = buffer(d, &vec![0u8; 8 * (n + 4)]).ok_or("count allocation")?;
+     let depth = |write: bool| {
+         let state = DepthStencilDescriptor::new();
+         state.set_depth_compare_function(MTLCompareFunction::GreaterEqual);
+@@ -109,45 +154,85 @@
+         width: w,
+         height: h,
+     });
+-    for (i, p) in proof.parents.iter().enumerate() {
+-        let r = &p.draw;
++    for (i, (parent, _)) in proof
++        .parents
++        .iter()
++        .zip(&proof.proposals)
++        .filter(|(_, skip)| **skip)
++        .enumerate()
++    {
++        let r = &parent.draw;
++        let src = &pages[r.page - 1];
+         e.set_render_pipeline_state(if r.dry {
+             &pipes.facade
+         } else {
+             &pipes.facade_mirror
+         });
+         e.set_visibility_result_mode(MTLVisibilityResultMode::Counting, 8 * (i as u64 + 1));
+-        if let Err(why) = city[r.page].witness_draw219(e, r.ix.clone()) {
+-            e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
+-            e.end_encoding();
+-            return Err(why);
+-        }
+-    }
+-    control(proof.parents.len() + 1, 2);
++        e.set_vertex_buffer(0, Some(&src.geometry.v), 0);
++        e.draw_indexed_primitives(
++            MTLPrimitiveType::Triangle,
++            r.ix.len() as u64,
++            MTLIndexType::UInt32,
++            src.geometry.mirror_original().1,
++            4 * u64::from(r.ix.start),
++        );
++    }
++    // Draw positive controls after the proposals. Private globals only.
++    e.set_scissor_rect(MTLScissorRect {
++        x: 0,
++        y: 0,
++        width: 1,
++        height: 1,
++    });
++    e.set_viewport(MTLViewport {
++        originX: 0.,
++        originY: 0.,
++        width: w as f64,
++        height: h as f64,
++        znear: 1.,
++        zfar: 1.,
++    });
++    let bytes = bytemuck::bytes_of(&u);
++    e.set_vertex_bytes(1, bytes.len() as u64, bytes.as_ptr().cast());
++    e.set_fragment_bytes(1, bytes.len() as u64, bytes.as_ptr().cast());
++    e.set_vertex_buffer(0, Some(&v), 0);
++    for (i, pipe) in [&pipes.facade, &pipes.facade_mirror].iter().enumerate() {
++        e.set_render_pipeline_state(pipe);
++        e.set_visibility_result_mode(MTLVisibilityResultMode::Counting, 8 * (n + i + 1) as u64);
++        e.draw_indexed_primitives(MTLPrimitiveType::Triangle, 3, MTLIndexType::UInt32, &ix, 0);
++    }
++    control(n + 3, 2);
+     e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
+     e.end_encoding();
+     let blit = cmd.new_blit_command_encoder();
+-    for (from, to) in [a, candidate].into_iter().zip(&images) {
++    for (from, to) in [a, observed].into_iter().zip(&images) {
+         let zero = MTLOrigin { x: 0, y: 0, z: 0 };
+         blit.copy_from_texture(from, 0, 0, zero, MTLSize::new(w, h, 1), to, 0, 0, zero);
+     }
+     blit.end_encoding();
+     Ok(Pending {
+-        proof,
++        record,
+         owner: cmd.to_owned(),
+         images,
+         words,
+     })
+ }
+ impl Pending {
+-    pub(super) fn finish(self, cmd: &CommandBufferRef, now: &Snapshot) -> Check<usize> {
++    pub(super) fn finish(
++        self,
++        cmd: &CommandBufferRef,
++        now: &Snapshot,
++        pages: &[Source<'_>],
++    ) -> Check<usize> {
++        sources(&self.record, pages)?;
+         if !std::ptr::eq(&*self.owner, cmd)
+             || cmd.status() != MTLCommandBufferStatus::Completed
+-            || &self.proof.stamp != now
++            || &self.record.proof.stamp != now
+         {
+             return Err("different or incomplete mirror command");
+         }
+-        let n = self.proof.parents.len() + 2;
++        let n = self.record.proof.proposals.iter().filter(|&&s| s).count() + 4;
+         if self.words.length() != 8 * n as u64 || self.words.contents().is_null() {
+             return Err("lost mirror counts");
+         }
+@@ -166,6 +251,8 @@
+             );
+             bytes
+         });
+-        self.proof.verify(now, &words, &pixels[0], &pixels[1])
+-    }
+-}
++        self.record
++            .proof
++            .verify(now, &words, &pixels[0], &pixels[1])
++    }
++}
+--- a/mirror/v1.rs
++++ b/mirror/v1.rs
+@@ -1,8 +1,13 @@
+ //! Optional sibling module of the independent V1 mirror_parent.rs only.
+-//! The two lists must come from actual A and proposed mirror submissions.
++//! The two lists must come from actual A and Observe submissions.
+ use super::super::mirror_parent::{Covered, Draw, Upload, View};
+ use super::audit::{Check, Parent, Proof, Run, Snapshot};
+ use crate::world::Tile;
++use std::collections::BTreeMap;
++pub struct Record {
++    pub(super) proof: Proof,
++    pub(super) uploads: BTreeMap<usize, Upload>,
++}
+ 
+ pub fn snapshot(c: Covered<'_>) -> Check<(Snapshot, View)> {
+     let e = c.epoch;
+@@ -30,11 +35,24 @@
+     parents: Vec<Parent>,
+     proposed: Vec<Parent>,
+     calls: Vec<Run>,
++    uploads: BTreeMap<usize, Upload>,
++    rejected: bool,
+ }
+ impl Ledger {
+     // Feed the Observe visitor (full original emission) in page order.
+     pub fn observe(&mut self, u: Upload, tiles: &[Tile], dry: &[bool], d: Draw) -> Check<()> {
+-        if !d.submit
++        if self.rejected {
++            return Err("mirror ledger already failed");
++        }
++        self.rejected = true;
++        if !(1..=22).contains(&u.page)
++            || u.vertices == 0
++            || u.indices == 0
++            || u.generation == 0
++            || self.uploads.insert(u.page, u).is_some_and(|old| old != u)
++            || (u.page == 3 && d.proposal)
++            || (!d.proposal && d.covered != 0)
++            || !d.submit
+             || d.parents.is_empty()
+             || d.parents.end > tiles.len()
+             || tiles.len() != dry.len()
+@@ -69,18 +87,22 @@
+             return Err("truncated mirror run");
+         }
+         self.calls.push(draw);
++        self.rejected = false;
+         Ok(())
+     }
+     pub fn join(
+         self,
+         a: &[Run],
+-        candidate: &[Run],
++        observed: &[Run],
+         stamp: Snapshot,
+         other: &Snapshot,
+-    ) -> Check<Proof> {
+-        if self.calls != a || &stamp != other {
++    ) -> Check<Record> {
++        if self.rejected || self.calls != a || &stamp != other {
+             return Err("different reference calls or view");
+         }
+-        Proof::new(stamp, self.parents, a, &self.proposed, candidate)
++        Ok(Record {
++            proof: Proof::new(stamp, self.parents, a, &self.proposed, observed)?,
++            uploads: self.uploads,
++        })
+     }
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,6 @@
+-"""V3: explicit, untimed, VO-only. Import and apply after G1, on a D/work clone."""
++"""V3: explicit, untimed, VO-only. Offline source transform. Writes only under this job’s tmp."""
+ import hashlib
+-import os
+ import re
+-import tempfile
+ from pathlib import Path
+ 
+ HERE = Path(__file__).resolve().parent
+@@ -67,10 +65,10 @@
+             }
+         }
+ """
+-CANCEL = """                if scene.v3_active {
+-                    scene.v3_close("drawable canceled before submission");
+-                    if let Some(t) = trial.as_mut() { t.interrupt(); }
+-                }
++CANCEL = """            if super::v3::launched() {
++                self.abort_v3("drawable canceled before submission");
++                if let Some(t) = trial.as_mut() { t.interrupt(); }
++            }
+ """
+ FINISH = """            // V3-219: include the very last submitted frame. No extra waits.
+             if super::v3::launched() {
+@@ -243,8 +241,8 @@
+     for old,why in [('            let Some(s) = self.session.as_mut() else {\n                self.trial = None;', 'lost session'),
+                     ('                if t.finished(now) {\n                    self.trial = None;', 'trial ended before seal')]:
+         mod=one(mod,old,old.replace('self.trial = None;',f'self.gpu.abort_v3("{why}"); self.trial = None;'))
+-    mod=one(mod,'self.gpu.abort_v3("trial ended before seal"); self.trial = None;', 
+-            'let v1_ok = geometry::v219::finish();\n                    self.gpu.finalize_v3(v1_ok);\n                    self.trial = None;')
++    mod=one(mod,'self.gpu.abort_v3("trial ended before seal"); self.trial = None;',
++            'let v1_ok = matches!(lab218::arm(),lab218::Arm::VO|lab218::Arm::VS) && geometry::v219::finish();\n                    self.gpu.finalize_v3(v1_ok);\n                    self.trial = None;')
+     field = '    pub(super) experiment218: super::lab218::Stats,'
+     init = '            experiment218: Default::default(),'
+     scene = one(scene, field, field+'\n    pub(super) v3_probe: Option<Box<super::v3::Probe>>,\n    pub(super) v3_active: bool,')
+@@ -254,30 +252,31 @@
+                             |tile| visible(&clip, tile), stamp, queries)
+                     },''' if vb else '')
+     scene = one(scene, MAIN, before+MAIN) + CLOSE.replace('/* VB release */','p.hiz_depth219=None;' if vb else '')
+-    cancel = '                scene.cancel_uploads(cmd);\n'
++    cancel = '                scene.cancel_uploads(cmd);\n                scene.invalidate_shadows();\n            }\n'
+     finish = '            t.diagnostic_finished(cmd);\n'
+     entry = '            scene.encode(\n'
+     foreground='    pub fn foreground(&mut self, active: bool) {'
+     render=one(render,foreground,ABORT+foreground)
++    fail='                eprintln!("Metal render target allocation failed {input:?}");'
++    if render.count('// V1 target failure in fixed diagnostics.')!=1:
++        raise ValueError('V1 missing interrupt for target failure')
++    render=one(render,fail,fail+"""
++                if super::v3::launched() {
++                    self.abort_v3("render target allocation failed");
++                }""")
+     render = one(render,entry,ENTRY+entry)
++    rollback = render.index("t.nora_stats = previous;")
++    if not render.index("let Some(drawable) = self.layer.next_drawable()") < rollback < render.index(cancel):
++        raise ValueError("unsubmitted receipt rollback drift")
+     render = one(render,cancel,cancel+CANCEL)
+     render = one(render,finish,finish+FINISH)
+     return {'mod.rs': mod, 'scene.rs': scene, 'render.rs': render}
+ 
+ 
+-def _target(root):
+-    original = Path(root).absolute()
+-    root = original.resolve(strict=True)
+-    if original!=root or WORK not in root.parents or WORK.resolve(strict=True)!=WORK:
+-        raise ValueError("only D/work clones")
+-    apple = root / 'graphics/src/apple'
+-    if apple.resolve(strict=True) != apple:
+-        raise ValueError("linked target")
+-    return apple
+-
+-
+ def prepare(read,vb=False):
+-    """Run the same preflight and pure edits in static assembly and installation."""
++    """Static assembly only. Refuse stale or mixed C04 and V1 sources."""
++    if hashlib.sha256(read("c04b219.rs").encode()).hexdigest()!="4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07":
++        raise ValueError("R5 C04 identity mismatch")
+     frozen()
+     geometry, scene = read('geometry.rs'),read('scene.rs')
+     if 'fn visit219' not in geometry or '// V219 city begin' not in scene or '// V219 city end' not in scene:
+@@ -286,7 +285,9 @@
+         if ('fn '+attr+'(') not in geometry:
+             raise ValueError('V3 requires the P0 V1 API: '+attr)
+     v1=read('v219.rs')
+-    if 'Mode::Split => draw(ix)' in v1 or 'fn observe(_record: Record) {}' not in v1 or 'v1.frames.csv' not in v1:
++    if 'EDGE_ENABLED: bool = false' not in v1 or 'fn verify_final219(' not in v1:
++        raise ValueError("V remains sealed, R5 V1 final verifier required")
++    if 'Mode::Split => draw(ix)'  in v1 or 'fn observe(_record: Record) {}' not in v1 or 'v1.frames.csv' not in v1:
+         raise ValueError('V3 rejects physical split control')
+     if any(key not in v1 for key in ('merged_hash','parent_hash','a_hash','unaligned_parent')) or 'self.experiment218.batches == 0' in scene:
+         raise ValueError('V3 requires V1 verified empty selection support')
+@@ -308,7 +309,9 @@
+     changed['pipeline.rs']=pipeline(read('pipeline.rs'))
+     changed['geometry.rs']=draw_tap(geometry)
+     changed['v219.rs'], changed['scene.rs'] = tap(read('v219.rs'), changed['scene.rs'])
+-    additions = {name:(HERE/name).read_text() for name in ('v3.rs','v3_core.rs','v3_close.rs')}
++    additions = {name:(HERE/name).read_text() for name in ('v3.rs','v3_core.rs','v3_close.rs','tail_io.rs')}
++    additions["v3.rs"]=one(additions["v3.rs"],"/* V1 final */",
++            'super::geometry::v219::verify_final219(&self.dir,"nora-stages","VO")?;')
+     if vb:
+         if 'EDGE_ENABLED: bool = true' in v1:
+             raise ValueError('V-B cannot be installed on the edge candidate')
+@@ -316,59 +319,6 @@
+             raise ValueError('install V2 adapter first')
+         changed['geometry.rs'], additions = vb_sources(changed['geometry.rs'], additions)
+     return additions,changed
+-
+-
+-def _install(root, vb):
+-    apple = _target(root)
+-    if vb and (WORK/'app') in apple.parents:
+-        raise ValueError("V-B requires an independent diagnostic clone")
+-    def read(name):
+-        path = apple / name
+-        if path.is_symlink() or path.stat().st_nlink != 1:
+-            raise ValueError(f"linked source {path}")
+-        return path.read_text()
+-    additions,changed=prepare(read,vb)
+-    for name in additions:
+-        if (apple/name).exists() or (apple/name).is_symlink():
+-            raise ValueError(f"existing V3 source {name}")
+-    _publish(apple,additions,changed)
+-    return list(additions)+list(changed)
+-
+-
+-def _publish(apple,additions,changed):
+-    if _target(apple.parents[2])!=apple:
+-        raise ValueError("V3 target changed")
+-    with tempfile.TemporaryDirectory(prefix=".v3-",dir=apple) as tmp:
+-        tmp=Path(tmp)
+-        for name,text in {**additions,**changed}.items():
+-            (tmp/name).write_text(text)
+-        done=[]
+-        try:
+-            for name in additions:
+-                os.link(tmp/name,apple/name)
+-                done.append(name)
+-            for name in changed:
+-                dst=apple/name
+-                if dst.is_symlink() or dst.stat().st_nlink!=1:
+-                    raise ValueError('changed source link '+name)
+-                os.link(dst,tmp/(name+'.before'))
+-                os.replace(tmp/name,dst)
+-                done.append(name)
+-        except BaseException:
+-            for name in reversed(done):
+-                if name in additions:
+-                    (apple/name).unlink()
+-                else:
+-                    os.replace(tmp/(name+'.before'),apple/name)
+-            raise
+-
+-
+-def apply(root: Path):
+-    return _install(root,False)
+-
+-
+-def apply_hooks(root: Path):
+-    return apply(root)
+ 
+ 
+ OBSERVE = """fn observe(record: Record) {
+@@ -406,7 +356,7 @@
+ 
+ 
+ EMIT = """    pub(super) fn v3_emit(e:&RenderCommandEncoderRef,v:&metal::BufferRef,ty:MTLIndexType,
+-        buf:&metal::BufferRef,ix:Range<u32>,indirect:Option<(&metal::BufferRef,u64)>)->Result<(),&'static str> {
++        buf:&metal::BufferRef,ix:Range<u32>,indirect:Option<(&metal::BufferRef,usize,u64)>)->Result<(),&'static str> {
+         let width=match ty {MTLIndexType::UInt32=>4u64,MTLIndexType::UInt16=>2u64};
+         let offset=u64::from(ix.start)*width;
+         if ix.is_empty() || ix.start%3!=0 || ix.end%3!=0 || offset%4!=0
+@@ -414,7 +364,7 @@
+             return Err("invalid indexed witness");
+         }
+         e.set_vertex_buffer(0,Some(v),0);
+-        if let Some((args,at))=indirect {
++        if let Some((args,slot,at))=indirect {
+             // VB indirect
+         }else{
+             e.draw_indexed_primitives(MTLPrimitiveType::Triangle,ix.len() as u64,ty,buf,offset);
+@@ -423,11 +373,19 @@
+     }
+ 
+ """
+-INDIRECT = """if at%20!=0 || at.checked_add(20).is_none_or(|end|end>args.length()) {
+-                return Err("invalid argument offset")
++INDIRECT = """if args.contents().is_null() || args.length()%20!=0
++                || (slot as u64).checked_mul(20)!=Some(at)
++                || at.checked_add(20).is_none_or(|end|end>args.length()) {
++                return Err("invalid static argument binding")
++            }
++            // SAFETY: private immutable CPU-written full/control buffer only.
++            // The GPU-written proposal buffer never enters this interface.
++            let words=unsafe{args.contents().cast::<[u32;5]>().add(slot).read_unaligned()};
++            if words != [ix.end-ix.start,1,ix.start,0,0] {
++                return Err("static argument differs from expected index range")
+             }
+             e.draw_indexed_primitives_indirect(MTLPrimitiveType::Triangle,ty,buf,0,args,at);"""
+-DIRECT = 'let _=(args,at);return Err("indirect disabled");'
++DIRECT = 'let _=(args,slot,at);return Err("indirect disabled");'
+ V1_DRAW = """        enc.set_vertex_buffer(0, Some(&self.v), 0);
+         enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
+         Ok(())"""
+@@ -455,11 +413,12 @@
+     geometry = one(geometry,DIRECT,INDIRECT)
+     start=geometry.index('    pub(super) fn witness_draw219(')
+     end=geometry.index('\n    }',start)+6
+-    checked=geometry[start:end].replace('witness_draw219(', 'v3_indirect(').replace('ix: Range<u32>)','ix: Range<u32>, args:&metal::BufferRef,at:u64)')
+-    geometry=one(geometry,anchor,one(checked,'buf,ix,None)','buf,ix,Some((args,at)))')+'\n'+anchor)
++    checked=geometry[start:end].replace('witness_draw219(', 'v3_indirect(').replace('ix: Range<u32>)','ix: Range<u32>, args:&metal::BufferRef,slot:usize,at:u64)')
++    geometry=one(geometry,anchor,one(checked,'buf,ix,None)','buf,ix,Some((args,slot,at)))')+'\n'+anchor)
+     src = additions['v3.rs']
+     for a,b in [
+         ('const HAS_VB: bool = false;', 'const HAS_VB: bool = true;'),
++        ('/* VB complete */','|| RUN.get().is_none_or(|r| r.hiz != usize::from(self.vb.is_some())) || self.vb.as_ref().is_some_and(|state| !state.complete())'),
+         ('// VB module', '#[path = "v3_vb.rs"] mod vb;\nuse super::hiz219;'),
+         ('// VB pending','vb:Option<vb::Frame>,'),
+         ('// VB device','vb:Option<vb::State>,'),
+@@ -489,5 +448,63 @@
+     return geometry, additions
+ 
+ 
+-def apply_vb(root: Path):
+-    return _install(root,True)
++def _target(root):
++    """R5 override: never emit to a project, work clone, package or older job."""
++    root=Path(root).absolute()
++    apple=root/'graphics/src/apple'
++    if (HERE/'tmp' not in root.parents or '..' in root.parts or
++            apple.resolve(strict=True)!=apple or not apple.is_dir()):
++        raise ValueError('private V3 CPU fixture only')
++    return apple
++
++
++def _fixture(root,variant,transform):
++    import os
++    import tempfile
++    apple=_target(root)
++    # Compare all generated sources with the archived preimages and full overlay.
++    expected={name:sha for sha,name in (line.split() for line in
++              (HERE/('before-'+variant+'.sha256')).read_text().splitlines())}
++    def read(name):
++        path=apple/name
++        if path.is_symlink() or not path.is_file() or path.stat().st_nlink!=1:
++            raise ValueError('linked fixture source '+name)
++        data=path.read_bytes()
++        if hashlib.sha256(data).hexdigest()!=expected[name]:
++            raise ValueError('stale fixture source '+name)
++        return data.decode()
++    additions,changed=transform(read)
++    output={**additions,**changed}
++    folder=HERE/'full'/variant/'graphics/src/apple'
++    if output!={p.name:p.read_text() for p in folder.iterdir()}:
++        raise ValueError('changed diagnostic source')
++    done=[]
++    with tempfile.TemporaryDirectory(dir=apple,prefix='.overlay-') as tmp:
++        stage=Path(tmp)
++        for name,text in output.items():
++            (stage/name).write_text(text)
++        try:
++            for name in additions:
++                os.link(stage/name,apple/name)
++                done.append(name)
++            for name in changed:
++                read(name)
++                os.link(apple/name,stage/(name+'.before'))
++                os.replace(stage/name,apple/name)
++                done.append(name)
++        except BaseException:
++            for name in reversed(done):
++                if name in additions:
++                    (apple/name).unlink()
++                else:
++                    os.replace(stage/(name+'.before'),apple/name)
++            raise
++    return done
++
++
++def apply(root:Path):
++    return _fixture(root,'VA',prepare)
++
++
++def apply_vb(root:Path):
++    return _fixture(root,'VB',lambda read:prepare(read,True))
+--- /dev/null
++++ b/tail_io.rs
+@@ -0,0 +1,169 @@
++//! Offline diagnostics. Reject stale identities, including replacement of a
++//! partial file while publishing. Only the owner can remove its own partial.
++use std::io::{self, Read, Write};
++use std::os::unix::fs::MetadataExt;
++use std::path::Path;
++
++pub(crate) fn directory(dir: &Path) -> io::Result<()> {
++    if !dir.is_absolute()
++        || dir
++            .components()
++            .any(|c| c == std::path::Component::ParentDir)
++    {
++        return Err(io::Error::other("unsafe diagnostic directory"));
++    }
++    for p in dir.ancestors() {
++        if !p.symlink_metadata()?.is_dir() {
++            return Err(io::Error::other("linked diagnostic directory"));
++        }
++    }
++    Ok(())
++}
++
++fn same(path: &Path, file: &std::fs::Metadata) -> io::Result<()> {
++    let current = path.symlink_metadata()?;
++    if !current.is_file()
++        || current.dev() != file.dev()
++        || current.ino() != file.ino()
++        || current.len() != file.len()
++    {
++        return Err(io::Error::other("replaced evidence file"));
++    }
++    Ok(())
++}
++
++pub(crate) fn small(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
++    directory(dir)?;
++    if !matches!(
++        name,
++        "flight.csv"
++            | "nora.csv"
++            | "route218.csv"
++            | "nora219.json"
++            | "v1.frames.csv"
++            | "v3.frames.csv"
++    ) {
++        return Err(io::Error::other("unexpected ledger name"));
++    }
++    let path = dir.join(name);
++    const MAX: u64 = 4 * 1024 * 1024;
++    let metadata = path.symlink_metadata()?;
++    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX {
++        return Err(io::Error::other("unsafe or oversized ledger"));
++    }
++    let file = std::fs::File::open(&path)?;
++    let opened = file.metadata()?;
++    same(&path, &opened)?;
++    same(&path, &metadata)?;
++    let mut bytes = Vec::new();
++    file.take(MAX + 1).read_to_end(&mut bytes)?;
++    directory(dir)?;
++    same(&path, &opened)?;
++    if bytes.len() as u64 != metadata.len() {
++        return Err(io::Error::other("ledger changed while reading"));
++    }
++    Ok(bytes)
++}
++
++pub(crate) fn publish(
++    dir: &Path,
++    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
++) -> io::Result<()> {
++    directory(dir)?;
++    let tmp = dir.join("v3.seal.part");
++    let dst = dir.join("v3.seal");
++    let mut file = std::fs::File::create_new(&tmp)?;
++    let result = (|| {
++        write(&mut file)?;
++        file.flush()?;
++        file.sync_all()?;
++        directory(dir)?;
++        same(&tmp, &file.metadata()?)?;
++        for name in ["v3.invalid", "v1.frames.csv.part", "nora219.json.part"] {
++            match dir.join(name).symlink_metadata() {
++                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
++                _ => return Err(io::Error::other("pending or invalid before seal")),
++            }
++        }
++        std::fs::hard_link(&tmp, &dst)?;
++        same(&dst, &file.metadata()?)
++    })();
++    directory(dir)?;
++    same(&tmp, &file.metadata()?)?;
++    std::fs::remove_file(tmp)?;
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::os::unix::fs::symlink;
++    fn fresh(tag: &str) -> std::path::PathBuf {
++        let d = std::env::temp_dir().join(format!("v3-{}-{}", std::process::id(), tag));
++        fs::create_dir(&d).unwrap();
++        d
++    }
++    #[test]
++    fn exclusive() {
++        let d = fresh("publish");
++        let tmp = d.join("v3.seal.part");
++        let dst = d.join("v3.seal");
++        let seal = || publish(&d, |f| writeln!(f, "new"));
++        fs::write(&tmp, "old").unwrap();
++        assert!(seal().is_err());
++        assert_eq!(fs::read(&tmp).unwrap(), b"old");
++        fs::remove_file(&tmp).unwrap();
++        assert!(publish(&d, |f| {
++            writeln!(f, "partial")?;
++            Err(io::Error::other("injected"))
++        })
++        .is_err());
++        assert!(!tmp.exists() && !dst.exists());
++        fs::write(&dst, "previous").unwrap();
++        assert!(seal().is_err());
++        assert_eq!(fs::read(&dst).unwrap(), b"previous");
++        assert!(!tmp.exists());
++        fs::remove_file(&dst).unwrap();
++        for name in ["v3.invalid", "v1.frames.csv.part", "nora219.json.part"] {
++            let path = d.join(name);
++            symlink("absent", &path).unwrap();
++            assert!(seal().is_err());
++            assert!(!tmp.exists() && !dst.exists());
++            fs::remove_file(path).unwrap();
++        }
++        seal().unwrap();
++        assert_eq!(fs::read(&dst).unwrap(), b"new\n");
++        assert!(!tmp.exists());
++    }
++    #[test]
++    fn replacement() {
++        let d = fresh("race");
++        let tmp = d.join("v3.seal.part");
++        assert!(publish(&d, |file| {
++            writeln!(file, "owned")?;
++            fs::rename(&tmp, d.join("moved"))?;
++            fs::write(&tmp, b"other\n")
++        })
++        .is_err());
++        assert_eq!(fs::read(&tmp).unwrap(), b"other\n");
++        assert!(!d.join("v3.seal").exists());
++    }
++    #[test]
++    fn bounded() {
++        let d = fresh("read");
++        let path = d.join("nora.csv");
++        fs::write(&path, "ok").unwrap();
++        assert_eq!(small(&d, "nora.csv").unwrap(), b"ok");
++        symlink("nora.csv", d.join("flight.csv")).unwrap();
++        symlink(&d, d.join("via")).unwrap();
++        assert!(small(&d, "flight.csv").is_err());
++        assert!(small(&d.join("via"), "nora.csv").is_err());
++        assert!(small(&d, "../nora.csv").is_err());
++        fs::File::create(&path)
++            .unwrap()
++            .set_len(4 * 1024 * 1024 + 1)
++            .unwrap();
++        assert!(small(&d, "nora.csv").is_err());
++    }
++}
+--- a/v3.rs
++++ b/v3.rs
+@@ -98,6 +98,9 @@
+ 
+ fn invalid(dir: &std::path::Path, why: &str) {
+     eprintln!("V3 INVALID {why}");
++    if close::tail::directory(dir).is_err() {
++        return;
++    }
+     if let Err(e) = File::create_new(dir.join("v3.invalid")).and_then(|mut f| writeln!(f, "{why}"))
+     {
+         eprintln!("V3 invalidation: {e}");
+@@ -129,7 +132,9 @@
+     };
+     let dir = PathBuf::from(home).join("Documents/SkyTrials").join(label);
+     // Only touch a fresh directory just created by Trial. Never invalidate a previous run.
+-    if !trial || dir.is_symlink() || !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none())
++    if !trial
++        || close::tail::directory(&dir).is_err()
++        || !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none())
+     {
+         eprintln!("V3 INVALID missing trial or reused run directory");
+         return false;
+@@ -222,6 +227,7 @@
+         let run = RUN.get()?;
+         let open = || -> Result<Self, String> {
+             let dir = run.dir.clone();
++            close::tail::directory(&dir).map_err(io)?;
+             let label = &run.label;
+             let hiz = run.hiz;
+             let _ = d;
+@@ -518,6 +524,7 @@
+             || self.pending.is_some()
+             || self.serial != FRAMES
+             || !self.evidence.complete()
++            /* VB complete */
+             || super::lab218::seal() != self.seal
+             || self.dir.join("v3.invalid").exists()
+             || self.dir.join("v3.seal").exists()
+@@ -525,7 +532,7 @@
+             return Err("unclosed V1/V3 or stale scene".into());
+         }
+         let meta: serde_json::Value =
+-            serde_json::from_slice(&std::fs::read(self.dir.join("nora219.json")).map_err(io)?)
++            serde_json::from_slice(&close::tail::small(&self.dir, "nora219.json").map_err(io)?)
+                 .map_err(|e| e.to_string())?;
+         if meta["mode"] != "nora-stages"
+             || meta["run"] != self.label.as_str()
+@@ -534,18 +541,18 @@
+             || meta["lab"]["seal"] != self.seal.as_str()
+             || meta["lab"]["partial"] != ""
+             || meta["lab"]["actual"] != "VO"
++            || meta["lab"]["requested"] != "VO"
+         {
+             return Err("I2 did not close this VO run".into());
+         }
+-        close::join(&self.dir)?;
++        /* V1 final */
++        close::join(&self.dir, &meta)?;
+         let serial = self.serial;
+-        let tmp = self.dir.join("v3.seal.part");
+-        let mut file = File::create_new(&tmp).map_err(io)?;
+         let mode = "VO";
+-        writeln!(file, "{mode},{serial},{}", self.label).map_err(io)?;
+-        file.sync_all().map_err(io)?;
+-        drop(file);
+-        std::fs::rename(tmp, self.dir.join("v3.seal")).map_err(io)?;
++        close::tail::publish(&self.dir, |file| {
++            writeln!(file, "{mode},{serial},{}", self.label)
++        })
++        .map_err(io)?;
+         CLOSED.store(true, Ordering::Release);
+         Ok(())
+     }
+@@ -609,7 +616,7 @@
+     load: bool,
+     u: &super::frame::Uniforms,
+     indirect: bool,
+-    draw: impl Fn(&RenderCommandEncoderRef, usize, &Slot) -> Result<(), &'static str>,
++    mut draw: impl FnMut(&RenderCommandEncoderRef, usize, &Slot) -> Result<(), &'static str>,
+ ) -> Result<Vec<Buffer>, String> {
+     let (facade, sky) = pipes.v3_depth.as_ref().ok_or("missing V3 depth pipeline")?;
+     if depth.width() != u64::from(size[0])
+@@ -721,7 +728,7 @@
+             MTLIndexType::UInt32,
+             &ix,
+             0..3,
+-            args.as_deref().map(|a| (a, 0)),
++            args.as_deref().map(|a| (a, 0, 0)),
+         ) {
+             e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
+             e.end_encoding();
+--- a/v3_close.rs
++++ b/v3_close.rs
+@@ -1,17 +1,28 @@
+ //! Joins only final, immutable CSV snapshots after Trial::flush. I2 still owns
+ //! the route, stage checks, metadata, device receipts and file checksums.
+ use std::path::Path;
++#[path = "tail_io.rs"]
++pub(super) mod tail;
+ const FRAME: &str = "serial,pages,parents,draws,uploads,parent_hash,a_hash";
+ const LEDGER:&str="serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid";
+ const ROUTE:&str="serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin";
+ const FLIGHT:&str="id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather";
+ const NORA:&str="serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen,displayed";
+-fn read(dir: &Path, name: &str, header: &str) -> Result<Vec<Vec<String>>, String> {
+-    let path = dir.join(name);
+-    if !path.is_file() || path.is_symlink() {
+-        return Err(format!("missing {name}"));
++fn read(
++    dir: &Path,
++    name: &str,
++    header: &str,
++    meta: Option<&serde_json::Value>,
++) -> Result<Vec<Vec<String>>, String> {
++    let bytes = tail::small(dir, name).map_err(|e| format!("{name}: {e}"))?;
++    if let Some(m) = meta {
++        let mut crc = flate2::Crc::new();
++        crc.update(&bytes);
++        if m["files_crc32"][name] != format!("{:08x}", crc.sum()) {
++            return Err(format!("CRC {name}"));
++        }
+     }
+-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
++    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+     let mut lines = text.lines();
+     if !text.ends_with('\n') || lines.next() != Some(header) {
+         return Err(format!("incomplete {name}"));
+@@ -25,12 +36,12 @@
+     }
+     Ok(rows)
+ }
+-pub(super) fn join(dir: &Path) -> Result<(), String> {
+-    let v1 = read(dir, "v1.frames.csv", LEDGER)?;
+-    let v3 = read(dir, "v3.frames.csv", FRAME)?;
+-    let flight = read(dir, "flight.csv", FLIGHT)?;
+-    let nora = read(dir, "nora.csv", NORA)?;
+-    let route = read(dir, "route218.csv", ROUTE)?;
++pub(super) fn join(dir: &Path, meta: &serde_json::Value) -> Result<(), String> {
++    let v1 = read(dir, "v1.frames.csv", LEDGER, None)?;
++    let v3 = read(dir, "v3.frames.csv", FRAME, None)?;
++    let flight = read(dir, "flight.csv", FLIGHT, Some(meta))?;
++    let nora = read(dir, "nora.csv", NORA, Some(meta))?;
++    let route = read(dir, "route218.csv", ROUTE, Some(meta))?;
+     let (mut submit, mut gpu, mut presented) = (0., 0., 0.);
+     for i in 0..690 {
+         let (a, b, f, t, r) = (&v1[i], &v3[i], &flight[i], &nora[i], &route[i]);
+@@ -49,6 +60,8 @@
+         );
+         if t[0] != serial
+             || t[1] != f[0]
++            || t[2] != f[4]
++            || t[3..6] != r[3..6]
+             || f[32] != "4"
+             || f[33] != "0"
+             || t[20] != "1"
+@@ -78,6 +91,7 @@
+             || a[2] != b[1]
+             || a[3] != "22"
+             || a[2] != "23"
++            || count(&a[5])? > count(&a[4])?
+             || a[4..6] != b[2..4]
+             || a[6..10] != r[7..11]
+             || a[10..13] != b[4..7]
+--- a/v3_merge.rs
++++ b/v3_merge.rs
+@@ -66,19 +66,22 @@
+         Ok(result)
+     }
+ 
+-    // One fixed port frame, selected before observing hits. Repeat up to 16
+-    // kept segments in order, never using a previous frame to pick a winner.
++    // Current camera selection only. Stratify across the full retained sequence,
++    // before reading any counts. No previous frame or winner is an input.
+     pub(super) fn append_port(&mut self, serial: u32, slots: &[Slot]) {
+-        if serial == 250 {
+-            for (i, s) in slots
+-                .iter()
+-                .enumerate()
+-                .filter(|(_, s)| s.plane == 0)
+-                .take(16)
+-            {
+-                self.draws.push(s.clone());
+-                self.source.push(i..i + 1);
+-            }
++        if !super::audit::port(serial) {
++            return;
++        }
++        let kept: Vec<_> = slots
++            .iter()
++            .enumerate()
++            .filter(|(_, s)| s.plane == 0)
++            .collect();
++        let n = kept.len().min(16);
++        for j in 0..n {
++            let (i, s) = kept[(2 * j + 1) * kept.len() / (2 * n)];
++            self.draws.push(s.clone());
++            self.source.push(i..i + 1);
+         }
+     }
+     pub(super) fn positives(
+@@ -251,11 +254,11 @@
+     fn bounded_port_replay() {
+         let slots: Vec<_> = (0..100).map(|i| slot(i * 3, 0)).collect();
+         let mut plan = Plan::new(&slots, &[PAGE]).unwrap();
+-        plan.append_port(249, &slots);
++        plan.append_port(246, &slots);
+         assert!(plan.draws.is_empty());
+         plan.append_port(250, &slots);
+         assert_eq!(plan.draws.len(), 16);
+-        assert_eq!(plan.source[15], 15..16);
++        assert_eq!(plan.source[15], 96..97);
+     }
+     #[test]
+     fn no_proposals_and_extra_group_require_controls() {
+--- a/v3_vb.rs
++++ b/v3_vb.rs
+@@ -28,6 +28,7 @@
+     proposed: Buffer,
+     direct: Vec<Buffer>,
+     indirect: Vec<Buffer>,
++    issued: Vec<(usize, u64)>,
+ }
+ 
+ fn ticket() -> Result<u32, String> {
+@@ -46,7 +47,7 @@
+             d.new_compute_pipeline_state_with_function(&*lib.get_function("v3_propose", None)?)?;
+         let generation = ticket()?;
+         let mut log = BufWriter::new(File::create_new(dir.join("v3.vb.csv")).map_err(io)?);
+-        writeln!(log,"generation,serial,view,table,slot,solid,hide,reason,level,near,far,bias,proposed,instances,first,base_vertex,base_instance,direct,indirect,d_head,d_tail,i_head,i_tail").map_err(io)?;
++        writeln!(log,"generation,serial,view,table,slot,solid,hide,reason,level,near,far,bias,proposed,instances,first,base_vertex,base_instance,direct,indirect,d_head,d_tail,i_head,i_tail,bound_slot,byte_offset,full_count,full_instances,full_first,full_base,full_instance,proposal_executed").map_err(io)?;
+         Ok(Self {
+             evidence: Default::default(),
+             observer,
+@@ -147,6 +148,7 @@
+             false,
+             |e, _, s| city[s.page].witness_draw219(e, s.first..s.first + s.count),
+         )?;
++        let mut issued = Vec::with_capacity(n);
+         let indirect = count_samples(
+             d,
+             cmd,
+@@ -160,7 +162,13 @@
+             u,
+             true,
+             |e, i, s| {
+-                city[s.page].v3_indirect(e, s.first..s.first + s.count, &full, i as u64 * STRIDE)
++                let offset = (i as u64).checked_mul(STRIDE).ok_or("argument overflow")?;
++                if i != issued.len() {
++                    return Err("wrong static argument ordinal");
++                }
++                city[s.page].v3_indirect(e, s.first..s.first + s.count, &full, i, offset)?;
++                issued.push((i, offset));
++                Ok(())
+             },
+         )?;
+         Ok(Some(Frame {
+@@ -171,6 +179,7 @@
+             proposed,
+             direct,
+             indirect,
++            issued,
+         }))
+     }
+ 
+@@ -199,6 +208,7 @@
+             || f.queries.len() != n
+             || f.direct.len() != groups(n)
+             || f.indirect.len() != groups(n)
++            || f.issued.len() != n
+         {
+             return Err("stale V-B ticket or truncated batch".into());
+         }
+@@ -232,7 +242,12 @@
+                 let [_, hide, reason, level] = row.meta;
+                 let [near, far, bias, _] = row.z;
+                 let [count, instances, first, base, base_instance] = proposal;
+-                writeln!(self.log,"{generation},{serial},{view},{table},{i},{},{hide},{reason},{level},{near},{far},{bias},{count},{instances},{first},{base},{base_instance},{},{},{},{},{},{}",
++                let (bound, offset) = f.issued[i];
++                if bound != i || offset != i as u64 * STRIDE {
++                    return Err("static command drift".into());
++                }
++                let [fc, fi, ff, fb, finst] = keep;
++                writeln!(self.log,"{generation},{serial},{view},{table},{i},{},{hide},{reason},{level},{near},{far},{bias},{count},{instances},{first},{base},{base_instance},{},{},{},{},{},{},{bound},{offset},{fc},{fi},{ff},{fb},{finst},0",
+                     target as u8,da[j],db[j],a[0],a[chunk.len()+2],b[0],b[chunk.len()+2]).map_err(io)?;
+                 if da[j] > raw[j] {
+                     return Err(format!(
+@@ -275,6 +290,10 @@
+         self.log.flush().map_err(io)
+     }
+ 
++    pub(super) fn complete(&self) -> bool {
++        self.evidence.complete()
++    }
++
+     pub(super) fn flush(&mut self) {
+         let _ = self.log.flush();
+     }
+--- a/verify.py
++++ b/verify.py
+@@ -28,6 +28,8 @@
+             if p.is_file():
+                 return p
+     raise ValueError('specify --i2 PATH or V3_I2')
++I2_SHA='f81ba750c7e517772c2874348963ab57232bdafc346926764ee2da2c5b833399'
++barrier=runpy.run_path(str(HERE/'host_hooks.py'))['barrier']
+ GROUP = 8189
+ CONTROLS="serial,lane,group,first,len,head,indexed,tail"
+ COUNT = 690
+@@ -36,7 +38,7 @@
+ V1='serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid'
+ PAGES = 'serial,page,generation,parents,indices,width,main_width,selected,draws'
+ GROUPS = 'serial,period,w,h,library,group,first,len,head,tail'
+-VB = 'generation,serial,view,table,slot,solid,hide,reason,level,near,far,bias,proposed,instances,first,base_vertex,base_instance,direct,indirect,d_head,d_tail,i_head,i_tail'
++VB = 'generation,serial,view,table,slot,solid,hide,reason,level,near,far,bias,proposed,instances,first,base_vertex,base_instance,direct,indirect,d_head,d_tail,i_head,i_tail,bound_slot,byte_offset,full_count,full_instances,full_first,full_base,full_instance,proposal_executed'
+ 
+ 
+ def require(cond, reason):
+@@ -67,8 +69,6 @@
+     n=len(spans)+len(positive)
+     for g in range(max(1,(n+GROUP-1)//GROUP)):
+         check_controls(controls,serial,"VM",n,g)
+-    if serial==250:
+-        require(any(p[-1]>0 for p in positive),'missing VM port geometry')
+     spans=[s+[0] for s in spans]+positive
+     # Explicit control record even when the independently rebuilt list is empty.
+     for i,span in enumerate(spans or [[0]*8]):
+@@ -84,7 +84,7 @@
+     empty=[]
+     generation, last, total, shots, real, winners = None, 0, 0, 0, 0, 0
+     hidden, vb_winners, vb_window = 0, 0, 0
+-    va_positive = vb_positive = 0
++    va_positive = vb_positive = vm_positive = 0
+     if merged is not None:
+         require(vb is None,'merged witness and V-B are separate builds')
+     for serial, r in enumerate(route, 1):
+@@ -169,7 +169,7 @@
+                     spans[-1][-1]=first+length
+                 else:
+                     spans.append([i,i+1,page,tile,upload,first,first+length])
+-            if merged is not None and serial==250 and not plane and len(positive)<16:
++            if merged is not None and window and not plane:
+                 positive.append([i,i+1,page,tile,upload,first,first+length,samples])
+             count += length//3
+             if plane:
+@@ -200,7 +200,9 @@
+                         and bias==f32(max(far/32768,1e-9))
+                         and reason==(5 if far==0 else 1 if far>f32(near+bias) else 6), 'VB depth '+loc)
+             require(tuple(map(int,b[12:17]))==(0 if hide else length,1,first,0,0), 'VB args '+loc)
+-            a,d,h1,t1,h2,t2=map(int,b[17:])
++            require(len(b)==31 and tuple(map(int,b[23:]))==(i,i*20,length,1,first,0,0,0),
++                    'VB binding or unissued proposal '+loc)
++            a,d,h1,t1,h2,t2=map(int,b[17:23])
+             require((h1,t1,h2,t2)==(1,2,1,2) and 0<=a==d<=samples and (not hide or a==0),
+                     'VB witnesses '+loc)
+             hidden+=hide
+@@ -213,7 +215,10 @@
+         if plan is not None:
+             plan(serial,n,rejected,spans)
+         if merged is not None:
++            size=min(len(positive),16)
++            positive=[positive[(2*j+1)*len(positive)//(2*size)] for j in range(size)]
+             check_merge(merged,serial,spans,positive,controls)
++            vm_positive+=sum(x[-1]>0 for x in positive)
+         total+=n
+         shots+=rejected
+         real+=rejected*window
+@@ -223,7 +228,11 @@
+     require(shots and real and winners and va_positive, 'insufficient V-A coverage or missing geometry control')
+     if vb is not None:
+         require(hidden and vb_window and vb_winners and vb_positive,'insufficient V-B coverage or missing geometry control')
+-    return dict(frames=COUNT,slots=total,independent_empty_frames=empty,compact_a_draws=draw_total,va_candidates=shots,va_port=real,va_visible=winners,
++    if merged is not None:
++        require(vm_positive>0,'missing VM port geometry')
++    return dict(v_allowed=False, image_equivalence_proven=False, vb_static_full_only=vb is not None,
++                vb_proposal_executed=False, vm_visible=vm_positive if merged is not None else None,
++                frames=COUNT,slots=total,independent_empty_frames=empty,compact_a_draws=draw_total,va_candidates=shots,va_port=real,va_visible=winners,
+                 vb_candidates=hidden if vb is not None else None,vb_port=vb_window if vb is not None else None,
+                 vb_visible=vb_winners if vb is not None else None)
+ 
+@@ -237,17 +246,36 @@
+ 
+ 
+ def verify(run, vb=False, i2=None, *, plan=None, merge=False):
+-    run=Path(run)
++    run=Path(run).absolute()
+     data=run/'data'
++    require(run.resolve(strict=True)==run and data.is_dir() and not data.is_symlink(),'linked run')
+     require(not (data/'v3.invalid').exists(),'probe invalidated')
+-    # No launch. Reuse I2’s exact route, frozen shader, timing callbacks and status checks.
+-    runpy.run_path(str(i2_path(i2)))['validate'](run, mode='nora-stages',arm='VO')
++    require(all(p.is_file() and not p.is_symlink() and not p.name.endswith('.part')
++                for p in data.iterdir()),'partial or linked data')
++    small=[run/k for k in ('run.json','complete.json','launch.log')]
++    small.extend(data/k for k in ('nora219.json','flight.csv','route218.csv','nora.csv',
++                                 'v1.frames.csv','v3.frames.csv','v3.seal'))
++    require(all(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=4194304 for p in small),
++            'missing, linked or oversized record')
++    require(all(p.read_bytes().endswith(b'\n') for p in small if p.suffix=='.csv'),'partial row')
++    validator=i2_path(i2)
++    require(digest(validator)==I2_SHA,'unfrozen I2 validator')
+     meta=json.loads((run/'run.json').read_text())
+     receipt=json.loads((run/'complete.json').read_text())
+-    require(meta['build']>=221,'need callback-aware I2')
++    require(meta['build']>=221 and not meta.get('recovery'),'need fresh callback-aware I2')
++    console=run/'launch.log'
++    require(receipt['hashes'].get('launch.log')==digest(console),'unsealed console')
++    text=console.read_text()
++    require(text.endswith('\n') and barrier(text.splitlines(),'nora-stages',meta['run'],0)[0],
++            'missing successful V219 closure')
++    lab=json.loads((data/'nora219.json').read_text())['lab']
++    require(lab['requested']==lab['actual']=='VO' and lab['partial']=='','partial VO')
++    # Pure validation on recorded files only. The diagnostic gate adds stricter callbacks.
++    runpy.run_path(str(validator))['validate'](run, mode='nora-stages',arm='VO')
+     with (data/'nora.csv').open(newline='') as stream:
+         callbacks=list(csv.DictReader(stream))
+-    require(len(callbacks)==COUNT and all(r['present_seen']=='1' for r in callbacks),'missing presentation callback')
++    require(len(callbacks)==COUNT and all(r['present_seen']=='1' and r['serial']==str(i)
++            for i,r in enumerate(callbacks,1)),'missing presentation callback')
+     expected={'v3.controls.csv','v3.frames.csv','v3.pages.csv','v3.rows.csv','v3.groups.csv','v3.seal'}
+     if vb:
+         expected.add('v3.vb.csv')
+@@ -265,6 +293,10 @@
+             return reader
+         route=list(csv.DictReader(stack.enter_context((data/'route218.csv').open(newline=''))))
+         flight=list(csv.DictReader(stack.enter_context((data/'flight.csv').open(newline=''))))
++        require(all(r['requested']==r['actual']=='VO' and r['library_origin']=='A' for r in route),
++                'route drift')
++        require(all(c['displayed']==str(int(float(f['present_s'])>0)) and float(f['present_s'])>=0
++                for c,f in zip(callbacks,flight)), 'wrong presentation status')
+         return scan(route,read('v3.rows.csv',ROWS),read('v3.groups.csv',GROUPS),
+                     read('v3.vb.csv',VB) if vb else None,meta['period'],meta['quality'],flight,read('v3.pages.csv',PAGES),
+                     read('v3.frames.csv',FRAMES),read('v1.frames.csv',V1),controls=read('v3.controls.csv',CONTROLS),plan=plan,merged=read('v3.merge.csv',MERGE) if merge else None)

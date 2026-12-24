@@ -1,0 +1,20 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -965,9 +965,16 @@
+                 || n[5] != r[5]
+                 || f[32] != "4"
+                 || f[33] != "0"
+-                || n[20] != "1"
+             {
+                 return Err(bad());
++            }
++            if n[20] != "1" {
++                let reason = if i + 1 == FRAMES {
++                    "V1 missing final presentation callback"
++                } else {
++                    "V1 missing presentation callback"
++                };
++                return Err(io::Error::other(format!("{reason} at {}", i + 1)));
+             }
+             let number = |s: &str| {
+                 s.parse::<f64>()

@@ -1,0 +1,70 @@
+"""Replay minimal text deltas only, on fixtures below this job's tmp directory."""
+from pathlib import Path
+import subprocess
+import tempfile
+import patch
+import merge_probe
+import static_check as sc
+
+
+def replay(vb,merge=False,edge=False):
+    base=sc.before(vb,edge)
+    added,changed=merge_probe.prepare(base.__getitem__) if merge else patch.prepare(base.__getitem__,vb)
+    root=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='apply-vb-' if vb else 'apply-va-'))
+    folder=root/'graphics/src/apple'
+    folder.mkdir(parents=True)
+    for name in changed:
+        (folder/name).write_text(base[name])
+    delta=patch.HERE/('minimal-vb.patch' if vb else 'minimal-merge.patch' if merge else 'minimal.patch')
+    subprocess.run(['patch','-s','-p1','-i',str(delta)],cwd=root,check=True,stdin=subprocess.DEVNULL)
+    assert {p.name:p.read_text() for p in folder.iterdir()}=={**added,**changed}
+    # Exercise a separate scoped copy. A conflicting final file must survive rollback.
+    clone=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='private-'))
+    folder=clone/'graphics/src/apple'
+    folder.mkdir(parents=True)
+    for n in set(changed)|{'c04b219.rs','trial.rs'}:
+        (folder/n).write_text(base[n])
+    deliver=merge_probe.apply if merge else patch.apply_vb if vb else patch.apply
+    conflict=folder/'v3_close.rs'
+    conflict.write_text('untouched')
+    try:deliver(clone)
+    except FileExistsError:pass
+    else:raise AssertionError('overwrite')
+    assert conflict.read_text()=='untouched' and not (folder/'v3.rs').exists()
+    conflict.unlink()
+    assert set(deliver(clone))==set(added)|set(changed)
+    assert all((folder/n).read_text()==text for n,text in {**changed,**added}.items())
+    for changed_name,key in [('geometry.rs','witness_indices219'),('trial.rs','cmd.wait_until_completed();'),
+                             ('pipeline.rs','"facade_vs", "facade_fs"'),('v219.rs','parent_hash'),('v219.rs','verify_final219'),('c04b219.rs','table_short'),
+                             ('render.rs','t.nora_stats = previous;'),('render.rs','V1 target failure'),
+                             ('scene.rs','z.set_depth_write_enabled(write);')]:
+        files=dict(base)
+        assert key in files[changed_name],changed_name
+        files[changed_name]=files[changed_name].replace(key,'_broken_')
+        try:
+            merge_probe.prepare(files.__getitem__) if merge else patch.prepare(files.__getitem__,vb)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted stale dependency '+changed_name)
+    print(delta.name,'edge' if edge else 'default','applies byte-for-byte, stale dependencies rejected')
+
+
+if __name__=='__main__':
+    replay(False)
+    replay(True)
+    replay(False,True)
+    for f in [patch.apply,patch.apply_vb,merge_probe.apply]:
+        try:f(patch.HERE)
+        except ValueError:pass
+        else:raise AssertionError('write outside scratch')
+    root=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='delta-'))
+    delta=patch.HERE/'from-r4.patch'
+    names=[line.split(' b/',1)[1] for line in delta.read_text().splitlines() if line.startswith('+++ b/')]
+    for n in names:
+        src=sc.PEER/'V3'/n
+        (root/n).parent.mkdir(exist_ok=True)
+        if src.exists():(root/n).write_bytes(src.read_bytes())
+    subprocess.run(['patch','-s','-p1','-i',str(delta)],cwd=root,check=True,stdin=subprocess.DEVNULL)
+    assert all((root/n).read_bytes()==(patch.HERE/n).read_bytes() for n in names)
+    print('R4 source delta matches',len(names),'files. All three entry points reject external writes.')

@@ -1,0 +1,343 @@
+--- ../../../../reviews/R9/07/input/P1/layout.rs	2026-12-20 05:26:15
++++ layout.rs	2026-12-20 05:40:11
+@@ -1,5 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R9 (v9).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R10 (v10).
+ //!
++//! R10 on top of R9: `DirtyCursor`, an ordered cursor over the exact dirty
++//! region. The whole list is validated before a cursor exists; pieces are
++//! consumed strictly in order as prefixes of the next run; `finish` succeeds
++//! only on an exact cover. `invalidate_cursor` is the one invalidation of a
++//! local rebuild and `commit_exact` / `commit_exact_with` commit the next
++//! piece only after it has been invalidated. Coarse certificate, page
++//! reference, row mask, summary tile and tail columns are still withdrawn
++//! together. No ABI, format, addressing or shader change.
++//! R10 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R9 on top of R8: one shared iteration interface over the exact dirty
+ //! pages of a local rebuild. `dirty_runs` walks the ascending list of dirty
+ //! coarse indices as runs inside a coarse row (rasterise and commit exactly
+@@ -2353,8 +2363,219 @@
+         }
+     }
+     Ok(slots)
++}
++
++// ---- R10: an ordered cursor over the exact dirty region --------------------
++//
++// The cursor borrows the same ascending list of dirty coarse indices. It is
++// handed out only after the whole list has been validated, it lets the caller
++// consume the dirty pages strictly in order, piece by piece, and `finish`
++// succeeds only when every dirty page was consumed exactly once. A page that
++// is not in the list can never be consumed, so over-coverage is impossible
++// and under-coverage is an error. No ABI, format, addressing or shader change.
++
++/// Ordered cursor over a validated dirty list. Borrows the list and holds
++/// three integers. Several cursors may borrow the same list at once.
++pub struct DirtyCursor<'a> {
++    ids: &'a [u32],
++    cw: u32,
++    ch: u32,
++    at: usize,
++}
++impl<'a> DirtyCursor<'a> {
++    /// Validation first: a legal grid, strictly ascending indices (so no
++    /// duplicate), every index inside the grid. Only then a cursor exists.
++    /// An empty list is legal and is already complete.
++    pub fn new(ids: &'a [u32], cw: u32, ch: u32) -> Result<DirtyCursor<'a>, Fault> {
++        dirty_check(ids, cw, ch)?;
++        Ok(DirtyCursor { ids, cw, ch, at: 0 })
++    }
++    /// The same, with the grid taken from the directory the pages belong to.
++    pub fn for_dir(ids: &'a [u32], dir: &DirBuf) -> Result<DirtyCursor<'a>, Fault> {
++        let [cw, ch] = dir.coarse_grid();
++        DirtyCursor::new(ids, cw, ch)
++    }
++    /// A fresh cursor over the same borrowed list, at the start. The list was
++    /// validated when this cursor was made and cannot have changed since.
++    pub fn restart(&self) -> DirtyCursor<'a> {
++        DirtyCursor {
++            ids: self.ids,
++            cw: self.cw,
++            ch: self.ch,
++            at: 0,
++        }
++    }
++    pub fn ids(&self) -> &'a [u32] {
++        self.ids
++    }
++    pub fn grid(&self) -> [u32; 2] {
++        [self.cw, self.ch]
++    }
++    /// Number of dirty pages.
++    pub fn total(&self) -> usize {
++        self.ids.len()
++    }
++    pub fn consumed(&self) -> usize {
++        self.at
++    }
++    pub fn is_done(&self) -> bool {
++        self.at == self.ids.len()
++    }
++    /// The next run: the longest stretch of consecutive dirty pages of one
++    /// coarse row that starts at the cursor. The same partition as
++    /// `dirty_runs` when runs are taken whole. Consumes nothing.
++    pub fn peek(&self) -> Option<PageRun> {
++        let first = *self.ids.get(self.at)?;
++        let (cy, x0) = (first / self.cw, first % self.cw);
++        let mut n = 1u32;
++        loop {
++            let Some(next) = self.ids.get(self.at + n as usize) else {
++                break;
++            };
++            if *next != first + n || x0 + n >= self.cw {
++                break;
++            }
++            n += 1;
++        }
++        Some(PageRun { cy, x0, x1: x0 + n })
++    }
++    /// Checks a rectangle of fine cells as the next piece without consuming
++    /// it. A piece is page aligned, not empty, inside the table, exactly one
++    /// coarse row high, starts exactly at the cursor and ends no later than
++    /// the next run: a prefix of that run, or all of it.
++    /// `Fault::Grid`: misaligned, empty or outside the table.
++    /// `Fault::Check`: not the next piece (skipped, reordered, overlapping
++    /// something consumed, reaching a clean page, spanning rows) or nothing left.
++    pub fn expect(&self, rect: Rect) -> Result<PageRun, Fault> {
++        if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 || !rect.aligned() {
++            return Err(Fault::Grid);
++        }
++        let p = rect.pages();
++        if p.x1 > self.cw || p.y1 > self.ch {
++            return Err(Fault::Grid);
++        }
++        let Some(run) = self.peek() else {
++            return Err(Fault::Check);
++        };
++        if p.y1 - p.y0 != 1 || p.y0 != run.cy || p.x0 != run.x0 || p.x1 > run.x1 {
++            return Err(Fault::Check);
++        }
++        Ok(PageRun {
++            cy: run.cy,
++            x0: p.x0,
++            x1: p.x1,
++        })
++    }
++    /// Consumes exactly this piece, which must still be a legal prefix of the
++    /// next run. On an error the cursor does not move.
++    pub fn advance(&mut self, piece: PageRun) -> Result<(), Fault> {
++        let Some(run) = self.peek() else {
++            return Err(Fault::Check);
++        };
++        if piece.cy != run.cy || piece.x0 != run.x0 || piece.x1 <= piece.x0 || piece.x1 > run.x1 {
++            return Err(Fault::Check);
++        }
++        self.at += (piece.x1 - piece.x0) as usize;
++        Ok(())
++    }
++    /// `expect` and `advance` in one step.
++    pub fn take(&mut self, rect: Rect) -> Result<PageRun, Fault> {
++        let piece = self.expect(rect)?;
++        self.advance(piece)?;
++        Ok(piece)
++    }
++    /// The end of a local rebuild. Ok(total) only when every dirty page was
++    /// consumed, each exactly once. Anything less is `Fault::Check`: the
++    /// candidate must not be sealed or published.
++    pub fn finish(self) -> Result<usize, Fault> {
++        if self.at == self.ids.len() {
++            Ok(self.at)
++        } else {
++            Err(Fault::Check)
++        }
++    }
+ }
+ 
++/// The one invalidation of a local rebuild, through the cursor: exactly
++/// `invalidate_ids` over the cursor's list, and only while nothing has been
++/// consumed and the cursor's grid is the directory's. For each dirty page and
++/// no other: coarse certificate, page reference and stamp (slot into
++/// `retired`, once), row mask, near and aux columns, and the summary tile.
++/// Use this or S6 `prepare_local`, never both for one candidate.
++pub fn invalidate_cursor(
++    dir: &mut DirBuf,
++    cursor: &DirtyCursor<'_>,
++    retired: &mut Vec<u32>,
++) -> Result<u32, Fault> {
++    if cursor.grid() != dir.coarse_grid() {
++        return Err(Fault::Grid);
++    }
++    if cursor.consumed() != 0 {
++        return Err(Fault::Check);
++    }
++    invalidate_ids(dir, cursor.ids(), retired)
++}
++
++/// Shared gate of the exact commits: the rectangle is the next piece of the
++/// cursor, the grids agree, and every entry of the piece has been invalidated
++/// (unknown, no page). Nothing is consumed or written here.
++fn exact_piece(cursor: &DirtyCursor<'_>, rect: Rect, dir: &DirBuf) -> Result<PageRun, Fault> {
++    if cursor.grid() != dir.coarse_grid() {
++        return Err(Fault::Grid);
++    }
++    let piece = cursor.expect(rect)?;
++    let cw = cursor.grid()[0];
++    for x in piece.x0..piece.x1 {
++        let e = dir.get((piece.cy * cw + x) as usize);
++        if e.seal & 3 != 0 || e.page != 0 {
++            return Err(Fault::Check);
++        }
++    }
++    Ok(piece)
++}
++
++/// Whole-pool commit of the next piece of a local rebuild. The piece is
++/// consumed only when the commit succeeded. On an error the cursor has not
++/// moved, but the private directory may be partly written: discard it.
++pub fn commit_exact(
++    cursor: &mut DirtyCursor<'_>,
++    ticket: Ticket,
++    rect: Rect,
++    hi: &[f32],
++    lo: &[f32],
++    all_min: Option<&[f32]>,
++    dir: &mut DirBuf,
++    pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<PageRun, Fault> {
++    let piece = exact_piece(cursor, rect, dir)?;
++    commit_strip_with_min(ticket, rect, hi, lo, all_min, dir, pool, policy, dirty)?;
++    cursor.advance(piece)?;
++    Ok(piece)
++}
++
++/// Direct commit of the next piece of a local rebuild, through the page-write
++/// callback. Same gate and same consumption rule as `commit_exact`. The
++/// candidate's `dirty.pages` and `dirty.retired` stay empty.
++pub fn commit_exact_with(
++    cursor: &mut DirtyCursor<'_>,
++    ticket: Ticket,
++    rect: Rect,
++    hi: &[f32],
++    lo: &[f32],
++    all_min: Option<&[f32]>,
++    dir: &mut DirBuf,
++    write: &mut PageWrite<'_>,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<PageRun, Fault> {
++    let piece = exact_piece(cursor, rect, dir)?;
++    commit_strip_with(ticket, rect, hi, lo, all_min, dir, write, policy, dirty)?;
++    cursor.advance(piece)?;
++    Ok(piece)
++}
++
+ /// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+ /// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+ /// checked before the comparisons, so the result does not rely on how NaN or
+@@ -2756,7 +2977,7 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 to R9: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R10: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -4222,6 +4443,94 @@
+         next.seal_header();
+         assert_eq!((next.get(2).state(), next.get(1)), (State::Empty, neighbour));
+         assert_eq!(next.check(pool.words.len(), S, t2, MAGIC_ROWS), Ok(()));
++    }
++
++    #[test]
++    fn dirty_cursor_exact_cover() {
++        // The 5 x 3 grid of `dirty_shards`.
++        let ids = [1u32, 2, 4, 5, 9, 13];
++        assert!(DirtyCursor::new(&[2, 2], 5, 3).is_err());
++        assert!(DirtyCursor::new(&[3, 1], 5, 3).is_err());
++        assert!(DirtyCursor::new(&[15], 5, 3).is_err());
++        assert!(DirtyCursor::new(&ids, 0, 3).is_err());
++        let mut c = DirtyCursor::new(&ids, 5, 3).unwrap();
++        assert_eq!((c.total(), c.consumed(), c.is_done()), (6, 0, false));
++        let first = PageRun { cy: 0, x0: 1, x1: 3 };
++        assert_eq!(c.peek(), Some(first));
++        let fine = |cy: u32, x0: u32, x1: u32| Rect {
++            x0: x0 * 8,
++            y0: cy * 8,
++            x1: x1 * 8,
++            y1: cy * 8 + 8,
++        };
++        // Not the next piece: a later run, a clean page, past the run, two rows.
++        assert_eq!(c.expect(fine(0, 4, 5)), Err(Fault::Check));
++        assert_eq!(c.expect(fine(0, 0, 2)), Err(Fault::Check));
++        assert_eq!(c.expect(fine(0, 1, 4)), Err(Fault::Check));
++        let tall = Rect {
++            x0: 8,
++            y0: 0,
++            x1: 24,
++            y1: 16,
++        };
++        assert_eq!(c.expect(tall), Err(Fault::Check));
++        // Not a legal rectangle: misaligned, outside the table, empty.
++        let ragged = Rect {
++            x0: 8,
++            y0: 0,
++            x1: 20,
++            y1: 8,
++        };
++        assert_eq!(c.expect(ragged), Err(Fault::Grid));
++        assert_eq!(c.expect(fine(0, 1, 6)), Err(Fault::Grid));
++        assert_eq!(c.expect(fine(0, 1, 1)), Err(Fault::Grid));
++        assert_eq!(c.consumed(), 0);
++        // A prefix, then the rest of the run. Nothing can be taken twice.
++        assert_eq!(c.take(fine(0, 1, 2)), Ok(PageRun { cy: 0, x0: 1, x1: 2 }));
++        assert_eq!(c.take(fine(0, 1, 2)), Err(Fault::Check));
++        assert_eq!(c.take(fine(0, 2, 3)), Ok(PageRun { cy: 0, x0: 2, x1: 3 }));
++        // A second pass over the same borrowed list is independent, and an
++        // unfinished pass is not an exact cover.
++        let second = c.restart();
++        assert_eq!(second.consumed(), 0);
++        assert_eq!(second.finish(), Err(Fault::Check));
++        while let Some(run) = c.peek() {
++            c.take(run.fine()).unwrap();
++        }
++        assert!(c.is_done());
++        assert_eq!(c.expect(fine(2, 3, 4)), Err(Fault::Check));
++        assert_eq!(c.finish(), Ok(6));
++        // Zero pieces: a cursor exists and is already complete.
++        assert_eq!(DirtyCursor::new(&[], 5, 3).unwrap().finish(), Ok(0));
++
++        // On a real directory: validate, invalidate once, commit in order, cover exactly.
++        let (hi, lo) = scene();
++        let (dir, mut pool, _) = build([16, 16], 8, &hi, &lo);
++        let t2 = Ticket { snapshot: 8, epoch: 2 };
++        let mut next = dir.fork(8, 2).unwrap();
++        let dirty_ids = [2u32, 3];
++        let mut cur = DirtyCursor::for_dir(&dirty_ids, &next).unwrap();
++        let rect = cur.peek().unwrap().fine(); // coarse row 1, both pages
++        let (h2, l2) = (vec![EMPTY[0]; 128], vec![EMPTY[1]; 128]);
++        let policy = Policy::default();
++        let mut d = Dirty::default();
++        // Not invalidated yet: refused, nothing consumed.
++        let early = commit_exact(&mut cur, t2, rect, &h2, &l2, None, &mut next, &mut pool, &policy, &mut d);
++        assert_eq!((early, cur.consumed()), (Err(Fault::Check), 0));
++        let mut retired = Vec::new();
++        // A cursor made for another grid cannot be used on this directory.
++        let foreign = DirtyCursor::new(&dirty_ids, 5, 3).unwrap();
++        assert_eq!(invalidate_cursor(&mut next, &foreign, &mut retired), Err(Fault::Grid));
++        assert_eq!(invalidate_cursor(&mut next, &cur, &mut retired), Ok(2));
++        let done = commit_exact(&mut cur, t2, rect, &h2, &l2, None, &mut next, &mut pool, &policy, &mut d);
++        assert_eq!(done, Ok(PageRun { cy: 1, x0: 0, x1: 2 }));
++        // Once consumption has begun the list cannot be invalidated again.
++        assert_eq!(invalidate_cursor(&mut next, &cur, &mut retired), Err(Fault::Check));
++        assert_eq!(cur.finish(), Ok(2));
++        next.seal_header();
++        assert_eq!(next.check(pool.words.len(), S, t2, MAGIC), Ok(()));
++        let states = (next.get(2).state(), next.get(3).state());
++        assert_eq!((states, next.get(1), retired.len()), ((State::Empty, State::Empty), dir.get(1), 2));
+     }
+ 
+     #[test]

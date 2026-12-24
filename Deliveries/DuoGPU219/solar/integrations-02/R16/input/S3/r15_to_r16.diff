@@ -1,0 +1,59 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R15 keeps the R12 assembly marker, R14 signatures and on-device ABI.
++//! R16 keeps the R12 assembly marker, R15 signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -243,6 +243,36 @@
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: &mut [f32],
+ ) -> Result<[u64; 2], Fault> {
+     raster(view, tris, rect, hi, lo, Some(all_min), true)
++}
++
++fn reject_planes(hi: &mut [f32], lo: &mut [f32], floor: Option<&mut [f32]>) {
++    hi.fill(UNKNOWN[0]);
++    lo.fill(UNKNOWN[1]);
++    if let Some(f) = floor {
++        f.fill(f32::NEG_INFINITY);
++    }
++}
++
++/// P2 calls before any vertex gather, with no fusion, quad or day pass.
++/// Its live ticket must cover the complete AS stream and the CSR used
++/// to borrow this band. Only that owner can certify an empty band.
++/// Pass the original band even for a narrow exact run: S2 clips to rect.
++#[allow(clippy::too_many_arguments)]
++pub fn raster_dusk_indexed(
++    view: &View, tris: &[V], ids: &[u32], rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
++    scratch: &mut lower::DuskScratch,
++) -> Result<[u64; 2], Fault> {
++    if !lower::PAGE_DUSK || !lower::STRIP_REUSE || ids.is_empty() {
++        scratch.reset();
++        reject_planes(hi, lo, all_min);
++        return Err(if ids.is_empty() { Fault::Size } else { Fault::Check });
++    }
++    // S2 checks plane lengths, original ID order, range and projections.
++    // Its upper reduction and lower witnesses use one source, including
++    // the optional all_min. S2 invalidates every output on error. Do not
++    // retry with dense input or charge visits a second time here.
++    lower::raster_dusk_indexed(view, tris, ids, rect, hi, lo, all_min, scratch)
+ }
+ 
+ // Both algorithms have one failure contract. Only a successful complete
+@@ -279,11 +309,7 @@
+         Ok(visits)
+     })();
+     if result.is_err() {
+-        hi.fill(UNKNOWN[0]);
+-        lo.fill(UNKNOWN[1]);
+-        if let Some(f) = floor {
+-            f.fill(f32::NEG_INFINITY);
+-        }
++        reject_planes(hi, lo, floor);
+     }
+     result
+ }

@@ -1,0 +1,382 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R20 S2. Single opaque city-AS face over an expanded closed cell.
++//! R21 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -420,10 +420,8 @@
+ 
+     fn raster_band(&self, rect: Rect, ids: &[u32], lo: &mut [f32]) -> Option<u64> {
+         let bins = self.bins()?;
+-        let band = rect.y0 / self.rows;
++        let band = strip_index(self.req.view().grid, self.rows, rect).ok()?;
+         if ids.is_empty()
+-            || rect.y0 >= rect.y1
+-            || (rect.y1 - 1) / self.rows != band
+             || usize::try_from(*self.counts.get(band as usize)?).ok()? != ids.len()
+         {
+             return None;
+@@ -653,16 +651,15 @@
+     Ok(())
+ }
+ 
+-// The standard 64-row jobs use 16 or 32 bands. Replay P2's scatter
+-// against its immutable result, without reprojecting any point. The
+-// caller has already checked the offset partition and face count.
+-const REPLAY_BANDS: usize = 32;
+-
++// Replay either ordinary or paired scatter in original face order, with
++// one independent cursor per band. Never reproject the point stream.
+ #[inline(never)]
+-fn replay_bands(band: &[[u16; 2]], start: &[u32], list: &[u32]) -> Result<(), Fault> {
++fn replay_bands<const N: usize>(
++    band: &[[u16; 2]], start: &[u32], list: &[u32],
++) -> Result<(), Fault> {
+     let count = start.len() - 1;
+-    let mut cursors = [0u32; REPLAY_BANDS];
+-    let next = &mut cursors[..count];
++    let mut cursors = [0u32; N];
++    let next = cursors.get_mut(..count).ok_or(Fault::Size)?;
+     next.copy_from_slice(&start[..count]);
+     let ends = &start[1..];
+     for (id, &[lo, hi]) in band.iter().enumerate() {
+@@ -708,9 +705,23 @@
+     if start.windows(2).any(|p| p[1] < p[0] || (p[1] - p[0]) as usize > band.len()) {
+         return Err(Fault::Check);
+     }
+-    if count <= REPLAY_BANDS {
+-        return replay_bands(band, start, list);
++    // An all-empty scatter is possible only if every original face has
++    // the canonical miss interval. A truncated segment cannot grant it.
++    if list.is_empty() {
++        return if band.iter().all(|&span| span == [1, 0]) {
++            Ok(())
++        } else {
++            Err(Fault::Check)
++        };
+     }
++    // Include 32-row dusk bands. The larger cursor frame is used only
++    // during this one job-level borrow, before workers start.
++    if count <= 32 {
++        return replay_bands::<32>(band, start, list);
++    }
++    if count <= 64 {
++        return replay_bands::<64>(band, start, list);
++    }
+     // Many narrow bands: retain the R16 constant-space proof. Strict
+     // order plus membership gives a duplicate-free subset. Equal size
+     // proves equality, including rows with no expected members.
+@@ -743,11 +754,10 @@
+     Ok(())
+ }
+ 
+-/// P2 owns the complete CSR and its generation. Never clip a crossing
+-/// rect to just its first band or treat missing offsets as an empty band.
+-pub fn dusk_band<'a>(
+-    grid: [u32; 2], strip_rows: u32, rect: Rect, start: &[u32], list: &'a [u32],
+-) -> Result<&'a [u32], Fault> {
++// Both the split and the shared Indexed route use this geometry gate.
++// Membership of a local run in the live S6 grant is still checked by its
++// owner. A one-page row does not by itself imply a full-build tail.
++fn strip_index(grid: [u32; 2], strip_rows: u32, rect: Rect) -> Result<u32, Fault> {
+     check_bands(grid, strip_rows)?;
+     if !rect.aligned() || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
+         || rect.x1 > grid[0] || rect.y1 > grid[1]
+@@ -765,12 +775,21 @@
+     if !whole && rect.y1 - rect.y0 != PAGE_SIDE {
+         return Err(Fault::Grid);
+     }
++    Ok(row)
++}
++
++/// The owner must have checked the complete immutable CSR and its
++/// generation first. Never turn a missing offset into an empty band.
++pub fn dusk_band<'a>(
++    grid: [u32; 2], strip_rows: u32, rect: Rect, start: &[u32], list: &'a [u32],
++) -> Result<&'a [u32], Fault> {
++    let row = strip_index(grid, strip_rows, rect)?;
+     let count = grid[1].div_ceil(strip_rows) as usize;
+     if start.len() != count + 1 || start[0] != 0 || start[count] as usize != list.len() {
+         return Err(Fault::Size);
+     }
+     let i = row as usize;
+-    if (i > 0 && start[i - 1] > start[i])
++    if start[i] > start[i + 1] || (i > 0 && start[i - 1] > start[i])
+         || (i + 1 < count && start[i + 1] > start[i + 2])
+     {
+         return Err(Fault::Check);
+@@ -781,16 +800,19 @@
+ const WORKER: usize = std::mem::size_of::<DuskScratch>();
+ // The stage descriptor and the collection OR resolution view are only
+ // needed on ranked strips. Neither view owns another array.
+-const STAGING: usize = std::mem::size_of::<Stage>() + {
++const PAGE_VIEW: usize = {
+     let write = std::mem::size_of::<PageStore<'static>>();
+     let read = std::mem::size_of::<PageInput<'static>>();
+     if write > read { write } else { read }
+ };
+-// Both contenders live during resolution, including the ordinary page path.
+-// Only the S3 wrapper without reuse creates a second DuskScratch object.
+-const SINGLE: usize = std::mem::size_of::<[FaceSlot<'static>; 2]>()
+-    + std::mem::size_of::<DuskSource<'static>>() + PAGE_STRIDE;
+-const RESOLVE: usize = SINGLE + STAGING + if STRIP_REUSE { 0 } else { WORKER };
++// A singleton owns exactly one immutable face. Only ranked runs need
++// the second face, the decoded record and a collection/resolution view.
++const SINGLE: usize = std::mem::size_of::<FaceSlot<'static>>()
++    + std::mem::size_of::<DuskSource<'static>>()
++    + std::mem::size_of::<Witness<'static, 'static>>();
++const RANKED: usize = std::mem::size_of::<FaceSlot<'static>>() + PAGE_STRIDE + PAGE_VIEW;
++const STAGING: usize = std::mem::size_of::<Stage>();
++const RESOLVE: usize = SINGLE + RANKED + STAGING + if STRIP_REUSE { 0 } else { WORKER };
+ 
+ fn scan_bytes(pages: usize) -> Result<usize, Fault> {
+     let words = mask_words(pages);
+@@ -821,6 +843,15 @@
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
++/// Private payload for one fresh worker and one authorised strip, including
++/// an authenticated empty band. This prices an existing borrow, never
++/// proves its completeness or covers a retained workspace.
++pub fn dusk_strip_bytes(
++    grid: [u32; 2], rows: u32, rect: Rect, start: &[u32], list: &[u32],
++) -> Result<u64, Fault> {
++    dusk_workers_bytes(grid, rows, 1, std::slice::from_ref(&rect), start, list)
++}
++
+ /// Bound the whole indexed job given P2's actual strips and complete CSR.
+ /// Fresh scratch per worker. Do not multiply this result by threads again.
+ /// Excludes P2 planes, old gather capacity, CSR, point stream and ordinary
+@@ -830,16 +861,24 @@
+     start: &[u32], list: &[u32],
+ ) -> Result<u64, Fault> {
+     check_bands(grid, strip_rows)?;
+-    // Only P2 may accept an explicitly empty S6 grant. It spawns no workers.
+-    if strips.is_empty() {
+-        return Ok(0);
++    if !PAGE_DUSK || !STRIP_REUSE {
++        return Err(Fault::Check);
+     }
+-    if !PAGE_DUSK || !STRIP_REUSE || start.windows(2).any(|pair| pair[0] > pair[1]) {
++    // P2/S6 handle the explicit zero-strip grant before binning. Never
++    // price an existing scatter with a missing dispatch list at zero.
++    if strips.is_empty() {
++        return if start.is_empty() && list.is_empty() { Ok(0) } else { Err(Fault::Check) };
++    }
++    let bands = grid[1].div_ceil(strip_rows) as usize;
++    if start.len() != bands + 1 || start[0] != 0 || start[bands] as usize != list.len()
++        || start.windows(2).any(|pair| pair[0] > pair[1])
++    {
+         return Err(Fault::Check);
+     }
+     let workers = threads.clamp(1, 64).min(strips.len());
+     let mut active = 0usize;
+     let mut ranked = 0usize;
++    let mut staged = 0usize;
+     let mut heap = (0usize, 0usize);
+     let mut scan = (0usize, 0usize);
+     for &rect in strips {
+@@ -854,12 +893,18 @@
+         // maxima is bounded by both the total requests and T times the max.
+         let wide_heap = dusk_peak_bytes_checked(pages)?;
+         let coding = BandIds::select(Some(ids));
+-        // Same dispatch as raster_source. One face needs the slots, but
++        // Same dispatch as raster_source. One face needs one slot, but
+         // never enters tight or allocates a page array, even on a long run.
+         if coding.single(ids.len()) {
+             continue;
+         }
+         ranked += 1;
++        if coding.inline_run(rect, pages) {
++            continue;
++        }
++        if coding.compact() || mask_words(pages) != 0 {
++            staged += 1;
++        }
+         let charge = if coding.compact() { 0 } else { wide_heap };
+         for (bound, bytes) in [(&mut heap, charge),
+                                (&mut scan, scan_bytes(pages)?)] {
+@@ -867,10 +912,11 @@
+             bound.1 = bound.1.max(bytes);
+         }
+     }
+-    // Every nonempty strip resolves a page. Only ranked strips stage it.
+-    let staged = STAGING.checked_mul(ranked.min(workers)).ok_or(Fault::Size)?;
++    let descriptors = STAGING.checked_mul(staged.min(workers)).ok_or(Fault::Size)?;
++    let ranks = RANKED.checked_mul(ranked.min(workers)).ok_or(Fault::Size)?;
+     let slots = SINGLE.checked_mul(active.min(workers))
+-        .and_then(|n| n.checked_add(staged)).ok_or(Fault::Size)?;
++        .and_then(|n| n.checked_add(ranks))
++        .and_then(|n| n.checked_add(descriptors)).ok_or(Fault::Size)?;
+     let fixed = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
+         .ok_or(Fault::Size)?;
+     let mut extra = 0usize;
+@@ -925,6 +971,12 @@
+ 
+     fn single(self, len: usize) -> bool {
+         self.compact() && len == 1
++    }
++
++    // The worker already owns four wide records. Short, single-row
++    // reductions can use them without a LocalScan or any lo staging.
++    fn inline_run(self, rect: Rect, pages: usize) -> bool {
++        self.compact() && pages <= INLINE_PAGES && rect.y0.checked_add(PAGE_SIDE) == Some(rect.y1)
+     }
+ 
+     fn write(self, out: &mut [f32], a: u32, b: u32) -> Result<(), Fault> {
+@@ -1570,8 +1622,8 @@
+     }
+ 
+     // Only an entire authenticated one-id band may omit rank staging.
+-    // Filtering a many-id band to one local hit does not qualify. The
+-    // same slots, row support, upper and witness resolver handle each page.
++    // Filtering a many-id band to one local hit does not qualify. Bind the
++    // original face, inset and roof once for the entire immutable band.
+     #[inline(never)]
+     fn single_band(&mut self, view: &View, all_min: Option<&mut [f32]>) -> Result<(), Fault> {
+         if !matches!(self.source.ids, Some([_])) {
+@@ -1579,12 +1631,9 @@
+         }
+         let id = self.source.id_at(0)?;
+         let grid = self.rect.pages();
+-        let tris = self.source.tris;
+-        let mut slots: [FaceSlot<'_>; 2] = std::array::from_fn(|_| {
+-            FaceSlot::new(view, tris, self.rect, self.pad, &[])
+-        });
+-        slots[0].select(id);
+-        let outer = outer_span(slots[0].face()?, self.rect, self.pad, &mut self.visits[0])?;
++        let mut owner = FaceSlot::new(view, self.source.tris, self.rect, self.pad, &[]);
++        owner.select(id);
++        let outer = outer_span(owner.face()?, self.rect, self.pad, &mut self.visits[0])?;
+         let Some((span, min, _)) = outer else {
+             // A valid face may miss this authorised local X interval.
+             self.empty_rows(grid.y0, grid.y1);
+@@ -1607,6 +1656,10 @@
+             }
+             m[written..].fill(f32::INFINITY);
+         }
++        let roof = owner.roof()?;
++        let witness = owner.candidate()?.map(|(cover, inner)| Witness {
++            inner: *inner, cover, owner: &owner, rival: None, rest: light07::EMPTY[0],
++        });
+         self.empty_rows(grid.y0, region.y0);
+         for y in region.y0..region.y1 {
+             let possible = possible_rows(span, y)?;
+@@ -1614,15 +1667,25 @@
+             for x in region.x0..region.x1 {
+                 let r = page_rect(x, y);
+                 let (a, b) = support(r, self.pad);
+-                let hi = roof_at(slots[0].roof()?, a, b)?;
++                let hi = roof_at(roof, a, b)?;
+                 if hi == light07::EMPTY[0] {
+                     continue;
+                 }
+                 if next < x {
+                     self.empty_run(y, next, x);
+                 }
+-                let first = Lead { cursor: 0, hi };
+-                self.page(&mut slots, r, &DuskPage { first, possible, ..DuskPage::EMPTY })?;
++                // Use exactly the page admission test of page(). The
++                // absence of a second id never constitutes a lower bound.
++                if let Some(w) = witness.as_ref().filter(|w| !w.outside(r)) {
++                    self.runs(r, possible, |dst, band| {
++                        w.resolve(dst, band, hi, light07::EMPTY[0], 0b111)
++                    })?;
++                } else {
++                    self.runs(r, possible, |dst, band| {
++                        dst.store(band, hi, light07::EMPTY[1]);
++                        Ok(())
++                    })?;
++                }
+                 next = x + 1;
+             }
+             if next < grid.x1 {
+@@ -1883,7 +1946,7 @@
+                 inner: *inner,
+                 cover,
+                 owner,
+-                rival: other,
++                rival: (other_id != u32::MAX).then_some(other),
+                 rest: page.rest,
+             };
+             return self.runs(r, page.possible, |dst, band| {
+@@ -1902,7 +1965,7 @@
+     inner: Rect,
+     cover: &'a Cover,
+     owner: &'a FaceSlot<'src>,
+-    rival: &'a FaceSlot<'src>,
++    rival: Option<&'a FaceSlot<'src>>,
+     rest: f32,
+ }
+ 
+@@ -2012,7 +2075,8 @@
+                 // Keep the original budget charge even for a dominated rival.
+                 charge_visits(&mut dst.visits[0], 1)?;
+                 if !terminal || rival > local {
+-                    other = rival.min(roof_at(self.rival.roof()?, a, b)?);
++                    let face = self.rival.ok_or(Fault::Check)?;
++                    other = rival.min(roof_at(face.roof()?, a, b)?);
+                 }
+             }
+             if terminal {
+@@ -2103,6 +2167,9 @@
+             }
+             // Reject empty, oversized and out-of-bounds tails before
+             // allocating pages. Only P2 can attest to completeness.
++            if rect.h() != PAGE_SIDE as usize && (rect.x0 != 0 || rect.x1 != view.grid[0]) {
++                return Err(Fault::Grid);
++            }
+             if order.is_empty() || order.len() > tris.len() / 3 {
+                 return Err(Fault::Size);
+             }
+@@ -2114,7 +2181,7 @@
+         let coding = BandIds::select(ids);
+         if scratch.indexed != ids.is_some() || coding.compact() {
+             // Release before any other path acquires exclusive storage.
+-            // The compact band borrows only its current lo plane.
++            // Short runs use the inline slots, longer compact bands borrow lo.
+             scratch.reset();
+         }
+         scratch.indexed = ids.is_some();
+@@ -2125,6 +2192,13 @@
+         };
+         if coding.single(dst.source.len()) {
+             dst.single_band(view, all_min.as_deref_mut())?;
++        } else if coding.inline_run(rect, n) {
++            // Never narrow the input to hits in this X run. Even a face
++            // that cannot witness coverage contributes to upper and floor.
++            let pages = scratch.prepare(n)?;
++            collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
++                          all_min.as_deref_mut(), &mut dst.visits[0], None)?;
++            dst.scan_run(view, PageInput::Ready(pages))?;
+         } else if storage != 0 {
+             // No page or cursor is borrowed here. End ownership of any
+             // retained wide-strip vector BEFORE entering tight (noinline).
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R20 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R21 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R20 S2.') or not body.startswith(b"//! R20 S2."):
+-        raise ValueError("S2 requires both R20 sources")
++    if not code.startswith(b'"""R21 S2.') or not body.startswith(b"//! R21 S2."):
++        raise ValueError("S2 requires both R21 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-689dc5c2247940fbc786e24429abf14df87851234bf65c085d979ac25556f5fc patch.py
+-70209bfb08b461a9755988e25db22e79068ed141b59313c9c3e820b14d815cad lower.rs
++d15f9fa1d3da205254e0e601375764e79fe5b98cd58d61a28288723d0f5df157 patch.py
++36b37d0fbadcede1bdf9dc9788d74e1f8992fe8578a1449a9cb36cb004f34db9 lower.rs

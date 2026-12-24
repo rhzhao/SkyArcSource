@@ -1,0 +1,192 @@
+--- a/collector.py
++++ b/collector.py
+@@ -1,6 +1,6 @@
+ """V1 fixed diagnostics only. Pure checks and reversible I2 source transformation.
+ 
+-Adapted from reviews/R5/01/input/I2/ledger_guard.py and ledger_patch.py.
++Adapted from reviews/R6/01/input/I2/ledger_guard.py and ledger_patch.py.
+ Only the two-terminal entry points below authorize the copy. No activity
+ on import and no device, clock or client in this module.
+ """
+@@ -44,9 +44,17 @@
+     return json.loads(raw,object_pairs_hook=fields,parse_constant=invalid)
+ 
+ 
++def ledger_revision(opts):
++    rev=getattr(opts,'v3_c03_revision',None)
++    if type(rev) is not int or rev not in (5,6):
++        raise ValueError('Explicit C03 terminal revision 5 or 6 required')
++    return rev
++
++
+ def _i2_check(raw,opts,run,now,expires=None,exited=False):
+     import re
+     proof=getattr(opts,'v3_proof',False)
++    ledger_revision(opts)
+     ledger_variant(opts)
+     if opts.arm not in ('VS','VO') or proof and (opts.arm!='VO' or opts.mode!='nora-stages'):
+         raise ValueError('Invalid ledger mode')
+@@ -73,12 +81,18 @@
+     if not line.startswith('Duo219 closed ') or '\r' in line or parts[-1]:
+         raise RuntimeError('Broken or conflicting public close')
+     state=ledger_json(line[len('Duo219 closed '):])
++    ledger_verdict(state,opts)
++    return state['seal'],expires if expires is not None else now+5
++
++
++def ledger_verdict(state,opts):
++    import re
++    proof=getattr(opts,'v3_proof',False)
+     keys=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split())
+-    if type(state) is not dict or set(state) not in (keys,keys|{'unexpected'}) or state.get('unexpected',[])!=[]:
++    if ledger_revision(opts)==6:
++        keys.add('unexpected')
++    if type(state) is not dict or set(state)!=keys or state.get('unexpected',[])!=[]:
+         raise ValueError('Wrong public close fields')
+-    revision=getattr(opts,'v3_c03_revision',None)
+-    if revision is not None and (type(revision) is not int or revision!=(6 if 'unexpected' in state else 5)):
+-        raise ValueError('Wrong C03 terminal revision')
+     expected=['V1','V3'] if proof else ['V1']
+     if not (type(state['schema']) is int and state['schema']==2 and state['valid'] is True
+             and state['lock']=='ok' and state['late']==state['missing']==state['duplicate']==[]
+@@ -91,7 +105,6 @@
+             and [p['name'] for p in state['parts']]==expected):
+         raise RuntimeError('Invalid registration, verdict or arm')
+     ledger_artifacts(state,opts)
+-    return state['seal'],expires if expires is not None else now+5
+ 
+ 
+ def ledger_state(raw):
+@@ -244,6 +257,7 @@
+     """Check the exact I2 inventory including the declared proof variant."""
+     if not isinstance(state,dict) or state.get('seal')!=seal:
+         raise ValueError('Missing console seal')
++    ledger_verdict(state,opts)
+     _i2_files(data,opts,run,seal,state)
+     lab=ledger_json((data/'nora219.json').read_bytes())['lab']
+     if type(lab.get('seal_version')) is not int or lab['seal_version']!=2:
+@@ -251,7 +265,7 @@
+ # END FIXED CHECKS
+ 
+ 
+-def barrier(text,mode,run,now,expires=None,exited=False,*,arm,proof=False,hiz=False,merge=False,c03=None):
++def barrier(text,mode,run,now,expires=None,exited=False,*,arm,c03,proof=False,hiz=False,merge=False):
+     """The caller must declare the arm and the actual probe request."""
+     from types import SimpleNamespace
+     opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_hiz=hiz,v3_merge=merge,v3_c03_revision=c03)
+@@ -271,8 +285,8 @@
+     return src.replace(a,b)
+ 
+ 
+-def transform(src,undo=False,*,c03=None):
+-    if c03 is not None and (type(c03) is not int or c03 not in (5,6)):
++def transform(src,undo=False,*,c03):
++    if type(c03) is not int or c03 not in (5,6):
+         raise ValueError('Unknown C03 revision')
+     start='def record(device, output, run, opts):'
+     deadline='            deadline = time.monotonic() + 700'
+@@ -291,14 +305,14 @@
+         (guard,"""    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
+     if getattr(opts,'v3_proof',False) and (not ledger or opts.mode!='nora-stages' or opts.arm!='VO'):
+         raise ValueError('V3 requires a fixed VO run')
+-    ledger_variant(opts)"""+('' if c03 is None else f'\n    if ledger: opts.v3_c03_revision={c03}')),
++    ledger_variant(opts)"""+f'\n    if ledger: opts.v3_c03_revision={c03}'),
+         (start,_helpers()+'\n\n'+start),
+         (deadline,deadline+"""
+             expires = None
+             snapshot = b''"""),
+         (read,"""                if ledger:
+                     status=proc.poll()
+-                    if status not in (None,0):
++                    if status is not None and (type(status) is not int or status!=0):
+                         raise RuntimeError('Console exited with error')
+                     latest=log.read_bytes()
+                     if not latest.startswith(snapshot):
+@@ -315,7 +329,7 @@
+                 status=proc.poll()
+                 tail=log.read_bytes()
+                 again,_=ledger_receipt(tail,opts,run,time.monotonic(),exited=status==0)
+-                if status not in (None,0) or again!=seal or not tail.startswith(snapshot):
++                if (status is not None and (type(status) is not int or status!=0)) or again!=seal or not tail.startswith(snapshot):
+                     raise RuntimeError('Ledger changed during collection')
+                 ledger_files(output/'data',opts,run,seal,ledger_state(tail))"""),
+         (detach,"""            console_status=proc.poll()
+@@ -327,14 +341,16 @@
+         final=log.read_bytes()
+         if (type(console_status) is not int or console_status!=0 or not final.startswith(tail)
+                 or ledger_receipt(final,opts,run,0,exited=True)[0]!=seal):
+-            raise RuntimeError('Invalid final console state')""")]
++            raise RuntimeError(f'Invalid final console state, exit={console_status!r}')
++        ledger_files(output/'data',opts,run,seal,ledger_state(final))
++        return console_status""")]
+     for a,b in (reversed(edits) if undo else edits):
+         src=one(src,b if undo else a,a if undo else b)
+     compile(src,'duo-flight.py','exec')
+     return src
+ 
+ 
+-def after_flush(flight,*,c03=None):
++def after_flush(flight,*,c03):
+     result=transform(flight,c03=c03)
+     if transform(result,True,c03=c03)!=flight:
+         raise ValueError('Non-reversible V1 collector')
+--- a/frames.py
++++ b/frames.py
+@@ -109,8 +109,9 @@
+     return raw
+ 
+ 
+-def preflight(run,*,unprobed=False,c03=None):
++def preflight(run,*,c03,unprobed=False):
+     """Only a prerequisite. I2 and (for VO stages) V3 still own full validation."""
++    guard['ledger_revision'](SimpleNamespace(v3_c03_revision=c03))
+     run=Path(run).absolute()
+     data=run/'data'
+     require(run.resolve(strict=True)==run and data.is_dir() and not data.is_symlink(),'linked directory')
+@@ -139,6 +140,16 @@
+             and meta['period']==app['period'] and type(meta['build']) is int,'mixed builds or settings')
+     state=guard['ledger_state'](console)
+     guard['ledger_files'](data,opts,label,seal,state)
++    # Never use a path supplied by the receipt for file access. Require
++    # exact coverage of the already checked file inventory, including proof.
++    actual={'data/'+p.relative_to(data).as_posix():p for p in data.rglob('*') if p.is_file()}
++    require(set(actual)=={k for k in index['hashes'] if k.startswith('data/')},'stale or unsealed file set')
++    for name,path in actual.items():
++        h=hashlib.sha256()
++        with path.open('rb') as stream:
++            for buf in iter(lambda:stream.read(262144),b''):
++                h.update(buf)
++        require(index['hashes'][name]==h.hexdigest(),'unsigned file or digest mismatch '+name)
+     lab=app['lab']
+     require((app['run'],app['mode'],app['rows'])==(label,mode,690) and app['interrupted'] is False
+             and lab['partial']=='' and lab['actual']==lab['requested']==arm,'partial or mixed route')
+@@ -157,14 +168,19 @@
+     result=check(table,route,arm)
+     require(all(re.fullmatch('[0-9a-f]{16}',lab[k]) and meta.get(k) in (None,lab[k])
+                 for k in ('content','resources')),'different scene identity')
+-    result.update(deadline_proven_by_archived_log=False,v_allowed=False,image_equivalence_proven=False,
++    # R7 I2 requires every declared producer to bind its complete artifacts.
++    # Historical empty lists remain inspectable and can never pass verify().
++    bound=all(p['artifacts'] for p in state['parts'])
++    result.update(artifact_bound=bound,deadline_proven_by_archived_log=False,exit_proven_by_archived_log=False,
++                  v_allowed=False,image_equivalence_proven=False,
+                   v3_required=proof,build_scope=lab['build_scope'],build_manifest=lab['build_manifest'],
+                   c03_revision=6 if 'unexpected' in state else 5,resources=lab['resources'],content=lab['content'])
+     return result,table,meta
+ 
+ 
+-def verify(run, i2=None, v3=None,*,unprobed=False,c03=None):
++def verify(run, i2=None, v3=None,*,c03,unprobed=False):
+     result=preflight(run,unprobed=unprobed,c03=c03)
++    require(result[0]['artifact_bound'],'missing terminal file binding')
+     meta=result[2]
+     arm,mode=meta['arm'],meta['mode']
+     supplied=i2 or os.getenv('V3_I2')
+@@ -183,6 +199,7 @@
+ def compare(first,second):
+     x,a,ma=first
+     y,b,mb=second
++    require(x['artifact_bound'] and y['artifact_bound'],'unbound comparison')
+     require(all(x[k]==y[k] for k in ('build_scope','build_manifest','content','resources','c03_revision')),'different build provenance')
+     require((x if ma['arm']=='VO' else y)['v3_required'],'VO proof required for a pair')
+     require({ma['arm'],mb['arm']}=={'VS','VO'},"need VS and VO")

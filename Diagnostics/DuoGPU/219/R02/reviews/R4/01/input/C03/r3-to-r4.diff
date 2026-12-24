@@ -1,0 +1,578 @@
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/check.py ./check.py
+--- ../../R3/C03/check.py	2026-12-20 03:40:10
++++ ./check.py	2026-12-20 07:37:51
+@@ -77,8 +77,71 @@
+     return re.sub(r"\s+", "", t)
+ 
+ 
++def join_continuations(t: str) -> str:
++    """N01-R3-05: mirror of lab219_build::join_continuations."""
++    return t.replace("\\\r\n", " ").replace("\\\n", " ")
++
++
++def order_key(t: str) -> str:
++    return re.sub(r"[\s()]", "", t)
++
++
++def reflected_body(t: str):
++    start = 0
++    while True:
++        i = t.find("reflectedHit(", start)
++        if i < 0:
++            return None
++        j, depth = i + len("reflectedHit"), 0
++        while j < len(t):
++            if t[j] == "(":
++                depth += 1
++            elif t[j] == ")":
++                depth -= 1
++                if depth == 0:
++                    break
++            j += 1
++        rest = t[j + 1:]
++        k = len(rest) - len(rest.lstrip())
++        if rest[k:k + 1] == "{":
++            o, d = j + 1 + k, 0
++            for n in range(o, len(t)):
++                d += {"{": 1, "}": -1}.get(t[n], 0)
++                if d == 0:
++                    return t[o:n + 1]
++            return None
++        start = i + len("reflectedHit")
++
++
++def order_scope(v: str):
++    """Mirror of lab219_build::order_scope; None when accepted, else reason."""
++    t = join_continuations(v)
++    if "#if0" in squash(t):
++        return "strict: #if 0 present"
++    body = reflected_body(t)
++    if body is None:
++        return "strict: no reflectedHit definition"
++    key, sq = order_key(body), squash(body)
++    for dead in ("if(false", "if(0)", "if(0&&", "false&&", "&&false", "while(false"):
++        if dead in sq:
++            return f"strict: constant-false guard {dead!r} in reflectedHit"
++    r = key.find("query.reset")
++    if r < 0:
++        return "strict: no query.reset in reflectedHit"
++    if "nativeScene" not in key[r:]:
++        return "strict: query.reset without nativeScene"
++    lp = key.find("whilequery.next")
++    if lp < 0:
++        return "strict: no while(query.next()) loop"
++    if ORDER not in key[lp:]:
++        return "strict: equal-distance order not inside the hit loop"
++    if r > lp:
++        return "strict: loop before reset"
++    return None
++
++
+ def entries(src: str) -> list[str]:
+-    body = "\n".join(l for l in normalize(src).splitlines() if not l.lstrip().startswith("#"))
++    body = "\n".join(l for l in join_continuations(normalize(src)).splitlines() if not l.lstrip().startswith("#"))
+     words = strip_attributes(body).split()
+     out = set()
+     for k, w in enumerate(words):
+@@ -101,7 +164,19 @@
+ ORDER = "distance==closest&&candidate<index"
+ 
+ 
++STRICT = "--strict-order" in sys.argv  # J01-R3-03 opt-in, same as SKYARC_ORDER_SCOPE=strict
++
++
+ def validate(v: bytes, a: str) -> tuple[bool, str]:
++    ok, why = validate_legacy(v, a)
++    if ok and STRICT and order_scope(normalize(a)) is None:
++        r = order_scope(normalize(v.decode("utf-8", "replace")))
++        if r:
++            return False, r
++    return ok, why
++
++
++def validate_legacy(v: bytes, a: str) -> tuple[bool, str]:
+     """Python mirror of lab219_build::validate."""
+     try:
+         raw = v.decode("utf-8")
+@@ -122,7 +197,7 @@
+         k = f"primitive_acceleration_structure {n}"
+         if k in an and k not in s:
+             return False, f"missing {n}"
+-    if ORDER in squash(an) and ORDER not in squash(s):
++    if ORDER in order_key(an) and ORDER not in order_key(s):
+         return False, "missing equal-distance id order"
+     have = set(entries(raw))
+     for e in entries(a):
+@@ -194,7 +269,8 @@
+         (pipe, "if lab::freeze(lib, used)", 1), (lab, "fn partial()", 1), (lab, "fn seal()", 1),
+         (lab, "fn json_escape(", 1), (scene, 'super::lab218::mark("scene_build_start"', 1),
+         (scene, "super::lab218::digest_mesh(", 3), (scene, "super::lab218::digest_begin();", 1),
+-        (lab, "SEAL_VERSION: u32 = 2", 1), (lab, "fn compile_error(", 1), (pipe, "lab::compile_error(lib, &e);", 1),
++        (lab, "SEAL_VERSION: u32 = 2", 1), (lab, "fn trial_closed()", 1), (lab, "fn hash_ms()", 1),
++        (lab, "fn close_part(", 1), (lab, "fn compile_error(", 1), (pipe, "lab::compile_error(lib, &e);", 1),
+         (scene, "super::lab218::log_rt(d, ray::support(d))", 1),
+         (scene, "super::lab218::freeze_resources([", 1),
+         (build, "mod lab219_build;", 1), (build, "lab219_build::generate();", 1),
+@@ -203,6 +279,9 @@
+         c = text.count(pat)
+         if c != n:
+             errs.append(f"expected {n}x {pat!r}, found {c}")
++    modrs = (g / "src/apple/mod.rs").read_text(encoding="utf-8")
++    if modrs.count("lab218::trial_closed();") != 1:
++        errs.append("mod.rs: expected exactly one lab218::trial_closed();")
+     for name, text in (("pipeline.rs", pipe), ("scene.rs", scene), ("lab218.rs", lab)):
+         if re.search(r'include_str!\("bench218/', text):
+             errs.append(f"{name} still includes bench218 MSL")
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/patch.py ./patch.py
+--- ../../R3/C03/patch.py	2026-12-20 03:38:24
++++ ./patch.py	2026-12-20 07:37:51
+@@ -1,6 +1,6 @@
+-"""C03 · Duo 219 R3 public wiring patch (full draft; independent of R1/R2 files).
++"""C03 · Duo 219 R4 public wiring patch (full draft; independent of earlier rounds' files).
+ 
+-    apply(root, hooks="R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
++    apply(root, hooks="R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
+     revert(root) -> list[str]
+ 
+ `root` is a clone of D/baseline/src218 strictly below D/work/. Composition
+@@ -14,11 +14,12 @@
+ 
+ import hashlib
+ import importlib.util
++import os
+ import pathlib
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-ROUND = HERE.parent  # D/jobs/01/R3
++ROUND = HERE.parent  # D/jobs/01/R4
+ JOBS01 = HERE.parents[1]  # D/jobs/01
+ D = HERE.parents[3]  # .../R02
+ # N01-R2-05: every marker of a hook set, not one. A hook module may override
+@@ -96,6 +97,14 @@
+             "        let (terrain, heights) = world::terrain_for(bake);\n",
+             "        let (terrain, heights) = world::terrain_for(bake);\n        super::lab218::digest_mesh(3, &terrain);\n",
+         ),
++        # N05-R4-01: one public close point, after Duo done and every
++        # finalizer of the trial-finished block (V1/V3 edit other lines).
++        (
++            "graphics/src/apple/mod.rs",
++            "                    self.action(Action::Home);\n                }\n                return;\n            }\n            self.ui.period = t.period;\n",
++            "                    lab218::trial_closed(); // C03 R4: last statement after all finalizers\n"
++            "                    self.action(Action::Home);\n                }\n                return;\n            }\n            self.ui.period = t.period;\n",
++        ),
+         ("graphics/build.rs", "mod cloud_map;\n", "mod cloud_map;\nmod lab219_build;\n"),
+         (
+             "graphics/build.rs",
+@@ -133,11 +142,11 @@
+ 
+ 
+ def _hook_paths(hooks) -> dict[str, pathlib.Path]:
+-    if hooks in ("R3", "R2"):  # a named round, never a silent fallback to another
++    if hooks in ("R4", "R3", "R2"):  # a named round, never a silent fallback to another
+         return {w: JOBS01 / hooks / w / "patch.py" for w in ("I2", "I1")}
+     if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
+         return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
+-    raise RuntimeError('hooks must be "R3", "R2", {"I2": path, "I1": path} or None')
++    raise RuntimeError('hooks must be "R4", "R3", "R2", {"I2": path, "I1": path} or None')
+ 
+ 
+ def _marks(who: str, mod) -> dict[str, list[str]]:
+@@ -250,7 +259,7 @@
+     return files
+ 
+ 
+-def apply(root: pathlib.Path, hooks="R3") -> list[str]:
++def apply(root: pathlib.Path, hooks="R4") -> list[str]:
+     root = pathlib.Path(root).absolute()
+     _guard(root)
+     if not (root / "graphics/src/apple/lab218.rs").is_file():
+@@ -269,19 +278,50 @@
+         for m in reversed(applied):
+             getattr(m, "revert_hooks", lambda r: None)(root)
+         raise
+-    for p, t in files.items():
+-        p.write_text(t, encoding="utf-8")
+-        log.append(f"edit {p.relative_to(root)}")
+-    for rel, body in _creates():
+-        p = root / rel
+-        p.parent.mkdir(parents=True, exist_ok=True)
+-        if not p.exists():
+-            p.write_text(body, encoding="utf-8")
+-            log.append(f"create {rel}")
++    _commit(root, files, applied, log)
+     log.append(f"c03 fingerprint {fingerprint()}")
+     return log
+ 
+ 
++def _atomic(p: pathlib.Path, text: str) -> None:
++    tmp = p.with_name(p.name + ".c03tmp")
++    try:
++        tmp.write_text(text, encoding="utf-8")
++        os.replace(tmp, p)
++    finally:
++        if tmp.exists():
++            tmp.unlink()
++
++
++def _commit(root: pathlib.Path, files: dict, applied: list, log: list[str]) -> None:
++    """N01-R3-06b: every file goes through a temporary and os.replace; any
++    failure restores the originals, removes created files and reverts the
++    hooks applied in this call, so the clone is never left half-patched."""
++    originals = {p: _read(p) for p in files}
++    done: list[pathlib.Path] = []
++    created: list[pathlib.Path] = []
++    try:
++        for p, t in files.items():
++            _atomic(p, t)
++            done.append(p)
++            log.append(f"edit {p.relative_to(root)}")
++        for rel, body in _creates():
++            p = root / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            if not p.exists():
++                _atomic(p, body)
++                created.append(p)
++                log.append(f"create {rel}")
++    except Exception:
++        for p in reversed(done):
++            _atomic(p, originals[p])
++        for p in created:
++            p.unlink(missing_ok=True)
++        for m in reversed(applied):
++            getattr(m, "revert_hooks", lambda r: None)(root)
++        raise
++
++
+ def revert(root: pathlib.Path) -> list[str]:
+     """Undo C03 edits only (I1/I2 hooks are theirs to revert)."""
+     root = pathlib.Path(root).absolute()
+@@ -295,7 +335,7 @@
+             raise RuntimeError(f"{rel} changed since apply, refusing revert")
+     log: list[str] = []
+     for p, t in files.items():
+-        p.write_text(t, encoding="utf-8")
++        _atomic(p, t)
+         log.append(f"revert {p.relative_to(root)}")
+     for rel, _ in _creates():
+         p = root / rel
+@@ -321,7 +361,7 @@
+     sys.dont_write_bytecode = True
+     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+     if cmd == "apply" and len(sys.argv) >= 3:
+-        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R2" if "--r2-hooks" in sys.argv else "R3"))))
++        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R3" if "--r3-hooks" in sys.argv else "R4"))))
+     elif cmd == "revert" and len(sys.argv) == 3:
+         print("\n".join(revert(pathlib.Path(sys.argv[2]))))
+     elif cmd == "fingerprint":
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/src/lab218_tail.rs ./src/lab218_tail.rs
+--- ../../R3/C03/src/lab218_tail.rs	2026-12-20 03:40:10
++++ ./src/lab218_tail.rs	2026-12-20 07:38:22
+@@ -296,6 +296,9 @@
+ // Normal launches skip it entirely (no clock read, no hashing).
+ static CONTENT_ON: OnceLock<bool> = OnceLock::new();
+ static DIGEST: std::sync::Mutex<(u64, u64, u32)> = std::sync::Mutex::new((0, 0, 0)); // hash, bytes, meshes
++/// N01-R3-06a / J01-R3-03: hashing time of this build, nanoseconds, measured
++/// only under --diag219 (otherwise no clock read); u64::MAX = not measured.
++static HASH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+ static CONTENT: OnceLock<String> = OnceLock::new();
+ fn content_on() -> bool {
+     *CONTENT_ON.get_or_init(|| {
+@@ -318,11 +321,13 @@
+ pub(super) fn digest_begin() {
+     if content_on() {
+         if let Ok(mut d) = DIGEST.lock() { *d = (0x243f6a8885a308d3, 0, 0); }
++        HASH_NS.store(if diag_on() { 0 } else { u64::MAX }, std::sync::atomic::Ordering::Relaxed);
+     }
+ }
+ /// `tag` separates roles (1 district page, 2 city, 3 terrain).
+ pub(super) fn digest_mesh(tag: u8, m: &crate::world::Mesh) {
+     if !content_on() { return; }
++    let clock = diag_on().then(std::time::Instant::now);
+     let parts: [&[u8]; 4] = [
+         bytemuck::cast_slice(&m.vertices),
+         bytemuck::cast_slice(&m.indices),
+@@ -338,7 +343,20 @@
+         d.0 = h;
+         d.2 += 1;
+     }
++    if let Some(t) = clock {
++        let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
++        // Only the scene loader thread writes HASH_NS.
++        let v = HASH_NS.load(std::sync::atomic::Ordering::Relaxed);
++        if v != u64::MAX {
++            HASH_NS.store(v.saturating_add(ns).min(u64::MAX - 1), std::sync::atomic::Ordering::Relaxed);
++        }
++    }
+ }
++/// Summed digest_mesh time of this build in ms, None when not measured.
++pub(super) fn hash_ms() -> Option<f64> {
++    let ns = HASH_NS.load(std::sync::atomic::Ordering::Relaxed);
++    (ns != u64::MAX).then(|| ns as f64 / 1e6)
++}
+ /// Called by freeze_resources: freezes the digest of this build.
+ fn freeze_content() {
+     if !content_on() { return; }
+@@ -348,7 +366,38 @@
+     if *f != v {
+         eprintln!("Duo219 stale content rejected={v} frozen={f}");
+     }
+-    mark("content_digest", &format!("meshes={n} bytes={bytes} content={v}"));
++    // `ms=` of this mark is a timestamp; the hashing cost is hash_ms (summed
++    // time inside digest_mesh), the only part a load breakdown may subtract.
++    let hm = hash_ms().map_or("unmeasured".to_string(), |m| format!("{m:.3}"));
++    mark("content_digest", &format!("meshes={n} bytes={bytes} content={v} hash_ms={hm}"));
+ }
+ /// 16 hex of every source mesh, "" when not computed (normal launch).
+ pub(super) fn content() -> &'static str { CONTENT.get().map_or("", String::as_str) }
++
++// --- trial close (N05-R4-01) ----------------------------------------------------
++// One public write point after `Duo done` and every finalizer (V1, V3, ...):
++// the last statement of the trial-finished block in mod.rs. Collectors wait
++// for exactly one `Duo219 closed` line (with a short deadline) instead of
++// pulling at `Duo done`. Finalizers report with close_part() beforehand.
++static CLOSE_PARTS: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
++static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// A finalizer's own verdict (e.g. "V1", "V3"), before trial_closed().
++#[allow(dead_code)] // called by V1/V3 finalizers when they adopt it
++pub(super) fn close_part(name: &'static str, ok: bool) {
++    if let Ok(mut v) = CLOSE_PARTS.lock() {
++        v.push((name, ok));
++    }
++}
++/// Prints `Duo219 closed {...}` once per process. `valid` is the AND of the
++/// registered parts (true with none); `registered` lets a collector require
++/// the parts it expects (e.g. V1 for VS/VO) instead of trusting `valid`.
++pub(super) fn trial_closed() {
++    if CLOSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        return;
++    }
++    let parts = CLOSE_PARTS.lock().map(|v| v.clone()).unwrap_or_default();
++    let valid = parts.iter().all(|(_, ok)| *ok);
++    let list: Vec<String> = parts.iter().map(|(n, ok)| format!("{{\"name\":\"{}\",\"ok\":{ok}}}", json_escape(n))).collect();
++    eprintln!("Duo219 closed {{\"schema\":1,\"valid\":{valid},\"registered\":{},\"parts\":[{}],\"requested\":\"{}\",\"actual\":\"{}\",\"seal\":\"{}\"}}",
++        parts.len(), list.join(","), json_escape(requested()), json_escape(&actual()), seal());
++}
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/src/lab219_build.rs ./src/lab219_build.rs
+--- ../../R3/C03/src/lab219_build.rs	2026-12-20 03:38:12
++++ ./src/lab219_build.rs	2026-12-20 07:36:23
+@@ -52,7 +52,9 @@
+         Ok("off") | Ok("0") | Ok("OFF")
+     );
+     let native = cfg!(feature = "apple-native");
+-    let (table, manifest) = build(&root.join("src/apple/bench219"), &out, native, off);
++    println!("cargo:rerun-if-env-changed=SKYARC_ORDER_SCOPE");
++    let strict = matches!(std::env::var("SKYARC_ORDER_SCOPE").as_deref(), Ok("strict"));
++    let (table, manifest) = build_scoped(&root.join("src/apple/bench219"), &out, native, off, strict);
+     fs::write(out.join("lab219_table.rs"), table).unwrap();
+     fs::write(out.join("lab219_manifest.txt"), &manifest).unwrap();
+     for line in manifest.lines().filter(|l| l.starts_with("reject")) {
+@@ -63,6 +65,10 @@
+ /// Returns (Rust table, manifest text). Writes accepted copies to
+ /// `out/bench219/<ARM>/<lib>.metal`. Pure apart from those files.
+ pub fn build(dir: &Path, out: &Path, native: bool, off: bool) -> (String, String) {
++    build_scoped(dir, out, native, off, false)
++}
++
++pub fn build_scoped(dir: &Path, out: &Path, native: bool, off: bool, strict: bool) -> (String, String) {
+     let mut a_sha: Vec<String> = Vec::new();
+     let mut a_src: Vec<Option<String>> = Vec::new();
+     for f in A_FILES {
+@@ -79,7 +85,7 @@
+     } else {
+         "on"
+     };
+-    let mut man = format!("state {state}\n");
++    let mut man = format!("state {state}\nscope {}\n", if strict { "strict" } else { "legacy" });
+     for (f, h) in A_FILES.iter().zip(&a_sha) {
+         let _ = writeln!(man, "A {f} {h}");
+     }
+@@ -123,7 +129,7 @@
+                     continue;
+                 };
+                 let bytes = fs::read(&p).unwrap_or_default();
+-                match validate(&bytes, a) {
++                match validate_scoped(&bytes, a, strict) {
+                     Err(r) => {
+                         let _ = writeln!(man, "reject {arm} {lib} {r}");
+                     }
+@@ -212,7 +218,7 @@
+ pub fn entries(src: &str) -> Vec<String> {
+     // N01-R2-07: preprocessor lines and [[...]] attributes (which may hold
+     // parentheses) are not part of a declaration's token stream.
+-    let t = strip_attributes(&normalize(src)
++    let t = strip_attributes(&join_continuations(&normalize(src))
+         .lines()
+         .filter(|l| !l.trim_start().starts_with('#'))
+         .collect::<Vec<_>>()
+@@ -268,6 +274,92 @@
+     o
+ }
+ 
++/// N01-R3-05: a backslash-newline continues a (preprocessor) line; join it
++/// before whole `#` lines are dropped so no macro tail leaks into the tokens.
++pub fn join_continuations(t: &str) -> String {
++    t.replace("\\\r\n", " ").replace("\\\n", " ")
++}
++
++/// Form for the equal-distance order rule: no whitespace, no parentheses, so
++/// `(distance == closest) && (candidate < index)` matches (N01-R3-05).
++pub fn order_key(t: &str) -> String {
++    t.chars().filter(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect()
++}
++
++/// Body of the `reflectedHit` definition (balanced braces), if any.
++pub fn reflected_body(t: &str) -> Option<&str> {
++    let mut from = 0;
++    while let Some(i) = t[from..].find("reflectedHit(") {
++        let start = from + i + "reflectedHit".len();
++        // balanced parameter list
++        let b = t.as_bytes();
++        let (mut depth, mut j) = (0i32, start);
++        while j < b.len() {
++            match b[j] {
++                b'(' => depth += 1,
++                b')' => {
++                    depth -= 1;
++                    if depth == 0 {
++                        break;
++                    }
++                }
++                _ => {}
++            }
++            j += 1;
++        }
++        let rest = t.get(j + 1..)?;
++        let k = rest.len() - rest.trim_start().len();
++        if rest[k..].starts_with('{') {
++            let open = j + 1 + k;
++            let mut d = 0i32;
++            for (n, c) in t[open..].char_indices() {
++                match c {
++                    '{' => d += 1,
++                    '}' => {
++                        d -= 1;
++                        if d == 0 {
++                            return Some(&t[open..open + n + 1]);
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            return None;
++        }
++        from = start;
++    }
++    None
++}
++
++/// J01-R3-03 (opt-in, SKYARC_ORDER_SCOPE=strict): the order rule must sit in
++/// the hit loop of the `reflectedHit` definition, after `while(query.next())`
++/// and the `query.reset(..nativeScene..)`, with no constant-false guard in
++/// that body and no `#if 0` in the file. Returns the refusal reason.
++pub fn order_scope(v: &str) -> Result<(), String> {
++    let t = join_continuations(v);
++    if squash(&t).contains("#if0") {
++        return Err("strict: #if 0 present".into());
++    }
++    let body = reflected_body(&t).ok_or("strict: no reflectedHit definition")?;
++    let key = order_key(body);
++    let sq = squash(body);
++    for dead in ["if(false", "if(0)", "if(0&&", "false&&", "&&false", "while(false"] {
++        if sq.contains(dead) {
++            return Err(format!("strict: constant-false guard {dead:?} in reflectedHit"));
++        }
++    }
++    let reset = key.find("query.reset").ok_or("strict: no query.reset in reflectedHit")?;
++    if !key[reset..].contains("nativeScene") {
++        return Err("strict: query.reset without nativeScene".into());
++    }
++    let lp = key.find("whilequery.next").ok_or("strict: no while(query.next()) loop")?;
++    match key[lp..].find(ORDER) {
++        Some(_) if reset < lp => Ok(()),
++        Some(_) => Err("strict: loop before reset".into()),
++        None => Err("strict: equal-distance order not inside the hit loop".into()),
++    }
++}
++
+ /// Whitespace-free form for token-level comparisons.
+ pub fn squash(t: &str) -> String {
+     t.chars().filter(|c| !c.is_whitespace()).collect()
+@@ -280,6 +372,19 @@
+ /// comment-free text. Soft warnings (count changes the author must explain)
+ /// are returned as text.
+ pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
++    validate_scoped(bytes, a, false)
++}
++
++/// `strict` adds the J01-R3-03 function-scope order check when A has one.
++pub fn validate_scoped(bytes: &[u8], a: &str, strict: bool) -> Result<String, String> {
++    let w = validate_legacy(bytes, a)?;
++    if strict && order_scope(&normalize(a)).is_ok() {
++        order_scope(&normalize(std::str::from_utf8(bytes).unwrap_or("")))?;
++    }
++    Ok(w)
++}
++
++fn validate_legacy(bytes: &[u8], a: &str) -> Result<String, String> {
+     let raw = std::str::from_utf8(bytes).map_err(|_| "not utf-8".to_string())?;
+     if raw.trim().is_empty() {
+         return Err("empty".into());
+@@ -304,7 +409,7 @@
+             return Err(format!("missing {name}"));
+         }
+     }
+-    if squash(&an).contains(ORDER) && !squash(&v).contains(ORDER) {
++    if order_key(&an).contains(ORDER) && !order_key(&v).contains(ORDER) {
+         return Err("missing equal-distance id order".into());
+     }
+     let have = entries(raw);
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/tests/lab_run.rs.in ./tests/lab_run.rs.in
+--- ../../R3/C03/tests/lab_run.rs.in	2026-12-20 03:39:04
++++ ./tests/lab_run.rs.in	2026-12-20 07:38:07
+@@ -30,6 +30,11 @@
+     // in-place change with identical counts must change the digest (fresh process emulated by recompute)
+     { let mut h = 0x243f6a8885a308d3u64; let a = digest_bytes(h, &[1,0,0,0,2,0,0,0]); h = 0x243f6a8885a308d3; let b = digest_bytes(h, &[1,0,0,0,3,0,0,0]); assert_ne!(a, b); }
+     compile_error(Lib::Daylight, "error: x\ny");
++    // N01-R3-06a: hashing time is measured only under --diag219
++    if mode == "ctrl" { assert!(hash_ms().is_some(), "diag measures hash_ms"); } else { assert!(hash_ms().is_none(), "no clock without diag"); }
++    // N05-R4-01: one close line, AND of registered parts
++    if mode == "G" { close_part("V1", true); close_part("V3", false); }
++    trial_closed(); trial_closed();
+     freeze_resources([1,2,3,4,0]);
+     println!("actual={} requested={} raster={}", actual(), requested(), lib_origin(0));
+     println!("{}", summary());
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R3/C03/tests/t_build.rs ./tests/t_build.rs
+--- ../../R3/C03/tests/t_build.rs	2026-12-20 03:38:34
++++ ./tests/t_build.rs	2026-12-20 07:38:07
+@@ -59,6 +59,30 @@
+     let wrapped = hw.replace("distance == closest && candidate < index", "distance==closest &&\n   candidate<index");
+     assert_ne!(wrapped, hw);
+     assert!(ok(wrapped).is_ok(), "ORDER whitespace");
++    // N01-R3-05 (kept as permanent counter-examples)
++    let macro_ml = hw.replacen("fragment tree_fsOutput tree_fs(", "#define CLAMP_WIN(x) \\\n    clamp((x), 0.0f, 1.0f)\nfragment tree_fsOutput tree_fs(", 1);
++    assert!(ok(macro_ml.clone()).is_ok(), "entry after multi-line #define");
++    let crlf = hw.replacen("fragment tree_fsOutput tree_fs(", "#define W(x) \\\r\n    (x)\r\nfragment tree_fsOutput tree_fs(", 1);
++    assert!(ok(crlf).is_ok(), "entry after CRLF continuation");
++    let paren = hw.replace("distance == closest && candidate < index", "(distance == closest) && (candidate < index)");
++    assert_ne!(paren, hw);
++    assert!(ok(paren.clone()).is_ok(), "parenthesised ORDER");
++    assert_eq!(ok(hw.replace("distance == closest && candidate < index", "distance == closest && candidate <= index")), Err("missing equal-distance id order".to_string()));
++    // J01-R3-03 strict scope (opt-in)
++    let st = |v: String| b::validate_scoped(v.as_bytes(), &hw, true);
++    assert!(st(hw.clone()).is_ok(), "A passes strict");
++    assert!(st(paren).is_ok() && st(macro_ml).is_ok(), "fixed forms pass strict");
++    let moved = hw.replace("(distance == closest && candidate < index)", "(false)") + "\nbool fake_order(float distance, float closest, uint candidate, uint index) { return distance == closest && candidate < index; }\n";
++    assert!(ok(moved.clone()).is_ok(), "legacy substring rule accepts the moved order");
++    assert!(st(moved).unwrap_err().contains("not inside the hit loop"), "strict rejects order outside reflectedHit loop");
++    let dead = hw.replace("if (distance < closest || (distance == closest && candidate < index))", "if (false && (distance < closest || (distance == closest && candidate < index)))");
++    assert_ne!(dead, hw);
++    assert!(st(dead).unwrap_err().contains("constant-false"), "strict rejects dead guard");
++    assert!(st(hw.clone() + "\n#if 0\n#endif\n").unwrap_err().contains("#if 0"));
++    for f in b::LIBS { let a = fs::read_to_string(out.join(format!("{}.metal", f.0))).unwrap(); assert!(b::order_scope(&b::normalize(&a)).is_ok(), "A {} strict", f.0); }
++    let (_, ms) = b::build_scoped(d, out, true, false, true);
++    assert!(ms.contains("scope strict"));
++    println!("N01-R3-05 / J01-R3-03 counter-examples OK");
+     println!("N01 counter-examples OK");
+     fs::write("table.rs", &t).unwrap();
+     println!("BUILD OK");

@@ -1,0 +1,358 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R21/P2/upload.rs	2026-12-20 08:05:40
++++ upload.rs	2026-12-20 08:23:16
+@@ -1,4 +1,13 @@
+-//! 07 / P2 · R21 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R22 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R22 (D/reviews/R21/07/development.md + R11–R14 N07/J07/decision):
++//! partial second seal via S6 `finish_checked` (validated before SEALED);
++//! failed / dropped Whole builds end their grant (`Plan::reject_build`);
++//! `release_revoked_live` needs `revoked()`, a proven prev (`can_unpin`;
++//! Whole keeps its S6 grant per ring entry) and waits for every in-flight
++//! ring entry and retiring lease (`release_need`); a projection fallback
++//! against a dayproj registration refuses at once (`PathMismatch`) after
++//! releasing the cache; `gather_free_for` per direction.
+ //!
+ //! R21 (D/reviews/R20/07/development.md + R7–R10 N07/J07/decision): a
+ //! real frame clears `prev` only after a successful certification;
+@@ -669,6 +678,16 @@
+ /// eligibility and its cap, then calls this — one formula for both.
+ pub fn peak_items_for(shape: &Shape, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault> {
+     let [w, h] = spec.base.grid;
++    // R22 (N07-R14-05): a grid / strip height P1 would refuse is refused
++    // here too, and a Direct profile must carry a real S6 ledger charge.
++    if w == 0 || h == 0 || w % PAGE_SIDE != 0 || h % PAGE_SIDE != 0
++        || plan.strip_rows == 0 || plan.strip_rows % PAGE_SIDE != 0
++    {
++        return Err(Fault::Grid);
++    }
++    if shape.direct && spec.ledger_bytes == 0 {
++        return Err(Fault::Size);
++    }
+     let (w, h) = (w as u64, h as u64);
+     let cells = ck_mul(w / 8, h / 8)?;
+     let dir = ck_add(
+@@ -694,7 +713,12 @@
+     }
+     let tris = spec.base.triangles as u64;
+     let bands = spec.base.bands_per_tri.max(1) as u64;
+-    let bins = ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?;
++    // R22 (N07-R14-05): + the CSR start column (one u32 per band + 1).
++    let band_rows = (h).div_ceil(plan.strip_rows as u64);
++    let bins = ck_add(
++        ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?,
++        ck_mul(ck_add(band_rows, 1)?, 4)?,
++    )?;
+     let projection = spec.projection_bytes.unwrap_or(0);
+     let dusk = if lower::PAGE_DUSK && !plan.fused {
+         let per = spec
+@@ -1289,6 +1313,9 @@
+     lease: Option<dirty::SlotLease>,
+     /// Direct: the lease S6 issued names this slot's key (R6 check).
+     lease_ok: bool,
++    /// R22 (S6 R21): Whole only — the S6 grant this generation was built
++    /// under (from the build guard's Plan); proves `can_unpin` for prev.
++    s6: Option<dirty::Ticket>,
+ }
+ 
+ struct Stage<K> {
+@@ -2223,6 +2250,9 @@
+         r.last_use = 0;
+         r.key = Some(st.key);
+         r.ticket = st.ticket;
++        // R22: keep the S6 grant of this Whole generation (if the guard is a
++        // Plan) as the later unpin proof; none → prev never released early.
++        r.s6 = st.live.local_plan().map(|p| p.ticket().clone());
+         self.gens.push_back((gen, i));
+         self.live = Some(i);
+         self.live_view = Some(st.view);
+@@ -2243,6 +2273,13 @@
+     /// bindable. `retired` stays with the live DIR (never released here).
+     pub fn discard(&mut self) {
+         if let Some(st) = self.staged.take() {
++            // R22 (S6 R21): a dropped Whole stage ends its production grant
++            // (no-op if already revoked; never a published grant).
++            if !self.direct {
++                if let Some(pl) = st.live.local_plan() {
++                    let _ = pl.reject_build();
++                }
++            }
+             // R19 (N07-R4-06): with slim on, a discarded candidate that had
+             // already been copied into an (unpinned) ring slot leaves no
+             // CPU DIR behind — that slot is not in `gens`, so `reclaim`
+@@ -2296,8 +2333,11 @@
+     /// non-zero, `begin_direct` refuses (`Rejected(Pool)`); M2 keeps the
+     /// previous complete scene or builds on Whole.
+     pub fn quarantined_plans(&self) -> usize {
+-        self.dead_plans.len()
+-            + usize::from(self.ledger.as_ref().is_some_and(|l| l.cleanup_pending()))
++        // R22 (N07-R11-12): a quarantined plan IS the ledger's pending
++        // cleanup — count it once, not twice (abandon is `health().abandoned`).
++        self.dead_plans
++            .len()
++            .max(usize::from(self.ledger.as_ref().is_some_and(|l| l.cleanup_pending())))
+     }
+ 
+     /// R12: the single read-only report entry for M2 / S6 (see `Health`).
+@@ -2349,6 +2389,15 @@
+             .unwrap_or(0)
+     }
+ 
++    /// R22: the watermark a capacity release must wait for — every ring
++    /// entry still held (including in-flight old rings, not only live /
++    /// prev) and every lease waiting in the retiring queue.
++    fn release_need(&self) -> u64 {
++        let ring = self.ring.iter().map(|r| r.last_use).max().unwrap_or(0);
++        let retiring = self.retiring.iter().map(|(_, last)| *last).max().unwrap_or(0);
++        ring.max(retiring).max(self.pinned_until())
++    }
++
+     /// R13: read-only state of the whole-pool surrender protocol.
+     /// `can_rebuild`: this Direct pool will never be written again (borrow
+     /// stopped + S6 `abandoned`), so M2 may build a NEW pool / ledger /
+@@ -2373,7 +2422,7 @@
+             can_destroy,
+             outstanding_leases: self.ledger.as_ref().map_or(0, |l| l.outstanding_leases()),
+             retiring_leases: self.retiring.len(),
+-            need: self.pinned_until(),
++            need: self.release_need(),
+             completed: self.completed,
+         }
+     }
+@@ -2443,7 +2492,9 @@
+         if self.ring[l].ticket != live_ticket.layout_ticket() {
+             return Err(Refuse::Ledger(dirty::Error::Mismatch));
+         }
+-        if live_ticket.live() || live_ticket.authorized() {
++        // R22 (S6 R21): only the terminal REVOKED state counts — FINALIZING
++        // also satisfies `!live && !authorized`.
++        if !live_ticket.revoked() {
+             return Err(Refuse::Ledger(dirty::Error::Stale));
+         }
+         if self.direct {
+@@ -2454,10 +2505,31 @@
+             if !same {
+                 return Err(Refuse::Ledger(dirty::Error::Mismatch));
+             }
+-        } else if self.pool.is_none() {
+-            return Err(Refuse::LedgerLent);
++        } else {
++            if self.pool.is_none() {
++                return Err(Refuse::LedgerLent);
++            }
++            // The saved S6 grant of the live Whole generation, when any,
++            // must be this very ticket.
++            if self.ring[l].s6.as_ref().is_some_and(|t| !t.same(live_ticket)) {
++                return Err(Refuse::Ledger(dirty::Error::Mismatch));
++            }
+         }
+-        let need = self.pinned_until();
++        // R22: a pinned prev is released only with its own proof — revoked
++        // and covered (Direct: its lease; Whole: its saved S6 grant).
++        if let Some(p) = self.prev.filter(|&p| p != l) {
++            let r = &self.ring[p];
++            let proven = match (&r.lease, &r.s6) {
++                (Some(lease), _) => lease.can_unpin(r.last_use, self.completed),
++                (None, Some(t)) => t.can_unpin(r.ticket, r.last_use, self.completed),
++                (None, None) => false,
++            };
++            if !proven {
++                return Err(Refuse::Ledger(dirty::Error::Stale));
++            }
++        }
++        // R22: wait for every in-flight ring entry and retiring lease too.
++        let need = self.release_need();
+         if self.completed < need {
+             return Err(Refuse::InFlight {
+                 need,
+@@ -2503,7 +2575,7 @@
+         if !l.abandoned() {
+             return Err(Refuse::Ledger(dirty::Error::Stale));
+         }
+-        let need = self.pinned_until();
++        let need = self.release_need(); // R22: all in-flight entries
+         if self.completed < need {
+             return Err(Refuse::InFlight {
+                 need,
+@@ -2729,6 +2801,7 @@
+                     last_use: 0,
+                     lease: None,
+                     lease_ok: false,
++                    s6: None,
+                 });
+                 Ok(self.ring.len() - 1)
+             }
+@@ -2868,6 +2941,21 @@
+     /// confirm with `workspace_bytes()`, then re-admit.
+     pub fn gather_free(&self, plan: &Plan, spec: &PeakSpec) -> bool {
+         self.indexed_certain(plan, spec)
++    }
++
++    /// R22: the exact per-direction condition `Job::run` uses to take the
++    /// S3 Indexed path (no gather copy). Day: flags 3, full build, non-
++    /// fused, Quad::Off, no projection (none can start, so none can fall
++    /// back). Dusk: PAGE_DUSK + STRIP_REUSE, non-fused, Quad::Off, no
++    /// projection. The run-time BinTag / Indexed::borrow gate can still
++    /// refuse a job — then the job is rejected, never re-gathered.
++    pub fn gather_free_for(&self, plan: &Plan, spec: &PeakSpec, day: bool) -> bool {
++        let common = !plan.fused && self.quad == Quad::Off && !self.day_eligible(plan);
++        if day {
++            common && self.flags == 3 && spec.authorised_cells.is_none()
++        } else {
++            common && lower::PAGE_DUSK && lower::STRIP_REUSE
++        }
+     }
+ 
+     /// R18: both directions of this configuration certainly take the S3
+@@ -3609,9 +3697,6 @@
+             full_seal,
+             ..
+         } = job;
+-        // R9: disarm before the workspace goes back (return_scratch clears
+-        // `lent` itself); a later drop of `lend` is then a no-op.
+-        lend.disarm();
+         // R8: the path that actually ran. Only the DayProjection → binning
+         // fallback changes a configuration bit (S3's single-page fallbacks
+         // inside runs / 2×2 do not: S6 keeps the configured bit).
+@@ -3667,6 +3752,11 @@
+         }
+         self.flush_deferred();
+         self.return_scratch(scratch);
++        // R22 (N07-R11-04 / R14-12): disarm only AFTER the workspace is back
++        // (return_scratch clears `lent`); an unwind before this point still
++        // clears it through `Lend::drop`, so the other profile never stays
++        // Busy.
++        lend.disarm();
+         self.reclaim();
+         let r = match r {
+             // Either the caller's guard or the grant's own handle (same S6
+@@ -3697,8 +3787,14 @@
+             r
+         };
+         let r = match (r, full) {
++            // R22 (S6 R21): the checked second seal — S6 validates against
++            // the real pool length, configuration and sun, seals the header
++            // and only then marks SEALED; on failure it revokes the grant.
++            // Replaces `finish` + the later partial seal_header/validate_abi.
+             (Ok(()), false) => match local {
+-                Some(lc) => lc.finish(&dir).map_err(Outcome::Rejected),
++                Some(lc) => lc
++                    .finish_checked(&mut dir, self.pool_words(), view.s, self.abi())
++                    .map_err(Outcome::Rejected),
+                 None => Err(Outcome::Rejected(Fault::Snapshot)),
+             },
+             (other, _) => {
+@@ -3714,8 +3810,19 @@
+                 }
+             }
+         };
++        // R22 (S6 R21): a failed Whole build ends its production grant
++        // (BUILDING / STAGING only; idempotent; never a published one).
++        // Direct grants are ended by the S6 ledger's checked discard.
++        let reject_whole = |s: &Self| {
++            if !s.direct {
++                if let Some(pl) = handle.local_plan() {
++                    let _ = pl.reject_build();
++                }
++            }
++        };
+         if let Err(o) = r {
+             drop_new(self);
++            reject_whole(self);
+             // Direct: clear and return this job's STAGING pages (S6 ledger);
+             // HELD pages of live / prev / in-flight generations untouched.
+             if let Some(pl) = plan {
+@@ -3738,12 +3845,13 @@
+                 .ok_or(Fault::Snapshot)
+                 .and_then(|s| s.validate(&mut dir, self.pool_words(), view.s, ticket, self.abi()))
+         } else {
++            // R22: already sealed and validated by S6 `finish_checked`.
+             drop(full_seal);
+-            dir.seal_header();
+-            DirBuf::validate_abi(&dir.words, self.pool_words(), view.s, ticket, self.abi())
++            Ok(())
+         };
+         if let Err(f) = checked {
+             drop_new(self);
++            reject_whole(self);
+             if let Some(pl) = plan {
+                 self.discard_plan(pl);
+             }
+@@ -3892,6 +4000,16 @@
+                 }
+             }
+         }
++        // R22 (S6 R21 `can_begin`; N07-R11-05 / R14-08): pre-check the
++        // ledger BEFORE `begin_inner` may supersede (discard) the waiting
++        // candidate — a refusal here changes nothing. Lent ledger → Busy
++        // later in `begin_inner`, as before.
++        if let Some(l) = self.ledger.as_ref() {
++            if l.can_begin(&grant.plan).is_err() {
++                self.stats.pool_rejects += 1;
++                return Err(Outcome::Rejected(Fault::Pool));
++            }
++        }
+         // S6 R7: the grant must have been issued for exactly this backend
+         // configuration (columns incl. COL_ROWS, Direct, runs) and ABI.
+         if !grant.plan.matches_backend(self.columns, true, self.runs)
+@@ -3930,7 +4048,11 @@
+         };
+         if !started {
+             // Stale grant or a ledger job still open: return everything.
+-            let o = self.end(job, Err(Outcome::Cancelled), &*grant.live);
++            // R22 (N07-R11-05 / R14-08): a refused ledger is a pool refusal,
++            // not a cancellation (the `can_begin` pre-check above makes this
++            // the rare race only).
++            self.stats.pool_rejects += 1;
++            let o = self.end(job, Err(Outcome::Rejected(Fault::Pool)), &*grant.live);
+             return Err(o);
+         }
+         Ok(job)
+@@ -4611,6 +4733,7 @@
+                         return Err(Outcome::Cancelled);
+                     }
+                     job.day_fell_back = true;
++                    early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
+                 }
+@@ -4619,6 +4742,7 @@
+                         return Err(Outcome::Cancelled);
+                     }
+                     job.day_fell_back = true;
++                    early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
+                 }
+@@ -4988,6 +5112,8 @@
+             // `Local::finish_exact`, which checks `matches_local` (original
+             // run count) and calls `exact.finish()` once; never directly.
+             // Failure arms above drop `exact` unfinished (S3: stopped).
++            // R22 (N07-R11-12): the non-empty exit re-checks the grant too.
++            (false, None) if !full && !job.live.live() => Err(Outcome::Cancelled),
+             (false, None) if !full => match (local.as_mut(), local_dir.as_deref()) {
+                 (Some(lc), Some(d)) => lc.finish_exact(d, exact).map_err(Outcome::Rejected),
+                 _ => Err(Outcome::Rejected(Fault::Snapshot)),
+@@ -5011,6 +5137,22 @@
+ 
+ /// Band index lists (CSR) for the strip row bands. Conservative superset:
+ /// projected y range ± PAD ± one cell, x culled with the same margin.
++/// R22 (N07-R8-02 / R10-06 / R14-07): the projection already fell back
++/// (its cache was dropped first). When the registered path carries the
++/// dayproj bit, the actual path can no longer match — refuse NOW with the
++/// actual bits instead of binning, rastering and writing pages that `end`
++/// would throw away. M2 then re-admits under a new ticket.
++fn early_path_mismatch<K>(job: &Job<K>) -> Result<(), Outcome> {
++    let actual = job.requested & !(1 << 3);
++    if actual != job.registered {
++        return Err(Outcome::PathMismatch {
++            requested: job.registered,
++            actual,
++        });
++    }
++    Ok(())
++}
++
+ /// R14: give the binning CSR's storage back (not only its length); the
+ /// tag goes with it, so nothing can reuse an emptied binning.
+ fn release_bins(s: &mut Scratch) {

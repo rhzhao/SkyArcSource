@@ -1,0 +1,197 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R25 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R26 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -26,5 +26,13 @@
+ _NEAR, _EMPTY, _COVER, _SUPER, _SOLO, _ROWS = 1, 2, 4, 8, 32, 64
+ 
++# M2.LIBS selects "both" for exactly these three originals. The library
++# label never selects a ray direction. The four remaining files stay A.
++_SUN = {
++    "hardware": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++    "daylight": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++    "clear_dusk": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++}
+ 
++
+ def _read(name):
+     script = Path(__file__).absolute()
+@@ -459,5 +467,5 @@
+         raise ValueError("S4 emitted reader disagrees with its recipe")
+     record = {
+-        "schema": "S4-R25",
++        "schema": "S4-R26",
+         "header_mode": ("regular", "lazy_head", "no_tail")[header],
+         "header_code": header,
+@@ -496,4 +504,6 @@
+             raise ValueError("S4 inconsistent P1 AUX selection")
+     record = reader_manifest(lazy_head=lazy_head, no_tail=no_tail, **opts)
++    if lazy_head and s5_branch == "split":
++        raise ValueError("S4 lazy_head conflicts with M2's split selection")
+     if record["header_mode"] == "no_tail":
+         if s5_branch == "near" or columns not in (None, 0, _ROWS):
+@@ -502,6 +512,121 @@
+         raise ValueError("S4 basic reader cannot consume row ABI")
+     return record
++
++
++def _post_output(text, digest):
++    """S5 checks the incoming glue. Its site edits must preserve the reader."""
++    footer, glue = "// ---- end light07 v9 ----\n", "// 07/M2 "
++    town = "float town_sun(\n"
++    if type(text) is not str or any(text.count(k) != 1 for k in (footer, glue, town)):
++        raise ValueError("S4 expected one embedded on-arm reader")
++    start = text.index(footer) + len(footer)
++    stop = text.index(glue)
++    if not start < stop < text.index(town) or sha256(text[start:stop].encode()).hexdigest() != digest:
++        raise ValueError("S4 embedded reader differs from the selected source")
+ 
+ 
++def _assembly_selection(bits, x4, x5):
++    """Compare M2's requested fields, including raw off + floor versus near."""
++    if type(bits) is not int or not 0 <= bits <= 0xff_ffff:
++        raise ValueError("S4 requires the complete 24-bit M2 assembly")
++    raw = x5.get("s5_branch", "off")
++    fields = {3: "wave", 4: "coalesce", 5: "mono_period", 7: "tiered", 13: "row_mask",
++              17: "order", 20: "shared", 22: "day_empty", 23: "dusk_range"}
++    flags = {0: "enabled", 1: "outline_fence", 2: "s5_ctx", 6: "zero_mul_guard",
++             8: "s5_prune", 11: "s5_compact", 18: "live", 21: "lazy"}
++    selected = {i: x4[name] for i, name in fields.items()}
++    selected.update({i: x5.get(name, False) for i, name in flags.items()})
++    selected.update({14: raw == "split", 15: raw == "near", 16: raw == "full"})
++    if any(bool(bits & (1 << i)) is not choice for i, choice in selected.items()):
++        raise ValueError("S4 assembly differs from the reader or its S5 consumer")
++    # S2 and S3 own bits 9, 10, 12 and 19. Unencoded source-only experiments
++    # cannot share the M2 runtime key with this assembly.
++    if x4["fine_rounds"] != 2 or x5.get("s5_min") or x5.get("s5_scope") or any(
++            x5.get(n) is not None for n in ("direct_residual", "defer_nearest", "narrow_proof",
++                                            "packed_s5_res", "site_proof", "s4_ray_proof")):
++        raise ValueError("S4 unversioned experimental option in M2 callback")
++
++
++def reader_post(*, manifest, expected_version, expected_assembly, s5, s5_options, s4, c02,
++                manifest_sources):
++    """One M2 variants callback. S5 alone rewrites the site and proves POOL."""
++    if type(manifest) is not dict or type(manifest.get("options")) is not dict:
++        raise ValueError("S4 requires a frozen reader manifest")
++    here = Path(__file__).absolute().parent.parent
++    for name, module in (("S4", s4), ("S5", s5), ("C02", c02)):
++        script = here / name / "patch.py"
++        if (Path(module.__file__).absolute() != script or
++                _digest(script) != manifest_sources[name]["patch.py"]):
++            raise ValueError(f"S4 mixed callback source: {name}")
++    x4, x5 = dict(manifest["options"]), dict(s5_options)
++    for name in ("lazy_head", "no_tail", "shared", "lean_page"):
++        key = "s4_" + name
++        if x5.setdefault(key, x4[name]) is not x4[name]:
++            raise ValueError(f"S4 conflicting S5 option: {key}")
++    branch = s5.validate_options(**x5)
++    pinned = host_manifest(s5_branch=branch, **x4)
++    _assembly_selection(expected_assembly, x4, x5)
++    if (type(expected_version) is not int or expected_version != pinned["version_tag"] or
++            json.dumps(manifest, sort_keys=True) != json.dumps(pinned, sort_keys=True)):
++        raise ValueError("S4 stale reader or wrong host version")
++    if any(manifest_sources["S4"].get(n) != h for n, h in pinned["sources"].items()):
++        raise ValueError("S4 unpinned reader payload")
++    if not callable(getattr(s5, "make_post", None)):
++        raise ValueError("S4 needs S5's final-library callback")
++    m2_pin = manifest_sources["M2"]["patch.py"]
++    process = s5.make_post(s4=s4, c02=c02, s4_options=x4, s5_options=x5,
++                           manifest_sources=manifest_sources, reader=pinned)
++    outputs = {}
++    closed = False
++
++    def post(text, *, a_lib=None):
++        nonlocal closed
++        if closed:
++            raise ValueError("S4 requires a fresh same-library callback")
++        closed = True  # any exception invalidates this entire assembly
++        if type(a_lib) is not str or type(text) is not str or text == a_lib:
++            raise ValueError("S4 needs both the on-arm text and its original library")
++        digest = sha256(a_lib.encode()).hexdigest()
++        name = next((n for n, h in _SUN.items() if digest == h), None)
++        if name is None or name in outputs:
++            raise ValueError("S4 unexpected or repeated A1 library")
++        result = process(text, a_lib=a_lib)
++        _post_output(result, pinned["msl_sha256"])
++        if pinned["header_code"] and branch != "split":
++            # S5 may replace a locally unproven site with 0. Never issue
++            # an independent reader receipt for that fallback library.
++            call = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
++            if result.count(call, result.index("float town_sun(\n")) != 1:
++                raise ValueError("S4 independent head lost its proven site")
++        outputs[name] = sha256(result.encode()).hexdigest()
++        closed = False
++        return result
++
++    def finish(libraries, *, chain):
++        nonlocal closed
++        if closed:
++            raise ValueError("S4 callback failed or was already consumed")
++        closed = True
++        if outputs.keys() != _SUN.keys() or libraries.keys() != _SUN.keys():
++            raise ValueError("S4 requires exactly the three post-processed sun libraries")
++        if any(type(libraries[n]) is not str or
++               sha256(libraries[n].encode()).hexdigest() != outputs[n] for n in _SUN):
++            raise ValueError("S4 post output changed or belongs to another period")
++        # Reuse the real M2 expansion. Never manufacture one library from
++        # another, and never stamp a partial batch or a different checkout.
++        script = here / "M2" / "patch.py"
++        if (getattr(chain, "__name__", None) != "chain" or
++                Path(chain.__code__.co_filename).absolute() != script or
++                _digest(script) != m2_pin):
++            raise ValueError("S4 requires this round's M2.chain")
++        chain(dict(libraries))
++        return {"version_tag": expected_version, "assembly": expected_assembly,
++                "recipe_sha256": pinned["recipe_sha256"],
++                "s5_branch": branch, "a1_sha256": dict(_SUN), "libraries": dict(outputs)}
++
++    post.finish = finish
++    return post
++
++
+ def _directory(value):
+     path = Path(value).absolute()
+@@ -605,4 +730,6 @@
+                                     dusk_range=dusk_range, lean_page=lean_page,
+                                     lazy_head=lazy_head, no_tail=no_tail))
++    if record["header_code"] and (expected_version is None or expected_recipe is None):
++        raise ValueError("S4 independent head needs a preflight version and recipe")
+     if expected_version is not None and (type(expected_version) is not int or
+                                          expected_version != record["version_tag"]):
+@@ -653,13 +780,9 @@
+         "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
+         "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+-    }:
+-        return src  # frozen apple/post
+-    if digest not in {
+-        "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
+-        "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+-        "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+         "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+         "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+     }:
++        return src  # frozen apple/post/night/nocturnal
++    if digest not in _SUN.values():
+         raise ValueError("S4 requires pristine A1 source (drift or duplicate)")
+     anchor = "float town_sun(\n"
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R25 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R26 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "f3a841396e5cf124a4d849469000abb58f389c9a4a8937c6e96f6b6e18dd02ba":
++    if sha256(data).hexdigest() != "a586fac59b29395a5b4db7460142db0f4714af7310d009882a373c7645d2dc57":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r25_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r26_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

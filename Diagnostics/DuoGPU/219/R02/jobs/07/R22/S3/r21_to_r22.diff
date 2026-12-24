@@ -1,0 +1,506 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R21 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
++//! R22 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -62,6 +62,13 @@
+         .checked_add(writer)?
+         .checked_add(size_of::<Option<&mut DirBuf>>())?
+         .checked_add(size_of::<Option<Indexed<'_>>>())?
++        .checked_add(size_of::<Option<EmptyBand<'_>>>())?
++        // The fixed CSR cursor is gone before the geometry check. No
++        // per-band array or per-worker copy of the complete source.
++        .checked_add(size_of::<[u32; 64]>().max(
++            size_of::<upper::BinGrid>().checked_add(size_of::<[V; 3]>())?
++                .checked_add(size_of::<[[f64; 3]; 3]>())?
++        ))?
+         .checked_add(size_of::<LedgerRuns<'_, '_>>().max(size_of::<Mirror<'_>>()))?
+         .checked_add(size_of::<Strip<'_>>())?
+         .checked_add(size_of::<Page>())?;
+@@ -182,6 +189,20 @@
+ pub fn writer_peak_parts(
+     page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>,
+ ) -> Result<(u64, u64), Fault> {
++    peak_parts(page_cap, direct, batched, local_cells, false)
++}
++
++/// Only for P2 end -> Local::finish_checked. Unlike immutable finish,
++/// a nonempty grant uses the transferred map for uniqueness in P1.
++pub fn writer_peak_checked_parts(
++    page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>,
++) -> Result<(u64, u64), Fault> {
++    peak_parts(page_cap, direct, batched, local_cells, true)
++}
++
++fn peak_parts(
++    page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>, checked: bool,
++) -> Result<(u64, u64), Fault> {
+     let b = writer_budget(page_cap, direct, batched, local_cells)?;
+     let (lists, work) = if direct {
+         // prepare_local drops its retirement vector before Exact::begin.
+@@ -197,7 +218,12 @@
+     // Local outlives the scratch loan. Its original map can overlap
+     // another direction AND the compatibility gate's uniqueness check.
+     // Restamp has no original map but must check inherited pages.
+-    let gate = layout::validate_scratch_bytes(page_cap)
++    let extra = if checked && local_cells != Some(0) {
++        0
++    } else {
++        layout::validate_scratch_bytes(page_cap)
++    };
++    let gate = extra
+         .checked_add(std::mem::size_of::<[u64; FULL_WORDS]>() as u64).ok_or(Fault::Size)?;
+     let end = b.claims.checked_add(gate).ok_or(Fault::Size)?;
+     // P2 adds claimed to the exclusive side. Shift as much of that
+@@ -333,8 +359,40 @@
+     list: &'a [u32],
+     day: bool,
+     full: Option<bool>,
++    flags: Option<u32>,
++}
++
++/// Optional zero-plane dispatch. Only a complete indexed borrow can
++/// issue it. The writer consumes it for exactly its next scheduled rect.
++/// No pointer to worker planes, copied face list or ambient state.
++#[must_use]
++pub struct EmptyBand<'p> {
++    plan: &'p super::dirty::Plan,
++    rect: Rect,
++    flags: u32,
+ }
+ 
++impl EmptyBand<'_> {
++    fn check(&self, dir: &DirBuf, format: &Format, direct: bool, runs: bool, cluster: bool)
++        -> Result<(), Fault>
++    {
++        // On a local grant this must run INSIDE Local::submit, even
++        // when every corner is empty and no allocator will be called.
++        plan_ticket(self.plan, dir, self.rect)?;
++        let bits = self.plan.paths().ok_or(Fault::Snapshot)?.selected;
++        if self.flags != dir.words[layout::H_FLAGS]
++            || !self.plan.matches_backend(format.columns(), direct, runs)
++            || (bits & 2 != 0) != format.rows
++            || (bits & 1 != 0) != direct || (bits & 4 != 0) != runs
++            || (bits & (1 << 11) != 0) != cluster
++            || bits >> 12 != 0 || bits & (8 | (3 << 4) | (1 << 6)) != 0
++        {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }
++}
++
+ impl<'a> Indexed<'a> {
+     /// P2 has already selected the route. Dusk can be full or Local,
+     /// distinguished by the separately authorised dispatch list.
+@@ -366,7 +424,11 @@
+         }
+         let day = day_of(view.s).ok_or(Fault::Sun)?;
+         if let Some((full, flags, fused, quad_off, projection)) = recipe {
+-            if !indexed_ok(Some(day), full, flags, fused, quad_off, projection) {
++            // An explicitly selected one-page repair has its own S1
++            // kernel. Do not broaden the full-job gather budget predicate.
++            let narrow = day && !full && flags == (FLAG_UPPER | FLAG_LOWER)
++                && !fused && quad_off && !projection;
++            if !narrow && !indexed_ok(Some(day), full, flags, fused, quad_off, projection) {
+                 return Err(Fault::Check);
+             }
+         }
+@@ -385,33 +447,62 @@
+             }
+         }
+         lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
+-        let full = if day { Some(true) } else { recipe.map(|r| r.0) };
+-        Ok(Self { ticket, view, tris, rows, start, list, day, full })
++        // CSR replay proves membership relative to the supplied intervals.
++        // A missing face in BOTH columns (including a forged [1, 0]) still
++        // passes replay. Tie every interval to its original AS triangle
++        // once, before any worker may turn an empty segment into a proof.
++        let bins = upper::BinGrid::new(view, rows).ok_or(Fault::Grid)?;
++        for (face, &span) in tris.chunks_exact(3).zip(band) {
++            let actual = bins.project([face[0], face[1], face[2]]).ok_or(Fault::NonFinite)?;
++            if actual.bands() != span {
++                return Err(Fault::Check);
++            }
++        }
++        let full = recipe.map(|r| r.0).or_else(|| day.then_some(true));
++        Ok(Self { ticket, view, tris, rows, start, list, day, full, flags: recipe.map(|r| r.1) })
+     }
+ 
++    fn segment(&self, ticket: Ticket, rect: Rect) -> Result<&[u32], Fault> {
++        if ticket != self.ticket {
++            return Err(Fault::Snapshot);
++        }
++        let grid = self.view.grid;
++        let ids = lower::dusk_band(grid, self.rows, rect, self.start, self.list)?;
++        let height = rect.y1 - rect.y0;
++        if (self.full == Some(true) && (rect.x0 != 0 || rect.x1 != grid[0]
++            || rect.y0 % self.rows != 0 || height != self.rows.min(grid[1] - rect.y0)))
++            || (self.full == Some(false) && height != PAGE_SIDE) {
++            return Err(Fault::Grid);
++        }
++        Ok(ids)
++    }
++
++    /// The owner must have pinned the final AS point borrow and BinTag.
++    /// None means rasterize normally. Err rejects this entire job.
++    pub fn empty_band<'p>(
++        &self, plan: &'p super::dirty::Plan, actual: super::dirty::AsStamp, rect: Rect,
++    ) -> Result<Option<EmptyBand<'p>>, Fault> {
++        let flags = self.flags.ok_or(Fault::Check)?;
++        if self.full != Some(plan.all()) || !plan.ticket().live()
++            || super::dirty::Projection::of(self.view).ok() != Some(plan.key().inputs.projection)
++        {
++            return Err(Fault::Snapshot);
++        }
++        plan.with_as_points(actual, self.tris, |_| ()).map_err(|_| Fault::Snapshot)?;
++        if !self.segment(plan.layout_ticket(), rect)?.is_empty() {
++            return Ok(None);
++        }
++        Ok(Some(EmptyBand { plan, rect, flags }))
++    }
++
+     pub fn raster_strip(
+         &self, ticket: Ticket, rect: Rect, hi: &mut [f32], lo: &mut [f32],
+         all_min: Option<&mut [f32]>, scratch: &mut lower::DuskScratch,
+     ) -> Result<[u64; 2], Fault> {
+-        let band = (|| {
+-            if ticket != self.ticket {
+-                return Err(Fault::Snapshot);
+-            }
+-            let grid = self.view.grid;
+-            let ids = lower::dusk_band(grid, self.rows, rect, self.start, self.list)?;
+-            // A dusk local page row may be narrower than a full band.
+-            // The daylight path only admits complete full-build strips.
+-            let height = rect.y1 - rect.y0;
+-            if (self.full == Some(true) && (rect.x0 != 0 || rect.x1 != grid[0]
+-                || rect.y0 % self.rows != 0 || height != self.rows.min(grid[1] - rect.y0)))
+-                || (self.full == Some(false) && height != PAGE_SIDE) {
+-                return Err(Fault::Grid);
+-            }
+-            if ids.is_empty() {
+-                plane_sizes(rect, hi.len(), lo.len(), all_min.as_ref().map(|f| f.len()))?;
+-            }
++        let band = self.segment(ticket, rect).and_then(|ids| {
++            plane_sizes(rect, hi.len(), lo.len(), all_min.as_ref().map(|f| f.len()))?;
+             Ok(ids)
+-        })();
++        });
+         let ids = match band {
+             Ok(ids) => ids,
+             Err(fault) => {
+@@ -433,7 +524,9 @@
+         }
+         // Both owners invalidate their planes on error. Do not gather
+         // again or retry a partially consumed band under the same ticket.
+-        if self.day {
++        if self.day && self.full == Some(false) {
++            upper::raster_day_segment(self.view, self.tris, ids, rect, hi, lo, all_min)
++        } else if self.day {
+             upper::raster_day_indexed(self.view, self.tris, ids, rect, hi, lo, all_min)
+         } else {
+             raster_dusk_indexed(self.view, self.tris, ids, rect, hi, lo, all_min, scratch)
+@@ -1837,6 +1930,7 @@
+ pub struct Writer<'a> {
+     dir: &'a mut DirBuf,
+     strips: &'a [Rect],
++    empty: Option<EmptyBand<'a>>,
+     next: usize,
+     ticket: Ticket,
+     direct: bool,
+@@ -1918,7 +2012,7 @@
+     ) -> Result<Self, Fault> {
+         let format = candidate(ticket, dir)?;
+         let mut writer = Self {
+-            dir, strips, next: 0, ticket, direct, grant: None, format,
++            dir, strips, empty: None, next: 0, ticket, direct, grant: None, format,
+             bits: WriterBits::Inline([0; FULL_WORDS]), pool_id: None,
+             route: None, staged: 0, dropped: 0, stopped: true,
+         };
+@@ -1936,6 +2030,23 @@
+         Ok(writer)
+     }
+ 
++    /// Arm one call to whole/direct with two zero-length planes. A
++    /// duplicate, stale or misplaced receipt poisons the writer.
++    pub fn arm_empty(&mut self, band: EmptyBand<'a>) -> Result<(), Fault> {
++        let open = !self.stopped;
++        self.stopped = true;
++        if !open || self.empty.is_some() || self.strips.get(self.next) != Some(&band.rect)
++            || !band.plan.all() || band.plan.layout_ticket() != self.ticket
++            || !band.plan.ticket().live()
++            || !self.grant.get_or_insert_with(|| band.plan.ticket().clone()).same(band.plan.ticket())
++        {
++            return Err(Fault::Snapshot);
++        }
++        self.empty = Some(band);
++        self.stopped = false;
++        Ok(())
++    }
++
+     // Mark stopped before every fallible step. Only a completed commit
+     // with matching accounting advances the cursor and reopens the gate.
+     fn enter(&mut self, direct: bool, rect: Rect) -> Result<(), Fault> {
+@@ -1944,7 +2055,7 @@
+         }
+         self.stopped = true;
+         if direct != self.direct || self.strips.get(self.next) != Some(&rect)
+-            || self.dir.ticket() != self.ticket
++            || self.dir.ticket() != self.ticket || self.grant.as_ref().is_some_and(|t| !t.live())
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -1971,16 +2082,20 @@
+         if (cluster && runs) || (SCORE_CAP && (cluster || runs)) {
+             return Err(Fault::Check);
+         }
++        let empty = self.empty.take();
++        if let Some(proof) = &empty {
++            proof.check(self.dir, &self.format, self.direct, runs, cluster)?;
++        }
+         // A short reborrow of the same seeded storage. Never attach a
+         // self-reference to a movable Writer or reseed on the first page.
+         let mut claims = Claims::Seeded(self.bits.slice(self.format.cap)?);
+         if cluster || (runs && !SCORE_CAP) {
+             commit_prepared::<RUN_MAX, false, true>(
+-                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims,
++                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims, empty,
+             )
+         } else {
+             commit_prepared::<1, false, true>(
+-                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims,
++                self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims, empty,
+             )
+         }
+     }
+@@ -2044,7 +2159,8 @@
+ 
+     pub fn finish(mut self) -> Result<FullSeal, Fault> {
+         if self.stopped || self.next != self.strips.len() || self.route.is_none()
+-            || self.dir.ticket() != self.ticket || self.grant.is_some() != self.direct
++            || self.dir.ticket() != self.ticket || self.empty.is_some()
++            || (self.direct && self.grant.is_none())
+             || self.pool_id.is_some() != self.direct
+             || self.grant.as_ref().is_some_and(|g| !g.live())
+         {
+@@ -2085,12 +2201,13 @@
+     Complete,
+ }
+ 
+-/// Borrow only P2's ordered dispatch list. S6 owns the immutable ID set
+-/// and consumes this same value in Local::finish_exact, even for zero runs.
++/// Borrow P2's ordered dispatch list and optionally the next empty
++/// run's grant. S6 consumes Exact in finish_exact even for zero runs.
+ #[must_use]
+ #[derive(Default)]
+ pub struct Exact<'a> {
+     strips: &'a [Rect],
++    empty: Option<EmptyBand<'a>>,
+     next: usize,
+     remaining_pages: usize,
+     binding: Option<ExactBinding>,
+@@ -2180,6 +2297,22 @@
+         Ok(Self {
+             strips, remaining_pages, binding: Some(binding), claims, progress, ..Self::default()
+         })
++    }
++
++    /// No receipt on a restamp, no wildcard rectangle and no advance
++    /// here. S6 still has to open this exact run under the same ticket.
++    pub fn arm_empty(&mut self, band: EmptyBand<'a>) -> Result<(), Fault> {
++        let open = self.progress == Progress::Open;
++        self.interrupt();
++        if !open || self.empty.is_some() || self.strips.get(self.next) != Some(&band.rect)
++            || band.plan.all() || !band.plan.ticket().live()
++            || self.binding.as_ref().map(|b| b.ticket) != Some(band.plan.layout_ticket())
++        {
++            return Err(Fault::Snapshot);
++        }
++        self.empty = Some(band);
++        self.progress = Progress::Open;
++        Ok(())
+     }
+ 
+     /// For cancellation or a raster failure outside submit. This also
+@@ -2189,7 +2322,7 @@
+     }
+ 
+     fn completed(&self) -> Option<&ExactBinding> {
+-        if self.next != self.strips.len() || self.remaining_pages != 0 {
++        if self.next != self.strips.len() || self.remaining_pages != 0 || self.empty.is_some() {
+             return None;
+         }
+         // Zero capacity still has Some(empty bitmap) on a real run.
+@@ -2255,6 +2388,7 @@
+         // Split field borrows before borrowing Local exclusively. No
+         // reference into Local or into the directory crosses submit.
+         let claims = &mut self.claims;
++        let empty = self.empty.take();
+         let mut wrote = false;
+         // S6 checks the next authorised run before invoking this closure.
+         // Keep our gate inside it so a mismatch also fails the S6 job.
+@@ -2278,9 +2412,17 @@
+             };
+             if ticket != binding.ticket {
+                 return Err(Fault::Snapshot);
++            }
++            if let Some(proof) = &empty {
++                if let LocalSource::Direct(plan) = source {
++                    if !proof.plan.ticket().same(plan.ticket()) {
++                        return Err(Fault::Snapshot);
++                    }
++                }
++                proof.check(dir, &binding.format, binding.direct, false, false)?;
+             }
+             commit_prepared::<1, true, true>(
+-                binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims,
++                binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims, empty,
+             )?;
+             wrote = true;
+             if let LocalSource::Direct(plan) = source {
+@@ -2738,7 +2880,7 @@
+         return commit_fixed::<N>(format, rect, hi, lo, floor, dir, sink, policy, dirty);
+     }
+     commit_prepared::<N, false, false>(
+-        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut Claims::default(),
++        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut Claims::default(), None,
+     )
+ }
+ 
+@@ -2752,22 +2894,67 @@
+     let mut bits = [0u64; FULL_WORDS];
+     let mut claims = Claims::Unseeded(&mut bits);
+     commit_prepared::<N, false, false>(
+-        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut claims,
++        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut claims, None,
+     )
+ }
+ 
++// Dense output is still accepted from every R21 worker. Nominally
++// empty, zero-filled or unfinished planes cannot authorize this path.
++// Exact sentinel words on BOTH complete planes are sufficient even if
++// a valid segment contained faces that missed the requested rectangle.
++fn dense_empty(hi: &[f32], lo: &[f32], floor: Option<&[f32]>) -> bool {
++    let same = |values: &[f32], word: f32| {
++        values.iter().all(|v| v.to_bits() == word.to_bits())
++    };
++    !hi.is_empty() && same(hi, EMPTY[0]) && same(lo, EMPTY[1])
++        && floor.map_or(true, |z| same(z, f32::INFINITY))
++}
++
++// Called only inside the regular commit transaction, with dimensions,
++// authority, columns and every destination already checked. No page
++// claim or release here. Keep the normal end gate and failure scrub.
++fn store_empty(
++    dir: &mut DirBuf, p: Rect, cw: u32, sink: &mut impl Admission, cap: u32,
++) -> Result<(), Fault> {
++    let free = sink.cluster_budget();
++    if free.is_some_and(|n| n > cap as usize || SCORE_CAP) {
++        return Err(Fault::Pool);
++    }
++    let empty = Coarse { hi: EMPTY[0], lo: EMPTY[1], page: 0, seal: State::Empty as u32 };
++    for y in p.y0..p.y1 {
++        for x in p.x0..p.x1 {
++            // Visit once per intersecting 2x2 tile, including odd edges.
++            if free.is_some() && (y == p.y0 || y % 2 == 0) && (x == p.x0 || x % 2 == 0) {
++                sink.settled()?;
++            }
++            dir.set((y * cw + x) as usize, empty);
++        }
++    }
++    if sink.cluster_budget() != free {
++        return Err(Fault::Pool);
++    }
++    Ok(())
++}
++
+ fn commit_prepared<const N: usize, const EXACT: bool, const DEFER: bool>(
+     format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+-    claims: &mut Claims<'_>,
++    claims: &mut Claims<'_>, empty: Option<EmptyBand<'_>>,
+ ) -> Result<(), Fault> {
+     // Exact::begin already checked the ordered list once. The sole
+     // EXACT caller compared this rectangle with the next list entry
+     // inside Local::submit, under the unchanged private header.
+-    if EXACT {
+-        if N != 1 || !claims.ready() || sink.cluster_budget().is_some() {
+-            return Err(Fault::Check);
++    if EXACT && (N != 1 || !claims.ready() || sink.cluster_budget().is_some()) {
++        return Err(Fault::Check);
++    }
++    if let Some(proof) = &empty {
++        if !DEFER || proof.rect != rect || proof.plan.all() == EXACT
++            || !hi.is_empty() || !lo.is_empty() || floor.is_some_and(|v| !v.is_empty())
++        {
++            return Err(Fault::Size);
+         }
++        bounds(rect, dir.fine_grid())?;
++    } else if EXACT {
+         plane_sizes(rect, hi.len(), lo.len(), floor.map(|f| f.len()))?;
+     } else {
+         shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
+@@ -2811,6 +2998,9 @@
+         }
+     }
+     let mut write = || -> Result<(), Fault> {
++        if empty.is_some() || dense_empty(hi, lo, floor) {
++            return store_empty(dir, p, cw, &mut sink, format.cap);
++        }
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
+         let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+@@ -2860,7 +3050,12 @@
+         }
+         Ok(())
+     };
+-    if let Err(fault) = write().and_then(|()| sink.settled()) {
++    if let Err(fault) = write().and_then(|()| sink.settled()).and_then(|()| {
++        if empty.as_ref().is_some_and(|proof| !proof.plan.ticket().live()) {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }) {
+         // The writer cannot restore SUPER. Leave it silent and withdraw
+         // just the members. S6/P2 still have the complete cleanup record.
+         clear_rejected_cells(dir, p, cw);
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R21 keeps the two frozen host profiles and exclusive output."""
++"""R12 S3. R22 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,6 +6,9 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
++INDEX_SHA256 = "c5186a8dbb87d04a0e26de7adcca895ab73e5656c31079612d69d0893f818a14"
++
++
+ def _chain(path: Path, *, optional=False):
+     """Inspect the lexical path before any resolve, stat or file discovery."""
+     if not path.is_absolute() or ".." in path.parts or path.anchor != "/":
+@@ -45,10 +48,13 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R21 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R21 "):
+-        raise ValueError("S3 requires adjacent R21 sources")
+-    return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
++    if not step.startswith(b'"""R12 S3. R22 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R22 "):
++        raise ValueError("S3 requires adjacent R22 sources")
++    digest = sha256(data).hexdigest()
++    if digest != INDEX_SHA256:
++        raise ValueError("S3 index.rs differs from the R22 payload")
++    return data, (sha256(step).hexdigest(), digest)
+ 
+ 
+ def _frozen_host(apple: Path):

@@ -1,0 +1,290 @@
+--- tmp/parent/patch.py	2026-12-20 06:24:00
++++ patch.py	2026-12-20 06:28:11
+@@ -1,8 +1,13 @@
+-"""07/M2 R12 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R13 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
++
++R13 = R12 plus: one drop path for C02 NoCommit and "no drawable" at the shared
++`let Some(drawable)` line, using the target's own no-drawable branch (218 /
++dev221c V3, trial, map skip); the separate pre-acquire NoCommit block is gone.
++Host contract unchanged otherwise (d, work, src by name to all nine owners).
+ 
+ R12 = R11 plus: target(root) binds the six host files to one complete frozen
+ baseline (BASELINES: D/baseline/src218 = plain218, D/packages/dev221c/proof/src
+@@ -177,9 +182,9 @@
+                                     'pub fn s07_abandon(', 'pub fn s07_poll(', 'pub fn s07_cancel(',
+                                     'pub fn s07_resume(', 'super::solar219::LoaderMask::set(', 'pub fn s07_committable(',
+                                     'if self.s07_committable(before) {', 'if self.s07_committable(settle) {'],
+-    'graphics/src/apple/render.rs': ['// 07/M2 R11: C02 NoCommit (generations disagree): drop this frame whole.', 'scene.s07_cancel("background");',
++    'graphics/src/apple/render.rs': ['// 07/M2 R13: C02 NoCommit or no drawable -> never committed.', 'scene.s07_cancel("background");',
+                                      'scene.s07_cancel("gpu error");', 'scene.s07_resume();',
+-                                     'scene.s07_committable(cmd)', 'scene.s07_abandon(cmd); // 07/M2 R12: never committed'],
++                                     'scene.s07_committable(cmd)', 'scene.s07_abandon(cmd);'],
+     'graphics/src/apple/pipeline.rs': ['fn compile_s07(', 'super::solar219::pick(super::solar219::Lib::Hardware'],
+     'graphics/src/apple/mod.rs': ['mod solar219;', 'solar219::init(&args'],
+ }
+@@ -766,32 +771,20 @@
+             '                }\n')
+     files[a / 'scene.rs'] = s
+     rr = (a / 'render.rs').read_text()
+-    # R11: whole-frame isolation. Before a drawable is taken, a command buffer
+-    # decided NoCommit is dropped exactly like the existing no-drawable path
+-    # (uploads cancelled, shadows invalidated, nothing committed or presented),
+-    # so the previous complete frame stays on screen. The no-drawable branch
+-    # body is not edited (it differs on dev221c); R12 reports "no drawable"
+-    # explicitly at the shared `let Some(drawable)` line below.
+-    rr = rust_one(rr, '        let acquire = std::time::Instant::now();\n',
+-             '        // 07/M2 R11: C02 NoCommit (generations disagree): drop this frame whole.\n'
+-             '        if self.scene.as_ref().is_some_and(|scene| !scene.s07_committable(cmd)) {\n'
+-             '            if let Some(scene) = &mut self.scene {\n'
+-             '                scene.cancel_uploads(cmd);\n'
+-             '                scene.s07_abandon(cmd);\n'
+-             '                scene.invalidate_shadows();\n'
+-             '            }\n'
+-             '            return false;\n'
+-             '        }\n'
+-             '        let acquire = std::time::Instant::now();\n')
+-    # R12 (S6 R12: abandon only what is known never to be committed): no
+-    # drawable -> this command buffer is dropped; tell 07 explicitly. One
+-    # anchor line shared by both frozen baselines; the branch body (which
+-    # differs on dev221c) stays untouched.
++    # R13: ONE drop path for both "no drawable" and C02 NoCommit, on the line
++    # both frozen baselines share. A NoCommit frame never takes a drawable and
++    # falls into the target's OWN no-drawable branch, whose body is untouched:
++    # on 218 it cancels uploads and invalidates shadows; on dev221c it also
++    # closes an active V3 probe, interrupts the trial and logs the map skip.
++    # Either way the command buffer is reported to 07 as never committed
++    # (identity checked, status NotEnqueued) BEFORE the branch returns.
+     rr = rust_one(rr, '        let Some(drawable) = self.layer.next_drawable() else {\n',
+-             '        let drawable = self.layer.next_drawable();\n'
++             '        // 07/M2 R13: C02 NoCommit or no drawable -> never committed.\n'
++             '        let s07_commit = self.scene.as_ref().map_or(true, |scene| scene.s07_committable(cmd));\n'
++             '        let drawable = if s07_commit { self.layer.next_drawable() } else { None };\n'
+              '        if drawable.is_none() {\n'
+              '            if let Some(scene) = &self.scene {\n'
+-             '                scene.s07_abandon(cmd); // 07/M2 R12: never committed\n'
++             '                scene.s07_abandon(cmd);\n'
+              '            }\n'
+              '        }\n'
+              '        let Some(drawable) = drawable else {\n')
+@@ -857,7 +850,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R12',
++        'job': '07/M2 R13',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+--- tmp/parent/m2.rs	2026-12-20 06:24:00
++++ m2.rs	2026-12-20 06:27:52
+@@ -1,4 +1,4 @@
+-//! 07/M2 R12 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R13 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -301,6 +301,9 @@
+     /// R10: C02 consistent-frame selector (frozen light ticket + refusal
+     /// cache with its route); revoked on cancel, withdrawal and re-activation.
+     selector: admit07::Selector07,
++    /// R13: scene stamps the running re-activation was started for (C02
++    /// publish_gate input); None = no rebuild started.
++    built_for: Option<admit07::SceneStamps07>,
+ }
+ 
+ struct Inner {
+@@ -402,6 +405,12 @@
+             let time = if period == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk };
+             let start = std::time::Instant::now();
+             match build_pair(d, tris, period, time.sun().to_array(), snapshot, stamp, &cfg, shared.clone()) {
++                // R13 C02 init_decision: the initialisation uses the frame-start
++                // scene rule; a pair built over mixed generations is never kept.
++                Ok(mut p) if !admit07::init_decision(&scene_stamps(&p.frame)).committable() => {
++                    p.tracker.cancel();
++                    eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
++                }
+                 Ok(p) => {
+                     eprintln!("SkyArc 07 {time:?} active snapshot={snapshot} in {:?}", start.elapsed());
+                     pairs.push(p);
+@@ -553,22 +562,17 @@
+         let serial = s.serial;
+         s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         let cfg = config();
+-        let Some(i) = core::choose(s.pairs.iter().map(|p| p.sun), *sun) else {
+-            s.current = None;
+-            return;
+-        };
++        // R13: a variant library is bound only while pairs exist (LoaderMask),
++        // so a frame must always bind REAL buffers: no match falls back to the
++        // first activated pair with flags 0, never to an empty binding.
++        let i = core::choose(s.pairs.iter().map(|p| p.sun), *sun).unwrap_or(0);
+         let p = &mut s.pairs[i];
+         // R11 C02: whole-frame scene consistency on EVERY command buffer, before
+         // any binding decision (also when no table would be bound). In 218 all
+         // four stamps are the one Scene snapshot, so this is NoCommit only if a
+         // future producer mixes generations; then the frame is isolated, never
+         // "flags 0" over mixed data.
+-        let scene = admit07::scene_decision(&admit07::SceneStamps07 {
+-            publisher: p.frame.key.snapshot,
+-            accel: p.frame.acceleration,
+-            blocks: p.frame.blocks,
+-            lights: p.frame.key.snapshot,
+-        });
++        let scene = admit07::scene_decision(&scene_stamps(&p.frame));
+         if !scene.committable() {
+             let frame = Frame07 {
+                 dir: p.dir.clone(),
+@@ -719,8 +723,17 @@
+         let s = &mut *guard;
+         let target: *const CommandBufferRef = cmd;
+         for entry in s.inflight.iter_mut() {
+-            if entry.1.as_ref().is_some_and(|c| std::ptr::eq(&**c as *const CommandBufferRef, target)) {
++            // R13: identity (same command buffer object) AND provably never
++            // committed (status NotEnqueued). A committed buffer is never
++            // turned into "done" by an abandon call; it completes normally.
++            let same = entry.1.as_ref().is_some_and(|c| std::ptr::eq(&**c as *const CommandBufferRef, target));
++            if !same {
++                continue;
++            }
++            if entry.1.as_ref().is_some_and(|c| c.status() == MTLCommandBufferStatus::NotEnqueued) {
+                 entry.1 = None;
++            } else {
++                eprintln!("SkyArc 07 abandon ignored: command buffer {} was already committed", entry.0);
+             }
+         }
+         release(s);
+@@ -755,6 +768,12 @@
+     }
+ }
+ 
++/// R13: the four scene stamps of a pair's frame (218: one Scene snapshot;
++/// beacons, car lights, fire, lightning come from uniforms / static geometry).
++fn scene_stamps(f: &Frame) -> admit07::SceneStamps07 {
++    admit07::SceneStamps07 { publisher: f.key.snapshot, accel: f.acceleration, blocks: f.blocks, lights: f.key.snapshot }
++}
++
+ /// What this frame actually uploads and binds (never read back, never taken
+ /// from the table header): the input of S6 route_scene and C02 bind.
+ fn frame_gen(p: &Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32) -> light07::FrameGen {
+@@ -864,7 +883,10 @@
+         })
+     });
+     match spawned {
+-        Ok(handle) => Ok(Rebuild::Running { plan, handle }),
++        Ok(handle) => {
++            p.built_for = Some(scene_stamps(&p.frame));
++            Ok(Rebuild::Running { plan, handle })
++        }
+         Err(e) => {
+             let _ = p.tracker.abort(plan.ticket());
+             Err(format!("spawn {e}"))
+@@ -917,6 +939,20 @@
+         Rebuild::Staged { plan } => plan,
+     };
+     let frame = Frame { key: plan.key(), ..p.frame };
++    // R13 C02 publish_gate: the candidate was built for `p.built_for` (stamps
++    // captured when the rebuild started); only Publish may swap the live pair.
++    // KeepOld / NoCommit: drop the candidate (S6 abort), keep the old pair and
++    // its in-flight pages untouched; the frame decision stays at frame start.
++    let now = scene_stamps(&frame);
++    let gate = p.built_for.map(|b| admit07::publish_gate(&b, &now));
++    match gate {
++        Some(admit07::PublishGate07::Publish) => {}
++        gate => {
++            let _ = p.tracker.abort(plan.ticket());
++            eprintln!("SkyArc 07 re-activation not published: {gate:?}");
++            return;
++        }
++    }
+     let solar = p.solar.clone();
+     let mut sol = lock_solar(&solar);
+     let outcome = activate(&mut sol, &mut p.tracker, &plan, &frame);
+@@ -1282,5 +1318,6 @@
+         fault: None,
+         paths: pc,
+         selector: admit07::Selector07::new(),
++        built_for: None,
+     })
+ }
+--- tmp/parent/m2core.rs	2026-12-20 06:24:00
++++ m2core.rs	2026-12-20 06:25:30
+@@ -500,21 +500,17 @@
+     Done,
+     /// Committed or scheduled, still in flight.
+     Busy,
+-    /// Never committed (yet).
++    /// Not committed and not explicitly abandoned: it may still be committed.
+     Unsent,
+ }
+ /// How many leading frames can be released, oldest first, on one queue.
+-/// An `Unsent` frame followed by a `Done` frame was never committed.
++/// R13: ONLY the contiguous prefix of `Done`. An `Unsent` entry stops the
++/// prefix even when later entries are done: "never committed" is never
++/// inferred from order; it becomes `Done` only through an explicit, identity
++/// checked `Slot::abandon` (entry buffer = None). No page of a generation a
++/// frame may still bind is released before every earlier entry is Done.
+ pub fn releasable(runs: &[Run]) -> usize {
+-    let mut n = 0;
+-    while n < runs.len() {
+-        match runs[n] {
+-            Run::Done => n += 1,
+-            Run::Unsent if runs[n + 1..].contains(&Run::Done) => n += 1,
+-            _ => break,
+-        }
+-    }
+-    n
++    runs.iter().take_while(|r| **r == Run::Done).count()
+ }
+ 
+ #[cfg(test)]
+@@ -662,7 +658,8 @@
+         assert_eq!(choose(std::iter::empty(), DAYSUN), None);
+         use Run::*;
+         assert_eq!(releasable(&[Done, Done, Busy, Done]), 2);
+-        assert_eq!(releasable(&[Unsent, Done]), 2);
++        assert_eq!(releasable(&[Unsent, Done]), 0); // R13: no hole crossing
++        assert_eq!(releasable(&[Done, Unsent, Done]), 1);
+         assert_eq!(releasable(&[Unsent, Busy]), 0);
+         assert_eq!(releasable(&[Busy, Done]), 0);
+         assert_eq!(releasable(&[]), 0);
+--- tmp/parent/assembly.md	2026-12-20 06:24:00
++++ assembly.md	2026-12-20 06:28:40
+@@ -1,4 +1,4 @@
+-# 07 R12 · 唯一装配说明（plain218 / dev221c）
++# 07 R13 · 唯一装配说明与保守基本配方（plain218 / dev221c）
+ 
+ 只用于研发副本；07 不进计时包、不进公共包；默认 A。本轮**未实际装配**，以下是装配合同与静态核对结果。
+ 
+@@ -59,9 +59,25 @@
+ | 不带 `--solar07`、arm≠A、`off` | 不建表、不声明 8/9/10、原库（A） |
+ | 建表梯级全部失败 / 局部授权 / 激活未确认 | 该时段 A |
+ | 帧内 C02 Original、ABI 不符、撤票、变体编译失败 | flags 0（A，当前世界），日志写 A |
+-| C02 NoCommit（呈现帧） | 取 drawable 前整帧丢弃，保留上一完整帧 |
++| C02 NoCommit（呈现帧） | 不取 drawable，进入该目标自己的 no-drawable 分支（dev221c 含 V3/trial 清理），先显式 `s07_abandon(cmd)`；保留上一完整帧 |
+ | C02 NoCommit（初始化 before/settle） | 不提交、不等待、显式放弃，走"初始化未完成→invalidate_shadows" |
+-| 取不到 drawable | 显式 `s07_abandon(cmd)` |
++| 取不到 drawable | 同一分支，显式 `s07_abandon(cmd)`（同一对象且仍 NotEnqueued 才生效） |
+ | 恢复期 P2 Rejected(Pool) | 该对 A，撤回 Direct，下次整建用 Whole |
+ | GPU 错误 / 后台 | `s07_cancel`，A |
+ | 撤回整包 | 重新克隆 root；或运行时不带 `--solar07` |
++
++## 6. 保守基本配方（唯一，R13）
++
++```python
++m2.preflight(root, src, d=d, work=work)   # == []
++m2.assemble(root, src, d=d, work=work)     # 全部装配键默认 False（s5_branch="off"），target 自动
++```
++运行：默认不带 `--solar07`（A）；验证 07 时只加 `--solar07 both`，其余运行开关全不带。
++
++## 7. 完成水位与页释放（R13）
++
++`Slot::release` 只对队首连续 `Done`（Completed / Error / 明确放弃）调用 P2 `Solar::complete(serial)`；有未提交洞即停，不释放任何可能仍被绑定的页。
++
++## 8. 本轮无改文件
++
++`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与 R12 逐字节相同（原文件沿用）。

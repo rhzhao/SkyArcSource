@@ -1,0 +1,22 @@
+--- City-split/hardware.metal
++++ City-on/hardware.metal
+@@ -2542,6 +2542,13 @@
+     metal::sampler repeat_samp
+ ) {
+     if ((((p_38.x < 530.0) || (p_38.x > 4100.0)) || (p_38.z < -5440.0)) || (p_38.z > 6770.0)) {
++        return c_18;
++    }
++    if (p_38.z >= 463.0) {
++        return c_18;
++    }
++    if (((p_38.y <= 7.0) || (p_38.y >= 78.0)) &&
++        ((metal::abs(p_38.x - 2390.0) > 246.0) || (metal::abs(p_38.z + 3220.0) > 174.0))) {
+         return c_18;
+     }
+     metal::float2 edge_4 = metal::abs((p_38.xz - metal::float2(2170.0, -2410.0)) / metal::float2(1560.0, 2660.0));
+@@ -9979,4 +9986,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R5 City split
++// duo219 F4-R5 City on

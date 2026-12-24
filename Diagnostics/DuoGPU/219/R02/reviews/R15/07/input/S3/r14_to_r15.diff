@@ -1,0 +1,258 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R14 keeps the R12 assembly marker, R13 signatures and on-device ABI.
++//! R15 keeps the R12 assembly marker, R14 signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -21,7 +21,7 @@
+ pub const RUN_MAX: usize = 4;
+ 
+ /// One serial writer, not one instance per raster worker. Logical payload
+-/// only: excludes Vec slack, compiler stack layout, P1 encoding, S6 leases,
++/// only: excludes Vec slack, compiler stack layout, S6 leases,
+ /// and the planes, retirement and ring storage already owned by P2.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct WriterBytes {
+@@ -33,28 +33,36 @@
+ pub fn writer_bytes(
+     page_cap: u32, direct: bool, batched: bool, explicit_empty: bool,
+ ) -> Option<WriterBytes> {
++    let local_cells = explicit_empty.then_some(0u64);
++    let b = writer_budget(page_cap, direct, batched, local_cells).ok()?;
++    Some(WriterBytes {
++        claims: b.claims,
++        staging: b.write_peak()?,
++        whole_pages: b.written,
++    })
++}
++
++fn writer_scratch(page_cap: u32, batched: bool) -> Option<u64> {
+     use std::mem::size_of;
+-    if page_cap > layout::SLOT_LIMIT {
+-        return None;
+-    }
+-    if explicit_empty {
+-        return Some(WriterBytes::default());
+-    }
+-    let cap = u64::from(page_cap);
+     let n = if batched { RUN_MAX } else { 1 };
+-    // Include the pending queue, one lookahead, one materialised body,
+-    // ranking scratch and the cluster indices. No worker planes here.
+-    let staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
+-        .checked_add(size_of::<Body>())?
+-        .checked_add(size_of::<Page>())?
++    // P2 holds an Exact (default on full jobs) outside the strip loop.
++    // Its Vec header lives here; the bitmap backing is charged separately.
++    let mut staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
++        .checked_add(size_of::<Exact<'_>>())?
+         .checked_add(size_of::<Strip<'_>>())?
+-        .checked_add(size_of::<[u32; RUN_MAX]>())?
+-        .checked_add(size_of::<[Option<u32>; RUN_MAX]>())?;
+-    Some(WriterBytes {
+-        claims: cap.div_ceil(64).checked_mul(8)?,
+-        staging: u64::try_from(staging).ok()?,
+-        whole_pages: if direct { 0 } else { cap.checked_mul(4)? },
+-    })
++        .checked_add(size_of::<Page>())?;
++    if page_cap != 0 {
++        // One Body in flush, and one synchronous P1 encoder page while
++        // that Body is borrowed. No slot-count or worker-count multiplier.
++        staging = staging.checked_add(size_of::<Body>())?
++            .checked_add(layout::PAGE_BYTES)?;
++    }
++    if batched {
++        staging = staging.checked_add(size_of::<[u32; RUN_MAX]>())?
++            .checked_add(size_of::<[Option<u32>; RUN_MAX]>())?
++            .checked_add(size_of::<[usize; 2]>())?;
++    }
++    u64::try_from(staging).ok()
+ }
+ 
+ /// PeakSpec already charges the claimed bitmap. Whole's page list moves
+@@ -66,6 +74,98 @@
+     b.staging.checked_add(b.whole_pages).ok_or(Fault::Size)
+ }
+ 
++/// Logical byte bounds for a single direction and a single candidate.
++/// These are alternatives to the flat staging charge, NOT additions to it.
++/// Physical bindings and S6 leases belong to their respective owners.
++/// The single P1 encoder page is included. No persistent S3 pool.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct WriterBudget {
++    pub claims: u64,  // already PeakItems.claimed
++    pub scratch: u64, // one serial writer, no worker planes
++    pub written: u64, // dirty.pages moves to Stage.written
++    pub moving: u64,  // overlap of old allocation during fallible growth
++    pub retired: u64, // prepare_local's old slots, kept only for Whole
++    pub named: u64,   // full Whole activation's old DIR slot enumeration
++}
++
++impl WriterBudget {
++    fn write_peak(&self) -> Option<u64> {
++        // Growth finishes before take_slot and PoolBuf::write. Only the
++        // part exceeding the already charged encoder page adds to peak.
++        let encoder = layout::PAGE_BYTES as u64;
++        let overlap = self.moving.checked_sub(self.moving.min(encoder))?;
++        self.scratch.checked_add(overlap)
++    }
++}
++
++/// None = full. Some(n) must come from S6's complete authorised ID set.
++/// A budget prediction never grants authority to restamp a directory.
++pub fn writer_budget(
++    page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>,
++) -> Result<WriterBudget, Fault> {
++    if page_cap > layout::SLOT_LIMIT {
++        return Err(Fault::Size);
++    }
++    if local_cells == Some(0) {
++        return Ok(WriterBudget::default());
++    }
++    let axis = u64::from(COARSE_AXIS_MAX);
++    let max_cells = axis.checked_mul(axis).ok_or(Fault::Size)?;
++    if local_cells.is_some_and(|count| count > max_cells) {
++        return Err(Fault::Grid);
++    }
++    let full = local_cells.is_none();
++    let cap = u64::from(page_cap);
++    let slots = cap.min(local_cells.unwrap_or(max_cells));
++    let ids = slots.checked_mul(4).ok_or(Fault::Size)?;
++    // Full jobs can request a final growth beyond the number of cells.
++    // Local jobs explicitly cap each request at staged + remaining.
++    let written = if direct { 0 } else if full { cap.checked_mul(4).ok_or(Fault::Size)? } else { ids };
++    // An initially empty job requests up to RUN_MAX on its first write.
++    // Smaller FREE/list limits cannot increase within this job.
++    let moving = if written <= 4 * RUN_MAX as u64 {
++        0
++    } else {
++        written.checked_sub(4).ok_or(Fault::Size)?
++    };
++    Ok(WriterBudget {
++        claims: cap.div_ceil(64).checked_mul(8).ok_or(Fault::Size)?,
++        scratch: writer_scratch(page_cap, batched && full).ok_or(Fault::Size)?,
++        written,
++        moving,
++        retired: if full { 0 } else { ids },
++        named: if full && !direct { ids } else { 0 },
++    })
++}
++
++/// (direction-specific, exclusive build) for PeakItems, before P2 adds
++/// claimed. Only the second component can share a single-writer maximum.
++/// Activation may overlap a build in the other direction. Include named
++/// on the non-shareable side unless P2 streams it without an allocation.
++/// Do not also charge these same lists through S6 or Stage accounting.
++pub fn writer_peak_parts(
++    page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>,
++) -> Result<(u64, u64), Fault> {
++    let b = writer_budget(page_cap, direct, batched, local_cells)?;
++    if direct {
++        // prepare_local drops its retirement vector before Exact::begin.
++        return Ok((0, b.scratch.max(b.retired)));
++    }
++    let retained = b.written.checked_add(b.retired)
++        .and_then(|bytes| bytes.checked_add(b.named)).ok_or(Fault::Size)?;
++    let exclusive = b.write_peak().ok_or(Fault::Size)?;
++    Ok((retained, exclusive))
++}
++
++/// Old or pinned Stage only. Measure the two actual backing allocations,
++/// including spare capacity after a cancellation or a sparse admission.
++/// Slices cannot supply this information. Neither buffer is cloned.
++pub fn stage_list_bytes(written: &Vec<u32>, retired: &Vec<u32>) -> Result<u64, Fault> {
++    let slots = written.capacity().checked_add(retired.capacity()).ok_or(Fault::Size)?;
++    let bytes = slots.checked_mul(std::mem::size_of::<u32>()).ok_or(Fault::Size)?;
++    u64::try_from(bytes).map_err(|_| Fault::Size)
++}
++
+ /// For a caller with a certified DIR and the actual receiver's projected
+ /// ray origin. No build-time camera sample can make Cover always dark.
+ /// Ambig never authorises a missing or mismatched physical page.
+@@ -1031,11 +1131,17 @@
+     previous: Option<u32>,
+     weakest: Option<Rank>,
+     clusters: bool,
++    // Whole local grants may contain fewer cells than one four-slot run.
++    // This bounds capacity requests only. S6 still authorises each write.
++    list_limit: usize,
+ }
+ 
+ impl<'a> Mirror<'a> {
+     fn new(pool: &'a mut PoolBuf) -> Self {
+-        Self { pool, previous: None, weakest: None, clusters: false }
++        Self {
++            pool, previous: None, weakest: None, clusters: false,
++            list_limit: layout::SLOT_LIMIT as usize,
++        }
+     }
+ }
+ 
+@@ -1046,6 +1152,10 @@
+ 
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
+         check_mirror(format, self.pool)?;
++        self.list_limit = self.list_limit.min(format.cap as usize);
++        if dirty.pages.len() > self.list_limit {
++            return Err(Fault::Pool);
++        }
+         self.previous = dirty.pages.last().copied();
+         Ok(())
+     }
+@@ -1097,12 +1207,12 @@
+         // A scored replacement reuses its existing list entry.
+         if !self.pool.free.is_empty() {
+             let used = dirty.pages.len();
+-            if used >= format.cap as usize {
++            if used >= self.list_limit {
+                 return Err(Fault::Pool);
+             }
+             if used == dirty.pages.capacity() {
+                 let grow = used.max(RUN_MAX).min(self.pool.free.len())
+-                    .min(format.cap as usize - used);
++                    .min(self.list_limit - used);
+                 dirty.pages.try_reserve_exact(grow).map_err(|_| Fault::Budget)?;
+             }
+         }
+@@ -1124,6 +1234,11 @@
+             }
+         };
+         let code = self.pool.write(slot, ci, page.valid, &body.hi, &body.lo);
++        // Never translate a short mirror or a rejected write into a drop.
++        // Keep the private cleanup record even if the stamp is invalid.
++        if code == 0 || code >= layout::CODE_LIMIT {
++            return Err(Fault::Pool);
++        }
+         self.previous = Some(slot);
+         Ok(Some((slot + 1, code)))
+     }
+@@ -1149,7 +1264,10 @@
+ fn direct_result(
+     dir: &DirBuf, cap: u32, dirty: &mut Dirty, claims: &mut Claims, written: Option<(u32, u32)>,
+ ) -> Placement {
+-    if let Some((number, _)) = written {
++    if let Some((number, code)) = written {
++        if code == 0 || code >= layout::CODE_LIMIT {
++            return Err(Fault::Pool);
++        }
+         claims.add(dir, cap, number.checked_sub(1).ok_or(Fault::Pool)?)?;
+     } else {
+         dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
+@@ -1587,7 +1705,14 @@
+     dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let source = LocalSource::Whole(ticket, pool.words.as_ptr() as usize);
+-    exact.submit(local, source, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty)
++    // At most one fresh slot per still-authorised cell. Already-consumed
++    // coarse-only cells cannot contribute spare capacity to a later run.
++    let Some(list_limit) = exact.staged.checked_add(exact.remaining_pages) else {
++        exact.interrupt();
++        return Err(Fault::Size);
++    };
++    let mirror = Mirror { list_limit, ..Mirror::new(pool) };
++    exact.submit(local, source, rect, hi, lo, all_min, dir, mirror, policy, dirty)
+ }
+ 
+ /// Direct keeps all leases in the S6 ledger, including on failure.

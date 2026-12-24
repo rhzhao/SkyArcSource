@@ -1,0 +1,20 @@
+--- tmp/upload.0249.rs	2026-12-20 02:53:05
++++ upload.rs	2026-12-20 02:53:05
+@@ -209,14 +209,15 @@
+     start: Vec<u32>,
+     list: Vec<u32>,
+     gather: Vec<Vec<V>>,
+-    planes: Vec<(Vec<f32>, Vec<f32>)>,
++    /// Reused (hi, lo, all_min) strip planes; same type as `Planes`.
++    planes: Vec<Planes>,
+ }
+ impl Scratch {
+     fn bytes(&self) -> u64 {
+         let p: usize = self
+             .planes
+             .iter()
+-            .map(|(a, b)| (a.capacity() + b.capacity()) * 4)
++            .map(|(a, b, c)| (a.capacity() + b.capacity() + c.capacity()) * 4)
+             .sum();
+         let g: usize = self.gather.iter().map(|v| v.capacity() * 12).sum();
+         (self.band.capacity() * 4 + self.start.capacity() * 4 + self.list.capacity() * 4 + p + g)

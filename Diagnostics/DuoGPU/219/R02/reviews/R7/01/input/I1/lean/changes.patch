@@ -1,0 +1,795 @@
+--- a/graphics/src/apple/meter.rs
++++ b/graphics/src/apple/meter.rs
+@@ -279,7 +279,11 @@
+             p.busy = true;
+             p.status = format!("正在运行  ·  {}", t.req.mode.name());
+             p.sub = "测试期间保持前台，可随时停止".into();
+-            p.metric = "核对运算、访存与硬件求交".into();
++            p.metric = if t.req.lean_host {
++                "独立试验 · 结束后核验共享输入与运算结果".into()
++            } else {
++                "核对运算、访存与硬件求交".into()
++            };
+             p.detail = "停止后等待最后一次提交完成".into();
+             p.footer = t.req.run.clone();
+         } else if let Some(r) = &self.report {
+@@ -297,6 +301,9 @@
+                 _ => "校验失败",
+             };
+             p.status = format!("{status}  ·  有效 {}  ·  错误 {}", r.valid(), r.errors);
++            if r.lean_host {
++                p.status.insert_str(0, "试验 · ");
++            }
+             p.sub = if r.status != "passed" {
+                 r.reason.clone()
+             } else if r.drift() {
+@@ -451,6 +458,7 @@
+                     run: plan::unique(),
+                     automatic: false,
+                     dvfs_guard: false,
++                    lean_host: false,
+                     recovery: None,
+                 });
+             }
+--- a/graphics/src/apple/meter/plan.rs
++++ b/graphics/src/apple/meter/plan.rs
+@@ -28,6 +28,7 @@
+     pub mode: Mode,
+     pub automatic: bool,
+     pub dvfs_guard: bool,
++    pub lean_host: bool,
+     pub recovery: Option<Vec<String>>,
+ }
+ 
+@@ -67,6 +68,7 @@
+                 | "--meter"
+                 | "--meter-recover"
+                 | "--meter-dvfs-guard"
++                | "--meter-lean-host"
+                 | "--quality"
+                 | "--only-period"
+                 | "--experiment219"
+@@ -137,7 +139,15 @@
+         "on" if matches!(mode, Mode::Quick | Mode::Full) && recovery.is_none() => true,
+         _ => return Err("guard requires independent quick or full".into()),
+     };
++    let lean_host = match option(args, "--meter-lean-host")?.unwrap_or("off") {
++        "off" => false,
++        "on" if matches!(mode, Mode::Quick | Mode::Full) && !dvfs_guard && recovery.is_none() => {
++            true
++        }
++        _ => return Err("lean host requires standalone quick/full without guard".into()),
++    };
+     Ok(Request {
++        lean_host,
+         dvfs_guard,
+         run,
+         mode,
+--- a/graphics/src/apple/meter/verify.rs
++++ b/graphics/src/apple/meter/verify.rs
+@@ -396,3 +396,64 @@
+     }
+     check
+ }
++
++// The experimental host path keeps the warmup output, never a view into a
++// shared Metal allocation. Every later ALU output must match all four words
++// of every lane bit for bit. The numerical oracle runs after the final submit.
++#[derive(Default)]
++pub struct Capture {
++    data: Vec<Word>,
++    pub outputs: usize,
++}
++impl Capture {
++    pub fn observe(&mut self, out: &[Word]) -> Result<Check, String> {
++        if out.is_empty() || (self.outputs > 0 && self.data.len() != out.len()) {
++            return Err("ALU capture length changed".into());
++        }
++        let mut check = Check::default();
++        if self.outputs == 0 {
++            self.data
++                .try_reserve_exact(out.len())
++                .map_err(|_| "ALU capture allocation")?;
++            self.data.extend_from_slice(out);
++        }
++        for (i, (value, first)) in out.iter().zip(&self.data).enumerate() {
++            if value != first
++                || value
++                    .iter()
++                    .any(|v| !(0.0..=1.6).contains(&f32::from_bits(*v)))
++            {
++                check.bad(i, "ALU nonfinite, range or repeat mismatch");
++            }
++        }
++        check.sig = signature(out, 1);
++        check.gated_sig = check.sig.clone();
++        self.outputs += 1;
++        Ok(check)
++    }
++    pub fn audit(
++        &self,
++        expected: usize,
++        mut running: impl FnMut() -> Result<(), String>,
++    ) -> Result<Check, String> {
++        if self.data.len() != expected || self.outputs == 0 {
++            return Err("missing ALU capture".into());
++        }
++        let mut check = Check::default();
++        for (i, value) in self.data.iter().enumerate() {
++            if i % 4096 == 0 {
++                running()?;
++            }
++            // Same CPU oracle and tolerance as the unmodified linear path.
++            for (actual, want) in value.iter().copied().zip(alu(i)) {
++                let x = f32::from_bits(actual);
++                if !(0.0..=1.6).contains(&x)
++                    || !check.compare(x as f64, f32::from_bits(want) as f64, TOL)
++                {
++                    check.bad(i, "FP32 lane");
++                }
++            }
++        }
++        Ok(check)
++    }
++}
+--- a/graphics/src/apple/meter/report.rs
++++ b/graphics/src/apple/meter/report.rs
+@@ -209,6 +209,10 @@
+     pub samples: Vec<Value>,
+     pub settle_samples: Vec<Value>,
+     pub dvfs_guard: bool,
++    pub lean_host: bool,
++    pub deferred_verified: bool,
++    pub deferred_verify_ms: Option<f64>,
++    pub fixture_audit: Value,
+     pub backgrounded: bool,
+     pub missing_callback: Option<(isize, isize, u64)>,
+     pub receipt_grace_commands: Vec<u64>,
+@@ -279,6 +283,10 @@
+             samples: vec![],
+             settle_samples: vec![],
+             dvfs_guard: req.dvfs_guard,
++            lean_host: req.lean_host,
++            deferred_verified: false,
++            deferred_verify_ms: None,
++            fixture_audit: Value::Null,
+             backgrounded: false,
+             missing_callback: None,
+             receipt_grace_commands: Vec::new(),
+@@ -375,6 +383,7 @@
+     pub fn handoff_safe(&self) -> bool {
+         self.recovery_requested
+             && !self.dvfs_guard
++            && !self.lean_host
+             && self.content_bound()
+             && self.recovery_safe()
+             && self.seal_after == super::super::lab218::seal()
+@@ -403,6 +412,18 @@
+     }
+     pub fn finish(&mut self, result: Result<(), String>, stop: Option<&'static str>) {
+         self.status = "failed";
++        // Discard provisional counts on any incomplete audit, retaining the
++        // raw stamps and individual receipts for diagnosis.
++        if self.lean_host && !self.deferred_verified {
++            for sample in &mut self.samples {
++                sample["valid"] = json!(false);
++            }
++            for row in &mut self.tests {
++                row.valid = 0;
++                row.gpu_median_ms = None;
++                row.gpu_p95_ms = None;
++            }
++        }
+         self.footprint_after = platform::footprint();
+         self.thermal1 = heat();
+         self.seal_after = super::super::lab218::seal();
+@@ -444,6 +465,11 @@
+         } else if let Some(e) = stop {
+             self.reason = e.into();
+             self.status = "cancelled";
++        } else if self.lean_host
++            && (!self.deferred_verified || self.dvfs_guard || self.recovery_requested)
++        {
++            self.reason = "uncertified isolated audit".into();
++            self.errors = self.errors.max(1);
+         } else if self.errors != 0
+             || !self.rt
+             || self.valid() == 0
+@@ -498,6 +524,12 @@
+         }
+     }
+     pub fn log(&self) {
++        if self.lean_host {
++            eprintln!(
++                "Duo meter lean run={} deferred_verified={} verify_ms={:?} audit={}",
++                self.run, self.deferred_verified, self.deferred_verify_ms, self.fixture_audit
++            );
++        }
+         eprintln!("Duo meter done run={} status={} exported={} mode={} valid={} errors={} drift={} submitted={} completed={} live={} reason={:?}",
+             self.run,self.status,self.saved,self.mode.name(),self.valid(),self.errors,self.drift(),self.submitted,self.completed,self.live,self.reason);
+     }
+@@ -585,6 +617,12 @@
+         checks["retirement_unknown"] = json!(self.retirement_unknown);
+         checks["receipt_grace_commands"] = json!(self.receipt_grace_commands);
+         checks["dvfs_guard"] = json!(self.dvfs_guard);
++        if self.lean_host {
++            checks["lean_host"] = json!(true);
++            checks["deferred_verified"] = json!(self.deferred_verified);
++            checks["deferred_verify_ms"] = json!(self.deferred_verify_ms);
++            checks["fixture_audit"] = self.fixture_audit.clone();
++        }
+         checks["settle_samples"] = json!(self.settle_samples);
+         checks["backgrounded"] = json!(self.backgrounded);
+         checks["missing_callback"] = json!(self
+--- a/graphics/src/apple/meter/worker.rs
++++ b/graphics/src/apple/meter/worker.rs
+@@ -28,6 +28,7 @@
+     scheduling: bool,
+     pending: Option<CommandBuffer>,
+     closed: bool,
++    submissions_sealed: bool,
+ }
+ #[derive(Default)]
+ pub(super) struct Control(Mutex<Life>, Condvar);
+@@ -89,6 +90,17 @@
+         } else {
+             Ok(())
+         }
++    }
++    fn seal_submissions(&self) -> Result<(), String> {
++        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
++        if life.stop.is_some() {
++            return Err("cancelled".into());
++        }
++        if life.closed || life.submissions_sealed || life.pending.is_some() || life.scheduling {
++            return Err("cannot seal an active or closed queue".into());
++        }
++        life.submissions_sealed = true;
++        Ok(())
+     }
+     fn close(&self) -> Option<&'static str> {
+         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+@@ -129,7 +141,7 @@
+         }
+         let h0 = heat();
+         let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+-        if life.stop.is_some() || life.closed {
++        if life.stop.is_some() || life.closed || life.submissions_sealed {
+             return Err("cancelled".into());
+         }
+         life.pending = Some(cmd.to_owned());
+@@ -261,6 +273,9 @@
+     original: Option<Owned<AccelerationStructure>>,
+     layers: Option<(Owned<AccelerationStructure>, Board)>,
+     alu_reference: Vec<Word>,
++    seeds: Vec<Job>,
++    fixtures: Vec<Option<Buffers>>,
++    captured: Option<verify::Capture>,
+ }
+ impl Gpu<'_> {
+     fn build(&self, board: &Board, r: &mut Report) -> Result<Owned<AccelerationStructure>, String> {
+@@ -345,15 +360,23 @@
+             }
+             _ => None,
+         };
++        let read = match b.slot {
++            Some(i) => self
++                .fixtures
++                .get(i)
++                .and_then(Option::as_ref)
++                .ok_or("read-only input no longer available")?,
++            None => b,
++        };
+         let e = cb.new_compute_command_encoder();
+         e.set_compute_pipeline_state(p);
+         if let Some(dst) = &b.dst {
+             e.set_buffer(0, Some(dst), 0)
+         }
+-        if let Some(src) = &b.src {
++        if let Some(src) = &read.src {
+             e.set_buffer(1, Some(src), 0)
+         }
+-        if let Some(tex) = &b.tex {
++        if let Some(tex) = &read.tex {
+             e.set_texture(0, Some(tex))
+         }
+         if matches!(job.kind, Kind::Alu | Kind::Scattered | Kind::Texrand) {
+@@ -374,23 +397,38 @@
+         e.end_encoding();
+         Ok(())
+     }
+-    fn prepare(&self, job: Job) -> Result<Buffers, String> {
++    fn prepare(&self, job: Job, seed: bool) -> Result<Buffers, String> {
+         self.gate.check()?;
++        let slot = if seed || self.seeds.is_empty() {
++            None
++        } else {
++            fixture_slot(&self.seeds, job)?
++        };
++        if let Some(i) = slot {
++            if self.fixtures.get(i).and_then(Option::as_ref).is_none() {
++                return Err("fixture read outside lifetime".into());
++            }
++        }
+         let mut b = Buffers {
+             job,
++            slot,
++            capture: (slot.is_some() && job.kind == Kind::Alu).then(verify::Capture::default),
+             dst: None,
+             src: None,
+             tex: None,
+             rays: Vec::new(),
+             last: None,
+         };
+-        if job.words() != 0 {
++        if !seed && job.words() != 0 {
+             b.dst = Some(
+                 self.ledger
+                     .keep(render::shared(self.d, (job.words() * 16) as u64)?),
+             );
+         }
+         self.gate.check()?;
++        if slot.is_some() {
++            return Ok(b);
++        }
+         match job.kind {
+             Kind::Alu | Kind::Contiguous | Kind::Scattered => {
+                 let src = self
+@@ -448,6 +486,8 @@
+ 
+ struct Buffers {
+     job: Job,
++    slot: Option<usize>,
++    capture: Option<verify::Capture>,
+     dst: Option<Owned<Buffer>>,
+     src: Option<Owned<Buffer>>,
+     tex: Option<Owned<Texture>>,
+@@ -464,13 +504,21 @@
+             verify::poison(self.job, out);
+         }
+     }
+-    fn inspect(&mut self, alu: &[Word], grid: Option<&Board>, inject: bool) -> Check {
++    fn inspect(
++        &mut self,
++        alu: &[Word],
++        grid: Option<&Board>,
++        inject: bool,
++    ) -> Result<Check, String> {
+         let out = match &self.dst {
+             None => &[][..],
+             Some(dst) => unsafe {
+                 std::slice::from_raw_parts(dst.contents().cast::<Word>(), self.job.words())
+             },
+         };
++        if let Some(capture) = self.capture.as_mut() {
++            return capture.observe(out);
++        }
+         let mut check = verify::verify(
+             self.job,
+             out,
+@@ -484,7 +532,7 @@
+             }
+             self.last = Some(check.gated_sig.clone());
+         }
+-        check
++        Ok(check)
+     }
+     fn inputs(&self, gate: &Control) -> Result<(), String> {
+         // Recreate the seed independently, including for the 64 MiB working set.
+@@ -535,6 +583,257 @@
+     }
+ }
+ 
++// The slot is tied to this exact run and device. No mutable output, O01
++// ray buffer, or world object is ever stored in the read-only set.
++fn fixture_plan(jobs: &[Job]) -> Result<Vec<Job>, String> {
++    let src = jobs
++        .iter()
++        .copied()
++        .filter(|j| j.kind == Kind::Contiguous)
++        .max_by_key(|j| j.n)
++        .ok_or("missing contiguous fixture")?;
++    let mut seeds = vec![src];
++    seeds.extend(jobs.iter().copied().filter(|j| j.kind == Kind::Texlin));
++    for job in jobs {
++        fixture_slot(&seeds, *job)?;
++    }
++    Ok(seeds)
++}
++
++fn fixture_slot(seeds: &[Job], job: Job) -> Result<Option<usize>, String> {
++    let slot = match job.kind {
++        Kind::Alu | Kind::Contiguous | Kind::Scattered => seeds
++            .iter()
++            .position(|s| s.kind == Kind::Contiguous && job.n <= s.n),
++        Kind::Texlin | Kind::Texrand => seeds
++            .iter()
++            .position(|s| s.kind == Kind::Texlin && job.n == s.n),
++        _ => return Ok(None),
++    };
++    slot.map(Some)
++        .ok_or_else(|| format!("missing read-only input {} {}", job.label, job.n))
++}
++
++// Intervals are inclusive and refer to the frozen block order, never to a
++// clock. Count payload bytes only: immutable inputs, one current output,
++// writes reference and ALU capture. Driver allocations and BLAS are separate.
++#[derive(Debug)]
++struct FixtureWindow {
++    first: usize,
++    last: usize,
++}
++fn fixture_windows(jobs: &[Job], seeds: &[Job]) -> Result<(Vec<FixtureWindow>, usize), String> {
++    let mut windows: Vec<_> = seeds
++        .iter()
++        .map(|_| FixtureWindow {
++            first: usize::MAX,
++            last: 0,
++        })
++        .collect();
++    for (index, &job) in jobs.iter().enumerate() {
++        if let Some(i) = fixture_slot(seeds, job)? {
++            windows[i].first = windows[i].first.min(index);
++            windows[i].last = index;
++        }
++    }
++    if windows.is_empty() || windows.iter().any(|w| w.first > w.last) {
++        return Err("unused or empty fixture".into());
++    }
++    windows[0].first = 0; // shared source prepared during setup
++    let mut peak = 0;
++    for (i, &job) in jobs.iter().enumerate() {
++        let mut words = 2 * super::plan::N; // writes reference and retained FP32 copy
++        for (w, seed) in windows.iter().zip(seeds) {
++            if w.first <= i && i <= w.last {
++                words = words.checked_add(seed.n).ok_or("input size overflow")?;
++            }
++        }
++        let bytes = words
++            .checked_add(job.words())
++            .and_then(|n| n.checked_mul(16))
++            .ok_or("fixture size overflow")?;
++        peak = peak.max(bytes);
++    }
++    if peak > 136 * 1024 * 1024 {
++        return Err("lean full fixture budget exceeded".into());
++    }
++    Ok((windows, peak))
++}
++
++impl Gpu<'_> {
++    fn prepare_fixtures(
++        &mut self,
++        jobs: &[Job],
++        r: &mut Report,
++    ) -> Result<Vec<FixtureWindow>, String> {
++        let seeds = fixture_plan(jobs)?;
++        let (windows, peak) = if r.mode == Mode::Full {
++            fixture_windows(jobs, &seeds)?
++        } else {
++            (Vec::new(), 20 * 1024 * 1024)
++        };
++        let sizes: Vec<_> = seeds.iter().skip(1).map(|s| s.n).collect();
++        let words = seeds[0].n + sizes.iter().sum::<usize>();
++        let readers = jobs
++            .iter()
++            .filter(|job| {
++                matches!(
++                    job.kind,
++                    Kind::Contiguous | Kind::Scattered | Kind::Alu | Kind::Texlin | Kind::Texrand
++                )
++            })
++            .count();
++        r.fixture_audit = json!({"schema":1,"source_words":seeds[0].n,"texture_words":sizes,
++            "source_count":1,"readers":readers,"planned_input_bytes":words*16,
++            "input_words_checked":0,"alu_words_checked":0,"alu_outputs":0,
++            "sealed_at":null,"max_abs":null,"first_error":null,"errors":0});
++        eprintln!("Duo meter lean budget run={} mode={} cumulative_input_bytes={} peak_payload_bytes={} excludes=scene,blas,driver,aux",
++            r.run, r.mode.name(), words*16, peak);
++        self.seeds = seeds;
++        self.fixtures.resize_with(self.seeds.len(), || None);
++        for i in 0..self.seeds.len() {
++            if i == 0 || r.mode == Mode::Quick {
++                self.open_input(i, r)?;
++            }
++        }
++        Ok(windows)
++    }
++
++    fn open_input(&mut self, i: usize, r: &mut Report) -> Result<(), String> {
++        self.gate.check()?;
++        let seed = self.seeds[i];
++        if self.fixtures[i].is_some()
++            || (seed.kind == Kind::Texlin && seed.n == 1 << 22 && self.fixtures[0].is_some())
++        {
++            return Err("overlapping lean fixture lifetime".into());
++        }
++        let b = self.prepare(seed, true)?;
++        self.fixtures[i] = Some(b);
++        r.peak_bytes = r.peak_bytes.max(self.d.current_allocated_size());
++        Ok(())
++    }
++
++    // A block has returned from its autorelease pool before the last reader
++    // can be audited. A failed audit leaves the run closed to further work.
++    fn retire_input(&mut self, i: usize, r: &mut Report) -> Result<(), String> {
++        self.gate.check()?;
++        if r.submitted == 0
++            || r.completed != r.submitted
++            || r.metal_error.is_some()
++            || r.missing_callback.is_some()
++            || r.retirement_unknown
++        {
++            return Err("incomplete fixture retirement".into());
++        }
++        let expected = self.seeds[i];
++        let b = self.fixtures[i].take().ok_or("fixture already retired")?;
++        let correct_input = match expected.kind {
++            Kind::Contiguous => b.src.is_some() && b.tex.is_none(),
++            Kind::Texlin => b.tex.is_some() && b.src.is_none(),
++            _ => false,
++        };
++        if !correct_input
++            || b.job.kind != expected.kind
++            || b.job.n != expected.n
++            || b.slot.is_some()
++            || b.dst.is_some()
++            || !b.rays.is_empty()
++        {
++            return Err("missing or mismatched shared input".into());
++        }
++        b.inputs(self.gate)?;
++        let n = b.job.n;
++        drop(b);
++        self.gate.check()?;
++        let checked = r.fixture_audit["input_words_checked"]
++            .as_u64()
++            .ok_or("missing group count")?;
++        r.fixture_audit["input_words_checked"] = json!(checked + n as u64);
++        Ok(())
++    }
++
++    fn group_edge(
++        &mut self,
++        windows: &[FixtureWindow],
++        index: usize,
++        before: bool,
++        r: &mut Report,
++    ) -> Result<(), String> {
++        for (i, w) in windows.iter().enumerate() {
++            if before && i != 0 && w.first == index {
++                self.open_input(i, r)?;
++            } else if !before && w.last == index {
++                self.retire_input(i, r)?;
++            }
++        }
++        Ok(())
++    }
++
++    // Only the final seal certifies the run. Full inputs were checked one
++    // group at a time. Quick keeps its original end-of-loop verification.
++    fn audit(&mut self, r: &mut Report) -> Result<(), String> {
++        self.gate.seal_submissions()?;
++        if r.submitted == 0
++            || r.completed != r.submitted
++            || r.metal_error.is_some()
++            || r.missing_callback.is_some()
++            || r.retirement_unknown
++            || self.seeds.len() != self.fixtures.len()
++        {
++            return Err("incomplete fixture retirement".into());
++        }
++        r.fixture_audit["sealed_at"] = json!(r.submitted);
++        if r.mode == Mode::Quick {
++            for i in 0..self.fixtures.len() {
++                self.retire_input(i, r)?;
++            }
++        }
++        let words = r.fixture_audit["input_words_checked"]
++            .as_u64()
++            .ok_or("missing group count")?;
++        if self.fixtures.iter().any(Option::is_some)
++            || words == 0
++            || r.fixture_audit["planned_input_bytes"] != json!(words * 16)
++        {
++            return Err("fixture coverage mismatch".into());
++        }
++        let capture = self
++            .captured
++            .as_ref()
++            .ok_or("missing captured ALU output")?;
++        let expected = if r.mode == Mode::Full { 9 } else { 5 };
++        if capture.outputs != expected
++            || r.samples.iter().filter(|s| s["test"] == "alu").count() != expected
++        {
++            return Err("incomplete ALU observations".into());
++        }
++        r.fixture_audit["alu_outputs"] = json!(capture.outputs);
++        let checked = capture.audit(super::plan::N, || self.gate.check())?;
++        r.fixture_audit["alu_words_checked"] = json!(super::plan::N);
++        r.fixture_audit["first_error"] = json!(checked.first);
++        r.fixture_audit["max_abs"] = json!(checked.max_abs);
++        r.fixture_audit["errors"] = json!(checked.errors);
++        for s in &mut r.samples {
++            if s["test"] == "alu" {
++                s["max_abs"] = json!(checked.max_abs);
++                s["oracle_checked"] = json!(true);
++                if checked.errors != 0 {
++                    s["errors"] = json!(checked.errors);
++                    s["first_error"] = json!(checked.first);
++                }
++            }
++        }
++        if checked.errors != 0 {
++            r.errors += checked.errors;
++            if let Some(row) = r.tests.iter_mut().find(|row| row.test == "alu") {
++                row.errors += checked.errors;
++            }
++            return Err(format!("deferred ALU mismatch {:?}", checked.first));
++        }
++        self.gate.check()
++    }
++}
++
+ impl Gpu<'_> {
+     fn sample(
+         &self,
+@@ -584,7 +883,7 @@
+             &self.alu_reference,
+             self.layers.as_ref().map(|pair| &pair.1),
+             inject,
+-        );
++        )?;
+         r.injected |= inject;
+         if !control {
+             row.hits = check.hits;
+@@ -602,6 +901,10 @@
+             "sig256":check.sig,"repeat_sig":check.gated_sig,"hits":check.hits,"misses":check.misses,
+             "errors":check.errors,"first_error":check.first,"max_abs":check.max_abs,
+         });
++        if b.capture.is_some() {
++            data["max_abs"] = json!(null);
++            data["oracle_checked"] = json!(false);
++        }
+         if matches!(job.kind, Kind::Layers(_)) {
+             data["fixtures"] = json!(check.cells.iter().enumerate().map(|(i,c)|json!({
+                 "name":verify::NAMES[i],"rays":c.rays,"query_hits":c.hits,"query_misses":c.misses,
+@@ -642,13 +945,13 @@
+         }
+         Ok(ms)
+     }
+-    fn block(&self, job: Job, reference: &mut Buffers, r: &mut Report) -> Result<(), String> {
++    fn block(&mut self, job: Job, reference: &mut Buffers, r: &mut Report) -> Result<(), String> {
+         let mut row = Row::new(job);
+         let mut before = Vec::new();
+         let mut after = Vec::new();
+         let mut times = Vec::new();
+         let outcome = (|| -> Result<(), String> {
+-            let mut b = self.prepare(job)?;
++            let mut b = self.prepare(job, false)?;
+             row.peak_bytes = self.d.current_allocated_size();
+             r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
+             autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
+@@ -698,7 +1001,14 @@
+                 }
+             }
+             self.gate.check()?;
+-            b.inputs(self.gate)?;
++            if b.slot.is_none() {
++                b.inputs(self.gate)?;
++            }
++            if let Some(capture) = b.capture.take() {
++                if self.captured.replace(capture).is_some() {
++                    return Err("duplicate ALU capture".into());
++                }
++            }
+             if job.measured() && job.kind != Kind::Empty && times.len() != job.repeats(r.mode) {
+                 return Err("missing timed samples".into());
+             }
+@@ -712,8 +1022,15 @@
+             }
+         }
+         r.errors += row.errors;
+-        eprintln!("Duo meter block run={} test={} n={} valid={} median_ms={:?} p95_ms={:?} hits={} errors={} drift={}",
+-            r.run,row.test,row.n,row.valid,row.gpu_median_ms,row.gpu_p95_ms,row.hits,row.errors,row.drift);
++        if r.lean_host {
++            eprintln!(
++                "Duo meter lean provisional run={} test={} n={} samples={} errors={}",
++                r.run, row.test, row.n, row.valid, row.errors
++            );
++        } else {
++            eprintln!("Duo meter block run={} test={} n={} valid={} median_ms={:?} p95_ms={:?} hits={} errors={} drift={}",
++                r.run,row.test,row.n,row.valid,row.gpu_median_ms,row.gpu_p95_ms,row.hits,row.errors,row.drift);
++        }
+         r.tests.push(row);
+         outcome
+     }
+@@ -743,6 +1060,9 @@
+         original: None,
+         layers: None,
+         alu_reference: Vec::new(),
++        seeds: Vec::new(),
++        fixtures: Vec::new(),
++        captured: None,
+     };
+     let start = Instant::now();
+     let compiled = autoreleasepool(|| gpu.compile(&jobs, r.rt));
+@@ -757,9 +1077,12 @@
+             gpu.layers = Some((accel, board));
+         }
+     }
+-    // Generate the same full-lane FMA oracle before any reference or sample.
+-    // Keep just one copy, owned by this run and released with its queue.
+-    if let Some(job) = jobs.iter().find(|job| job.kind == Kind::Alu) {
++    // The ordinary path still prepares the full oracle in setup. The trial
++    // retains only immutable inputs here and computes its oracle after sealing.
++    let mut windows = Vec::new();
++    if r.lean_host {
++        windows = gpu.prepare_fixtures(&jobs, r)?;
++    } else if let Some(job) = jobs.iter().find(|job| job.kind == Kind::Alu) {
+         gpu.alu_reference
+             .try_reserve_exact(job.n)
+             .map_err(|_| "CPU ALU reference allocation")?;
+@@ -770,14 +1093,20 @@
+             gpu.alu_reference.push(verify::alu(i));
+         }
+     }
+-    let mut reference = gpu.prepare(REFERENCE)?;
++    let mut reference = gpu.prepare(REFERENCE, false)?;
+     r.setup_ms = milliseconds(start);
+     // Warm the independent writes reference before the first bracket.
+     let mut initial = Row::new(REFERENCE);
+     autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0))?;
+-    for job in jobs {
++    for (index, job) in jobs.into_iter().enumerate() {
+         gate.check()?;
++        if !windows.is_empty() {
++            autoreleasepool(|| gpu.group_edge(&windows, index, true, r))?;
++        }
+         autoreleasepool(|| gpu.block(job, &mut reference, r))?;
++        if !windows.is_empty() {
++            gpu.group_edge(&windows, index, false, r)?;
++        }
+         if job.kind == Kind::Alu {
+             // Discard the CPU oracle before any larger memory working set.
+             gpu.alu_reference = Vec::new();
+@@ -785,6 +1114,19 @@
+     }
+     if matches!(r.mode, Mode::Fail | Mode::Cancel) {
+         return Err("negative control did not trigger".into());
++    }
++    if r.lean_host {
++        let verify_start = Instant::now();
++        let result = gpu.audit(r);
++        r.deferred_verify_ms = Some(milliseconds(verify_start));
++        if let Err(error) = result {
++            if error != "cancelled" && r.fixture_audit["first_error"].is_null() {
++                r.fixture_audit["first_error"] = json!(error);
++                r.fixture_audit["errors"] = json!(1);
++            }
++            return Err(error);
++        }
++        r.deferred_verified = true;
+     }
+     Ok(())
+ }
+@@ -824,6 +1166,19 @@
+             r.gpu = "unavailable".into();
+             Err("no Metal device".into())
+         };
++        if let Err(reason) = &result {
++            if r.lean_host {
++                if reason != "cancelled"
++                    && r.fixture_audit.is_object()
++                    && r.fixture_audit["first_error"].is_null()
++                {
++                    r.fixture_audit["first_error"] = json!(reason);
++                    r.fixture_audit["errors"] = json!(1);
++                }
++                eprintln!("Duo meter lean stopped run={} reason={:?} retry=false fallback=separate-run-only",
++                    r.run, reason);
++            }
++        }
+         r.created = ledger.created.get();
+         r.live = ledger.live.get();
+         r.peak_objects = ledger.peak.get();

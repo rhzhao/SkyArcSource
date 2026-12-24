@@ -1,0 +1,207 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R27. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R28. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -2361,7 +2361,9 @@
+     // rejection nor a repeated abort grants this right on its own.
+     // The full capability already lives in issued. Keep the exact stamp
+     // here, never the next attempt's bit and never a page ownership claim.
+-    fault_pending: Option<layout::Ticket>,
++    // Zero is reserved for the legacy diagnostic. It never authorizes a
++    // withdrawal through take_attempt_mask, even if another pair failed.
++    fault_pending: Option<(layout::Ticket, u32)>,
+     withdrawal: Option<Withdrawal>,
+     disabled: bool,
+     published: Option<Arc<Scene>>,
+@@ -2773,7 +2775,7 @@
+         if !self.owns_attempt(t) || self.abort(t).is_err() {
+             return false;
+         }
+-        self.fault_pending = (t.revoked() && self.latest_attempt(t)).then_some(t.stamp);
++        self.fault_pending = (t.revoked() && self.latest_attempt(t)).then_some((t.stamp, 0));
+         self.fault_pending.is_some()
+     }
+ 
+@@ -2781,18 +2783,106 @@
+     /// attempt's notification. The decision to withdraw belongs under
+     /// this same lock, with a fresh matching external world.
+     pub fn take_fault(&mut self, t: &Ticket) -> bool {
+-        if self.fault_pending != Some(t.stamp) || self.owner.is_some() || !t.revoked()
++        if self.fault_pending.map(|x| x.0) != Some(t.stamp) || self.owner.is_some() || !t.revoked()
+             || !self.latest_attempt(t)
+         {
+             return false;
+         }
+         self.fault_pending = None;
++        true
++    }
++
++    /// Join first. P2 reports the registered selection in PathMismatch.requested.
++    /// Only bits missing from that exact selection are evidence. Never charge a
++    /// constrained-out request, a generic rejection or a sibling's failure.
++    pub fn abort_path_fault(&mut self, t: &Ticket, registered: u32, actual: u32) -> bool {
++        let Some(paths) = self.latest_paths else { return false };
++        if !self.owns_attempt(t) || registered != paths.selected
++            || actual & !registered != 0 || actual & !PATH_KNOWN != 0 || actual & PATH_QUAD != 0
++            || actual & (PATH_RUNS | PATH_CLUSTER) == (PATH_RUNS | PATH_CLUSTER)
++        {
++            return false;
++        }
++        let lost = PathChoice { selected: registered & !actual, ..paths }.withdrawal_mask();
++        if lost == 0 || t.withdrawal.is_none_or(|w| w.mask & lost != lost)
++            || !self.abort_fault(t)
++        {
++            return false;
++        }
++        self.fault_pending = Some((t.stamp, lost));
+         true
+     }
+ 
++    /// Consume once under the same Slot lock, before drain, activation or
++    /// reissue. An invalid world burns only this ticket's pending notice.
++    /// A foreign ticket (including a matching layout in another pool) has
++    /// no such right. Only the host applies the combined process mask.
++    pub fn take_attempt_mask(
++        &mut self, t: &Ticket, built_for: Option<super::admit07::SceneStamps07>,
++        wf: &super::admit07::WorldFreeze07,
++    ) -> u32 {
++        let Some((stamp, bits)) = self.fault_pending else { return 0 };
++        if bits == 0 || stamp != t.stamp || !self.take_fault(t) {
++            return 0;
++        }
++        let Some(now) = wf.stamps() else { return 0 };
++        if self.draining || built_for != Some(now) || stamp.snapshot != now.publisher
++            || self.latest_paths.is_none_or(|p| p.withdrawal_mask() & bits != bits)
++            || t.withdrawal.is_none_or(|w| w.blocked() || w.mask & bits != bits)
++        {
++            return 0;
++        }
++        bits
++    }
++
++    /// The caller consumes exactly one stored ABI failure of the Bound
++    /// actually selected. A stale live notice cannot touch a new attempt.
++    pub fn live_rows_mask(
++        &self, key: Key, t: &Ticket, wf: &super::admit07::WorldFreeze07,
++    ) -> u32 {
++        use super::m2core::F_ROWS;
++        if wf.stamps().is_some_and(|now| now.publisher == key.snapshot)
++            && self.latest == Some(key)
++            && self.issued.as_ref().is_some_and(|issued| issued.same(t))
++            && self.latest_paths.is_some_and(|p| p.selected & PATH_ROWS != 0)
++            && self.latest_source.is_some_and(|a| a.matches(key))
++            && t.withdrawal.is_some_and(|w| w.mask & F_ROWS != 0)
++            && self.authorized_ticket(key).is_some_and(|active| active.same(t))
++        {
++            F_ROWS
++        } else {
++            0
++        }
++    }
++
+     pub fn current(&self, t: &Ticket) -> bool {
+         !self.draining && self.latest_attempt(t)
+             && self.owner.as_ref().is_some_and(|p| p.same(t)) && t.live()
++    }
++
++    /// Only after Outcome::Staged and confirm_paths. The sole producer
++    /// retains this Solar until publish or discard, even through RingBusy.
++    /// last_charge alone has no ticket. Never carry it across a checkout.
++    pub fn check_stage_charge<M: super::upload::GpuMem>(
++        &self, plan: &Plan, solar: &super::upload::Solar<M, Key>,
++        split: &super::upload::PeakSplit,
++    ) -> Result<(), Error> {
++        let key = plan.key();
++        let stamp = self.latest_source.ok_or(Error::Mismatch)?;
++        if !self.current(plan.ticket()) || self.latest != Some(key)
++            || self.latest_paths.is_none() || self.latest_paths != plan.paths()
++            || self.latest_source != plan.next.source || self.latest_deps != plan.next.deps
++            || !self.latest_deps.is_some_and(|d|
++                d.direct == (solar.backend() == super::upload::Backend::Direct))
++            || plan.path_state.load(Ordering::Acquire) != MATCHED
++            || solar.staged().map(|(_, t, _)| t) != Some(plan.layout_ticket())
++        {
++            return Err(Error::Stale);
++        }
++        plan.require_source(stamp)?;
++        let receipt = solar.last_charge().ok_or(Error::Mismatch)?;
++        let period = u32::try_from(key.inputs.light.id).map_err(|_| Error::Mismatch)?;
++        SerialBuild::receipt_fits(period, split, &receipt)
+     }
+ 
+     fn ready(&self) -> bool {
+@@ -4429,7 +4519,18 @@
+         let moving = split.workspace.checked_add(split.exclusive)
+             .and_then(|v| v.checked_add(split.build)).ok_or(Error::Exhausted)?;
+         let planes = c.planes_actual.checked_add(c.gather_actual).ok_or(Error::Exhausted)?;
++        // P2 counts growth before reserve; allocator capacity may be
++        // larger. Price the higher observation independently per item.
++        let high_planes = c.planes_peak.max(c.planes_actual);
++        let high_gather = c.gather_peak.max(c.gather_actual);
++        let work = high_planes.checked_add(high_gather).ok_or(Error::Exhausted)?;
+         if !matches!(period, 1 | 2) || split.resident == 0
++            // A shared loan can require overlap and day can reserve row
++            // masks. A wider approved exclusive term remains valid.
++            || items.bins.max(items.projection) > split.exclusive
++            || items.bins_or_projection != split.exclusive
++            || items.planes.checked_add(items.gather).and_then(|n| n.checked_add(items.dusk))
++                .is_none_or(|n| n > moving - split.exclusive)
+             || split.resident.checked_add(moving).is_none_or(|n| n == u64::MAX)
+         {
+             return Err(Error::InvalidInput);
+@@ -4439,13 +4540,13 @@
+             || c.csr_peak > items.bins || c.day_peak > split.exclusive
+             || c.dusk_peak > items.dusk || c.projection_reserved > items.projection
+             || c.projection_actual > c.projection_reserved
+-            || c.planes_actual > items.planes || c.gather_actual > items.gather
++            || high_planes > items.planes || high_gather > items.gather
+             || c.csr_held > c.csr_peak || c.projection_held > c.projection_actual
+             || c.csr_held.checked_add(c.projection_held) != Some(c.day_held)
+             || c.day_held > c.day_peak || c.csr_peak > c.day_peak
+             || c.projection_actual > c.day_peak
+             || planes.checked_add(c.csr_held) != Some(c.scratch_actual)
+-            || planes.checked_add(c.day_peak).and_then(|n| n.checked_add(c.dusk_peak))
++            || work.checked_add(c.day_peak).and_then(|n| n.checked_add(c.dusk_peak))
+                 != Some(c.total_peak)
+         {
+             return Err(Error::Mismatch);
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R27 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R28 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "8c4043f953b64c28dd4e5991217aba87e5b6d105ba1791f2cb0ebb4ded82e902"
++PAYLOAD = "4d704d8db217414bd894cfdc0d70dd188e36a4accf57b7b001ea347b8509503e"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R27 snapshot")
++        raise ValueError("S6 must be loaded from the selected R28 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R27.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R27 payload drift")
++    if not module.startswith(b"//! 07/S6 R28.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R28 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

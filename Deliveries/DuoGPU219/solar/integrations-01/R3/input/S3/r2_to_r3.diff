@@ -1,0 +1,345 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,4 @@
+-//! R02 / 07 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R3 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! Only the P2 owner consumes S6's live request and holds physical pool leases.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+@@ -10,6 +10,11 @@
+ use super::lower::{self, Lower};
+ use super::upper::{self, ProjectedFace, Upper, MAX_VISITS};
+ 
++// P1 v3 §3 wire format. Keep this encoder independent of P1's reference
++// reducer. Only a nonzero, contiguous and size-checked tail enables it.
++const H_SUPER_BASE: usize = 30;
++const SUPER_WORDS: usize = 4;
++
+ /// Per direction, never per worker. Call once per successful strip before
+ /// committing it. No half-charge if either counter would exceed the budget.
+ pub fn charge(total: &mut [u64; 2], visits: [u64; 2]) -> Result<(), Fault> {
+@@ -210,8 +215,10 @@
+                 let witness = lo[row + x];
+                 // Never reduce an unfinished lower plane as an upper-only
+                 // build. Successful no-cover is the finite EMPTY marker.
+-                if !(h == EMPTY[0] || zok(h))
+-                    || !(witness == EMPTY[1] || (zok(witness) && witness <= h))
++                let empty = h.to_bits() == EMPTY[0].to_bits();
++                let no_cover = witness.to_bits() == EMPTY[1].to_bits();
++                if !(empty || zok(h))
++                    || !(no_cover || (!empty && zok(witness) && witness <= h))
+                     || (h == 0.0 && witness == 0.0)
+                 {
+                     return Err(Fault::NonFinite);
+@@ -220,12 +227,12 @@
+                 page.hi[k] = h;
+                 page.lo[k] = l;
+                 top = top.max(h);
+-                if h == EMPTY[0] {
++                if empty {
+                     page.empty |= bit;
+                 } else {
+                     page.min_occupied_hi = page.min_occupied_hi.min(h);
+                 }
+-                if l != EMPTY[1] {
++                if use_lower && !no_cover {
+                     page.covered |= bit;
+                     page.min_covered_lo = page.min_covered_lo.min(l);
+                     page.max_covered_hi = page.max_covered_hi.max(h);
+@@ -257,7 +264,7 @@
+     }
+ }
+ 
+-// P1 v2. Only the CPU mirror of an unpublished directory is accepted.
++// P1 v3. Only the CPU mirror of an unpublished directory is accepted.
+ // Its checksum and pages_used are finalised by P2 after all strips. The
+ // optional columns follow, and never change, the original four-word entry.
+ struct Format {
+@@ -266,6 +273,7 @@
+     near: usize,
+     aux: usize,
+     mode: u32,
++    summary: Option<SummaryGrid>,
+ }
+ 
+ impl Format {
+@@ -280,7 +288,6 @@
+             || w[H_BASE] != (HEAD_WORDS as f32).to_bits()
+             || w[H_PAGE_WORDS] != PAGE_WORDS as u32
+             || w[H_FLAGS] & !FLAG_LOWER != FLAG_UPPER
+-            || w[30] != 0
+         {
+             return Err(Fault::Magic);
+         }
+@@ -290,6 +297,12 @@
+             || w[H_H] != ((ch * PAGE_SIDE) as f32).to_bits()
+         {
+             return Err(Fault::Grid);
++        }
++        // Positive normal y, checked before any FP comparison or conversion
++        // of the basis. Match the host and shader day/dusk split on bits.
++        let sun_y = w[H_SUN + 1];
++        if !(0x0080_0000..0x7f80_0000).contains(&sun_y) {
++            return Err(Fault::Sun);
+         }
+         let f = |i: usize| f32::from_bits(w[i]);
+         let triple = |i: usize| [f(i), f(i + 1), f(i + 2)];
+@@ -301,12 +314,14 @@
+             return Err(Fault::Grid);
+         }
+         let cap = w[H_PAGE_CAP];
+-        if cap >= 1 << 24 || pool.words.len() != cap as usize * PAGE_WORDS
++        // Logical slots are bounded by the header even with an aligned
++        // mirror. Never turn trailing words into accessible slots.
++        if cap >= 1 << 24 || cap as usize > pool.words.len() / PAGE_WORDS
+             || pool.free.len() > cap as usize
+         {
+             return Err(Fault::Pool);
+         }
+-        // cw, ch <= 2048. Even both columns fit in 32-bit word offsets.
++        // cw, ch <= 2048. All three columns fit in 32-bit word offsets.
+         let n = (cw * ch) as usize;
+         let mut end = HEAD_WORDS + layout::COARSE_WORDS * n;
+         let near = w[H_NEAR_BASE] as usize;
+@@ -320,7 +335,7 @@
+             end += n;
+         }
+         if aux != 0 {
+-            let expected = if view.s[1] > 0.5 { AUX_EMPTY } else { AUX_COVER };
++            let expected = if sun_y > 0.5_f32.to_bits() { AUX_EMPTY } else { AUX_COVER };
+             if aux != end || mode != expected || (mode == AUX_COVER && !lower) {
+                 return Err(Fault::Size);
+             }
+@@ -328,11 +343,26 @@
+         } else if mode != 0 {
+             return Err(Fault::Size);
+         }
+-        let used = if near == 0 && aux == 0 { 0 } else { end };
++        let base = w[H_SUPER_BASE] as usize;
++        let summary = if base == 0 {
++            None
++        } else {
++            if base != end {
++                return Err(Fault::Size);
++            }
++            let grid = SummaryGrid::new(base, cw, ch);
++            end += grid.words();
++            Some(grid)
++        };
++        let used = if near == 0 && aux == 0 && summary.is_none() {
++            0
++        } else {
++            end
++        };
+         if w[H_TAIL_WORDS] as usize != used || end != dir.words.len() {
+             return Err(Fault::Size);
+         }
+-        Ok(Self { lower, cap, near, aux, mode })
++        Ok(Self { lower, cap, near, aux, mode, summary })
+     }
+ 
+     fn clear(&self, dir: &mut DirBuf, ci: usize) {
+@@ -349,11 +379,16 @@
+     fn store(&self, dir: &mut DirBuf, ci: usize, page: &Page, e: Coarse, floor: Option<f32>) {
+         if self.near != 0 {
+             // This is an independent proof over ALL outer spans, including
+-            // degenerate faces. A missing or inconsistent floor proves nothing.
+-            dir.words[self.near + ci] = floor.filter(|&z| {
+-                page.empty != u64::MAX && zok(z)
+-                    && z <= page.min_occupied_hi && z <= page.min_covered_lo
+-            }).map_or(0, layout::near_encode);
++            // degenerate faces. A complete coarse-only entry can carry it.
++            // Pool exhaustion passes None; no missing page is a witness.
++            dir.words[self.near + ci] = floor
++                .filter(|&z| {
++                    page.empty != u64::MAX && zok(z) && zok(page.min_occupied_hi)
++                        && z <= page.min_occupied_hi
++                        && (page.covered == 0
++                            || (zok(page.min_covered_lo) && z <= page.min_covered_lo))
++                })
++                .map_or(0, layout::near_encode);
+         }
+         if self.aux != 0 {
+             // Only mirror actual, fully written fine values. In particular
+@@ -361,10 +396,14 @@
+             let offset = self.aux + AUX_WORDS * ci;
+             let out = &mut dir.words[offset..offset + AUX_WORDS];
+             let values = match (self.mode, e.page != 0) {
+-                (AUX_EMPTY, true) => {
+-                    Some((page.min_occupied_hi, page.max_lo.max(EMPTY[1]), page.empty))
++                (AUX_EMPTY, true) if zok(page.min_occupied_hi)
++                    && (page.covered == 0 || zok(page.max_lo)) => {
++                    let max_lo = if page.covered == 0 { EMPTY[1] } else { page.max_lo };
++                    Some((page.min_occupied_hi, max_lo, page.empty))
+                 }
+-                (AUX_COVER, true) if page.covered != 0 => {
++                (AUX_COVER, true) if page.covered != 0
++                    && zok(page.min_covered_lo) && zok(page.max_covered_hi)
++                    && page.min_covered_lo <= page.max_covered_hi => {
+                     Some((page.min_covered_lo, page.max_covered_hi, page.covered))
+                 }
+                 _ => None,
+@@ -376,7 +415,105 @@
+             }
+         }
+         dir.set(ci, e);
++    }
++}
++
++/// Optional P1 tail. Coordinates here are coarse cells, never fine pixels.
++/// Each record covers 4x4 cells; a partial last row retains the same bit
++/// positions and leaves out-of-domain cells at state zero.
++#[derive(Clone, Copy)]
++struct SummaryGrid {
++    base: usize,
++    cw: u32,
++    ch: u32,
++    stride: u32,
++}
++
++impl SummaryGrid {
++    fn new(base: usize, cw: u32, ch: u32) -> Self {
++        Self { base, cw, ch, stride: cw.div_ceil(4) }
+     }
++
++    fn words(self) -> usize {
++        SUPER_WORDS * (self.stride * self.ch.div_ceil(4)) as usize
++    }
++
++    fn offset(self, x: u32, y: u32) -> usize {
++        self.base + SUPER_WORDS * (y * self.stride + x) as usize
++    }
++
++    fn clear(self, dir: &mut DirBuf, p: Rect) {
++        for y in p.y0 / 4..p.y1.div_ceil(4) {
++            let start = self.offset(p.x0 / 4, y);
++            let end = self.offset(p.x1.div_ceil(4), y);
++            dir.words[start..end].fill(0);
++        }
++    }
++
++    fn rebuild(self, dir: &mut DirBuf, p: Rect, format: &Format) {
++        for y in p.y0 / 4..p.y1.div_ceil(4) {
++            for x in p.x0 / 4..p.x1.div_ceil(4) {
++                // Reduce from the updated private DIR, never by merging
++                // previous extrema. A deletion can lower the maximum or
++                // remove the only cover. A later strip may touch us again.
++                let words = self
++                    .reduce(dir, 4 * x, 4 * y, format)
++                    .unwrap_or([0; SUPER_WORDS]);
++                let i = self.offset(x, y);
++                dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
++            }
++        }
++    }
++
++    // Independent of P1's reference reducer. Read the stored coarse words
++    // only. No POOL scan, no use of near/AUX and no dependence on strip order.
++    // The caller clears the whole record when any member is malformed.
++    fn reduce(
++        self, dir: &DirBuf, x0: u32, y0: u32, format: &Format,
++    ) -> Option<[u32; SUPER_WORDS]> {
++        let mut states = 0u32;
++        let mut partial = false;
++        let mut ceiling: Option<f32> = None;
++        let mut cover: Option<[f32; 2]> = None;
++        // Both extrema must preserve the input bits, including signed zero.
++        let max = |a: f32, b: f32| if a.total_cmp(&b).is_gt() { a } else { b };
++        let min = |a: f32, b: f32| if a.total_cmp(&b).is_lt() { a } else { b };
++        for y in y0..(y0 + 4).min(self.ch) {
++            for x in x0..(x0 + 4).min(self.cw) {
++                let e = dir.get((y * self.cw + x) as usize);
++                if e.page > format.cap || (e.page == 0) != (e.code() == 0) {
++                    return None;
++                }
++                let sub = (y - y0) * 4 + (x - x0);
++                states |= (e.seal & 3) << (2 * sub);
++                match e.state() {
++                    State::Unknown if e.page == 0 => continue,
++                    State::Empty if e.page == 0 && [e.hi, e.lo] == EMPTY => continue,
++                    State::Upper if e.page != 0 && e.partial() => {
++                        // The tag disables the whole group's LIT bound.
++                        // A partial member can never contribute to DARK.
++                        partial = true;
++                        continue;
++                    }
++                    State::Upper if zok(e.hi)
++                        && e.lo.to_bits() == f32::NEG_INFINITY.to_bits() => {}
++                    State::Cover if format.lower && zok(e.hi) && zok(e.lo)
++                        && e.lo <= e.hi && !(e.lo == 0.0 && e.hi == 0.0) => {
++                        // Only actual Cover members enter the two dark bounds.
++                        cover = Some(match cover {
++                            Some([lo, hi]) => [min(lo, e.lo), max(hi, e.hi)],
++                            None => [e.lo, e.hi],
++                        });
++                    }
++                    _ => return None,
++                }
++                ceiling = Some(ceiling.map_or(e.hi, |prior| max(prior, e.hi)));
++            }
++        }
++        let top = if partial { f32::INFINITY } else { ceiling.unwrap_or(0.0) };
++        let [lo, hi] = cover.unwrap_or([0.0; 2]);
++        Some([top.to_bits(), lo.to_bits(), states, hi.to_bits()])
++    }
+ }
+ 
+ /// Keep adjacent logical pages adjacent in the physical pool where possible.
+@@ -385,7 +522,7 @@
+ /// still referenced by any generation must not be in this free list.
+ fn take_slot(pool: &mut PoolBuf, previous: Option<u32>, cap: u32) -> Result<Option<u32>, Fault> {
+     let n = pool.free.len();
+-    if n == 0 {
++    if cap == 0 || n == 0 {
+         return Ok(None);
+     }
+     if let Some(target) = previous.and_then(|s| s.checked_add(1)) {
+@@ -450,6 +587,12 @@
+     }
+     let count = p.w() * p.h();
+     dirty.pages.try_reserve(count.min(pool.free.len())).map_err(|_| Fault::Budget)?;
++    // A strip can cut a 4x4 group on any edge. Withdraw its whole old
++    // summary before changing even the first member. Failed writes leave
++    // the group cleared, including old extrema from unaffected neighbours.
++    if let Some(grid) = format.summary {
++        grid.clear(dir, p);
++    }
+     let mut write = || -> Result<(), Fault> {
+         // Continue physical runs over strip boundaries as well as within
+         // the current strip. P2 supplies Dirty in deterministic commit order.
+@@ -497,6 +640,9 @@
+         }
+         return Err(fault);
+     }
++    if let Some(grid) = format.summary {
++        grid.rebuild(dir, p, &format);
++    }
+     dirty.coarse = Some(dirty.coarse.map_or(p, |old| old.union(p)));
+     Ok(())
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R2 S3. Stage a single Rust file for M2 in an isolated clone of 218."""
++"""R3 S3. Consume only the index next to this copy of the assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -19,9 +19,15 @@
+     solar = apple / "solar219"
+     if solar.is_symlink():
+         raise ValueError("S3 refuses a redirected solar219")
+-    source = Path(__file__).with_name("index.rs").read_bytes()
++    script = Path(__file__).absolute()
++    source = script.with_name("index.rs")
++    if script.resolve(strict=True) != script or source.resolve(strict=True) != source:
++        raise ValueError("S3 requires a single, non-redirected source snapshot")
++    data = source.read_bytes()
++    if not data.startswith(b"//! R02 / 07 / R3 / S3."):
++        raise ValueError("S3 requires the adjacent R3 source")
+     solar.mkdir(exist_ok=True)
+     target = solar / "index.rs"
+     with target.open("xb") as stream:
+-        stream.write(source)
++        stream.write(data)
+     return [target]

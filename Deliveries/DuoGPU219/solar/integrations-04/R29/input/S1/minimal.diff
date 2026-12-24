@@ -1,0 +1,275 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R28. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R29. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1510,11 +1510,14 @@
+         self.scatter = [0; 3];
+         if count == 0 || count > u32::MAX as usize {
+             return Err(Fault::Size);
++        }
++        self.preflight([0; 3], 0, limit)?;
++        if discard_short(band, count) {
++            self.capture(band, start, list)?;
+         }
+         self.preflight([count, 0, 0], 0, limit)?;
+-        let old = grow_empty_column(band, count)?;
++        band.try_reserve_exact(count).map_err(|_| Fault::Budget)?;
+         self.capture(band, start, list)?;
+-        drop(old);
+         Ok(())
+     }
+ 
+@@ -1545,17 +1548,16 @@
+     }
+ }
+ 
+-/// A changed Vec capacity does not prove that realloc moved. On growth
+-/// allocate explicitly and keep the old empty column alive until capture.
+-/// No element copy, no change to the other columns, no guessed overlap.
+-fn grow_empty_column<T>(column: &mut Vec<T>, required: usize) -> Result<Vec<T>, Fault> {
+-    column.clear();
+-    let mut replacement = Vec::new();
+-    if required <= column.capacity() {
+-        return Ok(replacement);
++/// Only for columns whose old BinTag has already been invalidated. Keep
++/// reusable capacity, but release an undersized block before requesting
++/// its replacement. The caller records this boundary before preflight.
++fn discard_short<T>(column: &mut Vec<T>, required: usize) -> bool {
++    column.clear();
++    if column.capacity() == 0 || column.capacity() >= required {
++        return false;
+     }
+-    replacement.try_reserve_exact(required).map_err(|_| Fault::Budget)?;
+-    Ok(std::mem::replace(column, replacement))
++    drop(std::mem::take(column));
++    true
+ }
+ 
+ /// Borrow only the three original columns. The short-lived cursor is
+@@ -1596,12 +1598,14 @@
+         {
+             return Err(Fault::Size);
+         }
+-        self.start.clear();
++        self.bill.preflight([0; 3], 0, limit)?;
++        if discard_short(self.start, bands + 1) {
++            self.bill.capture(self.band, self.start, self.list)?;
++        }
+         self.list.clear();
+         self.bill.preflight([0, bands + 1, 0], bands, limit)?;
+-        let old = grow_empty_column(self.start, bands + 1)?;
++        self.start.try_reserve_exact(bands + 1).map_err(|_| Fault::Budget)?;
+         self.bill.capture(self.band, self.start, self.list)?;
+-        drop(old);
+         self.bill.preflight([0; 3], bands, limit)?;
+         self.start.resize(bands + 1, 0);
+         let mut refs = 0u32;
+@@ -1632,10 +1636,12 @@
+         }
+         // Count is exact for this immutable band column. Reject before
+         // allocating even the list if the later fill would not fit.
++        if discard_short(self.list, refs as usize) {
++            self.bill.capture(self.band, self.start, self.list)?;
++        }
+         self.bill.preflight([0, 0, refs as usize], bands, limit)?;
+-        let old = grow_empty_column(self.list, refs as usize)?;
++        self.list.try_reserve_exact(refs as usize).map_err(|_| Fault::Budget)?;
+         self.bill.capture(self.band, self.start, self.list)?;
+-        drop(old);
+         self.bill.preflight([0; 3], bands, limit)?;
+         if !live() {
+             return Err(Fault::Snapshot);
+@@ -3034,7 +3040,9 @@
+     recipe: super::upload::Plan,
+     flags: u32,
+     workspace: [u64; 2],
+-    admitted: bool,
++    // None until independently funded. Keep the exact grant distinct from
++    // the two minimum requirements derived from this job's geometry.
++    approved_work: Option<[u64; 2]>,
+     workers: usize,
+     gather_free: bool,
+     bins: u64,
+@@ -3057,12 +3065,18 @@
+     pub fn matches_job(
+         &self, ticket: &dirty::Ticket, actual: &super::upload::Plan, flags: u32,
+     ) -> bool {
+-        self.admitted && self.matches_ticket(ticket) && flags == self.flags
++        self.approved_work.is_some() && self.matches_ticket(ticket) && flags == self.flags
+             && actual.strip_rows == self.recipe.strip_rows && actual.threads == self.recipe.threads
+             && actual.window == self.recipe.window && actual.focus_row == self.recipe.focus_row
+             && actual.merge_gap == self.recipe.merge_gap && actual.fused == self.recipe.fused
+     }
+ 
++    /// A zero gather allowance is meaningful. Missing or mismatched
++    /// workspace limits must not become an unlimited allocation.
++    pub fn matches_work_limits(&self, planes: u64, gather: u64) -> bool {
++        self.ticket.live() && self.approved_work == Some([planes, gather])
++    }
++
+     /// Day workers construct plain scratch, even on Indexed. No dusk page heap.
+     pub fn plain_bound(&self) -> u64 {
+         self.workers as u64 * super::lower::dusk_plain_worker_base()
+@@ -3074,25 +3088,26 @@
+     pub fn admitted(
+         self, ticket: &dirty::Ticket, held: &super::upload::PeakSplit,
+     ) -> Result<Self, Fault> {
+-        self.admitted_with_plain(ticket, held, 0)
++        self.admitted_with_plain(ticket, held, held.items.plain_workers)
+     }
+ 
+-    /// ordinary is an already funded allowance for the same plain workers.
+-    /// Never sum it with a duplicate allowance or use slack from another item.
++    /// The ordinary grant belongs to this split. A page allowance must
++    /// never stand in for missing ordinary workers or be charged twice.
+     pub fn admitted_with_plain(
+         mut self, ticket: &dirty::Ticket, held: &super::upload::PeakSplit, ordinary: u64,
+     ) -> Result<Self, Fault> {
+-        if self.admitted || !self.matches_ticket(ticket) {
++        if self.approved_work.is_some() || !self.matches_ticket(ticket) {
+             return Err(Fault::Snapshot);
+         }
+         let items = &held.items;
+-        if items.projection != self.projection.unwrap_or(0)
++        if ordinary != items.plain_workers || items.projection != self.projection.unwrap_or(0)
+             || items.bins_or_projection != held.exclusive
+         {
+             return Err(Fault::Check);
+         }
+-        if [ordinary, items.dusk, items.bins, held.exclusive, items.planes, items.gather]
+-            .contains(&u64::MAX) || self.plain_bound() > ordinary.max(items.dusk)
++        if [ordinary, items.dusk, items.bins, held.exclusive, items.planes, items.gather,
++            held.build, held.workspace, held.resident].contains(&u64::MAX)
++            || self.plain_bound() > ordinary
+             || self.workspace[0] > items.planes || self.workspace[1] > items.gather
+             || self.bins > items.bins || self.exclusive > held.exclusive
+         {
+@@ -3104,7 +3119,27 @@
+                 return Err(Fault::Budget);
+             }
+         }
+-        self.admitted = true;
++        // Normal and low-memory profiles place the workspace in different
++        // buckets. Neither may borrow from resident or exclusive. Use the
++        // held amounts, not merely the minimum needed for this strip count.
++        let work = items.planes.checked_add(items.gather).ok_or(Fault::Size)?;
++        let inline = if held.workspace == 0 { work } else {
++            if held.workspace != work {
++                return Err(Fault::Check);
++            }
++            0
++        };
++        if inline.checked_add(ordinary).ok_or(Fault::Size)? > held.build
++            || items.bins > held.exclusive
++            || held.workspace.checked_add(held.build).and_then(|v| v.checked_add(held.exclusive))
++                .and_then(|v| v.checked_add(held.resident)).is_none_or(|v| v == u64::MAX)
++        {
++            return Err(Fault::Budget);
++        }
++        if !self.matches_ticket(ticket) {
++            return Err(Fault::Snapshot);
++        }
++        self.approved_work = Some([items.planes, items.gather]);
+         Ok(self)
+     }
+ 
+@@ -3136,7 +3171,9 @@
+         concurrent_csr: u64, workers: usize, released: bool,
+     ) -> Result<DayReceipt, Fault> {
+         let mut r = charge.receipt(csr, concurrent_csr, workers, released)?;
+-        r.over |= !self.ticket.live() || !csr.seen
++        // Even a perfectly empty loan cannot turn a proposal into approval.
++        // Keep all observations on this refusal so P2 can unwind the loan.
++        r.over |= self.approved_work.is_none() || !self.ticket.live() || !csr.seen
+             || r.csr_peak > self.bins || r.peak > self.exclusive
+             || match self.projection {
+                 Some(allowed) => charge.reserved != allowed || charge.peak > allowed
+@@ -3255,7 +3292,7 @@
+         return Err(Fault::Snapshot);
+     }
+     Ok(FrozenDay {
+-        recipe: *schedule, flags, workspace: [planes, gather], admitted: false,
++        recipe: *schedule, flags, workspace: [planes, gather], approved_work: None,
+         ticket: plan.ticket().clone(), workers, gather_free, bins, projection, exclusive,
+         scatter: [actual.triangles, bands + 1, bands], packed, restamp,
+     })
+@@ -3328,12 +3365,14 @@
+         }
+         items.gather = 0;
+     }
+-    // Replace the direction-agnostic worker item once. On day only plain
+-    // scratch is live. This allowance is not a measured dusk page peak.
++    // Day uses ordinary workers even with PAGE_DUSK enabled. Replace the
++    // proposal's worker terms exactly once; no reduction of an active grant.
+     let plain = frozen.plain_bound();
+-    split.build = split.build.checked_sub(items.dusk).ok_or(Fault::Check)?
++    let quoted = items.dusk.checked_add(items.plain_workers).ok_or(Fault::Size)?;
++    split.build = split.build.checked_sub(quoted).ok_or(Fault::Check)?
+         .checked_add(plain).ok_or(Fault::Size)?;
+-    items.dusk = plain;
++    items.dusk = 0;
++    items.plain_workers = plain;
+     // Retain P2's own plane/window, writer, ledger and lifetime split.
+     // candidate_split may zero gather after constructing the raw totals.
+     // Reconstruct those totals once, using the final columns only.
+@@ -3343,7 +3382,7 @@
+     // receipt. Reserve both payloads until its owner can prove exclusion.
+     items.bins_or_projection = frozen.exclusive_bound();
+     split.exclusive = items.bins_or_projection;
+-    items.transient = [items.planes, items.bins_or_projection, items.dusk, items.gather,
++    items.transient = [items.planes, items.bins_or_projection, items.plain_workers, items.gather,
+         items.claimed, items.s3_staging, items.local].into_iter()
+         .try_fold(0u64, |acc, n| acc.checked_add(n).ok_or(Fault::Size))?;
+     items.total = items.resident.checked_add(items.transient).ok_or(Fault::Size)?;
+@@ -3943,11 +3982,14 @@
+         let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
+         let count = actual.triangles;
+         let bands = view.grid[1].div_ceil(rows) as usize;
+-        // The cursor length is already known. Price it before modifying
+-        // either column, then price the exact list once spans are frozen.
+-        bill.preflight([count, bands + 1, 0], bands, limit)?;
+-        start.clear();
++        // Both output columns are disposable. Capture the release before
++        // pricing the pair and its cursor; the exact list follows counting.
++        bill.preflight([0; 3], 0, limit)?;
++        discard_short(band, count);
++        discard_short(start, bands + 1);
+         list.clear();
++        bill.capture(band, start, list)?;
++        bill.preflight([count, bands + 1, 0], bands, limit)?;
+         bill.prepare_band(band, start, list, count, limit)?;
+         bill.preflight([0, bands + 1, 0], bands, limit)?;
+         let mut invalid = false;
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R28 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R29 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "27e3359b045ac5d89104d14eacbf0780c7d9ede670c50b5432b69e38a7be5841"
++PAYLOAD_SHA = "e365fb6b183c521362d7f978b3aa38e858bb71592fe3d0f6880c22682dee5937"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R28 S1.') or not src.startswith(b"//! R02 07/S1 R28."):
+-        raise ValueError("S1 requires the R28 pair")
++    if not body.startswith(b'"""R29 S1.') or not src.startswith(b"//! R02 07/S1 R29."):
++        raise ValueError("S1 requires the R29 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R28 patch")
++        raise ValueError("S1 payload differs from this R29 patch")
+     return src, sha256(body).digest()
+ 
+ 

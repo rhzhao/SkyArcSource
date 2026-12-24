@@ -1,0 +1,331 @@
+--- R14/C02/api.md	2026-12-20 06:35:10
++++ R15/C02/api.md	2026-12-20 06:50:38
+@@ -1,39 +1,58 @@
+-# 07 C02 · R14 api.md（06:48 前同步，低内存独立研发副本）
++# 07 C02 · R15 api.md（06:58 前写明，按 reviews/R14/07/development.md）
+ 
+-父本 `reviews/R13/07/input/C02`，与 jobs/07/R13/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。
+-不变项：`light07.rs`、`light07.metal`、`shadow07.rs`、`patch.py` 的语义与签名不变；`blockguard07.py` 与 `PROPOSAL-blocks768.md` **只保留这一份**，逐字节沿用 R13，默认关，不改 A。
+-d/work/src 具名合同照旧（patch.py 的 PAYLOAD 只因 admit07 新增内容而更新哈希）。
++父本 `reviews/R14/07/input/C02`，与 jobs/07/R14/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。
++**保留 M2 现用签名**（已 grep M2 R15 m2.rs：`init_decision`、`scene_decision`、`Selector07`、`Decision07`、`Stamps07`、`SceneStamps07`、`publish_gate`、`PublishGate07`、`Preflight`/`issue`、`blocks_dirs_typed`、`UniformSun`），R14 的 `prebuild`/`Caps07`/`impact` 也原样保留。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py；`blockguard07.py` 与 `PROPOSAL-blocks768.md` 继续单独隔离、默认关、只此一份。
+ 
+-## 1. 建表前资格判定（admit07.rs 新增，给 M2）
++## 1. 互斥优先级（admit07.rs 新增，唯一裁决）
+ ```rust
+-pub struct Caps07 { pub rt: bool, pub budget: bool, pub abi: bool }   // 硬件 RT 可用；P2 预算准入（checked）通过；DIR ABI 已装配
+-pub enum Prebuild07 { Build(Ticketed), Original(Reject), NoCommit(Reject) }   // #[must_use]
+-pub fn prebuild(sun: UniformSun, period: u32, stable_frames: u32,
+-                view: ([f32; 3], [f32; 3], [f32; 3]), blocks: &BlocksDirs,
+-                scene: &SceneStamps07, caps: Caps07) -> Prebuild07;
++pub struct Facts07 {
++    pub scene: Option<SceneStamps07>,   // None = 本帧尚无任何 07 资源（未知资源，无表启动）
++    pub rt: bool,
++    pub table: bool,                    // 本帧确有已激活且未撤的表（P2 acquire 成功 + checked_binding Some）
++    pub budget: bool,                   // 本方向预算准入（见 §2），false = 资源不足
++    pub blocks_dir_ok: bool,            // 当前 uniform 与 blocks 当前字段的预设方向逐位相同
++    pub uniform_same: bool,             // uniform 与冻结票逐位相同（false = 换光）
++}
++pub enum Why07 { SceneMixed, RtOff, NoTable, Budget, BlocksStale, Relight }
++pub fn arbitrate(f: &Facts07) -> (Decision07, Option<Why07>);
+ ```
+-- **同一来源**：光向与强度只取 `UniformSun`（即本帧真实上传值），`Preflight` 由它构造；视图 `s` 必须与它逐位相同；时段是宿主实际 period；资源代号是同一组 `SceneStamps07`。
+-- 判序：① `scene_decision(scene)` 为 NoCommit → `NoCommit`（世界不同代，保留旧帧，不建表）；② `caps.rt == false` → `Original(RtOff)`（无能力，走硬件原路径，指 A 原库或 flags=0 的原查，由 M2 区分）；③ `caps.abi == false` → `Original(GenMismatch)`；④ `caps.budget == false` → `Original(BindingUnchecked)`（资源不足，不建表）；⑤ `issue(&Preflight{…, view: Some(view), blocks: Some(blocks)})` 失败 → `Original(why)`；⑥ 全部通过 → `Build(Ticketed)`。
+-- 只做整数与位级判定，不分配内存，不读 GPU；`Build` 之后仍走 R12/R13 的 `publish_gate` 与帧首 `Selector07::decide`。缺表或表被撤，帧首自然回 Original。
++固定次序，先命中先返回：
++1. `scene = Some(s)` 且 `scene_decision(s)` 为 NoCommit → **NoCommit**（SceneMixed）：世界、AS、blocks、光源代不齐，保留旧帧。
++2. `scene = None` → **Original**（NoTable）：无表启动；07 还没有接管任何数据，A 就是 218 原样，可以提交。**缺表绝不当作旧帧。**
++3. `!rt` → Original（RtOff）。
++4. `!table` → Original（NoTable）。
++5. `!budget` → Original（Budget）。
++6. `!blocks_dir_ok` → Original（BlocksStale）。
++7. `!uniform_same` → Original（Relight），宿主随后重新 issue/freeze。
++8. 否则 → **Table**。
++NoCommit 只来自第 1 项；其他所有情况都回原查询，可提交。
+ 
+-## 2. S6 单一安全入口：影响合并（admit07.rs 新增）
++## 2. 两方向预算不交叉继承
+ ```rust
+-pub enum Edit07 {
+-    Add { bounds: [f32; 6] },
+-    Remove { bounds: [f32; 6] },
+-    Move { old: [f32; 6], new: [f32; 6], swept: bool },      // swept=true：连续移动，加上新旧外包；跨区瞬移可为 false
+-    Relight { old_sun: [f32; 3], new_sun: [f32; 3] },        // 上传的 g.sun.xyz 原值
+-}
+-impl Edit07 { pub fn inverse(&self) -> Edit07; }             // 撤销 = 逆编辑；影响集合对称
+-pub struct Region07 { pub town: [f32; 6], pub blocks_day: Option<CellRect>, pub blocks_dusk: Option<CellRect> }
+-pub enum Impact07 { Nothing, Regions(Vec<Region07>), Whole(Reject) }
+-pub fn impact(edits: &[Edit07], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;
++pub struct BudgetGrant07 { pub day: bool, pub key_sun: [u32; 3], pub snapshot: u32, pub ok: bool }   // P2 checked 准入的结果，逐方向一份
++pub fn budget_matches(g: &BudgetGrant07, t: &Ticketed, snapshot: u32) -> bool;
++pub fn prebuild_dir(sun: UniformSun, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
++                    blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
++                    grant: &BudgetGrant07) -> Prebuild07;
+ ```
+-- 每个盒（旧、新，以及 `swept` 时的外包）分别计算：`town = shadow07::town_shadow_bounds(盒, floor, sun)`（城市太阳阴影的接收区，1150 m 封顶），`blocks_day/dusk = shadow07::blocks_dirty(盒, 两预设方向)`（街区头脏格；两个预设方向各算一次）。
+-- 删除并显露后楼：被删盒的阴影接收区覆盖了所有因此变化的格；后楼自身的阴影原本就在表中，`hi` 从完整点流重算时会自然留下，不需要额外区域。
+-- 合并规则：任一盒计算失败（非有限、倒置、低于地平线的太阳等）→ `Whole(...)`；Relight 新旧位不同 → `Whole(KeyMismatch)`（整表换光，旧表留给在途帧）；位相同 → 不产生区域；空编辑 → `Nothing`。
+-- `Regions` 只是保守并集清单，S6 可以再合并成页矩形。**218/221 没有稳定 ID，仍然只整建**；本入口供将来有稳定 ID 的低内存局部路径使用。S6 遇到 `Whole` 必须整建。
++- 准入只有在 `ok`、`day == t.admit.day`、`key_sun == t.admit.key_sun`、`snapshot` 等于当前 AS 代号时才算数。日的准入不能给昏用，旧代或旧方向的准入也不能给新票用。
++- `prebuild_dir` = R14 `prebuild` 的判序，只是把 `caps.budget` 换成 `budget_matches(grant, &t, scene.accel)`。在 issue 之后才检查（需要 `t`）：不匹配 → `Original(BindingUnchecked)`。
++- M2 当前方向优先：只为 `t.admit.day` 对应的方向申请准入；另一方向的准入不影响本方向。
+ 
+-## 3. 其他
+-- `same_source`、`scene_decision`、`init_decision`、`publish_gate`、`Selector07`：签名不变。
+-- 不改其他岗位，也不改父本。
++## 3. 一帧内撤销
++```rust
++pub fn on_revoke(decided: Decision07, encoded: bool) -> Decision07;
++```
++- 本 command buffer 尚未编码就被撤票：Table → Original（flags=0，本帧走原查询），Original 与 NoCommit 不变。
++- 已经编码（表已绑定）：维持原决定，可以提交。在途资源由 S6/P2 保活到完成，这一帧的数据是一致的旧快照。
++- 撤票后宿主调用 `Selector07::revoke()`，下一帧重新判定。
++
++## 4. S6 接 impact 的累积器
++```rust
++pub struct ImpactAcc07 { /* edits: Vec<Edit07> */ }
++impl ImpactAcc07 { pub fn new() -> Self; pub fn push(&mut self, e: Edit07); pub fn undo(&mut self, e: Edit07);  // undo = push(e.inverse())
++                   pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;         // 只计算，不清空
++                   pub fn clear(&mut self); pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool; }
++```
++- （06:52 定稿修订）同一帧的所有改动累积后一次 `take`。`take` **从不清空**：S6 用结果重建成功后再 `clear`；失败（含 `Whole` 整建失败）时保留全部编辑，可以重发。218/221 只整建。
+--- R14/C02/admit07.rs	2026-12-20 06:36:18
++++ R15/C02/admit07.rs	2026-12-20 06:50:42
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -849,12 +849,148 @@
+         Impact07::Nothing
+     } else {
+         Impact07::Regions(out)
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R15: one arbitration order, per-direction budget, in-frame revoke, impact accumulator
++
++/// Every fact the frame decision depends on, recorded by M2 (never read back from GPU).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Facts07 {
++    /// None = no 07 resource exists yet (unknown resources, table-less start).
++    pub scene: Option<SceneStamps07>,
++    pub rt: bool,
++    /// An activated, not revoked table this frame (P2 acquire ok + checked_binding Some).
++    pub table: bool,
++    /// This direction's budget admission (see `budget_matches`); false = no resources.
++    pub budget: bool,
++    /// Uniform equals the preset direction of the blocks field it reads.
++    pub blocks_dir_ok: bool,
++    /// Uniform equals the frozen ticket bit for bit (false = relight).
++    pub uniform_same: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Why07 {
++    SceneMixed,
++    RtOff,
++    NoTable,
++    Budget,
++    BlocksStale,
++    Relight,
++}
++
++/// The single, total order. NoCommit only for mixed scene generations; a missing
++/// table, unknown resources, no budget, stale blocks direction or a relight are all
++/// committable original queries (a missing table is never treated as an old frame).
++pub fn arbitrate(f: &Facts07) -> (Decision07, Option<Why07>) {
++    match f.scene {
++        Some(s) => {
++            if let Decision07::NoCommit(why) = scene_decision(&s) {
++                return (Decision07::NoCommit(why), Some(Why07::SceneMixed));
++            }
++        }
++        None => return (Decision07::Original, Some(Why07::NoTable)),
++    }
++    let checks = [
++        (f.rt, Why07::RtOff),
++        (f.table, Why07::NoTable),
++        (f.budget, Why07::Budget),
++        (f.blocks_dir_ok, Why07::BlocksStale),
++        (f.uniform_same, Why07::Relight),
++    ];
++    for (ok, why) in checks {
++        if !ok {
++            return (Decision07::Original, Some(why));
++        }
++    }
++    (Decision07::Table, None)
++}
++
++/// Result of P2's checked admission for ONE direction. Never shared across directions,
++/// tickets or AS generations.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BudgetGrant07 {
++    pub day: bool,
++    pub key_sun: [u32; 3],
++    pub snapshot: u32,
++    pub ok: bool,
++}
++
++pub fn budget_matches(g: &BudgetGrant07, t: &Ticketed, snapshot: u32) -> bool {
++    g.ok && snapshot != 0 && g.snapshot == snapshot && g.day == t.admit.day && g.key_sun == t.admit.key_sun
++}
++
++/// R14 `prebuild` order with a per-direction grant instead of one budget flag.
++pub fn prebuild_dir(
++    sun: UniformSun,
++    period: u32,
++    stable_frames: u32,
++    view: ([f32; 3], [f32; 3], [f32; 3]),
++    blocks: &BlocksDirs,
++    scene: &SceneStamps07,
++    rt: bool,
++    abi: bool,
++    grant: &BudgetGrant07,
++) -> Prebuild07 {
++    let caps = Caps07 { rt, budget: true, abi };
++    match prebuild(sun, period, stable_frames, view, blocks, scene, caps) {
++        Prebuild07::Build(t) => {
++            if budget_matches(grant, &t, scene.accel) {
++                Prebuild07::Build(t)
++            } else {
++                Prebuild07::Original(Reject::BindingUnchecked)
++            }
++        }
++        other => other,
++    }
++}
++
++/// A ticket was revoked during this frame. Not yet encoded: a Table frame falls back to
++/// the original query. Already encoded: the bound resources stay pinned by S6/P2 until
++/// completion, so the frame is a consistent old snapshot and keeps its decision.
++pub fn on_revoke(decided: Decision07, encoded: bool) -> Decision07 {
++    match (decided, encoded) {
++        (Decision07::Table, false) => Decision07::Original,
++        (d, _) => d,
+     }
+ }
+ 
++/// S6 accumulator for one commit's edits. Never clears itself: S6 calls `clear` only
++/// after the rebuild that used the result succeeded, so a failed apply can be retried.
++#[derive(Clone, Debug, Default)]
++pub struct ImpactAcc07 {
++    edits: Vec<Edit07>,
++}
++impl ImpactAcc07 {
++    pub fn new() -> ImpactAcc07 {
++        ImpactAcc07::default()
++    }
++    pub fn push(&mut self, e: Edit07) {
++        self.edits.push(e);
++    }
++    /// Undo of an earlier edit: its inverse joins the same commit (impact is symmetric).
++    pub fn undo(&mut self, e: Edit07) {
++        self.edits.push(e.inverse());
++    }
++    pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
++        impact(&self.edits, floor, sun, dirs)
++    }
++    pub fn clear(&mut self) {
++        self.edits.clear();
++    }
++    pub fn len(&self) -> usize {
++        self.edits.len()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.edits.is_empty()
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+-    // Written for the next compile round; NOT executed in R5-R14.
++    // Written for the next compile round; NOT executed in R5-R15.
+     use super::*;
+ 
+     // Test-only stand-ins for the host's TimeOfDay::{Day,Dusk}.sun() (period.rs DAY_SUN /
+@@ -1208,5 +1344,63 @@
+         let bad = [f32::NAN, 0.0, 0.0, 1.0, 1.0, 1.0];
+         assert_eq!(impact(&[Edit07::Add { bounds: bad }], 0.0, sun, &dirs), Impact07::Whole(Reject::OriginNonFinite));
+         assert_eq!(impact(&[Edit07::Add { bounds: a }], 0.0, [0.0, -1.0, 0.0], &dirs), Impact07::Whole(Reject::SunNonFinite));
++    }
++
++    #[test]
++    fn r15_arbitrate_budget_revoke_acc() {
++        let ok = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let all = Facts07 { scene: Some(ok), rt: true, table: true, budget: true, blocks_dir_ok: true, uniform_same: true };
++        assert_eq!(arbitrate(&all), (Decision07::Table, None));
++        // mixed scene beats everything, even with no table / no budget
++        let mixed = Facts07 { scene: Some(SceneStamps07 { blocks: 4, ..ok }), table: false, budget: false, ..all };
++        assert_eq!(arbitrate(&mixed), (Decision07::NoCommit(Reject::BlocksStale), Some(Why07::SceneMixed)));
++        // unknown resources: table-less start is a committable original, never an old frame
++        assert_eq!(arbitrate(&Facts07 { scene: None, ..all }), (Decision07::Original, Some(Why07::NoTable)));
++        assert_eq!(arbitrate(&Facts07 { rt: false, table: false, ..all }), (Decision07::Original, Some(Why07::RtOff)));
++        assert_eq!(arbitrate(&Facts07 { table: false, budget: false, ..all }), (Decision07::Original, Some(Why07::NoTable)));
++        assert_eq!(arbitrate(&Facts07 { budget: false, ..all }), (Decision07::Original, Some(Why07::Budget)));
++        assert_eq!(
++            arbitrate(&Facts07 { blocks_dir_ok: false, uniform_same: false, ..all }),
++            (Decision07::Original, Some(Why07::BlocksStale))
++        );
++        assert_eq!(arbitrate(&Facts07 { uniform_same: false, ..all }), (Decision07::Original, Some(Why07::Relight)));
++
++        // per-direction budget, no cross inheritance
++        let up = [0.0f32, 1.0, 0.0];
++        let dirs = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        let day = BudgetGrant07 { day: true, key_sun: up.map(f32::to_bits), snapshot: 5, ok: true };
++        assert!(matches!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &day), Prebuild07::Build(_)));
++        let dusk_grant = BudgetGrant07 { day: false, ..day };
++        assert_eq!(
++            prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &dusk_grant),
++            Prebuild07::Original(Reject::BindingUnchecked)
++        );
++        let old_gen = BudgetGrant07 { snapshot: 4, ..day };
++        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &old_gen), Prebuild07::Original(Reject::BindingUnchecked));
++        let other_dir = BudgetGrant07 { key_sun: DUSK.map(f32::to_bits), ..day };
++        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &other_dir), Prebuild07::Original(Reject::BindingUnchecked));
++        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, false, true, &day), Prebuild07::Original(Reject::RtOff));
++
++        // revoke inside a frame
++        assert_eq!(on_revoke(Decision07::Table, false), Decision07::Original);
++        assert_eq!(on_revoke(Decision07::Table, true), Decision07::Table);
++        assert_eq!(on_revoke(Decision07::NoCommit(Reject::SceneStale), false), Decision07::NoCommit(Reject::SceneStale));
++
++        // accumulator: never clears itself, undo = inverse, retry after failure
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let mut acc = ImpactAcc07::new();
++        acc.push(Edit07::Add { bounds: a });
++        acc.undo(Edit07::Add { bounds: a });
++        assert_eq!(acc.len(), 2);
++        assert!(matches!(acc.take(0.0, sun, &dirs), Impact07::Regions(_)));
++        assert_eq!(acc.len(), 2); // still there for a retry
++        acc.clear();
++        assert!(acc.is_empty() && acc.take(0.0, sun, &dirs) == Impact07::Nothing);
+     }
+ }
+--- R14/C02/patch.py	2026-12-20 06:36:18
++++ R15/C02/patch.py	2026-12-20 06:50:42
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R14). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R15). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -26,7 +26,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '52e1bac49f22a4135f49a2982b9927cfcba5514c4b0d6c71a908878232991e7e',
++    'admit07.rs': '279e38955a12cb06188d74a6d2a70472d806b6212543969a450be5a83c3910d6',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

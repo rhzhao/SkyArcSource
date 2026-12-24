@@ -1,0 +1,39 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -4904,4 +4904,24 @@
+ }
+ 
++// duo219 F5 R5 prefetch on
++inline float f5_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    metal::float4 _e48 = height_tex.read(metal::uint2(m + metal::int2(1)), 0);
++    float e = _e48.x;
++    return ((d_6.x + d_6.y) > 1.0) ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
+ metal::float4 landscape(
+     Surface s_22,
+@@ -5016,4 +5036,5 @@
+     float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
+     if (s_22.part == 7.0) {
++        float _e442 = f5_bed(p_72.xz, height_tex);
+         float _e242 = g.eye.w;
+         metal::float3 _e263 = packet(p_72.xz, _e242, metal::float4(0.106, 0.069, 0.043, 0.026), metal::float4(0.198, 0.276, 0.236, 0.406), metal::float4(-0.144, -0.118, -0.279, 0.082), metal::float4(3.24, 1.36, 4.91, 0.77));
+@@ -5045,5 +5066,4 @@
+         metal::float3 water_n = metal::normalize(((s_22.n.y >= 0.0) ? s_22.n : -(s_22.n)) + ((slopes * wind) * (1.0 - (0.64 * metal::smoothstep(0.7, 5.0, footprint_1)))));
+         metal::float3 mirror_ray = metal::reflect(incoming_1, water_n);
+-        float _e442 = bed(p_72.xz, height_tex);
+         float depth_4 = metal::max(0.0, p_72.y - _e442);
+         float _e447 = sat(metal::dot(-(incoming_1), water_n));

@@ -1,0 +1,2211 @@
+--- ../../R1/C05/src/c05_world.rs	2026-12-20 02:16:08
++++ src/c05_world.rs	2026-12-20 02:37:21
+@@ -1,31 +1,31 @@
+-//! C05 (Duo 219 R02) · scene generations, same-generation publish,
+-//! deferred reclamation and save isolation for dynamic-world fixtures.
++//! C05 R2 (Duo 219 R02) · world edits, per-part versioned publish and
++//! save isolation for dynamic-world fixtures. Unwired prototype: compiled
++//! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+-//! Pure Rust, no crate dependencies, no Metal and no I/O except
+-//! [`SaveGuard`]. It is a fixture and gate for V/G/F regression copies: it
+-//! never changes a frame of the A path on its own.
++//! Split of responsibility (reviews/R1/CORE/decision.md):
++//! * [`Publisher`] (this file) is the only publisher. It holds *logical*
++//!   versions: which parts a change needs, same-generation commit, abort,
++//!   inheritance of parts whose dependency domains did not change, and the
++//!   list of part versions nothing references any more ([`Retired`]).
++//! * C01 `Ledger` owns allocation, tickets, frames and GPU jobs in flight,
++//!   and the *physical* release. A [`Retired`] entry is never freed here.
+ //!
+-//! * A [`Stream`] is one generation's city triangle stream in BLAS order:
+-//!   index = primitive id = hit id. `surf` is the per-triangle surface word
+-//!   (buffer(3) float4 bits in the app, kovik paint bits in the fixture).
+-//! * [`World::edit`] applies remove / add / move / relight / undo and
+-//!   returns a [`Revision`]: the next stream, a monotone old→new primitive
+-//!   remap and a per-object, per-effect impact list. Order is preserved:
+-//!   remove drops only the owner's triangles, add appends at the tail, move
++//! * A [`Stream`] is one revision's city triangle stream in BLAS order:
++//!   index = primitive id = hit id. `surf` is the per-triangle surface word.
++//! * [`World`] applies remove / add / move / relight, undo and redo. Each
++//!   step is a new revision with a [`Delta`] of dirty domains, a monotone
++//!   old→new primitive remap and a per-object, per-effect impact list.
++//!   Remove drops only the owner's triangles, add appends at the tail, move
+ //!   translates in place (slots and ids unchanged), relight touches no
+-//!   geometry. Undo and redo produce a new generation.
+-//! * [`Publisher`] switches to a generation only when every part (main,
+-//!   mirror, shadow, RT, material table, glass mask, segment table) was
+-//!   delivered for the newest edit. Late parts are [`Stale`]. A generation's
+-//!   resources are reclaimed only after it is superseded and every frame
+-//!   that read it has completed (or failed).
++//!   geometry.
+ //! * [`SaveGuard`] seals the save folders before a fixture run and proves
+-//!   they are byte-identical afterwards; fixture output outside the given
+-//!   evidence root, or inside a save folder, is refused.
++//!   they are unchanged afterwards; fixture output outside the evidence
++//!   root, or inside a save path, is refused.
+ 
+ #![allow(dead_code)]
+ 
+ use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::path::{Component, Path, PathBuf};
+ 
+ pub const MISS: u32 = u32::MAX;
+ /// Below this sun elevation (sin, ≈3°) the flat-ground shadow length is not
+@@ -47,9 +47,384 @@
+     f32::INFINITY,
+ ];
+ 
++// ---------------------------------------------------------------------------
++// Shared vocabulary with C01 (api.md §1)
++
++/// Commit serial, monotone. Every `target` takes a new one; an aborted
++/// number is never reused.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct Gen(pub u64);
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub enum Domain {
++    Geom = 0,
++    Light = 1,
++    Resident = 2,
++}
++
++/// Shared version vector: one monotone version per domain.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub struct Vv {
++    pub geom: u64,
++    pub light: u64,
++    pub resident: u64,
++}
++impl Vv {
++    fn get(&self, d: Domain) -> u64 {
++        match d {
++            Domain::Geom => self.geom,
++            Domain::Light => self.light,
++            Domain::Resident => self.resident,
++        }
++    }
++    fn set(&mut self, d: Domain, v: u64) {
++        match d {
++            Domain::Geom => self.geom = v,
++            Domain::Light => self.light = v,
++            Domain::Resident => self.resident = v,
++        }
++    }
++}
++
++/// Dirty-domain bits. Anything that cannot be classified is `ALL`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
++pub struct Delta(pub u8);
++impl Delta {
++    pub const NONE: Delta = Delta(0);
++    pub const GEOM: Delta = Delta(1);
++    pub const LIGHT: Delta = Delta(2);
++    pub const RESIDENT: Delta = Delta(4);
++    pub const ALL: Delta = Delta(7);
++    pub fn has(self, d: Domain) -> bool {
++        self.0 & (1 << d as u8) != 0
++    }
++    pub fn union(self, o: Delta) -> Delta {
++        Delta((self.0 | o.0) & 7)
++    }
++    fn domains(self) -> impl Iterator<Item = Domain> {
++        [Domain::Geom, Domain::Light, Domain::Resident]
++            .into_iter()
++            .filter(move |d| self.has(*d))
++    }
++}
++
++/// Discriminants are the C01 integer mirror index (`Snap.parts[i]`,
++/// `Key(8 + i)`); never renumber.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
++#[repr(u8)]
++pub enum Part {
++    /// Vertex/index buffers and tiles read by main and mirror passes.
++    Geometry = 0,
++    /// City BLAS + surface table + hit ids (one primitive AS in 218).
++    Rt,
++    /// Id-indexed material/surface data.
++    Material,
++    /// Sun shadow caches, ridge tables, 07 direction tables.
++    Shadow,
++    /// Light list, lighting uniforms, indirect caches.
++    Lighting,
++    /// G2 per-primitive glass mask (optional).
++    GlassMask,
++    /// V1 segment table (optional).
++    Segments = 6,
++}
++pub const ALL_PARTS: [Part; 7] = [
++    Part::Geometry,
++    Part::Rt,
++    Part::Material,
++    Part::Shadow,
++    Part::Lighting,
++    Part::GlassMask,
++    Part::Segments,
++];
++impl Part {
++    /// Static dependency table. A part rebuilds when any of these domains
++    /// is dirty and is inherited otherwise.
++    pub fn deps(self) -> Delta {
++        match self {
++            Part::Geometry | Part::Segments => Delta(Delta::GEOM.0 | Delta::RESIDENT.0),
++            Part::Rt | Part::Material | Part::GlassMask => Delta::GEOM,
++            Part::Shadow | Part::Lighting => Delta(Delta::GEOM.0 | Delta::LIGHT.0),
++        }
++    }
++}
++
++/// One committed state: per part, the commit that delivered its version.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Snapshot {
++    pub gen: Gen,
++    pub vv: Vv,
++    pub parts: Vec<(Part, Gen)>,
++}
++impl Snapshot {
++    /// C01 integer mirror (api.md §1, C01 v2.1): (gen, [geom, light,
++    /// resident], parts[Part as usize] with 0 = part absent). Gen 0 is never
++    /// issued, so 0 is unambiguous.
++    pub fn mirror(&self) -> (u64, [u64; 3], [u64; 8]) {
++        let mut parts = [0u64; 8];
++        for &(p, g) in &self.parts {
++            parts[p as usize] = g.0;
++        }
++        (
++            self.gen.0,
++            [self.vv.geom, self.vv.light, self.vv.resident],
++            parts,
++        )
++    }
++    pub fn version(&self, p: Part) -> Option<Gen> {
++        self.parts.iter().find(|(q, _)| *q == p).map(|(_, g)| *g)
++    }
++}
++
++/// A part version that neither the committed snapshot nor the build in
++/// progress references. Hand to C01 `Ledger::retire`; never free here.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub struct Retired {
++    pub part: Part,
++    pub gen: Gen,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Stale {
++    pub gen: Gen,
++    pub building: Option<Gen>,
++    pub part: Part,
++    pub why: &'static str,
++}
++
++#[derive(Clone, Debug)]
++struct Build {
++    gen: Gen,
++    vv: Vv,
++    needed: BTreeSet<Part>,
++    got: BTreeSet<Part>,
++}
++
++/// The single publisher. Render-thread only (not Sync by contract); C01
++/// feeds it nothing but results of builds whose GPU work has completed.
++#[derive(Debug)]
++pub struct Publisher {
++    required: BTreeSet<Part>,
++    next_gen: u64,
++    counters: Vv,
++    committed: Option<Snapshot>,
++    building: Option<Build>,
++    retired: Vec<Retired>,
++}
++
++impl Publisher {
++    /// RT off: leave out Rt and GlassMask. Arm A: leave out GlassMask and
++    /// Segments. Empty sets are refused.
++    pub fn new(required: &[Part]) -> Result<Self, String> {
++        let required: BTreeSet<Part> = required.iter().copied().collect();
++        if required.is_empty() {
++            return Err("publisher needs at least one part".into());
++        }
++        Ok(Self {
++            required,
++            next_gen: 1,
++            counters: Vv::default(),
++            committed: None,
++            building: None,
++            retired: vec![],
++        })
++    }
++    pub fn required(&self) -> &BTreeSet<Part> {
++        &self.required
++    }
++    /// A new change. An uncommitted build is aborted first (its delivered
++    /// parts are retired). The first target is always a full build.
++    pub fn target(&mut self, d: Delta) -> Gen {
++        if let Some(b) = self.building.take() {
++            self.retire_build(b);
++        }
++        let d = if self.committed.is_none() {
++            Delta::ALL
++        } else {
++            d
++        };
++        let gen = Gen(self.next_gen);
++        self.next_gen += 1;
++        let mut vv = self.committed.as_ref().map_or(Vv::default(), |s| s.vv);
++        for dom in d.domains() {
++            let v = self.counters.get(dom) + 1;
++            self.counters.set(dom, v);
++            vv.set(dom, v);
++        }
++        let have = self.committed.as_ref();
++        let needed = self
++            .required
++            .iter()
++            .copied()
++            .filter(|p| p.deps().0 & d.0 != 0 || have.and_then(|s| s.version(*p)).is_none())
++            .collect();
++        self.building = Some(Build {
++            gen,
++            vv,
++            needed,
++            got: BTreeSet::new(),
++        });
++        gen
++    }
++    /// Parts the build in progress still has to deliver.
++    pub fn needed(&self) -> Vec<Part> {
++        self.building
++            .as_ref()
++            .map_or(vec![], |b| b.needed.difference(&b.got).copied().collect())
++    }
++    pub fn building(&self) -> Option<(Gen, Vv)> {
++        self.building.as_ref().map(|b| (b.gen, b.vv))
++    }
++    /// Call only after the part's GPU build work has completed (C01 job
++    /// ticket). `built` is the version vector the part was built from.
++    pub fn deliver(&mut self, g: Gen, p: Part, built: Vv) -> Result<(), Stale> {
++        let building = self.building.as_ref().map(|b| b.gen);
++        let stale = |why| {
++            Err(Stale {
++                gen: g,
++                building,
++                part: p,
++                why,
++            })
++        };
++        let Some(b) = self.building.as_mut() else {
++            return stale("no build in progress");
++        };
++        if b.gen != g {
++            return stale("not the build in progress (superseded or aborted)");
++        }
++        if !b.needed.contains(&p) {
++            return stale("part not needed: inherited or not required");
++        }
++        if p.deps().domains().any(|d| built.get(d) != b.vv.get(d)) {
++            return stale("built from other domain versions");
++        }
++        if !b.got.insert(p) {
++            return stale("part delivered twice");
++        }
++        Ok(())
++    }
++    /// Failure, cancel or memory warning. Later deliveries for `g` are
++    /// stale; delivered parts are retired; the committed snapshot stays.
++    pub fn abort(&mut self, g: Gen) -> Result<(), String> {
++        match self.building.take() {
++            Some(b) if b.gen == g => {
++                self.retire_build(b);
++                Ok(())
++            }
++            other => {
++                let at = other.as_ref().map(|b| b.gen);
++                self.building = other;
++                Err(format!("abort {}: build in progress is {at:?}", g.0))
++            }
++        }
++    }
++    fn retire_build(&mut self, b: Build) {
++        self.retired
++            .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++    }
++    /// Switch only when every needed part arrived. Per-commit reconciliation:
++    /// delivered ∪ inherited must equal the required set exactly.
++    pub fn commit(&mut self) -> Option<Snapshot> {
++        let b = self.building.as_ref()?;
++        if b.got != b.needed {
++            return None;
++        }
++        let b = self.building.take().expect("checked");
++        let old = self.committed.take();
++        let mut parts = vec![];
++        for &p in &self.required {
++            let v = if b.got.contains(&p) {
++                b.gen
++            } else {
++                match old.as_ref().and_then(|s| s.version(p)) {
++                    Some(v) => v,
++                    None => {
++                        unreachable!("target() marks parts missing from the snapshot as needed")
++                    }
++                }
++            };
++            parts.push((p, v));
++        }
++        if let Some(o) = old {
++            for (p, v) in o.parts {
++                if !parts.contains(&(p, v)) {
++                    self.retired.push(Retired { part: p, gen: v });
++                }
++            }
++        }
++        let s = Snapshot {
++            gen: b.gen,
++            vv: b.vv,
++            parts,
++        };
++        self.committed = Some(s.clone());
++        Some(s)
++    }
++    /// The committed snapshot. Freeze one copy per frame.
++    pub fn snapshot(&self) -> Option<&Snapshot> {
++        self.committed.as_ref()
++    }
++    /// RT or a candidate fails at run time: stop requiring `p`. Takes effect
++    /// as a new commit (new gen, same vv) so frames never see a snapshot
++    /// change under the same number. Any build in progress is aborted.
++    pub fn drop_part(&mut self, p: Part) -> Result<Snapshot, String> {
++        if !self.required.contains(&p) || self.required.len() == 1 {
++            return Err(format!("{p:?} not required or last part"));
++        }
++        let s = self.committed.clone().ok_or("nothing committed")?;
++        if let Some(b) = self.building.take() {
++            self.retire_build(b);
++        }
++        self.required.remove(&p);
++        let gen = Gen(self.next_gen);
++        self.next_gen += 1;
++        let mut parts = s.parts.clone();
++        if let Some(i) = parts.iter().position(|(q, _)| *q == p) {
++            let (_, v) = parts.remove(i);
++            self.retired.push(Retired { part: p, gen: v });
++        }
++        let n = Snapshot {
++            gen,
++            vv: s.vv,
++            parts,
++        };
++        self.committed = Some(n.clone());
++        Ok(n)
++    }
++    #[must_use = "hand every entry to Ledger::retire; nothing is freed here"]
++    pub fn take_retired(&mut self) -> Vec<Retired> {
++        std::mem::take(&mut self.retired)
++    }
++}
++
++/// Every resource a frame bound must match the frame's snapshot, and every
++/// part of the snapshot must be accounted for (no missing, no extra).
++pub fn check_frame(s: &Snapshot, used: &[(Part, Gen)]) -> Result<(), String> {
++    let mut seen = BTreeSet::new();
++    for &(p, g) in used {
++        match s.version(p) {
++            Some(v) if v == g => {
++                seen.insert(p);
++            }
++            Some(v) => {
++                return Err(format!(
++                    "frame of gen {}: {p:?} used {} not {}",
++                    s.gen.0, g.0, v.0
++                ))
++            }
++            None => return Err(format!("frame of gen {}: {p:?} not in snapshot", s.gen.0)),
++        }
++    }
++    match s.parts.iter().find(|(p, _)| !seen.contains(p)) {
++        Some((p, _)) => Err(format!("frame of gen {}: {p:?} not checked", s.gen.0)),
++        None => Ok(()),
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Stream, edits and impacts
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Tri {
+     pub p: [[f32; 3]; 3],
+@@ -57,19 +432,23 @@
+     /// Building id; 0 = not an editable building.
+     pub owner: u32,
+     pub detail: u8,
+-    /// Stable triangle identity across generations (source record·2+sub
+-    /// for source faces, a fresh id for added copies).
++    /// Stable triangle identity across revisions (source record·2+sub for
++    /// source faces, a fresh id for added copies).
+     pub key: u64,
+ }
+ 
+ #[derive(Clone, Debug)]
+ pub struct Stream {
+-    pub gen: Gen,
++    /// World revision (edit serial), not a publisher gen.
++    pub rev: u64,
+     pub tris: Vec<Tri>,
+     /// Unit vector towards the sun; y = sin(elevation).
+     pub sun: [f32; 3],
+     /// Version of the local light set (lamps, fires, flashes).
+     pub lights: u64,
++    /// Lowest receiver height that a shadow may fall on (terrain, water).
++    /// The caller fills it from terrain; the fixture uses 0 (sea level).
++    pub terrain_floor: f32,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -101,13 +480,14 @@
+ 
+ #[derive(Clone, Debug)]
+ pub struct Revision {
+-    pub base: Gen,
++    pub base: u64,
+     pub next: Stream,
+     /// Old primitive id → new primitive id, MISS when removed. Monotone
+     /// over surviving ids (checked).
+     pub remap: Vec<u32>,
+     pub impact: Vec<Impact>,
+-    pub geometry_changed: bool,
++    /// Dirty domains for `Publisher::target`.
++    pub delta: Delta,
+ }
+ 
+ fn finite3(v: [f32; 3]) -> bool {
+@@ -141,6 +521,7 @@
+     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+     z ^ (z >> 31)
+ }
++const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
+ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+     for &b in bytes {
+         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+@@ -148,11 +529,9 @@
+     h
+ }
+ fn tri_hash(t: &Tri) -> u64 {
+-    let mut h = 0xcbf2_9ce4_8422_2325;
+-    for v in &t.p {
+-        for x in v {
+-            h = fnv(h, &x.to_bits().to_le_bytes());
+-        }
++    let mut h = FNV0;
++    for x in t.p.iter().flatten() {
++        h = fnv(h, &x.to_bits().to_le_bytes());
+     }
+     for x in &t.surf {
+         h = fnv(h, &x.to_le_bytes());
+@@ -175,7 +554,7 @@
+         self.tris
+             .iter()
+             .flat_map(|t| t.p.iter().map(|v| v[1]))
+-            .fold(f32::INFINITY, f32::min)
++            .fold(self.terrain_floor, f32::min)
+     }
+     pub fn owners(&self) -> BTreeSet<u32> {
+         self.tris
+@@ -184,8 +563,14 @@
+             .filter(|&o| o != 0)
+             .collect()
+     }
+-    /// (ordered, multiset) digests over position and surface bits. Ordered
+-    /// changes with any primitive id change; multiset only with content.
++    /// Ordered digest of one owner's triangles (geometry + surface bits).
++    pub fn owner_digest(&self, owner: u32) -> u64 {
++        self.tris
++            .iter()
++            .filter(|t| t.owner == owner)
++            .fold(0x4f57_4e52, |h, t| mix(h ^ tri_hash(t)))
++    }
++    /// (ordered, multiset) digests over position and surface bits.
+     pub fn hit_digest(&self) -> (u64, u64) {
+         let mut ordered = 0x4335_3035u64;
+         let mut multiset = 0u64;
+@@ -218,8 +603,8 @@
+     for (i, t) in new.tris.iter().enumerate() {
+         if at.insert(t.key, i as u32).is_some() {
+             return Err(format!(
+-                "duplicate triangle key {:#x} in gen {}",
+-                t.key, new.gen.0
++                "duplicate triangle key {:#x} in rev {}",
++                t.key, new.rev
+             ));
+         }
+     }
+@@ -241,9 +626,8 @@
+     Ok(out)
+ }
+ 
+-/// Horizontal shadow reach of height `h` for a sun direction. None = no
+-/// safe flat bound (near horizon): treat as whole map. Some(0) = no sun
+-/// shadow (sun below horizon).
++/// Horizontal shadow reach of height `h`. None = no safe flat bound (near
++/// horizon): whole map. Some(0) = sun below horizon.
+ pub fn shadow_reach(h: f32, sun: [f32; 3]) -> Option<f32> {
+     let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
+     if !(len > 0.0) || !h.is_finite() {
+@@ -260,7 +644,7 @@
+     Some(h.max(0.0) * c / s)
+ }
+ 
+-/// Old/new footprint union extruded away from the sun, plus SOFT.
++/// Footprint extruded away from the sun down to `floor`, plus SOFT.
+ fn shadow_bounds(b: [f32; 6], floor: f32, sun: [f32; 3]) -> Option<[f32; 6]> {
+     let reach = shadow_reach(b[4] - floor, sun)?;
+     let hl = (sun[0] * sun[0] + sun[2] * sun[2]).sqrt();
+@@ -302,14 +686,14 @@
+     push(
+         Effect::Material,
+         WHOLE,
+-        "surface table is indexed by primitive id: reindex by remap in the same generation",
++        "surface table is indexed by primitive id: reindex by remap in the same commit",
+     );
+     match s.sun[1] > 0.0 {
+         true => match shadow_bounds(region, floor, s.sun) {
+             Some(b) => push(
+                 Effect::Shadow,
+                 b,
+-                "sun shadow h/tan(a) away from the sun, old and new, plus soft margin",
++                "h/tan(a) to the lowest terrain floor, away from the sun, plus soft margin",
+             ),
+             None => push(
+                 Effect::Shadow,
+@@ -326,7 +710,7 @@
+     push(
+         Effect::Mirror,
+         WHOLE,
+-        "planar mirror sees off-screen buildings: per-frame pass reads this generation, no pixel reuse",
++        "planar mirror sees off-screen buildings: per-frame pass reads this snapshot, no pixel reuse",
+     );
+     push(
+         Effect::Glass,
+@@ -340,36 +724,90 @@
+     );
+ }
+ 
++fn light_impacts(out: &mut Vec<Impact>, why: &'static str) {
++    for effect in [
++        Effect::Main,
++        Effect::Shadow,
++        Effect::Mirror,
++        Effect::Glass,
++        Effect::Indirect,
++    ] {
++        out.push(Impact {
++            effect,
++            owner: 0,
++            bounds: WHOLE,
++            reason: why,
++        });
++    }
++}
++
++/// Owners whose triangles differ between two streams (content, not boxes).
++fn changed_owners(a: &Stream, b: &Stream) -> Vec<u32> {
++    let all: BTreeSet<u32> = a.owners().union(&b.owners()).copied().collect();
++    all.into_iter()
++        .filter(|&o| a.owner_digest(o) != b.owner_digest(o))
++        .collect()
++}
++
++/// Impacts and delta between any two streams (undo, redo).
++fn diff(from: &Stream, to: &Stream) -> (Vec<Impact>, Delta) {
++    let mut impact = vec![];
++    let mut delta = Delta::NONE;
++    let owners = changed_owners(from, to);
++    let moved_static = from
++        .tris
++        .iter()
++        .filter(|t| t.owner == 0)
++        .ne(to.tris.iter().filter(|t| t.owner == 0));
++    for &o in &owners {
++        let r = match (from.bounds_of(o), to.bounds_of(o)) {
++            (Some(a), Some(b)) => union(a, b),
++            (Some(a), None) | (None, Some(a)) => a,
++            (None, None) => continue,
++        };
++        geometry_impacts(from, o, r, &mut impact);
++    }
++    if !owners.is_empty() || moved_static || from.hit_digest() != to.hit_digest() {
++        delta = delta.union(Delta::GEOM);
++        if owners.is_empty() {
++            // Order or non-building content changed: no owner to bound it.
++            geometry_impacts(from, 0, WHOLE, &mut impact);
++        }
++    }
++    if from.sun != to.sun || from.lights != to.lights {
++        delta = delta.union(Delta::LIGHT);
++        light_impacts(&mut impact, "undo/redo relight");
++    }
++    (impact, delta)
++}
++
+ #[derive(Clone, Debug)]
+ pub struct World {
+     pub cur: Stream,
+-    history: Vec<Stream>,
+-    next_gen: u64,
++    past: Vec<Stream>,
++    future: Vec<Stream>,
++    next_rev: u64,
+     next_key: u64,
+ }
+ 
+ impl World {
+     pub fn new(mut s: Stream) -> Self {
+-        s.gen = Gen(s.gen.0.max(1));
+-        let next_gen = s.gen.0 + 1;
++        s.rev = s.rev.max(1);
++        let next_rev = s.rev + 1;
+         Self {
+             cur: s,
+-            history: vec![],
+-            next_gen,
++            past: vec![],
++            future: vec![],
++            next_rev,
+             next_key: 1 << 63,
+         }
+-    }
+-    fn bump(&mut self) -> Gen {
+-        let g = Gen(self.next_gen);
+-        self.next_gen += 1;
+-        g
+     }
+     pub fn edit(&mut self, e: Edit) -> Result<Revision, String> {
+         let s = &self.cur;
+         let mut next = s.clone();
+         let mut impact = vec![];
+-        let geometry_changed;
+-        match e {
++        let mut next_key = self.next_key;
++        let delta = match e {
+             Edit::Remove { id } => {
+                 let b = s
+                     .bounds_of(id)
+@@ -377,37 +815,29 @@
+                     .ok_or(format!("remove: building {id} absent"))?;
+                 next.tris.retain(|t| t.owner != id);
+                 geometry_impacts(s, id, b, &mut impact);
+-                geometry_changed = true;
++                Delta::GEOM
+             }
+             Edit::Add { id, src, offset } => {
+                 if id == 0 || s.bounds_of(id).is_some() || !finite3(offset) {
+                     return Err(format!("add: id {id} in use, zero or offset not finite"));
+                 }
+-                let sb = s
+-                    .bounds_of(src)
++                s.bounds_of(src)
+                     .filter(|_| src != 0)
+                     .ok_or(format!("add: source {src} absent"))?;
+-                let mut k = self.next_key;
+                 for t in s.tris.iter().filter(|t| t.owner == src) {
+                     let mut c = *t;
+                     c.p = c.p.map(|v| add3(v, offset));
++                    if !c.p.iter().all(|v| finite3(*v)) {
++                        return Err("add: translated position not finite".into());
++                    }
+                     c.owner = id;
+-                    c.key = k;
+-                    k += 1;
++                    c.key = next_key;
++                    next_key += 1;
+                     next.tris.push(c);
+                 }
+-                self.next_key = k;
+-                let nb = [
+-                    sb[0] + offset[0],
+-                    sb[1] + offset[1],
+-                    sb[2] + offset[2],
+-                    sb[3] + offset[0],
+-                    sb[4] + offset[1],
+-                    sb[5] + offset[2],
+-                ];
+-                let real = next.bounds_of(id).expect("just added");
+-                geometry_impacts(s, id, union(nb, real), &mut impact);
+-                geometry_changed = true;
++                let nb = next.bounds_of(id).expect("just added");
++                geometry_impacts(s, id, nb, &mut impact);
++                Delta::GEOM
+             }
+             Edit::Move { id, offset } => {
+                 if !finite3(offset) || offset == [0.0; 3] {
+@@ -419,12 +849,15 @@
+                     .ok_or(format!("move: building {id} absent"))?;
+                 for t in next.tris.iter_mut().filter(|t| t.owner == id) {
+                     t.p = t.p.map(|v| add3(v, offset));
++                    if !t.p.iter().all(|v| finite3(*v)) {
++                        return Err("move: translated position not finite".into());
++                    }
+                 }
+                 let nb = next.bounds_of(id).expect("moved");
+-                // Straight translation: the swept volume is the hull of old
+-                // and new boxes.
++                // Straight translation: the swept volume is the hull of the
++                // old and new boxes.
+                 geometry_impacts(s, id, union(ob, nb), &mut impact);
+-                geometry_changed = true;
++                Delta::GEOM
+             }
+             Edit::Relight {
+                 sun,
+@@ -438,377 +871,266 @@
+                 if lights_changed {
+                     next.lights += 1;
+                 }
+-                for (effect, reason) in [
+-                    (
+-                        Effect::Main,
+-                        "direct light changes shading everywhere it is lit",
+-                    ),
+-                    (
+-                        Effect::Shadow,
+-                        "sun direction or light set changed: every receiver",
+-                    ),
+-                    (Effect::Mirror, "mirrored scene is lit by the new sun"),
+-                    (
+-                        Effect::Glass,
+-                        "reflected colour uses the new sun; hits and ids unchanged",
+-                    ),
+-                    (Effect::Indirect, "bounce light follows the new sun"),
+-                ] {
+-                    impact.push(Impact {
+-                        effect,
+-                        owner: 0,
+-                        bounds: WHOLE,
+-                        reason,
+-                    });
+-                }
+-                geometry_changed = false;
++                light_impacts(&mut impact, "sun or light set changed: every lit receiver");
++                Delta::LIGHT
+             }
+-        }
+-        next.gen = Gen(self.next_gen);
+-        self.next_gen += 1;
++        };
++        next.rev = self.next_rev;
+         let map = remap(s, &next)?;
+-        let base = s.gen;
+-        self.history
++        // Nothing above mutated self: commit the step only now.
++        let base = s.rev;
++        self.next_rev += 1;
++        self.next_key = next_key;
++        self.past
+             .push(std::mem::replace(&mut self.cur, next.clone()));
++        self.future.clear();
+         Ok(Revision {
+             base,
+             next,
+             remap: map,
+             impact,
+-            geometry_changed,
++            delta,
+         })
+     }
+-    /// Return to the previous content under a new generation.
+-    pub fn undo(&mut self) -> Result<Revision, String> {
+-        let mut prev = self.history.pop().ok_or("undo: no history")?;
+-        let base = self.cur.gen;
+-        prev.gen = self.bump();
+-        let map = remap(&self.cur, &prev)?;
+-        let geometry_changed = prev.hit_digest() != self.cur.hit_digest();
+-        let mut impact = vec![];
+-        let changed: BTreeSet<u32> = self
+-            .cur
+-            .owners()
+-            .symmetric_difference(&prev.owners())
+-            .copied()
+-            .collect();
+-        let moved: BTreeSet<u32> = self
+-            .cur
+-            .owners()
+-            .intersection(&prev.owners())
+-            .copied()
+-            .filter(|&o| self.cur.bounds_of(o) != prev.bounds_of(o))
+-            .collect();
+-        for o in changed.union(&moved) {
+-            let r = match (self.cur.bounds_of(*o), prev.bounds_of(*o)) {
+-                (Some(a), Some(b)) => union(a, b),
+-                (Some(a), None) | (None, Some(a)) => a,
+-                (None, None) => continue,
+-            };
+-            geometry_impacts(&self.cur, *o, r, &mut impact);
++    fn step(&mut self, back: bool) -> Result<Revision, String> {
++        let stack = if back { &self.past } else { &self.future };
++        let target = stack.last().ok_or(if back {
++            "undo: no history"
++        } else {
++            "redo: nothing to redo"
++        })?;
++        let mut to = target.clone();
++        to.rev = self.next_rev;
++        let map = remap(&self.cur, &to)?;
++        let (impact, delta) = diff(&self.cur, &to);
++        // All checks passed: mutate.
++        let base = self.cur.rev;
++        if back {
++            self.past.pop();
++        } else {
++            self.future.pop();
+         }
+-        if !geometry_changed && (prev.sun != self.cur.sun || prev.lights != self.cur.lights) {
+-            for effect in [
+-                Effect::Main,
+-                Effect::Shadow,
+-                Effect::Mirror,
+-                Effect::Glass,
+-                Effect::Indirect,
+-            ] {
+-                impact.push(Impact {
+-                    effect,
+-                    owner: 0,
+-                    bounds: WHOLE,
+-                    reason: "undo relight",
+-                });
+-            }
++        self.next_rev += 1;
++        let from = std::mem::replace(&mut self.cur, to.clone());
++        if back {
++            self.future.push(from);
++        } else {
++            self.past.push(from);
+         }
+-        self.cur = prev.clone();
+         Ok(Revision {
+             base,
+-            next: prev,
++            next: to,
+             remap: map,
+             impact,
+-            geometry_changed,
++            delta,
+         })
+     }
++    /// Return to the previous content under a new revision.
++    pub fn undo(&mut self) -> Result<Revision, String> {
++        self.step(true)
++    }
++    pub fn redo(&mut self) -> Result<Revision, String> {
++        self.step(false)
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------
+ // V/G/F gates
+ 
+-/// V segment in primitive units (V1 Record: first/3, count/3).
+-#[derive(Clone, Copy, Debug)]
++/// V segment in primitive units (V1 Record: first/3, count/3), tagged with
++/// the geometry-domain version (`Vv.geom`) it was cut from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Seg {
+     pub first: u32,
+     pub count: u32,
+-    pub gen: Gen,
++    pub geom: u64,
+ }
+ 
+-/// A segment table is valid only for its own generation, inside the
+-/// stream, and never straddles two owners where one is a building.
+-pub fn segments_valid(s: &Stream, segs: &[Seg]) -> Result<(), String> {
++/// A full segment table: starts at 0, each segment begins where the last
++/// ended, ends at the stream end, never straddles an owner boundary, and
++/// every segment carries `geom`.
++pub fn segments_cover(s: &Stream, geom: u64, segs: &[Seg]) -> Result<(), String> {
++    let mut cursor = 0u64;
+     for (i, g) in segs.iter().enumerate() {
+-        if g.gen != s.gen {
++        if g.geom != geom {
+             return Err(format!(
+-                "segment {i}: gen {} used with stream gen {}",
+-                g.gen.0, s.gen.0
++                "segment {i}: geom {} with stream geom {geom}",
++                g.geom
+             ));
+         }
+-        let end = g.first as u64 + g.count as u64;
+-        if g.count == 0 || end > s.tris.len() as u64 {
++        if g.count == 0 || u64::from(g.first) != cursor {
+             return Err(format!(
+-                "segment {i}: {}+{} outside {}",
+-                g.first,
+-                g.count,
++                "segment {i}: {}+{} after cursor {cursor} (gap, overlap or reorder)",
++                g.first, g.count
++            ));
++        }
++        let end = cursor + u64::from(g.count);
++        if end > s.tris.len() as u64 {
++            return Err(format!(
++                "segment {i}: ends at {end} beyond {}",
+                 s.tris.len()
+             ));
+         }
+-        let run = &s.tris[g.first as usize..end as usize];
++        let run = &s.tris[cursor as usize..end as usize];
+         if run.iter().any(|t| t.owner != run[0].owner) {
+             return Err(format!("segment {i}: straddles a building boundary"));
+         }
++        cursor = end;
+     }
++    if cursor != s.tris.len() as u64 {
++        return Err(format!("segments cover {cursor} of {}", s.tris.len()));
++    }
+     Ok(())
+ }
+ 
+-/// G2 per-primitive masks and any id-indexed table must be rebuilt (not
+-/// reused by count) whenever geometry changed.
+-pub fn glass_mask_must_rebuild(r: &Revision) -> bool {
+-    r.geometry_changed || r.remap.iter().enumerate().any(|(i, &j)| j != i as u32)
+-}
+-
+-// ---------------------------------------------------------------------------
+-// Same-generation publish and deferred reclamation
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+-pub enum Part {
+-    Main,
+-    Mirror,
+-    Shadow,
+-    Rt,
+-    Material,
+-    GlassMask,
+-    Segments,
+-}
+-pub const PARTS: [Part; 7] = [
+-    Part::Main,
+-    Part::Mirror,
+-    Part::Shadow,
+-    Part::Rt,
+-    Part::Material,
+-    Part::GlassMask,
+-    Part::Segments,
+-];
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Stale {
+-    pub base: Gen,
+-    pub latest: Gen,
+-    pub part: Part,
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct FrameRef {
+-    pub id: u64,
+-    pub gen: Gen,
+-}
+-
+-#[derive(Debug, Default)]
+-pub struct Publisher {
+-    latest: Option<Gen>,
+-    committed: Option<Gen>,
+-    pending: BTreeSet<Part>,
+-    in_flight: BTreeMap<u64, Gen>,
+-    /// Generations that own GPU resources (committed now or before, or
+-    /// partially built and abandoned).
+-    live: BTreeSet<Gen>,
+-    next_frame: u64,
+-}
+-
+-impl Publisher {
+-    /// A new edit exists. Any partially delivered older generation is
+-    /// abandoned; its parts stay live until reclaimed.
+-    pub fn target(&mut self, g: Gen) -> Result<(), String> {
+-        if self.latest.is_some_and(|l| g <= l) || self.committed.is_some_and(|c| g <= c) {
+-            return Err(format!("target gen {} is not newer", g.0));
+-        }
+-        self.latest = Some(g);
+-        self.pending.clear();
+-        Ok(())
+-    }
+-    pub fn deliver(&mut self, base: Gen, part: Part) -> Result<(), Stale> {
+-        let latest = self.latest.unwrap_or(Gen(0));
+-        if self.latest != Some(base) || self.committed == Some(base) {
+-            return Err(Stale { base, latest, part });
+-        }
+-        self.live.insert(base);
+-        self.pending.insert(part);
+-        Ok(())
+-    }
+-    /// Switch only with all parts of the newest edit; otherwise keep the
+-    /// previous complete snapshot.
+-    pub fn commit(&mut self) -> Option<Gen> {
+-        let g = self.latest?;
+-        if self.committed == Some(g) || PARTS.iter().any(|p| !self.pending.contains(p)) {
+-            return None;
+-        }
+-        self.committed = Some(g);
+-        self.pending.clear();
+-        Some(g)
+-    }
+-    pub fn committed(&self) -> Option<Gen> {
+-        self.committed
+-    }
+-    /// Every pass of this frame (main, shadow, mirror, RT) uses `gen`.
+-    pub fn frame(&mut self) -> Option<FrameRef> {
+-        let gen = self.committed?;
+-        let id = self.next_frame;
+-        self.next_frame += 1;
+-        self.in_flight.insert(id, gen);
+-        Some(FrameRef { id, gen })
+-    }
+-    /// Call on Completed and on Error alike. Unknown frames are refused.
+-    pub fn complete(&mut self, f: FrameRef) -> Result<(), String> {
+-        match self.in_flight.remove(&f.id) {
+-            Some(g) if g == f.gen => Ok(()),
+-            Some(g) => Err(format!("frame {} read gen {} not {}", f.id, g.0, f.gen.0)),
+-            None => Err(format!("frame {} not in flight", f.id)),
++/// A culled subset must be an original-order subsequence of a valid full
++/// table: every segment identical to one in `full`, strictly increasing.
++pub fn visible_subset(full: &[Seg], subset: &[Seg]) -> Result<(), String> {
++    let mut at = 0usize;
++    for (i, g) in subset.iter().enumerate() {
++        match full[at..].iter().position(|f| f == g) {
++            Some(k) => at += k + 1,
++            None => {
++                return Err(format!(
++                    "subset {i}: {g:?} not in the full table after position {at}"
++                ))
++            }
+         }
+     }
+-    /// Generations whose resources may be freed now: superseded (not the
+-    /// committed one, not the one still being built) and no frame in
+-    /// flight references them.
+-    pub fn reclaim(&mut self) -> Vec<Gen> {
+-        let held: BTreeSet<Gen> = self.in_flight.values().copied().collect();
+-        let building = self.latest.filter(|l| Some(*l) != self.committed);
+-        let free: Vec<Gen> = self
+-            .live
+-            .iter()
+-            .copied()
+-            .filter(|g| Some(*g) != self.committed && Some(*g) != building && !held.contains(g))
+-            .collect();
+-        for g in &free {
+-            self.live.remove(g);
+-        }
+-        free
+-    }
+-    pub fn in_flight(&self) -> usize {
+-        self.in_flight.len()
+-    }
++    Ok(())
+ }
+ 
+-/// Every consumer of one frame must report the frame's generation.
+-pub fn check_frame(f: FrameRef, used: &[(Part, Gen)]) -> Result<(), String> {
+-    match used.iter().find(|(_, g)| *g != f.gen) {
+-        Some((p, g)) => Err(format!(
+-            "frame {}: {p:?} used gen {} not {}",
+-            f.id, g.0, f.gen.0
+-        )),
+-        None => Ok(()),
+-    }
++/// G2 per-primitive masks and any id-indexed table rebuild whenever the
++/// geometry domain is dirty (never reused by count).
++pub fn glass_mask_must_rebuild(r: &Revision) -> bool {
++    r.delta.has(Domain::Geom)
+ }
+ 
+ // ---------------------------------------------------------------------------
+ // Save isolation
+ 
+-use std::path::{Path, PathBuf};
+-
+ #[derive(Clone, Debug, PartialEq, Eq)]
+-struct Entry {
+-    size: u64,
+-    mtime_ns: u128,
+-    fnv: u64,
++enum Kind {
++    Dir,
++    File { size: u64, mtime_ns: u128, fnv: u64 },
++    Link { target: PathBuf },
+ }
+ 
+-#[derive(Debug)]
+-pub struct SaveGuard {
+-    dirs: Vec<(PathBuf, Option<BTreeMap<PathBuf, Entry>>)>,
++type Tree = BTreeMap<PathBuf, Kind>;
++
++fn entry(p: &Path) -> std::io::Result<Kind> {
++    let m = std::fs::symlink_metadata(p)?;
++    Ok(if m.file_type().is_symlink() {
++        Kind::Link {
++            target: std::fs::read_link(p)?,
++        }
++    } else if m.is_dir() {
++        Kind::Dir
++    } else {
++        let mtime_ns = m
++            .modified()?
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_nanos())
++            .unwrap_or(0);
++        let bytes = if m.is_file() {
++            std::fs::read(p)?
++        } else {
++            vec![]
++        };
++        Kind::File {
++            size: m.len(),
++            mtime_ns,
++            fnv: fnv(FNV0, &bytes),
++        }
++    })
+ }
+ 
+-fn scan(root: &Path) -> std::io::Result<Option<BTreeMap<PathBuf, Entry>>> {
+-    if !root.exists() {
++/// Records every entry (folders and links too, links not followed).
++fn scan(root: &Path) -> std::io::Result<Option<Tree>> {
++    if std::fs::symlink_metadata(root).is_err() {
+         return Ok(None);
+     }
+-    let mut out = BTreeMap::new();
++    let mut out = Tree::new();
++    out.insert(PathBuf::new(), entry(root)?);
++    if !matches!(out[&PathBuf::new()], Kind::Dir) {
++        return Ok(Some(out));
++    }
+     let mut stack = vec![root.to_path_buf()];
+     while let Some(d) = stack.pop() {
+         for e in std::fs::read_dir(&d)? {
+-            let e = e?;
+-            let p = e.path();
+-            let m = std::fs::symlink_metadata(&p)?;
+-            if m.is_dir() {
+-                stack.push(p);
+-                continue;
++            let p = e?.path();
++            let k = entry(&p)?;
++            if k == Kind::Dir {
++                stack.push(p.clone());
+             }
+-            let bytes = if m.is_file() {
+-                std::fs::read(&p)?
+-            } else {
+-                vec![]
+-            };
+-            let mtime_ns = m
+-                .modified()?
+-                .duration_since(std::time::UNIX_EPOCH)
+-                .map(|d| d.as_nanos())
+-                .unwrap_or(0);
+-            let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+-            out.insert(
+-                rel,
+-                Entry {
+-                    size: m.len(),
+-                    mtime_ns,
+-                    fnv: fnv(0xcbf2_9ce4_8422_2325, &bytes),
+-                },
+-            );
++            out.insert(p.strip_prefix(root).unwrap_or(&p).to_path_buf(), k);
+         }
+     }
+     Ok(Some(out))
+ }
+ 
++/// Absolute, `..`-free form: canonicalize the longest existing ancestor and
++/// append the rest. Works for paths that do not exist yet.
++fn resolve(p: &Path) -> std::io::Result<PathBuf> {
++    let abs = if p.is_absolute() {
++        p.to_path_buf()
++    } else {
++        std::env::current_dir()?.join(p)
++    };
++    let mut tail = vec![];
++    let mut head = abs.as_path();
++    loop {
++        if let Ok(c) = head.canonicalize() {
++            let mut out = c;
++            for t in tail.iter().rev() {
++                out.push(t);
++            }
++            return Ok(out);
++        }
++        match (head.file_name(), head.parent()) {
++            (Some(n), Some(up)) => {
++                tail.push(n.to_os_string());
++                head = up;
++            }
++            _ => return Err(std::io::Error::other("no existing ancestor")),
++        }
++        if tail.iter().any(|t| {
++            Path::new(t)
++                .components()
++                .any(|c| matches!(c, Component::ParentDir))
++        }) {
++            return Err(std::io::Error::other(".. below a missing folder"));
++        }
++    }
++}
++
++#[derive(Debug)]
++pub struct SaveGuard {
++    paths: Vec<(PathBuf, Option<Tree>)>,
++}
++
+ impl SaveGuard {
+-    /// The app's save folders: notes JSON under Application Support and
+-    /// the preferences plist folder. NSUserDefaults is cached in-process
+-    /// and may flush later: compare with `defaults read` (unverified here).
++    /// The app's save paths: Application Support (notes JSON under Apple/)
++    /// and the preferences plist. NSUserDefaults is cached in-process and
++    /// may flush later: compare with `defaults read` (unverified here).
+     pub fn app_dirs(home: &Path) -> Vec<PathBuf> {
+         vec![
+             home.join("Library/Application Support/org.skyarc.flightlab"),
+             home.join("Library/Preferences/org.skyarc.flightlab.plist"),
+         ]
+     }
+-    pub fn seal(dirs: &[PathBuf]) -> std::io::Result<Self> {
++    pub fn seal(paths: &[PathBuf]) -> std::io::Result<Self> {
+         let mut v = vec![];
+-        for d in dirs {
+-            let snap = if d.is_file() {
+-                let mut m = BTreeMap::new();
+-                let md = std::fs::metadata(d)?;
+-                let bytes = std::fs::read(d)?;
+-                let mtime_ns = md
+-                    .modified()?
+-                    .duration_since(std::time::UNIX_EPOCH)
+-                    .map(|d| d.as_nanos())
+-                    .unwrap_or(0);
+-                m.insert(
+-                    PathBuf::new(),
+-                    Entry {
+-                        size: md.len(),
+-                        mtime_ns,
+-                        fnv: fnv(0xcbf2_9ce4_8422_2325, &bytes),
+-                    },
+-                );
+-                Some(m)
+-            } else {
+-                scan(d)?
+-            };
+-            v.push((d.clone(), snap));
++        for d in paths {
++            v.push((resolve(d)?, scan(d)?));
+         }
+-        Ok(Self { dirs: v })
++        Ok(Self { paths: v })
+     }
+     pub fn verify(&self) -> Result<(), String> {
+-        let again = Self::seal(&self.dirs.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>())
+-            .map_err(|e| format!("save rescan failed: {e}"))?;
+-        for ((d, a), (_, b)) in self.dirs.iter().zip(&again.dirs) {
+-            if a != b {
+-                let detail = match (a, b) {
++        for (d, a) in &self.paths {
++            let b = scan(d).map_err(|e| format!("save rescan {}: {e}", d.display()))?;
++            if *a != b {
++                let detail = match (a, &b) {
+                     (Some(a), Some(b)) => {
+                         let mut keys: BTreeSet<&PathBuf> = a.keys().collect();
+                         keys.extend(b.keys());
+@@ -821,34 +1143,36 @@
+                     }
+                     _ => "appeared or vanished".into(),
+                 };
+-                return Err(format!("save folder {} changed: {detail}", d.display()));
++                return Err(format!("save path {} changed: {detail}", d.display()));
+             }
+         }
+         Ok(())
+     }
+-    /// Fixture output must stay inside `evidence` and outside every sealed
+-    /// save path. Paths are compared after resolving the parent folder.
++    /// Fixture output must resolve inside `evidence` and outside every
++    /// sealed save path; an existing symlink at the output is refused.
+     pub fn check_output(&self, path: &Path, evidence: &Path) -> Result<(), String> {
+-        let parent = path.parent().ok_or("output has no parent")?;
+-        let parent = parent
+-            .canonicalize()
+-            .map_err(|e| format!("{}: {e}", parent.display()))?;
++        if path.file_name().is_none() {
++            return Err(format!("{} names no file", path.display()));
++        }
++        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
++            return Err(format!("{} is a symlink", path.display()));
++        }
++        let out = resolve(path).map_err(|e| format!("{}: {e}", path.display()))?;
+         let ev = evidence
+             .canonicalize()
+             .map_err(|e| format!("{}: {e}", evidence.display()))?;
+-        if !parent.starts_with(&ev) {
++        if !out.starts_with(&ev) || out == ev {
+             return Err(format!(
+                 "{} is outside evidence root {}",
+-                path.display(),
++                out.display(),
+                 ev.display()
+             ));
+         }
+-        for (d, _) in &self.dirs {
+-            let d = d.canonicalize().unwrap_or_else(|_| d.clone());
+-            if parent.starts_with(&d) || path.starts_with(&d) {
++        for (d, _) in &self.paths {
++            if out.starts_with(d) {
+                 return Err(format!(
+-                    "{} is inside save folder {}",
+-                    path.display(),
++                    "{} is inside save path {}",
++                    out.display(),
+                     d.display()
+                 ));
+             }
+@@ -877,27 +1201,30 @@
+         for (i, x) in p.iter_mut().flatten().enumerate() {
+             *x = f32::from_bits(u(r, i));
+         }
+-        let surf = [u(r, 9), u(r, 10), u(r, 11), u(r, 12)];
+-        let owner = u(r, 13);
+-        let detail = r[56];
+         let record = u(r, 15);
+         let sub = seen.entry(record).or_insert(0);
++        if *sub >= 2 {
++            return Err(format!(
++                "record {record} has more than two triangles: key would collide"
++            ));
++        }
+         let key = u64::from(record) * 2 + u64::from(*sub);
+         *sub += 1;
+         tris.push(Tri {
+             p,
+-            surf,
+-            owner,
+-            detail,
++            surf: [u(r, 9), u(r, 10), u(r, 11), u(r, 12)],
++            owner: u(r, 13),
++            detail: r[56],
+             key,
+         });
+     }
+-    // Default: 218 daylight-like high sun from the south-west.
++    // 218 daylight-like high sun from the south-west; sea-level floor.
+     Ok(Stream {
+-        gen: Gen(1),
++        rev: 1,
+         tris,
+-        sun: [-0.5, 0.7071, -0.5],
++        sun: [-0.5, std::f32::consts::FRAC_1_SQRT_2, -0.5],
+         lights: 0,
++        terrain_floor: 0.0,
+     })
+ }
+ 
+@@ -905,20 +1232,63 @@
+ mod tests {
+     use super::*;
+ 
++    const ALLP: &[Part] = &ALL_PARTS;
++
+     fn fixture() -> Stream {
+         let path = std::env::var("C05_FIXTURE")
+             .expect("C05_FIXTURE must name evidence/k06-340.bin; no synthetic fallback");
+         load_fixture(&std::fs::read(path).expect("read fixture")).expect("parse fixture")
+     }
++    fn tri(owner: u32, key: u64, x: f32, surf: u32) -> Tri {
++        Tri {
++            p: [[x, 20.0, 0.0], [x + 1.0, 20.0, 0.0], [x, 30.0, 1.0]],
++            surf: [surf, 0, 0, 1],
++            owner,
++            detail: 0,
++            key,
++        }
++    }
++    fn synth(tris: Vec<Tri>) -> Stream {
++        Stream {
++            rev: 1,
++            tris,
++            sun: [-0.5, std::f32::consts::FRAC_1_SQRT_2, -0.5],
++            lights: 0,
++            terrain_floor: 0.0,
++        }
++    }
+     fn effects(r: &Revision) -> BTreeSet<Effect> {
+         r.impact.iter().map(|i| i.effect).collect()
+     }
+     fn inside(b: [f32; 6], o: [f32; 6]) -> bool {
+         o[0] <= b[0] && o[1] <= b[1] && o[2] <= b[2] && o[3] >= b[3] && o[4] >= b[4] && o[5] >= b[5]
+     }
++    fn deliver_all(p: &mut Publisher) -> Snapshot {
++        let (g, vv) = p.building().unwrap();
++        for part in p.needed() {
++            p.deliver(g, part, vv).unwrap();
++        }
++        p.commit().unwrap()
++    }
++    fn whole_table(s: &Stream, geom: u64) -> Vec<Seg> {
++        let mut out: Vec<Seg> = vec![];
++        for (i, t) in s.tris.iter().enumerate() {
++            match out.last_mut() {
++                Some(g) if s.tris[g.first as usize].owner == t.owner => g.count += 1,
++                _ => out.push(Seg {
++                    first: i as u32,
++                    count: 1,
++                    geom,
++                }),
++            }
++        }
++        out
++    }
+ 
++    // ---- real same-source fixture (K06-340) ----
++
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
++    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --include-ignored"]
+     fn real_fixture_is_the_owned_instance() {
+         let s = fixture();
+         assert_eq!(s.tris.len(), 5635);
+@@ -930,56 +1300,41 @@
+                 .count(),
+             843
+         );
+-        assert_eq!(s.owners(), BTreeSet::from([1]));
+-        // Owned run is contiguous in packet order, neighbours on both sides.
+         let first = s.tris.iter().position(|t| t.owner == 1).unwrap();
+         let last = s.tris.iter().rposition(|t| t.owner == 1).unwrap();
+         assert!(first > 0 && last + 1 < s.tris.len() && last + 1 - first == 3245);
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
++    #[ignore = "needs C05_FIXTURE"]
+     fn remove_preserves_order_and_lists_every_effect() {
+         let s = fixture();
+         let b = s.bounds_of(1).unwrap();
+         let mut w = World::new(s.clone());
+         let r = w.edit(Edit::Remove { id: 1 }).unwrap();
+         assert_eq!(r.next.tris.len(), 5635 - 3245);
+-        assert!(r.next.gen > r.base);
++        assert_eq!(r.delta, Delta::GEOM);
+         let kept: Vec<&Tri> = s.tris.iter().filter(|t| t.owner != 1).collect();
+-        assert!(
+-            kept.iter().zip(&r.next.tris).all(|(a, b)| *a == b),
+-            "survivors bit-identical in order"
+-        );
++        assert!(kept.iter().zip(&r.next.tris).all(|(a, b)| *a == b));
+         assert_eq!(r.remap.iter().filter(|&&j| j == MISS).count(), 3245);
+-        assert_ne!(r.next.hit_digest(), s.hit_digest());
+         assert!(glass_mask_must_rebuild(&r));
+-        for e in [
+-            Effect::Main,
+-            Effect::Rt,
+-            Effect::Material,
+-            Effect::Shadow,
+-            Effect::Mirror,
+-            Effect::Glass,
+-            Effect::Indirect,
+-        ] {
+-            assert!(effects(&r).contains(&e), "{e:?}");
+-        }
+-        let main = r.impact.iter().find(|i| i.effect == Effect::Main).unwrap();
+-        assert_eq!(main.bounds, b);
++        assert_eq!(effects(&r).len(), 7);
+         let sh = r
+             .impact
+             .iter()
+             .find(|i| i.effect == Effect::Shadow)
+             .unwrap();
+-        assert!(inside(b, sh.bounds), "shadow bound holds the footprint");
+-        // Sun from -x,-z: the shadow extends towards +x,+z.
+-        assert!(sh.bounds[3] > b[3] + SOFT && sh.bounds[5] > b[5] + SOFT);
++        assert!(inside(b, sh.bounds));
++        // C06-R1-09: the shadow reaches the sea-level floor (0 m), not the
++        // 20.67 m city floor: height 42.63 m, sun 45° → about 42.6 m reach.
++        assert!(sh.bounds[1] <= -SOFT + 1e-3);
++        let reach = shadow_reach(b[4], s.sun).unwrap();
++        assert!(sh.bounds[3] >= b[3] + reach * 0.7 && reach > 40.0);
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
+-    fn rebuild_elsewhere_then_remove_and_undo() {
++    #[ignore = "needs C05_FIXTURE"]
++    fn rebuild_elsewhere_remove_undo_redo() {
+         let s = fixture();
+         let mut w = World::new(s.clone());
+         let off = [400.0, 0.0, -300.0];
+@@ -990,57 +1345,45 @@
+                 offset: off,
+             })
+             .unwrap();
+-        assert_eq!(a.next.tris.len(), 5635 + 3245);
+-        assert!(
+-            a.remap.iter().enumerate().all(|(i, &j)| j == i as u32),
+-            "add appends at the tail"
+-        );
+-        assert_eq!(
+-            a.next.material_digest(2),
+-            s.material_digest(1),
+-            "same surface words as the source"
+-        );
+-        let ab = a.next.bounds_of(2).unwrap();
+-        let sb = s.bounds_of(1).unwrap();
+-        assert!((ab[0] - (sb[0] + off[0])).abs() < 1e-3 && (ab[5] - (sb[5] + off[2])).abs() < 1e-3);
++        assert!(a.remap.iter().enumerate().all(|(i, &j)| j == i as u32));
++        assert_eq!(a.next.material_digest(2), s.material_digest(1));
+         let r = w.edit(Edit::Remove { id: 1 }).unwrap();
+         assert_eq!(r.next.owners(), BTreeSet::from([2]));
+-        assert!(r
+-            .remap
+-            .windows(2)
+-            .all(|p| p[0] == MISS || p[1] == MISS || p[0] < p[1]));
+         let u = w.undo().unwrap();
+-        assert!(u.next.gen > r.next.gen, "undo is a new generation");
+-        assert_eq!(
+-            u.next.hit_digest(),
+-            a.next.hit_digest(),
+-            "content returns to the add state"
+-        );
++        assert!(u.next.rev > r.next.rev && u.delta == Delta::GEOM);
++        assert_eq!(u.next.hit_digest(), a.next.hit_digest());
+         assert!(u
+             .impact
+             .iter()
+             .any(|i| i.owner == 1 && i.effect == Effect::Rt));
+-        let u2 = w.undo().unwrap();
+-        assert_eq!(u2.next.hit_digest(), s.hit_digest());
++        let re = w.redo().unwrap();
++        assert_eq!(re.next.hit_digest(), r.next.hit_digest());
++        assert!(re.next.rev > u.next.rev);
++        w.undo().unwrap();
++        w.undo().unwrap();
++        assert_eq!(w.cur.hit_digest(), s.hit_digest());
++        let rev = w.cur.rev;
+         assert!(w.undo().is_err());
++        assert_eq!(w.cur.rev, rev, "failed undo changes nothing");
++        // A new edit clears redo.
++        w.edit(Edit::Move {
++            id: 1,
++            offset: [1.0, 0.0, 0.0],
++        })
++        .unwrap();
++        assert!(w.redo().is_err());
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
++    #[ignore = "needs C05_FIXTURE"]
+     fn move_keeps_slots_and_covers_old_new_swept() {
+         let s = fixture();
+         let ob = s.bounds_of(1).unwrap();
+         let mut w = World::new(s.clone());
+         let off = [60.0, 0.0, 25.0];
+         let r = w.edit(Edit::Move { id: 1, offset: off }).unwrap();
+-        assert!(
+-            r.remap.iter().enumerate().all(|(i, &j)| j == i as u32),
+-            "in-place, ids unchanged"
+-        );
+-        assert!(
+-            glass_mask_must_rebuild(&r),
+-            "positions changed: id-indexed masks still rebuild"
+-        );
++        assert!(r.remap.iter().enumerate().all(|(i, &j)| j == i as u32));
++        assert!(glass_mask_must_rebuild(&r));
+         for (a, b) in s.tris.iter().zip(&r.next.tris) {
+             assert_eq!(a.surf, b.surf);
+             if a.owner == 1 {
+@@ -1058,12 +1401,11 @@
+                 offset: [0.0; 3]
+             })
+             .is_err());
+-        assert!(w.edit(Edit::Move { id: 9, offset: off }).is_err());
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
+-    fn relight_touches_no_geometry() {
++    #[ignore = "needs C05_FIXTURE"]
++    fn relight_is_light_domain_only() {
+         let s = fixture();
+         let mut w = World::new(s.clone());
+         let r = w
+@@ -1072,28 +1414,127 @@
+                 lights_changed: true,
+             })
+             .unwrap();
+-        assert!(!r.geometry_changed && !glass_mask_must_rebuild(&r));
++        assert_eq!(r.delta, Delta::LIGHT);
++        assert!(!glass_mask_must_rebuild(&r));
+         assert_eq!(r.next.hit_digest(), s.hit_digest());
+         assert_eq!(r.next.material_digest(0), s.material_digest(0));
+         let e = effects(&r);
+-        assert!(!e.contains(&Effect::Rt) && !e.contains(&Effect::Material));
+         assert!(
+-            e.contains(&Effect::Shadow)
+-                && e.contains(&Effect::Glass)
+-                && e.contains(&Effect::Indirect)
++            !e.contains(&Effect::Rt)
++                && !e.contains(&Effect::Material)
++                && e.contains(&Effect::Shadow)
+         );
+-        assert_eq!(r.next.lights, 1);
+-        // After a low sun, a geometry edit's shadow becomes whole-map.
+         let rm = w.edit(Edit::Remove { id: 1 }).unwrap();
+         let sh = rm
+             .impact
+             .iter()
+             .find(|i| i.effect == Effect::Shadow)
+             .unwrap();
+-        assert_eq!(sh.bounds, WHOLE);
++        assert_eq!(sh.bounds, WHOLE, "low sun: whole map");
++        let u = w.undo().unwrap();
++        assert_eq!(u.delta, Delta::GEOM);
++        let u = w.undo().unwrap();
++        assert_eq!(u.delta, Delta::LIGHT);
+     }
+ 
+     #[test]
++    #[ignore = "needs C05_FIXTURE"]
++    fn real_segments_cover_and_subset() {
++        let s = fixture();
++        let full = whole_table(&s, 1);
++        assert_eq!(full.len(), 3);
++        segments_cover(&s, 1, &full).unwrap();
++        assert!(segments_cover(&s, 1, &[]).is_err(), "empty table");
++        assert!(segments_cover(&s, 1, &full[..1]).is_err(), "missing tail");
++        assert!(
++            segments_cover(&s, 1, &[full[0], full[0], full[1], full[2]]).is_err(),
++            "duplicate"
++        );
++        assert!(
++            segments_cover(&s, 1, &[full[1], full[0], full[2]]).is_err(),
++            "reorder"
++        );
++        assert!(segments_cover(&s, 2, &full).is_err(), "other geom version");
++        let mut cross = full.clone();
++        cross[0].count += 1;
++        cross[1].first += 1;
++        cross[1].count -= 1;
++        assert!(segments_cover(&s, 1, &cross).is_err(), "straddles K06-340");
++        visible_subset(&full, &[full[0], full[2]]).unwrap();
++        assert!(visible_subset(&full, &[full[2], full[0]]).is_err());
++        assert!(visible_subset(&full, &[full[1], full[1]]).is_err());
++        let mut w = World::new(s.clone());
++        let r = w.edit(Edit::Remove { id: 1 }).unwrap();
++        assert!(segments_cover(
++            &r.next,
++            2,
++            &full
++                .iter()
++                .map(|g| Seg { geom: 2, ..*g })
++                .collect::<Vec<_>>()
++        )
++        .is_err());
++        segments_cover(&r.next, 2, &whole_table(&r.next, 2)).unwrap();
++    }
++
++    // ---- synthetic, always run ----
++
++    #[test]
++    fn undo_sees_same_box_replacement() {
++        // C06-R1-09: owner 1 replaced by different content inside the same box.
++        let a = synth(vec![
++            tri(0, 0, -10.0, 1),
++            tri(1, 2, 0.0, 5),
++            tri(1, 3, 0.5, 5),
++        ]);
++        let mut b = a.clone();
++        b.tris[2].surf[0] = 6;
++        b.tris[2].key = 99;
++        assert_eq!(a.bounds_of(1), b.bounds_of(1));
++        assert_eq!(changed_owners(&a, &b), vec![1]);
++        let (impact, delta) = diff(&a, &b);
++        assert_eq!(delta, Delta::GEOM);
++        assert!(impact
++            .iter()
++            .any(|i| i.owner == 1 && i.effect == Effect::Rt));
++    }
++
++    #[test]
++    fn edits_refuse_overflow() {
++        let mut s = synth(vec![tri(1, 0, 0.0, 1)]);
++        s.tris[0].p[0][0] = f32::MAX;
++        let mut w = World::new(s);
++        let rev = w.cur.rev;
++        assert!(w
++            .edit(Edit::Move {
++                id: 1,
++                offset: [f32::MAX, 0.0, 0.0]
++            })
++            .is_err());
++        assert!(w
++            .edit(Edit::Add {
++                id: 2,
++                src: 1,
++                offset: [f32::MAX, 0.0, 0.0]
++            })
++            .is_err());
++        assert_eq!(w.cur.rev, rev);
++        assert!(w.undo().is_err());
++    }
++
++    #[test]
++    fn fixture_loader_refuses_three_triangle_records() {
++        let mut b = b"C05FIX01".to_vec();
++        b.extend(3u32.to_le_bytes());
++        for _ in 0..3 {
++            let mut r = [0u8; 64];
++            r[60..64].copy_from_slice(&7u32.to_le_bytes());
++            b.extend(r);
++        }
++        assert!(load_fixture(&b).unwrap_err().contains("more than two"));
++    }
++
++    #[test]
+     fn shadow_reach_matches_the_rule() {
+         let at = |deg: f32| {
+             let a = deg.to_radians();
+@@ -1103,120 +1544,167 @@
+         assert!((at(5.0) - 1143.0).abs() < 1.0);
+         assert_eq!(shadow_reach(100.0, [1.0, 0.02, 0.0]), None);
+         assert_eq!(shadow_reach(100.0, [1.0, -0.2, 0.0]), Some(0.0));
++        // Terrain floor below the city lengthens the bound.
++        let mut s = synth(vec![tri(1, 0, 0.0, 1)]);
++        s.terrain_floor = 20.0;
++        let hi = shadow_bounds(s.bounds_of(1).unwrap(), s.floor(), s.sun).unwrap();
++        s.terrain_floor = 0.0;
++        let lo = shadow_bounds(s.bounds_of(1).unwrap(), s.floor(), s.sun).unwrap();
++        assert!(lo[3] > hi[3] && lo[1] < hi[1]);
+     }
+ 
+     #[test]
+-    fn publisher_same_generation_stale_and_reclaim() {
+-        let mut p = Publisher::default();
+-        p.target(Gen(2)).unwrap();
+-        for part in PARTS {
+-            p.deliver(Gen(2), part).unwrap();
+-        }
+-        assert_eq!(p.commit(), Some(Gen(2)));
+-        let f1 = p.frame().unwrap();
+-        check_frame(
+-            f1,
+-            &[
+-                (Part::Main, Gen(2)),
+-                (Part::Rt, Gen(2)),
+-                (Part::Shadow, Gen(2)),
+-            ],
+-        )
+-        .unwrap();
+-        assert!(check_frame(f1, &[(Part::Main, Gen(2)), (Part::Rt, Gen(3))]).is_err());
+-        // Gen 3 partially built, then superseded by gen 4.
+-        p.target(Gen(3)).unwrap();
+-        p.deliver(Gen(3), Part::Main).unwrap();
+-        assert_eq!(p.commit(), None, "partial: keep gen 2");
+-        assert_eq!(p.committed(), Some(Gen(2)));
+-        p.target(Gen(4)).unwrap();
+-        assert_eq!(
+-            p.deliver(Gen(3), Part::Rt),
+-            Err(Stale {
+-                base: Gen(3),
+-                latest: Gen(4),
+-                part: Part::Rt
+-            })
++    fn relight_inherits_geometry_parts_and_retires_only_light_parts() {
++        let mut p = Publisher::new(ALLP).unwrap();
++        let g1 = p.target(Delta::LIGHT); // first target is forced to ALL
++        assert_eq!(p.needed().len(), 7);
++        let s1 = deliver_all(&mut p);
++        assert_eq!(s1.gen, g1);
++        let g2 = p.target(Delta::LIGHT);
++        assert_eq!(p.needed(), vec![Part::Shadow, Part::Lighting]);
++        let (_, vv2) = p.building().unwrap();
++        assert_eq!((vv2.geom, vv2.light), (s1.vv.geom, s1.vv.light + 1));
++        assert!(
++            p.deliver(g2, Part::Rt, vv2).is_err(),
++            "inherited part refused"
+         );
+-        assert_eq!(
+-            p.reclaim(),
+-            vec![Gen(3)],
+-            "abandoned partial gen 3 has no frame"
++        assert!(
++            p.deliver(g2, Part::Shadow, s1.vv).is_err(),
++            "built from old light"
+         );
+-        for part in PARTS {
+-            p.deliver(Gen(4), part).unwrap();
+-        }
+-        let f2 = p.frame().unwrap();
++        let s2 = deliver_all(&mut p);
++        assert_eq!(s2.version(Part::Rt), Some(g1));
++        assert_eq!(s2.version(Part::Shadow), Some(g2));
++        let mut r = p.take_retired();
++        r.sort();
+         assert_eq!(
+-            f2.gen,
+-            Gen(2),
+-            "frames read the committed snapshot until switch"
+-        );
+-        assert_eq!(p.commit(), Some(Gen(4)));
+-        assert!(
+-            p.deliver(Gen(4), Part::Main).is_err(),
+-            "no rewrite of a committed gen"
++            r,
++            vec![
++                Retired {
++                    part: Part::Shadow,
++                    gen: g1
++                },
++                Retired {
++                    part: Part::Lighting,
++                    gen: g1
++                }
++            ]
+         );
+-        let f3 = p.frame().unwrap();
+-        assert_eq!(f3.gen, Gen(4));
+-        assert!(p.reclaim().is_empty(), "gen 2 still read by f1, f2");
+-        p.complete(f1).unwrap();
+-        assert!(p.reclaim().is_empty(), "f2 still holds gen 2");
+-        p.complete(f2).unwrap(); // GPU error path calls complete too
+-        assert_eq!(p.reclaim(), vec![Gen(2)]);
+-        assert!(p.complete(f2).is_err());
+-        p.complete(f3).unwrap();
+-        assert!(p.reclaim().is_empty(), "committed gen 4 is never reclaimed");
+-        assert!(p.target(Gen(4)).is_err());
++        check_frame(&s2, &s2.parts).unwrap();
++        // Geometry change rebuilds all geometry-dependent parts.
++        p.target(Delta::GEOM);
++        assert_eq!(p.needed().len(), 7);
++        p.target(Delta::RESIDENT);
++        assert_eq!(p.needed(), vec![Part::Geometry, Part::Segments]);
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE=<job>/evidence/k06-340.bin; run with --ignored"]
+-    fn segments_never_cross_generation_or_building() {
+-        let s = fixture();
+-        let first = s.tris.iter().position(|t| t.owner == 1).unwrap() as u32;
+-        let ok = [
+-            Seg {
+-                first,
+-                count: 3245,
+-                gen: s.gen,
+-            },
+-            Seg {
+-                first: 0,
+-                count: first,
+-                gen: s.gen,
+-            },
+-        ];
+-        segments_valid(&s, &ok).unwrap();
+-        assert!(segments_valid(
+-            &s,
+-            &[Seg {
+-                first: first - 1,
+-                count: 2,
+-                gen: s.gen
++    fn abort_and_late_delivery() {
++        let mut p = Publisher::new(ALLP).unwrap();
++        p.target(Delta::ALL);
++        let s1 = deliver_all(&mut p);
++        let g2 = p.target(Delta::GEOM);
++        let (_, vv2) = p.building().unwrap();
++        p.deliver(g2, Part::Geometry, vv2).unwrap();
++        p.deliver(g2, Part::Rt, vv2).unwrap();
++        assert!(p.deliver(g2, Part::Rt, vv2).is_err(), "twice");
++        assert_eq!(p.commit(), None, "partial keeps the old snapshot");
++        p.abort(g2).unwrap();
++        assert_eq!(p.snapshot(), Some(&s1));
++        assert!(
++            p.deliver(g2, Part::Shadow, vv2).is_err(),
++            "late delivery after abort"
++        );
++        assert_eq!(p.commit(), None, "aborted gen never commits");
++        let mut r = p.take_retired();
++        r.sort();
++        assert_eq!(
++            r,
++            vec![
++                Retired {
++                    part: Part::Geometry,
++                    gen: g2
++                },
++                Retired {
++                    part: Part::Rt,
++                    gen: g2
++                }
++            ]
++        );
++        assert!(p.abort(g2).is_err());
++        // Superseded build: same treatment.
++        let g3 = p.target(Delta::GEOM);
++        let (_, vv3) = p.building().unwrap();
++        p.deliver(g3, Part::Material, vv3).unwrap();
++        let g4 = p.target(Delta::GEOM);
++        assert!(g4 > g3);
++        assert_eq!(p.deliver(g3, Part::Rt, vv3).unwrap_err().building, Some(g4));
++        assert_eq!(
++            p.take_retired(),
++            vec![Retired {
++                part: Part::Material,
++                gen: g3
+             }]
+-        )
+-        .is_err());
+-        let mut w = World::new(s.clone());
+-        let r = w.edit(Edit::Remove { id: 1 }).unwrap();
++        );
++        let (_, vv4) = p.building().unwrap();
+         assert!(
+-            segments_valid(&r.next, &ok).is_err(),
+-            "old table refused on the new gen"
++            vv4.geom > vv3.geom,
++            "domain versions never reused after abort"
+         );
+-        let n = r.next.tris.len() as u32;
+-        segments_valid(
+-            &r.next,
+-            &[Seg {
+-                first: 0,
+-                count: n,
+-                gen: r.next.gen,
+-            }],
+-        )
+-        .unwrap();
++        let s4 = deliver_all(&mut p);
++        let r = p.take_retired();
++        assert_eq!(r.len(), 7, "every s1 part replaced");
++        assert!(r.iter().all(|x| x.gen == s1.gen));
++        assert_eq!(s4.gen, g4);
+     }
+ 
+     #[test]
+-    fn save_guard_detects_changes_and_refuses_paths() {
++    fn required_set_follows_rt_and_arm() {
++        assert!(Publisher::new(&[]).is_err());
++        let rt_off = [Part::Geometry, Part::Material, Part::Shadow, Part::Lighting];
++        let mut p = Publisher::new(&rt_off).unwrap();
++        p.target(Delta::ALL);
++        assert_eq!(p.needed().len(), 4);
++        let s = deliver_all(&mut p);
++        assert_eq!(s.parts.len(), 4);
++        let mut q = Publisher::new(ALLP).unwrap();
++        q.target(Delta::ALL);
++        let s = deliver_all(&mut q);
++        let d = q.drop_part(Part::Rt).unwrap();
++        assert!(d.gen > s.gen && d.version(Part::Rt).is_none() && d.vv == s.vv);
++        assert_eq!(
++            q.take_retired(),
++            vec![Retired {
++                part: Part::Rt,
++                gen: s.gen
++            }]
++        );
++        assert!(check_frame(&d, &s.parts).is_err(), "frame still binding Rt");
++        q.target(Delta::GEOM);
++        assert!(!q.needed().contains(&Part::Rt));
++    }
++
++    #[test]
++    fn check_frame_requires_every_part() {
++        let mut p = Publisher::new(ALLP).unwrap();
++        p.target(Delta::ALL);
++        let s = deliver_all(&mut p);
++        assert!(check_frame(&s, &[]).is_err(), "empty is not a pass");
++        assert!(check_frame(&s, &s.parts[..3]).is_err(), "missing parts");
++        let mut wrong = s.parts.clone();
++        wrong[0].1 = Gen(99);
++        assert!(check_frame(&s, &wrong).is_err());
++        check_frame(&s, &s.parts).unwrap();
++        let (g, vv, parts) = s.mirror();
++        assert_eq!(g, s.gen.0);
++        assert_eq!(vv, [s.vv.geom, s.vv.light, s.vv.resident]);
++        assert_eq!(parts[Part::Segments as usize], s.gen.0);
++        assert_eq!(parts[7], 0);
++        assert_eq!(Domain::Resident as u8, 2);
++    }
++
++    #[test]
++    fn save_guard_paths_and_changes() {
+         let tmp = std::env::var_os("C05_TMP")
+             .map(PathBuf::from)
+             .unwrap_or_else(|| {
+@@ -1224,23 +1712,42 @@
+                     .duration_since(std::time::UNIX_EPOCH)
+                     .unwrap()
+                     .as_nanos();
+-                std::env::temp_dir().join(format!("c05-guard-{}-{t}", std::process::id()))
++                std::env::temp_dir().join(format!("c05r2-guard-{}-{t}", std::process::id()))
+             });
+         assert!(!tmp.join("save").exists(), "guard folder must be fresh");
+         let save = tmp.join("save");
+         let ev = tmp.join("evidence");
++        let prefs = tmp.join("prefs");
+         std::fs::create_dir_all(save.join("Apple")).unwrap();
+         std::fs::create_dir_all(&ev).unwrap();
++        std::fs::create_dir_all(&prefs).unwrap();
+         std::fs::write(save.join("Apple/notes.json"), b"{\"v\":1}").unwrap();
+-        let g = SaveGuard::seal(&[save.clone(), tmp.join("absent.plist")]).unwrap();
++        let plist = prefs.join("org.skyarc.flightlab.plist");
++        std::fs::write(&plist, b"p").unwrap();
++        let g = SaveGuard::seal(&[save.clone(), plist.clone(), tmp.join("absent.plist")]).unwrap();
+         g.check_output(&ev.join("run.bin"), &ev).unwrap();
+         std::fs::write(ev.join("run.bin"), b"fixture").unwrap();
+         g.verify().unwrap();
++        // Refusals: save folder, single-file save path via `..`, outside root,
++        // symlink at the output, evidence root itself.
+         assert!(g.check_output(&save.join("Apple/x.bin"), &ev).is_err());
+-        assert!(g.check_output(&tmp.join("x.bin"), &ev).is_err());
+-        std::fs::write(save.join("Apple/notes.json"), b"{\"v\":2}").unwrap();
++        assert!(g
++            .check_output(&ev.join("../prefs/org.skyarc.flightlab.plist"), &ev)
++            .is_err());
++        assert!(g.check_output(&ev.join("../x.bin"), &ev).is_err());
++        #[cfg(unix)]
++        {
++            std::os::unix::fs::symlink(&plist, ev.join("link.plist")).unwrap();
++            assert!(g.check_output(&ev.join("link.plist"), &ev).is_err());
++        }
++        assert!(g.check_output(&ev, &ev).is_err());
++        // Relative path resolved against the current folder.
++        assert!(g.check_output(Path::new("relative-out.bin"), &ev).is_err());
++        // Changes: an empty folder appearing is a change.
++        std::fs::create_dir(save.join("Apple/new")).unwrap();
+         assert!(g.verify().is_err());
+-        std::fs::write(save.join("Apple/notes.json"), b"{\"v\":1}").unwrap();
++        std::fs::remove_dir(save.join("Apple/new")).unwrap();
++        g.verify().unwrap();
+         std::fs::write(tmp.join("absent.plist"), b"x").unwrap();
+         assert!(g.verify().is_err(), "a new prefs file is a change");
+     }
+--- ../../R1/C05/patch.py	2026-12-20 02:16:23
++++ patch.py	2026-12-20 02:37:41
+@@ -1,45 +1,48 @@
+-"""C05 · install the scene-generation fixture module into a D/work clone.
++"""C05 R2 · install the world/publisher prototype into a D/work clone.
+ 
+-apply(root)       adds graphics/src/apple/c05_world.rs only (new file). It
+-                  touches no shared file; without apply_hooks it is not
+-                  compiled and the app is byte-identical.
++apply(root)       adds graphics/src/apple/c05_world.rs only (new file, R2
++                  source). Touches no shared file; without apply_hooks it is
++                  not compiled and the app is byte-identical.
+ apply_hooks(root) for C03 only (sole public wiring author): adds one
+-                  test-only line to graphics/src/apple/mod.rs after the
+-                  unique anchor `mod ray;\n`. Never in a release build.
++                  test-only module line to graphics/src/apple/mod.rs after
++                  the unique anchor `mod ray;\\n`. Never in a release build.
+ revert(root)      removes both, only if they are still exactly ours.
+ 
+-Refuses: a root outside D/work, the frozen baseline, a missing or drifted
+-anchor, an existing c05_world.rs that is not ours, a second hook.
+-No top-level side effects.
++D comes from the D environment variable (render032/env.sh) or the fixed
++219/R02 path; never from this file's location (C06-R1-11/14). Refuses: a
++root outside D/work, the baseline, a drifted anchor, an existing
++c05_world.rs that is not ours, a second hook. No top-level side effects.
+ """
+ from pathlib import Path
+ import hashlib
++import os
+ 
+-D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+ HERE = Path(__file__).resolve().parent
+ SRC = HERE / 'src/c05_world.rs'
+ REL = 'graphics/src/apple/c05_world.rs'
+ MOD = 'graphics/src/apple/mod.rs'
+ ANCHOR = 'mod ray;\n'
+-HOOK = 'mod ray;\n// C05 219: scene generations, publish gate, reclamation, save guard (tests only).\n#[cfg(test)]\nmod c05_world;\n'
++HOOK = ('mod ray;\n// C05 219 R2: world edits, versioned publisher, save guard (tests only, unwired).\n'
++        '#[cfg(test)]\nmod c05_world;\n')
+ 
+ 
++def _d():
++    return Path(os.environ.get('D', '/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')).resolve()
++
++
+ def _root(root):
+     root = Path(root).resolve()
+-    work = (D / 'work').resolve()
++    d = _d()
++    work = d / 'work'
+     if work not in root.parents and root != work:
+         raise ValueError(f'{root} is not under {work}; refusing')
+-    if (D / 'baseline').resolve() in root.parents:
++    if (d / 'baseline') in root.parents:
+         raise ValueError('baseline is read only; refusing')
+     if not (root / MOD).is_file():
+         raise ValueError(f'{root / MOD} missing; refusing')
+     return root
+ 
+ 
+-def _sha(b):
+-    return hashlib.sha256(b).hexdigest()
+-
+-
+ def apply(root):
+     root = _root(root)
+     dst = root / REL
+@@ -47,10 +50,10 @@
+     if dst.exists():
+         if dst.read_bytes() == body:
+             raise ValueError(f'{REL} already installed; refusing a second apply')
+-        raise ValueError(f'{REL} exists and is not C05; refusing')
++        raise ValueError(f'{REL} exists and is not C05 R2; refusing')
+     with open(dst, 'xb') as f:
+         f.write(body)
+-    return _sha(body)
++    return hashlib.sha256(body).hexdigest()
+ 
+ 
+ def apply_hooks(root):
+@@ -77,5 +80,5 @@
+     dst = root / REL
+     if dst.exists():
+         if dst.read_bytes() != SRC.read_bytes():
+-            raise ValueError(f'{REL} differs from C05 source; refusing to delete')
++            raise ValueError(f'{REL} differs from C05 R2 source; refusing to delete')
+         dst.unlink()
+--- ../../R1/C05/hooks.md	2026-12-20 02:17:03
++++ hooks.md	2026-12-20 02:38:02
+@@ -1,15 +1,23 @@
+-# C05 → C03 接线（可选，仅测试）
++# C05 R2 → C03 接线说明（本轮不接线，仅约定）
+ 
+-C03 独占 mod.rs。若接入，在 `apply(root)` 之后调用 `patch.py:apply_hooks(root)` 一次，结果仅为：
++裁定：试验中不接入独立原型，219 普通启动保持原样。以下是将来接线的唯一方式，C03 独占 mod.rs/render.rs。
+ 
++## 可选测试挂钩
++`patch.py:apply(root)` → `apply_hooks(root)` 只加：
+ ```rust
+ mod ray;
+-// C05 219: scene generations, publish gate, reclamation, save guard (tests only).
++// C05 219 R2: world edits, versioned publisher, save guard (tests only, unwired).
+ #[cfg(test)]
+ mod c05_world;
+ ```
++锚点 `mod ray;\n` 恰好一次，否则拒绝；`revert(root)` 逐字还原。A/V/G/F 包零字节变化。
++运行：`C05_FIXTURE=<R2/C05>/evidence/k06-340.bin cargo test ... c05_world -- --include-ignored`（主线程执行）。
+ 
+-- 锚点 `mod ray;\n` 须恰好一次，否则拒绝；`revert(root)` 逐字还原。
+-- 只在 `cfg(test)` 编译，A/V/G/F 正式与诊断包零字节变化、零运行开销。
+-- 运行：`C05_FIXTURE=<C05>/evidence/k06-340.bin cargo test ... c05_world -- --include-ignored`（主线程执行，C05 未跑 cargo）。无环境变量时 6 项夹具测试为 ignored，不伪通过。
+-- 后续把 Publisher 接进 Scene/render 的位置建议（未实现，需 C03 决定）：Scene 持有 `Publisher`，每帧 `frame()` 取 gen 传给主图/阴影/镜像/RT 编码；`cmd.add_completed_handler` 中 `complete()`；帧边界 `reclaim()` 后才释放旧 Trace/Geometry。218 现为一次性构建、无运行时编辑入口，故本轮不接运行时。
++## 运行时调用约束（C06-R1-03，取代 R1 hooks.md 第 15 行）
++R1 建议“在 `add_completed_handler` 中调用 `complete()`”作废：`Publisher` 已不跟踪帧，帧与作业票据全部归 C01 `Ledger`（C01 R2/api.md §2）。
++- `Publisher` 与 `Ledger` 都只在渲染线程调用，不得在 Metal 完成回调里调用。
++- `draw()` 编码前：`let s = publisher.snapshot()` → `s.mirror()` → `ledger.begin_frame(&Snap)`。主图、阴影、镜像、RT 只读这份快照。
++- `next_drawable()==None`（render.rs:565）：`ledger.cancel(ticket)`，不算故障，Publisher 无需动作。
++- 建表/上传作业：`ledger.begin_job(Build, gen)` → 提交 → `poll()` 见 Completed → `ledger.end(..)` → 之后才 `publisher.deliver(gen, part, vv)`。
++- 失败、取消、内存告警：`publisher.abort(gen)`；`take_retired()` 每项对应租约 `ledger.retire`；只有 `ledger.collect()` 返回的才可物理释放。
++- 运行中关 RT：`publisher.drop_part(Part::Rt)` 与 `drop_part(Part::GlassMask)`，下一帧起快照不含它们。

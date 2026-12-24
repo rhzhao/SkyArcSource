@@ -1,0 +1,84 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -107,27 +107,34 @@
+     return function, common
+ 
+ 
+-def _project(common):
+-    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
+-    start = "    if (s_22.part == 7.0) {\n"
+-    end = "    if (landing_1) {\n        float "
+-    left, rest = _cut(common, start)
+-    dispatch, right = _cut(rest, end)
+-    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
+-    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
+-                         "== 86.0", "== 85.0", "== 3.5"], "part path")
+-    invoke = _arm(dispatch)
+-    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
+-           "forward dispatch")
+-    # Drop only the five declarations used exclusively by eliminated arms.
+-    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
+-        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
+-        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
+-    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
++def _contact(src, fs, common):
++    t = _function(src, "metal::float3 street_contact")
++    t = _once(t, " street_contact(", " f1_street_contact_vis(")
++    _check(fs.count("_e2549") == 2 and " * _e2549.x;" in fs, "x-only contact consumer")
++    t = _once(t, "    float paved = 0.0;\n    float planted = 0.0;\n", "")
++    left, rest = _cut(t, "            float edge_3 =")
++    reach = "            float reach_8 ="
++    _, right = _cut(rest, reach)
++    t = left + "            if (weight == 0.0) { continue; }\n" + reach + right
++    t = _once(t, "    float _e186 = paved;\n    float _e187 = planted;\n", "")
++    t = _once(t, "_e185, _e186, _e187", "_e185, 0.0, 0.0")
++    # Retain the rounded length and saturate. Comparing squared gaps can
++    # change the result by one ULP at the support boundary.
++    screen = """            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++"""
++    t = _once(t, screen, "")
++    start = "            float _e177 = sq("
++    t = _once(t, start, "            if (_e174 == 1.0) { continue; }\n" + screen + start)
++    # Original loop increments j at its top, also on both continue paths.
++    _check(t.count("continue;") == 3 and t.count("LOOP_IS_BOUNDED") == 1, "contact progress")
++    return t, _once(fs, "= street_contact(", "= f1_street_contact_vis("), common
+ 
+ 
+ def _literal(src: str, mode="on") -> str:
+-    """Preserve FS bytes or project its only reachable geometry arm."""
++    """Preserve FS bytes or apply the isolated contact edit."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,9 +142,11 @@
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
++    helper = ""
+     if mode == "on":
+-        common = _project(common)
+-    functions = _RESULT + forward
++        helper, forward, common = _contact(src, forward, common)
++        helper += "\n\n"
++    functions = _RESULT + helper + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+     out = _once(src, original, functions + "\n" + common + "\n\n" + original)
+@@ -147,7 +156,7 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 contact " if mode == "on" else "") + mode + "\n")
+ 
+ 
+ # The original night library alone takes no Globals argument. Use the

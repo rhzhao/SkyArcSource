@@ -1,0 +1,28 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R4/M3/selftest.py	2026-12-20 07:36:22
++++ selftest.py	2026-12-20 09:21:39
+@@ -1,4 +1,4 @@
+-"""02/M3 R4 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R5 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -622,10 +622,18 @@
+     ok &= not errs or print("FAIL explicit level rejected", errs)
+     print("msl rules:", "PASS" if ok else "FAIL")
+     return bool(ok)
++
++
++def j02_r4_01_tests():
++    """J02-R4-01 offline derivation only (no MSL, frozen query order untouched)."""
++    import j02_r4_01 as J
++    ok = J.main() == 0
++    print("j02-r4-01:", "PASS" if ok else "FAIL")
++    return ok
+ 
+ 
+ if __name__ == "__main__":
+     r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests(),
+-         r4_checker_tests(), j02_r3_03_eval()]
++         r4_checker_tests(), j02_r3_03_eval(), j02_r4_01_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

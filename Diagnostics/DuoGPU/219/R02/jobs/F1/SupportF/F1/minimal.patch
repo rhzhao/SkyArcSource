@@ -1,0 +1,104 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R2 in-place correction. One frozen 218 A1 source in, one MSL source out.
++"""SupportF / F1. Offline single-factor controls for the next batch. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -95,7 +95,7 @@
+ 
+ 
+ 
+-def _schedule(fs):
++def _schedule(fs, key):
+     """Only group existing mutually exclusive tests. Never duplicate a leaf.
+ 
+     All four literal exits (51, 52, 47/53 and 49) need raw in [47,53].
+@@ -116,34 +116,69 @@
+     _check(literals.count("return F1Surface") == 4, "literal exits")
+     literal_guard = "    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {\n"
+     material_guard = "    if (material_1 >= 32.0) {\n"
+-    # Metal first, then wall. No new illumination, fog or texture call.
+-    ordered = "".join(arms[i] for i in (3, 2, 0, 1))
+-    result = (before + literal_guard + textwrap.indent(literals, "    ") + "    }\n" +
+-              number + material_guard + textwrap.indent(ordered, "    ") + "    }\n" + end + after)
++    if key in ("OR", "F"):
++        materials = "".join(arms[i] for i in (3, 2, 0, 1))
++    if key in ("GR", "GB", "F"):
++        literals = literal_guard + textwrap.indent(literals, "    ") + "    }\n"
++    if key in ("GM", "GB", "F"):
++        materials = material_guard + textwrap.indent(materials, "    ") + "    }\n"
++    result = before + literals + number + materials + end + after
+     _check(result.count("return F1Surface") == 10 and
+            result.count("fog(") == result.count("tonemap(") == 9, "identical exits")
+     return result
+ 
+ 
+-def transform(src: str, mode="on") -> str:
+-    """Build R1 FS exactly or reschedule its branch tests in place."""
+-    if mode == "off":
++KEYS = ("A", "UC", "CO", "CL", "UF", "FS", "GR", "GM", "GB", "OR", "F")
++PAIR = ("FS", "CL")
++
++
++def _clone(original, local_finish):
++    clone = _once(original, "metal::float4 landscape(\n", "inline metal::float4 f1_landscape(\n")
++    if local_finish:
++        decl = "    metal::float3 finish = {};\n"
++        clone = _once(clone, decl, "")
++        clone = _once(clone, _START, _START + " " * 32 + decl)
++    return clone
++
++
++def select(src: str, key="A") -> str:
++    """Pure source selection. Never infer a key from the library or time of day."""
++    _check(key in KEYS, "unknown key")
++    if key == "A":
+         return src
+-    _check(mode in ("split", "on"), "unknown mode")
+-    _check("f1_forward(" not in src and "// duo219 " not in src, "already patched")
++    _check("// duo219 " not in src and "f1_landscape(" not in src, "already patched")
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+-    forward, common = _split(original)
+-    if mode == "on":
+-        forward = _schedule(forward)
+-    functions = _RESULT + forward
++    functions = ""
++    if key in ("UC", "CO", "CL", "UF"):
++        common = _clone(original, key in ("CL", "UF"))
++        # UF declares the exact FS helper but still executes CL inline.
++        if key == "UF":
++            functions = _RESULT + _split(original)[0] + "\n"
++    else:
++        forward, common = _split(original)
++        if key != "FS":
++            forward = _schedule(forward, key)
++        functions = _RESULT + forward + "\n"
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+-    out = _once(src, original, functions + "\n" + common + "\n\n" + original)
++    out = _once(src, original, functions + common + "\n\n" + original)
+     entry = _function(out, "fragment facade_fsOutput facade_fs")
+     _check(entry.count("f_2.part = 3.5;") == 1, "packed facade tag")
+-    out = _once(out, entry, _once(entry, "= landscape(", "= f1_landscape("))
+-    _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
++    # UC leaves every stage and call site at A. Compare UC to CO to
++    # isolate redirection with the same clone present in both sources.
++    routed = int(key != "UC")
++    if routed:
++        out = _once(out, entry, _once(entry, "= landscape(", "= f1_landscape("))
++    _check(out.count("= landscape(") == 5 - routed and out.count("= f1_landscape(") == routed,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + mode + "\n")
++    marker = {"FS": "split", "F": "on"}.get(key, "SupportF-" + key)
++    return _once(out, lang, lang + "// duo219 F1 " + marker + "\n")
++
++
++def transform(src: str, mode="on") -> str:
++    """CONTRACT builder only. Runtime default remains A outside this file."""
++    _check(mode in ("off", "split", "on"), "unknown mode")
++    return select(src, {"off": "A", "split": PAIR[0], "on": PAIR[1]}[mode])
++

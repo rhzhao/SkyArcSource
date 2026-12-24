@@ -1,0 +1,704 @@
+--- a/check.py
++++ b/check.py
+@@ -19,11 +19,13 @@
+     return src[start:src.index("\n}\n", start) + 3]
+ 
+ 
+-def trace(body, decisions):
++def trace(body, decisions, late_rgb: bool = False):
+     """Expand local names in exactly the one-statement-per-line 218/F3 subset.
+     Compare expression trees, preserving argument order and all parenthesization
+     that affects operations. Calls are opaque. Branch outcomes are forced.
+     """
++    if late_rgb and re.search(r"\bhit_2\s*\.\s*color\s*\.\s*xyz\b", body):
++        raise ValueError("late RGB placeholder")
+     scopes = [{}]
+     types = {
+         "bool": "_e16",
+@@ -40,7 +42,7 @@
+         def visit_Name(self, node):
+             for scope in reversed(scopes):
+                 if node.id in scope:
+-                    return scope[node.id]
++                    return scope[node.id][0]
+             if node.id in declared:
+                 raise ValueError("out-of-scope " + node.id)
+             return node
+@@ -90,11 +92,13 @@
+             if len(tokens) == 1:
+                 if owner is None or lhs != name:
+                     raise ValueError("assignment without declaration " + lhs)
+-                owner[name] = expr
++                if owner[name][1]:
++                    raise ValueError("assignment to const " + name)
++                owner[name] = (expr, False)
+             else:
+                 if len(tokens) != 2 or declared.get(name) != tokens[0] or owner is not None:
+                     raise ValueError("type mismatch or shadowing " + lhs)
+-                scopes[-1][name] = expr
++                scopes[-1][name] = (expr, lhs.startswith("const "))
+     raise ValueError("no return")
+ 
+ 
+@@ -126,7 +130,7 @@
+                     self.assertEqual(function(out, "building_light"), orig)
+                     helper = function(out, "f3_building_light")
+                     self.assertEqual(helper.count("sky_from("), 1)
+-                    if mode == "split":
++                    if mode in ("split", "simd_coalesce"):
+                         self.assertEqual(helper.replace("f3_building_light", "building_light"), orig)
+                     else:
+                         self.assertEqual("climate = 0.0f;" in helper, name == "clear_dusk")
+@@ -136,31 +140,48 @@
+                     self.assertEqual(patch.block(out, "Bounce scene_ray("), scene)
+                     self.assertIn("const bool water_1 = false;", private)
+                     self.assertNotIn("water_1 ?", out)
+-                    if mode in ("split", "on"):
+-                        restored = private.replace("f3_", "").replace("    const bool water_1 = false;\n", "")
+-                        self.assertEqual(restored.replace("    float dist_3,\n", "    float dist_3,\n    bool water_1,\n"), scene)
+-                    else:
+-                        ordered = ["flying(", "float reach_5 =", "metal::min(reach_5, _e41)",
+-                                   "reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene)",
+-                                   "cityID = static_cast<uint>(rawCity.y)", "surfaceColors[cityID]",
+-                                   "!(cityTint.w < 0.5) && (rawCity.x < limit_6)",
+-                                   "surface_hit(rawCity.x, r_3, cityTint)", "hit_3.d = _e43.d;",
+-                                   "cityWins = true", "_e65 > 6.0", "reliefHit(", "hit_3 = _e89;",
+-                                   "cityWins = false;", "if (cityWins)", "f3_building_light(", "extinction_1"]
+-                        pos = 0
+-                        for anchor in ordered:
+-                            pos = private.index(anchor, pos) + len(anchor)
+-                        self.assertEqual(private.count("cityID ="), 2)
+-                        self.assertEqual(private.count("surface_hit("), 1)
+-                        if mode == "late_rgb":
+-                            self.assertEqual(private.count("surfaceColors[cityID]"), 1)
+-                            self.assertIn("surfaceColors[cityID].w", private)
+-                            self.assertEqual(helper.count("surfaceColors[cityID].xyz"), 3)
+-                            side = helper.split("if (metal::abs", 1)[1]
+-                            self.assertLess(side.index("sky_from("), side.index("surfaceColors[cityID]"))
++                    self.assertNotIn("cityWins", private)
++                    self.assertLess(private.index("f3_building_light("), private.index("reliefHit("))
++                    restored = private.replace("    const bool water_1 = false;\n", "")
++                    if mode in ("late_control", "late_rgb", "simd_coalesce"):
++                        query = patch.block(out, "CityHit f3_city_query(")
++                        # Only the table access and thread index output may change.
++                        begin = query.index("    cityID = static_cast<uint>(_e39.y);")
++                        end = query.index("    if (_e44.w < 0.5)", begin)
++                        self.assertEqual((query[:begin] +
++                                          "    metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);\n"
++                                          + query[end:]).replace("f3_city_query", "city_query")
++                                         .replace("    thread uint& cityID,\n", ""),
++                                         patch.block(src, "CityHit city_query("))
++                        restored = patch.one(restored, "        uint cityID = 0u;\n", "")
++                        restored = patch.one(restored, "f3_city_query(cityID, p_20, r_3, limit_6, false,",
++                                             "city_ray(p_20, r_3, limit_6,")
++                        if mode == "simd_coalesce":
++                            self.assertIn("metal::simd_all(cityID == firstID)", query)
++                            self.assertIn("if (uniformID && cityID == firstID)", query)
++                            self.assertIn("if (metal::simd_is_first())", query)
++                            self.assertIn("leader = surfaceColors[firstID];", query)
++                            self.assertIn("_e44 = metal::simd_broadcast_first(leader);", query)
++                            self.assertIn("_e44 = surfaceColors[cityID];", query)
++                            self.assertEqual(query.count("surface_hit("), 1)
+                         else:
+-                            self.assertIn("cityTint = surfaceColors[cityID];", private)
+-                            self.assertEqual(helper.count("hit_2.color.xyz"), 3)
++                            restored = patch.one(restored, ", surfaceColors, cityID);", ");")
++                            if mode == "late_rgb":
++                                self.assertEqual(query.count("surfaceColors[cityID]"), 1)
++                                self.assertIn("surfaceColors[cityID].w", query)
++                                self.assertEqual(helper.count("surfaceColors[cityID].xyz"), 3)
++                                side = helper.split("if (metal::abs", 1)[1]
++                                self.assertLess(side.index("sky_from("), side.index("surfaceColors[cityID]"))
++                            else:
++                                self.assertIn("_e44 = surfaceColors[cityID];", query)
++                                self.assertEqual(helper.count("hit_2.color.xyz"), 3)
++                    elif mode == "outline_bl":
++                        self.assertIn("__attribute__((noinline))\nmetal::float3 f3_building_light(", out)
++                        self.assertNotIn("CityHit", helper)
++                        restored = patch.one(restored, "_e43.d, _e43.face, _e43.color,", "_e43,")
++                    restored = restored.replace("f3_", "").replace("    float dist_3,\n",
++                                                                   "    float dist_3,\n    bool water_1,\n")
++                    self.assertEqual(restored, scene)
+                     # Remove only private functions and restore one glass call.
+                     start = out.index(scene) + len(scene)
+                     stop = out.index(private) + len(private)
+@@ -175,10 +196,23 @@
+                                    ("intersection_query<triangle_data>", 1),
+                                    ("accept_any_intersection(true)", 2), ("commit_triangle_intersection(", 0)):
+                         self.assertEqual(out.count(key), n)
++                    if mode == "outline_bl":
++                        helper = patch.one(helper, "    float hit_d,\n    metal::float3 hit_face,\n    metal::float4 hit_color,",
++                                           "    CityHit hit_2,")
++                        for member in ("d", "face", "color"):
++                            helper = helper.replace("hit_" + member, "hit_2." + member)
++                        self.assertEqual(helper, function(patch.transform(src), "f3_building_light"))
++                    if mode == "far_fp":
++                        if name in ("daylight", "clear_dusk"):
++                            self.assertIn("(1.0f - windowBlend) == 0.0f", helper)
++                            self.assertIn("as_type<uint>(originalCoverage) == as_type<uint>(0.35f)", helper)
++                            self.assertIn("? 0.35f : originalCoverage;", helper)
++                            helper = patch.one(helper, patch._FAR, patch._COVERAGE)
++                        self.assertEqual(helper, function(patch.transform(src), "f3_building_light"))
+                     for decisions in ((True,), (False, False), (False, True, False), (False, True, True)):
+                         expected = trace(orig, decisions)
+                         # JF3-02 schedules sky before the finish-only conditional.
+-                        actual = trace(helper, decisions)
++                        actual = trace(helper, decisions, late_rgb=mode == 'late_rgb')
+                         self.assertEqual(sorted(actual, key=lambda e:e[0]), sorted(expected, key=lambda e:e[0]))
+                         self.assertEqual(sum(k == "sky" for k, _ in expected), int(len(decisions) == 3))
+                     print(name, mode, hashlib.sha256(out.encode()).hexdigest())
+@@ -204,6 +238,58 @@
+                                   ("radiance, glass, weight", "coating, glass, weight")):
+                 self.assertIn(before, helper)
+                 self.assertRaises(ValueError, trace, helper.replace(before, after), (False, True, True))
++
++    def test_placeholder_const_and_far_rounding(self):
++        src = (A1 / "daylight.metal").read_text()
++        late = function(patch.transform(src, "late_rgb"), "f3_building_light")
++        for path in ((True,), (False, False), (False, True, False), (False, True, True)):
++            with self.assertRaisesRegex(ValueError, "placeholder"):
++                trace(late.replace("surfaceColors[cityID].xyz", "hit_2.color.xyz"), path, late_rgb=True)
++        body = function(patch.transform(src), "f3_building_light")
++        with self.assertRaisesRegex(ValueError, "assignment to const"):
++            trace(body.replace("metal::float3 radiance =", "const metal::float3 radiance ="), (False, False))
++        from hit_guard import f32
++        from test_hits import bits
++        target = f32(.35)
++        rounded = f32(1. + f32(target - 1.))
++        self.assertNotEqual(bits(rounded), bits(target))
++        print("mix(1,.35,1) alternate FP32 lowering", hex(bits(rounded)), "vs", hex(bits(target)))
++        for blend, value, group_ok in ((1., rounded, True), (1., target, True),
++                                       (.99999994, rounded, True), (1., rounded, False)):
++            use = group_ok and f32(1.-blend) == 0 and bits(value) == bits(target)
++            self.assertEqual(bits(target if use else value), bits(value))
++
++    def test_simd_same_id_only(self):
++        # CPU model checks the eligibility rule, not hardware subgroup formation.
++        from test_hits import PACKED, RGB, bits, decoded_face
++        same_color = RGB + (bits(PACKED),)
++        table = {0: same_color, 37: same_color, 63: same_color, 0xffffff: same_color}
++        for active, allowed in (((0,), True), ((37,)*32, True), ((0xffffff,)*7, True),
++                                ((37,63), False), ((37,37,0,63), False)):
++            share = all(index == active[0] for index in active)
++            self.assertEqual(share, allowed)
++            indices = (active[0],)*len(active) if share else active
++            self.assertEqual(indices, active)
++            if not share:
++                self.assertEqual(len({table[i] for i in active}), 1)
++                self.assertNotEqual((active[0],)*len(active), active)
++        self.assertNotEqual(decoded_face(PACKED, (1.,0.,0.)), decoded_face(PACKED, (-1.,0.,0.)))
++
++    def test_assembly(self):
++        expected = patch.assemble()
++        self.assertEqual(set(expected), set(patch.MODES[1:]))
++        clone = patch._BASE / "work/app"
++        original = Path.read_bytes
++        def read_frozen(p):
++            if clone in p.parents:
++                return original(A1.parent / "src218" / p.relative_to(clone))
++            return original(p)
++        with mock.object(Path, "read_bytes", read_frozen):
++            self.assertEqual(patch.apply(clone), expected)
++        for mode, libs in expected.items():
++            self.assertEqual(set(libs), {k + ".metal" for k in RT})
++            for name, result in libs.items():
++                self.assertEqual(result, patch.transform((A1/name).read_text(), mode))
+ 
+     def test_gate_and_specialization(self):
+         for mode in patch.MODES:
+--- a/hit_guard.py
++++ b/hit_guard.py
+@@ -106,7 +106,10 @@
+     # CPU consistency check only. Cross-arm comparisons below require exact words.
+     face = vector(c.face_bits)
+     ref = decoded_face(int(w), ray)
+-    require(max(abs(a-b) for a, b in zip(face, ref)) <= 2e-6, "face disagrees with material/ray")
++    grazing = abs(sum(a*b for a, b in zip(ref, ray))) <= 1e-5
++    signs = (1, -1) if grazing else (1,)
++    require(any(max(abs(a-sign*b) for a, b in zip(face, ref)) <= 2e-6 for sign in signs),
++            "face disagrees with material/ray")
+ 
+ 
+ def validate(key, generation, s):
+@@ -151,6 +154,7 @@
+         require(not night and ray[1] <= f32(.78) and bound > 6, "ineligible terrain")
+         # The hardware minimum interval can extend to 6.001. Fail closed on
+         # overshoot: it needs explicit review, never change the shader's bound.
++        require(not (6 < bound < d <= f32(6.001)), "hardware 6.001 overshoot requires review")
+         require(6 <= d <= bound, "terrain outside winner bound")
+         if water:
+             require(ray[1] > 0, "downward water terrain")
+--- a/patch.py
++++ b/patch.py
+@@ -14,7 +14,8 @@
+     "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
+     "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+ }
+-MODES = ("off", "split", "on", "late_control", "late_rgb")
++MODES = ("off", "split", "on", "late_control", "late_rgb",
++         "simd_coalesce", "outline_bl", "far_fp")
+ _HELPERS = {
+     "building_light.metal": "443764260b109b1b03225921c64800cb7e0aa7334f9d8040587bfd167a2acea0",
+     "late_rgb.metal": "aa55884f28e4e449c8b1827474cf18c009f1338f67014a4f109872543656c934",
+@@ -50,40 +51,112 @@
+     return src[i:src.index("\n}\n", i)+3]
+ 
+ 
+-def _late(scene, control, probe):
+-    # Keep the original hardware query, distance limits, and face decode.
+-    # Only the private glass clone is specialized. Never use a packed ID.
+-    start = scene.index("        CityHit _e43 = city_ray(")
+-    end = scene.index("\n    }\n    float _e65", start)
+-    gp = "gp, " if probe else ""
+-    record = "                m5_keep(gp, 5u, _e43.d);\n" if probe else ""
+-    tint = ("surfaceColors[cityID]" if control else
+-            "metal::float4(0.0, 0.0, 0.0, surfaceColors[cityID].w)")
+-    # _e14 checked optics on entry. surface_hit uses only .w for face/tag.
+-    body = f"""        const metal::float2 rawCity = reflectedHit({gp}p_20, r_3, limit_6, 0.11, nativeScene);
+-        if (rawCity.y >= 0.0) {{
+-            cityID = static_cast<uint>(rawCity.y);
+-            const metal::float4 cityTint = {tint};
+-            if (!(cityTint.w < 0.5) && (rawCity.x < limit_6)) {{
+-                _e43 = surface_hit(rawCity.x, r_3, cityTint);
+-{record}                hit_3.d = _e43.d;
+-                cityWins = true;
+-            }}
+-        }}"""
+-    scene = scene[:start] + body + scene[end:]
+-    scene = one(scene, "    float reach_5 =", """    CityHit _e43 = {};
+-    uint cityID = 0u;
+-    bool cityWins = false;
+-    float reach_5 =""")
+-    scene = one(scene, "            hit_3 = _e89;", "            hit_3 = _e89;\n            cityWins = false;")
+-    return one(scene, "    float _e95 =", """    if (cityWins) {
+-        metal::float3 _e47 = f3_building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map, surfaceColors, cityID);
+-        hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++def _city_source(src, scene, mode, probe):
++    """Specialize just the material load in the original glass query.
++    Keep both branches, including the unused shadow path and exact bounds.
++    """
++    query = block(src, "CityHit city_query(\n")
++    query = one(query, "CityHit city_query(\n", "CityHit f3_city_query(\n    thread uint& cityID,\n")
++    args = "gp, " if probe else ""
++    scene = one(scene, f"        CityHit _e43 = city_ray({args}p_20, r_3, limit_6, g,",
++                f"        uint cityID = 0u;\n        CityHit _e43 = f3_city_query(cityID, {args}p_20, r_3, limit_6, false, g,")
++    lookup = "    cityID = static_cast<uint>(_e39.y);\n"
++    if probe:
++        lookup += """    if (gp.candidate > 0x00ffffffu || cityID != gp.candidate) {
++        gp.code = 0x07000000u;
++        return miss;
++    }
++"""
++    if mode == "simd_coalesce":
++        # No lane shares geometry, decoded face, tint from another ID, or lighting.
++        lookup += """    const uint firstID = metal::simd_broadcast_first(cityID);
++    const bool uniformID = metal::simd_all(cityID == firstID);
++    metal::float4 _e44 = {};
++    if (uniformID && cityID == firstID) {
++        metal::float4 leader = {};
++        if (metal::simd_is_first()) {
++            leader = surfaceColors[firstID];
++        }
++        _e44 = metal::simd_broadcast_first(leader);
++    } else {
++        _e44 = surfaceColors[cityID];
++    }"""
++        if probe:
++            lookup += """
++    if ((uniformID && firstID != gp.candidate) ||
++        metal::any(as_type<metal::uint4>(_e44) != as_type<metal::uint4>(surfaceColors[cityID]))) {
++        gp.code = 0x07000000u;
++    }"""
++    elif mode == "late_rgb":
++        lookup += "    metal::float4 _e44 = metal::float4(0.0, 0.0, 0.0, surfaceColors[cityID].w);"
++    else:
++        lookup += "    metal::float4 _e44 = surfaceColors[cityID];"
++    query = one(query, "    metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);", lookup)
++    if probe:
++        keep = "            m5_keep(gp, 5u, _e43.d);"
++        scene = one(scene, keep, "            if (cityID != gp.candidate) { gp.code = 0x07000000u; }\n" + keep)
++    return query, scene
++
++
++def _late(helper, scene, control, probe):
++    # The city call and Bounce update stay before reliefHit, even if terrain wins.
++    end = "noise_tex, repeat_samp, twilight_map"
++    scene = one(scene, end + ");", end + ", surfaceColors, cityID" + (", gp" if probe else "") + ");")
++    if control:
++        helper = helper.replace("surfaceColors[cityID].xyz", "hit_2.color.xyz")
++    if probe:
++        # Sticky code 7 survives m5_keep(terrain). A skipped or repeated call,
++        # stale ID, stale distance or post-terrain call must invalidate the pixel.
++        helper = one(helper, "    uint cityID\n) {", """    uint cityID,
++    thread GP219& gp
++) {
++    if (((gp.code >> 24u) & 7u) != 5u || cityID != gp.city ||
++        as_type<uint>(hit_2.d) != as_type<uint>(gp.cityD) || gp.consumed != 0u) {
++        gp.code = 0x07000000u;
++    }
++    gp.consumed = 1u;""")
++        if not control:
++            helper = helper.replace("surfaceColors[cityID].xyz", "f3_read_rgb(gp, surfaceColors, cityID)")
++            helper = """metal::float3 f3_read_rgb(thread GP219& gp, device type_15 const& surfaceColors, uint index) {
++    if (index != gp.city || gp.consumed != 1u) {
++        gp.code = 0x07000000u;
++        return metal::float3(0.0);
++    }
++    gp.consumed = 2u;
++    return surfaceColors[index].xyz;
++}
++
++""" + helper
++        scene = one(scene, "            hit_3 = Bounce {_e43.d,",
++                    "            if (gp.consumed != " + ("1u" if control else "2u") +
++                    ") { gp.code = 0x07000000u; }\n            hit_3 = Bounce {_e43.d,")
++        scene = one(scene, "    float _e95 =", """    const uint finalKind = (gp.code >> 24u) & 7u;
++    if ((finalKind == 5u || finalKind == 6u) && as_type<uint>(hit_3.d) != as_type<uint>(gp.d)) {
++        gp.code = 0x07000000u;
+     }
+     float _e95 =""")
+-
+-
+-def _assemble(src, mode, *, probe=False):
++    return helper, scene
++
++
++def _outline(helper, scene):
++    helper = one(helper, "metal::float3 f3_building_light(",
++                 "__attribute__((noinline))\nmetal::float3 f3_building_light(")
++    helper = one(helper, "    CityHit hit_2,", "    float hit_d,\n    metal::float3 hit_face,\n    metal::float4 hit_color,")
++    for member in ("d", "face", "color"):
++        helper = helper.replace("hit_2." + member, "hit_" + member)
++    return helper, one(scene, "r_3, _e43, fp_1,", "r_3, _e43.d, _e43.face, _e43.color, fp_1,")
++
++
++_COVERAGE = "        const float coverage = metal::mix(band.x * band.y, 0.35, metal::smoothstep(0.48, 2.7, footprint));"
++_FAR = """        const float windowBlend = metal::smoothstep(0.48, 2.7, footprint);
++        const float originalCoverage = metal::mix(band.x * band.y, 0.35, windowBlend);
++        // A saturated blend alone does not prove bitwise equality under fast math.
++        const bool exactFar = footprint >= 2.7f && (1.0f - windowBlend) == 0.0f &&
++                              as_type<uint>(originalCoverage) == as_type<uint>(0.35f);
++        const float coverage = (metal::simd_all(exactFar) && exactFar) ? 0.35f : originalCoverage;"""
++
++
++def _assemble(src, mode, *, probe=False, day_probe=False):
+     """Private builder for a checked 218 source or independently checked M5-ID."""
+     if mode == "off":
+         return src
+@@ -93,7 +166,7 @@
+     scene = one(scene, "    bool water_1,\n", "")
+     scene = one(scene, "    Bounce hit_3 =", "    const bool water_1 = false;\n    Bounce hit_3 =")
+     late = mode in ("late_control", "late_rgb")
+-    if mode == "split":
++    if mode in ("split", "simd_coalesce"):
+         helper = one(original, "building_light(", "f3_building_light(")
+     else:
+         name = "late_rgb.metal" if late else "building_light.metal"
+@@ -102,12 +175,17 @@
+             helper = one(helper, "g.climate.x", "0.0f")
+         elif "float _e154 = g.climate.x;" not in original:
+             raise ValueError("F3: unknown climate specialization")
+-    if late:
+-        scene = _late(scene, mode == "late_control", probe)
+-        if mode == "late_control":
+-            helper = helper.replace("surfaceColors[cityID].xyz", "hit_2.color.xyz")
+-    else:
+-        scene = one(scene, " = building_light(", " = f3_building_light(")
++    scene = one(scene, " = building_light(", " = f3_building_light(")
++    if late or mode == "simd_coalesce":
++        query, scene = _city_source(src, scene, mode, probe)
++        if late:
++            helper, scene = _late(helper, scene, mode == "late_control", probe)
++        helper = query + "\n" + helper
++    elif mode == "outline_bl":
++        helper, scene = _outline(helper, scene)
++    elif mode == "far_fp" and (day_probe or sha256(src.encode()).hexdigest() in
++                               (_RT["daylight"], _RT["clear_dusk"])):
++        helper = one(helper, _COVERAGE, _FAR)
+     gp = "gp, " if probe else ""
+     old = f" = scene_ray({gp}o_3, ray_6, fp_2, dist_15, false, g,"
+     new = f" = f3_scene_ray({gp}o_3, ray_6, fp_2, dist_15, g,"
+@@ -145,6 +223,11 @@
+ def apply(root: Path):
+     """In-memory groups only. No product selection or host writes."""
+     check_clone(root)
++    return assemble()
++
++
++def assemble():
++    """Generate text from frozen A1 alone. No installation or clone access."""
+     result = {mode: {} for mode in MODES if mode != "off"}
+     for name, expected in _RT.items():
+         filename = name + ".metal"
+--- a/probe.py
++++ b/probe.py
+@@ -11,13 +11,13 @@
+ checked = _F["checked"]
+ M5 = D / "jobs/MSL/R1/M5"
+ G1 = D / "jobs/02/R1/G1"
+-_M5_IDS = {
++_M5_IDS = (
+     "1c5ff1b2f563312a25bc97234fb643e5bec75369a7cdcb35ad54a1f106cb48b8",
+     "d5490c6b39896550d0793a0a1e41c0ea8178281c3773ef5187d0118f4e7905ef",
+     "8c66e876db002d1bc43d336b64eb37e914e4832bf5108ee48525e57450cc5f2d",
+     "d7e332c3335ceabde318fe965416055e83f0cdd435278f8fda693888350accd4",
+     "0311970b6ca890699a85f718503a9254e8c9f884910fb3e1c991e42424f152c0",
+-}
++)
+ # Distinct emitting source sites. Night water is a direct city_ray with no
+ # scene_ray. Aircraft's private reflection & shadow queries have gpUnused.
+ _SITES = (
+@@ -50,9 +50,9 @@
+     """Pure adapter also usable with archived five M5-ID library strings."""
+     if arm not in _F["MODES"] or sha256(base.encode()).hexdigest() not in _M5_IDS:
+         raise ValueError("F3-ID: unexpected arm or M5-ID v1 library")
+-    s = _F["_assemble"](base, arm, probe=True)
++    s = _F["_assemble"](base, arm, probe=True, day_probe=sha256(base.encode()).hexdigest() in _M5_IDS[1:3])
+     s = one(s, "uint candidate; float d; };",
+-            "uint candidate; float d; uint pending; uint site; uint city; float cityD; };")
++            "uint candidate; float d; uint pending; uint site; uint city; float cityD; uint consumed; };")
+     s = one(s, "    gp.d = 0.0f;", "    gp.site = gp.pending;\n    gp.d = 0.0f;")
+     s = one(s, "    gp.d = d;", """    if (kind == 5u) {
+         gp.city = gp.candidate;
+--- a/read_id.py
++++ b/read_id.py
+@@ -55,8 +55,26 @@
+     guard((winner < 2) | (winner > 4) | (dist >= np.float32(.035)), "air distance")
+     guard((winner >= 5) | (d == 0), "city candidate lost")
+     guard((winner != 5) | ((candidate == primitive) & (city[..., 1] == gp[..., 1])), "city winner")
++    overshoot = ((winner == 6) & (d > 6) & (d < np.float32(6.001)) &
++                 (dist > d) & (dist <= np.float32(6.001)))
++    guard(~overshoot, "hardware 6.001 overshoot requires review")
+     guard((winner != 6) | ((dist >= 6) & ((d == 0) | ((d > 6) & (dist <= d)))), "terrain bound")
+     return np.bincount(winner.ravel(), minlength=7).tolist()
++
++
++def expected_lib(common):
++    """Registered full-flight survey/Nora routes only, not map or mixed PSOs."""
++    q, period, weather = (common[k] for k in ("quality", "period", "weather"))
++    require(type(q) is int and q in (1, 2) and type(period) is int and 0 <= period <= 3
++            and type(weather) is int and weather >= 0, "invalid quality/period/weather")
++    clear = weather == 0
++    if "climate" in common or "atmosphere" in common:
++        uniforms = (common.get("climate"), common.get("atmosphere"))
++        require(all(type(v) in (int, float) and np.isfinite(v) for v in uniforms),
++                "incomplete weather uniforms")
++        clear = uniforms == (0, 0)
++        require(period != 1 or clear == (weather == 0), "inconsistent dusk weather")
++    return 1 if q == 2 else (2, 3 if clear else 2, 1, 4)[period]
+ 
+ 
+ def load_pair(path, shot, record, arm, snapshot):
+@@ -73,8 +91,7 @@
+             and re.fullmatch("[A-Za-z0-9-]{1,48}", run) and re.fullmatch("[0-9a-f]{16}", res)
+             and np.isfinite(float(t)), "wrong capture header")
+     require(record["common"]["quality"] == SIZES.index((w,h)) + 1, "quality/size mismatch")
+-    if period < 2:
+-        require(lib == (1 if (w,h) == SIZES[1] else 2+period), "wrong library for quality")
++    require(lib == expected_lib(record["common"]), "wrong library for quality/period/weather")
+     if nora:
+         east = shot.startswith("GP-East/")
+         require(period < 2 and 1 <= sid <= 5, "bad Nora header")
+@@ -117,9 +134,13 @@
+     left, right = a[1], b[1]
+     require(left["run"] != right["run"], "repeated run")
+     for record in (left, right):
+-        require(re.fullmatch("[0-9a-f]{64}", record["common"]["package"])
+-                and record["common"]["build"], "missing diagnostic package identity")
+-    for k in ("device", "os", "quality", "scene", "weather", "rt", "fx", "aircraft", "replay",
++        common = record["common"]
++        require(type(common.get("package")) is str and re.fullmatch("[0-9a-f]{64}", common["package"])
++                and type(common.get("build")) is int and common["build"] > 0, "missing diagnostic package identity")
++    require(left["common"]["package"] != right["common"]["package"], "duplicate GP package")
++    for k in ("climate", "atmosphere"):
++        require(left["common"].get(k) == right["common"].get(k), "capture mismatch: " + k)
++    for k in ("build", "device", "os", "quality", "scene", "weather", "rt", "fx", "aircraft", "replay",
+               "resources", "input", "output", "period"):
+         require(left["common"][k] == right["common"][k], "capture mismatch: " + k)
+     for k in ("frame", "camera"):
+--- a/test_hits.py
++++ b/test_hits.py
+@@ -144,3 +144,26 @@
+             n = decoded_face(packed, (0, 0, 1))
+             self.assertLess(n[2], 0)
+             self.assertEqual(n, tuple(-x for x in decoded_face(packed, (0, 0, -1))))
++
++    def test_grazing_direction_and_overshoot(self):
++        s = sample()
++        n = decoded_face(PACKED, (0, 0, 0))
++        for epsilon in (1e-7, -1e-7, 2e-5, -2e-5):
++            ray = vec(-n[2]+epsilon*n[0], 0, n[0]+epsilon*n[2])
++            ref = decoded_face(PACKED, tuple(map(value, ray)))
++            a = replace(s, ray_bits=ray, city_hit=replace(s.city_hit, face_bits=vec(*ref)))
++            b = replace(a, city_hit=replace(a.city_hit, face_bits=vec(*(-x for x in ref))))
++            validate(a.key, 42, a)
++            if abs(epsilon) < 1e-5:
++                validate(b.key, 42, b)
++                with self.assertRaisesRegex(ValueError, "city_hit differs"):
++                    compare(a.key, 42, a, b)
++            else:
++                self.invalid(b)
++        t = sample("terrain")
++        for distance, reason in ((6.0008, "requires review"), (6.001, "requires review"),
++                                 (6.002, "outside winner bound")):
++            t = replace(t, city_hit=replace(t.city_hit, distance_bits=bits(6.0005)),
++                        winner=words("terrain", False, 3, distance))
++            with self.assertRaisesRegex(ValueError, reason):
++                compare(t.key, 42, t, t)
+--- a/test_probe.py
++++ b/test_probe.py
+@@ -27,23 +27,51 @@
+     return tuple(np.array(data, dtype="<u4")[None, :, :] for data in (gp, sites))
+ 
+ 
+-def capture(files, arm, gp, city, run):
+-    s = (probe.D/"baseline/A1/clear_dusk.metal").read_text()
++def assert_late(s, arm):
++    query = patch.block(s, "CityHit f3_city_query(")
++    if query.index("gp.candidate > 0x00ffffffu || cityID != gp.candidate") >= query.index("surfaceColors[cityID]"):
++        raise ValueError("read before ID guard")
++    scene = patch.block(s, "Bounce f3_scene_ray(")
++    helper = patch.block(s, "metal::float3 f3_building_light(")
++    pos = 0
++    for token in ("if (cityID != gp.candidate) { gp.code = 0x07000000u; }",
++                  "m5_keep(gp, 5u, _e43.d);", "f3_building_light(", "surfaceColors, cityID, gp);",
++                  "if (gp.consumed != " + ("1u" if arm == "late_control" else "2u") + ")",
++                  "hit_3 = Bounce {_e43.d,", "reliefHit(", "m5_keep(gp, 6u,",
++                  "hit_3 = _e89;", "as_type<uint>(hit_3.d) != as_type<uint>(gp.d)"):
++        pos = scene.index(token, pos) + len(token)
++    if "cityWins" in scene or scene.count("f3_building_light(") != 1:
++        raise ValueError("reordered late shading")
++    for token in ("((gp.code >> 24u) & 7u) != 5u || cityID != gp.city",
++                  "as_type<uint>(hit_2.d) != as_type<uint>(gp.cityD)", "gp.consumed != 0u"):
++        helper.index(token)
++    if arm == "late_rgb":
++        reader = patch.block(s, "metal::float3 f3_read_rgb(")
++        reader.index("if (index != gp.city || gp.consumed != 1u)")
++        reader.index("return surfaceColors[index].xyz;")
++        if helper.count("f3_read_rgb(gp, surfaceColors, cityID)") != 3:
++            raise ValueError("unobserved RGB load")
++
++
++def capture(files, arm, gp, city, run, *, q=1, period=1, shot="21", weather=0, lib=3):
++    s = (probe.D/"baseline/A1"/(read_id.LIBS[lib-1]+".metal")).read_text()
+     h = sha256(probe.diagnostic(s, arm).encode()).hexdigest()
+-    p = Path(run) / "21.gp219"
+-    rec = dict(run=run, arm="GP", requested="GP", target_arm=arm, payload="M5-ID", lib=3,
++    p = Path(run) / (shot+".gp219")
++    w = gp.shape[1] * q
++    rec = dict(run=run, arm="GP", requested="GP", target_arm=arm, payload="M5-ID", lib=lib,
+                library_sha256=h, files={},
+-               common=dict(build=219,package="a"*64,device="CPU",os="fixture",quality=1,scene="synthetic",weather=0,
++               common=dict(build=219,package=("a" if arm=="off" else "b")*64,device="CPU",os="fixture",
++                           quality=q,scene="synthetic",weather=weather,
+                            rt=1, fx=1, aircraft="Arc07", replay="test", resources="a"*16,
+-                           input=[11,1],output=[11,1],period=1),
+-               frames={"21":dict(frame=504, camera="fixed", snapshot="rev7",
++                           input=[w,1],output=[w,1],period=period),
++               frames={shot:dict(frame=504, camera="fixed", snapshot="rev7",
+                                  published={k:"rev7" for k in EFFECTS})})
+     for suffix, magic, plane in ((".gp219","GP219v1",gp), (".f3city","F3CITYv1",city)):
+-        header = f"{magic} 11 1 505 21 1 16.80000 3 {h} aaaaaaaaaaaaaaaa 0 0 {run}\n".encode()
+-        payload = plane.tobytes()
++        header = f"{magic} {w} 1 505 {int(shot)} {period} 16.80000 {lib} {h} aaaaaaaaaaaaaaaa 0 0 {run}\n".encode()
++        payload = np.tile(plane, (1,q,1)).tobytes()
+         data = header + payload + struct.pack("<I", zlib.crc32(payload))
+         files[p.with_suffix(suffix)] = data
+-        rec["files"]["21"+suffix] = sha256(data).hexdigest()
++        rec["files"][shot+suffix] = sha256(data).hexdigest()
+     return p, rec
+ 
+ 
+@@ -67,7 +95,92 @@
+                 if arm != "off":
+                     clone = patch.block(s, "Bounce f3_scene_ray(")
+                     self.assertLess(clone.index("m5_keep(gp, 5u,"), clone.index("m5_keep(gp, 6u,"))
++                if arm.startswith("late_"):
++                    assert_late(s, arm)
++                elif arm == "simd_coalesce":
++                    self.assertIn("firstID != gp.candidate", s)
++                    self.assertIn("as_type<metal::uint4>(surfaceColors[cityID])", s)
++                elif arm == "far_fp":
++                    self.assertEqual("const bool exactFar" in s, name in ("daylight", "clear_dusk"))
+                 print("GP", name, arm, sha256(s.encode()).hexdigest())
++
++    def test_period_quality_weather_and_package_controls(self):
++        gp, city = planes()
++        files = {}
++        original_open = Path.open
++        def opened(p, *args, **kwargs):
++            return io.BytesIO(files[p]) if p in files else original_open(p, *args, **kwargs)
++        with mock.object(read_id, "SIZES", ((11, 1), (22, 1))), mock.object(Path, "open", opened):
++            for q in (1, 2):
++                for period, shot, weather, q1_lib in ((0,"07",0,2), (1,"21",0,3), (1,"21",1,2),
++                                                     (2,"32",0,1), (2,"35",1,1),
++                                                     (3,"46",0,4), (3,"49",1,4)):
++                    expected = q1_lib if q == 1 else 1
++                    for lib in range(1,5):
++                        params = dict(q=q, period=period, shot=shot, weather=weather, lib=lib)
++                        a = capture(files, "off", gp, city, "A", **params)
++                        b = capture(files, "late_rgb", gp, city, "B", **params)
++                        args = (shot, "rev7", a, b, "late_rgb")
++                        if lib == expected:
++                            self.assertTrue(read_id.compare_pair(*args)["diagnostic_only"])
++                        else:
++                            with self.assertRaisesRegex(ValueError, "wrong library"):
++                                read_id.compare_pair(*args)
++            a = capture(files, "off", gp, city, "A")
++            b = capture(files, "late_rgb", gp, city, "B")
++            args = ("21", "rev7", a, b, "late_rgb")
++            for change in (dict(build=218), dict(build=True), dict(build=0), dict(build=-1),
++                           dict(build="219"), dict(package="a"*64), dict(package="A"*64),
++                           dict(build=218, package="a"*64), dict(package=None)):
++                with mock.dict(b[1]["common"], change):
++                    self.assertRaises(ValueError, read_id.compare_pair, *args)
++            for change in (dict(climate=1, atmosphere=0), dict(climate=0, atmosphere=1),
++                           dict(climate=0), dict(atmosphere=0), dict(climate=float("nan"), atmosphere=0)):
++                with mock.dict(a[1]["common"], change), mock.dict(b[1]["common"], change):
++                    self.assertRaises(ValueError, read_id.compare_pair, *args)
++            for x,y in ((1,0),(0,1)):
++                self.assertEqual(read_id.expected_lib(dict(quality=1,period=1,weather=1,
++                                                            climate=x,atmosphere=y)), 2)
++
++    def test_terrain_review_boundary(self):
++        gp, city = planes()
++        for d, terrain, reason in ((6.0005, 6.0008, "hardware 6.001 overshoot requires review"),
++                                   (6.0005, 6.001, "hardware 6.001 overshoot requires review"),
++                                   (6.0005, 6.002, "terrain bound"), (4, 16, "terrain bound"),
++                                   (6, 6.0005, "terrain bound")):
++            gp[0,6,1], city[0,6,1] = bits(terrain), bits(d)
++            with self.assertRaisesRegex(ValueError, reason):
++                read_id.validate_planes(gp, city)
++        gp[0,6,1], city[0,6,1] = bits(6.00025), bits(6.0005)
++        read_id.validate_planes(gp, city)
++
++    def test_late_consumer_guards(self):
++        # The validator is structural. It does not execute a shader or infer pixel equality.
++        src = (probe.D/"baseline/A1/hardware.metal").read_text()
++        for arm in ("late_control", "late_rgb"):
++            s = probe.diagnostic(src, arm)
++            assert_late(s, arm)
++            for old, new in (("gp.candidate > 0x00ffffffu || cityID != gp.candidate", "false"),
++                             ("if (cityID != gp.candidate)", "if (false)"),
++                             ("cityID != gp.city", "false"),
++                             ("surfaceColors, cityID, gp);", "surfaceColors, cityID ^ 1u, gp);"),
++                             ("if (gp.consumed !=", "if (0u !="),
++                             ("hit_3 = _e89;", "hit_3 = _e89;\n            cityWins = true;"),
++                             ("as_type<uint>(hit_3.d)", "as_type<uint>(gp.d)")):
++                self.assertIn(old, s)
++                self.assertRaises(ValueError, assert_late, s.replace(old, new), arm)
++            if arm == "late_rgb":
++                self.assertRaises(ValueError, assert_late, s.replace("surfaceColors[index].xyz",
++                                                                    "surfaceColors[index ^ 1u].xyz"), arm)
++                self.assertRaises(ValueError, assert_late, s.replace("f3_read_rgb(gp, surfaceColors, cityID)",
++                                                                    "hit_2.color.xyz"), arm)
++        # Invalid marker is sticky through terrain replacement and rejected on both arms.
++        gp, city = planes()
++        for i in (5,6):
++            bad = gp.copy()
++            bad[0,i,0] = 0xe7000000
++            with self.assertRaisesRegex(ValueError, "overflow or ambiguous"):
++                read_id.validate_planes(bad, city)
+ 
+     def test_plane_controls(self):
+         gp, city = planes()

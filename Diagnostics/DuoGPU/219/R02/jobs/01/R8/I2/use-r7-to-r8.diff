@@ -1,0 +1,117 @@
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -347,7 +347,7 @@
+                 objc::rc::autoreleasepool(|| {
+                     match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
+                         Ok(scene) => {
+-                            // I2 R7: get the generation on this build's worker, never on the receiver.
++                            // I2 R8: get the generation on this build's worker, never on the receiver.
+                             let build219 = super::lab218::build_gen();
+                             let _ = tx.send((scene, build219));
+                         }
+@@ -431,7 +431,7 @@
+                     #[cfg(target_os = "ios")]
+                     if let Some(scene) = &mut self.scene {
+                         scene.display_queue(&self.q);
+-                        super::lab218::installed(_build219);
++                        if use_ticket219::active() { super::lab218::installed(_build219); }
+                     }
+                     changed = true
+                 }
+@@ -567,7 +567,7 @@
+         let acquire = std::time::Instant::now();
+         let Some(drawable) = self.layer.next_drawable() else {
+             if let Some(scene) = &mut self.scene {
+-                super::lab218::use_dropped(&scene.experiment218);
++                if use_ticket219::active() { super::lab218::use_dropped(&scene.experiment218); }
+                 scene.cancel_uploads(cmd);
+                 scene.invalidate_shadows();
+             }
+@@ -602,6 +602,8 @@
+                 self.scene.as_ref().is_some_and(Scene::streaming),
+             );
+         }
++        let ticket219 = self.scene.as_ref().filter(|_| use_ticket219::active())
++            .map(|scene| use_ticket219::arm(cmd,drawable,scene.experiment218));
+         cmd.present_drawable(drawable);
+         // I2-219 submission
+         if let Some(t) = trial.as_mut() {
+@@ -612,9 +614,7 @@
+         if let Some(t) = trial.as_mut() {
+             t.committed219();
+         }
+-        if let Some(scene) = &self.scene {
+-            super::lab218::use_submitted(&scene.experiment218);
+-        }
++        if let Some(ticket) = ticket219 { ticket.submitted(); }
+         // Track only committed work; a frame dropped for lack of a drawable
+         // never reaches the GPU and must not pin the HUD texture.
+         self.ui.used_by(cmd);
+@@ -736,3 +736,67 @@
+         assert!(pool.0.is_empty());
+     });
+ }
++
++// I2 R8: this module exists only in the isolated use build.
++mod use_ticket219 {
++    use super::super::lab218::{self, Stats};
++    use super::{CommandBufferRef, MetalDrawableRef, Object};
++    use block2::RcBlock;
++    use objc::{msg_send, sel, sel_impl};
++    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
++
++    static ACTIVE: OnceLock<bool> = OnceLock::new();
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    pub(super) fn active() -> bool {
++        *ACTIVE.get_or_init(|| {
++            let args = std::env::args().collect::<Vec<_>>();
++            args.iter().filter(|s| *s == "--diag219").count() == 1
++                && args.windows(2).any(|w| w[0] == "--diag219" && w[1] == "use")
++                && args.iter().filter(|s| s.starts_with("--")).all(|s|
++                    matches!(s.as_str(), "--diag219"|"--run"|"--map"|"--fly"|"--period"|"--quality"))
++        })
++    }
++    #[derive(Clone, Copy)]
++    pub(super) struct Ticket { epoch: u64, drawable: u64, stats: Stats }
++    impl Ticket {
++        fn row(self, phase: &str, value: f64, observed: u64) {
++            let value = if value.is_finite() { value } else { -1. };
++            eprintln!(r#"Duo219 ticket {{"epoch":{},"drawable_id":{},"observed":{},"gen":{},"seq":{},"library":{},"phase":"{}","value":{}}}"#,
++                      self.epoch,self.drawable,observed,self.stats.gen,self.stats.seq,self.stats.library,phase,value);
++        }
++        pub(super) fn submitted(self) {
++            self.row("submitted",1.,self.drawable);
++            lab218::use_submitted(&self.stats);
++        }
++        fn complete(self, status: isize) {
++            self.row("completed",status as f64,self.drawable);
++            lab218::use_completed(&self.stats,status == 4);
++        }
++        fn presented(self, id: u64, t: f64) {
++            self.row("presented",t,id);
++            lab218::use_presented(&self.stats,if id == self.drawable && id != 0 { t } else { 0. });
++        }
++    }
++    pub(super) fn arm(cmd: &CommandBufferRef, drawable: &MetalDrawableRef, stats: Stats) -> Ticket {
++        let ticket = Ticket { epoch:NEXT.fetch_add(1,Ordering::Relaxed),
++            drawable:unsafe { msg_send![drawable,drawableID] }, stats };
++        let shown = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let t: f64 = unsafe { msg_send![obj,presentedTime] };
++            let id: u64 = unsafe { msg_send![obj,drawableID] };
++            ticket.presented(id,t);
++        });
++        let done = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let status: isize = unsafe { msg_send![obj,status] };
++            ticket.complete(status);
++        });
++        unsafe {
++            let p: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
++            let c: *mut Object = std::ptr::from_ref(&*done).cast_mut().cast();
++            let _: () = msg_send![drawable,addPresentedHandler:p];
++            let _: () = msg_send![cmd,addCompletedHandler:c];
++        }
++        ticket
++    }
++}

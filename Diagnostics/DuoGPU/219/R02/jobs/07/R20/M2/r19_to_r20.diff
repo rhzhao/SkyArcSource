@@ -1,0 +1,265 @@
+--- tmp/parent/patch.py	2026-12-20 07:46:34
++++ patch.py	2026-12-20 07:53:10
+@@ -1,4 +1,4 @@
+-"""07/M2 R19 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R20 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -597,7 +597,7 @@
+              '/// R7: the 07 libraries accept the MAGIC_ROWS control version (S4 row_mask);',
+              '/// without it the host never builds a COL_ROWS table (base ABI only).',
+              f'pub(crate) const S07_ROW_MASK: bool = {"true" if assembly >> ASSEMBLY_KEYS.index("s4_row_mask") & 1 else "false"};',
+-             '/// R19: S4 lean_page choice for the S6 key (Inputs.quality bits 16..23).',
++             '/// R20: S4 lean_page choice; selects the S6 recipe version (0x0710 + code).',
+              f'pub(crate) const S07_LEAN_PAGE: u8 = {0 if lean_page is None else (1 if lean_page else 2)};']
+     if (solar / 'light07.rs').is_file():
+         lines.append('pub(crate) mod light07;')
+@@ -858,7 +858,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R19',
++        'job': '07/M2 R20',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+@@ -1389,8 +1389,8 @@
+     problems += _conflicts(k)
+     # R18/R19: S4 lean_page is passed raw (None or a strict bool); True must
+     # match S4's own auto combination (validated by S4). The choice enters the
+-    # S6 key through solar219::S07_LEAN_PAGE (0 auto, 1 on, 2 off) in
+-    # Inputs.quality bits 16..23, not an assembly bit (the 24 are full).
++    # S6 key through solar219::S07_LEAN_PAGE (0 auto, 1 lean, 2 normal) as the
++    # recipe version 0x0710 + code (R20), not quality bits nor assembly bits.
+     if s4_lean_page is not None and type(s4_lean_page) is not bool:
+         problems.append('s4_lean_page must be None or a strict bool (S4 R18)')
+     r = Path(root)
+--- tmp/parent/m2.rs	2026-12-20 07:46:34
++++ m2.rs	2026-12-20 07:53:10
+@@ -73,7 +73,10 @@
+ /// top 16 bits). R8 (S6 PathChoice::algorithm): assembly options
+ /// `S07_ASSEMBLY` in bits 16..39, columns in 40..47, P2 selected path bits
+ /// (`Paths::bits`) in 0..15; changing any of them forces a full rebuild.
+-const ALGORITHM: u64 = 0x070A << 48; // R10: recipe 0x0A (S5 compact semantics, S4 period options); no reuse of R9 tables
++/// R20: explicit recipe version per S4 lean_page choice (S4 R20 / S6): 0x0710
++/// auto, 0x0711 lean, 0x0712 normal. None of them equals 0x0705 / 0x070A or any
++/// R18/R19 key (which used 0x070A plus quality bits), so old tables never match.
++const ALGORITHM: u64 = (0x0710 | super::S07_LEAN_PAGE as u64) << 48;
+ const _: () = assert!(
+     core::COL_NEAR == layout::COL_NEAR
+         && core::COL_AUX_EMPTY == layout::COL_AUX_EMPTY
+@@ -325,6 +328,8 @@
+     built_for: Option<admit07::SceneStamps07>,
+     /// R16: the canonical light this pair was admitted and issued for (C02).
+     canon: admit07::CanonLight07,
++    /// R20: a re-activation's publish_gate refusal, consumed by the next frame.
++    gate: Option<admit07::PublishGate07>,
+     /// R18: this pair's clone of the scene's SceneUse; LAST field, so it
+     /// drops after the Solar Arc and every other resource of the pair.
+     scene_use: Option<dirty::SceneUse>,
+@@ -712,66 +717,89 @@
+         for p in &mut s.pairs {
+             settle(p);
+         }
++        // R20 (C02 frame_state_world): the WORLD is judged on EVERY command
++        // buffer before any pair is chosen — also with no pair at all. World =
++        // the actual AS this Slot registered (one Scene::build: publisher,
++        // accel, blocks, lights); nothing registered ⇒ World07::Unknown (A only).
++        let world = match s.stamp.as_ref() {
++            Some(st) => admit07::World07::Known(admit07::SceneStamps07 {
++                publisher: st.snapshot,
++                accel: st.snapshot,
++                blocks: st.snapshot,
++                lights: st.snapshot,
++            }),
++            None => admit07::World07::Unknown,
++        };
++        s.serial += 1;
++        let serial = s.serial;
++        s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         if s.pairs.is_empty() {
++            // No table: original library (no 07 slots declared). A mixed world
++            // still must not be committed (R19 returned early without asking).
++            let state = admit07::frame_state_world(&admit07::FrameInput07 {
++                drawable: true,
++                world,
++                pair: None,
++                rebuild: admit07::Rebuild07::Idle,
++                revoked: false,
++                encoded: false,
++                table_live: false,
++                table_current: false,
++                dir_ok: false,
++            });
++            if let admit07::FrameState07::NoCommit(why) = state {
++                if let Some(e) = s.inflight.back_mut() {
++                    e.2 = true;
++                }
++                eprintln!("SkyArc 07 frame no-commit (previous frame kept), no table: {why:?}");
++            }
+             s.current = None;
+             return;
+         }
+-        s.serial += 1;
+-        let serial = s.serial;
+-        s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         let cfg = config();
+         // R13: a variant library is bound only while pairs exist (LoaderMask),
+         // so a frame must always bind REAL buffers: no match falls back to the
+         // first activated pair with flags 0, never to an empty binding.
+         let i = core::choose(s.pairs.iter().map(|p| p.sun), *sun).unwrap_or(0);
+         let p = &mut s.pairs[i];
+-        // R11 C02: whole-frame scene consistency on EVERY command buffer, before
+-        // any binding decision (also when no table would be bound). In 218 all
+-        // four stamps are the one Scene snapshot, so this is NoCommit only if a
+-        // future producer mixes generations; then the frame is isolated (never
+-        // "flags 0" over mixed data).
+-        //
+-        // R19 C02 frame_scene: the WORLD first, then the pair. `current` = the
+-        // actual AS this Slot registered (one Scene::build: publisher, accel,
+-        // blocks and lights share that snapshot); None when nothing registered.
+-        let current = s.stamp.as_ref().map(|st| admit07::SceneStamps07 {
+-            publisher: st.snapshot,
+-            accel: st.snapshot,
+-            blocks: st.snapshot,
+-            lights: st.snapshot,
+-        });
+         let pair_stamps = scene_stamps(&p.frame);
+-        let world = admit07::frame_scene(current.as_ref(), Some(&pair_stamps));
+-        if let admit07::FrameScene07::OriginalOnly(why) = world {
+-            // Committable A: the pair is not of the current world (or the world
+-            // is unknown with no table): flags 0 over REAL buffers, never a stale table.
+-            let frame = Frame07 {
+-                dir: p.dir.clone(),
+-                pool: p.pool.clone(),
+-                control: Control { version: core::ABI_BASE, ..Control::default() },
+-                reason: Reason::OtherWorld,
+-                stamp: [p.key.snapshot, p.key.epoch],
+-            };
+-            if s.last != Some((frame.reason, frame.stamp)) {
+-                eprintln!("SkyArc 07 frame flags 0: original query, pair not of the current world ({why:?})");
+-                s.last = Some((frame.reason, frame.stamp));
+-            }
+-            s.current = Some(frame);
+-            return;
+-        }
+-        if let admit07::FrameScene07::NoCommit(_) = world {
++        // A publish_gate refusal returned by a re-activation this frame (once).
++        let rebuild = p.gate.take().map_or(admit07::Rebuild07::Idle, admit07::Rebuild07::Returned);
++        // Pre-check with the table assumed usable: world / rebuild / revoke /
++        // foreign pair decide before acquire; the full facts are judged below.
++        let pre = admit07::frame_state_world(&admit07::FrameInput07 {
++            drawable: true,
++            world,
++            pair: Some(pair_stamps),
++            rebuild,
++            revoked: p.revoked,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        });
++        let early = match pre {
++            admit07::FrameState07::NoCommit(_) => Some(Reason::NoCommit),
++            admit07::FrameState07::Original(_) if p.revoked => Some(Reason::Revoked),
++            admit07::FrameState07::Original(_) => Some(Reason::OtherWorld),
++            _ => None,
++        };
++        if let Some(reason) = early {
++            // Real buffers always; flags 0. NoCommit: the whole buffer is dropped.
+             let frame = Frame07 {
+                 dir: p.dir.clone(),
+                 pool: p.pool.clone(),
+                 control: Control { version: core::ABI_BASE, ..Control::default() },
+-                reason: Reason::NoCommit,
++                reason,
+                 stamp: [p.key.snapshot, p.key.epoch],
+             };
+-            if let Some(e) = s.inflight.back_mut() {
+-                e.2 = true;
++            if reason == Reason::NoCommit {
++                if let Some(e) = s.inflight.back_mut() {
++                    e.2 = true;
++                }
+             }
+             if s.last != Some((frame.reason, frame.stamp)) {
+-                eprintln!("SkyArc 07 frame no-commit (previous frame kept) reason=scene snapshot={}", frame.stamp[0]);
++                eprintln!("SkyArc 07 frame early {reason:?} ({pre:?}) snapshot={}", frame.stamp[0]);
+                 s.last = Some((frame.reason, frame.stamp));
+             }
+             s.current = Some(frame);
+@@ -832,12 +860,28 @@
+                 // route_light. All three bind_rays of this command buffer bind
+                 // this one Frame07. Table ⇒ flags may be set; Original ⇒ flags 0
+                 // (A); NoCommit ⇒ the whole command buffer is not committed.
+-                let decision = if binding.is_some() {
+-                    admit_frame(p, b.ticket, sun, optics, period)
+-                } else {
+-                    admit07::Decision07::Original
++                // R20 (C02 frame_state_world, full order): world → rebuild
++                // NoCommit → revoke → no / foreign pair → table live & current →
++                // direction → selector. S6 HoldPreviousScene is a whole-frame
++                // NoCommit (never committed with flags 0).
++                let held_scene = route == Route::HoldPreviousScene;
++                let state = admit07::frame_state_world(&admit07::FrameInput07 {
++                    drawable: true, // drawable loss is the host's abandon path
++                    world,
++                    pair: Some(pair_stamps),
++                    rebuild,
++                    revoked: p.revoked,
++                    encoded: false,
++                    table_live: binding.is_some(),
++                    table_current: b.certified && b.key == p.key,
++                    dir_ok: admit07::bind_canon(&p.canon, admit07::UniformSun::from_uniform(*sun)),
++                });
++                let decision = match state {
++                    admit07::FrameState07::Consult => admit_frame(p, b.ticket, sun, optics, period),
++                    admit07::FrameState07::NoCommit(why) => admit07::Decision07::NoCommit(why),
++                    _ => admit07::Decision07::Original,
+                 };
+-                let no_commit = !decision.committable();
++                let no_commit = held_scene || !decision.committable();
+                 let admit = (binding.is_some() && !decision.flags_allowed()).then(|| decision.route());
+                 // R11: once any 07 variant failed to compile the original
+                 // library may be bound; never claim the table.
+@@ -1206,6 +1250,8 @@
+         Some(admit07::PublishGate07::Publish) => {}
+         gate => {
+             let _ = p.tracker.abort(plan.ticket());
++            // R20: hand the refusal to the next frame_state_world (Rebuild07).
++            p.gate = gate;
+             eprintln!("SkyArc 07 re-activation not published: {gate:?}");
+             return;
+         }
+@@ -1707,9 +1753,8 @@
+             projection: Projection::of(&view).map_err(|e| format!("projection {e:?}"))?,
+             resource: Resource { id: 0x07, version: 1 },
+             algorithm,
+-            // R19: S4 lean_page choice (0 auto, 1 on, 2 off) in bits 16..23; the
+-            // base quality is 1..3, so the three choices never share a key.
+-            quality: quality | u64::from(super::S07_LEAN_PAGE) << 16,
++            // R20: base quality only; the lean_page choice is in the recipe version.
++            quality,
+             selection: u64::from(PAGE_CAP) | u64::from(flags) << 32,
+         },
+         world: u64::from(snapshot),
+@@ -1834,7 +1879,9 @@
+     }
+     let route = tracker.route(&frame);
+     let (dir, pool, memo) = {
+-        let b = solar.acquire(0, frame.acceleration).ok_or("P2 acquire: no live pair")?;
++        // R20 (P2 R20): read-only build-time inspection — no pin, no last_use,
++        // no prev, no watermark; real frames always use acquire(serial >= 1).
++        let b = solar.inspect(frame.acceleration).ok_or("P2 inspect: no live pair")?;
+         let capacity =
+             core::capacity_ok(PAGE_CAP, b.pool_logical_words, b.pool_words, b.cpu.words.len(), b.dir_words);
+         let abi_good = core::abi_ok(b.abi, columns, super::S07_ROW_MASK) && b.abi == abi;
+@@ -1880,6 +1927,7 @@
+         selector: admit07::Selector07::new(),
+         built_for: None,
+         canon: c,
++        gate: None,
+         scene_use: None, // set by Slot::build after the reservation is final
+     })
+ }

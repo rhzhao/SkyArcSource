@@ -1,0 +1,255 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R16/P2/upload.rs	2026-12-20 07:05:24
++++ upload.rs	2026-12-20 07:12:19
+@@ -1,4 +1,12 @@
+-//! 07 / P2 · R16 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R17 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R17 (D/reviews/R16/07/development.md): one pair entry
++//! (`admit_pair_pools`) with the shared workspace charged once also on
++//! the single-direction branch; S1/S3 R17 indexed seam — dusk and the
++//! ordinary full day build with both bounds (flags 3) share ONE gate:
++//! BinTag by P2, `index::Indexed::borrow` (one whole-table check by S3/S2),
++//! `raster_strip` for every band, failure refuses the job; S1
++//! `build_recorded` feeds `BuildCharge` (held / transient split).
+ //!
+ //! R16 (D/reviews/R15/07/development.md): P2-owned ring capacity
+ //! (`RING_CAPACITY`, `cpu_dir_copies`); Solar-free candidates
+@@ -929,12 +937,24 @@
+     let shared = cur_pool
+         .map_or(0, |q| q.shared_workspace)
+         .max(oth_pool.map_or(0, |q| q.shared_workspace));
+-    let fixed = [p.stream_bytes, p.retained_old, pool_held(oth_pool)?, shared]
++    let fixed = [p.stream_bytes, p.retained_old, pool_held(oth_pool)?]
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+     let mut need = u64::MAX;
+     for (c, low) in [(cur, false), (cur_low, true)] {
+-        let total = ck_add(with_pool(c, cur_pool)?.alone()?, fixed)?;
++        let mine = with_pool(c, cur_pool)?;
++        // R17: the shared workspace is ONE object. Shared: it and this
++        // direction's workspace overlap — charge the larger once (R16 added
++        // both). Not shared: the reported shared figure is 0 anyway.
++        let ws = if p.shared_scratch {
++            mine.workspace.max(shared)
++        } else {
++            ck_add(mine.workspace, shared)?
++        };
++        let alone = [mine.resident, ws, mine.exclusive, mine.build]
++            .into_iter()
++            .try_fold(0u64, ck_add)?;
++        let total = ck_add(alone, fixed)?;
+         if total <= budget {
+             return Ok(PairAdmit::Only { dir: current, low, total });
+         }
+@@ -952,6 +972,11 @@
+     pub projection_actual: u64,
+     pub scratch_actual: u64,
+     pub over: bool,
++    /// R17 (S1 `ProjectionCharge::split`): still held by the workers, and
++    /// the short high-water excess over it (held + transient = peak; after
++    /// a fallback to binning held is 0, the projection peak stays here).
++    pub projection_held: u64,
++    pub projection_transient: u64,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -3286,6 +3311,8 @@
+             lend: Lend(self.shared.clone()),
+             local,
+             explicit_empty,
++            both_bounds: self.flags == 3,
++            day_charge: upper::ProjectionCharge::default(),
+         })
+     }
+ 
+@@ -3314,6 +3341,7 @@
+             registered,
+             mut lend,
+             local,
++            day_charge,
+             ..
+         } = job;
+         // R9: disarm before the workspace goes back (return_scratch clears
+@@ -3337,20 +3365,33 @@
+         // R15: post-build accounting before anything is released. S1's own
+         // checked figure for this build; an unreadable figure counts as
+         // over the reservation (M2 re-admits, never assumes it fit).
+-        let projection_actual = match day.as_ref() {
++        // R17 (S1 R16): the recorded charge is the source (peak kept even
++        // when the build failed or was dropped over budget); the live
++        // cache's own figure can only raise it. An inconsistent charge
++        // (`split` refuses) is reported as over.
++        let attempted = day.is_some() || day_fell_back;
++        let cache_bytes = match day.as_ref() {
+             Some(d) => d.projection_bytes().unwrap_or(u64::MAX),
+             None => 0,
+         };
+-        let projection_reserved = if day.is_some() || day_fell_back {
+-            self.day_scratch as u64
++        let projection_actual = if attempted { day_charge.peak.max(cache_bytes) } else { 0 };
++        let projection_reserved = if attempted {
++            day_charge.reserved.max(if day_charge.reserved == 0 { self.day_scratch as u64 } else { 0 })
+         } else {
+             0
++        };
++        let split = if attempted { day_charge.split(day_fell_back) } else { Ok((0, 0)) };
++        let (projection_held, projection_transient, bad) = match split {
++            Ok((h, t)) => (h, t, false),
++            Err(_) => (0, projection_actual, true),
+         };
+         self.last_charge = Some(BuildCharge {
+             projection_reserved,
+             projection_actual,
+             scratch_actual: scratch.bytes(),
+-            over: projection_actual > projection_reserved,
++            over: bad || projection_actual > projection_reserved,
++            projection_held,
++            projection_transient,
+         });
+         drop(day);
+         if let Some(p) = pool {
+@@ -3829,6 +3870,11 @@
+     /// `prepare_local` accepted it). Only then may `run` succeed with zero
+     /// slices — after one S3 `Exact::begin(&[])` + `finish`.
+     explicit_empty: bool,
++    /// R17: FLAG_UPPER | FLAG_LOWER (flags 3) — the S1/S3 day indexed path
++    /// (both bounds from one face stream) is for these only.
++    both_bounds: bool,
++    /// R17 (S1 R16): projection charge recorded by `build_recorded`.
++    day_charge: upper::ProjectionCharge,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4171,18 +4217,18 @@
+             // R9 (S1 R9): a partial build projects only for the authorised
+             // exact slices (`job.strips`, non-empty here); a full build keeps
+             // the R8 whole-direction build. Output is still per exact rect.
+-            let built = if job.full {
+-                upper::DayProjection::build(view, tris, ticket, bytes, || guard.live())
+-            } else {
+-                upper::DayProjection::build_for_strips(
+-                    view,
+-                    tris,
+-                    ticket,
+-                    bytes,
+-                    &job.strips,
+-                    || guard.live(),
+-                )
+-            };
++            // R17 (S1 R16): the two builds as one recorded call; the charge
++            // (reserved / peak / retained / budget refusal) feeds BuildCharge.
++            let scope = if job.full { None } else { Some(job.strips.as_slice()) };
++            let built = upper::DayProjection::build_recorded(
++                view,
++                tris,
++                ticket,
++                bytes,
++                scope,
++                &mut job.day_charge,
++                || guard.live(),
++            );
+             let over = |c: &[u64; 2]| c[0] > DIRECTION_BUDGET || c[1] > DIRECTION_BUDGET;
+             match built {
+                 Ok((cache, cost)) if !over(&cost) => {
+@@ -4238,17 +4284,30 @@
+         // dusk page path reads face ids straight from the binning (original
+         // order, full point stream) — no gathered vertex copies, no quad
+         // pass. Conditions exactly as S2 froze them; otherwise R15 path.
+-        let indexed = job.day.is_none()
++        let dusk_indexed = job.day.is_none()
+             && !plan.fused
+             && lower::PAGE_DUSK
+             && lower::STRIP_REUSE
+             && job.quad == Quad::Off
+             && super::light07::day_of(view.s) == Some(false);
++        // R17 (S1/S3 R17 final): the ordinary full day build with BOTH
++        // bounds (flags 3) from one face stream — full job, no projection,
++        // no projection fallback, non-fused, Quad::Off, a day sun. flags 2
++        // keeps the binning gather (or the separate dayproj) as before.
++        let day_indexed = job.full
++            && !job.day_fell_back
++            && job.both_bounds
++            && job.day.is_none()
++            && !plan.fused
++            && job.quad == Quad::Off
++            && super::light07::day_of(view.s) == Some(true);
++        // One gate per job. P2 proves the binning is this very point stream
++        // (BinTag: view, band height, address, length, snapshot); S3
++        // `Indexed::borrow` then checks the whole CSR ONCE (S2
++        // `check_dusk_csr`) — P2 does not check again. Any failure refuses
++        // the job; never a silent switch back to the gather path.
++        let indexed = dusk_indexed || day_indexed;
+         if indexed {
+-            // S2/S3 R16: the binning must be this very point stream (view,
+-            // band height, address, length, snapshot — length alone proves
+-            // nothing) and the whole CSR complete; only then may an empty
+-            // band become `empty_planes`. Any failure refuses the whole job.
+             let tag = BinTag {
+                 view: *view,
+                 rows: row_band,
+@@ -4259,24 +4318,27 @@
+             if !job.scratch.bins.as_ref().is_some_and(|b| b.same(&tag)) {
+                 return Err(Outcome::Rejected(Fault::Snapshot));
+             }
+-            lower::check_dusk_csr(
+-                view.grid,
+-                row_band,
+-                tris.len(),
+-                &job.scratch.band,
+-                &job.scratch.start,
+-                &job.scratch.list,
+-            )
+-            .map_err(Outcome::Rejected)?;
+         }
+         let Scratch {
++            band,
+             start,
+             list,
+             gather,
+             planes,
+             ..
+         } = &mut job.scratch;
+-        let (start, list) = (&*start, &*list);
++        let (band, start, list) = (&*band, &*start, &*list);
++        // S3 R17: borrow only the three immutable CSR columns; built before
++        // any scratch vector is taken, so a refusal loses nothing.
++        let source = if indexed {
++            Some(
++                index::Indexed::borrow(ticket, view, tris, row_band, band, start, list)
++                    .map_err(Outcome::Rejected)?,
++            )
++        } else {
++            None
++        };
++        let source = source.as_ref();
+         if indexed {
+             // Free the retained gather capacity for real (S2: only a freed
+             // gather may leave the budget); workers keep empty lists.
+@@ -4380,19 +4442,14 @@
+                                 |_, _| true,
+                                 || guard.live(),
+                             )
+-                        } else if indexed {
+-                            // S2 `dusk_band`: this strip's original-order
+-                            // id borrow (refuses a rect outside one band or
+-                            // a bad CSR); empty only on the complete binning.
+-                            lower::dusk_band(view.grid, row_band, rect, start, list).and_then(|ids| {
+-                                if ids.is_empty() {
+-                                    return empty_planes(&mut buf, min);
+-                                }
+-                                let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+-                                let floor = if min { Some(am.as_mut_slice()) } else { None };
+-                                // S3 R16: same-shape entry, delegates to S2 once.
+-                                index::raster_dusk_indexed(view, tris, ids, rect, hi, lo, floor, &mut dusk)
+-                            })
++                        } else if let Some(src) = source {
++                            // S3 R17: one method for every band — checked
++                            // empty band, non-empty day (S1 both bounds) or
++                            // dusk (S2 once); no worker-side emptiness test,
++                            // no gather, no quad pass. Err refuses the job.
++                            let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
++                            let floor = if min { Some(am.as_mut_slice()) } else { None };
++                            src.raster_strip(ticket, rect, hi, lo, floor, &mut dusk)
+                         } else if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {

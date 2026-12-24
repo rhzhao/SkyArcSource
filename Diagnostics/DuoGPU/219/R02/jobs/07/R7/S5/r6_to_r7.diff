@@ -1,0 +1,654 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,7 +1,7 @@
+-"""07/S5 R6. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R7. M2 is the only aggregator. No global mutation or host wiring.
+ 
+-with_floor() and with_outline() are pure source edits within M2's on variant.
+-transform() is for pristine, unbound 218 only. Never chain it with M2.
++with_branch() is M2's post-transform. with_floor() retains its R6 keys.
++Bare A1 and the archived candidate experiment have no injection path.
+ """
+ from hashlib import sha256
+ from pathlib import Path
+@@ -35,7 +35,8 @@
+     if here.name != "patch.py" or here.parent.name != "S5" or name not in ("patch.py", *PAYLOADS):
+         raise ValueError("S5: invalid source location")
+     src = here.with_name(name)
+-    if here.resolve(strict=True) != here or src.resolve(strict=True) != src or not src.is_file():
++    if (here.resolve(strict=True) != here or src.resolve(strict=True) != src or
++            not src.is_file() or here.stat().st_nlink != 1 or src.stat().st_nlink != 1):
+         raise ValueError("S5: unexpected link in snapshot")
+     return src
+ 
+@@ -48,71 +49,44 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R6" not in text.partition("\n")[0]:
++    if "S5 R7" not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+ 
+-def _compact(s5_ctx, s5_prune, s5_compact, s5_min):
+-    if any(type(k) is not bool for k in (s5_ctx, s5_prune, s5_compact, s5_min)):
+-        raise ValueError("S5: expected boolean reader keys")
+-    return s5_compact or s5_min
++def _options(branch, *keys):
++    if branch not in ("off", "split", "near", "full"):
++        raise ValueError("S5: unknown branch")
++    if any(type(k) is not bool for k in keys):
++        raise ValueError("S5: expected boolean switches")
+ 
+ 
+-def msl(*, s5_ctx=False, s5_prune=False, s5_compact=False, s5_min=False) -> str:
+-    """The compact standalone fragment follows S4's S07NearMin declaration."""
+-    compact = _compact(s5_ctx, s5_prune, s5_compact, s5_min)
+-    return _emit(s5_ctx, s5_prune, "min" if compact else None)
+-
+-
+-def _emit(s5_ctx, s5_prune, producer):
++def msl(*, s5_ctx=False, s5_prune=False, s5_compact=False, s5_min=False,
++        branch="near") -> str:
++    """Emit only the requested M2 helper. Legacy reader keys have one ABI."""
++    _options(branch, s5_ctx, s5_prune, s5_compact, s5_min)
++    if branch in ("off", "split"):
++        return ""
+     src = _fragment("residual07.metal")
+-    markers = ("// S5_COMPAT_BEGIN\n", "// S5_COMPACT_BEGIN\n", "// S5_FULL_BEGIN\n",
+-               "// S5_CTX_BEGIN\n", "// S5_RECHECK_BEGIN\n", "// S5_READ_END\n")
+-    if any(src.count(m) != 1 for m in markers):
+-        raise ValueError("S5: reader markers changed")
+-    # Only these two negative exits are optional. Never patch the positive
+-    # certificate, bounds checks, hardware query, or the fade expression.
+-    guards = ("    // S5_PRUNE if (hi <= cut) return false;\n",
+-              "        // S5_PRUNE if (as_type<float>(l) <= cut) return false;\n")
+-    if src.count("// S5_PRUNE ") != len(guards) or any(src.count(g) != 1 for g in guards):
+-        raise ValueError("S5: residual guards changed")
+-    for g in guards:
+-        src = src.replace(g, g.replace("// S5_PRUNE ", "") if s5_prune else "")
+-    parts = []
+-    for marker in markers:
+-        part, src = src.split(marker)
+-        parts.append(part)
+-    common, adapter, compact, full, context, ordinary = parts
+-    if producer is None:
+-        reader = full + (context if s5_ctx else ordinary)
+-    elif producer == "min":
+-        reader = compact
+-    elif producer == "rows":
+-        # Only selected from an already versioned M2 call. The host control
+-        # is independent of DIR and is passed unchanged to S4.
+-        reader = _edit(compact, _mask(compact), (
+-            ("metal::uint4 frame) {", "metal::uint4 frame, uint version) {"),
+-            ("sun219_residual_min(dir, pool, o, ray, frame, evidence)",
+-             "sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence)"),
+-        ))
+-    elif producer == "lite":
+-        reader = compact.replace("S07NearMin", "S07NearLite").replace(
+-            "sun219_residual_min(", "sun219_residual_lite(")
+-    elif producer == "ctx":
+-        reader = adapter + compact
+-    else:
+-        raise ValueError("S5: invalid compact producer")
+-    return common + reader + src
++    marker = "// S5_NEAR_BEGIN\n"
++    guard = "    // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
++    if src.count(marker) != 1:
++        raise ValueError("S5: residual boundary changed")
++    full, near = src.split(marker)
++    if branch == "full":
++        return full
++    if near.count("// S5_PRUNE ") != 1 or near.count(guard) != 1:
++        raise ValueError("S5: negative guard changed")
++    return full + near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune else "")
+ 
+ 
+ def enumeration_msl() -> str:
+-    """Source for isolated review only. Not staged or used by transform."""
+-    return _fragment("enumerate07.metal")
++    """No candidate-stream contract. No standalone code is exported."""
++    return ""
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+-    """Generate independent, unbound specimens. No floor exists in bare A1."""
++    """Compatibility only. Bare A1 never acquires an S5 experiment."""
+     if mode == "off":
+         return src
+     if mode not in ("split", "on", "enumerate"):
+@@ -122,21 +96,7 @@
+         return src
+     if digest not in _NATIVE or src.count(_HEAD) != 1 or src.count(_SITE + _FADE) != 1:
+         raise ValueError("S5 requires pristine hardware 218 (drift or duplicate)")
+-    if mode == "enumerate":
+-        # A1 has no attestation for complete, distance-identical candidate
+-        # enumeration. Its single query is reserved for reflection.
+-        return src
+-    origin = "    const metal::float3 s5_o = p_24 + metal::float3(0.0, 0.12, 0.0);\n"
+-    if mode == "split":
+-        replacement = origin + _SITE.replace("p_24 + metal::float3(0.0, 0.12, 0.0)", "s5_o")
+-    else:
+-        # 'on' has no independently certified allMin without the M2/S4 hook.
+-        src = src.replace(_HEAD, msl() + "\n" + _HEAD)
+-        replacement = (origin +
+-                       "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
+-                       "    _e60.d = s5_distance(s5_o, _e57.xyz, 0, g, nativeScene, "
+-                       "surfaceColors, _buffer_sizes);\n")
+-    return src.replace(_SITE, replacement)
++    return src
+ 
+ 
+ def apply(root: Path, *, expected=None):
+@@ -180,21 +140,9 @@
+ # The gate requires current sun strength as well as optics. The old six-argument
+ # call does not meet the gate contract even if all other anchors still match.
+ _CALL = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
+-_READ = "return sun219_checked(dir07, pool07, o, ray, k07.frame);"
+-_READ_MIN = "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame);"
++_READ_BASE = "return sun219_checked(dir07, pool07, o, ray, k07.frame);"
+ _READ_ABI = "return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _READ_MIN_ABI = "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version);"
+-_READ_FLOOR = """uint ci;
+-    float hi, z;
+-    const int c = sun219_residual(dir07, pool07, o, ray, k07.frame, ci, hi, z);
+-    if (c == 1 || c == 2) return c;
+-    if (c != 0) return -1;
+-    return s5_checked_floor(dir07, k07.frame, c, ci, hi, z) ? 3 : 0;"""
+-_READ_CTX = """S07NearCtx ctx = {};
+-    const int c = sun219_residual_ctx(dir07, pool07, o, ray, k07.frame, ctx);
+-    if (c == 1 || c == 2) return c;
+-    if (c != 0) return -1;
+-    return s5_checked_floor_ctx(dir07, k07.frame, c, ctx) ? 3 : 0;"""
+ _ORIGINAL = ("_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+ # C02 view gate. The caller still owns the earlier LIT and DARK gates.
+@@ -203,21 +151,17 @@
+              "surfaceColors, _buffer_sizes);")
+ _RT = "__attribute__((noinline)) float s07_residual_rt_outlined("
+ _CERT = "__attribute__((noinline)) int s07_certify_outlined("
++_FULL_CALL = ("_e60.d = s5_full_query07(o07, _e57.xyz, g, nativeScene, "
++              "surfaceColors, _buffer_sizes);")
++_M2_GATE = "(as_type<uint>(dist_5) <= 0x454b2000u)"
++_C02_GATE = "l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)"
++_BLOCK = ("    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n"
++          "    const int c07 = " + _M2_GATE + " ? " + _CALL + " : -1;\n"
++          "    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n"
++          "    if (c07 == 2) {\n        _e60.d = 0.58;\n    } else if (c07 != 1) {\n"
++          "        " + _ORIGINAL + "\n    }\n")
+ 
+-# The outline-only arm has no NEAR reader and no new closest-hit call site.
+-_PLAIN_RT = _RT + """
+-    metal::float3 o, metal::float3 ray, constant Globals& g,
+-    metal::raytracing::primitive_acceleration_structure nativeScene,
+-    device type_15 const& surfaceColors,
+-    constant _mslBufferSizes& _buffer_sizes
+-) {
+-    return city_query(o, ray, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
+-}
+-"""
+-_PLAIN_CALL = ("_e60.d = s07_residual_rt_outlined(o07, _e57.xyz, g, nativeScene, "
+-               "surfaceColors, _buffer_sizes);")
+ 
+-
+ _NONCODE = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
+                       re.DOTALL | re.VERBOSE)
+ 
+@@ -245,102 +189,119 @@
+     return src
+ 
+ 
+-def _producer(code):
+-    # S4 may name one record as an alias of the other. Require a single
+-    # typed producer, never a second definition of an existing type.
+-    for name, tag in (("min", "S07NearMin"), ("lite", "S07NearLite")):
+-        fn = "inline int sun219_residual_" + name + "("
+-        sites = _positions(code, fn)
+-        if not sites:
+-            continue
+-        if len(sites) != 1 or sites[0] >= code.index(_LOOKUP):
+-            raise ValueError("S5: ambiguous S4 compact interface")
+-        args = code[sites[0] + len(fn):].partition(")")[0]
+-        if not re.fullmatch(
+-                r"\s*device\s+const\s+uint\s*\*\s*\w+\s*,"
+-                r"\s*device\s+const\s+uint\s*\*\s*\w+\s*,"
+-                r"\s*metal::float3\s+\w+\s*,\s*metal::float3\s+\w+\s*,"
+-                r"\s*metal::uint4\s+\w+\s*,\s*thread\s+" + tag + r"\s*&\s*\w+\s*", args):
+-            raise ValueError("S5: incomplete S4 compact interface")
+-        return name
+-    if any(_positions(code, name) for name in ("S07NearMin", "S07NearLite",
+-                                               "sun219_residual_min(", "sun219_residual_lite(")):
+-        raise ValueError("S5: unexpected compact interface")
+-    return "ctx"
++def _one(code, anchor):
++    hits = _positions(code, anchor)
++    if len(hits) != 1:
++        raise ValueError("S5: expected one anchor " + anchor[:48])
++    return hits[0]
+ 
+ 
+-def _require_variant(code: str, read: str):
+-    floor = read not in (_READ, _READ_ABI)
+-    anchors = ["CityHit city_query(\n", "struct S07NearCtx {", "inline int sun219_residual_ctx("]
+-    if read in (_READ_ABI, _READ_MIN_ABI):
+-        anchors.extend(("inline int sun219_checked_abi(", "inline int sun219_residual_min_abi("))
+-    if floor:
+-        reader = {_READ_CTX: "inline bool s5_checked_floor_ctx(",
+-                  _READ_FLOOR: "inline bool s5_checked_floor(",
+-                  _READ_MIN: "inline int s5_lookup_min07(",
+-                  _READ_MIN_ABI: "inline int s5_lookup_min07("}[read]
+-        anchors.extend((reader, "inline float s5_distance("))
+-    anchors.extend((_LOOKUP, read, _HEAD,
+-                    "if (p_24.y >= (static_cast<float>(packed_1) - 8.0))",
+-                    _CALL, "else if (c07 != 1) {", _DISTANCE if floor else _ORIGINAL, _FADE))
+-    sites = [_positions(code, a) for a in anchors]
+-    if (any(_positions(code, key) for key in ("s07_certify_outlined(",
+-            "s07_residual_rt_outlined(", "s5_try_enumerate(", "s5_enumerated_distance(")) or
+-            len(_positions(code, "s5_lookup_min07(")) != (2 if read in (_READ_MIN, _READ_MIN_ABI) else 0) or
+-            len(_positions(code, "m2_lookup07(")) != 2 or
+-            len(_positions(code, "s5_distance(")) != (2 if floor else 0) or
+-            any(len(s) != 1 for s in sites)):
+-        raise ValueError("S5: need a single R6 M2 on variant with S4")
+-    offsets = [s[0] for s in sites]
++def _variant(code, state):
++    """Match only the agreed M2 block, before C02 edits or outlining."""
++    near = state == "near"
++    attached = near or state == "full"
++    call = _DISTANCE if near else _FULL_CALL if attached else _ORIGINAL
++    if state == "split":
++        block = _SITE
++    else:
++        block = _BLOCK.replace(_ORIGINAL, call)
++        if _C02_GATE in code:
++            _one(code, "inline bool l07_gate(")
++            gate = "(" + _C02_GATE + ")" if "(" + _C02_GATE + ")" in code else _C02_GATE
++            block = block.replace(_M2_GATE, gate)
++    anchors = ["CityHit city_query(\n", "struct M2Control07 {"]
++    if attached:
++        anchors.append("inline float s5_full_query07(")
++    if near:
++        anchors.extend(("inline int s5_lookup_min07(", "inline float s5_distance("))
++    anchors.append(_LOOKUP)
++    if state != "split":
++        anchors.append(_READ_MIN_ABI if near else _READ_ABI)
++    anchors.extend((_HEAD, "if (p_24.y >= (static_cast<float>(packed_1) - 8.0))",
++                    block + _FADE))
++    offsets = [_one(code, a) for a in anchors]
+     if offsets != sorted(offsets):
+         raise ValueError("S5: M2 call order changed")
++    counts = {"s07_certify_outlined(": 0, "s07_residual_rt_outlined(": 0,
++              "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
++              "s5_full_query07(": 2 if attached else 0,
++              "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
++              "m2_lookup07(": 1 if state == "split" else 2}
++    if any(len(_positions(code, token)) != n for token, n in counts.items()):
++        raise ValueError("S5: duplicate or unexpected query path")
++    if state != "split":
++        _binding(code, near)
++    return block
+ 
+ 
++def _binding(code, near):
++    control = _one(code, "struct M2Control07 {")
++    if "uint version;" not in code[control:_one(code, _LOOKUP)].partition("}")[0]:
++        raise ValueError("S5: missing control version")
++    if _one(code, "inline int sun219_checked_abi(") >= control:
++        raise ValueError("S5: missing versioned S4 before M2")
++    if near:
++        record = _one(code, "struct S07NearMin { uint address; float ceiling, z; };")
++        reader = _one(code, "inline int sun219_residual_min_abi(")
++        if not record < reader < control:
++            raise ValueError("S5: missing three-word S4 before M2")
++
++
+ def with_outline(src: str, *, enabled: bool = False) -> str:
+-    """JM-R2-01. Outline both boundaries once, with or without COL_NEAR."""
+-    if enabled is False:
++    """Outline the certificate and distance boundaries exactly once."""
++    _options("off", enabled)
++    if not enabled:
+         return src
+-    if enabled is not True:
+-        raise ValueError("S5: expected a boolean outline key")
+     code = _mask(src)
+-    read = next((r for r in (_READ_MIN_ABI, _READ_MIN, _READ_CTX, _READ_FLOOR, _READ_ABI)
+-                 if r in code), _READ)
+-    _require_variant(code, read)
+-    edits = [(_CALL, _CALL.replace("m2_lookup07(", "s07_certify_outlined("))]
+-    if read not in (_READ, _READ_ABI):
+-        # Move the existing distance function itself to the RT boundary.
+-        # Only its integer verdict, lifted ray and original RT inputs survive.
+-        rt_call = _DISTANCE.replace("s5_distance(", "s07_residual_rt_outlined(")
+-        edits.extend(((_LOOKUP, _CERT), ("inline float s5_distance(", _RT),
+-                      (_DISTANCE, rt_call)))
++    if _DISTANCE in code:
++        state, call, symbol = "near", _DISTANCE, "s5_distance("
++    elif _FULL_CALL in code:
++        state, call, symbol = "full", _FULL_CALL, "s5_full_query07("
+     else:
+-        edits.extend(((_LOOKUP, _PLAIN_RT + "\n" + _CERT), (_ORIGINAL, _PLAIN_CALL)))
+-    return _edit(src, code, edits)
++        return with_branch(src, branch="full", outline_fence=True)
++    _variant(code, state)
++    return _edit(src, code, (
++        (_LOOKUP, _CERT),
++        (_CALL, _CALL.replace("m2_lookup07(", "s07_certify_outlined(")),
++        ("inline float " + symbol, _RT),
++        (call, call.replace(symbol, "s07_residual_rt_outlined(")),
++    ))
+ 
+ 
++def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False) -> str:
++    """One M2 post-transform. Split preserves the original town_sun computation."""
++    _options(branch, outline_fence, s5_prune)
++    if branch == "off":
++        return src
++    code = _mask(src)
++    if branch == "split" and _SITE in code:
++        _variant(code, "split")
++        return src
++    # Transitional five-argument glue can only request base tables. Require
++    # the R7 S4 implementation and the actual control version even here.
++    if _READ_BASE in code:
++        guarded = "if (k07.version != 0x07219001u) return -1;\n    " + _READ_ABI
++        src = _edit(src, code, ((_READ_BASE, guarded),))
++        code = _mask(src)
++    original = _variant(code, "on")
++    if branch == "split":
++        return _edit(src, code, ((original + _FADE, _SITE + _FADE),))
++    fragment = msl(branch=branch, s5_prune=s5_prune)
++    edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
++    if branch == "near":
++        _binding(code, True)
++        edits.extend(((_READ_ABI, _READ_MIN_ABI), (_ORIGINAL, _DISTANCE)))
++    else:
++        edits.append((_ORIGINAL, _FULL_CALL))
++    return with_outline(_edit(src, code, edits), enabled=outline_fence)
++
++
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+                s5_ctx: bool = False, s5_prune: bool = False,
+-               s5_compact: bool = False, s5_min: bool = False) -> str:
+-    """M2 on variants only. Reader options never turn on NEAR."""
+-    compact = _compact(s5_ctx, s5_prune, s5_compact, s5_min)
+-    if enabled is True:
+-        code = _mask(src)
+-        original = _READ_ABI if _READ_ABI in code else _READ
+-        _require_variant(code, original)
+-        if original == _READ_ABI:
+-            if not compact:
+-                # Legacy readers must never reinterpret a versioned page.
+-                return with_outline(src, enabled=outline_fence)
+-            producer, read = "rows", _READ_MIN_ABI
+-        else:
+-            producer = _producer(code) if compact else None
+-            read = _READ_MIN if compact else _READ_CTX if s5_ctx else _READ_FLOOR
+-        fragment = _emit(s5_ctx, s5_prune, producer)
+-        src = _edit(src, code, (
+-            (_LOOKUP, fragment + "\n" + _LOOKUP),
+-            (original, read),
+-            (_ORIGINAL, _DISTANCE),
+-        ))
+-    elif enabled is not False:
+-        raise ValueError("S5: expected a boolean floor key")
+-    return with_outline(src, enabled=outline_fence)
++               s5_compact: bool = False, s5_min: bool = False,
++               s5_branch: str = "off") -> str:
++    """R6 caller compatibility. An explicit non-off branch takes precedence."""
++    _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min)
++    if s5_branch == "off":
++        s5_branch = "near" if enabled else "full" if outline_fence else "off"
++    return with_branch(src, branch=s5_branch, outline_fence=outline_fence, s5_prune=s5_prune)
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,16 @@
+-// 07/S5 R6. Insert after city_query. No additional resources or tickets.
++// 07/S5 R7. Insert after city_query and S4. The reference and fallback
++// both execute the original opaque any-hit, then closest-hit if needed.
++// No certificate, table contents or unverified query API enter this call.
++inline float s5_full_query07(
++    metal::float3 o, metal::float3 ray, constant Globals& g,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    return city_query(o, ray, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
++}
++
++// S5_NEAR_BEGIN
+ // M2 independently gates ALL table queries, even when S5 is absent.
+ inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {
+     const uint optics = as_type<uint>(g.optics.x);
+@@ -26,162 +38,33 @@
+     return (bits & 0x7fffffffu) < 0x47800000u;
+ }
+ 
+-// A valid allMin must lie in (z + 966.15f, hi]. Test for an impossible
+-// certificate before re-reading any DIR word. A rejection always means
+-// original city_query, never an inferred miss, hit, or shorter ray.
+-inline bool s5_window07(float hi, float z, thread float& cut) {
+-    if (!s5_depth07(as_type<uint>(hi)) || !s5_depth07(as_type<uint>(z))) return false;
+-    cut = z + 966.15f;
+-    // S5_PRUNE if (hi <= cut) return false;
+-    return true;
+-}
+-
+-// All readers pass an upper bound on allMin. This is the sole positive
+-// test for verdict 3. A missing floor never means an empty ray.
+-inline bool s5_proof07(device const uint* dir, uint address, float ceiling, float cut) {
+-    const uint word = dir[address];
+-    const uint bits = word ^ 0xff800000u;
+-    if (word == 0u || !s5_depth07(bits)) return false;
+-    const float allMin = as_type<float>(bits);
+-    return allMin <= ceiling && allMin > cut;
+-}
+-
+-// S5_COMPAT_BEGIN
+-// Only emitted for a legacy S4 without a three-word entry. A native S4
+-// compact producer already checks these invariants at the source.
+-struct S07NearMin { uint address; float ceiling, z; };
+-inline int sun219_residual_min(device const uint* dir, device const uint* pool,
+-                               metal::float3 o, metal::float3 ray, metal::uint4 frame,
+-                               thread S07NearMin& outMin) {
+-    outMin = S07NearMin{};
+-    S07NearCtx ctx = {};
+-    const int c = sun219_residual_ctx(dir, pool, o, ray, frame, ctx);
+-    if (c != 0) return c;
+-    if (ctx.ci == 0xffffffffu || ctx.nearBase < 36u || (ctx.nearBase & 3u) != 0u ||
+-        ctx.nearBase >= frame.z || frame.x == 0u || frame.y == 0u || frame.w < 4u) return 0;
+-    const uint count = (ctx.nearBase - 32u) >> 2u;
+-    if (ctx.ci >= count || count > frame.z - ctx.nearBase) return 0;
+-    const uint h = ctx.coarseHiBits, l = ctx.coarseLoBits;
+-    if (!s5_depth07(h) || !s5_depth07(as_type<uint>(ctx.hi)) ||
+-        !s5_depth07(as_type<uint>(ctx.z)) || ctx.hi > as_type<float>(h)) return 0;
+-    float ceiling = ctx.hi;
+-    if (ctx.state == 2u) {
+-        if (l != 0xff800000u) return 0;
+-    } else if (ctx.state == 3u) {
+-        if (!ctx.lower || !s5_depth07(l) || ((h | l) & 0x7fffffffu) == 0u ||
+-            as_type<float>(l) > as_type<float>(h)) return 0;
+-        if (as_type<float>(l) < ceiling) ceiling = as_type<float>(l);
+-    } else return 0;
+-    outMin.ceiling = ceiling;
+-    outMin.z = ctx.z;
+-    outMin.address = ctx.nearBase + ctx.ci;
+-    return 0;
+-}
+-// S5_COMPACT_BEGIN
+-// S4 validates NEAR membership, owner and dependencies before exporting
+-// the absolute word index. Only this lane can consume it, in this call.
++// S4 validates the actual control version against DIR and the bound pair.
++// Only this invocation may consume its three-word result. An address of
++// zero means no proof, including incomplete cells and missing allocations.
+ inline int s5_lookup_min07(device const uint* dir, device const uint* pool,
+-                           metal::float3 o, metal::float3 ray, metal::uint4 frame) {
++                           metal::float3 o, metal::float3 ray, metal::uint4 frame,
++                           uint version) {
++    if (version != 0x07219001u && version != 0x07219002u) return -1;
++    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return -1;
+     S07NearMin evidence = {};
+-    const int c = sun219_residual_min(dir, pool, o, ray, frame, evidence);
++    const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);
+     if (c == 1 || c == 2) return c;
+     if (c != 0) return -1;
+     if (evidence.address < 36u || evidence.address >= frame.z ||
+-        frame.x == 0u || frame.y == 0u || frame.w < 4u) return 0;
+-    float cut;
+-    if (!s5_window07(evidence.ceiling, evidence.z, cut)) return 0;
+-    return s5_proof07(dir, evidence.address, evidence.ceiling, cut) ? 3 : 0;
+-}
+-// S5_FULL_BEGIN
+-// Both full readers use exactly the same bounds. h/l are the original coarse
+-// bits. hi is either this lane's validated fine ceiling or the coarse
+-// ceiling on a complete AUX anti-certificate / intentionally pageless cell.
+-inline bool s5_floor_at07(device const uint* dir, uint address, uint h, uint l,
+-                          uint state, bool lower, float hi, float cut) {
+-    if (!s5_depth07(h) || hi > as_type<float>(h)) return false;
+-    if (state == 2u) {
+-        // Only the tagged coarse Upper may carry this metadata.
+-        if (l != 0xff800000u) return false;
+-    } else if (state == 3u) {
+-        if (!lower || !s5_depth07(l) || ((h | l) & 0x7fffffffu) == 0u ||
+-            as_type<float>(l) > as_type<float>(h)) return false;
+-        // Cover further limits allMin from above. It is never a substitute
+-        // for the independent all-caster minimum, even for coplanar faces.
+-        // S5_PRUNE if (as_type<float>(l) <= cut) return false;
+-    } else return false;
++        !s5_depth07(as_type<uint>(evidence.ceiling)) ||
++        !s5_depth07(as_type<uint>(evidence.z))) return 0;
+ 
+-    const float ceiling = state == 3u && as_type<float>(l) < hi ? as_type<float>(l) : hi;
+-    return s5_proof07(dir, address, ceiling, cut);
++    const float cut = evidence.z + 966.15f;
++    // S5_PRUNE if (evidence.ceiling <= cut) return 0;
++    const uint word = dir[evidence.address];
++    const uint bits = word ^ 0xff800000u;
++    if (word == 0u || !s5_depth07(bits)) return 0;
++    const float allMin = as_type<float>(bits);
++    // Keep both equalities exact: equality at the cut fails, equality at
++    // the ceiling is admissible. An upper bound alone proves no minimum.
++    return allMin > cut && allMin <= evidence.ceiling ? 3 : 0;
+ }
+ 
+-// S5_CTX_BEGIN
+-// Private to one m2_lookup07 call. S4 already validated this exact DIR,
+-// sun, ticket, column extent, page metadata and the lane's coarse item.
+-inline bool s5_checked_floor_ctx(
+-    device const uint* dir, metal::uint4 frame, int cert, thread const S07NearCtx& ctx
+-) {
+-    float cut;
+-    if (cert != 0 || ctx.ci == 0xffffffffu || !s5_window07(ctx.hi, ctx.z, cut)) return false;
+-    if (frame.x == 0u || frame.y == 0u ||
+-        frame.w < 4u || ctx.nearBase < 36u || ctx.nearBase >= frame.z ||
+-        (ctx.nearBase & 3u) != 0u) return false;
+-    // The first tail starts immediately after one four-word entry per
+-    // coarse cell. Keep even a bad index out of AUX, SUPER and alignment.
+-    const uint count = (ctx.nearBase - 32u) >> 2u;
+-    if (ctx.ci >= count || count > frame.z - ctx.nearBase) return false;
+-    return s5_floor_at07(dir, ctx.nearBase + ctx.ci, ctx.coarseHiBits,
+-                         ctx.coarseLoBits, ctx.state, ctx.lower, ctx.hi, cut);
+-}
+-// S5_RECHECK_BEGIN
+-// Fallback reader when context sharing is disabled. S4 still establishes
+-// the lane and its valid unresolved result, including a complete AUX exit.
+-inline bool s5_checked_floor(
+-    device const uint* dir, metal::uint4 frame, int cert, uint ci, float hi, float z
+-) {
+-    float cut;
+-    if (cert != 0 || ci == 0xffffffffu || !s5_window07(hi, z, cut)) return false;
+-    if (frame.x == 0u || frame.y == 0u ||
+-        frame.z < 32u || frame.w < 4u) return false;
+-
+-    // Logical capacity is independent of padding in the real POOL binding.
+-    // In particular a zero-capacity pool with a four-word binding is legal.
+-    const uint base = dir[26], cap = dir[21];
+-    if (base == 0u || dir[16] != frame.x || dir[17] != frame.y ||
+-        dir[20] != 0x07219001u || dir[22] != 132u ||
+-        (dir[23] & ~1u) != 2u || cap > frame.w / 132u) return false;
+-    const uint cw = dir[18], ch = dir[19];
+-    if (cw == 0u || ch == 0u || cw > 2048u || ch > 2048u) return false;
+-    const uint count = cw * ch;
+-    if (ci >= count || base != 32u + 4u * count || dir[24] != base) return false;
+-
+-    // Validate all offsets before reading even one NEAR word. Never read
+-    // a SUPER/AUX value to establish a lower bound. 2048^2 cells max.
+-    const uint aux = dir[27], mode = dir[29], superBase = dir[30];
+-    // P1 v4: AUX_SOLO is a modifier on a real day/dusk mask. It never
+-    // supplies NEAR by itself, and a dropped page has a zero NEAR word.
+-    const uint kind = mode & 3u;
+-    const uint ry = dir[1];
+-    if ((mode & ~7u) != 0u || ry < 0x00800000u || ry >= 0x40000000u ||
+-        (kind == 2u && (dir[23] & 1u) == 0u) ||
+-        (aux == 0u) != (mode == 0u) ||
+-        (aux != 0u && (aux != base + count ||
+-                       kind != (ry > 0x3f000000u ? 1u : 2u)))) return false;
+-    const uint afterAux = base + count + (aux == 0u ? 0u : 4u * count);
+-    if (superBase != 0u && superBase != afterAux) return false;
+-    const uint tiles = ((cw + 3u) >> 2u) * ((ch + 3u) >> 2u);
+-    const uint end = afterAux + (superBase == 0u ? 0u : 4u * tiles);
+-    if (end > frame.z || dir[28] != end) return false;
+-
+-    device const uint* entry = dir + 32u + 4u * ci;
+-    const uint page = entry[2], seal = entry[3];
+-    const uint state = seal & 3u, code = seal >> 2u;
+-    const uint h = entry[0], l = entry[1];
+-    if (page > cap || (page == 0u) != (code == 0u)) return false;
+-    if (page == 0u && h != as_type<uint>(hi)) return false;
+-    return s5_floor_at07(dir, base + ci, h, l, state, (dir[23] & 1u) != 0u, hi, cut);
+-}
+-// S5_READ_END
+-
+ // Only the compact C02 verdict crosses the lookup/RT boundary. All other
+ // arguments are the original shadow query inputs, with the origin lifted once.
+ inline float s5_distance(
+@@ -206,5 +89,5 @@
+             if (as_type<uint>(float(uint(hit.y))) == id) return hit.x;
+         }
+     }
+-    return city_query(o, ray, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
++    return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
+ }
+--- a/enumerate07.metal
++++ b/enumerate07.metal
+@@ -1,5 +1,6 @@
+-// 07/S5 R6. Isolated source only, after residual07.metal and city_query.
+-// Never included by the M2 transform. No supplied build defines this macro.
++// 07/S5 R7. Archived design only. No build flag can authorize this source.
++// No verified contract for a complete, distance-identical candidate stream.
++#if 0
+ // This describes the actual bound primitive AS, not material display alpha.
+ // The producer must source the IDs and shape from the immutable frame lease.
+ struct S5QueryFacts07 {
+@@ -15,7 +16,6 @@
+     bool sameDistanceAndEndpoints;
+ };
+ 
+-#if defined(S5_ISOLATED_CANDIDATES) && S5_ISOLATED_CANDIDATES == 1
+ // valid=false cancels this experiment for the lane. A real hit at tMax
+ // must remain distinguishable from a miss until the shadow distance sink.
+ struct S5Candidate07 {
+@@ -83,7 +83,6 @@
+     }
+     return S5Candidate07{as_type<float>(best), owner, true, owner != 0xffffffffu};
+ }
+-#endif
+ 
+ inline float s5_enumerated_distance(
+     metal::float3 o, metal::float3 direction, float viewDistance,
+@@ -92,7 +91,6 @@
+     device type_15 const& surfaceColors,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-#if defined(S5_ISOLATED_CANDIDATES) && S5_ISOLATED_CANDIDATES == 1
+     if (as_type<uint>(viewDistance) <= as_type<uint>(3250.0f) && s5_ray_ok(o, direction, g)) {
+         const S5Candidate07 result = s5_try_enumerate(o, direction, nativeScene, facts);
+         if (result.valid) {
+@@ -100,6 +98,6 @@
+             return 1150.0f;
+         }
+     }
+-#endif
+     return city_query(o, direction, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
+ }
++#endif

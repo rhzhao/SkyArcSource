@@ -1,0 +1,995 @@
+--- R4/C01/diagnostic/compare222.py
++++ R5/C01/diagnostic/compare222.py
+@@ -1,10 +1,11 @@
+-"""Duo219 R4 · C01 · 222 诊断包的离线判定（取代 R4dyn 的 compare222.py）。
++"""Duo219 R5 · C01 · 222 诊断包的离线判定。入口和原有参数与 R4 相同，判据更严。
+ 
+-相对 compare222.py：几何通道跨页归并后再判；换材质时顶点颜色表与命中表面表分别必须变化；
+-投影者与 BLAS 的期望面数按保留档位的范围判。采集模块与日志格式不变。
++默认按完整口径判：必查项缺任何一个，结论就是 INCOMPLETE，不会是 PASS。
+ 
+     python3 -I -B compare222.py <base.log> <run.log> [--like <other.log>]
+                                 [--base-images DIR] [--run-images DIR] [--tsv PATH]
++                                [--blas-faces N,N,..] [--expect222 expect222.json [--platform mobile|desktop]]
++    python3 -I -B compare222.py --chain <base> <remove> <move> <rebuild> <paint> <undo> <redo> <reject> [--blas-faces ..]
+     python3 -I -B compare222.py --self-test <samples 目录>
+ 
+ 输入是控制台日志原文，只取前缀为 "PUB219 " 的行，其他输出一律忽略。
+@@ -64,7 +65,12 @@
+     raw = [l[l.index(PREFIX):].rstrip("\r\n") for l in text.splitlines() if PREFIX in l]
+     if not raw:
+         raise ValueError(f"{label}: 没有 {PREFIX.strip()} 行")
+-    rows = [json.loads(l[len(PREFIX):]) for l in raw]
++    try:
++        rows = [json.loads(l[len(PREFIX):]) for l in raw]
++    except json.JSONDecodeError as e:
++        raise ValueError(f"{label}: 有一行不是合法 JSON（{e.msg}）") from None
++    if any(not isinstance(r, dict) or "seq" not in r or "kind" not in r or "edit" not in r for r in rows):
++        raise ValueError(f"{label}: 有一行缺 seq、kind 或 edit")
+     if [r["seq"] for r in rows] != list(range(len(rows))):
+         raise ValueError(f"{label}: 行号不连续，日志被截断或混入了另一次启动")
+     end = rows[-1]
+@@ -114,7 +120,9 @@
+         return any(r[0] == status and needle in f"{r[1]} {r[2]}" for r in self.rows)
+ 
+ 
+-def compare(base, run, like=None, base_images=None, run_images=None):
++def compare(base, run, like=None, base_images=None, run_images=None, blas_faces=None):
++    """base、run、like 是 load() 的返回值。blas_faces 是 BLAS 输入里目标楼允许的面数集合
++    （各档位各一个值，取自 C05 R4proof 的 expect222.json）；不给时 BLAS 的期望记为未观测。"""
+     rep = Report()
+     edit = run[0]["edit"]
+     regions = base[0].get("regions", [])
+@@ -136,15 +144,15 @@
+     if edit in DESTINATION and target is None:
+         rep.add("FAIL", "region", f"{edit} 需要目的地区域 {DESTINATION[edit][0]}，日志里没有")
+     identical = edit in ("undo", "reject")
++    geometric = edit in ("remove", "move", "redo", "rebuild")
+ 
+     # ---- 内容通道 ----------------------------------------------------------
+-    # 几何通道按通道归并后再判：删掉或追加几千个顶点会让 100 万顶点一页的页界滑动，
+-    # 同一个面换到相邻页是正常的。归并用面数和多重集摘要的和，与分页无关。
+     b, r = streams(base), streams(run)
+     if not r:
+         rep.add("FAIL", "content", "run 没有任何 content 行：只有自报号不构成发布证据")
+ 
+     def rollup(table):
++        """几何通道按通道归并：面数与多重集摘要的和，与分页无关。"""
+         out = {}
+         for key, row in table.items():
+             if key[2] != "triangles":
+@@ -154,12 +162,20 @@
+                 out[(key[0], region)] = (n + d["n"], (m + int(d["m"], 16)) & M64)
+         return out
+ 
++    def rows(table, ch, pick):
++        """若干张表归并后的（行数, 多重集摘要, 张数）。"""
++        n = m = count = 0
++        for key, row in table.items():
++            if key[0] == ch and key[2] == "table" and pick(key[1]):
++                n, m, count = n + row["all"]["n"], (m + int(row["all"]["m"], 16)) & M64, count + 1
++        return n, m, count
++
+     rb, rr = rollup(b), rollup(r)
+     for (ch, region) in sorted(set(rb) | set(rr)):
+         x, y = rb.get((ch, region), (0, 0)), rr.get((ch, region), (0, 0))
+         rep.raw("rollup", ch, region, x[0], f"{x[1]:016x}", y[0], f"{y[1]:016x}")
+     delta = {k: rr.get(k, (0, 0))[0] - rb.get(k, (0, 0))[0] for k in set(rb) | set(rr)}
+-    changed, tables = {}, {"vertex": [0, 0], "surfaces": [0, 0], "other": [0, 0]}
++    changed = {}
+     for key in sorted(set(b) | set(r)):
+         ch, name = key[0], f"{key[1]}#{key[3]}"
+         x, y = b.get(key), r.get(key)
+@@ -172,123 +188,192 @@
+                 rep.raw("class", ch, name, key[2], label, c, d["n"], d["h"], d["m"])
+         if (x or y).get("bad_index"):
+             rep.add("FAIL", f"channel/{ch}", f"{name} 有越界索引")
+-        differs = x is None or y is None or not same(x, y)
+-        if key[2] == "table" and ch == "material":
+-            kind = "vertex" if key[1].endswith("/paint") else "surfaces" if key[1].startswith("surfaces/") else "other"
+-            tables[kind][0] += 1
+-            tables[kind][1] += differs
+-        if differs:
++        if x is None or y is None or not same(x, y):
+             changed.setdefault(ch, []).append(name)
+             if identical:
+                 rep.add("FAIL", f"channel/{ch}", f"{name} 与 base 不同，{edit} 之后必须逐位相同")
+             elif x is None or y is None:
+                 rep.add("INFO", f"channel/{ch}", f"内容流 {name} 只在一份日志里（页数变化），已并入通道归并")
++
++    # 每个区域单独比：目的地以外的盒子连同区域外，面数和多重集摘要都必须不变。
+     for ch in GEOMETRY:
+-        if (ch, "rest") not in rb or (ch, "rest") not in rr:
++        if (ch, "*") not in rb or (ch, "*") not in rr:
+             continue
+-        if rb[(ch, "rest")] != rr[(ch, "rest")]:
+-            rep.add("FAIL", f"channel/{ch}",
+-                    f"归并后区域外的面变了（{delta[(ch, 'rest')]:+d} 面），影响超出登记范围")
++        fixed = ["rest"] + [n for n in names if edit == "paint" or n not in ("old", target)]
++        for region in (fixed if not identical else []):
++            if rb.get((ch, region), (0, 0)) != rr.get((ch, region), (0, 0)):
++                where = "区域外" if region == "rest" else f"区域 {region}"
++                rep.add("FAIL", f"channel/{ch}",
++                        f"归并后{where}的面变了（{delta.get((ch, region), 0):+d} 面或内容不同），影响超出登记范围")
+         if edit == "paint" and rb[(ch, "*")] != rr[(ch, "*")]:
+             rep.add("FAIL", f"channel/{ch}", "归并后的位置摘要变了，换材质不应移动任何面")
+ 
+-    for ch in CHANNELS:
++    for ch in GEOMETRY:
+         item = f"channel/{ch}"
+-        pages = (sum(k[0] == ch for k in b), sum(k[0] == ch for k in r))
++        pages = tuple(sum(k[0] == ch and k[2] == "triangles" for k in t) for t in (b, r))
+         if not all(pages):
+             missing = " 和 ".join(l for l, n in zip(("base", "run"), pages) if not n)
+-            rep.add("UNOBSERVED", item, f"{missing} 没有这条通道的真实内容", True)
++            rep.add("UNOBSERVED", item, f"{missing} 没有这条通道的三角形内容", True)
+             continue
+         if rep.has("FAIL", item):
+             continue
+         moved = {reg: delta.get((ch, reg), 0) for reg in names}
+         lost = -moved.get("old", 0)
+-        others = {k: v for k, v in moved.items() if k not in ("old", target) and v}
+-        if ch == "material":
+-            if identical:
+-                rep.add("VERIFIED", item, f"{pages[1]} 张表与 base 逐位相同", True)
+-            elif edit in ("remove", "rebuild", "paint") and ch not in changed:
+-                rep.add("FAIL", item, f"{edit} 之后材质通道没有任何变化")
+-            else:
+-                note = "逐位相同" if ch not in changed else f"{len(changed[ch])} 张表有变化"
+-                rep.add("VERIFIED", item, f"{pages[1]} 张表，{note}", True)
+-            continue
+         if identical:
+             rep.add("VERIFIED", item, f"{pages[1]} 条内容流与 base 逐位相同", True)
+         elif edit == "paint":
+-            if any(moved.values()):
+-                rep.add("FAIL", item, f"换材质不应改变面数：{moved}")
+-            else:
+-                rep.add("VERIFIED", item, f"{pages[1]} 条内容流，归并后位置与面数不变", True)
++            rep.add("VERIFIED", item, f"{pages[1]} 条内容流，各区域位置与面数不变", True)
+         elif lost <= 0:
+             rep.add("FAIL", item, f"旧址没有减少（{-lost:+d} 面），这条通道没有跟着更新")
+-        elif others:
+-            rep.add("FAIL", item, f"不该变的区域变了：{others}")
+         elif edit == "remove":
+-            rep.add("VERIFIED", item, f"旧址 {-lost:+d} 面，其余区域不变", True)
++            rep.add("VERIFIED", item, f"旧址 {-lost:+d} 面，其余区域内容不变", True)
+         elif moved.get(target, 0) != lost:
+             rep.add("FAIL", item, f"旧址 {-lost:+d} 面，{target} {moved.get(target, 0):+d} 面，两者应相等")
+         else:
+-            rep.add("VERIFIED", item, f"旧址 {-lost:+d} 面，{target} {lost:+d} 面，其余区域不变", True)
++            rep.add("VERIFIED", item, f"旧址 {-lost:+d} 面，{target} {lost:+d} 面，其余区域内容不变", True)
+ 
+-    # 换材质：主画面与镜像共用的顶点颜色表、光追命中用的表面表，必须各自都变。
+-    # 只有其中一张变，就是另一条通道还在用旧颜色。
+-    if edit == "paint":
+-        for kind, label in (("vertex", "顶点颜色表 */paint（主画面与镜像）"), ("surfaces", "命中表面表 surfaces/*（光追）")):
+-            total, moved_tables = tables[kind]
+-            if not total:
+-                rep.add("UNOBSERVED", f"paint/{kind}", f"日志里没有{label}", True)
+-            elif not moved_tables:
+-                rep.add("FAIL", f"paint/{kind}", f"{label} {total} 张全部与 base 相同：这条通道没有换色")
+-            else:
+-                rep.add("VERIFIED", f"paint/{kind}", f"{label} {moved_tables}/{total} 张有变化", True)
++    # ---- 材质通道：顶点颜色表、命中表面表、反射分块，各判各的 ------------------
++    page_paint = lambda name: name.endswith("/paint") and name != "city/paint"
++    surface = lambda name: name.startswith("surfaces/")
++    # 表面表与光追输入一行对一面。脱节就是命中材质错位。
++    for label, table in (("base", b), ("run", r)):
++        for key, row in table.items():
++            if key[0] == "blas" and key[2] == "triangles" and key[1].startswith("class/"):
++                twin = table.get(("material", "surfaces/" + key[1][6:], "table", key[3]))
++                if twin is None:
++                    rep.add("UNOBSERVED", "material/lockstep", f"{label} 有 {key[1]} 没有对应的表面表", True)
++                elif twin["all"]["n"] != row["all"]["n"]:
++                    rep.add("FAIL", "material/lockstep",
++                            f"{label} {key[1]} 有 {row['all']['n']} 面，表面表 {twin['all']['n']} 行：命中材质会错位")
++    has_blas = all(any(k[0] == "blas" and k[2] == "triangles" for k in t) for t in (b, r))
++    if has_blas and not rep.has("FAIL", "material/lockstep") and not rep.has("UNOBSERVED", "material/lockstep"):
++        rep.add("VERIFIED", "material/lockstep", "两份日志里每个 BLAS 类的面数都等于其表面表行数", True)
++    pb, pr = rows(b, "material", page_paint), rows(r, "material", page_paint)
++    sb_, sr_ = rows(b, "material", surface), rows(r, "material", surface)
++    rep.raw("tables", "paint", *pb, *pr)
++    rep.raw("tables", "surfaces", *sb_, *sr_)
++    if not pb[2] or not pr[2]:
++        rep.add("UNOBSERVED", "channel/material", "缺逐页的顶点颜色表 district/*/paint", True)
++    elif identical:
++        ok = not changed.get("material")
++        rep.add("VERIFIED" if ok else "FAIL", "channel/material",
++                "全部材质表与 base 逐位相同" if ok else "材质表与 base 不同", ok)
++    elif edit in ("move", "redo", "rebuild"):
++        # 平移或异地重建不增删颜色行：跨页归并后的行集合必须守恒。
++        ok = pb[:2] == pr[:2]
++        rep.add("VERIFIED" if ok else "FAIL", "channel/material",
++                f"顶点颜色行归并后{'守恒' if ok else '不守恒'}：base {pb[0]} 行 run {pr[0]} 行", ok)
++    elif edit == "remove":
++        ok = pr[0] < pb[0]
++        rep.add("VERIFIED" if ok else "FAIL", "channel/material",
++                f"顶点颜色行 {pb[0]} → {pr[0]}" + ("" if ok else "：删楼后应减少"), ok)
++    else:  # paint
++        ok = pb[0] == pr[0] and pb[1] != pr[1]
++        rep.add("VERIFIED" if ok else "FAIL", "channel/material",
++                f"顶点颜色行数 {pb[0]} → {pr[0]}，内容{'已变' if pb[1] != pr[1] else '未变'}", ok)
++    if geometric and has_blas:
++        want = sum(v for (ch, reg), v in delta.items() if ch == "blas" and reg == "*")
++        # 删楼：行数随面数减少。异地重建：行集合守恒，但楼排到了流尾，至少一张表的顺序会变。
++        # 原位平移：行集合和顺序都可以不变。
++        reordered = any(k[0] == "material" and surface(k[1]) and (k not in b or not same(b[k], r[k])) for k in r)
++        ok = (sr_[0] - sb_[0] == want
++              and (edit != "remove" or sr_[0] < sb_[0])
++              and (edit != "rebuild" or reordered)
++              and (edit == "remove" or sb_[:2] == sr_[:2]))
++        rep.add("VERIFIED" if ok else "FAIL", "material/surfaces",
++                f"表面表行数变化 {sr_[0] - sb_[0]:+d}，BLAS 面数变化 {want:+d}"
++                + ("" if ok else "：表面表没有按这种改动该有的方式跟着光追输入更新"), ok)
++    if geometric:
++        key = ("mirror", "shell_grid", "table", 1)
++        if key not in b or key not in r:
++            rep.add("UNOBSERVED", "mirror/shell_grid", "缺反射分块表 shell_grid", True)
++        elif same(b[key], r[key]):
++            rep.add("FAIL", "mirror/shell_grid", "反射分块表与 base 相同：楼变了，倒影代理没有跟着变")
++        else:
++            rep.add("VERIFIED", "mirror/shell_grid", "反射分块表相对 base 已变化", True)
+ 
+-    # 期望面数。主画面与镜像是全部细节档，必须相等。投影者段和 BLAS 输入只含一部分档位
+-    #（移动端 TraceBuilder::fit 会丢掉细档，casters 也只是一段），所以只要求同号且不超过期望。
+-    for e in (x for x in run if x["kind"] == "expect"):
++    # 换材质：旧址那栋楼所在的每一页、每一个 BLAS 类，对应的表都必须变。
++    # 别的页变了不算数：那可能只是共享材质的其他楼，或者换色做到一半被拒。
++    if edit == "paint":
++        hits = {"vertex": [], "surfaces": []}
++        for key, row in b.items():
++            if key[2] == "triangles" and row["regions"].get("old", {}).get("n", 0) > 0:
++                if key[0] == "main" and key[1] != "city":
++                    hits["vertex"].append(("material", key[1] + "/paint", "table", key[3]))
++                if key[0] == "blas" and key[1].startswith("class/"):
++                    hits["surfaces"].append(("material", "surfaces/" + key[1][6:], "table", key[3]))
++        for kind, label in (("vertex", "顶点颜色表（主画面与镜像）"), ("surfaces", "命中表面表（光追）")):
++            item = f"paint/{kind}"
++            if not hits[kind]:
++                rep.add("UNOBSERVED", item, f"base 里找不到旧址楼所在的{'页' if kind == 'vertex' else ' BLAS 类'}，无法指认哪张表必须变", True)
++                continue
++            stale = [k[1] for k in hits[kind] if k in b and k in r and same(b[k], r[k])]
++            lost = [k[1] for k in hits[kind] if k not in b or k not in r]
++            if lost:
++                rep.add("UNOBSERVED", item, f"缺{label} {' '.join(lost)}", True)
++            elif stale:
++                rep.add("FAIL", item, f"{label} {' '.join(stale)} 与 base 相同：旧址楼所在的这部分没有换色")
++            else:
++                rep.add("VERIFIED", item, f"{label} {' '.join(k[1] for k in hits[kind])} 已变化", True)
++
++    # ---- 期望面数 ----------------------------------------------------------
++    # 主画面、镜像、光栅投影者是全部细节档，必须与期望相等。BLAS 只含保留的档位，
++    # 目标楼在其中的面数只能是 blas_faces 里的某一个值；不给这张表就不下结论。
++    expects = [x for x in run if x["kind"] == "expect"]
++    if geometric and not any(e["ch"] == "main" and e["region"] == "old" for e in expects):
++        rep.add("UNOBSERVED", "expect", "日志里没有修订函数给出的期望面数", True)
++    for e in expects:
+         got, want = delta.get((e["ch"], e["region"]), 0), e["delta_faces"]
+         item = f"expect/{e['ch']}/{e['region']}"
+-        if e["ch"] in ("main", "mirror") or want == 0:
++        if e["ch"] != "blas" or want == 0:
+             status = "VERIFIED" if got == want else "FAIL"
+-            rep.add(status, item, f"期望 {want:+d} 面，独立数得 {got:+d} 面")
+-        elif got and (got > 0) == (want > 0) and abs(got) <= abs(want):
+-            rep.add("VERIFIED", item, f"全档期望 {want:+d} 面，这条通道保留的档位里数得 {got:+d} 面")
++            rep.add(status, item, f"期望 {want:+d} 面，独立数得 {got:+d} 面", status == "VERIFIED")
++        elif not has_blas:
++            rep.add("UNOBSERVED", item, "没有 BLAS 内容（光追关闭）", True)
++        elif not blas_faces:
++            rep.add("UNOBSERVED", item,
++                    f"全档期望 {want:+d} 面，数得 {got:+d} 面。保留档位下应有的面数没有给（--blas-faces），不下结论", True)
++        elif (got > 0) == (want > 0) and abs(got) in blas_faces:
++            rep.add("VERIFIED", item, f"数得 {got:+d} 面，是允许的档位面数 {sorted(blas_faces)} 之一", True)
+         else:
+-            rep.add("FAIL", item, f"全档期望 {want:+d} 面，数得 {got:+d} 面：应同号、非零且不超过期望")
++            rep.add("FAIL", item, f"数得 {got:+d} 面，不在允许的档位面数 {sorted(blas_faces)} 里")
+ 
+     if edit == "redo" or like is not None:
+         if like is None:
+             rep.add("UNOBSERVED", "like", "redo 应与 move 逐位相同，没有给 --like move.log", True)
++        elif like[0]["build"] != run[0]["build"] or like[0].get("regions") != run[0].get("regions"):
++            rep.add("FAIL", "like", "--like 那份日志的 build 或区域与 run 不同")
++        elif like[0]["edit"] == edit or (edit == "redo" and like[0]["edit"] != "move"):
++            rep.add("FAIL", "like", f"--like 那份日志的 edit 是 {like[0]['edit']}：redo 只能与 move 比，也不能与自己比")
+         else:
+             other = streams(like)
+             diff = sorted(f"{k[0]}:{k[1]}#{k[3]}" for k in set(other) | set(r)
+                           if k not in other or k not in r or not same(other[k], r[k]))
+-            if diff:
++            if diff or not r:
+                 rep.add("FAIL", "like", f"与 {like[0]['edit']} 那次不同的内容流：{' '.join(diff[:6])}")
+             else:
+                 rep.add("VERIFIED", "like", f"{len(r)} 条内容流与 {like[0]['edit']} 那次逐位相同", True)
+ 
+     # ---- 每图凭据 ----------------------------------------------------------
+-    # 按图号配对。视角名可以是 old_front 这类标签，也可以是 DYN-0k，两边必须相同。
+-    shots = lambda rows: {x["image"]: x for x in rows if x["kind"] == "shot"}
++    shots = lambda rws: {x["image"]: x for x in rws if x["kind"] == "shot"}
+     sb, sr = shots(base), shots(run)
+-    for label, rows, table in (("base", base, sb), ("run", run, sr)):
+-        if len([x for x in rows if x["kind"] == "shot"]) != len(table):
++    for label, rws, table in (("base", base, sb), ("run", run, sr)):
++        if len([x for x in rws if x["kind"] == "shot"]) != len(table):
+             rep.add("FAIL", "shot", f"{label} 里同一个图号有不止一张图")
+         for number, x in table.items():
+             if not 1 <= number <= len(VIEWS):
+                 rep.add("INFO", "shot", f"{label} 有约定之外的图号 {number}（{x['view']}）")
+     for image, view in enumerate(VIEWS, 1):
+         x, y = sb.get(image), sr.get(image)
+-        for label, row, rows in (("base", x, base), ("run", y, run)):
++        for label, row in (("base", x), ("run", y)):
+             if row is None:
+                 continue
+             rep.raw("shot", view, label, row["image"], row.get("serial"), row.get("crc32"),
+-                    row["pose"]["h"], row["pose"]["m"], row.get("uniforms", {}).get("h"), row["pub"]["h"])
++                    row["pose"]["h"], row["pose"]["m"], (row.get("uniforms") or {}).get("h"), row["pub"]["h"])
+             for ch, per in (row.get("in_frustum") or {}).items():
+                 for region, (seen, total) in per.items():
+                     rep.raw("in_frustum", view, label, ch, region, seen, total)
+-            for key, obs in row.get("obs", {}).items():
++            for key, obs in (row.get("obs") or {}).items():
+                 rep.raw("state", view, label, key, obs["s"], obs.get("n", ""))
+         if x is None or y is None:
+             missing = " 和 ".join(l for l, v in (("base", x), ("run", y)) if v is None)
+@@ -302,8 +387,8 @@
+             rep.add("VERIFIED", f"pose/{view}", f"逐位相同 {x['pose']['h']}", True)
+         else:
+             rep.add("FAIL", f"pose/{view}", f"抓图 pose 不一致：{x['pose']['h']} 与 {y['pose']['h']}，两张图不可比")
+-        for label, row, rows in (("base", x, base), ("run", y, run)):
+-            final = rows[-1].get("pub")
++        for label, row, rws in (("base", x, base), ("run", y, run)):
++            final = rws[-1].get("pub")
+             if final is None:
+                 rep.add("UNOBSERVED", f"pub/{view}", f"{label} 的封口行没有内容封口", True)
+             elif row["pub"] != final:
+@@ -315,18 +400,21 @@
+         else:
+             rep.add("VERIFIED", f"crc/{view}", f"base {x['crc32']} run {y['crc32']}", True)
+             for label, row, folder in (("base", x, base_images), ("run", y, run_images)):
+-                path = None if folder is None else pathlib.Path(folder) / f"DYN-{image:02d}.png"
+-                if path is None or not path.is_file():
+-                    rep.add("UNOBSERVED", f"file/{view}", f"{label} 没有给图片，文件未核对")
++                if folder is None:
++                    rep.add("UNOBSERVED", f"file/{view}", f"{label} 没有给图片目录，文件未核对")
+                     continue
++                path = pathlib.Path(folder) / f"DYN-{image:02d}.png"
++                if not path.is_file():
++                    rep.add("FAIL", f"file/{view}", f"{label} 给了图片目录，但没有 {path.name}")
++                    continue
+                 actual = f"{zlib.crc32(path.read_bytes()) & 0xFFFFFFFF:08x}"
+                 status = "VERIFIED" if actual == row["crc32"] else "FAIL"
+                 rep.add(status, f"file/{view}", f"{label} {path.name} 实算 {actual}，凭据 {row['crc32']}")
+-        if "uniforms" in x and "uniforms" in y:
++        if x.get("uniforms") and y.get("uniforms"):
+             note = "逐位相同" if x["uniforms"] == y["uniforms"] else "不同"
+             rep.add("INFO", f"uniforms/{view}", f"{note}：base {x['uniforms']['h']} run {y['uniforms']['h']}")
+         for key in STATES:
+-            ox, oy = x.get("obs", {}).get(key), y.get("obs", {}).get(key)
++            ox, oy = (x.get("obs") or {}).get(key), (y.get("obs") or {}).get(key)
+             item = f"state/{key}/{view}"
+             if ox is None or oy is None or "unknown" in (ox["s"], oy["s"]):
+                 rep.add("UNOBSERVED", item, f"base {ox and ox['s']} run {oy and oy['s']}", True)
+@@ -334,30 +422,38 @@
+                 rep.add("FAIL", item, f"参与状态不同：base {ox['s']} run {oy['s']}，两张图不可比")
+             else:
+                 rep.add("VERIFIED", item, f"{ox['s']}，数量 base {ox.get('n', '-')} run {oy.get('n', '-')}", True)
+-        # 太阳直射在、两条投影路径却都观测为不参与：这张图里没有投影。
+         for label, row in (("base", x), ("run", y)):
+-            o = {k: v["s"] for k, v in row.get("obs", {}).items()}
++            o = {k: v["s"] for k, v in (row.get("obs") or {}).items()}
+             if o.get("light/sun") == "yes" and o.get("shadow/district") == "no" and o.get("shadow/rt") == "no":
+                 rep.add("FAIL", f"state/shadow/{view}", f"{label} 有太阳直射，但街区深度和光追两条投影路径都没有参与")
++        # 入镜面数。必查：没有它就不知道这张图有没有对着该拍的地方。
+         fx, fy = x.get("in_frustum"), y.get("in_frustum")
+-        site = "old" if view.startswith("old") else DESTINATION["move" if view.startswith("move") else "rebuild"][0]
+-        site = site if site in names else next((n for n in ("new",) if n in names), site)
+-        if fx is None or fy is None or site not in fx.get("main", {}):
+-            rep.add("UNOBSERVED", f"frustum/{view}", "没有视锥平面，入镜面数未统计")
++        site = "old" if image <= 2 else DESTINATION["move" if image <= 4 else "rebuild"][0]
++        site = site if site in names else ("new" if "new" in names else site)
++        item = f"frustum/{view}"
++        if not fx or not fy or any(site not in (f.get(ch) or {}) for f in (fx, fy) for ch in ("main",)):
++            rep.add("UNOBSERVED", item, f"没有 {site} 的入镜面数（缺视锥平面或缺通道）", True)
+             continue
++        bad = [ch for ch in ("main", "shadow", "blas")
++               if site in (fx.get(ch) or {}) and site in (fy.get(ch) or {})
++               and fy[ch][site][1] - fx[ch][site][1] != delta.get((ch, site), 0)]
+         (sx, tx), (sy, ty) = fx["main"][site], fy["main"][site]
+-        want = delta.get(("main", site), 0)
+-        if ty - tx != want:
+-            rep.add("FAIL", f"frustum/{view}", f"{site} 盒内面数变化 {ty - tx:+d}，与内容流的 {want:+d} 不符")
+-        elif identical or edit == "paint" or want == 0:
+-            status = "VERIFIED" if (sx, tx) == (sy, ty) else "FAIL"
+-            rep.add(status, f"frustum/{view}", f"{site} 入镜 base {sx}/{tx} run {sy}/{ty}")
++        if bad:
++            rep.add("FAIL", item, f"{site} 盒内面数的变化与内容流不符（{' '.join(bad)}）：拍图用的不是日志记录的那份内容")
++        elif tx == 0 and ty == 0:
++            rep.add("VERIFIED", item, f"{site} 是空址，两边盒内都没有面", True)
++        elif (tx and not sx) or (ty and not sy and site != "old") or (ty and not sy and not geometric):
++            rep.add("FAIL", item, f"相机没有对着 {site}：入镜 base {sx}/{tx} run {sy}/{ty}")
++        elif not geometric or delta.get(("main", site), 0) == 0:
++            ok = (sx, tx) == (sy, ty)
++            rep.add("VERIFIED" if ok else "FAIL", item, f"{site} 入镜 base {sx}/{tx} run {sy}/{ty}", ok)
+         elif site == "old":
+-            status = "VERIFIED" if sx > 0 and sy < sx else "FAIL"
+-            rep.add(status, f"frustum/{view}", f"旧址入镜面数 {sx} → {sy}（入镜不等于可见，暴露面以图为准）")
++            ok = sy < sx
++            rep.add("VERIFIED" if ok else "FAIL", item,
++                    f"旧址入镜面数 {sx} → {sy}（入镜不等于可见，暴露面以图为准）", ok)
+         else:
+-            status = "VERIFIED" if sy > sx else "FAIL"
+-            rep.add(status, f"frustum/{view}", f"{site} 入镜面数 {sx} → {sy}")
++            ok = sy > sx
++            rep.add("VERIFIED" if ok else "FAIL", item, f"{site} 入镜面数 {sx} → {sy}", ok)
+ 
+     for x in run:
+         if x["kind"] == "unavailable":
+@@ -365,7 +461,7 @@
+         if x["kind"] == "claimed":
+             rep.raw("claimed", x["name"], *x["values"])
+             rep.add("INFO", "claimed", f"{x['name']} = {x['values']}（自报，只展示）")
+-    gpu = lambda rows: {(x["ch"], x["name"], x["what"]): (x["bytes"], x["dims"]) for x in rows if x["kind"] == "gpu"}
++    gpu = lambda rws: {(x["ch"], x["name"], x["what"]): (x["bytes"], x["dims"]) for x in rws if x["kind"] == "gpu"}
+     gb, gr = gpu(base), gpu(run)
+     for key in sorted(set(gb) | set(gr)):
+         rep.raw("gpu", *key, gb.get(key), gr.get(key))
+@@ -393,6 +489,51 @@
+         return load(f.read(), str(path))
+ 
+ 
++def tier_faces(path, platform=None):
++    """从 C05 R4proof 的 expect222.json 取目标楼在 BLAS 输入里可能有的面数：每个档位一个值。
++    platform 给 mobile 或 desktop 时只取那一档表；不给就取两张表的并集。
++    具体是哪一档由 C05 的 check222.py 判，这里只保证数到的面数是某个合法档位的值。"""
++    with open(path, encoding="utf-8") as f:
++        tiers = json.load(f)["tiers"]
++    picked = {k: v for k, v in tiers.items() if not platform or k.startswith(platform)}
++    if not picked:
++        raise ValueError(f"expect222.json 里没有 {platform} 档表")
++    faces = {int(t["old"]) for table in picked.values() for name, t in table.items() if name.startswith("open")}
++    if not faces or min(faces) <= 0:
++        raise ValueError("expect222.json 的档位面数为空或非正")
++    return faces
++
++
++def chain(paths, blas_faces=None):
++    """八模式等价链（JC-R4-03 并行试）：base 之后依次是 remove move rebuild paint undo redo reject。
++    逐个与 base 比，再核模式之间的等价与分离。这些是八次冷启动整景重建之间的关系，
++    不是同一进程里的撤销、重做或回滚，不能当作在线回滚的证据。"""
++    logs = [read(p) for p in paths]
++    by = {l[0]["edit"]: l for l in logs}
++    if [l[0]["edit"] for l in logs] != list(EDITS):
++        print(f"FAIL chain 需要按顺序给出八份日志 {' '.join(EDITS)}，实际是 {[l[0]['edit'] for l in logs]}")
++        return 1
++    worst = 0
++    for edit in EDITS[1:]:
++        rep = compare(by["base"], by[edit], by["move"] if edit == "redo" else None, blas_faces=blas_faces)
++        code = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep.verdict()]
++        worst = 1 if 1 in (worst, code) else max(worst, code)
++        print(f"{rep.verdict()} chain/{edit} " + "; ".join(f"{r[1]} {r[2]}" for r in rep.rows if r[0] == "FAIL")[:300])
++    sig = {e: tuple(sorted((k, json.dumps({a: v for a, v in row.items() if a not in ('seq', 'edit')}, sort_keys=True))
++                           for k, row in streams(l).items())) for e, l in by.items()}
++    poses = {e: tuple(x["pose"]["h"] for x in l if x["kind"] == "shot") for e, l in by.items()}
++    checks = [("base undo reject 三者内容相同", sig["base"] == sig["undo"] == sig["reject"]),
++              ("move 与 redo 内容相同", sig["move"] == sig["redo"]),
++              ("base remove move rebuild paint 两两不同", len({sig[e] for e in ("base", "remove", "move", "rebuild", "paint")}) == 5),
++              ("八次启动的六个位姿逐位相同", len(set(poses.values())) == 1 and len(poses["base"]) == len(VIEWS))]
++    for text, ok in checks:
++        print(("VERIFIED" if ok else "FAIL") + " chain/lattice " + text)
++        worst = 1 if not ok else worst
++    print("INFO chain 以上是八次冷启动整景重建之间的等价关系，不是在线撤销、重做或回滚的证据")
++    print(f"compare222 chain verdict={('PASS', 'FAIL', 'INCOMPLETE')[worst]}")
++    return worst
++
++
+ def self_test(folder):
+     """用随附样例日志跑正控和负控。manifest.json 写明每份日志应得的结论和应出现的条目。"""
+     folder = pathlib.Path(folder)
+@@ -400,36 +541,58 @@
+     base = read(folder / "base.log")
+     for name, case in manifest["cases"].items():
+         like = read(folder / case["like"]) if case.get("like") else None
+-        rep = compare(base, read(folder / name), like)
++        faces = set(case["blas_faces"]) if case.get("blas_faces") else None
++        images = folder if case.get("images") else None
++        rep = compare(base, read(folder / case.get("log", name)), like, None, images, faces)
+         got = rep.verdict()
+         assert got == case["verdict"], (name, got, [r for r in rep.rows if r[0] in ("FAIL", "UNOBSERVED") and (r[0] == "FAIL" or r[3])])
+         for status, needle in case.get("must", []):
+-            assert rep.has(status, needle), (name, status, needle, rep.rows)
++            assert rep.has(status, needle), (name, status, needle, [r for r in rep.rows if r[0] != "INFO"])
+         print(f"{name}: {got}" + "".join(f" [{s} {n}]" for s, n in case.get("must", [])))
+     text = (folder / "remove.log").read_text(encoding="utf-8")
+     broken = {"截断": text[: text.rindex(PREFIX)], "改动": text.replace('"n":2', '"n":3', 1),
+-              "拼接": text + (folder / "move.log").read_text(encoding="utf-8")}
++              "拼接": text + (folder / "move.log").read_text(encoding="utf-8"), "空文件": "",
++              "坏 JSON": text.replace(PREFIX + "{", PREFIX + "{{", 1)}
+     for label, bad in broken.items():
+         try:
+             load(bad, label)
+             raise AssertionError(label)
+         except ValueError as e:
+             print("refused:", e)
+-    render(compare(base, read(folder / "rebuild.log")))
+-    print(f"self-test ok: {len(manifest['cases'])} logs")
++    order = [folder / f"{e}.log" for e in EDITS]
++    assert chain(order, set(manifest.get("blas_faces", []))) == 0
++    assert chain(order[:1] + order[2:] + order[1:2]) == 1
++    print(f"self-test ok: {len(manifest['cases'])} cases")
+ 
+ 
+ def main(argv):
+-    if len(argv) == 3 and argv[1] == "--self-test":
+-        return self_test(argv[2])
+-    if len(argv) < 3 or len(argv) % 2 == 0:
+-        raise SystemExit(__doc__)
+-    options = dict(zip(argv[3::2], argv[4::2]))
+-    unknown = set(options) - {"--like", "--base-images", "--run-images", "--tsv"}
+-    if unknown:
+-        raise SystemExit(f"未知参数 {sorted(unknown)}")
+-    like = read(options["--like"]) if "--like" in options else None
+-    rep = compare(read(argv[1]), read(argv[2]), like, options.get("--base-images"), options.get("--run-images"))
++    """入口与参数与 R4 相同。新增可选的 --blas-faces 与 --chain。输入有问题时打印原因并以 1 退出，不抛异常。"""
++    try:
++        if len(argv) == 3 and argv[1] == "--self-test":
++            return self_test(argv[2])
++        extra = {}
++        for flag in ("--blas-faces", "--expect222", "--platform"):
++            if flag in argv[1:-1]:
++                i = argv.index(flag)
++                extra[flag] = argv[i + 1]
++                argv = argv[:i] + argv[i + 2:]
++        faces = {int(x) for x in extra.get("--blas-faces", "").split(",") if x} or None
++        if "--expect222" in extra:
++            faces = (faces or set()) | tier_faces(extra["--expect222"], extra.get("--platform"))
++        if len(argv) > 1 and argv[1] == "--chain":
++            sys.exit(chain(argv[2:], faces))
++        if len(argv) < 3 or len(argv) % 2 == 0:
++            raise SystemExit(__doc__)
++        options = dict(zip(argv[3::2], argv[4::2]))
++        unknown = set(options) - {"--like", "--base-images", "--run-images", "--tsv"}
++        if unknown:
++            raise ValueError(f"未知参数 {sorted(unknown)}")
++        like = read(options["--like"]) if "--like" in options else None
++        rep = compare(read(argv[1]), read(argv[2]), like, options.get("--base-images"),
++                      options.get("--run-images"), faces)
++    except (ValueError, KeyError, TypeError, OSError) as e:
++        print(f"compare222 verdict=FAIL refused={type(e).__name__}: {e}")
++        sys.exit(1)
+     sys.exit(render(rep, options.get("--tsv")))
+ 
+ 
+--- R4/C01/diagnostic/frame222.py
++++ R5/C01/diagnostic/frame222.py
+@@ -1,76 +1,159 @@
+-"""Duo219 R4 · C01 · 222 诊断照片的投影范围离线检查（JC-R3-02 并行试的离线部分）。
++"""Duo219 R5 · C01 · 222 诊断照片的投影范围离线检查。入口和参数与 R4 相同。
+ 
+     python3 -I -B frame222.py <dynamic219.json> <含 PUB219 行的日志> [宽 高]
+     python3 -I -B frame222.py --self-test
+ 
+-只做一件事：用每张图实际使用的 vp 把各区域盒投到屏幕上，回答“这张图有没有对着它该拍的地方，
+-占画面多大”。不读图片，不读 GPU，不改任何包。它不判断遮挡，也不判断画面内容对不对。
++用每张图实际使用的 vp 把各区域盒投到屏幕上，回答“这张图有没有对着它该拍的地方，占画面多大”。
++不读图片，不读 GPU，不改任何包。不判断遮挡，也不判断画面内容对不对。
+ 
+-输入：
+-  dynamic219.json  C03 写的每图元数据，frames[] 里要有 serial、vp（列主序 16 个数）、origin（3 个数）
+-  日志             取其中 PUB219 start 行的 regions，以及 shot 行的 in_frustum 做交叉核对
++相对 R4：
++  盒子先在齐次裁剪空间里按 Metal 的六个面裁剪（-w<=x<=w，-w<=y<=w，0<=z<=w），再投影。
++  近裁面前面的盒子、跨过相机平面的盒子、只是包围框扫过画面的盒子，都按真实可见部分算。
++  vp、origin、eye 必须是 16、3、3 个有限数，空值和非数直接判未观测，不会抛异常。
++  日志必须是单段、封口完好的 PUB219（用同目录 compare222.load 校验）。
++  元数据的 mode、build 必须与日志的 edit、build 一致。
++  每张图的 vp 加 eye 重算摘要，必须等于日志里该图凭据的 pose。
++  盒子整个在画面里时，采集模块数到的入镜面数必须等于盒内总面数；缺入镜面数判未观测。
+ 图号 1、2 应对着 old，3、4 对着 near，5、6 对着 far。
+-结果：VERIFIED 盒子在画面里；FAIL 盒子完全在画面外或在相机后面；UNOBSERVED 缺帧或缺 vp。
+-退出码：全部 VERIFIED 为 0，有 FAIL 为 1，否则 2。
++结果：VERIFIED、FAIL、UNOBSERVED。退出码：全部 VERIFIED 为 0，有 FAIL 为 1，否则 2。
+ """
++import importlib.util
+ import json
+ import math
++import pathlib
++import struct
+ import sys
+ 
+-PREFIX = "PUB219 "
+ SITES = ("old", "old", "near", "near", "far", "far")
++M64 = (1 << 64) - 1
++# 盒子的六个面，角点编号 = x*4 + y*2 + z。
++FACES = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
++# 六个裁剪面，均写成 f(clip) >= 0。
++PLANES = (lambda c: c[3] + c[0], lambda c: c[3] - c[0], lambda c: c[3] + c[1],
++          lambda c: c[3] - c[1], lambda c: c[2], lambda c: c[3] - c[2])
+ 
+ 
++def compare222():
++    spec = importlib.util.spec_from_file_location("compare222", pathlib.Path(__file__).resolve().parent / "compare222.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def finite(values, count):
++    return (isinstance(values, list) and len(values) == count
++            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values))
++
++
++def pose_digest(floats):
++    """与采集模块 Collector::shot 对 pose 的摘要相同：逐个 f32 的小端位模式。"""
++    seed, ordered, total = 0xCBF29CE484222325, 0, 0
++    for n, f in enumerate(floats):
++        own = seed
++        for byte in struct.pack("<f", f):
++            own = ((own ^ byte) * 0x100000001B3) & M64
++        ordered = seed if n == 0 else ordered
++        for byte in own.to_bytes(8, "little"):
++            ordered = ((ordered ^ byte) * 0x100000001B3) & M64
++        x = own ^ 0x9E3779B97F4A7C15
++        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
++        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
++        total = (total + (x ^ (x >> 31))) & M64
++    return {"n": len(floats), "h": f"{ordered:016x}", "m": f"{total:016x}"}
++
++
++def clip(polygon):
++    """Sutherland–Hodgman：把齐次坐标多边形裁到六个面以内。"""
++    for plane in PLANES:
++        out = []
++        for i, a in enumerate(polygon):
++            b = polygon[(i + 1) % len(polygon)]
++            fa, fb = plane(a), plane(b)
++            if fa >= 0:
++                out.append(a)
++            if (fa >= 0) != (fb >= 0):
++                t = fa / (fa - fb)
++                out.append([a[k] + t * (b[k] - a[k]) for k in range(4)])
++        polygon = out
++        if not polygon:
++            break
++    return polygon
++
++
+ def project(vp, origin, box):
+-    """返回 (状态, 画面占比, NDC 包围框)。vp 列主序，裁剪坐标 = vp · (世界 − origin, 1)。"""
+-    corners = [(x, y, z) for x in (box["lo"][0], box["hi"][0])
+-               for y in (box["lo"][1], box["hi"][1]) for z in (box["lo"][2], box["hi"][2])]
+-    pts = []
+-    for c in corners:
+-        q = [c[i] - origin[i] for i in range(3)] + [1.0]
+-        clip = [sum(vp[col * 4 + row] * q[col] for col in range(4)) for row in range(4)]
+-        if clip[3] > 1e-6:
+-            pts.append((clip[0] / clip[3], clip[1] / clip[3]))
+-    if not pts:
+-        return "behind", 0.0, None
+-    lo = [min(p[i] for p in pts) for i in (0, 1)]
+-    hi = [max(p[i] for p in pts) for i in (0, 1)]
+-    w = max(0.0, min(hi[0], 1.0) - max(lo[0], -1.0))
+-    h = max(0.0, min(hi[1], 1.0) - max(lo[1], -1.0))
+-    if w == 0.0 or h == 0.0:
+-        return "outside", 0.0, (lo, hi)
+-    whole = len(pts) == 8 and lo[0] >= -1 and hi[0] <= 1 and lo[1] >= -1 and hi[1] <= 1
+-    return ("inside" if whole else "partial"), w * h / 4.0, (lo, hi)
++    """返回 (状态, 可见部分的屏幕占比, NDC 包围框)。vp 列主序，裁剪坐标 = vp · (世界 − origin, 1)。
++    占比是裁剪后可见多边形的并集包围框面积，仍是上界，但只由真正在视锥里的部分决定。"""
++    corners = []
++    for x in (box["lo"][0], box["hi"][0]):
++        for y in (box["lo"][1], box["hi"][1]):
++            for z in (box["lo"][2], box["hi"][2]):
++                q = [x - origin[0], y - origin[1], z - origin[2], 1.0]
++                corners.append([sum(vp[col * 4 + row] * q[col] for col in range(4)) for row in range(4)])
++    inside = all(all(plane(c) >= 0 for plane in PLANES) for c in corners)
++    points = []
++    for face in FACES:
++        for c in clip([corners[i] for i in face]):
++            if c[3] > 1e-9:
++                points.append((c[0] / c[3], c[1] / c[3]))
++    if not points:
++        behind = all(c[3] <= 0 for c in corners)
++        near = all(PLANES[5](c) < 0 for c in corners)
++        return ("behind" if behind else "nearer than the near plane" if near else "outside"), 0.0, None
++    lo = [max(-1.0, min(p[i] for p in points)) for i in (0, 1)]
++    hi = [min(1.0, max(p[i] for p in points)) for i in (0, 1)]
++    share = max(0.0, hi[0] - lo[0]) * max(0.0, hi[1] - lo[1]) / 4.0
++    return ("inside" if inside else "partial"), share, (lo, hi)
+ 
+ 
+ def check(meta, log_text, size=None):
+-    rows = [json.loads(l[l.index(PREFIX) + len(PREFIX):]) for l in log_text.splitlines() if PREFIX in l]
+-    start = next((r for r in rows if r.get("kind") == "start"), None)
+-    if start is None:
+-        raise ValueError("日志里没有 PUB219 start 行")
+-    regions = {g["name"]: g for g in start["regions"]}
+-    shots = {r["image"]: r for r in rows if r.get("kind") == "shot"}
+-    frames = {f.get("serial"): f for f in meta.get("frames", [])}
++    rows = compare222().load(log_text, "log")           # 单段、封口完好，否则 ValueError
++    start = rows[0]
++    regions = {g["name"]: g for g in start.get("regions", [])}
++    shots = {r["image"]: r for r in rows if r["kind"] == "shot"}
+     out = []
++    if not isinstance(meta, dict) or not isinstance(meta.get("frames"), list):
++        return [("FAIL", "meta", "dynamic219.json 没有 frames 数组")]
++    for key, want in (("mode", start["edit"]), ("build", start["build"])):
++        if meta.get(key) != want:
++            out.append(("FAIL", "meta", f"元数据的 {key} 是 {meta.get(key)!r}，日志是 {want!r}：两者不是同一次启动"))
++    frames = {f.get("serial"): f for f in meta["frames"] if isinstance(f, dict)}
+     for image, site in enumerate(SITES, 1):
+         f, item = frames.get(image), f"frame/DYN-{image:02d}/{site}"
+-        if f is None or len(f.get("vp", [])) != 16 or len(f.get("origin", [])) != 3 or site not in regions:
+-            out.append(("UNOBSERVED", item, "缺这一帧、缺 vp 或 origin，或日志里没有这个区域"))
++        if f is None or site not in regions:
++            out.append(("UNOBSERVED", item, "缺这一帧，或日志里没有这个区域"))
+             continue
++        if not (finite(f.get("vp"), 16) and finite(f.get("origin"), 3) and finite(f.get("eye"), 3)):
++            out.append(("UNOBSERVED", item, "vp、origin 或 eye 不是 16、3、3 个有限数（含空值或非数）"))
++            continue
++        shot = shots.get(image)
++        if shot is None:
++            out.append(("UNOBSERVED", item, "日志里没有这张图的凭据"))
++            continue
++        if shot["pose"] != pose_digest(f["vp"] + f["eye"]):
++            out.append(("FAIL", item, "元数据的 vp 加 eye 与日志里这张图的 pose 摘要不符：不是同一帧，或数值被改过"))
++            continue
+         state, share, box = project(f["vp"], f["origin"], regions[site])
+-        text = f"{state}，占画面 {share * 100:.2f}%"
++        text = f"{state}，可见部分占画面至多 {share * 100:.2f}%"
+         if box and size:
+             px = [((box[0][0] + 1) / 2 * size[0], (1 - (box[1][1] + 1) / 2) * size[1]),
+                   ((box[1][0] + 1) / 2 * size[0], (1 - (box[0][1] + 1) / 2) * size[1])]
+             text += f"，像素框 {px[0][0]:.0f},{px[0][1]:.0f} – {px[1][0]:.0f},{px[1][1]:.0f}"
+-        out.append(("VERIFIED" if share > 0 else "FAIL", item, text))
+-        seen = ((shots.get(image) or {}).get("in_frustum") or {}).get("main", {}).get(site)
+-        if seen and share > 0 and seen[1] > 0 and seen[0] == 0:
+-            out.append(("FAIL", item, f"盒子投在画面里，但采集模块数到的入镜面数是 0/{seen[1]}：视锥平面的坐标约定与 vp 不一致"))
++        if share <= 0:
++            out.append(("FAIL", item, text + "：这张图没有对着该区域"))
++            continue
++        seen = ((shot.get("in_frustum") or {}).get("main") or {}).get(site)
++        if not seen:
++            out.append(("UNOBSERVED", item, text + "；日志里没有入镜面数，无法交叉核对"))
++        elif seen[1] > 0 and seen[0] == 0:
++            out.append(("FAIL", item, text + f"；但采集模块数到的入镜面数是 0/{seen[1]}：视锥平面的坐标约定与 vp 不一致"))
++        elif state == "inside" and seen[0] != seen[1]:
++            out.append(("FAIL", item, text + f"；盒子整个在画面里，入镜面数却是 {seen[0]}/{seen[1]}"))
++        else:
++            out.append(("VERIFIED", item, text + f"；入镜面数 {seen[0]}/{seen[1]}"))
+         for other, g in regions.items():
+             if other != site:
+                 s2, share2, _ = project(f["vp"], f["origin"], g)
+-                out.append(("INFO", f"frame/DYN-{image:02d}/{other}", f"{s2}，占画面 {share2 * 100:.2f}%"))
++                out.append(("INFO", f"frame/DYN-{image:02d}/{other}", f"{s2}，至多 {share2 * 100:.2f}%"))
+     return out
+ 
+ 
+@@ -84,6 +167,8 @@
+ 
+ 
+ def self_test():
++    cmp = compare222()
++
+     def look(eye, target, fov=43.0, aspect=1.42, near=0.55):
+         norm = lambda v: [x / math.sqrt(sum(y * y for y in v)) for x in v]
+         cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+@@ -94,31 +179,87 @@
+         view = [s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -dot(s, eye), -dot(u, eye), dot(f, eye), 1]
+         k = 1 / math.tan(math.radians(fov) / 2)
+         proj = [k / aspect, 0, 0, 0, 0, k, 0, 0, 0, 0, 0, -1, 0, 0, near, 0]
+-        return [sum(proj[c * 4 + r] * view[col * 4 + c] for c in range(4)) for col in range(4) for r in range(4)]
++        m = [sum(proj[c * 4 + r] * view[col * 4 + c] for c in range(4)) for col in range(4) for r in range(4)]
++        return [struct.unpack("<f", struct.pack("<f", v))[0] for v in m]   # 元数据里是 f32
+ 
++    f32 = lambda vs: [struct.unpack("<f", struct.pack("<f", v))[0] for v in vs]
+     box = lambda x: {"lo": [x - 10, 0, -10], "hi": [x + 10, 30, 10]}
+     regions = [dict(box(0), name="old"), dict(box(60), name="near"), dict(box(400), name="far")]
+     origin = [5.0, 2.0, 7.0]
+     centre = {"old": [0, 15, 0], "near": [60, 15, 0], "far": [400, 15, 0]}
+-    frames = []
+-    for image, site in enumerate(SITES, 1):
+-        t = [c - o for c, o in zip(centre[site], origin)]
+-        e = [t[0], t[1] + 20, t[2] + (90 if image % 2 else -90)]
+-        frames.append({"serial": image, "origin": origin, "vp": look(e, t)})
+-    shot = lambda i, seen: PREFIX + json.dumps({"kind": "shot", "image": i, "in_frustum": {"main": {SITES[i - 1]: [seen, 9]}}})
+-    log = PREFIX + json.dumps({"kind": "start", "regions": regions}) + "\n" + "\n".join(shot(i, 9) for i in range(1, 7))
+-    good = check({"frames": frames}, log, (2853, 2007))
+-    assert [r[0] for r in good if r[0] != "INFO"] == ["VERIFIED"] * 6, good
+-    assert all("inside" in r[2] for r in good if r[0] == "VERIFIED"), good
+-    # 相机背对旧址、缺一帧、视锥约定不一致，三种情况分别是 FAIL、UNOBSERVED、FAIL。
+-    away = [dict(f) for f in frames]
++
++    def launch(edits=None, frames_edit=None, seen=9):
++        frames, lines = [], [{"kind": "start", "schema": 2, "regions": regions}]
++        for image, site in enumerate(SITES, 1):
++            t = [c - o for c, o in zip(centre[site], origin)]
++            e = f32([t[0], t[1] + 20, t[2] + (90 if image % 2 else -90)])
++            frame = {"serial": image, "origin": origin, "eye": e, "vp": look(e, t)}
++            (frames_edit or (lambda i, f: None))(image, frame)
++            frames.append(frame)
++            shot = {"kind": "shot", "image": image, "view": f"DYN-{image:02d}", "pose": pose_digest(frame["vp"] + frame["eye"]),
++                    "in_frustum": {"main": {site: [seen, 9]}}}
++            (edits or (lambda i, s: None))(image, shot)
++            lines.append(shot)
++        raw = [cmp.PREFIX + json.dumps(dict(l, seq=n, edit="remove", build=222)) for n, l in enumerate(lines)]
++        raw.append(cmp.PREFIX + json.dumps({"seq": len(raw), "edit": "remove", "build": 222, "kind": "end",
++                                            "lines": len(raw), "all": cmp.seal(raw)}))
++        return {"mode": "remove", "build": 222, "frames": frames}, "noise\n" + "\n".join(raw) + "\n"
++
++    def statuses(results):
++        return {r[1]: r[0] for r in results if r[0] != "INFO"}
++
++    meta, log = launch()
++    good = check(meta, log, (2853, 2007))
++    assert list(statuses(good).values()) == ["VERIFIED"] * 6, good
++    assert render(good) == 0
++
++    def retarget(image, frame, eye, target):
++        if image == 1:
++            frame["eye"], frame["vp"] = f32(eye), look(f32(eye), target)
++
+     t = [c - o for c, o in zip(centre["old"], origin)]
+-    away[0]["vp"] = look([t[0], t[1], t[2] + 90], [t[0], t[1], t[2] + 500])
+-    bad = check({"frames": away[:5]}, log.replace(shot(2, 9), shot(2, 0)))
+-    status = {r[1]: r[0] for r in bad if r[0] != "INFO"}
+-    assert status["frame/DYN-01/old"] == "FAIL" and status["frame/DYN-06/far"] == "UNOBSERVED", status
+-    assert any(r[0] == "FAIL" and "坐标约定" in r[2] and "DYN-02" in r[1] for r in bad), bad
+-    assert render(bad) == 1 and render(good) == 0
++    cases = {
++        # 相机背对旧址
++        "away": (launch(frames_edit=lambda i, f: retarget(i, f, [t[0], t[1], t[2] + 90], [t[0], t[1], t[2] + 500])), "FAIL", "没有对着"),
++        # 相机在盒子里贴着一面墙往外看：整个盒子都在近裁面与相机之间或身后
++        "near": (launch(frames_edit=lambda i, f: retarget(i, f, [t[0], t[1], t[2] + 10.2], [t[0], t[1], t[2] + 500])), "FAIL", "没有对着"),
++        # 入镜面数为 0，说明视锥平面约定不一致
++        "convention": (launch(edits=lambda i, s: s["in_frustum"]["main"].update({SITES[i - 1]: [0, 9]}) if i == 2 else None), "FAIL", "坐标约定"),
++        # 盒子整个在画面里，却只数到 1 个面
++        "partial-count": (launch(seen=1), "FAIL", "整个在画面里"),
++        # 没有入镜面数
++        "no-frustum": (launch(edits=lambda i, s: s.pop("in_frustum")), "UNOBSERVED", "没有入镜面数"),
++        # 元数据里的 vp 含空值
++        "null": (launch(), "UNOBSERVED", "有限数"),
++    }
++    for name, ((m, l), want, needle) in cases.items():
++        if name == "null":      # 空值是事后写进元数据的，凭据仍是原来的
++            m2, l = launch()
++            m2["frames"][0]["vp"][3] = None
++            m = m2
++        results = check(m, l)
++        first = next(r for r in results if r[1] == ("frame/DYN-02/old" if name == "convention" else "frame/DYN-01/old"))
++        assert first[0] == want and needle in first[2], (name, first)
++        print(f"{name}: {first[0]} {first[2][:60]}")
++    # 元数据与日志不是同一次启动、vp 被改过、日志被截断或是两段
++    other = dict(meta, mode="base")
++    assert any(r[0] == "FAIL" and "同一次启动" in r[2] for r in check(other, log))
++    edited = json.loads(json.dumps(meta))
++    edited["frames"][2]["vp"][0] += 0.5
++    assert statuses(check(edited, log))["frame/DYN-03/near"] == "FAIL"
++    for bad in (log[: log.rindex(cmp.PREFIX)], log + log):
++        try:
++            check(meta, bad)
++            raise AssertionError("broken log accepted")
++        except ValueError as e:
++            print("refused:", e)
++    # 包围框扫过画面但盒子其实在视锥一角之外：裁剪后没有可见部分
++    wide = look([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])
++    corner = {"lo": [9.0, 9.0, -6.0], "hi": [11.0, 11.0, -4.0]}
++    assert project(wide, [0, 0, 0], corner)[1] == 0.0
++    assert project(wide, [0, 0, 0], {"lo": [-1.0, -1.0, -6.0], "hi": [1.0, 1.0, -4.0]})[0] == "inside"
++    assert project(wide, [0, 0, 0], {"lo": [-1.0, -1.0, -0.4], "hi": [1.0, 1.0, -0.1]})[1] == 0.0
++    assert project(wide, [0, 0, 0], {"lo": [-1.0, -1.0, -6.0], "hi": [1.0, 1.0, 6.0]})[0] == "partial"
+     print("self-test ok")
+ 
+ 
+@@ -127,11 +268,16 @@
+         return self_test()
+     if len(argv) not in (3, 5):
+         raise SystemExit(__doc__)
+-    with open(argv[1], encoding="utf-8") as f:
+-        meta = json.load(f)
+-    with open(argv[2], encoding="utf-8", errors="replace") as f:
+-        log = f.read()
+-    sys.exit(render(check(meta, log, (int(argv[3]), int(argv[4])) if len(argv) == 5 else None)))
++    try:
++        with open(argv[1], encoding="utf-8") as f:
++            meta = json.load(f)
++        with open(argv[2], encoding="utf-8", errors="replace") as f:
++            log = f.read()
++        results = check(meta, log, (int(argv[3]), int(argv[4])) if len(argv) == 5 else None)
++    except (ValueError, KeyError, TypeError, OSError) as e:
++        print(f"frame222 refused={type(e).__name__}: {e}")
++        sys.exit(1)
++    sys.exit(render(results))
+ 
+ 
+ if __name__ == "__main__":
+--- R4/C01/diagnostic/unsupported.md
++++ R5/C01/diagnostic/unsupported.md
+@@ -1,47 +1,50 @@
+-# 222 诊断：硬阻断与不支持的条件（C01 R4）
++# 222 诊断：支持、未测、硬阻断（C01 R5）
+ 
+-依据：D/work/mix-dry222a/local-proof.json（build 222，tag dry222a，`installed: false`，`results: "file identity only, no device claim"`）及其所指实物。我核对了三份锁定文件在 D/work/app 里的摘要与 local-proof 一致：采集模块 c0e1cf78…（即我的 R4dyn 稿）、C03 胶水 6c20cf12…（R4dynB）、C05 修订 8daa8e52…（R4dyn）。只读核对，没有改动任何一处。
++实物 222 还没有拍。下面的“支持”指工具有这条判据并且在样例上验证过；“未测”指没有真实数据验证过；两者不要混读。
+ 
+-## 一、222 上线前的硬阻断
++## 一、工具现在支持判什么
+ 
+-这里的“上线”指把 222 诊断包的判定结果当作动态世界同代发布的证据来用。下面任何一条不满足，结果都不能这样用。
++| 能判 | 工具 | 样例里的正控与负控 |
++|---|---|---|
++| 八种模式的上传内容是否按该模式应有的方式变化，逐通道、逐区域、跨页归并 | `compare222.py` | 7 份正控；`blas-stale`、`leak`、`near-corrupt`、`undo-residue` 等 |
++| 换材质是否落到旧址楼所在的页和 BLAS 类上 | 同上 | `paint-stale-vertex`、`paint-other-page-only`、`paint-stale-surfaces`、`paint-other-class-only` |
++| 表面表是否与光追输入一行对一面、反射分块是否跟着几何变 | 同上 | `remove-stale-surfaces`、`remove-stale-shell` |
++| 期望面数：主、镜、光栅投影者相等；BLAS 属于合法档位 | 同上 | `wrong-count`、`blas-residue`、`no-expect`、`no-blas-faces` |
++| 六张图的凭据：图号、位姿逐位相同、拍图时发布内容等于日志记录、PNG 的 CRC、八个状态键、入镜面数 | 同上 | `pose-drift`、`missing-shot`、`lights-unknown`、`no-frustum`、`paint-camera-away`、`missing-png` |
++| redo 与 move 逐位相同；八模式等价链 | 同上，`--like`、`--chain` | `redo-differs`、`like-self`，链顺序错 |
++| 六张图是否各自对着该拍的区域盒，可见部分至多占多大；元数据与日志是否同一次启动、同一帧 | `frame222.py` | 背对、贴近裁面、约定不一致、数量不符、缺入镜数、空值、元数据不符、vp 被改 |
++| 日志完整性：截断、改动、两次启动拼接、空文件、坏 JSON | 两者 | 五种都拒绝 |
+ 
++旧样例复核：R4 和 R4dyn 的 40 份样例用 R5 脚本重跑，没有一份比原结论更宽松（evidence/legacy-samples.log）。
++
++## 二、222 上线前的硬阻断
++
+ | # | 阻断 | 现状 | 解除条件 |
+ |---|---|---|---|
+-| H1 | **判定工具必须是 `compare222.py`。** R4dyn 的 `compare219.py` 在分页滑动时把正确的删除和重建判成 FAIL，在换材质时主画面颜色没更新也判 PASS | 已复现：同一批样例上旧脚本对 remove、rebuild 报 FAIL，对“顶点颜色没换”的 paint 报 PASS（evidence/r4dyn-compare-on-r4-samples.log） | 用本目录的 `compare222.py` |
+-| H2 | **还没有任何一份真机或真实场景日志。** local-proof 自己写明只核对了文件身份。采集模块、胶水、修订函数合在一起只在 C03 的测试桩上跑过 | 未验 | 至少一组 `base` 加七种模式的真实日志通过 `compare222.py`，且结论不是 INCOMPLETE |
+-| H3 | **六张图必须各自对着该拍的地方。** C03 测试桩日志里旧址盒的入镜面数是 0 | 读源码看，胶水的视锥平面约定与采集模块一致；没有用真实矩阵验证 | `frame222.py` 对真实 `dynamic219.json` 六项全部 VERIFIED，且没有“坐标约定不一致”的 FAIL |
+-| H4 | **`base` 与每次运行的六个位姿必须逐位相同。** 否则两张图不可比 | 由 `compare222.py` 的 `pose/*` 检查，没有真实数据 | 六项 `pose/*` 全部 VERIFIED |
+-| H5 | **必查状态键不能缺。** 投影路径、倒影、光追、太阳、航标灯、车灯 | R4dynB 胶水已补 `shadow/rt`、`light/beacons`、`light/cars`；读不到时它会填 `Unknown` | 真实日志里八个必查键在六张图上都不是 `unknown` |
+-| H6 | **换材质必须两张表都变。** 主画面与镜像共用的顶点颜色表、光追命中用的表面表 | `compare222.py` 分别判 `paint/vertex`、`paint/surfaces` | 两项都 VERIFIED |
+-| H7 | **反射壳的换色没有证据。** C06-R3-08 指出 C05 R3 自测里壳的换色数是 0。采集模块对壳只记了壳派生的反射分块表 `shell_grid` | 归 C05。我这边只能看到 `shell_grid` 变没变 | C05 说明 paint 下壳的预期，并在 `DYN219` 行里给出壳的换色数；或把 paint 的结论限定为“不含反射壳” |
+-| H8 | **静态主稿没有接线。** 222 诊断是每次启动整景重建，不经过 `Publisher` 和 `Ledger` | 设计如此 | 222 的结果不能用来说明运行中换代、回滚、压力下保旧是否正确。那部分只有 CPU 联合单测 |
++| H1 | 判定必须用 R5 的 `compare222.py` 和 `frame222.py`。R4 的两份有已证实的误收 | R5 已交 | 用本目录的版本 |
++| H2 | **没有任何真实的 222 日志、`dynamic219.json` 或图片** | 未测 | base 加七种模式的真实数据跑完，结论不是 INCOMPLETE |
++| H3 | BLAS 档位：`compare222.py` 只判面数属于合法档位，哪一档由 C05 `check222.py` 判 | 两个工具都只在合成数据上跑过 | 同一批真实日志两个工具都通过；Mac 的档位还需要主线程提供工作集大小 |
++| H4 | 六张图必须对着各自的区域盒，位姿与 base 逐位相同 | 未测。C03 测试桩日志里旧址入镜数是 0 | `frame222.py` 六项 VERIFIED，`compare222.py` 的 `pose/*`、`frustum/*` 全部 VERIFIED |
++| H5 | 八个必查状态键在六张图上都要有观测值 | R4dynB 胶水已提供，读不到时填未知 | 真实日志里没有 `unknown` |
++| H6 | 换材质的结论不含反射壳。按 C05 R4proof，壳的换色预期是 0，反射分块保留旧色 | 设计如此 | 结论里写明“不含反射壳”，或另行处理壳 |
++| H7 | 换材质的跨包保旧：排在 K06 之前的同键面在流内复核前已换色 | 归 C05，`check222.py` 判 HARD | 只在 C05 判该次启动有效时采信 `compare222.py` 的 paint 结论 |
++| H8 | 静态主稿没有接线。222 每次启动整景重建，不经过发布器和账本 | 设计如此 | 222 的结果不能说明运行中换代、回滚、压力保旧是否正确。`--chain` 的等价链同理 |
+ 
+-## 二、不支持的条件
++## 三、未测与不支持
+ 
+-出现下列情况时，工具给出的是 UNOBSERVED、INCOMPLETE 或直接拒绝，不会给 PASS。
++**未测（工具有判据，没有真实数据验证过）**
++- 真实页数下的跨页归并。样例只有三页。
++- 真实的 `shell_grid`、`city/paint`、多类表面表。字段名取自 R4dynB 胶水源码，没有真实日志核对。
++- `frame222.py` 的位姿摘要核对假定 `dynamic219.json` 的 `frames[].eye` 就是胶水放进 `pose` 的那三个数。读胶水源码是这样，没有真实文件核对。约定不符时它会报 FAIL。
++- 光栅投影者按“与期望相等”判，依据是母本里分区页的投影者段覆盖全部索引。旧址楼若落在聚合城市页，这条不成立，会误报 FAIL。
++- 图片 CRC 相符的情形。
++- 换材质时颜色行“行数不变、内容变”的判据，在真实数据上是否会被分页影响。
+ 
+-**采集与日志**
+-- 只有自报号、没有内容行：FAIL。
+-- 日志被截断、被改动、两次启动拼在一起、同进程重建场景产生多段：拒绝加载。多段日志需先按段切开。
+-- `base` 与运行的区域定义不同、第一个区域不是 `old`、模式需要的目的地区域不存在：FAIL。
+-- 构建号不同的两份日志：FAIL。
+-
+-**看不到的东西，工具不替它们下结论**
+-- 加速结构内部内容、阴影纹理和倒影纹理的像素：不回读，日志里是 `unavailable`。结论只覆盖它们的**构建输入**。
+-- 遮挡和可见性：`in_frustum` 和 `frame222.py` 都只说盒子在不在视锥里、投在屏幕哪里。拆楼后是否真的露出后方立面，要看图。
+-- 图片内容：`compare222.py` 只核对 PNG 的 CRC 与凭据是否对应（给了图片目录时），不比较像素。
+-- GPU 探针、纹理微块回读（JC-R3-02 的 GPU 部分）：按裁定暂缓，锁定包不加编码和读回。
+-- 上传点凭证门控（JC-R3-01 的运行期部分）、进程内热换与 refit（JC-R3-03）：按裁定不接入，本目录没有实现。
+-
+-**数值与口径**
+-- 区域按面心是否落在盒内计数。盒内若有地面、道路或邻楼的面，`old` 的基线不是 0，判定只看相对 `base` 的变化量。
+-- 投影者段和 BLAS 输入的期望面数只判“同号、非零、不超过全档期望”。它不能发现“BLAS 少删了一部分面”这种情况，除非 C05 给出该设备上实际保留的档位对应的面数。
+-- 跨页归并用面数和多重集摘要的和。两个面互换页是允许的；内容变了而面数恰好不变、多重集摘要又恰好相同的情况理论上存在，概率是 64 位碰撞量级。
+-- 材质类号取 `Vertex.paint[3]`（R4dynB 胶水已改）。类号与 C05 材质码 `k` 的对应是胶水保证的，我没有独立核对。
+-- `uniforms` 两边不同只列出不判。
+-
+-**没有覆盖的模式和场景**
+-- 运行中编辑、连续太阳、移动物体、多光源叠加：222 诊断是冷启动整景重建，不涉及。
+-- 时段：照片在启动参数给的时段拍。夜间没有太阳直射，投影相关的状态键会是“不参与”，这是正常结果，但那组图不能说明投影更新是否正确。
+-- 模拟器或关闭光追：不建光追输入，BLAS 通道没有内容行，`compare222.py` 报未观测，结论是 INCOMPLETE。这是应有的结果，不能当作通过。
++**不支持（工具不下结论，或直接拒绝）**
++- 遮挡与可见性。入镜面数和投影都只说盒子在不在视锥里。拆楼后是否露出后方立面，看图。
++- 图片像素。投影框内外的差分由主线程另做（JC-R4-02），本工具不读图片内容。
++- 加速结构内部、阴影与倒影纹理的像素。不回读。
++- 模拟器或关闭光追：没有 BLAS 内容，结论是 INCOMPLETE。
++- 同一进程多段日志、不同 build 的日志、区域定义不同的日志：拒绝或 FAIL。
++- 旧址楼不在任何分区页里（`paint/vertex` 找不到该变的页）：未观测。
++- 在线撤销、重做、回滚、热换：222 不产生这类证据。

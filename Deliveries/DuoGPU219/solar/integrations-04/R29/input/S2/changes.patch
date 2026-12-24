@@ -1,0 +1,427 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R28 S2. Single opaque city-AS face over an expanded closed cell.
++//! R29 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -815,8 +815,9 @@
+ 
+ // Includes the exit receipt handle even for idle and empty-only workers.
+ const ONE_SHOT: bool = dusk_metered(false, false) && !STRIP_REUSE;
++type LocalMeter = std::cell::Cell<Option<(u64, u64)>>;
+ const WORKER: usize = std::mem::size_of::<DuskWorker<'static>>()
+-    + if ONE_SHOT { std::mem::size_of::<std::cell::Cell<Option<u64>>>() } else { 0 };
++    + if ONE_SHOT { std::mem::size_of::<LocalMeter>() } else { 0 };
+ 
+ /// Also charge this object on other routes if the closure constructs it.
+ pub const fn dusk_worker_base() -> u64 {
+@@ -847,6 +848,21 @@
+     Ok([fixed, total.checked_sub(fixed).ok_or(Fault::Check)?])
+ }
+ 
++/// Classify the actual joined closures. The result belongs exclusively
++/// to plain_workers OR dusk, never both. Only dusk enters dusk_peak.
++pub fn dusk_worker_charge(
++    workers: usize, day: bool, fused: bool, tracked_peak: u64,
++) -> Result<u64, Fault> {
++    if dusk_metered(day, fused) {
++        dusk_worker_parts(workers, tracked_peak)?;
++        return Ok(tracked_peak);
++    }
++    if workers > 64 || tracked_peak != 0 {
++        return Err(Fault::Check);
++    }
++    dusk_plain_worker_base().checked_mul(workers as u64).ok_or(Fault::Size)
++}
++
+ /// Pre-ticket trial only. Reprice the window, gather, shared workspace
+ /// and both directions with the resulting schedule before issuing a grant.
+ pub fn dusk_worker_limit(
+@@ -947,6 +963,15 @@
+         return Ok(0);
+     }
+     dusk_tier_bytes_per_thread(grid, rows, triangles, day == Some(false) && indexed)
++}
++
++/// Same route choice as P2 dispatch, before spawning workers. Unknown
++/// direction may use either object, but may not claim the indexed rate.
++pub fn dusk_worker_unit(
++    grid: [u32; 2], rows: u32, triangles: usize, day: Option<bool>, fused: bool, indexed: bool,
++) -> Result<u64, Fault> {
++    let page = dusk_page_unit(grid, rows, triangles, day, fused, indexed)?;
++    Ok(page.max(dusk_plain_worker_base()))
+ }
+ 
+ /// Inclusive unit for a tracked closure. A plain idle closure instead
+@@ -1166,8 +1191,10 @@
+     let threads = schedule.threads.clamp(1, 64);
+     let workers = threads.min(strips);
+     let metered = dusk_metered(false, schedule.fused);
+-    let unit = dusk_page_unit(grid, rows, actual.triangles, Some(false), schedule.fused, indexed)?;
+-    let worker_budget = unit.checked_mul(workers as u64).ok_or(Fault::Size)?;
++    let unit = dusk_worker_unit(grid, rows, actual.triangles, Some(false), schedule.fused, indexed)?;
++    let worker_budget = if metered {
++        unit.checked_mul(workers as u64).ok_or(Fault::Size)?
++    } else { 0 };
+     let bins = super::upper::day_csr_bound(grid, actual.triangles, rows)?;
+     let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
+     let fine = u64::from(grid[0]) * u64::from(rows);
+@@ -1201,16 +1228,21 @@
+     pub fn csr_bound(&self) -> u64 { self.bins }
+     pub fn worker_bound(&self) -> u64 { self.worker_budget }
+     pub fn plain_bound(&self) -> u64 {
+-        if self.metered { 0 } else { self.workers as u64 * dusk_plain_worker_base() }
++        if self.metered { 0 } else { self.workers as u64 * self.unit }
++    }
++    pub fn matches_work_limits(&self, planes: u64, gather: u64) -> bool {
++        self.admitted && self.ticket.live() && self.workspace == [planes, gather]
++            && self.loan.as_ref().is_some_and(|ws| !ws.refused && !ws.closed
++                && ws.belongs_to(&self.ticket, self.workspace, self.indexed))
+     }
+     pub fn gather_free(&self) -> bool { self.indexed && self.ticket.live() }
+ 
+-    /// Without a separate ordinary stack grant, even idle scratch must
+-    /// fit the worker reservation. No in-ticket concurrency reductions.
++    /// Use only the ordinary worker line from this split. Idle scratch
++    /// cannot borrow unused page space or change the frozen schedule.
+     pub fn admitted(
+         self, ticket: &super::dirty::Ticket, held: &super::upload::PeakSplit,
+     ) -> Result<Self, Fault> {
+-        self.admitted_with_plain(ticket, held, 0)
++        self.admitted_with_plain(ticket, held, held.items.plain_workers)
+     }
+ 
+     /// ordinary is the independently reserved idle scratch allowance,
+@@ -1218,15 +1250,19 @@
+     pub fn admitted_with_plain(
+         mut self, ticket: &super::dirty::Ticket, held: &super::upload::PeakSplit, ordinary: u64,
+     ) -> Result<Self, Fault> {
+-        if self.admitted || !self.matches_ticket(ticket) {
++        if self.admitted || self.loan.is_some() || !self.matches_ticket(ticket) {
+             return Err(Fault::Snapshot);
+         }
+         let items = &held.items;
+-        if items.projection != 0 || held.exclusive != items.bins_or_projection {
++        if ordinary != items.plain_workers || items.projection != 0
++            || held.exclusive != items.bins_or_projection
++        {
+             return Err(Fault::Check);
+         }
+-        if [ordinary, items.dusk, items.bins, held.exclusive, items.planes, items.gather]
+-            .contains(&u64::MAX) || self.plain_bound() > ordinary.max(items.dusk)
++        if [ordinary, items.dusk, items.bins, held.exclusive, items.planes, items.gather,
++            held.build, held.workspace, held.resident].contains(&u64::MAX)
++            || self.plain_bound() > ordinary
++            || ordinary.checked_add(items.dusk).is_none_or(|sum| sum > held.build)
+             || self.bins > items.bins || self.bins > held.exclusive
+             || self.worker_budget > items.dusk || self.workspace[0] > items.planes
+             || self.workspace[1] > items.gather
+@@ -1246,6 +1282,9 @@
+     /// Open at checkout, lend under one lock across the scope, then
+     /// reconcile after the channel and all private worker slots drain.
+     pub fn workspace(&mut self) -> Result<&mut DuskWorkspace, Fault> {
++        if !self.admitted || !self.ticket.live() {
++            return Err(Fault::Snapshot);
++        }
+         let loan = self.loan.as_mut().ok_or(Fault::Check)?;
+         if !loan.belongs_to(&self.ticket, self.workspace, self.indexed) {
+             return Err(Fault::Snapshot);
+@@ -1301,13 +1340,13 @@
+         workers: usize, peak: u64,
+     ) -> Result<super::upper::DayReceipt, Fault> {
+         let mut r = charge.receipt(csr, 0, 0, true)?;
+-        let measured = if self.metered { workers } else { 0 };
++        let worker_charge = dusk_worker_charge(workers, false, self.recipe.fused, peak);
+         r.over |= !self.admitted || !self.ticket.live() || workers != self.workers
+             || !self.loan.as_ref().is_some_and(|ws| ws.closed && !ws.refused
+                 && ws.belongs_to(&self.ticket, self.workspace, self.indexed))
+             || self.metered && workers != 0 && self.joined != Some(peak)
+             || *charge != super::upper::ProjectionCharge::default()
+-            || dusk_worker_parts(measured, peak).is_err() || peak > self.worker_budget
++            || worker_charge.map_or(true, |v| v > self.worker_budget.max(self.plain_bound()))
+             || r.csr_peak > self.bins || if self.workers == 0 {
+                 self.attempted || self.scatter.is_some()
+             } else {
+@@ -1462,12 +1501,40 @@
+         self.closed = true;
+         self.refused = false;
+         Ok(self.peak)
++    }
++
++    /// Under the outgoing loan's lock, after all workers and consumers
++    /// have returned. Preserve its peak before retiring incompatible
++    /// blocks. The incoming job must still open a fresh, funded loan.
++    pub fn close_for_next(
++        &mut self, planes: &mut Vec<PlaneSet>, gather: &mut Vec<Vec<V>>,
++        next_limits: [u64; 2], next_indexed: bool,
++    ) -> Result<[u64; 2], Fault> {
++        if next_limits.contains(&u64::MAX) {
++            self.refused = true;
++            return Err(Fault::Budget);
++        }
++        let peak = self.close(planes, gather)?;
++        if self.held[0] > next_limits[0] {
++            *planes = Vec::new();
++            self.held[0] = 0;
++        }
++        if next_indexed || self.held[1] > next_limits[1] {
++            *gather = Vec::new();
++            self.held[1] = 0;
++        }
++        Ok(peak)
+     }
+ }
+ 
+-// Both routes record an attempted reservation BEFORE calling the allocator
+-// and the returned capacity BEFORE rejecting or releasing a larger block.
+-// MAX is a sticky refusal. Neither value is a process RSS measurement.
++// Preflight does not mutate the receipt. Only an actual allocation or
++// live payload can increase the observed high-water, even on refusal.
++fn require_room(limit: u64, fixed: u64, extra: Option<u64>) -> Result<(), Fault> {
++    let ask = extra.and_then(|v| fixed.checked_add(v)).ok_or(Fault::Size)?;
++    if ask == u64::MAX || ask > limit { Err(Fault::Budget) } else { Ok(()) }
++}
++
++// MAX denotes an unusable receipt, never a measured process RSS.
+ fn record_peak(peak: &mut u64, fixed: u64, extra: Option<u64>) -> Result<u64, Fault> {
+     let charge = extra.and_then(|n| fixed.checked_add(n)).unwrap_or(u64::MAX);
+     *peak = (*peak).max(charge);
+@@ -1484,16 +1551,16 @@
+     indexed: bool,
+     // The plain scratch used by day and fused workers has no exit
+     // receipt. A reset releases pages but must not detach a real worker.
+-    metered: bool,
++    unit: u64,
+     peak: u64,
+ }
+ 
+ // Legacy raster_dusk has no scratch argument. Its synchronous one-shot
+-// raster must run on the same scoped worker. R28 passes scratch directly.
+-// Bridge only a scalar maximum, never a pointer or geometric fact.
++// raster must run on the same scoped worker. P2 passes scratch directly.
++// Bridge only (high-water, worker limit), never a pointer or geometric fact.
+ // None means no owner. Overlapping registrations poison both receipts.
+ std::thread_local! {
+-    static ONE_SHOT_PEAK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
++    static ONE_SHOT_PEAK: LocalMeter = const { std::cell::Cell::new(None) };
+ }
+ 
+ struct OneShotScratch(DuskScratch);
+@@ -1502,13 +1569,13 @@
+     fn drop(&mut self) {
+         if ONE_SHOT {
+             ONE_SHOT_PEAK.with(|slot| {
+-                if let Some(prior) = slot.get() {
++                if let Some((prior, limit)) = slot.get() {
+                     // The temporary has no second counter handle or TLS slot.
+                     // Its own base charge substitutes for the live outer
+                     // worker, so add exactly the inner scratch object here.
+                     let both = self.0.peak_bytes()
+                         .saturating_add(std::mem::size_of::<Self>() as u64);
+-                    slot.set(Some(prior.max(both)));
++                    slot.set(Some((prior.max(both), limit)));
+                 }
+             });
+         }
+@@ -1535,6 +1602,12 @@
+         worker
+     }
+ 
++    pub fn worker_with_limit(&self, unit: u64) -> Result<DuskWorker<'_>, Fault> {
++        let mut worker = DuskScratch::tracked_with_limit(&self.total, unit)?;
++        worker.exited = Some(&self.exited);
++        Ok(worker)
++    }
++
+     /// The limit is the admitted job total, including idle workers.
+     /// An explicit zero-strip grant spawns no workers. The host still
+     /// checks the live plan, direction, source and other budget items.
+@@ -1584,7 +1657,7 @@
+     /// Read-only preview. Drop remains the sole writer of this worker's
+     /// contribution, including when an early return bypasses the last band.
+     pub fn peak_bytes(&self) -> u64 {
+-        if !self.scratch.metered {
++        if self.scratch.unit == 0 {
+             return u64::MAX;
+         }
+         let own = self.scratch.peak_bytes();
+@@ -1592,7 +1665,7 @@
+             return own;
+         }
+         // Non-reuse releases each private heap before another call.
+-        own.max(ONE_SHOT_PEAK.with(|slot| slot.get().unwrap_or(u64::MAX)))
++        own.max(ONE_SHOT_PEAK.with(|slot| slot.get().map_or(u64::MAX, |(peak, _)| peak)))
+     }
+ }
+ 
+@@ -1914,14 +1987,32 @@
+ }
+ 
+ impl DuskScratch {
++    /// Legacy route, after P2 has already admitted all full-size workers.
+     pub fn tracked(total: &AtomicU64) -> DuskWorker<'_> {
++        Self::register(total, u64::MAX)
++    }
++
++    /// P2 pre-reserves the full worker count before starting the scope.
++    /// Passing a whole-job ceiling to each worker would multiply the grant.
++    pub fn tracked_with_limit(total: &AtomicU64, unit: u64) -> Result<DuskWorker<'_>, Fault> {
++        if unit < dusk_worker_base() || unit == u64::MAX {
++            return Err(Fault::Budget);
++        }
++        if ONE_SHOT && ONE_SHOT_PEAK.with(|slot| slot.get().is_some()) {
++            return Err(Fault::Check);
++        }
++        Ok(Self::register(total, unit))
++    }
++
++    fn register(total: &AtomicU64, unit: u64) -> DuskWorker<'_> {
+         if ONE_SHOT {
+             ONE_SHOT_PEAK.with(|slot| {
+-                slot.set(Some(if slot.get().is_some() { u64::MAX } else { 0 }));
++                let prior = if slot.get().is_some() { u64::MAX } else { 0 };
++                slot.set(Some((prior, unit)));
+             });
+         }
+         DuskWorker {
+-            scratch: Self { metered: true, ..Self::default() },
++            scratch: Self { unit, ..Self::default() },
+             total, exited: None, local: std::marker::PhantomData,
+         }
+     }
+@@ -1934,13 +2025,24 @@
+     /// One worker over the entire attempt, including authenticated empty
+     /// bands and early exits. Only a new worker starts a new receipt.
+     pub fn peak_bytes(&self) -> u64 {
+-        let live = dusk_worker_base().saturating_add(self.bytes() as u64);
++        let fixed = if self.unit == 0 { dusk_plain_worker_base() } else { dusk_worker_base() };
++        let live = fixed.saturating_add(self.bytes() as u64);
+         self.peak.max(live)
++    }
++
++    fn preflight(&self, payload: usize, heap: usize) -> Result<(), Fault> {
++        let extra = payload.checked_add(heap).and_then(|v| u64::try_from(v).ok());
++        let limit = if self.unit == 0 && !PAGE_DUSK { u64::MAX } else { self.unit };
++        require_room(limit, dusk_worker_base(), extra)
+     }
+ 
+     fn observe(&mut self, payload: usize, heap: usize) -> Result<(), Fault> {
+         let extra = payload.checked_add(heap).and_then(|v| u64::try_from(v).ok());
+-        record_peak(&mut self.peak, dusk_worker_base(), extra).map(|_| ())
++        let amount = record_peak(&mut self.peak, dusk_worker_base(), extra)?;
++        if self.unit != 0 && amount > self.unit {
++            return Err(Fault::Budget);
++        }
++        Ok(())
+     }
+ 
+     fn clear_strip(&mut self) {
+@@ -1975,9 +2077,9 @@
+             if bytes / PAGE_STRIDE < n {
+                 return Err(Fault::Budget);
+             }
+-            // A failed request keeps its attempted upper bound. An
+-            // over-allocation is recorded before rejection and release.
+-            self.observe(payload, bytes)?;
++            // A denied request allocates nothing. A larger returned
++            // capacity still reaches the receipt before reset on error.
++            self.preflight(payload, bytes)?;
+             let reserved = self.pages.try_reserve_exact(bytes / PAGE_STRIDE);
+             self.observe(payload, self.bytes())?;
+             if reserved.is_err() || self.bytes() != bytes {
+@@ -2990,10 +3092,25 @@
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+     all_min: Option<&mut [f32]>,
+ ) -> Result<[u64; 2], Fault> {
+-    let mut local = OneShotScratch(DuskScratch::default());
+-    local.0.metered = ONE_SHOT && ONE_SHOT_PEAK.with(|slot| {
+-        slot.get().is_some_and(|peak| peak != u64::MAX)
+-    });
++    let unit = if ONE_SHOT {
++        ONE_SHOT_PEAK.with(|slot| {
++            slot.get().and_then(|(peak, limit)| {
++                if peak == u64::MAX { return None; }
++                limit.checked_sub(std::mem::size_of::<OneShotScratch>() as u64)
++            }).filter(|&v| v >= dusk_worker_base()).unwrap_or(0)
++        })
++    } else { 0 };
++    // Do not create an uncharged inner object on a rejected call. Reuse
++    // requires the real scratch argument, never a second private owner.
++    if PAGE_DUSK && unit == 0 {
++        hi.fill(light07::UNKNOWN[0]);
++        lo.fill(light07::UNKNOWN[1]);
++        if let Some(m) = all_min {
++            m.fill(f32::NEG_INFINITY);
++        }
++        return Err(Fault::Budget);
++    }
++    let mut local = OneShotScratch(DuskScratch { unit, ..DuskScratch::default() });
+     raster_dusk_with_scratch(view, tris, rect, hi, lo, all_min, &mut local.0)
+ }
+ 
+@@ -3203,10 +3320,7 @@
+         self.live()?;
+         let bytes = |count: usize| count.checked_mul(std::mem::size_of::<T>())
+             .and_then(|b| u64::try_from(b).ok());
+-        let ask = record_peak(self.peak, self.held, bytes(n))?;
+-        if ask > self.limit {
+-            return Err(Fault::Budget);
+-        }
++        require_room(self.limit, self.held, bytes(n))?;
+         let mut buf = Vec::new();
+         let reserved = buf.try_reserve_exact(n);
+         self.held = record_peak(self.peak, self.held, bytes(buf.capacity()))?;
+@@ -3246,7 +3360,7 @@
+     let view = req.view();
+     let grid = view.grid;
+     let bound = dusk_coarse_bytes(grid, rows, points.len(), columns)?;
+-    if bound.private > limit {
++    if limit == u64::MAX || bound.private > limit {
+         return Err(Fault::Budget);
+     }
+     let path = dusk_request(plan, req, points.len(), rows, flags)?;
+@@ -3351,7 +3465,7 @@
+         // Reject a plain loan before any page allocation or output write.
+         // Both gathered and indexed failures pass through the same reset
+         // below, so no old near or full-cover certificate survives.
+-        if dusk_metered(false, false) && !scratch.metered {
++        if dusk_metered(false, false) && scratch.unit == 0 {
+             return Err(Fault::Budget);
+         }
+         let n = dusk_shape(view, rect, tris.len(), hi.len(), lo.len(),
+@@ -3389,6 +3503,7 @@
+             // Its lifetime ends before the noinline masked frame starts.
+             scratch.pages = Vec::new();
+         }
++        scratch.preflight(payload, scratch.bytes())?;
+         scratch.observe(payload, scratch.bytes())?;
+         let mut dst = Strip {
+             source: DuskSource { tris, ids },
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R28 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R29 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R28 S2.') or not body.startswith(b"//! R28 S2."):
+-        raise ValueError("S2 requires both R28 sources")
++    if not code.startswith(b'"""R29 S2.') or not body.startswith(b"//! R29 S2."):
++        raise ValueError("S2 requires both R29 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-a7602d8f952699ad95ebf531da6010a887f91ce8322fb9162d3c01eab4fa4c0b patch.py
+-7a608e951a735bc75af2ac27c83b6bcc7739cda17b544fa44268196a7cc7fb6c lower.rs
++c9af931d67d1223b5e347d3275e637f3daa44d689563965bc408a037efdc02cc patch.py
++6f4039c9de694f7aee91617818a039c33020eb570f4db7cc248d3bb4d1879c51 lower.rs

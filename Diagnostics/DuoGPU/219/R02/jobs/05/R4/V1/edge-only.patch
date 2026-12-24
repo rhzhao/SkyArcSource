@@ -1,0 +1,11 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -38,7 +38,7 @@
+ mod c04b219;
+ pub(crate) use c04b219::shore;
+ 
+-pub(crate) const EDGE_ENABLED: bool = false;
++pub(crate) const EDGE_ENABLED: bool = true;
+ // R4 is authorized for a later photo-only edge experiment. This guard
+ // runs at scene creation, not per draw. Live flight has no opt-in here.
+ pub(crate) fn edge_photo(args: impl IntoIterator<Item = String>) -> bool {

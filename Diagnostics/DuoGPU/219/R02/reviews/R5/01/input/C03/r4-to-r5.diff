@@ -1,0 +1,800 @@
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/check.py ./check.py
+--- ../../R4/C03/check.py	2026-12-20 07:37:51
++++ ./check.py	2026-12-20 08:20:15
+@@ -86,58 +86,115 @@
+     return re.sub(r"[\s()]", "", t)
+ 
+ 
++def code_mask(t: str) -> list:
++    m, i = [True] * len(t), 0
++    while i < len(t):
++        if t[i] in "\"'":
++            q, st = t[i], i
++            i += 1
++            while i < len(t) and t[i] != q:
++                i += 2 if t[i] == "\\" else 1
++            e = min(i + 1, len(t))
++            for x in range(st, e):
++                m[x] = False
++            i = e
++        else:
++            i += 1
++    return m
++
++
++def balanced(t, mask, at, o, c):
++    if at >= len(t) or t[at] != o:
++        return None
++    d = 0
++    for j in range(at, len(t)):
++        if not mask[j]:
++            continue
++        if t[j] == o:
++            d += 1
++        elif t[j] == c:
++            d -= 1
++            if d == 0:
++                return at, j + 1
++    return None
++
++
++def is_ident(ch):
++    return ch.isalnum() or ch == "_"
++
++
+ def reflected_body(t: str):
+-    start = 0
++    """Mirror of lab219_build::reflected_body (stand-alone name, literals skipped)."""
++    mask, frm = code_mask(t), 0
+     while True:
+-        i = t.find("reflectedHit(", start)
++        i = t.find("reflectedHit(", frm)
+         if i < 0:
+             return None
+-        j, depth = i + len("reflectedHit"), 0
+-        while j < len(t):
+-            if t[j] == "(":
+-                depth += 1
+-            elif t[j] == ")":
+-                depth -= 1
+-                if depth == 0:
+-                    break
+-            j += 1
+-        rest = t[j + 1:]
+-        k = len(rest) - len(rest.lstrip())
+-        if rest[k:k + 1] == "{":
+-            o, d = j + 1 + k, 0
+-            for n in range(o, len(t)):
+-                d += {"{": 1, "}": -1}.get(t[n], 0)
+-                if d == 0:
+-                    return t[o:n + 1]
++        frm = i + len("reflectedHit")
++        if not mask[i] or (i > 0 and is_ident(t[i - 1])):
++            continue
++        r = balanced(t, mask, frm, "(", ")")
++        if r is None:
+             return None
+-        start = i + len("reflectedHit")
++        k = r[1] + len(t[r[1]:]) - len(t[r[1]:].lstrip())
++        if t[k:k + 1] == "{":
++            r2 = balanced(t, mask, k, "{", "}")
++            return t[r2[0]:r2[1]] if r2 else None
+ 
+ 
++def call(body, mask, kw):
++    frm = 0
++    while True:
++        i = body.find(kw, frm)
++        if i < 0:
++            return None
++        frm = i + len(kw)
++        if not mask[i] or (i > 0 and is_ident(body[i - 1])):
++            continue
++        k = i + len(kw)
++        while k < len(body) and body[k].isspace():
++            k += 1
++        r = balanced(body, mask, k, "(", ")")
++        if r:
++            return r
++
++
+ def order_scope(v: str):
+     """Mirror of lab219_build::order_scope; None when accepted, else reason."""
+     t = join_continuations(v)
+-    if "#if0" in squash(t):
++    fk = order_key(t)
++    if "#if0" in fk or "#iffalse" in fk:
+         return "strict: #if 0 present"
+     body = reflected_body(t)
+     if body is None:
+         return "strict: no reflectedHit definition"
+-    key, sq = order_key(body), squash(body)
+-    for dead in ("if(false", "if(0)", "if(0&&", "false&&", "&&false", "while(false"):
+-        if dead in sq:
++    key = order_key(body)
++    for dead in ("iffalse", "if0&&", "if0||", "if0{", "if0;", "whilefalse", "while0", "false&&", "&&false"):
++        if dead in key:
+             return f"strict: constant-false guard {dead!r} in reflectedHit"
+-    r = key.find("query.reset")
+-    if r < 0:
++    if any(i == 0 or (not is_ident(key[i - 1]) and key[i - 1] != ".") for i in range(len(key)) if key.startswith("0&&", i)):
++        return "strict: constant-false guard '0&&' in reflectedHit"
++    mask = code_mask(body)
++    r = call(body, mask, "query.reset")
++    if r is None:
+         return "strict: no query.reset in reflectedHit"
+-    if "nativeScene" not in key[r:]:
+-        return "strict: query.reset without nativeScene"
+-    lp = key.find("whilequery.next")
+-    if lp < 0:
+-        return "strict: no while(query.next()) loop"
+-    if ORDER not in key[lp:]:
+-        return "strict: equal-distance order not inside the hit loop"
+-    if r > lp:
+-        return "strict: loop before reset"
+-    return None
++    if "nativeScene" not in re.split(r"[^A-Za-z0-9_]", body[r[0] + 1:r[1] - 1]):
++        return "strict: query.reset without nativeScene argument"
++    frm = r[1]
++    while True:
++        sub = body[frm:]
++        c = call(sub, code_mask(sub), "while")
++        if c is None:
++            return "strict: no while(query.next()) loop after query.reset"
++        cond, after = order_key(sub[c[0]:c[1]]), frm + c[1]
++        if cond == "query.next":
++            rest = body[after:]
++            k = after + len(rest) - len(rest.lstrip())
++            blk = balanced(body, mask, k, "{", "}")
++            if blk is None:
++                return "strict: hit loop has no braced block"
++            return None if ORDER in order_key(body[blk[0]:blk[1]]) else "strict: equal-distance order not inside the hit loop"
++        frm = after
+ 
+ 
+ def entries(src: str) -> list[str]:
+@@ -270,7 +327,8 @@
+         (lab, "fn json_escape(", 1), (scene, 'super::lab218::mark("scene_build_start"', 1),
+         (scene, "super::lab218::digest_mesh(", 3), (scene, "super::lab218::digest_begin();", 1),
+         (lab, "SEAL_VERSION: u32 = 2", 1), (lab, "fn trial_closed()", 1), (lab, "fn hash_ms()", 1),
+-        (lab, "fn close_part(", 1), (lab, "fn compile_error(", 1), (pipe, "lab::compile_error(lib, &e);", 1),
++        (lab, "fn close_part(", 1), (lab, "fn close_part_artifacts(", 1), (lab, "fn expect_part(", 1),
++        (lab, "fn settle_state(", 1), (lab, "\"lock\\\":\\\"{lock}", 1), (lab, "fn compile_error(", 1), (pipe, "lab::compile_error(lib, &e);", 1),
+         (scene, "super::lab218::log_rt(d, ray::support(d))", 1),
+         (scene, "super::lab218::freeze_resources([", 1),
+         (build, "mod lab219_build;", 1), (build, "lab219_build::generate();", 1),
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/patch.py ./patch.py
+--- ../../R4/C03/patch.py	2026-12-20 07:37:51
++++ ./patch.py	2026-12-20 08:18:37
+@@ -1,6 +1,6 @@
+-"""C03 · Duo 219 R4 public wiring patch (full draft; independent of earlier rounds' files).
++"""C03 · Duo 219 R5 public wiring patch (full draft; independent of earlier rounds' files).
+ 
+-    apply(root, hooks="R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
++    apply(root, hooks="R5" | "R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
+     revert(root) -> list[str]
+ 
+ `root` is a clone of D/baseline/src218 strictly below D/work/. Composition
+@@ -19,7 +19,7 @@
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-ROUND = HERE.parent  # D/jobs/01/R4
++ROUND = HERE.parent  # D/jobs/01/R5
+ JOBS01 = HERE.parents[1]  # D/jobs/01
+ D = HERE.parents[3]  # .../R02
+ # N01-R2-05: every marker of a hook set, not one. A hook module may override
+@@ -142,11 +142,11 @@
+ 
+ 
+ def _hook_paths(hooks) -> dict[str, pathlib.Path]:
+-    if hooks in ("R4", "R3", "R2"):  # a named round, never a silent fallback to another
++    if hooks in ("R5", "R4", "R3", "R2"):  # a named round, never a silent fallback to another
+         return {w: JOBS01 / hooks / w / "patch.py" for w in ("I2", "I1")}
+     if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
+         return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
+-    raise RuntimeError('hooks must be "R4", "R3", "R2", {"I2": path, "I1": path} or None')
++    raise RuntimeError('hooks must be "R5", "R4", "R3", "R2", {"I2": path, "I1": path} or None')
+ 
+ 
+ def _marks(who: str, mod) -> dict[str, list[str]]:
+@@ -259,7 +259,7 @@
+     return files
+ 
+ 
+-def apply(root: pathlib.Path, hooks="R4") -> list[str]:
++def apply(root: pathlib.Path, hooks="R5") -> list[str]:
+     root = pathlib.Path(root).absolute()
+     _guard(root)
+     if not (root / "graphics/src/apple/lab218.rs").is_file():
+@@ -283,14 +283,24 @@
+     return log
+ 
+ 
++_TMP_SEQ = [0]
++
++
+ def _atomic(p: pathlib.Path, text: str) -> None:
+-    tmp = p.with_name(p.name + ".c03tmp")
++    """N01-R4-06b: a unique temporary created exclusively (O_EXCL) next to the
++    target, then os.replace; only the temporary this call created is removed."""
++    _TMP_SEQ[0] += 1
++    tmp = p.with_name(f".{p.name}.c03tmp.{os.getpid()}.{_TMP_SEQ[0]}")
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
++    made = True
+     try:
+-        tmp.write_text(text, encoding="utf-8")
++        with os.fdopen(fd, "w", encoding="utf-8") as f:
++            f.write(text)
+         os.replace(tmp, p)
++        made = False
+     finally:
+-        if tmp.exists():
+-            tmp.unlink()
++        if made:
++            tmp.unlink(missing_ok=True)
+ 
+ 
+ def _commit(root: pathlib.Path, files: dict, applied: list, log: list[str]) -> None:
+@@ -334,14 +344,28 @@
+         if p.exists() and _read(p) != body:
+             raise RuntimeError(f"{rel} changed since apply, refusing revert")
+     log: list[str] = []
+-    for p, t in files.items():
+-        _atomic(p, t)
+-        log.append(f"revert {p.relative_to(root)}")
+-    for rel, _ in _creates():
+-        p = root / rel
+-        if p.exists():
+-            p.unlink()
+-            log.append(f"remove {rel}")
++    # N01-R4-06b: symmetric rollback. Originals and created bodies are kept so
++    # a failure half way restores the applied state exactly.
++    originals = {p: _read(p) for p in files}
++    removed: list[tuple[pathlib.Path, str]] = []
++    done: list[pathlib.Path] = []
++    try:
++        for p, t in files.items():
++            _atomic(p, t)
++            done.append(p)
++            log.append(f"revert {p.relative_to(root)}")
++        for rel, body in _creates():
++            p = root / rel
++            if p.exists():
++                p.unlink()
++                removed.append((p, body))
++                log.append(f"remove {rel}")
++    except Exception:
++        for p in reversed(done):
++            _atomic(p, originals[p])
++        for p, body in removed:
++            _atomic(p, body)
++        raise
+     d = root / "graphics/src/apple/bench219"
+     if d.is_dir() and not any(d.iterdir()):
+         d.rmdir()
+@@ -361,7 +385,7 @@
+     sys.dont_write_bytecode = True
+     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+     if cmd == "apply" and len(sys.argv) >= 3:
+-        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R3" if "--r3-hooks" in sys.argv else "R4"))))
++        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R4" if "--r4-hooks" in sys.argv else "R5"))))
+     elif cmd == "revert" and len(sys.argv) == 3:
+         print("\n".join(revert(pathlib.Path(sys.argv[2]))))
+     elif cmd == "fingerprint":
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/src/edits/10_lab_head.new ./src/edits/10_lab_head.new
+--- ../../R4/C03/src/edits/10_lab_head.new	2026-12-20 02:42:44
++++ ./src/edits/10_lab_head.new	2026-12-20 08:18:06
+@@ -62,6 +62,8 @@
+ static TRIAL: OnceLock<bool> = OnceLock::new();
+ static RT_OFF: OnceLock<bool> = OnceLock::new();
+ static RECOVER: OnceLock<bool> = OnceLock::new();
++/// `--v3-proof` / `--v3-hiz`: the V3 finalizer must register at close.
++static V3_ARGS: OnceLock<bool> = OnceLock::new();
+ pub(super) fn init(args:&[String], trial:bool) {
+     let (arm, raw) = Arm::from_args(args, trial);
+     let arm = *ACTIVE.get_or_init(|| arm);
+@@ -69,6 +71,7 @@
+     TRIAL.get_or_init(|| trial);
+     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
+     RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
++    V3_ARGS.get_or_init(|| args.iter().any(|s| s == "--v3-proof" || s == "--v3-hiz"));
+     diag_init(args);
+     if trial {
+         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/src/edits/11_lab_test.new ./src/edits/11_lab_test.new
+--- ../../R4/C03/src/edits/11_lab_test.new	2026-12-20 02:13:38
++++ ./src/edits/11_lab_test.new	2026-12-20 08:18:59
+@@ -17,3 +17,35 @@
+         assert_eq!(Arm::from_args(&[],true), (Arm::A, "A".to_string()));
+         assert_eq!(Arm::from_args(&["--experiment218".to_string(),"B".to_string()],true).1, "experiment218-closed");
+     }
++    #[test]
++    fn close_fails_closed() {
++        // nothing expected, nothing registered: valid (A launch)
++        assert!(close_verdict().0);
++        expect_part("V1");
++        assert!(!close_verdict().0, "missing V1");
++        close_part("V1", true);
++        assert!(close_verdict().0);
++        close_part("V1", true);
++        assert!(close_verdict().1.contains("\"duplicate\":[\"V1\"]") && !close_verdict().0, "duplicate");
++        // poisoned registry must never sign valid
++        let _ = std::panic::catch_unwind(|| { let _g = CLOSE.lock().unwrap(); panic!("poison"); });
++        let (v, line) = close_verdict();
++        assert!(!v && line.contains("\"lock\":\"poisoned\""), "{line}");
++    }
++    #[test]
++    fn settle_never_idle() {
++        assert_eq!(settle_state(10), "unconfirmed");
++        let e = settle_begin();
++        assert_eq!(settle_state(60_000), "pending");
++        settle_presented(e, 0.0);
++        assert_eq!(settle_state(60_000), "pending", "zero presentedTime never confirms");
++        settle_presented(e + 1, 1.0);
++        assert_eq!(settle_state(60_000), "pending", "other epoch ignored");
++        settle_presented(e, 12.5);
++        assert_eq!(settle_state(60_000), "confirmed");
++        let e2 = settle_begin();
++        assert_eq!(settle_state(0), "unconfirmed", "timeout without ack");
++        settle_presented(e, 13.0);
++        assert_ne!(settle_state(60_000), "confirmed", "stale epoch cannot confirm the new one");
++        let _ = e2;
++    }
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/src/lab218_head.rs ./src/lab218_head.rs
+--- ../../R4/C03/src/lab218_head.rs	2026-12-20 02:41:31
++++ ./src/lab218_head.rs	2026-12-20 08:18:06
+@@ -62,6 +62,8 @@
+ static TRIAL: OnceLock<bool> = OnceLock::new();
+ static RT_OFF: OnceLock<bool> = OnceLock::new();
+ static RECOVER: OnceLock<bool> = OnceLock::new();
++/// `--v3-proof` / `--v3-hiz`: the V3 finalizer must register at close.
++static V3_ARGS: OnceLock<bool> = OnceLock::new();
+ pub(super) fn init(args:&[String], trial:bool) {
+     let (arm, raw) = Arm::from_args(args, trial);
+     let arm = *ACTIVE.get_or_init(|| arm);
+@@ -69,6 +71,7 @@
+     TRIAL.get_or_init(|| trial);
+     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
+     RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
++    V3_ARGS.get_or_init(|| args.iter().any(|s| s == "--v3-proof" || s == "--v3-hiz"));
+     diag_init(args);
+     if trial {
+         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/src/lab218_tail.rs ./src/lab218_tail.rs
+--- ../../R4/C03/src/lab218_tail.rs	2026-12-20 07:38:22
++++ ./src/lab218_tail.rs	2026-12-20 08:18:59
+@@ -237,8 +237,8 @@
+             LIB_NAMES[id as usize], p.is_some(), lib_origin(id), lib_sha(id), p.map_or("", |p| p.note),
+             esc(ERRORS[id as usize].get().map_or("", String::as_str)));
+     }
+-    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"partial\":\"{}\",\"seal\":\"{}\",\"seal_version\":{},\"content\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"rt\":\"{}\"}}",
+-        esc(requested()), esc(&actual()), partial(), seal(), SEAL_VERSION, content(), table::A_SHA[6], resources(), table::STATE, esc(rt_caps()))
++    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"partial\":\"{}\",\"seal\":\"{}\",\"seal_version\":{},\"content\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"build_scope\":\"{}\",\"build_manifest\":\"{}\",\"rt\":\"{}\"}}",
++        esc(requested()), esc(&actual()), partial(), seal(), SEAL_VERSION, content(), table::A_SHA[6], resources(), table::STATE, table::SCOPE, table::MANIFEST, esc(rt_caps()))
+ }
+ 
+ /// Full JSON string escape, control characters as \u00XX (N01-R1-11).
+@@ -367,37 +367,134 @@
+         eprintln!("Duo219 stale content rejected={v} frozen={f}");
+     }
+     // `ms=` of this mark is a timestamp; the hashing cost is hash_ms (summed
+-    // time inside digest_mesh), the only part a load breakdown may subtract.
++    // time inside digest_mesh), a separate reference only: never subtract it from
++    // FPS, frame times or load wall time (phases overlap; N01-R4-06c).
+     let hm = hash_ms().map_or("unmeasured".to_string(), |m| format!("{m:.3}"));
+     mark("content_digest", &format!("meshes={n} bytes={bytes} content={v} hash_ms={hm}"));
+ }
+ /// 16 hex of every source mesh, "" when not computed (normal launch).
+ pub(super) fn content() -> &'static str { CONTENT.get().map_or("", String::as_str) }
+ 
+-// --- trial close (N05-R4-01) ----------------------------------------------------
+-// One public write point after `Duo done` and every finalizer (V1, V3, ...):
+-// the last statement of the trial-finished block in mod.rs. Collectors wait
+-// for exactly one `Duo219 closed` line (with a short deadline) instead of
+-// pulling at `Duo done`. Finalizers report with close_part() beforehand.
+-static CLOSE_PARTS: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
++// --- trial close (N05-R4-01, hardened N01-R4-02) ------------------------------
++// One public write point after `Duo done` and every finalizer: the last
++// statement of the trial-finished block in mod.rs. Exactly one
++// `Duo219 closed` line per process. It is valid only if the lock is sound,
++// every expected part registered exactly once before the close, none came
++// late and all registered parts are ok. Expected parts are the declared ones
++// plus those implied by the launch: VS/VO -> V1; --v3-proof/--v3-hiz -> V3.
++type Artifact = (String, u64, u32);
++struct Close {
++    parts: Vec<(&'static str, bool, Vec<Artifact>)>,
++    expected: Vec<&'static str>,
++    late: Vec<&'static str>,
++}
++static CLOSE: std::sync::Mutex<Close> = std::sync::Mutex::new(Close { parts: Vec::new(), expected: Vec::new(), late: Vec::new() });
+ static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++fn register(name: &'static str, ok: bool, files: Vec<Artifact>) {
++    let late = CLOSED.load(std::sync::atomic::Ordering::Acquire);
++    match CLOSE.lock() {
++        Ok(mut c) if late => {
++            c.late.push(name);
++            eprintln!("Duo219 stale close_part name={name} ok={ok} after close");
++        }
++        Ok(mut c) => c.parts.push((name, ok, files)),
++        Err(_) => eprintln!("Duo219 stale close_part name={name} ok={ok} lock poisoned"),
++    }
++}
+ /// A finalizer's own verdict (e.g. "V1", "V3"), before trial_closed().
+ #[allow(dead_code)] // called by V1/V3 finalizers when they adopt it
+ pub(super) fn close_part(name: &'static str, ok: bool) {
+-    if let Ok(mut v) = CLOSE_PARTS.lock() {
+-        v.push((name, ok));
++    register(name, ok, Vec::new());
++}
++/// J01-R4-03 (parallel trial): the same, with the part's published files as
++/// (file, bytes, crc32). Only extends the closed line; no new file is written.
++#[allow(dead_code)]
++pub(super) fn close_part_artifacts(name: &'static str, ok: bool, files: &[(&str, u64, u32)]) {
++    register(name, ok, files.iter().map(|(f, b, c)| (f.to_string(), *b, *c)).collect());
++}
++/// A part declares that it must register before the close.
++#[allow(dead_code)]
++pub(super) fn expect_part(name: &'static str) {
++    if let Ok(mut c) = CLOSE.lock() {
++        if !c.expected.contains(&name) {
++            c.expected.push(name);
++        }
+     }
+ }
+-/// Prints `Duo219 closed {...}` once per process. `valid` is the AND of the
+-/// registered parts (true with none); `registered` lets a collector require
+-/// the parts it expects (e.g. V1 for VS/VO) instead of trusting `valid`.
++fn implied_parts() -> Vec<&'static str> {
++    let mut v = Vec::new();
++    if matches!(arm(), Arm::VS | Arm::VO) {
++        v.push("V1");
++    }
++    if V3_ARGS.get().copied().unwrap_or(false) {
++        v.push("V3");
++    }
++    v
++}
+ pub(super) fn trial_closed() {
+-    if CLOSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++    if CLOSED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+         return;
+     }
+-    let parts = CLOSE_PARTS.lock().map(|v| v.clone()).unwrap_or_default();
+-    let valid = parts.iter().all(|(_, ok)| *ok);
+-    let list: Vec<String> = parts.iter().map(|(n, ok)| format!("{{\"name\":\"{}\",\"ok\":{ok}}}", json_escape(n))).collect();
+-    eprintln!("Duo219 closed {{\"schema\":1,\"valid\":{valid},\"registered\":{},\"parts\":[{}],\"requested\":\"{}\",\"actual\":\"{}\",\"seal\":\"{}\"}}",
+-        parts.len(), list.join(","), json_escape(requested()), json_escape(&actual()), seal());
++    eprintln!("{}", close_verdict().1);
++}
++/// (valid, `Duo219 closed {...}` line) from the current registry; pure apart
++/// from reading it, so the poisoned/missing/late rules are unit-testable.
++fn close_verdict() -> (bool, String) {
++    let (lock, parts, mut expected, late) = match CLOSE.lock() {
++        Ok(c) => ("ok", c.parts.iter().map(|(n, ok, f)| (*n, *ok, f.clone())).collect::<Vec<_>>(), c.expected.clone(), c.late.clone()),
++        Err(_) => ("poisoned", Vec::new(), Vec::new(), Vec::new()),
++    };
++    for n in implied_parts() {
++        if !expected.contains(&n) {
++            expected.push(n);
++        }
++    }
++    let names: Vec<&str> = parts.iter().map(|p| p.0).collect();
++    let missing: Vec<&str> = expected.iter().copied().filter(|e| !names.contains(e)).collect();
++    let mut duplicate: Vec<&str> = names.iter().copied().filter(|n| names.iter().filter(|m| *m == n).count() > 1).collect();
++    duplicate.dedup();
++    let valid = lock == "ok" && missing.is_empty() && duplicate.is_empty() && late.is_empty() && parts.iter().all(|p| p.1);
++    let q = |v: &[&str]| v.iter().map(|n| format!("\"{}\"", json_escape(n))).collect::<Vec<_>>().join(",");
++    let list: Vec<String> = parts.iter().map(|(n, ok, files)| {
++        let f: Vec<String> = files.iter().map(|(file, bytes, crc)| format!("{{\"file\":\"{}\",\"bytes\":{bytes},\"crc32\":\"{crc:08x}\"}}", json_escape(file))).collect();
++        format!("{{\"name\":\"{}\",\"ok\":{ok},\"artifacts\":[{}]}}", json_escape(n), f.join(","))
++    }).collect();
++    (valid, format!("Duo219 closed {{\"schema\":2,\"valid\":{valid},\"lock\":\"{lock}\",\"registered\":{},\"expected\":[{}],\"missing\":[{}],\"duplicate\":[{}],\"late\":[{}],\"parts\":[{}],\"requested\":\"{}\",\"actual\":\"{}\",\"seal\":\"{}\"}}",
++        parts.len(), q(&expected), q(&missing), q(&duplicate), q(&late), list.join(","), json_escape(requested()), json_escape(&actual()), seal()))
++}
++
++// --- map settle hand-off (J01-R4-02, for I2; zero cost unless called) --------
++// A settle is confirmed only by a presented-time > 0 callback of the current
++// epoch. A zero presentedTime never confirms; after the timeout the state is
++// "unconfirmed", never "idle".
++static SETTLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SETTLE_ACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SETTLE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++#[allow(dead_code)]
++pub(super) fn settle_begin() -> u64 {
++    let e = SETTLE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
++    if let Ok(mut t) = SETTLE_AT.lock() {
++        *t = Some(std::time::Instant::now());
++    }
++    e
++}
++#[allow(dead_code)]
++pub(super) fn settle_presented(epoch: u64, presented_time: f64) {
++    if presented_time > 0.0 && presented_time.is_finite() && epoch == SETTLE_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
++        SETTLE_ACK.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
++    }
++}
++#[allow(dead_code)]
++pub(super) fn settle_state(timeout_ms: u64) -> &'static str {
++    let e = SETTLE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
++    if e != 0 && SETTLE_ACK.load(std::sync::atomic::Ordering::Acquire) == e {
++        return "confirmed";
++    }
++    let elapsed = SETTLE_AT.lock().ok().and_then(|t| *t).map(|t| t.elapsed().as_millis() as u64);
++    match elapsed {
++        Some(ms) if ms >= timeout_ms => "unconfirmed",
++        Some(_) => "pending",
++        None => "unconfirmed",
++    }
+ }
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/src/lab219_build.rs ./src/lab219_build.rs
+--- ../../R4/C03/src/lab219_build.rs	2026-12-20 07:36:23
++++ ./src/lab219_build.rs	2026-12-20 08:17:16
+@@ -152,6 +152,8 @@
+     let mut t = String::new();
+     let _ = writeln!(t, "// Generated by graphics/lab219_build.rs. Do not edit.");
+     let _ = writeln!(t, "pub(super) const STATE: &str = \"{state}\";");
++    let _ = writeln!(t, "pub(super) const SCOPE: &str = \"{}\";", if strict { "strict" } else { "legacy" });
++    let _ = writeln!(t, "pub(super) const MANIFEST: &str = \"{}\";", sha256_hex(man.as_bytes()));
+     let _ = writeln!(t, "pub(super) const A_SHA: [&str; 7] = [");
+     for h in &a_sha {
+         let _ = writeln!(t, "    \"{h}\",");
+@@ -286,77 +288,149 @@
+     t.chars().filter(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect()
+ }
+ 
+-/// Body of the `reflectedHit` definition (balanced braces), if any.
++/// Byte offsets of `text` that are code (not inside "..." or '...').
++fn code_mask(t: &str) -> Vec<bool> {
++    let b = t.as_bytes();
++    let mut m = vec![true; b.len()];
++    let mut i = 0;
++    while i < b.len() {
++        if b[i] == b'"' || b[i] == b'\'' {
++            let q = b[i];
++            let s = i;
++            i += 1;
++            while i < b.len() && b[i] != q {
++                i += if b[i] == b'\\' { 2 } else { 1 };
++            }
++            let e = (i + 1).min(b.len());
++            for x in &mut m[s..e] {
++                *x = false;
++            }
++            i = e;
++        } else {
++            i += 1;
++        }
++    }
++    m
++}
++
++/// Balanced `open..close` span starting at byte `at` (which must be `open`),
++/// ignoring brackets inside literals. Returns the inclusive slice range.
++fn balanced(t: &str, mask: &[bool], at: usize, open: u8, close: u8) -> Option<(usize, usize)> {
++    let b = t.as_bytes();
++    if b.get(at) != Some(&open) {
++        return None;
++    }
++    let mut d = 0i32;
++    for j in at..b.len() {
++        if !mask[j] {
++            continue;
++        }
++        if b[j] == open {
++            d += 1;
++        } else if b[j] == close {
++            d -= 1;
++            if d == 0 {
++                return Some((at, j + 1));
++            }
++        }
++    }
++    None
++}
++
++fn is_ident(c: u8) -> bool {
++    c.is_ascii_alphanumeric() || c == b'_'
++}
++
++/// Body of the `reflectedHit` definition (balanced braces), if any. The name
++/// must stand alone (N01-R4-05: `my_reflectedHit` is not it) and literals are
++/// skipped.
+ pub fn reflected_body(t: &str) -> Option<&str> {
++    let mask = code_mask(t);
++    let b = t.as_bytes();
+     let mut from = 0;
+     while let Some(i) = t[from..].find("reflectedHit(") {
+-        let start = from + i + "reflectedHit".len();
+-        // balanced parameter list
+-        let b = t.as_bytes();
+-        let (mut depth, mut j) = (0i32, start);
+-        while j < b.len() {
+-            match b[j] {
+-                b'(' => depth += 1,
+-                b')' => {
+-                    depth -= 1;
+-                    if depth == 0 {
+-                        break;
+-                    }
+-                }
+-                _ => {}
+-            }
+-            j += 1;
++        let at = from + i;
++        from = at + "reflectedHit".len();
++        if !mask[at] || (at > 0 && is_ident(b[at - 1])) {
++            continue;
+         }
+-        let rest = t.get(j + 1..)?;
+-        let k = rest.len() - rest.trim_start().len();
+-        if rest[k..].starts_with('{') {
+-            let open = j + 1 + k;
+-            let mut d = 0i32;
+-            for (n, c) in t[open..].char_indices() {
+-                match c {
+-                    '{' => d += 1,
+-                    '}' => {
+-                        d -= 1;
+-                        if d == 0 {
+-                            return Some(&t[open..open + n + 1]);
+-                        }
+-                    }
+-                    _ => {}
+-                }
+-            }
+-            return None;
++        let (_, pe) = balanced(t, &mask, from, b'(', b')')?;
++        let k = pe + t[pe..].len() - t[pe..].trim_start().len();
++        if b.get(k) == Some(&b'{') {
++            let (s, e) = balanced(t, &mask, k, b'{', b'}')?;
++            return Some(&t[s..e]);
+         }
+-        from = start;
+     }
+     None
+ }
+ 
+-/// J01-R3-03 (opt-in, SKYARC_ORDER_SCOPE=strict): the order rule must sit in
+-/// the hit loop of the `reflectedHit` definition, after `while(query.next())`
+-/// and the `query.reset(..nativeScene..)`, with no constant-false guard in
+-/// that body and no `#if 0` in the file. Returns the refusal reason.
++/// First `kw(` call in `body` whose name stands alone: (args range, end).
++fn call(body: &str, mask: &[bool], kw: &str) -> Option<((usize, usize), usize)> {
++    let b = body.as_bytes();
++    let mut from = 0;
++    while let Some(i) = body[from..].find(kw) {
++        let at = from + i;
++        from = at + kw.len();
++        if !mask[at] || (at > 0 && is_ident(b[at - 1])) {
++            continue;
++        }
++        let mut k = at + kw.len();
++        while k < b.len() && b[k].is_ascii_whitespace() {
++            k += 1;
++        }
++        if let Some(r) = balanced(body, mask, k, b'(', b')') {
++            return Some((r, r.1));
++        }
++    }
++    None
++}
++
++/// J01-R3-03 / N01-R4-05 (opt-in, SKYARC_ORDER_SCOPE=strict): the order rule
++/// must be inside the balanced block of `while (query.next()) { ... }` in the
++/// `reflectedHit` definition, `nativeScene` must be an argument of the
++/// `query.reset(...)` call that precedes that loop, and no constant-false
++/// guard (parentheses ignored) may appear in the body or `#if 0` in the file.
+ pub fn order_scope(v: &str) -> Result<(), String> {
+     let t = join_continuations(v);
+-    if squash(&t).contains("#if0") {
++    let fk = order_key(&t);
++    if fk.contains("#if0") || fk.contains("#iffalse") {
+         return Err("strict: #if 0 present".into());
+     }
+     let body = reflected_body(&t).ok_or("strict: no reflectedHit definition")?;
+     let key = order_key(body);
+-    let sq = squash(body);
+-    for dead in ["if(false", "if(0)", "if(0&&", "false&&", "&&false", "while(false"] {
+-        if sq.contains(dead) {
++    for dead in ["iffalse", "if0&&", "if0||", "if0{", "if0;", "whilefalse", "while0", "false&&", "&&false", "0&&"] {
++        let hit = match dead {
++            "0&&" => key.match_indices("0&&").any(|(i, _)| i == 0 || !is_ident(key.as_bytes()[i - 1]) && key.as_bytes()[i - 1] != b'.'),
++            _ => key.contains(dead),
++        };
++        if hit {
+             return Err(format!("strict: constant-false guard {dead:?} in reflectedHit"));
+         }
+     }
+-    let reset = key.find("query.reset").ok_or("strict: no query.reset in reflectedHit")?;
+-    if !key[reset..].contains("nativeScene") {
+-        return Err("strict: query.reset without nativeScene".into());
++    let mask = code_mask(body);
++    let (reset_args, reset_end) = call(body, &mask, "query.reset").ok_or("strict: no query.reset in reflectedHit")?;
++    let args = &body[reset_args.0 + 1..reset_args.1 - 1];
++    if !args.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "nativeScene") {
++        return Err("strict: query.reset without nativeScene argument".into());
+     }
+-    let lp = key.find("whilequery.next").ok_or("strict: no while(query.next()) loop")?;
+-    match key[lp..].find(ORDER) {
+-        Some(_) if reset < lp => Ok(()),
+-        Some(_) => Err("strict: loop before reset".into()),
+-        None => Err("strict: equal-distance order not inside the hit loop".into()),
++    // `while (query.next())` after the reset, then its balanced block.
++    let mut from = reset_end;
++    loop {
++        let ((cs, ce), _) = call(&body[from..], &code_mask(&body[from..]), "while")
++            .ok_or("strict: no while(query.next()) loop after query.reset")?;
++        let cond = order_key(&body[from + cs..from + ce]);
++        let after = from + ce;
++        if cond == "query.next" {
++            let rest = &body[after..];
++            let k = after + rest.len() - rest.trim_start().len();
++            let (bs, be) = balanced(body, &mask, k, b'{', b'}').ok_or("strict: hit loop has no braced block")?;
++            return if order_key(&body[bs..be]).contains(ORDER) {
++                Ok(())
++            } else {
++                Err("strict: equal-distance order not inside the hit loop".into())
++            };
++        }
++        from = after;
+     }
+ }
+ 
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/tests/lab_run.rs.in ./tests/lab_run.rs.in
+--- ../../R4/C03/tests/lab_run.rs.in	2026-12-20 07:38:07
++++ ./tests/lab_run.rs.in	2026-12-20 08:19:20
+@@ -35,6 +35,7 @@
+     // N05-R4-01: one close line, AND of registered parts
+     if mode == "G" { close_part("V1", true); close_part("V3", false); }
+     trial_closed(); trial_closed();
++    if mode == "VS" { close_part("V1", true); } // late: must print a stale line, not change the verdict
+     freeze_resources([1,2,3,4,0]);
+     println!("actual={} requested={} raster={}", actual(), requested(), lib_origin(0));
+     println!("{}", summary());
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/tests/run.sh ./tests/run.sh
+--- ../../R4/C03/tests/run.sh	2026-12-20 03:40:10
++++ ./tests/run.sh	2026-12-20 08:19:20
+@@ -4,8 +4,9 @@
+ H=${0:A:h}; C=${H:h}; U=$C/tmp/ut; mkdir -p $U; export TMPDIR=$C/tmp PYTHONDONTWRITEBYTECODE=1
+ R=/Volumes/SkyArcStorage/Library/render013/rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+ cd $U
+-$R --edition 2021 -O $H/t_build.rs -o t_build && ./t_build | tail -2      # writes out/ and table.rs
++$R --edition 2021 -O $H/t_build.rs -o t_build && ./t_build | tail -4      # writes out/ and table.rs
+ python3 -B $H/mk_lab_harness.py && cp $H/t_lab.rs .
+ OUT_DIR=$U/out $R --edition 2021 t_lab.rs -o t_lab
+ for m in G VS A normal ctrl recover; do ./t_lab $m > $m.log 2>&1; grep MODE $m.log; grep '^{"schema":1,"requested"' $m.log | python3 -c 'import json,sys; [json.loads(l) for l in sys.stdin]; print("  json ok")'; python3 -B $H/seal_ref.py < $m.log | tail -1; done
+ OUT_DIR=$U/out $R --edition 2021 --test t_lab.rs -o t_lab_test && ./t_lab_test | tail -1
++grep -h "Duo219 closed\|stale close_part" $U/G.log $U/VS.log $U/A.log
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude reviews --exclude t_lab.rs --exclude r*-to-r*.diff ../../R4/C03/tests/t_build.rs ./tests/t_build.rs
+--- ../../R4/C03/tests/t_build.rs	2026-12-20 07:38:07
++++ ./tests/t_build.rs	2026-12-20 08:19:45
+@@ -82,6 +82,27 @@
+     for f in b::LIBS { let a = fs::read_to_string(out.join(format!("{}.metal", f.0))).unwrap(); assert!(b::order_scope(&b::normalize(&a)).is_ok(), "A {} strict", f.0); }
+     let (_, ms) = b::build_scoped(d, out, true, false, true);
+     assert!(ms.contains("scope strict"));
++    // N01-R4-05 negative controls (permanent): fake code that the R4 strict rule let through
++    let no_loop_order = hw.replace("if (distance < closest || (distance == closest && candidate < index))", "if (distance < closest)");
++    assert_ne!(no_loop_order, hw);
++    let fake_after = no_loop_order.replacen("    return metal::float2(closest, float(index));",
++        "    if (distance == closest && candidate < index) {}\n    return metal::float2(closest, float(index));", 1);
++    assert_ne!(fake_after, no_loop_order);
++    assert!(ok(fake_after.clone()).is_ok(), "legacy rule accepts order after the loop (why strict exists)");
++    assert!(st(fake_after).unwrap_err().contains("not inside the hit loop"), "order after the loop rejected");
++    let wrong_scene = hw.replacen("query.reset(r, nativeScene, params);", "query.reset(r, nativeRelief, params); (void)nativeScene;", 1);
++    assert_ne!(wrong_scene, hw);
++    assert!(st(wrong_scene).unwrap_err().contains("without nativeScene"), "reset without nativeScene rejected");
++    let decoy = format!("bool my_reflectedHit(float distance, float closest, uint candidate, uint index) {{ while (query.next()) {{ if (distance == closest && candidate < index) {{}} }} return true; }}\n{}", no_loop_order);
++    assert!(st(decoy).is_err(), "my_reflectedHit decoy is not the definition");
++    let dead2 = hw.replace("if (distance < closest || (distance == closest && candidate < index))", "if ((false) && (distance < closest || (distance == closest && candidate < index)))");
++    assert!(st(dead2).unwrap_err().contains("constant-false"), "((false)) guard rejected");
++    let dead0 = hw.replace("if (distance < closest || (distance == closest && candidate < index))", "if ((0) && (distance < closest || (distance == closest && candidate < index)))");
++    assert!(st(dead0).unwrap_err().contains("constant-false"), "((0)) guard rejected");
++    assert!(st(hw.clone() + "\n#if (0)\n#endif\n").unwrap_err().contains("#if 0"), "#if (0) rejected");
++    let lit = hw.replacen("query.reset(r, nativeScene, params);", "query.reset(r, nativeScene, params); /*\"reflectedHit(\"*/", 1);
++    assert!(st(lit).is_ok(), "literal/comment mentions are not definitions");
++    println!("N01-R4-05 negative controls OK");
+     println!("N01-R3-05 / J01-R3-03 counter-examples OK");
+     println!("N01 counter-examples OK");
+     fs::write("table.rs", &t).unwrap();

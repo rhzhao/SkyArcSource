@@ -1,0 +1,590 @@
+--- a/api.md
++++ b/api.md
+@@ -1,13 +1,14 @@
+-# G3 R6　仅限离线
++# G3 R7　只读核对包
+ 
+-冻结 R5 输入。交付目录自足，运行 Python 3 标准库即可。所有测试从本目录执行，仅读文件，结果输出到标准输出。
++本目录为完整离线稿。G1 和 G2 目录逐字节取自 R6/02 冻结作者交件。旧 G3 的比较器补丁及自改副本全部撤回。导入前核对 [作者清单](/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R7/G3/authors.sha256)，导入后核对实际模块路径。禁止用本套夹具代替 G1/G2 正式取证或发布。
+ 
+ ~~~sh
++shasum -a 256 -c DELIVERY.sha256
+ python3 -B order_check.py | cmp - evidence/check.json
+ python3 -B boundary_check.py | cmp - evidence/boundaries.json
++python3 -B boundary_check.py --require-closed
+ ~~~
+ 
+-- G1 的 pair.inspect、compare_rows 接口及 A-E、G-E、A-C、G-C 次序不变。它们只核四平面，无法识别接收面或地形是否发出。
+-- G2 的 hit_pair.compare、_kinds 维持旧接口。以键名绑定 A-E、A-C、G-E、G-C。额外 D 必须是相同输入的独立记录。内部 _hits 传递已逐位相等的 E 距离供 D 交叉检查。
+-- 两份比较器是本岗依据 R5 写的隔离副本。仅使用合成数据，未替换其他岗代码。附带的 G1 解码依赖保持 R5 字节，不用其归因首错，实际拒收文件修订归 G1。R5 对照数据由相同夹具在冻结比较器上单独生成。
+-- 归档原样保留，仅读取七份 A1 文本。无新增运行时入口、变体或开关，G、GS、GC3、GCS3 封存，A 保持不变。
++最后一项为阻断检查。退出 2 表示冻结作者版仍放过反例，退出 1 为输入、断言或其他异常。正常取证模式只复现并报告历史行为。两种模式都不接收真实帧，release 恒为假。
++
++G1 四平面顺序为 A-E、G-E、A-C、G-C。只有可信同坐标玻璃 D 才交 G1 可选的 inspect 交叉检查。G2 按键绑定四面和独立 D 记录。G3 仅生成合成输入、列期待结果和记录差异，不替作者修改判定。除受控的单行尺寸和内存文件夹具外，均使用作者原入口。A 的封存源只读，绝无变体、接线、设备或安装入口。
+--- a/seal.json
++++ b/seal.json
+@@ -1,5 +1,5 @@
+ {
+-  "revision": "R6",
++  "revision": "R7",
+   "scope": "02/G3",
+   "mode": "Standard",
+   "state": "sealed",
+@@ -15,18 +15,17 @@
+   "r3_patch_sha256": "a8d0bdc563be49d842976eba214eb89d2ebdbc89d834718cb3a935012917f9c2",
+   "r3_source_archive_sha256": "a991f4a17eec0732ef2b0f99884a3e0fb9ffe9ca57fbcc65b83f843e1b453240",
+   "archive_members": 33,
+-  "review_decision_sha256": "1cb3e1be99531ab0b8fdf1d073f032fbce9085246ccd647783134bfaa0d21973",
+-  "parent": "R5",
+-  "reviewed_snapshot_file_count": 116,
+-  "g3_file_count": 13,
++  "review_decision_sha256": "b42130776c13f33f5e360b90a30671b5739b402d632392bf69ee67720762ee68",
++  "parent": "R6",
++  "reviewed_snapshot_file_count": 137,
++  "g3_file_count": 27,
+   "decision_items": [
+-    "N02-R5-01",
+-    "N02-R5-02",
+-    "N02-R5-03",
+-    "N02-R5-04",
+-    "N02-R5-05",
+-    "J02-R5-01",
+-    "J02-R5-02"
++    "N02-R6-01",
++    "N02-R6-02",
++    "N02-R6-03",
++    "N02-R6-04",
++    "J02-R6-01",
++    "J02-R6-02"
+   ],
+   "supported": [
+     "frozen_A_static_order",
+@@ -34,8 +33,15 @@
+     "prior_G3_archive_identity",
+     "offline_EC_and_D_distance_controls"
+   ],
+-  "r5_input_sha256": "a88c3970d102aaf448037d49e1071e18123edd573ed8aa8488bf1985b949f103",
+-  "r5_delivery_sha256": "d7561c5a47bea2bac800631c8b2fbfe1c8ce8f5376efc855969b832b6863d750",
+-  "r6_shader_delta_files": 0,
+-  "r6_host_delta_files": 0
++  "r6_input_sha256": "8fb1b4b1e5954afb8c949a63cee164a03f10519571c19969ac9826e77eab0eec",
++  "r6_delivery_sha256": "37b09ebb7108a3bd0cb3f69ff619dc567a268e457cd81279db218ed68c073ed4",
++  "r7_shader_delta_files": 0,
++  "r7_host_delta_files": 0,
++  "comparators": "frozen R6 authors only",
++  "authors_manifest_sha256": "37fd33dea31a2d4d24353eac76d1edf3d3749a1eb478721c0833184c1771bb30",
++  "withdrawn": [
++    "G3 R6 comparators.patch",
++    "G3 R6 local comparator outputs as release evidence"
++  ],
++  "release_evidence": false
+ }
+--- a/order_check.py
++++ b/order_check.py
+@@ -1,4 +1,4 @@
+-"""G3 R6. Inspect frozen A text and synthetic returned hits only. No renderer or install path."""
++"""G3 R7. Inspect frozen A text and synthetic returned hits only. No renderer or install path."""
+ from hashlib import sha256
+ from itertools import permutations
+ import json
+@@ -44,8 +44,10 @@
+ 
+ def inspect(src):
+     checks = {
+-        "airHit": ("metal::max(rayBound, rayBias + 0.001f)", "tracer.intersect(r, nativeVehicle)"),
+-        "air_intersection": ("best_1.d) - start_1", "span_2 <= 0.035", "airHit(",
++        "airHit": ("r.min_distance = rayBias;", "metal::max(rayBound, rayBias + 0.001f)", "tracer.intersect(r, nativeVehicle)"),
++        "air_intersection": ("float start_1 = metal::max(0.0, center_4 - 15.0);",
++                             "best_1.d) - start_1", "span_2 <= 0.035", "airHit(",
++                             "r, span_2, 0.035, nativeVehicle)",
+                              "start_1 + _e87.x", "vehiclePaint(", "return Bounce {d_9, {}, _e228, 1.0}"),
+         "flying": ("uint id_2 = 0u", "_e112 + 1u", "_e48 < 3u", "air_intersection(", "best_2 = _e110"),
+         "reflectedHit": ("opaque.intersect(r, nativeScene)", "return metal::float2(rayBound_3, -1.0f)",
+@@ -93,6 +95,9 @@
+         lines[lib] = loc
+         kernels.add((digest(resolver.encode()), digest(order.encode())))
+         for name, needle, bad in (
++            ("negative_start", "metal::max(0.0, center_4 - 15.0)", "center_4 - 15.0"),
++            ("air_bias", "span_2, 0.035, nativeVehicle)", "span_2, 0.034, nativeVehicle)"),
++            ("air_min", "r.min_distance = rayBias;", "r.min_distance = 0.0f;"),
+             ("comment", TIE, "/* "+TIE+" */ distance < closest"),
+             ("early", "while (query.next())", "return metal::float2(closest); while (query.next())"),
+             ("commit", "index = candidate;", "index = candidate; query.commit_triangle_intersection();"),
+@@ -146,6 +151,7 @@
+     for part, record in enumerate(returned):
+         if record is not None:
+             start, local_distance = record
++            require(f(start) >= 0 and f(local_distance) >= f(.035), "bad local aircraft hit")
+             best = (part, f(f(start) + f(local_distance)))
+     return best
+ 
+@@ -154,7 +160,10 @@
+     # Inputs are post-cull, post-query records. An absent return means miss.
+     # No query is suppressed by the proposed water test.
+     d, owner = (f(12600), "miss") if air is None else (f(air), "air")
++    if air is not None:
++        require(f(.035) <= d <= f(12600), "outside aircraft diagnostic envelope")
+     trace = ["air"]
++    require(500 <= f(reach) <= 1100, "outside city reach envelope")
+     if not water or abs(f(pz)) < 7750:
+         trace.append("city")
+         if city is not None:
+--- a/boundary_check.py
++++ b/boundary_check.py
+@@ -8,13 +8,15 @@
+ from unittest.mock import patch
+ import zlib
+ 
+-from order_check import bits, f, neighbor, require, scene
++from author_fixtures import authors, manifest, sidecars, PLANES
++from order_check import air_records, bits, f, neighbor, require, scene
+ 
+ ROOT = Path(__file__).resolve().parent
+ BIAS = 0x3de147ae
+ SIX = 0x40c00000
+-PARENT = ('a6a4361a7cdc6ce8adfc59d8e58d10e0204afd742b0011a02aa8da01c1f1998a',
+-          'b3ff627f82d3b1e2d15bc9dc2e50f56c60d2bb34118f77d6d2d133053e76ef95')
++AIR = 0x3d0f5c29
++REACH = 0x44898000
++FAR = 0x4644e000
+ 
+ 
+ def value(word):
+@@ -24,22 +26,35 @@
+ def ec(key, kind, word):
+     identity = key.endswith('-E')
+     cookie = 0xe0000000 if identity else 0xc0000000
++    if kind==0:
++        return struct.pack('<II',cookie,0)
+     material = {5: 65536., 6: 3.}.get(kind, 131072.)
+     return struct.pack('<II', cookie | kind << 24 | 13, word if identity else bits(material))
+ 
+ 
+-def receiver(kind, issued):
++def receiver(kind, issued, history=''):
+     # Curtain 32, emitted city query. Independent encoding of D event bits.
+     flags = [9, 10, 11]
++    tag = 32
++    if history=='lake':
++        tag, kind, flags = 7, 6, [10, 11]
++    if history=='wall':
++        tag, flags = 4, [8, 9, 10, 11, 22]
++    if history=='other':
++        tag = 59
+     if issued:
+         flags.append(17)
+     if kind == 5:
+         flags += [12, 13, 15, 16, 20, 24]
+     elif kind == 6:
+         flags += [19, 20]
++        if history in ('accepted','valid','lake','wall','other'):
++            flags += [12, 13, 15, 24]
++            if history!='valid':
++                flags.append(16)
+     else:
+         flags += [18, 19]
+-    return struct.pack('<If', 0xd0000020 | sum(1 << i for i in flags), .5)
++    return struct.pack('<If', 0xd0000000 | tag | sum(1 << i for i in flags), .5)
+ 
+ 
+ def cases():
+@@ -69,6 +84,26 @@
+     yield 'air_only', 2, SIX, False, 'coverage'
+ 
+ 
++    # Fixed expected answers, never an alternative payload reader.
++    for k in (2,3,4):
++        for key, word, expect in (
++            ('short_01',bits(.01),'air_low'), ('bias_prev',AIR-1,'air_low'),
++            ('bias',AIR,'ok'), ('bias_next',AIR+1,'ok'),
++            ('far_prev',FAR-1,'ok'), ('far',FAR,'ok'), ('far_next',FAR+1,'ec')):
++            yield f'air{k}_{key}',k,word,False,expect
++    for key, word, history, expect in (
++        ('six',SIX,'accepted','ok'), ('expanded',bits(6.0008),'accepted','ok'),
++        ('prev',REACH-1,'accepted','ok'), ('at',REACH,'accepted','over_city'),
++        ('next',REACH+1,'accepted','over_city'), ('far',bits(1200.),'accepted','over_city'),
++        ('window_wall',REACH,'wall','over_city'), ('other_glass',REACH,'other','over_city'),
++        ('valid_only',bits(1200.),'valid','ok'), ('no_city',bits(1200.),'','ok'),
++        ('no_city_at',REACH,'','ok'), ('lake',bits(1200.),'lake','ok')):
++        yield 'terrain_history_'+key,0 if history=='lake' else 6,word,True,expect,history
++    for plane in PLANES:
++        for issue in ('plane','source','payload','run','pose'):
++            yield 'binding_'+plane+'_'+issue,5,SIX+1,True,'binding','',(plane,issue)
++
++
+ def outcome(fn):
+     try:
+         fn()
+@@ -77,7 +112,7 @@
+     return 'ok'
+ 
+ 
+-def exercise(pair, hp, name, kind, word, issued, result, parent):
++def exercise(pair, hp, name, kind, word, issued, result, history="", conflict=None):
+     # Non-city controls include a separate legal city pixel, so min_city=1
+     # cannot accidentally explain a near-winner rejection.
+     samples = [(kind, word, issued)]
+@@ -103,7 +138,7 @@
+         for arm in ('A', 'G'):
+             e, c = (struct.unpack('<II',planes[arm+'-'+k]) for k in ('E','C'))
+             require(pair.inspect([e,e,c,c], (45,23,14))==5, 'bad mismatch control')
+-    raw = b''.join(receiver(k, t) for k, _, t in samples)
++    raw = b''.join(receiver(k, t, history if i==w-1 else '') for i,(k, _, t) in enumerate(samples))
+ 
+     def record(key, blob, hashes):
+         return dict(plane=key, pose=p.copy(), variant='D' if key=='D' else 'GC3',
+@@ -115,6 +150,17 @@
+     dr = record('D', raw, hp.receiver_manifest())
+     if name == 'stale_D':
+         dr['pose']['snapshot'] = 'old'
++    sources = {**records,'D':dr}
++    if conflict:
++        key, issue = conflict
++        other = PLANES[(PLANES.index(key)+1)%len(PLANES)]
++        if issue=='pose':
++            sources[key]['pose']['snapshot']='stale'
++        elif issue=='payload':
++            sources[key]['payload_sha']='0'*64
++        else:
++            field = {'plane':'plane','run':'run','source':'library_sha256'}[issue]
++            sources[key][field]=sources[other][field]
+     data = [planes[key] for key in pair.PLANES]
+     crc = [zlib.crc32(row) for row in data]
+     limits = (45, 23, 14)
+@@ -122,40 +168,85 @@
+     def rows():
+         files = [BytesIO(row + struct.pack('<I', c)) for row, c in zip(data, crc)]
+         counts = pair.compare_rows(files, w, 1, crc, limits)
+-        require(counts[pair.KINDS[kind]] == 1, 'wrong G1 winner count')
++        if counts[pair.KINDS[kind]]!=1:
++            raise AssertionError('wrong G1 winner count')
+ 
+     def compare():
+         # Only dimensions are mocked. The pose, bytes, hashes and D chain go
+         # through the frozen reader's actual comparison entry.
+         with patch.dict(hp.SIZES, {1:(w, 1)}):
+             r = hp.compare(planes, records, p, receiver=raw, receiver_record=dr, min_city=1)
+-        require(r['release'] is False and r['status']=='DIAGNOSTIC_ONLY'
+-                and r['city_on_target']==1, 'wrong diagnostic result')
++        if r['release'] is not False or r['status']!='DIAGNOSTIC_ONLY' or r['city_on_target']!=1:
++            raise AssertionError('wrong diagnostic result')
+ 
+     last = [struct.unpack_from('<II', row, 8*(w-1)) for row in data]
+-    errors = [outcome(lambda: pair.inspect(last, limits)), outcome(rows),
+-              outcome(lambda: list(hp._kinds(planes, p))), outcome(compare)]
+-    ec_ok = result != 'ec' and (parent or result != 'bias')
+-    d_ok = ec_ok and result not in ('d', 'coverage') and (parent or result != 'near')
+-    require([x=='ok' for x in errors] == [ec_ok, ec_ok, ec_ok, d_ok], (name, errors))
+-    if result == 'near' and not parent:
+-        require(errors[3].startswith(f'pixel {w-1}: terrain issued'), name)
+-    if result == 'bias' and not parent:
+-        require('city ID or reach' in errors[1] and 'invalid city' in errors[3], name)
+-    if result == 'coverage':
+-        require('insufficient city winners' in errors[3], name)
+-    return dict(name=name, kind=kind, primitive=13, distance_bits='%08x'%word,
+-                terrain_issued=issued, x=w-1, g1_ec=errors[1], g2_ec=errors[2], g2_d=errors[3],
+-                payload_sha256=sha256(b''.join(data)+raw).hexdigest())
+-
+-
+-def run(pair, hp, parent=False):
+-    digests = tuple(sha256(Path(m.__file__).read_bytes()).hexdigest() for m in (pair, hp))
+-    require((digests == PARENT) == parent, 'wrong comparator revision')
+-    require(bits(.11)==BIAS and value(BIAS)<.11 and bits(6.)==SIX, 'bad FP32 test constants')
+-    records = [exercise(pair, hp, *item, parent) for item in cases()]
+-    return dict(revision='R5' if parent else 'R6', comparator_sha256=digests,
+-                synthetic_only=True, min_city=1, cases=records)
++    d_word = struct.unpack_from('<I',raw,8*(w-1))[0]
++    g1 = outcome(rows)
++    require((outcome(lambda: pair.inspect(last,limits))=='ok')==(g1=='ok'), name)
++    g2 = outcome(lambda: list(hp._kinds(planes,p)))
++    five = outcome(compare)
++    # G1's optional D is a word-only check. Never feed an untrusted D record,
++    # or a water sample whose independent winner has no corresponding glass E.
++    opt = None
++    if not conflict and name!='stale_D' and history!='lake':
++        opt = outcome(lambda: pair.inspect(last,limits,d_word))
++    four_ok = result not in ('ec','bias','air_low')
++    opt_ok = four_ok and result not in ('near','over_city','d')
++    five_ok = opt_ok and result not in ('binding','coverage')
++    expected = {'g1_ec':four_ok,'g2_ec':four_ok,'g2_five':five_ok}
++    observed = {'g1_ec':g1,'g2_ec':g2,'g2_five':five}
++    if opt is not None:
++        expected['g1_optional_d']=opt_ok
++        observed['g1_optional_d']=opt
++    gaps = [k for k in expected if (observed[k]=='ok')!=expected[k]]
++    # Never turn a known false acceptance into a success. Keep the observed
++    # author result and the independent fixture expectation in separate fields.
++    allowed = {'air_low':{'g1_ec','g1_optional_d'},
++               'over_city':{'g1_optional_d','g2_five'}}.get(result,set())
++    require(set(gaps)<=allowed, (name,observed,expected))
++    if result=='near':
++        require(five.startswith(f'pixel {w-1}: terrain issued'), name)
++    if result=='bias':
++        require('city ID or reach' in g1 and 'city distance below' in five, name)
++    if result=='air_low':
++        require('aircraft distance below' in five, name)
++    if result=='coverage':
++        require('insufficient city winners' in five, name)
++    if result=='binding':
++        key, issue = conflict
++        reason = {'run':'reused capture', 'pose':'incomplete or stale publication'}.get(
++            issue,'wrong source, pose, run or payload in '+key)
++        require(five==reason, (name,five))
++    row = dict(name=name,kind=kind,x=w-1,y=0,distance_bits='%08x'%last[0][1],
++               d_bits='%08x'%d_word,expected_accept=expected,observed=observed,
++               discrepancies=gaps,disposition='QUARANTINE' if gaps else 'FIXTURE_MATCH',
++               payload_sha256=sha256(b''.join(data)+raw).hexdigest())
++    if result in ('over_city','air_low') or history:
++        row['sources']={k:{key:v[key] for key in ('run','library_sha256','town_sha256','payload_sha')}
++                        for k,v in sources.items()}
++        row['words']={k:planes[k][-8:].hex() for k in pair.PLANES}
++        row['words']['D']=raw[-8:].hex()
++        row['history']=history
++    return row
++
++
++def run(pair, hp, hashes):
++    require(tuple(map(bits,(.11,.035,6.,1100.,12600.)))==(BIAS,AIR,SIX,REACH,FAR),
++            'bad FP32 test constants')
++    require((hp.CITY_MIN_BITS,hp.AIR_MIN_BITS)==(BIAS,AIR), 'author bias drift')
++    prior = ROOT/'evidence/r6-payloads.sha256'
++    require(sha256(prior.read_bytes()).hexdigest()=='ffff58a90fb02461e50772ef022e2b1b442a63f18b46023db76ae56f661e066a',
++            'wrong parent inputs')
++    records = [exercise(pair,hp,*item) for item in cases()]
++    require(len({r['name'] for r in records})==len(records), 'duplicate case')
++    require({r['name']:r['payload_sha256'] for r in records[:47]}==manifest(prior),
++            'R6 input drift')
++    blocked = [r['name'] for r in records if r['discrepancies']]
++    require(len(records)==105,'missing control')
++    return dict(revision='R7',author_revision='R6',author_hashes=hashes,
++                synthetic_only=True,release=False,min_city=1,original_payloads=47,
++                status='BLOCKED' if blocked else 'SYNTHETIC_ONLY',blocked=blocked,
++                cases=records,sidecars=sidecars(pair))
+ 
+ 
+ def model():
+@@ -183,8 +274,37 @@
+                 upper_bound=hi, conditional_counterexamples=tests)
+ 
+ 
++def model_boundaries():
++    # Independently exercise the original query order with a known bound.
++    # No D payload alone gives the actual distance of a displaced city.
++    for word in (AIR-1,AIR,AIR+1,FAR-1,FAR,FAR+1):
++        result=outcome(lambda: scene(air=value(word),water=False))
++        require((result=='ok')==(AIR<=word<=FAR), 'air envelope')
++    require(outcome(lambda: air_records([(0.,value(AIR-1))]))=='bad local aircraft hit',
++            'local bias')
++    require(air_records([(0.,value(AIR))])==(0,value(AIR)), 'air endpoint')
++    rows=[]
++    for d,t,expect in ((6.0002,6.,True),(6.0002,6.0008,True),
++                       (value(REACH-1),value(REACH-1),True),
++                       (value(REACH-1),1100.,False),(value(REACH-1),value(REACH+1),False),
++                       (1100.,1200.,True),(None,1200.,True)):
++        city=None if d is None else (d,13,65536)
++        def evaluate():
++            return scene(city=city,water=False,reach=1100.,terrain=t)
++        status=outcome(evaluate)
++        require(status==('ok' if expect else 'out-of-model return'), (d,t,status))
++        before=scene(city=city,water=False,reach=1100.)[0]
++        if expect:
++            require(evaluate()[1]==('terrain',f(t)), 'unexpected winner')
++        rows.append(dict(city_input=d,retained=before,t=f(t),result=status))
++    return rows
++
++
+ if __name__ == '__main__':
+-    sys.path[:0] = [str(ROOT/'G1'), str(ROOT/'G2')]
+-    import pair
+-    import hit_pair
+-    print(json.dumps(dict(run(pair, hit_pair), model=model()), indent=2))
++    require(sys.argv[1:] in ([],['--require-closed']), 'optional --require-closed only')
++    result = run(*authors())
++    result.update(model=model(),glass_queries=model_boundaries())
++    if sys.argv[1:]:
++        print(json.dumps({k:result[k] for k in ('status','release','blocked')},indent=2))
++        sys.exit(2 if result['blocked'] else 0)
++    print(json.dumps(result,indent=2))
+--- /dev/null
++++ b/author_fixtures.py
+@@ -0,0 +1,117 @@
++"""R6 author identity and synthetic failure sources. All sidecars live in memory."""
++from hashlib import sha256
++import json
++from pathlib import Path
++import sys
++
++from order_check import require
++
++ROOT = Path(__file__).resolve().parent
++PIN = '37fd33dea31a2d4d24353eac76d1edf3d3749a1eb478721c0833184c1771bb30'
++PLANES = ('A-E','G-E','A-C','G-C','D')
++
++
++def manifest(path):
++    rows = [line.split('  ',1) for line in path.read_text().splitlines()]
++    result = {name:digest for digest,name in rows}
++    require(len(rows)==len(result), 'duplicate manifest entry')
++    return result
++
++
++def authors():
++    pin = ROOT/'authors.sha256'
++    require(sha256(pin.read_bytes()).hexdigest()==PIN, 'untrusted author manifest')
++    require(not (ROOT/'comparators.patch').exists(), 'withdrawn comparator patch')
++    hashes = manifest(pin)
++    require(len(hashes)==10, 'incomplete author manifest')
++    for name, digest in hashes.items():
++        path = ROOT/name
++        require(path.resolve()==path and sha256(path.read_bytes()).hexdigest()==digest, name)
++    # The final delivery must bind the same pristine copies as the author pin.
++    delivered = manifest(ROOT/'DELIVERY.sha256')
++    require(all(delivered.get(k)==v for k,v in hashes.items()), 'delivery/author drift')
++    sys.path[:0] = [str(ROOT/'G1'),str(ROOT/'G2')]
++    import pair
++    import hit_pair
++    for name in hashes:
++        path = ROOT/name
++        if path.suffix=='.py':
++            require(Path(sys.modules[path.stem].__file__).resolve()==path, 'shadowed '+name)
++    require(pair.PLANES==PLANES[:4] and set(hit_pair.KEYS)==set(PLANES[:4]), 'plane drift')
++    require(pair.decode.manifest('GC3')==hit_pair.manifest(), 'different E/C registry')
++    require(all(pair.decode.hash_for('D',i)==hit_pair.receiver_manifest()[str(i)]
++                for i in range(1,6)), 'different D registry')
++    return pair, hit_pair, hashes
++
++
++def failure_source(actual, mode):
++    # The whole virtual plan agrees with its failure sidecar. Supplying the
++    # wrong requested plane must still prevent attribution of the first fault.
++    files = {}
++
++    class MemoryPath(type(ROOT)):
++        def lstat(self):
++            if self not in files:
++                raise FileNotFoundError(self)
++            return object()
++
++        def is_file(self):
++            return self in files
++
++        def is_symlink(self):
++            return False
++
++        def read_text(self, *args, **kwargs):
++            return json.dumps(files[self])
++
++        def open(self, *args, **kwargs):
++            raise AssertionError('attempted to read a payload after rejection')
++
++    east, cold = mode=='east', mode=='cold'
++    run = 'synthetic-'+mode+'-'+actual
++    base = MemoryPath(ROOT)/'tmp'/'memory'/run
++    duo = 'nora-photos' if east else 'photos'
++    stem = 'GP-East/frame-0550' if east else 'warmup/21' if cold else '21'
++    path = base/'data'/(stem+'.gp219')
++    args = ['--duo',duo,'--run',run,'--quality','1','--experiment219','GP','--only-period','1']
++    args += ['--gp219-east-window'] if east else ['--only-shot','21']
++    if actual!='D':
++        args += ['--gp219-plane',actual]
++    files[base/'run.json'] = dict(run=run,mode=duo,quality=1,arm='GP',plane=actual,
++                                  args=args,ids=['01','02','03','04','05'] if east else ['21'],period=1)
++    files[path.with_suffix('.gp219.failure.json')] = dict(
++        run=run,plane=actual,shot=4 if east else 21,serial=550 if east else 1,period=1,
++        cold=cold,nora=east,schema='GP219-REJECT-R5',accepted=False,samples=0,
++        failure_code=1,failure_reason='UnmeasuredWriter')
++    return path
++
++
++def sidecars(pair):
++    def failure(fn):
++        try:
++            fn()
++        except ValueError as error:
++            return str(error)
++        raise AssertionError('sidecar accepted')
++
++    rows = []
++    for mode in ('survey','cold','east'):
++        for actual in PLANES:
++            path = failure_source(actual,mode)
++            for expected in PLANES:
++                if expected=='D':
++                    result = failure(lambda: pair.decode.decode(path))
++                else:
++                    paths = [path if plane==expected else path.parent/plane/path.name
++                             for plane in pair.PLANES]
++                    result = failure(lambda: pair.compare(paths,'GC3'))
++                selected = failure(lambda: pair.decode.select(path,False,expected))
++                require(result==selected, 'direct/selected disagreement')
++                if expected==actual:
++                    require('GP219 failure 1 UnmeasuredWriter' in result
++                            and 'plane='+expected+' ' in result, result)
++                else:
++                    require(result=='invalid GP rejection source (cause unverified)', result)
++                rows.append(dict(mode=mode,plan=actual,requested=expected,
++                                 status='rejected',cause_verified=(expected==actual)))
++    return rows
+--- /dev/null
++++ b/authors.sha256
+@@ -0,0 +1,10 @@
++5e53a66cfeadb429033dfd83ca215a758057d945c119559238e7c85d27bd9790  G1/decode.py
++d11c6f2c7382113d93fc5029e3f6c21004dcdba7f88d225656c9e96b1c79e691  G1/faults.csv
++e9d4165b6320356d30efe215fdbfb40b08f71500f79e54c7b6540242ad56c479  G1/fingerprints.json
++0d60f2a8e4e3d47e698d778be1fe552c133e5c49c116b7b3168454dbd926679a  G1/gc3.json
++99d4fa0f7f19e6c544c511dab9b947643d65a49bf496cb1c0cc9b10e0214d0f8  G1/gc3_sources.py
++70420c727c2299258f6208ae8de13331e55e61963c088dfd07b541992e61c7e5  G1/pair.py
++48d7a3075181680454cb2d27e5d1e244c3862b39f5404d5976d427bb5c441ecd  G1/selector_policy.py
++0d60f2a8e4e3d47e698d778be1fe552c133e5c49c116b7b3168454dbd926679a  G2/gc3.json
++cdb20664812eb474b5cd22286f92fd95f0a8beeae9f9ae17beed04a0deb9aa0d  G2/hit_pair.py
++e9d4165b6320356d30efe215fdbfb40b08f71500f79e54c7b6540242ad56c479  G2/receiver_hashes.json
+--- /dev/null
++++ b/evidence/r6-payloads.sha256
+@@ -0,0 +1,47 @@
++bcd198ca440938b50fe230c3b5e32b185be3486fc967dcfe70e1a733574554be  city_one_sixteenth
++e13217040ecb5abd9a3c1ebc7c6f27115a4fc4fba6a56056c87789f40b9d60ae  city_bias_prev
++e813a8970f42d3609294a3d49c5e6cb103d482a30587a1da9af3abb075659a45  city_bias
++82a6678e994e818627e13d3442d7db2b13e4193bd3467fa036f37e8f6197e5cd  city_bias_next
++a80ab3c1e029b8a399ca6cf7101e2013c27c9f4c2f69352d0d940b7761bcb499  city_reach_prev
++f82a53d1a46ce9bb7020ced8081063429e4245f8685cad34d0521a52734a579a  city_reach
++e56a6716d504f959cc40d43de7762050b05e4c9b6609e48c4a43e08689394ba4  city_reach_next
++a9d153ed10ca768419540bdc245241b9e2981111f08f3511703dd1da4f45cd6d  city_negative
++c44a12c490d274581727b7177b7333e3bd3dfc0144db189280dece50675ec992  city_zero
++e48ff42a01df1626100c2896c3613774583470b028f1fbbc26b877acb7efdc66  city_nan
++83b9faa45c24be1468c9d454a379520890c3449d2712be6015c60f51d5921f34  city_inf
++37ed13be468a0a80aca89978eb8eef4e75673df3fef5ffa234399c61ceda015c  kind2_six-1_issued0
++cc0100f1abbf05eea45506be05f042978597afd3f0d44ba8b71dc651f2ff6595  kind2_six-1_issued1
++be66711d23ae16670eb6e9d23a6b821480e3883b74fee9edc8ea73e7147f56c9  kind2_six+0_issued0
++1d18017e2a67feb49a8ea048124a86ccca155819a114bbd18d6cb2ad4d564527  kind2_six+0_issued1
++e03e982a2ef498b6f71701b93a146e25a2ef2fcf7d99f2d9d6225ee1a7fbfd0c  kind2_six+1_issued0
++60f9a46c8933b9c536364ea368081f89fb63c31a7a384ff0ab03f160dc1ad635  kind2_six+1_issued1
++de32663a019370d6ef9aba163c48f061eb4e857e0adf6614842d4948263b8c50  air2_short
++4d50d7f841922c48aaf1c683a91a5985e5c82817698ab0484381cf64fe7e8afb  kind3_six-1_issued0
++6e37193a05dd35f8882af3cb74ed2d442caf276b4464cd8e9f11034dc94d8137  kind3_six-1_issued1
++db3f5ef86b9413905bd83dd5b7c9bbb713fd852d5028b6438ad5497f1117afa4  kind3_six+0_issued0
++7eabe1810ba49c9e81b8a4a54691b1d2186a776266f826ce83d0ca96e57ae346  kind3_six+0_issued1
++e9e0a069b4ae98e20d28ab5d04cadb8a0fd90e245b5b8c89b7e3dba313d0c14f  kind3_six+1_issued0
++71679355ac6fbc7b58816f59288546e90779ae2ca741eb5a710690051aa12afd  kind3_six+1_issued1
++5a6cff3be9139e10e2dbb828978fb4d762d710190b3830a5d209b34cd4e1052d  air3_short
++97e96298d0674503961a1cf057bcb8c68fa6d58514c5e8a9c5f9915231faad8b  kind4_six-1_issued0
++2f9368fcfed2991a23b1cdcb20c07cbcf4d9c1d691ea4a1b3d52765ad82c3ee4  kind4_six-1_issued1
++ee911bd1d624c415f7229c988ff237a0aed677ee167130b4b0b9c9b53bd59c37  kind4_six+0_issued0
++fb9ace369d7290d39ac293c03e6715fa3f60fc2e8b99fb03d163e9eb3da87e06  kind4_six+0_issued1
++1e5d38524625ef7c7305fe28123f1beaa02898074c0905f955c87032a87677ba  kind4_six+1_issued0
++826001d6e1c4b9368bb1743ef126a4eb935164ead7ecf70374afc2d9d6f08260  kind4_six+1_issued1
++5b1c854a50df36af2062eb796083babc3d15d9d94cc2a44027a539d42aa30913  air4_short
++5f33bf5f8d831eaba568ec880b314e285c442f73795d8f1b8355c33a531cbc85  kind5_six-1_issued0
++290f2aea6d41e2e3ef46ece038ea50ffd39fb3a3ef12afb29de84a57ed03ea04  kind5_six-1_issued1
++73ea781c83d4ad020654b0c0321db51c044305d6e041e8a257d117a30b2202a6  kind5_six+0_issued0
++1a02ca71a83180e2ff096ee19d372b04c5464b19a5802fac61e97ce7c6b5f703  kind5_six+0_issued1
++31ea80f90576cb8acf7c9864ee1b788d2b81519372d5dfb3dde15b0871e19020  kind5_six+1_issued0
++076498d730bedfefd781a923342ff9da46ec94166ab827609c6a69f184c5e13d  kind5_six+1_issued1
++e11af27ff7c643ea06fd2ced93acaae259a22adafe3ff76e97cd4a6305039788  terrain_prev
++5060748aac8a0dad7f4bf4608321855908829c111aa9436f3703e7f54952c910  terrain_at_six
++833e303fabc80944690f300a6f4dc519cd01e2c5008a11f4b16b6c0caf5a04fd  terrain_next
++e658c8c6f8e721e98fcd2596ece86b3b792989118ef656f822d854621aeb5af9  terrain_without_query
++3b82f6d8c0bce15c3da8839b32a391a93328d2e17388fbcb6a4a1b44a9c40998  mismatch_id
++24efff1fd053299bf3fb8496490b12ddc11896799aadcdb091d096c160e9091b  mismatch_distance
++90b5b5d8dbbdd77dff81b4397beab3e62f5a3e4160a25b6b7efb06d8d732ed52  mismatch_material
++076498d730bedfefd781a923342ff9da46ec94166ab827609c6a69f184c5e13d  stale_D
++7f2bf0a652040c60470f171a31456ff6ae4dd073920cc632efa8589917464948  air_only

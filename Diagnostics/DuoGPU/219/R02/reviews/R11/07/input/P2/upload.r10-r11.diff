@@ -1,0 +1,303 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R10/P2/upload.rs	2026-12-20 05:46:56
++++ upload.rs	2026-12-20 06:09:03
+@@ -1,4 +1,14 @@
+-//! 07 / P2 · R10 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R11 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R11 (D/reviews/R10/07/development.md): no empty early success — a full
++//! build with no strips is rejected; a partial build may be empty only for
++//! an S6-issued explicitly empty closure (`Local::is_empty`). Empty or not,
++//! `run` begins ONE S3 `Exact` and hands it to the same-ticket S6 R11
++//! `Local::finish_exact` (first seal, EXACT_DONE); `end` then calls
++//! `Local::finish` (second seal, SEALED) before `seal_header`.
++//! Private-page clears return bool and go through S6 `discard_checked`; a
++//! failed clear (short mapping) keeps the plan quarantined and retried
++//! (`flush_direct`), and `begin_direct` refuses until it is clean.
+ //!
+ //! R10 (D/reviews/R9/07/development.md): partial builds call S6
+ //! `prepare_local(plan, resident, dir, ids, direct)` once — exact slices
+@@ -712,12 +722,37 @@
+ 
+ /// Clear the code word of a private (STAGING) page before it returns to
+ /// FREE, as the S6 ledger requests on discard / failed publish.
+-fn clear_page<G: GpuMem + ?Sized>(gpu: &G, cap: u32, slot: u32) {
+-    if let Some(p) = page_slice(gpu, cap, slot) {
+-        p[0] = 0;
++/// R11: `false` when the slot is out of range or the mapping is short —
++/// the page was NOT cleared and S6 keeps it private (`discard_checked`).
++/// Writing 0 again on a retry is idempotent.
++fn clear_page<G: GpuMem + ?Sized>(gpu: &G, cap: u32, slot: u32) -> bool {
++    match page_slice(gpu, cap, slot) {
++        Some(p) if !p.is_empty() => {
++            p[0] = 0;
++            true
++        }
++        _ => false,
+     }
+ }
+ 
++/// R11: one S6 `discard_checked` attempt for `plan`. `true` = nothing of
++/// this plan is private any more (all cleared, or `Stale`: not / no longer
++/// this ledger's job). `false` = a clear failed (short mapping →
++/// `Allocation`); S6 kept the uncleared suffix and the revoked job, so the
++/// caller must keep the plan quarantined and retry. Never reports a page
++/// as cleared that `clear_page` refused.
++fn discard_once<G: GpuMem + ?Sized>(
++    l: &mut dirty::SlotLedger,
++    plan: &dirty::Plan,
++    gpu: &G,
++    cap: u32,
++) -> bool {
++    match l.discard_checked(plan, |s| clear_page(gpu, cap, s)) {
++        Ok(()) | Err(dirty::Error::Stale) => true,
++        Err(_) => false,
++    }
++}
++
+ fn same_view(a: &View, b: &View) -> bool {
+     let f = |x: f64| x.to_bits();
+     a.grid == b.grid
+@@ -1227,24 +1262,34 @@
+     /// Direct: return this plan's STAGING pages to the S6 ledger, clearing
+     /// each page's code word first. Never touches HELD (in-flight) pages.
+     /// Queued if a Job holds the ledger; flushed when it comes back.
+-    fn discard_plan(&mut self, plan: Arc<dirty::Plan>) {
++    /// R11: S6 `discard_checked`; returns `true` only when nothing of the
++    /// plan stays private. On a failed clear (or ledger lent out) the plan
++    /// stays quarantined in `dead_plans` — once (R6) — and is retried by
++    /// `flush_direct`; `begin_direct` refuses new Direct work meanwhile.
++    fn discard_plan(&mut self, plan: Arc<dirty::Plan>) -> bool {
+         let gpu = self.gpu_pool.clone();
+         let cap = self.page_cap;
+-        match self.ledger.as_mut() {
+-            Some(l) => {
+-                // Err = not this ledger's current job (already discarded or
+-                // superseded): nothing of ours is staged, nothing to clear.
+-                let _ = l.discard(&plan, |s| clear_page(&*gpu, cap, s));
+-            }
+-            // R6: queue each plan once (no repeated recycling of a stage).
+-            None => {
+-                if !self.dead_plans.iter().any(|p| Arc::ptr_eq(p, &plan)) {
+-                    self.dead_plans.push(plan);
+-                }
+-            }
++        let done = match self.ledger.as_mut() {
++            Some(l) => discard_once(l, &plan, &*gpu, cap),
++            None => false,
++        };
++        if done {
++            self.dead_plans.retain(|p| !Arc::ptr_eq(p, &plan));
++        } else if !self.dead_plans.iter().any(|p| Arc::ptr_eq(p, &plan)) {
++            self.dead_plans.push(plan);
+         }
++        done
+     }
+ 
++    /// R11: Direct plans whose private pages are not yet all cleared
++    /// (short mapping) or whose discard waits for the lent ledger. While
++    /// non-zero, `begin_direct` refuses (`Rejected(Pool)`); M2 keeps the
++    /// previous complete scene or builds on Whole.
++    pub fn quarantined_plans(&self) -> usize {
++        self.dead_plans.len()
++            + usize::from(self.ledger.as_ref().is_some_and(|l| l.cleanup_pending()))
++    }
++
+     /// Direct: flush queued discards and retire leases whose generations
+     /// retired (S6 decides when shared pages actually return to FREE).
+     fn flush_direct(&mut self) {
+@@ -1254,8 +1299,15 @@
+         let Some(l) = self.ledger.as_mut() else {
+             return;
+         };
+-        for plan in self.dead_plans.drain(..) {
+-            let _ = l.discard(&plan, |s| clear_page(&*gpu, cap, s));
++        // R11: retry each quarantined plan; keep it while a clear fails.
++        // S6 resumes from the first uncleared page (its ticket is already
++        // revoked, so the second revoke is a no-op, not a refusal).
++        self.dead_plans.retain(|plan| !discard_once(l, plan, &*gpu, cap));
++        // S6 R11: a cleanup whose plan P2 no longer holds (e.g. S6's own
++        // discard inside a failed publish) is retried owner-side; idempotent
++        // Ok when nothing is pending. A false clear leaves it pending.
++        if l.cleanup_pending() {
++            let _ = l.retry_cleanup(|s| clear_page(&*gpu, cap, s));
+         }
+         // Refused (ticket still authorised, watermark short) → keep, retry.
+         self.retiring.retain_mut(|lease| l.retire(lease, done).is_err());
+@@ -1835,6 +1887,25 @@
+             self.return_scratch(scratch);
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
++        // R11 (R10/07 development: no empty early success). A full build
++        // with no strips proves nothing → reject. A partial build may be
++        // empty ONLY when S6 issued an explicitly empty closure (grant ids
++        // empty and prepare_local accepted it); any mismatch between the
++        // authorised ids and the returned slices is refused, not widened.
++        let ids_empty = matches!(&grant.scope, Scope::Coarse(ids) if ids.is_empty());
++        let explicit_empty = match (&local, strips.is_empty()) {
++            (None, true) => {
++                self.return_scratch(scratch);
++                return Err(Outcome::Rejected(Fault::Grid));
++            }
++            (None, false) => false,
++            (Some(_), empty) if empty == ids_empty => empty,
++            (Some(_), _) => {
++                // `local` dropped on return → S6 revokes the grant.
++                self.return_scratch(scratch);
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++        };
+         if self.direct {
+             // R6: Direct slot lifetimes belong to the S6 ledger (refcounted
+             // leases). P2 keeps no retired list there — no second ledger.
+@@ -1930,6 +2001,7 @@
+             cluster: self.order == PageOrder::Cluster2x2,
+             lend: Lend(self.shared.clone()),
+             local,
++            explicit_empty,
+         })
+     }
+ 
+@@ -2004,7 +2076,9 @@
+         // R10 (S6 R10): a partial candidate is publishable only after the S6
+         // Local seals it — the submitted slices equal this grant's
+         // authorised ids, base generation and liveness (empty set included).
+-        // S3's own seal (`exact.finish`) already ran in `Job::run`. Any
++        // R11: the first seal (`Local::finish_exact`, which ran S3's
++        // `exact.finish` once → EXACT_DONE) already ran in `Job::run`;
++        // this is the second (EXACT_DONE → SEALED). Any
+         // failure joins the common cleanup below; a dropped Local revokes the
+         // grant. Full builds carry no Local.
+         let r = match (r, full) {
+@@ -2163,6 +2237,26 @@
+         if !self.direct {
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
++        // R11: retry quarantined discards first. S6 accepts no new job on
++        // this pool until every private page of a discarded plan is
++        // cleared; P2 refuses up front instead of claiming it is clean.
++        // (Ledger lent to a running job → fall through: begin_inner says
++        // Busy, as before; the queue is retried when the ledger returns.)
++        // S6 R11: also refuse while the ledger itself still holds an
++        // uncleared private suffix, or after `abandon_pool` (M2 must build
++        // a new physical pool + ledger and do a whole build).
++        if self.ledger.is_some() {
++            let pending = |s: &Self| {
++                !s.dead_plans.is_empty()
++                    || s.ledger.as_ref().is_some_and(|l| l.cleanup_pending() || l.abandoned())
++            };
++            if pending(self) {
++                self.flush_direct();
++                if pending(self) {
++                    return Err(Outcome::Rejected(Fault::Pool));
++                }
++            }
++        }
+         // S6 R7: the grant must have been issued for exactly this backend
+         // configuration (columns incl. COL_ROWS, Direct, runs) and ABI.
+         if !grant.plan.matches_backend(self.columns, true, self.runs)
+@@ -2273,7 +2367,8 @@
+         let gpu = self.gpu_pool.clone();
+         let cap = self.page_cap;
+         let published = match self.ledger.as_mut() {
+-            Some(l) => l.publish(tracker, &plan, frame, &st.dir, pool_words, |s| {
++            // R11: checked clear — a short mapping is reported, not hidden.
++            Some(l) => l.publish_checked(tracker, &plan, frame, &st.dir, pool_words, |s| {
+                 clear_page(&*gpu, cap, s)
+             }),
+             None => Err(dirty::Error::Stale),
+@@ -2281,9 +2376,14 @@
+         let lease = match published {
+             Ok(lease) => lease,
+             Err(_) => {
+-                // The ledger already discarded this job's STAGING pages; the
+-                // stage was taken above, so nothing is recycled a second time.
++                // The ledger tried to discard this job's STAGING pages. The
++                // stage was taken above, so P2 recycles nothing itself. R11:
++                // if S6's internal discard stopped on a short mapping, the
++                // plan is still owned with an uncleared suffix — one more
++                // checked discard here either reports `Stale` (already
++                // clean → done) or quarantines the plan for retry.
+                 let _ = tracker.abort(plan.ticket());
++                let _ = self.discard_plan(plan.clone());
+                 self.stats.discarded += 1;
+                 return Activate::Refused;
+             }
+@@ -2400,6 +2500,10 @@
+     /// R10 (S6 R10): the exact-slice authorisation of a partial build; S3
+     /// submits every slice through it, `end` seals it (None for full).
+     local: Option<dirty::Local>,
++    /// R11: S6 issued an explicitly empty closure (grant ids empty and
++    /// `prepare_local` accepted it). Only then may `run` succeed with zero
++    /// slices — after one S3 `Exact::begin(&[])` + `finish`.
++    explicit_empty: bool,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -2687,12 +2791,49 @@
+         guard: &dyn Guard,
+     ) -> Result<(), Outcome> {
+         let n = job.strips.len();
++        let ticket = job.ticket;
++        // R11: no empty early success (R10 returned Ok here for any empty
++        // list). Full: an empty list never certifies. Partial: only an
++        // S6-issued explicitly empty closure, and only after exactly one
++        // S3 seal over the empty slice set (`end` then seals S6's Local —
++        // same ticket, two seals). No S1 projection, raster or page write.
++        // S6/S3 R11: the single Exact is consumed by the same-ticket
++        // `Local::finish_exact` (S3 `matches_local` → `exact.finish()` →
++        // window EXACT_DONE); a direct `exact.finish()` would make the
++        // second seal (`Local::finish` in `end`) refuse.
+         if n == 0 {
+-            return Ok(());
++            if job.full {
++                return Err(Outcome::Rejected(Fault::Grid));
++            }
++            let direct = job.ledger.is_some();
++            let Some(local) = job.local.as_mut() else {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            };
++            // An empty Vec alone proves nothing: S6's original grant must
++            // be explicitly empty (`Local::is_empty`) and agree with ours.
++            if !job.explicit_empty
++                || !local.is_empty()
++                || local.ticket() != ticket
++                || local.direct() != direct
++            {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++            if !guard.live() || !job.live.live() {
++                return Err(Outcome::Cancelled);
++            }
++            let mut exact = index::Exact::begin(ticket, &job.strips, &job.dir, direct)
++                .map_err(Outcome::Rejected)?;
++            if !guard.live() || !job.live.live() {
++                exact.interrupt();
++                return Err(Outcome::Cancelled);
++            }
++            return local.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+         }
++        if job.explicit_empty {
++            return Err(Outcome::Rejected(Fault::Snapshot));
++        }
+         let view = job.view;
+         let view = &view;
+-        let ticket = job.ticket;
+         // R7: S1 DayProjection, built here without the Solar lock, once per
+         // job from the complete final AS stream; its cost is charged first.
+         // Any failure (budget, scratch cap, allocation, cancellation) falls
+@@ -3002,7 +3143,14 @@
+             // R10 (S3 R10): a partial job is complete only after S3's own
+             // seal (every slice committed once, in order); `end` then seals
+             // the S6 Local. Full builds' placeholder is never finished.
+-            (false, None) if !full => exact.finish().map_err(Outcome::Rejected),
++            // R11 (S6/S3 R11): the one Exact goes to the same-ticket
++            // `Local::finish_exact`, which checks `matches_local` (original
++            // run count) and calls `exact.finish()` once; never directly.
++            // Failure arms above drop `exact` unfinished (S3: stopped).
++            (false, None) if !full => match local.as_mut() {
++                Some(lc) => lc.finish_exact(&*dir, exact).map_err(Outcome::Rejected),
++                None => Err(Outcome::Rejected(Fault::Snapshot)),
++            },
+             (false, None) => Ok(()),
+         }
+     }

@@ -1,0 +1,168 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R25. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R26. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1279,7 +1279,123 @@
+             return Err(Error::InvalidInput);
+         }
+         self.with_as_points(actual, &points, build)
++    }
++}
++
++// The recovery debit never owns a GPU command. Keep it separate from both
++// fixed scene holds and declare it before the allocation it protects.
++struct RecoveryDebit(SceneHold, Option<SceneUse>);
++
++impl Drop for RecoveryDebit {
++    fn drop(&mut self) {
++        drop(self.1.take());
++        if self.0.seal(0, 0) {
++            // Counter corruption must retain the debit, never wrap or
++            // subtract from some other reservation.
++            let _ = self.0.release();
++        }
++    }
++}
++
++/// Consume one C02 batch and borrow its final post-fit AS stream twice.
++/// The caller has already reserved both private builds, retained scenes
++/// and workspace. capacity (vertices) and extra (producer scratch, allocator
++/// and accounting overhead in bytes) are certified upper bounds, not hints.
++/// The publisher supplies order independently for each direction and the
++/// actual producer returns its own identity. Do not infer it from length.
++///
++/// A build callback may only stage private data. Keep each direction's
++/// discard owner outside this call, including if a callback is cancelled.
++/// Publication still needs the corresponding Tracker and P2 receipt.
++pub fn with_recovery_pair<T>(
++    batch: super::admit07::Batch07,
++    plans: [&Plan; 2], stamp: AsStamp, order: [u64; 2],
++    live: &'static AtomicU64, observed: u64, limit: u64,
++    capacity: usize, extra: u64,
++    fill: impl FnOnce(&mut [[f32; 3]], &dyn Fn() -> bool)
++        -> Result<(AsStamp, u64), Error>,
++    mut build: impl FnMut(usize, &Plan, &[[f32; 3]]) -> T,
++) -> Result<[Result<T, Error>; 2], Error> {
++    let stop = || plans.iter().all(|p| p.ticket.cancelled());
++    if stop() {
++        return Err(Error::Stale);
++    }
++    let now = batch.built_for();
++    let [day, dusk] = plans;
++    let common = day.next.deps.ok_or(Error::Mismatch)?;
++    if [now.publisher, now.accel, now.blocks, now.lights] != [stamp.snapshot; 4]
++        || order[0] == 0 || order[0] != order[1]
++        || day.ticket.pool == dusk.ticket.pool || day.key().epoch == dusk.key().epoch
++        || day.key().world != dusk.key().world
++    {
++        return Err(Error::Mismatch);
++    }
++    for (dir, p) in plans.iter().enumerate() {
++        let key = p.key();
++        let deps = p.next.deps.ok_or(Error::Mismatch)?;
++        if !p.all() || p.next.paths.is_none() || p.next.source != Some(stamp)
++            || !stamp.matches(key) || !key.valid_light() || key.inputs.light.id != dir as u64 + 1
++            || deps.casters != common.casters || deps.receivers != common.receivers
++            || deps.directions != common.directions || p.ticket.pool.is_none()
++            || batch.admitted(dir) != Some(key.epoch) || key.epoch == 0
++            || p.ticket.stamp.epoch != key.epoch || p.ticket.stamp.snapshot != stamp.snapshot
++        {
++            return Err(Error::Mismatch);
++        }
++    }
++    let count = stamp.vertex_count()?;
++    if capacity < count || capacity > isize::MAX as usize / std::mem::size_of::<[f32; 3]>()
++        || extra == 0 || observed == 0
++    {
++        return Err(Error::InvalidInput);
++    }
++    let bytes = u64::try_from(capacity).ok()
++        .and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 3]>() as u64))
++        .and_then(|n| n.checked_add(extra)).ok_or(Error::Exhausted)?;
++    let (hold, owner) = SceneHold::reserve(live, observed, bytes, limit).ok_or(Error::Exhausted)?;
++    let _debit = RecoveryDebit(hold, Some(owner));
++    if stop() {
++        return Err(Error::Stale);
++    }
++    let mut points = reserved::<[f32; 3]>(count)?;
++    if points.capacity() > capacity {
++        return Err(Error::Exhausted);
++    }
++    // An omitted triangle cannot silently become three zero vertices.
++    const CHUNK: usize = 3 * 4096;
++    while points.len() < count {
++        if stop() {
++            return Err(Error::Stale);
++        }
++        points.resize((points.len() + CHUNK).min(count), [f32::NAN; 3]);
++    }
++    if stop() {
++        return Err(Error::Stale);
++    }
++    let (actual, actual_order) = fill(&mut points, &stop)?;
++    if actual != stamp || actual_order != order[0] {
++        return Err(Error::Mismatch);
++    }
++    for chunk in points.chunks(CHUNK) {
++        if stop() {
++            return Err(Error::Stale);
++        }
++        if chunk.iter().flatten().any(|x| !x.is_finite()) {
++            return Err(Error::InvalidInput);
++        }
+     }
++    let mut results = std::array::from_fn(|dir| {
++        let p = plans[dir];
++        p.with_as_points(actual, &points, |slice| build(dir, p, slice))
++    });
++    // The first ticket can expire during the second callback. Never use
++    // the other ticket as its witness, even for identical AS bytes.
++    for (p, result) in plans.iter().zip(results.iter_mut()) {
++        if p.ticket.cancelled() {
++            *result = Err(Error::Stale);
++        }
++    }
++    Ok(results)
+ }
+ 
+ /// A profile is identified by the exact projection AND this resource.
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R25 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R26 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "96bd27ba0f578039d0073726fdab885309218dfd72e7ff8d520e7efcc98d3e1e"
++PAYLOAD = "7aac36de63b81fafb4488a90bc75ae2712f2734569f38008d2d33ef1c5bc6ac0"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R25 snapshot")
++        raise ValueError("S6 must be loaded from the selected R26 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R25.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R25 payload drift")
++    if not module.startswith(b"//! 07/S6 R26.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R26 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

@@ -1,0 +1,1136 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -23,7 +23,7 @@
+     Cull,
+ }
+ 
+-#[derive(Debug, Default)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct Counts {
+     pub batches: u32,
+     pub rejected: u32,
+@@ -36,6 +36,7 @@
+ #[allow(dead_code)]
+ #[path = "c04b219.rs"]
+ mod c04b219;
++pub(crate) use c04b219::shore;
+ 
+ pub(crate) const EDGE_ENABLED: bool = false;
+ const WORLD: f32 = 32768.;
+@@ -123,7 +124,9 @@
+             segments.try_reserve(runs.len()).ok()?;
+             let begin = segments.len();
+             for r in runs {
+-                if r.ix.start != at
++                if r.class.odd
++                    || r.ix.start != at
++                    || r.ix.start % 3 != 0
+                     || r.ix.is_empty()
+                     || r.ix.end > ix.end
+                     || r.ix.end % 3 != 0
+@@ -189,72 +192,106 @@
+                 .all(|(p, t)| p.ix == t.far && p.id == t.id && p.gate == gate(t))
+     }
+ 
++    // The parent and run partitions were validated at upload and are
++    // private. Each callback describes exactly one nonempty A submission.
++    fn groups(
++        &self,
++        tiles: &[Tile],
++        mut selected: impl FnMut(&Tile) -> bool,
++        mut group: impl FnMut(Range<u32>, &[Segment]) -> Option<()>,
++    ) -> Option<()> {
++        if self.parents.len() != tiles.len() {
++            return None;
++        }
++        let mut first = None;
++        let mut flush = |a: usize, b: usize| {
++            let start = self.parents.get(a)?;
++            let last = self.parents.get(b.checked_sub(1)?)?;
++            let seq = self.segments.get(start.runs.start..last.runs.end)?;
++            let orig = start.ix.start..last.ix.end;
++            if orig.is_empty()
++                || seq.first()?.ix.start != orig.start
++                || seq.last()?.ix.end != orig.end
++                || orig.start % 3 != 0
++                || orig.end % 3 != 0
++            {
++                return None;
++            }
++            group(orig, seq)
++        };
++        for (i, t) in tiles.iter().enumerate() {
++            if selected(t) {
++                first.get_or_insert(i);
++            } else if let Some(a) = first.take() {
++                flush(a, i)?;
++            }
++        }
++        if let Some(a) = first {
++            flush(a, tiles.len())?;
++        }
++        Some(())
++    }
++
++    #[inline]
++    fn side(&self, s: &Segment, view: &View) -> u8 {
++        if self.unaligned_parent || s.retain {
++            0
++        } else {
++            view.outside(&s.bounds)
++        }
++    }
++
++    // VO and V use the very same edge proof. Never inspect an interior
++    // gap for omission, even at a boundary between adjacent parents.
++    fn retained(&self, runs: &[Segment], view: &View) -> Range<usize> {
++        let left = runs.iter().take_while(|s| self.side(s, view) != 0).count();
++        let right = runs.len()
++            - runs[left..]
++                .iter()
++                .rev()
++                .take_while(|s| self.side(s, view) != 0)
++                .count();
++        left..right
++    }
++
+     pub(crate) fn visit(
+         &self,
+         page: usize,
+         tiles: &[Tile],
+         view: Option<&View>,
+-        mut selected: impl FnMut(&Tile) -> bool,
++        selected: impl FnMut(&Tile) -> bool,
+         mut emit: impl FnMut(Range<u32>, Record),
+-    ) {
+-        let mut output = |s: &Segment, plane| {
+-            let tile = s.tile as usize;
+-            emit(
+-                self.parents[tile].ix.clone(),
+-                Record {
+-                    page,
+-                    tile,
+-                    first: s.ix.start,
+-                    count: s.ix.end - s.ix.start,
+-                    bounds: s.bounds,
+-                    plane,
+-                },
+-            );
+-        };
+-        // Work on the same maximal adjacent ranges as the original subset().
+-        // A parent boundary inside such a range is not a free draw boundary.
+-        let mut flush = |group: &[Segment]| {
+-            let Some(view) = view else {
+-                for s in group {
+-                    output(s, 0);
+-                }
+-                return;
+-            };
+-            // Keep every interior hole, even a wholly invisible parent
+-            // between two kept parents. One A draw yields at most one draw.
+-            let side = |s: &Segment| {
+-                if s.retain || self.unaligned_parent {
++    ) -> bool {
++        self.groups(tiles, selected, |_, seq| {
++            let keep = view.map_or(0..seq.len(), |v| self.retained(seq, v));
++            for (i, s) in seq.iter().enumerate() {
++                let tile = s.tile as usize;
++                let parent = self.parents.get(tile)?;
++                let plane = if keep.contains(&i) {
+                     0
+                 } else {
+-                    view.outside(&s.bounds)
+-                }
+-            };
+-            let left = group.iter().take_while(|s| side(s) != 0).count();
+-            let right = group.len()
+-                - group[left..]
+-                    .iter()
+-                    .rev()
+-                    .take_while(|s| side(s) != 0)
+-                    .count();
+-            for (i, s) in group.iter().enumerate() {
+-                output(s, if i < left || i >= right { side(s) } else { 0 });
+-            }
+-        };
+-        let mut start = 0;
+-        for (p, t) in self.parents.iter().zip(tiles) {
+-            if !selected(t) {
+-                if start < p.runs.start {
+-                    flush(&self.segments[start..p.runs.start]);
+-                }
+-                start = p.runs.end;
+-            }
+-        }
+-        if start < self.segments.len() {
+-            flush(&self.segments[start..]);
+-        }
+-    }
+-
+-    pub(crate) fn submit(
++                    self.side(s, view?)
++                };
++                emit(
++                    parent.ix.clone(),
++                    Record {
++                        page,
++                        tile,
++                        first: s.ix.start,
++                        count: s.ix.end.checked_sub(s.ix.start)?,
++                        bounds: s.bounds,
++                        plane,
++                    },
++                );
++            }
++            Some(())
++        })
++        .is_some()
++    }
++
++    // Controls only. Compare every logical parent before independently
++    // comparing the coalesced V1 A submission sequence. No GPU calls here.
++    pub(crate) fn audit(
+         &self,
+         page: usize,
+         tiles: &[Tile],
+@@ -262,83 +299,236 @@
+         view: &View,
+         selected: impl Fn(&Tile) -> bool + Copy,
+         frame: &mut Frame,
+-        mut draw: impl FnMut(Range<u32>),
+-    ) -> Counts {
++    ) -> Option<Counts> {
++        if mode == Mode::Cull {
++            return None;
++        }
+         let mut stats = Counts::default();
+         let mut parents = tiles.iter().enumerate().filter(|(_, t)| selected(t));
+-        let mut cursor = None;
+-        let mut logical = Vec::new();
+-        let mut kept = Vec::new();
+-        self.visit(
++        let mut cursor: Option<(usize, u32, u32)> = None;
++        let mut merged: Vec<Range<u32>> = Vec::new();
++        merged.try_reserve_exact(tiles.len()).ok()?;
++        let mut record = |parent: Range<u32>, r: Record| {
++            let (tile, first, end) = match cursor {
++                Some(pos) => pos,
++                None => {
++                    let (i, t) = parents.next()?;
++                    (i, t.far.start, t.far.end)
++                }
++            };
++            let last = first.checked_add(r.count)?;
++            if (r.page, r.tile, r.first) != (page, tile, first)
++                || parent != tiles.get(tile)?.far
++                || r.count == 0
++                || r.count % 3 != 0
++                || first % 3 != 0
++                || last > end
++                || r.plane > 4
++                || (r.plane != 0 && (mode == Mode::Split || self.unaligned_parent))
++            {
++                return None;
++            }
++            cursor = (last < end).then_some((tile, last, end));
++            match merged.last_mut() {
++                Some(prev) if prev.end == first => prev.end = last,
++                _ => merged.push(first..last),
++            }
++            stats.batches = stats.batches.checked_add(1)?;
++            stats.selected += u64::from(r.count / 3);
++            if r.plane != 0 {
++                stats.rejected += 1;
++                stats.triangles += u64::from(r.count / 3);
++            }
++            if mode == Mode::Observe {
++                observe(r);
++            }
++            Some(())
++        };
++        let mut valid = true;
++        let complete = self.visit(
+             page,
+             tiles,
+-            (mode != Mode::Split).then_some(view),
++            (mode == Mode::Observe).then_some(view),
+             selected,
+-            |parent, r| {
+-                // These assertions are live in release. Validate every parent
+-                // before coalescing. Contiguous parents could hide a bad cut.
+-                let (tile, first, end) = *cursor.get_or_insert_with(|| {
+-                    let (tile, t) = parents.next().expect("V1 extra selected parent");
+-                    assert_eq!(parent, t.far, "V1 parent range");
+-                    (tile, t.far.start, t.far.end)
+-                });
+-                assert_eq!(
+-                    (r.page, r.tile, r.first),
+-                    (page, tile, first),
+-                    "V1 segment order"
+-                );
+-                let last = first.checked_add(r.count).expect("V1 index overflow");
+-                assert!(
+-                    r.count > 0 && r.count % 3 == 0 && last <= end && parent == tiles[tile].far
+-                );
+-                cursor = (last < end).then_some((tile, last, end));
+-                merge(&mut logical, first..last);
+-                stats.batches += 1;
+-                stats.selected += u64::from(r.count / 3);
+-                if r.plane != 0 {
+-                    stats.rejected += 1;
+-                    stats.triangles += u64::from(r.count / 3);
+-                } else if mode == Mode::Cull {
+-                    merge(&mut kept, first..last);
+-                }
+-                if mode == Mode::Observe {
+-                    observe(r);
++            |p, r| {
++                if valid {
++                    valid = record(p, r).is_some();
+                 }
+             },
+         );
+-        assert!(
+-            cursor.is_none() && parents.next().is_none(),
+-            "V1 missing parent or tail"
+-        );
++        if !complete || !valid || cursor.is_some() || parents.next().is_some() {
++            return None;
++        }
+         frame.check(
+             page,
+             self.width,
+             self.generation,
+             tiles,
+             selected,
+-            Some(&logical),
+-        );
+-        if mode == Mode::Cull {
+-            // Even a future change to visit() cannot introduce a new draw
+-            // boundary inside an A interval or bridge a selection hole.
+-            let mut originals = logical.iter();
+-            for ix in kept {
+-                let src = originals.find(|a| a.end > ix.start).expect("V1 extra draw");
+-                assert!(src.start <= ix.start && ix.end <= src.end && !ix.is_empty());
+-                assert!(self.width == 4 || ix.start == src.start || ix.start % 2 == 0);
+-                draw(ix);
+-            }
+-        }
+-        // VS and VO never submit a logical run. The scene calls the exact
+-        // unmodified A subset with the same mesh, buffers and predicate.
+-        stats
+-    }
+-}
+-
+-fn merge(seq: &mut Vec<Range<u32>>, ix: Range<u32>) {
+-    match seq.last_mut() {
+-        Some(prev) if prev.end == ix.start => prev.end = ix.end,
+-        _ => seq.push(ix),
++            Some(&merged),
++        )?;
++        Some(stats)
++    }
++}
++
++impl Counts {
++    pub(crate) fn add(&mut self, rhs: Counts) -> Option<()> {
++        self.batches = self.batches.checked_add(rhs.batches)?;
++        self.rejected = self.rejected.checked_add(rhs.rejected)?;
++        self.selected = self.selected.checked_add(rhs.selected)?;
++        self.triangles = self.triangles.checked_add(rhs.triangles)?;
++        Some(())
++    }
++    fn valid(&self, compact_parents: usize) -> bool {
++        if compact_parents == 0 {
++            (self.batches, self.rejected, self.selected, self.triangles) == (0, 0, 0, 0)
++        } else {
++            self.batches as usize >= compact_parents
++                && self.selected >= u64::from(self.batches)
++                && self.rejected <= self.batches
++                && self.triangles <= self.selected
++                && self.triangles >= u64::from(self.rejected)
++                && (self.rejected == 0) == (self.triangles == 0)
++        }
++    }
++}
++
++// This diagnostic is tied to the complete 218 packet inventory. An edit
++// changing the page shape returns to A until recertified. Values are
++// (parents, index elements), in the exact upload order used by V3.
++pub const FROZEN: &[(usize, u32)] = &[
++    (39, 594294),
++    (21, 1492548),
++    (19, 59772),
++    (19, 372507),
++    (12, 1499892),
++    (36, 1493970),
++    (15, 1497126),
++    (18, 1497288),
++    (20, 1497768),
++    (42, 429333),
++    (13, 454611),
++    (18, 1496943),
++    (21, 1497147),
++    (6, 1497219),
++    (21, 1496796),
++    (9, 1497534),
++    (6, 1498164),
++    (26, 1428537),
++    (32, 1492560),
++    (14, 1489896),
++    (4, 412869),
++    (44, 401946),
++];
++pub(crate) const PAGES: usize = 23;
++pub(crate) fn layout(
++    page: usize,
++    parents: usize,
++    indices: u32,
++    width: u32,
++    witness: u32,
++    mode: Mode,
++) -> bool {
++    let expected = if page == 3 { 2 } else { 4 };
++    width == expected
++        && witness == if mode == Mode::Observe { 4 } else { expected }
++        && (page == 0 || FROZEN.get(page - 1) == Some(&(parents, indices)))
++}
++
++// A scratch list of at most one kept range per original submission.
++// Capacity is reserved once when the V scene is built. Never reused as
++// visibility evidence. No diagnostic digests or second gate pass on V.
++#[derive(Default)]
++pub(crate) struct Edges {
++    draws: Vec<Range<u32>>,
++    ends: [usize; PAGES],
++    page: usize,
++    compact_parents: usize,
++}
++impl Edges {
++    pub(crate) fn new(enabled: bool) -> Self {
++        let mut result = Self::default();
++        if enabled && EDGE_ENABLED {
++            let capacity = FROZEN.iter().map(|p| p.0).sum::<usize>();
++            // Any failure leaves capacity at zero. begin() will reject.
++            let _ = result.draws.try_reserve_exact(capacity);
++        }
++        result
++    }
++    pub(crate) fn begin(&mut self) -> Option<()> {
++        self.draws.clear();
++        self.ends[0] = 0;
++        self.page = 0;
++        self.compact_parents = 0;
++        (EDGE_ENABLED && self.draws.capacity() > 0).then_some(())
++    }
++    pub(crate) fn plan(
++        &mut self,
++        page: usize,
++        table: &Page,
++        tiles: &[Tile],
++        view: &View,
++        mut selected: impl FnMut(&Tile) -> bool,
++    ) -> Option<Counts> {
++        if page != self.page + 1 || page >= PAGES {
++            return None;
++        }
++        let mut counts = Counts::default();
++        let mut parents = 0;
++        let base = self.draws.len();
++        table.groups(
++            tiles,
++            |t| {
++                let yes = selected(t);
++                parents += usize::from(yes);
++                yes
++            },
++            |src, seq| {
++                let keep = table.retained(seq, view);
++                let runs = seq.get(keep)?;
++                let mut retained = 0;
++                if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
++                    let ix = first.ix.start..last.ix.end;
++                    if ix.is_empty()
++                        || ix.start < src.start
++                        || ix.end > src.end
++                        || ix.start % 3 != 0
++                        || ix.end % 3 != 0
++                        || table.unaligned_parent && ix != src
++                        || table.width == 2 && ix.start != src.start && ix.start % 2 != 0
++                        || self.draws.len() == self.draws.capacity()
++                        || self.draws.len() > base && self.draws.last()?.end >= ix.start
++                    {
++                        return None;
++                    }
++                    retained = ix.end - ix.start;
++                    self.draws.push(ix);
++                } else if table.unaligned_parent {
++                    return None;
++                }
++                let total = src.end - src.start;
++                counts.add(Counts {
++                    batches: u32::try_from(seq.len()).ok()?,
++                    rejected: u32::try_from(seq.len() - runs.len()).ok()?,
++                    selected: u64::from(total / 3),
++                    triangles: u64::from((total - retained) / 3),
++                })
++            },
++        )?;
++        if !counts.valid(parents) {
++            return None;
++        }
++        self.compact_parents += parents;
++        self.ends[page] = self.draws.len();
++        self.page = page;
++        Some(counts)
++    }
++    pub(crate) fn complete(&self, counts: &Counts) -> bool {
++        self.page + 1 == PAGES && counts.valid(self.compact_parents)
++    }
++    pub(crate) fn pages(&self) -> impl Iterator<Item = &[Range<u32>]> {
++        // Private offsets are written only from draws.len() in order.
++        self.ends.windows(2).map(|r| &self.draws[r[0]..r[1]])
+     }
+ }
+ 
+@@ -371,12 +561,20 @@
+         tiles: &[Tile],
+         selected: impl Fn(&Tile) -> bool,
+         planned: Option<&[Range<u32>]>,
+-    ) {
+-        assert_eq!(page, self.pages, "V1 page order");
++    ) -> Option<()> {
++        if page != self.pages
++            || page >= PAGES
++            || !matches!(width, 2 | 4)
++            || (page == 0) != planned.is_none()
++            || (page == 0) != (generation == 0)
++        {
++            return None;
++        }
+         self.pages += 1;
+         self.compact += usize::from(planned.is_some());
+         self.identity = fold(self.identity, [page as u64, generation, u64::from(width)]);
+         let mut expected = Vec::new();
++        expected.try_reserve_exact(tiles.len()).ok()?;
+         // Independent transcription of 218 subset(). Empty draw is a no-op.
+         let mut ix = 0..0;
+         for (i, t) in tiles.iter().enumerate().filter(|(_, t)| selected(t)) {
+@@ -405,11 +603,9 @@
+             expected.push(ix);
+         }
+         let merged = planned.unwrap_or(&expected);
+-        assert_eq!(
+-            merged,
+-            expected.as_slice(),
+-            "V1 A submission sequence on page {page}"
+-        );
++        if merged != expected.as_slice() {
++            return None;
++        }
+         let digest = |mut h: u64, seq: &[Range<u32>]| {
+             h = fold(h, [page as u64, u64::from(width), seq.len() as u64]);
+             for r in seq {
+@@ -420,88 +616,153 @@
+         self.draws += expected.len();
+         self.original = digest(self.original, &expected);
+         self.merged = digest(self.merged, merged);
+-    }
+-
+-    pub(crate) fn finish(
+-        &self,
+-        mode: Mode,
+-        batches: u32,
+-        rejected: u32,
+-        selected: u64,
+-        omitted: u64,
+-    ) -> bool {
+-        use std::io::Write;
++        Some(())
++    }
++
++    pub(crate) fn valid(&self, counts: &Counts) -> bool {
++        self.pages == PAGES
++            && self.compact == FROZEN.len()
++            && counts.valid(self.compact_parents)
++            && self.original == self.merged
++    }
++}
++
++// Scene hands off ownership to one invocation of render(). A failed
++// drawable, pause or early return drops that local without a serial.
++pub(crate) struct Receipt {
++    frame: Frame,
++    counts: Counts,
++    mode: Mode,
++}
++impl Receipt {
++    pub(crate) fn new(frame: Frame, counts: Counts, mode: Mode) -> Self {
++        Self {
++            frame,
++            counts,
++            mode,
++        }
++    }
++    pub(crate) fn commit(self) -> bool {
+         use std::sync::{Mutex, OnceLock};
+-        static LOG: OnceLock<Mutex<Result<Option<(std::fs::File, u64)>, String>>> = OnceLock::new();
+-        // The last 39 frozen Nora poses legitimately see no district.
+-        // A missing table must not pass by also reporting zero slots.
+-        let covered = if self.compact_parents == 0 {
+-            self.pages == 23
+-                && self.compact == 22
+-                && (batches, rejected, selected, omitted) == (0, 0, 0, 0)
+-        } else {
+-            batches as usize >= self.compact_parents && selected >= u64::from(batches)
+-        };
+-        let ok =
+-            covered && rejected <= batches && omitted <= selected && self.original == self.merged;
+-        if mode == Mode::Cull {
+-            return ok;
+-        }
+-        let state = LOG.get_or_init(|| Mutex::new(open_log().map_err(|err| err.to_string())));
++        static LOG: OnceLock<Mutex<Result<Option<Log>, String>>> = OnceLock::new();
++        let state = LOG.get_or_init(|| Mutex::new(open_log().map_err(|e| e.to_string())));
+         let Ok(mut lock) = state.lock() else {
+             return false;
+         };
+         match &mut *lock {
+-            Ok(None) => ok,
+-            Err(err) => {
+-                eprintln!("V1 summary unavailable {err}");
++            Ok(None) => true,
++            Err(e) => {
++                eprintln!("V1 receipt unavailable {e}");
+                 false
+             }
+-            Ok(Some((f, serial))) => {
+-                // A frozen Nora receipt requires the base and every district,
+-                // even when the remaining pages still produce real batches.
+-                let ok = ok && self.pages == 23 && self.compact == 22;
+-                *serial += 1;
+-                let name = if mode == Mode::Split { "VS" } else { "VO" };
+-                let row=format!("{serial},{name},{},{},{},{},{batches},{rejected},{selected},{omitted},{:016x},{:016x},{:016x},{:016x},{}\n",
+-                    self.pages,self.compact,self.parents,self.draws,self.identity,self.parent_hash,self.original,self.merged,u8::from(ok));
+-                if let Err(err) = f.write_all(row.as_bytes()) {
+-                    *lock = Err(err.to_string());
+-                    return false;
++            Ok(Some(log)) => match log.write(self) {
++                Ok(valid) => valid,
++                Err(e) => {
++                    eprintln!("V1 receipt write failed {e}");
++                    *lock = Err(e.to_string());
++                    false
+                 }
+-                ok
+-            }
+-        }
+-    }
+-}
+-
+-// Sidecar only for deterministic photos/stages. No I/O on ordinary flights,
+-// no append to old runs, and no change to the shared trial/receipt schema.
+-fn open_log() -> std::io::Result<Option<(std::fs::File, u64)>> {
+-    use std::io::{Error, ErrorKind, Write};
+-    let args: Vec<_> = std::env::args().collect();
+-    let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+-    if !matches!(value("--duo"), Some("nora-photos" | "nora-stages")) {
++            },
++        }
++    }
++}
++
++struct Log {
++    file: std::fs::File,
++    serial: u32,
++}
++impl Log {
++    fn write(&mut self, receipt: Receipt) -> std::io::Result<bool> {
++        use std::io::Write;
++        let Receipt {
++            frame: f,
++            counts: c,
++            mode,
++        } = receipt;
++        let name = match mode {
++            Mode::Split => "VS",
++            Mode::Observe => "VO",
++            Mode::Cull => return Err(std::io::Error::other("V1 no V ledger")),
++        };
++        if self.serial >= 690 {
++            return Err(std::io::Error::other("V1 extra submission"));
++        }
++        let serial = self.serial + 1;
++        let valid = f.valid(&c);
++        let row = format!(
++            "{serial},{name},{},{},{},{},{},{},{},{},{:016x},{:016x},{:016x},{:016x},{}\n",
++            f.pages,
++            f.compact,
++            f.parents,
++            f.draws,
++            c.batches,
++            c.rejected,
++            c.selected,
++            c.triangles,
++            f.identity,
++            f.parent_hash,
++            f.original,
++            f.merged,
++            u8::from(valid)
++        );
++        self.file.write_all(row.as_bytes())?;
++        self.serial = serial;
++        Ok(valid)
++    }
++}
++
++fn run_label(args: &[String]) -> std::io::Result<Option<&str>> {
++    use std::io::{Error, ErrorKind};
++    let bad = || {
++        Error::new(
++            ErrorKind::InvalidInput,
++            "V1 needs unique --duo and explicit --run for fixed VS/VO",
++        )
++    };
++    let unique = |key: &str| {
++        let mut flags = args.iter().enumerate().filter(|(_, s)| s.as_str() == key);
++        let Some((i, _)) = flags.next() else {
++            return Ok(None);
++        };
++        if flags.next().is_some() {
++            return Err(bad());
++        }
++        args.get(i + 1)
++            .map(String::as_str)
++            .filter(|s| !s.starts_with("--"))
++            .map(Some)
++            .ok_or_else(bad)
++    };
++    if !matches!(unique("--duo")?, Some("nora-photos" | "nora-stages")) {
+         return Ok(None);
+     }
+-    let bad = || Error::new(ErrorKind::InvalidInput, "V1 invalid run directory");
+-    let run = value("--run")
++    // R2 I2 generates a private unique label if omitted. Never guess it
++    // from the directory list or reuse the old 218 fallback directory.
++    let label = unique("--run")?
+         .filter(|s| {
+             !s.is_empty()
+                 && s.len() <= 48
+                 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+         })
+         .ok_or_else(bad)?;
++    Ok(Some(label))
++}
++fn open_log() -> std::io::Result<Option<Log>> {
++    use std::io::{Error, ErrorKind, Write};
++    let args: Vec<_> = std::env::args().collect();
++    let Some(run) = run_label(&args)? else {
++        return Ok(None);
++    };
++    let bad = || Error::new(ErrorKind::InvalidInput, "V1 invalid run directory");
+     let home = std::env::var_os("HOME").ok_or_else(bad)?;
+-    let dir = std::path::PathBuf::from(home)
+-        .join("Documents/SkyTrials")
+-        .join(run);
+-    if dir.is_symlink() || !dir.is_dir() {
++    let root = std::path::PathBuf::from(home).join("Documents/SkyTrials");
++    let dir = root.join(run);
++    if root.is_symlink() || dir.is_symlink() || !dir.is_dir() {
+         return Err(bad());
+     }
+-    let mut f = std::fs::File::create_new(dir.join("v1.frames.csv"))?;
+-    writeln!(f,"serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid")?;
+-    Ok(Some((f, 0)))
++    let mut file = std::fs::File::create_new(dir.join("v1.frames.csv"))?;
++    writeln!(file,"serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid")?;
++    Ok(Some(Log { file, serial: 0 }))
+ }
+ 
+ // Work in homogeneous clip space, directly from the actual bound uniforms.
+--- a/graphics/src/apple/c04b219.rs
++++ b/graphics/src/apple/c04b219.rs
+@@ -1,4 +1,4 @@
+-//! 219 · C04 R2 · building boundary runs for V-A (V1), an independent
++//! 219 · C04 R3 · building boundary runs for V-A (V1), an independent
+ //! read-only sample interface for V1/V3, occluder eligibility for V-B (V2)
+ //! and a bypass-only occluder quad extractor (J05-01). Pure CPU, no Metal,
+ //! no previous-frame or background state.
+@@ -40,8 +40,21 @@
+ /// Static world bound used by v219.rs (keeps f32 subtraction error bounded).
+ const WORLD: f32 = 32768.;
+ 
+-/// world::survey::static_dry: y > 1.0 is dry. Default water line.
++/// world::survey::static_dry: y > 1.0 is dry. Kept for A/B census only.
+ pub(crate) const SEA: fn(f32, f32) -> f32 = |_, _| 1.0;
++
++/// R3 unified water line (decision R2/05, N05-R2-04): the more
++/// conservative line V1 already uses. Never below the sea line 1.0.
++pub(crate) fn shore_line(stage: Option<f64>) -> f32 {
++    (stage.unwrap_or(0.).max(0.) as f32 + 1.).max(1.)
++}
++
++/// The single water line for V1, V2, V3 and the census: city lakes and
++/// river from sky_world::kovik::stage (the same lattice world/kovik.rs
++/// water() meshes), plus 1 m, never below the sea line.
++pub(crate) fn shore(x: f32, z: f32) -> f32 {
++    shore_line(sky_world::kovik::stage(f64::from(x), f64::from(z)))
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+ pub(crate) struct Class {
+@@ -51,8 +64,11 @@
+     pub water: bool,
+     /// Contains a road / crossing UV ribbon face (24..=28), coplanar with terrain.
+     pub ribbon: bool,
+-    /// Contains a ground plate face (46, 48, 50, 65..=67).
++    /// Contains a ground plate face (46, 48, 50..=52, 65..=67).
+     pub ground: bool,
++    /// Contains a face whose vertices disagree on, or lack, an integer
++    /// material (N05-R2-06). Never an occluder.
++    pub odd: bool,
+ }
+ 
+ impl Class {
+@@ -66,7 +82,7 @@
+     /// Can the whole run serve as an occluder? Necessary, not sufficient:
+     /// the user must still prove opacity and depth writes.
+     pub(crate) fn may_occlude(self) -> bool {
+-        !self.wet && !self.water && !self.ribbon && !self.ground
++        !self.wet && !self.water && !self.ribbon && !self.ground && !self.odd
+     }
+     /// R2 policy for an actual skip (Arm::V): wet and water runs are always
+     /// drawn until V3 has a shoreline witness. Frustum proofs are unchanged.
+@@ -179,7 +195,12 @@
+             && self.first.len() == tiles.len() + 1
+     }
+     pub(crate) fn parents(&self) -> usize {
+-        self.first.len() - 1
++        self.first.len().saturating_sub(1)
++    }
++    /// Layout part of `matches` (ranges and reach), generation not checked.
++    pub(crate) fn matches_layout(&self, tiles: &[Tile]) -> bool {
++        Key::of(tiles, self.key.len, self.key.generation).is_some_and(|k| k == self.key)
++            && self.first.len() == tiles.len() + 1
+     }
+     /// Runs of one parent in original order. Read only.
+     pub(crate) fn get(&self, parent: usize) -> Option<&[Run]> {
+@@ -273,12 +294,17 @@
+ }
+ 
+ fn class_of(points: &[Vertex], wet_line: &impl Fn(f32, f32) -> f32) -> Class {
++    // Every corner must carry the same integer material (N05-R2-06).
+     let k = material(&points[0]);
++    let odd = k.is_none() || points.iter().any(|v| material(v) != k);
+     Class {
+         wet: points.iter().any(|v| v.p[1] <= wet_line(v.p[0], v.p[2])),
+-        water: k == Some(31),
+-        ribbon: matches!(k, Some(24..=28)),
+-        ground: matches!(k, Some(46 | 48 | 50 | 65..=67)),
++        water: points.iter().any(|v| material(v) == Some(31)),
++        ribbon: points.iter().any(|v| matches!(material(v), Some(24..=28))),
++        ground: points
++            .iter()
++            .any(|v| matches!(material(v), Some(46 | 48 | 50..=52 | 65..=67))),
++        odd,
+     }
+ }
+ 
+@@ -374,6 +400,7 @@
+         r.class.water |= class.water;
+         r.class.ribbon |= class.ribbon;
+         r.class.ground |= class.ground;
++        r.class.odd |= class.odd;
+         for v in points {
+             grow(&mut r.bounds, v.p);
+             corners.insert(key(v.p));
+@@ -472,6 +499,7 @@
+                 a.class.water |= b.class.water;
+                 a.class.ribbon |= b.class.ribbon;
+                 a.class.ground |= b.class.ground;
++                a.class.odd |= b.class.odd;
+                 continue;
+             }
+         }
+@@ -492,6 +520,7 @@
+             a.buildings += t.buildings;
+             a.class.ribbon |= t.class.ribbon;
+             a.class.ground |= t.class.ground;
++            a.class.odd |= t.class.odd;
+         }
+     }
+     (check(&out, &parent) && out.iter().all(|r| !short || r.ix.start % 2 == 0)).then_some(out)
+@@ -606,6 +635,16 @@
+ ) -> Result<Vec<Range<u32>>, &'static str> {
+     if selected.windows(2).any(|w| w[0] >= w[1]) {
+         return Err("selection out of order");
++    }
++    // N05-R2-04: reject before any indexing.
++    if selected
++        .iter()
++        .any(|&i| i >= tiles.len() || i >= table.parents())
++    {
++        return Err("missing tile");
++    }
++    if !table.matches_layout(tiles) {
++        return Err("table does not match tiles");
+     }
+     let a = a_draws(selected.iter().map(|&i| &tiles[i]));
+     let mut rebuilt: Vec<Range<u32>> = Vec::new();
+@@ -671,11 +710,18 @@
+ }
+ 
+ /// Hard assertion for V: `out` is A with some draws removed and the rest
+-/// shortened at either end only; same order, never more draws than A.
++/// shortened at either end only; same order, never more draws than A;
++/// every bound on a triangle boundary (N05-R2-06).
+ pub(crate) fn trimmed_from(a: &[Range<u32>], out: &[Range<u32>]) -> bool {
++    trimmed_from_aligned(a, out, false)
++}
++
++/// As `trimmed_from`, and for a 16-bit page every start is even (Metal
++/// index buffer offset alignment).
++pub(crate) fn trimmed_from_aligned(a: &[Range<u32>], out: &[Range<u32>], short: bool) -> bool {
+     let mut j = 0;
+     for d in out {
+-        if d.is_empty() || (d.end - d.start) % 3 != 0 {
++        if d.is_empty() || d.start % 3 != 0 || d.end % 3 != 0 || short && d.start % 2 != 0 {
+             return false;
+         }
+         while j < a.len() && !(a[j].start <= d.start && d.end <= a[j].end) {
+@@ -1164,6 +1210,37 @@
+     }
+ 
+     #[test]
++    fn r3_guards_bounds_alignment_and_three_vertex_material() {
++        let (vs, ix) = street(20, 11., 3., 1.);
++        let n = ix.len() as u32;
++        let tiles = vec![tile(0..300), tile(300..n)];
++        let t = table(&vs, &ix, &tiles, DEFAULT, 1, SEA).unwrap();
++        assert_eq!(vs_draws(&t, &tiles, &[2]), Err("missing tile"));
++        assert!(vs_draws(&t, &tiles[..1], &[0]).is_err());
++        assert!(trim_draws(&t, &tiles, &[5], |_, _, _| true).is_err());
++        assert!(!trimmed_from(&[0..6], &[1..4]));
++        assert!(trimmed_from(&[0..12], &[3..9]));
++        assert!(!trimmed_from_aligned(&[0..12], &[3..9], true));
++        assert!(trimmed_from_aligned(&[0..12], &[6..12], true));
++        // One corner with another material: odd, never an occluder.
++        let mut bad = vs.clone();
++        bad[1].paint[3] = 2.;
++        let r = runs(&bad, &ix, 0..30, false, ONE, &SEA).unwrap();
++        assert!(r[0].class.odd && !r[0].class.may_occlude());
++        bad[1].paint[3] = 1.5;
++        let r = runs(&bad, &ix, 0..30, false, ONE, &SEA).unwrap();
++        assert!(r[0].class.odd);
++        // 51 and 52 are ground plates.
++        let (g, gi) = street(1, 20., 5., 52.);
++        let r = runs(&g, &gi, all(&gi), false, ONE, &SEA).unwrap();
++        assert!(r[0].class.ground && !r[0].class.may_occlude());
++        // Water line: never below the sea line, stage + 1 above it.
++        assert_eq!(shore_line(None), 1.);
++        assert_eq!(shore_line(Some(-3.)), 1.);
++        assert_eq!(shore_line(Some(19.6)), 20.6);
++    }
++
++    #[test]
+     fn occluder_quads_are_inset_planar_and_bypass_only_eligible() {
+         let (mut vs, mut ix) = (vec![], vec![]);
+         block(
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -107,9 +107,7 @@
+         let witness219 = if wide_witness219 { store(d, &m.indices).ok() } else { None };
+         let above_water = MirrorFlags::new(&m, facade);
+         let cuts219 = if split219 && (!wide_witness219 || witness219.is_some()) {
+-            v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, |x,z| {
+-                sky_world::kovik::stage(f64::from(x), f64::from(z)).unwrap_or(0.).max(0.) as f32 + 1.
+-            })
++            v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, v219::shore)
+         } else {
+             None
+         };
+@@ -171,7 +169,8 @@
+     pub(super) fn witness_draw219(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
+         let (ty, buf) = self.witness_indices219();
+         let offset = u64::from(ix.start) * u64::from(self.index_bytes219());
+-        assert!(!ix.is_empty() && ix.end <= self.len && offset % 4 == 0);
++        if ix.is_empty() || ix.start % 3 != 0 || ix.end % 3 != 0
++            || ix.end > self.len || offset % 4 != 0 { return; }
+         enc.set_vertex_buffer(0, Some(&self.v), 0);
+         enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
+     }
+@@ -211,8 +210,7 @@
+         emit: impl FnMut(Range<u32>, v219::Record),
+     ) -> bool {
+         if let (Some(table), Some(view)) = (self.cuts219(), v219::View::new(vp, origin)) {
+-            table.visit(page, &self.scenery, Some(&view), selected, emit);
+-            true
++            table.visit(page, &self.scenery, Some(&view), selected, emit)
+         } else {
+             false
+         }
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -165,6 +165,8 @@
+     pub(super) full_mirror: bool,
+     proof218: Option<sea_proof::Relief>,
+     pub(super) experiment218: super::lab218::Stats,
++    pub(super) receipt219: Option<geometry::v219::Receipt>,
++    edges219: geometry::v219::Edges,
+     pub(super) planar_encoded: bool,
+     cover: super::mirror_crop::Cover,
+     rects: Vec<[f32; 4]>,
+@@ -670,6 +672,8 @@
+             full_mirror: false,
+             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
+             experiment218: Default::default(),
++            receipt219: None,
++            edges219: geometry::v219::Edges::new(matches!(super::lab218::arm(), super::lab218::Arm::V)),
+             planar_encoded: false,
+             cover: super::mirror_crop::Cover::new(heights),
+             rects: Vec::new(),
+@@ -1244,59 +1248,69 @@
+         };
+         // V219 city begin
+         use super::lab218::Arm;
+-        use geometry::v219::{Mode as CityMode, View as CityView};
++        use geometry::v219::{self, Mode as CityMode};
+         let mode219 = match super::lab218::arm() {
+             Arm::VS => Some(CityMode::Split),
+             Arm::VO => Some(CityMode::Observe),
+             Arm::V => Some(CityMode::Cull),
+             _ => None,
+         };
+-        let requested219 = mode219.filter(|_| measured && !v.preview && !v.map && !map);
+-        // All-or-nothing before the first draw. An invalid late page
+-        // must not leave an earlier page culled or submitted twice.
+-        let plan219 = requested219.and_then(|mode| {
+-            if mode == CityMode::Cull && !geometry::v219::EDGE_ENABLED { return None; }
+-            let view = CityView::new(&u.vp, &u.origin)?;
+-            let mut any = false;
+-            for m in &self.city {
+-                if m.facade {
+-                    m.cuts219()?;
+-                    any = true;
+-                } else if m.generation219() != 0 {
+-                    return None;
+-                }
+-            }
+-            any.then_some((mode, view))
+-        });
+-        if let Some((mode, view)) = plan219 {
+-            let mut audit = geometry::v219::Frame::default();
+-            let stats = &mut self.experiment218;
+-            for (page, m) in self.city.iter().enumerate() {
+-                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
++        let mut edges219 = false;
++        if let Some(mode) = mode219.filter(|_| measured && !v.preview && !v.map && !map) {
++            let cull = mode == CityMode::Cull;
++            let mut audit = v219::Frame::default();
++            let plan219 = (|| {
++                if self.city.len() != v219::PAGES { return None; }
++                let view = v219::View::new(&u.vp, &u.origin)?;
+                 let selected = |t: &Tile| visible(&clip, t) && range(t, detail);
+-                if let Some(table) = m.cuts219() {
+-                    let c = table.submit(page, &m.scenery, mode, &view, selected, &mut audit, |ix| m.draw(e, ix));
+-                    stats.batches += c.batches;
+-                    stats.rejected += c.rejected;
+-                    stats.selected += c.selected;
+-                    stats.triangles += c.triangles;
+-                    if mode == CityMode::Cull {
++                if cull { self.edges219.begin()?; }
++                let mut counts = v219::Counts::default();
++                let mut generations = [0u64; v219::PAGES];
++                for (page, m) in self.city.iter().enumerate() {
++                    let width = m.main_index_bytes219();
++                    if !v219::layout(page, m.scenery.len(), m.len, width, m.index_bytes219(), mode)
++                        || m.facade != (page != 0) { return None; }
++                    let generation = m.generation219();
++                    if page == 0 {
++                        if generation != 0 { return None; }
++                        if !cull { audit.check(0, width, 0, &m.scenery, selected, None)?; }
+                         continue;
+                     }
+-                } else {
+-                    audit.check(page, m.main_index_bytes219(), 0, &m.scenery, selected, None);
+-                }
+-                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+-            }
+-            if !audit.finish(mode, stats.batches, stats.rejected, stats.selected, stats.triangles) {
+-                stats.batches = 0;
+-                stats.rejected = u32::MAX;
++                    let table = m.cuts219()?;
++                    if generations[..page].contains(&generation) { return None; }
++                    generations[page] = generation;
++                    let c = if cull {
++                        self.edges219.plan(page, table, &m.scenery, &view, selected)?
++                    } else {
++                        table.audit(page, &m.scenery, mode, &view, selected, &mut audit)?
++                    };
++                    counts.add(c)?;
++                }
++                let ok = if cull { self.edges219.complete(&counts) } else { audit.valid(&counts) };
++                ok.then_some(counts)
++            })();
++            edges219 = cull && plan219.is_some();
++            let counts = plan219.unwrap_or(v219::Counts { rejected: u32::MAX, ..Default::default() });
++            let stats = &mut self.experiment218;
++            stats.batches = counts.batches;
++            stats.rejected = counts.rejected;
++            stats.selected = counts.selected;
++            stats.triangles = counts.triangles;
++            if !cull {
++                self.receipt219 = Some(v219::Receipt::new(audit, counts, mode));
++            }
++        }
++        // All pages, even the last one, must pass before the first city draw.
++        // The original base survey always uses its own LOD and source buffer.
++        if edges219 {
++            let base = &self.city[0];
++            e.set_render_pipeline_state(town);
++            subset(base, e, &base.scenery, |t| visible(&clip, t) && range(t, detail));
++            for (m, draws) in self.city[1..].iter().zip(self.edges219.pages()) {
++                e.set_render_pipeline_state(&pipes.facade);
++                for ix in draws { m.draw(e, ix.clone()); }
+             }
+         } else {
+-            if let Some(mode) = requested219 {
+-                self.experiment218.rejected = u32::MAX;
+-                geometry::v219::Frame::default().finish(mode, 0, u32::MAX, 0, 0);
+-            }
+             for m in &self.city {
+                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -556,6 +556,8 @@
+             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
+             cmd.new_render_command_encoder(pass).end_encoding();
+         }
++        // V1-219: ownership ends with this command, including early returns.
++        let mut receipt219 = self.scene.as_mut().and_then(|scene| scene.receipt219.take());
+         let fx =
+             s.fx.as_ref()
+                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
+@@ -606,10 +608,20 @@
+         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
+             t.diagnostic_finished(cmd);
+         }
+-        if let Some(t) = trial.filter(|t| t.photos) {
++        if let Some(t) = trial.as_mut().filter(|t| t.photos) {
+             if let Err(e) = t.save_photo(cmd) {
+                 t.interrupt();
++                receipt219 = None;
+                 eprintln!("Duo photo error {e}");
++            }
++        }
++        // V1-219: after cmd.commit(), I2 postcommit and existing completion
++        // checks. Never create a serial for an unsubmitted or paused frame.
++        if let (Some(receipt), Some(t)) = (receipt219, trial) {
++            if (t.diagnostic && cmd.status() != MTLCommandBufferStatus::Completed)
++                || !receipt.commit()
++            {
++                t.interrupt();
+             }
+         }
+         if verify {

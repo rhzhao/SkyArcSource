@@ -1,0 +1,69 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R13. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R14. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -384,7 +384,34 @@
+         edits.append(("inline float s5_distance(", _RT))
+     return _edit(src, code, edits)
+ 
++
++def _residual_site(origin, route):
++    """Both lookup and nearest are outlined. Test only a real RT result.
+ 
++    Consume the last use of c07 before RT. A failed nearest attempt leaves
++    its local scope before the single original call. No switch fallthrough.
++    """
++    return (origin + "\n"
++            "    S5SunDistance07 _e60;\n"
++            "    {\n"
++            "    " + route + "\n"
++            "        switch (c07) {\n"
++            "            case 1: _e60.d = 1150.0; break;\n"
++            "            case 2: _e60.d = 0.58; break;\n"
++            "            default:\n"
++            "                if (c07 == 3 && s5_ray_ok(o07, _e57.xyz, g)) {\n"
++            "                    const float nearest07 = s5_far_checked07(o07, _e57.xyz, nativeScene);\n"
++            "                    if (nearest07 >= 0.0f) {\n"
++            "                        _e60.d = nearest07;\n"
++            "                        break;\n"
++            "                    }\n"
++            "                }\n"
++            "                " + _FULL_CALL + "\n"
++            "                break;\n"
++            "        }\n"
++            "    }\n")
++
++
+ def _scoped(src, code, original, branch, fragment, outline, read, compact, live):
+     """Consume the return value of the lookup in a switch.
+ 
+@@ -396,6 +423,17 @@
+     prefix = "    const int c07 = "
+     if not route.startswith(prefix) or not route.endswith(" ? (" + _CALL + ") : -1;"):
+         raise ValueError("S5: unexpected lookup expression")
++    header = "struct S5SunDistance07 { float d; };\n"
++    if live and compact:
++        # R14: no provisional distance or retry test on the common paths.
++        # Preserve the complete C02 predicate, seven arguments and S4 ABI.
++        if branch != "near":
++            raise ValueError("S5: residual dispatch requires near")
++        return _edit(src, code, (
++            (_LOOKUP, header + fragment + "\n" + _CERT),
++            (_READ_ABI, read),
++            (original, _residual_site(origin, route)),
++        ))
+     condition = route[len(prefix):-1]
+     # In live mode o07 belongs to the ray, outside the short table scope.
+     # The only table-dependent output is one distance or the retry sentinel.
+@@ -427,7 +465,6 @@
+             ("inline float s5_far_checked07(", "__attribute__((noinline)) float s5_far_checked07(")
+         ])
+     isolate = _CERT if live or outline else _LOOKUP
+-    header = "struct S5SunDistance07 { float d; };\n"
+     edits = [(_LOOKUP, header + fragment + "\n" + isolate), (original, result)]
+     if branch == "near":
+         edits.append((_READ_ABI, read))

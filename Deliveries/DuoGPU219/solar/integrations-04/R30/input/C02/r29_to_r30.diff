@@ -1,0 +1,224 @@
+--- ../../R29/C02/admit07.rs	2026-12-20 10:04:56
++++ admit07.rs	2026-12-20 10:20:22
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok; R28: Fail07/RETRY_LIMIT, Backoff07::{on_rebuild_failed,exhausted,withdraw,withdrawn,apply_mask}, FaultSet07, Host07/admits_on; R29: may_request hard cap, Backoff07::observe, WorldFreeze07::rebuild_gate, issue_gate, FaultFrame07, pre_encode, stagger_pick).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok; R28: Fail07/RETRY_LIMIT, Backoff07::{on_rebuild_failed,exhausted,withdraw,withdrawn,apply_mask}, FaultSet07, Host07/admits_on; R29: may_request hard cap, Backoff07::observe, WorldFreeze07::rebuild_gate, issue_gate, FaultFrame07, pre_encode, stagger_pick; R30: Receipt07/Intake07/intake, FaultFrame07::pre_encode, BUDGET_FLAG/budget_from_args, Backoff07::on_memory_warning).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -2475,9 +2475,121 @@
+         (true, false) => Some(0),
+         (false, true) => Some(1),
+         (false, false) => None,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R30: receipt intake bound to the original ticket; intake and pre-encode share one
++// frame credential; the single budget parser; memory warning
++
++/// What M2 fills from P2 BuildCharge (with its original-ticket fields) or from S6's
++/// strict stage-charge check. Never read back from the GPU.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Receipt07 {
++    /// Original ticket key.
++    pub snapshot: u32,
++    pub epoch: u32,
++    /// Direction the receipt was charged for.
++    pub day: bool,
++    /// S6 strict gate: every limit armed, this ticket, this pool, this recipe.
++    pub complete: bool,
++    /// S6 strict gate: every measured peak within this ticket's item (unmeasured = no).
++    pub within: bool,
++}
++
++#[must_use = "only Accept may lead to publish_frozen"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Intake07 {
++    Accept,
++    Refuse(Fail07),
++}
++
++/// C02 intake, under the same frame credential as the fault merge and pre-encode.
++/// Order: world not Known -> Retry (no publish this frame); not this direction's ticket
++/// in flight (late / old / zero) -> Retry (cleared only); built for another world ->
++/// Retry; wrong direction -> Refused; incomplete or over an item -> Refused; Accept.
++pub fn intake(c: &FrameCred07, b: &Backoff07, day: bool, r: &Receipt07) -> Intake07 {
++    let w = match c.wf.state {
++        Wf07::Known(w) => w,
++        _ => return Intake07::Refuse(Fail07::Retry),
++    };
++    if r.epoch == 0 || b.inflight != Some(r.epoch) {
++        return Intake07::Refuse(Fail07::Retry);
++    }
++    if r.snapshot != w.publisher {
++        return Intake07::Refuse(Fail07::Retry);
++    }
++    if r.day != day {
++        return Intake07::Refuse(Fail07::Refused);
+     }
++    if !r.complete || !r.within {
++        return Intake07::Refuse(Fail07::Refused);
++    }
++    Intake07::Accept
+ }
+ 
++impl FaultFrame07 {
++    /// Pre-encode recheck bound to the SAME frame credential as the intake: already
++    /// encoded -> unchanged; otherwise a Table frame becomes A when the credential is
++    /// not this frame's, the merge is not sealed, an unattributed fault was seen, or
++    /// the attempt uses a bit of (this frame's merge | the cross-Slot mask).
++    pub fn pre_encode(&self, c: &FrameCred07, o: Outcome07, attempt_bits: u32, global_mask: u32, encoded: bool) -> Outcome07 {
++        if encoded {
++            return o;
++        }
++        match o {
++            Outcome07::Table
++                if !self.sealed
++                    || c.serial != self.serial
++                    || self.unattributed
++                    || attempt_bits & (self.bits | global_mask) != 0 =>
++            {
++                Outcome07::Original(Why07::NoTable)
++            }
++            other => other,
++        }
++    }
++}
++
++/// The one budget flag (N07-R29-05: one parser for both hosts).
++pub const BUDGET_FLAG: &str = "--solar07-budget-mib";
++
++/// Every `--solar07-budget-mib=v` and `--solar07-budget-mib v` in `args`, plus the
++/// environment value, through `budget_arg`. A valueless flag or a next token starting
++/// with "--" is Invalid(Empty); duplicates, '+', non-decimal, zero, > u32 MiB and a
++/// numeric command-line / environment conflict are Invalid; leading zeros are fine.
++pub fn budget_from_args(args: &[String], env: Option<&str>) -> BudgetArg07 {
++    let mut vals: Vec<&str> = Vec::new();
++    let mut i = 0;
++    while i < args.len() {
++        let a = args[i].as_str();
++        if a == BUDGET_FLAG {
++            match args.get(i + 1) {
++                Some(v) if !v.starts_with("--") => {
++                    vals.push(v.as_str());
++                    i += 2;
++                    continue;
++                }
++                _ => return BudgetArg07::Invalid(BudgetBad07::Empty),
++            }
++        }
++        if let Some(v) = a.strip_prefix(BUDGET_FLAG).and_then(|r| r.strip_prefix('=')) {
++            vals.push(v);
++        }
++        i += 1;
++    }
++    budget_arg(&vals, env)
++}
++
++impl Backoff07 {
++    /// iOS memory warning (host -> M2 Slot::cancel -> here): every ticket dead, no
++    /// rebuild in this world (A until another Known world).
++    pub fn on_memory_warning(&mut self) {
++        self.on_revoke_all();
++        self.exhausted = true;
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -3702,5 +3814,76 @@
+         assert_eq!(stagger_pick([true, true], [true, false], None), None);
+         assert_eq!(stagger_pick([false, true], [false, false], Some(1)), Some(1));
+         assert_eq!(stagger_pick([false, false], [false, false], None), None);
++    }
++
++    // R30 (written, not executed)
++    #[test]
++    fn r30_intake_pre_encode_budget_memory() {
++        let w5 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(5))));
++        let unknown = world_host::<()>(Ok(World07::Unknown));
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let c = frame_cred(w5, 3);
++        let mut b = Backoff07::new();
++        assert!(b.on_rebuild_started(9));
++        let r = Receipt07 { snapshot: 5, epoch: 9, day: true, complete: true, within: true };
++        assert_eq!(intake(&c, &b, true, &r), Intake07::Accept);
++        assert_eq!(intake(&frame_cred(unknown, 3), &b, true, &r), Intake07::Refuse(Fail07::Retry));
++        assert_eq!(intake(&c, &b, true, &Receipt07 { epoch: 8, ..r }), Intake07::Refuse(Fail07::Retry));
++        assert_eq!(intake(&c, &b, true, &Receipt07 { epoch: 0, ..r }), Intake07::Refuse(Fail07::Retry));
++        assert_eq!(intake(&c, &b, true, &Receipt07 { snapshot: 4, ..r }), Intake07::Refuse(Fail07::Retry));
++        assert_eq!(intake(&c, &b, false, &r), Intake07::Refuse(Fail07::Refused));
++        assert_eq!(intake(&c, &b, true, &Receipt07 { complete: false, ..r }), Intake07::Refuse(Fail07::Refused));
++        assert_eq!(intake(&c, &b, true, &Receipt07 { within: false, ..r }), Intake07::Refuse(Fail07::Refused));
++
++        // pre-encode on the intake's credential
++        let mut ff = FaultFrame07::open(&c);
++        assert_eq!(ff.pre_encode(&c, Outcome07::Table, 0, 0, false), Outcome07::Original(Why07::NoTable)); // not sealed
++        assert!(ff.add(0b100));
++        let _ = ff.seal();
++        assert_eq!(ff.pre_encode(&c, Outcome07::Table, 0b001, 0, false), Outcome07::Table);
++        assert_eq!(ff.pre_encode(&c, Outcome07::Table, 0b100, 0, false), Outcome07::Original(Why07::NoTable));
++        assert_eq!(ff.pre_encode(&c, Outcome07::Table, 0b010, 0b010, false), Outcome07::Original(Why07::NoTable));
++        assert_eq!(ff.pre_encode(&frame_cred(w5, 4), Outcome07::Table, 0b001, 0, false), Outcome07::Original(Why07::NoTable));
++        assert_eq!(ff.pre_encode(&frame_cred(w5, 4), Outcome07::Table, 0b100, 0, true), Outcome07::Table);
++        assert_eq!(
++            ff.pre_encode(&c, Outcome07::NoCommit(Reject::SceneStale), 0b100, 0, false),
++            Outcome07::NoCommit(Reject::SceneStale)
++        );
++
++        // one parser
++        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
++        assert_eq!(budget_from_args(&a(&[]), None), BudgetArg07::Unset);
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib=64"]), None), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib", "64"]), None), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib", "064"]), Some("64")), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib"]), None), BudgetArg07::Invalid(BudgetBad07::Empty));
++        assert_eq!(
++            budget_from_args(&a(&["--solar07-budget-mib", "--solar07"]), None),
++            BudgetArg07::Invalid(BudgetBad07::Empty)
++        );
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib=+64"]), None), BudgetArg07::Invalid(BudgetBad07::NotDigits));
++        assert_eq!(
++            budget_from_args(&a(&["--solar07-budget-mib=64", "--solar07-budget-mib", "64"]), None),
++            BudgetArg07::Invalid(BudgetBad07::Duplicate)
++        );
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mib=128"]), Some("64")), BudgetArg07::Invalid(BudgetBad07::Conflict));
++        assert_eq!(budget_from_args(&a(&["--solar07-budget-mibX=1"]), None), BudgetArg07::Unset);
++        assert_eq!(budget_from_args(&a(&[]), Some("0")), BudgetArg07::Invalid(BudgetBad07::Zero));
++
++        // memory warning: no rebuild in this world
++        let mut m = Backoff07::new();
++        m.observe(&w5);
++        assert!(m.on_rebuild_started(1));
++        m.on_memory_warning();
++        assert_eq!(m.inflight(), None);
++        assert!(m.exhausted());
++        m.want();
++        assert!(!m.wants());
++        while m.waiting() {
++            m.tick();
++        }
++        assert!(!w5.rebuild_gate(&mut m, caps));
++        let w6 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(6))));
++        assert!(w6.rebuild_gate(&mut m, caps));
+     }
+ }
+--- ../../R29/C02/patch.py	2026-12-20 10:05:08
++++ patch.py	2026-12-20 10:20:33
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R29). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R30). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'f6c4a5ad986e50a92155d1a307e1774229bfc72b9cdbe3ca536f37a3e80f832a',
++    'admit07.rs': 'ace8388246de68b55fa8d07e4fc0dda5c8108d3e621ed4aca73488facca2ef66',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

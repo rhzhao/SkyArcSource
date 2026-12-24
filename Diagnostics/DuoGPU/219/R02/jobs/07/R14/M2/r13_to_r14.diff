@@ -1,0 +1,450 @@
+--- tmp/parent/patch.py	2026-12-20 06:33:23
++++ patch.py	2026-12-20 06:38:01
+@@ -1,8 +1,14 @@
+-"""07/M2 R13 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R14 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
++
++R14 = R13 plus: pins(src) pins every file the assembly reads by DIRECT path
++<src>/<owner>/<name> (S4 seven metal fragments, S5 residual07/enumerate07, P1
++layout219.metal, S2 sources.sha256, every patch.py, M2 rust + bridge) before
++preflight, rechecked before writing; a failure after the first write
++restores the original copy (host files byte for byte, solar219/ removed).
+ 
+ R13 = R12 plus: one drop path for C02 NoCommit and "no drawable" at the shared
+ `let Some(drawable)` line, using the target's own no-drawable branch (218 /
+@@ -850,7 +856,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R13',
++        'job': '07/M2 R14',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+@@ -1056,15 +1062,78 @@
+ # site_block / m2_embed (M2's one MSL embed point).
+ NEEDS = {
+     'C02': ('apply', (), ('light07.rs', 'light07.metal', 'shadow07.rs', 'admit07.rs')),
+-    'P1': ('apply', (), ('layout.rs',)),
++    'P1': ('apply', (), ('layout.rs', 'layout219.metal')),
+     'S1': ('apply', (), ('upper.rs',)),
+-    'S2': ('apply', ('local_dusk', 'page_dusk'), ('lower.rs',)),
++    'S2': ('apply', ('local_dusk', 'page_dusk'), ('lower.rs', 'sources.sha256')),
+     'S3': ('apply', ('score_cap',), ('index.rs',)),
+-    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave'), ()),  # + row_mask/order/shared when on
+-    'S5': ('apply', (), ()),
++    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave'),  # + row_mask/order/shared/... when on
++           ('coalesce07.metal', 'lookup07.metal', 'order07.metal', 'period07.metal', 'rows07.metal',
++            'shared07.metal', 'tiered07.metal')),
++    'S5': ('apply', (), ('residual07.metal', 'enumerate07.metal')),
+     'S6': ('apply', (), ('dirty.rs',)),
+     'P2': ('apply', (), ('upload.rs',)),
+ }
++# R14 (S5 R13 gap 1): M2's own payload, pinned like everyone else's.
++M2_SHIPS = ('m2.rs', 'm2core.rs', 'm2_219.metal', 'bridge_c03.py')
++
++
++def pins(src=None):
++    """R14: every file the assembly will read, pinned by DIRECT relative path
++    `<src>/<owner>/<name>` (patch.py plus the owner's payload, M2 included):
++    a regular file, not a link, whose parent is exactly the owner directory.
++    A same-named file in a nested directory never stands in. Returns
++    ({'<owner>/<name>': sha256}, [problems]). Read only."""
++    s = _source(src)
++    out, problems = {}, []
++    lists = {who: ('patch.py',) + ships for who, (_, _, ships) in NEEDS.items()}
++    lists['M2'] = ('patch.py',) + M2_SHIPS
++    for who, names in lists.items():
++        base = s / who
++        for name in names:
++            p = base / name
++            if p.is_symlink() or not p.is_file():
++                problems.append(f'missing pinned file {who}/{name} (direct child required)')
++                continue
++            if p.resolve().parent != base.resolve():
++                problems.append(f'pinned file escapes its owner directory: {who}/{name}')
++                continue
++            out[f'{who}/{name}'] = _sha(p)
++    return out, problems
++
++
++def _snapshot(r):
++    """R14: what a failed assembly must give back. The six host files (bytes)
++    and whether solar219/ existed (preflight guarantees absent or empty). Small,
++    in memory; no copy of the tree is made."""
++    host = {rel: (r / rel).read_bytes() for rel in BASELINES['plain218']}
++    solar = r / 'graphics/src/apple/solar219'
++    return {'host': host, 'solar_existed': solar.exists(), 'solar': solar}
++
++
++def _restore(r, snap):
++    """R14: restore the original copy after a refusal or failure: host files
++    byte for byte; solar219/ (owner payloads, 07 arms, manifest, M2 modules)
++    removed when it did not exist, emptied when it existed empty. Never follows
++    links, never leaves r."""
++    import shutil
++    for rel, data in snap['host'].items():
++        p = r / rel
++        if p.is_symlink():
++            continue
++        if not p.is_file() or p.read_bytes() != data:
++            p.write_bytes(data)
++    solar = snap['solar']
++    if solar.is_symlink() or r.resolve() not in solar.resolve().parents:
++        return
++    if solar.is_dir():
++        if snap['solar_existed']:
++            for q in solar.iterdir():
++                if q.is_dir() and not q.is_symlink():
++                    shutil.rmtree(q)
++                else:
++                    q.unlink()
++        else:
++            shutil.rmtree(solar)
+ BASE_FILES = ('trace.rs', 'scene.rs', 'render.rs', 'pipeline.rs', 'mod.rs')
+ TARGETS = ('auto', 'plain218', 'c03r3')
+ 
+@@ -1321,11 +1390,11 @@
+         plan_steps = steps(src)
+     except RuntimeError as e:
+         return problems + [str(e)]
++    # R14: every file read later is pinned by direct path BEFORE any write.
++    _, pin_problems = pins(src)
++    problems += pin_problems
+     for who, (fn, kw, ships) in NEEDS.items():
+         names = {Path(p).name for w, _, p, _ in plan_steps if w == who}
+-        for f in ships:
+-            if f not in names:
+-                problems.append(f'{who} does not ship {f}')
+         script = s / who / 'patch.py'
+         if script.is_file():
+             # Owner scripts that pin an absolute D elsewhere would refuse (or
+@@ -1425,6 +1494,8 @@
+               s4_row_mask=s4_row_mask, s5_branch=s5_branch, s4_order=s4_order, s5_live=s5_live,
+               s2_strip_reuse=s2_strip_reuse, s4_shared=s4_shared, s5_lazy=s5_lazy,
+               s4_day_empty=s4_day_empty, s4_dusk_range=s4_dusk_range)
++    # R14: pin every read file by direct path before preflight; recheck below.
++    pinned0, _ = pins(src)
+     problems = preflight(root, src, target=target, pipeline=pipeline, work=work, d=d, **kw)
+     if problems:
+         raise RuntimeError('preflight refused:\n  ' + '\n  '.join(problems))
+@@ -1437,64 +1508,73 @@
+         pipeline, markers = b.pipeline_c03, b.PIPELINE_MARKERS
+     manifest_sources = sources(src)
+     plan_steps = steps(src)
+-    s5 = None
+-    embed = None
+-    for who in ORDER:
+-        _recheck(plan_steps, who)
+-        own = [x for x in plan_steps if x[0] == who]
+-        if any(a == 'apply' for _, a, _, _ in own):
+-            mod = _load(who, src=src)
+-            wk = _owner_kw(mod.apply, w, src)
+-            if who == 'S4':
+-                sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order), ('day_empty', s4_day_empty),
+-                                            ('dusk_range', s4_dusk_range),
+-                                            ('shared', s4_shared)) if on}
+-                mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave,
+-                          **sk, **wk)
+-            elif who == 'S2':
+-                rk = {'strip_reuse': True} if s2_strip_reuse else {}
+-                mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk, **wk)
+-            elif who == 'S3':
+-                mod.apply(r, score_cap=s3_score_cap, **wk)
++    if pins(src)[0] != pinned0:
++        raise RuntimeError('a pinned source file changed between preflight and assembly')
++    # R14: refusal or failure after the first write restores the original copy
++    # (host files byte for byte, solar219/ removed when it did not exist).
++    snap = _snapshot(r)
++    try:
++        s5 = None
++        embed = None
++        for who in ORDER:
++            _recheck(plan_steps, who)
++            own = [x for x in plan_steps if x[0] == who]
++            if any(a == 'apply' for _, a, _, _ in own):
++                mod = _load(who, src=src)
++                wk = _owner_kw(mod.apply, w, src)
++                if who == 'S4':
++                    sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order), ('day_empty', s4_day_empty),
++                                                ('dusk_range', s4_dusk_range),
++                                                ('shared', s4_shared)) if on}
++                    mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave,
++                              **sk, **wk)
++                elif who == 'S2':
++                    rk = {'strip_reuse': True} if s2_strip_reuse else {}
++                    mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk, **wk)
++                elif who == 'S3':
++                    mod.apply(r, score_cap=s3_score_cap, **wk)
++                else:
++                    mod.apply(r, **wk)
++                if who == 'S5':
++                    s5 = mod
++                if who == 'C02':
++                    embed = c02_embed(mod)
+             else:
+-                mod.apply(r, **wk)
+-            if who == 'S5':
+-                s5 = mod
+-            if who == 'C02':
+-                embed = c02_embed(mod)
+-        else:
+-            for _, action, path, _ in own:
+-                if action != 'stage':
+-                    continue
+-                dst = r / 'graphics/src/apple/solar219' / Path(path).name
+-                dst.parent.mkdir(exist_ok=True)
+-                with dst.open('xb') as f:
+-                    f.write(Path(path).read_bytes())
+-    if embed is None:
+-        raise RuntimeError('C02 embed point not loaded')
+-    # S5: live or lazy alone already change the branch inside S5, so they count as use.
+-    use_s5 = floor or outline_fence or s5_prune or s5_branch != 'off' or s5_live or s5_lazy
+-    if use_s5 and (s5 is None or not hasattr(s5, 'with_floor')):
+-        raise RuntimeError('S5 with_floor unavailable')
++                for _, action, path, _ in own:
++                    if action != 'stage':
++                        continue
++                    dst = r / 'graphics/src/apple/solar219' / Path(path).name
++                    dst.parent.mkdir(exist_ok=True)
++                    with dst.open('xb') as f:
++                        f.write(Path(path).read_bytes())
++        if embed is None:
++            raise RuntimeError('C02 embed point not loaded')
++        # S5: live or lazy alone already change the branch inside S5, so they count as use.
++        use_s5 = floor or outline_fence or s5_prune or s5_branch != 'off' or s5_live or s5_lazy
++        if use_s5 and (s5 is None or not hasattr(s5, 'with_floor')):
++            raise RuntimeError('S5 with_floor unavailable')
+ 
+-    def post(text):
+-        if use_s5:
+-            extra_kw = {'s5_branch': s5_branch} if s5_branch != 'off' else {}
+-            if s5_live:
+-                extra_kw['live'] = True
+-            if s5_lazy:
+-                extra_kw['lazy'] = True
+-            text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s5_prune=s5_prune,
+-                                  s5_compact=s5_compact, **extra_kw)
+-        if zero_mul_guard:
+-            text = zero_guard(text)
+-        return text
++        def post(text):
++            if use_s5:
++                extra_kw = {'s5_branch': s5_branch} if s5_branch != 'off' else {}
++                if s5_live:
++                    extra_kw['live'] = True
++                if s5_lazy:
++                    extra_kw['lazy'] = True
++                text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s5_prune=s5_prune,
++                                      s5_compact=s5_compact, **extra_kw)
++            if zero_mul_guard:
++                text = zero_guard(text)
++            return text
+ 
+-    _recheck(plan_steps, 'M2')
+-    # S4 text = the file S4's apply just landed (default or a variant path), so
+-    # the variants and solar219/sun219.metal never diverge (N07-R3-06).
+-    apply(r, s4=None, extra=extra, work=w, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
+-          pipeline=pipeline, markers=markers, embed=embed, sources_manifest=manifest_sources,
+-          target_name=chosen)
+-    _recheck(plan_steps)
++        _recheck(plan_steps, 'M2')
++        # S4 text = the file S4's apply just landed (default or a variant path), so
++        # the variants and solar219/sun219.metal never diverge (N07-R3-06).
++        apply(r, s4=None, extra=extra, work=w, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
++              pipeline=pipeline, markers=markers, embed=embed, sources_manifest=manifest_sources,
++              target_name=chosen)
++        _recheck(plan_steps)
++    except BaseException:
++        _restore(r, snap)
++        raise
+     return plan_steps
+--- tmp/parent/m2.rs	2026-12-20 06:33:23
++++ m2.rs	2026-12-20 06:36:41
+@@ -108,6 +108,7 @@
+         "SKYARC_SOLAR07_RUNS",
+         "SKYARC_SOLAR07_DAYPROJ",
+         "SKYARC_SOLAR07_QUAD2",
++        "SKYARC_SOLAR07_BUDGET_MIB",
+     ]
+     .iter()
+     .map(|n| get(n))
+@@ -126,6 +127,7 @@
+         runs: v[10].as_deref(),
+         dayproj: v[11].as_deref(),
+         quad2: v[12].as_deref(),
++        budget: v[13].as_deref(),
+     };
+     let cfg = *CONFIG.get_or_init(|| Config::from_args(args, &env, arm_a));
+     if cfg != Config::default() {
+@@ -157,18 +159,33 @@
+ 
+ /// Library source for this scene: original, 07 variant or 07 split variant.
+ pub(crate) fn pick(lib: Lib, variant: &'static str, split: &'static str, original: &'static str) -> &'static str {
++    // R14: a library whose 07 variant failed to compile once is the A library
++    // from then on (every later Scene build), not a retry of the variant.
++    if VARIANT_FAILED.load(Ordering::Acquire) & lib_bit(lib) != 0 {
++        return original;
++    }
+     match core::source(config().mode, lib, LOADER.with(Cell::get)) {
+         Source::Original => original,
+         Source::Variant => variant,
+         Source::Split => split,
+     }
+ }
+-/// R11: any 07 variant compile failure means the original library may be in
+-/// use; from then on no frame claims the table (flags 0, logged as A).
+-static VARIANT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++fn lib_bit(lib: Lib) -> u32 {
++    match lib {
++        Lib::Hardware => 1,
++        Lib::Daylight => 2,
++        Lib::ClearDusk => 4,
++    }
++}
++/// R11/R14: one bit per library whose 07 variant failed to compile. That
++/// library is the A library (original source, no 07 slots); the frame cannot
++/// know which of the three libraries the host binds, so while any bit is set no
++/// frame claims the table (flags 0): a variant library then runs its original
++/// query in-shader, a failed one is the A library itself. Logged distinctly.
++static VARIANT_FAILED: AtomicU32 = AtomicU32::new(0);
+ pub(crate) fn compile_failed(lib: Lib, e: &str) {
+-    VARIANT_FAILED.store(true, Ordering::Release);
+-    eprintln!("SkyArc 07 {lib:?} variant failed, original hardware RT kept: {e}");
++    VARIANT_FAILED.fetch_or(lib_bit(lib), Ordering::AcqRel);
++    eprintln!("SkyArc 07 {lib:?} variant failed, A library kept for it from now on: {e}");
+ }
+ 
+ /// Shared Metal buffer for P2 (wiring.md §1). P2 only writes through `ptr`.
+@@ -407,13 +424,15 @@
+             match build_pair(d, tris, period, time.sun().to_array(), snapshot, stamp, &cfg, shared.clone()) {
+                 // R13 C02 init_decision: the initialisation uses the frame-start
+                 // scene rule; a pair built over mixed generations is never kept.
+-                Ok(mut p) if !admit07::init_decision(&scene_stamps(&p.frame)).committable() => {
+-                    p.tracker.cancel();
+-                    eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
+-                }
+-                Ok(p) => {
+-                    eprintln!("SkyArc 07 {time:?} active snapshot={snapshot} in {:?}", start.elapsed());
+-                    pairs.push(p);
++                // R14: plain match arm, no by-move binding inside a guard.
++                Ok(mut p) => {
++                    if admit07::init_decision(&scene_stamps(&p.frame)).committable() {
++                        eprintln!("SkyArc 07 {time:?} active snapshot={snapshot} in {:?}", start.elapsed());
++                        pairs.push(p);
++                    } else {
++                        p.tracker.cancel();
++                        eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
++                    }
+                 }
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+@@ -655,7 +674,7 @@
+                 let admit = (binding.is_some() && !decision.flags_allowed()).then(|| decision.route());
+                 // R11: once any 07 variant failed to compile the original
+                 // library may be bound; never claim the table.
+-                let library = VARIANT_FAILED.load(Ordering::Acquire);
++                let library = VARIANT_FAILED.load(Ordering::Acquire) != 0;
+                 let binding = if admit.is_some() || library { None } else { binding };
+                 let bound = Bound { sun: p.sun, period: p.period, binding, abi: if abi_good { p.abi } else { 0 } };
+                 let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
+@@ -698,7 +717,10 @@
+             let what = match frame.reason {
+                 Reason::Table if frame.control.flags != 0 => "table",
+                 Reason::NoCommit => "no-commit (previous frame kept)",
+-                _ => "A (original hardware RT)",
++                // R14: distinguish the A library (failed variant) from a variant
++                // library whose flags are 0 (original query in-shader).
++                Reason::Library => "flags 0: A library for the failed variant(s), original query in the others",
++                _ => "flags 0: original query (variant library, no table proof)",
+             };
+             eprintln!(
+                 "SkyArc 07 frame {what} reason={:?} flags={} version={:#x} snapshot={} epoch={}",
+@@ -1111,6 +1133,28 @@
+         solar.share_scratch(s);
+     }
+     let schedule = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
++    // R14 optional budget admission (`--solar07-budget-mib`, off by default; no
++    // built-in limit exists because none was measured). Uses P2's checked
++    // two-generation peak bound BEFORE any S6 ticket, so a refused attempt never
++    // holds or reuses a ticket; the ladder then tries the next, smaller attempt.
++    // Inputs are only provable bounds: grid of this view, final AS triangles,
++    // and every band a triangle could touch (ceil(H / strip_rows)). Tail
++    // columns cannot be bounded here (P1 keeps the word count private), so an
++    // attempt with tail columns is refused rather than estimated.
++    if cfg.budget_mib != 0 {
++        if cfg.columns.bits(period) != 0 {
++            return Err("budget admission: tail columns cannot be bounded, refused".into());
++        }
++        let bands = view.grid[1].div_ceil(schedule.strip_rows.max(1)).max(1) as usize;
++        let peak = solar.peak_two_generations(
++            &schedule,
++            &upload::PeakInput { grid: view.grid, columns_words: 0, triangles: tris.len() / 3, bands_per_tri: bands },
++        );
++        let limit = u64::from(cfg.budget_mib) << 20;
++        if peak.total > limit {
++            return Err(format!("budget admission: peak {} B > {limit} B ({peak:?})", peak.total));
++        }
++    }
+     // S6 R8 PathChoice: requested = this attempt (record only), selected = P2
+     // after its constraints; the key carries `selected`, never the request.
+     let selected = solar.paths(&schedule);
+--- tmp/parent/m2core.rs	2026-12-20 06:33:23
++++ m2core.rs	2026-12-20 06:35:49
+@@ -200,6 +200,10 @@
+     /// R8 `--solar07-quad2`: P2 2×2 local physical page order (same content,
+     /// slot order only; P1/S3/S6 inside P2).
+     pub quad2: bool,
++    /// R14 `--solar07-budget-mib=<N>`: optional admission against P2's checked
++    /// two-generation peak bound; 0 = no admission (no built-in limit: none was
++    /// ever measured). Revocable by omitting it.
++    pub budget_mib: u32,
+ }
+ /// Upper bound for the S1 projection scratch budget (P2 falls back above it).
+ pub const DAYPROJ_MAX_MIB: u32 = 256;
+@@ -336,6 +340,7 @@
+     pub runs: Option<&'a str>,
+     pub dayproj: Option<&'a str>,
+     pub quad2: Option<&'a str>,
++    pub budget: Option<&'a str>,
+ }
+ impl Config {
+     pub fn from_args(args: &[String], env: &Env, arm_a: bool) -> Config {
+@@ -367,6 +372,7 @@
+                 s.parse::<u32>().ok().filter(|m| (1..=DAYPROJ_MAX_MIB).contains(m))
+             }),
+             quad2: flag(args, "--solar07-quad2", env.quad2),
++            budget_mib: pick(args, "--solar07-budget-mib", env.budget, |s| s.parse::<u32>().ok().filter(|m| *m > 0)),
+         }
+     }
+ }
+@@ -533,6 +539,7 @@
+         runs: None,
+         dayproj: None,
+         quad2: None,
++        budget: None,
+     };
+     const DAYSUN: [f32; 4] = [0.3, 0.8, 0.52, 1.0];
+     const DUSKSUN: [f32; 4] = [0.9, 0.1, 0.42, 0.24];
+--- tmp/parent/assembly.md	2026-12-20 06:33:23
++++ assembly.md	2026-12-20 06:38:25
+@@ -1,4 +1,4 @@
+-# 07 R13 · 唯一装配说明与保守基本配方（plain218 / dev221c）
++# 07 R14 · 唯一装配说明与保守基本配方（plain218 / dev221c）
+ 
+ 只用于研发副本；07 不进计时包、不进公共包；默认 A。本轮**未实际装配**，以下是装配合同与静态核对结果。
+ 
+@@ -81,3 +81,9 @@
+ ## 8. 本轮无改文件
+ 
+ `m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与 R12 逐字节相同（原文件沿用）。
++
++## 9. R14 追加
++
++- 预检前钉住全部读取文件（见 api.md §1 表），嵌套同名件不算；写入后任何失败都把副本还原（6 个宿主文件逐字节写回，删除新建的 `solar219/`）。
++- 可撤预算准入：`--solar07-budget-mib=<N>`（默认不带 = 无准入；没有内置上限）。超出 P2 两代峰值上界 ⇒ 该级作废走下一级，全不过 ⇒ A；带尾列时拒绝该级。保守基本配方**不带**此开关。
++- 变体编译失败：该库此后永远用 A 原文；帧不认表，日志区分 A 库与 flags 0 原查。

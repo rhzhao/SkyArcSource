@@ -1,0 +1,267 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R22. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R23. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -238,7 +238,7 @@
+     if (work != base and base not in work.parents) or work not in root.parents:
+         raise ValueError("S5: target outside D/work")
+     parts = tuple(p.casefold() for p in root.relative_to(base).parts)
+-    if parts[0] == "app" or "packages" in parts:
++    if "app" in parts or "packages" in parts:
+         raise ValueError("S5: refusing a public or package target")
+     if root == snapshot or root in snapshot.parents or snapshot in root.parents:
+         raise ValueError("S5: source and target overlap")
+@@ -412,6 +412,17 @@
+ 
+ def _variant(code, state, *, require_near=False):
+     """Match the C02 site embedded by M2, before RT edits or outlining."""
++    # An input arm must not bring its own candidate traversal or S5 leaf.
++    # Check names, not just call spellings (whitespace and macros matter).
++    if re.search(r"\b(?:s5_try_enumerate|s5_enumerated_distance|S5Candidate07|"
++                 r"S5QueryFacts07|s07_certify_outlined|s07_residual_rt_outlined|"
++                 r"s5_full_query07|s5_closest07|s5_consume_tag07)\b", code):
++        raise ValueError("S5: unregistered or duplicate residual path")
++    if state in ("on", "split") and re.search(r"\b(?:s5_\w+|S5[A-Z]\w*)\b", code):
++        raise ValueError("S5: expected an untouched input arm")
++    if re.search(r"(?m)^\s*#\s*(?:define|undef)\s+(?:sun219_\w+|s4_\w+|"
++                 r"S07Hit07|S07NearMin|nativeHit|nativeAny|city_query|m2_lookup07)\b", code):
++        raise ValueError("S5: lookup or hardware query shadowed by a macro")
+     near = state == "near"
+     attached = near or state == "full"
+     call = _DISTANCE if near else _FULL_CALL if attached else _ORIGINAL
+@@ -436,17 +447,16 @@
+     offsets = [_one(code, a) for a in anchors]
+     if offsets != sorted(offsets):
+         raise ValueError("S5: M2 call order changed")
+-    counts = {"s07_certify_outlined(": 0, "s07_residual_rt_outlined(": 0,
+-              "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+-              "s5_full_query07(": 0, "s5_closest07(": 0,
+-              "s5_far_checked07(": 2 if near else 0,
++    counts = {"s5_far_checked07(": 2 if near else 0,
+               "s5_exact_id07(": 2 if near else 0,
+               "s5_ray_ok(": 2 if near else 0, "s5_depth07(": 4 if near else 0,
+               "S5SunDistance07": 0,
+               "s5_min_at07(": 2 if near else 0,
+               "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
+               "m2_lookup07(": 1 if state == "split" else 2}
+-    if any(len(_positions(code, token)) != n for token, n in counts.items()):
++    if any(len(_positions(code, token)) != n for token, n in counts.items()) or any(
++            len(re.findall(r"\b" + token[:-1] + r"\s*\(", code)) != n
++            for token, n in counts.items() if token.endswith("(")):
+         raise ValueError("S5: duplicate or unexpected query path")
+     if state != "split":
+         _binding(code, near or require_near)
+@@ -467,8 +477,10 @@
+     lookup = _declaration(code, "inline int m2_lookup07(device const uint* dir07, "
+                           "device const uint* pool07, constant M2Control07& k07, "
+                           "metal::float3 o, metal::float3 ray, float sunw, float optics)")
+-    if "uint version;" not in code[control:lookup].partition("}")[0]:
+-        raise ValueError("S5: missing control version")
++    layout = code[control:lookup].partition("};")[0] + "};"
++    if "};" not in code[control:lookup] or " ".join(layout.split()) != (
++            "struct M2Control07 { metal::uint4 frame; uint flags; uint version; uint pad1; uint pad2; };"):
++        raise ValueError("S5: unknown control layout")
+     args = ("device const uint* dir, device const uint* pool, metal::float3 o, "
+             "metal::float3 ray, metal::uint4 frame, uint version")
+     checked = _declaration(code, "inline int sun219_checked_abi(" + args + ")")
+@@ -537,8 +549,8 @@
+ 
+ def _frame_checked(code, export):
+     """Only reuse S4's stronger frame gate if it dominates the actual read."""
+-    # Match the complete binding and both possible prefixes. Unknown producers
+-    # keep S5's standalone guard. Ignore comments and formatting only.
++    # Match the complete binding and both possible prefixes. Ignore comments
++    # and formatting only. Unknown producers cannot authorize a near arm.
+     start = code.find("inline bool s4_binding07(")
+     if start < 0 or start >= export:
+         return False
+@@ -574,7 +586,7 @@
+ 
+     A matching guard somewhere in a library is insufficient. Check the
+     prefix up to the mandatory call at each step. R22 specializes the
+-    lean arms after projection. Unrecognized paths keep the S5 guard.
++    lean arms after projection. An unrecognized path has no near authority.
+     """
+     part = code[code.index("inline bool s4_binding07("):export]
+     if "#" in part:
+@@ -601,11 +613,18 @@
+             "metal::abs(metal::dot(ray, ray) - 1.0f) > 4e-6f) return false;"):
+         return False
+     checked_head = decode.partition("inline int s4_project07(")[0]
+-    if ("const uint expected = sun.y > 0x3f000000u ? 1u : 2u;" not in checked_head or
++    if (checked_head.count("return true;") != 1 or
++            "const uint expected = sun.y > 0x3f000000u ? 1u : 2u;" not in checked_head or
++            "if (logical < 32u || logical > frame.z || cap >= (1u << 24u)) return false; "
++            "if (cap * 132u > frame.w) return false;" not in checked_head or
++            "if (nearBase != 0u) { if (nearBase != end) return false; end += count; }"
++            not in checked_head or
+             "if (auxBase != end || (rawMode & ~4u) != expected || "
+             "(expected == 2u && (flags & 1u) == 0u)) return false;" not in checked_head or
+-            "head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected); return true; }"
+-            not in checked_head):
++            "if (end != used) return false;" not in checked_head or
++            not checked_head.rstrip().endswith(
++                "head.grid = metal::uint4(cw, cap, flags, nearBase); "
++                "head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected); return true; }")):
+         return False
+     args = "(device const uint* dir, metal::float3 o, metal::float3 ray, metal::uint4 frame, "
+     project = after("inline int s4_project07" + args +
+@@ -616,6 +635,10 @@
+             "((mag != metal::uint3(0u)) & (mag < metal::uint3(0x00800000u))))) return -1; "
+             "if (!s4_decode07(dir, ray, frame, head)) return -1;"):
+         return False
++    projection = project.partition("inline int s4_prepare07(")[0].rstrip()
++    if projection.count("return 4;") != 1 or not projection.endswith(
++            "z = metal::dot(o, ray); if (!s4_depth07(as_type<uint>(z))) return -1; return 4; }"):
++        return False
+     prepare = after("inline int s4_prepare07" + args +
+                     "thread S4Head07& head, thread metal::uint2& coarse, thread S4Work07& q) {")
+     if not prepare.startswith("metal::uint2 fine; "
+@@ -644,12 +667,18 @@
+     # Both M2 forms already reject unknown versions. S4 still checks the
+     # actual DIR binding and the frame lengths before accessing a record.
+     edits = [("    if (version != 0x07219001u && version != 0x07219002u) return -1;\n", "")]
+-    ray_checked = False
+     if "s4_finish_min07" in code:
+         # R16: pin the entire producer chain, not just the helper name.
+-        # Older readers without this finish keep the local range checks.
++        # Even a locally rechecked ray must have a certified producer.
+         public = _s4_anchor(code, "inline int s4_public07(int c) { "
+                             "return c == 0 || c == 1 || c == 2 ? c : -1; }")
++        writer = _s4_anchor(code, "inline void s4_write_min07(thread S07NearMin& dst, "
++                            "uint address, uint bottom, float hi, float z) { "
++                            "if (address < 36u || !s4_depth07(as_type<uint>(hi)) || "
++                            "!s4_depth07(as_type<uint>(z))) return; if (bottom != 0xff800000u) { "
++                            "if (!s4_depth07(bottom) || as_type<float>(bottom) > hi) return; "
++                            "hi = as_type<float>(bottom); } if (hi <= z + 966.15f) return; "
++                            "dst.ceiling = hi; dst.z = z; dst.address = address; }")
+         finish = _s4_anchor(code, "inline int s4_finish_min07(int result, uint words, "
+                             "thread S07NearMin& dst) { const int c = s4_public07(result); "
+                             "if (c != 0 || dst.address < 36u || dst.address >= words) "
+@@ -660,10 +689,11 @@
+                             "outMin = S07NearMin{}; const int result = s4_lookup07(dir, pool, "
+                             "o, ray, frame, outMin, version); "
+                             "return s4_finish_min07(result, frame.z, outMin); }")
+-        if not public < finish < export < _one(code, _LOOKUP):
++        if not public < writer < finish < export < _one(code, _LOOKUP):
+             raise ValueError("S5: S4 evidence checks must precede the lookup")
+-        if reuse_frame and _frame_checked(code, export):
+-            ray_checked = reuse_ray and _ray_checked(code, export)
++        if not _frame_checked(code, export) or not _ray_checked(code, export):
++            return None, False
++        if reuse_frame:
+             edits.append(("    if (frame.x == 0u || frame.y == 0u || "
+                           "frame.z < 32u || frame.w < 4u) return -1;\n", ""))
+         edits.extend((
+@@ -671,12 +701,14 @@
+             ("if (c != 0) return (c == 1 || c == 2) ? c : -1;", "if (c != 0) return c;"),
+             ("if (address < 36u || address >= frame.z) return 0;", "if (address == 0u) return 0;"),
+         ))
++    else:
++        return None, False
+     if lazy:
+         # A 3 can only come from allMin after the sameField gate. The
+         # caller and the check use the same immutable sun and direction.
+         _one(_mask(fragment), "if (!sameField) return 0;")
+         edits.append(("        ((bits.y > 0x3f000000u) != (power > 0x3f000000u)) ||\n", ""))
+-    return _edit(fragment, _mask(fragment), edits), ray_checked
++    return _edit(fragment, _mask(fragment), edits), reuse_frame and reuse_ray
+ 
+ 
+ def _pin_narrow_site(src, code):
+@@ -725,6 +757,12 @@
+                         "return S07Hit07{proof.address, proof.ceiling, proof.z}; }")
+     if not _one(code, "inline int sun219_residual_min_abi(") < record < reader < _one(code, _LOOKUP):
+         raise ValueError("S5: unexpected S4 tagged reader order")
++    # The upper address bound below belongs exclusively to this finish.
++    # No second producer, overload, prior caller or conditional definition.
++    if (len(re.findall(r"\bsun219_residual_tag_abi\s*\(", code)) != 1 or
++            len(re.findall(r"\binline\s+int\s+s4_finish_min07\s*\(", code)) != 1 or
++            "#" in code[record:_one(code, _LOOKUP)]):
++        raise ValueError("S5: ambiguous tag or conditional export")
+     return True
+ 
+ 
+@@ -749,13 +787,29 @@
+         field = "        if (!sameField) return 0;\n"
+         old += field
+         new = field + new
+-    edits = [(old, new)]
+     if args is None:
+-        # S4 checked this very ray. Keep both finite depth checks and the
+-        # independent strict interval gate before touching the NEAR word.
++        # Only _fenced_lookup's proven ray reaches here. s4_finish_min07
++        # has just cleared addresses outside [36, frame.z). A return of
++        # 3 is still the invalid tag, never the far-only verdict.
++        if not (share_site and narrow):
++            raise ValueError("S5: detached tag requires the checked site")
++        header = ("inline int s5_lookup_min07(device const uint* dir, device const uint* pool,\n"
++                  "                           metal::float3 o, metal::float3 ray, metal::uint4 frame,\n"
++                  "                           uint version, bool sameField) {\n")
++        consumer = "inline int s5_consume_tag07(device const uint* dir, S07Hit07 evidence) {\n"
++        checked = ("        address = evidence.tagAddr;\n"
++                   "        if (address <= 2u) return int(address);\n"
++                   "        if (address < 36u) return -1;\n")
+         _one(_mask(fragment), cut)
+-    else:
+-        edits.append((cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n"))
++        fragment = _edit(fragment, _mask(fragment), ((header, consumer), (old, checked)))
++        # Flags and version still dominate. Don't fetch the frame to pass
++        # it through a wrapper on a field mismatch. Only DIR and the three
++        # checked words enter the consumer, only its int reaches town_sun.
++        read = ("if (day != (as_type<uint>(sunw) > 0x3f000000u)) return 0;\n"
++                "    return s5_consume_tag07(dir07, sun219_residual_tag_abi("
++                "dir07, pool07, o, ray, k07.frame, k07.version));")
++        return fragment, read
++    edits = [(old, new), (cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n")]
+     read = _READ_LAZY
+     if not narrow:
+         edits.append(("uint version, bool sameField) {",
+@@ -870,8 +924,6 @@
+         edits = []
+         if fenced:
+             narrow = share_site or (live and outline and read == _READ_LAZY and narrow_proof is not False)
+-            if narrow:
+-                _pin_narrow_site(src, code)
+             fragment, read = _fenced_lookup(fragment, read, narrow, tagged, share_site, ray_checked)
+         if gate is not None:
+             # R17 live + outline and R18 deferred near: load after the flags
+@@ -971,10 +1023,34 @@
+     share_site = tagged and site_proof is not False and narrow_proof is not False
+     ray_checked = False
+     if branch == "near":
++        # S4's standalone tail experiments have no aggregate recipe yet.
++        # Never import either one under an existing S6 path identity.
++        if re.search(r"\bs4_tail07\b|\bf\.nearWord\s*=\s*0u\s*;", code):
++            raise ValueError("S5: unregistered S4 tail recipe")
+         fragment, ray_checked = _shared_guards(code, fragment, lazy, defer or share_site,
+                                                share_site and s4_ray_proof is not False)
++        if fragment is None:
++            if any((s4_ray_proof, site_proof, packed_s5_res, narrow_proof,
++                    direct_residual, defer_nearest)):
++                raise ValueError("S5: required near producer is not certified")
++            # No inferred authority from a local direction check. Keep the
++            # original C02 site and its CityHit and fade, without any read.
++            return _edit(src, code, ((_CALL, "0"),))
++        _pin_narrow_site(src, code)
+         if s4_ray_proof and not ray_checked:
+             raise ValueError("S5: missing mandatory S4 ray checks")
++        if lazy and not share_site:
++            # Preserve the compatibility signature and use its existing
++            # sameField value once, before either type of S4 lookup.
++            field = "        if (!sameField) return 0;\n"
++            start = "        S07NearMin evidence;\n"
++            fragment = _edit(fragment, _mask(fragment), ((field, ""), (start, field + start)))
++        elif not lazy:
++            # The compatibility arms also need the period match before
++            # S4 can return a lit/dark verdict. Leave the C02 gate intact.
++            pre = "if (day != (as_type<uint>(sunw) > 0x3f000000u)) return 0;\n    "
++            src = _edit(src, code, ((_READ_ABI, pre + _READ_ABI),))
++            code = _mask(src)
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+                        s5_compact, live, gate if direct or defer or share_site else None,

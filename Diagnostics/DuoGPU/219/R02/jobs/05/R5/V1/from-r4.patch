@@ -1,0 +1,458 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -39,20 +39,9 @@
+ pub(crate) use c04b219::shore;
+ 
+ pub(crate) const EDGE_ENABLED: bool = false;
+-// R4 is authorized for a later photo-only edge experiment. This guard
+-// runs at scene creation, not per draw. Live flight has no opt-in here.
+-pub(crate) fn edge_photo(args: impl IntoIterator<Item = String>) -> bool {
+-    let mut it = args.into_iter();
+-    let mut seen = false;
+-    while let Some(a) = it.next() {
+-        if a == "--duo" {
+-            if seen || !matches!(it.next().as_deref(), Some("nora-photos" | "photos")) {
+-                return false;
+-            }
+-            seen = true;
+-        }
+-    }
+-    seen
++// Sealed. Neither a photo argument nor a collector option enables V.
++pub(crate) fn edge_photo(_args: impl IntoIterator<Item = String>) -> bool {
++    false
+ }
+ const WORLD: f32 = 32768.;
+ type Box3 = [f32; 6];
+@@ -738,11 +727,12 @@
+ struct Log {
+     dir: PathBuf,
+     mode: String,
++    arm: String,
+     staged: Vec<Receipt>,
+ }
+ impl Log {
+     fn stage(&mut self, row: Receipt) -> Result<(), &'static str> {
+-        if self.staged.len() >= FRAMES {
++        if self.staged.len() >= FRAMES || row.arm() != self.arm {
+             return Err("extra submission");
+         }
+         if let Some(first) = self.staged.first() {
+@@ -754,15 +744,109 @@
+         Ok(())
+     }
+ 
+-    // The three CSVs are unquoted, fixed-schema outputs of 221c Trial::flush.
+-    // CRC and final marker bind them to the same submission snapshot.
++    fn publish(self) -> io::Result<()> {
++        use std::io::Write;
++        if self.staged.len() != FRAMES {
++            return Err(io::Error::other("V1 incomplete trial"));
++        }
++        let mut body = Vec::new();
++        writeln!(&mut body, "{HEADER}")?;
++        for (i, row) in self.staged.iter().enumerate() {
++            row.write_row(i + 1, &mut body)?;
++        }
++        let snapshot = Snapshot {
++            dir: &self.dir,
++            mode: &self.mode,
++            arm: &self.arm,
++        };
++        snapshot.joined(&body)?;
++        publish_new(&self.dir, |file| file.write_all(&body))?;
++        // A publication failure never grants permission to pull the directory.
++        if snapshot.read("v1.frames.csv")? != body {
++            return Err(io::Error::other("V1 publication changed"));
++        }
++        snapshot.joined(&body)
++    }
++}
++
++use std::os::unix::fs::MetadataExt;
++use std::path::{Component, Path};
++const MAX_FILE: u64 = 4 * 1024 * 1024;
++
++fn directory(dir: &Path) -> io::Result<()> {
++    if !dir.is_absolute() || dir.components().any(|x| x == Component::ParentDir) {
++        return Err(io::Error::other("V1 unsafe path"));
++    }
++    for p in dir.ancestors() {
++        if !p.symlink_metadata()?.is_dir() {
++            return Err(io::Error::other("V1 linked directory"));
++        }
++    }
++    Ok(())
++}
++
++fn same_file(path: &Path, opened: &std::fs::Metadata) -> io::Result<()> {
++    let current = path.symlink_metadata()?;
++    if !current.is_file() || current.dev() != opened.dev() || current.ino() != opened.ino() {
++        return Err(io::Error::other("V1 evidence replaced"));
++    }
++    Ok(())
++}
++
++fn publish_new(
++    dir: &Path,
++    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
++) -> io::Result<()> {
++    use std::io::Write;
++    directory(dir)?;
++    let tmp = dir.join("v1.frames.csv.part");
++    let dst = dir.join("v1.frames.csv");
++    // A pre-existing file, directory or symlink is never ours to remove.
++    let mut file = std::fs::File::create_new(&tmp)?;
++    let result = (|| {
++        write(&mut file)?;
++        file.flush()?;
++        file.sync_all()?;
++        directory(dir)?;
++        same_file(&tmp, &file.metadata()?)?;
++        std::fs::hard_link(&tmp, &dst)?;
++        same_file(&dst, &file.metadata()?)
++    })();
++    // Catch every ordinary write/flush/sync/link failure and fail closed on
++    // cleanup errors. Keep the handle live while checking ownership.
++    directory(dir)?;
++    same_file(&tmp, &file.metadata()?)?;
++    std::fs::remove_file(tmp)?;
++    result
++}
++
++struct Snapshot<'a> {
++    dir: &'a Path,
++    mode: &'a str,
++    arm: &'a str,
++}
++impl Snapshot<'_> {
+     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
++        use std::io::Read;
++        directory(self.dir)?;
+         let path = self.dir.join(name);
+         let meta = path.symlink_metadata()?;
+-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
++        if !meta.is_file() || meta.len() > MAX_FILE {
+             return Err(io::Error::other("V1 bad evidence file"));
+         }
+-        std::fs::read(path)
++        let file = std::fs::File::open(&path)?;
++        let opened = file.metadata()?;
++        same_file(&path, &opened)?;
++        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
++            return Err(io::Error::other("V1 stale file"));
++        }
++        let mut bytes = Vec::new();
++        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
++        same_file(&path, &opened)?;
++        if bytes.len() as u64 != meta.len() {
++            return Err(io::Error::other("V1 file changed size"));
++        }
++        Ok(bytes)
+     }
+     fn csv(&self, meta: &serde_json::Value, name: &str, header: &str) -> io::Result<String> {
+         let bytes = self.read(name)?;
+@@ -778,20 +862,33 @@
+         }
+         Ok(text)
+     }
+-    fn joined(&self) -> io::Result<()> {
+-        if self.staged.len() != FRAMES
+-            || self.dir.is_symlink()
+-            || self.dir.parent().is_none_or(|p| p.is_symlink())
++    fn joined(&self, body: &[u8]) -> io::Result<()> {
++        for name in ["nora219.json.part", "v1.frames.csv.part", "v3.invalid"] {
++            match self.dir.join(name).symlink_metadata() {
++                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
++                _ => return Err(io::Error::other("V1 pending or invalid")),
++            }
++        }
++        let arm = self.arm;
++        let ledger = std::str::from_utf8(body).map_err(io::Error::other)?;
++        let mut lines = ledger.lines();
++        if !matches!(self.mode, "nora-stages" | "nora-photos")
++            || !matches!(arm, "VS" | "VO")
++            || !self.dir.file_name().and_then(|v| v.to_str()).is_some_and(valid_label)
++            || body.len() as u64 > MAX_FILE
++            || !ledger.ends_with('\n')
++            || lines.next() != Some(HEADER)
++            || lines.clone().count() != FRAMES
+         {
+-            return Err(io::Error::other("V1 incomplete trial"));
++            return Err(io::Error::other("V1 invalid final ledger"));
+         }
+         let meta: serde_json::Value =
+             serde_json::from_slice(&self.read("nora219.json")?).map_err(io::Error::other)?;
+-        let arm = self.staged[0].arm();
+         if meta["run"].as_str() != self.dir.file_name().and_then(|v| v.to_str())
+             || meta["mode"] != self.mode
+             || meta["rows"] != FRAMES
+             || meta["interrupted"] != false
++            || meta["lab"]["partial"] != ""
+             || meta["lab"]["actual"] != arm
+             || meta["lab"]["requested"] != arm
+         {
+@@ -805,26 +902,62 @@
+             .skip(1)
+             .zip(flight.lines().skip(1))
+             .zip(nora.lines().skip(1));
++        let mut generation = None;
+         let (mut submit, mut start, mut present) = (0.0, 0.0, 0.0);
+         for (i, ((route, flight), nora)) in rows.enumerate() {
+             let bad = || io::Error::other(format!("V1 I2 mismatch at {}", i + 1));
+             let r: Vec<_> = route.split(',').collect();
+             let f: Vec<_> = flight.split(',').collect();
+             let n: Vec<_> = nora.split(',').collect();
+-            let c = self.staged[i].counts;
+-            if r.len() != 16
+-                || f.len() != 37
+-                || n.len() != 22
+-                || r[0] != (i + 1).to_string()
+-                || n[0] != r[0]
++            let v: Vec<_> = lines.next().ok_or_else(bad)?.split(',').collect();
++            if r.len() != 16 || f.len() != 37 || n.len() != 22 || v.len() != 15 {
++                return Err(bad());
++            }
++            let count = |s: &str| {
++                s.parse::<u64>()
++                    .ok()
++                    .filter(|x| x.to_string() == s)
++                    .ok_or_else(bad)
++            };
++            let (parents, draws) = (count(v[4])?, count(v[5])?);
++            let (total, proposed, tris, removed) =
++                (count(v[6])?, count(v[7])?, count(v[8])?, count(v[9])?);
++            if v[0] != (i + 1).to_string()
++                || v[1] != arm
++                || v[2] != "23"
++                || v[3] != "22"
++                || v[14] != "1"
++                || v[10..14].iter().any(|h| {
++                    h.len() != 16
++                        || !h
++                            .bytes()
++                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++                })
++                || v[12] != v[13]
++                || *generation.get_or_insert(v[10]) != v[10]
++                || draws > parents
++                || (parents == 0) != (draws == 0)
++                || (total > 0 && draws == 0)
++                || proposed > total
++                || total > tris
++                || proposed > removed
++                || removed > tris
++                || total > u64::from(u32::MAX)
++                || proposed >= u64::from(u32::MAX)
++                || (total == 0) != (tris == 0)
++                || (proposed == 0) != (removed == 0)
++                || arm == "VS" && proposed != 0
++                || r[0] != v[0]
++                || n[0] != v[0]
+                 || r[1] != arm
+                 || r[11] != arm
+                 || r[12] != arm
+                 || r[15] != "A"
+-                || r[7] != c.batches.to_string()
+-                || r[8] != c.rejected.to_string()
+-                || r[9] != c.selected.to_string()
+-                || r[10] != c.triangles.to_string()
++                || count(r[3])? > u64::from(u32::MAX)
++                || count(r[4]).is_err()
++                || !matches!(r[5], "0" | "1")
++                || r[6] != "0"
++                || r[7..11] != v[6..10]
+                 || n[1] != f[0]
+                 || n[2] != f[4]
+                 || n[3] != r[3]
+@@ -848,6 +981,9 @@
+                 number(f[31])?,
+                 number(f[29])?,
+             );
++            if (number(n[2])? - (i as f64 - 60.) / 30.).abs() > 0.00001 {
++                return Err(bad());
++            }
+             // Fixed capture is not a display benchmark. An explicit zero is
+             // a delivered callback with no displayed frame. -1 means absent.
+             if !(sent > submit && a >= sent && a > start && b > a && p >= 0.)
+@@ -863,38 +999,32 @@
+         }
+         Ok(())
+     }
+-    fn publish(self) -> io::Result<()> {
+-        use std::io::Write;
+-        self.joined()?;
+-        let tmp = self.dir.join("v1.frames.csv.part");
+-        let dst = self.dir.join("v1.frames.csv");
+-        let mut out = io::BufWriter::new(std::fs::File::create_new(&tmp)?);
+-        writeln!(out, "{HEADER}")?;
+-        for (i, row) in self.staged.iter().enumerate() {
+-            row.write_row(i + 1, &mut out)?;
+-        }
+-        out.flush()?;
+-        out.get_ref().sync_all()?;
+-        drop(out);
+-        // Unique Trial directory. Never replace a previous or foreign receipt.
+-        std::fs::hard_link(&tmp, &dst)?;
+-        let _ = std::fs::remove_file(tmp);
+-        Ok(())
+-    }
+-}
+-
+-// Called exactly once by the trial owner after finished() flushes I2 and
+-// before V3 can publish its seal. No submission or wait is added to a frame.
++}
++
++// Optional V3 recheck after V1 publication. Both phases use exactly the same
++// bounded reader, final row validation and per-file CRCs. I2 owns the rest
++// of the image/stage set and the end-to-end package validation.
++#[allow(dead_code)]
++pub(crate) fn verify_final219(dir: &Path, mode: &str, arm: &str) -> Result<(), String> {
++    let snapshot = Snapshot { dir, mode, arm };
++    let read = || {
++        directory(dir)?;
++        snapshot.joined(&snapshot.read("v1.frames.csv")?)
++    };
++    read().map_err(|e| e.to_string())
++}
++
++// Close even an empty trial exactly once. A success cannot be manufactured
++// by never observing a submission, or by submitting after a failed close.
+ pub(crate) fn finish() -> bool {
+-    let Some(state) = LOG.get() else {
++    let state = LOG.get_or_init(|| {
+         let args: Vec<_> = std::env::args().collect();
+-        return !(args
+-            .windows(2)
+-            .any(|a| a[0] == "--duo" && matches!(a[1].as_str(), "nora-photos" | "nora-stages"))
+-            && args
+-                .windows(2)
+-                .any(|a| a[0] == "--experiment219" && matches!(a[1].as_str(), "VS" | "VO")));
+-    };
++        Mutex::new(match run_label(&args) {
++            Ok(None) => Ok(None),
++            Ok(Some(_)) => Err("V1 zero submissions".into()),
++            Err(e) => Err(e.to_string()),
++        })
++    });
+     let Ok(mut lock) = state.lock() else {
+         return false;
+     };
+@@ -909,6 +1039,10 @@
+             false
+         }
+     }
++}
++
++fn valid_label(s: &str) -> bool {
++    (1..=48).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+ }
+ 
+ fn run_label(args: &[String]) -> std::io::Result<Option<&str>> {
+@@ -933,19 +1067,30 @@
+             .map(Some)
+             .ok_or_else(bad)
+     };
+-    if !matches!(unique("--duo")?, Some("nora-photos" | "nora-stages")) {
++    let duo = unique("--duo")?;
++    let arm = unique("--experiment219")?;
++    let label = unique("--run")?;
++    if label.is_some_and(|s| !valid_label(s)) || arm == Some("")
++        || duo == Some("")
++    {
++        return Err(bad());
++    }
++    if args.iter().any(|s| {
++        s.starts_with("--duo=") || s.starts_with("--run=") || s.starts_with("--experiment219=")
++    }) {
++        return Err(bad());
++    }
++    if !matches!(arm, Some("VS" | "VO")) {
+         return Ok(None);
++    }
++    match duo.ok_or_else(bad)? {
++        "nora-photos" | "nora-stages" => (),
++        "nora" | "timing" | "city" | "photos" | "stages" | "shock" => return Ok(None),
++        _ => return Err(bad()),
+     }
+     // I2 generates a private unique label if omitted. Never guess it
+     // from the directory list or reuse the old 218 fallback directory.
+-    let label = unique("--run")?
+-        .filter(|s| {
+-            !s.is_empty()
+-                && s.len() <= 48
+-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+-        })
+-        .ok_or_else(bad)?;
+-    Ok(Some(label))
++    label.map(Some).ok_or_else(bad)
+ }
+ fn open_log() -> std::io::Result<Option<Log>> {
+     use std::io::{Error, ErrorKind};
+@@ -957,13 +1102,21 @@
+     let home = std::env::var_os("HOME").ok_or_else(bad)?;
+     let root = std::path::PathBuf::from(home).join("Documents/SkyTrials");
+     let dir = root.join(run);
+-    if root.is_symlink() || dir.is_symlink() || !dir.is_dir() {
+-        return Err(bad());
+-    }
++    directory(&dir)?;
++    let arm = args
++        .windows(2)
++        .find(|a| a[0] == "--experiment219")
++        .ok_or_else(bad)?[1]
++        .clone();
+     let mode = args.windows(2).find(|a| a[0] == "--duo").ok_or_else(bad)?[1].clone();
+     let mut staged = Vec::new();
+     staged.try_reserve_exact(FRAMES).map_err(io::Error::other)?;
+-    Ok(Some(Log { dir, mode, staged }))
++    Ok(Some(Log {
++        dir,
++        mode,
++        arm,
++        staged,
++    }))
+ }
+ 
+ // Work in homogeneous clip space, directly from the actual bound uniforms.
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -509,6 +509,10 @@
+             );
+             let Some(targets) = Targets::new(&self.d, input) else {
+                 eprintln!("Metal render target allocation failed {input:?}");
++                // V1 target failure in fixed diagnostics.
++                if matches!(super::lab218::arm(), super::lab218::Arm::VS | super::lab218::Arm::VO) {
++                    if let Some(t) = trial.as_mut() { t.interrupt(); }
++                }
+                 self.failed = true;
+                 return false;
+             };
+@@ -521,6 +525,7 @@
+             });
+         }
+         let s = self.surface.as_ref().unwrap();
++        let mut traffic219 = None;
+ 
+         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
+             t.start_diagnostic(&self.d);
+@@ -541,6 +546,9 @@
+             );
+             if let Some(t) = trial.as_mut() {
+                 t.enc = before.elapsed().as_secs_f64() * 1e3;
++                if scene.receipt219.is_some() {
++                    traffic219 = Some(t.nora_stats);
++                }
+                 let (n, bytes) = scene.uploaded();
+                 t.nora_stats.0 += n;
+                 t.nora_stats.1 += bytes;
+@@ -572,6 +580,9 @@
+         // acquisition fails, the encoded shadow update was never submitted.
+         let acquire = std::time::Instant::now();
+         let Some(drawable) = self.layer.next_drawable() else {
++            if let (Some(previous), Some(t)) = (traffic219, trial.as_mut()) {
++                t.nora_stats = previous;
++            }
+             if let Some(scene) = &mut self.scene {
+                 scene.cancel_uploads(cmd);
+                 scene.invalidate_shadows();

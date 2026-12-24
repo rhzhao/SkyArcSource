@@ -1,0 +1,1804 @@
+--- a/patch.py
++++ b/patch.py
+@@ -2,4 +2,5 @@
+ from hashlib import sha256
+ from pathlib import Path
++import json
+ 
+ D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+@@ -11,4 +12,9 @@
+     '89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896',
+     '231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6',
++)
++
++PASS = (
++    '37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
++    '799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9',
+ )
+ 
+@@ -105,4 +111,6 @@
+     # city_ray directly here. Preserve its separate limit and gain.
+     after('    float k_8 = metal::rint(s_20.paint.w);', '''    gp.bits |= 1u << 23u;
++    if (s_20.part == 1.0f && n_26.y < 0.7f) gp.bits |= 100u;
++    if (s_20.part == 8.0f) gp.bits |= 108u;
+     if (s_20.part == 3.5f && (k_8 == 32.f || k_8 == 37.f || k_8 == 63.f ||
+         k_8 == 49.f || k_8 == 59.f ||
+@@ -119,8 +127,9 @@
+ 
+ def transform(src: str, mode='on') -> str:
+-    if mode == 'off':
++    digest = sha256(src.encode()).hexdigest()
++    if mode not in ('off','split','on') or digest not in DIGESTS + PASS:
++        raise ValueError('GP219 needs one unmodified frozen 218 library and on/split/off')
++    if mode == 'off' or digest in PASS:
+         return src
+-    if mode not in ('split', 'on') or 'GP219' in src or sha256(src.encode()).hexdigest() not in DIGESTS:
+-        raise ValueError('GP219 needs one unmodified frozen 218 RT library and on/split/off')
+     s = instrument(src) if mode == 'on' else src
+     # Only thread-local arguments. The non-reflection callers consume no tag
+@@ -156,4 +165,7 @@
+                 new = line.replace(ret + expr, ret + 'gp219_pack(gp, g.direction.w, ' + expr + ')')
+                 body = one(body, line, new)
++        # Excluded from the ray denominator, but still real depth winners.
++        if mode == 'on' and name in ('deck_fs','air_fs','skin_fs'):
++            body = f"    gp.bits = {121 if name == 'deck_fs' else 122}u;\n" + body
+         s = s[:pos] + '    GP219 gp = {};\n' + body + s[end:]
+     return s
+@@ -162,5 +174,5 @@
+ def host_edits():
+     """Install after I2 and C03. No independent selection or alternate shader compilation."""
+-    return [
++    return snapshot_edits() + [
+         ('mod.rs', 'mod lab218;', 'mod lab218;\nmod gp219;'),
+         ('pipeline.rs', 'pub(super) struct Programs {', """#[derive(Clone)]
+@@ -184,5 +196,5 @@
+         };
+         if rt && matches!(super::lab218::arm(), super::lab218::Arm::GP)
+-            && src.contains("struct GP219 {")
++            && super::gp219::shader(src)
+         {
+             // Same selected library object, no independent compile or AS.
+@@ -197,5 +209,5 @@
+             image: texture(d, size, COLOR, false)?,"""),
+         ('render.rs', '            scene.encode(\n                &self.d,', """            if let Some(gp) = &s.targets.gp219 {
+-                gp.request(trial.as_ref().is_some_and(|t| t.wants_gp219()));
++                gp.request(cmd, trial.as_ref().is_some_and(|t| t.wants_gp219()));
+             }
+             scene.encode(
+@@ -215,7 +227,13 @@
+         let gp219 = arg("--experiment219") == Some("GP")
+             && args.iter().filter(|a| a.as_str() == "--experiment219").count() == 1;
++        if !super::gp219::configure(args, mode, gp219) {
++            eprintln!("Duo save error GP219 invalid or unavailable diagnostic plane");
++            return None;
++        }
+         if gp219 && (!matches!(mode, "photos" | "nora-photos")
+             || args.iter().filter(|a| a.as_str() == "--duo").count() != 1
+-            || args.iter().any(|a| matches!(a.as_str(), "--rt-off" | "--meter" | "--verify"))) {
++            || args.iter().any(|a| matches!(a.as_str(), "--rt-off" | "--meter" | "--verify" | "--verify-tour" |
++                "--map" | "--drone" | "--arc49" | "--full-mirror" | "--mist-test" | "--photo-weather" |
++                "--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz"))) {
+             eprintln!("Duo save error GP219 requires an RT photo trial");
+             return None;
+@@ -281,5 +299,12 @@
+     if normal(base[city:traffic]) not in normal(scene[scene.index(main):]):
+         raise ValueError('GP219 city submission drift')
+-    draw = (base[start:town] + '        let town = &pipes.town;\n' +
++    draw = (base[start:town] + '''        let town = &pipes.town;
++        #[cfg(any(target_os = "ios", test))]
++        let town = if mixed_night {
++            self.gp219_night.as_ref().expect("GP219 checked paired town")
++        } else {
++            town
++        };
++''' +
+             base[city:lights] + base[grove:end])
+     draw = one(draw, '&mut self.poses,', '&mut gp_poses,')
+@@ -292,7 +317,12 @@
+             #[cfg(not(any(target_os = "ios", test)))]
+             let mixed_night = false;
+-            if gp.requested.get() && measured && !mixed_night && !map && !v.map && !v.preview
++            #[cfg(any(target_os = "ios", test))]
++            let has_town = !mixed_night || self.gp219_night.is_some();
++            #[cfg(not(any(target_os = "ios", test)))]
++            let has_town = true;
++            if gp.requested.get() && measured && has_town && !map && !v.map && !v.preview
+                 && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
+             {
++                gp.before.set(self.gp219_snapshot(&u, v, mixed_night));
+                 let mut u = u;
+                 u.direction[3] = 219.;
+@@ -316,11 +346,16 @@
+     return one(scene, key, """        if let Some(gp) = &t.gp219 {
+             let n = traffic.as_ref().map_or(0, |(_, n)| *n);
+-            gp.ready.set(measured && gp.requested.get() && self.poses.len() as u64 == n
+-                && gp.poses.take().is_some_and(|poses| poses == self.poses));
++            if measured && gp.requested.get() {
++                #[cfg(any(target_os = "ios", test))]
++                let mixed = eligible_night && self.night_town.is_some();
++                #[cfg(not(any(target_os = "ios", test)))]
++                let mixed = false;
++                gp.confirm(cmd, self.gp219_snapshot(&u, v, mixed), &self.poses, n, &u, direct);
++            }
+         }
+ """ + key)
+ 
+ 
+-def host_sources(files):
++def host_sources(files, g3=False, gi=False):
+     """In-memory version for the integrator and CPU-only fixture tests."""
+     files = dict(files)
+@@ -330,11 +365,22 @@
+         files[name] = one(files[name], old, new)
+     files['scene.rs'] = replay(files['scene.rs'])
++    files['trial.rs'] = cold_route(files['trial.rs'])
+     files['gp219.rs'] = Path(__file__).with_name('gp219.rs').read_text()
++    if type(g3) is not bool or type(gi) is not bool or (gi and not g3):
++        raise ValueError('GP219 GI requires g3=True and gi=True')
++    if g3:
++        variant = 'GI' if gi else 'G'
++        files['gp219.rs'] = one(files['gp219.rs'], 'const EXTRA: &[Plane] = &[];', extra_planes(variant))
++        files['gp219.rs'] = one(files['gp219.rs'], 'const VARIANT: &str = "D";', f'const VARIANT: &str = "{variant}";')
++        files['pipeline.rs'] = one(files['pipeline.rs'], '        let p = lab::pick(lib, a);',
++            '        let p = super::gp219::pick(lib, lab::pick(lib, a));')
+     return files
+ 
+ 
+-def apply(root: Path):
++def apply(root: Path, g3=False, gi=False):
+     """Host hooks only. The caller assembles all five transform(on) libraries first."""
+-    root = Path(root).resolve(strict=True)
++    root = Path(root).absolute()
++    if root.resolve(strict=True) != root:
++        raise ValueError('GP219 refuses a linked root')
+     if D / 'work' not in root.parents or (D / 'work').resolve() != D / 'work':
+         raise ValueError('GP219 requires a private clone below D/work')
+@@ -352,7 +398,9 @@
+             raise ValueError(f'GP219 unsafe or pre-existing file {name}')
+     files = {name: (apple / name).read_text() for name in names}
+-    if 'fn lib_origin(' not in (apple/'lab218.rs').read_text():
++    if any(k not in (apple/'lab218.rs').read_text() for k in ('fn lib_origin(', 'fn partial(', 'fn seal(')):
+         raise ValueError('Install C03 before GP219')
+-    out = host_sources(files)
++    if gi:
++        reject_foreign_arms(apple/'bench219')
++    out = host_sources(files, g3, gi)
+     for name, body in out.items():
+         (apple / name).write_text(body)
+@@ -362,2 +410,249 @@
+ def apply_hooks(root: Path):
+     return apply(root)
++
++
++DIAGNOSTICS = {
++    'G': ('g3','e90770eedd818dbdb56a882682eab0769c216c924624c4828237d4ffafa41884',
++          '74bb4ac8f22aaf0d2b9e5746013106057e87f86a4787bdcb16b0fdf559880e1d'),
++    'GI': ('gi','67406e9268279472ba5ea6cf12cab04763502311b99ccee8fc6ed6b19a28bab0',
++           'f0472bd6157693b39eb949937644ddc38b2815c0392da0ef6d6a64806af1647e'),
++}
++
++
++def pair_sources(variant='G'):
++    """No import of another author's code at assembly. Rehydrate only from A1."""
++    here = Path(__file__).resolve().parent
++    stem, h1, h2 = DIAGNOSTICS[variant]
++    def pinned(suffix, digest):
++        data = (here/(stem+suffix)).read_bytes()
++        if sha256(data).hexdigest() != digest:
++            raise ValueError('GP219 diagnostic adapter changed: '+stem)
++        return json.loads(data)
++    hashes, delta = pinned('.json',h1), pinned('_deltas.json',h2)
++    if variant == 'GI' and delta['adapter_sha256'] != INPLACE:
++        raise ValueError('GP219 GI creator mismatch')
++    if set(hashes) != {'A-E','G-E','A-C','G-C'}:
++        raise ValueError('GP219 invalid diagnostic set')
++    seen = set()
++    for i, name in enumerate(LIBS, 1):
++        src = (D/'baseline/A1'/(name+'.metal')).read_text()
++        if sha256(src.encode()).hexdigest() != DIGESTS[i-1]:
++            raise ValueError('GP219 frozen A1 changed')
++        for plane, expected in hashes.items():
++            lines = src.splitlines(True)
++            for lo, hi, key in reversed(delta['edits'][plane][str(i)]):
++                lines[lo:hi] = [delta['lines'][key]]
++            value = ''.join(lines)
++            digest = sha256(value.encode()).hexdigest()
++            if (digest != expected[str(i)] or digest in seen or '"###' in value or
++                    'struct G3Observation {' not in value or 'mode != 219.0f' not in value):
++                raise ValueError(f'GP219 G3 plane collision or drift {name} {plane}')
++            if variant == 'GI' and (value.count('scene_ray(')!=4 or 'g3_glass_ray(' in value or
++                    value.count('= scene_ray(g3Unused, ')!=2 or value.count('= scene_ray(obs, ')!=1 or
++                    value.count('g3_encode(obs,')!=24):
++                raise ValueError('GP219 GI glass routing drift')
++            seen.add(digest)
++            yield plane,i,digest,value
++
++
++def extra_planes(variant='G'):
++    # Embed exactly the bytes that were hashed. C03 still compiles only the
++    # active source and records its Pick. No extra bench219 slot or file lookup.
++    return 'const EXTRA: &[Plane] = &[\n' + ''.join(
++        f'    ("{mode}",{i},"{digest}",r###"{src}"###),\n'
++        for mode,i,digest,src in pair_sources(variant)) + '];'
++
++
++def cold_route(trial):
++    # Same I2 schema as the steady rows. Cold was popped, so a cold capture
++    # may be the only row available. Save the matching route for A as well.
++    start = trial.index('        let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);')
++    end = trial.index('        ext.flush()?;', start) + len('        ext.flush()?;')
++    original = trial[start:end]
++    cold = one(original, 'self.path.join("route218.csv")','self.path.join("warmup/route218.csv")')
++    cold = one(cold, 'self.frames.iter().enumerate()', 'std::iter::once(row).enumerate()')
++    return one(trial, original, '''        if let Some(row) = &self.cold_photo {
++''' + ''.join('    '+l for l in cold.splitlines(True)) + '\n        }\n' + original)
++
++
++def snapshot_edits():
++    # These values are attached to the actual resource owners. No spatial
++    # filtering, no AS, index, shading or lifetime changes. GP is opt-in.
++    return [
++        ('geometry.rs','pub(super) struct Geometry {','''pub(super) struct Geometry {
++    pub(super) gp219_input: [u32; 3],'''),
++        ('geometry.rs','        let count = m.vertices.len();','''        let gp219_input = super::gp219::mesh(&m);
++        let count = m.vertices.len();'''),
++        ('geometry.rs','        Ok(Self {\n            v,\n            i,','''        Ok(Self {
++            gp219_input,
++            v,
++            i,'''),
++        ('trace.rs','pub(super) struct Trace {','''pub(super) struct Trace {
++    pub(super) gp219_stamp: Option<Box<serde_json::Value>>,'''),
++        ('trace.rs','struct Vehicle {','''struct Vehicle {
++    gp219_input: [u32; 2],'''),
++        ('trace.rs','        Ok(Self { rays, paint })','''        let gp219_input = if super::gp219::active() {
++            [super::gp219::crc(&store.points), super::gp219::crc(&store.surfaces)]
++        } else { [0; 2] };
++        Ok(Self { rays, paint, gp219_input })'''),
++        ('trace.rs','        let points = concatenate(' ,'''        let gp219_stamp = super::gp219::active().then(|| {
++            use super::gp219::crc;
++            // The indexed desktop path uses the survey vertices (land in the
++            // image stamp). Mobile uses the final expanded position array.
++            let city = self.classes.iter().map(|c| (c.len(), crc(&c.points), crc(&c.surfaces)))
++                .collect::<Vec<_>>();
++            serde_json::json!({
++                "generation": super::gp219::generation(),
++                "city": city, "terrain": [count as u64, crc(&self.terrain) as u64, crc(&self.indices) as u64],
++            })
++        });
++        let points = concatenate('''),
++        ('trace.rs','        Ok(Trace {\n            rays,','''        let gp219_stamp = gp219_stamp.map(|mut stamp| {
++            stamp["vehicle"] = serde_json::json!(jets[0].gp219_input);
++            Box::new(stamp)
++        });
++        Ok(Trace {
++            gp219_stamp,
++            rays,'''),
++        ('scene.rs','        if !map && direct {','''        let gp219_pass = t.gp219.as_ref().filter(|gp| measured && gp.requested.get());
++        if !map && direct {'''),
++        ('scene.rs','            if let Some(solar) = &pipes.solar {','''            if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
++                gp.observe_pass(cmd, trace, &u, false);
++            }
++            if let Some(solar) = &pipes.solar {'''),
++        ('scene.rs','            self.bind(e, &rev, t);','''            self.bind(e, &rev, t);
++            if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
++                gp.observe_pass(cmd, trace, &rev, true);
++            }'''),
++        ('scene.rs','                self.leaves = Some(key);','''                if t.gp219.is_some() {
++                    self.gp219_leaf = self.gp219_leaf_inputs(&key);
++                }
++                self.leaves = Some(key);'''),
++        ('scene.rs','    night_town: Option<RenderPipelineState>,','''    night_town: Option<RenderPipelineState>,
++    #[cfg(any(target_os = "ios", test))]
++    gp219_night: Option<RenderPipelineState>,
++    gp219_leaf: Option<Box<serde_json::Value>>,
++    gp219_world: [u32; 5],'''),
++        ('scene.rs','        let beacons = buffer(d, bytemuck::cast_slice(&city.lights));','''        let mut gp219_world = [0; 5];
++        if super::gp219::active() {
++            gp219_world[0] = super::gp219::crc(&city.lights);
++            gp219_world[1] = super::gp219::crc(&city.street_trees);
++        }
++        let beacons = buffer(d, bytemuck::cast_slice(&city.lights));'''),
++        ('scene.rs','        let inputs = Inputs::new(d, heights, &ridge, &blocks)?;','''        if super::gp219::active() {
++            gp219_world[2] = super::gp219::crc(heights);
++            gp219_world[3] = super::gp219::crc(&ridge);
++            gp219_world[4] = super::gp219::crc(&blocks);
++        }
++        let inputs = Inputs::new(d, heights, &ridge, &blocks)?;'''),
++        ('scene.rs','                    let old = Programs::night_town(d).map_err(|error| {',
++                    '                    let old = Programs::night_pair219(d).map_err(|error| {'),
++        ('scene.rs','        let daylight = rt.as_ref().and_then(|_| {','''        #[cfg(any(target_os = "ios", test))]
++        let (night_town, gp219_night) = match night_town {
++            Some((primary, replay)) => (Some(primary), replay),
++            None => (None, None),
++        };
++        let daylight = rt.as_ref().and_then(|_| {'''),
++        ('scene.rs','            night_town,\n            inputs,','''            night_town,
++            #[cfg(any(target_os = "ios", test))]
++            gp219_night,
++            gp219_world,
++            gp219_leaf: None,
++            inputs,'''),
++        ('pipeline.rs','    pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {','''    #[allow(dead_code)]
++    pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
++        Self::night_pair219(d).map(|pair| pair.0)
++    }
++    #[cfg(any(target_os = "ios", test))]
++    pub(super) fn night_pair219(d: &DeviceRef) -> Result<(Pipe, Option<Pipe>), String> {'''),
++        ('pipeline.rs','            make(d, &shader, "settlement_vs", "land_fs", false)','''            let primary = make(d, &shader, "settlement_vs", "land_fs", false)?;
++            let raw = if super::gp219::active() && super::gp219::shader(source) {
++                Some(make219(d, &shader, "settlement_vs", "land_fs", false, true)?)
++            } else { None };
++            Ok((primary, raw))'''),
++        ('scene.rs','    fn encode_snapshot(','''    fn gp219_leaf_inputs(&self, key: &LeafKey) -> Option<Box<serde_json::Value>> {
++        let mut casters = Vec::new();
++        for tile in &self.land.tiles {
++            if key.contains(tile.id) {
++                casters.push((tile.id, self.stream.active.get(&tile.id)?.gp219_input));
++            }
++        }
++        Some(Box::new(serde_json::json!({
++            "center": key.center.map(f32::to_bits), "clear": key.clear,
++            "specialized": key.specialized, "trees": self.gp219_world[1], "casters": casters
++        })))
++    }
++
++    fn gp219_snapshot(&self, u: &Uniforms, v: &View, mixed: bool) -> Option<serde_json::Value> {
++        let trace = self.rt.as_ref()?.1.gp219_stamp.as_deref()?;
++        let jet = self.fleet.first()?;
++        if u.direction[3] != 0. || u.flap[3] > 0.5 || u.seat[2] < -5.0 || u.optics[0] <= 0.5 {
++            return None;
++        }
++        let mut active = self.stream.active.iter().map(|(key, m)| (*key, m.gp219_input)).collect::<Vec<_>>();
++        active.sort_unstable_by_key(|p| p.0);
++        let city = self.city.iter().map(|m| m.gp219_input).collect::<Vec<_>>();
++        let globals: &[u32] = bytemuck::cast_slice(std::slice::from_ref(u));
++        let lib = self.experiment218.library;
++        let time = view_time(v);
++        let daylight = self.daylight.is_some() && use_daylight(time, v, true, true, u);
++        let clear = self.clear_dusk.is_some() && use_clear_dusk(daylight, time, u);
++        #[cfg(any(target_os = "ios", test))]
++        let nocturnal = self.nocturnal.is_some() && use_night_town(time, v.quality, true, true, u);
++        #[cfg(not(any(target_os = "ios", test)))]
++        let nocturnal = false;
++        let selected = if nocturnal { 4 } else if clear { 3 } else if daylight { 2 } else { 1 };
++        if lib != selected { return None; }
++        let leaves = if time.direct_sun() {
++            let key = self.leaves.as_ref()?;
++            let current = self.gp219_leaf_inputs(key)?;
++            if key.time != time || key.center != u.leaf_center || key.specialized != daylight ||
++                key.clear != clear || self.gp219_leaf.as_ref()? != &current { return None; }
++            Some(current)
++        } else { None };
++        Some(serde_json::json!({
++            "foliage": leaves,
++            "selection": [daylight, clear, nocturnal, mixed],
++            "trace": trace, "world": self.gp219_world, "city": city, "land": self.land.gp219_input,
++            "active": active, "aircraft": [jet.jet.gp219_input, jet.mid.gp219_input, jet.proxy.gp219_input,
++                jet.outfit.gp219_input, jet.deck.gp219_input],
++            "globals": globals, "camera": v.camera, "quality": v.quality, "period": v.period,
++            "library": lib, "town": if mixed { 5 } else { lib }, "planar": self.planar_encoded,
++            "uploads": self.stream.uploaded,
++        }))
++    }
++
++    fn encode_snapshot('''),
++    ]
++
++
++# Derived from R2/G3/inplace.py. Do not import a mutable candidate at assembly.
++INPLACE = '256146fcd1f1c0ecaa676e264117d6fd8bcd593cf69e31b5eb44a3e4620be216'
++GI_FORMAL = {
++    'G': (
++        '9b4514a6a5357a6fb99032fa830d0ed70485f4f2ff7fe6465bc806c244b9c9b4',
++        '2b6c0efab3850c431a35392545906abbcbfbbe59f41cb28fa26fa9e22b255baf',
++        '359e333e1993661b6499a3352bfc728b0c78aee754fd8ddc0e9270bd49d42918',
++        'deb6f7cf73467936c6c001f0c275365a433df0029ef68b8b598c7b32332009d1',
++        'ab57f4bd8134843e0da0635b963912084db8536415a8c14604a1d4aa3f43cacb',
++    ),
++    'GS': (
++        '2a6396e42d071c66bdb3fa00cf69f0f02f82fe7035b0223adc460c4518ebba5b',
++        '82bbe8712382538fb5dbf2bab133885db6c4d4574970baa257f00c736cb15e17',
++        '3d54ed28d8a8282f125ba64e58c52c465a1d634ab01a059443fe65e551f70641',
++        'eb2a383cf866a84bd90283f2b030617d96c081b848b404dbef2099bdb2abc259',
++        '3fc8e73ebd065cb43019fd3ebc2ecbff7a0ef0dcaf6aabbb7776199867b32ef7',
++    ),
++}
++
++
++def reject_foreign_arms(root):
++    """Absent formal slots are fine. Only the pinned in-place family may coexist."""
++    for arm, hashes in GI_FORMAL.items():
++        folder = root / arm
++        if folder.is_symlink():
++            raise ValueError('GP219 linked arm ' + arm)
++        for name, digest in zip(LIBS, hashes):
++            file = folder / (name+'.metal')
++            if file.is_symlink() or (file.exists() and sha256(file.read_bytes()).hexdigest()!=digest):
++                raise ValueError('GP219 GI refuses previous G/GS or unknown source: '+str(file))
+--- a/gp219.rs
++++ b/gp219.rs
+@@ -12,5 +12,103 @@
+ pub(super) const FORMAT: MTLPixelFormat = MTLPixelFormat::RG32Float;
+ 
+-fn active() -> bool {
++use serde_json::{json, Value};
++use std::sync::{
++    atomic::{AtomicU64, Ordering},
++    OnceLock,
++};
++
++type Plane = (&'static str, u8, &'static str, &'static str);
++// Filled at assembly only for the independent diagnostic bundle.
++const EXTRA: &[Plane] = &[];
++const VARIANT: &str = "D";
++static SELECTED: OnceLock<&'static str> = OnceLock::new();
++
++pub(super) fn configure(args: &[String], mode: &str, gp: bool) -> bool {
++    let mut values = args
++        .iter()
++        .enumerate()
++        .filter(|(_, k)| *k == "--gp219-plane");
++    let east = args.iter().filter(|k| *k == "--gp219-east-window").count();
++    if east > 1 || (east == 1 && (!gp || mode != "nora-photos")) {
++        return false;
++    }
++    let Some((pos, _)) = values.next() else {
++        return true;
++    };
++    if !gp || values.next().is_some() {
++        return false;
++    }
++    let Some(name) = args.get(pos + 1) else {
++        return false;
++    };
++    let Some(row) = EXTRA.iter().find(|item| item.0 == name.as_str()) else {
++        return false;
++    };
++    SELECTED.set(row.0).is_ok()
++}
++
++pub(super) fn shader(src: &str) -> bool {
++    if SELECTED.get().is_some() {
++        src.contains("struct G3Observation {")
++    } else {
++        src.contains("struct GP219 {")
++    }
++}
++
++#[allow(dead_code)]
++pub(super) fn pick(lib: lab218::Lib, default: lab218::Pick) -> lab218::Pick {
++    let Some(&plane) = SELECTED.get() else {
++        return default;
++    };
++    if !active() || lib == lab218::Lib::Raster || !lab218::lib_sha(lib as u8).is_empty() {
++        return default;
++    }
++    let &(_, _, sha, src) = EXTRA
++        .iter()
++        .find(|item| item.0 == plane && item.1 == lib as u8)
++        .expect("GP219 incomplete assembly");
++    lab218::Pick {
++        src,
++        sha,
++        origin: "GP",
++        note: "",
++    }
++}
++
++pub(super) fn crc<T: bytemuck::Pod>(data: &[T]) -> u32 {
++    let mut c = flate2::Crc::new();
++    c.update(bytemuck::cast_slice(data));
++    c.sum()
++}
++
++pub(super) fn generation() -> u64 {
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    NEXT.fetch_add(1, Ordering::Relaxed)
++}
++
++pub(super) fn mesh(m: &crate::world::Mesh) -> [u32; 3] {
++    if !active() {
++        return [0; 3];
++    }
++    let mut c = flate2::Crc::new();
++    c.update(bytemuck::cast_slice(&[
++        m.cut,
++        m.glass_start,
++        m.casters.start,
++        m.casters.end,
++    ]));
++    for rows in [&m.tiles, &m.scenery] {
++        c.update(&rows.len().to_le_bytes());
++        for t in rows {
++            c.update(&t.id.to_le_bytes());
++            c.update(bytemuck::cast_slice(&t.center.to_array()));
++            c.update(bytemuck::cast_slice(&[t.radius, t.reach]));
++            c.update(bytemuck::cast_slice(&[t.far.start, t.far.end]));
++        }
++    }
++    [crc(&m.vertices), crc(&m.indices), c.sum()]
++}
++
++pub(super) fn active() -> bool {
+     matches!(lab218::arm(), lab218::Arm::GP)
+ }
+@@ -20,5 +118,9 @@
+     pub(super) requested: Cell<bool>,
+     pub(super) poses: Cell<Option<Vec<[f32; 11]>>>,
+-    pub(super) ready: Cell<bool>,
++    pub(super) before: Cell<Option<Value>>,
++    verified: Cell<Option<Value>>,
++    command: Cell<usize>,
++    shadow: Cell<Option<Value>>,
++    mirror: Cell<Option<Value>>,
+ }
+ impl Targets {
+@@ -38,12 +140,91 @@
+             requested: Cell::new(false),
+             poses: Cell::new(None),
+-            ready: Cell::new(false),
++            before: Cell::new(None),
++            verified: Cell::new(None),
++            command: Cell::new(0),
++            shadow: Cell::new(None),
++            mirror: Cell::new(None),
+         }))
+     }
+ 
+-    pub(super) fn request(&self, capture: bool) {
++    pub(super) fn request(&self, cmd: &CommandBufferRef, capture: bool) {
+         self.requested.set(capture);
++        self.shadow.set(None);
++        self.mirror.set(None);
+         self.poses.set(None);
+-        self.ready.set(false);
++        self.before.set(None);
++        self.verified.set(None);
++        self.command.set(if capture {
++            cmd as *const CommandBufferRef as usize
++        } else {
++            0
++        });
++    }
++
++    pub(super) fn observe_pass(
++        &self,
++        cmd: &CommandBufferRef,
++        trace: &super::trace::Trace,
++        globals: &super::frame::Uniforms,
++        mirror: bool,
++    ) {
++        let slot = if mirror { &self.mirror } else { &self.shadow };
++        if self.command.get() != cmd as *const CommandBufferRef as usize || slot.take().is_some() {
++            self.command.set(0);
++            return;
++        }
++        if let Some(trace) = trace.gp219_stamp.as_deref() {
++            let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(globals));
++            slot.set(Some(
++                json!({"generation":trace["generation"], "globals": words}),
++            ));
++        }
++    }
++
++    pub(super) fn confirm(
++        &self,
++        cmd: &CommandBufferRef,
++        main: Option<Value>,
++        cars: &[[f32; 11]],
++        n: u64,
++        u: &super::frame::Uniforms,
++        direct: bool,
++    ) {
++        self.verified.set(None);
++        let (Some(mut stamp), Some(main), Some(raw)) =
++            (self.before.take(), main, self.poses.take())
++        else {
++            return;
++        };
++        if self.command.get() != cmd as *const CommandBufferRef as usize
++            || stamp != main
++            || cars.len() as u64 != n
++            || bytemuck::cast_slice::<_, u8>(&raw) != bytemuck::cast_slice::<_, u8>(cars)
++        {
++            return;
++        }
++        let shadow = self.shadow.take();
++        let mirror = self.mirror.take();
++        if direct != shadow.is_some() || stamp["planar"] != mirror.is_some() {
++            return;
++        }
++        if let Some(tap) = &shadow {
++            if tap["generation"] != stamp["trace"]["generation"]
++                || tap["globals"] != stamp["globals"]
++            {
++                return;
++            }
++        }
++        if let Some(tap) = &mirror {
++            let reflected = u.mirror();
++            let bits: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&reflected));
++            if tap["generation"] != stamp["trace"]["generation"] || tap["globals"] != json!(bits) {
++                return;
++            }
++        }
++        stamp["shadow"] = json!(shadow);
++        stamp["mirror"] = json!(mirror);
++        stamp["traffic"] = json!([n, crc(cars) as u64]);
++        self.verified.set(Some(stamp));
+     }
+ }
+@@ -74,6 +255,17 @@
+         let sha = lab218::lib_sha(lib);
+         let resource = lab218::resources();
++        let stamp = targets.verified.take().ok_or_else(|| {
++            io::Error::other("GP219 replay missing or scene/pose/trace generation changed")
++        })?;
++        let town = stamp["town"].as_u64().unwrap_or(0) as u8;
+         if !active()
+-            || !targets.ready.replace(false)
++            || !targets.requested.replace(false)
++            || targets.command.replace(0) != cmd as *const CommandBufferRef as usize
++            || stamp["library"] != lib
++            || stamp["period"] != self.period
++            || (town != lib && !(self.period == 3 && town == 5 && lib == 1))
++            || lab218::lib_origin(town) != "GP"
++            || lab218::lib_sha(town).len() != 64
++            || lab218::partial() != ""
+             || cmd.status() != MTLCommandBufferStatus::Completed
+             || !matches!(lib, 1..=4)
+@@ -118,5 +310,19 @@
+         }
+         out.write_all(&crc.sum().to_le_bytes())?;
+-        out.flush()
+-    }
+-}
++        out.flush()?;
++        let lab: Value = serde_json::from_str(&lab218::meta_json()).map_err(io::Error::other)?;
++        let meta = json!({
++            "lab": lab,
++            "schema": "GP219-R2", "variant": if SELECTED.get().is_some() { VARIANT } else { "D" }, "run": run, "serial": self.serial, "shot": self.id,
++            "cold": self.cold, "plane": SELECTED.get().copied().unwrap_or("D"),
++            "resources": resource, "seal": lab218::seal(),
++            "library_sha256": sha, "town_sha256": lab218::lib_sha(town),
++            "payload_crc32": crc.sum(), "same_command": true, "inputs": stamp,
++        });
++        // This records observed inputs only. It never fabricates publisher
++        // tokens for independent lighting/AS/visibility producers.
++        let mut receipt = File::create_new(file.with_extension("gp219.json"))?;
++        serde_json::to_writer(&mut receipt, &meta).map_err(io::Error::other)?;
++        receipt.flush()
++    }
++}
+--- a/decode.py
++++ b/decode.py
+@@ -2,4 +2,5 @@
+ import argparse
+ import csv
++import hashlib
+ import json
+ import math
+@@ -16,5 +17,6 @@
+     'window_3': (3,), 'kovik_59': (59,), 'procedural': (100,), 'terminal': (108,),
+     'still_lake': (7,), 'district_river': (31,), 'sea': (118,),
+-    'flowing_inland': (119,), 'cascade': (120,), 'other': (0,),
++    'flowing_inland': (119,), 'cascade': (120,), 'deck_excluded': (121,),
++    'air_skin_excluded': (122,), 'other': (0,),
+ }
+ CODES = {code: group for group, codes in GROUPS.items() for code in codes}
+@@ -75,4 +77,6 @@
+         if tag not in (7,31,118,119,120):
+             ok &= issued == emit
++    if tag in (121,122):
++        ok &= bits == (0xd0000000 | tag)
+     if tag == 0:
+         ok &= (bits & ~((1<<23) | 0xd0000000)) == 0
+@@ -87,5 +91,5 @@
+ 
+ 
+-def summarize(stream, width, height):
++def summarize(stream, width, height, expected_crc=None):
+     histogram = Counter()
+     crc = 0
+@@ -104,4 +108,5 @@
+     check(stream.read(4) == struct.pack('<I',crc), 'missing trailer or corrupt GP payload')
+     check(not stream.read(1), 'extra bytes after GP image')
++    check(expected_crc is None or crc == expected_crc,'wrong GP frame receipt CRC')
+     totals = {code:Counter() for code in CODES}
+     for bits, n in histogram.items():
+@@ -126,10 +131,13 @@
+         for code, c in counts:
+             check(c['emitted'] == sum(c['winner_' + w] for w in WIN), 'winner mismatch')
+-            yield {'group':group, 'code':code, **{name:c[name] for name in COUNTS},
++            excluded = code in (121,122)
++            scope = ('excluded_from_ray_counts' if excluded else 'sea_scene_ray_all_periods'
++                     if code==118 else 'glass_water_only')
++            yield {'group':group, 'code':code, 'scope':scope,
++                   **{name:('' if excluded and name!='visible' else c[name]) for name in COUNTS},
+                    'weight_per_ray': c['weight_sum']/c['emitted'] if c['emitted'] else '',
+-                   'weight_per_visible': c['weight_sum']/c['visible'] if c['visible'] else ''}
+-
+-
+-@lru_cache(maxsize=16)
++                   'weight_per_visible': c['weight_sum']/c['visible'] if c['visible'] and not excluded else ''}
++
++
+ def read_csv(path):
+     with path.open(newline='') as f:
+@@ -137,5 +145,59 @@
+ 
+ 
+-def parse_header(line):
++# Local trust anchors. A copied or renamed earlier capture cannot redefine its own variant.
++PINNED = {
++    'D': ('fingerprints.json','e9d4165b6320356d30efe215fdbfb40b08f71500f79e54c7b6540242ad56c479'),
++    'G': ('g3.json','e90770eedd818dbdb56a882682eab0769c216c924624c4828237d4ffafa41884'),
++    'GI': ('gi.json','67406e9268279472ba5ea6cf12cab04763502311b99ccee8fc6ed6b19a28bab0'),
++}
++LIBS=('apple','hardware','daylight','clear_dusk','nocturnal','night')
++RASTER='37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd'
++POST='799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9'
++
++
++@lru_cache(maxsize=3)
++def manifest(variant):
++    name,expected=PINNED[variant]
++    raw=Path(__file__).with_name(name).read_bytes()
++    check(hashlib.sha256(raw).hexdigest()==expected,'library manifest drift')
++    return json.loads(raw)
++
++
++def hash_for(plane, lib, variant='G'):
++    if plane=='D':
++        return manifest('D')[str(lib)]['on']
++    return manifest(variant)[plane][str(lib)]
++
++
++def seal(lab):
++    # Match C03's build and in-process selection record, including unloaded entries.
++    fields=[lab['requested'],lab['actual']]
++    for name in LIBS:
++        fields.extend(lab['libs'][name][k] for k in ('origin','sha256','note'))
++    fields.append(lab['resources'])
++    result=0xcbf29ce484222325
++    for f in fields:
++        for b in f.encode()+b'\xff':
++            result=((result^b)*0x100000001b3)&0xffffffffffffffff
++    return f'{result:016x}'
++
++
++def verify_lab(receipt,meta,lib,town):
++    lab=receipt['lab']
++    check(lab['actual']==lab['requested']=='GP' and lab['partial']==''
++          and lab['resources']==meta['resources'] and lab['post']==POST and
++          set(lab['libs'])==set(LIBS) and lab['seal']==receipt['seal']==seal(lab),
++          'wrong C03 source seal or incomplete laboratory metadata')
++    for pos,name in enumerate(LIBS):
++        src=lab['libs'][name]
++        check(src['id']==pos and type(src['loaded']) is bool and src['note']=='','bad library or fallback')
++        if src['loaded']:
++            sha=hash_for(meta['plane'],pos,meta['variant']) if pos else RASTER
++            check(src['origin']==('GP' if pos else 'A') and src['sha256']==sha,'mixed GP libraries')
++        else:
++            check(pos not in (0,1,lib,town) and src['origin']=='-' and src['sha256']=='','missing GP source')
++
++
++def parse_header(line, plane='D', variant='G'):
+     fields = line.decode('ascii').split()
+     check(len(fields) == 13 and fields[0] == 'GP219v1', 'wrong GP schema')
+@@ -145,8 +207,83 @@
+     check((int(w),int(h)) in SIZES.values() and int(serial)>0 and 0 <= int(p) < 4, 'bad GP shape or ID')
+     check(lib in ('1','2','3','4') and math.isfinite(float(t)), 'bad GP library or time')
+-    hashes = json.loads(Path(__file__).with_name('fingerprints.json').read_text())
+-    check(sha == hashes[lib]['on'], 'not the expected GP on library')
+-    return dict(run=run, serial=int(serial), shot=int(i), period=int(p), t=t, w=int(w), h=int(h),
++    check(line.endswith(b'\n') and sha==hash_for(plane,lib,variant), 'not the expected GP plane/library')
++    return dict(run=run, plane=plane, variant='D' if plane=='D' else variant, serial=int(serial), shot=int(i), period=int(p), t=t, w=int(w), h=int(h),
+                 library=lib, library_sha256=sha, resources=resource, nora=int(nora), cold=int(cold))
++
++
++def fingerprint(data):
++    return hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
++
++
++def numbers(values, length):
++    return (type(values) is list and len(values)==length and
++            all(type(x) is int and 0<=x<2**32 for x in values))
++
++
++def check_receipt(path, meta, row, arm):
++    receipt=json.loads(path.with_suffix('.gp219.json').read_text())
++    check(receipt['schema']=='GP219-R2' and receipt['same_command'] is True
++          and receipt['cold'] is bool(meta['cold']) and numbers([receipt['payload_crc32']],1)
++          and re.fullmatch('[0-9a-f]{16}',receipt['seal'])
++          and all(receipt[k]==meta[k] for k in ('run','plane','variant','resources','library_sha256','serial','shot')),
++          'missing or mismatched GP receipt')
++    state=receipt['inputs']
++    lib=int(meta['library'])
++    town=state['town']
++    verify_lab(receipt,meta,lib,town)
++    selection=state['selection']
++    check(len(selection)==4 and all(type(x) is bool for x in selection),'invalid library selector evidence')
++    day,clear,night,mixed=selection
++    period=meta['period']
++    # Use the real Scene predicates and availability for this exact command.
++    # A future q2 specialization must carry that gate and matching route SHA.
++    check(state['period']==period and state['quality']==int(row['quality'])
++          and (not day or period in (0,1)) and (not clear or (day and period==1 and row['weather']=='0'))
++          and (not (night or mixed) or period==3) and not (night and mixed)
++          and lib==state['library']==(4 if night else 3 if clear else 2 if day else 1)
++          and town==(5 if mixed else lib) and receipt['town_sha256']==hash_for(meta['plane'],town,meta['variant']),
++          'wrong period, mixed town or specialization')
++    check(type(state['planar']) is bool and str(int(state['planar']))==arm['planar'] and
++          state['uploads']==[int(arm['uploads']),int(arm['charged'])], 'mismatched planar/stream submissions')
++    check(numbers(state['globals'],192) and numbers([state['camera']],1),'missing actual camera/Globals')
++    g=struct.unpack('<192f',struct.pack('<192I',*state['globals']))
++    check(all(math.isfinite(v) for v in g) and g[112:114]==(meta['w'],meta['h']) and
++          g[119]==0 and g[172]==1 and g[87]==0 and g[182]==0 and
++          all(abs(g[84+i]-float(row[k]))<=.00051 for i,k in enumerate(('x','y','z'))),
++          'wrong camera, quality, RT or replay marker')
++    trace=state['trace']
++    check(type(trace['generation']) is int and trace['generation']>0
++          and len(trace['city'])==5 and all(numbers(c,3) for c in trace['city'])
++          and sum(c[0] for c in trace['city'])>0 and numbers(trace['vehicle'],2)
++          and numbers(trace['terrain'],3) and trace['terrain'][0]>0
++          and numbers(state['world'],5) and numbers(state['land'],3)
++          and state['city'] and len(state['aircraft'])==5
++          and all(numbers(c,3) for c in state['city']+state['aircraft'])
++          and numbers(state['traffic'],2), 'missing Trace, AS, material, world or page identity')
++    ids=[key for key,_ in state['active']]
++    check(ids==sorted(set(ids)) and numbers(ids,len(ids))
++          and all(numbers(c,3) for _,c in state['active']), 'duplicate/invalid streamed page')
++    light,mirror,leaf=state['shadow'],state['mirror'],state['foliage']
++    check((light is not None)==(period in (0,1))==(leaf is not None) and
++          (mirror is not None)==state['planar'], 'missing/unexpected light or mirror encoder')
++    if light is not None:
++        check(light['generation']==trace['generation'] and light['globals']==state['globals'],
++              'stale light bindings')
++        check(leaf['center']==state['globals'][188:192] and leaf['clear'] is clear and
++              leaf['specialized'] is day and leaf['trees']==state['world'][1],
++              'unexpected foliage inputs')
++        active=dict(state['active'])
++        check(all(key in active and active[key]==c for key,c in leaf['casters']) and
++              len({k for k,_ in leaf['casters']})==len(leaf['casters']), 'stale foliage page')
++    if mirror is not None:
++        words=mirror['globals']
++        check(mirror['generation']==trace['generation'] and numbers(words,192) and words[87]==0x3f800000,
++              'missing or stale mirror binding')
++        # Only VP, inverse VP, reflected eye height and origin.w may differ.
++        check(all(a==b for i,(a,b) in enumerate(zip(state['globals'],words)) if i>=32 and i not in (81,87)),
++              'mirror not from the same pose/scene')
++        height=struct.unpack('<f',struct.pack('<f',-2*g[85]-g[81]))[0]
++        check(struct.unpack('<f',struct.pack('<I',words[81]))[0]==height,'wrong reflected eye')
++    return receipt,state,g
+ 
+ 
+@@ -158,10 +295,10 @@
+     base = path.parent.parent if cold or extra else path.parent
+     folder = base if extra else path.parent
+-    flight, route = read_csv(folder/'flight.csv'), read_csv(base/'route218.csv')
++    flight, route = read_csv(folder/'flight.csv'), read_csv(folder/'route218.csv')
+     check(0 < serial <= min(len(flight),len(route)), 'missing frame')
+     check(all(x['interrupted']=='0' and x['status']=='4' and x['rt']=='1' for x in flight),
+           'invalid command or interrupted run')
+     row, arm = flight[serial-1], route[serial-1]
+-    check(cold or len(flight) == len(route), 'partial flight')
++    check(len(flight)==len(route) and (not cold or serial==len(route)==1),'partial flight or wrong cold serial')
+     check(int(row['id']) == shot and int(row['period']) == period and row['t'] == clock,
+           'frame stamp mismatch')
+@@ -171,6 +308,5 @@
+     check((meta['w'],meta['h']) == SIZES[q] == (int(row['w']),int(row['h'])) and
+           (row['out_w'],row['out_h'],row['fx']) == ('2853','2007',str(int(q==1))), 'wrong quality or size')
+-    if period in (0,1):
+-        check(int(meta['library']) == (1 if q == 2 else 2 + period), 'unexpected specialization')
++    receipt, state, globals_f32 = check_receipt(path, meta, row, arm)
+     check(int(arm['serial']) == serial and all(arm[k] == 'GP' for k in ('requested','actual','arm','library_origin'))
+           and all(arm[k] == meta[k] for k in ('library','library_sha256','resources')), 'stale route, arm or resource')
+@@ -182,4 +318,9 @@
+               and trace['aircraft'] == 'Arc07' and int(trace['shot']) == int(not extra)
+               and abs(float(clock)-(serial-61)/30.) < .00001, 'wrong Nora snapshot')
++        check(trace['planar']==arm['planar'] and trace['uploads']==arm['uploads']
++              and trace['charged_bytes']==arm['charged'], 'telemetry/route mismatch')
++        for j, field in enumerate(('cx','cy','cz')):
++            expected = struct.unpack('<f',struct.pack('<f',globals_f32[84+j]+globals_f32[80+j]))[0]
++            check(abs(float(trace[field])-expected)<=.00051, 'Nora camera does not match Globals')
+         if extra:
+             check(550 <= serial < 580 and serial != 565 and shot == 4, 'not an east window pose')
+@@ -190,6 +331,12 @@
+         app = json.loads((base/'nora219.json').read_text())
+         check(app['run'] == meta['run'] and app['mode'] == 'nora-photos'
+-              and app['lab']['resources'] == meta['resources']
+-              and app['lab']['actual'] == 'GP', 'wrong Nora run')
++              and app['lab']['libs']==receipt['lab']['libs'] and app['lab']['resources'] == meta['resources']
++              and app['lab']['actual']=='GP' and app['lab']['partial']==''
++              and app['lab']['seal']==receipt['seal'] and app['quality']==q and app['period']==period,
++              'wrong Nora run')
++        active = [v for v in app['lab']['libs'].values() if v['id']==int(meta['library'])]
++        check(len(active)==1 and active[0]['loaded'] is True and active[0]['origin']=='GP'
++              and active[0]['sha256']==meta['library_sha256'] and not active[0]['note'],
++              'wrong active Nora library')
+     else:
+         check(not extra and 1 <= shot <= 56 and (shot-1)//14 == period and row['streaming']=='0',
+@@ -204,9 +351,21 @@
+     run_file = base.parent/'run.json'
+     if run_file.is_file():
+-        check(json.loads(run_file.read_text())['run'] == meta['run'], 'run label mismatch')
++        launch=json.loads(run_file.read_text())
++        check(launch['run']==meta['run'] and launch.get('arm','GP')=='GP'
++              and launch.get('quality',q)==q and launch.get('period',period) in (None,period),
++              'wrong run label, arm, quality or period')
++        args=launch.get('args',[])
++        if '--gp219-plane' in args:
++            check(args.count('--gp219-plane')==1 and args[args.index('--gp219-plane')+1]==meta['plane'],
++                  'wrong requested plane')
+     log = base.parent/'launch.log'
+     if log.is_file():
+         check('Duo219 stale' not in log.read_text(errors='replace'), 'stale result logged')
+-    return dict(meta, quality=q, planar=arm['planar'], streaming=row['streaming'])
++    return dict(meta, quality=q, planar=arm['planar'], streaming=row['streaming'],
++                payload_crc32=receipt['payload_crc32'], seal=receipt['seal'],
++                town=state['town'], town_sha256=receipt['town_sha256'],
++                trace_generation=state['trace']['generation'], inputs_sha256=fingerprint(state),
++                city_triangles=sum(c[0] for c in state['trace']['city']),terrain_triangles=state['trace']['terrain'][0],
++                status='DIAGNOSTIC_ONLY')
+ 
+ 
+@@ -214,5 +373,5 @@
+     with path.open('rb') as f:
+         meta = validate(path, parse_header(f.readline(512)))
+-        totals = summarize(f, meta['w'], meta['h'])
++        totals = summarize(f, meta['w'], meta['h'],meta['payload_crc32'])
+     return meta, totals
+ 
+@@ -250,6 +409,6 @@
+     check(all(a[k] == b[k] for k in fields) and a['status']=='4' and a['interrupted']=='0',
+           'A and GP frame inputs differ')
+-    arm = read_csv(ref/'route218.csv')[index]
+-    hashes = json.loads(Path(__file__).with_name('fingerprints.json').read_text())
++    arm = read_csv(saved/'route218.csv')[index]
++    hashes = manifest('D')
+     check(all(arm[k]=='A' for k in ('arm','requested','actual','library_origin')) and
+           int(arm['serial'])==meta['serial'] and arm['library']==meta['library'] and
+@@ -280,5 +439,5 @@
+     for path in select(a.path,a.east):
+         meta, totals = decode(path)
+-        current = tuple(meta[k] for k in ('run','resources','quality','nora','cold'))
++        current = tuple(meta[k] for k in ('run','resources','quality','nora','cold','trace_generation','seal'))
+         check(identity is None or identity == current, 'mixed captures')
+         identity = current
+@@ -294,4 +453,4 @@
+     try:
+         main()
+-    except (OSError, ValueError, KeyError, IndexError, struct.error, csv.Error) as exc:
++    except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error, csv.Error) as exc:
+         sys.exit(f'Invalid GP219 capture: {exc}')
+--- a/host_hooks.py
++++ b/host_hooks.py
+@@ -1,3 +1,4 @@
+-"""Optional I2 owner handoff. Pure text transforms only, no launch or device access."""
++"""Optional pure-text I2 handoff. No startup, launch, device, or filesystem access."""
++import ast
+ 
+ 
+@@ -8,16 +9,46 @@
+ 
+ 
++def arm_option(src):
++    """Reuse an existing --experiment219, including multiline and named choices."""
++    calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n,ast.Call)
++             and isinstance(n.func,ast.Attribute) and n.func.attr=='add_argument'
++             and any(isinstance(a,ast.Constant) and a.value=='--experiment219' for a in n.args)]
++    if len(calls)>1:
++        raise ValueError('duplicate I2 --experiment219')
++    if not calls:
++        # Same choices as I2. Reject GP outside photos without fencing off the other arms.
++        return src, ("    ap.add_argument('--experiment219',dest='arm',"
++                     "choices=('A','VS','VO','V','G','GS','FS','F','F2','GP'),"
++                     "default=argparse.SUPPRESS)\n"), ''
++    call = calls[0]
++    kwargs = {k.arg:k.value for k in call.keywords}
++    dest = ast.literal_eval(kwargs['dest']) if 'dest' in kwargs else 'experiment219'
++    if dest not in ('arm','experiment219'):
++        raise ValueError('unknown I2 experiment destination')
++    if 'choices' in kwargs:
++        old = ast.get_source_segment(src,call)
++        choices = ast.get_source_segment(src,kwargs['choices'])
++        value = "tuple(dict.fromkeys((*("+choices+"),'GP')))"
++        src = one(src,old,one(old,choices,value))
++    alias = '' if dest=='arm' else """    if getattr(opts,'experiment219',None) is not None:
++        opts.arm=opts.experiment219
++"""
++    return src,'',alias
++
++
+ def forward(nora_source, flight_source):
+-    """Input and output: I2-patched duo-nora.py and duo-flight.py, in that order."""
+-    if '--gp219-east-window' in nora_source or '--gp219-east-window' in flight_source:
+-        raise ValueError('GP forwarding already installed')
+-    parse='    opts=parser.parse_args()'
+-    nora_source=one(nora_source,parse,"""    parser.add_argument('--gp219-east-window',action='store_true')
++    """Inputs and outputs are duo-nora.py and duo-flight.py after I2, in that order."""
++    for arg in ('--gp219-east-window','--gp219-plane'):
++        if arg in nora_source or arg in flight_source:
++            raise ValueError('GP forwarding already installed')
++    nora_source=one(nora_source,'    opts=parser.parse_args()',"""    parser.add_argument('--gp219-east-window',action='store_true')
++    parser.add_argument('--gp219-plane',choices=('A-E','G-E','A-C','G-C'))
+     opts=parser.parse_args()
+-    if opts.gp219_east_window and (opts.arm!='GP' or opts.mode!='nora-photos'
+-                                  or opts.offline or opts.recover_run):
+-        parser.error('GP east window requires a fresh nora-photos GP run')
++    if (opts.gp219_east_window or opts.gp219_plane) and (
++            opts.arm!='GP' or opts.mode!='nora-photos' or opts.offline or opts.recover_run):
++        parser.error('GP options require a fresh nora-photos GP run')
+     if opts.arm=='GP' and opts.mode!='nora-photos' and not opts.offline:
+         parser.error('GP only supports nora-photos')""")
++    flight_source,option,alias=arm_option(flight_source)
+     arm="        args += ['--experiment219', opts.arm]"
+     flight_source=one(flight_source,arm,arm+"""
+@@ -25,10 +56,50 @@
+             if opts.arm!='GP' or opts.mode!='nora-photos':
+                 raise ValueError('GP window only supports nora-photos')
+-            args.append('--gp219-east-window')""")
++            args.append('--gp219-east-window')
++        if getattr(opts,'gp219_plane',None):
++            if opts.arm!='GP' or opts.mode not in ('nora-photos','photos'):
++                raise ValueError('GP planes only support photos')
++            args += ['--gp219-plane',opts.gp219_plane]""")
+     parse='    opts = ap.parse_args()'
+-    flight_source=one(flight_source,parse,"""    ap.add_argument('--experiment219',dest='arm',choices=('GP',),default=argparse.SUPPRESS)
++    # Baseline fixed captures are q1. Only touch the q1-only parser while it
++    # remains present. Never override a newer I2 owner's quality validation.
++    if "any(r[k] != '1' for k in ('quality', 'rt', 'fx'))" in flight_source:
++        option += "    ap.add_argument('--quality',type=int,choices=(1,2),default=1)\n"
++        flight_source=one(flight_source,'weather=0, *, first=None):','weather=0, *, first=None, quality=1):')
++        flight_source=one(flight_source,"any(r[k] != '1' for k in ('quality', 'rt', 'fx'))",
++                          "(r['quality'],r['rt'],r['fx']) != (str(quality),'1',str(int(quality==1)))")
++        flight_source=one(flight_source,'weather, first=rows[0])','weather, first=rows[0],quality=quality)')
++        for path in ('opts.offline',"output / 'data'"):
++            begin=f'validate({path}, opts.mode, ids, opts.mist_test, opts.full_mirror, opts.photo_weather'
++            flight_source=one(flight_source,begin+')',begin+',quality=opts.quality)')
++        alias += """    if opts.quality==2 and opts.mode!='photos':
++        ap.error('Native fixed capture requires photos')
++"""
++    flight_source=one(flight_source,parse,option+"""    ap.add_argument('--gp219-plane',choices=('A-E','G-E','A-C','G-C'))
+     opts = ap.parse_args()
+-    if hasattr(opts,'arm') and (opts.mode!='photos' or opts.offline or opts.mist_test
++"""+alias+"""    if opts.gp219_plane and getattr(opts,'arm',None)!='GP':
++        ap.error('GP plane requires GP')
++    if getattr(opts,'arm',None)=='GP' and (opts.mode!='photos' or opts.offline or opts.mist_test
+             or opts.photo_weather or opts.full_mirror):
+         ap.error('GP only supports fresh clear survey photos')""")
++    # I2's Nora driver and the fixed-shot driver share this command builder.
++    # Keep the actual app selectors (never any host/device arguments) in the
++    # already-created run record for M5's independent GP audit.
++    launch="    log = output / 'launch.log'"
++    flight_source=one(flight_source,launch,"""    if getattr(opts,'arm',None)=='GP':
++        runfile=output/'run.json'
++        record_meta=json.loads(runfile.read_text())
++        if record_meta['run']!=run or record_meta['mode']!=opts.mode:
++            raise ValueError('GP launch identity mismatch')
++        expected_period=opts.period
++        if expected_period is None:
++            periods={(int(key)-1)//14 for key in record_meta['ids']}
++            expected_period=next(iter(periods)) if len(periods)==1 else None
++        record_meta.update(arm='GP',quality=opts.quality,period=expected_period,
++                           args=args[args.index('--')+1:])
++        runfile.write_text(json.dumps(record_meta,indent=2))
++"""+launch)
++    if "    if hasattr(opts,'arm'):\n"+arm in flight_source:
++        flight_source=one(flight_source,"    if hasattr(opts,'arm'):\n"+arm,
++                          "    if getattr(opts,'arm',None):\n"+arm)
+     return nora_source,flight_source
+--- a/verify.py
++++ b/verify.py
+@@ -11,5 +11,4 @@
+ import sys
+ import zlib
+-from tempfile import TemporaryDirectory
+ from unittest.mock import patch as mock
+ 
+@@ -36,10 +35,11 @@
+ 
+ def check_metal():
+-    sys.path.insert(0, str(D/'jobs/MSL/R1/M1'))
++    sys.path.insert(0, str(D/'jobs/MSL/R2/M1'))
+     import apply219
+     manifest = json.loads((HERE/'fingerprints.json').read_text())
+     for mode in ('split','on'):
+         bases, targets, notes = apply219.build(patch.transform,D/'baseline/A1',mode,('reflectedHit',))
+-        require(not [n for n in notes if n['level']=='FAIL'], str(notes[:5]))
++        fails=[n for n in notes if n['level']=='FAIL']
++        require(not fails, str(fails[:5]))
+         warnings = Counter(n['cat'] for n in notes if n['level']=='WARN')
+         print(f'M1 {mode}: FAIL=0, WARN={dict(warnings)}, reflectedHit explicitly reviewed')
+@@ -73,5 +73,8 @@
+     for lib in ('apple','post'):
+         a=(D/'baseline/A1'/f'{lib}.metal').read_text()
+-        rejects(patch.transform,a)
++        for mode in ('off','on','split'):
++            require(patch.transform(a,mode)==a,'apple/post drift')
++            rejects(patch.transform,a+' ',mode)
++            rejects(patch.transform,'GARBAGE',mode)
+         require(patch.transform(a,'off')==a,'off changed frozen raster/post')
+     print('five GP libraries match frozen fingerprints; exact 218 kernel after stripping observations')
+@@ -81,12 +84,12 @@
+     def tool(name):
+         return runpy.run_path(str(D/'jobs'/name/'patch.py'))
+-    i1,i2,v1,v3,c3=(tool(k) for k in ('01/R1/I1','01/R1/I2','05/R1/V1','05/R1/V3','01/R1/C03'))
++    i1,i2,v1,v3,c3=(tool(k) for k in ('01/R2/I1','01/R2/I2','05/R2/V1','05/R2/V3','01/R2/C03'))
+     base=D/'baseline/src218/graphics/src/apple'
+     f={n:(base/n).read_text() for n,_,_ in patch.host_edits()}
+     f['trial.rs']=i2['trial'](f['trial.rs'])
+-    _, f['scene.rs']=v1['transform']((base/'geometry.rs').read_text(),f['scene.rs'])
++    f['geometry.rs'], f['scene.rs']=v1['transform']((base/'geometry.rs').read_text(),f['scene.rs'])
+     f['render.rs']=i2['render'](f['render.rs'])
+     for n in ('mod.rs','render.rs'):
+-        f[n]=i1['transform'](n,f[n])
++        f[n]=i1['hooks_source'](n,f[n],False)
+     for rel,old,new in c3['_edits']():
+         n=Path(rel).name
+@@ -95,9 +98,39 @@
+     def third(files):
+         hooks=v3['hooks'](files['mod.rs'],files['scene.rs'],files['render.rs'])
+-        _,hooks['scene.rs']=v3['tap']((D/'jobs/05/R1/V1/v219.rs').read_text(),hooks['scene.rs'])
++        hooks['v219.rs'],hooks['scene.rs']=v3['tap']((D/'jobs/05/R2/V1/v219.rs').read_text(),hooks['scene.rs'])
++        hooks['pipeline.rs']=v3['pipeline'](files['pipeline.rs'])
++        hooks['geometry.rs']=v3['draw_tap'](files['geometry.rs'])
+         return {**files,**hooks}
+     a=patch.host_sources(f)
+-    b=patch.host_sources(third(f))
+-    require(set(b)==set(third(a)), 'V3/G1 hook composition')
++    b=third(a)
++    pair=third(patch.host_sources(f,g3=True))
++    gi=third(patch.host_sources(f,g3=True,gi=True))
++    require(gi['gp219.rs'].count('struct G3Observation {')==21,'20 GI sources')
++    require('const VARIANT: &str = "GI";' in gi['gp219.rs'] and
++            'const VARIANT: &str = "G";' in pair['gp219.rs'],'variant selection')
++    rejects(patch.host_sources,f,'GI')
++    rejects(patch.host_sources,f,False,True)
++    rejects(patch.host_sources,f,True,'GI')
++    require('g3_glass_ray(' not in gi['gp219.rs'],'old G in GI')
++    require('const VARIANT: &str = "D";' in b['gp219.rs'],'default not off')
++    require(pair['gp219.rs'].count('struct G3Observation {')==21, '20 G3 sources')
++    require('super::gp219::pick(lib, lab::pick(lib, a))' in pair['pipeline.rs'], 'G3 selection')
++    require('const EXTRA: &[Plane] = &[];' in b['gp219.rs'],'unexpected G3 source')
++    for key in ('trial.rs','mod.rs','scene.rs','render.rs','geometry.rs','trace.rs','v219.rs'):
++        require(b[key] == pair[key], 'host drift '+key)
++    require('warmup/route218.csv' in a['trial.rs'] and
++            'std::iter::once(row).enumerate()' in a['trial.rs'], 'cold route mismatch')
++    for file,source in (('normal',a),('paired',pair)):
++        require('night_pair219(d)' in source['scene.rs'] and
++                'self.gp219_night.as_ref()' in source['scene.rs'] and
++                'let raw = if super::gp219::active()' in source['pipeline.rs'],'night replay '+file)
++    print('independent G3 A/G and A/GI × ID/material and ordinary GP assembled in memory after R2 C03')
++    for key in ('pipeline.rs','gp219.rs'):
++        subprocess.run([os.environ.get('FMT','rustfmt'),'--edition','2021','--config',
++                        'skip_children=true','--emit','stdout'],input=gi[key].encode(),
++                       stdout=subprocess.DEVNULL, check=True)
++        subprocess.run([os.environ.get('FMT','rustfmt'),'--edition','2021','--config',
++                        'skip_children=true','--emit','stdout'],input=pair[key].encode(),
++                       stdout=subprocess.DEVNULL, check=True)
+     rejects(patch.host_sources,a)
+     rejects(patch.apply,D/'baseline/src218')
+@@ -109,13 +142,13 @@
+     s=b['scene.rs']
+     require(s.index('GP219 opaque')<s.index('let e = pass("Survey and flight"'), 'replay ordering')
+-    require('gp.ready.set(measured && gp.requested.get()' in s and 'gp.requested.get() && measured' in s,'missing capture gate')
++    require('gp.confirm(cmd, self.gp219_snapshot(' in s and 'gp.requested.get() && measured' in s,'missing capture gate')
+     require('GP219 requires an RT photo trial' in b['trial.rs'] and
+             'matches!(mode, "photos" | "nora-photos")' in b['trial.rs'], 'unsafe modes')
+-    require('targets.ready.replace(false)' in b['gp219.rs'] and 'MTLCommandBufferStatus::Completed' in b['gp219.rs'], 'unsafe read')
++    require('targets.verified.take()' in ''.join(b['gp219.rs'].split()) and 'MTLCommandBufferStatus::Completed' in b['gp219.rs'], 'unsafe read')
+     for k,vs in patch.PSO.items():
+         require(b['pipeline.rs'].count(f'"{vs}", "{patch.FRAG[k]}"') >= 2, 'PSO pair '+k)
+-    nora=(D/'jobs/01/R1/I2/duo-nora.py').read_text()
++    nora=(D/'jobs/01/R2/I2/duo-nora.py').read_text()
+     flight=i2['flight']((D/'baseline/src218/platform/Apple/duo-flight.py').read_text())
+-    v3host=runpy.run_path(str(D/'jobs/05/R1/V3/host_hooks.py'))['forward']
++    v3host=runpy.run_path(str(D/'jobs/05/R2/V3/host_hooks.py'))['forward']
+     for order in ((host_hooks.forward,v3host),(v3host,host_hooks.forward)):
+         left,right=nora,flight
+@@ -124,5 +157,5 @@
+         compile(right,'flight','exec')
+         rejects(host_hooks.forward,left,right)
+-    print('I2/I1/V1/C03, V3 before or after GP: anchors, host composition, timing exclusion, duplicate rejection OK')
++    print('I2/I1/V1/C03, GP then V3: anchors, host composition, timing exclusion, duplicate rejection OK')
+ 
+ 
+@@ -164,72 +197,238 @@
+                 word(32,9,10,11,17,win=3,weight=1.5),word(0)+b'x'):
+         rejects(decode.summarize,io.BytesIO(payload(raw)),1,1)
+-    print('decoder: 20 synthetic lanes, exact weight, non-emission, first/valid/accepted differences, 9 invalid payloads OK')
+-
+-
+-def check_metadata():
+-    sha=json.loads((HERE/'fingerprints.json').read_text())['3']['on']
+-    header=f'GP219v1 1536 1081 565 4 1 16.80000 3 {sha} abcdef0123456789 1 0 gp-fixture\n'
+-    m=decode.parse_header(header.encode())
+-    for bad in (header.replace(sha,'a'*64),header.replace('1536','1280'),header.replace('1 0 gp','1 1 gp')):
+-        rejects(decode.parse_header,bad.encode())
+-    # Exercise the same frame/route/specialization checks without creating images.
+-    with TemporaryDirectory(dir=HERE/'tmp') as raw:
+-        root=Path(raw)
+-        east=root/'GP-East'
+-        east.mkdir()
+-        entry=east/'frame-0550.gp219'
+-        m.update(serial=550,t='16.30000')
+-        header=header.replace(' 565 ', ' 550 ').replace('16.80000','16.30000')
+-        lines={
+-            'flight.csv':('id,period,t,status,rt,interrupted,low_power,mist_test,full_mirror,weather,quality,w,h,out_w,out_h,fx,streaming',
+-                          '04,1,16.30000,4,1,0,0,0,0,0,1,1536,1081,2853,2007,1,0'),
+-            'route218.csv':('serial,arm,requested,actual,library_origin,library,library_sha256,resources,planar',
+-                            f'550,GP,GP,GP,GP,3,{sha},abcdef0123456789,1'),
+-            'nora.csv':('serial,id,t,aircraft,shot','550,04,16.30000,Arc07,0'),
+-        }
+-        for name,(heading,row) in lines.items():
+-            (root/name).write_text(heading+'\n'+(row+'\n')*690)
+-        (root/'nora219.json').write_text(json.dumps(dict(run='gp-fixture',mode='nora-photos',
+-                                            lab=dict(resources=m['resources'],actual='GP'))))
+-        require(decode.validate(entry,m)['quality']==1,'valid GP frame refused')
++    other=decode.summarize(io.BytesIO(payload(word(100,23)+word(108,23)+word(121)+word(122))),2,2)
++    require(other[100]['night_path']==other[108]['night_path']==1,'night receivers')
++    for x in decode.rows(other):
++        if x['code'] in (121,122):
++            require(x['visible']==1 and x['emitted']=='','excluded ray counts')
++    print('decoder: 24 synthetic lanes, exact weight, non-emission, first/valid/accepted differences, 9 invalid payloads OK')
++
++
++def sample_meta(plane='D',period=1,quality=1,lib=3,cold=False,mixed=False,variant='G'):
++    nora=not cold
++    serial=550 if nora else 1
++    shot=4 if nora else 14*period+7
++    t='16.30000' if nora else '0.00000'
++    run='fixture-'+plane
++    root=HERE/'tmp'/run/'data'
++    entry=root/'GP-East'/'frame-0550.gp219' if nora else root/'warmup'/f'{shot:02}.gp219'
++    w,h=decode.SIZES[quality]
++    sha=decode.hash_for(plane,lib,variant)
++    resources='abcdef0123456789'
++    line=f'GP219v1 {w} {h} {serial} {shot} {period} {t} {lib} {sha} {resources} {int(nora)} {int(cold)} {run}\n'.encode()
++    m=decode.parse_header(line,plane,variant)
++    row=dict(id=str(shot),period=str(period),t=t,status='4',rt='1',interrupted='0',low_power='0',
++             mist_test='0',full_mirror='0',weather='0',quality=str(quality),w=str(w),h=str(h),
++             out_w='2853',out_h='2007',fx=str(int(quality==1)),streaming='0',scene='fixture')
++    row.update({k:'0' for k in ('x','y','z','speed','mach','bank','yaw','pitch')})
++    arm=dict(serial=str(serial),arm='GP',requested='GP',actual='GP',library_origin='GP',
++             library=str(lib),library_sha256=sha,resources=resources,planar='1',uploads='0',charged='0')
++    tele=dict(serial=str(serial),id='04',t=t,aircraft='Arc07',shot='0',cx='0',cy='0',cz='0',
++              planar='1',gear='0',throttle='0',uploads='0',charged_bytes='0')
++    folder=root if nora else root/'warmup'
++    tables={folder/'flight.csv':[row]*(690 if nora else 1),folder/'route218.csv':[arm]*(690 if nora else 1),
++            root/'nora.csv':[tele]*690}
++    if cold:
++        tables[root/'route218.csv']=[{**arm, 'library':'5','planar':'0'}]
++    g=[0.]*192
++    g[112],g[113],g[172]=w,h,1.
++    globals_bits=list(struct.unpack('<192I',struct.pack('<192f',*g)))
++    town=5 if mixed else lib
++    stamp=dict(trace=dict(generation=1,vehicle=[4,5],terrain=[6,7,8],city=[[2,3,4]]*5),
++               world=[1,2,3,4,5],city=[[2,3,4]],land=[1,2,3],active=[[0,[4,5,6]]],
++               aircraft=[[1,2,3]]*5,globals=globals_bits,camera=0,quality=quality,
++               period=period,library=lib,town=town,planar=True,uploads=[0,0],traffic=[1,1],
++               selection=[lib in (2,3),lib==3,lib==4,mixed])
++    reflected=globals_bits.copy()
++    reflected[87]=0x3f800000
++    stamp.update(shadow=dict(generation=1,globals=globals_bits.copy()) if period<2 else None,
++                 mirror=dict(generation=1,globals=reflected),
++                 foliage=dict(center=[0]*4,clear=lib==3,specialized=lib in (2,3),trees=2,
++                              casters=[[0,[4,5,6]]]) if period<2 else None)
++    receipt=dict(schema='GP219-R2',variant=m['variant'],run=run,shot=shot,serial=serial,cold=cold,plane=plane,same_command=True,
++                 seal='f'*16,resources=resources,library_sha256=sha,town_sha256=decode.hash_for(plane,town,variant),
++                 payload_crc32=0,inputs=stamp)
++    lab=dict(actual='GP',requested='GP',partial='',resources=resources,post=decode.POST,
++             libs={name:dict(id=i,origin='GP' if i else 'A',loaded=True,note='',
++                  sha256=decode.hash_for(plane,i,variant) if i else decode.RASTER)
++                   for i,name in enumerate(decode.LIBS)})
++    lab['seal']=receipt['seal']=decode.seal(lab)
++    receipt['lab']=lab
++    app=dict(build='220',gpu='fixture',os='fixture',model='fixture',run=run,mode='nora-photos',quality=quality,
++             period=period,lab=lab)
++    texts={entry.with_suffix('.gp219.json'):receipt,root/'nora219.json':app}
++    return entry,m,line,tables,texts
++
++
++def check_gi():
++    """Byte-for-byte check of pinned GI only. No old-G adapter or output accepted."""
++    src=D/'jobs/02/R2/G3'
++    gi=src/'inplace.py'
++    for name in ('gi.json','gi_deltas.json'):
++        require((HERE/name).read_bytes()==(src/name).read_bytes(),'GI source drift '+name)
++    require(patch.sha256(gi.read_bytes()).hexdigest()==patch.INPLACE,'inplace source drift')
++    tools=runpy.run_path(str(gi))
++    c03=runpy.run_path(str(D/'jobs/01/R2/C03/check.py'))['validate']
++    seen=set()
++    sys.path.insert(0,str(D/'jobs/MSL/R2/M1'))
++    import msl219
++    groups,bases={},{}
++    for plane,i,sha,value in patch.pair_sources('GI'):
++        raw=(D/'baseline/A1'/(patch.LIBS[i-1]+'.metal')).read_text()
++        bases[patch.LIBS[i-1]]=raw
++        groups.setdefault(plane,{})[patch.LIBS[i-1]]=value
++        full=tools['diagnostic'](raw,plane[0],'M5-ID' if plane[-1]=='E' else 'G3-MAT')
++        require(full==value and sha==decode.hash_for(plane,i,'GI'),'wrong GI candidate')
++        require(c03(value.encode(),raw)==(True,''),'C03 rejected GI source')
++        require(sha!=decode.hash_for(plane,i,'G'),'old G contamination')
++        require(value.count('= scene_ray(g3Unused, ')==2 and value.count('= scene_ray(obs, ')==1,
++                'bad water or glass entry')
++        require(re.findall(r'\[\[.*?\]\]',value)==re.findall(r'\[\[.*?\]\]',raw),'GI ABI change')
++        seen.add(sha)
++    require(len(seen)==20,'incomplete GI matrix')
++    for key,group in groups.items():
++        notes=msl219.check_texts(bases,group)
++        fails=[item for item in notes if item['level']=='FAIL']
++        require(not fails,repr(fails[:4]))
++        print('M1 GI',key,'FAIL=0 WARN',dict(Counter(item['cat'] for item in notes if item['level']=='WARN')))
++    for arm,mode in (('G','on'),('GS','split')):
++        for i,lib in enumerate(patch.LIBS):
++            raw=(D/'baseline/A1'/(lib+'.metal')).read_text()
++            expected=tools['transform'](raw,mode)
++            require(patch.sha256(expected.encode()).hexdigest()==patch.GI_FORMAL[arm][i],'GI formal identity')
++    # Prove assembly would refuse an installed prior-generation G slot.
++    with mock.object(Path,'is_symlink',lambda _:False), mock.object(Path,'exists',lambda p:p.parent.name=='G'), \
++            mock.object(Path,'read_bytes',lambda _:b'older candidate'):
++        rejects(patch.reject_foreign_arms,HERE/'tmp')
++    print('GI creator',patch.INPLACE)
++    print('GI only: 20/20 rehydrated byte-identical to R2/G3/inplace.py, C03 20/20, no old G overlap, 10 formal hashes guarded')
++
++
++def check_forwarding():
++    import argparse
++    # Exercise only argument declarations. No code paths that contact an app.
++    for old in ("", "ap.add_argument('--experiment219',dest='arm',choices=('A','G','GS'))",
++                "ap.add_argument('--experiment219', choices=ARMS)"):
++        src,insert,alias=host_hooks.arm_option(old)
++        parser=argparse.ArgumentParser()
++        env={'ap':parser,'argparse':argparse,'ARMS':('A','G','GS')}
++        exec((src+'\n'+insert.strip()).strip(),env)
++        for value in ('A','G','GS','GP'):
++            args=parser.parse_args(['--experiment219',value])
++            if alias:
++                exec('if True:\n'+alias,dict(opts=args))
++            require(args.arm==value,'lost arm choice '+value)
++        require(sum('--experiment219' in item.option_strings for item in parser._actions)==1,'duplicate GP flag')
++    rejects(host_hooks.arm_option,old+'\n'+old)
++    print('existing named/literal and absent arm parser: exactly one registration, A G GS GP preserved')
++
++
++def check_metadata(variant="GI"):
++    from contextlib import ExitStack
++    import pair
++    def fake(tables,texts,raw):
++        stack=ExitStack()
++        stack.enter_context(mock.object(decode,'read_csv',lambda p:tables[p]))
++        stack.enter_context(mock.object(Path,'read_text',lambda p,*a,**k: json.dumps(texts[p]) if p in texts else original(p,*a,**k)))
++        stack.enter_context(mock.object(Path,'open',lambda p,*a,**k: io.BytesIO(raw[p]) if p in raw else op(p,*a,**k)))
++        return stack
++    original,op=Path.read_text,Path.open
++    def prefix():
++        return b'\x89PNG\r\n\x1a\n'+bytes(8)+struct.pack('>II',*decode.SIZES[2])
++    # No picture is written. Only a 24-byte dimension header feeds the parser.
++    for period,quality,lib,mixed in ((0,1,2,False),(1,1,3,False),(2,1,1,False),
++              (3,1,4,False),(3,1,1,True),(3,2,1,False),(0,2,1,False),(1,2,3,False)):
++        p,m,line,tables,texts=sample_meta(period=period,quality=quality,lib=lib,cold=True,mixed=mixed)
++        with fake(tables,texts,{p.with_suffix('.png'):prefix()}):
++            result=decode.validate(p,m)
++            require(result['town']==(5 if mixed else lib),'wrong night PSO')
++            receipt=texts[p.with_suffix('.gp219.json')]
++            receipt['town_sha256']='c'*64
++            rejects(decode.validate,p,m)
++            receipt['town_sha256']=decode.hash_for('D',result['town'])
++            receipt['inputs']['selection']=[True,False,False,False] if period!=0 else [False,False,True,False]
++            rejects(decode.validate,p,m)
++    p,m,line,tables,texts=sample_meta()
++    receipt=texts[p.with_suffix('.gp219.json')]
++    pixels=word(32,9,10,11,12,13,15,16,win=2,n=1,weight=.5)+word(0)*(1536*1081-1)
++    receipt['payload_crc32']=zlib.crc32(pixels)
++    with fake(tables,texts,{p:line+payload(pixels)}):
++        meta,totals=decode.decode(p)
++        require(totals[32]['winner_city']==1 and totals[32]['weight_sum']==.5
++                and totals[0]['visible']==1536*1081-1,'full-resolution decode')
+         for k,v in (('run','wrong'),('resources','a'*16),('serial',551),('period',0),('t','16.30001'),('library','1')):
+-            rejects(decode.validate,entry,{**m,k:v})
+-        pixels = word(32,9,10,11,12,13,15,16,win=2,n=1,weight=.5) + word(0)*(1536*1081-1)
+-        entry.write_bytes(header.encode() + payload(pixels))
+-        meta,totals=decode.decode(entry)
+-        require(totals[32]['winner_city']==1 and totals[32]['weight_sum']==.5 and
+-                totals[0]['visible']==1536*1081-1,'full-size payload')
+-        corrupt=payload(word(0))
+-        rejects(decode.summarize,io.BytesIO(corrupt[:-1]+bytes([corrupt[-1]^1])),1,1)
+-        # In-memory A comparison. Only camera metadata, no synthetic visual.
++            rejects(decode.validate,p,{**m,k:v})
++        for obj,k,v in ((receipt['lab']['libs']['night'],'sha256','a'*64),
++                         (receipt['inputs']['mirror'],'generation',2),
++                         (receipt['inputs']['shadow']['globals'],32,4),
++                         (receipt['inputs']['foliage'],'casters',[[0,[1,1,1]]]),
++                         (receipt,'same_command',False),(receipt['inputs']['trace'],'generation',0),
++                         (receipt['inputs'],'active',[[1,[1,1,1]]]*2),
++                         (tables[p.parent.parent/'nora.csv'][549],'cy','1'),
++                         (receipt['inputs']['globals'],84,0x3f800000)):
++            old=obj[k]; obj[k]=v
++            rejects(decode.validate,p,m)
++            obj[k]=old
++        root=p.parent.parent
+         ref=root/'paired'
+-        ref.mkdir()
+-        af,gt=decode.read_csv(root/'flight.csv'),decode.read_csv(root/'nora.csv')
+-        for field in ('scene','x','y','z','speed','mach','bank','yaw','pitch'):
+-            af[549][field]='0'
+-        for field in ('cx','cy','cz','gear','throttle','planar'):
+-            gt[549][field]='0'
+-        ar=decode.read_csv(root/'route218.csv')
+-        aa=[{**item,'arm':'A','actual':'A','requested':'A','library_origin':'A',
+-             'library_sha256':patch.DIGESTS[2]} for item in ar]
+-        tables={'flight.csv':af,'nora.csv':gt,'route218.csv':aa}
+-        orig=decode.read_csv
+-        def table(path):
+-            return tables[path.name] if path.parent==ref else orig(path)
+-        app_info=dict(build='219',gpu='fixture',os='fixture',model='fixture',mode='nora-photos',quality=1,period=1)
+-        for folder in (root,ref):
+-            (folder/'nora219.json').write_text(json.dumps(app_info))
+-        with mock.object(decode,'read_csv',table):
+-            require(decode.compare(entry,meta,ref)=='pose_only','pose check')
+-            aa[549]['resources']='stale'
+-            rejects(decode.compare,entry,meta,ref)
++        for k in ('flight.csv','nora.csv'):
++            tables[ref/k]=tables[root/k]
++        tables[ref/'route218.csv']=[dict(x,arm='A',actual='A',requested='A',library_origin='A',
++                                            library_sha256=patch.DIGESTS[2]) for x in tables[root/'route218.csv']]
++        texts[ref/'nora219.json']=texts[root/'nora219.json']
++        require(decode.compare(p,meta,ref)=='pose_only','A pose check')
++        tables[ref/'route218.csv'][549]['resources']='stale'
++        rejects(decode.compare,p,meta,ref)
+         files=decode.select(root,True)
+         require(len(files)==30 and files[15].name=='Nora-04.gp219','east numbering')
+-    print('q1 synthetic 1536x1081 payload + CRC verified; corrupted CRC rejected')
+-    print('metadata: wrong hash, size, warmup, stale resource, frame, period, arm/library, route and mismatched A rejection OK')
++    print('cold-only row, differing steady route, 4 periods, mixed night PSO, generic and gate-selected q2, 30 east poses OK')
++    print('q1 1536x1081 synthetic payload+CRC, stale resource/command, shadow, foliage, mirror, camera, page and generation negative fixtures OK')
++    files,raw,tables,texts=[],{},{},{}
++    for plane in pair.PLANES:
++        p,m,line,table,text=sample_meta(plane,variant=variant)
++        files.append(p)
++        tables.update(table); texts.update(text)
++        code=0xe0000000 if plane[-1]=='E' else 0xc0000000
++        row=struct.pack('<If',code|0x05000003,8.25 if plane[-1]=='E' else 131117.)+struct.pack('<II',code,0)*(1536*1081-1)
++        raw[p]=line+payload(row)
++        texts[p.with_suffix('.gp219.json')]['payload_crc32']=zlib.crc32(row)
++        rejects(decode.parse_header,line)
++    with fake(tables,texts,raw):
++        report=pair.compare(files,variant)
++        require(report['pixels']['city']==1 and report['status']=='DIAGNOSTIC_ONLY','paired G3')
++        state=texts[files[1].with_suffix('.gp219.json')]['inputs']
++        for target,k in ((state['globals'],0),(state['trace'],'generation'),(state['world'],3)):
++            target[k]+=1
++            rejects(pair.compare,files,variant)
++            target[k]-=1
++        rejects(pair.compare,files[::-1],variant)
++        rejects(pair.compare,files,'G' if variant=='GI' else 'GI')
++    good=[(0xe5000003,0x40c00000)]*2+[(0xc5000003,0x48000000)]*2
++    def record(kind,idx,d,tag):
++        def bits(x):
++            return struct.unpack('<I',struct.pack('<f',x))[0]
++        a=(kind<<24)|idx
++        return [(0xe0000000|a,bits(d))]*2+[(0xc0000000|a,bits(tag))]*2
++    for kind in range(7):
++        words=record(kind,0,0 if kind<2 else 6.,0 if kind<2 else 1 if kind==6 else 131072.)
++        require(pair.inspect(words,(10,6))==kind,'bad glass winner')
++    for case in ((5,10,6,131072),(6,6,6,1),(5,3,1100,131072),(6,1,5,1),
++                 (2,0,7,65536),(5,1,6,45),(5,1,6,65536.5),(6,1,6,4),(7,0,6,1)):
++        rejects(pair.inspect,record(*case),(10,6))
++    print('G3 wire: all seven valid kinds, nine equal-but-invalid ID, reach or tag examples rejected')
++    for index,delta in ((1,(1,0)),(1,(0,1)),(3,(0,1)),(3,(1,0)),(2,(1<<28,0))):
++        bad=list(good)
++        bad[index]=tuple(a^b for a,b in zip(bad[index],delta))
++        rejects(pair.inspect,bad,(10,6))
++    for value in (0,0x01000000):
++        rejects(pair.inspect,[(0xe0000000|value|1,0)]*2+[(0xc0000000|value|1,0)]*2,(10,6))
++    rejects(decode.summarize,io.BytesIO(payload(word(0))),1,1,3)
++    print(variant, 'four full-size G3 planes and exact words; ID, 1-bit distance/material, dirty miss and stale pose rejected')
+ 
+ 
+ if __name__=='__main__':
++    check_gi()
+     check_metal()
++    check_forwarding()
+     check_hosts()
+     check_decode()
+--- a/fingerprints.json
++++ b/fingerprints.json
+@@ -3,5 +3,5 @@
+     "lib": "hardware",
+     "source": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+-    "on": "72b09da47c0aee55b8e1bb92eea1acabce259c8044a10747817f497753b46ce1",
++    "on": "5db383d8b70301e0686b7e766bd64745e8ba459d5885acd08694b5ae30b9c6ac",
+     "split": "f61b063aee4095bcd84badc7d678e1008c01a1506b00b0310ec7d38968a7b5d6"
+   },
+@@ -9,5 +9,5 @@
+     "lib": "daylight",
+     "source": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+-    "on": "711b9b3e6fccc6e8aaaf6853ffd6af99696a7722f2e9a57a1b817a81916dea51",
++    "on": "3e3b73a6b3c6c679a0c0db90480cbe86726d720df793733c7fc761b5b18f501f",
+     "split": "5c8e0bf241f58be3f571928eea0db092d3f5237d234604cf5e82fba8f13cf0bc"
+   },
+@@ -15,5 +15,5 @@
+     "lib": "clear_dusk",
+     "source": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
+-    "on": "3ef3d5b96ac14effdaa4a4b101041d691dd3d9c1301be59c76bcca3126380ca1",
++    "on": "d39994e0fe600d362c5926efd22b09055b38f6a362da8ef5700a58e272ac3811",
+     "split": "08f45da40506e68792c056dd0d7b270aa67e276f926c4ea9064a06dbde06e773"
+   },
+@@ -21,5 +21,5 @@
+     "lib": "nocturnal",
+     "source": "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+-    "on": "4a4bfc82be1b06084b030366f1aee8e5445fe7d199bc6cf6b6b47c04a6d09789",
++    "on": "2b5666702dbf48711b0abce6c28baccea37a812111d67ef58cb9acde0e8aa757",
+     "split": "03fbac57cc6c25cb4d5b4449c8c9fb09c5db10a23fdd51c41d15948d002f51cf"
+   },
+@@ -27,5 +27,5 @@
+     "lib": "night",
+     "source": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+-    "on": "f89350656662fa51837b308cdb37fc47abcd9e1dfbdbc5ae39c4079186461e71",
++    "on": "788c3ee23b1159f54f4bc48a29c2aa582c412e0905a02289a0abbcb1f7604ceb",
+     "split": "699bca578c74c23c96d77d626d4f71d468e036b7e68e8c00e58cd9c145dcdbbf"
+   }
+--- /dev/null
++++ b/pair.py
+@@ -0,0 +1,136 @@
++"""Cross-check A-E, G-E, A-C and G-C at identical GP219 receiver coordinates.
++Diagnostic input agreement is not a substitute for independent publish records.
++"""
++import argparse
++from collections import Counter
++from contextlib import ExitStack
++import json
++from pathlib import Path
++import struct
++import sys
++import zlib
++
++import decode
++from decode import check
++
++PLANES=('A-E','G-E','A-C','G-C')
++KINDS=('no_ray','miss','air_0','air_1','air_2','city','terrain')
++
++
++def value(bits):
++    return struct.unpack('<f',struct.pack('<I',bits))[0]
++
++
++def inspect(words,limits):
++    """Use raw words, preserving every integer bit and both FP32 encodings."""
++    (ae,d),(ge,gd),(ac,m),(gc,gm)=words
++    if ae>>28!=14 or ge>>28!=14 or ac>>28!=12 or gc>>28!=12:
++        raise ValueError('wrong payload cookie')
++    if ae!=ge or ac!=gc or ae^ac!=0x20000000:
++        raise ValueError('receiver, winner or primitive mismatch')
++    if gd!=d or gm!=m:
++        raise ValueError('distance or material bits differ')
++    kind=(ae>>24)&15
++    if kind>=7:
++        raise ValueError('overflow, non-glass or invalid winner')
++    if kind<=1:
++        if ae&0xffffff or d or m:
++            raise ValueError('dirty no-ray/miss')
++    else:
++        v,tag=value(d),value(m)
++        primitive=ae&0xffffff
++        if not 0<v<=12600:
++            raise ValueError('invalid winner distance')
++        if kind==6:
++            if primitive>=limits[1] or v<6 or tag not in (1.,2.,3.):
++                raise ValueError('terrain ID, distance or branch out of range')
++        else:
++            if not (65536<=tag<2**24 and tag.is_integer()):
++                raise ValueError('invalid packed surface')
++            if kind==5 and (primitive>=limits[0] or v>=1100):
++                raise ValueError('city ID or reach out of range')
++            if kind<5 and int(tag)>>16!=2:
++                raise ValueError('invalid aircraft finish')
++    return kind
++
++
++def compare_rows(files,w,h,checksums,limits):
++    crc=[0]*4
++    cases=Counter()
++    for y in range(h):
++        rows=[f.read(w*8) for f in files]
++        check(all(len(row)==w*8 for row in rows),f'truncated row {y}')
++        crc=[zlib.crc32(row,c) for row,c in zip(rows,crc)]
++        for x, words in enumerate(zip(*(struct.iter_unpack('<II',r) for r in rows))):
++            try:
++                cases[inspect(words,limits)] += 1
++            except ValueError as exc:
++                raise ValueError(f'x={x}, y={y}: {exc}, {words}') from exc
++    check(crc==checksums and all(f.read(5)==struct.pack('<I',c) for f,c in zip(files,crc)),
++          'truncated footer, trailing bytes or mixed receipt CRC')
++    return {name:cases[i] for i,name in enumerate(KINDS)}
++
++
++def identity(path,meta):
++    base=path.parent.parent if path.parent.name in ('warmup','GP-East') else path.parent
++    folder=path.parent if meta['cold'] else base
++    f=decode.read_csv(folder/'flight.csv')[meta['serial']-1]
++    camera=[f[k] for k in 'id period t x y z speed mach bank yaw pitch quality rt fx w h out_w out_h weather'.split()]
++    if meta['nora']:
++        n=decode.read_csv(base/'nora.csv')[meta['serial']-1]
++        camera += [n[k] for k in 'cx cy cz gear shot aircraft throttle planar'.split()]
++        launch=json.loads((base/'nora219.json').read_text())
++        deployment=[launch[k] for k in 'build gpu model os'.split()]
++    else:
++        launch=json.loads((base.parent/'run.json').read_text())
++        check(launch['mode']=='photos' and launch['run']==meta['run'],'wrong survey build record')
++        deployment=[launch['build']]
++    if meta['variant']=='GI':
++        check(str(deployment[0])=='220','GI requires Build 220')
++    return (deployment,camera,[meta[k] for k in (
++        'serial','shot','period','t','w','h','quality','cold','nora','resources',
++        'library','town','streaming','planar','inputs_sha256')])
++
++
++def compare(paths,variant):
++    check(len(paths)==4 and len({p.stem for p in paths})==1,'frame set mismatch')
++    with ExitStack() as stack:
++        files=[stack.enter_context(p.open('rb')) for p in paths]
++        meta=[decode.validate(p,decode.parse_header(f.readline(512),plane,variant))
++              for p,f,plane in zip(paths,files,PLANES)]
++        first=identity(paths[0],meta[0])
++        check(all(first==identity(p,m) for p,m in zip(paths,meta)), 'build, camera or input generation mismatch')
++        for key in ('run','library_sha256','town_sha256'):
++            check(len({m[key] for m in meta})==4,'same run or diagnostic library reused')
++        limits=meta[0]['city_triangles'],meta[0]['terrain_triangles']
++        check(all(0<n<=1<<24 for n in limits),'AS outside 24-bit ID range')
++        hits=compare_rows(files,meta[0]['w'],meta[0]['h'],[m['payload_crc32'] for m in meta],limits)
++        report={'variant':variant,'shot':paths[0].stem,'serial':meta[0]['serial'],'inputs_sha256':meta[0]['inputs_sha256'],
++                'status':'DIAGNOSTIC_ONLY','pixels':hits,'runs':[m['run'] for m in meta]}
++        if not meta[0]['nora']:
++            report['missing']='device identity and external publication records'
++        else:
++            report['missing']='external publication records'
++        return report
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('runs',nargs=4,type=Path,help='A-E G-E A-C G-C, in that order')
++    parser.add_argument('--east',action='store_true')
++    parser.add_argument('--variant',choices=('G','GI'),required=True)
++    args=parser.parse_args()
++    sets=[decode.select(p,args.east) for p in args.runs]
++    check(len({len(s) for s in sets})==1,'unequal frame counts')
++    reports=[compare(paths,args.variant) for paths in zip(*sets)]
++    check(all(r['runs']==reports[0]['runs'] for r in reports),'mixed runs')
++    check(any(sum(r['pixels'][key] for key in KINDS[2:]) for r in reports),
++          'no winning glass hit observed; cannot validate an empty comparison')
++    print(json.dumps(reports,indent=2))
++
++
++if __name__=='__main__':
++    try:
++        main()
++    except (ValueError,TypeError,KeyError,IndexError,OSError,struct.error) as exc:
++        sys.exit('GP219 pair rejected: '+str(exc))
+--- /dev/null
++++ b/check.sh
+@@ -0,0 +1,17 @@
++#!/bin/zsh
++set -euo pipefail
++cd -- "${0:A:h}"
++export PYTHONDONTWRITEBYTECODE=1
++export TMPDIR=$PWD/tmp
++mkdir -p "$TMPDIR"
++export FMT="${FMT:-$(cat /Volumes/SkyArcStorage/Workspace/SkyArcEngine/.local/rust-home)/rustup/toolchains/stable-aarch64-apple-darwin/bin/rustfmt}"
++D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
++shasum -a 256 "$D"/baseline/{218,A1}.sha256 \
++  /Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md \
++  "$D"/jobs/02/R1/{N02,J02}/report.md "$D"/jobs/MSL/R1/{M4,JM}/report.md \
++  "$D"/reviews/R1/{02,MSL}/decision.md \
++  "$D"/jobs/01/R2/{I2,I1,C03}/patch.py "$D"/jobs/05/R2/{V1,V3}/patch.py \
++  "$D"/jobs/MSL/R2/M1/{msl219,apply219}.py "$D"/jobs/02/R2/G3/{inplace.py,gi.json,gi_deltas.json}
++python3 -B -u verify.py
++shasum -a 256 "$D"/jobs/MSL/R2/M5/gi_protocol.py "$D"/jobs/02/R2/G3/wire.py
++python3 -B -u interop.py
+--- /dev/null
++++ b/interop.py
+@@ -0,0 +1,28 @@
++"""Optional isolated CPU probe of the M5 GI protocol with a synthetic receipt."""
++import sys
++from unittest.mock import patch as mock
++import verify as g1
++
++
++def main():
++    # M5 imports its own verify and patch by their unqualified names.
++    for name in ('verify','patch'):
++        sys.modules.pop(name,None)
++    sys.path.insert(0,str(g1.D/'jobs/MSL/R2/M5'))
++    import gi_protocol as wire
++    family=wire.family(g3=g1.D/'jobs/02/R2/G3')
++    hashes=wire.prove(g1.D/'baseline/A1',family)
++    inputs=set()
++    for plane in wire.PLANES:
++        p,m,line,tables,texts=g1.sample_meta(plane,variant='GI')
++        b=p.parent.parent
++        with mock.object(wire,'read_json',side_effect=texts.__getitem__):
++            x=wire.validate(p,m,hashes,[tables[b/name] for name in ('flight.csv','route218.csv','nora.csv')],texts[b/'nora219.json'])
++        inputs.add(x['inputs_sha256'])
++        print('M5 synthetic receipt',plane,x['status'],x['inputs_sha256'])
++    if len(inputs)!=1:
++        raise ValueError('cross-plane input mismatch')
++
++
++if __name__=='__main__':
++    main()
+--- /dev/null
++++ b/assembled.py
+@@ -0,0 +1,31 @@
++"""Read-only optional check of the integrator's current diagnostic clone."""
++from hashlib import sha256
++from pathlib import Path
++import patch
++
++
++def main():
++    root=patch.D/'work/app/graphics/src/apple'
++    patch.reject_foreign_arms(root/'bench219')
++    gp=Path(__file__).with_name('gp219.rs').read_text()
++    gp=patch.one(gp,'const EXTRA: &[Plane] = &[];',patch.extra_planes('GI'))
++    gp=patch.one(gp,'const VARIANT: &str = "D";','const VARIANT: &str = "GI";')
++    if gp.encode()!=(root/'gp219.rs').read_bytes():
++        raise ValueError('GI host and 20 SHA-pinned sources do not match this diagnostic clone')
++    print('read-only D/work/app: gp219.rs matches GI exactly',sha256(gp.encode()).hexdigest())
++    for name in patch.LIBS:
++        a=(patch.D/'baseline/A1'/(name+'.metal')).read_text()
++        if patch.transform(a).encode()!=(root/'bench219/GP'/(name+'.metal')).read_bytes():
++            raise ValueError('classification source mismatch: '+name)
++    print('read-only D/work/app: D five sources exact, no earlier G/GS shaders in their slots')
++    marks={'mod.rs':'mod gp219;','trial.rs':'warmup/route218.csv','trace.rs':'gp219_stamp',
++           'geometry.rs':'super::gp219::mesh(&m)','pipeline.rs':'super::gp219::pick(lib, lab::pick(lib, a))',
++           'render.rs':'gp.request(cmd,','scene.rs':'gp.confirm(cmd, self.gp219_snapshot('}
++    for name,mark in marks.items():
++        if mark not in (root/name).read_text():
++            raise ValueError('host anchor missing: '+name)
++    print('read-only D/work/app: seven GP wiring anchors present (not a build check)')
++
++
++if __name__=='__main__':
++    main()
+--- a/api.md
++++ b/api.md
+@@ -1,7 +1,15 @@
+-# 02 / G1 R1 · GP 可见像素探针 v2（02:18，取代 v1，绑定全冻结）
+-- M1 视新增颜色附件为绑定变化。最终版只复用原 color(0)，MSL 所有 [[...]] 属性、入口和资源布局保持原样，无 MRT。原图正常输出。仅 GP 抓图帧同 command，原不透明绘制序列用相同 GP 库、同快照、独立 RG32Float color(0) 和重新 Clear 的反 Z 深度再走一次，镜像不汇入。GP 仅用于可见像素普查，不可计时。
+-- patch.py transform(src, mode='on')，仅五份 RT 库。off 原文，split 接口，on 全探针。M1 需要 --allow-ray-kernel reflectedHit（原核中追加首中、复查和 ID 计数，不改求交规则）。先生成 graphics/src/apple/bench219/GP/ 五库，再在 I2 → I1 → V1 → C03 后调用 G1 patch.py apply(root) 一次，只装 GP 的 Rust hooks，必须在 D/work/ 下的克隆中。C03 请不要重复接线。关 GP 时不装 hooks 且不要打入 GP 库。
+-- 仅 --duo photos / nora-photos --experiment219 GP，其他模式拒绝 GP。原照片照常导出，附同编号 .gp219 原始附件到同一目录，预热另存。I2 请保留这些文件。可选 App 参数 --gp219-east-window 为 Nora 抓图另加东岸 29 帧（复用 Nora-04 的 16.8s 共 30 帧）。解码 python3 -B decode.py <文件或目录> [--east]。未经验证的库、错尺寸、错路由、无 RT、未完成或读回异常均拒收。
+-- 只观察同一帧，保留画外楼、机体、地形、全光源、软天空与湖面。母本不写，禁止 GPU/计时/设备。编译、同图和同代实测由主线程接手。全程不另派。
++# 02/G1 R2　02:55 PST　GI 双开关定稿
+ 
+-交付版本 02:26。原 I2 的 Nora-04 可直接采集。固定机位及可选东岸 30 姿态可由 I2 用 host_hooks.py 的 forward(nora_source, flight_source) 透传。decode.py 可传 --reference 同包 A 路径，格式含 CRC32。详细步骤见 report.md，静态及合成证据见 evidence.log，五库源文指纹见 fingerprints.json。
++**220 诊断包只用 apply(root, g3=True, gi=True)**。两个参数默认为 False。gi=True 但未给 g3=True 直接拒绝。G、GS 旧版不准进 220。g3=True 单独使用只为旧 G 研究资料复现，不能用于 220。GI 只从同轮 G3 的 gi.json、gi_deltas.json 和 inplace.py 产物取值，装配只读本目录冻结副本，逐库重建复核，缺项不回落到 G。GI 包内不包含旧 G 四平面。普通 apply(root) 仍只有 D 分类，完全不装 G1 和 GP 库即正式路径。
++
++1. 在 D/work/app 的干净 218 克隆上先装 I2 → I1 → V1 → C03。主线程按常规先把五份 A1 经 G1.transform(src,'on') 输出到 bench219/GP，M1 只许可 --allow-ray-kernel reflectedHit。随后 G1.apply(root,g3=True,gi=True) → V3.apply(root)。已有 R1 或旧 G/GS 不叠写。该调用不写正式候选源码。A 和 GI 两路各只保留一份 scene_ray，水面两个 true 入口不编码到玻璃平面。
++2. 启动仅 --duo photos 或 nora-photos --experiment219 GP，默认不加参数为 D。独立四趟分别 --gp219-plane A-E、G-E、A-C、G-C。GI 包内 G 键只表示 GI，实选 SHA 必须来自 gi.json。各趟不同 --run，同包同机同档同相机同版本。可加 --gp219-east-window，固定 Nora-04 复用序号 565，GP-East 另存剩余 29 帧。host_hooks.forward(nora_source,flight_source) 只供主线程/I2 选装。正式计时、标尺、非照片模式不采集。
++3. E 记录实际命中类别、图元和 FP32 距离，C 记录同一图元的材质键或地形分支。GP219v1 的 RG32Float、CRC32、g.direction.w=219、11 个不透明入口均保留。每个原件附同名 .gp219.json，GI 四趟 variant=GI，plane 分别为四键。D 为 variant=D、plane=D。每帧实选库 1..4，5 只作混合夜间城镇管线。冷帧按 warmup/route218.csv 独立核对。
++4. python3 -B pair.py --variant GI [--east] A-E目录 G-E目录 A-C目录 G-C目录。逐像素精确比对，错位、跨包、同库自比、ID 或任一 FP32 位不同均拒收。同 RGB 不能作替代。python3 -B decode.py 普通D目录 [--east] 只读分类。全场 M5-ID 另包。发布版本证据仍由 M5/主线程提供，工具只输出 DIAGNOSTIC_ONLY。
++5. 只观察单帧、同一命令的活动几何、画外 AS、材质、镜像、阴影及光照输入。无跨帧复用或发布写回。I2 采样和 V3 的入口保留。禁用设备、GPU、计时、cargo、git 和外传。原始主图同画质与动态回归交主线程。
++
++## R2 收件补充
++
++- pair.py 必填 --variant GI。220 四趟均须保留同名原始 .gp219、.gp219.json、遥测与启动记录。E/C 覆盖整张内部缓冲，要求至少一个真实胜者。另核城市和地形图元范围、飞机 finish、材质整数域及距离范围。机体 AS 只记输入校验值，无法独立恢复三角形总数。
++- 先无 --east 核全五张，再加 --east 核东岸 30 姿态。M5 同轮 gi220.py --variant GI --east --out 输出位置 A-E目录 G-E目录 A-C目录 G-C目录 可合核五张及 29 份补充原件，正式判定另需 --published 等证据。常规 D 分类使用本目录 decode.py，121 和 122 仅计可见覆盖。勿用旧 GP 分类词典读取四平面。
++- check.sh 只做静态和 CPU 合成检查。assembled.py 为可选只读比对，仅当主线程已组装 GI 时可运行。GP 包不得用来报正式性能。
+--- a/impact.csv
++++ b/impact.csv
+@@ -21,2 +21,10 @@
+ GP219-20,移动删除撤销和跨区,旧址新址扫掠区后楼及旧新长影倒影,上游同步发布主影镜像与 AS 否则整组留旧且不复用 GP,DynamicWorldCache.md,未实测,主线程
+ GP219-21,诊断附件及在途命令,每次提交且主图内部尺寸,请求重置仅完成命令可读回唯一文件名及 CRC,verify.py check_metadata,合成通过设备取消和失败待验,G1/主线程
++GP219-22,121/122,deck 与 air/skin 可见遮挡,保留深度且只报 visible 不将旁路算作射线,decode.py rows,实际遮挡待验,G1/主线程
++GP219-23,夜间主库与城镇,无 nocturnal 时城镇另取 night 的同库 PSO,分记主库和城镇哈希且不可混入加载失败的库,patch.py night_pair219,真实混合管线待验,G1/C03
++GP219-24,冷帧与同姿态对照,同编号 warmup 与稳态,独立飞行表和路由表且不并入稳态,decode.py validate/compare,合成异路由通过,G1/I2
++GP219-25,画外 AS 和材质表,五类城市与地形及 Arc07,建表时记录输入数量和校验值且按绑定 Trace 核代,patch.py snapshot_edits,动态编辑与发布待验,G1/主线程
++GP219-26,阴影与镜像,每条命令及叶影投射页,核实际 Globals 和代号并比对叶影输入和当前活动页,gp219.rs confirm,合成错代拒收仍待实图,G1/主线程
++GP219-27,GI 四平面,全部内部像素的玻璃查询含画外命中,每趟同包同机位重新求值逐位比 ID 距离和材质键,pair.py inspect,合成通过真实图元与着色待验,G1/G3/M5
++GP219-28,东岸窗口,550..579 逐帧含 565 原图,按帧核实库相机全量 Globals 和同帧回执,decode.py select/validate,编号及回执合成通过设备待验,G1/I2/M5
++GP219-29,运行时诊断隔离,仅 GP 照片且四平面默认关闭,正式包不装 G1 和 GP 不复用计时数据,patch.py host_sources,仅静态核对主线程负责裁剪,G1/主线程

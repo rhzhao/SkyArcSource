@@ -1,0 +1,710 @@
+--- R8/C01/budget219.rs
++++ R9/C01/budget219.rs
+@@ -191,7 +191,7 @@
+     /// A build or meter job failed on the GPU. Do not deliver its output.
+     JobFailed,
+     /// A completed frame of a commit nothing has proven yet did not itself
+-    /// bind every part of its snapshot (`require_coverage`). Settled; it
++    /// bind every lease of every part of its snapshot. Settled; it
+     /// confirms nothing and the kept snapshot stays.
+     Unproven,
+     /// A build or meter job was refused by the system (background): its
+@@ -649,7 +649,7 @@
+             must_rebuild: None,
+             probation_mismatch: 0,
+             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
+-            coverage: false,
++            coverage: true,
+             uncovered: 0,
+             slots: Vec::new(),
+             next_id: 1,
+@@ -683,22 +683,10 @@
+     /// After a forfeit the kept snapshot is merely the one in use.
+     /// False between a `Rollback` verdict and the `How::Rollback` advance
+     /// that carries it out. Ask before `Publisher::pressure`.
+-    pub fn can_forfeit(&self) -> bool {
++    fn can_forfeit(&self) -> bool {
+         self.rollback_pending.is_none()
+     }
+ 
+-    /// `forfeit_rollback` that says no. While a rollback is owed the kept
+-    /// snapshot is its target: nothing is given up and the caller is told,
+-    /// so that an empty answer is never mistaken for "nothing to retire".
+-    /// Order under pressure: `can_forfeit()` -> `publisher.pressure(level,
+-    /// !can_forfeit)` -> `take_retired()` -> `try_forfeit(items)`.
+-    pub fn try_forfeit(&mut self, retired: &[(u8, u64)]) -> Result<Retire, Fault> {
+-        match self.rollback_pending {
+-            Some(gen) => Err(Fault::RollbackPending { gen }),
+-            None => Ok(self.forfeit_rollback(retired)),
+-        }
+-    }
+-
+     /// The commit in use has failed in a way that cannot be pinned on a
+     /// candidate (a `Sticky` frame of a proven commit). It is sealed like a
+     /// commit that asked for a rebuild: its frames in flight settle `Late`,
+@@ -744,7 +732,7 @@
+     /// The snapshot in use is now the one to keep. If no frame has proven it
+     /// yet, the first completed frame still reports `Confirmed`. A GPU error
+     /// on it is `Sticky`: there is nothing to roll back to.
+-    pub fn forfeit_rollback(&mut self, retired: &[(u8, u64)]) -> Retire {
++    fn forfeit_rollback(&mut self, retired: &[(u8, u64)]) -> Retire {
+         // A rollback has been asked for and not carried out yet: the kept
+         // snapshot is exactly what it needs. Nothing is given up.
+         if !self.can_forfeit() {
+@@ -1318,19 +1306,29 @@
+         self.live(t.ledger, t.slot, t.serial)?;
+         let version = *t.snap.parts.get(part as usize).ok_or(Fault::Unbound)?;
+         let want = (Key::part(part), version);
+-        let id = self
++        // A part can be several allocations (JC-R8-01): all of them, not the first.
++        let ids: Vec<u32> = self
+             .slots
+             .iter()
+-            .find(|s| version != 0 && s.bind.items.iter().flatten().any(|item| *item == want))
++            .filter(|s| version != 0 && s.bind.items.iter().flatten().any(|item| *item == want))
+             .map(|s| s.id)
+-            .ok_or(Fault::Unbound)?;
+-        self.touch(t, LeaseId(id))
++            .collect();
++        if ids.is_empty() {
++            return Err(Fault::Unbound);
++        }
++        for id in ids {
++            self.touch(t, LeaseId(id))?;
++        }
++        Ok(())
+     }
+ 
+-    /// With this on, a completed frame proves its commit only if the ticket
+-    /// itself touched every part of the snapshot at the snapshot's version.
+-    pub fn require_coverage(&mut self, on: bool) {
+-        self.coverage = on;
++    /// A completed frame proves its commit only if the ticket itself
++    /// touched every lease of every part of the snapshot at the snapshot's
++    /// version. Always on outside tests; unit tests of other rules that draw
++    /// frames without resources switch it off here, and nothing else can.
++    #[cfg(test)]
++    pub(crate) fn without_coverage(&mut self) {
++        self.coverage = false;
+     }
+ 
+     /// Completed frames that settled as `Unproven`.
+@@ -1344,15 +1342,16 @@
+         };
+         (0..8).all(|part| {
+             let version = live.parts[part];
++            let mut leases = self.slots.iter().filter(|s| {
++                s.bind
++                    .items
++                    .iter()
++                    .flatten()
++                    .any(|item| *item == (Key::part(part as u8), version))
++            });
++            // At least one allocation, and every one of them bound by this ticket.
+             version == 0
+-                || self.slots.iter().any(|s| {
+-                    s.touched >> i & 1 == 1
+-                        && s.bind
+-                            .items
+-                            .iter()
+-                            .flatten()
+-                            .any(|item| *item == (Key::part(part as u8), version))
+-                })
++                || (leases.clone().next().is_some() && leases.all(|s| s.touched >> i & 1 == 1))
+         })
+     }
+ 
+@@ -1908,12 +1907,19 @@
+             parts: [geom, geom, geom, light, light, geom, geom, 0],
+         }
+     }
+-    fn flying(arm: &'static str) -> Ledger {
++    /// The shipped configuration: a frame proves a commit only by binding it.
++    fn strict(arm: &'static str) -> Ledger {
+         let mut l = Ledger::new(limits(arm));
+         l.advance(&snap(1, 1, 1)).unwrap();
+         l.enter(Phase::Flight).unwrap();
+         l
+     }
++    /// For the tests of other rules, whose frames bind no resources.
++    fn flying(arm: &'static str) -> Ledger {
++        let mut l = strict(arm);
++        l.without_coverage();
++        l
++    }
+     fn sun_table(geom: u64, light: u64) -> Bind {
+         Bind::part(RT, geom).and(Bind::domain(LIGHT, light))
+     }
+@@ -2430,6 +2436,7 @@
+             ..limits("G")
+         };
+         let mut l = Ledger::new(limits_low);
++        l.without_coverage();
+         let s1 = snap(1, 1, 1);
+         l.advance(&s1).unwrap();
+         l.enter(Phase::Flight).unwrap();
+@@ -3140,10 +3147,8 @@
+             frame(&mut l, &s2, true, Outcome::GpuError),
+             Verdict::Rollback
+         );
+-        assert_eq!(
+-            l.try_forfeit(&[(SHADOW, 1)]).unwrap_err(),
+-            Fault::RollbackPending { gen: 2 }
+-        );
++        // No permit is issued while the rollback is owed.
++        assert!(l.forfeit_permit().is_none());
+         assert_eq!(l.last_good(), Some(s1));
+         let reissue = Snap {
+             gen: 3,
+@@ -3153,7 +3158,8 @@
+         l.advance_with(&reissue, How::Rollback, Vec::new()).unwrap();
+         // The rollback is done. Its target is the commit in use, so a
+         // forfeit now retires nothing that is still drawn.
+-        let r = l.try_forfeit(&[(SHADOW, 1)]).unwrap();
++        let permit = l.forfeit_permit().unwrap();
++        let r = l.forfeit_with(permit, &[(SHADOW, 1)]).unwrap();
+         assert_eq!((r.retired.len(), r.refused), (0, vec![shadow1.id()]));
+     }
+ 
+@@ -3249,8 +3255,7 @@
+ 
+     #[test]
+     fn c06_r7_03_only_a_frame_that_bound_every_part_proves_its_commit() {
+-        let mut l = flying("VS");
+-        l.require_coverage(true);
++        let mut l = strict("VS");
+         let s1 = snap(1, 1, 1);
+         let ids: Vec<_> = (0..7u8).map(|part| core(&mut l, part, 1, 1).id()).collect();
+         // Nothing bound.
+@@ -3336,4 +3341,94 @@
+         let other = flying("VS").forfeit_permit().unwrap();
+         assert!(flying("VS").forfeit_with(other, &[]).is_err());
+     }
++
++    #[test]
++    fn c06_r8_02_in_the_default_configuration_an_empty_frame_proves_nothing() {
++        // Nothing is switched on or off here: this is `Ledger::new`.
++        let mut l = Ledger::new(limits("VS"));
++        let s1 = snap(1, 1, 1);
++        l.advance(&s1).unwrap();
++        l.enter(Phase::Flight).unwrap();
++        // No resources at all, then resources that the frame does not bind.
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Unproven
++        );
++        for part in 0..7u8 {
++            core(&mut l, part, 1, 1);
++        }
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Unproven
++        );
++        assert!(!l.kept_is_proven() && l.uncovered_frames() == 2);
++        // A second commit: the empty frame leaves the kept one alone.
++        let t = l.begin_frame(&s1, true).unwrap();
++        for part in 0..7u8 {
++            l.touch_part(&t, part).unwrap();
++        }
++        let p = l.submit(t).unwrap();
++        assert_eq!(l.end(p, Outcome::Completed), Ok(Verdict::Confirmed));
++        let s2 = snap(2, 2, 2);
++        l.advance(&s2).unwrap();
++        assert_eq!(
++            frame(&mut l, &s2, true, Outcome::Completed),
++            Verdict::Unproven
++        );
++        assert_eq!(l.last_good(), Some(s1));
++        assert!(l.kept_is_proven());
++    }
++
++    #[test]
++    fn jc_r8_01_every_allocation_of_a_part_must_be_bound_and_an_old_one_does_not_count() {
++        let mut l = strict("VS");
++        // The hit table of the first commit stays allocated after the edit.
++        let old_table = core(&mut l, RT, 1, 1);
++        let s1 = snap(2, 2, 2);
++        l.advance(&s1).unwrap();
++        for part in 0..7u8 {
++            core(&mut l, part, 2, 1);
++        }
++        // Rt is two allocations of the same part and version: BLAS and hit table.
++        let hit_table = core(&mut l, RT, 2, 1);
++        let bind_but = |l: &mut Ledger, t: &Ticket, skip: u8| {
++            for part in (0..7u8).filter(|p| *p != skip) {
++                l.touch_part(t, part).unwrap();
++            }
++        };
++        // The frame binds one of the two.
++        let t = l.begin_frame(&s1, true).unwrap();
++        bind_but(&mut l, &t, RT);
++        let blas = l
++            .slots
++            .iter()
++            .find(|s| s.bind.items[0] == Some((Key::part(RT), 2)) && s.id != hit_table.id().0)
++            .map(|s| LeaseId(s.id))
++            .unwrap();
++        l.touch(&t, blas).unwrap();
++        let p = l.submit(t).unwrap();
++        assert_eq!(l.end(p, Outcome::Completed), Ok(Verdict::Unproven));
++        // An older hit table is bound in place of the current one.
++        let t = l.begin_frame(&s1, true).unwrap();
++        bind_but(&mut l, &t, RT);
++        l.touch(&t, blas).unwrap();
++        // The ledger refuses the bind itself: the table belongs to another version.
++        assert!(matches!(
++            l.touch(&t, old_table.id()),
++            Err(Fault::Stale { .. })
++        ));
++        let p = l.submit(t).unwrap();
++        assert_eq!(l.end(p, Outcome::Completed), Ok(Verdict::Unproven));
++        assert!(!l.kept_is_proven());
++        // Both current allocations bound, by part: proven, and both are held
++        // while the frame is out.
++        let t = l.begin_frame(&s1, true).unwrap();
++        bind_but(&mut l, &t, 99);
++        let p = l.submit(t).unwrap();
++        l.advance(&snap(3, 3, 3)).unwrap();
++        assert_eq!(l.retire_part(RT, 2).retired.len(), 2);
++        assert!(l.collect().is_empty(), "both Rt allocations are in flight");
++        assert_eq!(l.end(p, Outcome::Completed), Ok(Verdict::Done));
++        assert_eq!(l.collect().len(), 2);
++    }
+ }
+--- R8/C01/api.md
++++ R9/C01/api.md
+@@ -154,3 +154,41 @@
+ - `frame222.py`：退出码改为 1 冲突，2 缺帧或缺证，3 六帧都核到、只剩 origin 未绑定。不返回 0。
+ - 多个工具合成时按 1 ≺ 2 ≺ 3 ≺ 0 取最坏，不按数值比大小。
+ - 证据日志首行写全部输入文件的 SHA-256、命令行和工具链版本。
++
++---
++
++## R9 增补（v10，2026-12-20 10:01 PST 定源）· 以 R8 终稿为父，上文未提到的保持不变
++
++### 定源（钉住，之后不再改）
++
++- **C01 R9 `budget219.rs` sha256 = daac1a62f69f49d31bcba74d24930c71a78b874e410b97eb1bbde2aa6d8f64b6**
++- C01 R9 `diagnostic/compare222.py` sha256 = 768f18c0d97afed85e378ae8c887f48f08fa964543f6451bb267ab426d0f1afb
++- C01 R9 `diagnostic/frame222.py` sha256 = bc3d8d142f3c99aa190c56c2d48f21c35697101322b8208b31205c43eab4bd6b（内容与 R8 相同）
++- 联测对象：C05 R9 `static/src/c05_world.rs` sha256 = f033fb9d5905e66b8fb3e9300f2aca96923a70b8caa15ea2b29f9b6ebf376dff（取自 C05 R9 api.md 的定源）。
++- 夹具：用 C05 R9 目录里的 `static/evidence/k06-340.bin`（69428e65…），不再用 R5 的副本。
++
++### A. 静态稿 `budget219.rs` 相对 R8
++
++| 变化 | 说明 |
++|---|---|
++| 覆盖确认默认开（C06-R8-02） | `require_coverage` 删除，产品构建里没有任何开关。完成帧必须自己触及快照里每个非零部件的**每一份租约**、版本相同，才返回 `Confirmed`，否则 `Unproven`。只有 `cfg(test)` 下有 `without_coverage()`，供不绑定资源的旧单测用 |
++| 压力只认许可（C06-R8-03） | `can_forfeit()`、`try_forfeit()`、公开的 `forfeit_rollback()` 都删除。对外只剩 `forfeit_permit() -> Option<ForfeitPermit>` 与 `forfeit_with(ForfeitPermit, &[(u8,u64)])`。没有 bool 可传 |
++| 一个部件多份分配（JC-R8-01） | `touch_part` 触及该部件该版本的全部租约；覆盖判断要求全部被本票触及。绑定别的版本的租约，`touch` 本来就返回 `Fault::Stale` |
++
++压力下的唯一写法（与 C05 R9 的 `pressure<P: ForfeitLeave>(level, Option<&P>)` 对应；胶水为 `ForfeitPermit` 实现 C05 的 `ForfeitLeave`，一行）：
++
++```
++let permit = ledger.forfeit_permit();              // None = 回滚待执行
++publisher.pressure(level, permit.as_ref());
++let items = publisher.take_retired();
++match permit {
++    Some(p) => ledger.forfeit_with(p, &items)?,    // 放弃备用并退役
++    None    => ledger.retire_parts(&items),        // 备用不动；refused 留着重试
++};
++```
++
++### B. 离线工具
++
++- `compare222.py`：退出码只有 1、2、3。没有 VERIFIED、全是独立来源、空清单，都不会是 0。命令行不变。
++- `--self-test` 通过时进程以 0 退出，这是工具自检，**合成时必须排除**。
++- `frame222.py` 不变。
+--- R8/C01/evidence/joint.rs
++++ R9/C01/evidence/joint.rs
+@@ -1,4 +1,4 @@
+-//! C01 R8 evidence · C01 R8 `Ledger` and C05 R8 `Publisher` (digest in the log) compiled together.
++//! C01 R9 evidence · C01 R9 `Ledger` and C05 R9 `Publisher`, both pinned (digests in the log), compiled together.
+ //!
+ //! Both files are referenced where their authors keep them; nothing is
+ //! copied, edited or formatted. Build with `skip_children` if you format
+@@ -7,7 +7,7 @@
+ //! The real K06-340 fixture is C05's; set C05_FIXTURE to use another copy.
+ #[path = "../budget219.rs"]
+ mod c01;
+-#[path = "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R8/C05/static/src/c05_world.rs"]
++#[path = "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R9/C05/static/src/c05_world.rs"]
+ mod c05;
+ 
+ #[cfg(test)]
+@@ -21,7 +21,7 @@
+     const SCENE: Owner = Owner("scene");
+     /// sha256 69428e6594e754e756b781dd8119bb7e9efb892446bdac1be1bee1c5b43bbeef, 360,652 bytes.
+     const FIXTURE: &str =
+-        "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R5/C05/static/evidence/k06-340.bin";
++        "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R9/C05/static/evidence/k06-340.bin";
+ 
+     fn mirror(s: &Snapshot) -> Snap {
+         let (gen, vv, parts) = s.mirror();
+@@ -75,6 +75,30 @@
+         let pending = l.submit(t).unwrap();
+         l.end(pending, o).unwrap()
+     }
++    /// The one line of glue (C03's in the product): the publisher reads the
++    /// commit number off the ledger's permit. Neither file imports the other.
++    impl c05::ForfeitLeave for ForfeitPermit {
++        fn gen(&self) -> u64 {
++            ForfeitPermit::gen(self)
++        }
++    }
++    /// The only way pressure is applied. The ledger's permit, or its absence,
++    /// goes to the publisher; there is no flag to get wrong. With a permit
++    /// the kept snapshot is forfeited and what the publisher handed out is
++    /// retired; without one only that hand-out is retired.
++    fn squeeze(p: &mut Publisher, l: &mut Ledger, level: Pressure) -> Option<Retire> {
++        let permit = l.forfeit_permit();
++        p.pressure(level, permit.as_ref());
++        let handed = items(p);
++        match permit {
++            Some(permit) => Some(l.forfeit_with(permit, &handed).unwrap()),
++            None => {
++                let r = l.retire_parts(&handed);
++                assert!(r.refused.is_empty(), "{handed:?}");
++                None
++            }
++        }
++    }
+     fn items(p: &mut Publisher) -> Vec<(u8, u64)> {
+         p.take_retired()
+             .iter()
+@@ -89,7 +113,6 @@
+     fn started() -> (Publisher, Ledger, Snapshot, Snap) {
+         let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
+         let mut l = ledger();
+-        l.require_coverage(true);
+         let (s1, _) = publish(&mut p, &mut l, Delta::ALL, 1);
+         let m1 = mirror(&s1);
+         l.advance(&m1).unwrap();
+@@ -141,9 +164,7 @@
+         let (s2, _) = publish(&mut p, &mut l, Delta::LIGHT, 2);
+         let m2 = mirror(&s2);
+         l.advance(&m2).unwrap();
+-        // Order: can_forfeit -> publisher.pressure(level, pending) -> take_retired -> try_forfeit.
+-        p.pressure(Pressure::L1, !l.can_forfeit());
+-        let r = l.forfeit_rollback(&items(&mut p));
++        let r = squeeze(&mut p, &mut l, Pressure::L1).unwrap();
+         assert_eq!((r.retired.len(), r.refused.len()), (2, 0));
+         assert_eq!(l.collect().len(), 2);
+         // Kept, in use, not proven: neither side treats it as last good.
+@@ -180,14 +201,8 @@
+                 Verdict::Rollback
+             );
+             // Pressure arrives before the rollback is carried out.
+-            let permit = l.forfeit_permit();
+-            assert!(permit.is_none() && !l.can_forfeit());
+-            p.pressure(level, permit.is_none());
+-            // Whatever the publisher hands out now is not the rollback target.
+-            let handed = items(&mut p);
+-            assert!(l.try_forfeit(&handed).is_err());
+-            let r = l.retire_parts(&handed);
+-            assert!(r.refused.is_empty(), "{handed:?}");
++            assert!(l.forfeit_permit().is_none());
++            assert!(squeeze(&mut p, &mut l, level).is_none());
+             assert!(l.kept_is_proven() && l.last_good() == Some(m1));
+             let back = p.fail(s2.gen, Fail::Revert).unwrap();
+             assert!(!p.needs_rebuild());
+@@ -297,9 +312,7 @@
+         let (s2, _) = publish(&mut p, &mut l, Delta::GEOM, 2);
+         let m2 = mirror(&s2);
+         l.advance(&m2).unwrap();
+-        let permit = l.forfeit_permit().unwrap();
+-        p.pressure(Pressure::L1, false);
+-        let first = l.forfeit_with(permit, &items(&mut p)).unwrap();
++        let first = squeeze(&mut p, &mut l, Pressure::L1).unwrap();
+         assert_eq!((first.retired.len(), first.refused.len()), (7, 0));
+         assert_eq!(
+             frame(&mut l, &m2, true, Outcome::GpuError),
+@@ -365,8 +378,7 @@
+         let (s2, _) = publish(&mut p, &mut l, Delta::GEOM, 2);
+         let m2 = mirror(&s2);
+         l.advance(&m2).unwrap();
+-        p.pressure(Pressure::L1, !l.can_forfeit());
+-        let first = l.try_forfeit(&items(&mut p)).unwrap();
++        let first = squeeze(&mut p, &mut l, Pressure::L1).unwrap();
+         assert_eq!((first.retired.len(), first.refused.len()), (7, 0));
+         // Two frames of the forfeited commit: one fails, one is still out.
+         let a = l.begin_frame(&m2, true).unwrap();
+@@ -379,8 +391,7 @@
+         assert_eq!(rebuilt, 7);
+         let m3 = mirror(&s3);
+         l.advance(&m3).unwrap();
+-        p.pressure(Pressure::L1, !l.can_forfeit());
+-        let second = l.try_forfeit(&items(&mut p)).unwrap();
++        let second = squeeze(&mut p, &mut l, Pressure::L1).unwrap();
+         assert_eq!(second.refused.len(), 0);
+         // The late success of the failed commit, now no longer in use, is
+         // an ordinary `Done`: it confirms nothing on either side.
+@@ -422,8 +433,10 @@
+         let (s2, _) = publish(&mut p, &mut l, Delta::LIGHT, 2);
+         let m2 = mirror(&s2);
+         l.advance(&m2).unwrap();
+-        p.pressure(Pressure::L1, !l.can_forfeit());
+-        assert!(l.forfeit_rollback(&items(&mut p)).refused.is_empty());
++        assert!(squeeze(&mut p, &mut l, Pressure::L1)
++            .unwrap()
++            .refused
++            .is_empty());
+         let a = l.begin_frame(&m2, true).unwrap();
+         let b = l.begin_frame(&m2, true).unwrap();
+         let (a, b) = (l.submit(a).unwrap(), l.submit(b).unwrap());
+@@ -443,8 +456,10 @@
+         let (s2, _) = publish(&mut p, &mut l, Delta::LIGHT, 2);
+         let m2 = mirror(&s2);
+         l.advance(&m2).unwrap();
+-        p.pressure(Pressure::L1, !l.can_forfeit());
+-        assert!(l.forfeit_rollback(&items(&mut p)).refused.is_empty());
++        assert!(squeeze(&mut p, &mut l, Pressure::L1)
++            .unwrap()
++            .refused
++            .is_empty());
+         // Its first frame fails. There is no proven snapshot to return to.
+         assert_eq!(
+             frame(&mut l, &m2, true, Outcome::GpuError),
+@@ -560,8 +575,76 @@
+         let m3 = mirror(&back.snapshot);
+         assert_eq!(m3.parts, m1.parts);
+         l.advance_with(&m3, How::Rollback, Vec::new()).unwrap();
++        retire_all(&mut p, &mut l);
++        l.collect();
++        l.settled().unwrap();
++    }
++
++    /// JC-R8-02 negative control. A holder list kept apart from the ledger
++    /// (here: what the frame really bound) sees a release under a frame in
++    /// flight when one ledger touch was forgotten. The ledger cannot.
++    #[test]
++    fn jc_r8_02_an_independent_holder_list_catches_a_release_the_ledger_allowed() {
++        let (mut p, mut l, _, _) = started();
++        // Edit by hand, so that the allocations are known outside the ledger.
++        let g = p.target(Delta::GEOM, 2, &[]).unwrap();
++        let vv = p.building().unwrap().1;
++        let mut objects = Vec::new();
++        for part in p.needed() {
++            let lease = l
++                .admit(
++                    SCENE,
++                    Class::Snapshot,
++                    MIB,
++                    Bind::part(part as u8, g.0),
++                    Track::Touch,
++                )
++                .unwrap();
++            objects.push((part as u8, lease.id()));
++            p.deliver(g, part, vv).unwrap();
++        }
++        let s2 = p.commit().unwrap();
++        let m2 = mirror(&s2);
++        l.advance(&m2).unwrap();
++        assert_eq!(objects.len(), 7);
++        // This frame binds all seven objects on the GPU; the encoder forgot
++        // to tell the ledger about the main geometry.
++        let held: Vec<LeaseId> = objects.iter().map(|o| o.1).collect();
++        let t = l.begin_frame(&m2, true).unwrap();
++        for part in 1..7u8 {
++            l.touch_part(&t, part).unwrap();
++        }
++        let late = l.submit(t).unwrap();
++        assert_eq!(
++            frame(&mut l, &m2, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        p.confirm(s2.gen).unwrap();
+         retire_all(&mut p, &mut l);
+         l.collect();
++        // The next edit replaces everything; the old frame is still out.
++        let (s3, _) = publish(&mut p, &mut l, Delta::GEOM, 3);
++        let m3 = mirror(&s3);
++        l.advance(&m3).unwrap();
++        assert_eq!(
++            frame(&mut l, &m3, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        p.confirm(s3.gen).unwrap();
++        assert_eq!(retire_all(&mut p, &mut l), (7, 0));
++        // The audit runs on what `collect` is about to hand to the releaser.
++        let about_to_free: Vec<LeaseId> = l.collect().into_iter().map(|r| r.id).collect();
++        let early: Vec<LeaseId> = about_to_free
++            .iter()
++            .copied()
++            .filter(|id| held.contains(id))
++            .collect();
++        assert_eq!(early, vec![objects[0].1], "the forgotten bind, and only it");
++        // Positive control: once the frame is back nothing it held is in use.
++        assert_eq!(l.end(late, Outcome::Completed), Ok(Verdict::Done));
++        let rest: Vec<LeaseId> = l.collect().into_iter().map(|r| r.id).collect();
++        assert_eq!(rest.len(), 6);
++        assert!(rest.iter().all(|id| held.contains(id)));
+         l.settled().unwrap();
+     }
+ 
+@@ -604,7 +687,14 @@
+         /// Everything the publisher hands out is retired once; refusals are kept and retried.
+         fn drain(&mut self, extra: Vec<(u8, u64)>) {
+             let fresh: Vec<(u8, u64)> = extra.into_iter().chain(items(&mut self.p)).collect();
++            // JC-R8-02: what the publisher hands out is not one of its own roots.
++            let roots = Publisher::roots_of(&self.p);
+             for item in &fresh {
++                assert!(
++                    !roots.iter().any(|(q, g, _)| (*q as u8, g.0) == *item),
++                    "{}: handed out {item:?} while the publisher still holds it: {roots:?}",
++                    self.trace
++                );
+                 assert!(
+                     !self.handed.contains(item),
+                     "{}: part {item:?} handed out twice",
+@@ -774,7 +864,7 @@
+                 3 | 4 => {
+                     let permit = self.l.forfeit_permit();
+                     let level = [Pressure::L1, Pressure::L2][event as usize - 3];
+-                    self.p.pressure(level, permit.is_none());
++                    self.p.pressure(level, permit.as_ref());
+                     let handed = items(&mut self.p);
+                     match permit {
+                         // The forfeit moves the ledger's kept snapshot first.
+--- R8/C01/evidence/legacy_check.py
++++ R9/C01/evidence/legacy_check.py
+@@ -1,4 +1,4 @@
+-"""C01 R8 · 用 R7 和 R8 两版 compare222.py 跑前几轮的全部样例，核对 R8 没有变宽松。只读，不写文件。
++"""C01 R9 · 用 R8 和 R9 两版 compare222.py 跑前几轮的全部样例，核对 R9 没有变宽松。只读，不写文件。
+     python3 -I -B evidence/legacy_check.py > evidence/legacy-samples.log
+ """
+ import collections
+@@ -16,10 +16,10 @@
+     return m
+ 
+ 
+-r6, r7 = mod(D / "R7/C01/diagnostic/compare222.py", "c7"), mod(D / "R8/C01/diagnostic/compare222.py", "c8")
++r6, r7 = mod(D / "R8/C01/diagnostic/compare222.py", "c8"), mod(D / "R9/C01/diagnostic/compare222.py", "c9")
+ rank = {"PASS": 0, "INCOMPLETE": 1, "FAIL": 2}
+-print("# R8 compare222.py 对比 R7 compare222.py，同一份输入、同样的参数、都不给图片。")
+-print("# 要求：R8 的完整结论不比 R7 宽松，不是 PASS，退出码不是 0。")
++print("# R9 compare222.py 对比 R8 compare222.py，同一份输入、同样的参数、都不给图片。")
++print("# 要求：R9 的完整结论不比 R8 宽松，不是 PASS，退出码不是 0。")
+ worse = total = 0
+ tally = collections.Counter()
+ for label, folder in (("R4", D / "R4/C01/diagnostic/samples"), ("R4dyn", D / "R4dyn/C01/samples"),
+@@ -48,7 +48,7 @@
+         bad = rank[out[1][0]] < rank[out[0][0]] or out[1][0] == "PASS" or code == 0
+         worse += bad
+         tally[(out[0][0], out[1][0], code)] += 1
+-        print(("WORSE" if bad else "ok   ") + f" {label}/{log.name}: R7 {out[0][0]} → R8 {out[1][0]}（证据阶段 {out[1][1]}，退出码 {code}）")
++        print(("WORSE" if bad else "ok   ") + f" {label}/{log.name}: R8 {out[0][0]} → R9 {out[1][0]}（证据阶段 {out[1][1]}，退出码 {code}）")
+ for key, count in sorted(tally.items()):
+-    print(f"# {count} 份：R7 {key[0]} → R8 {key[1]}，退出码 {key[2]}")
++    print(f"# {count} 份：R8 {key[0]} → R9 {key[1]}，退出码 {key[2]}")
+ print(f"legacy check: {total} 份，{worse} 份变宽松")
+--- R8/C01/diagnostic/compare222.py
++++ R9/C01/diagnostic/compare222.py
+@@ -1,5 +1,8 @@
+-"""Duo219 R8 · C01 · 222 诊断包的离线判定。入口和原有参数与 R4、R5 相同，判据更严。
++"""Duo219 R9 · C01 · 222 诊断包的离线判定。入口和原有参数与 R4、R5 相同，判据更严。
+ 
++R9：退出码函数本身不产生 0。即使没有任何 VERIFIED 行、或全部是独立来源、或日志是空清单，最好也是 3。
++只有 --self-test 自己通过时进程以 0 退出，那是工具自检，不是任何一批日志的结论，合成时要排除。
++
+ R8：不再有返回 0 的路径。冻结格式里的“一致”都来自同一生产者（同一次启动或另一次启动），只能否证，
+ 最高是 3。每个 VERIFIED 行末尾带 src=（self_log、same_launch、other_launch、artifact、independent）。
+ 两侧都查 unavailable；有 BLAS 而没有回读证据时固定封顶，不从“没有声明”推断“已回读”。
+@@ -138,7 +141,12 @@
+ 
+ 
+ def exit_code(verdict, log_only):
+-    return 3 if verdict == "INCOMPLETE" and log_only == "PASS" else EXIT[verdict]
++    """1 冲突，2 证据阶段不完整，3 证据阶段一致。本格式下没有 0：PASS 也只报 3（C06-R8-04）。"""
++    if verdict == "FAIL" or log_only == "FAIL":
++        return 1
++    if verdict == "PASS" or log_only == "PASS":
++        return 3
++    return 2
+ 
+ 
+ class Report:
+@@ -615,9 +623,13 @@
+     # 正面证据才算数：冻结格式里没有任何一种行能证明加速结构已回读，声明删掉了也一样。
+     if any(k[0] == "blas" and k[2] == "triangles" for t in (b, r) for k in t):
+         rep.add("UNOBSERVED", "readback/blas", "有 BLAS 输入，但日志格式里没有加速结构的回读证据；只核了输入三角流", True)
+-    if any(row[0] == "VERIFIED" and source(row[1]) != "independent" for row in rep.rows):
+-        rep.add("UNOBSERVED", "source/independent",
+-                "以上“一致”的依据都来自同一生产者（本日志、同一次启动或另一次启动），只能否证，不能签发", True)
++    # 不看有没有 VERIFIED：一条都没有时更不能通过。冻结格式下这一项永远在。
++    verified = [row for row in rep.rows if row[0] == "VERIFIED"]
++    rep.add("UNOBSERVED", "source/independent",
++            "没有任何一项被核到" if not verified else
++            "以上“一致”的依据都来自同一生产者（本日志、同一次启动或另一次启动），或只是与操作者给的数相符；只能否证，不能签发", True)
++    if not verified:
++        rep.add("UNOBSERVED", "evidence", "日志里没有可核的内容：空清单不是通过", True)
+     for x in run:
+         if x["kind"] == "claimed":
+             rep.raw("claimed", x["name"], *x["values"])
+@@ -930,6 +942,25 @@
+         code = chain_logs(stained, faces)
+     assert code == 1 and "背景对不上" in out.getvalue() and "旧址在 move 与 remove 不同" in out.getvalue(), out.getvalue()[-600:]
+     print("forged move 与 redo 旧址同一处残留: 两两比较 PASS，链 FAIL [背景对不上]")
++    # C06-R8-04：没有任何路径给 0。退出码函数的全部输入、空报告、只有独立来源的报告、空清单日志。
++    for v in ("PASS", "FAIL", "INCOMPLETE"):
++        for lo in ("PASS", "FAIL", "INCOMPLETE"):
++            assert exit_code(v, lo) in (1, 2, 3), (v, lo)
++    hollow = Report()
++    assert (hollow.verdict(), exit_code(hollow.verdict(), hollow.log_only())) == ("PASS", 3)
++    only_independent = Report()
++    only_independent.add("VERIFIED", "independent/main/old", "x", True)
++    assert exit_code(only_independent.verdict(), only_independent.log_only()) == 3
++
++    def empty(rows):
++        return [x for x in rows if x["kind"] == "start"]
++    for label, pair in (("两侧都是空清单", (forged("base.log", empty), forged("undo.log", empty))),
++                        ("run 是空清单", (base, forged("undo.log", empty))),
++                        ("base 是空清单", (forged("base.log", empty), read(folder / "undo.log")))):
++        got = compare(*pair, blas_faces=faces)
++        code = exit_code(got.verdict(), got.log_only())
++        assert code in (1, 2) and got.verdict() != "PASS", (label, got.verdict(), code)
++        print(f"forged {label}: {got.verdict()} 退出码 {code}")
+     order = [folder / f"{e}.log" for e in EDITS]
+     assert chain(order, set(manifest.get("blas_faces", []))) == 3      # 证据阶段一致，有封顶项：不是验收
+     assert chain(order[:1] + order[2:] + order[1:2]) == 1
+--- R8/C01/diagnostic/compat.md
++++ R9/C01/diagnostic/compat.md
+@@ -1,6 +1,6 @@
+-# C01 · R8 · 222 离线工具：与旧命令的兼容情况，以及哪些情况判不了
++# C01 · R9 · 222 离线工具：与旧命令的兼容情况，以及哪些情况判不了
+ 
+-2026-12-20 09:53 PST。工具在本目录：`compare222.py`、`frame222.py`。旧版本（R4 至 R7 目录里的）没有动。
++2026-12-20 10:03 PST。工具在本目录：`compare222.py`、`frame222.py`。旧版本（R4 至 R8 目录里的）没有动。
+ 
+ **旧命令都能原样运行。R8 起两个工具都没有返回 0 的路径，最好是 3。** 3 的意思是“日志能判的都一致，但不是验收”。冻结格式里的“一致”都出自同一生产者，只能用来否证。
+ 
+@@ -32,7 +32,7 @@
+ 
+ | 退出码 | 结论行 | 含义 |
+ |---|---|---|
+-| 0 | `verdict=PASS` | 整体验收。**R8 的两个工具都不会给出**，留给有独立证据的将来格式 |
++| 0 | — | **两个工具对任何一批日志都不返回 0。** R9 起 `compare222.py` 的退出码函数只产生 1、2、3。只有 `--self-test` 自己通过时进程以 0 退出，那是工具自检，合成时必须排除 |
+ | 1 | `verdict=FAIL` | 有观测值不符合判据，或输入被拒绝 |
+ | 2 | `verdict=INCOMPLETE log_only=INCOMPLETE` | 证据阶段不完整：日志缺行、缺档位、缺期望、状态未知等，操作者可以补 |
+ | 3 | `verdict=INCOMPLETE log_only=PASS` | 证据阶段一致，只剩封顶项。**不是通过** |
+@@ -86,3 +86,8 @@
+ 
+ - 撤销或拒绝、图片齐全时，`unavailable` 声明两侧都留、只留任一侧、两侧都删，四种输入都是退出码 3。R7 在两侧都删时会给 0。
+ - `frame222.py` 能从退出码分出“六帧齐”（3）和“缺帧”（2）。
++
++## 6 R9 新增
++
++- `compare222.py`：没有任何 VERIFIED、VERIFIED 全是独立来源、两侧或任一侧是空清单，都不是 0。前两种是 3 或 2，空清单是 1。R8 在“零 VERIFIED 且无其他缺项”时会给 0。
++- 命令行、参数、可调用入口与 R8 相同。`exit_code()` 的返回值不再包含 0。
+--- R8/C01/diagnostic/unsupported.md
++++ R9/C01/diagnostic/unsupported.md
+@@ -87,3 +87,9 @@
+ ## R8 增补（09:53 PST）
+ 
+ 以 [compat.md](compat.md) 为准。相对 R7：两个工具都不再返回 0；新增封顶项 `readback/blas` 与 `source/independent`；`frame222.py` 的退出码改为 1、2、3。
++
++---
++
++## R9 增补（10:03 PST）
++
++以 [compat.md](compat.md) 为准。相对 R8：`compare222.py` 的退出码函数不再产生 0；空清单判 FAIL。

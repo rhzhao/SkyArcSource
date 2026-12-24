@@ -1,0 +1,423 @@
+--- tmp/parent/patch.py	2026-12-20 08:30:52
++++ patch.py	2026-12-20 08:35:20
+@@ -1,4 +1,4 @@
+-"""07/M2 R22 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R23 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -860,7 +860,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R22',
++        'job': '07/M2 R23',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+@@ -1369,6 +1369,20 @@
+     return dict(tiered=k['s4_tiered'], mono_period=k['mono_period'], coalesce=k['s4_coalesce'],
+                 wave=k['s4_wave'], row_mask=k['s4_row_mask'], order=k['s4_order'], shared=k['s4_shared'],
+                 day_empty=k['s4_day_empty'], dusk_range=k['s4_dusk_range'], lean_page=lean_page)
++
++
++def _dest(mod, who, r, work, src, problems):
++    """R23: the owner's own read-only destination preflight (S4 / S5
++    preflight_destination(root, work=, src=, d=)), run before ANY owner writes,
++    after that owner's option conflicts. Missing entry or refusal rejects."""
++    fn = getattr(mod, 'preflight_destination', None)
++    if not callable(fn):
++        problems.append(f'{who}.preflight_destination missing')
++        return
++    try:
++        fn(r, work=_work_root(work), src=_source(src), d=D)
++    except Exception as e:  # noqa: BLE001 - reported, never swallowed
++        problems.append(f'{who} destination refused: {e}')
+ 
+ 
+ def preflight(root, src=None, target='auto', pipeline=None, work=None, d=None, s4_lean_page=None, **keys):
+@@ -1482,6 +1496,7 @@
+                 mod.validate_options(**_s4_opts(k, s4_lean_page))
+             except (AttributeError, TypeError, ValueError) as e:
+                 problems.append(f'S4 invalid options: {e}')
++            _dest(mod, 'S4', r, work, src, problems)  # R23: after the option conflicts
+         if who == 'S5':
+             # R17: S5's own option validator (shared with its generator), BEFORE
+             # any write and before the use test; also for all-off requests.
+@@ -1496,6 +1511,9 @@
+                     problems.append(f'S5 validate_options returned an unknown branch {resolved!r}')
+             except (AttributeError, TypeError, ValueError) as e:
+                 problems.append(f'S5 invalid options: {e}')
++            # R23: conflicts first (validate_options above), THEN the read-only
++            # destination check, same work / src / d as the real apply.
++            _dest(mod, 'S5', r, work, src, problems)
+             use = (k['floor'] or k['outline_fence'] or k['s5_prune'] or k['s5_split'] or k['s5_near']
+                    or k['s5_full'] or k['s5_live'] or k['s5_lazy'])
+             wf = getattr(mod, 'with_floor', None)
+--- tmp/parent/m2.rs	2026-12-20 08:30:52
++++ m2.rs	2026-12-20 08:35:20
+@@ -333,9 +333,10 @@
+     canon: admit07::CanonLight07,
+     /// R20: a re-activation's publish_gate refusal, consumed by the next frame.
+     gate: Option<admit07::PublishGate07>,
+-    /// R22: the S6 ticket of the generation P2 holds as live (for P2
+-    /// release_revoked_live once it is revoked and drained).
+-    live_ticket: Option<dirty::Ticket>,
++    /// R23: S6 drain_revoked returned Reissue for the current revocation.
++    drained: bool,
++    /// R23: the drain was refused for good (Disabled / Err): stays A.
++    drain_dead: bool,
+     /// R18: this pair's clone of the scene's SceneUse; LAST field, so it
+     /// drops after the Solar Arc and every other resource of the pair.
+     scene_use: Option<dirty::SceneUse>,
+@@ -536,20 +537,27 @@
+             };
+             let start = std::time::Instant::now();
+             match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit) {
+-                // R13 C02 init_decision; R14 plain arm (no by-move guard).
++                // R23 (C02 init_world): the CURRENT external world (the AS this
++                // Scene::build registers) decides activation, not the pair's own
++                // stamps. Activate keeps it; DropOriginal = A for this world;
++                // NoCommit = mixed world (frames then isolate via frame_state_world).
+                 Ok((mut p, reserve)) => {
+-                    if admit07::init_decision(&scene_stamps(&p.frame)).committable() {
+-                        eprintln!(
+-                            "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} low={:?}",
+-                            start.elapsed(),
+-                            p.attempt,
+-                            reserve.map(|r| r.low)
+-                        );
+-                        held[k] = reserve;
+-                        pairs.push(p);
+-                    } else {
+-                        p.tracker.cancel();
+-                        eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
++                    let world = world_of(Some(&stamp));
++                    match admit07::init_world(world, &scene_stamps(&p.frame)) {
++                        admit07::InitWorld07::Activate => {
++                            eprintln!(
++                                "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} low={:?}",
++                                start.elapsed(),
++                                p.attempt,
++                                reserve.map(|r| r.low)
++                            );
++                            held[k] = reserve;
++                            pairs.push(p);
++                        }
++                        other => {
++                            p.tracker.cancel();
++                            eprintln!("SkyArc 07 {time:?} table dropped by init_world {other:?}: original hardware RT");
++                        }
+                     }
+                 }
+                 // A failed direction only drops itself; the current one keeps its admission.
+@@ -638,6 +646,7 @@
+         for p in &mut s.pairs {
+             first |= !p.revoked;
+             p.revoked = true;
++            p.drained = false; // R23: a new revocation must be drained again
+             p.tracker.cancel();
+             p.memo = None;
+             p.selector.revoke();
+@@ -676,6 +685,7 @@
+             match p.tracker.invalidate_before(snapshot) {
+                 Ok(()) => {
+                     p.revoked = true;
++                    p.drained = false; // R23: a new revocation must be drained again
+                     p.memo = None;
+                     p.selector.revoke();
+                     changed = true;
+@@ -715,7 +725,7 @@
+         for p in &mut s.pairs {
+             // A pair built with a withdrawn feature is not rebuilt with it (same
+             // Solar / ABI / backend); it waits for the next scene build.
+-            if !p.revoked || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
++            if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
+                 continue;
+             }
+             if serial_only && running {
+@@ -724,11 +734,13 @@
+             }
+             // R22: the revoked old live of this pool goes back first (P2
+             // release_revoked_live: revoked, drained, no CPU holder).
+-            match release_old_live(p) {
+-                Ok(()) => {}
+-                Err(retry) => {
+-                    deferred |= retry;
+-                    continue;
++            if !p.drained {
++                match release_old_live(p) {
++                    Ok(()) => p.drained = true,
++                    Err(retry) => {
++                        deferred |= retry;
++                        continue;
++                    }
+                 }
+             }
+             match start_rebuild(p, stamp, source.clone()) {
+@@ -748,6 +760,7 @@
+         let faults: Vec<u32> = {
+             let mut s = self.lock();
+             release(&mut s);
++            let _ = drain_revoked_pairs(&mut s); // R23: keep draining on every poll
+             s.pairs.iter_mut().filter_map(|p| p.fault.take()).collect()
+         };
+         // R8: the only withdrawal trigger, outside the lock (withdraw relocks).
+@@ -769,9 +782,11 @@
+         // prefix only.
+         release(s);
+         // Frame boundary: a finished re-activation may become live here.
++        let stamp = s.stamp; // R23: current external world for publish_world
+         for p in &mut s.pairs {
+-            settle(p);
++            settle(p, world_of(stamp.as_ref()));
+         }
++        let _ = drain_revoked_pairs(s); // R23: keep draining revoked pairs every frame
+         // R20b (N07-R8-03): under a shared workspace re-activations run one at a
+         // time; when none is running, the next deferred direction starts here.
+         if s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some()) {
+@@ -781,7 +796,7 @@
+                 let mut started = false;
+                 let mut more = false;
+                 for p in &mut s.pairs {
+-                    if !p.revoked || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
++                    if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
+                         continue;
+                     }
+                     if started {
+@@ -789,11 +804,13 @@
+                         continue;
+                     }
+                     // R22: the revoked old live of this pool goes back first.
+-                    match release_old_live(p) {
+-                        Ok(()) => {}
+-                        Err(retry) => {
+-                            more |= retry;
+-                            continue;
++                    if !p.drained {
++                        match release_old_live(p) {
++                            Ok(()) => p.drained = true,
++                            Err(retry) => {
++                                more |= retry;
++                                continue;
++                            }
+                         }
+                     }
+                     match start_rebuild(p, stamp, source.clone()) {
+@@ -1181,6 +1198,21 @@
+     });
+ }
+ 
++/// R23: the current external world as C02 sees it: the actual AS this Slot
++/// registered (one Scene::build: publisher, accel, blocks and lights share its
++/// snapshot); none registered ⇒ Unknown (A only, never a table).
++fn world_of(stamp: Option<&dirty::AsStamp>) -> admit07::World07 {
++    match stamp {
++        Some(st) => admit07::World07::Known(admit07::SceneStamps07 {
++            publisher: st.snapshot,
++            accel: st.snapshot,
++            blocks: st.snapshot,
++            lights: st.snapshot,
++        }),
++        None => admit07::World07::Unknown,
++    }
++}
++
+ /// R13: the four scene stamps of a pair's frame (218: one Scene snapshot;
+ /// beacons, car lights, fire, lightning come from uniforms / static geometry).
+ fn scene_stamps(f: &Frame) -> admit07::SceneStamps07 {
+@@ -1244,30 +1276,49 @@
+     p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
+ }
+ 
+-/// R22 (P2 R21 `release_revoked_live`): before a serial re-activation of the
+-/// SAME pool, give back the revoked old live generation. P2 releases only if
+-/// the live ticket is really revoked (S6: !live && !authorized), the ledger /
+-/// pool is in hand (no CPU writer, no lent job) and the contiguous watermark
+-/// covers live / prev `last_use`; Whole orphans its pages until the watermark
+-/// passes, Direct moves the lease to S6 `retire_after`. Ok(()) = released or
+-/// nothing held; Err(true) = not yet (in flight / lent): retry next frame;
+-/// Err(false) = refused for good (state unchanged, pair stays on A).
++/// R23 (S6 R22 `Tracker::drain_revoked`): the ONE path that drains a revoked
++/// old live generation of this pair's pool (ordinary cancel and permanent
++/// withdrawal alike). Called under the Slot lock only when this pair's writer
++/// has really exited (no Running / Staged re-activation: joined, workspace
++/// returned, P2 end done). S6 checks P2 health and pool_release (need over the
++/// whole ring and retiring leases), the revoked terminal state of the live
++/// ticket, discards only a same-ticket revoked stage, and releases the old live
++/// once. Ok(()) = Reissue (a new admission may start); Err(true) = Waiting
++/// (keep the old ticket, retry next frame / poll); Err(false) = Disabled or
++/// refused (stays A; an independent pool surrender is the only way on).
+ fn release_old_live(p: &mut Pair) -> Result<(), bool> {
+-    let Some(t) = p.live_ticket.as_ref() else {
+-        return Ok(());
+-    };
+-    let r = lock_solar(&p.solar).release_revoked_live(t);
+-    match r {
+-        Ok(_) => {
+-            p.live_ticket = None;
+-            Ok(())
+-        }
+-        Err(upload::Refuse::InFlight { .. }) | Err(upload::Refuse::LedgerLent) => Err(true),
++    if p.rebuild.is_some() {
++        return Err(true);
++    }
++    let solar = p.solar.clone();
++    let mut sol = lock_solar(&solar);
++    match p.tracker.drain_revoked(&mut *sol, true) {
++        Ok(dirty::Drain::Reissue) => Ok(()),
++        Ok(dirty::Drain::Waiting) => Err(true),
++        Ok(dirty::Drain::Disabled) => Err(false),
+         Err(e) => {
+-            eprintln!("SkyArc 07 old live not released ({e:?}); pair stays on original hardware RT");
++            eprintln!("SkyArc 07 revoked live not drained ({e:?}); pair stays on original hardware RT");
+             Err(false)
++        }
++    }
++}
++
++/// R23: keep draining every revoked pair (not only on resume), so a Waiting
++/// drain is retried as completions arrive. Returns true if any is still
++/// waiting. Pairs whose drain was refused for good are marked `drain_dead`.
++fn drain_revoked_pairs(s: &mut Inner) -> bool {
++    let mut waiting = false;
++    for p in &mut s.pairs {
++        if !p.revoked || p.drained || p.drain_dead || p.rebuild.is_some() {
++            continue;
+         }
++        match release_old_live(p) {
++            Ok(()) => p.drained = true,
++            Err(true) => waiting = true,
++            Err(false) => p.drain_dead = true,
++        }
+     }
++    waiting
+ }
+ 
+ /// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
+@@ -1314,8 +1365,9 @@
+     let job_plan = plan.clone();
+     let spawned = std::thread::Builder::new().name("solar07-rebuild".into()).spawn(move || {
+         let carry = carry; // capture the struct whole (edition-2021 closures split fields)
+-        let ticket = req.ticket().clone();
+-        let live: Live = Arc::new(move || ticket.live());
++        // R23 (S6/P2): the plan itself is the Guard (credentialed, gives
++        // Whole its local_plan); no anonymous liveness closure.
++        let live: Live = job_plan.clone();
+         let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
+         let cell: &Mutex<Solar<Mem, Key>> = &carry.solar;
+         let direct_plan = job_plan.clone();
+@@ -1357,6 +1409,7 @@
+         }
+     }
+     p.revoked = true;
++    p.drained = false; // R23: a new revocation must be drained again
+     p.memo = None;
+     p.selector.revoke();
+ }
+@@ -1366,6 +1419,7 @@
+ fn withdraw_pair_tracker_only(p: &mut Pair) {
+     p.tracker.withdraw();
+     p.revoked = true;
++    p.drained = false; // R23: a new revocation must be drained again
+     p.memo = None;
+     p.selector.revoke();
+ }
+@@ -1392,7 +1446,7 @@
+ }
+ 
+ /// Frame boundary: activate a finished re-activation through S6 publish.
+-fn settle(p: &mut Pair) {
++fn settle(p: &mut Pair, world: admit07::World07) {
+     let Some(state) = p.rebuild.take() else {
+         return;
+     };
+@@ -1469,8 +1523,13 @@
+     // captured when the rebuild started); only Publish may swap the live pair.
+     // KeepOld / NoCommit: drop the candidate (S6 abort), keep the old pair and
+     // its in-flight pages untouched; the frame decision stays at frame start.
+-    let now = scene_stamps(&frame);
+-    let gate = p.built_for.map(|b| admit07::publish_gate(&b, &now));
++    // R23 (C02 publish_world): `now` is the CURRENT external world, never the
++    // candidate's own stamps; built_for is what the rebuild started for.
++    let gate = match (world, p.built_for) {
++        (admit07::World07::Known(now), Some(b)) => Some(admit07::publish_world(world, &b, &now)),
++        (admit07::World07::Unknown, Some(b)) => Some(admit07::publish_world(world, &b, &b)),
++        (_, None) => None,
++    };
+     match gate {
+         Some(admit07::PublishGate07::Publish) => {}
+         gate => {
+@@ -1488,7 +1547,7 @@
+     match outcome {
+         Activate::Live { .. } => {
+             p.key = plan.key();
+-            p.live_ticket = Some(plan.ticket().clone()); // R22
++            p.drained = false; // R23: a new live generation; drain state resets
+             p.frame = frame;
+             p.memo = None;
+             // R21 (S6 R20b): Live alone does not restore the pair: the ticket
+@@ -2045,8 +2104,9 @@
+         let _ = tracker.abort(plan.ticket());
+         return Err("S6 issued a local grant for a first build".into());
+     }
+-    let ticket = req.ticket().clone();
+-    let live: Live = Arc::new(move || ticket.live());
++    // R23 (S6/P2): the plan itself is the Guard (credentialed, gives Whole its
++    // local_plan); no anonymous liveness closure.
++    let live: Live = plan.clone();
+     let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
+     let direct = a.direct;
+     let mut run = |pts: &[V]| {
+@@ -2172,7 +2232,8 @@
+         built_for: None,
+         canon: c,
+         gate: None,
+-        live_ticket: Some(plan.ticket().clone()),
++        drained: false,
++        drain_dead: false,
+         scene_use: None, // set by Slot::build after the reservation is final
+     })
+ }
+--- tmp/parent/assembly.md	2026-12-20 08:30:52
++++ assembly.md	2026-12-20 08:35:43
+@@ -1,4 +1,4 @@
+-# 07 R14 · 唯一装配说明与保守基本配方（plain218 / dev221c）
++# 07 R23 · 唯一装配说明与保守基本配方（plain218 / dev221c）
+ 
+ 只用于研发副本；07 不进计时包、不进公共包；默认 A。本轮**未实际装配**，以下是装配合同与静态核对结果。
+ 
+@@ -48,8 +48,8 @@
+ | 类 | 开关 | 基础配置 |
+ |---|---|---|
+ | 运行 | `--solar07 off/day/dusk/both/split`（日、昏独立对，flags bit0/bit1） | 默认不带 = A；验证用 `both` |
+-| 运行 | `-columns -active -share -fused -aniso -direct -header -reactivate -rows -runs -dayproj -quad2` | 全关 |
+-| 装配 | `floor outline_fence s5_ctx s5_prune s5_compact s5_branch s5_live s5_lazy s4_tiered s4_wave s4_coalesce s4_order s4_shared s4_day_empty s4_dusk_range s4_row_mask mono_period s2_local_dusk s2_page_dusk s2_strip_reuse s3_score_cap zero_mul_guard` | 全 False（`s5_branch="off"`） |
++| 运行 | `-columns -active -share -fused -aniso -direct -header -reactivate -rows -runs -dayproj -quad2 -budget-mib`（`--name value` 与 `--name=value` 均可，R22） | 全关 |
++| 装配 | `s4_lean_page`（None 自动 / True 精简 / False 普通，配方版本 0x0710/0x0711/0x0712）及 `floor outline_fence s5_ctx(恒拒) s5_prune s5_compact s5_branch s5_live s5_lazy s4_tiered s4_wave s4_coalesce s4_order s4_shared s4_day_empty s4_dusk_range s4_row_mask mono_period s2_local_dusk s2_page_dusk s2_strip_reuse s3_score_cap zero_mul_guard` | 全 False（`s5_branch="off"`） |
+ 
+ ## 5. 失败回退
+ 
+@@ -78,12 +78,16 @@
+ 
+ `Slot::release` 只对队首连续 `Done`（Completed / Error / 明确放弃）调用 P2 `Solar::complete(serial)`；有未提交洞即停，不释放任何可能仍被绑定的页。
+ 
+-## 8. 本轮无改文件
++## 8. 预检次序（R23，全部在任何岗位写入之前）
+ 
+-`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与 R12 逐字节相同（原文件沿用）。
++1. 冻结 D（`d=` 或祖先 `baseline/A1.sha256`）→ 2. `pins`：十岗载荷直接路径、非链接、`st_nlink == 1`、sha256 → 3. 目标：`work` 之下、非 `packages`/`app`/母本、无链接路径、六宿主文件整套指纹（`BASELINES`）且无硬链接 → 4. 键冲突 `_conflicts`（S4 互斥、S5 near 依赖、`s5_ctx` 恒拒、`floor+full` 拒）→ 5. 各岗 `apply` 必含 `work/src/d` → 6. S4：`validate_options`（十键，`lean_page` 原值）后 `preflight_destination`；S5：`validate_options` 后 `preflight_destination` → 7. C02 嵌入口 `site_block/m2_embed/check_site`。任一不过 ⇒ 零写入；写入后任何失败 ⇒ 六宿主文件逐字节回写、删除新建 `solar219/`。
+ 
+-## 9. R14 追加
++## 9. 预算与恢复（R16–R23 现状）
+ 
+-- 预检前钉住全部读取文件（见 api.md §1 表），嵌套同名件不算；写入后任何失败都把副本还原（6 个宿主文件逐字节写回，删除新建的 `solar219/`）。
+-- 可撤预算准入：`--solar07-budget-mib=<N>`（默认不带 = 无准入；没有内置上限）。超出 P2 两代峰值上界 ⇒ 该级作废走下一级，全不过 ⇒ A；带尾列时拒绝该级。保守基本配方**不带**此开关。
+-- 变体编译失败：该库此后永远用 A 原文；帧不认表，日志区分 A 库与 flags 0 原查。
++- `--solar07-budget-mib=<N>`（默认不带 = 无准入，无内置上限）：建前 P2 `candidate_split` + `admit_pair_pools`（日昏一份合计，旧场景经 `LIVE_BYTES` 计入）→ S6 `SceneHold::reserve` 预占后才分配；回退级在预占内重核；建后 `last_charge` 补计。免聚集：日间从不、黄昏仅在锁定配方后 P2 `gather_free` 为真时可去 gather 预留——本稿未接，**始终保留**。
++- 恢复：撤票对经 S6 `drain_revoked` 持续排空（每帧/每次 poll），仅 `Reissue` 后才可重发；共享工作区下两向串行。
++- 旧版"lean_page=False 拒绝""单方向 peak_two_generations""quality 位放 lean"等表述均已作废。
++
++## 10. 本轮无改文件
++
++`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与父本逐字节相同。

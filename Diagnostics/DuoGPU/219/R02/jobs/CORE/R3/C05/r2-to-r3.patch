@@ -1,0 +1,1575 @@
+--- ../../R2/C05/src/c05_world.rs	2026-12-20 02:37:21
++++ static/src/c05_world.rs	2026-12-20 03:48:46
+@@ -1,4 +1,4 @@
+-//! C05 R2 (Duo 219 R02) · world edits, per-part versioned publish and
++//! C05 R3 (Duo 219 R02) · world edits, per-part versioned publish and
+ //! save isolation for dynamic-world fixtures. Unwired prototype: compiled
+ //! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+@@ -154,6 +154,8 @@
+ pub struct Snapshot {
+     pub gen: Gen,
+     pub vv: Vv,
++    /// World revision the snapshot was built from (for keep-old reverts).
++    pub rev: u64,
+     pub parts: Vec<(Part, Gen)>,
+ }
+ impl Snapshot {
+@@ -192,14 +194,80 @@
+     pub why: &'static str,
+ }
+ 
++/// Part input fingerprint for JC-R2-01 (parallel try, off by default).
++/// Two independent 64-bit hashes plus the input byte length: a part is
++/// inherited across a dirty domain only when all three match its published
++/// value. See [`fp`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct Fp {
++    pub a: u64,
++    pub b: u64,
++    pub len: u64,
++}
++
++/// Fingerprint of a part's real input bytes.
++pub fn fp(bytes: &[u8]) -> Fp {
++    let a = fnv(FNV0, bytes);
++    let mut b = 0x9E37_79B9_7F4A_7C15u64 ^ bytes.len() as u64;
++    for c in bytes.chunks(8) {
++        let mut w = [0u8; 8];
++        w[..c.len()].copy_from_slice(c);
++        b = mix(b ^ u64::from_le_bytes(w)).rotate_left(23);
++    }
++    Fp {
++        a,
++        b,
++        len: bytes.len() as u64,
++    }
++}
++
++/// Why a build or a probation commit failed (the only keep-old entry).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fail {
++    /// Keep the edit pending; the next `target` rebuilds everything dirty.
++    Retry,
++    /// The caller returns the world to the published revision.
++    Revert,
++}
++
++/// Memory pressure tiers (JC-R2-03). L0 is "none". Never retires a part of
++/// the published snapshot.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Pressure {
++    /// Give up the probation hot standby (rollback becomes unavailable).
++    L1,
++    /// L1 and abort the build in progress (edit stays pending).
++    L2,
++}
++
++/// Result of [`Publisher::fail`]: the snapshot frames must use now, and the
++/// world revision to restore (None: keep the world, retry later).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Fallback {
++    pub snapshot: Snapshot,
++    pub revert_world_to: Option<u64>,
++}
++
+ #[derive(Clone, Debug)]
+ struct Build {
+     gen: Gen,
+     vv: Vv,
++    rev: u64,
+     needed: BTreeSet<Part>,
+     got: BTreeSet<Part>,
++    fps: BTreeMap<Part, Fp>,
+ }
+ 
++#[derive(Clone, Debug)]
++struct Probation {
++    snap: Snapshot,
++    /// Versions the probation commit replaced: kept until `confirm`.
++    standby: Vec<Retired>,
++    /// Versions new in the probation commit: retired if it fails.
++    fresh: Vec<Retired>,
++    fps_before: BTreeMap<Part, Fp>,
++}
++
+ /// The single publisher. Render-thread only (not Sync by contract); C01
+ /// feeds it nothing but results of builds whose GPU work has completed.
+ #[derive(Debug)]
+@@ -207,15 +275,25 @@
+     required: BTreeSet<Part>,
+     next_gen: u64,
+     counters: Vv,
+-    committed: Option<Snapshot>,
++    /// What frames use: the probation commit or the last confirmed one.
++    current: Option<Snapshot>,
++    /// Last snapshot confirmed by a completed frame (LKG).
++    lkg: Option<Snapshot>,
++    lkg_intact: bool,
++    probation: Option<Probation>,
++    /// Dirty domains not yet published: the union over every superseded or
++    /// retried build since the last commit (C06-R2-01).
++    pending: Delta,
+     building: Option<Build>,
+     retired: Vec<Retired>,
++    fps: BTreeMap<Part, Fp>,
++    fp_inherit: bool,
+ }
+ 
+ impl Publisher {
+     /// RT off: leave out Rt and GlassMask. Arm A: leave out GlassMask and
+-    /// Segments. Empty sets are refused.
+-    pub fn new(required: &[Part]) -> Result<Self, String> {
++    /// Segments. `fp_inherit` turns on the JC-R2-01 parallel try.
++    pub fn new(required: &[Part], fp_inherit: bool) -> Result<Self, String> {
+         let required: BTreeSet<Part> = required.iter().copied().collect();
+         if required.is_empty() {
+             return Err("publisher needs at least one part".into());
+@@ -224,49 +302,77 @@
+             required,
+             next_gen: 1,
+             counters: Vv::default(),
+-            committed: None,
++            current: None,
++            lkg: None,
++            lkg_intact: false,
++            probation: None,
++            pending: Delta::NONE,
+             building: None,
+             retired: vec![],
++            fps: BTreeMap::new(),
++            fp_inherit,
+         })
+     }
+     pub fn required(&self) -> &BTreeSet<Part> {
+         &self.required
+     }
+-    /// A new change. An uncommitted build is aborted first (its delivered
+-    /// parts are retired). The first target is always a full build.
+-    pub fn target(&mut self, d: Delta) -> Gen {
+-        if let Some(b) = self.building.take() {
+-            self.retire_build(b);
++    fn bump(&mut self) -> Gen {
++        let g = Gen(self.next_gen);
++        self.next_gen += 1;
++        g
++    }
++    /// A new change made from world revision `rev`. Unknown or empty deltas
++    /// count as ALL. An uncommitted build is superseded; its dirty domains
++    /// stay pending. Refused while a probation commit awaits confirm/fail.
++    pub fn target(&mut self, d: Delta, rev: u64, fps: &[(Part, Fp)]) -> Result<Gen, String> {
++        if let Some(p) = &self.probation {
++            return Err(format!(
++                "probation commit {} not confirmed or failed",
++                p.snap.gen.0
++            ));
+         }
+-        let d = if self.committed.is_none() {
++        let d = if d.0 == 0 || d.0 & !Delta::ALL.0 != 0 || self.current.is_none() {
+             Delta::ALL
+         } else {
+             d
+         };
+-        let gen = Gen(self.next_gen);
+-        self.next_gen += 1;
+-        let mut vv = self.committed.as_ref().map_or(Vv::default(), |s| s.vv);
+-        for dom in d.domains() {
++        if let Some(b) = self.building.take() {
++            self.retired
++                .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++        }
++        self.pending = self.pending.union(d);
++        let gen = self.bump();
++        let mut vv = self.current.as_ref().map_or(Vv::default(), |s| s.vv);
++        for dom in self.pending.domains() {
+             let v = self.counters.get(dom) + 1;
+             self.counters.set(dom, v);
+             vv.set(dom, v);
+         }
+-        let have = self.committed.as_ref();
++        let given: BTreeMap<Part, Fp> = fps.iter().copied().collect();
++        let cur = self.current.as_ref();
++        let pending = self.pending;
+         let needed = self
+             .required
+             .iter()
+             .copied()
+-            .filter(|p| p.deps().0 & d.0 != 0 || have.and_then(|s| s.version(*p)).is_none())
++            .filter(|p| {
++                let published = cur.and_then(|s| s.version(*p)).is_some();
++                let dirty = p.deps().0 & pending.0 != 0;
++                let same =
++                    self.fp_inherit && given.get(p).is_some_and(|f| self.fps.get(p) == Some(f));
++                !published || (dirty && !same)
++            })
+             .collect();
+         self.building = Some(Build {
+             gen,
+             vv,
++            rev,
+             needed,
+             got: BTreeSet::new(),
++            fps: given,
+         });
+-        gen
++        Ok(gen)
+     }
+-    /// Parts the build in progress still has to deliver.
+     pub fn needed(&self) -> Vec<Part> {
+         self.building
+             .as_ref()
+@@ -275,6 +381,9 @@
+     pub fn building(&self) -> Option<(Gen, Vv)> {
+         self.building.as_ref().map(|b| (b.gen, b.vv))
+     }
++    pub fn pending(&self) -> Delta {
++        self.pending
++    }
+     /// Call only after the part's GPU build work has completed (C01 job
+     /// ticket). `built` is the version vector the part was built from.
+     pub fn deliver(&mut self, g: Gen, p: Part, built: Vv) -> Result<(), Stale> {
+@@ -291,7 +400,7 @@
+             return stale("no build in progress");
+         };
+         if b.gen != g {
+-            return stale("not the build in progress (superseded or aborted)");
++            return stale("not the build in progress (superseded or failed)");
+         }
+         if !b.needed.contains(&p) {
+             return stale("part not needed: inherited or not required");
+@@ -304,34 +413,16 @@
+         }
+         Ok(())
+     }
+-    /// Failure, cancel or memory warning. Later deliveries for `g` are
+-    /// stale; delivered parts are retired; the committed snapshot stays.
+-    pub fn abort(&mut self, g: Gen) -> Result<(), String> {
+-        match self.building.take() {
+-            Some(b) if b.gen == g => {
+-                self.retire_build(b);
+-                Ok(())
+-            }
+-            other => {
+-                let at = other.as_ref().map(|b| b.gen);
+-                self.building = other;
+-                Err(format!("abort {}: build in progress is {at:?}", g.0))
+-            }
+-        }
+-    }
+-    fn retire_build(&mut self, b: Build) {
+-        self.retired
+-            .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
+-    }
+-    /// Switch only when every needed part arrived. Per-commit reconciliation:
+-    /// delivered ∪ inherited must equal the required set exactly.
++    /// Publish when every needed part arrived. The new snapshot enters
++    /// probation: replaced versions are held (not retired) until `confirm`.
++    /// Inherited versions come only from the published snapshot.
+     pub fn commit(&mut self) -> Option<Snapshot> {
+         let b = self.building.as_ref()?;
+         if b.got != b.needed {
+             return None;
+         }
+         let b = self.building.take().expect("checked");
+-        let old = self.committed.take();
++        let old = self.current.clone();
+         let mut parts = vec![];
+         for &p in &self.required {
+             let v = if b.got.contains(&p) {
+@@ -339,73 +430,224 @@
+             } else {
+                 match old.as_ref().and_then(|s| s.version(p)) {
+                     Some(v) => v,
+-                    None => {
+-                        unreachable!("target() marks parts missing from the snapshot as needed")
+-                    }
++                    None => unreachable!("target() marks unpublished parts as needed"),
+                 }
+             };
+             parts.push((p, v));
+         }
+-        if let Some(o) = old {
+-            for (p, v) in o.parts {
+-                if !parts.contains(&(p, v)) {
+-                    self.retired.push(Retired { part: p, gen: v });
+-                }
+-            }
++        let standby = old.as_ref().map_or(vec![], |o| {
++            o.parts
++                .iter()
++                .filter(|pv| !parts.contains(pv))
++                .map(|&(part, gen)| Retired { part, gen })
++                .collect()
++        });
++        let fresh = b
++            .got
++            .iter()
++            .map(|&part| Retired { part, gen: b.gen })
++            .collect();
++        let fps_before = self.fps.clone();
++        for p in &b.got {
++            match b.fps.get(p) {
++                Some(f) => self.fps.insert(*p, *f),
++                None => self.fps.remove(p),
++            };
+         }
+         let s = Snapshot {
+             gen: b.gen,
+             vv: b.vv,
++            rev: b.rev,
+             parts,
+         };
+-        self.committed = Some(s.clone());
++        self.current = Some(s.clone());
++        self.probation = Some(Probation {
++            snap: s.clone(),
++            standby,
++            fresh,
++            fps_before,
++        });
++        self.pending = Delta::NONE;
+         Some(s)
+     }
+-    /// The committed snapshot. Freeze one copy per frame.
+-    pub fn snapshot(&self) -> Option<&Snapshot> {
+-        self.committed.as_ref()
++    /// A frame that used the probation snapshot completed without error:
++    /// it becomes the LKG and the replaced versions are retired.
++    pub fn confirm(&mut self, g: Gen) -> Result<(), String> {
++        match self.probation.take() {
++            Some(p) if p.snap.gen == g => {
++                self.retired.extend(p.standby);
++                self.lkg = Some(p.snap);
++                self.lkg_intact = true;
++                Ok(())
++            }
++            other => {
++                let at = other.as_ref().map(|p| p.snap.gen);
++                self.probation = other;
++                Err(format!("confirm {}: probation is {at:?}", g.0))
++            }
++        }
+     }
+-    /// RT or a candidate fails at run time: stop requiring `p`. Takes effect
+-    /// as a new commit (new gen, same vv) so frames never see a snapshot
+-    /// change under the same number. Any build in progress is aborted.
+-    pub fn drop_part(&mut self, p: Part) -> Result<Snapshot, String> {
+-        if !self.required.contains(&p) || self.required.len() == 1 {
+-            return Err(format!("{p:?} not required or last part"));
++    /// The only keep-old entry (JC-R2-02). For the build in progress:
++    /// discard it (Retry keeps the edit pending, Revert clears it after the
++    /// caller restored the world). For the probation commit: re-epoch the
++    /// LKG under a new gen and strictly newer vv, zero rebuild; its fresh
++    /// parts are retired. Fails when there is nothing intact to return to.
++    pub fn fail(&mut self, g: Gen, kind: Fail) -> Result<Fallback, String> {
++        if self.building.as_ref().is_some_and(|b| b.gen == g) {
++            let b = self.building.take().expect("checked");
++            self.retired
++                .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++            let snapshot = self
++                .current
++                .clone()
++                .ok_or("build failed before anything was published")?;
++            let revert_world_to = match kind {
++                Fail::Retry => None,
++                Fail::Revert => {
++                    self.pending = Delta::NONE;
++                    Some(snapshot.rev)
++                }
++            };
++            return Ok(Fallback {
++                snapshot,
++                revert_world_to,
++            });
+         }
+-        let s = self.committed.clone().ok_or("nothing committed")?;
+-        if let Some(b) = self.building.take() {
+-            self.retire_build(b);
++        if self.probation.as_ref().is_some_and(|p| p.snap.gen == g) {
++            let lkg = match (&self.lkg, self.lkg_intact) {
++                (Some(l), true) => l.clone(),
++                _ => return Err(format!("probation {} failed with no intact LKG", g.0)),
++            };
++            let p = self.probation.take().expect("checked");
++            self.retired.extend(p.fresh);
++            self.fps = p.fps_before;
++            let gen = self.bump();
++            let mut vv = Vv::default();
++            for dom in Delta::ALL.domains() {
++                let v = self.counters.get(dom) + 1;
++                self.counters.set(dom, v);
++                vv.set(dom, v);
++            }
++            let s = Snapshot {
++                gen,
++                vv,
++                rev: lkg.rev,
++                parts: lkg.parts.clone(),
++            };
++            self.current = Some(s.clone());
++            self.lkg = Some(s.clone());
++            self.pending = Delta::NONE;
++            return Ok(Fallback {
++                snapshot: s,
++                revert_world_to: Some(lkg.rev),
++            });
+         }
+-        self.required.remove(&p);
+-        let gen = Gen(self.next_gen);
+-        self.next_gen += 1;
+-        let mut parts = s.parts.clone();
+-        if let Some(i) = parts.iter().position(|(q, _)| *q == p) {
+-            let (_, v) = parts.remove(i);
+-            self.retired.push(Retired { part: p, gen: v });
++        Err(format!(
++            "fail {}: neither the build nor the probation commit",
++            g.0
++        ))
++    }
++    /// Name used in C01 R3 api: fail the probation commit (always Revert).
++    pub fn rollback_to_lkg(&mut self) -> Result<Fallback, String> {
++        let g = self.in_probation().ok_or("no probation commit")?;
++        self.fail(g, Fail::Revert)
++    }
++    /// Tiered pressure. Published parts are never retired here (C06-R2-02).
++    pub fn pressure(&mut self, level: Pressure) {
++        if let Some(p) = self.probation.as_mut() {
++            self.retired.append(&mut p.standby);
++            self.lkg_intact = false;
+         }
++        if level >= Pressure::L2 {
++            if let Some(b) = self.building.take() {
++                self.retired
++                    .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++            }
++        }
++    }
++    /// Atomic removal with dependency closure (Rt takes GlassMask along).
++    /// Works before the first commit. With a published snapshot: one new
++    /// gen, same vv, the build in progress is superseded (edit stays
++    /// pending). Refused during probation.
++    pub fn drop_parts(&mut self, parts: &[Part]) -> Result<Option<Snapshot>, String> {
++        let mut set: BTreeSet<Part> = parts.iter().copied().collect();
++        if set.contains(&Part::Rt) {
++            set.insert(Part::GlassMask);
++        }
++        set.retain(|p| self.required.contains(p));
++        if set.is_empty() || set.len() == self.required.len() {
++            return Err("nothing to drop, or every part".into());
++        }
++        if self.probation.is_some() {
++            return Err("drop during probation: confirm or fail first".into());
++        }
++        if let Some(b) = self.building.take() {
++            self.retired
++                .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++        }
++        for p in &set {
++            self.required.remove(p);
++            self.fps.remove(p);
++        }
++        let Some(s) = self.current.clone() else {
++            return Ok(None);
++        };
++        let gen = self.bump();
++        let mut keep = vec![];
++        for (p, v) in s.parts {
++            if set.contains(&p) {
++                self.retired.push(Retired { part: p, gen: v });
++            } else {
++                keep.push((p, v));
++            }
++        }
+         let n = Snapshot {
+             gen,
+             vv: s.vv,
+-            parts,
++            rev: s.rev,
++            parts: keep,
+         };
+-        self.committed = Some(n.clone());
+-        Ok(n)
++        self.current = Some(n.clone());
++        self.lkg = Some(n.clone());
++        Ok(Some(n))
+     }
++    /// Require parts again (RT back on). They are built by the next target.
++    pub fn enable_parts(&mut self, parts: &[Part]) {
++        self.required.extend(parts.iter().copied());
++    }
++    /// The published snapshot. Freeze one copy per frame.
++    pub fn snapshot(&self) -> Option<&Snapshot> {
++        self.current.as_ref()
++    }
++    pub fn lkg(&self) -> Option<&Snapshot> {
++        self.lkg.as_ref().filter(|_| self.lkg_intact)
++    }
++    pub fn in_probation(&self) -> Option<Gen> {
++        self.probation.as_ref().map(|p| p.snap.gen)
++    }
+     #[must_use = "hand every entry to Ledger::retire; nothing is freed here"]
+     pub fn take_retired(&mut self) -> Vec<Retired> {
+         std::mem::take(&mut self.retired)
+     }
+ }
+ 
+-/// Every resource a frame bound must match the frame's snapshot, and every
+-/// part of the snapshot must be accounted for (no missing, no extra).
+-pub fn check_frame(s: &Snapshot, used: &[(Part, Gen)]) -> Result<(), String> {
++/// Every resource a frame bound must match the frame's snapshot; every part
++/// of the snapshot is either bound or explicitly skipped this frame (user
++/// switched RT off temporarily). Skipped parts must exist and not be bound.
++pub fn check_frame(s: &Snapshot, used: &[(Part, Gen)], skipped: &[Part]) -> Result<(), String> {
+     let mut seen = BTreeSet::new();
+     for &(p, g) in used {
++        if skipped.contains(&p) {
++            return Err(format!(
++                "frame of gen {}: {p:?} both bound and skipped",
++                s.gen.0
++            ));
++        }
+         match s.version(p) {
+             Some(v) if v == g => {
+-                seen.insert(p);
++                if !seen.insert(p) {
++                    return Err(format!("frame of gen {}: {p:?} bound twice", s.gen.0));
++                }
+             }
+             Some(v) => {
+                 return Err(format!(
+@@ -416,6 +658,15 @@
+             None => return Err(format!("frame of gen {}: {p:?} not in snapshot", s.gen.0)),
+         }
+     }
++    for p in skipped {
++        if s.version(*p).is_none() {
++            return Err(format!(
++                "frame of gen {}: skipped {p:?} not in snapshot",
++                s.gen.0
++            ));
++        }
++        seen.insert(*p);
++    }
+     match s.parts.iter().find(|(p, _)| !seen.contains(p)) {
+         Some((p, _)) => Err(format!("frame of gen {}: {p:?} not checked", s.gen.0)),
+         None => Ok(()),
+@@ -453,10 +704,29 @@
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Edit {
+-    Remove { id: u32 },
+-    Add { id: u32, src: u32, offset: [f32; 3] },
+-    Move { id: u32, offset: [f32; 3] },
+-    Relight { sun: [f32; 3], lights_changed: bool },
++    Remove {
++        id: u32,
++    },
++    Add {
++        id: u32,
++        src: u32,
++        offset: [f32; 3],
++    },
++    Move {
++        id: u32,
++        offset: [f32; 3],
++    },
++    Relight {
++        sun: [f32; 3],
++        lights_changed: bool,
++    },
++    /// Shared material change: every triangle (any owner) whose surface
++    /// word equals `from` gets colour `to`; the material id `from[3]` is
++    /// kept. A class change (glass, cut-out) is a remove + add instead.
++    Paint {
++        from: [u32; 4],
++        to: [u32; 3],
++    },
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+@@ -570,6 +840,55 @@
+             .filter(|t| t.owner == owner)
+             .fold(0x4f57_4e52, |h, t| mix(h ^ tri_hash(t)))
+     }
++    /// Real input bytes of one part, fingerprinted (JC-R2-01).
++    pub fn part_fp(&self, part: Part) -> Fp {
++        let mut b: Vec<u8> = Vec::with_capacity(self.tris.len() * 48);
++        let pos = |b: &mut Vec<u8>, t: &Tri| {
++            t.p.iter()
++                .flatten()
++                .for_each(|x| b.extend(x.to_bits().to_le_bytes()))
++        };
++        let sun = |b: &mut Vec<u8>| {
++            self.sun
++                .iter()
++                .for_each(|x| b.extend(x.to_bits().to_le_bytes()))
++        };
++        for t in &self.tris {
++            match part {
++                Part::Geometry | Part::Lighting => {
++                    pos(&mut b, t);
++                    t.surf.iter().for_each(|x| b.extend(x.to_le_bytes()));
++                    b.extend(t.owner.to_le_bytes());
++                }
++                Part::Rt => {
++                    pos(&mut b, t);
++                    b.push(t.detail);
++                    t.surf.iter().for_each(|x| b.extend(x.to_le_bytes()));
++                }
++                Part::Material => t.surf.iter().for_each(|x| b.extend(x.to_le_bytes())),
++                Part::Shadow => {
++                    pos(&mut b, t);
++                    b.push(t.detail);
++                }
++                Part::GlassMask => {
++                    pos(&mut b, t);
++                    b.extend(t.surf[3].to_le_bytes());
++                }
++                Part::Segments => b.extend(t.owner.to_le_bytes()),
++            }
++        }
++        if matches!(part, Part::Shadow | Part::Lighting) {
++            sun(&mut b);
++        }
++        if part == Part::Lighting {
++            b.extend(self.lights.to_le_bytes());
++        }
++        b.push(part as u8);
++        fp(&b)
++    }
++    pub fn part_fps(&self, parts: &BTreeSet<Part>) -> Vec<(Part, Fp)> {
++        parts.iter().map(|&p| (p, self.part_fp(p))).collect()
++    }
+     /// (ordered, multiset) digests over position and surface bits.
+     pub fn hit_digest(&self) -> (u64, u64) {
+         let mut ordered = 0x4335_3035u64;
+@@ -628,11 +947,23 @@
+ 
+ /// Horizontal shadow reach of height `h`. None = no safe flat bound (near
+ /// horizon): whole map. Some(0) = sun below horizon.
++/// Unit vector without overflow: scale by the largest component first.
++pub fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
++    let m = v.iter().fold(0f32, |m, x| m.max(x.abs()));
++    if !(m > 0.0) || !m.is_finite() {
++        return None;
++    }
++    let s = v.map(|x| x / m);
++    let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
++    Some(s.map(|x| x / len))
++}
++
+ pub fn shadow_reach(h: f32, sun: [f32; 3]) -> Option<f32> {
+-    let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
+-    if !(len > 0.0) || !h.is_finite() {
++    let Some(u) = unit(sun) else { return None };
++    if !h.is_finite() {
+         return None;
+     }
++    let (sun, len) = (u, 1.0f32);
+     let s = sun[1] / len;
+     if s <= 0.0 {
+         return Some(0.0);
+@@ -741,6 +1072,43 @@
+     }
+ }
+ 
++fn paint_impacts(owner: u32, b: [f32; 6], out: &mut Vec<Impact>) {
++    let mut push = |effect, bounds, reason| {
++        out.push(Impact {
++            effect,
++            owner,
++            bounds,
++            reason,
++        })
++    };
++    push(
++        Effect::Main,
++        b,
++        "shared material colour changed on this owner",
++    );
++    push(
++        Effect::Material,
++        WHOLE,
++        "surface words reindexed in the same commit",
++    );
++    push(
++        Effect::Rt,
++        WHOLE,
++        "220 Trace builds the surface table with the BLAS",
++    );
++    push(Effect::Mirror, WHOLE, "mirror shows the new colour");
++    push(
++        Effect::Glass,
++        grow_xz(b, GLASS_REACH + SOFT),
++        "reflections of this owner reach 1150 m",
++    );
++    push(
++        Effect::Indirect,
++        grow_xz(b, INDIRECT_REACH + SOFT),
++        "albedo bounce; radius unverified",
++    );
++}
++
+ /// Owners whose triangles differ between two streams (content, not boxes).
+ fn changed_owners(a: &Stream, b: &Stream) -> Vec<u32> {
+     let all: BTreeSet<u32> = a.owners().union(&b.owners()).copied().collect();
+@@ -859,15 +1227,37 @@
+                 geometry_impacts(s, id, union(ob, nb), &mut impact);
+                 Delta::GEOM
+             }
++            Edit::Paint { from, to } => {
++                if to.iter().zip(&from).all(|(a, b)| a == b) {
++                    return Err("paint: colour unchanged".into());
++                }
++                // Every user of the shared surface word, across all owners.
++                let mut users: BTreeMap<u32, [f32; 6]> = BTreeMap::new();
++                for t in next.tris.iter_mut().filter(|t| t.surf == from) {
++                    t.surf[..3].copy_from_slice(&to);
++                    for v in &t.p {
++                        let q = [v[0], v[1], v[2], v[0], v[1], v[2]];
++                        let b = users.entry(t.owner).or_insert(q);
++                        *b = union(*b, q);
++                    }
++                }
++                if users.is_empty() {
++                    return Err("paint: no triangle uses this surface word".into());
++                }
++                for (&owner, &b) in &users {
++                    paint_impacts(owner, b, &mut impact);
++                }
++                // Colour lives in vertex paint, the RT surface table and
++                // albedo bounce: conservatively the geometry domain. JC-R2-01
++                // fingerprints may inherit Rt BLAS-only inputs, Segments,
++                // GlassMask and Shadow.
++                Delta::GEOM
++            }
+             Edit::Relight {
+                 sun,
+                 lights_changed,
+             } => {
+-                let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
+-                if !finite3(sun) || !(len > 0.0) {
+-                    return Err("relight: sun not finite or zero".into());
+-                }
+-                next.sun = sun.map(|x| x / len);
++                next.sun = unit(sun).ok_or("relight: sun not finite or zero")?;
+                 if lights_changed {
+                     next.lights += 1;
+                 }
+@@ -925,6 +1315,36 @@
+             delta,
+         })
+     }
++    /// Restore a published revision (Fallback.revert_world_to) as a new
++    /// revision. The step can be undone; redo is cleared.
++    pub fn revert_to(&mut self, rev: u64) -> Result<Revision, String> {
++        let target = if self.cur.rev == rev {
++            self.cur.clone()
++        } else {
++            self.past
++                .iter()
++                .rev()
++                .find(|s| s.rev == rev)
++                .cloned()
++                .ok_or(format!("revision {rev} not kept"))?
++        };
++        let mut to = target;
++        to.rev = self.next_rev;
++        let map = remap(&self.cur, &to)?;
++        let (impact, delta) = diff(&self.cur, &to);
++        let base = self.cur.rev;
++        self.next_rev += 1;
++        let from = std::mem::replace(&mut self.cur, to.clone());
++        self.past.push(from);
++        self.future.clear();
++        Ok(Revision {
++            base,
++            next: to,
++            remap: map,
++            impact,
++            delta,
++        })
++    }
+     /// Return to the previous content under a new revision.
+     pub fn undo(&mut self) -> Result<Revision, String> {
+         self.step(true)
+@@ -943,19 +1363,21 @@
+ pub struct Seg {
+     pub first: u32,
+     pub count: u32,
+-    pub geom: u64,
++    /// Version of the Segments part (the commit that delivered it), so a
++    /// residency-only change is caught as well as a geometry change.
++    pub part: Gen,
+ }
+ 
+ /// A full segment table: starts at 0, each segment begins where the last
+ /// ended, ends at the stream end, never straddles an owner boundary, and
+ /// every segment carries `geom`.
+-pub fn segments_cover(s: &Stream, geom: u64, segs: &[Seg]) -> Result<(), String> {
++pub fn segments_cover(s: &Stream, part: Gen, segs: &[Seg]) -> Result<(), String> {
+     let mut cursor = 0u64;
+     for (i, g) in segs.iter().enumerate() {
+-        if g.geom != geom {
++        if g.part != part {
+             return Err(format!(
+-                "segment {i}: geom {} with stream geom {geom}",
+-                g.geom
++                "segment {i}: Segments part {} with snapshot part {}",
++                g.part.0, part.0
+             ));
+         }
+         if g.count == 0 || u64::from(g.first) != cursor {
+@@ -1092,15 +1514,11 @@
+                 tail.push(n.to_os_string());
+                 head = up;
+             }
++            _ if matches!(head.components().next_back(), Some(Component::ParentDir)) => {
++                return Err(std::io::Error::other(".. below a missing folder"))
++            }
+             _ => return Err(std::io::Error::other("no existing ancestor")),
+         }
+-        if tail.iter().any(|t| {
+-            Path::new(t)
+-                .components()
+-                .any(|c| matches!(c, Component::ParentDir))
+-        }) {
+-            return Err(std::io::Error::other(".. below a missing folder"));
+-        }
+     }
+ }
+ 
+@@ -1263,27 +1681,6 @@
+     fn inside(b: [f32; 6], o: [f32; 6]) -> bool {
+         o[0] <= b[0] && o[1] <= b[1] && o[2] <= b[2] && o[3] >= b[3] && o[4] >= b[4] && o[5] >= b[5]
+     }
+-    fn deliver_all(p: &mut Publisher) -> Snapshot {
+-        let (g, vv) = p.building().unwrap();
+-        for part in p.needed() {
+-            p.deliver(g, part, vv).unwrap();
+-        }
+-        p.commit().unwrap()
+-    }
+-    fn whole_table(s: &Stream, geom: u64) -> Vec<Seg> {
+-        let mut out: Vec<Seg> = vec![];
+-        for (i, t) in s.tris.iter().enumerate() {
+-            match out.last_mut() {
+-                Some(g) if s.tris[g.first as usize].owner == t.owner => g.count += 1,
+-                _ => out.push(Seg {
+-                    first: i as u32,
+-                    count: 1,
+-                    geom,
+-                }),
+-            }
+-        }
+-        out
+-    }
+ 
+     // ---- real same-source fixture (K06-340) ----
+ 
+@@ -1438,48 +1835,6 @@
+     }
+ 
+     #[test]
+-    #[ignore = "needs C05_FIXTURE"]
+-    fn real_segments_cover_and_subset() {
+-        let s = fixture();
+-        let full = whole_table(&s, 1);
+-        assert_eq!(full.len(), 3);
+-        segments_cover(&s, 1, &full).unwrap();
+-        assert!(segments_cover(&s, 1, &[]).is_err(), "empty table");
+-        assert!(segments_cover(&s, 1, &full[..1]).is_err(), "missing tail");
+-        assert!(
+-            segments_cover(&s, 1, &[full[0], full[0], full[1], full[2]]).is_err(),
+-            "duplicate"
+-        );
+-        assert!(
+-            segments_cover(&s, 1, &[full[1], full[0], full[2]]).is_err(),
+-            "reorder"
+-        );
+-        assert!(segments_cover(&s, 2, &full).is_err(), "other geom version");
+-        let mut cross = full.clone();
+-        cross[0].count += 1;
+-        cross[1].first += 1;
+-        cross[1].count -= 1;
+-        assert!(segments_cover(&s, 1, &cross).is_err(), "straddles K06-340");
+-        visible_subset(&full, &[full[0], full[2]]).unwrap();
+-        assert!(visible_subset(&full, &[full[2], full[0]]).is_err());
+-        assert!(visible_subset(&full, &[full[1], full[1]]).is_err());
+-        let mut w = World::new(s.clone());
+-        let r = w.edit(Edit::Remove { id: 1 }).unwrap();
+-        assert!(segments_cover(
+-            &r.next,
+-            2,
+-            &full
+-                .iter()
+-                .map(|g| Seg { geom: 2, ..*g })
+-                .collect::<Vec<_>>()
+-        )
+-        .is_err());
+-        segments_cover(&r.next, 2, &whole_table(&r.next, 2)).unwrap();
+-    }
+-
+-    // ---- synthetic, always run ----
+-
+-    #[test]
+     fn undo_sees_same_box_replacement() {
+         // C06-R1-09: owner 1 replaced by different content inside the same box.
+         let a = synth(vec![
+@@ -1551,159 +1906,9 @@
+         s.terrain_floor = 0.0;
+         let lo = shadow_bounds(s.bounds_of(1).unwrap(), s.floor(), s.sun).unwrap();
+         assert!(lo[3] > hi[3] && lo[1] < hi[1]);
+-    }
+-
+-    #[test]
+-    fn relight_inherits_geometry_parts_and_retires_only_light_parts() {
+-        let mut p = Publisher::new(ALLP).unwrap();
+-        let g1 = p.target(Delta::LIGHT); // first target is forced to ALL
+-        assert_eq!(p.needed().len(), 7);
+-        let s1 = deliver_all(&mut p);
+-        assert_eq!(s1.gen, g1);
+-        let g2 = p.target(Delta::LIGHT);
+-        assert_eq!(p.needed(), vec![Part::Shadow, Part::Lighting]);
+-        let (_, vv2) = p.building().unwrap();
+-        assert_eq!((vv2.geom, vv2.light), (s1.vv.geom, s1.vv.light + 1));
+-        assert!(
+-            p.deliver(g2, Part::Rt, vv2).is_err(),
+-            "inherited part refused"
+-        );
+-        assert!(
+-            p.deliver(g2, Part::Shadow, s1.vv).is_err(),
+-            "built from old light"
+-        );
+-        let s2 = deliver_all(&mut p);
+-        assert_eq!(s2.version(Part::Rt), Some(g1));
+-        assert_eq!(s2.version(Part::Shadow), Some(g2));
+-        let mut r = p.take_retired();
+-        r.sort();
+-        assert_eq!(
+-            r,
+-            vec![
+-                Retired {
+-                    part: Part::Shadow,
+-                    gen: g1
+-                },
+-                Retired {
+-                    part: Part::Lighting,
+-                    gen: g1
+-                }
+-            ]
+-        );
+-        check_frame(&s2, &s2.parts).unwrap();
+-        // Geometry change rebuilds all geometry-dependent parts.
+-        p.target(Delta::GEOM);
+-        assert_eq!(p.needed().len(), 7);
+-        p.target(Delta::RESIDENT);
+-        assert_eq!(p.needed(), vec![Part::Geometry, Part::Segments]);
+-    }
+-
+-    #[test]
+-    fn abort_and_late_delivery() {
+-        let mut p = Publisher::new(ALLP).unwrap();
+-        p.target(Delta::ALL);
+-        let s1 = deliver_all(&mut p);
+-        let g2 = p.target(Delta::GEOM);
+-        let (_, vv2) = p.building().unwrap();
+-        p.deliver(g2, Part::Geometry, vv2).unwrap();
+-        p.deliver(g2, Part::Rt, vv2).unwrap();
+-        assert!(p.deliver(g2, Part::Rt, vv2).is_err(), "twice");
+-        assert_eq!(p.commit(), None, "partial keeps the old snapshot");
+-        p.abort(g2).unwrap();
+-        assert_eq!(p.snapshot(), Some(&s1));
+-        assert!(
+-            p.deliver(g2, Part::Shadow, vv2).is_err(),
+-            "late delivery after abort"
+-        );
+-        assert_eq!(p.commit(), None, "aborted gen never commits");
+-        let mut r = p.take_retired();
+-        r.sort();
+-        assert_eq!(
+-            r,
+-            vec![
+-                Retired {
+-                    part: Part::Geometry,
+-                    gen: g2
+-                },
+-                Retired {
+-                    part: Part::Rt,
+-                    gen: g2
+-                }
+-            ]
+-        );
+-        assert!(p.abort(g2).is_err());
+-        // Superseded build: same treatment.
+-        let g3 = p.target(Delta::GEOM);
+-        let (_, vv3) = p.building().unwrap();
+-        p.deliver(g3, Part::Material, vv3).unwrap();
+-        let g4 = p.target(Delta::GEOM);
+-        assert!(g4 > g3);
+-        assert_eq!(p.deliver(g3, Part::Rt, vv3).unwrap_err().building, Some(g4));
+-        assert_eq!(
+-            p.take_retired(),
+-            vec![Retired {
+-                part: Part::Material,
+-                gen: g3
+-            }]
+-        );
+-        let (_, vv4) = p.building().unwrap();
+-        assert!(
+-            vv4.geom > vv3.geom,
+-            "domain versions never reused after abort"
+-        );
+-        let s4 = deliver_all(&mut p);
+-        let r = p.take_retired();
+-        assert_eq!(r.len(), 7, "every s1 part replaced");
+-        assert!(r.iter().all(|x| x.gen == s1.gen));
+-        assert_eq!(s4.gen, g4);
+     }
+ 
+     #[test]
+-    fn required_set_follows_rt_and_arm() {
+-        assert!(Publisher::new(&[]).is_err());
+-        let rt_off = [Part::Geometry, Part::Material, Part::Shadow, Part::Lighting];
+-        let mut p = Publisher::new(&rt_off).unwrap();
+-        p.target(Delta::ALL);
+-        assert_eq!(p.needed().len(), 4);
+-        let s = deliver_all(&mut p);
+-        assert_eq!(s.parts.len(), 4);
+-        let mut q = Publisher::new(ALLP).unwrap();
+-        q.target(Delta::ALL);
+-        let s = deliver_all(&mut q);
+-        let d = q.drop_part(Part::Rt).unwrap();
+-        assert!(d.gen > s.gen && d.version(Part::Rt).is_none() && d.vv == s.vv);
+-        assert_eq!(
+-            q.take_retired(),
+-            vec![Retired {
+-                part: Part::Rt,
+-                gen: s.gen
+-            }]
+-        );
+-        assert!(check_frame(&d, &s.parts).is_err(), "frame still binding Rt");
+-        q.target(Delta::GEOM);
+-        assert!(!q.needed().contains(&Part::Rt));
+-    }
+-
+-    #[test]
+-    fn check_frame_requires_every_part() {
+-        let mut p = Publisher::new(ALLP).unwrap();
+-        p.target(Delta::ALL);
+-        let s = deliver_all(&mut p);
+-        assert!(check_frame(&s, &[]).is_err(), "empty is not a pass");
+-        assert!(check_frame(&s, &s.parts[..3]).is_err(), "missing parts");
+-        let mut wrong = s.parts.clone();
+-        wrong[0].1 = Gen(99);
+-        assert!(check_frame(&s, &wrong).is_err());
+-        check_frame(&s, &s.parts).unwrap();
+-        let (g, vv, parts) = s.mirror();
+-        assert_eq!(g, s.gen.0);
+-        assert_eq!(vv, [s.vv.geom, s.vv.light, s.vv.resident]);
+-        assert_eq!(parts[Part::Segments as usize], s.gen.0);
+-        assert_eq!(parts[7], 0);
+-        assert_eq!(Domain::Resident as u8, 2);
+-    }
+-
+-    #[test]
+     fn save_guard_paths_and_changes() {
+         let tmp = std::env::var_os("C05_TMP")
+             .map(PathBuf::from)
+@@ -1751,4 +1956,416 @@
+         std::fs::write(tmp.join("absent.plist"), b"x").unwrap();
+         assert!(g.verify().is_err(), "a new prefs file is a change");
+     }
++    // ---- R3: publisher (C06-R2-01/02/04/06, JC-R2-01/02/03) ----
++
++    fn deliver_all(p: &mut Publisher) -> Snapshot {
++        let (g, vv) = p.building().unwrap();
++        for part in p.needed() {
++            p.deliver(g, part, vv).unwrap();
++        }
++        p.commit().unwrap()
++    }
++    fn published(p: &mut Publisher, d: Delta, rev: u64) -> Snapshot {
++        p.target(d, rev, &[]).unwrap();
++        let s = deliver_all(p);
++        p.confirm(s.gen).unwrap();
++        s
++    }
++
++    #[test]
++    fn superseded_build_keeps_its_dirty_domains() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap();
++        p.target(Delta::RESIDENT, 3, &[]).unwrap();
++        assert_eq!(p.pending(), Delta(Delta::GEOM.0 | Delta::RESIDENT.0));
++        assert_eq!(
++            p.needed().len(),
++            7,
++            "the superseded removal still rebuilds every geometry part"
++        );
++        // Retry keeps it; Revert clears it and names the revision to restore.
++        let (g, _) = p.building().unwrap();
++        let fb = p.fail(g, Fail::Retry).unwrap();
++        assert_eq!(fb.revert_world_to, None);
++        p.target(Delta::LIGHT, 4, &[]).unwrap();
++        assert_eq!(p.needed().len(), 7);
++        let (g, _) = p.building().unwrap();
++        let fb = p.fail(g, Fail::Revert).unwrap();
++        assert_eq!(fb.revert_world_to, Some(1));
++        assert_eq!(p.pending(), Delta::NONE);
++        assert!(p.take_retired().is_empty(), "nothing was delivered");
++    }
++
++    #[test]
++    fn empty_or_unknown_delta_is_a_full_build() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        published(&mut p, Delta::ALL, 1);
++        for d in [Delta::NONE, Delta(8), Delta(0x81)] {
++            p.target(d, 2, &[]).unwrap();
++            assert_eq!(p.needed().len(), 7, "{d:?}");
++        }
++    }
++
++    #[test]
++    fn probation_confirm_and_zero_rebuild_rollback() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        p.target(Delta::ALL, 1, &[]).unwrap();
++        let s0 = deliver_all(&mut p);
++        assert_eq!(p.in_probation(), Some(s0.gen));
++        assert!(
++            p.fail(s0.gen, Fail::Revert).is_err(),
++            "first commit: no LKG to return to"
++        );
++        p.confirm(s0.gen).unwrap();
++        assert_eq!(p.lkg(), Some(&s0));
++        let g2 = p.target(Delta::GEOM, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        assert_eq!(s2.gen, g2);
++        assert!(
++            p.take_retired().is_empty(),
++            "replaced versions are held during probation"
++        );
++        assert!(
++            p.target(Delta::LIGHT, 3, &[]).is_err(),
++            "no new edit during probation"
++        );
++        assert!(p.drop_parts(&[Part::Rt]).is_err());
++        let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++        let s3 = fb.snapshot.clone();
++        assert_eq!(fb.revert_world_to, Some(1));
++        assert_eq!(s3.parts, s0.parts, "LKG parts reused, zero rebuild");
++        assert!(s3.gen > s2.gen);
++        assert!(
++            s3.vv.geom > s2.vv.geom && s3.vv.light > s2.vv.light && s3.vv.resident > s2.vv.resident
++        );
++        assert_eq!(p.snapshot(), Some(&s3));
++        let mut r = p.take_retired();
++        r.sort();
++        assert_eq!(r.len(), 7);
++        assert!(
++            r.iter().all(|x| x.gen == s2.gen),
++            "only the failed commit's fresh parts"
++        );
++        assert!(p.confirm(s2.gen).is_err());
++        assert!(p.deliver(s2.gen, Part::Rt, s2.vv).is_err());
++        // Confirm path retires the replaced versions.
++        p.target(Delta::LIGHT, 5, &[]).unwrap();
++        let s4 = deliver_all(&mut p);
++        p.confirm(s4.gen).unwrap();
++        let mut r = p.take_retired();
++        r.sort();
++        assert_eq!(
++            r,
++            vec![
++                Retired {
++                    part: Part::Shadow,
++                    gen: s0.gen
++                },
++                Retired {
++                    part: Part::Lighting,
++                    gen: s0.gen
++                }
++            ]
++        );
++        assert_eq!(
++            s4.version(Part::Rt),
++            Some(s0.gen),
++            "inherited from the published snapshot"
++        );
++    }
++
++    #[test]
++    fn pressure_never_retires_the_published_snapshot() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s1 = published(&mut p, Delta::ALL, 1);
++        let g = p.target(Delta::GEOM, 2, &[]).unwrap();
++        let (_, vv) = p.building().unwrap();
++        p.deliver(g, Part::Rt, vv).unwrap();
++        p.pressure(Pressure::L1);
++        assert!(p.take_retired().is_empty(), "L1 keeps the build");
++        p.pressure(Pressure::L2);
++        assert_eq!(
++            p.take_retired(),
++            vec![Retired {
++                part: Part::Rt,
++                gen: g
++            }]
++        );
++        assert_eq!(p.snapshot(), Some(&s1));
++        assert_eq!(p.pending(), Delta::GEOM, "edit stays pending after L2");
++        p.target(Delta::NONE, 3, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        p.pressure(Pressure::L1);
++        let r = p.take_retired();
++        assert_eq!(r.len(), 7, "standby released early");
++        assert!(r.iter().all(|x| x.gen == s1.gen));
++        assert_eq!(p.snapshot(), Some(&s2), "published snapshot untouched");
++        assert!(
++            p.fail(s2.gen, Fail::Revert).is_err(),
++            "LKG no longer intact"
++        );
++        p.confirm(s2.gen).unwrap();
++    }
++
++    #[test]
++    fn drop_parts_is_atomic_and_reversible() {
++        let mut a = Publisher::new(ALLP, false).unwrap();
++        assert_eq!(
++            a.drop_parts(&[Part::Rt]).unwrap(),
++            None,
++            "before the first commit"
++        );
++        assert!(!a.required().contains(&Part::Rt) && !a.required().contains(&Part::GlassMask));
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s1 = published(&mut p, Delta::ALL, 1);
++        let d = p.drop_parts(&[Part::Rt]).unwrap().unwrap();
++        assert!(d.gen > s1.gen && d.vv == s1.vv);
++        assert!(d.version(Part::Rt).is_none() && d.version(Part::GlassMask).is_none());
++        let mut r = p.take_retired();
++        r.sort();
++        assert_eq!(
++            r,
++            vec![
++                Retired {
++                    part: Part::Rt,
++                    gen: s1.gen
++                },
++                Retired {
++                    part: Part::GlassMask,
++                    gen: s1.gen
++                }
++            ]
++        );
++        check_frame(&d, &d.parts, &[]).unwrap();
++        p.enable_parts(&[Part::Rt, Part::GlassMask]);
++        p.target(Delta::LIGHT, 2, &[]).unwrap();
++        let n = p.needed();
++        assert!(n.contains(&Part::Rt) && n.contains(&Part::GlassMask));
++        // Arm A (no GlassMask): dropping Rt is fine.
++        let arm_a = [
++            Part::Geometry,
++            Part::Rt,
++            Part::Material,
++            Part::Shadow,
++            Part::Lighting,
++        ];
++        let mut q = Publisher::new(&arm_a, false).unwrap();
++        published(&mut q, Delta::ALL, 1);
++        assert!(q.drop_parts(&[Part::Rt]).unwrap().is_some());
++        assert!(q.drop_parts(&[Part::GlassMask]).is_err(), "not required");
++    }
++
++    #[test]
++    fn check_frame_with_user_rt_off() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s = published(&mut p, Delta::ALL, 1);
++        let bound: Vec<(Part, Gen)> = s
++            .parts
++            .iter()
++            .copied()
++            .filter(|(q, _)| !matches!(q, Part::Rt | Part::GlassMask))
++            .collect();
++        check_frame(&s, &bound, &[Part::Rt, Part::GlassMask]).unwrap();
++        assert!(check_frame(&s, &bound, &[]).is_err());
++        assert!(
++            check_frame(&s, &s.parts, &[Part::Rt]).is_err(),
++            "bound and skipped"
++        );
++        assert!(check_frame(&s, &[], &[]).is_err());
++        let mut twice = s.parts.clone();
++        twice.push(s.parts[0]);
++        assert!(check_frame(&s, &twice, &[]).is_err());
++    }
++
++    #[test]
++    fn fingerprints_inherit_only_unchanged_inputs() {
++        let a = synth(vec![
++            tri(0, 0, -10.0, 1),
++            tri(1, 2, 0.0, 5),
++            tri(1, 3, 0.5, 5),
++        ]);
++        let mut w = World::new(a.clone());
++        let r = w
++            .edit(Edit::Paint {
++                from: [5, 0, 0, 1],
++                to: [9, 0, 0],
++            })
++            .unwrap();
++        assert_eq!(r.delta, Delta::GEOM);
++        assert!(r
++            .impact
++            .iter()
++            .any(|i| i.owner == 1 && i.effect == Effect::Material));
++        let all: BTreeSet<Part> = ALL_PARTS.into_iter().collect();
++        for on in [false, true] {
++            let mut p = Publisher::new(ALLP, on).unwrap();
++            p.target(Delta::ALL, a.rev, &a.part_fps(&all)).unwrap();
++            let s = deliver_all(&mut p);
++            p.confirm(s.gen).unwrap();
++            p.target(r.delta, r.next.rev, &r.next.part_fps(&all))
++                .unwrap();
++            let n = p.needed();
++            if on {
++                assert_eq!(
++                    n,
++                    vec![Part::Geometry, Part::Rt, Part::Material, Part::Lighting]
++                );
++            } else {
++                assert_eq!(n.len(), 7);
++            }
++        }
++        // Different inputs never share a fingerprint here; length is part of it.
++        assert_ne!(fp(b"abc"), fp(b"abd"));
++        assert_ne!(fp(&[0u8; 8]), fp(&[0u8; 16]));
++        assert_ne!(a.part_fp(Part::Material), r.next.part_fp(Part::Material));
++        assert_eq!(a.part_fp(Part::Rt).len, r.next.part_fp(Part::Rt).len);
++    }
++
++    #[test]
++    fn segments_follow_the_part_version() {
++        let s = synth(vec![
++            tri(0, 0, -10.0, 1),
++            tri(1, 2, 0.0, 5),
++            tri(1, 3, 0.5, 5),
++            tri(0, 4, 9.0, 1),
++        ]);
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s1 = published(&mut p, Delta::ALL, 1);
++        let v1 = s1.version(Part::Segments).unwrap();
++        let t = [
++            Seg {
++                first: 0,
++                count: 1,
++                part: v1,
++            },
++            Seg {
++                first: 1,
++                count: 2,
++                part: v1,
++            },
++            Seg {
++                first: 3,
++                count: 1,
++                part: v1,
++            },
++        ];
++        segments_cover(&s, v1, &t).unwrap();
++        assert!(segments_cover(&s, v1, &t[..2]).is_err(), "missing tail");
++        assert!(
++            segments_cover(&s, v1, &[t[1], t[0], t[2]]).is_err(),
++            "reorder"
++        );
++        assert!(
++            segments_cover(
++                &s,
++                v1,
++                &[
++                    Seg {
++                        first: 0,
++                        count: 2,
++                        part: v1
++                    },
++                    Seg {
++                        first: 2,
++                        count: 2,
++                        part: v1
++                    }
++                ]
++            )
++            .is_err(),
++            "straddles"
++        );
++        // Residency-only change: Segments rebuilds, the old table is refused.
++        p.target(Delta::RESIDENT, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        let v2 = s2.version(Part::Segments).unwrap();
++        assert_ne!(v1, v2);
++        assert!(segments_cover(&s, v2, &t).is_err());
++        visible_subset(&t, &[t[0], t[2]]).unwrap();
++        assert!(visible_subset(&t, &[t[2], t[0]]).is_err());
++    }
++
++    #[test]
++    fn huge_finite_sun_does_not_overflow() {
++        assert!(unit([1e30, 1e30, 0.0]).is_some());
++        let r = shadow_reach(100.0, [1e30, 1e30, 0.0]).unwrap();
++        assert!((r - 100.0).abs() < 0.01, "45° stays 100 m, not 0");
++        assert!(unit([0.0; 3]).is_none() && unit([f32::INFINITY, 0.0, 0.0]).is_none());
++        let mut w = World::new(synth(vec![tri(1, 0, 0.0, 1)]));
++        let r = w
++            .edit(Edit::Relight {
++                sun: [1e30, 1e30, 0.0],
++                lights_changed: false,
++            })
++            .unwrap();
++        assert!((r.next.sun[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
++    }
++
++    #[test]
++    fn world_reverts_to_a_published_revision() {
++        let mut w = World::new(synth(vec![tri(0, 0, -10.0, 1), tri(1, 2, 0.0, 5)]));
++        let base = w.cur.clone();
++        w.edit(Edit::Remove { id: 1 }).unwrap();
++        w.edit(Edit::Relight {
++            sun: [0.0, 1.0, 0.0],
++            lights_changed: true,
++        })
++        .unwrap();
++        let r = w.revert_to(base.rev).unwrap();
++        assert_eq!(r.next.hit_digest(), base.hit_digest());
++        assert!(r.next.rev > base.rev && r.delta == Delta(Delta::GEOM.0 | Delta::LIGHT.0));
++        assert!(w.revert_to(999).is_err());
++    }
++
++    #[test]
++    #[ignore = "needs C05_FIXTURE"]
++    fn real_shared_material_paint() {
++        let s = fixture();
++        let mut hist: BTreeMap<[u32; 4], usize> = BTreeMap::new();
++        for t in s.tris.iter().filter(|t| t.owner == 1) {
++            *hist.entry(t.surf).or_default() += 1;
++        }
++        let (&from, _) = hist
++            .iter()
++            .max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k)))
++            .unwrap();
++        let users = s.tris.iter().filter(|t| t.surf == from).count();
++        let outside = s
++            .tris
++            .iter()
++            .filter(|t| t.surf == from && t.owner != 1)
++            .count();
++        let mut w = World::new(s.clone());
++        let r = w
++            .edit(Edit::Paint {
++                from,
++                to: [1.0f32.to_bits(), 0, 1.0f32.to_bits()],
++            })
++            .unwrap();
++        let changed = s
++            .tris
++            .iter()
++            .zip(&r.next.tris)
++            .filter(|(a, b)| a != b)
++            .count();
++        assert_eq!(
++            changed, users,
++            "every user of the shared word, inside and outside K06-340"
++        );
++        assert!(r.remap.iter().enumerate().all(|(i, &j)| j == i as u32));
++        assert!(s
++            .tris
++            .iter()
++            .zip(&r.next.tris)
++            .all(|(a, b)| a.p == b.p && a.surf[3] == b.surf[3]));
++        assert!(r
++            .impact
++            .iter()
++            .any(|i| i.owner == 1 && i.effect == Effect::Main));
++        assert_eq!(r.impact.iter().any(|i| i.owner == 0), outside > 0);
++        assert_eq!(s.part_fp(Part::Shadow), r.next.part_fp(Part::Shadow));
++        assert_ne!(s.part_fp(Part::Rt), r.next.part_fp(Part::Rt));
++        println!("C05 paint: word {from:x?} users {users} outside K06-340 {outside}");
++    }
+ }
+--- ../../R2/C05/patch.py	2026-12-20 02:37:41
++++ static/patch.py	2026-12-20 03:49:25
+@@ -1,7 +1,7 @@
+-"""C05 R2 · install the world/publisher prototype into a D/work clone.
++"""C05 R3 · install the static world/publisher draft into a D/work clone.
+ 
+-apply(root)       adds graphics/src/apple/c05_world.rs only (new file, R2
+-                  source). Touches no shared file; without apply_hooks it is
++apply(root)       adds graphics/src/apple/c05_world.rs only (new file, R3
++                  static source). Touches no shared file; without apply_hooks it is
+                   not compiled and the app is byte-identical.
+ apply_hooks(root) for C03 only (sole public wiring author): adds one
+                   test-only module line to graphics/src/apple/mod.rs after
+@@ -22,7 +22,7 @@
+ REL = 'graphics/src/apple/c05_world.rs'
+ MOD = 'graphics/src/apple/mod.rs'
+ ANCHOR = 'mod ray;\n'
+-HOOK = ('mod ray;\n// C05 219 R2: world edits, versioned publisher, save guard (tests only, unwired).\n'
++HOOK = ('mod ray;\n// C05 219 R3: world edits, probation publisher, save guard (tests only, unwired).\n'
+         '#[cfg(test)]\nmod c05_world;\n')
+ 
+ 
+@@ -50,7 +50,7 @@
+     if dst.exists():
+         if dst.read_bytes() == body:
+             raise ValueError(f'{REL} already installed; refusing a second apply')
+-        raise ValueError(f'{REL} exists and is not C05 R2; refusing')
++        raise ValueError(f'{REL} exists and is not C05 R3; refusing')
+     with open(dst, 'xb') as f:
+         f.write(body)
+     return hashlib.sha256(body).hexdigest()
+@@ -80,5 +80,5 @@
+     dst = root / REL
+     if dst.exists():
+         if dst.read_bytes() != SRC.read_bytes():
+-            raise ValueError(f'{REL} differs from C05 R2 source; refusing to delete')
++            raise ValueError(f'{REL} differs from C05 R3 source; refusing to delete')
+         dst.unlink()
+--- ../../R2/C05/hooks.md	2026-12-20 02:38:02
++++ static/hooks.md	2026-12-20 03:50:08
+@@ -1,23 +1,19 @@
+-# C05 R2 → C03 接线说明（本轮不接线，仅约定）
++# C05 R3 静态稿 → C03（本轮不接线，仅约定）
+ 
+-裁定：试验中不接入独立原型，219 普通启动保持原样。以下是将来接线的唯一方式，C03 独占 mod.rs/render.rs。
++挂钩同 R2：`static/patch.py:apply(root)` → `apply_hooks(root)`，在 `mod ray;` 后加 `#[cfg(test)] mod c05_world;`。已在 220 的 mod.rs 上试装、试还原（evidence/patch-selftest.log）。
+ 
+-## 可选测试挂钩
+-`patch.py:apply(root)` → `apply_hooks(root)` 只加：
+-```rust
+-mod ray;
+-// C05 219 R2: world edits, versioned publisher, save guard (tests only, unwired).
+-#[cfg(test)]
+-mod c05_world;
++## 调用顺序（与 C01 R3/api.md §A 一致，全部在渲染线程）
+ ```
+-锚点 `mod ray;\n` 恰好一次，否则拒绝；`revert(root)` 逐字还原。A/V/G/F 包零字节变化。
+-运行：`C05_FIXTURE=<R2/C05>/evidence/k06-340.bin cargo test ... c05_world -- --include-ignored`（主线程执行）。
+-
+-## 运行时调用约束（C06-R1-03，取代 R1 hooks.md 第 15 行）
+-R1 建议“在 `add_completed_handler` 中调用 `complete()`”作废：`Publisher` 已不跟踪帧，帧与作业票据全部归 C01 `Ledger`（C01 R2/api.md §2）。
+-- `Publisher` 与 `Ledger` 都只在渲染线程调用，不得在 Metal 完成回调里调用。
+-- `draw()` 编码前：`let s = publisher.snapshot()` → `s.mirror()` → `ledger.begin_frame(&Snap)`。主图、阴影、镜像、RT 只读这份快照。
+-- `next_drawable()==None`（render.rs:565）：`ledger.cancel(ticket)`，不算故障，Publisher 无需动作。
+-- 建表/上传作业：`ledger.begin_job(Build, gen)` → 提交 → `poll()` 见 Completed → `ledger.end(..)` → 之后才 `publisher.deliver(gen, part, vv)`。
+-- 失败、取消、内存告警：`publisher.abort(gen)`；`take_retired()` 每项对应租约 `ledger.retire`；只有 `ledger.collect()` 返回的才可物理释放。
+-- 运行中关 RT：`publisher.drop_part(Part::Rt)` 与 `drop_part(Part::GlassMask)`，下一帧起快照不含它们。
++rev = world.edit(..)                        → g = publisher.target(rev.delta, rev.next.rev, &fps)?   // 试用期内拒绝
++建表作业 begin_job → submit → poll 见 Completed → end → publisher.deliver(g, part, vv)
++s = publisher.commit()?                     → ledger.advance_with(&s.mirror(), How::Publish, rearm)
++帧：ledger.begin_frame(&snap, probation = publisher.in_probation() == Some(s.gen))
++    Verdict::Confirmed → publisher.confirm(s.gen)
++    Verdict::Rollback  → fb = publisher.rollback_to_lkg()? → world.revert_to(fb.revert_world_to?)
++                         → ledger.advance_with(&fb.snapshot.mirror(), How::Rollback, vec![])
++构建失败：fb = publisher.fail(g, Fail::Retry | Fail::Revert)；Revert 时 world.revert_to(rev)
++内存：ledger.pressure(level) 的同时调 publisher.pressure(Pressure::L1 | L2)；现役快照永不退役
++用户临时关 RT：check_frame(&snap, &bound, &[Part::Rt, Part::GlassMask])；故障永久关 RT：publisher.drop_parts(&[Part::Rt])
++publisher.take_retired() → 每项 ledger.retire_part(part as u8, gen.0) → 只有 ledger.collect() 返回的才可释放
++```
++`fps` 只在开启 JC-R2-01 并行试（`Publisher::new(parts, true)`）时需要：`world.cur.part_fps(publisher.required())`。默认关闭。

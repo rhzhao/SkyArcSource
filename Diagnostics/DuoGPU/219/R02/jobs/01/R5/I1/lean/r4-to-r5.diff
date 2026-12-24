@@ -1,0 +1,410 @@
+--- a/lean_patch.py
++++ b/lean_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional R4 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
++"""Optional R5 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
+ from pathlib import Path
+ import os
+ import runpy
+@@ -62,7 +62,7 @@
+         before, after = after, before
+     for name, data in before.items():
+         if (apple/name).read_bytes() != data:
+-            raise ValueError('R4 I1 source mismatch or duplicate operation: '+name)
++            raise ValueError('R5 I1 source mismatch or duplicate operation: '+name)
+     publish({apple/name:(before[name],after[name]) for name in CHANGED})
+ 
+ 
+--- a/lean/runtime.sha256
++++ b/lean/runtime.sha256
+@@ -1,4 +1,4 @@
+-fb5fabc3ead2fc8c2063c78f8d1c0d184ea9f69ed4046715b60dbbaad545140f  full/graphics/src/apple/meter.rs
++3a6d0e71a67aa5b3fbb4e5d263cfddded3502a5b0ecff1f6d30bd718b09d591b  full/graphics/src/apple/meter.rs
+ 0d6e706e98e476b7f223d9dc4b6f71f2138c47820534e1230d949adcbb14f21f  full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  full/graphics/src/apple/meter/platform.rs
+ 3443ad40090c1901d3de6241d036893c35b723e0d243081f8f1fccff90d534e5  full/graphics/src/apple/meter/verify.rs
+@@ -7,12 +7,12 @@
+ c303b6cdc828f2c5c2ed8b91610f93381aa77c5490200916bad176eae4a9252f  full/graphics/src/apple/meter/panel.rs
+ cec2f9e30f0c87b2e3c5048bd558495bf3e80498b4ff85c6c191e3c9cf05f802  full/graphics/src/apple/meter/meter.metal
+ 63ef3f770aac3400c8fe77e17687f3a3cf6591fa8fc819ceae16a131fffbb509  full/graphics/src/apple/meter/sha.in
+-4755fd2d23b19e2e658377e8c7960530af361a595a579828a02bc050b909c8cb  lean/full/graphics/src/apple/meter.rs
++22f2aa2766d0ae035d6bb4cb40ef65971b323a6f05d145ad714ab66bd3d7411e  lean/full/graphics/src/apple/meter.rs
+ 37167cadde8563f02546ef3798bdc4a30b373db697201073c197dd22c4527a84  lean/full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  lean/full/graphics/src/apple/meter/platform.rs
+ 37df440e8483920770737a8bba350826a1133dc1df5417a654070f318bbba01d  lean/full/graphics/src/apple/meter/verify.rs
+ 9eff9fd75dfdec547fa1107558bd00cc8bd3ce8872d9299cda939989e1dc5edf  lean/full/graphics/src/apple/meter/report.rs
+-145d04f54a1b1eaa60ff88ad971f451a37b94891d7dc8137d82c909144fea26f  lean/full/graphics/src/apple/meter/worker.rs
++a413b2293c1a8fce2ee1b5f07899c436d3fed99e4c1756db7c388d8dac61a855  lean/full/graphics/src/apple/meter/worker.rs
+ c303b6cdc828f2c5c2ed8b91610f93381aa77c5490200916bad176eae4a9252f  lean/full/graphics/src/apple/meter/panel.rs
+ cec2f9e30f0c87b2e3c5048bd558495bf3e80498b4ff85c6c191e3c9cf05f802  lean/full/graphics/src/apple/meter/meter.metal
+ 63ef3f770aac3400c8fe77e17687f3a3cf6591fa8fc819ceae16a131fffbb509  lean/full/graphics/src/apple/meter/sha.in
+--- a/lean/full/graphics/src/apple/meter.rs
++++ b/lean/full/graphics/src/apple/meter.rs
+@@ -80,7 +80,8 @@
+         while v & 3 != 2 && v != u64::MAX {
+             match self.state.compare_exchange_weak(
+                 v,
+-                (v & !3) + 4,
++                // Exhaustion permanently closes this notice instead of reusing an old epoch.
++                (v & !3).saturating_add(4),
+                 Ordering::AcqRel,
+                 Ordering::Acquire,
+             ) {
+@@ -99,13 +100,18 @@
+     }
+     fn begin(&self) -> Option<u64> {
+         let v = self.state.load(Ordering::Acquire);
+-        if v & 3 != 0 {
+-            return None;
+-        }
++        // Backoff only limits *requests*. A naturally drawn, eligible HUD
++        // can carry the receipt immediately, but under a fresh epoch.
++        let epoch = match v & 3 {
++            0 => v.checked_add(1)?,
++            3 => v.checked_add(2)?,
++            _ => return None,
++        };
+         self.state
+-            .compare_exchange(v, v + 1, Ordering::AcqRel, Ordering::Acquire)
+-            .ok()
+-            .map(|_| v + 1)
++            .compare_exchange(v, epoch, Ordering::AcqRel, Ordering::Acquire)
++            .ok()?;
++        self.retry_ticks.set(0);
++        Some(epoch)
+     }
+     fn presented(state: &AtomicU64, epoch: u64, t: f64) -> bool {
+         let valid = t.is_finite() && t > 0.;
+@@ -337,7 +343,7 @@
+                     "background" => notice.invalidate(),
+                     // Preserve an attached handler. Pressure must not issue
+                     // a fresh frame or invalidate a valid pending receipt.
+-                    "memory" => notice.unsubmitted(),
++                    "memory" if self.gpu.ready() => notice.unsubmitted(),
+                     _ => {}
+                 }
+             }
+@@ -399,10 +405,15 @@
+             }
+             return;
+         }
++        if b == Back {
++            // Consume the panel once, after retirement. Discard any queued
++            // screenshot request. The normal dirty home draw is sufficient.
++            self.meter = None;
++            self.redraw = false;
++            self.meter_refresh();
++            return;
++        }
+         match b {
+-            Back => {
+-                self.meter = None;
+-            }
+             Open if m.developer => {
+                 m.developer = false;
+             }
+--- a/lean/full/graphics/src/apple/meter/worker.rs
++++ b/lean/full/graphics/src/apple/meter/worker.rs
+@@ -274,7 +274,7 @@
+     layers: Option<(Owned<AccelerationStructure>, Board)>,
+     alu_reference: Vec<Word>,
+     seeds: Vec<Job>,
+-    fixtures: Vec<Buffers>,
++    fixtures: Vec<Option<Buffers>>,
+     captured: Option<verify::Capture>,
+ }
+ impl Gpu<'_> {
+@@ -364,6 +364,7 @@
+             Some(i) => self
+                 .fixtures
+                 .get(i)
++                .and_then(Option::as_ref)
+                 .ok_or("read-only input no longer available")?,
+             None => b,
+         };
+@@ -403,6 +404,11 @@
+         } else {
+             fixture_slot(&self.seeds, job)?
+         };
++        if let Some(i) = slot {
++            if self.fixtures.get(i).and_then(Option::as_ref).is_none() {
++                return Err("fixture read outside lifetime".into());
++            }
++        }
+         let mut b = Buffers {
+             job,
+             slot,
+@@ -608,9 +614,64 @@
+         .ok_or_else(|| format!("missing read-only input {} {}", job.label, job.n))
+ }
+ 
++// Intervals are inclusive and refer to the frozen block order, never to a
++// clock. Count payload bytes only: immutable inputs, one current output,
++// writes reference and ALU capture. Driver allocations and BLAS are separate.
++#[derive(Debug)]
++struct FixtureWindow {
++    first: usize,
++    last: usize,
++}
++fn fixture_windows(jobs: &[Job], seeds: &[Job]) -> Result<(Vec<FixtureWindow>, usize), String> {
++    let mut windows: Vec<_> = seeds
++        .iter()
++        .map(|_| FixtureWindow {
++            first: usize::MAX,
++            last: 0,
++        })
++        .collect();
++    for (index, &job) in jobs.iter().enumerate() {
++        if let Some(i) = fixture_slot(seeds, job)? {
++            windows[i].first = windows[i].first.min(index);
++            windows[i].last = index;
++        }
++    }
++    if windows.is_empty() || windows.iter().any(|w| w.first > w.last) {
++        return Err("unused or empty fixture".into());
++    }
++    windows[0].first = 0; // shared source prepared during setup
++    let mut peak = 0;
++    for (i, &job) in jobs.iter().enumerate() {
++        let mut words = 2 * super::plan::N; // writes reference and retained FP32 copy
++        for (w, seed) in windows.iter().zip(seeds) {
++            if w.first <= i && i <= w.last {
++                words = words.checked_add(seed.n).ok_or("input size overflow")?;
++            }
++        }
++        let bytes = words
++            .checked_add(job.words())
++            .and_then(|n| n.checked_mul(16))
++            .ok_or("fixture size overflow")?;
++        peak = peak.max(bytes);
++    }
++    if peak > 136 * 1024 * 1024 {
++        return Err("lean full fixture budget exceeded".into());
++    }
++    Ok((windows, peak))
++}
++
+ impl Gpu<'_> {
+-    fn prepare_fixtures(&mut self, jobs: &[Job], r: &mut Report) -> Result<(), String> {
++    fn prepare_fixtures(
++        &mut self,
++        jobs: &[Job],
++        r: &mut Report,
++    ) -> Result<Vec<FixtureWindow>, String> {
+         let seeds = fixture_plan(jobs)?;
++        let (windows, peak) = if r.mode == Mode::Full {
++            fixture_windows(jobs, &seeds)?
++        } else {
++            (Vec::new(), 20 * 1024 * 1024)
++        };
+         let sizes: Vec<_> = seeds.iter().skip(1).map(|s| s.n).collect();
+         let words = seeds[0].n + sizes.iter().sum::<usize>();
+         let readers = jobs
+@@ -626,51 +687,114 @@
+             "source_count":1,"readers":readers,"planned_input_bytes":words*16,
+             "input_words_checked":0,"alu_words_checked":0,"alu_outputs":0,
+             "sealed_at":null,"max_abs":null,"first_error":null,"errors":0});
+-        for &seed in &seeds {
+-            self.gate.check()?;
+-            let fixture = self.prepare(seed, true)?;
+-            self.fixtures.push(fixture);
+-            r.peak_bytes = r.peak_bytes.max(self.d.current_allocated_size());
+-        }
++        eprintln!("Duo meter lean budget run={} mode={} cumulative_input_bytes={} peak_payload_bytes={} excludes=scene,blas,driver,aux",
++            r.run, r.mode.name(), words*16, peak);
+         self.seeds = seeds;
++        self.fixtures.resize_with(self.seeds.len(), || None);
++        for i in 0..self.seeds.len() {
++            if i == 0 || r.mode == Mode::Quick {
++                self.open_input(i, r)?;
++            }
++        }
++        Ok(windows)
++    }
++
++    fn open_input(&mut self, i: usize, r: &mut Report) -> Result<(), String> {
++        self.gate.check()?;
++        let seed = self.seeds[i];
++        if self.fixtures[i].is_some()
++            || (seed.kind == Kind::Texlin && seed.n == 1 << 22 && self.fixtures[0].is_some())
++        {
++            return Err("overlapping lean fixture lifetime".into());
++        }
++        let b = self.prepare(seed, true)?;
++        self.fixtures[i] = Some(b);
++        r.peak_bytes = r.peak_bytes.max(self.d.current_allocated_size());
+         Ok(())
+     }
+ 
+-    // Only called after every submitted GPU command has retired. The worker
+-    // is the sole submitter. Seal it before the first deferred read.
+-    fn audit(&self, r: &mut Report) -> Result<(), String> {
++    // A block has returned from its autorelease pool before the last reader
++    // can be audited. A failed audit leaves the run closed to further work.
++    fn retire_input(&mut self, i: usize, r: &mut Report) -> Result<(), String> {
++        self.gate.check()?;
++        if r.submitted == 0
++            || r.completed != r.submitted
++            || r.metal_error.is_some()
++            || r.missing_callback.is_some()
++            || r.retirement_unknown
++        {
++            return Err("incomplete fixture retirement".into());
++        }
++        let expected = self.seeds[i];
++        let b = self.fixtures[i].take().ok_or("fixture already retired")?;
++        let correct_input = match expected.kind {
++            Kind::Contiguous => b.src.is_some() && b.tex.is_none(),
++            Kind::Texlin => b.tex.is_some() && b.src.is_none(),
++            _ => false,
++        };
++        if !correct_input
++            || b.job.kind != expected.kind
++            || b.job.n != expected.n
++            || b.slot.is_some()
++            || b.dst.is_some()
++            || !b.rays.is_empty()
++        {
++            return Err("missing or mismatched shared input".into());
++        }
++        b.inputs(self.gate)?;
++        let n = b.job.n;
++        drop(b);
++        self.gate.check()?;
++        let checked = r.fixture_audit["input_words_checked"]
++            .as_u64()
++            .ok_or("missing group count")?;
++        r.fixture_audit["input_words_checked"] = json!(checked + n as u64);
++        Ok(())
++    }
++
++    fn group_edge(
++        &mut self,
++        windows: &[FixtureWindow],
++        index: usize,
++        before: bool,
++        r: &mut Report,
++    ) -> Result<(), String> {
++        for (i, w) in windows.iter().enumerate() {
++            if before && i != 0 && w.first == index {
++                self.open_input(i, r)?;
++            } else if !before && w.last == index {
++                self.retire_input(i, r)?;
++            }
++        }
++        Ok(())
++    }
++
++    // Only the final seal certifies the run. Full inputs were checked one
++    // group at a time. Quick keeps its original end-of-loop verification.
++    fn audit(&mut self, r: &mut Report) -> Result<(), String> {
+         self.gate.seal_submissions()?;
+         if r.submitted == 0
+             || r.completed != r.submitted
+             || r.metal_error.is_some()
+             || r.missing_callback.is_some()
++            || r.retirement_unknown
+             || self.seeds.len() != self.fixtures.len()
+         {
+             return Err("incomplete fixture retirement".into());
+         }
+         r.fixture_audit["sealed_at"] = json!(r.submitted);
+-        let mut words = 0usize;
+-        for (b, expected) in self.fixtures.iter().zip(&self.seeds) {
+-            self.gate.check()?;
+-            let correct_input = match expected.kind {
+-                Kind::Contiguous => b.src.is_some() && b.tex.is_none(),
+-                Kind::Texlin => b.tex.is_some() && b.src.is_none(),
+-                _ => false,
+-            };
+-            if !correct_input
+-                || b.job.kind != expected.kind
+-                || b.job.n != expected.n
+-                || b.slot.is_some()
+-                || b.dst.is_some()
+-                || !b.rays.is_empty()
+-            {
+-                return Err("missing or mismatched shared input".into());
+-            }
+-            b.inputs(self.gate)?;
+-            words += b.job.n;
+-            r.fixture_audit["input_words_checked"] = json!(words);
+-        }
+-        if r.fixture_audit["planned_input_bytes"] != json!(words * 16) {
++        if r.mode == Mode::Quick {
++            for i in 0..self.fixtures.len() {
++                self.retire_input(i, r)?;
++            }
++        }
++        let words = r.fixture_audit["input_words_checked"]
++            .as_u64()
++            .ok_or("missing group count")?;
++        if self.fixtures.iter().any(Option::is_some)
++            || words == 0
++            || r.fixture_audit["planned_input_bytes"] != json!(words * 16)
++        {
+             return Err("fixture coverage mismatch".into());
+         }
+         let capture = self
+@@ -955,8 +1079,9 @@
+     }
+     // The ordinary path still prepares the full oracle in setup. The trial
+     // retains only immutable inputs here and computes its oracle after sealing.
++    let mut windows = Vec::new();
+     if r.lean_host {
+-        gpu.prepare_fixtures(&jobs, r)?;
++        windows = gpu.prepare_fixtures(&jobs, r)?;
+     } else if let Some(job) = jobs.iter().find(|job| job.kind == Kind::Alu) {
+         gpu.alu_reference
+             .try_reserve_exact(job.n)
+@@ -973,9 +1098,15 @@
+     // Warm the independent writes reference before the first bracket.
+     let mut initial = Row::new(REFERENCE);
+     autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0))?;
+-    for job in jobs {
++    for (index, job) in jobs.into_iter().enumerate() {
+         gate.check()?;
++        if !windows.is_empty() {
++            autoreleasepool(|| gpu.group_edge(&windows, index, true, r))?;
++        }
+         autoreleasepool(|| gpu.block(job, &mut reference, r))?;
++        if !windows.is_empty() {
++            gpu.group_edge(&windows, index, false, r)?;
++        }
+         if job.kind == Kind::Alu {
+             // Discard the CPU oracle before any larger memory working set.
+             gpu.alu_reference = Vec::new();
+@@ -1035,6 +1166,19 @@
+             r.gpu = "unavailable".into();
+             Err("no Metal device".into())
+         };
++        if let Err(reason) = &result {
++            if r.lean_host {
++                if reason != "cancelled"
++                    && r.fixture_audit.is_object()
++                    && r.fixture_audit["first_error"].is_null()
++                {
++                    r.fixture_audit["first_error"] = json!(reason);
++                    r.fixture_audit["errors"] = json!(1);
++                }
++                eprintln!("Duo meter lean stopped run={} reason={:?} retry=false fallback=separate-run-only",
++                    r.run, reason);
++            }
++        }
+         r.created = ledger.created.get();
+         r.live = ledger.live.get();
+         r.peak_objects = ledger.peak.get();
+--- a/lean/full/graphics/src/apple/render.rs
++++ b/lean/full/graphics/src/apple/render.rs
+@@ -604,8 +604,9 @@
+             );
+         }
+         #[cfg(target_os = "ios")]
+-        if let Some(notice) = meter_notice {
+-            if self.ui.pending.is_none() && self.scene.is_some() && session.is_none() && !v.map {
++        if let Some(notice) = meter_notice.filter(|_| self.scene.is_some() && session.is_none() && !v.map) {
++            // Loading shells never arm or defer the first 3D receipt.
++            if self.ui.pending.is_none() {
+                 notice.attach(drawable, out);
+             } else {
+                 // A submitted drawable with a pending HUD is not a menu receipt.

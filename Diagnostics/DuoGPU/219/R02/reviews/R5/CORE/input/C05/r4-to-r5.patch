@@ -1,0 +1,851 @@
+--- ../../R4/C05/static/src/c05_world.rs	2026-12-20 07:36:58
++++ static/src/c05_world.rs	2026-12-20 08:06:28
+@@ -1,4 +1,4 @@
+-//! C05 R4 (Duo 219 R02) · world edits, per-part versioned publish and
++//! C05 R5 (Duo 219 R02) · world edits, per-part versioned publish and
+ //! save isolation for dynamic-world fixtures. Unwired prototype: compiled
+ //! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+@@ -292,6 +292,9 @@
+     fp_inherit: bool,
+     /// Probation commit ended by pressure without confirm (no rollback).
+     forfeited: Option<Gen>,
++    /// No confirmed snapshot exists (a forfeited or first commit failed):
++    /// the only way on is a full rebuild (C06-R4-01 failure exit).
++    needs_rebuild: bool,
+ }
+ 
+ impl Publisher {
+@@ -302,6 +305,9 @@
+         if required.is_empty() {
+             return Err("publisher needs at least one part".into());
+         }
++        if required.contains(&Part::GlassMask) && !required.contains(&Part::Rt) {
++            return Err("GlassMask needs Rt (C06-R4-07)".into());
++        }
+         Ok(Self {
+             required,
+             next_gen: 1,
+@@ -316,6 +322,7 @@
+             fps: BTreeMap::new(),
+             fp_inherit,
+             forfeited: None,
++            needs_rebuild: false,
+         })
+     }
+     pub fn required(&self) -> &BTreeSet<Part> {
+@@ -336,11 +343,19 @@
+                 p.snap.gen.0
+             ));
+         }
+-        let d = if d.0 == 0 || d.0 & !Delta::ALL.0 != 0 || self.current.is_none() {
+-            Delta::ALL
+-        } else {
+-            d
+-        };
++        // C06-R4-01: after a pressure forfeit the in-use commit is NOT the
++        // last good one. Nothing new may start until a completed frame
++        // confirms it, or its failure turns the publisher into a rebuild.
++        if let Some(g) = self.forfeited {
++            return Err(format!("forfeited commit {} awaits confirm or fail", g.0));
++        }
++        let d =
++            if d.0 == 0 || d.0 & !Delta::ALL.0 != 0 || self.current.is_none() || self.needs_rebuild
++            {
++                Delta::ALL
++            } else {
++                d
++            };
+         if let Some(b) = self.building.take() {
+             self.retired
+                 .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
+@@ -501,6 +516,7 @@
+                 self.retired.extend(p.standby);
+                 self.lkg = Some(p.snap);
+                 self.lkg_intact = true;
++                self.needs_rebuild = false;
+                 Ok(())
+             }
+             other => {
+@@ -516,6 +532,14 @@
+     /// LKG under a new gen and strictly newer vv, zero rebuild; its fresh
+     /// parts are retired. Fails when there is nothing intact to return to.
+     pub fn fail(&mut self, g: Gen, kind: Fail) -> Result<Fallback, String> {
++        if self.forfeited == Some(g) && self.probation.is_none() {
++            // The unconfirmed commit failed and there is no last good one.
++            self.forfeited = None;
++            self.lkg = None;
++            self.lkg_intact = false;
++            self.needs_rebuild = true;
++            return Err(format!("forfeited commit {} failed: no confirmed snapshot; stop frames, target() rebuilds every part", g.0));
++        }
+         if self.building.as_ref().is_some_and(|b| b.gen == g) {
+             let b = self.building.take().expect("checked");
+             self.retired
+@@ -545,7 +569,13 @@
+         if self.probation.as_ref().is_some_and(|p| p.snap.gen == g) {
+             let lkg = match (&self.lkg, self.lkg_intact) {
+                 (Some(l), true) => l.clone(),
+-                _ => return Err(format!("probation {} failed with no intact LKG", g.0)),
++                _ => {
++                    // First commit (or LKG lost): no good snapshot to return to.
++                    let p = self.probation.take().expect("checked");
++                    self.retired.extend(p.fresh);
++                    self.needs_rebuild = true;
++                    return Err(format!("probation {} failed with no intact LKG: stop frames, target() rebuilds every part", g.0));
++                }
+             };
+             let p = self.probation.take().expect("checked");
+             self.retired.extend(p.fresh);
+@@ -707,6 +737,12 @@
+     pub fn lkg(&self) -> Option<&Snapshot> {
+         self.lkg.as_ref().filter(|_| self.lkg_intact)
+     }
++    pub fn needs_rebuild(&self) -> bool {
++        self.needs_rebuild
++    }
++    pub fn forfeited(&self) -> Option<Gen> {
++        self.forfeited
++    }
+     pub fn in_probation(&self) -> Option<Gen> {
+         self.probation.as_ref().map(|p| p.snap.gen)
+     }
+@@ -1225,6 +1261,15 @@
+         delta = delta.union(Delta::LIGHT);
+         light_impacts(&mut impact, "undo/redo relight");
+     }
++    if from.resident != to.resident {
++        delta = delta.union(Delta::RESIDENT);
++    }
++    if from.terrain_floor.to_bits() != to.terrain_floor.to_bits() {
++        // Terrain changes geometry and shadow receivers: unclassified, ALL.
++        delta = Delta::ALL;
++        geometry_impacts(from, 0, WHOLE, &mut impact);
++        light_impacts(&mut impact, "terrain floor changed");
++    }
+     (impact, delta)
+ }
+ 
+@@ -1427,8 +1472,30 @@
+     /// Record the current revision and its history position as published
+     /// (call when the Publisher's snapshot built from `cur.rev` is
+     /// confirmed). `revert_to` can only return here.
+-    pub fn mark_published(&mut self) {
+-        self.published = Some((self.cur.clone(), self.past.clone(), self.future.clone()));
++    pub fn mark_published(&mut self, rev: u64) -> Result<(), String> {
++        // C06-R4-03: the confirmed commit may be older than `cur` (the world
++        // edited ahead). Bind the revision that commit was built from, at
++        // the history position it had: its past, and everything after it
++        // (in order) as its future.
++        if self.cur.rev == rev {
++            self.published = Some((self.cur.clone(), self.past.clone(), self.future.clone()));
++            return Ok(());
++        }
++        if let Some(i) = self.past.iter().position(|s| s.rev == rev) {
++            let mut fut = self.future.clone();
++            fut.push(self.cur.clone());
++            fut.extend(self.past[i + 1..].iter().rev().cloned());
++            self.published = Some((self.past[i].clone(), self.past[..i].to_vec(), fut));
++            return Ok(());
++        }
++        if let Some(j) = self.future.iter().position(|s| s.rev == rev) {
++            let mut past = self.past.clone();
++            past.push(self.cur.clone());
++            past.extend(self.future[j + 1..].iter().rev().cloned());
++            self.published = Some((self.future[j].clone(), past, self.future[..j].to_vec()));
++            return Ok(());
++        }
++        Err(format!("revision {rev} is not in the history"))
+     }
+     /// Return to the previous content under a new revision.
+     pub fn undo(&mut self) -> Result<Revision, String> {
+@@ -2100,10 +2167,8 @@
+         p.target(Delta::ALL, 1, &[]).unwrap();
+         let s0 = deliver_all(&mut p);
+         assert_eq!(p.in_probation(), Some(s0.gen));
+-        assert!(
+-            p.fail(s0.gen, Fail::Revert).is_err(),
+-            "first commit: no LKG to return to"
+-        );
++        // R5: a failing first commit is the rebuild exit (r4_01); here it
++        // is confirmed.
+         p.confirm(s0.gen).unwrap();
+         assert_eq!(p.lkg(), Some(&s0));
+         let g2 = p.target(Delta::GEOM, 2, &[]).unwrap();
+@@ -2192,7 +2257,8 @@
+             p.fail(s2.gen, Fail::Revert).is_err(),
+             "LKG no longer intact"
+         );
+-        p.confirm(s2.gen).unwrap();
++        assert!(p.needs_rebuild(), "R5: the failure exit is a full rebuild");
++        assert!(p.confirm(s2.gen).is_err());
+     }
+ 
+     #[test]
+@@ -2393,7 +2459,7 @@
+     fn world_reverts_to_a_published_revision() {
+         let mut w = World::new(synth(vec![tri(0, 0, -10.0, 1), tri(1, 2, 0.0, 5)]));
+         let base = w.cur.clone();
+-        w.mark_published();
++        w.mark_published(w.cur.rev).unwrap();
+         w.edit(Edit::Remove { id: 1 }).unwrap();
+         w.edit(Edit::Relight {
+             sun: [0.0, 1.0, 0.0],
+@@ -2486,7 +2552,8 @@
+             "same items, same order, nothing dropped"
+         );
+         assert_eq!(p.in_probation(), None, "probation ended: no deadlock");
+-        assert!(p.fail(s2.gen, Fail::Revert).is_err(), "rollback forfeited");
++        assert!(p.rollback_to_lkg().is_err(), "rollback forfeited");
++        assert!(p.lkg().is_none() && !p.needs_rebuild());
+         assert_eq!(p.snapshot(), Some(&s2));
+         p.confirm(s2.gen).unwrap();
+         assert_eq!(p.lkg(), Some(&s2), "a completed frame still confirms it");
+@@ -2494,8 +2561,11 @@
+         // Without a later confirm, the next edit is still allowed.
+         let s3 = deliver_all(&mut p);
+         p.pressure(Pressure::L2);
+-        assert!(p.target(Delta::LIGHT, 4, &[]).is_ok());
++        // R5 (C06-R4-01): nothing new starts on an unconfirmed commit.
++        assert!(p.target(Delta::LIGHT, 4, &[]).is_err());
+         assert!(p.lkg().is_none() && p.snapshot() == Some(&s3));
++        p.confirm(s3.gen).unwrap();
++        assert!(p.target(Delta::LIGHT, 4, &[]).is_ok());
+     }
+ 
+     #[test]
+@@ -2543,7 +2613,7 @@
+         })
+         .unwrap();
+         let a = w.cur.clone();
+-        w.mark_published();
++        w.mark_published(w.cur.rev).unwrap();
+         let (past_len, fut_len) = (w.past.len(), w.future.len());
+         // Undo moves the published state into `future`; the undone build
+         // fails; we return to A. (R3 searched only `past`.)
+@@ -2607,5 +2677,89 @@
+             "state unchanged by the refused Retry"
+         );
+         assert!(q.fail(s2.gen, Fail::Revert).is_ok());
++    }
++    // ---- R5: C06-R4 counterexamples ----
++
++    #[test]
++    fn r4_01_forfeited_commit_has_a_defined_failure_exit() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        p.pressure(Pressure::L1);
++        let _ = p.take_retired();
++        // C06 example: s3 started before s2 is confirmed -> refused now.
++        assert!(p.target(Delta::LIGHT, 3, &[]).is_err());
++        assert!(
++            p.lkg().is_none(),
++            "the unconfirmed s2 is never the last good one"
++        );
++        // s2's frame fails (Sticky): no rollback target, explicit rebuild exit.
++        assert!(p.fail(s2.gen, Fail::Revert).is_err());
++        assert!(p.needs_rebuild() && p.forfeited().is_none());
++        p.target(Delta::LIGHT, 4, &[]).unwrap();
++        assert_eq!(p.needed().len(), 7, "rebuild every part");
++        let s4 = deliver_all(&mut p);
++        p.confirm(s4.gen).unwrap();
++        assert!(!p.needs_rebuild() && p.lkg() == Some(&s4));
++        // First commit failing is the same exit.
++        let mut q = Publisher::new(ALLP, false).unwrap();
++        q.target(Delta::ALL, 1, &[]).unwrap();
++        let f = deliver_all(&mut q);
++        assert!(q.fail(f.gen, Fail::Revert).is_err() && q.needs_rebuild());
++        assert_eq!(q.take_retired().len(), 7, "its fresh parts are retired");
++    }
++
++    #[test]
++    fn r4_03_mark_published_binds_the_confirmed_revision() {
++        let mut w = World::new(synth(vec![tri(0, 0, -10.0, 1), tri(1, 2, 0.0, 5)]));
++        w.edit(Edit::Move {
++            id: 1,
++            offset: [1.0, 0.0, 0.0],
++        })
++        .unwrap();
++        let a = w.cur.clone();
++        // The world edits ahead before the commit built from `a` is confirmed.
++        w.edit(Edit::Move {
++            id: 1,
++            offset: [2.0, 0.0, 0.0],
++        })
++        .unwrap();
++        w.edit(Edit::Remove { id: 1 }).unwrap();
++        w.mark_published(a.rev).unwrap();
++        let r = w.revert_to(a.rev).unwrap();
++        assert_eq!(r.next.hit_digest(), a.hit_digest());
++        // History position of `a`: one step back to the original, two forward.
++        w.redo().unwrap();
++        w.redo().unwrap();
++        assert!(w.redo().is_err());
++        assert!(w.mark_published(999).is_err());
++        // diff sees residency and terrain changes.
++        let x = synth(vec![tri(1, 0, 0.0, 1)]);
++        let mut y = x.clone();
++        y.resident = 2;
++        assert_eq!(diff(&x, &y).1, Delta::RESIDENT);
++        let mut z = x.clone();
++        z.terrain_floor = -3.0;
++        assert_eq!(diff(&x, &z).1, Delta::ALL);
+     }
++
++    #[test]
++    fn r4_07_glassmask_needs_rt_and_first_snapshot_is_all_fresh() {
++        assert!(Publisher::new(&[Part::Geometry, Part::GlassMask], false).is_err());
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        p.target(Delta::LIGHT, 1, &[]).unwrap();
++        let s = deliver_all(&mut p);
++        assert!(
++            s.parts.iter().all(|&(_, v)| v == s.gen),
++            "first snapshot: every part delivered by it"
++        );
++        let (g, vv, parts) = s.mirror();
++        assert!(
++            g > 0
++                && vv.iter().all(|&x| x > 0)
++                && parts[..7].iter().all(|&x| x == g)
++                && parts[7] == 0
++        );
++    }
+ }
+--- ../../R4/C05/static/joint_test.rs	2026-12-20 07:37:15
++++ static/joint_test.rs	2026-12-20 08:06:49
+@@ -1,7 +1,7 @@
+-//! C05 R4 · direct joint test: this round's static Publisher with C01's
+-//! actual budget219.rs (R3, the newest C01 file; no R4 yet). CPU only.
++//! C05 R5 · joint test: this round's static Publisher with the newest real
++//! C01 budget219.rs (R4 until C01 R5 publishes one), in place. CPU only.
+ //!   rustc --edition 2021 --test static/joint_test.rs -o tmp/joint && tmp/joint --nocapture
+-#[path = "../../../R3/C01/budget219.rs"]
++#[path = "../../../R4/C01/budget219.rs"]
+ #[allow(dead_code)]
+ mod c01;
+ #[path = "src/c05_world.rs"]
+@@ -73,7 +73,9 @@
+ fn retire(l: &mut Ledger, p: &mut Publisher) -> usize {
+     let mut n = 0;
+     for r in p.take_retired() {
+-        n += l.retire_part(r.part as u8, r.gen.0).len();
++        let one = l.retire_part(r.part as u8, r.gen.0);
++        assert!(one.refused.is_empty(), "refused {:?}", one.refused);
++        n += one.retired.len();
+     }
+     n
+ }
+@@ -98,20 +100,17 @@
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+     let handed = p.pressure(Pressure::L1);
+-    // Counterexample (C06-R3-01): retiring BEFORE forfeit_rollback hands
+-    // the items to a ledger that still protects them as "good": silently 0.
+-    let mut probe = 0;
+-    for r in &handed {
+-        probe += l.retire_part(r.part as u8, r.gen.0).len();
+-    }
+-    assert_eq!(probe, 0, "wrong order loses the retire silently (C01 side)");
+-    // Fixed order: pressure -> forfeit_rollback -> retire_part.
+-    l.forfeit_rollback();
+-    let mut retired = 0;
+-    for r in p.take_retired() {
+-        retired += l.retire_part(r.part as u8, r.gen.0).len();
+-    }
++    // C01 R4: retiring before the forfeit is now reported as refused.
++    let probe = l.retire_part(handed[0].part as u8, handed[0].gen.0);
++    assert!(probe.retired.is_empty() && !probe.refused.is_empty(), "C01 R4 reports the protected lease");
++    // Fixed order, one call: forfeit + retire.
++    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
++    let r = l.forfeit_rollback(&items);
++    assert!(r.refused.is_empty());
++    let retired = r.retired.len();
+     assert_eq!(retired, 7, "every s1 lease retired through retire_part");
++    // R5 (C06-R4-01): no new edit before the forfeited commit is confirmed.
++    assert!(p.target(Delta::LIGHT, 3, &[]).is_err());
+     let v = frame(&mut l, &s2, false, &leases, Outcome::Completed);
+     println!("s2 frame after forfeit: {v:?}");
+     p.confirm(s2.gen).unwrap();
+--- ../../R4/C05/diagnostic/decide222.py	2026-12-20 07:38:24
++++ diagnostic/decide222.py	2026-12-20 08:04:48
+@@ -1,143 +1,267 @@
+-"""C05 R4 · offline decision tool for the 222 --dynamic219 diagnostic (read only).
++"""C05 R5 · offline decision tool for the 222 --dynamic219 diagnostic (read only).
+ 
+-Usage: python3 -I -B decide222.py LOG [LOG ...] [--dyn219 PATH/TO/dyn219.rs] [--json]
++Usage (R4-compatible): python3 -I -B decide222.py LOG [LOG ...] [--dyn219 PATH] [--json]
++       python3 -I -B decide222.py --self-test
++Callable: decide(paths, dyn=None) -> dict with keys decision, exit, hard, incomplete, notes.
+ 
+-Reads console logs of 222 diagnostic launches and uses only C05's own
+-`DYN219 {json}` lines (C03's lines carry "src" and are skipped; C01's are
+-`PUB219` and are not read here). One launch = one `plan` event followed by
+-k06/sites/stream/shells/views/verdict. Several launches may share a file.
+-
+-Per launch: the module's own verdict, errors, frozen view bits against the
+-VIEWS constant of the dyn219.rs that was packaged (default: CORE/R4dyn/C05).
+-Across launches (needs a base launch): identical input digest, identical six
+-views, undo == reject == base output, redo == move output, remove/move/
+-rebuild/paint counts. Prints HARD blockers (no 222 launch decision may pass
+-with any of them), then unsupported/unverified conditions that remain true
+-even when everything passes. Exit 0 only with zero hard blockers.
++R5 rules (C06-R4-06, JC-R4-03):
++* Every LOG file holds exactly ONE complete launch: C05 DYN219 events (lines
++  without "src") in the order plan, k06, sites, stream, shells, views,
++  verdict, each exactly once. Missing, repeated, reordered or extra events
++  (truncated or concatenated logs) are HARD. State never carries across files.
++* A full decision needs all eight modes exactly once (base remove move rebuild
++  paint undo reject redo). A repeated mode is HARD. Missing modes give
++  INCOMPLETE (exit 2), never PASS. A lone base is PREFLIGHT (exit 2).
++* Frozen views are embedded (DYN-01..06: id, label, site, side, eye/yaw/pitch
++  bits, target f32 bits). The camera uses eye and target (apple/dyn219.rs
++  look_at_rh), so target is checked too (log prints it with 3 decimals).
++  --dyn219 PATH optionally cross-checks the table against a dyn219.rs; a
++  missing or unreadable file is a HARD finding, not a crash.
++* Per mode and across modes: verdict ok and no errors; plan mode/offset;
++  base == undo == reject and move == redo (digest_out, tris, sites);
++  remove, move, rebuild, paint pairwise distinct and distinct from base;
++  remove = base - 3245; move/redo/rebuild: old 0, new 0 -> 1626/3245, totals
++  and RT tier-0 unchanged, near and far boxes differ; paint: totals unchanged,
++  stream changed, exactly 448 K06 + 118169 other faces, 0 shells, plan
++  applied with an empty note (else HARD: 27999 packet-6 faces were already
++  recoloured before the K06 check — R4proof).
++Exit: 0 PASS (diagnostic only, no device claim), 1 BLOCKED, 2 INCOMPLETE/PREFLIGHT.
+ """
+ from pathlib import Path
+ import json
+ import re
++import struct
+ import sys
+ 
+-HERE = Path(__file__).resolve().parent
+-DEFAULT_DYN = HERE.parents[2] / 'R4dyn/C05/dynamic/dyn219.rs'
+ MODES = ['base', 'remove', 'move', 'rebuild', 'paint', 'undo', 'reject', 'redo']
+-UNSUPPORTED = [
+-    'Procedural settlement buildings (map_settlements) are not in the district packets: '
+-    'offline occlusion of DYN-01..06 does not cover them; check on the pictures.',
+-    'The aircraft of the photo session (C03 keeps Some(session)) may enter a frame; check on the pictures.',
+-    'Paint recolours face paint only. Reflection-shell tint is a separate material (K06 shell k=3) '
+-    'and is NOT recoloured: shell-based reflections of the painted colour are unverified.',
+-    'BLAS / shadow-caster counts depend on detail tier, the device cap and surface filters: '
+-    'judge them relative to base (old site -> 0, near/far == base old), never as absolute -3245.',
+-    'K06 records are released after buffering: page boundaries can shift by up to 1626 records '
+-    'against plain 221. Compare only launches of the same 222 diagnostic package, multiset across pages.',
+-    'Frozen terrain step dy = 0 holds for this sky-world build only; a terrain change refuses the edit (keep-old).',
+-    'NSUserDefaults and Application Support are not read here; save isolation is C03/I2 run-directory evidence.',
++EVENTS = ['plan', 'k06', 'sites', 'stream', 'shells', 'views', 'verdict']
++VIEWS = [  # R4dyn evidence/views.json; packaged in dry222a world/dyn219.rs (8daa8e52)
++    ('DYN-01', 'old_front', 'old', 'front', ('44e42dea', '424711c0', 'c528d2e5'), 'c0461748', 'be860a92', ('44e3c982', '41fd3334', 'c5249a39')),
++    ('DYN-02', 'old_back', 'old', 'back', ('44e3651a', '424711c0', 'c520618d'), '3d3e24c0', 'be860a92', ('44e3c982', '41fd3334', 'c5249a39')),
++    ('DYN-03', 'move_front', 'near', 'front', ('44ebadea', '424711c0', 'c52742e5'), 'c0461748', 'be860a92', ('44eb4982', '41fd3334', 'c5230a39')),
++    ('DYN-04', 'move_back', 'near', 'back', ('44eae51a', '424711c0', 'c51ed18d'), '3d3e24c0', 'be860a92', ('44eb4982', '41fd3334', 'c5230a39')),
++    ('DYN-05', 'rebuild_front', 'far', 'front', ('450b16f5', '424711c0', 'c53b92e5'), 'c0461748', 'be860a92', ('450ae4c1', '41fd3334', 'c5375a39')),
++    ('DYN-06', 'rebuild_back', 'far', 'back', ('450ab28d', '424711c0', 'c533218d'), '3d3e24c0', 'be860a92', ('450ae4c1', '41fd3334', 'c5375a39')),
+ ]
++OFFSET = {'move': [60.0, 0.0, 25.0], 'redo': [60.0, 0.0, 25.0], 'undo': [60.0, 0.0, 25.0], 'rebuild': [400.0, 0.0, -300.0]}
++K06_TRIS, K06_RECORDS = 3245, 1626
++PAINT = {'painted_k06_faces': 448, 'painted_other_faces': 118169, 'painted': 0}
+ 
+ 
+-def frozen_views(dyn):
+-    s = re.sub(r'\s+', ' ', Path(dyn).read_text())  # rustfmt may wrap the rows
+-    rows = re.findall(r'\( ?"(DYN-0\d)", "(\w+)", "(\w+)", \[ ?0x([0-9a-f_]+), 0x([0-9a-f_]+), 0x([0-9a-f_]+),? ?\], 0x([0-9a-f_]+), 0x([0-9a-f_]+)', s)
+-    return {r[0]: {'eye': [x.replace('_', '') for x in r[3:6]], 'yaw': r[6].replace('_', ''), 'pitch': r[7].replace('_', '')} for r in rows}
++def f32(bits):
++    return struct.unpack('<f', bytes.fromhex(bits.zfill(8))[::-1])[0]
+ 
+ 
+-def launches(paths):
+-    runs, cur = [], None
+-    for path in paths:
+-        for n, line in enumerate(Path(path).read_text(errors='replace').splitlines(), 1):
+-            i = line.find('DYN219 {')
+-            if i < 0:
+-                continue
+-            try:
+-                ev = json.loads(line[i + 7:])
+-            except json.JSONDecodeError as e:
+-                runs.append({'_bad': f'{path}:{n}: {e}'})
+-                continue
+-            if 'src' in ev:
+-                continue
+-            if ev.get('event') == 'plan':
+-                cur = {'_at': f'{path}:{n}'}
+-                runs.append(cur)
+-            if cur is not None and 'event' in ev:
+-                cur[ev['event']] = ev
+-    return runs
++def table_from_rs(path):
++    """VIEWS rows of a dyn219.rs (rustfmt may wrap lines)."""
++    s = re.sub(r'\s+', ' ', Path(path).read_text())
++    h = r'0x([0-9a-f_]+)'
++    rows = re.findall(r'\( ?"(DYN-0\d)", "(\w+)", "(\w+)", \[ ?' + h + ', ' + h + ', ' + h + r',? ?\], ' + h + ', ' + h + r', \[ ?' + h + ', ' + h + ', ' + h, s)
++    z = lambda x: x.replace('_', '').zfill(8)
++    return [(r[0], r[1], r[2], tuple(map(z, r[3:6])), z(r[6]), z(r[7]), tuple(map(z, r[8:11]))) for r in rows]
+ 
+ 
+-def decide(paths, dyn):
+-    hard, notes = [], []
+-    frozen = frozen_views(dyn)
+-    if len(frozen) != 6:
+-        hard.append(f'{dyn}: VIEWS table not found ({len(frozen)} rows)')
+-    runs = launches(paths)
+-    by = {}
+-    for r in runs:
+-        if '_bad' in r:
+-            hard.append('malformed DYN219 line ' + r['_bad'])
++def read_launch(path):
++    """Exactly one complete launch per file, or a list of problems."""
++    evs, problems = [], []
++    for n, line in enumerate(Path(path).read_text(errors='replace').splitlines(), 1):
++        i = line.find('DYN219 {')
++        if i < 0:
+             continue
+-        mode = r.get('plan', {}).get('mode')
+-        missing = [e for e in ('k06', 'sites', 'stream', 'shells', 'views', 'verdict') if e not in r]
+-        if missing:
+-            hard.append(f'{r["_at"]} {mode}: missing events {missing} (truncated log?)')
++        try:
++            ev = json.loads(line[i + 7:])
++        except json.JSONDecodeError as e:
++            problems.append(f'line {n}: bad JSON ({e})')
+             continue
++        if 'src' in ev or 'event' not in ev:
++            continue
++        evs.append(ev)
++    names = [e['event'] for e in evs]
++    if names != EVENTS:
++        problems.append(f'events {names} are not exactly one launch {EVENTS} (truncated, concatenated or reordered)')
++    return {e['event']: e for e in evs}, problems
++
++
++def decide(paths, dyn=None):
++    hard, incomplete, notes = [], [], []
++    if dyn is not None:
++        try:
++            rs = table_from_rs(dyn)
++            emb = [(v[0], v[2], v[3], v[4], v[5], v[6], v[7]) for v in VIEWS]
++            if rs != emb:
++                hard.append(f'{dyn}: VIEWS differ from the embedded frozen table')
++        except OSError as e:
++            hard.append(f'--dyn219 {dyn}: unreadable ({e})')
++    runs = {}
++    for path in paths:
++        r, problems = read_launch(path)
++        for p in problems:
++            hard.append(f'{path}: {p}')
++        if problems:
++            continue
++        mode = r['plan'].get('mode')
++        if mode not in MODES:
++            hard.append(f'{path}: unknown mode {mode!r}')
++            continue
++        if mode in runs:
++            hard.append(f'{path}: mode {mode} repeated (also in {runs[mode]["_path"]}); one launch per mode')
++            continue
++        r['_path'] = str(path)
++        runs[mode] = r
+         v = r['verdict']
+-        if not v['ok']:
+-            hard.append(f'{r["_at"]} {mode}: verdict false {[k for k, x in v["checks"].items() if not x]} errors {v["errors"]}')
+-        if mode == 'paint' and not r['plan']['applied'] and 'in-stream' in r['plan'].get('note', ''):
+-            hard.append(f'{r["_at"]} paint: in-stream refusal AFTER earlier packets were painted: scene invalid, do not publish')
+-        for view in r['views']['views']:
+-            want = frozen.get(view['id'])
+-            got = view.get('bits', {})
+-            if not want or got.get('eye') != want['eye'] or got.get('yaw') != want['yaw'] or got.get('pitch') != want['pitch']:
+-                hard.append(f'{r["_at"]} {mode}: {view["id"]} bits differ from the packaged VIEWS')
+-        if [x['id'] for x in r['views']['views']] != [f'DYN-0{i}' for i in range(1, 7)]:
+-            hard.append(f'{r["_at"]} {mode}: view order is not DYN-01..06')
+-        if mode in by:
+-            notes.append(f'{mode}: several launches; the last one ({r["_at"]}) is used')
+-        by[mode] = r
+-    if 'base' not in by:
+-        hard.append('no base launch: cross-mode checks impossible')
+-        return hard, notes, by
+-    b = by['base']
+-    for m, r in by.items():
+-        if r['stream']['digest_in'] != b['stream']['digest_in']:
+-            hard.append(f'{m}: input digest differs from base (different package or packet)')
++        if v.get('mode') != mode:
++            hard.append(f'{path}: verdict mode {v.get("mode")} != plan mode {mode}')
++        if not v.get('ok') or v.get('errors'):
++            hard.append(f'{path} {mode}: verdict ok={v.get("ok")} failed={[k for k, x in v.get("checks", {}).items() if not x]} errors={v.get("errors")}')
++        views = r['views'].get('views', [])
++        if [x.get('id') for x in views] != [w[0] for w in VIEWS]:
++            hard.append(f'{path} {mode}: view ids/order {[x.get("id") for x in views]}')
++        for x, w in zip(views, VIEWS):
++            b = x.get('bits', {})
++            if (x.get('view'), x.get('site'), x.get('side')) != (w[1], w[2], w[3]):
++                hard.append(f'{path} {mode}: {w[0]} labels {x.get("view"), x.get("site"), x.get("side")}')
++            if [s.zfill(8) for s in b.get('eye', [])] != list(w[4]) or str(b.get('yaw', '')).zfill(8) != w[5] or str(b.get('pitch', '')).zfill(8) != w[6]:
++                hard.append(f'{path} {mode}: {w[0]} eye/yaw/pitch bits differ from the frozen table')
++            t = x.get('target')
++            if not isinstance(t, list) or len(t) != 3 or any(not isinstance(a, (int, float)) or abs(a - f32(bt)) > 0.0006 for a, bt in zip(t, w[7])):
++                hard.append(f'{path} {mode}: {w[0]} target {t} differs from frozen target')
++        off = r['plan'].get('offset')
++        want = OFFSET.get(mode, [0.0, 0.0, 0.0])
++        if not isinstance(off, list) or [round(a, 3) for a in off] != want:
++            hard.append(f'{path} {mode}: plan offset {off} != {want}')
++    missing = [m for m in MODES if m not in runs]
++    if list(runs) == ['base'] and not hard:
++        return {'decision': 'PREFLIGHT (base only, not a pass)', 'exit': 2, 'hard': hard, 'incomplete': missing, 'notes': notes}
++    if missing:
++        incomplete.extend(missing)
++    if 'base' not in runs:
++        hard.append('no base launch')
++        return finish(hard, incomplete, notes)
++    b = runs['base']
++    S = lambda m: runs[m]['stream']
++    T = lambda m: runs[m]['sites']
++    for m, r in runs.items():
++        if S(m)['digest_in'] != S('base')['digest_in'] or S(m)['tris_in'] != S('base')['tris_in']:
++            hard.append(f'{m}: input differs from base (other package or packet)')
+         if r['views'] != b['views']:
+             hard.append(f'{m}: views differ from base')
+-    out = lambda m: by[m]['stream']['digest_out']
++    # Equivalence chain (JC-R4-03).
++    eq = lambda a, c: S(a)['digest_out'] == S(c)['digest_out'] and S(a)['tris_out'] == S(c)['tris_out'] and S(a)['rt0_out'] == S(c)['rt0_out']
+     for m in ('undo', 'reject'):
+-        if m in by and out(m) != out('base'):
+-            hard.append(f'{m}: output differs from base')
+-    if 'redo' in by and 'move' in by and out('redo') != out('move'):
+-        hard.append('redo: output differs from move')
+-    k = 3245
+-    tri = lambda m: (by[m]['stream']['tris_in'], by[m]['stream']['tris_out'])
+-    if 'remove' in by and tri('remove')[1] != tri('remove')[0] - k:
+-        hard.append('remove: triangle count not base - 3245')
+-    for m in ('move', 'rebuild', 'redo'):
+-        if m in by:
+-            s = by[m]['sites']
+-            if s['old_after']['faces'] != 0 or s['new_after']['faces'] != b['sites']['old_before']['faces']:
+-                hard.append(f'{m}: old site not empty or new site != base old site')
+-    if 'paint' in by:
+-        sh = by['paint']['shells']
+-        if sh['painted_k06_faces'] == 0:
+-            hard.append('paint: no K06 face recoloured')
+-        notes.append(f'paint: K06 faces {sh["painted_k06_faces"]}, other faces {sh["painted_other_faces"]}, shells {sh["painted"]} (shell tint unsupported)')
+-    for m in MODES:
+-        if m not in by:
+-            notes.append(f'{m}: no launch in the logs (not judged)')
+-    return hard, notes, by
++        if m in runs and not (eq(m, 'base') and T(m)['old_after'] == T('base')['old_after']):
++            hard.append(f'{m}: not equivalent to base')
++    if 'redo' in runs:
++        if 'move' not in runs:
++            incomplete.append('redo judged only against move: move missing')
++        elif not (eq('redo', 'move') and T('redo')['new_after'] == T('move')['new_after'] and T('redo')['new_box'] == T('move')['new_box']):
++            hard.append('redo: not equivalent to move')
++    distinct = [m for m in ('base', 'remove', 'move', 'rebuild', 'paint') if m in runs]
++    outs = [S(m)['digest_out'] for m in distinct]
++    if len(set(outs)) != len(outs):
++        hard.append(f'outputs of {distinct} are not pairwise distinct')
++    if 'remove' in runs:
++        if S('remove')['tris_out'] != S('base')['tris_in'] - K06_TRIS or T('remove')['old_after']['faces'] != 0:
++            hard.append('remove: not base - 3245 or old site not empty')
++    for m in ('move', 'redo', 'rebuild'):
++        if m in runs:
++            t = T(m)
++            if not (t['old_after']['faces'] == 0 and t['new_before']['faces'] == 0 and t['new_after']['faces'] == K06_RECORDS
++                    and t['new_after']['tris'] == K06_TRIS and S(m)['tris_out'] == S('base')['tris_in'] and S(m)['rt0_out'] == S('base')['rt0_in']):
++                hard.append(f'{m}: site or total counts wrong')
++    if 'move' in runs and 'rebuild' in runs and T('move')['new_box'] == T('rebuild')['new_box']:
++        hard.append('move and rebuild landed in the same box')
++    if 'paint' in runs:
++        p, sh = runs['paint'], runs['paint']['shells']
++        if S('paint')['tris_out'] != S('paint')['tris_in'] or S('paint')['digest_out'] == S('paint')['digest_in']:
++            hard.append('paint: totals changed or stream unchanged')
++        for k, v in PAINT.items():
++            if sh.get(k) != v:
++                hard.append(f'paint: shells.{k} = {sh.get(k)}, expected {v}')
++        if not p['plan'].get('applied') or p['plan'].get('note'):
++            hard.append('paint: plan not applied or has a note: packet-6 faces before K06 were already recoloured; run invalid')
++    notes.append('paint judged without reflection shells (shell tint unchanged by design, R4proof)')
++    return finish(hard, incomplete, notes)
+ 
+ 
++def finish(hard, incomplete, notes):
++    if hard:
++        d, e = 'BLOCKED', 1
++    elif incomplete:
++        d, e = 'INCOMPLETE', 2
++    else:
++        d, e = 'PASS (diagnostic only, no device claim)', 0
++    return {'decision': d, 'exit': e, 'hard': hard, 'incomplete': incomplete, 'notes': notes}
++
++
++def self_test():
++    """Uses the real R4dyn packet log (eight modes), split one launch per file."""
++    import tempfile
++    here = Path(__file__).resolve()
++    src = next((p / 'R4dyn/C05/evidence/real-test.log' for p in here.parents if (p / 'R4dyn/C05/evidence/real-test.log').exists()), None)
++    if src is None:
++        print('self-test: R4dyn real-test.log not found above', here)
++        return False
++    launches, cur = [], None
++    for line in src.read_text().splitlines():
++        if 'test refusals_keep_old_and_views' in line:
++            break
++        i = line.find('DYN219 {')
++        if i < 0:
++            continue
++        if '"event":"plan"' in line:
++            cur = []
++            launches.append(cur)
++        cur.append(line[i:])
++    assert len(launches) == 8, len(launches)
++    cases = []
++    with tempfile.TemporaryDirectory() as td:
++        files = {}
++        for l in launches:
++            mode = json.loads(l[0][7:])['mode']
++            files[mode] = Path(td) / f'{mode}.log'
++            files[mode].write_text('\n'.join(l) + '\n')
++        allf = [files[m] for m in MODES]
++        def run(name, paths, want, dyn=None):
++            r = decide(paths, dyn)
++            cases.append((name, r['exit'] == want, r['decision'], r['hard'][:2] + r['incomplete'][:2]))
++        run('eight real modes -> PASS', allf, 0)
++        here_rs = next((p / 'R4dyn/C05/dynamic/dyn219.rs' for p in here.parents if (p / 'R4dyn/C05/dynamic/dyn219.rs').exists()), None)
++        run('eight real modes + --dyn219 cross-check -> PASS', allf, 0, here_rs)
++        run('base only -> PREFLIGHT', [files['base']], 2)
++        run('missing move (redo present) -> INCOMPLETE', [files[m] for m in MODES if m != 'move'], 2)
++        trunc = Path(td) / 'undo_trunc.log'
++        trunc.write_text('\n'.join(files['undo'].read_text().splitlines()[1:]) + '\n')
++        run('undo without plan line (C06 example 1) -> BLOCKED', [files['base'], trunc] + [files[m] for m in MODES if m not in ('base', 'undo')], 1)
++        cat = Path(td) / 'cat.log'
++        cat.write_text(files['base'].read_text() + files['remove'].read_text())
++        run('two launches in one file -> BLOCKED', [cat] + allf[2:], 1)
++        run('repeated remove -> BLOCKED', allf + [files['remove']], 1)
++        bad = Path(td) / 'move_target.log'
++        bad.write_text(files['move'].read_text().replace('"target":[1822.297,31.650,-2633.639]', '"target":[1822.297,31.650,-2633.000]', 1))
++        run('target moved (C06 example 3) -> BLOCKED', [bad if m == 'move' else files[m] for m in MODES], 1)
++        run('missing --dyn219 file -> BLOCKED, no crash', allf, 1, Path(td) / 'nope.rs')
++        sh = Path(td) / 'paint_shell.log'
++        sh.write_text(files['paint'].read_text().replace('"painted":0', '"painted":3', 1))
++        run('paint claims shell recolour -> BLOCKED', [sh if m == 'paint' else files[m] for m in MODES], 1)
++        note = Path(td) / 'paint_note.log'
++        note.write_text(files['paint'].read_text().replace('"note":""', '"note":"in-stream check failed"', 1))
++        run('paint with note -> BLOCKED', [note if m == 'paint' else files[m] for m in MODES], 1)
++        rd = Path(td) / 'redo_as_base.log'
++        rd.write_text(files['base'].read_text().replace('"mode":"base"', '"mode":"redo"'))
++        run('redo that equals base -> BLOCKED', [rd if m == 'redo' else files[m] for m in MODES], 1)
++    for name, good, dec, why in cases:
++        print('ok  ' if good else 'BAD ', name, '·', dec, '' if good else why)
++    return all(c[1] for c in cases)
++
++
+ def main(argv):
+-    dyn, as_json, paths = DEFAULT_DYN, False, []
++    if argv == ['--self-test']:
++        return 0 if self_test() else 1
++    dyn, as_json, paths = None, False, []
+     it = iter(argv)
+     for a in it:
+         if a == '--dyn219':
+-            dyn = next(it)
++            dyn = next(it, None)
+         elif a == '--json':
+             as_json = True
+         else:
+@@ -145,20 +269,18 @@
+     if not paths:
+         print(__doc__)
+         return 2
+-    hard, notes, by = decide(paths, dyn)
+-    res = {'launches': sorted(by), 'hard': hard, 'notes': notes, 'unsupported': UNSUPPORTED,
+-           'decision': 'PASS (diagnostic only)' if not hard else 'BLOCKED'}
++    r = decide(paths, dyn)
+     if as_json:
+-        print(json.dumps(res, ensure_ascii=False, indent=1))
++        print(json.dumps(r, ensure_ascii=False, indent=1))
+     else:
+-        print('decision:', res['decision'], '· launches:', ', '.join(res['launches']))
+-        for h in hard:
++        print('decision:', r['decision'])
++        for h in r['hard']:
+             print('HARD', h)
+-        for n in notes:
++        for m in r['incomplete']:
++            print('INCOMPLETE', m)
++        for n in r['notes']:
+             print('note', n)
+-        for u in UNSUPPORTED:
+-            print('unsupported', u)
+-    return 0 if not hard else 1
++    return r['exit']
+ 
+ 
+ if __name__ == '__main__':
+--- ../../R4proof/C05/tools/check222.py	2026-12-20 07:52:26
++++ diagnostic/check222.py	2026-12-20 08:07:30
+@@ -1,4 +1,4 @@
+-"""C05 R4proof · offline check of one batch of 222 logs against C05's
++"""C05 R5 (from R4proof; R5: one launch per file, all eight modes) · offline check of one batch of 222 logs against C05's
+ independent expectations (evidence/expect222.json, built by expect222.py
+ from dry222a's own code). Read only; changes no package and no evidence gate.
+ 
+@@ -44,7 +44,7 @@
+ 
+ 
+ def load(path):
+-    pub, dyn = [], {}
++    pub, dyn, plans = [], {}, 0
+     for line in Path(path).read_text(errors='replace').splitlines():
+         for tag, sink in (('PUB219 {', 'pub'), ('DYN219 {', 'dyn')):
+             i = line.find(tag)
+@@ -54,7 +54,12 @@
+             if sink == 'pub':
+                 pub.append(ev)
+             elif 'src' not in ev and 'event' in ev:
++                if ev['event'] in dyn:
++                    raise ValueError(f'{path}: DYN219 {ev["event"]} repeated: more than one launch in this file')
++                plans += ev['event'] == 'plan'
+                 dyn[ev['event']] = ev
++    if plans != 1:
++        raise ValueError(f'{path}: {plans} plan events: exactly one launch per file')
+     mode = dyn.get('plan', {}).get('mode') or next((e.get('edit') for e in pub if 'edit' in e), None)
+     sums = {}
+     for e in pub:
+@@ -90,7 +95,18 @@
+ 
+ def check(logs):
+     hard, undecidable, ok = [], [], []
+-    runs = [load(p) for p in logs]
++    runs = []
++    for p in logs:
++        try:
++            runs.append(load(p))
++        except (ValueError, json.JSONDecodeError) as e:
++            hard.append(str(e))
++    if hard:
++        return hard, undecidable, ok
++    seen = [r[0] for r in runs]
++    for m in SITES:
++        if seen.count(m) != 1:
++            (hard if seen.count(m) > 1 else undecidable).append(f'mode {m}: {seen.count(m)} launches (need exactly one)')
+     base = next((r for r in runs if r[0] == 'base'), None)
+     if base is None:
+         return ['no base launch'], [], []
+@@ -190,6 +206,19 @@
+         cases.append(('mixed RT presence -> FAIL', bool(h)))
+         h, u, _ = batch('mobile', 4, ('remove', lambda t: t + 'PUB219 ' + json.dumps({'kind': 'content', 'ch': 'blas', 'name': 'class/4', 'regions': {'old': {'n': 0}, 'near': {'n': 0}, 'far': {'n': 0}, 'rest': {'n': 9}}}) + '\n'), ('ios', None))
+         cases.append(('open level changed by fit() after remove -> undecidable', bool(u) and not h))
++        # R5 negatives: concatenated launch file, missing mode.
++        PLATFORM['name'] = 'ios'
++        files = []
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r5-{m}.log'
++            q.write_text(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None))
++            files.append(q)
++        cat = Path(td) / 'r5-cat.log'
++        cat.write_text(files[0].read_text() + files[1].read_text())
++        h, _, _ = check([cat] + files[2:])
++        cases.append(('two launches in one file -> HARD', bool(h)))
++        h, u, _ = check(files[:-1])
++        cases.append(('missing redo -> undecidable, not pass', bool(u) and not h))
+     for name, good in cases:
+         print('ok  ' if good else 'BAD ', name)
+     return all(g for _, g in cases)

@@ -1,0 +1,729 @@
+--- a/M2/m2.rs
++++ b/M2/m2.rs
+@@ -135,7 +135,27 @@
+         quad2: v[12].as_deref(),
+         budget: v[13].as_deref(),
+     };
+-    let cfg = *CONFIG.get_or_init(|| Config::from_args(args, &env, arm_a));
++    let cfg = *CONFIG.get_or_init(|| {
++        let mut cfg = Config::from_args(args, &env, arm_a);
++        if cfg.mode != core::Mode::Off {
++            let mut raw = Vec::new();
++            for (i, arg) in args.iter().enumerate() {
++                if arg == "--solar07-budget-mib" {
++                    raw.push(args.get(i + 1).map_or("", String::as_str));
++                } else if let Some(v) = arg.strip_prefix("--solar07-budget-mib=") {
++                    raw.push(v);
++                }
++            }
++            let arg = admit07::budget_arg(&raw, v[13].as_deref());
++            let host = if cfg!(target_os = "ios") { admit07::Host07::Ios }
++                       else { admit07::Host07::Desktop };
++            // Parsing only. CAS admission remains mandatory for a valid limit.
++            cfg.budget_bad |= !arg.admits_on(host, true)
++                || matches!(arg, admit07::BudgetArg07::Valid(n)
++                    if n != u64::from(cfg.budget_mib) << 20);
++        }
++        cfg
++    });
+     if cfg != Config::default() {
+         eprintln!("SkyArc 07 solar219 {cfg:?}");
+     }
+@@ -317,11 +337,7 @@
+     blocks: shadow07::BlocksDirs,
+     /// R7: ladder step this pair was built with (withdrawal targets).
+     attempt: core::Attempt,
+-    /// R8: feature bit to withdraw at the next `poll` (ABI fault or refused
+-    /// re-activation); taken by poll, never acted on under the Slot lock.
+-    /// R25 (S6 R24 owns_attempt / abort_fault / take_fault): a fault is bound
+-    /// to the ticket (attempt) or the live generation that produced it, never
+-    /// a bare bit, so a late fault of an older ticket cannot hit a new table.
++    /// Consumed under this Slot lock before any re-issue or publication.
+     fault: Option<Fault07>,
+     /// R8: S6 PathChoice of the ticket (requested record, P2 selected), reused
+     /// verbatim on re-issue; activation needs confirm_paths(actual).
+@@ -381,6 +397,7 @@
+     deferred: bool,
+     /// R21: confirmed world floor (highest accepted invalidate_before snapshot).
+     floor: u32,
++    encoded: bool,
+ }
+ 
+ /// One per `Trace`, i.e. per immutable city AS.
+@@ -434,7 +451,8 @@
+                     stamp,
+                     source: None,
+                     deferred: false,
+-                    floor: 0,
++                    floor: stamp.map_or(0, |a| a.snapshot),
++                    encoded: false,
+                 }),
+                 mask,
+                 hold: None,
+@@ -447,7 +465,7 @@
+         }
+         // R27 (N07-R26-03 / R16-04): an explicit but invalid budget stops the
+         // candidate before any Solar allocation (never silently unlimited).
+-        if cfg.budget_bad {
++        if cfg.budget_bad || (cfg!(target_os = "ios") && cfg.budget_mib == 0) {
+             eprintln!("SkyArc 07 invalid --solar07-budget-mib / budget env: original hardware RT");
+             return empty(Vec::new(), None);
+         }
+@@ -661,6 +679,7 @@
+             p.revoked = true;
+             p.drained = false; // R23: a new revocation must be drained again
+             p.tracker.cancel();
++            p.fault = None;
+             p.backoff.on_revoke_all(); // R26 (C02 R25): every started ticket is dead
+             p.memo = None;
+             p.selector.revoke();
+@@ -702,6 +721,7 @@
+                     p.revoked = true;
+                     p.drained = false; // R23: a new revocation must be drained again
+                     p.backoff.on_revoke_all(); // R26: only after S6 accepted the revoke
++                    p.fault = None;
+                     p.memo = None;
+                     p.selector.revoke();
+                     changed = true;
+@@ -715,6 +735,11 @@
+         // Unknown).
+         if changed || s.pairs.is_empty() {
+             s.floor = s.floor.max(snapshot);
++            if freeze_world(&s).world().is_none() {
++                if let Some(last) = s.inflight.back_mut() {
++                    last.2 = true; // never a completion or abandon receipt
++                }
++            }
+         }
+         if changed {
+             release(&mut s); // in-flight old frames keep retiring by the contiguous watermark
+@@ -732,7 +757,7 @@
+             return;
+         }
+         let mut s = self.lock();
+-        let (Some(stamp), Some(source)) = (s.stamp, s.source.clone()) else {
++        if s.stamp.is_none() || s.source.is_none() {
+             if s.pairs.iter().any(|p| p.revoked) {
+                 eprintln!("SkyArc 07 no same-generation AS point stream; original hardware RT until scene rebuild");
+             }
+@@ -748,48 +773,17 @@
+             return;
+         }
+         let withdrawn = WITHDRAWN.load(Ordering::Acquire);
+-        // R20b (N07-R8-03): with a shared workspace the two directions rebuild
+-        // one after the other (the lend is exclusive); a Busy is not a failure.
+-        let serial_only = config().share;
+-        let mut running = s.pairs.iter().any(|p| p.rebuild.is_some());
+-        let mut deferred = false;
++        // Intent only. A pending fault in either direction has priority.
+         for p in &mut s.pairs {
+             // A pair built with a withdrawn feature is not rebuilt with it (same
+             // Solar / ABI / backend); it waits for the next scene build.
+-            if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
+-                continue;
+-            }
+-            // R27 (R16-08, N07-R26 旧项): a resume refused only by the C02 backoff
+-            // (waiting / in flight) keeps a per-direction intent: restart_deferred
+-            // retries it once per Known frame until may_rebuild; cancel clears it.
+-            if !wf.may_rebuild(&p.backoff, caps07(p)) {
+-                deferred = true;
++            if !p.revoked || p.drain_dead || p.held.is_some() || p.tracker.withdrawn()
++                || core::uses(p.attempt, withdrawn) {
+                 continue;
+             }
+-            if serial_only && running {
+-                deferred = true;
+-                continue;
+-            }
+-            // R22: the revoked old live of this pool goes back first (P2
+-            // release_revoked_live: revoked, drained, no CPU holder).
+-            if !p.drained {
+-                match release_old_live(p) {
+-                    Ok(()) => p.drained = true,
+-                    Err(retry) => {
+-                        deferred |= retry;
+-                        continue;
+-                    }
+-                }
+-            }
+-            match start_rebuild(p, stamp, source.clone()) {
+-                Ok(r) => {
+-                    p.rebuild = Some(r);
+-                    running = true;
+-                }
+-                Err(e) => eprintln!("SkyArc 07 re-activation not started: {e}"),
+-            }
++            p.backoff.want();
+         }
+-        s.deferred = deferred;
++        s.deferred = s.pairs.iter().any(|p| p.backoff.wants());
+     }
+ 
+     /// Completion-side reclamation outside frame begin (every Renderer::poll).
+@@ -813,20 +807,7 @@
+             // that produced it; a stale one (reissued, cancelled, pool changed)
+             // is dropped by take_pair_fault. NoCommit / Unknown: pending faults
+             // are dropped (S6 R25), never acted on.
+-            let faults: Vec<u32> = if known(&wf).is_some() {
+-                s.pairs.iter_mut().filter_map(take_pair_fault).collect()
+-            } else {
+-                for p in &mut s.pairs {
+-                    p.fault = None;
+-                }
+-                Vec::new()
+-            };
+-            // R26 (N07-R25-07): the withdrawal happens in the SAME lock as the
+-            // ticket check (withdraw_locked); nothing runs on a bare bit after
+-            // unlocking.
+-            for bit in faults {
+-                withdraw_locked(&mut s, bit);
+-            }
++            collect_faults(&mut s, &wf);
+             let _ = drain_revoked_pairs(&mut s); // R23: keep draining on every poll
+         }
+     }
+@@ -862,8 +843,11 @@
+         // but stamp lost or below the floor ⇒ whole-frame NoCommit (never an
+         // invented stamp from an old table).
+         s.serial += 1;
++        s.encoded = false;
+         let serial = s.serial;
+         s.inflight.push_back((serial, Some(cmd.to_owned()), false));
++        let cred = admit07::frame_cred(frozen, serial);
++        collect_faults(s, &frozen);
+         let world = match frozen.world() {
+             Some(w) => w, // R25: Known(now) or Unknown (A only)
+             None => {
+@@ -873,11 +857,12 @@
+                 // R24: an error frame only drains and hands back (S6
+                 // drain_revoked, Waiting retried later): no settle, no
+                 // publish, no reissue, no deferred restart, no table choice.
+-                // A finished candidate stays in `p.rebuild` for a Known frame.
++                // Stale work has already been refused by collect_faults.
+                 let _ = drain_revoked_pairs(s);
+                 // R26 (C02): the backoff ticks on NoCommit frames too, once each.
+                 for p in &mut s.pairs {
+-                    p.backoff.tick();
++                    let caps = caps07(p);
++                    let _ = p.backoff.step_intent(&cred, caps);
+                 }
+                 // Real buffers stay bound for variant libraries; the buffer is dropped.
+                 s.current = s.pairs.first().map(|p| Frame07 {
+@@ -920,13 +905,7 @@
+         // so a frame must always bind REAL buffers: no match falls back to the
+         // first activated pair with flags 0, never to an empty binding.
+         let i = core::choose(s.pairs.iter().map(|p| p.sun), *sun).unwrap_or(0);
+-        // R26: every direction other than the chosen one ticks its backoff once
+-        // here; the chosen one ticks exactly once in the exit (or its early path).
+-        for (j, q) in s.pairs.iter_mut().enumerate() {
+-            if j != i {
+-                q.backoff.tick();
+-            }
+-        }
++        // restart_deferred already advanced both directions under this serial.
+         let p = &mut s.pairs[i];
+         let pair_stamps = scene_stamps(&p.frame);
+         // R20b (N07-R7-02): frame routing re-checks the sticky withdrawal too.
+@@ -959,7 +938,6 @@
+             _ => None,
+         };
+         if let Some(reason) = early {
+-            p.backoff.tick(); // R26: one tick per direction per frame (no exit reached)
+             // Real buffers always; flags 0. NoCommit: the whole buffer is dropped.
+             let frame = Frame07 {
+                 dir: p.dir.clone(),
+@@ -1004,8 +982,9 @@
+                     if p.attempt.rows {
+                         // R26 (S6 R25): a published table is never abort_fault-ed; the fault is
+                         // bound to its ORIGINAL authorized ticket (authorized_ticket(p.key)).
+-                        if let Some(t) = p.tracker.authorized_ticket(p.key).cloned() {
+-                            p.fault = Some(Fault07::Live(core::F_ROWS, t));
++                        if let Some(t) = p.tracker.authorized_ticket(p.key)
++                            .filter(|t| t.layout_ticket() == b.ticket).cloned() {
++                            p.fault = Some(Fault07::Live(t));
+                         }
+                     }
+                     Some(Reason::Abi)
+@@ -1062,10 +1041,11 @@
+                 };
+                 let extra = admit07::Extra07 { init: None, caps: caps07(p), canon_ok };
+                 let mut backoff = p.backoff; // Copy: the consult closure borrows p
+-                let exit = frozen.exit(&facts, &extra, &mut backoff, false, |_| admit_frame(p, b.ticket, sun, optics, period));
++                let (outcome, _) = admit07::frame_exit_cred(&cred, &facts, &extra, &mut backoff,
++                    false, |_| admit_frame(p, b.ticket, sun, optics, period));
+                 p.backoff = backoff;
+                 let _ = world; // R26: the token, not a loose World07, decides
+-                let decision = match exit.outcome {
++                let decision = match outcome {
+                     admit07::Outcome07::Table => admit07::Decision07::Table,
+                     admit07::Outcome07::Original(_) => admit07::Decision07::Original,
+                     admit07::Outcome07::NoCommit(why) => admit07::Decision07::NoCommit(why),
+@@ -1101,7 +1081,6 @@
+                 }
+             }
+             None => {
+-                p.backoff.tick(); // R26: one tick per direction per frame (no exit reached)
+                 Frame07 {
+                 dir: p.dir.clone(),
+                 pool: p.pool.clone(),
+@@ -1111,6 +1090,9 @@
+             }},
+         };
+         drop(sol);
++        // The just-acquired row ABI may have failed. No lock inversion:
++        // release() below can only lock a Solar after this guard was dropped.
++        if p.fault.is_some() { consume_faults(s, &frozen); }
+         if frame.reason == Reason::NoCommit {
+             if let Some(e) = s.inflight.back_mut() {
+                 e.2 = true;
+@@ -1140,7 +1122,29 @@
+     /// Same encoder, same call as the AS binding (scene.rs `bind_rays`):
+     /// binds the frame frozen by `begin`, never a new selection.
+     pub(crate) fn bind(&self, enc: &RenderCommandEncoderRef) {
+-        if let Some(f) = self.lock().current.as_ref() {
++        let mut s = self.lock();
++        if !s.encoded {
++            let wf = freeze_world(&s);
++            let invalid = wf.world().is_none();
++            if invalid {
++                if let Some(last) = s.inflight.back_mut() { last.2 = true; }
++            }
++            let allowed = s.current.as_ref().is_some_and(|f| s.pairs.iter().any(|p| {
++                !p.revoked && f.stamp == [p.key.snapshot, p.key.epoch]
++                    && wf.stamps().is_some_and(|a| a.publisher == p.key.snapshot)
++                    && !core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire))
++                    && p.tracker.authorized_ticket(p.key).is_some()
++            }));
++            if !allowed {
++                if let Some(f) = s.current.as_mut() {
++                    if invalid { f.reason = Reason::NoCommit; }
++                    else if f.control.flags != 0 { f.reason = Reason::Revoked; }
++                    f.control.flags = 0;
++                }
++            }
++            s.encoded = true;
++        }
++        if let Some(f) = s.current.as_ref() {
+             f.bind(enc);
+         }
+     }
+@@ -1276,7 +1280,7 @@
+     let before = WITHDRAWN.fetch_or(bit, Ordering::AcqRel);
+     let mut hit = false;
+     for p in &mut s.pairs {
+-        if core::uses(p.attempt, bit) {
++        if core::uses(p.attempt, bit) || p.paths.withdrawal_mask() & bit != 0 {
+             withdraw_pair(p);
+             hit = true;
+         }
+@@ -1314,6 +1318,13 @@
+ /// R26: each pair additionally needs C02 `may_rebuild` (Known, RT, ABI,
+ /// backoff over, nothing in flight) — M2 no longer decides reissue alone.
+ fn restart_deferred(s: &mut Inner, wf: &admit07::WorldFreeze07) {
++    let cred = admit07::frame_cred(*wf, s.serial);
++    s.deferred = false;
++    for p in &mut s.pairs {
++        let caps = caps07(p);
++        let _ = p.backoff.step_intent(&cred, caps);
++        s.deferred |= p.backoff.wants();
++    }
+     if known(wf).is_none() {
+         return;
+     }
+@@ -1328,11 +1339,13 @@
+     let mut started = false;
+     let mut more = false;
+     for p in &mut s.pairs {
+-        if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
++        if !p.revoked || !p.backoff.wants() || p.drain_dead || p.held.is_some()
++            || p.rebuild.is_some() || p.tracker.withdrawn() || core::uses(p.attempt, withdrawn) {
+             continue;
+         }
+         // R27 (R16-08): still in backoff: keep the intent (retried next Known frame).
+-        if !wf.may_rebuild(&p.backoff, caps07(p)) {
++        let caps = caps07(p);
++        if p.backoff.step_intent(&cred, caps) != admit07::BackoffOut07::Request {
+             more = true;
+             continue;
+         }
+@@ -1355,7 +1368,12 @@
+                 p.rebuild = Some(r);
+                 started = true;
+             }
+-            Err(e) => eprintln!("SkyArc 07 deferred re-activation not started: {e}"),
++            Err(e) => {
++                if p.backoff.wants() {
++                    p.backoff.on_revoke_all();
++                }
++                eprintln!("SkyArc 07 deferred re-activation not started: {e}");
++            }
+         }
+     }
+     s.deferred = more;
+@@ -1473,6 +1491,9 @@
+ /// this thread, full P2 build on a background thread inside S6
+ /// `with_rebuilt_points` (the producer's Vec lives only for that callback).
+ fn start_rebuild(p: &mut Pair, stamp: dirty::AsStamp, source: PointSource) -> Result<Rebuild, String> {
++    if p.held.is_some() || cfg!(target_os = "ios") || !stamp.matches(p.key) {
++        return Err("recovery needs a fresh stream and build reservation".into());
++    }
+     // S6 R8: start and re-issue go through the same begin_paths with the same
+     // dependencies, the same PathChoice and the real stamp (new epoch, same
+     // ABI, backend and paths); activation again needs confirm_paths(actual).
+@@ -1563,6 +1584,8 @@
+ /// its JoinHandle stays in `p.rebuild` until `settle` sees it finished and
+ /// joins it (proof of exit); it can never be published. Idempotent.
+ fn withdraw_pair(p: &mut Pair) {
++    p.fault = None;
++    p.backoff.withdraw();
+     p.tracker.withdraw();
+     if matches!(p.rebuild, Some(Rebuild::Staged { .. })) {
+         if let Some(Rebuild::Staged { plan }) = p.rebuild.take() {
+@@ -1579,36 +1602,17 @@
+ /// R21: the tracker / selector / memo half of `withdraw_pair`, for callers that
+ /// already own the rebuild state.
+ fn withdraw_pair_tracker_only(p: &mut Pair) {
++    p.fault = None;
++    p.backoff.withdraw();
+     p.tracker.withdraw();
+     p.revoked = true;
+     p.drained = false; // R23: a new revocation must be drained again
+     p.memo = None;
+     p.selector.revoke();
+-}
+-
+-/// R20b (N07-R8-02): which withdrawable feature a P2 PathMismatch is about
+-/// (P2 Paths bit order: 0 direct, 1 rows, 2 runs, 3 day_projection, 11 cluster).
+-/// A feature the attempt did not request is never blamed; anything else falls
+-/// back to the ladder order.
+-fn mismatch_feature(requested: u32, actual: u32, a: core::Attempt) -> Option<u32> {
+-    let lost = requested & !actual;
+-    if lost & (1 << 3) != 0 && a.dayproj_mib != 0 {
+-        Some(core::F_DAYPROJ)
+-    } else if lost & (1 << 11) != 0 && a.quad2 {
+-        Some(core::F_QUAD2)
+-    } else if lost & (1 << 2) != 0 && a.runs {
+-        Some(core::F_RUNS)
+-    } else if lost & 1 != 0 && a.direct {
+-        Some(core::F_DIRECT)
+-    } else if lost & (1 << 1) != 0 && a.rows {
+-        Some(core::F_ROWS)
+-    } else {
+-        core::next_withdraw(a)
+-    }
+ }
+ 
+-/// Frame boundary: activate a finished re-activation through S6 publish.
+-fn settle(p: &mut Pair, wf: &admit07::WorldFreeze07) {
++/// No publication, new ticket, free or drain while collecting.
++fn collect_finished(p: &mut Pair, wf: &admit07::WorldFreeze07) {
+     let Some(state) = p.rebuild.take() else {
+         return;
+     };
+@@ -1633,6 +1637,20 @@
+             }
+         }
+         eprintln!("SkyArc 07 re-activation dropped: its recipe was withdrawn (job exited)");
++        return;
++    }
++    let original = match &state {
++        Rebuild::Running { plan, .. } | Rebuild::Staged { plan } => plan,
++    };
++    if wf.stamps().is_none() || p.built_for != wf.stamps()
++        || !p.tracker.owns_attempt(original.ticket())
++    {
++        let _ = p.tracker.abort(original.ticket());
++        p.backoff.on_rebuild_failed(original.key().epoch, admit07::Fail07::Retry);
++        if let Rebuild::Running { plan, handle } = state {
++            if handle.is_finished() { let _ = handle.join(); }
++            else { p.rebuild = Some(Rebuild::Running { plan, handle }); }
++        }
+         return;
+     }
+     let plan = match state {
+@@ -1643,35 +1661,27 @@
+             }
+             match handle.join() {
+                 // S6 R8: the path that really ran must equal the ticket's.
+-                Ok(Ok(Outcome::Staged { actual, .. })) => match plan.confirm_paths(actual) {
++                Ok(Ok(Outcome::Staged { requested, actual, .. })) if requested == p.paths.selected =>
++                    match plan.confirm_paths(actual) {
+                     Ok(()) => plan,
+                     Err(e) => {
+-                        abort_with_fault(p, plan.ticket(), core::next_withdraw(p.attempt));
+-                        p.backoff.on_rebuild_finished(plan.key().epoch, false); // R26
++                        reject_paths(p, plan.ticket(), requested, actual);
+                         eprintln!("SkyArc 07 re-activation path not confirmed ({e:?}), actual={actual:#x}");
+                         return;
+                     }
+                 },
+                 other => {
+-                    // P2 R8: PathMismatch is explicit (e.g. DayProjection fell
+-                    // back to binning): drop the next ladder feature.
+-                    // R20b (N07-R8-02): withdraw the feature that ACTUALLY failed to
+-                    // run (P2 Paths bits: requested vs actual), not the ladder head.
+-                    let mut bit = None;
+                     if let Ok(Ok(Outcome::PathMismatch { requested, actual })) = &other {
+-                        bit = mismatch_feature(*requested, *actual, p.attempt);
++                        reject_paths(p, plan.ticket(), *requested, *actual);
++                    } else {
++                        let _ = p.tracker.abort(plan.ticket());
++                        let why = if matches!(&other, Ok(Ok(Outcome::Busy))) {
++                            admit07::Fail07::Retry
++                        } else {
++                            admit07::Fail07::Refused
++                        };
++                        p.backoff.on_rebuild_failed(plan.key().epoch, why);
+                     }
+-                    // R12: P2 Rejected(Pool) = the Direct pool is quarantined or still
+-                    // cleaning (S6 cleanup_pending / abandoned). The pair stays revoked
+-                    // (A, current world); Direct is withdrawn so the next scene build
+-                    // uses a new Whole Solar. In-flight pages are never reused here.
+-                    if p.attempt.direct && matches!(other, Ok(Ok(Outcome::Rejected(layout::Fault::Pool)))) {
+-                        bit = Some(core::F_DIRECT);
+-                    }
+-                    // R25: only a genuine fault of the attempt this Tracker still
+-                    // owns is recorded (with its ticket); otherwise a plain abort.
+-                    abort_with_fault(p, plan.ticket(), bit);
+-                    p.backoff.on_rebuild_finished(plan.key().epoch, false); // R26
+                     eprintln!("SkyArc 07 re-activation build failed: {other:?}");
+                     return;
+                 }
+@@ -1679,6 +1689,16 @@
+         }
+         Rebuild::Staged { plan } => plan,
+     };
++    p.rebuild = Some(Rebuild::Staged { plan });
++}
++
++fn settle(p: &mut Pair, wf: &admit07::WorldFreeze07) {
++    if p.tracker.withdrawn() || core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire)) {
++        if !p.backoff.withdrawn() { withdraw_pair(p); }
++        return;
++    }
++    if !matches!(&p.rebuild, Some(Rebuild::Staged { .. })) { return; }
++    let Some(Rebuild::Staged { plan }) = p.rebuild.take() else { return };
+     let frame = Frame { key: plan.key(), ..p.frame };
+     // R21 (S6 R20b): under the Slot lock, the candidate's ticket must still be
+     // this Tracker's current one (no later cancel / withdraw / re-issue).
+@@ -1723,17 +1743,16 @@
+     // item-by-item receipt check as the first build, on every entry
+     // (RingBusy re-entry included), before activate; refused ⇒ this ticket is
+     // aborted and nothing of it goes live.
++    let solar = p.solar.clone();
++    let mut sol = lock_solar(&solar);
+     if let Some(held) = p.held {
+-        let receipt = lock_solar(&p.solar).last_charge();
+-        if let Err(e) = charge_fits(receipt.as_ref(), &held, p.period == DAY) {
++        if let Err(e) = p.tracker.check_stage_charge(&plan, &sol, &held) {
+             let _ = p.tracker.abort(plan.ticket());
+-            p.backoff.on_rebuild_finished(epoch, false);
+-            eprintln!("SkyArc 07 re-activation receipt refused: {e}");
++            p.backoff.on_rebuild_failed(epoch, admit07::Fail07::Refused);
++            eprintln!("SkyArc 07 re-activation receipt refused: {e:?}");
+             return;
+         }
+     }
+-    let solar = p.solar.clone();
+-    let mut sol = lock_solar(&solar);
+     let outcome = activate(&mut sol, &mut p.tracker, &plan, &frame);
+     drop(sol);
+     match outcome {
+@@ -1754,47 +1773,48 @@
+         }
+         Activate::RingBusy => p.rebuild = Some(Rebuild::Staged { plan }),
+         other => {
+-            // R8: refused (NoMemory / Refused / ...): drop the next ladder feature.
+-            // R25: bound to this ticket through S6 abort_fault.
+-            abort_with_fault(p, plan.ticket(), core::next_withdraw(p.attempt));
+-            p.backoff.on_rebuild_finished(epoch, false); // R26
++            let _ = p.tracker.abort(plan.ticket());
++            p.backoff.on_rebuild_failed(epoch, admit07::Fail07::Refused);
+             eprintln!("SkyArc 07 re-activation refused: {other:?}");
+         }
+     }
+ }
+ 
+-/// R25 (S6 R24): a fault and what produced it. `Attempt` = a re-activation
+-/// ticket that S6 `abort_fault` accepted; consumed only by `take_fault` on
+-/// the same ticket. `Live` (R26) = a frame-time ABI fault of the published
+-/// table, bound to its authorized ticket; consumed only while still `same`.
++/// Never store a host-guessed feature. S6 holds the registered dependency.
+ #[derive(Clone, Debug)]
+ enum Fault07 {
+-    Attempt(u32, dirty::Ticket),
+-    Live(u32, dirty::Ticket),
++    Attempt(dirty::Ticket),
++    Live(dirty::Ticket),
+ }
+ 
+-/// R25: genuine attempt failure. `abort_fault` succeeds only for the attempt
+-/// this Tracker still owns (owns_attempt) and then aborts it; only then is the
+-/// (bit, ticket) kept. No bit, not owned, or already superseded ⇒ ordinary
+-/// abort and no fault (cancel / stale / exit / disabled / Busy never fault).
+-fn abort_with_fault(p: &mut Pair, t: &dirty::Ticket, bit: Option<u32>) {
+-    match bit {
+-        Some(bit) if p.tracker.owns_attempt(t) && p.tracker.abort_fault(t) => p.fault = Some(Fault07::Attempt(bit, t.clone())),
+-        _ => {
+-            let _ = p.tracker.abort(t);
+-        }
++fn reject_paths(p: &mut Pair, t: &dirty::Ticket, registered: u32, actual: u32) {
++    if p.tracker.abort_path_fault(t, registered, actual) {
++        p.fault = Some(Fault07::Attempt(t.clone()));
++    } else {
++        let _ = p.tracker.abort(t);
+     }
++    p.backoff.on_rebuild_failed(t.layout_ticket().epoch, admit07::Fail07::Refused);
+ }
+ 
+-/// R25: consume a pair's fault under the Slot lock and a Known world. An
+-/// attempt fault needs S6 `take_fault(&ticket)` (fails once a reissue, cancel,
+-/// invalidation, drain or pool change made it stale); a live fault needs the
+-/// same live generation. Anything else is dropped, never carried to a new table.
+-fn take_pair_fault(p: &mut Pair) -> Option<u32> {
+-    match p.fault.take()? {
+-        Fault07::Attempt(bit, t) => p.tracker.take_fault(&t).then_some(bit),
+-        Fault07::Live(bit, t) => p.tracker.authorized_ticket(p.key).is_some_and(|a| a.same(&t)).then_some(bit),
++fn collect_faults(s: &mut Inner, wf: &admit07::WorldFreeze07) {
++    for p in &mut s.pairs { collect_finished(p, wf); }
++    consume_faults(s, wf);
++}
++
++fn consume_faults(s: &mut Inner, wf: &admit07::WorldFreeze07) {
++    let mut faults = admit07::FaultSet07::new();
++    for p in &mut s.pairs {
++        let bits = match p.fault.take() {
++            Some(Fault07::Attempt(t)) => p.tracker.take_attempt_mask(&t, p.built_for, wf),
++            Some(Fault07::Live(t)) if !p.revoked =>
++                p.tracker.live_rows_mask(p.key, &t, wf),
++            _ => 0,
++        };
++        faults.add(bits);
+     }
++    if !faults.is_empty() {
++        withdraw_locked(s, faults.mask());
++    }
+ }
+ 
+ /// Release finished frames oldest first; P2 needs an in-order watermark.
+@@ -1977,45 +1997,40 @@
+     let split = |plan: &upload::Plan, low_memory: bool| -> Result<upload::PeakSplit, String> {
+         let spec = attempt_spec(period, &view, a, cfg, triangles, plan)?;
+         let opts = upload::SplitOpts { low_memory, batched, dusk_indexed: gather_free };
+-        upload::candidate_split(&shape, plan, &spec, &OVERHEADS, &opts).map_err(|e| format!("P2 candidate_split {e:?}"))
++        let mut split = upload::candidate_split(&shape, plan, &spec, &OVERHEADS, &opts)
++            .map_err(|e| format!("P2 candidate_split {e:?}"))?;
++        // Price before admission. A plain worker still constructs scratch.
++        // Use one fixed allowance OR the greater tracked page allowance.
++        let workers = plan.threads.clamp(1, 64) as u64;
++        let fixed = workers.checked_mul(super::lower::dusk_plain_worker_base())
++            .ok_or("worker cost overflow")?;
++        let items = &mut split.items;
++        let extra = fixed.saturating_sub(items.dusk);
++        items.dusk = items.dusk.max(fixed);
++        split.build = split.build.checked_add(extra).ok_or("worker envelope overflow")?;
++        if day {
++            let bins = super::upper::day_csr_bound(view.grid, triangles, plan.strip_rows)
++                .map_err(|e| format!("day CSR {e:?}"))?;
++            items.bins = items.bins.max(bins);
++            // No proof of release for a borrowed scratch. Include rows
++            // and possible CSR overlap in the same exclusive item once.
++            let mut bound = items.bins;
++            if spec.projection_bytes.is_some() {
++                let rows = workers.checked_mul(super::upper::DAY_ROW_BYTES as u64)
++                    .ok_or("row envelope overflow")?;
++                bound = bound.checked_add(items.projection).and_then(|n| n.checked_add(rows))
++                    .ok_or("projection envelope overflow")?;
++            }
++            split.exclusive = split.exclusive.max(bound);
++            items.bins_or_projection = split.exclusive;
++        }
++        items.transient = [items.planes, items.gather, items.bins_or_projection, items.dusk,
++            items.claimed, items.s3_staging, items.local].into_iter()
++            .try_fold(0u64, u64::checked_add).ok_or("transient overflow")?;
++        items.total = items.resident.checked_add(items.transient).ok_or("total overflow")?;
++        Ok(split)
+     };
+     Ok(Reserve { normal: split(&normal, false)?, low_split: split(&low, true)?, low: false, gather_free })
+-}
+-
+-/// R26/R27 (N07-R25-03, N07-R26-02/06; P2 R26 BuildCharge): the build's
+-/// ACTUAL receipt against the split admitted for THIS ticket. Refused (the
+-/// caller aborts the ticket, never activates) when: no receipt; `over`;
+-/// day direction without a FROZEN and COMPLETE receipt (S1 FrozenDay judged
+-/// ticket, recipe, workers, scatter proof and frozen bounds); any item above
+-/// its admitted bound — CSR peak ≤ bins, day peak ≤ exclusive, dusk workers'
+-/// summed peak ≤ dusk, projection actual ≤ the ADMITTED projection item (not
+-/// only the receipt's own reservation), scratch actual ≤ workspace + build,
+-/// total actual peak ≤ resident + workspace + exclusive + build (each held
+-/// amount counted once, as admitted). A zero bound with a non-zero peak
+-/// refuses; no estimate is accepted as a receipt.
+-fn charge_fits(c: Option<&upload::BuildCharge>, held: &upload::PeakSplit, day: bool) -> Result<(), String> {
+-    let c = c.ok_or("no P2 build receipt")?;
+-    if c.over {
+-        return Err(format!("P2 receipt over: {c:?}"));
+-    }
+-    if day && !(c.frozen && c.complete) {
+-        return Err(format!("day receipt not frozen/complete (frozen={} complete={})", c.frozen, c.complete));
+-    }
+-    let sum = |xs: &[u64]| xs.iter().try_fold(0u64, |a, &x| a.checked_add(x)).unwrap_or(u64::MAX);
+-    let checks = [
+-        ("csr_peak", c.csr_peak, held.items.bins),
+-        ("day_peak", c.day_peak, held.exclusive),
+-        ("dusk_peak", c.dusk_peak, held.items.dusk),
+-        ("projection_actual", c.projection_actual, c.projection_reserved.min(held.items.projection)),
+-        ("scratch_actual", c.scratch_actual, sum(&[held.workspace, held.build])),
+-        ("total_peak", c.total_peak, sum(&[held.resident, held.workspace, held.exclusive, held.build])),
+-    ];
+-    for (name, got, bound) in checks {
+-        if got > bound {
+-            return Err(format!("{name} {got} > admitted {bound}"));
+-        }
+-    }
+-    Ok(())
+ }
+ 
+ /// R25: marker of a refused actual route; build_pair re-admits the same rung
+@@ -2471,14 +2486,21 @@
+     // schedule / flags; P2 then judges the exit through FrozenDay::finish and
+     // only that yields a frozen, complete receipt. Failure: this ticket is
+     // aborted, nothing is built (no armed plan survives into another ticket).
+-    if reserve.is_some() && period == DAY {
+-        match super::upper::freeze_day(&plan, &req, stamp, tris, &schedule, flags, (a.dayproj_mib as usize) << 20) {
+-            Ok(frozen) => solar.arm_frozen_day(frozen),
+-            Err(e) => {
+-                let _ = tracker.abort(plan.ticket());
+-                return Err(format!("S1 freeze_day {e:?}"));
++    if let Some(r) = reserve {
++        let held = r.held();
++        if period == DAY {
++            match super::upper::freeze_day(&plan, &req, stamp, tris, &schedule, flags,
++                (a.dayproj_mib as usize) << 20).and_then(|f| f.admitted(plan.ticket(), &held)) {
++                Ok(frozen) => solar.arm_frozen_day(frozen),
++                Err(e) => {
++                    let _ = tracker.abort(plan.ticket());
++                    return Err(format!("S1 freeze_day {e:?}"));
++                }
+             }
++        } else {
++            solar.arm_dusk_limit(plan.ticket(), held.items.dusk, held.items.bins);
+         }
++        solar.arm_work_limits(plan.ticket(), held.items.planes, held.items.gather);
+     }
+     // R23 (S6/P2): the plan itself is the Guard (credentialed, gives Whole its
+     // local_plan); no anonymous liveness closure.
+@@ -2520,11 +2542,11 @@
+             // No record, or over the admission, and the candidate never activates.
+             // R26 (N07-R25-03, M2 backstop): `!over` alone is not enough; the
+             // ACTUAL high-waters are checked item by item against this ticket's
+-            // admitted split (charge_fits).
++            // admitted split, with the exact staged identity still private.
+             if let Some(r) = reserve {
+-                if let Err(e) = charge_fits(solar.last_charge().as_ref(), &r.held(), period == DAY) {
++                if let Err(e) = tracker.check_stage_charge(&plan, &solar, &r.held()) {
+                     let _ = tracker.abort(plan.ticket());
+-                    return Err(format!("budget post-build accounting refused: {e}"));
++                    return Err(format!("budget post-build accounting refused: {e:?}"));
+                 }
+             }
+             eprintln!("SkyArc 07 staged strips={strips} pages={pages} visits={visits:?} paths={actual:#x}")

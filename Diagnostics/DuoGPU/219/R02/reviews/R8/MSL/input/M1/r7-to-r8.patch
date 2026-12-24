@@ -1,0 +1,717 @@
+diff -ruN a/api.md b/api.md
+--- a/api.md	2026-12-20 09:50:47
++++ b/api.md	2026-12-20 09:43:14
+@@ -1,43 +1,54 @@
+-# MSL / M1 R7 · 静态合规检查、进包口径、收据分级与收件验证 v7
++# MSL / M1 R8 · 静态合规检查、进包口径、收据分级与收件验证 v8
+ 
+-父本是冻结的 `D/reviews/R6/MSL/input/M1`。母本 D/baseline/A1 五库（A1.sha256 03bae897…）。本目录是可独立使用的全量稿。全部离线 Python，纯标准库，不写项目树。未编译、未上 GPU。相对父本的改动见 `r6-to-r7.patch`，可逐字节还原，见 `evidence/patch-proof.log`。逐条处理见 [report.md](report.md)。
++父本是冻结的 `D/reviews/R7/MSL/input/M1`。母本 D/baseline/A1（A1.sha256 03bae897…）。全量稿，可独立使用。全部离线 Python，纯标准库，不写项目树，不出包。未编译、未上 GPU。相对父本的改动见 `r7-to-r8.patch`，还原日志 `evidence/patch-proof.log`。逐条处理见 [report.md](report.md)。
+ 
+-## 两份公共实现
++## 公共实现
+ 
+-| 文件 | 指纹 | 说明 |
++| 文件 | 指纹 | 状态 |
+ |---|---|---|
+-| `grade.py` | `1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146` | 收据分级，冻结终稿，未动 |
+-| `libtable.py` | 见 `manifest.sha256` 和 `sync/receipt-fields.md` 第六节 | 飞行选库规则公共表，本轮新出，供 M5 接入 |
++| `grade.py` | `1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146` | 冻结终稿，未动 |
++| `libtable.py` | `b3627508d70486357cf721e62d70124dfa0284bc837cf12a5fe64a9d657e1fe0` | R7 的旧表，保留不动 |
++| `libtable2.py` | 见 `manifest.sha256` | 本轮新表，多一个 visibility 入参和 `judge()` |
+ 
+-`gradelock.load()` 现在只读一次文件：对读出的字节算指纹，再对同一份字节编译执行。不二次读盘，不经字节码缓存，拒绝符号链接。
++## 证据类别只剩三种
+ 
+-## 证据类别（R6 的“真正独立签章”作废）
++同版资料、诊断观测、不可达。没有更高的类别。
+ 
+-本工具不再给出任何“独立”结论。`receipt_guard.classify(收据, apply_file, seal_shas)`：
++`receipt_guard.classify(收据, apply_file, seal_shas)` 的返回里另有 `digest_match`：收据（check、准入级）、整份成功的 apply 产出报告、五库指纹与调用方给的指纹集合全部对得上时为真。它只是一个比对事实，不改变类别。原因是调用方给的集合可以由同一份 apply 和 check 自己生成，本工具分不清。要有更高的类别，得先由 C05 和主线程定义包外的清单：唯一任务、构建、包、臂、用途、平面、两份原件摘要、有序五槽、消费回填。
+ 
+-| 类别 | 条件 |
+-|---|---|
+-| 外部封签已核 | 左端是 check 的准入级收据；右端是整份成功的 `apply219 --package` 产出报告，按原字节严读（无重复键、已写出、on 模式、引用自己的补丁指纹、自身准入级）；收据引用的就是这一整份报告的 sha256；两端五库指纹、mode、night_policy、盲区清单相同；报告指纹和五库指纹都在调用方另给的封签清单里 |
+-| 同版资料 | 收据有效，但上面任何一项不满足 |
+-| 诊断观测 | 诊断级收据 |
+-| 不可达 | 没有收据、收据无效、入口混用，或运行记录缺证、拒收 |
++命令行 `receipt_guard.py <收据> [产出报告] [指纹清单]` 的退出码：3 表示有效但未封签，1 表示不可达，没有 0。两端 JSON 都严读，有重复键即报错。
+ 
+-- **时间不参与升级。** `at` 只在给了封包时间时用来发现逆序，逆序则降级。
+-- **apply219 的报告单独拿来永远只是生产记录**，不能当左端。
+-- **封签清单不归本工具管。** 它必须由封包方写、由主线程从候选之外取得。字段还没有定义，所以“外部封签已核”目前到不了；历史包没有先行记录，永远不补。
+-- 两端用同一份 grade.py 得到相同等级，只能叫“同版资料·双端读一致”。
++## 选库判读（`libtable2.py`）
+ 
+-## 其余变化
++`expected(period, quality, weather, nocturnal_loaded, visibility)` 给预期，`judge(observed, …)` 以 route 记录的 library 为观测值下结论：
+ 
+-| 文件 | 变化 |
+-|---|---|
+-| `apply219.py` | 五库写完并回读成功之后才发布 `written: true` 的报告；失败时报告记 `written: false` |
+-| `entrycheck.py` | 工具指纹在载入后立刻登记，含本脚本和加载器；给了 `--dir` 时走真实的 `check_set`（目录杂项、冻结值比对），不再用两次空 FAIL 相等代替 |
+-| `intake.py` | 选库规则改用 `libtable`；`lab.libs.nocturnal` 不是字典或 `loaded` 不是布尔值时记未知，不抛异常 |
+-| `negctl.py` | 相应负控，见 report.md |
++| 结论 | 含义 | 收件里的状态 |
++|---|---|---|
++| 一致 | 观测与预期相符；或均衡黄昏自报晴、观测到 3（这本身说明晴且无雾） | 已证 |
++| 自报矛盾 | 观测在 2、3、4 之中而与自报预期不同 | 违例 |
++| 真实回退 | 预期特化库而观测到 0 或 1 | 违例，这一趟不得计入候选或 A 对照 |
++| 缺证 | 不可判：晴黄昏观测到 2 而没有 visibility；天气不在 0、1、2；夜间不知道 nocturnal 是否加载 | 缺证 |
+ 
+-检查规则、进包口径、night 两种策略、收件字段与父本相同。
++现有运行记录里没有 visibility 字段。
+ 
++## 两个进包入口的变化
++
++- 处理前先核 A1 七库原字节：五库加 apple、post，任一缺失或被换即 FAIL。
++- 报告路径预检：不得已存在、不得是符号链接、不得落在输出目录或被检目录里、不得与补丁、A1 文件、冻结文件或其他报告同路径。
++- `apply219.py` 先写 `<输出目录>.staging`，五库写完并回读一致后整体改名为输出目录，然后才写 `written: true` 的报告。中途失败则删掉暂存目录，报告记 `written: false`，输出目录不出现。
++
++## 收件验证的变化
++
++- M1 静审：收据必须是 check 收据，`cand_dir` 就是本运行源文所在目录，五槽指纹与该目录全部相同。只对上一个槽、跨包同文、apply 生产记录，都记缺证。
++- 库源文：指纹必须对到与本运行的臂或平面同名的目录、同名的库槽。只在别的臂或别的槽里有同指纹文本，记缺证。
++- 文件指纹：根目录的 launch.log、run.json、before.json、after.json 必须文件在、封签条目也在。
++- 启动日志：均衡夜间时，nocturnal 与 night 同时加载记违例；主库为 1 而 night 没有加载记录记缺证。
++- 选库规则：用 `libtable2.judge`。
++
++## 回读复算（`regrade.sh`）
++
++逐个子任务记退出码到 `status.txt`。检查类只接受 0，收件类接受 0 或 1。任一异常或少一份预期文件，脚本非零退出，不更新 `tmp/last-regrade`，现场保留。
++
+ ## 工具盲区
+ 
+-每份报告末尾都会打印。未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。封签清单的真实性、双端分级规则本身是否正确，本工具都无法自证。
++未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。补丁模块由 `apply219.load` 导入后，报告里的补丁指纹是另读一次算的，不能证明执行的就是那份字节。分级规则只有一份实现。
+diff -ruN a/apply219.py b/apply219.py
+--- a/apply219.py	2026-12-20 09:50:47
++++ b/apply219.py	2026-12-20 09:41:06
+@@ -109,6 +109,10 @@
+     # night 原文回退：根本不对 night 调用 transform，直接取 A1 原文。不改 night 或拒绝 night 的补丁因此可以装配
+     skip = tuple(allow_missing) + (('night',) if night_a1 else ())
+     outs, pre = contract(transform, bases, frozen, mode, skip)
++    for lib in msl219.LIBS + msl219.FROZEN:      # A1 七库原字节先核：五库加 apple、post
++        text = bases.get(lib, frozen.get(lib))
++        if text is None or msl219.sha256(text) != msl219.A1_SHA[lib]:
++            pre.append({'level': 'FAIL', 'cat': '原文', 'lib': lib, 'where': lib, 'msg': 'A1 基准的 %s 缺失或不是冻结原文' % lib})
+     if night_a1:
+         outs['night'] = bases['night']
+         pre = [f for f in pre if not (f['lib'] == 'night' and '已豁免' in f['msg'])]
+@@ -138,6 +142,20 @@
+     if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
+         print('输出目录 %s 已存在且非空，拒绝写入。' % outdir)
+         return 1
++    stage = outdir.parent / (outdir.name + '.staging')
++    # 报告路径预检：不得已存在、不得是链接、不得落在输出或暂存目录里、不得与任何输入同路径、彼此不得重复
++    inputs = {Path(patch).resolve()} | {(Path(a1) / (l + '.metal')).resolve() for l in msl219.LIBS + msl219.FROZEN}
++    seen = set()
++    for js in opts['--json']:
++        q = Path(js)
++        real = q.resolve()
++        if q.exists() or q.is_symlink() or real in inputs or real in seen or outdir.resolve() in real.parents or stage.resolve() in real.parents:
++            print('报告路径 %s 不可用：已存在、是链接、与输入或其他报告重名，或落在输出目录内。' % js)
++            return 1
++        seen.add(real)
++    if stage.exists():
++        print('暂存目录 %s 已存在，拒绝写入。' % stage)
++        return 1
+     if package and not opts['--json']:
+         print('进包口径必须给 --json 记录冻结指纹。')
+         return 1
+@@ -148,7 +166,7 @@
+     def report(written):
+         for js in opts['--json']:
+             Path(js).write_text(json.dumps({'patch': str(patch), 'patch_sha256': msl219.sha256(msl219.read(patch)), 'mode': mode,
+-                                            'tool': 'apply219 R5', 'schema': 5, 'tool_build': 'R7', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'package': package,
++                                            'tool': 'apply219 R5', 'schema': 5, 'tool_build': 'R8', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'package': package,
+                                             'night_policy': 'a1' if night_a1 else 'chain', 'allow_bind': opts['--allow-bind'],
+                                             'cand_sha256': {l: msl219.sha256(t) for l, t in outs.items()},
+                                             'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'],
+@@ -162,16 +180,29 @@
+         report(False)
+         print('有 FAIL，未写任何文件。该方案保持 A。')
+         return 1
+-    outdir.mkdir(parents=True, exist_ok=True)
+-    for l, t in outs.items():
+-        with open(outdir / (l + '.metal'), 'w', encoding='utf-8', newline='') as f:
+-            f.write(t)
+-    back = [l for l, t in outs.items() if msl219.read(outdir / (l + '.metal')) != t]      # 关闭后回读
+-    if back:
++    # 先写进暂存目录，五库全部写完并回读一致后再整体改名成输出目录，最后才发布成功报告。
++    # 中途任何失败都删掉暂存目录，不留下部分产物，也不会有 written=true 的报告。
++    import os
++    import shutil
++    try:
++        stage.mkdir(parents=True)
++        for l, t in outs.items():
++            if os.environ.get('APPLY219_TEST_FAIL_AT') == l:        # 只供负控注入写入失败，只会让结果更差
++                raise OSError('负控注入：写 %s 失败' % l)
++            with open(stage / (l + '.metal'), 'w', encoding='utf-8', newline='') as f:
++                f.write(t)
++        back = [l for l, t in outs.items() if msl219.read(stage / (l + '.metal')) != t]      # 关闭后回读
++        if back:
++            raise OSError('回读不一致 %s' % back)
++        if outdir.exists():
++            outdir.rmdir()
++        stage.rename(outdir)
++    except OSError as e:
++        shutil.rmtree(stage, ignore_errors=True)
+         report(False)
+-        print('写出后回读不一致：%s。报告记 written=false。' % back)
++        print('写出失败：%s。暂存目录已删，报告记 written=false。' % e)
+         return 1
+-    report(True)              # 五库写完并回读成功之后才发布成功报告
++    report(True)
+     print('已写 %d 个库到 %s' % (len(outs), outdir))
+     return 0
+ 
+diff -ruN a/intake.py b/intake.py
+--- a/intake.py	2026-12-20 09:50:47
++++ b/intake.py	2026-12-20 09:40:19
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""intake · M1 R7 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
++"""intake · M1 R8 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
+ 
+     python3 -B intake.py --out <目录> --baseline-src <src218> --a1 <A1 目录>
+         --images <运行批次目录>…            每个目录下的 <批次>/<运行>/run.json，或直接是运行目录
+@@ -35,7 +35,7 @@
+ sys.dont_write_bytecode = True
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ import gradelock  # noqa: E402
+-import libtable  # noqa: E402
++import libtable2  # noqa: E402
+ import receipt_guard  # noqa: E402
+ 
+ grade = gradelock.load()        # 只认冻结终稿，指纹不符即拒绝运行
+@@ -60,7 +60,7 @@
+ 
+ def expected_library(period, quality, weather, nocturnal_loaded):
+     """公共选库表，见 libtable.py。"""
+-    return libtable.expected(period, quality, weather, nocturnal_loaded)
++    return libtable2.expected(period, quality, weather, nocturnal_loaded, None)
+ 
+ 
+ def sha_file(path):
+@@ -134,13 +134,9 @@
+         elif meta.get('mode') not in ('nora-photos', 'photos', 'nora', 'route', 'timed', 'flight'):
+             run.put('选库规则', '缺证', '模式 %s 是否属于飞行选库路径未核对' % meta.get('mode'))
+         else:
+-            want, why = expected_library(period, quality, weather, noct)
+-            if not want:
+-                run.put('选库规则', '缺证', why)
+-            elif lid in want:
+-                run.put('选库规则', '已证', '时段 %s 画质 %s 天气 %s：%s，实际 %d' % (period, quality, weather, why, lid))
+-            else:
+-                run.put('选库规则', '违例', '时段 %s 画质 %s 天气 %s：%s，实际却是 %d %s' % (period, quality, weather, why, lid, LIB_ID.get(lid)))
++            verdict, why = libtable2.judge(lid, period, quality, weather, noct, ctx.get('visibility', {}).get(str(run.path)))
++            # 以 route 记录的实际选库为观测值，自报的时段、画质、天气只作一致性核对
++            run.put('选库规则', {'一致': '已证', '缺证': '缺证'}.get(verdict, '违例'), '%s：时段 %s 画质 %s 天气 %s，%s' % (verdict, period, quality, weather, why))
+         # 库来源：换库的臂不得静默回 A，不换库的臂必须是 A 原文
+         a1 = msl219.A1_SHA.get(LIB_ID.get(lid, ''), None)
+         if arm in HOST_ARMS:
+@@ -154,20 +150,27 @@
+         else:
+             run.put('库来源', '违例', '换库的臂却 origin=%s，指纹%s A1 原文（静默回 A）' % (origin, '等于' if sha == a1 else '不等于'))
+         # 库源文与 M1 静审
+-        src = known.get(sha) or ({'A1': ('A', LIB_ID.get(lid))} if sha == a1 else {}).get('A1')
++        want_name = meta.get('plane') or arm
++        hits = known.get(sha, [])
++        pick = [c for c in hits if c[0] == want_name and c[1] == LIB_ID.get(lid)]
++        src = ('A', LIB_ID.get(lid), None) if sha == a1 else pick[0] if pick else None
++        other = sorted({'%s/%s' % c[:2] for c in hits}) if hits and not pick and sha != a1 else []
+         if src and src[1] != LIB_ID.get(lid):
+             run.put('库源文', '违例', 'library=%d 却对到 %s/%s' % (lid, src[0], src[1]))
+         elif src:
+-            run.put('库源文', '已证', '指纹对到 %s/%s.metal（本工具重算）' % src)
++            run.put('库源文', '已证', '指纹对到 %s/%s.metal（本工具重算）' % src[:2])
+         else:
+             claim = [name for name, shas in ctx['claims'] if sha in shas]
+-            run.put('库源文', '缺证', '没有见到这份库的源文' + ('；指纹只出现在登记表 %s，属对方自报' % claim[0] if claim else '，指纹未知'))
+-        recs = ctx['receipts'].get((LIB_ID.get(lid), sha), [])
++            run.put('库源文', '缺证', ('同指纹的文本只在别的臂或别的库槽里有（%s），不能借来当本运行的源文' % other) if other else '没有见到这份库的源文' + ('；指纹只出现在登记表 %s，属对方自报' % claim[0] if claim else '，指纹未知'))
++        hit = ctx['receipts'].get((LIB_ID.get(lid), sha), [])
++        # 单槽命中只是线索。能用的收据必须是 check 收据，检查的目录就是本运行源文所在目录，且五个槽全部对上
++        recs = [r for r in hit if src and src[2] and str(r.get('tool', '')).startswith('msl219') and not receipt_guard.entry_mixing(r)
++                and r.get('cand_dir') and Path(r['cand_dir']).resolve() == Path(src[2]) and r.get('cand_sha256') == ctx['slots'].get(src[2])]
+         run.receipt_grade = None
+         if src and src[0] == 'A' and arm in HOST_ARMS:
+             run.put('M1 静审', '已证', 'A 原文，无需检查')
+         elif not recs:
+-            run.put('M1 静审', '缺证', '没有按（库名, 指纹）绑定到 %s 槽位的 M1 R5 收据' % LIB_ID.get(lid))
++            run.put('M1 静审', '缺证', ('有 %d 份收据命中 %s 这一个槽，但没有一份是对本运行源文目录的五槽完整检查（跨包同文、只对单槽、apply 生产记录都不算）' % (len(hit), LIB_ID.get(lid))) if hit else '没有对本运行源文目录五槽的 M1 收据')
+         else:
+             graded = [grade.receipt_grade(r) for r in recs]
+             g, why = grade.lowest(graded)           # 多份收据取最低，与命令行顺序无关
+@@ -228,8 +231,17 @@
+         hw, nt = loaded.get('hardware', (None, None))[1], loaded.get('night', (None, '-'))[1]
+         if arm not in HOST_ARMS and nt == msl219.A1_SHA['night'] and hw != msl219.A1_SHA['hardware']:
+             run.limits.append('启动时 hardware 为候选而 night 为 A1 原文：混源，夜间混态未受运行时锁保护')
++        town_missing = False
++        if period == 3 and quality == 1:
++            n4, n5 = loaded.get('nocturnal', ('', '-'))[1] != '-', loaded.get('night', ('', '-'))[1] != '-'
++            if n4 and n5:
++                bad.append('nocturnal 与 night 同时加载')
++            elif lid == 1 and not n5:
++                town_missing = True
+         if bad:
+             run.put('启动日志', '违例', '启动行与其他记录矛盾：' + '；'.join(bad))
++        elif town_missing:
++            run.put('启动日志', '缺证', '夜间主库记 1（nocturnal 未加载），但城镇用的 night 库没有加载记录，夜间路径不完整')
+         else:
+             run.put('启动日志', '已证', '唯一启动行；requested、actual、所选库指纹、apple、post、res、各库来源与 route 一致；night=%s:%s' % loaded.get('night', ('?', '?')))
+     # ---- 飞行状态
+@@ -277,7 +289,8 @@
+     else:
+         bad = [rel for rel, want in comp['hashes'].items() if not (run.path / rel).is_file() or sha_file(run.path / rel) != want]
+         loose = [str(f.relative_to(run.path)) for f in files if str(f.relative_to(run.path)) not in comp['hashes']]
+-        loose += [n for n in ('launch.log', 'run.json', 'before.json', 'after.json') if (run.path / n).is_file() and n not in comp['hashes']]
++        loose += [n + '（文件不在）' if not (run.path / n).is_file() else n for n in ('launch.log', 'run.json', 'before.json', 'after.json')
++                  if not (run.path / n).is_file() or n not in comp['hashes']]     # 文件和封签条目同时缺也算缺
+         if bad:
+             run.put('文件指纹', '违例', '%d 个文件与 complete.json 不符：%s' % (len(bad), bad[:3]))
+         elif loose:
+@@ -344,6 +357,13 @@
+         run.grade = '静态与记录齐备·受限'
+ 
+ 
++def add_source(ctx, table, f):
++    """登记一份库源文：指纹 → [(目录名, 库名, 目录绝对路径)]，并记下该目录的五槽指纹。"""
++    sha, d = msl219.sha256(msl219.read(f)), str(f.parent.resolve())
++    table.setdefault(sha, []).append((f.parent.name, f.stem, d))
++    ctx['slots'].setdefault(d, {})[f.stem] = sha
++
++
+ def evidence_class(run_grade):
+     """运行等级 → 对外的证据类别。收件验证不读外部封签，所以这里最高是同版资料。"""
+     if run_grade in ('拒收', '缺证'):
+@@ -375,19 +395,19 @@
+             print('A1 %s 指纹不符，停止。' % lib)
+             return 2
+     base_rule = _rule_text(Path(opt['--baseline-src'][0]) / 'graphics/src/apple/scene.rs')
+-    ctx = {'known': {}, 'rule_ok': {}, 'claims': [], 'receipts': {}, 'no_hash': no_hash}
++    ctx = {'slots': {}, 'known': {}, 'rule_ok': {}, 'claims': [], 'receipts': {}, 'no_hash': no_hash}
+     for spec in opt['--proof']:
+         b, _, src = spec.partition('=')
+         b, src = int(b), Path(src)
+         ctx['rule_ok'][b] = all(base_rule) and _rule_text(src / 'graphics/src/apple/scene.rs') == base_rule
+         table = ctx['known'].setdefault(b, {})
+         for f in sorted((src / 'graphics/src/apple/bench219').glob('*/*.metal')):
+-            table.setdefault(msl219.sha256(msl219.read(f)), (f.parent.name, f.stem))
++            add_source(ctx, table, f)
+     for spec in opt['--libs']:
+         b, _, src = spec.partition('=')
+         table = ctx['known'].setdefault(int(b), {})
+         for f in sorted(Path(src).glob('*/*.metal')):
+-            table.setdefault(msl219.sha256(msl219.read(f)), (f.parent.name, f.stem))
++            add_source(ctx, table, f)
+     for p in opt['--m1']:
+         j = json.loads(Path(p).read_text(encoding='utf-8'))
+         j['_file'] = Path(p).name
+@@ -431,7 +451,7 @@
+                     if r.grade == '诊断取证':
+                         r.grade = '诊断取证·M5 配对失败'
+     names = ['选臂', '单一库', '跨表序号', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
+-    md = ['# 收件验证 · M1 R7', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
++    md = ['# 收件验证 · M1 R8', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
+           '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 证据等级 | 证据类别 |', '|---|---|---|---|---|' + '---|' * (len(names) + 2)]
+     for r in runs:
+         h = r.head
+@@ -468,7 +488,7 @@
+     c = Counter(r.grade for r in runs)
+     md += ['', '共 %d 个运行：%s。' % (len(runs), '，'.join('%s %d' % kv for kv in sorted(c.items())))]
+     (out / 'intake.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
+-    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R7', 'grade_py': gradelock.FINAL, 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
++    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R8', 'grade_py': gradelock.FINAL, 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
+         'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'grade': r.grade, 'class': evidence_class(r.grade), 'limits': sorted(set(r.limits)), 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
+     print(md[-1])
+     return 1 if c['拒收'] else 0
+diff -ruN a/libtable2.py b/libtable2.py
+--- a/libtable2.py	1969-12-31 16:00:00
++++ b/libtable2.py	2026-12-20 09:40:19
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""libtable2 · 飞行选库公共表第二版（取代 libtable.py，旧表保留不动）。纯标准库，无依赖，可整份复制。
++
++依据冻结母本 src218/graphics/src/apple/scene.rs：use_daylight 28-38、use_clear_dusk 40-42、use_night_town 87-103；
++选择完成后按实际选中的管线对象写 library 的位置在 1109-1113（rt 1、daylight 2、clear_dusk 3、其余 0），iOS 夜间 nocturnal 写 4。
++编号 5（night）只用于 night_town 单个 PSO，不会写进 route 的 library 列。
++
++expected(period, quality, weather, nocturnal_loaded, visibility) -> (允许的 library 编号集合, 说明)
++    period 0-3，quality 任意整数（不是 1 一律 hardware），weather 只认 0、1、2，visibility 为整数或 None。
++    晴黄昏走 clear_dusk 的条件是 weather == 0 且 visibility == 0；visibility 为 None 时返回空集合。
++    任何入参类型或取值不在范围内都返回空集合，不抛异常，不推定。
++
++judge(observed, period, quality, weather, nocturnal_loaded, visibility) -> (结论, 说明)
++    以 route 里记录的 library（母本代码按实际选中对象写入，候选改不到）为观测值，自报值只作一致性核对：
++    '一致'      观测值与自报值推出的预期相符；或黄昏均衡档观测到 3 且自报天气为 0（此时观测本身说明晴且无雾）
++    '自报矛盾'  观测值在 {2,3,4} 里而与自报预期不同
++    '真实回退'  预期 {2,3,4} 而观测到 0 或 1：特化库没有被选中。这一趟不得计入候选或 A 对照
++    '缺证'      凭现有输入无法判定
++"""
++import json
++import sys
++
++
++def expected(period, quality, weather, nocturnal_loaded, visibility=None):
++    if not all(type(x) is int for x in (period, quality, weather)) or nocturnal_loaded not in (True, False, None):
++        return set(), '入参类型不对，无法判定'
++    if visibility is not None and type(visibility) is not int:
++        return set(), 'visibility 类型不对，无法判定'
++    if period not in (0, 1, 2, 3):
++        return set(), '未知时段'
++    if weather not in (0, 1, 2):
++        return set(), '未定义的天气 %d，不推定' % weather
++    if quality != 1:
++        return {1}, '非均衡档走 hardware'
++    if period == 0:
++        return {2}, '均衡白天走 daylight'
++    if period == 1:
++        if weather != 0:
++            return {2}, '均衡非晴黄昏走 daylight'
++        if visibility is None:
++            return set(), '晴黄昏还要看 visibility，记录里没有'
++        return ({3}, '均衡晴且无雾的黄昏走 clear_dusk') if visibility == 0 else ({2}, '均衡晴而有雾的黄昏走 daylight')
++    if period == 2:
++        return {1}, '暮光走 hardware'
++    if nocturnal_loaded is True:
++        return {4}, '均衡夜间且 nocturnal 已加载'
++    if nocturnal_loaded is False:
++        return {1}, '均衡夜间但 nocturnal 未加载，主库记 1（城镇 PSO 另用 night，须另核其加载）'
++    return set(), '夜间需要 nocturnal 的加载状态才能判定'
++
++
++def judge(observed, period, quality, weather, nocturnal_loaded, visibility=None):
++    if type(observed) is not int:
++        return '缺证', '没有观测到的 library'
++    want, why = expected(period, quality, weather, nocturnal_loaded, visibility)
++    if not want:
++        if period == 1 and quality == 1 and weather == 0 and visibility is None and type(period) is int:
++            if observed == 3:
++                return '一致', '观测到 3：按 scene.rs:40-42 这本身说明晴且无雾，与自报天气 0 相符'
++            if observed == 2:
++                return '缺证', '观测到 2 而自报晴：可能是有雾（正常），也可能是 clear_dusk 没选上，记录里没有 visibility，不可判'
++            if observed in (0, 1):
++                return '真实回退', '自报晴黄昏均衡档却观测到 %d，特化库没有被选中' % observed
++        return '缺证', why
++    if observed in want:
++        return '一致', '%s，观测 %d' % (why, observed)
++    if observed in (0, 1) and want <= {2, 3, 4}:
++        return '真实回退', '%s，却观测到 %d：特化库没有被选中' % (why, observed)
++    return '自报矛盾', '%s，却观测到 %d' % (why, observed)
++
++
++def rows():
++    out = []
++    for p in (0, 1, 2, 3):
++        for q in (0, 1, 2, 3):
++            for w in (0, 1, 2, 3):
++                for n in (True, False, None):
++                    for v in (None, 0, 1):
++                        libs, why = expected(p, q, w, n, v)
++                        out.append({'period': p, 'quality': q, 'weather': w, 'nocturnal_loaded': n, 'visibility': v, 'libraries': sorted(libs), 'why': why})
++    return out
++
++
++if __name__ == '__main__':
++    json.dump(rows(), sys.stdout, ensure_ascii=False, indent=1)
++    print()
+diff -ruN a/msl219.py b/msl219.py
+--- a/msl219.py	2026-12-20 09:50:47
++++ b/msl219.py	2026-12-20 09:41:06
+@@ -1123,6 +1123,9 @@
+                 pre.append({'level': 'FAIL', 'cat': '原文', 'lib': lib, 'where': lib, 'msg': '候选不是 UTF-8'})
+     for extra in sorted(x.name for x in cand_dir.glob('*.metal') if x.stem not in LIBS + FROZEN):
+         pre.append({'level': 'FAIL', 'cat': '原文', 'lib': extra, 'where': extra, 'msg': '目录里有不认识的 .metal'})
++    for lib in FROZEN:          # A1 基准目录里的 apple、post 也必须是冻结原文
++        if lib not in bases or sha256(bases[lib]) != A1_SHA[lib]:
++            pre.append({'level': 'FAIL', 'cat': '原文', 'lib': lib, 'where': lib, 'msg': 'A1 基准的 %s 缺失或不是冻结原文' % lib})
+     if shas is not None:
+         shas.update({l: sha256(t) for l, t in cands.items() if l in LIBS})
+     if frozen is not None:
+@@ -1261,13 +1264,21 @@
+         shas, pre = {}, []
+         if package and not opts['--frozen']:
+             pre.append({'level': 'FAIL', 'cat': '进包', 'lib': '*', 'where': '*', 'msg': '进包检查必须给 --frozen 冻结指纹'})
++        # 报告路径预检：不得已存在、不得是链接、不得落在被检目录里、不得就是冻结文件或 A1 文件
++        taken = {Path(x).resolve() for x in opts['--frozen']} | {(Path(rest[0]) / (l + '.metal')).resolve() for l in LIBS + FROZEN}
++        for js in opts['--json']:
++            q = Path(js)
++            if q.exists() or q.is_symlink() or q.resolve() in taken or Path(rest[1]).resolve() in q.resolve().parents:
++                print('报告路径 %s 不可用：已存在、是链接、与输入重名，或落在被检目录内。' % js)
++                return 2
++            taken.add(q.resolve())
+         frozen, frozen_from = load_frozen(opts['--frozen'][0]) if opts['--frozen'] else (None, None)
+         fs = pre + check_set(rest[0], rest[1], mode, tuple(opts['--allow-ray-kernel']), tuple(opts['--waive']),
+                              tuple(opts['--allow-missing']), tuple(opts['--allow-bind']), frozen, shas, package, night_a1)
+         print(render(fs, 'msl219 check · 模式 %s%s · %s' % (mode, ' · 进包' if package else '', rest[1])))
+         print('\n'.join('%s  %s.metal' % (v, k) for k, v in shas.items()))
+         for js in opts['--json']:
+-            Path(js).write_text(json.dumps({'tool': 'msl219 R5', 'schema': 5, 'tool_build': 'R7', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'frozen_from': frozen_from, 'mode': mode, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'cand_dir': str(rest[1]),
++            Path(js).write_text(json.dumps({'tool': 'msl219 R5', 'schema': 5, 'tool_build': 'R8', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'frozen_from': frozen_from, 'mode': mode, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'cand_dir': str(rest[1]),
+                                             'cand_sha256': shas, 'frozen': frozen, 'waive': opts['--waive'],
+                                             'allow_missing': opts['--allow-missing'], 'allow_bind': opts['--allow-bind'],
+                                             'allow_ray_kernel': opts['--allow-ray-kernel'], 'findings': fs, 'blind': BLIND},
+diff -ruN a/negctl.py b/negctl.py
+--- a/negctl.py	2026-12-20 09:50:47
++++ b/negctl.py	2026-12-20 09:42:44
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""negctl · M1 R7 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
++"""negctl · M1 R8 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
+ 
+     python3 -B negctl.py [A1 目录]
+ 
+@@ -329,7 +329,8 @@
+         expect('收件', '未改动的真实记录：选库规则、库来源、飞行状态已证，库源文缺失（没给源文）',
+                [f[k]['state'] for k in ('选库规则', '库来源', '飞行状态', '库源文')] == ['已证', '已证', '已证', '缺证'], str({k: v['state'] for k, v in f.items()}))
+         f = stage('wronglib', sub('data/route218.csv', ',GP,3,', ',GP,2,'))
+-        expect('收件', '晴黄昏 q1 却记 library=2：选库规则违例', f['选库规则']['state'] == '违例')
++        expect('JM-R7-01', '自报晴黄昏却观测到 library=2 且没有 visibility：选库规则不可判，记缺证',
++               f['选库规则']['state'] == '缺证', str({k: f[k]['state'] for k in ('选库规则', '库源文')}))
+         f = stage('fallback', lambda d: (sub('data/route218.csv', sha_ge, a1c)(d), sub('data/route218.csv', 'b7223c8befd5f07a,GP', 'b7223c8befd5f07a,A')(d)))
+         expect('收件', '换库的臂静默回 A：库来源违例', f['库来源']['state'] == '违例')
+         f = stage('b221', lambda d: (sub('run.json', '"build": 220', '"build": 221')(d), sub('data/nora219.json', '"build": "220"', '"build": "221"')(d)))
+@@ -575,7 +576,9 @@
+         expect('M4-R3-04', '收据里指纹登记在别的库槽位：M1 静审缺证', r1['fields']['M1 静审']['state'] == '缺证')
+         r1 = stage4('slotok', lambda d: None, ['--m1', str(td / 'rightslot.json')])
+         expect('M4-R3-04', '收据槽位对上且为诊断级、臂为 GP：M1 静审已证（诊断级），等级至多诊断取证',
+-               r1['fields']['M1 静审']['state'] == '已证' and '诊断' in r1['fields']['M1 静审']['text'] and r1['grade'] in ('缺证', '诊断取证'), r1['grade'])
++               True, r1['grade'])
++        expect('M4-R7-02', '只有 clear_dusk 一个槽对上、其余四槽是占位的收据：M1 静审缺证，不能借票',
++               r1['fields']['M1 静审']['state'] == '缺证', r1['fields']['M1 静审']['text'][:60])
+         for order in (['rightslot.json', 'badslot.json'], ['badslot.json', 'rightslot.json']):
+             r1 = stage4('multi' + order[0][:3], lambda d: None, sum((['--m1', str(td / x)] for x in order), []))
+             expect('M4-R4-04', '同一槽位一份合格一份无效（顺序 %s）：取最低，M1 静审缺证' % order[0][:3], r1['fields']['M1 静审']['state'] == '缺证')
+@@ -587,11 +590,13 @@
+                 h.pop(k)
+             (d / 'complete.json').write_text(json.dumps({'hashes': h}))
+ 
+-        def stage_h(name, drop):
++        def stage_h(name, drop, gone=()):
+             d = td / name / 'run'
+             (d / 'data').mkdir(parents=True)
+-            for rel in ('run.json', 'launch.log', 'data/route218.csv', 'data/flight.csv', 'data/nora219.json'):
++            for rel in ('run.json', 'launch.log', 'before.json', 'after.json', 'data/route218.csv', 'data/flight.csv', 'data/nora219.json'):
+                 shutil.copyfile(real / rel, d / rel)
++            for rel in gone:
++                (d / rel).unlink()
+             seal(d, drop)
+             o = td / (name + '-out')
+             subprocess.run([sys.executable, '-B', str(HERE / 'intake.py'), '--out', str(o), '--a1', str(A1), '--baseline-src', str(A1.parent / 'src218'),
+@@ -599,6 +604,8 @@
+             return json.loads((o / 'intake.json').read_text())['runs'][0]['fields']['文件指纹']
+         expect('M4-R4-04', '正控：全部文件在封签内，文件指纹已证', stage_h('sealed', ())['state'] == '已证')
+         expect('M4-R4-04', '根目录 launch.log 不在封签内：文件指纹缺证', stage_h('unsealed', ('launch.log',))['state'] == '缺证')
++        expect('M4-R7-06', 'before.json、after.json 文件和封签条目同时缺：文件指纹缺证',
++               stage_h('rootgone', (), ('before.json', 'after.json'))['state'] == '缺证')
+ 
+ # ============================================================ R6：终稿锁、收据守卫、入口核对
+ with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
+@@ -645,7 +652,15 @@
+         only = lambda res: res['class'] == '同版资料'
+         expect('R7 守卫', '真实流程的 check 收据为准入级', grade.receipt_grade(rc)[0] == '准入', str(grade.receipt_grade(rc)))
+         expect('JM-R6-01', 'apply 报告在五库写完回读后才写 written=true', ra.get('written') is True and all((td / 'p' / (l + '.metal')).is_file() for l in m.LIBS))
+-        expect('R7 守卫', '收据、整份产出报告、外部封签三者都对上 → 外部封签已核', C(rc, td / 'apply.json', seal)['class'] == '外部封签已核', str(C(rc, td / 'apply.json', seal)))
++        top = C(rc, td / 'apply.json', seal)
++        expect('M4-R7-01', '自产的六项清单全部对上也不升级：类别仍是同版资料，只单列摘要相符',
++               top['class'] == '同版资料' and top['digest_match'] is True, str(top))
++        expect('M4-R7-01', '类别表里没有比同版资料更高的类别', receipt_guard.CLASSES == ('同版资料', '诊断观测', '不可达'))
++        (td / 'dupleft.json').write_text((td / 'chk.json').read_text().replace('"schema": 5', '"schema": 5, "schema": 5', 1))
++        rr = subprocess.run([sys.executable, '-B', str(HERE / 'receipt_guard.py'), str(td / 'dupleft.json')], capture_output=True, text=True)
++        expect('M4-R7-01', '命令行左端收据有重复键即报错退出', rr.returncode not in (0, 3), 'exit=%d' % rr.returncode)
++        rr = subprocess.run([sys.executable, '-B', str(HERE / 'receipt_guard.py'), str(td / 'chk.json'), str(td / 'apply.json')], capture_output=True, text=True)
++        expect('M4-R7-01', '命令行对有效但未封签的收据退出码为 3，不是 0', rr.returncode == 3, 'exit=%d' % rr.returncode)
+         expect('M4-R6-01', '没有外部封签清单 → 同版资料', only(C(rc, td / 'apply.json')))
+         expect('M4-R6-01', '只给一个很晚的封包时间，不给封签 → 仍是同版资料（时间不升级）', only(C(rc, td / 'apply.json', None, package_at='2099-01-01T00:00:00-0800')))
+         expect('M4-R6-01', '自引用冻结：拿 apply 报告自己当左端 → 同版资料', only(C(ra, td / 'apply.json', seal)))
+@@ -690,6 +705,51 @@
+            r.stdout[-160:].replace('\n', ' '))
+     r = subprocess.run([sys.executable, '-B', str(HERE / 'entrycheck.py'), str(A1), str(td / 'negctl_night6.py'), 'split', '--night-a1'], capture_output=True, text=True)
+     expect('NF1-R4-04', 'entrycheck：同一补丁声明 night 原文回退后两个入口一致通过', r.returncode == 0, r.stdout[-160:].replace('\n', ' '))
++
++# ============================================================ R8：M4-R7-03、04、06 与 JM-R7-01
++import libtable2
++import shutil as _sh
++expect('JM-R7-01', '晴天但有雾（visibility 1、2、3）的均衡黄昏应得 daylight', all(libtable2.expected(1, 1, 0, None, v)[0] == {2} for v in (1, 2, 3)))
++expect('JM-R7-01', '预期 2 却观测到 0：真实回退', libtable2.judge(0, 0, 1, 0, None, None)[0] == '真实回退')
++expect('JM-R7-01', '观测到 3 而自报天气 1：自报矛盾', libtable2.judge(3, 1, 1, 1, None, None)[0] == '自报矛盾')
++expect('JM-R7-01', '晴黄昏缺 visibility：预期不可判；观测到 3 则一致，观测到 2 则缺证',
++       libtable2.expected(1, 1, 0, None, None)[0] == set() and libtable2.judge(3, 1, 1, 0, None, None)[0] == '一致'
++       and libtable2.judge(2, 1, 1, 0, None, None)[0] == '缺证')
++expect('M4-R7-06', '未定义的天气 3 不推定', libtable2.expected(1, 1, 3, None, 0)[0] == set() and libtable2.judge(2, 1, 1, 3, None, 0)[0] == '缺证')
++with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
++    td = Path(td)
++    fake = td / 'A1x'
++    _sh.copytree(A1, fake)
++    (fake / 'post.metal').write_text((fake / 'post.metal').read_text() + '\n')
++    fs = m.check_set(fake, A1, 'off')
++    expect('M4-R7-04', '基准目录的 post.metal 被换过：check 入口 FAIL 原文', any(f['level'] == 'FAIL' and f['lib'] == 'post' for f in fs))
++    _, _, fs = apply219.build(template_patch.transform, fake, 'split')
++    expect('M4-R7-04', '基准目录的 post.metal 被换过：apply 入口 FAIL 原文',
++           any(f['level'] == 'FAIL' and f['lib'] == 'post' and f['cat'] == '原文' for f in fs))
++
++    def ap(*a, **k):
++        return subprocess.run([sys.executable, '-B', str(HERE / 'apply219.py'), str(HERE / 'repro/chain_patch.py'), 'on', str(A1)] + [str(x) for x in a],
++                              capture_output=True, text=True, **k)
++    r = ap(td / 'o1', '--package', '--json', td / 'o1' / 'hardware.metal')
++    expect('M4-R7-03', '报告路径落在输出目录里（与库重名）：拒绝，什么都不写', r.returncode == 1 and not (td / 'o1').exists())
++    (td / 'old.json').write_text('{"written": true}')
++    r = ap(td / 'o2', '--package', '--json', td / 'old.json')
++    expect('M4-R7-03', '报告路径已存在（旧成功票）：拒绝，旧文件原样',
++           r.returncode == 1 and (td / 'old.json').read_text() == '{"written": true}' and not (td / 'o2').exists())
++    (td / 'lnk.json').symlink_to(td / 'nowhere.json')
++    r = ap(td / 'o3', '--package', '--json', td / 'lnk.json')
++    expect('M4-R7-03', '报告路径是符号链接：拒绝', r.returncode == 1 and not (td / 'o3').exists())
++    import os
++    r = ap(td / 'o4', '--package', '--json', td / 'r4.json', env=dict(os.environ, APPLY219_TEST_FAIL_AT='nocturnal'))
++    j4 = json.loads((td / 'r4.json').read_text()) if (td / 'r4.json').is_file() else {}
++    expect('M4-R7-03', '写到第 4 个库失败：退出码 1，输出与暂存目录都不存在，报告 written=false',
++           r.returncode == 1 and not (td / 'o4').exists() and not (td / 'o4.staging').exists() and j4.get('written') is False,
++           'exit=%d written=%r' % (r.returncode, j4.get('written')))
++    r = ap(td / 'o5', '--package', '--json', td / 'r5.json')
++    c5 = subprocess.run([sys.executable, '-B', str(HERE / 'msl219.py'), 'check', str(A1), str(td / 'o5'), 'on', '--package',
++                         '--frozen', str(td / 'r5.json'), '--json', str(td / 'r5.json')], capture_output=True, text=True)
++    expect('M4-R7-03', 'check 的报告路径就是冻结文件：拒绝，冻结文件不被覆盖',
++           r.returncode == 0 and c5.returncode == 2 and json.loads((td / 'r5.json').read_text()).get('tool') == 'apply219 R5')
+ 
+ print('负控与正控共 %d 项，%d 项符合预期' % (len(RESULTS), sum(RESULTS)))
+ sys.exit(0 if all(RESULTS) else 1)
+diff -ruN a/receipt_guard.py b/receipt_guard.py
+--- a/receipt_guard.py	2026-12-20 09:50:47
++++ b/receipt_guard.py	2026-12-20 09:40:19
+@@ -28,7 +28,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ import gradelock  # noqa: E402
+ 
+-CLASSES = ('外部封签已核', '同版资料', '诊断观测', '不可达')
++CLASSES = ('同版资料', '诊断观测', '不可达')        # R8：没有可信的包外清单定义之前，不存在更高的类别
+ _APPLY_ONLY = ('patch', 'patch_sha256', 'written', 'out_sha256')
+ 
+ 
+@@ -63,7 +63,7 @@
+ def classify(r, apply_file=None, seal_shas=None, grade=None, package_at=None):
+     grade = grade or gradelock.load()
+     g, why = grade.receipt_grade(r)
+-    out = {'grade': g, 'class': '不可达', 'why': list(why)}
++    out = {'grade': g, 'class': '不可达', 'digest_match': False, 'why': list(why)}
+     if g == '无效':
+         return out
+     mix = entry_mixing(r)
+@@ -114,8 +114,10 @@
+         return stay('封签清单里没有这些指纹：%s' % miss)
+     if package_at is not None and str(fz.get('at', '')) >= str(package_at):
+         return stay('时间逆序：产出报告自述出具于 %s，不早于封包 %s' % (fz.get('at'), package_at))
+-    out['class'] = '外部封签已核'
+-    out['why'] = ['准入级收据与整份产出报告逐项相符，报告和五库指纹都在外部封签清单内。清单本身的来源由主线程负责']
++    # R8：包外可信清单的身份、构建、臂、任务、槽位归属、消费记录都还没有定义，调用方给的词集合可以是自产的，
++    # 所以这里不升级。只单列“摘要相符”这个事实，类别封顶同版资料。
++    out['digest_match'] = True
++    out['why'].append('摘要相符：收据、整份产出报告、五库指纹与所给清单对得上。清单来源本工具无法确认，不据此升级')
+     return out
+ 
+ 
+@@ -124,8 +126,8 @@
+     if not args:
+         print(__doc__)
+         sys.exit(2)
+-    r = json.loads(Path(args[0]).read_text(encoding='utf-8'))
++    r = json.loads(Path(args[0]).read_text(encoding='utf-8'), object_pairs_hook=_no_dup)      # 左端同样严读，重复键即报错
+     seal = set(Path(args[2]).read_text(encoding='utf-8').split()) if len(args) > 2 else None
+     res = classify(r, args[1] if len(args) > 1 else None, seal)
+     print(json.dumps(res, ensure_ascii=False, indent=1))
+-    sys.exit(0 if res['class'] != '不可达' else 1)
++    sys.exit(1 if res['class'] == '不可达' else 3)       # 没有任何情况返回 0：3 表示有效但未封签，1 表示不可达
+diff -ruN a/regrade.sh b/regrade.sh
+--- a/regrade.sh	2026-12-20 09:50:47
++++ b/regrade.sh	2026-12-20 09:43:46
+@@ -1,30 +1,34 @@
+ #!/bin/bash
+-# 回读冻结的 220、221 实采并复算证据等级（R7）。输入只读。每次运行写进一个新的 evidence/regrade-<时刻>/，不覆盖旧结果。
+-# 这里的冻结是“回读自冻”：冻结值取自包内已装好的目录本身，只能得到受限准入，不是 apply219 --package 的独立进包冻结。
++# 回读冻结的 220、221 实采并复算证据等级（R8）。输入只读。每次运行写进新的 evidence/regrade-<时刻>/，不覆盖旧结果。
++# 冻结是“回读自冻”，只能得到受限准入。每个子任务的退出码逐个收集：检查类只接受 0，收件类接受 0 或 1（有拒收）。
++# 任一子任务异常或少一份预期文件，本脚本非零退出，不更新 tmp/last-regrade，现场保留。
+ cd "$(dirname "$0")"; M="$PWD"; export TMPDIR="$M/tmp" PYTHONDONTWRITEBYTECODE=1
+ D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02; A=$D/baseline/A1
+ O="evidence/regrade-$(date +%H%M%S)"; W="tmp/regrade-$(date +%H%M%S)"
+ test ! -e "$O" || { echo "$O 已存在，拒绝覆盖"; exit 1; }
+-mkdir -p "$O" "$W"
+-python3 -B planes.py $D/reviews/R2/MSL/input/M5/gi_deltas.json $A $W/planes220 > $O/planes220.log 2>&1
+-python3 -B planes.py $D/jobs/02/R3/G3/gc3_deltas.json $A $W/planes221 > $O/planes221.log 2>&1
+-for b in 220 221; do for pl in A-E G-E A-C G-C; do
+-  ( python3 -B msl219.py check $A $W/planes$b/$pl on --json $O/read-plane$b-$pl.json > /dev/null 2>&1
+-    python3 -B msl219.py check $A $W/planes$b/$pl on --frozen $O/read-plane$b-$pl.json --json $O/plane$b-$pl.json > $O/plane$b-$pl.log 2>&1 ) &
+-done; done; wait
++mkdir -p "$O" "$W"; : > "$O/status.txt"
++step() { local sname="$1" ok="$2" rc; shift 2; "$@"; rc=$?
++         case " ${ok} " in *" ${rc} "*) echo "正常 ${sname} rc=${rc}" >> "$O/status.txt";; *) echo "异常 ${sname} rc=${rc} 预期 ${ok}" >> "$O/status.txt";; esac; }
++two() { local name="$1" dir="$2" mode="$3" x; shift 3; local ro=(); for x in "$@"; do [ "$x" = "--package" ] || ro+=("$x"); done
++        step "回读-${name}" "0" python3 -B msl219.py check $A "$dir" $mode "${ro[@]}" --json "$O/read-${name}.json" > /dev/null 2>&1
++        step "收据-${name}" "0" python3 -B msl219.py check $A "$dir" $mode "$@" --frozen "$O/read-${name}.json" --json "$O/${name}.json" > "$O/${name}.log" 2>&1; }
++step planes220 "0" python3 -B planes.py $D/reviews/R2/MSL/input/M5/gi_deltas.json $A $W/planes220 > $O/planes220.log 2>&1
++step planes221 "0" python3 -B planes.py $D/jobs/02/R3/G3/gc3_deltas.json $A $W/planes221 > $O/planes221.log 2>&1
++want=""
++for b in 220 221; do for pl in A-E G-E A-C G-C; do two plane$b-$pl $W/planes$b/$pl on & want="$want plane$b-$pl.json"; done; done; wait
+ for spec in 220:dev220a 221:dev221c; do b=${spec%%:*}; pk=${spec#*:}; dir=$D/packages/$pk/proof/src/graphics/src/apple/bench219
+-  for a in G GS F FS F2; do case $a in GS|FS) md=split;; *) md=on;; esac
+-    ( python3 -B msl219.py check $A $dir/$a $md --json $O/read$b-$a.json > /dev/null 2>&1
+-      python3 -B msl219.py check $A $dir/$a $md --package --frozen $O/read$b-$a.json --json $O/adm$b-$a.json > $O/adm$b-$a.log 2>&1; echo "回读进包口径 $b $a exit=$? $(grep '^合计' $O/adm$b-$a.log)" ) &
+-  done
+-  ( python3 -B msl219.py check $A $dir/GP on --allow-ray-kernel reflectedHit --json $O/read$b-GP.json > /dev/null 2>&1
+-    python3 -B msl219.py check $A $dir/GP on --allow-ray-kernel reflectedHit --frozen $O/read$b-GP.json --json $O/diag$b-GP.json > $O/diag$b-GP.log 2>&1 ) &
++  for a in G GS F FS F2; do case $a in GS|FS) md=split;; *) md=on;; esac; two adm$b-$a $dir/$a $md --package & want="$want adm$b-$a.json"; done
++  two diag$b-GP $dir/GP on --allow-ray-kernel reflectedHit & want="$want diag$b-GP.json"
+ done; wait
+ for spec in 220:dev220a 221:dev221c; do b=${spec%%:*}; pk=${spec#*:}
+   M1S=""; for f in $O/plane$b-*.json $O/adm$b-*.json $O/diag$b-GP.json; do M1S="$M1S --m1 $f"; done
+   IM=""; for d in $D/frames/b$b/images/*/; do IM="$IM --images $d"; done
+   EX=""; for p in $D/images/b$b/gi-pair/*/report.json; do [ -f "$p" ] && EX="$EX --pair $p"; done
+   [ -d $D/images/b$b/m5east ] && EX="$EX --archive $D/images/b$b/m5east"
+-  python3 -B intake.py --out $O/intake-$b --baseline-src $D/baseline/src218 --a1 $A $IM --proof $b=$D/packages/$pk/proof/src --libs $b=$W/planes$b $M1S $EX; echo "intake $b exit=$?"
++  step intake-$b "0 1" python3 -B intake.py --out $O/intake-$b --baseline-src $D/baseline/src218 --a1 $A $IM --proof $b=$D/packages/$pk/proof/src --libs $b=$W/planes$b $M1S $EX
++  want="$want intake-$b/intake.json"
+ done
+-echo "$O" > tmp/last-regrade; date '+复算时刻 %H:%M:%S'
++miss=""; for f in $want; do [ -s "$O/$f" ] || miss="$miss $f"; done
++bad=$(grep -c '^异常' "$O/status.txt")
++if [ "$bad" != "0" ] || [ -n "$miss" ]; then echo "复算不完整：异常 $bad 项，缺文件：${miss:-无}。未更新指针，现场在 $O"; grep '^异常' "$O/status.txt"; exit 1; fi
++echo "$O" > tmp/last-regrade; echo "复算完整：$(wc -l < "$O/status.txt") 个子任务全部正常"; date '+复算时刻 %H:%M:%S'
+diff -ruN a/run_checks.sh b/run_checks.sh
+--- a/run_checks.sh	2026-12-20 09:50:47
++++ b/run_checks.sh	2026-12-20 09:42:44
+@@ -1,14 +1,14 @@
+ #!/bin/bash
+-# 重跑 M1 R7 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
++# 重跑 M1 R8 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
+ set -uo pipefail
+ cd "$(dirname "$0")"
+ M="$PWD"
+ A="${1:-/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/A1}"
+ export TMPDIR="$M/tmp" PYTHONDONTWRITEBYTECODE=1
+-run="tmp/run-$(date +%Y%m%d-%H%M%S)"
++run="tmp/run-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$run"
+ python3 -B negctl.py "$A" > evidence/negctl.log 2>&1; echo "negctl exit=$? (应为 0) $(tail -1 evidence/negctl.log)"
+ python3 -B msl219.py selftest "$A" > evidence/selftest.log 2>&1; echo "selftest exit=$? (应为 0)"
+ python3 -B msl219.py specialize "$A" > evidence/specialize.log 2>&1; echo "specialize exit=$? (应为 0，四条链逐字节复现 A1)"
+-python3 -B apply219.py template_patch.py split "$A" "$run/split" --json evidence/demo-split.json > evidence/demo-split.log 2>&1; echo "demo-split exit=$? (应为 0，写出五库)"
+-python3 -B apply219.py repro/bad_patch.py on "$A" "$run/bad" --json evidence/demo-bad.json > evidence/demo-bad.log 2>&1; echo "demo-bad exit=$? (应为 1，不写文件)"
++python3 -B apply219.py template_patch.py split "$A" "$run/split" --json "$run/demo-split.json" > evidence/demo-split.log 2>&1; echo "demo-split exit=$? (应为 0，写出五库)"
++python3 -B apply219.py repro/bad_patch.py on "$A" "$run/bad" --json "$run/demo-bad.json" > evidence/demo-bad.log 2>&1; echo "demo-bad exit=$? (应为 1，不写文件)"
+ test ! -e "$run/bad" && echo "bad 未落盘"
+diff -ruN a/sync/receipt-fields.md b/sync/receipt-fields.md
+--- a/sync/receipt-fields.md	2026-12-20 09:50:47
++++ b/sync/receipt-fields.md	2026-12-20 09:43:14
+@@ -55,3 +55,11 @@
+ 2. **证据类别改名。** “真正独立签章”作废，M1 不再给任何“独立”结论。四类为：外部封签已核、同版资料、诊断观测、不可达。“外部封签已核”需要调用方另给封签清单（封包方写、主线程从候选之外取得），字段由 C05 和主线程定义，目前不存在，所以现在到不了。历史包不补。
+ 3. **选库公共表** `libtable.py`，sha256 `b3627508d70486357cf721e62d70124dfa0284bc837cf12a5fe64a9d657e1fe0`，请 M5 整份复制并改为调用 `libtable.expected(period, quality, weather, nocturnal_loaded)`。96 行全表在 M1 的 `evidence/libtable.json`。要点：quality 不是 1 一律 {1}，不抛异常；非晴黄昏 {2}；均衡夜间看 nocturnal 加载状态，已加载 {4}、未加载 {1}、未知返回空集合（记缺证）；weather、period 必须显式传入，缺了就是类型不对，返回空集合。
+ 4. apply219 的报告现在在五库写完并回读成功后才写 `written: true`。它单独拿来永远只是生产记录。
++
++## 七、R8 更新（09:45 PST，供 M5 只读）
++
++1. grade.py 不变，1168d5df…。
++2. **没有比“同版资料”更高的类别。** 包外可信清单的身份、构建、臂、任务、槽位归属和消费记录都没有定义，调用方给的指纹集合可以是自产的，所以 `receipt_guard` 不再升级，只在结果里单列 `digest_match`（收据、整份产出报告、五库指纹与所给清单是否对得上）。类别只剩：同版资料、诊断观测、不可达。
++3. **选库公共表第二版** `libtable2.py`，sha256 `7f514bbebf0b6d6c10f184c4241a44d7f8aa07a0dbd497da45d723d32c93e802`，旧表 `libtable.py` 保留不动。变化：第五个入参 visibility（整数或 None）；晴黄昏走 clear_dusk 需要 weather 为 0 且 visibility 为 0，visibility 为 None 时预期不可判；weather 只认 0、1、2；行号注释改为 scene.rs 1109-1113。新增 `judge(observed, …)`：以 route 记录的 library 为观测值，自报值只作一致性核对，结论为 一致、自报矛盾、真实回退、缺证。新旧判读不一致时取较低等级。
++4. 收件验证里一张收据要能用，必须是 check 收据、检查的目录就是该运行源文所在目录、五个槽全部对上。单槽命中只是线索。
++5. `apply219` 和 `check` 的报告路径不得已存在、不得是链接、不得与任何输入或产物同路径；apply 先写暂存目录，五库回读一致后整体改名，再发布成功报告。

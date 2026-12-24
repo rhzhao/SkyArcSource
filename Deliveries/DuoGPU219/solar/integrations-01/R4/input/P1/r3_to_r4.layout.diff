@@ -1,0 +1,523 @@
+--- ../../R3/P1/layout.rs	2026-12-20 03:12:32
++++ layout.rs	2026-12-20 04:09:23
+@@ -1,5 +1,13 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R3 (v3).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R4 (v4).
+ //!
++//! R4 on top of R3, base ABI still unchanged: one bit-level sun gate
++//! (`sun_ok`, `is_day`); a fine lower bound of -inf is a bad value that falls
++//! back, never "no cover"; a (0, 0) pair is zero fill, never a proof; s, u, v
++//! orthonormal within 4e-6 with `View::new` working in f64; an optional
++//! `COL_AUX_SOLO` lets a whole entry that needs no page keep its mask;
++//! `encode_page` and `take_code` serve a mirrorless slot ledger.
++//! R4 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R3 on top of R2, base ABI still unchanged: every depth is strictly inside
+ //! +/-65536; the aux column is written only beside an allocated, fully valid
+ //! page and validated value by value; the near column follows the S3/S4/S5
+@@ -53,8 +61,13 @@
+ pub const COL_SUPER: u32 = 8;
+ pub const SUPER_WORDS: usize = 4;
+ pub const SUPER_SHIFT: u32 = 2;
++/// J07-R3-03 modifier of an aux column: a whole entry that never needed a
++/// page may carry its mask without one. A page lost to the budget may not.
++pub const COL_AUX_SOLO: u32 = 32;
+ pub const AUX_EMPTY: u32 = 1;
+ pub const AUX_COVER: u32 = 2;
++/// Modifier bit of header word 29. Legal aux modes are 0, 1, 2, 5 and 6.
++pub const AUX_SOLO: u32 = 4;
+ /// Stored near word = f32 bits ^ NEAR_XOR. A zero word decodes to -inf, no proof.
+ pub const NEAR_XOR: u32 = 0xff80_0000;
+ /// Not built, dirty, failed or missing. Neither test of `classify` can pass.
+@@ -103,7 +116,9 @@
+ const DARK_FAR: f32 = 965.85;
+ const DOMAIN: f32 = 32768.0;
+ const DIR_UNIT_EPS: f64 = 4e-6;
+-const BASIS_EPS: f64 = 1e-5;
++/// Unit length and mutual orthogonality of s, u, v: the value C02 unified in
++/// R4 (`ORTHO_EPS`, equal to `DIR_UNIT_EPS`). P1, S1 and S6 use the same one.
++pub const BASIS_EPS: f64 = 4e-6;
+ const INF_BITS: u32 = 0x7f80_0000;
+ const NEG_INF_BITS: u32 = 0xff80_0000;
+ 
+@@ -239,7 +254,63 @@
+ #[inline(always)]
+ pub fn depth(x: f32) -> bool {
+     x.abs() < DEPTH_MAX
++}
++/// Both values are zero of either sign. Real planes never produce such a pair
++/// (hi >= lo + 2 PAD), so it is treated as zero fill: no proof.
++#[inline(always)]
++pub fn zero_pair(hi: f32, lo: f32) -> bool {
++    hi == 0.0 && lo == 0.0
+ }
++/// C02 `comp_ok`: zero of either sign, or a normal finite number. A subnormal
++/// component is refused because it may flush to zero under fast-math.
++pub fn comp_ok(x: f32) -> bool {
++    let m = x.to_bits() & 0x7fff_ffff;
++    m == 0 || (m >= 0x0080_0000 && m < 0x7f80_0000)
++}
++/// C02 `normal_pos`: positive, normal and finite, on the bit pattern.
++pub fn normal_pos(x: f32) -> bool {
++    let b = x.to_bits();
++    b >= 0x0080_0000 && b < 0x7f80_0000
++}
++/// Shared bit-level sun gate (N07-R3-02), the rule C02 fixed for R4 and the
++/// same integer tests as M2 and S2 to S6: every component `comp_ok`, and y
++/// `normal_pos`. A sun at or below the horizon, a zero, subnormal, infinite
++/// or NaN y all fail.
++pub fn sun_ok(s: V) -> bool {
++    comp_ok(s[0]) && comp_ok(s[2]) && normal_pos(s[1])
++}
++/// Day when the sun is above 30 degrees (y > 0.5), dusk otherwise. None for a
++/// sun that fails `sun_ok`, which includes every sun at or below the horizon.
++pub fn is_day(s: V) -> Option<bool> {
++    sun_ok(s).then_some(s[1].to_bits() > 0x3f00_0000)
++}
++/// Writes one fine page into `dst`, exactly PAGE_WORDS long, in the order a
++/// reader of shared memory needs: clear the code, 64 pairs, valid mask, owner,
++/// then the code. Returns false and writes nothing for a zero code or a wrong
++/// length. Only a slot that no published or in-flight directory names may be
++/// written this way.
++pub fn encode_page(
++    dst: &mut [u32],
++    code: u32,
++    owner: u32,
++    valid: u64,
++    hi: &[f32; PAGE_CELLS],
++    lo: &[f32; PAGE_CELLS],
++) -> bool {
++    if code == 0 || dst.len() != PAGE_WORDS {
++        return false;
++    }
++    dst[0] = 0;
++    for k in 0..PAGE_CELLS {
++        dst[PAGE_HEAD_WORDS + 2 * k] = hi[k].to_bits();
++        dst[PAGE_HEAD_WORDS + 2 * k + 1] = lo[k].to_bits();
++    }
++    dst[2] = valid as u32;
++    dst[3] = (valid >> 32) as u32;
++    dst[1] = owner;
++    dst[0] = code;
++    true
++}
+ /// Layout limit of one cell size. Not an accuracy claim: S1 and S2 own their
+ /// error envelopes, which already scale with the cell through `pad / step`.
+ pub fn step_ok(step: f32) -> bool {
+@@ -282,14 +353,19 @@
+             return Err(Fault::NonFinite);
+         }
+         let (sw, uw, vw) = (wide(s), wide(uf), wide(vf));
+-        // The sun is above the horizon and the three axes are orthonormal.
++        // The sun passes the shared bit-level gate (positive normal y, no
++        // subnormal component) and the three axes are orthonormal. The axes
++        // obey the same component rule.
++        if !(uf.iter().all(|x| comp_ok(*x)) && vf.iter().all(|x| comp_ok(*x))) {
++            return Err(Fault::Sun);
++        }
+         let unit = (dot64(sw, sw) - 1.0).abs() <= DIR_UNIT_EPS
+             && (dot64(uw, uw) - 1.0).abs() <= BASIS_EPS
+             && (dot64(vw, vw) - 1.0).abs() <= BASIS_EPS;
+         let square = dot64(sw, uw).abs() <= BASIS_EPS
+             && dot64(sw, vw).abs() <= BASIS_EPS
+             && dot64(uw, vw).abs() <= BASIS_EPS;
+-        if !(s[1] > 0.0) || !unit || !square {
++        if !sun_ok(s) || !unit || !square {
+             return Err(Fault::Sun);
+         }
+         let [w, h] = grid;
+@@ -316,19 +392,36 @@
+             vf,
+         })
+     }
+-    /// u = normalize(Y x s), v = s x u, table centred on `centre`. The low bits
+-    /// of u and v may differ from glam. Only self consistency is required,
+-    /// because the header carries exactly the coefficients used here.
++    /// u = normalize(Y x s), v = normalize(s x u), table centred on `centre`.
++    /// Both axes are computed and normalised in f64 and only then rounded to
++    /// f32, so they meet `BASIS_EPS` even when `s` is off unit length by the
++    /// permitted 4e-6. The low bits differ from glam and from R3. Only self
++    /// consistency is required, because the header carries exactly the
++    /// coefficients used here.
+     pub fn new(s: V, centre: [f64; 3], grid: [u32; 2], dx: f32, dy: f32) -> Result<View, Fault> {
+-        let n = (s[2] * s[2] + s[0] * s[0]).sqrt();
+-        if !(n > 1e-3) || !centre.iter().all(|x| x.is_finite()) {
++        if !sun_ok(s) || !centre.iter().all(|x| x.is_finite()) {
+             return Err(Fault::Sun);
+         }
+-        let uf = [s[2] / n, 0.0, -s[0] / n];
++        let sw = wide(s);
++        let n = (sw[2] * sw[2] + sw[0] * sw[0]).sqrt();
++        if !(n > 1e-3) {
++            return Err(Fault::Sun);
++        }
++        let uw = [sw[2] / n, 0.0, -sw[0] / n];
++        let cross = [
++            sw[1] * uw[2] - sw[2] * uw[1],
++            sw[2] * uw[0] - sw[0] * uw[2],
++            sw[0] * uw[1] - sw[1] * uw[0],
++        ];
++        let m = dot64(cross, cross).sqrt();
++        if !(m > 0.5) {
++            return Err(Fault::Sun);
++        }
++        let uf = [uw[0] as f32, 0.0, uw[2] as f32];
+         let vf = [
+-            s[1] * uf[2] - s[2] * uf[1],
+-            s[2] * uf[0] - s[0] * uf[2],
+-            s[0] * uf[1] - s[1] * uf[0],
++            (cross[0] / m) as f32,
++            (cross[1] / m) as f32,
++            (cross[2] / m) as f32,
+         ];
+         let u0 = (dot64(centre, wide(uf)) - grid[0] as f64 * 0.5 * dx as f64) as f32;
+         let v0 = (dot64(centre, wide(vf)) - grid[1] as f64 * 0.5 * dy as f64) as f32;
+@@ -446,7 +539,8 @@
+ }
+ fn columns_legal(flags: u32, columns: u32) -> bool {
+     let both = COL_AUX_EMPTY | COL_AUX_COVER;
+-    columns & !(COL_NEAR | both | COL_SUPER) == 0
++    columns & !(COL_NEAR | both | COL_SUPER | COL_AUX_SOLO) == 0
++        && (columns & COL_AUX_SOLO == 0 || columns & both != 0)
+         && columns & both != both
+         && (columns & COL_AUX_COVER == 0 || flags & FLAG_LOWER != 0)
+ }
+@@ -522,11 +616,13 @@
+             }
+             if columns & (COL_AUX_EMPTY | COL_AUX_COVER) != 0 {
+                 a[H_AUX_BASE] = next as u32;
+-                a[H_AUX_MODE] = if columns & COL_AUX_EMPTY != 0 {
++                let mode = if columns & COL_AUX_EMPTY != 0 {
+                     AUX_EMPTY
+                 } else {
+                     AUX_COVER
+                 };
++                let solo = if columns & COL_AUX_SOLO != 0 { AUX_SOLO } else { 0 };
++                a[H_AUX_MODE] = mode | solo;
+                 next += AUX_WORDS * cells;
+             }
+             if columns & COL_SUPER != 0 {
+@@ -671,11 +767,16 @@
+         }
+         let cells = cw as usize * ch as usize;
+         let table = HEAD_WORDS + COARSE_WORDS * cells;
+-        let (near, aux, mode) = (
++        let (near, aux, raw_mode) = (
+             words[H_NEAR_BASE] as usize,
+             words[H_AUX_BASE] as usize,
+             words[H_AUX_MODE],
+         );
++        // Mode 1 or 2, optionally with the page-less modifier. Nothing else.
++        let (mode, solo) = (raw_mode & 3, raw_mode & AUX_SOLO != 0);
++        if raw_mode & !(3 | AUX_SOLO) != 0 || mode == 3 || (solo && mode == 0) {
++            return Err(Fault::Check);
++        }
+         let mut total = table;
+         if near != 0 {
+             if near != total {
+@@ -684,7 +785,7 @@
+             total += cells;
+         }
+         let lower = flags & FLAG_LOWER != 0;
+-        if (aux != 0) != (mode != 0) || mode > AUX_COVER || (mode == AUX_COVER && !lower) {
++        if (aux != 0) != (mode != 0) || (mode == AUX_COVER && !lower) {
+             return Err(Fault::Check);
+         }
+         if aux != 0 {
+@@ -728,7 +829,8 @@
+                 0 => page == 0 && e[3] == 0,
+                 1 => e[0] == empty && e[1] == empty && page == 0 && e[3] == 1,
+                 2 => (partial && page != 0) || (depth(hi) && e[1] == NEG_INF_BITS),
+-                _ => lower && depth(hi) && depth(lo) && lo <= hi,
++                // A (0, 0) cover pair is zero fill, not a caster at depth zero.
++                _ => lower && depth(hi) && depth(lo) && lo <= hi && !zero_pair(hi, lo),
+             };
+             if !shape || page > cap || (page != 0) != (code != 0) {
+                 return Err(Fault::Check);
+@@ -754,12 +856,14 @@
+                 let bits = a[2] | a[3];
+                 // Every aux number is tested as a depth. No infinity, NaN or
+                 // out-of-domain value passes, in either mode.
++                // Without a page the mask is legal only under the page-less
++                // modifier (J07-R3-03). A dropped page must have left zeros.
+                 let sane = if none {
+                     true
+-                } else if state < 2 || partial || page == 0 {
++                } else if state < 2 || partial || (page == 0 && !solo) {
+                     false
+                 } else if mode == AUX_COVER {
+-                    bits != 0 && depth(a0) && depth(a1) && a0 <= a1
++                    bits != 0 && depth(a0) && depth(a1) && a0 <= a1 && !zero_pair(a0, a1)
+                 } else {
+                     depth(a0) && (a[1] == empty || depth(a1))
+                 };
+@@ -831,20 +935,27 @@
+         hi: &[f32; PAGE_CELLS],
+         lo: &[f32; PAGE_CELLS],
+     ) -> u32 {
+-        let code = self.next_code;
+-        self.next_code = if code >= (1 << 30) - 1 { 1 } else { code + 1 };
++        let code = self.take_code();
+         let p = &mut self.words[slot as usize * PAGE_WORDS..][..PAGE_WORDS];
+-        p[0] = 0;
+-        for k in 0..PAGE_CELLS {
+-            p[PAGE_HEAD_WORDS + 2 * k] = hi[k].to_bits();
+-            p[PAGE_HEAD_WORDS + 2 * k + 1] = lo[k].to_bits();
+-        }
+-        p[2] = valid as u32;
+-        p[3] = (valid >> 32) as u32;
+-        p[1] = owner;
+-        p[0] = code;
++        encode_page(p, code, owner, valid, hi, lo);
+         code
+     }
++    /// True when the slot exists in the mirror and its code word is zero: free
++    /// or never written. Lets a builder check a slot without touching `words`.
++    pub fn slot_blank(&self, slot: u32) -> bool {
++        self.words.get(slot as usize * PAGE_WORDS) == Some(&0)
++    }
++    /// The next page stamp, never zero, without writing any page. For a ledger
++    /// that writes pages straight into shared memory with `encode_page`.
++    pub fn take_code(&mut self) -> u32 {
++        let code = if self.next_code == 0 || self.next_code >= 1 << 30 {
++            1
++        } else {
++            self.next_code
++        };
++        self.next_code = if code >= (1 << 30) - 1 { 1 } else { code + 1 };
++        code
++    }
+     /// Only after the last GPU use of the last directory that names the slot.
+     pub fn release(&mut self, slot: u32) {
+         let p = slot as usize * PAGE_WORDS;
+@@ -945,7 +1056,8 @@
+     }
+     let cw = dir.words[H_CW] as usize;
+     let lower = dir.words[H_FLAGS] & FLAG_LOWER != 0;
+-    let mode = dir.words[H_AUX_MODE];
++    let mode = dir.words[H_AUX_MODE] & 3;
++    let solo = dir.words[H_AUX_MODE] & AUX_SOLO != 0;
+     let w = rect.w();
+     for py in pages.y0..pages.y1 {
+         for px in pages.x0..pages.x1 {
+@@ -965,7 +1077,9 @@
+                 // Without a lower plane the value is ignored, not trusted.
+                 let l = if lower { raw } else { EMPTY[1] };
+                 // Anything unexpected becomes an unknown cell, never an empty one.
+-                let good = (h == EMPTY[0] || depth(h)) && (l == EMPTY[1] || (depth(l) && l <= h));
++                let good = (h == EMPTY[0] || depth(h))
++                    && (l == EMPTY[1] || (depth(l) && l <= h))
++                    && !zero_pair(h, l);
+                 let (h, proof) = if good {
+                     (h, if l != EMPTY[1] { l } else { f32::NEG_INFINITY })
+                 } else {
+@@ -1062,9 +1176,14 @@
+             dir.set(ci, entry);
+             // Built, non-empty and without a single unknown cell.
+             let whole = entry.seal & 3 >= 2 && !entry.partial();
+-            // The mask exists only beside an allocated page whose 64 cells are
+-            // all valid (same rule as S3). Then a0 is always a depth.
+-            let masked = whole && entry.page != 0 && valid == u64::MAX;
++            // The mask needs all 64 cells valid, and then either an allocated
++            // page (same rule as S3) or, under the page-less modifier, an entry
++            // that never asked for one. A page the budget refused leaves zeros.
++            // In both cases a0 is a depth.
++            let masked = whole
++                && valid == u64::MAX
++                && (entry.page != 0 || (solo && !missed))
++                && !(mode == AUX_COVER && zero_pair(a0, a1));
+             let aux = if !masked || mode == 0 || (mode == AUX_COVER && mask == 0) {
+                 [0; AUX_WORDS]
+             } else {
+@@ -1134,7 +1253,7 @@
+ pub fn classify(range: [f32; 2], z: f32) -> i32 {
+     let [hi, lo] = range;
+     let known = (hi == EMPTY[0] || depth(hi)) && (lo == EMPTY[1] || depth(lo)) && lo <= hi;
+-    if !(z.abs() < DEPTH_MAX) || !known {
++    if !(z.abs() < DEPTH_MAX) || !known || zero_pair(hi, lo) {
+         return 0;
+     }
+     if hi < z + LIT_MARGIN {
+@@ -1285,14 +1404,20 @@
+     if depth(s0) && s0 < z + LIT_MARGIN {
+         return Some(1);
+     }
+-    let cover = st == 3 && dir[H_FLAGS] & FLAG_LOWER != 0 && depth(s1) && depth(s3) && s1 <= s3;
++    let cover = st == 3
++        && dir[H_FLAGS] & FLAG_LOWER != 0
++        && depth(s1)
++        && depth(s3)
++        && s1 <= s3
++        && !zero_pair(s3, s1);
+     (cover && s1 > z + DARK_NEAR && s3 < z + DARK_FAR).then_some(2)
+ }
+ 
+ /// J07-01 column. `Some(1)` and `Some(2)` equal what the fine cell would say.
+ /// `Some(0)` proves the fine cell cannot certify. `None`: read the page.
+ fn aux_verdict(dir: &[u32], ci: u32, k: usize, z: f32) -> Option<i32> {
+-    let (base, mode) = (dir[H_AUX_BASE] as usize, dir[H_AUX_MODE]);
++    // The low two bits select the mask kind, bit 2 only permits page-less entries.
++    let (base, mode) = (dir[H_AUX_BASE] as usize, dir[H_AUX_MODE] & 3);
+     if base == 0 || base < dir[H_DIR_WORDS] as usize {
+         return None;
+     }
+@@ -1316,7 +1441,8 @@
+         && bit
+         && depth(a0)
+         && depth(a1)
+-        && a0 <= a1;
++        && a0 <= a1
++        && !zero_pair(a1, a0);
+     (cover && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
+ }
+ 
+@@ -1359,7 +1485,7 @@
+         return -1;
+     }
+     if (0..3).any(|i| ray[i].to_bits() != dir[H_SUN + i])
+-        || !(ray[1] > 0.0)
++        || !sun_ok(ray)
+         || !o.iter().all(|x| x.abs() < DOMAIN)
+     {
+         return -1;
+@@ -1430,11 +1556,10 @@
+         return 0;
+     }
+     let (hi, lo) = (p[PAGE_HEAD_WORDS + 2 * k], p[PAGE_HEAD_WORDS + 2 * k + 1]);
+-    let lo = if lower && lo != NEG_INF_BITS {
+-        fl(lo)
+-    } else {
+-        EMPTY[1]
+-    };
++    // N07-R3-03: the stored lower bound goes to `classify` unchanged. -inf is a
++    // failed bound and falls back, it is never read as "no cover". Without a
++    // lower plane the word is not read at all.
++    let lo = if lower { fl(lo) } else { EMPTY[1] };
+     classify([fl(hi), lo], z)
+ }
+ 
+@@ -1483,8 +1608,8 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3: written by hand, never formatted, compiled or run. Only the R1 file ever
+-// ran tests (its own nine). Treat everything below as unverified.
++// R3 and R4: written by hand, never formatted, compiled or run. Only the R1
++// file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -2256,9 +2381,113 @@
+         assert_eq!(next.words[base + 2], 1 | 3 << 2 | 1 << 8 | 2 << 10);
+         assert_eq!(DirBuf::validate(&next.words, pool.words.len(), S, t2), Ok(()));
+         assert_eq!(ask(&next, &pool, at(5, 9, 0.0)), 1);
++    }
++
++    #[test]
++    fn r4_gates() {
++        // Sun: positive normal y only, no subnormal component.
++        assert!(sun_ok(S));
++        assert_eq!(is_day(S), Some(true));
++        assert_eq!(is_day([0.0, 0.4, 0.9165151]), Some(false));
++        for bad in [
++            [0.0, 0.0, 1.0],
++            [0.0, -0.5, 0.8660254],
++            [0.0, f32::from_bits(1), 1.0],
++            [0.0, f32::NAN, 1.0],
++            [0.0, f32::INFINITY, 0.0],
++            [f32::from_bits(5), 0.5, 0.8660254],
++            [0.8660254, 0.5, f32::NAN],
++        ] {
++            assert!(!sun_ok(bad));
++            assert_eq!(is_day(bad), None);
++        }
++        // Zero fill is never a proof.
++        assert!(zero_pair(0.0, -0.0));
++        assert_eq!(classify([0.0, 0.0], -5.0), 0);
++        assert_eq!(classify([0.0, EMPTY[1]], 5.0), 1);
++        // A fine lower bound of -inf falls back, even where the upper bound
++        // alone would have been lit. Cell (9, 9): page of coarse cell 3, k = 9.
++        let (hi, lo) = scene();
++        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        let e = dir.get(3);
++        let cell = (e.page as usize - 1) * PAGE_WORDS + PAGE_HEAD_WORDS + 2 * 9;
++        let mut p = PoolBuf {
++            words: pool.words.clone(),
++            free: vec![],
++            next_code: 99,
++        };
++        assert_eq!(ask(&dir, &p, at(9, 9, 11.6)), 1);
++        assert_eq!(ask(&dir, &p, at(9, 9, 0.0)), 2);
++        p.words[cell + 1] = NEG_INF_BITS;
++        assert_eq!(ask(&dir, &p, at(9, 9, 11.6)), 0);
++        assert_eq!(ask(&dir, &p, at(9, 9, 0.0)), 0);
++        // encode_page: a zero code or a wrong length writes nothing.
++        let mut page = [7u32; PAGE_WORDS];
++        assert!(!encode_page(&mut page, 0, 1, !0, &[1.0; 64], &[0.5; 64]));
++        assert!(!encode_page(&mut page[..100], 3, 1, !0, &[1.0; 64], &[0.5; 64]));
++        assert!(page.iter().all(|x| *x == 7));
++        assert!(encode_page(&mut page, 3, 9, !0, &[1.0; 64], &[0.5; 64]));
++        assert_eq!((page[0], page[1], page[2], page[3]), (3, 9, !0, !0));
++        let mut ledger = PoolBuf::new(1).unwrap();
++        ledger.next_code = 0;
++        assert_eq!(ledger.take_code(), 1);
++        assert_eq!(ledger.take_code(), 2);
+     }
+ 
+     #[test]
++    fn aux_solo_is_not_a_dropped_page() {
++        let (hi, lo) = scene();
++        let v = view([16, 16]);
++        // A policy that never asks for a page: every whole entry may keep its mask.
++        let never = Policy {
++            min_gain: f32::INFINITY,
++        };
++        let kinds = [
++            (COL_AUX_EMPTY | COL_AUX_SOLO, AUX_EMPTY | AUX_SOLO),
++            (COL_AUX_COVER | COL_AUX_SOLO, AUX_COVER | AUX_SOLO),
++        ];
++        for (columns, mode) in kinds {
++            let mut dir = DirBuf::with_columns(&v, T, 0, 3, columns).unwrap();
++            let mut pool = PoolBuf::new(0).unwrap();
++            let mut dirty = Dirty::default();
++            commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool, &never, &mut dirty).unwrap();
++            dir.seal_header();
++            assert_eq!(dir.words[H_AUX_MODE], mode);
++            assert_eq!(dirty.dropped, 0);
++            assert_eq!(DirBuf::validate(&dir.words, 0, S, T), Ok(()));
++            sound([16, 16], &dir, &pool, &hi, &lo);
++            let a = dir.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++            assert!(dir.words[a..a + AUX_WORDS].iter().any(|x| *x != 0));
++            // Day: an empty cell of the mixed entry. Dusk: a covered one.
++            let lit = ask(&dir, &pool, at(1, 9, 0.0));
++            let dark = ask(&dir, &pool, at(5, 9, 0.0));
++            assert_eq!((lit, dark), if mode & 3 == AUX_EMPTY { (1, 0) } else { (0, 2) });
++        }
++        // A page the budget refused keeps zeros, with or without the modifier.
++        let (lost, pool, d) = build_with([16, 16], 0, COL_AUX_EMPTY | COL_AUX_SOLO, &hi, &lo, None);
++        assert_eq!(d.dropped, 2);
++        let aux = |ci: usize| {
++            let b = lost.words[H_AUX_BASE] as usize + AUX_WORDS * ci;
++            lost.words[b..b + AUX_WORDS].to_vec()
++        };
++        assert_eq!(aux(2), vec![0; AUX_WORDS]);
++        assert_eq!(aux(3), vec![0; AUX_WORDS]);
++        assert!(aux(1).iter().any(|x| *x != 0));
++        assert_eq!(ask(&lost, &pool, at(1, 9, 0.0)), 0);
++        assert_eq!(DirBuf::validate(&lost.words, 0, S, T), Ok(()));
++        // The modifier needs an aux column.
++        assert_eq!(DirBuf::with_columns(&v, T, 0, 3, COL_AUX_SOLO).err(), Some(Fault::Check));
++        // A page-less mask without the modifier is refused.
++        let mut dir = DirBuf::with_columns(&v, T, 0, 3, COL_AUX_EMPTY | COL_AUX_SOLO).unwrap();
++        let mut pool0 = PoolBuf::new(0).unwrap();
++        let mut dirty = Dirty::default();
++        commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool0, &never, &mut dirty).unwrap();
++        dir.words[H_AUX_MODE] = AUX_EMPTY;
++        dir.seal_header();
++        assert_eq!(DirBuf::validate(&dir.words, 0, S, T), Err(Fault::Check));
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

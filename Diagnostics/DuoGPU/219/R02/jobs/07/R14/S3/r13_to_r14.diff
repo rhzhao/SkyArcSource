@@ -1,0 +1,545 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R13 keeps the R12 assembly marker, signatures and on-device ABI.
++//! R14 keeps the R12 assembly marker, R13 signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -20,6 +20,52 @@
+ /// One horizontal run or the admitted corners of a single 2x2 tile.
+ pub const RUN_MAX: usize = 4;
+ 
++/// One serial writer, not one instance per raster worker. Logical payload
++/// only: excludes Vec slack, compiler stack layout, P1 encoding, S6 leases,
++/// and the planes, retirement and ring storage already owned by P2.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct WriterBytes {
++    pub claims: u64,
++    pub staging: u64,
++    pub whole_pages: u64,
++}
++
++pub fn writer_bytes(
++    page_cap: u32, direct: bool, batched: bool, explicit_empty: bool,
++) -> Option<WriterBytes> {
++    use std::mem::size_of;
++    if page_cap > layout::SLOT_LIMIT {
++        return None;
++    }
++    if explicit_empty {
++        return Some(WriterBytes::default());
++    }
++    let cap = u64::from(page_cap);
++    let n = if batched { RUN_MAX } else { 1 };
++    // Include the pending queue, one lookahead, one materialised body,
++    // ranking scratch and the cluster indices. No worker planes here.
++    let staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
++        .checked_add(size_of::<Body>())?
++        .checked_add(size_of::<Page>())?
++        .checked_add(size_of::<Strip<'_>>())?
++        .checked_add(size_of::<[u32; RUN_MAX]>())?
++        .checked_add(size_of::<[Option<u32>; RUN_MAX]>())?;
++    Some(WriterBytes {
++        claims: cap.div_ceil(64).checked_mul(8)?,
++        staging: u64::try_from(staging).ok()?,
++        whole_pages: if direct { 0 } else { cap.checked_mul(4)? },
++    })
++}
++
++/// PeakSpec already charges the claimed bitmap. Whole's page list moves
++/// into Stage.written, so count its payload here or there, never twice.
++pub fn s3_staging_bytes(
++    page_cap: u32, direct: bool, batched: bool, explicit_empty: bool,
++) -> Result<u64, Fault> {
++    let b = writer_bytes(page_cap, direct, batched, explicit_empty).ok_or(Fault::Size)?;
++    b.staging.checked_add(b.whole_pages).ok_or(Fault::Size)
++}
++
+ /// For a caller with a certified DIR and the actual receiver's projected
+ /// ray origin. No build-time camera sample can make Cover always dark.
+ /// Ambig never authorises a missing or mismatched physical page.
+@@ -217,8 +263,6 @@
+ // No averaging or requantisation. Empty/cover masks summarize different
+ // proofs: never infer a bit from an unallocated slot or a missing witness.
+ struct Page {
+-    hi: [f32; PAGE_CELLS],
+-    lo: [f32; PAGE_CELLS],
+     coarse: Coarse,
+     valid: u64,
+     empty: u64,
+@@ -227,13 +271,12 @@
+     max_lo: f32,
+     min_covered_lo: f32,
+     max_covered_hi: f32,
++    flat_covered_hi: bool,
+ }
+ 
+ impl Page {
+     fn reduce(use_lower: bool, read: impl Fn(usize, usize) -> (f32, f32)) -> Result<Self, Fault> {
+         let mut page = Self {
+-            hi: [UNKNOWN[0]; PAGE_CELLS],
+-            lo: [UNKNOWN[1]; PAGE_CELLS],
+             coarse: Coarse::UNKNOWN,
+             valid: 0,
+             empty: 0,
+@@ -242,6 +285,7 @@
+             max_lo: f32::NEG_INFINITY,
+             min_covered_lo: f32::INFINITY,
+             max_covered_hi: f32::NEG_INFINITY,
++            flat_covered_hi: true,
+         };
+         let mut top = EMPTY[0];
+         for y in 0..PAGE_SIDE as usize {
+@@ -258,9 +302,6 @@
+                 if !layout::cell_good(h, witness, true) || (empty && !no_cover) {
+                     return Err(Fault::NonFinite);
+                 }
+-                let l = if use_lower { witness } else { EMPTY[1] };
+-                page.hi[k] = h;
+-                page.lo[k] = l;
+                 // Validate the source pair before suppressing a lower bound.
+                 // Never manufacture a valid bit from a scratch initializer.
+                 page.valid |= bit;
+@@ -273,6 +314,12 @@
+                     page.min_occupied_hi = h;
+                 }
+                 if use_lower && !no_cover {
++                    let l = witness;
++                    // Same f32 equality as the old post-scan SOLO test,
++                    // including +0 == -0. Extrema still use total_cmp.
++                    if page.covered != 0 && h != page.max_covered_hi {
++                        page.flat_covered_hi = false;
++                    }
+                     page.covered |= bit;
+                     if l.total_cmp(&page.min_covered_lo).is_lt() {
+                         page.min_covered_lo = l;
+@@ -304,6 +351,16 @@
+         Ok(page)
+     }
+ 
++    fn empty_rows(&self) -> u8 {
++        let mut rows = 0u8;
++        for (y, byte) in (self.valid & self.empty).to_le_bytes().iter().enumerate() {
++            if *byte == u8::MAX {
++                rows |= 1u8 << y;
++            }
++        }
++        rows
++    }
++
+     fn refine(&self, gain: f32) -> bool {
+         match self.coarse.state() {
+             // An explicit whole empty cell needs no depth-dependent test.
+@@ -342,9 +399,7 @@
+             AUX_COVER => self.covered != 0 && self.covered != u64::MAX
+                 && self.min_covered_lo == self.max_lo
+                 && !zero_pair(self.min_covered_lo, self.max_covered_hi)
+-                && self.hi.iter().enumerate().all(|(k, &h)| {
+-                    self.covered & (1u64 << k) == 0 || h == self.max_covered_hi
+-                }),
++                && self.flat_covered_hi,
+             _ => false,
+         }
+     }
+@@ -512,6 +567,9 @@
+         // Each destination is visited once by this writer. No-proof cases
+         // leave those zeros in place. Score eviction separately clears the
+         // victim, which can already have been written in another strip.
++        if ci >= dir.cells() || e.page > self.cap {
++            return Err(Fault::Check);
++        }
+         if self.near != 0 {
+             // This is an independent proof over ALL outer spans, including
+             // degenerate faces. A complete coarse-only entry can carry it.
+@@ -552,19 +610,13 @@
+         // set() drops the old high byte even on a page-less replacement.
+         dir.set(ci, e);
+         if self.rows && e.page != 0 && page.empty != 0 {
+-            if e.state() != State::Upper || e.partial() || e.code() == 0 || e.page > self.cap {
++            if e.state() != State::Upper || e.partial() || e.code() == 0 {
+                 return Err(Fault::Check);
+             }
+-            // Bit 8*y+x was set only after BOTH sentinels matched. Select
+-            // complete bytes without reading the planes a second time here.
+-            // Keep P1's independent check against the actual upper plane.
+-            let mut rows = 0u8;
+-            for (y, byte) in (page.valid & page.empty).to_le_bytes().iter().enumerate() {
+-                if *byte == u8::MAX {
+-                    rows |= 1u8 << y;
+-                }
+-            }
+-            if rows != 0 && !layout::set_rows_checked(dir, ci, rows, page.valid, &page.hi) {
++            // flush already checked this exact mask against the materialised
++            // upper plane via P1 rows_justified. No page body survives here.
++            let rows = page.empty_rows();
++            if rows != 0 && (dir.get(ci).page != e.page || !dir.set_rows(ci, rows)) {
+                 return Err(Fault::Check);
+             }
+         }
+@@ -729,7 +781,7 @@
+         if page.empty == u64::MAX || page.coarse.state() != e.state()
+             || page.coarse.hi.to_bits() != e.hi.to_bits()
+             || page.coarse.lo.to_bits() != e.lo.to_bits()
+-            || (self.rows && !layout::rows_justified(dir.rows(ci as usize), page.valid, &page.hi))
++            || (self.rows && dir.rows(ci as usize) & !page.empty_rows() != 0)
+         {
+             return Err(Fault::Pool);
+         }
+@@ -954,7 +1006,7 @@
+ }
+ 
+ trait Admission {
+-    fn prepare(&mut self, format: &Format, dirty: &mut Dirty, count: usize) -> Result<(), Fault>;
++    fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault>;
+     // Only a full build with an exclusive allocator may reorder writes.
+     // Some(0) still means cluster mode, with no page admissions left.
+     fn cluster_budget(&self) -> Option<usize> {
+@@ -970,7 +1022,7 @@
+     }
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        claims: &mut Claims,
++        body: &Body, claims: &mut Claims,
+     ) -> Placement;
+ }
+ 
+@@ -992,9 +1044,8 @@
+         self.clusters.then_some(self.pool.free.len())
+     }
+ 
+-    fn prepare(&mut self, format: &Format, dirty: &mut Dirty, count: usize) -> Result<(), Fault> {
++    fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
+         check_mirror(format, self.pool)?;
+-        dirty.pages.try_reserve(count.min(self.pool.free.len())).map_err(|_| Fault::Budget)?;
+         self.previous = dirty.pages.last().copied();
+         Ok(())
+     }
+@@ -1039,8 +1090,22 @@
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        claims: &mut Claims,
++        body: &Body, claims: &mut Claims,
+     ) -> Placement {
++        // No strip-sized reservation for empty or coarse-only output.
++        // Make the cleanup record infallible BEFORE taking a free slot.
++        // A scored replacement reuses its existing list entry.
++        if !self.pool.free.is_empty() {
++            let used = dirty.pages.len();
++            if used >= format.cap as usize {
++                return Err(Fault::Pool);
++            }
++            if used == dirty.pages.capacity() {
++                let grow = used.max(RUN_MAX).min(self.pool.free.len())
++                    .min(format.cap as usize - used);
++                dirty.pages.try_reserve_exact(grow).map_err(|_| Fault::Budget)?;
++            }
++        }
+         let slot = match take_slot(self.pool, self.previous, format.cap, dir, claims)? {
+             Some(slot) => {
+                 dirty.pages.push(slot);
+@@ -1058,7 +1123,7 @@
+                 slot
+             }
+         };
+-        let code = self.pool.write(slot, ci, page.valid, &page.hi, &page.lo);
++        let code = self.pool.write(slot, ci, page.valid, &body.hi, &body.lo);
+         self.previous = Some(slot);
+         Ok(Some((slot + 1, code)))
+     }
+@@ -1105,18 +1170,18 @@
+ where
+     W: FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS]) -> Placement,
+ {
+-    fn prepare(&mut self, format: &Format, dirty: &mut Dirty, _: usize) -> Result<(), Fault> {
++    fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
+         check_direct(format, dirty, self.pool_words)
+     }
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        claims: &mut Claims,
++        body: &Body, claims: &mut Claims,
+     ) -> Placement {
+         let written = if format.cap == 0 {
+             None
+         } else {
+-            (self.write)(ci, page.valid, &page.hi, &page.lo)?
++            (self.write)(ci, page.valid, &body.hi, &body.lo)?
+         };
+         direct_result(dir, format.cap, dirty, claims, written)
+     }
+@@ -1140,7 +1205,7 @@
+         self.ledger.reserve_cluster(self.plan, cis).map_err(ledger_fault)
+     }
+ 
+-    fn prepare(&mut self, format: &Format, dirty: &mut Dirty, _: usize) -> Result<(), Fault> {
++    fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
+         check_direct(format, dirty, self.pool_words)?;
+         // P2 Paths::bits: Direct, rows, horizontal runs and Cluster2x2.
+         // Clusters never need to fake the horizontal-run selection.
+@@ -1178,7 +1243,7 @@
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        claims: &mut Claims,
++        body: &Body, claims: &mut Claims,
+     ) -> Placement {
+         let dst = &mut *self.destination;
+         // The ledger owns a FREE -> STAGING transition before invoking
+@@ -1186,7 +1251,7 @@
+         // The claim lives only inside this candidate; it is never a lease.
+         let mut claimed = None;
+         let mut refusal = None;
+-        let written = self.ledger.write(self.plan, ci, page.valid, &page.hi, &page.lo, |slot| {
++        let written = self.ledger.write(self.plan, ci, page.valid, &body.hi, &body.lo, |slot| {
+             if let Err(fault) = claims.add(dir, format.cap, slot) {
+                 refusal = Some(fault);
+                 return None;
+@@ -1621,9 +1686,77 @@
+ struct Pending {
+     ci: u32,
+     page: Page,
+-    near: Option<f32>,
++    base: usize,
++}
++
++// Kept only during synchronous commit. P2 owns the planes and cannot
++// recycle them while the strip or any of its pages is being consumed.
++struct Strip<'a> {
++    rect: Rect,
++    cw: u32,
++    lower: bool,
++    hi: &'a [f32],
++    lo: &'a [f32],
++    floor: Option<&'a [f32]>,
++}
++
++impl Strip<'_> {
++    fn read(&self, x: u32, y: u32) -> Result<Pending, Fault> {
++        // The caller visits only rect.pages(). Both planes and their
++        // stride were checked before admission, including odd last runs.
++        let width = self.rect.w();
++        let base = (y * PAGE_SIDE - self.rect.y0) as usize * width
++            + (x * PAGE_SIDE - self.rect.x0) as usize;
++        let page = Page::reduce(self.lower, |dx, dy| {
++            let i = base + dy * width + dx;
++            (self.hi[i], self.lo[i])
++        })?;
++        Ok(Pending { ci: y * self.cw + x, page, base })
++    }
++
++    // No per-item copy of the optional coarse column. The compact index
++    // is relative to the strip, not the global DIR or the physical slot.
++    fn near(&self, base: usize) -> Option<f32> {
++        let floor = self.floor?;
++        let side = PAGE_SIDE as usize;
++        let width = self.rect.w();
++        let local = (base / width / side) * (width / side) + (base % width) / side;
++        Some(floor[local])
++    }
+ }
+ 
++// Exactly one pair of planes shared by all members of a batch. Even on
++// an upper-only build the original lo plane was validated by reduce().
++struct Body {
++    hi: [f32; PAGE_CELLS],
++    lo: [f32; PAGE_CELLS],
++}
++
++impl Body {
++    fn gather(&mut self, strip: &Strip<'_>, item: &Pending, rows: bool) -> Result<(), Fault> {
++        let side = PAGE_SIDE as usize;
++        let width = strip.rect.w();
++        for y in 0..side {
++            let start = item.base + y * width;
++            let out = y * side;
++            self.hi[out..out + side].copy_from_slice(&strip.hi[start..start + side]);
++            if strip.lower {
++                self.lo[out..out + side].copy_from_slice(&strip.lo[start..start + side]);
++            }
++        }
++        let page = &item.page;
++        if page.valid != u64::MAX || page.empty == u64::MAX {
++            return Err(Fault::Check);
++        }
++        if rows && page.empty != 0
++            && !layout::rows_justified(page.empty_rows(), page.valid, &self.hi)
++        {
++            return Err(Fault::Check);
++        }
++        Ok(())
++    }
++}
++
+ // Row is the original admission path. In a cluster, every member has
+ // already won admission; fragmentation can only affect its slot.
+ #[derive(Clone, Copy)]
+@@ -1633,7 +1766,7 @@
+ }
+ 
+ fn flush(
+-    pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
++    pending: &mut [Option<Pending>], strip: &Strip<'_>, format: &Format, dir: &mut DirBuf,
+     dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims, batch: Batch,
+ ) -> Result<(), Fault> {
+     let n = pending.len();
+@@ -1646,6 +1779,7 @@
+         Batch::Row => n >= 2 && n <= format.cap as usize && sink.reserve_run(format, n)?,
+         Batch::Cluster { reserved } => reserved,
+     };
++    let mut body = Body { hi: [UNKNOWN[0]; PAGE_CELLS], lo: [EMPTY[1]; PAGE_CELLS] };
+     let mut next = None;
+     for item in pending.iter_mut() {
+         let item = item.as_mut().ok_or(Fault::Check)?;
+@@ -1655,7 +1789,8 @@
+         if item.page.coarse.page != 0 || item.page.coarse.code() != 0 {
+             return Err(Fault::Check);
+         }
+-        match sink.place(format, dir, dirty, ci, &item.page, claims)? {
++        body.gather(strip, item, format.rows)?;
++        match sink.place(format, dir, dirty, ci, &item.page, &body, claims)? {
+             Some((number, code)) => {
+                 if number == 0 || number > format.cap || code == 0 || code >= layout::CODE_LIMIT
+                     || next.is_some_and(|(owner, slot)| {
+@@ -1683,7 +1818,7 @@
+     for slot in pending.iter_mut() {
+         let item = slot.as_ref().ok_or(Fault::Check)?;
+         let e = item.page.coarse;
+-        let near = if e.page == 0 { None } else { item.near };
++        let near = if e.page == 0 { None } else { strip.near(item.base) };
+         format.store(dir, item.ci as usize, &item.page, e, near, false)?;
+         *slot = None;
+     }
+@@ -1693,7 +1828,7 @@
+ // The strip may start or end in the middle of a world-aligned tile.
+ // Work only from immutable, already rasterized planes in this strip.
+ fn write_clusters(
+-    p: Rect, mut free: usize, read: impl Fn(u32, u32) -> Result<Pending, Fault>,
++    p: Rect, mut free: usize, strip: &Strip<'_>,
+     policy: &Policy, pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
+     dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims,
+ ) -> Result<(), Fault> {
+@@ -1710,7 +1845,7 @@
+         if free != 0 && free < 2 * p.w() && by >= p.y0 && by + 1 < p.y1 {
+             let mut top = 0;
+             for x in p.x0..p.x1 {
+-                let page = read(x, by)?.page;
++                let page = strip.read(x, by)?.page;
+                 if page.demand(format, policy) == Demand::Fine {
+                     top += 1;
+                     if top == free {
+@@ -1730,7 +1865,7 @@
+                 if x < p.x0 || x >= p.x1 || y < p.y0 || y >= p.y1 {
+                     continue;
+                 }
+-                let item = read(x, y)?;
++                let item = strip.read(x, y)?;
+                 if *member != Some(item.ci) {
+                     return Err(Fault::Grid);
+                 }
+@@ -1750,7 +1885,7 @@
+                     dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
+                     None
+                 } else {
+-                    item.near
++                    strip.near(item.base)
+                 };
+                 format.store(dir, item.ci as usize, &item.page, item.page.coarse, near,
+                     demand == Demand::Solo)?;
+@@ -1777,7 +1912,7 @@
+             }
+             let reserved = n > 1 && sink.reserve_cluster(format, &cis[..n])?;
+             if reserved || n <= 2 {
+-                flush(&mut pending[..n], format, dir, dirty, sink, claims, Batch::Cluster { reserved })?;
++                flush(&mut pending[..n], strip, format, dir, dirty, sink, claims, Batch::Cluster { reserved })?;
+             } else {
+                 // No slots were acquired. Try each occupied half once.
+                 // A second miss uses singles in the same compact order.
+@@ -1789,7 +1924,7 @@
+                         return Err(Fault::Check);
+                     }
+                     let reserved = count == 2 && sink.reserve_cluster(format, &cis[start..end])?;
+-                    flush(&mut pending[start..end], format, dir, dirty, sink, claims,
++                    flush(&mut pending[start..end], strip, format, dir, dirty, sink, claims,
+                         Batch::Cluster { reserved })?;
+                     start = end;
+                 }
+@@ -1853,7 +1988,7 @@
+             }
+         }
+     }
+-    sink.prepare(&format, dirty, p.w() * p.h())?;
++    sink.prepare(&format, dirty)?;
+     // A strip can cut a 4x4 group on any edge. Withdraw its whole old
+     // summary before changing even the first member. Failed writes leave
+     // the group cleared, including old extrema from unaffected neighbours.
+@@ -1866,45 +2001,48 @@
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
+         let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+-        let read = |x: u32, y: u32| -> Result<Pending, Fault> {
+-            let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
+-            let base = (y * PAGE_SIDE - rect.y0) as usize * rect.w()
+-                + (x * PAGE_SIDE - rect.x0) as usize;
+-            let page = Page::reduce(format.lower, |dx, dy| {
+-                let i = base + dy * rect.w() + dx;
+-                (hi[i], lo[i])
+-            })?;
+-            Ok(Pending { ci: y * cw + x, page, near: floor.map(|f| f[local]) })
++        let strip = Strip {
++            rect, cw, lower: format.lower, hi, lo,
++            floor: if format.near == 0 { None } else { floor },
+         };
+         if let Some(free) = sink.cluster_budget() {
+             return write_clusters(
+-                p, free, &read, policy, &mut pending, &format, dir, dirty, &mut sink, claims,
++                p, free, &strip, policy, &mut pending, &format, dir, dirty, &mut sink, claims,
+             );
+         }
+         for y in p.y0..p.y1 {
+             let mut count = 0;
+             for x in p.x0..p.x1 {
+-                let Pending { ci, page, near } = read(x, y)?;
+-                let demand = page.demand(&format, policy);
+-                if demand == Demand::Fine {
+-                    pending[count] = Some(Pending { ci, page, near });
++                let item = strip.read(x, y)?;
++                let demand = item.page.demand(&format, policy);
++                if demand == Demand::Fine && format.cap != 0 {
++                    pending[count] = Some(item);
+                     count += 1;
+                     if count == N {
+-                        flush(&mut pending, &format, dir, dirty, &mut sink, claims, Batch::Row)?;
++                        flush(&mut pending, &strip, &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+                         count = 0;
+                     }
+                 } else {
+                     // A known empty, a uniform bound or an explicit SOLO
+                     // mask breaks adjacency. It consumes no physical slot.
+                     if count != 0 {
+-                        flush(&mut pending[..count], &format, dir, dirty, &mut sink, claims, Batch::Row)?;
++                        flush(&mut pending[..count], &strip, &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+                         count = 0;
+                     }
+-                    format.store(dir, ci as usize, &page, page.coarse, near, demand == Demand::Solo)?;
++                    // Zero slots: no body, no writer callback, no new
++                    // per-page proof. Keep the freshly reduced coarse bound.
++                    let near = if demand == Demand::Fine {
++                        dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
++                        None
++                    } else {
++                        strip.near(item.base)
++                    };
++                    format.store(dir, item.ci as usize, &item.page, item.page.coarse, near,
++                        demand == Demand::Solo)?;
+                 }
+             }
+             if count != 0 {
+-                flush(&mut pending[..count], &format, dir, dirty, &mut sink, claims, Batch::Row)?;
++                flush(&mut pending[..count], &strip, &format, dir, dirty, &mut sink, claims, Batch::Row)?;
+             }
+         }
+         Ok(())

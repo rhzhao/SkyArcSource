@@ -1,0 +1,165 @@
+--- a/platform/Apple/duo-map-cut.py
++++ b/platform/Apple/duo-map-cut.py
+@@ -116,6 +116,8 @@
+             and type(meta['quality']) is int and meta['quality'] in (1,2)
+             and type(meta['build']) is int and meta['build']>=220,'Wrong map identity')
+     events,errors=parse(text,meta['run'])
++    if not console_ok(meta):
++        errors.append('Unconfirmed map console exit')
+     if meta.get('error'):
+         errors.append('Host error: '+str(meta['error']))
+     def rows(kind):
+@@ -331,6 +333,7 @@
+         peak_resident_bytes=max((r['resident_bytes'] for r in samples),default=None),
+         read_ms=cost('read'),decode_ms=cost('decode'),source='MapNotes.json only. Embedded assets have no separate file I/O.',
+         log_sha256=hashlib.sha256(text.encode()).hexdigest())
++    result['console']=meta.get('console')
+     return result,{'first60.csv':maps,'flight.csv':flights,'stream.csv':streams,'load.csv':phases,
+                    'startup.csv':startup},lab
+ 
+@@ -402,11 +405,24 @@
+                     '--timeout','90'],check=True)
+ 
+ 
++def pair_folder(dest,meta):
++    """Select exactly one unmodified transfer layout, before reading any child."""
++    run=meta['run']
++    root=dest/'device'
++    require(meta.get('protocol')==PROTOCOL and re.fullmatch('[0-9a-f]{64}',meta['unit_digest'])
++            and re.fullmatch('map-[A-Za-z0-9-]{1,44}',run) and root.is_dir()
++            and root.resolve(strict=True)==root.absolute(),'Wrong protocol, label or linked transfer')
++    names={p.name for p in root.iterdir()}
++    if names=={run}:
++        root=root/run
++        require(root.is_dir() and not root.is_symlink(),'Missing or linked run subdirectory')
++        names={p.name for p in root.iterdir()}
++    require(names=={RAW,COMMIT},'Ambiguous or incomplete map file set')
++    return root
++
++
+ def check_pair(dest,meta):
+-    folder=dest/'device'
+-    require(meta.get('protocol')==PROTOCOL and re.fullmatch('[0-9a-f]{64}',meta['unit_digest'])
+-            and folder.is_dir() and not folder.is_symlink()
+-            and {p.name for p in folder.iterdir()}=={RAW,COMMIT},'Wrong map protocol or private file set')
++    folder=pair_folder(dest,meta)
+     body=plain(folder/RAW)
+     marker=unique(plain(folder/COMMIT))
+     require(body.endswith(b'\n') and b'\r' not in body and 1<=body.count(b'\n')<=4097,'Broken file framing')
+@@ -433,7 +449,8 @@
+     names=ROOT_FILES|{'device'}|({'complete.json'} if closed else set())
+     require({p.name for p in dest.iterdir()}==names,'Unexpected or absent map file')
+     check_pair(dest,meta)
+-    hashes={k:hashlib.sha256(plain(dest/k)).hexdigest() for k in sorted(ROOT_FILES|{'device/'+RAW,'device/'+COMMIT})}
++    subset={str((pair_folder(dest,meta)/name).relative_to(dest)) for name in (RAW,COMMIT)}
++    hashes={k:hashlib.sha256(plain(dest/k)).hexdigest() for k in sorted(ROOT_FILES|subset)}
+     return dict(protocol=PROTOCOL,run=meta['run'],hashes=hashes)
+ 
+ 
+@@ -473,8 +490,23 @@
+                 stop in ('timeout','missing','invalid','overflow','unsettled','unconfirmed')) else 'invalid'
+ 
+ 
++def console_ok(meta):
++    info=meta.get('console')
++    return (type(info) is dict and set(info)=={'end','exit_code','detached'}
++            and info['end']==meta.get('stop') and info['end'] in STOPS
++            and type(info['exit_code']) is int and info['exit_code']==0
++            and type(info['detached']) is bool)
++
++
+ def record(device,meta,dest):
+     log=dest/'launch.log'
++    info=meta['console']=dict(end=None,exit_code=None,detached=False)
++    def observe():
++        text=log.read_bytes().decode(errors='replace')
++        stop=terminal(text,meta['run'])
++        if stop is not None:
++            info['end']=stop
++        return text,stop
+     with log.open('xb') as f:
+         proc=subprocess.Popen(launch_args(device,meta),stdout=f,stderr=subprocess.STDOUT)
+         try:
+@@ -482,14 +514,17 @@
+             tail=None
+             while True:
+                 now=time.monotonic()
++                text,stop=observe()
++                if stop is not None:
++                    break
+                 status=proc.poll()
+-                require(status in (None,0),'Map console failed')
+-                text=log.read_bytes().decode(errors='replace')
+-                stop=terminal(text,meta['run'])
+-                if stop:
+-                    return stop
+-                if status==0:
+-                    return 'console-exit'
++                if status is not None:
++                    # Bytes can land between the read and observing process exit.
++                    info['exit_code']=status
++                    _,stop=observe()
++                    if stop is None:
++                        raise RuntimeError('Map console exited without end')
++                    break
+                 if tail is None and '"event":"invalid"' in text:
+                     if any(e['event']=='invalid' for e in parse(text,meta['run'],False)[0]):
+                         tail=now+5
+@@ -499,9 +534,15 @@
+                     return 'host-timeout'
+                 time.sleep(.25)
+         finally:
+-            if proc.poll() is None:
++            if info['exit_code'] is None:
++                info['exit_code']=proc.poll()
++            if info['exit_code'] is None:
++                info['detached']=True
+                 proc.terminate()
+-                proc.wait(timeout=15)
++                info['exit_code']=proc.wait(timeout=15)
++    # Never turn a nonzero or unknown exit into a positive verdict. Preserve
++    # the original device stop for the independent file pair, even on failure.
++    return stop
+ 
+ 
+ def replay(dest,meta):
+@@ -534,18 +575,20 @@
+         save(dest,'run.json',json.dumps(meta,indent=2).encode())
+     try:
+         require(isinstance(udid,str) and udid,'Missing unit binding')
++        meta.pop('console',None)
+         meta['protocol']=PROTOCOL
+         meta['unit_digest']=hashlib.sha256(('map219/'+udid).encode()).hexdigest()
+         manifest()
+         meta['stop']=record(device,meta,dest)
+         received=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
+         require(received is not None and received==meta['stop'],'Missing or inconsistent terminal receipt')
++        manifest()  # Publish the actual end and console state before any copy.
+         pull_pair(device,meta,dest)
+         check_pair(dest,meta)
+         require(helpers['duo']()==(device,udid) and int(helpers['device_build'](device))==meta['build'],
+                 'Device or Build changed')
+     except (*ERRORS,KeyboardInterrupt) as err:
+-        meta.update(stop='invalid',error=str(err) or type(err).__name__)
++        meta.update(stop=(meta.get('console') or {}).get('end') or 'invalid',error=str(err) or type(err).__name__)
+     finally:
+         if meta['stop']=='pending':
+             meta['stop']='invalid'
+@@ -569,7 +612,7 @@
+         except OSError as exc:
+             failures.append(name+': '+str(exc))
+     if failures:
+-        meta.update(stop='invalid',error=' | '.join(([meta['error']] if 'error' in meta else [])+failures))
++        meta.update(error=' | '.join(([meta['error']] if 'error' in meta else [])+failures))
+         manifest()
+         result,files=replay(dest,meta)
+     try:
+@@ -577,7 +620,7 @@
+         if not failures and 'error' not in meta:
+             seal_result(dest,meta)
+     except ERRORS as exc:
+-        meta.update(stop='invalid',error=str(meta.get('error',''))+' metrics.json: '+str(exc))
++        meta.update(error=str(meta.get('error',''))+' metrics.json: '+str(exc))
+         manifest()
+         raise
+     return result

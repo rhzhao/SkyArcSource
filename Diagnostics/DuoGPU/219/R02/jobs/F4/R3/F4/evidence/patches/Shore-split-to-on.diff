@@ -1,0 +1,29 @@
+--- Shore-split/hardware.metal
++++ Shore-on/hardware.metal
+@@ -4964,7 +4964,10 @@
+     vis_3 = _e1382 * (1.0 - (0.97 * s_22.paint.w));
+     metal::float3 _e1390 = c_23;
+     c_23 = _e1390 * (1.0 - (0.2 * s_22.paint.w));
+-    float _e1395 = noise(p_72.xz * 0.72, noise_tex, repeat_samp);
++    float _e1395 = (((p_72.y > -2.5) && (p_72.y < 2.48)) || ((p_72.y < 5.9) && (dist_16 < 740.0)) ||
++        ((p_72.y > 690.0) && (p_72.y < 1292.0) &&
++         ((((p_72.y - 738.0) > -1.0) && ((p_72.y - 738.0) < 6.8)) ||
++          (((p_72.y - 1264.0) > -1.0) && ((p_72.y - 1264.0) < 6.8))))) ? noise(p_72.xz * 0.72, noise_tex, repeat_samp) : 0.0;
+     float _e1399 = noise(p_72.xz * 0.121, noise_tex, repeat_samp);
+     float wetline = (p_72.y + (0.54 * _e1395)) + (0.71 * _e1399);
+     if ((p_72.y > 690.0) && (p_72.y < 1292.0)) {
+@@ -4987,7 +4990,7 @@
+         metal::float2 dunes = _e1517 * metal::float2(0.57, 2.29);
+         float _e1528 = noise(dunes * 0.077, noise_tex, repeat_samp);
+         float dune = metal::sin((dunes.y + (4.07 * _e1399)) + (_e1528 * 6.42));
+-        float _e1536 = noise(p_72.xz * 7.25, noise_tex, repeat_samp);
++        float _e1536 = ((1.0 - metal::smoothstep(0.08, 0.41, footprint_1)) != 0.0) ? noise(p_72.xz * 7.25, noise_tex, repeat_samp) : 0.0;
+         float close = 1.0 - metal::smoothstep(0.08, 0.41, footprint_1);
+         float grain_4 = ((0.28 * (_e1536 - 0.5)) - (0.33 * metal::smoothstep(0.83, 0.97, _e1536))) * close;
+         float line_1 = 0.16 * metal::smoothstep(0.66, 0.81, _e1395);
+@@ -9988,4 +9991,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R3 Shore split
++// duo219 F4-R3 Shore on

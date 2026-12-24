@@ -1,0 +1,421 @@
+--- a/M2/m2.rs
++++ b/M2/m2.rs
+@@ -416,7 +416,9 @@
+     pub(crate) fn build(d: &DeviceRef, points: &BufferRef, total: usize) -> Slot {
+         let empty = |pairs: Vec<Pair>, stamp: Option<dirty::AsStamp>| {
+             let mask = pairs.iter().fold(0, |a, p| a | p.period);
+-            let stamp = if pairs.is_empty() { None } else { stamp };
++            // The publisher survives both table refusals. A lost source
++            // after registration must never be treated as an unknown scene.
++            let floor = stamp.map_or(0, |a| a.snapshot);
+             Slot {
+                 inner: Mutex::new(Inner {
+                     pairs,
+@@ -427,7 +429,7 @@
+                     stamp,
+                     source: None,
+                     deferred: false,
+-                    floor: 0,
++                    floor,
+                 }),
+                 mask,
+                 hold: None,
+@@ -462,6 +464,12 @@
+             resource: Resource { id: 0x07, version: 1 },
+             triangles: total,
+         };
++        let wf = admit07::world_host(dirty::freeze_host(
++            Some(stamp), stamp.snapshot, std::iter::empty::<&Tracker>(),
++        ));
++        if wf.stamps().is_none() {
++            return empty(Vec::new(), Some(stamp));
++        }
+         // SAFETY. Shared storage, written once by `concatenate`, no GPU user yet;
+         // the AS build that follows reads the same immutable bytes.
+         let tris = unsafe { std::slice::from_raw_parts(points.contents().cast::<V>(), total * 3) };
+@@ -551,10 +559,7 @@
+                 // stamps. Activate keeps it; DropOriginal = A for this world;
+                 // NoCommit = mixed world (frames then isolate via frame_state_world).
+                 Ok((mut p, reserve)) => {
+-                    // R25 (S6 R24 first build): S6 freeze_host on the REAL stamp
+-                    // this Scene::build registers (confirmed 0, no directions
+-                    // yet), through the C02 adapter; NoCommit never activates.
+-                    let wf = host_freeze(dirty::freeze_host(Some(stamp), 0, std::iter::empty::<&Tracker>()));
++                    // Use the same pre-build publisher for both directions.
+                     match wf.world().map(|w| admit07::init_world(w, &scene_stamps(&p.frame))) {
+                         Some(admit07::InitWorld07::Activate) => {
+                             eprintln!(
+@@ -631,9 +636,8 @@
+     /// built with it are revoked now (flags 0, original query) and are never
+     /// re-activated with it; the next Scene::build uses the reduced ladder.
+     /// Every other feature and every other pair keeps running.
+-    fn withdraw(&self, bit: u32) {
++    fn withdraw_locked(s: &mut Inner, bit: u32) {
+         let before = WITHDRAWN.fetch_or(bit, Ordering::AcqRel);
+-        let mut s = self.lock();
+         let mut hit = false;
+         for p in &mut s.pairs {
+             if core::uses(p.attempt, bit) {
+@@ -642,9 +646,9 @@
+             }
+         }
+         if hit {
+-            release(&mut s);
++            release(s);
+         }
+-        if before & bit == 0 {
++        if before & bit != bit {
+             eprintln!("SkyArc 07 withdrawn feature {bit:#x}; affected pairs on original hardware RT until the next scene build");
+         }
+     }
+@@ -654,12 +658,14 @@
+     /// already frozen keeps its value. Any running rebuild is cancelled too.
+     pub(crate) fn cancel(&self, why: &str) {
+         let mut s = self.lock();
++        s.deferred = false;
+         let mut first = false;
+         for p in &mut s.pairs {
+             first |= !p.revoked;
+             p.revoked = true;
+             p.drained = false; // R23: a new revocation must be drained again
+             p.tracker.cancel();
++            p.fault = None;
+             p.memo = None;
+             p.selector.revoke();
+         }
+@@ -675,6 +681,9 @@
+     #[allow(dead_code)]
+     pub(crate) fn invalidate_before(&self, snapshot: u32) {
+         let mut s = self.lock();
++        if snapshot <= s.floor {
++            return;
++        }
+         // R21 (S6 R20b): two passes under the Slot lock. First every direction
+         // previews (`would_invalidate`): any Err ⇒ nothing changes at all. Then
+         // only directions that answered Ok(true) invalidate; the confirmed world
+@@ -689,7 +698,10 @@
+                 }
+             }
+         }
+-        let mut changed = false;
++        // Even an empty set of successful previews advances the fence.
++        // Never invent a new AS stamp from an invalidation notification.
++        s.floor = snapshot;
++        s.deferred = false;
+         for (p, go) in s.pairs.iter_mut().zip(verdict) {
+             if !go {
+                 continue;
+@@ -700,15 +712,12 @@
+                     p.drained = false; // R23: a new revocation must be drained again
+                     p.memo = None;
+                     p.selector.revoke();
+-                    changed = true;
++                    p.fault = None;
+                 }
+                 Err(e) => eprintln!("SkyArc 07 invalidate_before({snapshot}) refused after preview: {e:?}"),
+             }
+         }
+-        if changed {
+-            s.floor = s.floor.max(snapshot);
+-            release(&mut s); // in-flight old frames keep retiring by the contiguous watermark
+-        }
++        release(&mut s); // only the contiguous completed prefix can retire
+     }
+ 
+     /// Host re-activation after a cancel (default off): a full rebuild of the
+@@ -732,11 +741,11 @@
+         // Known(now) may start a rebuild. NoCommit / Unknown: drain and hand
+         // back only (Unknown = A, never a reissue).
+         let wf = freeze_world(&s);
+-        if known(&wf).is_none() {
++        let Some(now) = wf.stamps() else {
+             let _ = drain_revoked_pairs(&mut s);
+             eprintln!("SkyArc 07 re-activation not started: world {wf:?} (drain only)");
+             return;
+-        }
++        };
+         let withdrawn = WITHDRAWN.load(Ordering::Acquire);
+         // R20b (N07-R8-03): with a shared workspace the two directions rebuild
+         // one after the other (the lend is exclusive); a Busy is not a failure.
+@@ -764,7 +773,7 @@
+                     }
+                 }
+             }
+-            match start_rebuild(p, stamp, source.clone()) {
++            match start_rebuild(p, now, stamp, source.clone()) {
+                 Ok(r) => {
+                     p.rebuild = Some(r);
+                     running = true;
+@@ -778,7 +787,7 @@
+     /// Completion-side reclamation outside frame begin (every Renderer::poll).
+     pub(crate) fn poll(&self) {
+         settle_held(); // R17: old-scene refunds need GPU receipts
+-        let faults: Vec<u32> = {
++        {
+             let mut s = self.lock();
+             release(&mut s);
+             // R24: same rule as begin. The world is frozen first; poll never
+@@ -791,21 +800,35 @@
+             if wf.world().is_none() {
+                 eprintln!("SkyArc 07 poll: world not frozen ({wf:?}); drain only");
+             }
+-            let _ = drain_revoked_pairs(&mut s); // R23: keep draining on every poll
+-            // R25 (S6 take_fault): faults are consumed only under a Known world,
+-            // each against the ticket / live generation that produced it; a
+-            // stale one (reissued, cancelled, drained, pool changed) is dropped
+-            // by take_pair_fault and never withdraws anything from a new table.
+-            // NoCommit / Unknown: faults stay pending (S6 later rejects stale ones).
+-            if known(&wf).is_some() {
+-                s.pairs.iter_mut().filter_map(take_pair_fault).collect()
+-            } else {
+-                Vec::new()
++            for p in &mut s.pairs {
++                if p.rebuild.as_ref().is_some_and(|job| {
++                    let plan = match job {
++                        Rebuild::Running { plan, .. } | Rebuild::Staged { plan } => plan,
++                    };
++                    wf.stamps().is_none_or(|now| p.built_for != Some(now)
++                        || plan.key().snapshot != now.publisher)
++                        || !p.tracker.owns_attempt(plan.ticket())
++                }) {
++                    // Only reject or join here. poll never activates.
++                    settle(p, admit07::World07::Unknown);
++                }
+             }
+-        };
+-        // R8: the only withdrawal trigger, outside the lock (withdraw relocks).
+-        for bit in faults {
+-            self.withdraw(bit);
++            if let Some(now) = wf.stamps() {
++                let mut bits = 0;
++                for p in &mut s.pairs {
++                    if let Some(bit) = take_pair_fault(p, now) {
++                        bits |= bit;
++                    }
++                }
++                if bits != 0 {
++                    Self::withdraw_locked(&mut s, bits);
++                }
++            } else {
++                for p in &mut s.pairs {
++                    p.fault = None;
++                }
++            }
++            let _ = drain_revoked_pairs(&mut s);
+         }
+     }
+ 
+@@ -851,7 +874,10 @@
+                 // R24: an error frame only drains and hands back (S6
+                 // drain_revoked, Waiting retried later): no settle, no
+                 // publish, no reissue, no deferred restart, no table choice.
+-                // A finished candidate stays in `p.rebuild` for a Known frame.
++                for p in &mut s.pairs {
++                    p.fault = None;
++                    settle(p, admit07::World07::Unknown);
++                }
+                 let _ = drain_revoked_pairs(s);
+                 // Real buffers stay bound for variant libraries; the buffer is dropped.
+                 s.current = s.pairs.first().map(|p| Frame07 {
+@@ -978,7 +1004,9 @@
+                 } else if !abi_good {
+                     // R8: an ABI fault only ever drops the row ABI.
+                     if p.attempt.rows {
+-                        p.fault = Some(Fault07::Live(core::F_ROWS, [p.key.snapshot, p.key.epoch])); // R25: bound to this live generation
++                        p.fault = p.tracker.authorized_ticket(p.key)
++                            .filter(|t| t.layout_ticket() == b.ticket)
++                            .map(|t| Fault07::Live(core::F_ROWS, t.clone()));
+                     }
+                     Some(Reason::Abi)
+                 } else if route != Route::UseTable {
+@@ -1223,33 +1251,14 @@
+ /// confirmed floor, mixed generations, invalid stamp) = whole-frame NoCommit:
+ /// drain and hand back only, never publish or reissue.
+ fn freeze_world(s: &Inner) -> admit07::WorldFreeze07 {
+-    host_freeze(dirty::freeze_host(s.stamp, s.floor, s.pairs.iter().map(|p| &p.tracker)))
++    admit07::world_host(dirty::freeze_host(s.stamp, s.floor, s.pairs.iter().map(|p| &p.tracker)))
+ }
+ 
+-/// R25: the thin same-source adapter between S6 `freeze_host`
+-/// (`Result<World07, Error>`) and C02 `world_freeze`
+-/// (`Result<Option<SceneStamps07>, E>`): Known(c) -> Some(c), Unknown -> None,
+-/// Err kept. Pure re-wrapping; the stamps are S6's, the decision (mixed ->
+-/// NoCommit) is C02's. (If C02 R25 exports its own adapter, this becomes a call.)
+-fn host_freeze<E>(r: Result<admit07::World07, E>) -> admit07::WorldFreeze07 {
+-    admit07::world_freeze(r.map(|w| match w {
+-        admit07::World07::Known(c) => Some(c),
+-        admit07::World07::Unknown => None,
+-    }))
+-}
+-
+-/// R25: Known(now) only (settle/publish, rebuild, fault consumption, table).
+-fn known(wf: &admit07::WorldFreeze07) -> Option<admit07::World07> {
+-    wf.stamps().map(admit07::World07::Known)
+-}
+-
+ /// R24: drain-and-reissue of deferred serial re-activations, only under a
+ /// Known world (the caller passes the frozen world; Unknown / Err never
+ /// restart a rebuild). Unchanged R20b/R22 body otherwise.
+ fn restart_deferred(s: &mut Inner, world: admit07::World07) {
+-    if !matches!(world, admit07::World07::Known(_)) {
+-        return;
+-    }
++    let admit07::World07::Known(now) = world else { return };
+     if !(s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some())) {
+         return;
+     }
+@@ -1278,7 +1287,7 @@
+                 }
+             }
+         }
+-        match start_rebuild(p, stamp, source.clone()) {
++        match start_rebuild(p, now, stamp, source.clone()) {
+             Ok(r) => {
+                 p.rebuild = Some(r);
+                 started = true;
+@@ -1400,7 +1409,12 @@
+ /// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
+ /// this thread, full P2 build on a background thread inside S6
+ /// `with_rebuilt_points` (the producer's Vec lives only for that callback).
+-fn start_rebuild(p: &mut Pair, stamp: dirty::AsStamp, source: PointSource) -> Result<Rebuild, String> {
++fn start_rebuild(p: &mut Pair, now: admit07::SceneStamps07, stamp: dirty::AsStamp, source: PointSource) -> Result<Rebuild, String> {
++    if !p.drained || p.drain_dead || !p.revoked || p.rebuild.is_some()
++        || !stamp.matches(p.request) || stamp.snapshot != now.publisher || scene_stamps(&p.frame) != now
++    {
++        return Err("S6 stale recovery or outstanding owner".into());
++    }
+     // S6 R8: start and re-issue go through the same begin_paths with the same
+     // dependencies, the same PathChoice and the real stamp (new epoch, same
+     // ABI, backend and paths); activation again needs confirm_paths(actual).
+@@ -1463,7 +1477,9 @@
+     });
+     match spawned {
+         Ok(handle) => {
+-            p.built_for = Some(scene_stamps(&p.frame));
++            p.drained = false;
++            p.fault = None;
++            p.built_for = Some(now);
+             Ok(Rebuild::Running { plan, handle })
+         }
+         Err(e) => {
+@@ -1482,6 +1498,7 @@
+ /// joins it (proof of exit); it can never be published. Idempotent.
+ fn withdraw_pair(p: &mut Pair) {
+     p.tracker.withdraw();
++    p.fault = None;
+     if matches!(p.rebuild, Some(Rebuild::Staged { .. })) {
+         if let Some(Rebuild::Staged { plan }) = p.rebuild.take() {
+             let _ = p.tracker.abort(plan.ticket());
+@@ -1497,6 +1514,7 @@
+ /// already own the rebuild state.
+ fn withdraw_pair_tracker_only(p: &mut Pair) {
+     p.tracker.withdraw();
++    p.fault = None;
+     p.revoked = true;
+     p.drained = false; // R23: a new revocation must be drained again
+     p.memo = None;
+@@ -1529,6 +1547,23 @@
+     let Some(state) = p.rebuild.take() else {
+         return;
+     };
++    let ticket = match &state {
++        Rebuild::Running { plan, .. } | Rebuild::Staged { plan } => plan.ticket(),
++    };
++    let same_world = matches!(world, admit07::World07::Known(now)
++        if p.built_for == Some(now) && scene_stamps(&p.frame) == now
++            && ticket.layout_ticket().snapshot == now.publisher);
++    if !same_world || (!p.tracker.withdrawn() && !p.tracker.owns_attempt(ticket)) {
++        let _ = p.tracker.abort(ticket);
++        if let Rebuild::Running { plan, handle } = state {
++            if handle.is_finished() {
++                let _ = handle.join();
++            } else {
++                p.rebuild = Some(Rebuild::Running { plan, handle });
++            }
++        }
++        return;
++    }
+     // R20b/R21 (N07-R7-02, S6 R20b): a withdrawn recipe is never activated. A
+     // Running job is consumed only when it has really finished (joined: the
+     // proof of exit); until then it stays here. Staged is aborted at once.
+@@ -1575,12 +1610,13 @@
+                     if let Ok(Ok(Outcome::PathMismatch { requested, actual })) = &other {
+                         bit = mismatch_feature(*requested, *actual, p.attempt);
+                     }
+-                    // R12: P2 Rejected(Pool) = the Direct pool is quarantined or still
+-                    // cleaning (S6 cleanup_pending / abandoned). The pair stays revoked
+-                    // (A, current world); Direct is withdrawn so the next scene build
+-                    // uses a new Whole Solar. In-flight pages are never reused here.
++                    // A temporarily short mapping or busy cleanup is not a
++                    // permanent failure of Direct.
+                     if p.attempt.direct && matches!(other, Ok(Ok(Outcome::Rejected(layout::Fault::Pool)))) {
+-                        bit = Some(core::F_DIRECT);
++                        let h = lock_solar(&p.solar).health();
++                        if h.abandoned || h.surrendering {
++                            bit = Some(core::F_DIRECT);
++                        }
+                     }
+                     // R25: only a genuine fault of the attempt this Tracker still
+                     // owns is recorded (with its ticket); otherwise a plain abort.
+@@ -1644,9 +1680,8 @@
+         }
+         Activate::RingBusy => p.rebuild = Some(Rebuild::Staged { plan }),
+         other => {
+-            // R8: refused (NoMemory / Refused / ...): drop the next ladder feature.
+-            // R25: bound to this ticket through S6 abort_fault.
+-            abort_with_fault(p, plan.ticket(), core::next_withdraw(p.attempt));
++            // A generic refusal alone does not identify a broken feature.
++            abort_with_fault(p, plan.ticket(), None);
+             eprintln!("SkyArc 07 re-activation refused: {other:?}");
+         }
+     }
+@@ -1655,11 +1690,11 @@
+ /// R25 (S6 R24): a fault and what produced it. `Attempt` = a re-activation
+ /// ticket that S6 `abort_fault` accepted; consumed only by `take_fault` on
+ /// the same ticket. `Live` = a frame-time ABI fault of the live generation
+-/// [snapshot, epoch]; consumed only while that generation is still live.
++/// with its actual capability; consumed only while that ticket is live.
+ #[derive(Clone, Debug)]
+ enum Fault07 {
+     Attempt(u32, dirty::Ticket),
+-    Live(u32, [u32; 2]),
++    Live(u32, dirty::Ticket),
+ }
+ 
+ /// R25: genuine attempt failure. `abort_fault` succeeds only for the attempt
+@@ -1668,7 +1703,8 @@
+ /// abort and no fault (cancel / stale / exit / disabled / Busy never fault).
+ fn abort_with_fault(p: &mut Pair, t: &dirty::Ticket, bit: Option<u32>) {
+     match bit {
+-        Some(bit) if p.tracker.owns_attempt(t) && p.tracker.abort_fault(t) => p.fault = Some(Fault07::Attempt(bit, t.clone())),
++        Some(bit) if core::uses(p.attempt, bit) && p.tracker.owns_attempt(t)
++            && p.tracker.abort_fault(t) => p.fault = Some(Fault07::Attempt(bit, t.clone())),
+         _ => {
+             let _ = p.tracker.abort(t);
+         }
+@@ -1677,13 +1713,20 @@
+ 
+ /// R25: consume a pair's fault under the Slot lock and a Known world. An
+ /// attempt fault needs S6 `take_fault(&ticket)` (fails once a reissue, cancel,
+-/// invalidation, drain or pool change made it stale); a live fault needs the
++/// invalidation or pool change made it stale); a live fault needs the
+ /// same live generation. Anything else is dropped, never carried to a new table.
+-fn take_pair_fault(p: &mut Pair) -> Option<u32> {
+-    match p.fault.take()? {
+-        Fault07::Attempt(bit, t) => p.tracker.take_fault(&t).then_some(bit),
+-        Fault07::Live(bit, gen) => (gen == [p.key.snapshot, p.key.epoch]).then_some(bit),
++fn take_pair_fault(p: &mut Pair, now: admit07::SceneStamps07) -> Option<u32> {
++    let fault = p.fault.take()?;
++    if p.rebuild.is_some() || scene_stamps(&p.frame) != now {
++        return None;
+     }
++    match fault {
++        Fault07::Attempt(bit, t) => (p.built_for == Some(now)
++            && t.layout_ticket().snapshot == now.publisher
++            && p.tracker.take_fault(&t)).then_some(bit),
++        Fault07::Live(bit, t) => (!p.revoked
++            && p.tracker.authorized_ticket(p.key).is_some_and(|a| a.same(&t))).then_some(bit),
++    }
+ }
+ 
+ /// Release finished frames oldest first; P2 needs an in-order watermark.

@@ -1,0 +1,1055 @@
+--- a/split/hardware.metal
++++ b/on/hardware.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R5 JF1-02 corner on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4909,6 +4909,164 @@
+     bool complete;
+ };
+ 
++float f1_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    bool f1_upper = ((d_6.x + d_6.y) > 1.0);
++    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;
++    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    float e = _e25.x;
++    return f1_upper ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
++float f1_building_eclipse(
++    metal::float3 p_33,
++    constant Globals& g,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
++    float _e7 = g.optics.x;
++    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
++        return _e1;
++    }
++    float _e14 = f1_bed(p_33.xz, height_tex);
++    float rise_1 = p_33.y - metal::max(0.0, _e14);
++    if (rise_1 <= 1.5) {
++        return _e1;
++    }
++    metal::float4 _e26 = g.sun;
++    metal::float2 _e30 = reliefAny(p_33 + metal::float3(0.0, 1.55, 0.0), _e26.xyz, 12741.0, 16.0, nativeRelief);
++    float shadow_2 = (_e30.y >= 0.0) ? 1.0 : 0.0;
++    return metal::mix(_e1, shadow_2, metal::smoothstep(1.5, 7.5, rise_1));
++}
++
++metal::float3 f1_ground_radiance(
++    metal::float3 albedo,
++    metal::float3 p_14,
++    metal::float3 n_3,
++    float dist,
++    float sunlit,
++    float part_1,
++    metal::float3 transfer,
++    float jet,
++    float contact,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 ambient = {};
++    metal::float3 lit = {};
++    bool _e9 = no_direct_sun(g);
++    float visibility_2 = _e9 ? 0.0 : sunlit;
++    float _e13 = sat(n_3.y);
++    float day = g.sun.w;
++    float _e21 = g.climate.x;
++    float _e24 = sat(_e21 - 1.0);
++    metal::float3 sky_1 = metal::mix(metal::float3(0.149, 0.157, 0.196), metal::float3(0.157, 0.207, 0.271), day);
++    ambient = (sky_1 * (0.53 + (0.47 * _e13))) + metal::float3(0.038, 0.042, 0.043);
++    if (part_1 == 0.0) {
++        metal::float3 _e47 = ambient;
++        ambient = _e47 + transfer;
++    } else {
++        float _e52 = g.optics.x;
++        float _e58 = g.origin.w;
++        if ((((_e52 > 0.5) && (_e58 < 0.5)) && (dist < 1550.0)) && (n_3.y < 0.9)) {
++            float _e70 = f1_bed(p_14.xz, height_tex);
++            float dh = metal::max(p_14.y - _e70, 0.0);
++            float blend = 1.0 - metal::smoothstep(740.0, 1550.0, dist);
++            float foot_1 = (1.0 - metal::smoothstep(0.0, 5.0, dh)) * blend;
++            metal::float3 _e90 = ambient;
++            ambient = _e90 * (1.0 - (0.32 * foot_1));
++            metal::float3 pigment = metal::mix(metal::float3(0.028, 0.152, 0.162), metal::float3(0.234, 0.188, 0.146), metal::smoothstep(-0.8, 2.0, _e70));
++            metal::float3 _e106 = sunColor(g);
++            float _e107 = sat(visibility_2);
++            metal::float4 _e110 = g.sun;
++            float _e113 = sat(metal::dot(n_3, _e110.xyz));
++            metal::float3 fill = metal::mix(sky_1 * 0.66, _e106, _e107 * (0.26 + (0.74 * _e113)));
++            metal::float3 _e132 = ambient;
++            ambient = _e132 + ((pigment * fill) * (((0.29 * blend) * (1.0 - _e13)) / (1.0 + (dh * 0.026))));
++        }
++    }
++    metal::float4 _e136 = g.sun;
++    float _e139 = sat(metal::dot(n_3, _e136.xyz));
++    float incidence = _e9 ? 0.0 : _e139;
++    bool _e142 = architectural_surface(part_1);
++    if (_e142) {
++        float _e148 = g.climate.x;
++        float _e153 = sat(1.0 - (_e148 * 0.39));
++        float side_3 = (1.0 - _e13) * _e153;
++        metal::float3 _e170 = ambient;
++        ambient = _e170 * metal::mix(metal::float3(1.0), metal::float3(0.84, 0.94, 1.06), side_3 * (1.0 - metal::smoothstep(0.0, 0.42, (incidence * visibility_2) * jet)));
++    }
++    float _e177 = g.sun.y;
++    float _e184 = g.climate.x;
++    float _e185 = sat(_e184);
++    float lowSun = (1.0 - metal::smoothstep(0.13, 0.59, _e177)) * (1.0 - _e185);
++    float _e189 = twilight(g);
++    float beam = incidence * visibility_2;
++    metal::float3 _e191 = sunColor(g);
++    metal::float3 diffuse = _e191 * (((1.38 + (0.87 * lowSun)) + (0.59 * _e189)) * beam);
++    metal::float3 _e201 = late_fill(g);
++    metal::float3 _e202 = ambient;
++    ambient = _e202 * _e201;
++    float _e211 = g.controls.w;
++    float _e219 = g.power.w;
++    float penumbra = ((1.0 - jet) * metal::smoothstep(0.9, 0.995, _e211)) * (1.0 - metal::smoothstep(4.0, 12.0, _e219));
++    float skyVis = visibility_2 * (jet + penumbra);
++    float dusk_loss = _e9 ? 0.1 : (0.51 - (0.42 * metal::smoothstep(0.0, 0.37, incidence * skyVis)));
++    metal::float3 _e239 = ambient;
++    ambient = _e239 * (1.0 - (_e189 * dusk_loss));
++    float _e241 = sat(skyVis);
++    metal::float3 _e253 = ambient;
++    ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));
++    metal::float3 _e255 = ambient;
++    metal::float3 fill_1 = _e255 + (sky_1 * (((0.18 * _e189) * penumbra) * visibility_2));
++    lit = albedo * ((metal::max(fill_1, metal::float3(0.036)) * contact) + (diffuse * jet));
++    if (((_e24 > 0.0) && (_e13 > 0.58)) && (dist < 850.0)) {
++        metal::float4 _e280 = g.origin;
++        metal::float4 _e284 = g.eye;
++        metal::float3 v_26 = metal::normalize((_e280.xyz + _e284.xyz) - p_14);
++        float _e290 = sat(metal::dot(v_26, n_3));
++        float sheen = 0.045 + (0.215 * metal::pow(1.0 - _e290, 4.0));
++        float water_2 = (_e24 * metal::smoothstep(0.58, 0.97, _e13)) * (1.0 - metal::smoothstep(180.0, 850.0, dist));
++        metal::float3 _e309 = lit;
++        metal::float3 _e310 = lit;
++        metal::float3 _e313 = horizon(g);
++        lit = metal::mix(_e309, (0.8 * _e310) + ((_e313 * sheen) * 0.56), water_2);
++    }
++    metal::float3 _e319 = lit;
++    return _e319;
++}
++
++metal::float3 f1_land_radiance(
++    metal::float3 albedo_1,
++    metal::float3 p_15,
++    metal::float3 n_4,
++    float dist_1,
++    float sunlit_1,
++    float part_2,
++    metal::float3 transfer_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 _e9 = f1_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);
++    return _e9;
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -4993,7 +5151,7 @@
+         metal::float3 _e2390 = n_27;
+         float _e2391 = vis_3;
+         metal::float3 _e2394 = c_23;
+-        metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
++        metal::float3 _e2395 = f1_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+         metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2405 = tonemap(_e2404);
+         return F1Surface { _e2405, true };
+@@ -5017,7 +5175,7 @@
+         metal::float3 _e2462 = n_27;
+         float _e2463 = vis_3;
+         metal::float3 _e2466 = c_23;
+-        metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
++        metal::float3 _e2467 = f1_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
+         finish = _e2467;
+         if (metal_) {
+             float _e2480 = sat(ray_13.y + 0.28);
+@@ -5163,7 +5321,7 @@
+         metal::float3 _e204 = n_27;
+         metal::float4 _e207 = g.sun;
+         if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
+-            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e213 = f1_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+             float _e218 = vis_3;
+             vis_3 = _e218 * (1.0 - (0.97 * _e213));
+         }
+@@ -5705,7 +5863,7 @@
+     float _e3033 = vis_3;
+     float _e3038 = jet_1;
+     float _e3039 = contact_1;
+-    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
++    metal::float3 _e3040 = f1_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
+     metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * (base_5 ? 0.0 : s_22.occlusion.y)));
+     metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+     metal::float4 _e3052 = tonemap(_e3051);
+--- a/split/daylight.metal
++++ b/on/daylight.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R5 JF1-02 corner on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4905,6 +4905,164 @@
+     bool complete;
+ };
+ 
++float f1_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    bool f1_upper = ((d_6.x + d_6.y) > 1.0);
++    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;
++    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    float e = _e25.x;
++    return f1_upper ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
++float f1_building_eclipse(
++    metal::float3 p_33,
++    constant Globals& g,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
++    float _e7 = g.optics.x;
++    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
++        return _e1;
++    }
++    float _e14 = f1_bed(p_33.xz, height_tex);
++    float rise_1 = p_33.y - metal::max(0.0, _e14);
++    if (rise_1 <= 1.5) {
++        return _e1;
++    }
++    metal::float4 _e26 = g.sun;
++    metal::float2 _e30 = reliefAny(p_33 + metal::float3(0.0, 1.55, 0.0), _e26.xyz, 12741.0, 16.0, nativeRelief);
++    float shadow_2 = (_e30.y >= 0.0) ? 1.0 : 0.0;
++    return metal::mix(_e1, shadow_2, metal::smoothstep(1.5, 7.5, rise_1));
++}
++
++metal::float3 f1_ground_radiance(
++    metal::float3 albedo,
++    metal::float3 p_14,
++    metal::float3 n_3,
++    float dist,
++    float sunlit,
++    float part_1,
++    metal::float3 transfer,
++    float jet,
++    float contact,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 ambient = {};
++    metal::float3 lit = {};
++    bool _e9 = no_direct_sun(g);
++    float visibility_2 = _e9 ? 0.0 : sunlit;
++    float _e13 = sat(n_3.y);
++    float day = g.sun.w;
++    float _e21 = g.climate.x;
++    float _e24 = sat(_e21 - 1.0);
++    metal::float3 sky_1 = metal::mix(metal::float3(0.149, 0.157, 0.196), metal::float3(0.157, 0.207, 0.271), day);
++    ambient = (sky_1 * (0.53 + (0.47 * _e13))) + metal::float3(0.038, 0.042, 0.043);
++    if (part_1 == 0.0) {
++        metal::float3 _e47 = ambient;
++        ambient = _e47 + transfer;
++    } else {
++        float _e52 = g.optics.x;
++        float _e58 = g.origin.w;
++        if ((((_e52 > 0.5) && (_e58 < 0.5)) && (dist < 1550.0)) && (n_3.y < 0.9)) {
++            float _e70 = f1_bed(p_14.xz, height_tex);
++            float dh = metal::max(p_14.y - _e70, 0.0);
++            float blend = 1.0 - metal::smoothstep(740.0, 1550.0, dist);
++            float foot_1 = (1.0 - metal::smoothstep(0.0, 5.0, dh)) * blend;
++            metal::float3 _e90 = ambient;
++            ambient = _e90 * (1.0 - (0.32 * foot_1));
++            metal::float3 pigment = metal::mix(metal::float3(0.028, 0.152, 0.162), metal::float3(0.234, 0.188, 0.146), metal::smoothstep(-0.8, 2.0, _e70));
++            metal::float3 _e106 = sunColor(g);
++            float _e107 = sat(visibility_2);
++            metal::float4 _e110 = g.sun;
++            float _e113 = sat(metal::dot(n_3, _e110.xyz));
++            metal::float3 fill = metal::mix(sky_1 * 0.66, _e106, _e107 * (0.26 + (0.74 * _e113)));
++            metal::float3 _e132 = ambient;
++            ambient = _e132 + ((pigment * fill) * (((0.29 * blend) * (1.0 - _e13)) / (1.0 + (dh * 0.026))));
++        }
++    }
++    metal::float4 _e136 = g.sun;
++    float _e139 = sat(metal::dot(n_3, _e136.xyz));
++    float incidence = _e9 ? 0.0 : _e139;
++    bool _e142 = architectural_surface(part_1);
++    if (_e142) {
++        float _e148 = g.climate.x;
++        float _e153 = sat(1.0 - (_e148 * 0.39));
++        float side_3 = (1.0 - _e13) * _e153;
++        metal::float3 _e170 = ambient;
++        ambient = _e170 * metal::mix(metal::float3(1.0), metal::float3(0.84, 0.94, 1.06), side_3 * (1.0 - metal::smoothstep(0.0, 0.42, (incidence * visibility_2) * jet)));
++    }
++    float _e177 = g.sun.y;
++    float _e184 = g.climate.x;
++    float _e185 = sat(_e184);
++    float lowSun = (1.0 - metal::smoothstep(0.13, 0.59, _e177)) * (1.0 - _e185);
++    float _e189 = twilight(g);
++    float beam = incidence * visibility_2;
++    metal::float3 _e191 = sunColor(g);
++    metal::float3 diffuse = _e191 * (((1.38 + (0.87 * lowSun)) + (0.59 * _e189)) * beam);
++    metal::float3 _e201 = late_fill(g);
++    metal::float3 _e202 = ambient;
++    ambient = _e202 * _e201;
++    float _e211 = g.controls.w;
++    float _e219 = g.power.w;
++    float penumbra = ((1.0 - jet) * metal::smoothstep(0.9, 0.995, _e211)) * (1.0 - metal::smoothstep(4.0, 12.0, _e219));
++    float skyVis = visibility_2 * (jet + penumbra);
++    float dusk_loss = _e9 ? 0.1 : (0.51 - (0.42 * metal::smoothstep(0.0, 0.37, incidence * skyVis)));
++    metal::float3 _e239 = ambient;
++    ambient = _e239 * (1.0 - (_e189 * dusk_loss));
++    float _e241 = sat(skyVis);
++    metal::float3 _e253 = ambient;
++    ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));
++    metal::float3 _e255 = ambient;
++    metal::float3 fill_1 = _e255 + (sky_1 * (((0.18 * _e189) * penumbra) * visibility_2));
++    lit = albedo * ((metal::max(fill_1, metal::float3(0.036)) * contact) + (diffuse * jet));
++    if (((_e24 > 0.0) && (_e13 > 0.58)) && (dist < 850.0)) {
++        metal::float4 _e280 = g.origin;
++        metal::float4 _e284 = g.eye;
++        metal::float3 v_26 = metal::normalize((_e280.xyz + _e284.xyz) - p_14);
++        float _e290 = sat(metal::dot(v_26, n_3));
++        float sheen = 0.045 + (0.215 * metal::pow(1.0 - _e290, 4.0));
++        float water_2 = (_e24 * metal::smoothstep(0.58, 0.97, _e13)) * (1.0 - metal::smoothstep(180.0, 850.0, dist));
++        metal::float3 _e309 = lit;
++        metal::float3 _e310 = lit;
++        metal::float3 _e313 = horizon(g);
++        lit = metal::mix(_e309, (0.8 * _e310) + ((_e313 * sheen) * 0.56), water_2);
++    }
++    metal::float3 _e319 = lit;
++    return _e319;
++}
++
++metal::float3 f1_land_radiance(
++    metal::float3 albedo_1,
++    metal::float3 p_15,
++    metal::float3 n_4,
++    float dist_1,
++    float sunlit_1,
++    float part_2,
++    metal::float3 transfer_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 _e9 = f1_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);
++    return _e9;
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -4989,7 +5147,7 @@
+         metal::float3 _e2390 = n_27;
+         float _e2391 = vis_3;
+         metal::float3 _e2394 = c_23;
+-        metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
++        metal::float3 _e2395 = f1_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+         metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2405 = tonemap(_e2404);
+         return F1Surface { _e2405, true };
+@@ -5013,7 +5171,7 @@
+         metal::float3 _e2462 = n_27;
+         float _e2463 = vis_3;
+         metal::float3 _e2466 = c_23;
+-        metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
++        metal::float3 _e2467 = f1_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
+         finish = _e2467;
+         if (metal_) {
+             float _e2480 = sat(ray_13.y + 0.28);
+@@ -5159,7 +5317,7 @@
+         metal::float3 _e204 = n_27;
+         metal::float4 _e207 = g.sun;
+         if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
+-            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e213 = f1_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+             float _e218 = vis_3;
+             vis_3 = _e218 * (1.0 - (0.97 * _e213));
+         }
+@@ -5701,7 +5859,7 @@
+     float _e3033 = vis_3;
+     float _e3038 = jet_1;
+     float _e3039 = contact_1;
+-    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
++    metal::float3 _e3040 = f1_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
+     metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * (base_5 ? 0.0 : s_22.occlusion.y)));
+     metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+     metal::float4 _e3052 = tonemap(_e3051);
+--- a/split/clear_dusk.metal
++++ b/on/clear_dusk.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R5 JF1-02 corner on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4905,6 +4905,164 @@
+     bool complete;
+ };
+ 
++float f1_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    bool f1_upper = ((d_6.x + d_6.y) > 1.0);
++    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;
++    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    float e = _e25.x;
++    return f1_upper ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
++float f1_building_eclipse(
++    metal::float3 p_33,
++    constant Globals& g,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
++    float _e7 = g.optics.x;
++    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
++        return _e1;
++    }
++    float _e14 = f1_bed(p_33.xz, height_tex);
++    float rise_1 = p_33.y - metal::max(0.0, _e14);
++    if (rise_1 <= 1.5) {
++        return _e1;
++    }
++    metal::float4 _e26 = g.sun;
++    metal::float2 _e30 = reliefAny(p_33 + metal::float3(0.0, 1.55, 0.0), _e26.xyz, 12741.0, 16.0, nativeRelief);
++    float shadow_2 = (_e30.y >= 0.0) ? 1.0 : 0.0;
++    return metal::mix(_e1, shadow_2, metal::smoothstep(1.5, 7.5, rise_1));
++}
++
++metal::float3 f1_ground_radiance(
++    metal::float3 albedo,
++    metal::float3 p_14,
++    metal::float3 n_3,
++    float dist,
++    float sunlit,
++    float part_1,
++    metal::float3 transfer,
++    float jet,
++    float contact,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 ambient = {};
++    metal::float3 lit = {};
++    bool _e9 = no_direct_sun(g);
++    float visibility_2 = _e9 ? 0.0 : sunlit;
++    float _e13 = sat(n_3.y);
++    float day = 0.24f;
++    float _e21 = 0.0f;
++    float _e24 = sat(_e21 - 1.0);
++    metal::float3 sky_1 = metal::mix(metal::float3(0.149, 0.157, 0.196), metal::float3(0.157, 0.207, 0.271), day);
++    ambient = (sky_1 * (0.53 + (0.47 * _e13))) + metal::float3(0.038, 0.042, 0.043);
++    if (part_1 == 0.0) {
++        metal::float3 _e47 = ambient;
++        ambient = _e47 + transfer;
++    } else {
++        float _e52 = g.optics.x;
++        float _e58 = g.origin.w;
++        if ((((_e52 > 0.5) && (_e58 < 0.5)) && (dist < 1550.0)) && (n_3.y < 0.9)) {
++            float _e70 = f1_bed(p_14.xz, height_tex);
++            float dh = metal::max(p_14.y - _e70, 0.0);
++            float blend = 1.0 - metal::smoothstep(740.0, 1550.0, dist);
++            float foot_1 = (1.0 - metal::smoothstep(0.0, 5.0, dh)) * blend;
++            metal::float3 _e90 = ambient;
++            ambient = _e90 * (1.0 - (0.32 * foot_1));
++            metal::float3 pigment = metal::mix(metal::float3(0.028, 0.152, 0.162), metal::float3(0.234, 0.188, 0.146), metal::smoothstep(-0.8, 2.0, _e70));
++            metal::float3 _e106 = sunColor(g);
++            float _e107 = sat(visibility_2);
++            metal::float4 _e110 = g.sun;
++            float _e113 = sat(metal::dot(n_3, _e110.xyz));
++            metal::float3 fill = metal::mix(sky_1 * 0.66, _e106, _e107 * (0.26 + (0.74 * _e113)));
++            metal::float3 _e132 = ambient;
++            ambient = _e132 + ((pigment * fill) * (((0.29 * blend) * (1.0 - _e13)) / (1.0 + (dh * 0.026))));
++        }
++    }
++    metal::float4 _e136 = g.sun;
++    float _e139 = sat(metal::dot(n_3, _e136.xyz));
++    float incidence = _e9 ? 0.0 : _e139;
++    bool _e142 = architectural_surface(part_1);
++    if (_e142) {
++        float _e148 = 0.0f;
++        float _e153 = sat(1.0 - (_e148 * 0.39));
++        float side_3 = (1.0 - _e13) * _e153;
++        metal::float3 _e170 = ambient;
++        ambient = _e170 * metal::mix(metal::float3(1.0), metal::float3(0.84, 0.94, 1.06), side_3 * (1.0 - metal::smoothstep(0.0, 0.42, (incidence * visibility_2) * jet)));
++    }
++    float _e177 = g.sun.y;
++    float _e184 = 0.0f;
++    float _e185 = sat(_e184);
++    float lowSun = (1.0 - metal::smoothstep(0.13, 0.59, _e177)) * (1.0 - _e185);
++    float _e189 = twilight(g);
++    float beam = incidence * visibility_2;
++    metal::float3 _e191 = sunColor(g);
++    metal::float3 diffuse = _e191 * (((1.38 + (0.87 * lowSun)) + (0.59 * _e189)) * beam);
++    metal::float3 _e201 = late_fill(g);
++    metal::float3 _e202 = ambient;
++    ambient = _e202 * _e201;
++    float _e211 = g.controls.w;
++    float _e219 = g.power.w;
++    float penumbra = ((1.0 - jet) * metal::smoothstep(0.9, 0.995, _e211)) * (1.0 - metal::smoothstep(4.0, 12.0, _e219));
++    float skyVis = visibility_2 * (jet + penumbra);
++    float dusk_loss = _e9 ? 0.1 : (0.51 - (0.42 * metal::smoothstep(0.0, 0.37, incidence * skyVis)));
++    metal::float3 _e239 = ambient;
++    ambient = _e239 * (1.0 - (_e189 * dusk_loss));
++    float _e241 = sat(skyVis);
++    metal::float3 _e253 = ambient;
++    ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));
++    metal::float3 _e255 = ambient;
++    metal::float3 fill_1 = _e255 + (sky_1 * (((0.18 * _e189) * penumbra) * visibility_2));
++    lit = albedo * ((metal::max(fill_1, metal::float3(0.036)) * contact) + (diffuse * jet));
++    if (((_e24 > 0.0) && (_e13 > 0.58)) && (dist < 850.0)) {
++        metal::float4 _e280 = g.origin;
++        metal::float4 _e284 = g.eye;
++        metal::float3 v_26 = metal::normalize((_e280.xyz + _e284.xyz) - p_14);
++        float _e290 = sat(metal::dot(v_26, n_3));
++        float sheen = 0.045 + (0.215 * metal::pow(1.0 - _e290, 4.0));
++        float water_2 = (_e24 * metal::smoothstep(0.58, 0.97, _e13)) * (1.0 - metal::smoothstep(180.0, 850.0, dist));
++        metal::float3 _e309 = lit;
++        metal::float3 _e310 = lit;
++        metal::float3 _e313 = horizon(g);
++        lit = metal::mix(_e309, (0.8 * _e310) + ((_e313 * sheen) * 0.56), water_2);
++    }
++    metal::float3 _e319 = lit;
++    return _e319;
++}
++
++metal::float3 f1_land_radiance(
++    metal::float3 albedo_1,
++    metal::float3 p_15,
++    metal::float3 n_4,
++    float dist_1,
++    float sunlit_1,
++    float part_2,
++    metal::float3 transfer_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 _e9 = f1_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);
++    return _e9;
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -4989,7 +5147,7 @@
+         metal::float3 _e2390 = n_27;
+         float _e2391 = vis_3;
+         metal::float3 _e2394 = c_23;
+-        metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
++        metal::float3 _e2395 = f1_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+         metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2405 = tonemap(_e2404);
+         return F1Surface { _e2405, true };
+@@ -5013,7 +5171,7 @@
+         metal::float3 _e2462 = n_27;
+         float _e2463 = vis_3;
+         metal::float3 _e2466 = c_23;
+-        metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
++        metal::float3 _e2467 = f1_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
+         finish = _e2467;
+         if (metal_) {
+             float _e2480 = sat(ray_13.y + 0.28);
+@@ -5159,7 +5317,7 @@
+         metal::float3 _e204 = n_27;
+         metal::float4 _e207 = g.sun;
+         if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
+-            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e213 = f1_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+             float _e218 = vis_3;
+             vis_3 = _e218 * (1.0 - (0.97 * _e213));
+         }
+@@ -5701,7 +5859,7 @@
+     float _e3033 = vis_3;
+     float _e3038 = jet_1;
+     float _e3039 = contact_1;
+-    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
++    metal::float3 _e3040 = f1_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
+     metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * (base_5 ? 0.0 : s_22.occlusion.y)));
+     metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+     metal::float4 _e3052 = tonemap(_e3051);
+--- a/split/nocturnal.metal
++++ b/on/nocturnal.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R5 JF1-02 corner on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4906,6 +4906,164 @@
+     bool complete;
+ };
+ 
++float f1_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    bool f1_upper = ((d_6.x + d_6.y) > 1.0);
++    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;
++    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    float e = _e25.x;
++    return f1_upper ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
++float f1_building_eclipse(
++    metal::float3 p_33,
++    constant Globals& g,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
++    float _e7 = g.optics.x;
++    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
++        return _e1;
++    }
++    float _e14 = f1_bed(p_33.xz, height_tex);
++    float rise_1 = p_33.y - metal::max(0.0, _e14);
++    if (rise_1 <= 1.5) {
++        return _e1;
++    }
++    metal::float4 _e26 = g.sun;
++    metal::float2 _e30 = reliefAny(p_33 + metal::float3(0.0, 1.55, 0.0), _e26.xyz, 12741.0, 16.0, nativeRelief);
++    float shadow_2 = (_e30.y >= 0.0) ? 1.0 : 0.0;
++    return metal::mix(_e1, shadow_2, metal::smoothstep(1.5, 7.5, rise_1));
++}
++
++metal::float3 f1_ground_radiance(
++    metal::float3 albedo,
++    metal::float3 p_14,
++    metal::float3 n_3,
++    float dist,
++    float sunlit,
++    float part_1,
++    metal::float3 transfer,
++    float jet,
++    float contact,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 ambient = {};
++    metal::float3 lit = {};
++    bool _e9 = no_direct_sun(g);
++    float visibility_2 = _e9 ? 0.0 : sunlit;
++    float _e13 = sat(n_3.y);
++    float day = g.sun.w;
++    float _e21 = g.climate.x;
++    float _e24 = sat(_e21 - 1.0);
++    metal::float3 sky_1 = metal::mix(metal::float3(0.149, 0.157, 0.196), metal::float3(0.157, 0.207, 0.271), day);
++    ambient = (sky_1 * (0.53 + (0.47 * _e13))) + metal::float3(0.038, 0.042, 0.043);
++    if (part_1 == 0.0) {
++        metal::float3 _e47 = ambient;
++        ambient = _e47 + transfer;
++    } else {
++        float _e52 = g.optics.x;
++        float _e58 = g.origin.w;
++        if ((((_e52 > 0.5) && (_e58 < 0.5)) && (dist < 1550.0)) && (n_3.y < 0.9)) {
++            float _e70 = f1_bed(p_14.xz, height_tex);
++            float dh = metal::max(p_14.y - _e70, 0.0);
++            float blend = 1.0 - metal::smoothstep(740.0, 1550.0, dist);
++            float foot_1 = (1.0 - metal::smoothstep(0.0, 5.0, dh)) * blend;
++            metal::float3 _e90 = ambient;
++            ambient = _e90 * (1.0 - (0.32 * foot_1));
++            metal::float3 pigment = metal::mix(metal::float3(0.028, 0.152, 0.162), metal::float3(0.234, 0.188, 0.146), metal::smoothstep(-0.8, 2.0, _e70));
++            metal::float3 _e106 = sunColor(g);
++            float _e107 = sat(visibility_2);
++            metal::float4 _e110 = g.sun;
++            float _e113 = sat(metal::dot(n_3, _e110.xyz));
++            metal::float3 fill = metal::mix(sky_1 * 0.66, _e106, _e107 * (0.26 + (0.74 * _e113)));
++            metal::float3 _e132 = ambient;
++            ambient = _e132 + ((pigment * fill) * (((0.29 * blend) * (1.0 - _e13)) / (1.0 + (dh * 0.026))));
++        }
++    }
++    metal::float4 _e136 = g.sun;
++    float _e139 = sat(metal::dot(n_3, _e136.xyz));
++    float incidence = _e9 ? 0.0 : _e139;
++    bool _e142 = architectural_surface(part_1);
++    if (_e142) {
++        float _e148 = g.climate.x;
++        float _e153 = sat(1.0 - (_e148 * 0.39));
++        float side_3 = (1.0 - _e13) * _e153;
++        metal::float3 _e170 = ambient;
++        ambient = _e170 * metal::mix(metal::float3(1.0), metal::float3(0.84, 0.94, 1.06), side_3 * (1.0 - metal::smoothstep(0.0, 0.42, (incidence * visibility_2) * jet)));
++    }
++    float _e177 = g.sun.y;
++    float _e184 = g.climate.x;
++    float _e185 = sat(_e184);
++    float lowSun = (1.0 - metal::smoothstep(0.13, 0.59, _e177)) * (1.0 - _e185);
++    float _e189 = twilight(g);
++    float beam = incidence * visibility_2;
++    metal::float3 _e191 = sunColor(g);
++    metal::float3 diffuse = _e191 * (((1.38 + (0.87 * lowSun)) + (0.59 * _e189)) * beam);
++    metal::float3 _e201 = late_fill(g);
++    metal::float3 _e202 = ambient;
++    ambient = _e202 * _e201;
++    float _e211 = g.controls.w;
++    float _e219 = g.power.w;
++    float penumbra = ((1.0 - jet) * metal::smoothstep(0.9, 0.995, _e211)) * (1.0 - metal::smoothstep(4.0, 12.0, _e219));
++    float skyVis = visibility_2 * (jet + penumbra);
++    float dusk_loss = _e9 ? 0.1 : (0.51 - (0.42 * metal::smoothstep(0.0, 0.37, incidence * skyVis)));
++    metal::float3 _e239 = ambient;
++    ambient = _e239 * (1.0 - (_e189 * dusk_loss));
++    float _e241 = sat(skyVis);
++    metal::float3 _e253 = ambient;
++    ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));
++    metal::float3 _e255 = ambient;
++    metal::float3 fill_1 = _e255 + (sky_1 * (((0.18 * _e189) * penumbra) * visibility_2));
++    lit = albedo * ((metal::max(fill_1, metal::float3(0.036)) * contact) + (diffuse * jet));
++    if (((_e24 > 0.0) && (_e13 > 0.58)) && (dist < 850.0)) {
++        metal::float4 _e280 = g.origin;
++        metal::float4 _e284 = g.eye;
++        metal::float3 v_26 = metal::normalize((_e280.xyz + _e284.xyz) - p_14);
++        float _e290 = sat(metal::dot(v_26, n_3));
++        float sheen = 0.045 + (0.215 * metal::pow(1.0 - _e290, 4.0));
++        float water_2 = (_e24 * metal::smoothstep(0.58, 0.97, _e13)) * (1.0 - metal::smoothstep(180.0, 850.0, dist));
++        metal::float3 _e309 = lit;
++        metal::float3 _e310 = lit;
++        metal::float3 _e313 = horizon(g);
++        lit = metal::mix(_e309, (0.8 * _e310) + ((_e313 * sheen) * 0.56), water_2);
++    }
++    metal::float3 _e319 = lit;
++    return _e319;
++}
++
++metal::float3 f1_land_radiance(
++    metal::float3 albedo_1,
++    metal::float3 p_15,
++    metal::float3 n_4,
++    float dist_1,
++    float sunlit_1,
++    float part_2,
++    metal::float3 transfer_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 _e9 = f1_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);
++    return _e9;
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -4990,7 +5148,7 @@
+         metal::float3 _e2390 = n_27;
+         float _e2391 = vis_3;
+         metal::float3 _e2394 = c_23;
+-        metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
++        metal::float3 _e2395 = f1_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+         metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2405 = tonemap(_e2404);
+         return F1Surface { _e2405, true };
+@@ -5014,7 +5172,7 @@
+         metal::float3 _e2462 = n_27;
+         float _e2463 = vis_3;
+         metal::float3 _e2466 = c_23;
+-        metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
++        metal::float3 _e2467 = f1_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
+         finish = _e2467;
+         if (metal_) {
+             float _e2480 = sat(ray_13.y + 0.28);
+@@ -5160,7 +5318,7 @@
+         metal::float3 _e204 = n_27;
+         metal::float4 _e207 = g.sun;
+         if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
+-            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e213 = f1_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+             float _e218 = vis_3;
+             vis_3 = _e218 * (1.0 - (0.97 * _e213));
+         }
+@@ -5702,7 +5860,7 @@
+     float _e3033 = vis_3;
+     float _e3038 = jet_1;
+     float _e3039 = contact_1;
+-    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
++    metal::float3 _e3040 = f1_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
+     metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * (base_5 ? 0.0 : s_22.occlusion.y)));
+     metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+     metal::float4 _e3052 = tonemap(_e3051);
+--- a/split/night.metal
++++ b/on/night.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R5 JF1-02 corner on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -4906,6 +4906,164 @@
+     bool complete;
+ };
+ 
++float f1_bed(
++    metal::float2 xz_1,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    float edge = static_cast<float>(metal::uint2(height_tex.get_width(0), height_tex.get_height(0)).x - 1u);
++    metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
++    metal::int2 m = static_cast<metal::int2>(uv_5);
++    metal::float2 d_6 = metal::fract(uv_5);
++    bool f1_upper = ((d_6.x + d_6.y) > 1.0);
++    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;
++    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);
++    float a_11 = _e25.x;
++    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
++    float b_3 = _e33.x;
++    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
++    float c_25 = _e41.x;
++    float e = _e25.x;
++    return f1_upper ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++}
++
++float f1_building_eclipse(
++    metal::float3 p_33,
++    constant Globals& g,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
++    float _e7 = g.optics.x;
++    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
++        return _e1;
++    }
++    float _e14 = f1_bed(p_33.xz, height_tex);
++    float rise_1 = p_33.y - metal::max(0.0, _e14);
++    if (rise_1 <= 1.5) {
++        return _e1;
++    }
++    metal::float4 _e26 = g.sun;
++    metal::float2 _e30 = reliefAny(p_33 + metal::float3(0.0, 1.55, 0.0), _e26.xyz, 12741.0, 16.0, nativeRelief);
++    float shadow_2 = (_e30.y >= 0.0) ? 1.0 : 0.0;
++    return metal::mix(_e1, shadow_2, metal::smoothstep(1.5, 7.5, rise_1));
++}
++
++metal::float3 f1_ground_radiance(
++    metal::float3 albedo,
++    metal::float3 p_14,
++    metal::float3 n_3,
++    float dist,
++    float sunlit,
++    float part_1,
++    metal::float3 transfer,
++    float jet,
++    float contact,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 ambient = {};
++    metal::float3 lit = {};
++    bool _e9 = no_direct_sun(g);
++    float visibility_2 = _e9 ? 0.0 : sunlit;
++    float _e13 = sat(n_3.y);
++    float day = g.sun.w;
++    float _e21 = g.climate.x;
++    float _e24 = sat(_e21 - 1.0);
++    metal::float3 sky_1 = metal::mix(metal::float3(0.149, 0.157, 0.196), metal::float3(0.157, 0.207, 0.271), day);
++    ambient = (sky_1 * (0.53 + (0.47 * _e13))) + metal::float3(0.038, 0.042, 0.043);
++    if (part_1 == 0.0) {
++        metal::float3 _e47 = ambient;
++        ambient = _e47 + transfer;
++    } else {
++        float _e52 = g.optics.x;
++        float _e58 = g.origin.w;
++        if ((((_e52 > 0.5) && (_e58 < 0.5)) && (dist < 1550.0)) && (n_3.y < 0.9)) {
++            float _e70 = f1_bed(p_14.xz, height_tex);
++            float dh = metal::max(p_14.y - _e70, 0.0);
++            float blend = 1.0 - metal::smoothstep(740.0, 1550.0, dist);
++            float foot_1 = (1.0 - metal::smoothstep(0.0, 5.0, dh)) * blend;
++            metal::float3 _e90 = ambient;
++            ambient = _e90 * (1.0 - (0.32 * foot_1));
++            metal::float3 pigment = metal::mix(metal::float3(0.028, 0.152, 0.162), metal::float3(0.234, 0.188, 0.146), metal::smoothstep(-0.8, 2.0, _e70));
++            metal::float3 _e106 = sunColor(g);
++            float _e107 = sat(visibility_2);
++            metal::float4 _e110 = g.sun;
++            float _e113 = sat(metal::dot(n_3, _e110.xyz));
++            metal::float3 fill = metal::mix(sky_1 * 0.66, _e106, _e107 * (0.26 + (0.74 * _e113)));
++            metal::float3 _e132 = ambient;
++            ambient = _e132 + ((pigment * fill) * (((0.29 * blend) * (1.0 - _e13)) / (1.0 + (dh * 0.026))));
++        }
++    }
++    metal::float4 _e136 = g.sun;
++    float _e139 = sat(metal::dot(n_3, _e136.xyz));
++    float incidence = _e9 ? 0.0 : _e139;
++    bool _e142 = architectural_surface(part_1);
++    if (_e142) {
++        float _e148 = g.climate.x;
++        float _e153 = sat(1.0 - (_e148 * 0.39));
++        float side_3 = (1.0 - _e13) * _e153;
++        metal::float3 _e170 = ambient;
++        ambient = _e170 * metal::mix(metal::float3(1.0), metal::float3(0.84, 0.94, 1.06), side_3 * (1.0 - metal::smoothstep(0.0, 0.42, (incidence * visibility_2) * jet)));
++    }
++    float _e177 = g.sun.y;
++    float _e184 = g.climate.x;
++    float _e185 = sat(_e184);
++    float lowSun = (1.0 - metal::smoothstep(0.13, 0.59, _e177)) * (1.0 - _e185);
++    float _e189 = twilight(g);
++    float beam = incidence * visibility_2;
++    metal::float3 _e191 = sunColor(g);
++    metal::float3 diffuse = _e191 * (((1.38 + (0.87 * lowSun)) + (0.59 * _e189)) * beam);
++    metal::float3 _e201 = late_fill(g);
++    metal::float3 _e202 = ambient;
++    ambient = _e202 * _e201;
++    float _e211 = g.controls.w;
++    float _e219 = g.power.w;
++    float penumbra = ((1.0 - jet) * metal::smoothstep(0.9, 0.995, _e211)) * (1.0 - metal::smoothstep(4.0, 12.0, _e219));
++    float skyVis = visibility_2 * (jet + penumbra);
++    float dusk_loss = _e9 ? 0.1 : (0.51 - (0.42 * metal::smoothstep(0.0, 0.37, incidence * skyVis)));
++    metal::float3 _e239 = ambient;
++    ambient = _e239 * (1.0 - (_e189 * dusk_loss));
++    float _e241 = sat(skyVis);
++    metal::float3 _e253 = ambient;
++    ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));
++    metal::float3 _e255 = ambient;
++    metal::float3 fill_1 = _e255 + (sky_1 * (((0.18 * _e189) * penumbra) * visibility_2));
++    lit = albedo * ((metal::max(fill_1, metal::float3(0.036)) * contact) + (diffuse * jet));
++    if (((_e24 > 0.0) && (_e13 > 0.58)) && (dist < 850.0)) {
++        metal::float4 _e280 = g.origin;
++        metal::float4 _e284 = g.eye;
++        metal::float3 v_26 = metal::normalize((_e280.xyz + _e284.xyz) - p_14);
++        float _e290 = sat(metal::dot(v_26, n_3));
++        float sheen = 0.045 + (0.215 * metal::pow(1.0 - _e290, 4.0));
++        float water_2 = (_e24 * metal::smoothstep(0.58, 0.97, _e13)) * (1.0 - metal::smoothstep(180.0, 850.0, dist));
++        metal::float3 _e309 = lit;
++        metal::float3 _e310 = lit;
++        metal::float3 _e313 = horizon(g);
++        lit = metal::mix(_e309, (0.8 * _e310) + ((_e313 * sheen) * 0.56), water_2);
++    }
++    metal::float3 _e319 = lit;
++    return _e319;
++}
++
++metal::float3 f1_land_radiance(
++    metal::float3 albedo_1,
++    metal::float3 p_15,
++    metal::float3 n_4,
++    float dist_1,
++    float sunlit_1,
++    float part_2,
++    metal::float3 transfer_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> height_tex
++) {
++    metal::float3 _e9 = f1_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);
++    return _e9;
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -4990,7 +5148,7 @@
+         metal::float3 _e2390 = n_27;
+         float _e2391 = vis_3;
+         metal::float3 _e2394 = c_23;
+-        metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
++        metal::float3 _e2395 = f1_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+         metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2405 = tonemap(_e2404);
+         return F1Surface { _e2405, true };
+@@ -5014,7 +5172,7 @@
+         metal::float3 _e2462 = n_27;
+         float _e2463 = vis_3;
+         metal::float3 _e2466 = c_23;
+-        metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
++        metal::float3 _e2467 = f1_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);
+         finish = _e2467;
+         if (metal_) {
+             float _e2480 = sat(ray_13.y + 0.28);
+@@ -5160,7 +5318,7 @@
+         metal::float3 _e204 = n_27;
+         metal::float4 _e207 = g.sun;
+         if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
+-            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e213 = f1_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+             float _e218 = vis_3;
+             vis_3 = _e218 * (1.0 - (0.97 * _e213));
+         }
+@@ -5702,7 +5860,7 @@
+     float _e3033 = vis_3;
+     float _e3038 = jet_1;
+     float _e3039 = contact_1;
+-    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
++    metal::float3 _e3040 = f1_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);
+     metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * (base_5 ? 0.0 : s_22.occlusion.y)));
+     metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+     metal::float4 _e3052 = tonemap(_e3051);

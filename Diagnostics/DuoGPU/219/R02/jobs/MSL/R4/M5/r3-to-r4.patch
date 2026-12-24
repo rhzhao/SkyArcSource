@@ -1,0 +1,1532 @@
+--- a/api.md
++++ b/api.md
+@@ -1,38 +1,36 @@
+-# M5 R3 离线收件接口
++# M5 R4 离线接口
+ 
+-仅离线读原件。顶层代码为独立全量稿。Python 3.9+、NumPy、Pillow。输出须用新目录。默认保留所有原号。
++本目录是独立全量稿，依赖 Python 3.9+、NumPy、Pillow、冻结 A1。无需从旧 M5 导入模块。只读外部导出。所有示例在本目录运行，写入新子目录，避免覆盖。保留原图号，原生网格左上角为 (0,0)，PNG 输出网格单独标记。
+ 
+-- 220 使用 GI，221 使用 GC3，均为 G1 的 GP219v1 四目录，固定顺序 A-E、G-E、A-C、G-C。各目录可给启动根或 data。一次一个时段、一档、一台设备、一包。按 build 与 variant 双向锁定各自的 G3 五库清单。传 --g3-dir 可额外核作者源，不加载作者代码。
+-- `python3 -B verify.py --variant GI --east --pair-dir "$D/images/b220/gi-pair/01-GP-d1q1" --out tmp/dusk "$D"/frames/b220/images/ep{AE,GE,AC,GC}/01-GP-d1q1`
+-- `python3 -B verify.py --variant GC3 --build 221 --east --out tmp/gc3 A-E G-E A-C G-C`
+-- `python3 -B verify.py --variant GC3 --prove-only --out tmp/source221` 只复原 20 份诊断源码。固定图用 --shots 21 等完整原号列表替代 --east。Nora 无 --east 只收五张，无权忽略随附补帧。--xy x y 或 --winner 5 --primitive 36 用原生像素，不插值。
+-- 每趟核全表，逐帧写明已证、缺失、冲突，区分原件、指纹及发布证据。完整输入相等只能证明记录字段，不自动等同已发布。不同代立即拒收。独立 RGBA32 试验仅限离线，不替换 221 协议。
+-
+-## 原件和返回值
+-
+-D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02。以下在 M5 目录用 zsh 执行。X 指向自己新建的收件目录。报告在各子目录。启动记录应含 run.json、launch.log、complete.json、before.json、after.json。照片和三表在 data 下。必须传四次独立 GP 启动，日志中五库顺序及 SHA、资源、apple、post、table 要与 C03 一致。I2 的完整离线审核仍独立执行。
++## 冻结实采复算
+ 
+ ```sh
+-D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
+-I="$D/frames/b220/images"
+-J="$D/images/b220/gi-pair"
+-X="$PWD/tmp/replay"
+-mkdir -p "$X"
++export D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
+ export TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
+-for job in 01-GP-d1q1 02-GP-d0q1
+-do
+-  python3 -B verify.py --variant GI --east --pair-dir "$J/$job" --out "$X/$job" "$I"/ep{AE,GE,AC,GC}/"$job"
+-done
+-for p in 0 1
+-do
+-  python3 -B prepare.py --gi220 --nora --plane color --a "$I"/nora0[123]/*-A-d${p}q1 --b "$I"/gi01/*-G-d${p}q1 --out "$X/p$p.json" &&
+-  python3 -B verify.py "$X/p$p.json" "$X/formal$p" --summary
+-done
++mkdir -p "$TMPDIR"
++sh run_checks.sh
++X="$TMPDIR/another-review"
++mkdir "$X"
++cp -R evidence/receipts "$X/receipts"
++sh replay_r4.sh "$X/real" "$X/receipts"
++zsh color_r4.sh "$X/color"
++python3 -B capture_inventory.py "$D/frames" "$X/coverage.json"
++python3 -B regrade.py "$X" "$X/regrade.json"
+ ```
+ 
+-- 诊断原生网格左上角为 (0,0)。命中差异文件 fields 是 uint8，位 0、1、2、3 依次为类别、图元、距离、材质。按原生网格查看，PNG 的输出坐标另计。每个时间点分别给 proved、missing、dispatch_differences。抓图行头和各平面独立文件哈希见 report.json。未抓图行只保留遥测，不跨帧补齐。
+-- --pair-dir 要求 pair-fixed.json，东岸再要 pair-east.json。GI 还要旧 report.json。GC3 的 pair 使用 G1 R3 的两份，若带旧汇总也检查。跨趟先独立核原件，旧摘要不授予通过。--published 只核自述的一致性，不能替代独立发布凭据。
+-- 四平面仅源码复原返回 0。实物出现新增差异返回 1 和 ROLLBACK_A。缺证或格式无效返回 2，区分 REVIEW_REQUIRED、INVALID。单个无命中东岸帧即阻断 221。夜间 46、49 仅在整帧 no_ray 且显式 --allow-empty-night 时可作为负对照。221 整套导出要求 C03 v2。纯协议读头可读旧版，不能冒充 221 完整导出。
+-- 正式 221 用 --gc3-221 代替 --gi220，传该版五趟 A 和至少一趟 G。G 必须是 GC3 的正式哈希。只算底噪时用 --floor 替代 --b 及其参数。去掉 --summary 可保留底噪数组。正式图只核颜色。219 旧版缺封签的 Nora 仅允许 inspect219.py --proof "$D/packages/lab01/proof/src" --out "$X/legacy.json" "$D"/frames/b219/images/*/*-GP-d[01]q1 做定位。
+-- sh run_checks.sh 跑本地合成小例。可选 python3 -B g1_pair_control.py "$D/jobs/02/R3/G1" 用锁定的 G1 R3 离线工具交叉检查，输入缩为 3×2，输出保持 q1 对应原尺寸。正式收件代码不会缩图。
+-- python3 -B ec32.py --out "$X/ec" 从只读 A1 逐库复原独立 A-EC、G-EC 和 gp219.rs 草稿。python3 -B ec32.py --out "$X/ec-pair" A.gp219 G.gp219 读取两份 GP220v2 加同名 .gp219.json，每像素直接读四个小端字。仅做单帧诊断，不能传给上述四平面入口。
++两个批处理仅为回读 220、221 归档，预期单组返回 2。批处理顺利结束只表示写完报告，须看组内状态、缺证和冲突。若需重新生成静态收据，可用 `python3 -B static_receipts.py ../M1/msl219.py "$X/receipts-new"`。先核同版检查器与 grade.py 指纹，再用新收据替换示例中的输入路径。重建会读取 G3 R2/R3 的 full 目录和冻结 A1，不调用编译器。
++
++## 四平面
++
++- 220 锁 GI，221 锁 GC3。GP219v1 目录按 A-E、G-E、A-C、G-C 输入，允许启动根或 data。一次一包、一台设备、一个时段和一个画质档。例子使用 zsh。
++- `python3 -B verify.py --variant GC3 --build 221 --east --m1-dir evidence/receipts --pair-dir "$D/images/b221/m5east/01-GP-d1q1" --out "$TMPDIR/east221" "$D"/frames/b221/images/ep{AE,GE,AC,GC}/01-GP-d1q1`
++- 220 对应的参数是 GI、220、b220/gi-pair 与 b220/images。固定原号用 `--shots 21` 等完整列表，Nora 五张不含补帧时去掉 --east。有 29 张补帧时不得忽略。用 --xy x y 或 --winner 5 --primitive 36 定位。差异掩码 fields 的位 0 至 3 依次表示赢家类别、图元、距离字与材质字。没有 PNG 的补帧不补色。
++- `python3 -B verify.py --variant GI --prove-only --out "$TMPDIR/source"` 从 A1 逐字复原 20 份，--g3-dir 另核作者源码指纹。只复原源码返回 0。实采任何已证新增差返回 1 和 ROLLBACK_A，即使同时存在坏帧。缺件、冲突或静态收据无效返回 2 和 INVALID。诊断相等仍返回 2 和 REVIEW_REQUIRED。夜间原号 46、49 仅在显式 --allow-empty-night 且两侧全无射线时作为负对照。
++- --pair-dir 只读原件。220 核 pair-fixed、pair-east 及旧汇总。221 固定对照若为空，必须能核对原失败回执及六个文件，仍判整组无效。--published 只核外部记录与命令原戳相符，不补戳、不批准。完整组输出 report.json 与 frames.csv，原件清单先失败时输出 INCOMPLETE 及具体原因，不虚构逐帧数据。
++- --m1-dir 要求四份 `{GI,GC3}-{A-E,G-E,A-C,G-C}.json` 中与当前变体匹配的完整一组。复用 M1 R4 分级，再核 on、冻结五库、逐槽 SHA、五条形状和四条链。独立诊断最多允许 reflectedHit，正式静审要求 --package 且零放行。旧 G1/M5-ID 登记要提供完整 m1_text、m1_sha 与独立审批，旧哈希不能替代内容。收据结构校验无法证明出具者身份。
++
++## 正式颜色、独立试验与回退
++
++- prepare.py --gi220 或 --gc3-221 搭配 --nora --plane color，--a 恰好五趟，--b 接同版正式 G，--floor 只算 A。verify.py 接计划和新输出目录，去掉 --summary 保留底噪数组。原件至少含 run、before、after、complete、launch.log 和 data 下三表、Nora 元数据和原图。221 固定照片另需封签 photos219.json。手填 m5.json 不得叠加在导出上。仅手填的旧格式不能作为正式证据。219 未封签原件仅可用 inspect219.py 定位。
++- `python3 -B period_lock.py --variant GC3 --mask 4 --m1 evidence/receipts/GC3-formal.json --out "$TMPDIR/policy.json"` 仅生成离线预期。位 0 至 4 依次为 hardware、daylight、clear_dusk、nocturnal、night，0 和 4 必须同主。--stamp 可核离线观测，示例见 r4_controls.py 的 grades。仅支持 Normal 与 PolicyA，故障、撤回、错槽、跨代拒收。没有 C03 v3 验签或部署接口。
++- ec32.py --out 新目录复原 A-EC、G-EC、gp219.rs；另传 A.gp219 G.gp219 和相邻元数据才读 GP220v2。仅单帧 4×u32 诊断，RGB8 有量化，不能替代四平面。无公共接线。停用本目录工具即可回退，保持母本 A。
+--- a/audit.py
++++ b/audit.py
+@@ -17,7 +17,17 @@
+                   "aircraft","traffic","trace.generation","trace.city","trace.terrain","trace.vehicle",
+                   "EC_consistency","winner","primitive","distance_f32","material_f32"]
+-MISSING = ["independent_package_identity","committed_snapshot","shader_epoch","fallback_reason","callback_epoch",
++MISSING = ["scene_trace_publication","independent_package_identity","committed_snapshot","shader_epoch","fallback_reason","callback_epoch",
+            "cross_launch_physical_snapshot","primary_draw_hit","transparent_result","production_equivalence",
+            "all_lights_versions","cache_rebuild_comparison"]+["published."+k for k in EFFECTS]
++
++
++def launch_summary(path):
++    check(path.is_file() and not path.is_symlink(),"missing original launch.log")
++    text=path.read_text(errors="replace")
++    prefix="Duo219 requested="
++    check("Duo219 stale" not in text and text.count(prefix)==1,"stale or ambiguous C03 startup")
++    line=next(x for x in text.splitlines() if prefix in x)
++    check(line.startswith(prefix) and " rt=[" in line and line.endswith("]"),"malformed C03 summary")
++    return line.split(" rt=[",1)[0]
+ 
+ 
+@@ -140,4 +150,21 @@
+     if any(k.startswith("GP-East/") for k in result["frames"]):
+         names.append("pair-east.json")
++    # A locked 221 failure deliberately contains zero bytes for pair-fixed.
++    # Verify the original failure receipt, keep the failed scope and check east independently.
++    omitted=set()
++    if result["variant"]=="GC3" and (directory/"pair-fixed.json").stat().st_size==0:
++        receipt=read_json(directory/"result.json")
++        files=receipt["files"]
++        check(receipt["pass_authorized"] is False and
++              set(files)=={"fixed.log","east.log","m5.log","m5/report.json","pair-fixed.json","pair-east.json"}
++              and all(digest(directory/k)==h for k,h in files.items())
++              and read_json(directory/"m5/report.json")["status"]=="INVALID" and "pair-east.json" in names,
++              "unverified locked archive failure")
++        omitted=set(NORA)-{"Nora-04"}
++        result["invalid"].append("locked fixed pair unavailable")
++        result["locked_rejection"]=dict(files=files,receipt_sha256=digest(directory/"result.json"),
++                                         fixed_error=(directory/"fixed.log").read_text().strip())
++        for k in omitted:
++            result["frames"][k]["missing"].append("archive_pair_agrees")
+     prior=None
+     if "report.json" in names:
+@@ -151,5 +178,5 @@
+     found=set()
+     for name in names:
+-        if name=="report.json":
++        if name=="report.json" or (omitted and name=="pair-fixed.json"):
+             continue
+         items=read_json(directory/name)
+@@ -184,5 +211,5 @@
+             if "archive_pair_agrees" not in row["proved"]:
+                 row["proved"].append("archive_pair_agrees")
+-    check(found==set(result["frames"]),"incomplete G1 pair")
++    check(found==set(result["frames"])-omitted,"incomplete G1 pair")
+     result["archive"]={str(directory/k):digest(directory/k) for k in names}
+ 
+@@ -198,4 +225,5 @@
+     (proved if observed else missing).append("receipt.epoch")
+     (proved if observed and observed[2] is not None else missing).append("receipt.cb_epoch")
++    (proved if header.get("scene_snapshot_id") else missing).append("receipt.scene_trace_snapshot")
+     if header["sources_sha256"]:
+         proved.extend(["sources.installed","sources.bindings","sources.images_grid","sources.packed",
+@@ -218,12 +246,14 @@
+     else:
+         proved.append("positive_glass_hit")
++    mismatch=bool(row["pixels"] or any(t["pixels"] for t in row.get("rgba",[])))
+     no_rays=any(n==0 for n in rays.values())
+-    if result["variant"]=="GC3" and min(winners.values())==0 and (
++    if not mismatch and max(winners.values())==0 and (
+             shot in ("07","21","Nora-04") or shot in EAST):
+         result.setdefault("invalid",[]).append(shot+" empty eastern glass observation")
+-    if header["period"]==3 and min(winners.values())==0:
+-        check(result.get("allow_empty_night") and shot in ("46","49") and max(rays.values())==0,
+-              "night negative requires explicit --allow-empty-night and all no-ray 46 or 49")
+-        row["observation"]="NIGHT_NEGATIVE_ONLY"
++    if not mismatch and header["period"]==3 and max(winners.values())==0:
++        if result.get("allow_empty_night") and shot in ("46","49") and max(rays.values())==0:
++            row["observation"]="NIGHT_NEGATIVE_ONLY"
++        else:
++            result.setdefault("invalid",[]).append(shot+" unapproved or nonempty night negative")
+     if no_rays:
+         missing.append("glass_coverage")
+@@ -235,5 +265,4 @@
+     if frame["dispatch_differences"]:
+         result["review"].append(shot+" different dispatch telemetry")
+-    mismatch=bool(row["pixels"] or any(t["pixels"] for t in row.get("rgba",[])))
+     if not row["pixels"]:
+         proved.append("identical_observed_hit_words")
+@@ -243,6 +272,7 @@
+                 status="ROLLBACK_A" if mismatch else "REVIEW_REQUIRED",inputs_sha256=header["inputs_sha256"],
+                 library=header["library"],town=header["town"],trace_generation=header["trace_generation"])
+-    if any(v.startswith(shot+" ") for v in result.get("invalid",[])):
++    if not mismatch and any(v.startswith(shot+" ") for v in result.get("invalid",[])):
+         detail["status"]="INVALID"
++    detail["evidence_grade"]="DIAGNOSTIC_ONLY" if detail["status"]!="INVALID" else "INCOMPLETE"
+     row.update(detail)
+     frame.update(detail)
+@@ -254,5 +284,5 @@
+         w=csv.writer(f)
+         w.writerow(["build","variant","period","quality","serial","shot","status","A_rays","G_rays",
+-                    "changed_hit_pixels","proved","missing","dispatch_differences","inputs_sha256","pose_sha256"])
++                    "changed_hit_pixels","proved","missing","dispatch_differences","inputs_sha256","pose_sha256","evidence_grade","conflicts"])
+         for entry in result["timeline"]:
+             key=entry.get("shot","")
+@@ -262,3 +292,3 @@
+                         result["frames"].get(key,{}).get("pixels",""),"|".join(entry["proved"]),
+                         "|".join(entry["missing"]),"|".join(entry["dispatch_differences"]),
+-                        entry.get("inputs_sha256",""),entry["pose_sha256"]])
++                        entry.get("inputs_sha256",""),entry["pose_sha256"],entry.get("evidence_grade","TELEMETRY_ONLY"),"|".join(entry.get("conflicts",[]))])
+--- /dev/null
++++ b/capture_inventory.py
+@@ -0,0 +1,55 @@
++"""Inventory unpaired GP and color runs without replacing any locked judge."""
++import argparse
++from collections import Counter
++from pathlib import Path
++import gi220
++import gi_protocol as wire
++from verify import digest, read_json, save
++
++
++def inventory(root,variant):
++    eligible=[]
++    selected={}
++    counts=Counter()
++    build=wire.BUILDS[variant]
++    table=wire.family(variant=variant)[0]
++    for path in sorted(root.glob("*/*/run.json")):
++        meta=read_json(path)
++        arm,mode=meta["arm"],meta["mode"]
++        counts[arm+"/"+mode]+=1
++        d=path.parent
++        if mode not in ("photos","nora-photos") or arm not in ("A","GP","G","GS"):
++            continue
++        k=str(d.relative_to(root))
++        row=dict(arm=arm,mode=mode,period=meta["period"],quality=meta["quality"],
++                 run_sha256=digest(path),complete=(d/"complete.json").is_file())
++        if arm=="G":
++            eligible.append(k)
++        if arm=="GS":
++            row["excluded"]="different arm"
++        if mode=="photos" and arm=="A":
++            row["has_photos219"]=(d/"data/photos219.json").is_file()
++            row["png_count"]=len(list((d/"data").glob("*.png")))
++        if mode=="photos" and arm=="GP":
++            row.update(plane=meta["plane"],shots=meta["ids"],missing=["four_plane_pair"])
++            try:
++                run=gi220.run(d,meta["plane"],meta["ids"],False,set(),variant)
++                row["frames"]={}
++                for shot in meta["ids"]:
++                    _,header=gi220.read_frame(run,shot,table)
++                    row["frames"][shot]={k:header[k] for k in
++                        ("library_sha256","inputs_sha256","serial","payload_crc32")}
++                row["grade"]="SINGLE_PLANE_ONLY"
++            except (OSError,ValueError,KeyError,TypeError) as exc:
++                row.update(grade="INCOMPLETE",reason=str(exc))
++        selected[k]=row
++    return dict(root=str(root),run_counts=counts,candidate_G=eligible,selected=selected,
++                package_approved=False,release_approved=False)
++
++
++if __name__=="__main__":
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("frames",type=Path)
++    parser.add_argument("out",type=Path)
++    a=parser.parse_args()
++    save(a.out,{k:inventory(a.frames/f"b{build}"/"images",k) for k,build in wire.BUILDS.items()})
+--- /dev/null
++++ b/color_r4.sh
+@@ -0,0 +1,22 @@
++#!/bin/zsh
++# Four independent groups. No substitution for missing GC3 colors.
++set -eu
++cd "$(dirname "$0")"
++export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$PWD/tmp"
++mkdir -p "$TMPDIR"
++D=${D:-/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02}
++out=${1:?new output directory}
++mkdir "$out"
++for p in 0 1; do
++    i="$D/frames/b220/images"
++    python3 -B prepare.py --gi220 --nora --plane color --a "$i"/nora0[123]/*-A-d${p}q1 \
++        --b "$i"/gi01/*-G-d${p}q1 --out "$out/220-$p.json"
++    i="$D/frames/b221/images"
++    python3 -B prepare.py --gc3-221 --nora --plane color --a "$i"/nora{01b,02,03,04}/*-A-d${p}q1 \
++        --floor --out "$out/221-$p.json"
++    for build in 220 221; do
++        rc=0
++        python3 -B verify.py "$out/$build-$p.json" "$out/$build-$p" --summary || rc=$?
++        [ "$rc" = 2 ] || exit 1
++    done
++done
+--- a/ec32.py
++++ b/ec32.py
+@@ -15,5 +15,5 @@
+ 
+ HERE=Path(__file__).resolve().parent
+-HOST="41969639be7c44a736f227f18d391316f3520efc493e30eb02455439eb552479"
++HOST="69c51be7cddfe3d68550a1299f03e108b8552661bf7d2c438fcec8d44f019a8c"
+ PLANES=("A-EC","G-EC")
+ ORIGINAL="""    uint word = 0xe0000000u | (obs.kind << 24u) | obs.prim;
+@@ -109,5 +109,5 @@
+     wire.installed_content(state,receipt["lab"])
+     wire.select(state,receipt["lab"],{"weather":"0"})
+-    g=struct.unpack("<192f",struct.pack("<192I",*state["globals"]))
++    g=wire.globals_check(state,w,h)
+     wire.pass_evidence(state,g)
+     from gc3_sources import validate_sources
+@@ -141,5 +141,6 @@
+             check(a[0]!=b[0] and a[1]==b[1],"cross-generation or reused EC pair")
+             result.update(compare(a[2],b[2]),stamp=a[1],runs=[a[0],b[0]],
+-                          missing=["full_trajectory","independent_publication","package","unquantized_color"])
++                          missing=["full_trajectory","independent_publication","independent_epoch_callback",
++                                   "committed_snapshot","package","unquantized_color"])
+             result["status"]="ROLLBACK_A" if result["pixels"] else "REVIEW_REQUIRED"
+     except Exception as exc:
+--- a/ec_controls.py
++++ b/ec_controls.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
+ """Round-trip isolated GP220v2 raw four-word probes on tiny, independent CPU fixtures."""
++from copy import deepcopy
+ import json
+ from pathlib import Path
+@@ -59,4 +60,27 @@
+             changed[1,2,i]=word
+             blocked(hex(word),lambda:ec.unpack(changed,[50,1,10]))
++        side=path.with_suffix(".gp219.json")
++        original=read_json(side)
++        def refuse(label,record):
++            side.write_text(json.dumps(record))
++            blocked("EC "+label,lambda:ec.raw(path,plane,table))
++        v1=deepcopy(original)
++        lab=v1["lab"]
++        del lab["seal_version"],lab["content"]
++        lab["seal"]=v1["seal"]=wire.seal(lab)
++        v1["inputs"]["sources"]["installed"]["content"]=None
++        refuse("missing v2, null installed content",v1)
++        for field,word in (("camera",2),(112,0),(119,1),(172,0),(182,1),
++                           (103,0x3f800000),(44,0x7fc00000)):
++            rec=deepcopy(original)
++            state=rec["inputs"]
++            state.update(planar=False,mirror=None)
++            if field=="camera":
++                state[field]=word
++            else:
++                state["globals"][field]=word
++                state["shadow"]["globals"][field]=word
++            refuse("invalid "+str(field),rec)
++        side.write_text(json.dumps(original))
+         path.write_bytes(path.read_bytes()[:-1]+bytes([path.read_bytes()[-1]^1]))
+         blocked("EC CRC",lambda:ec.raw(path,plane,table))
+--- a/ec_host.rs.in
++++ b/ec_host.rs.in
+@@ -422,6 +422,7 @@
+         let installed = &stamp["sources"]["installed"];
+         if installed["content"] != lab["content"] || installed["resources"] != lab["resources"]
+-            || (!lab["seal_version"].is_null() &&
+-                (lab["seal_version"] != 2 || lab["content"].as_str().map(str::len) != Some(16))) {
++            || lab["seal_version"] != 2
++            || !lab["content"].as_str().is_some_and(|c| c.len() == 16 &&
++                c.bytes().all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))) {
+             return Err(io::Error::other("GP219 scene digest drift"));
+         }
+--- a/gc3_sources.py
++++ b/gc3_sources.py
+@@ -24,5 +24,20 @@
+     check(inst["site"]=="Renderer.pending.try_recv" and positive(inst["serial"])
+           and obj["world"]==s["world"] and obj["trace"]==trace,"unbound scene installation")
+-    check(inst["serial"]>trace["generation"],"stale installation")
++    # These are independent counters. The R3 capture format has no shared snapshot ID.
++    check(positive(trace["generation"]),"invalid Trace generation")
++    binding=src["bindings"]
++    readers=[s, inst, trace, binding["main"]["ray"],binding["probe"]["ray"]]
++    if s["planar"]:
++        readers.append(binding["mirror"]["ray"])
++    if s["period"]<2:
++        readers.append(binding["shadow_ray"])
++    if any("scene_snapshot_id" in r for r in readers):
++        token=s.get("scene_snapshot_id")
++        check(isinstance(token,str) and token.strip() and all(r.get("scene_snapshot_id")==token for r in readers)
++              and type(inst.get("trace_generation")) is int and inst["trace_generation"]==trace["generation"],
++              "unbound or stale scene/Trace snapshot")
++    elif "trace_generation" in inst:
++        check(positive(inst["trace_generation"]) and inst["trace_generation"]==trace["generation"],
++              "stale installed Trace")
+     check(src["sun_channels"]==[list(SUN_BITS[i][:3]) for i in (2,0,1)] and
+           s["globals"][180]==struct.unpack("<I",struct.pack("<f",src["block_count"]))[0],
+@@ -75,4 +90,6 @@
+               "bad texture slot or bytes "+name)
+     check([r[0] for r in main["attachments"]]==[5,6,7,9,10],"dynamic slot drift")
++    # src218 scene.rs:765-767 binds district at 7 and the shock layer at 10.
++    # G1 R3 never records a same-command writer for the district texture.
+     for slot,w,h,fmt,written in main["attachments"]:
+         check(positive(w) and positive(h) and positive(fmt) and type(written) is bool
+--- a/gi220.py
++++ b/gi220.py
+@@ -18,5 +18,5 @@
+ from verify import NORA, EAST, EFFECTS, check, digest, png, read_json, save
+ 
+-COLUMNS="id period scene t x y z speed mach bank yaw pitch quality rt fx w h out_w out_h weather streaming".split()
++COLUMNS="id period scene t x y z speed mach bank yaw pitch quality rt fx w h out_w out_h weather".split()
+ NORA_COLUMNS="cx cy cz gear shot aircraft throttle planar".split()
+ FIELDS=("winner","primitive","distance_f32","material_f32")
+@@ -31,4 +31,5 @@
+     check(not d.is_symlink() and d.is_dir(),f"bad data directory {d}")
+     nora=shots==NORA
++    check(not (d/"m5.json").exists(),"manual overlay on original GP export")
+     count=690 if nora else len(shots)
+     kinds=(".png",".gp219",".gp219.json")
+@@ -66,11 +67,10 @@
+         audit.nora_crc(d,app)
+     check(meta["ids"]==([s[-2:] for s in shots] if nora else shots),"shot list mismatch")
++    from launch import arguments
++    arguments(meta)
+     args=meta["args"]
+     check(args.count("--experiment219")==1 and args[args.index("--experiment219")+1]=="GP"
+           and "--meter-recover" not in args and args.count("--gp219-east-window")==int(east),
+           "wrong experiment, recovery or east-window launch")
+-    for flag,val in (("--quality",meta["quality"]),("--run",meta["run"]),("--duo",mode),
+-                     ("--only-period",meta["period"])):
+-        check(args.count(flag)==1 and args[args.index(flag)+1]==str(val),"bad launch "+flag)
+     check(meta["plane"]==plane and args.count("--gp219-plane")==1 and
+           args[args.index("--gp219-plane")+1]==plane and re.fullmatch("[a-f0-9]{64}",meta["plane_sha"]),
+@@ -81,7 +81,5 @@
+     check("Duo219 stale" not in logtext and "Duo219 requested=GP actual=GP " in logtext
+           and "GP:"+meta["plane_sha"] in logtext,"wrong launch log")
+-    summaries=[v[v.index("Duo219 requested="):].split(" rt=[",1)[0]
+-               for v in logtext.splitlines() if "Duo219 requested=" in v]
+-    check(len(summaries)==1,"missing or ambiguous C03 startup")
++    summaries=[audit.launch_summary(log)]
+     identity=dict(build=str(build),mode=mode,period=meta.get("period"),quality=meta["quality"],
+                   lock=meta.get("lock"),weather=meta.get("weather",0))
+@@ -130,7 +128,13 @@
+     bind_frame(r,meta)
+     meta["camera"]=pose
+-    if meta["variant"]=="GC3":
++    bound=bool(meta["scene_snapshot_id"])
++    check(r.setdefault("snapshot_bound",bound)==bound,"changed snapshot protocol within one export")
++    if meta["variant"]=="GC3" and not bound:
+         check(r.setdefault("installed",(meta["installed_serial"],meta["trace_generation"]))==
+               (meta["installed_serial"],meta["trace_generation"]),"stale or replaced scene generation")
++    if meta.get("scene_snapshot_id"):
++        key=(meta["installed_serial"],meta["trace_generation"])
++        previous=r.setdefault("snapshot_bindings",{}).setdefault(meta["scene_snapshot_id"],key)
++        check(previous==key,"scene snapshot reused for different installed Trace")
+     return a,meta
+ 
+@@ -233,9 +237,8 @@
+             declared=wire.epoch(f)
+             observed=frame["headers"][plane]["recorded_epoch"]
+-            if observed is not None:
+-                check(declared is not None and tuple(observed[:2])==declared[:2],
+-                      "external epoch contradicts command receipt")
+-            if declared is not None:
+-                check(declared[2] is not None,"no published callback epoch")
++            check(observed is not None and declared is not None and tuple(observed)==declared,
++                  "missing or conflicting command/callback epoch")
++            check(frame["headers"][plane].get("scene_snapshot_id")==token,
++                  "published snapshot not bound to recorded scene/Trace")
+             epochs.add(declared)
+         check(len(tokens)==len(epochs)==1,shot+" cross-generation replay")
+@@ -244,5 +247,5 @@
+ 
+ 
+-def verify_gi(paths,out,shots,table,east=False,xy=None,primitive=None,winner=None,published=None,pair_dir=None,allow_empty_night=False):
++def verify_gi(paths,out,shots,table,east=False,xy=None,primitive=None,winner=None,published=None,pair_dir=None,allow_empty_night=False,m1_dir=None):
+     check(len(paths)==4 and len(set(shots))==len(shots) and shots and
+           (shots==NORA or (not east and all(re.fullmatch("[0-9]{2}",v) for v in shots))),
+@@ -255,18 +258,27 @@
+     check(len({r["sealed_export"] for r in runs})==1,"mixed export receipts")
+     result=dict(variant=variant,build=wire.BUILDS[variant],source=wire.SOURCES[variant],timeline=audit.timeline(runs),registry=table,runs=runs,frames={},
+-                fields=FIELDS,kinds=KINDS[:7],review=[],reject=[],release_approved=False)
++                fields=FIELDS,kinds=KINDS[:7],review=[],reject=[],invalid=[],release_approved=False,package_approved=False)
++    if m1_dir is not None:
++        from proof import planes
++        try:
++            result["static_receipts"]=planes(m1_dir,variant,table)
++        except (ValueError,KeyError,TypeError,OSError) as exc:
++            result["invalid"].append("M1: "+str(exc))
+     result["allow_empty_night"]=allow_empty_night
+     result["review"].append("no independently authenticated package and effect publication")
+     result["dispatch_variation_rows"]=sum(bool(r["dispatch_differences"]) for r in result["timeline"])
++    if not result.get("static_receipts"):
++        result["review"].append("no complete R4 M1 receipt set")
+     if not runs[0]["sealed_export"] or "device" not in runs[0]["identity"]:
+         result["review"].append("missing complete export or device evidence")
+-    for shot in shots+(EAST if east else []):
++    def compare_one(shot):
+         data=[read_frame(r,shot,table) for r in runs]
+         arrays=[x[0] for x in data]
+-        headers={m["plane"]:m for _,m in data}
++        headers.update({m["plane"]:m for _,m in data})
+         common=("w","h","serial","shot","period","t","library","resources","quality","streaming",
+                 "planar","town","inputs_sha256","trace_generation","camera","nora","content","recorded_epoch")
+-        for key in common:
+-            check(all(m[key]==headers["A-E"][key] for m in headers.values()),shot+" mismatch "+key)
++        drift=[k for k in common if any(m[k]!=headers["A-E"][k] for m in headers.values())]
++        if drift:
++            raise ValueError("mismatch "+",".join(drift))
+         for key in ("run","library_sha256","town_sha256"):
+             check(len({m[key] for m in headers.values()})==4,shot+" reused "+key)
+@@ -288,18 +300,39 @@
+             del colors
+         audit.mark(result,row,shot)
+-    for r in runs:
+-        del r["app"],r["tables"],r["trajectory"]
+-        check(all(digest(Path(r["dir"]).parent/k)==h for k,h in r["export"].items()),"export changed")
+-        check(all(digest(Path(r["dir"])/k)==h for k,h in r["files"].items()),"source changed during check")
+-    if pair_dir:
+-        audit.check_pair(pair_dir,result)
+-    if published is not None:
+-        publication(published,runs,result["frames"])
+-        result["publication_sha256"]=wire.fingerprint(published)
++    for shot in shots+(EAST if east else []):
++        headers={}
++        try:
++            compare_one(shot)
++        except (ValueError,KeyError,IndexError,TypeError,OSError,OverflowError) as exc:
++            reason=shot+" "+str(exc)
++            result["invalid"].append(reason)
++            serial=(wire.SHOTS[NORA.index(shot)]+61 if shot in NORA else
++                    int(shot[-4:]) if shot in EAST else shots.index(shot)+1)
++            frame=result["timeline"][serial-1]
++            status="ROLLBACK_A" if any(v.startswith(shot+" ") for v in result["reject"]) else "INVALID"
++            frame.update(shot=shot,status=status,conflicts=[reason],evidence_grade="INCOMPLETE")
++            row=result["frames"].setdefault(shot,dict(headers=headers))
++            row.update(frame)
++            row["observed_input_digests"]={p:h["inputs_sha256"] for p,h in headers.items()}
++    try:
++        for r in runs:
++            del r["app"],r["tables"],r["trajectory"]
++            check(all(digest(Path(r["dir"]).parent/k)==h for k,h in r["export"].items()),"export changed")
++            check(all(digest(Path(r["dir"])/k)==h for k,h in r["files"].items()),"source changed during check")
++        if pair_dir:
++            audit.check_pair(pair_dir,result)
++        if published is not None:
++            publication(published,runs,result["frames"])
++            result["publication_sha256"]=wire.fingerprint(published)
++    except (ValueError,KeyError,IndexError,TypeError,OSError) as exc:
++        result["invalid"].append("export, archive or publication: "+str(exc))
+     code=1 if result["reject"] else 2
+-    result["status"]="ROLLBACK_A" if result["reject"] else "REVIEW_REQUIRED"
+-    if result.get("invalid"):
+-        code=2
+-        result["status"]="INVALID"
++    result["status"]="ROLLBACK_A" if result["reject"] else ("INVALID" if result["invalid"] else "REVIEW_REQUIRED")
++    result["evidence_grade"]="INCOMPLETE" if result["invalid"] else "DIAGNOSTIC_ONLY"
++    for f in result["timeline"]:
++        (f["proved"] if result.get("static_receipts") else f["missing"]).append("M1.five_slot_receipts")
++        if f.get("shot"):
++            result["frames"][f["shot"]]["proved"]=f["proved"]
++            result["frames"][f["shot"]]["missing"]=f["missing"]
+     audit.ledger(out/"frames.csv",result)
+     return result,code
+@@ -314,4 +347,5 @@
+     p.add_argument("--allow-empty-night",action="store_true")
+     p.add_argument("--pair-dir",type=Path)
++    p.add_argument("--m1-dir",type=Path)
+     p.add_argument("--g3-dir",type=Path,help="also pin inplace.py, sibling and GI registries")
+     p.add_argument("--a1",type=Path,default=A1)
+@@ -340,7 +374,9 @@
+         else:
+             report,code=verify_gi(a.runs,a.out,a.shots or NORA,table,a.east,a.xy,a.primitive,a.winner,
+-                                  read_json(a.published) if a.published else None,a.pair_dir,a.allow_empty_night)
++                                  read_json(a.published) if a.published else None,a.pair_dir,a.allow_empty_night,a.m1_dir)
+     except Exception as e:
+-        report=dict(status="INVALID",variant=a.variant,error=f"{type(e).__name__}: {e}",release_approved=False)
++        report=dict(status="INVALID",variant=a.variant,error=f"{type(e).__name__}: {e}",
++                    evidence_grade="INCOMPLETE",missing=["complete_inventory_or_validated_inputs"],
++                    package_approved=False,release_approved=False)
+         code=2
+     save(a.out/"report.json",report)
+--- a/gi_negative.py
++++ b/gi_negative.py
+@@ -177,4 +177,8 @@
+                 print("BLOCK",case,str(err)[:100])
+                 continue
++            if case in ("alias","mixedlibs","launch","old","wrongsha","crc","stale","foliage","camera","missing"):
++                check(result["status"]=="INVALID" and result["invalid"] and code==2,"accepted "+case)
++                print("BLOCK",case,result["invalid"][0])
++                continue
+             check(case in ("id","material","distance","clean","east"),"accepted "+case)
+             if case in ("clean","east"):
+@@ -182,10 +186,9 @@
+                 pub=evidence(result)
+                 save(root/"pub.json",pub)
+-                check(run("published",pub)[1]==2,"unverified self-attestation was accepted")
++                bad,c=run("published",pub)
++                check(c==2 and bad["status"]=="INVALID" and "epoch" in bad["invalid"][-1],"self-attestation accepted")
+                 key="GP-East/frame-0570" if east else "21"
+                 pub["runs"]["G-C"]["frames"][key]["published"]["indirect"]="old"
+-                try: run("stale-extra",pub)
+-                except ValueError as err: check("unpublished" in str(err),str(err))
+-                else: raise ValueError("accepted stale publication")
++                check(run("stale-extra",pub)[0]["status"]=="INVALID","accepted stale publication")
+                 if east:
+                     receipt=runs[1]/"data/GP-East/frame-0570.gp219.json"
+@@ -194,7 +197,6 @@
+                     receipt.write_text(json.dumps(v))
+                     seal(runs[1])
+-                    try: run("drift")
+-                    except ValueError as err: check("0570 mismatch" in str(err),str(err))
+-                    else: raise ValueError("accepted east camera drift")
++                    bad,c=run("drift")
++                    check(c==2 and "0570 mismatch" in bad["invalid"][0],"accepted east camera drift")
+                 print("OK",case,len(result["frames"]),"frames, publication and drift guards")
+             else:
+--- a/gi_protocol.py
++++ b/gi_protocol.py
+@@ -160,4 +160,6 @@
+ def seal(lab):
+     """Recompute the C03 selector including unloaded libraries in actual enum order."""
++    check(not {"period_mask","revoked_mask","policy","slot_owners"}.intersection(lab),
++          "unsupported policy extension on historical C03 seal")
+     fields=[lab["requested"],lab["actual"]]
+     for key in ALL_LIBS:
+@@ -231,5 +233,7 @@
+ def installed_content(state,lab):
+     inst=state["sources"]["installed"]
+-    check(inst["resources"]==lab["resources"] and inst["content"]==lab.get("content"),
++    check(type(lab.get("seal_version")) is int and lab["seal_version"]==2 and
++          isinstance(lab.get("content"),str) and re.fullmatch("[0-9a-f]{16}",lab["content"]) and
++          inst["resources"]==lab["resources"] and inst["content"]==lab["content"],
+           "wrong installed resource or content digest")
+ 
+@@ -245,9 +249,18 @@
+         callback=obj.get("cb_epoch")
+         check(type(value) is int and 0<value<2**64 and reason in ("None","none","Normal")
+-              and ("cb_epoch" not in obj or (type(callback) is int and callback==value)),
++              and (type(callback) is int and callback==value),
+               "fault, fallback, partial or stale callback epoch")
+         declared.append((value,reason,callback))
+     check(len(set(declared))<=1,"conflicting recorded epochs")
+     return declared[0] if declared else None
++
++
++def globals_check(state,w,h):
++    check(numbers(state["globals"],192) and numbers([state["camera"]],1),"missing camera or Globals")
++    g=struct.unpack("<192f",struct.pack("<192I",*state["globals"]))
++    check(all(math.isfinite(v) for v in g) and g[112:114]==(w,h) and state["camera"]==0
++          and g[103]<=.5 and g[150]>=-5. and g[119]==0 and g[172]==1 and g[87]==0 and g[182]==0,
++          "wrong camera, quality, RT or replay marker")
++    return g
+ 
+ 
+@@ -273,10 +286,7 @@
+     check(type(state['planar']) is bool and str(int(state['planar']))==arm['planar'] and
+           state['uploads']==[int(arm['uploads']),int(arm['charged'])], 'mismatched planar/stream submissions')
+-    check(numbers(state['globals'],192) and numbers([state['camera']],1),'missing actual camera/Globals')
+-    g=struct.unpack('<192f',struct.pack('<192I',*state['globals']))
+-    check(all(math.isfinite(v) for v in g) and g[112:114]==(meta['w'],meta['h']) and
+-          state["camera"]==0 and g[103]<=.5 and g[150]>=-5. and g[119]==0 and g[172]==1 and g[87]==0 and g[182]==0 and
+-          all(abs(g[84+i]-float(row[k]))<=.00051 for i,k in enumerate(('x','y','z'))),
+-          'wrong camera, quality, RT or replay marker')
++    g=globals_check(state,meta["w"],meta["h"])
++    check(all(abs(g[84+i]-float(row[k]))<=.00051 for i,k in enumerate(("x","y","z"))),
++          "wrong camera origin")
+     trace=state['trace']
+     check(type(trace['generation']) is int and trace['generation']>0
+@@ -299,5 +309,5 @@
+ 
+ def summary(lab):
+-    parts=["Duo219 requested=GP actual=GP"]
++    parts=[f"Duo219 requested={lab['requested']} actual={lab['actual']}"]
+     for name in LIBS:
+         item=lab["libs"][name]
+@@ -375,5 +385,5 @@
+     else:
+         check("sources" not in state,"unrecognized 220 producer evidence")
+-    return dict(meta, recorded_epoch=epoch(receipt,state), content=receipt["lab"].get("content"),limits=[sum(v[0] for v in state["trace"]["city"]),state["trace"]["terrain"][0],state["trace"].get("vehicle_triangles")],
++    return dict(meta, scene_snapshot_id=state.get("scene_snapshot_id"), recorded_epoch=epoch(receipt,state), content=receipt["lab"].get("content"),limits=[sum(v[0] for v in state["trace"]["city"]),state["trace"]["terrain"][0],state["trace"].get("vehicle_triangles")],
+                 installed_serial=state.get("sources",{}).get("installed",{}).get("serial"),
+                 fallback_note=receipt["lab"]["libs"]["nocturnal"]["note"],
+--- /dev/null
++++ b/grade.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""grade · M1 与 M5 共用的收据分级。纯标准库，无其他依赖，可整文件复制。
++
++receipt_grade(收据) -> (等级, 理由列表)。收据是 msl219.py check --json 或 apply219.py --json 的输出。
++
++    准入   进包口径、零放行、零 FAIL、五库齐全、结构完整。只说明静态规则过了，可以作为进正式包的静态前提
++    诊断   零 FAIL、结构完整，唯一允许的放行是 --allow-ray-kernel reflectedHit。只能用于独立诊断包取证，
++           不得进正式包或计时包
++    无效   其余一切：有 FAIL、缺库、结构不完整、带其他任何放行、工具版本不对
++
++等级只描述这份静态收据本身，不包含逐像素、命中、同代、编译等任何实测含义。
++"""
++LIBS = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
++TOOLS = ('msl219 R4', 'apply219 R4')
++DIAG_KERNELS = {'reflectedHit'}
++
++
++def receipt_grade(r):
++    why = []
++    if not isinstance(r, dict) or r.get('tool') not in TOOLS:
++        return '无效', ['不是 R4 工具出的收据（tool=%r）' % (r.get('tool') if isinstance(r, dict) else None)]
++    fs = r.get('findings')
++    if not isinstance(fs, list) or not fs:
++        return '无效', ['没有 findings']
++    if any(f.get('level') == 'FAIL' for f in fs):
++        why.append('含 FAIL')
++    shas = r.get('cand_sha256') or {}
++    if set(shas) != set(LIBS) or not all(isinstance(v, str) and len(v) == 64 for v in shas.values()):
++        why.append('cand_sha256 不是完整五库')
++    shape = {f.get('lib') for f in fs if f.get('cat') == '形状' and f.get('level') == 'INFO'}
++    chain = {f.get('lib') for f in fs if f.get('cat') == '链' and f.get('level') == 'INFO'}
++    if not set(LIBS) <= shape:
++        why.append('缺逐库形状记录 %s' % sorted(set(LIBS) - shape))
++    if not {'daylight', 'nocturnal', 'clear_dusk', 'night'} <= chain:
++        why.append('缺特化链记录 %s' % sorted({'daylight', 'nocturnal', 'clear_dusk', 'night'} - chain))
++    if r.get('mode') not in ('on', 'split'):
++        why.append('模式 %r 不可分级' % r.get('mode'))
++    other = {k: r.get(k) for k in ('waive', 'allow_missing', 'allow_bind') if r.get(k)}
++    if other:
++        why.append('带不允许的放行 %s' % other)
++    kernels = set(r.get('allow_ray_kernel') or [])
++    if not kernels <= DIAG_KERNELS:
++        why.append('求交核放行超出 %s' % sorted(DIAG_KERNELS))
++    if why:
++        return '无效', why
++    if r.get('package') is True and not kernels:
++        return '准入', ['进包口径，零放行，night 策略 %s' % r.get('night_policy', 'chain')]
++    return '诊断', ['放行 %s' % sorted(kernels) if kernels else '非进包口径']
+--- a/impact.csv
++++ b/impact.csv
+@@ -1,11 +1,10 @@
+ change,receiver,effect,action,reuse,evidence,owner,status
+-M4-01-05,all five libraries,derivatives signatures and tie order,require frozen package receipt,exact SHA and zero waiver only,evidence/package,M1 M5,night diagnostics blocked
+-M4-06,glass main and town,period and dynamic selection,match runtime flags and sun bits,no guess across day dusk twilight night or quality,evidence/delivery/selftest.log,M5 G1 C03,220 day dusk only
+-M4-07,all 690 serials,pose and active resources,validate full trajectory and fixed bindings,no temporal or cross-launch physical reuse,evidence/delivery/index.json,M5 I2,noncaptured rows telemetry only
+-M4-08,Nora and fixed captures,thermal power interruption and recovery,reject inconsistent exports,219 unsealed location only,evidence/delivery/location219.json,M5 I2,strict gates on 220 and 221
+-M4-09,mirror AS and glass,VP library and positive hits,per-frame word and evidence masks,one command receipt not publication,evidence/delivery/01-GP-d1q1/frames.csv,M5 G1 M1,diagnostic only
+-R3-221,terrain city vehicle aircraft water fine pages and lights,installed and bound source chain,validate producers readers and draws,never assume unchanged objects on generation mismatch,evidence/delivery/g1-pair.log,M5 G1 G3,synthetic only
+-R3-color,full output RGBA,independent A floor and cross pixels,all coordinates and full color tuple,no tolerance outside observed set,evidence/delivery/index.json,M5,review required
+-JM-01,opaque glass rays,raw 128-bit EC prototype,photos only and separate host,exact GC3 deltas only,evidence/ec-r3.json,M5 G1,source only night gate blocked
+-JM-02,city and scene intersection,inline boundaries and lexical live set,report risks only,no semantic reuse from token counts,evidence/sem,M1 M5,static only
+-JM-03,main shadow mirror AS materials geometry hit lights,epoch fallback and callback,block stale or mixed evidence,no cached reuse at any epoch switch,evidence/delivery/selftest.log,M5 C03 C05,external authority absent
++M4-R3-01..03,five MSL libraries,night chain tie and derivative control,consume independent R4 grade only,frozen five-slot source hashes,evidence/receipts,M1 M5,static only
++M4-R3-04,capture and trajectory,inventory sidecars and route,require complete sealed observations,per original run only,evidence/coverage.json,M1 M5 I2,missing pairs excluded
++M4-R3-05,east and night glass,winner primitive distance material and output,rollback outranks incomplete evidence,no reuse across mismatched inputs,evidence/selftest.log,M5 G1,synthetic controls and archived east
++M4-R3-06,scene Trace main shadow mirror foliage,bindings globals content and callbacks,bind explicit snapshot or mark missing,no install counter inference,evidence/real,M5 C03 C05 G1,independent publication absent
++M4-R3-06,vehicle shock water lights and active pages,writer and reader provenance,validate slot 10 producers and page identity,no district slot 7 writer inference,evidence/selftest.log,M5 G1 M3,synthetic only for shock
++M4-R3-07,formal RGBA,launch policy and export identity,rederive from sealed originals,independent five A captures per period and build,evidence/color,M5 I2,221 has no formal G
++M4-R3-08,diagnostic and formal eligibility,complete five-slot receipts,separate M1 grade and measured evidence,no scope promotion,evidence/regrade.json,M1 M5,not release authority
++JM-R3-01..02,primary depth and hardware intersection,possible changes to visibility,no implementation,no proof from compute replay,report.md,G3 C03 M5,deferred
++JM-R3-03,main mirror shadow foliage trace hit geometry materials lights,per-period identity and fault,offline owner and hash check only,no cross-owner or cross-epoch reuse,evidence/dusk-only.json,M1 M5 C03 C05,no runtime seal
+--- /dev/null
++++ b/launch.py
+@@ -0,0 +1,95 @@
++"""Immutable export checks shared by formal capture preparation and replay."""
++import re
++
++from verify import check, digest, read_json
++from gi_protocol import family, summary, seal, ALL_LIBS, RASTER, POST
++from audit import launch_summary
++
++
++def arguments(meta):
++    args=meta["args"]
++    check(type(args) is list and all(type(a) is str for a in args)
++          and "--meter-recover" not in args,"invalid launch arguments")
++    arm=meta["arm"]
++    fields={"--quality":meta["quality"],"--run":meta["run"],"--duo":meta["mode"],
++            "--only-period":meta["period"]}
++    if arm!="A" or "--experiment219" in args:
++        fields["--experiment219"]=arm
++    if "--only-shot" in args:
++        check(len(meta["ids"])==1 and meta["mode"]=="photos","invalid shot selector")
++        fields["--only-shot"]=int(meta["ids"][0])
++    for k,value in fields.items():
++        check(args.count(k)==1 and args[args.index(k)+1:args.index(k)+2]==[str(value)],"wrong "+k)
++    check(not any("=" in a and a.startswith("--") for a in args),"ambiguous launch flag")
++    if arm!="GP":
++        check(not any(a.startswith("--gp219") for a in args) and meta.get("plane") is None and
++              meta.get("plane_sha") is None,"diagnostic selector on color run")
++
++
++def library_set(meta):
++    from patch import frozen
++    origin="A" if meta["arm"] in ("A","VS","VO","V") else meta["arm"]
++    build=int(meta["build"])
++    if origin=="A":
++        return origin,family()[2]["A"]
++    if build==219:
++        if origin=="GP":
++            return origin,{i:v["G1"] for i,v in frozen("fingerprints.json").items()}
++        return origin,{str(v["library"]):h for h,v in frozen("sources.json")["variants"].items() if v["arm"]==origin}
++    v={220:"GI",221:"GC3"}[build]
++    if origin=="GP":
++        return origin,family(variant=v)[0][meta["plane"]]
++    check(origin=="G","unknown production arm")
++    return origin,family(variant=v)[2][v]
++
++
++def library_summary(meta,entry,lab=None):
++    origin,expected=library_set(meta)
++    arm=meta["arm"]
++    check(set(expected)==set("12345") and expected[entry["library"]]==entry["library_sha256"] and
++          meta.get("library_sha256") in (None,entry["library_sha256"]) and
++          meta.get("resources") in (None,entry["resources"]) and re.fullmatch("[a-f0-9]{16}",entry["resources"]),
++          "wrong launch arm, library or resources")
++    if lab is None:
++        # Older fixed photos lack a lab object. Require a canonical, non-fallback log.
++        check(int(meta["build"])<221,"missing fixed 221 C03 v2 receipt")
++        libs={k:dict(origin=origin,sha256=expected[str(i)],note="") for i,k in enumerate(ALL_LIBS) if i}
++        libs["night"]=dict(origin="-",sha256="",note="")
++        return summary(dict(requested=arm,actual=arm,libs=libs,resources=entry["resources"]))
++    check(lab["requested"]==lab["actual"]==arm and lab["resources"]==entry["resources"] and
++          lab["post"]==POST and lab["table"]=="on" and set(lab["libs"])==set(ALL_LIBS),
++          "unexpected launch identity or fallback")
++    if int(meta["build"])>=220:
++        check(lab["partial"]=="" and lab["seal"]==seal(lab),"bad C03 seal")
++    if int(meta["build"])==221:
++        check(lab.get("seal_version")==2,"missing C03 v2")
++    for i,name in enumerate(ALL_LIBS):
++        row=lab["libs"][name]
++        check(type(row["id"]) is int and row["id"]==i and row["note"]=="" and not row.get("error"),
++              "library note, error or slot mismatch")
++        if i==5:
++            check(row["loaded"] is False and row["origin"]=="-" and row["sha256"]=="",
++                  "unsupported mixed-night fallback in formal comparison")
++        else:
++            check(row["loaded"] is True and row["origin"]==(origin if i else "A") and
++                  row["sha256"]==(expected[str(i)] if i else RASTER),"wrong library set "+name)
++    return summary(lab)
++
++
++def verify_launch(d,meta,route,receipt,lab=None):
++    arguments(meta)
++    path=d.parent/"launch.log"
++    check(receipt["hashes"].get("launch.log")==digest(path),"unsealed launch log")
++    if meta["mode"]=="photos":
++        tag=d/"photos219.json"
++        if tag.exists() or int(meta["build"])>=221:
++            check(tag.is_file() and not tag.is_symlink() and
++                  receipt["hashes"].get("data/photos219.json")==digest(tag),"missing sealed photos219.json")
++            app=read_json(tag)
++            check(all(app[k]==meta[k] for k in ("run","mode","period","quality"))
++                  and str(app["build"])==str(meta["build"]) and app.get("recovery",False) is False
++                  and app.get("interrupted",False) is False and app.get("end_low_power",0)==0,
++                  "fixed photo metadata mismatch")
++            lab=app["lab"]
++    check(launch_summary(path)==library_summary(meta,route,lab),"launch log and frozen libraries disagree")
++    return lab.get("content") if lab else None
+--- /dev/null
++++ b/period_lock.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""Isolated, offline period policy trial. Never emits a C03 seal or deployable package."""
++import argparse
++from pathlib import Path
++import sys
++
++import gi_protocol as wire
++from proof import LIBS, named, receipt
++from verify import check, digest, read_json, save
++
++
++def policy(variant,mask,report):
++    check(type(mask) is int and 0<=mask<32 and bool(mask&1)==bool(mask&16),
++          "unknown period mask or mixed hardware/night owners")
++    prod=wire.family(variant=variant)[2]
++    base,arm=named(prod["A"]),named(prod[variant])
++    review=receipt(report,arm,formal=True)
++    owners={}
++    for i,name in enumerate(LIBS):
++        enabled=bool(mask&(1<<i))
++        owners[name]=dict(owner=variant if enabled else "A",sha256=(arm if enabled else base)[name],
++                          reason="Normal" if enabled else "PolicyA")
++    return dict(variant=variant,build=wire.BUILDS[variant],period_mask=mask,slots=owners,
++                canonical_hw_sha256=arm["hardware"],m1_sha256=review["sha256"])
++
++
++def observe(expected,stamp):
++    """Recompute all slot decisions. The fixture is an observation, never a runtime signature."""
++    check(wire.fingerprint(stamp["policy"])==wire.fingerprint(expected),"wrong five-slot owner or freeze")
++    p,q=stamp["period"],stamp["quality"]
++    check(type(p) is int and p in range(4) and type(q) is int and q in (1,2) and
++          type(stamp["weather"]) is int and stamp["weather"]==0 and type(stamp["mixed"]) is bool,
++          "unsupported period, quality, weather or fallback")
++    mixed=stamp["mixed"]
++    check(not mixed or (p==3 and q==1),"illegal mixed night")
++    main=1 if q==2 or mixed else (2,3,1,4)[p]
++    town=5 if mixed else main
++    slots=expected["slots"]
++    first,second=(slots[LIBS[k-1]] for k in (main,town))
++    check(first["owner"]==second["owner"] and stamp["actual"]==first["owner"] and
++          stamp["reason"]==first["reason"] and stamp["requested"]==expected["variant"] and
++          type(stamp["library"]) is int and type(stamp["town"]) is int and
++          stamp["library"]==main and stamp["town"]==town and
++          stamp["library_sha256"]==first["sha256"] and stamp["town_sha256"]==second["sha256"],
++          "fault, cross-library identity, or unexpected period withdrawal")
++    check(type(stamp["revoked_mask"]) is int and stamp["revoked_mask"]==0,"fault latch is not policy")
++    token=stamp["scene_snapshot_id"]
++    epoch=stamp["epoch_id"]
++    check(type(epoch) is int and 0<epoch<2**64 and type(stamp["cb_epoch"]) is int and
++          stamp["cb_epoch"]==epoch and isinstance(token,str) and token.strip(),"missing or stale epoch")
++    binding=dict(scene_snapshot_id=token,epoch_id=epoch,owner=first["owner"],
++                 library_sha256=first["sha256"],town_sha256=second["sha256"])
++    effects=("main","mirror","shadow","foliage","trace","hit","geometry","materials","lights")
++    check(wire.fingerprint(stamp["effects"])==wire.fingerprint(dict.fromkeys(effects,binding)),
++          "mixed effect snapshot")
++    return "POLICY_A_ONLY" if first["reason"]=="PolicyA" else "CANDIDATE_ONLY"
++
++
++def main():
++    a=argparse.ArgumentParser(description=__doc__)
++    a.add_argument("--variant",choices=wire.BUILDS,required=True)
++    a.add_argument("--mask",type=lambda x:int(x,0),required=True)
++    a.add_argument("--m1",type=Path,required=True)
++    a.add_argument("--stamp",type=Path)
++    a.add_argument("--out",type=Path,required=True)
++    args=a.parse_args()
++    result=dict(release_approved=False,package_approved=False,
++                missing=["C03_period_seal","runtime_policy","independent_publication"])
++    try:
++        plan=policy(args.variant,args.mask,args.m1)
++        result.update(policy=plan,status="SOURCE_ONLY")
++        if args.stamp:
++            result.update(observation=observe(plan,read_json(args.stamp)),
++                          stamp_sha256=digest(args.stamp),status="REVIEW_REQUIRED")
++    except (ValueError,OSError,TypeError,KeyError) as exc:
++        result.update(status="INVALID",error=str(exc))
++    save(args.out,result)
++    print(result["status"])
++    return 0 if result["status"]=="SOURCE_ONLY" else 2
++
++
++if __name__=="__main__":
++    sys.exit(main())
+--- a/prepare.py
++++ b/prepare.py
+@@ -19,5 +19,5 @@
+ 
+ 
+-def carrier(d, files, meta):
++def carrier(d, files, meta, route, lab=None):
+     receipt = read_json(d.parent/"complete.json")
+     check(receipt["run"]==meta["run"] and str(meta["build"]) in ("219","220","221") and
+@@ -27,4 +27,6 @@
+           f"stale export {d}")
+     from audit import devices
++    from launch import verify_launch
++    content=verify_launch(d,meta,route,receipt,lab)
+     devices(d.parent,meta,receipt)
+     first, last = [read_json(d.parent/name) for name in ("before.json","after.json")]
+@@ -34,5 +36,5 @@
+     check(isinstance(meta["lock"],str) and len(meta["lock"])==64, "missing batch lock")
+     return dict(device=first["product"], os=first["os"], osBuild=first["osBuild"],
+-                devicePin=first["devicePin"], lock=meta["lock"])
++                devicePin=first["devicePin"], lock=meta["lock"],content=content)
+ 
+ 
+@@ -40,5 +42,4 @@
+     from gp import library_for, SIZES
+     meta = read_json(d.parent/"run.json")
+-    device = carrier(d,files,meta)
+     check(meta.get("recovery",False) is False,"recovery run")
+     period, q, arm = meta["period"], meta["quality"], meta["arm"]
+@@ -50,4 +51,5 @@
+     origin = "A" if arm in ("A","VS","VO","V") else arm
+     flight, route = (rows(d/name,len(shots)) for name in ("flight.csv","route218.csv"))
++    device=carrier(d,files,meta,route[0])
+     from audit import ordered_tables
+     ordered_tables((flight,route,[]),q,period,arm,origin,lib,route[0]["library_sha256"],
+@@ -146,5 +148,5 @@
+     check("lock" in meta,"missing frozen build")
+     if "lock" in meta:
+-        device = carrier(d,files,meta)
++        device=carrier(d,files,meta,route[0],lab)
+         check(device["device"]==common["device"] and device["os"]==common["os"] and
+               meta.get("library_sha256") in (None,entry["sha256"]) and
+@@ -161,9 +163,9 @@
+     elif d.name=="data" and (d.parent/"run.json").exists():
+         observed = fixed_record(d, files)
+-    if observed is not None and given is not None:
+-        check(all(given[k] == observed[k] for k in ("run","arm","requested","library_sha256","files"))
+-              and all(given["common"][k] == v for k,v in observed["common"].items())
+-              and all(given["frames"][s][k] == v for s, frame in observed["frames"].items()
+-                      for k,v in frame.items()), f"manual record contradicts I2 {d}")
++    if observed is not None:
++        check(not (d/"m5.json").exists() and not (d/"m5.json").is_symlink(),"manual overlay on original export")
++        from gi_protocol import fingerprint
++        check(given is None or fingerprint(given)==fingerprint(observed),
++              f"manual record contradicts or extends original export {d}")
+     return observed
+ 
+@@ -190,5 +192,5 @@
+         item["record"]=given
+     observed = observed_record(d,files,series,item.get("record"))
+-    if "record" not in item and observed is not None:
++    if observed is not None:
+         item["record"]=observed
+     return item
+--- /dev/null
++++ b/proof.py
+@@ -0,0 +1,60 @@
++"""Bind R4 M1 reports to all five specific slots. Never grant deployment rights."""
++from collections import Counter
++import json
++import re
++from grade import LIBS, receipt_grade
++from verify import check, read_json, digest, unique
++
++
++def named(row):
++    return {name:row[str(i)] for i,name in enumerate(LIBS,1)}
++
++
++def classify(r,expected,formal=False):
++    check(isinstance(r,dict) and r.get("tool")=="msl219 R4" and r.get("mode")=="on"
++          and type(r.get("package")) is bool and r.get("night_policy") in ("chain","a1"),
++          "need R4 on-mode independent checker receipt")
++    check(set(expected)==set(LIBS) and r.get("cand_sha256")==expected and
++          all(isinstance(h,str) and re.fullmatch("[0-9a-f]{64}",h) for h in expected.values()),
++          "M1 five-slot SHA mismatch")
++    check(all(r.get(k)==[] for k in ("waive","allow_missing","allow_bind")) and
++          r.get("allow_ray_kernel") in ([],["reflectedHit"]) and
++          (not r["package"] or r["allow_ray_kernel"]==[]),"M1 waiver or package mismatch")
++    check(r.get("frozen")==expected,
++          "missing or conflicting freeze")
++    findings=r.get("findings")
++    check(type(findings) is list and all(isinstance(v,dict) and
++          all(type(v.get(k)) is str and v[k] for k in ("lib","cat","where","msg")) and
++          v.get("level") in ("INFO","WARN") and "【已豁免】" not in v["msg"] for v in findings),
++          "invalid or failed findings")
++    for cat,slots in (("形状",LIBS),("链",LIBS[1:])):
++        rows=[v for v in findings if v["cat"]==cat]
++        check(Counter(v["lib"] for v in rows)==Counter(slots) and
++              all(v["level"]=="INFO" and v["where"]==v["lib"] for v in rows),"incomplete "+cat)
++        if cat=="形状":
++            for row in rows:
++                obj=json.loads(row["msg"],object_pairs_hook=unique)
++                check(set(obj)=={"added","removed","changed"} and
++                      all(type(v) is list and all(isinstance(k,str) for k in v) for v in obj.values()),
++                      "malformed shape finding")
++    level,why=receipt_grade(r)
++    check(level in ("诊断","准入") and (not formal or level=="准入"),"M1 grade: "+str(why))
++    if r["night_policy"]=="a1":
++        from gi_protocol import family
++        check(expected["night"]==family()[2]["A"]["5"],"unfrozen A1 night")
++    return dict(static_grade=level,scope="FORMAL_STATIC_ONLY" if formal else "DIAGNOSTIC_ONLY",
++                night_policy=r["night_policy"],night_manual_review="UNVERIFIED",
++                warnings=sum(v["level"]=="WARN" for v in findings),
++                ray_allow=r["allow_ray_kernel"],release_approved=False)
++
++
++def receipt(path,expected,formal=False):
++    check(path.is_file() and not path.is_symlink(),"missing independent M1 receipt")
++    h=digest(path)
++    result=classify(read_json(path),expected,formal)
++    check(digest(path)==h,"M1 changed while reading")
++    return dict(result,sha256=h,slots=expected)
++
++
++def planes(folder,variant,table):
++    return {key:receipt(folder/(variant+"-"+key+".json"),named(row)) for key,row in table.items()}
+--- a/r3_controls.py
++++ b/r3_controls.py
+@@ -92,4 +92,8 @@
+         for f in r["frames"].values():
+             f.update(epoch_id=3,cb_epoch=3,fallback_reason="Normal")
++    blocked("external callback injection",lambda:gi.publication(pub,report["runs"],report["frames"]))
++    for f in report["frames"].values():
++        for h in f["headers"].values():
++            h.update(recorded_epoch=(3,"Normal",3),scene_snapshot_id="s3")
+     gi.publication(pub,report["runs"],report["frames"])
+     for key,value in (("epoch_id",4),("cb_epoch",2),("fallback_reason","FaultFallbackA"),("snapshot","late")):
+@@ -156,5 +160,7 @@
+     log.write_text(original.replace("night=-:-","night=GP:"+"a"*64))
+     mock.seal(runs[0])
+-    blocked("C03 log substitution",lambda:run("wrong_log"))
++    badlog,_=run("wrong_log")
++    check(badlog["status"]=="INVALID" and "log" in badlog["invalid"][0],"replaced log accepted")
++    print("BLOCK C03 log substitution")
+     log.write_text(original)
+     a=read_json(runs[0]/"after.json")
+@@ -176,4 +182,7 @@
+         registry.bound_receipt(dict(library=3,candidate_gp_sha=sha,m1_text=text,
+                                    m1_sha=hashlib.sha256(text.encode()).hexdigest()))
++    blocked("single INFO shell",lambda:bind(r,hashes["clear_dusk"]))
++    from r4_controls import toy_receipt
++    r=toy_receipt(hashes)
+     bind(r,hashes["clear_dusk"])
+     blocked("wrong M1 candidate",lambda:bind(r,"f"*64))
+--- /dev/null
++++ b/r4_controls.py
+@@ -0,0 +1,184 @@
++#!/usr/bin/env python3
++"""Tiny local fixtures only. No signing or runtime sources."""
++from copy import deepcopy
++import json
++from pathlib import Path
++from tempfile import mkdtemp
++from unittest.mock import patch
++import struct
++import zlib
++
++import audit
++import gc3_sources
++import gi_protocol as wire
++import gi220 as gi
++import gi_negative as fixture
++from grade import LIBS
++import period_lock
++import prepare
++import proof
++from verify import check,read_json,save,digest,NORA
++
++
++def toy_receipt(hashes):
++    rows=[]
++    for k in LIBS:
++        rows.append(dict(cat="形状",level="INFO",lib=k,where=k,
++                         msg=json.dumps(dict(added=[],changed=["toy"],removed=[]))))
++        if k!="hardware":
++            rows.append(dict(cat="链",level="INFO",lib=k,where=k,msg="synthetic"))
++    return dict(tool="msl219 R4",mode="on",package=True,night_policy="chain",cand_sha256=hashes,
++                frozen=hashes,waive=[],allow_missing=[],allow_bind=[],allow_ray_kernel=[],findings=rows)
++
++
++def block(name,fn):
++    try:
++        fn()
++    except (ValueError,KeyError,FileNotFoundError) as exc:
++        print("BLOCK",name,str(exc)[:90])
++        return
++    raise AssertionError("accepted "+name)
++
++
++def controls(root):
++    table=wire.family(variant="GC3")[0]
++    runs=[root/p for p in wire.PLANES]
++    for plane in wire.PLANES:
++        fixture.make(root,plane,table,"zero",True)
++    for i in (1,3):
++        d=runs[i]/"data"
++        p=d/"Nora-04.gp219"
++        line,data=p.read_bytes().split(b"\n",1)
++        raw=data[:8]*6
++        crc=zlib.crc32(raw)
++        p.write_bytes(line+b"\n"+raw+struct.pack("<I",crc))
++        side=p.with_suffix(".gp219.json")
++        side.write_text(json.dumps(dict(read_json(side),payload_crc32=crc)))
++        fixture.seal(runs[i])
++    result,code=gi.verify_gi(runs,root,NORA,table,True)
++    row=result["frames"]["Nora-04"]
++    check(code==1 and row["winners"]==dict(A=1,GC3=0) and
++          row["status"]==result["status"]=="ROLLBACK_A" and
++          result["frames"]["GP-East/frame-0570"]["status"]=="INVALID" and result["invalid"],
++          "empty eastern winner or cross-frame regression hidden")
++    print("ROLLBACK lost winner at 565 plus invalid both-empty 570")
++    for left,right,enable,status in [(1,0,False,"ROLLBACK_A"),(0,1,True,"ROLLBACK_A"),
++                                     (0,0,False,"INVALID"),(0,0,True,"REVIEW_REQUIRED")]:
++        fake=dict(variant="GC3",review=[],invalid=[],timeline=[dict(proved=[],dispatch_differences={})],
++                  allow_empty_night=enable)
++        head=dict(serial=1,period=3,town=4,library="4",fallback_note="",recorded_epoch=None,
++                  planar="0",inputs_sha256="x",trace_generation=1,sources_sha256=None)
++        obs=dict(headers={"A-E":head},pixels=int(left!=right),
++                 histogram={"A":[6-left,0,left],"GC3":[6-right,0,right]})
++        audit.mark(fake,obs,"46")
++        check(obs["status"]==status,"night regression hidden")
++        print("OK night",left,right,status)
++    d=runs[0]/"data"
++    rec=read_json(d/"Nora-04.gp219.json")
++    s=deepcopy(rec["inputs"])
++    b=s["sources"]["bindings"]
++    inst=s["sources"]["installed"]
++    inst["serial"]=1
++    for obj in (s,inst,s["trace"],inst["objects"]["trace"],b["main"]["ray"],b["mirror"]["ray"],
++                b["probe"]["ray"],b["shadow_ray"]):
++        obj["scene_snapshot_id"]="same-frame"
++    inst["trace_generation"]=s["trace"]["generation"]
++    gc3_sources.validate_sources(s)
++    print("OK explicit local Trace rebuild with generation above install counter")
++    shock=deepcopy(s)
++    bindings=shock["sources"]["bindings"]
++    for key in ("main","mirror","probe"):
++        bindings[key]["attachments"][-1][-1]=True
++    bindings["producers"].insert(0,dict(bindings["producers"][0],slot=10))
++    gc3_sources.validate_sources(shock)
++    print("OK shock writer in slot 10 with producer")
++    for key in ("main","mirror","probe"):
++        bindings[key]["attachments"][2][-1]=True
++    block("extra district writer",lambda:gc3_sources.validate_sources(shock))
++    inst["serial"]=10
++    inst["scene_snapshot_id"]="old"
++    block("stale read after install",lambda:gc3_sources.validate_sources(s))
++    inst["scene_snapshot_id"]="same-frame"
++    inst["trace_generation"]+=1
++    block("stale installed Trace",lambda:gc3_sources.validate_sources(s))
++    block("unsigned period policy",lambda:wire.seal(dict(rec["lab"],period_mask=4)))
++    block("missing cb_epoch",lambda:wire.epoch(dict(epoch_id=4,fallback_reason="Normal")))
++    block("no publication stamps",lambda:gi.publication(fixture.evidence(result),result["runs"],result["frames"]))
++    files={k+".png":digest(d/(k+".png")) for k in NORA}
++    observed=prepare.nora_record(d,files)
++    injected=deepcopy(observed)
++    injected["common"]["package"]="f"*64
++    injected["frames"]["Nora-04"].update(snapshot="fake",published={"shadow":"fake"})
++    block("injected plan",lambda:prepare.observed_record(d,files,"nora",injected))
++    save(d/"m5.json",injected)
++    block("manual export overlay",lambda:prepare.entry(d,"nora",NORA,"color"))
++    log=d.parent/"launch.log"
++    good=log.read_text()
++    for label,entry in (("duplicate",good+"\n"+good),("stale",good+"\nDuo219 stale"),
++                        ("wrong other slot",good.replace("night=-:-","night=A:"+"f"*64)),
++                        ("empty","")):
++        log.write_text(entry)
++        fixture.seal(d.parent)
++        block("Nora launch "+label,lambda:prepare.nora_record(d,files))
++    log.write_text(good)
++    block("nonsealed launch",lambda:prepare.nora_record(d,files))
++    fix=root/"fixed"
++    fixture.make(fix,"A-E",table)
++    data=fix/"A-E/data"
++    png={"21.png":digest(data/"21.png")}
++    block("fixed 221 lacks receipt",lambda:prepare.fixed_record(data,png))
++    meta=read_json(data.parent/"run.json")
++    lab=read_json(data/"21.gp219.json")["lab"]
++    save(data/"photos219.json",dict(meta,lab=lab))
++    fixture.seal(data.parent)
++    prepare.fixed_record(data,png)
++    meta["args"]+=["--quality","2"]
++    (data.parent/"run.json").write_text(json.dumps(meta))
++    fixture.seal(data.parent)
++    block("fixed ambiguous args",lambda:prepare.fixed_record(data,png))
++    print("OK formal metadata controls")
++
++
++def grades(root):
++    hashes=proof.named(wire.family(variant="GC3")[2]["GC3"])
++    r=toy_receipt(hashes)
++    proof.classify(r,hashes,True)
++    diag=dict(r,package=False,allow_ray_kernel=["reflectedHit"])
++    check(proof.classify(diag,hashes)["static_grade"]=="诊断","missing diagnostic grade")
++    block("diagnostic masquerading as formal",lambda:proof.classify(diag,hashes,True))
++    for label,v in [("shell",dict(r,findings=[dict(level="INFO")])),
++                    ("missing freeze",dict(diag,frozen=None)),
++                    ("omitted night chain",dict(r,findings=r["findings"][:-1])),
++                    ("off",dict(r,mode="off")),("waived",dict(r,waive=["导数"])),
++                    ("wrong slot",dict(r,cand_sha256=dict(hashes,night=hashes["hardware"]))),
++                    ("unexpected kernel",dict(diag,allow_ray_kernel=["airHit"])),
++                    ("night A1 lie",dict(r,night_policy="a1"))]:
++        block("M1 "+label,lambda:proof.classify(v,hashes))
++    path=root/"toy-check.json"
++    save(path,r)
++    cfg=period_lock.policy("GC3",4,path)
++    block("mixed night owners",lambda:period_lock.policy("GC3",5,path))
++    for p,key,owner in ((0,"daylight","A"),(1,"clear_dusk","GC3")):
++        row=cfg["slots"][key]
++        h=row["sha256"]
++        bind=dict(scene_snapshot_id="snap",epoch_id=3,owner=owner,library_sha256=h,town_sha256=h)
++        effects=dict.fromkeys(("main","mirror","shadow","foliage","trace","hit","geometry","materials","lights"),bind)
++        stamp=dict(policy=cfg,period=p,quality=1,weather=0,mixed=False,library=2+p,town=2+p,
++                   actual=owner,requested="GC3",reason=row["reason"],revoked_mask=0,cb_epoch=3,effects=effects,**bind)
++        print("OK policy",p,period_lock.observe(cfg,stamp))
++        for k,v in (("actual","A" if p else "GC3"),("reason","FaultA"),("cb_epoch",2),("revoked_mask",1),
++                    ("effects",dict(effects,mirror=dict(bind,epoch_id=2)))):
++            block("period "+k,lambda:period_lock.observe(cfg,dict(stamp,**{k:v})))
++        fake=deepcopy(stamp)
++        fake["policy"]["slots"]["night"]["sha256"]=h
++        block("unselected library drift",lambda:period_lock.observe(cfg,fake))
++
++
++if __name__=="__main__":
++    tmp=Path(__file__).resolve().parent/"tmp"
++    tmp.mkdir(exist_ok=True)
++    root=Path(mkdtemp(dir=tmp,prefix="r4-"))
++    with patch.dict(wire.SIZES,{1:(3,2),2:(6,4)}):
++        controls(root)
++        grades(root)
++    print("OK R4 controls")
+--- a/registry.py
++++ b/registry.py
+@@ -7,16 +7,4 @@
+ 
+ from patch import frozen
+-
+-# M1 receipts in evidence/, produced against the registered ID sources.
+-M1 = {
+-    "A": "ec4f7659cdccc22fc1a1d43964b4548e664536acdb4eeb8c93eeb920cb442ba3",
+-    "F": "5112dd07376d81be4f60f10055c519ee8d4795f559bf2d25d6943d385d1a9354",
+-    "F2": "7d433f9002da1ded80330e8312dde4a037f4bd49fb92be3d7f4be1335c417f0a",
+-    "FS": "7f019b1978c49a2fde42effc3b927ad8cd1ce61389b90f200afc87610ed75f9e",
+-    "G": "180f6b0fe57ce37a47a8ac4f516a1e79e6c2cd3dc129e05158245512e0eeadfb",
+-    "GS": "10503942ddc3724caa2c3c89fd929f25fc94152de5cc2a081374a715f36ae758",
+-    "M3": "643e81bf79ea78f3b8b72097d909ce3ec280b5989e44f475647592f38a487d40"
+-}
+-
+ 
+ def require(ok, reason):
+@@ -34,8 +22,11 @@
+     require(set(hashes)==set(names) and all(re.fullmatch("[0-9a-f]{64}",v) for v in hashes.values())
+             and hashes[names[reg["library"]-1]]==reg["candidate_gp_sha"],"wrong M1 candidate or library")
+-    require(r["tool"]=="msl219 R3" and r["mode"]=="on" and r["package"] is True
+-            and r["frozen"]==hashes and r["allow_ray_kernel"]==[] and r["allow_missing"]==[]
+-            and r["allow_bind"]==[] and r["waive"]==[] and r["findings"]
+-            and all(v["level"] in ("INFO","WARN") for v in r["findings"]),"invalid M1 package receipt")
++    from proof import classify
++    if reg.get("payload")=="M5-ID":
++        variants=frozen("sources.json")["variants"].values()
++        expected={names[v["library"]-1]:v["M5-ID"] for v in variants if v["arm"]==reg["target_arm"]}
++    else:
++        expected=hashes
++    return classify(r,expected)
+ 
+ 
+@@ -43,6 +34,5 @@
+     keys = {"library","target_arm","payload","source_sha","baseline_gp_sha","candidate_gp_sha",
+             "m1_sha","baseline_package","candidate_package"}
+-    if reg.get("payload")=="G1":
+-        keys.add("m1_text")
++    keys.add("m1_text")
+     require(set(reg)==keys, "missing/unknown registry fields")
+     for k in keys-{"library","target_arm","payload","m1_text"}:
+@@ -54,9 +44,9 @@
+     require(reg["baseline_gp_sha"]==frozen("fingerprints.json")[str(lib)][kind] and
+             reg["candidate_gp_sha"]!=reg["baseline_gp_sha"], "GP control or baseline mismatch")
++    bound_receipt(reg)
+     if kind=="M5-ID":
+-        require(reg["candidate_gp_sha"]==row[kind] and reg["m1_sha"]==M1[arm],
++        require(reg["candidate_gp_sha"]==row[kind],
+                 "wrong diagnostic source or M1 receipt for target")
+     else:
+-        bound_receipt(reg)
+         # G1's D payload is separately authored. Never register a known E/production library.
+         forbidden = {v[k] for v in frozen("fingerprints.json").values() for k in ("G1","M5-ID","A","split")}
+@@ -64,4 +54,9 @@
+         forbidden.update(rows)
+         forbidden.update(v[k] for v in rows.values() for k in ("M5-ID","split"))
++        from gi_protocol import BUILDS, family
++        for variant in BUILDS:
++            planes,_,prod=family(variant=variant)
++            for hashes in [*planes.values(),*prod.values()]:
++                forbidden.update(hashes.values())
+         require(reg["candidate_gp_sha"] not in forbidden,"invalid G1 diagnostic")
+     require(reg["baseline_package"]!=reg["candidate_package"], "different GP builds need distinct package IDs")
+@@ -90,6 +85,5 @@
+     args=p.parse_args()
+     reg=read_json(args.approval)
+-    if reg["payload"]=="G1":
+-        reg["m1_text"]=args.m1.read_bytes().decode()
++    reg["m1_text"]=args.m1.read_bytes().decode()
+     validate(reg)
+     receipt=read_json(args.m1)
+--- /dev/null
++++ b/regrade.py
+@@ -0,0 +1,80 @@
++"""Consolidate offline observations. Input data and static receipts are read-only."""
++import argparse
++from collections import Counter
++from pathlib import Path
++
++import gi_protocol as wire
++import proof
++from verify import NORA, check, digest, read_json, save
++
++
++def diagnostics(path):
++    report=read_json(path)
++    frames=report["frames"]
++    check(report["release_approved"] is False and report["package_approved"] is False and
++          len(report["timeline"])==690 and len(frames)==34,"wrong diagnostic coverage")
++    rows=[r for r in frames.values() if "rays" in r and r["status"]!="INVALID"]
++    check(len(report["static_receipts"])==4 and all(
++          not set(f["proved"]).intersection(f["missing"]) for f in report["timeline"]),
++          "missing receipt set or contradictory frame")
++    out=dict(report_sha256=digest(path),status=report["status"],grade=report["evidence_grade"],
++             invalid=report["invalid"],reject=report["reject"],states=dict(Counter(
++             f["status"] for f in report["timeline"])),dispatch_drift_rows=report["dispatch_variation_rows"],
++             compared=len(rows),archive_matched=sum("archive_pair_agrees" in r["proved"] for r in rows),
++             output_compared=sum("rgba" in r for r in rows),
++             word_differences=sum(r["pixels"] for r in rows),
++             rgba_different_frames=sum(any(x["pixels"] for x in r.get("rgba",[])) for r in rows),
++             per_arm={arm:dict(rays=sum(r["rays"][arm] for r in rows),
++                        winners=sum(r["winners"][arm] for r in rows),
++                        min_winners=min(r["winners"][arm] for r in rows))
++                       for arm in ("A",report["variant"])})
++    for shot,row in frames.items():
++        if row["status"]!="INVALID":
++            continue
++        probes={}
++        for run in report["runs"]:
++            name=shot+".gp219.json"
++            source=Path(run["dir"])/name
++            check(digest(source)==run["files"][name],"changed sidecar")
++            probes[run["plane"]]=read_json(source)["inputs"]
++        out.setdefault("conflicts",{})[shot]=dict(serial=row["serial"],planes=list(probes),
++            inputs_sha256=row["observed_input_digests"],dispatch=row["dispatch_differences"],
++            uploads=[p["uploads"] for p in probes.values()],
++            changed_input_fields=sorted(k for k in probes["A-E"]
++              if len(set(wire.fingerprint(o[k]) for o in probes.values()))>1))
++    return out
++
++
++def color(path):
++    report=read_json(path)
++    check(report["release_approved"] is False and set(report["shots"])==set(NORA),
++          "wrong color coverage")
++    return dict(report_sha256=digest(path),status=report["status"],runs=[r["label"] for r in report["runs"]],
++                shots={k:dict(grade=r["evidence_grade"],floor_pixels=r["floor"]["pixels"],
++                          peak=r["floor"]["peak"],cross=[dict(outside=c["outside"]["pixels"],
++                          novel=c["novel"],changed_any=c["changed_any"]) for c in r["cross"]])
++                       for k,r in report["shots"].items()})
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("evidence",type=Path)
++    p.add_argument("out",type=Path)
++    a=p.parse_args()
++    base=a.evidence
++    data=dict(package_approved=False,release_approved=False,static={},diagnostic={},color={})
++    for variant,build in wire.BUILDS.items():
++        planes,_,prod=wire.family(variant=variant)
++        folder=base/"receipts"
++        receipts=proof.planes(folder,variant,planes)
++        receipts["formal"]=proof.receipt(folder/(variant+"-formal.json"),proof.named(prod[variant]),True)
++        data["static"][variant]=receipts
++        for p,job in [(1,"01-GP-d1q1"),(0,"02-GP-d0q1")]:
++            key=f"{build}-{p}"
++            data["diagnostic"][key]=diagnostics(base/"real"/f"{build}-{job}"/"report.json")
++            data["color"][key]=color(base/"color"/key/"report.json")
++    save(a.out,data)
++
++
++if __name__=="__main__":
++    main()
+--- /dev/null
++++ b/replay_r4.sh
+@@ -0,0 +1,24 @@
++#!/bin/sh
++# Offline GP219v1 only. Do not run a scoring tool or recreate a missing pair.
++set -eu
++cd "$(dirname "$0")"
++export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$PWD/tmp"
++mkdir -p "$TMPDIR"
++D=${D:-/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02}
++out=${1:?new output directory}
++receipts=${2:-evidence/receipts}
++mkdir "$out"
++for build in 220 221; do
++    var=GI
++    pair=gi-pair
++    if [ "$build" = 221 ]; then var=GC3; pair=m5east; fi
++    i="$D/frames/b$build/images"
++    for job in 01-GP-d1q1 02-GP-d0q1; do
++        rc=0
++        python3 -B verify.py --variant "$var" --build "$build" --east --m1-dir "$receipts" \
++            --pair-dir "$D/images/b$build/$pair/$job" --out "$out/$build-$job" \
++            "$i/epAE/$job" "$i/epGE/$job" "$i/epAC/$job" "$i/epGC/$job" || rc=$?
++        # Expected for the frozen data: review or incomplete. Preserve any rollback as an error.
++        [ "$rc" = 2 ] || exit 1
++    done
++done
+--- a/run_checks.sh
++++ b/run_checks.sh
+@@ -11,2 +11,4 @@
+ python3 -B r3_controls.py
+ python3 -B ec_controls.py
++
++python3 -B r4_controls.py
+--- a/selftest.py
++++ b/selftest.py
+@@ -7,4 +7,5 @@
+ import patch
+ import registry
++import hashlib
+ import struct
+ import zlib
+@@ -63,6 +64,11 @@
+             source,row=next((k,r) for k,r in patch.frozen("sources.json")["variants"].items()
+                             if r["arm"]=="G" and r["library"]==3)
++            from r4_controls import toy_receipt
++            from grade import LIBS
++            hashes={LIBS[v["library"]-1]:v["M5-ID"] for v in patch.frozen("sources.json")["variants"].values()
++                    if v["arm"]=="G"}
++            text=json.dumps(toy_receipt(hashes))
+             plan["gp_registry"]=dict(library=3,target_arm="G",payload="M5-ID",source_sha=source,
+-                baseline_gp_sha=HASHES["3"]["M5-ID"],candidate_gp_sha=row["M5-ID"],m1_sha=registry.M1["G"],
++                baseline_gp_sha=HASHES["3"]["M5-ID"],candidate_gp_sha=row["M5-ID"],m1_sha=hashlib.sha256(text.encode()).hexdigest(),m1_text=text,
+                 baseline_package="1"*64,candidate_package="2"*64)
+         if "gp" in mode and not (change=="gp_missing" and b):
+--- /dev/null
++++ b/static_receipts.py
+@@ -0,0 +1,46 @@
++"""Optional reproduction of frozen receipt inputs. Runs the M1 text checker only."""
++from pathlib import Path
++import subprocess
++import sys
++import gi_protocol as wire
++from gi220 import A1
++from verify import save,digest,check
++from grade import LIBS
++
++
++def generate(m1,out):
++    out.mkdir()
++    tmp=wire.HERE/"tmp"/out.name
++    tmp.mkdir(parents=True)
++    save(out/"checker.json",{"msl219.py":digest(m1),"grade.py":digest(wire.HERE/"grade.py")})
++    for variant,version in (("GI","R2"),("GC3","R3")):
++        family=wire.family(variant=variant)
++        for plane in (*wire.PLANES,"formal"):
++            name=variant+"-"+plane
++            src=tmp/name
++            src.mkdir()
++            hashes={}
++            for i,key in enumerate(LIBS,1):
++                if plane=="formal":
++                    raw=(A1.parents[1]/"jobs"/"02"/version/"G3"/"full"/variant/(key+".metal")).read_bytes()
++                    h=family[2][variant][str(i)]
++                else:
++                    raw=wire.assemble((A1/(key+".metal")).read_bytes(),i,plane,family)
++                    h=family[0][plane][str(i)]
++                check(wire.sha(raw)==h,"unfrozen source "+key)
++                hashes[key]=h
++                (src/(key+".metal")).write_bytes(raw)
++            pins=tmp/(name+".json")
++            save(pins,hashes)
++            args=[sys.executable,"-B",m1,"check",A1,src,"on","--frozen",pins,"--json",out/(name+".json")]
++            if plane=="formal":
++                args+=["--package"]
++            proc=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
++            (out/(name+".log")).write_bytes(proc.stdout)
++            print(name,proc.returncode,flush=True)
++            check(proc.returncode==0,"M1 rejected "+name)
++    check(digest(m1)==__import__("json").loads((out/"checker.json").read_bytes())["msl219.py"],"checker changed")
++
++
++if __name__=="__main__":
++    generate(Path(sys.argv[1]).resolve(),Path(sys.argv[2]))
+--- a/verify.py
++++ b/verify.py
+@@ -224,4 +224,6 @@
+                 if observed is None:
+                     notes.append(label+" manual data only, no original export receipt")
++                else:
++                    record=observed
+                 if "production" in plan:
+                     check(observed is not None,"production requires original exports")
+@@ -394,5 +396,5 @@
+                           s+" contradictory M5-ID and full evidence")
+         if plan.get("production"):
+-            item["proved"]=["export_hashes","device_pin","build","quality","weather","camera","serial",
++            item["proved"]=["launch.library_summary","launch.args","export_hashes","device_pin","build","quality","weather","camera","serial",
+                             "period","route_library_sha256","route_resources","independent_run_ids",
+                             "same_code_A_five","output_rgba","observed_floor"]
+@@ -401,6 +403,10 @@
+             if item["cross"]:
+                 item["proved"].append("observed_cross_rgba")
++            item["evidence_grade"]="COLOR_CROSS_ONLY" if item["cross"] else "COLOR_FLOOR_ONLY"
+             item["missing"]=["independent_package_identity","glass_hit_words","committed_snapshot",
+                              "shader_epoch","physical_generation"]+["published."+k for k in EFFECTS]
++            (item["proved"] if match[0].get("content") else item["missing"]).append("C03.content")
++            if not item["cross"]:
++                item["missing"].append("observed_cross_rgba")
+             item["status"]="ROLLBACK_A" if any(
+                 x["outside"]["pixels"] or x["novel"] for x in item["cross"]) else "REVIEW_REQUIRED"

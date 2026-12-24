@@ -1,0 +1,306 @@
+--- a/api.md
++++ b/api.md
+@@ -1,5 +1,13 @@
+-# R5 · G3 离线判胜核对
++# G3 R6　仅限离线
+ 
+-唯一新增入口为 `python3 -B order_check.py`，仅使用本目录的封存文本与标准库，向标准输出给出核对结果。它不读实际帧、不执行着色器、不组装变体、不写外部路径。运行时路径仍为 A。没有实验键、宿主补丁、计时或设备入口。
++冻结 R5 输入。交付目录自足，运行 Python 3 标准库即可。所有测试从本目录执行，仅读文件，结果输出到标准输出。
+ 
+-R4 的 sealed-r3.zip 保持原字节。脚本只读取其中的 A1 文本，不取出或运行旧 G。seal.json 记录父本与关闭状态。五库静态核对使用原始字节与函数正文顺序。CPU 反例给定原程序相应阶段的已返回候选，检查排序、级别和保留界，不模拟硬件求交。J02-R4-01 的升高量推导与溢出域由 M3 负责。
++~~~sh
++python3 -B order_check.py | cmp - evidence/check.json
++python3 -B boundary_check.py | cmp - evidence/boundaries.json
++~~~
++
++- G1 的 pair.inspect、compare_rows 接口及 A-E、G-E、A-C、G-C 次序不变。它们只核四平面，无法识别接收面或地形是否发出。
++- G2 的 hit_pair.compare、_kinds 维持旧接口。以键名绑定 A-E、A-C、G-E、G-C。额外 D 必须是相同输入的独立记录。内部 _hits 传递已逐位相等的 E 距离供 D 交叉检查。
++- 两份比较器是本岗依据 R5 写的隔离副本。仅使用合成数据，未替换其他岗代码。附带的 G1 解码依赖保持 R5 字节，不用其归因首错，实际拒收文件修订归 G1。R5 对照数据由相同夹具在冻结比较器上单独生成。
++- 归档原样保留，仅读取七份 A1 文本。无新增运行时入口、变体或开关，G、GS、GC3、GCS3 封存，A 保持不变。
+--- a/seal.json
++++ b/seal.json
+@@ -1,5 +1,5 @@
+ {
+-  "revision": "R5",
++  "revision": "R6",
+   "scope": "02/G3",
+   "mode": "Standard",
+   "state": "sealed",
+@@ -15,23 +15,27 @@
+   "r3_patch_sha256": "a8d0bdc563be49d842976eba214eb89d2ebdbc89d834718cb3a935012917f9c2",
+   "r3_source_archive_sha256": "a991f4a17eec0732ef2b0f99884a3e0fb9ffe9ca57fbcc65b83f843e1b453240",
+   "archive_members": 33,
+-  "review_decision_sha256": "c405ecd1b90cb873c33b84667275d2e5a300c3fb92e8d1c18276c5b62015b4c2",
+-  "parent": "R4",
+-  "r4_input_sha256": "64bc4ce56adba16d6b19faac044398b3b8f8af93a9b50292767194a9e29c36f2",
+-  "r4_delivery_sha256": "95322d86ef512fb19cde739b5dee760c33cde9d6cec8ea559a8cf29f7523cb5a",
+-  "reviewed_snapshot_file_count": 110,
+-  "g3_file_count": 11,
+-  "r5_shader_delta_files": 0,
+-  "r5_host_delta_files": 0,
++  "review_decision_sha256": "1cb3e1be99531ab0b8fdf1d073f032fbce9085246ccd647783134bfaa0d21973",
++  "parent": "R5",
++  "reviewed_snapshot_file_count": 116,
++  "g3_file_count": 13,
+   "decision_items": [
+-    "N02-R4-01",
+-    "N02-R4-02",
+-    "N02-R4-03",
+-    "J02-R4-01"
++    "N02-R5-01",
++    "N02-R5-02",
++    "N02-R5-03",
++    "N02-R5-04",
++    "N02-R5-05",
++    "J02-R5-01",
++    "J02-R5-02"
+   ],
+   "supported": [
+     "frozen_A_static_order",
+     "offline_synthetic_negative_controls",
+-    "prior_G3_archive_identity"
+-  ]
++    "prior_G3_archive_identity",
++    "offline_EC_and_D_distance_controls"
++  ],
++  "r5_input_sha256": "a88c3970d102aaf448037d49e1071e18123edd573ed8aa8488bf1985b949f103",
++  "r5_delivery_sha256": "d7561c5a47bea2bac800631c8b2fbfe1c8ce8f5376efc855969b832b6863d750",
++  "r6_shader_delta_files": 0,
++  "r6_host_delta_files": 0
+ }
+--- a/order_check.py
++++ b/order_check.py
+@@ -1,4 +1,4 @@
+-"""G3 R5. Inspect frozen A text and synthetic returned hits only. No renderer or install path."""
++"""G3 R6. Inspect frozen A text and synthetic returned hits only. No renderer or install path."""
+ from hashlib import sha256
+ from itertools import permutations
+ import json
+@@ -11,6 +11,7 @@
+ ARCHIVE = "a991f4a17eec0732ef2b0f99884a3e0fb9ffe9ca57fbcc65b83f843e1b453240"
+ A1 = "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513"
+ SCENE = ("hardware", "daylight", "clear_dusk", "nocturnal", "night")
++RESOLVER = "ef822e7100e81d48a28b641d2129e67b34ca10c60a7939f6116cc8a08808369c"
+ TIE = "distance < closest || (distance == closest && candidate < index)"
+ 
+ 
+@@ -37,6 +38,7 @@
+     if name == "reflectedHit":
+         require(block.count("return ") == 2 and "commit" not in block and
+                 block.count("query.next()") == 1, "early exit or query commit")
++        require(digest(m[0].encode()) == RESOLVER, "unexpected frozen resolver text")
+     return src.count("\n", 0, m.start()) + 1, m[0]
+ 
+ 
+@@ -94,6 +96,9 @@
+             ("comment", TIE, "/* "+TIE+" */ distance < closest"),
+             ("early", "while (query.next())", "return metal::float2(closest); while (query.next())"),
+             ("commit", "index = candidate;", "index = candidate; query.commit_triangle_intersection();"),
++            ("diagnostic_increment", "return metal::float2(closest, float(index));",
++             "gp.bits |= ++index; return metal::float2(closest, float(index));"),
++            ("diagnostic_next", "while (query.next()) {", "while (query.next()) { gp.bits |= query.next();"),
+             ("reverse_ID", "candidate < index", "candidate > index"),
+             ("city_tie", "_e43.d < limit_6", "_e43.d <= limit_6"),
+             ("shore_tie", "> (p_20.y + 0.26)", ">= (p_20.y + 0.26)"),
+@@ -154,6 +159,8 @@
+         trace.append("city")
+         if city is not None:
+             t, i, tag = city
++            if i >= 0:
++                require(f(t) >= f(.11), "returned city below FP32 bias")
+             if i >= 0 and not f(tag) < f(.5) and f(t) < min(f(reach), d):
+                 d, owner = f(t), "city/" + str(i)
+     ry, py = f(ry), f(py)
+--- /dev/null
++++ b/boundary_check.py
+@@ -0,0 +1,190 @@
++"""Synthetic RG32 words only. No image files, device calls or renderer imports."""
++from hashlib import sha256
++from io import BytesIO
++import json
++from pathlib import Path
++import struct
++import sys
++from unittest.mock import patch
++import zlib
++
++from order_check import bits, f, neighbor, require, scene
++
++ROOT = Path(__file__).resolve().parent
++BIAS = 0x3de147ae
++SIX = 0x40c00000
++PARENT = ('a6a4361a7cdc6ce8adfc59d8e58d10e0204afd742b0011a02aa8da01c1f1998a',
++          'b3ff627f82d3b1e2d15bc9dc2e50f56c60d2bb34118f77d6d2d133053e76ef95')
++
++
++def value(word):
++    return struct.unpack('<f', struct.pack('<I', word))[0]
++
++
++def ec(key, kind, word):
++    identity = key.endswith('-E')
++    cookie = 0xe0000000 if identity else 0xc0000000
++    material = {5: 65536., 6: 3.}.get(kind, 131072.)
++    return struct.pack('<II', cookie | kind << 24 | 13, word if identity else bits(material))
++
++
++def receiver(kind, issued):
++    # Curtain 32, emitted city query. Independent encoding of D event bits.
++    flags = [9, 10, 11]
++    if issued:
++        flags.append(17)
++    if kind == 5:
++        flags += [12, 13, 15, 16, 20, 24]
++    elif kind == 6:
++        flags += [19, 20]
++    else:
++        flags += [18, 19]
++    return struct.pack('<If', 0xd0000020 | sum(1 << i for i in flags), .5)
++
++
++def cases():
++    # Each tuple gives name, kind, E distance bits, D terrain flag, expected outcome.
++    for label, word, result in (
++        ('one_sixteenth', bits(.0625), 'bias'), ('bias_prev', BIAS-1, 'bias'),
++        ('bias', BIAS, 'ok'), ('bias_next', BIAS+1, 'ok'),
++        ('reach_prev', bits(1100.)-1, 'ok'), ('reach', bits(1100.), 'ec'),
++        ('reach_next', bits(1100.)+1, 'ec'), ('negative', bits(-1.), 'ec'),
++        ('zero', 0, 'ec'), ('nan', 0x7fc00000, 'ec'), ('inf', 0x7f800000, 'ec'),
++    ):
++        yield 'city_'+label, 5, word, False, result
++    for kind in (2, 3, 4, 5):
++        for offset in (-1, 0, 1):
++            for issued in (False, True):
++                yield ('kind%d_six%+d_issued%d' % (kind, offset, issued), kind,
++                       SIX+offset, issued, 'near' if issued and offset <= 0 else 'ok')
++        if kind != 5:
++            yield 'air%d_short' % kind, kind, bits(.0625), False, 'ok'
++    yield 'terrain_prev', 6, SIX-1, True, 'ec'
++    yield 'terrain_at_six', 6, SIX, True, 'ok'
++    yield 'terrain_next', 6, SIX+1, True, 'ok'
++    yield 'terrain_without_query', 6, SIX, False, 'd'
++    for mutation in ('id', 'distance', 'material'):
++        yield 'mismatch_'+mutation, 5, SIX+1, True, 'ec'
++    yield 'stale_D', 5, SIX+1, True, 'd'
++    yield 'air_only', 2, SIX, False, 'coverage'
++
++
++def outcome(fn):
++    try:
++        fn()
++    except ValueError as exc:
++        return str(exc)
++    return 'ok'
++
++
++def exercise(pair, hp, name, kind, word, issued, result, parent):
++    # Non-city controls include a separate legal city pixel, so min_city=1
++    # cannot accidentally explain a near-winner rejection.
++    samples = [(kind, word, issued)]
++    if kind != 5 and name != 'air_only':
++        samples.insert(0, (5, bits(8.), False))
++    w = len(samples)
++    p = dict(width=w, height=1, camera=[1., 1., 2.], snapshot='g6',
++             published={k:'g6' for k in hp.EFFECTS}, period=1, quality=1, serial=565,
++             package='fixture', resources='data', weather=0, shot=4, nora=True,
++             trace='t6', build=221, inputs_sha256='a'*64, city_triangles=45,
++             terrain_triangles=23, vehicle_triangles=14, loaded_night=4,
++             library=3, town=3, selection=[True, True, False, False])
++    planes = {key:b''.join(ec(key, k, d) for k, d, _ in samples) for key in hp.KEYS}
++    if name.startswith('mismatch_'):
++        # Keep both arms internally legal. Change G's ID on E and C together,
++        # change only a distance ULP, or change the material to another integer.
++        flips = {'mismatch_id':(('G-E', 0), ('G-C', 0)),
++                 'mismatch_distance':(('G-E', 4),), 'mismatch_material':(('G-C', 5),)}
++        for key, off in flips[name]:
++            blob = bytearray(planes[key])
++            blob[off] ^= 1
++            planes[key] = bytes(blob)
++        for arm in ('A', 'G'):
++            e, c = (struct.unpack('<II',planes[arm+'-'+k]) for k in ('E','C'))
++            require(pair.inspect([e,e,c,c], (45,23,14))==5, 'bad mismatch control')
++    raw = b''.join(receiver(k, t) for k, _, t in samples)
++
++    def record(key, blob, hashes):
++        return dict(plane=key, pose=p.copy(), variant='D' if key=='D' else 'GC3',
++                    run='case-'+key, library_sha256=hashes['3'], town_sha256=hashes['3'],
++                    payload_sha=sha256(blob).hexdigest())
++
++    registry = hp.manifest()
++    records = {k:record(k, v, registry[k]) for k, v in planes.items()}
++    dr = record('D', raw, hp.receiver_manifest())
++    if name == 'stale_D':
++        dr['pose']['snapshot'] = 'old'
++    data = [planes[key] for key in pair.PLANES]
++    crc = [zlib.crc32(row) for row in data]
++    limits = (45, 23, 14)
++
++    def rows():
++        files = [BytesIO(row + struct.pack('<I', c)) for row, c in zip(data, crc)]
++        counts = pair.compare_rows(files, w, 1, crc, limits)
++        require(counts[pair.KINDS[kind]] == 1, 'wrong G1 winner count')
++
++    def compare():
++        # Only dimensions are mocked. The pose, bytes, hashes and D chain go
++        # through the frozen reader's actual comparison entry.
++        with patch.dict(hp.SIZES, {1:(w, 1)}):
++            r = hp.compare(planes, records, p, receiver=raw, receiver_record=dr, min_city=1)
++        require(r['release'] is False and r['status']=='DIAGNOSTIC_ONLY'
++                and r['city_on_target']==1, 'wrong diagnostic result')
++
++    last = [struct.unpack_from('<II', row, 8*(w-1)) for row in data]
++    errors = [outcome(lambda: pair.inspect(last, limits)), outcome(rows),
++              outcome(lambda: list(hp._kinds(planes, p))), outcome(compare)]
++    ec_ok = result != 'ec' and (parent or result != 'bias')
++    d_ok = ec_ok and result not in ('d', 'coverage') and (parent or result != 'near')
++    require([x=='ok' for x in errors] == [ec_ok, ec_ok, ec_ok, d_ok], (name, errors))
++    if result == 'near' and not parent:
++        require(errors[3].startswith(f'pixel {w-1}: terrain issued'), name)
++    if result == 'bias' and not parent:
++        require('city ID or reach' in errors[1] and 'invalid city' in errors[3], name)
++    if result == 'coverage':
++        require('insufficient city winners' in errors[3], name)
++    return dict(name=name, kind=kind, primitive=13, distance_bits='%08x'%word,
++                terrain_issued=issued, x=w-1, g1_ec=errors[1], g2_ec=errors[2], g2_d=errors[3],
++                payload_sha256=sha256(b''.join(data)+raw).hexdigest())
++
++
++def run(pair, hp, parent=False):
++    digests = tuple(sha256(Path(m.__file__).read_bytes()).hexdigest() for m in (pair, hp))
++    require((digests == PARENT) == parent, 'wrong comparator revision')
++    require(bits(.11)==BIAS and value(BIAS)<.11 and bits(6.)==SIX, 'bad FP32 test constants')
++    records = [exercise(pair, hp, *item, parent) for item in cases()]
++    return dict(revision='R5' if parent else 'R6', comparator_sha256=digests,
++                synthetic_only=True, min_city=1, cases=records)
++
++
++def model():
++    for word in (bits(.0625), BIAS-1, BIAS, BIAS+1):
++        trial = lambda: scene(city=(value(word), 13, 65536), water=False)
++        if word < BIAS:
++            require(outcome(trial)=='returned city below FP32 bias', 'invalid city input')
++        else:
++            require(trial()[1]==('city/13',value(word)), 'legal endpoint dropped')
++    # Counterfactual values bypass the model's bounds filter only in this
++    # separate arithmetic witness. No statement about actual hardware returns.
++    d, ry = f(7.), f(.03)
++    exponent_sum = sum((bits(x)>>23)&255 for x in (d, ry))
++    require(exponent_sum==250, 'wrong exponent stratum')
++    tests = []
++    hi = max(d, f(6.001))
++    for t, expected in ((hi, False), (neighbor(hi,1), False), (2*hi, True), (12600., True)):
++        rise = f(f(t)*ry)
++        gate = rise > f(.26)   # py = 0, separate FP32 multiplication
++        require(gate==expected, 'counterfactual gate')
++        accepted = outcome(lambda: scene(city=(d,13,65536), terrain=t, ry=ry))
++        require(accepted==('ok' if t<=hi else 'out-of-model return'), 'bounds filter')
++        tests.append(dict(t=t, rise=rise, shore_pass=gate, scene_input=accepted))
++    return dict(city_boundaries=4, water_only=True, d=d, ry=ry, py=0, exponent_sum=exponent_sum,
++                upper_bound=hi, conditional_counterexamples=tests)
++
++
++if __name__ == '__main__':
++    sys.path[:0] = [str(ROOT/'G1'), str(ROOT/'G2')]
++    import pair
++    import hit_pair
++    print(json.dumps(dict(run(pair, hit_pair), model=model()), indent=2))

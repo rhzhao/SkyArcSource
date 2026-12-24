@@ -1,0 +1,190 @@
+--- A1/hardware.metal
++++ RockPair-split/hardware.metal
+@@ -4903,6 +4903,162 @@
+     return Surface {_e427 * metal::float4(p_71, 1.0), p_71, _e431, payload, local_6, v_16.part, metal::float2(_e433, 0.0)};
+ }
+ 
++struct F4RockData {
++    metal::float3 patina;
++    float stone;
++    float noise110;
++    float noise82;
++    float splits;
++    float ledge;
++};
++
++inline metal::float3 f4PairNear(
++    thread F4RockData& data,
++    metal::float3 p_51,
++    float foot,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp
++) {
++    metal::float2 t_9 = metal::float2((0.77 * p_51.x) - (0.64 * p_51.z), ((0.81 * p_51.y) + (0.17 * p_51.x)) + (0.072 * p_51.z));
++    float _e29 = noise((p_51.xz * 0.011) + metal::float2(p_51.y * 0.004), noise_tex, repeat_samp);
++    float warp = _e29 - 0.5;
++    metal::float2 q_21 = t_9 + metal::float2(warp * 14.0, 5.0 * warp);
++    float _e43 = noise3_(p_51 * metal::float3(0.017, 0.016, 0.013), noise_tex, repeat_samp);
++    float _e48 = noise(q_21 * metal::float2(0.053, 0.014), noise_tex, repeat_samp);
++    float joint_3 = (0.54 * _e48) + (0.46 * _e43);
++    float gully = metal::abs(joint_3 - 0.44);
++    float _e68 = noise(metal::float2((q_21.x * 0.021) + (joint_3 * 0.58), (q_21.y * 0.087) + warp), noise_tex, repeat_samp);
++    float fold_2 = metal::abs(_e68 - 0.49);
++    float _e76 = noise3_((p_51 * 0.098) + metal::float3(warp), noise_tex, repeat_samp);
++    float _e82 = noise3_(p_51 * metal::float3(0.67, 0.88, 0.59), noise_tex, repeat_samp);
++    float cut_1 = metal::smoothstep(0.014, 0.108, gully);
++    float stone_2 = ((0.72 + (0.34 * cut_1)) + (0.63 * (_e76 - 0.5))) + (0.5 * (fold_2 - 0.21));
++    float _e110 = noise(metal::float2(0.096 * q_21.x, (0.37 * q_21.y) + (1.18 * _e76)), noise_tex, repeat_samp);
++    float fine = 1.0 + ((1.0 - metal::smoothstep(0.7, 6.0, foot)) * ((0.59 * (_e110 - 0.5)) + (0.34 * (_e82 - 0.5))));
++    float _e139 = noise3_(p_51 * 0.0037, noise_tex, repeat_samp);
++    float bedrock = (((p_51.y + (0.26 * p_51.x)) - (0.11 * p_51.z)) + (75.0 * _e139)) + (13.0 * _e43);
++    float _e155 = noise(metal::float2(0.049 * bedrock, (0.007 * q_21.x) + (_e43 * 0.25)), noise_tex, repeat_samp);
++    float _e164 = noise(metal::float2((q_21.x * 0.043) + warp, 0.005 * p_51.y), noise_tex, repeat_samp);
++    float splits = metal::abs(_e164 - 0.49);
++    metal::float3 patina_1 = metal::mix(metal::float3(0.087, 0.105, 0.126), metal::float3(0.231, 0.204, 0.18), metal::smoothstep(0.14, 0.86, ((0.37 * _e155) + (0.41 * joint_3)) + (0.22 * _e43)));
++    float ledge = 1.0 - metal::smoothstep(0.03, 0.12, metal::abs(_e155 - 0.48));
++    data = F4RockData {patina_1, stone_2, _e110, _e82, splits, ledge};
++    return ((patina_1 * stone_2) * fine) * ((0.72 + (0.33 * metal::smoothstep(0.012, 0.095, splits))) + (0.1 * ledge));
++}
++
++inline metal::float3 f4PairFar(
++    F4RockData data,
++    float foot
++) {
++    metal::float3 patina_1 = data.patina;
++    float stone_2 = data.stone;
++    float _e110 = data.noise110;
++    float _e82 = data.noise82;
++    float splits = data.splits;
++    float ledge = data.ledge;
++    float fine = 1.0 + ((1.0 - metal::smoothstep(0.7, 6.0, foot)) * ((0.59 * (_e110 - 0.5)) + (0.34 * (_e82 - 0.5))));
++    return ((patina_1 * stone_2) * fine) * ((0.72 + (0.33 * metal::smoothstep(0.012, 0.095, splits))) + (0.1 * ledge));
++}
++
++inline metal::float3 f4PairRidge(
++    F4RockData data,
++    metal::float3 p_54,
++    metal::float3 n_22,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp
++) {
++    metal::float3 stone = {};
++    float _e13 = noise((p_54.xz + metal::float2(p_54.y * 0.16, p_54.y * 0.1)) * 0.015, noise_tex, repeat_samp);
++    float _e17 = noise(p_54.xz * 0.0024, noise_tex, repeat_samp);
++    float rock_2 = metal::smoothstep(0.166, 0.51, (1.0 - n_22.y) + (0.163 * _e13));
++    metal::float3 grass = metal::mix(metal::float3(0.082, 0.123, 0.051), metal::float3(0.011, 0.056, 0.033), metal::smoothstep(0.39, 0.66, (0.4 * _e13) + (0.6 * _e17)));
++    metal::float4 _e46 = g.origin;
++    metal::float4 _e51 = g.eye;
++    float scale_1 = metal::length((p_54 - _e46.xyz) - _e51.xyz) * 0.0013;
++    float _e65 = noise((p_54.xz * 0.049) + metal::float2(_e17, 0.08 * p_54.y), noise_tex, repeat_samp);
++    float trees = metal::mix(0.87 + (0.29 * _e17), 0.49 + (0.92 * _e65), metal::smoothstep(0.09, 0.38, _e13) * (1.0 - metal::smoothstep(700.0, 1120.0, p_54.y)));
++    metal::float3 _e86 = crags(p_54, scale_1, noise_tex, repeat_samp);
++    metal::float3 ridge_3 = metal::mix(grass * trees, _e86 * ((0.65 + (0.48 * _e13)) + (0.31 * _e17)), rock_2);
++    stone = ridge_3;
++    if (p_54.y > SNOW_START) {
++        metal::float4 _e100 = snowpack(p_54, n_22, _e13, noise_tex, repeat_samp);
++        stone = metal::mix(ridge_3, _e100.xyz, _e100.w);
++    }
++    metal::float3 _e108 = stone;
++    metal::float3 _e117 = resort_sand(metal::mix(metal::float3(0.5, 0.376, 0.198), _e108, metal::smoothstep(0.55, 5.8, p_54.y + (2.0 * _e17))), p_54, n_22, noise_tex, repeat_samp);
++    return _e117;
++}
++
++inline metal::float4 f4PairHills(
++    F4RockData data,
++    Surface s_21,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    metal::texture2d<float, metal::access::sample> sky_volume,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    metal::float3 rock = {};
++    float direct_1 = 0.0;
++    float cloud = 1.0;
++    metal::float3 n_32 = metal::normalize(s_21.n);
++    metal::float3 p_70 = s_21.local;
++    metal::float4 _e8 = g.pavement.inner[0];
++    metal::float2 q_25 = metal::float3(p_70).xz - _e8.xy;
++    bool airport_1 = ((metal::abs(q_25.x + 150.0) < 710.0) && (metal::abs(q_25.y) < 2210.0)) && (s_21.local[1] > 20.0);
++    metal::float3 _e28 = metal::fwidth(s_21.local);
++    float footprint = metal::max(0.01, metal::length(_e28));
++    bool _e31 = at_night(g);
++    if (_e31) {
++        if (airport_1 || metal::all(metal::abs(metal::float3(p_70).xz - metal::float2(2496.0, -3072.0)) < metal::float2(2048.0, 2560.0))) {
++            metal::float3 _e44 = night_scene(s_21, p_70, n_32, footprint, g, noise_tex, repeat_samp, twilight_map, nativeScene, surfaceColors, blocks, _buffer_sizes);
++            metal::float3 _e46 = fog(_e44, s_21.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e47 = tonemap(_e46);
++            return _e47;
++        }
++        metal::float4 _e50 = g.eye;
++        metal::float3 _e55 = night_rock(p_70, n_32, metal::normalize(_e50.xyz - s_21.p), g, noise_tex, repeat_samp);
++        metal::float3 _e57 = fog(_e55, s_21.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++        metal::float4 _e58 = tonemap(_e57);
++        return _e58;
++    }
++    metal::float3 _e59 = f4PairRidge(data, p_70, n_32, g, noise_tex, repeat_samp);
++    metal::float3 _e60 = city_floor(_e59, p_70, footprint, g, noise_tex, repeat_samp, blocks, _buffer_sizes);
++    rock = _e60;
++    if (airport_1) {
++        metal::float3 _e62 = rock;
++        metal::float4 _e67 = g.eye;
++        metal::float3 _e71 = runway(_e62, q_25, 0.5, metal::length(s_21.p - _e67.xyz), footprint, g, noise_tex, repeat_samp);
++        rock = _e71;
++    }
++    bool _e72 = no_direct_sun(g);
++    if (!(_e72)) {
++        metal::float4 _e80 = g.sun;
++        float _e83 = sat(metal::dot(n_32, _e80.xyz));
++        direct_1 = _e83 * (1.0 - (0.97 * s_21.paint.w));
++        metal::float4 _e96 = g.sun;
++        float _e106 = g.sun.y;
++        float _e113 = noise((metal::float3(p_70).xz + ((_e96.xz * (2600.0 - s_21.local[1])) / metal::float2(metal::max(0.02, _e106)))) * 0.0005, noise_tex, repeat_samp);
++        cloud = 1.0 - (0.52 * metal::smoothstep(0.42, 0.72, _e113));
++    }
++    float _e119 = twilight(g);
++    metal::float3 _e120 = rock;
++    metal::float3 _e128 = sunColor(g);
++    float _e129 = direct_1;
++    float _e135 = cloud;
++    metal::float3 _e138 = late_fill(g);
++    float _e150 = direct_1;
++    metal::float3 lit_8 = (_e120 * (1.0 - (s_21.paint.w * 0.2))) * ((_e128 * ((_e129 * (1.19 + (0.64 * _e119))) * _e135)) + (((_e138 * metal::float3(0.184, 0.225, 0.266)) * (0.67 + (0.33 * n_32.y))) * (1.0 - (_e119 * (_e72 ? 0.24 : (0.51 - (0.31 * _e150)))))));
++    metal::float3 _e164 = fog(lit_8, s_21.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++    metal::float4 _e165 = tonemap(_e164);
++    return _e165;
++}
++
+ metal::float4 landscape(
+     Surface s_22,
+     constant Globals& g,
+@@ -5201,7 +5357,8 @@
+             float local_7 = metal::mix(1.0, 0.32 + (0.99 * canopy), grove);
+             metal::float3 _e1313 = c_23;
+             c_23 = _e1313 * ((local_7 * (0.75 + (0.43 * _e1283))) * (0.88 + (0.22 * _e1186)));
+-            metal::float3 _e1315 = crags(p_72, footprint_1, noise_tex, repeat_samp);
++            F4RockData f4Data = {};
++            metal::float3 _e1315 = f4PairNear(f4Data, p_72, footprint_1, noise_tex, repeat_samp);
+             metal::float3 outcrop = _e1315 * ((0.61 + (0.57 * _e1283)) + (0.35 * _e1088));
+             metal::float3 _e1324 = c_23;
+             c_23 = metal::mix(_e1324, outcrop, (0.84 * rock_3) * (1.0 - metal::smoothstep(890.0, 1270.0, (p_72.y - (400.0 * rock_3)) + ((_e1088 - 0.5) * 262.0))));
+@@ -5312,7 +5469,7 @@
+                 metal::float3 _e1812 = land_radiance(_e1805, p_72, _e1806, dist_16, light_5 * _e1807, s_22.part, s_22.paint.xyz, g, height_tex);
+                 metal::float3 _e1814 = fog(_e1812, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+                 metal::float4 _e1815 = tonemap(_e1814);
+-                metal::float4 _e1816 = hills(s_22, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);
++                metal::float4 _e1816 = f4PairHills(f4Data, s_22, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);
+                 return metal::mix(_e1815, _e1816, metal::smoothstep(3290.0, 5180.0, dist_16));
+             }
+         } else {
+@@ -9978,3 +10135,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R5 RockPair split

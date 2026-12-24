@@ -1,0 +1,38 @@
+--- ../../../../reviews/R21/07/input/P1/layout219.metal	2026-12-20 08:17:31
++++ layout219.metal	2026-12-20 08:21:11
+@@ -1,4 +1,6 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v20 (R20), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v22 (R22), MSL side.
++// R22: no format change. The mask kind must follow the table's sun (day 1,
++// dusk 2) or the table answers -1; `s219_depth` refuses subnormals as S4 does.
+ // R20 (N07-R6-06): no format change. `rows219` accepts a row mask only on a
+ // whole Upper entry that names its page; anywhere else a mask answers 0.
+ // R19 (N07-R4-05): no format change. `sun219_ref_abi` reads the mask column
+@@ -54,8 +56,13 @@
+ static constant uint S219_INF = 0x7f800000u;
+ static constant uint S219_NEG_INF = 0xff800000u;
+ 
+-// Finite and |x| < 65536, strictly.
+-inline bool s219_depth(uint bits) { return (bits & 0x7fffffffu) < 0x47800000u; }
++// Zero of either sign, or a NORMAL number with |x| < 65536. R22 (N07-R13-05):
++// a subnormal is refused, as in S4 s4_depth07: under fast-math it may flush
++// to zero and move a comparison across a threshold.
++inline bool s219_depth(uint bits) {
++    const uint m = bits & 0x7fffffffu;
++    return m == 0u || (m >= 0x00800000u && m < 0x47800000u);
++}
+ inline bool s219_finite(uint bits) { return (bits & 0x7fffffffu) < 0x7f800000u; }
+ // Both words are zero of either sign: zero fill, never a proof.
+ inline bool s219_zero_pair(uint a, uint b) { return ((a | b) & 0x7fffffffu) == 0u; }
+@@ -225,6 +232,11 @@
+     // Above the horizon: y a positive NORMAL number, no subnormal component
+     // (a subnormal may flush to zero under fast-math). Tested on the bits.
+     if (!s219_sun_ok(as_type<metal::uint3>(ray))) return -1;
++    // R22 (N07-R9-09): the mask kind follows this table's sun, day (y above
++    // 0.5) the empty mask 1, below it the cover mask 2. Otherwise the whole
++    // table is unusable, as in S4 s4_decode07.
++    if (dir[S219_H_AUX_BASE] != 0u &&
++        (dir[S219_H_AUX_MODE] & 3u) != (dir[1] > 0x3f000000u ? 1u : 2u)) return -1;
+     if (metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu)) >= metal::uint3(0x47000000u))) return -1;
+     const metal::float4 u = as_type<metal::float4>(metal::uint4(dir[4], dir[5], dir[6], dir[7]));
+     const metal::float4 v = as_type<metal::float4>(metal::uint4(dir[8], dir[9], dir[10], dir[11]));

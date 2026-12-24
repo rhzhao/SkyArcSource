@@ -1,0 +1,3158 @@
+//! 07/S6 R9. One owner per sun/profile. Only the frame owner mutates Tracker.
+//! Workers read a Plan, rebuild complete columns from the final city AS stream,
+//! and upload privately. A ticket is not permission to modify a live buffer.
+use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+use super::light07::{self, guard_build, DOMAIN, ORIGIN_LIFT, PAD};
+use std::sync::{
+    atomic::{AtomicU32, AtomicU8, Ordering},
+    Arc,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resource {
+    pub id: u64,
+    pub version: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+}
+
+impl Bounds {
+    fn valid(self) -> bool {
+        (0..3).all(|i| self.lo[i] > -DOMAIN && self.lo[i] <= self.hi[i] && self.hi[i] < DOMAIN)
+    }
+
+    fn union(self, b: Self) -> Self {
+        Self {
+            lo: std::array::from_fn(|i| self.lo[i].min(b.lo[i])),
+            hi: std::array::from_fn(|i| self.hi[i].max(b.hi[i])),
+        }
+    }
+}
+
+/// Stable IDs, including offscreen objects. Include the versions of shared
+/// dependencies on *every* reference, including distant districts. A composite
+/// dependency must advance whenever any of its inputs change (e.g. alpha UV).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Object {
+    pub id: u64,
+    pub revision: u32,
+    pub region: u64,
+    pub transform: u64,
+    pub mesh: Resource,
+    pub material: Resource,
+    pub visibility: u64,
+    pub caster: bool,
+    pub receiver: bool,
+    pub bounds: Bounds,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    pub id: u64,
+    /// Conservative world envelope for the entire edit, including rotation,
+    /// deformation or curved motion. May include a subsequently removed object.
+    pub swept: Bounds,
+}
+
+/// Strictly sorted by stable ID. False if the caller cannot account for all
+/// final city triangles after fit(), resource references, or motion envelopes.
+/// In that case only a fresh full build is eligible, never a local repair.
+#[derive(Debug, Default)]
+pub struct Inventory {
+    pub objects: Vec<Object>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Initial,
+    Interrupted,
+    InputsChanged,
+    Incomplete,
+    UnexplainedCityChange,
+    MissingSweep,
+}
+
+/// Old/new object records stay in the plan's two inventories, including
+/// tombstones. Footprints are half-open *fine* rectangles in their own view.
+pub struct Impact {
+    pub id: u64,
+    pub swept: Bounds,
+    /// Includes transients and paths with unknown intermediate visibility,
+    /// even if the clipped footprint is empty at both endpoints.
+    pub affects_columns: bool,
+    pub old: Option<Footprint>,
+    pub new: Option<Footprint>,
+    pub affected: Option<Rect>,
+}
+
+/// Each half-open envelope is expressed in its own grid. Never combine
+/// an old page index with the row stride of the replacement table.
+pub struct EditFootprint {
+    pub old_region: Option<u64>,
+    pub new_region: Option<u64>,
+    pub swept: Bounds,
+    pub prior: Option<Rect>,
+    pub target: Option<Rect>,
+}
+
+// The isolated 218 host has no C05 publisher. Issue one ID per complete
+// scene there, not one per light. With CORE, use its actual scene ID instead.
+static LAST_SNAPSHOT: AtomicU32 = AtomicU32::new(0);
+// Across all profiles and tracker lifetimes. Never wrap or silently reuse an ID.
+static LAST_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+fn issue(seq: &AtomicU32) -> Result<u32, Error> {
+    seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map(|n| n + 1)
+        .map_err(|_| Error::Exhausted)
+}
+
+pub fn new_snapshot() -> Result<u32, Error> {
+    issue(&LAST_SNAPSHOT)
+}
+
+const BUILDING: u8 = 0;
+const PUBLISHED: u8 = 1;
+const REVOKED: u8 = 2;
+// A Direct writer has taken this build capability. There is no transition
+// back to BUILDING: an abandoned candidate always needs a fresh epoch.
+const STAGING: u8 = 3;
+
+#[derive(Clone, Copy)]
+enum Revoker {
+    Owner,
+    Producer,
+    Ledger,
+}
+
+/// A layout::Ticket only identifies a header. This non-forgeable capability
+/// must accompany the candidate even while it waits for a free ring slot.
+#[derive(Clone, Debug)]
+pub struct Ticket {
+    state: Arc<AtomicU8>,
+    stamp: layout::Ticket,
+}
+
+impl Ticket {
+    pub fn layout_ticket(&self) -> layout::Ticket {
+        self.stamp
+    }
+
+    pub fn live(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), BUILDING | STAGING)
+    }
+
+    /// Build-side stop condition. Also true once published: a worker
+    /// must not keep editing an already authorized directory.
+    pub fn cancelled(&self) -> bool {
+        !self.live()
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.state.load(Ordering::Acquire) == PUBLISHED
+    }
+
+    pub fn same(&self, other: &Ticket) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    // Withdrawal never releases storage. Only the frame owner can withdraw
+    // a published ticket. Cleanup can repeat after a failed code clear.
+    fn revoke(&self, by: Revoker) -> Result<(), Error> {
+        self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            let allowed = match by {
+                Revoker::Owner => true,
+                Revoker::Producer => matches!(state, BUILDING | STAGING),
+                Revoker::Ledger => state == STAGING,
+            };
+            (allowed || state == REVOKED).then_some(REVOKED)
+        }).map(|_| ()).map_err(|_| Error::Stale)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Exhausted,
+    InvalidInput,
+    Allocation,
+    Stale,
+    Mismatch,
+}
+
+fn reserved<T>(n: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+    Ok(v)
+}
+
+/// Reject a partial refresh of a shared dependency. Mesh and material IDs
+/// live in separate namespaces. The scratch list is released before raster.
+fn check_references(inventory: &Inventory) -> Result<(), Error> {
+    if !inventory.complete {
+        return Ok(());
+    }
+    let mut refs = reserved(inventory.objects.len())?;
+    for material in [false, true] {
+        refs.clear();
+        refs.extend(
+            inventory
+                .objects
+                .iter()
+                .map(|o| if material { o.material } else { o.mesh }),
+        );
+        refs.sort_unstable_by_key(|r: &Resource| r.id);
+        if refs
+            .windows(2)
+            .any(|w| w[0].id == w[1].id && w[0].version != w[1].version)
+        {
+            return Err(Error::Mismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Exact shader coefficients, never reconstructed from a period name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Projection {
+    pub sun: [u32; 3],
+    pub axes: [[u32; 3]; 2],
+    pub origin: [u32; 2],
+    pub pitch: [u32; 2], // one fine cell, metres
+    pub fine: [u32; 2],
+}
+
+impl Projection {
+    pub fn of(v: &View) -> Result<Self, Error> {
+        let exact = |x: f64| x.is_finite() && (x as f32) as f64 == x;
+        guard_build(v.s).map_err(|_| Error::InvalidInput)?;
+        light07::view_ok(v.s, v.uf, v.vf).map_err(|_| Error::InvalidInput)?;
+        // Use the same coefficient, pitch, grid and extent checks as DIR
+        // publication before a malformed request could supersede a live job.
+        View::from_parts(
+            v.s,
+            v.uf,
+            v.vf,
+            v.u0 as f32,
+            v.v0 as f32,
+            v.grid,
+            v.dx as f32,
+            v.dy as f32,
+        )
+        .map_err(|_| Error::InvalidInput)?;
+        let wide_bits = |x: f32| f64::from(x).to_bits();
+        if v.d.map(f64::to_bits) != v.s.map(wide_bits)
+            || v.u.map(f64::to_bits) != v.uf.map(wide_bits)
+            || v.v.map(f64::to_bits) != v.vf.map(wide_bits)
+            || !v
+                .u
+                .into_iter()
+                .chain(v.v)
+                .all(|x| exact(x) && x.abs() <= 2.)
+            || ![v.u0, v.v0]
+                .into_iter()
+                .all(|x| exact(x) && x.abs() <= 131072.)
+            || ![v.dx, v.dy].into_iter().all(exact)
+        {
+            return Err(Error::InvalidInput);
+        }
+        // Preserve *every* shader bit, including the sign of a zero axis.
+        let bits = |x: f64| (x as f32).to_bits();
+        Ok(Self {
+            sun: v.s.map(f32::to_bits),
+            axes: [v.uf.map(f32::to_bits), v.vf.map(f32::to_bits)],
+            origin: [v.u0, v.v0].map(bits),
+            pitch: [v.dx, v.dy].map(bits),
+            fine: v.grid,
+        })
+    }
+}
+
+// Dot-product extrema at AABB corners. Do not clip by camera, district,
+// slope, z distance or height: every receiver in a column is a candidate.
+fn rect(view: &View, b: Bounds, receiver: bool) -> Result<Option<Rect>, Error> {
+    let corners: [[f32; 3]; 8] = std::array::from_fn(|i| {
+        let mut p = std::array::from_fn(|j| if i & (1 << j) == 0 { b.lo[j] } else { b.hi[j] });
+        if receiver {
+            p[1] += ORIGIN_LIFT;
+        }
+        p
+    });
+    // Slightly outside the SS07 broad phase, including exact contacts.
+    view.footprint(&corners, PAD + 1e-6)
+        .map_err(|_| Error::InvalidInput)
+}
+
+/// A receiver outside this finite table still uses the current RT scene.
+/// Preserve it in the impact list even when both clipped rectangles vanish.
+/// Dot-product intervals are in metres and deliberately have no depth cut.
+fn overlaps_column(view: &View, caster: Bounds, target: Bounds, receiver: bool) -> bool {
+    [view.u, view.v].into_iter().all(|axis| {
+        let interval = |b: Bounds, lift: bool| {
+            let mut lo = 0.0;
+            let mut hi = 0.0;
+            for i in 0..3 {
+                let dy = if lift && i == 1 { ORIGIN_LIFT } else { 0.0 };
+                let a = f64::from(b.lo[i] + dy) * axis[i];
+                let z = f64::from(b.hi[i] + dy) * axis[i];
+                lo += a.min(z);
+                hi += a.max(z);
+            }
+            (lo, hi)
+        };
+        let (a, b) = interval(caster, false);
+        let (c, d) = interval(target, receiver);
+        let margin = 2.0 * (PAD + 1e-6);
+        a <= d + margin && c <= b + margin
+    })
+}
+
+/// Union the *separate* edit envelopes. A cursor per visible-in-table
+/// envelope, not per overlapping page. Never join unrelated districts by
+/// bounding the whole batch. The heap emits spans in global page order.
+fn closure(changes: &[Impact], cw: u32, ch: u32) -> Result<Vec<u32>, Error> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let mut cursors = BinaryHeap::new();
+    for r in changes.iter().filter_map(|c| c.affected).map(Rect::pages) {
+        if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > cw || r.y1 > ch {
+            return Err(Error::InvalidInput);
+        }
+        let row = r.y0 * cw;
+        cursors.try_reserve(1).map_err(|_| Error::Allocation)?;
+        cursors.push(Reverse((row + r.x0, row + r.x1, r.y1 - r.y0)));
+    }
+    let mut ids = Vec::new();
+    let mut end = 0;
+    while let Some(Reverse((first, stop, left))) = cursors.pop() {
+        if stop > end {
+            let start = first.max(end);
+            ids.try_reserve((stop - start) as usize).map_err(|_| Error::Allocation)?;
+            ids.extend(start..stop);
+            end = stop;
+        }
+        if left > 1 {
+            cursors.push(Reverse((first + cw, stop + cw, left - 1)));
+        }
+    }
+    layout::dirty_check(&ids, cw, ch).map_err(|_| Error::InvalidInput)?;
+    Ok(ids)
+}
+
+/// Upload::coarse emits strictly ascending global indices. Coalesce only
+/// adjacent members in one coarse row. Each rectangle lies inside one
+/// original P2 bin since strip_rows is a multiple of PAGE_SIDE.
+pub fn exact_dirty_strips(ids: &[u32], cw: u32, ch: u32) -> Option<Vec<Rect>> {
+    let runs = layout::dirty_runs(ids, cw, ch).ok()?;
+    let mut strips = Vec::new();
+    for run in runs {
+        strips.try_reserve(1).ok()?;
+        strips.push(run.fine());
+    }
+    Some(strips)
+}
+
+/// Only on a private fork of the checked resident. The owner checks its
+/// live capability, base, view and configured ABI before forking. A stamp
+/// alone never grants publication. Do not seal until the last commit.
+pub fn prepare_local(
+    dir: &mut DirBuf,
+    ticket: layout::Ticket,
+    ids: &[u32],
+    direct: bool,
+) -> Result<(Vec<Rect>, Vec<u32>), Error> {
+    if dir.words.len() < layout::HEAD_WORDS || !ticket.live() || dir.ticket() != ticket {
+        return Err(Error::Stale);
+    }
+    let [cw, ch] = dir.coarse_grid();
+    let strips = exact_dirty_strips(ids, cw, ch).ok_or(Error::InvalidInput)?;
+    // Bound every write of P1 invalidate before touching the first entry.
+    // The read-only base has already passed P1's full content check.
+    column_flags(dir)?;
+    let w = &dir.words;
+    let cells = (cw * ch) as usize;
+    let table = layout::HEAD_WORDS + cells * layout::COARSE_WORDS;
+    let [mx, my] = layout::super_grid(cw, ch);
+    let mut end = table;
+    for (offset, words) in [
+        (layout::H_NEAR_BASE, cells),
+        (layout::H_AUX_BASE, cells * layout::AUX_WORDS),
+        (layout::H_SUPER_BASE, (mx * my) as usize * layout::SUPER_WORDS),
+    ] {
+        if w[offset] != 0 {
+            if w[offset] as usize != end {
+                return Err(Error::Mismatch);
+            }
+            end += words;
+        }
+    }
+    if w[layout::H_DIR_WORDS] as usize != table || w.len() != end
+        || w[layout::H_TAIL_WORDS] as usize != (if end == table { 0 } else { end })
+    {
+        return Err(Error::Mismatch);
+    }
+    // P2's split form also takes exactly these same runs through invalidate.
+    // Clear intersecting summaries once per run, never per missing corner.
+    let mut retired = reserved(if direct { ids.len().min(cw as usize) } else { ids.len() })?;
+    for &strip in &strips {
+        layout::invalidate(dir, strip, &mut retired);
+        if direct {
+            retired.clear();
+        }
+    }
+    // Direct still owns all detached slots through its old lease. Never
+    // leak the temporary slot list to Whole's retirement queue.
+    Ok((strips, if direct { Vec::new() } else { retired }))
+}
+
+/// All inputs not local to one object. Resource is the device/pool epoch,
+/// separate from the per-upload binding generation. Never key by pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inputs {
+    /// Period and logical light generation. Never pack direction into a
+    /// generation: Projection keeps all three unabridged IEEE words.
+    pub light: Resource,
+    pub projection: Projection,
+    pub resource: Resource,
+    pub algorithm: u64,
+    pub quality: u64,
+    pub selection: u64, // final fit/cap/opacity policy
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub inputs: Inputs,
+    pub world: u64,
+    pub city: u64, // version of the final opaque caster stream
+    pub snapshot: u32,
+    pub epoch: u32,
+}
+
+/// Immutable publisher facts attached to the globally unique epoch. These
+/// are exact versions, not hashes of IDs or a camera-visible subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dependencies {
+    pub directions: u64, // all contributing directions, including moving lights
+    pub casters: u64,    // complete final casting set; policy is Inputs::selection
+    pub receivers: u64,  // complete receiver domain, including offscreen
+    pub sun_w: u32,      // actual uniform, f32::to_bits
+    pub columns: u32,    // includes AUX mode, SOLO, NEAR, SUPER and ROWS
+    pub direct: bool,
+    pub runs: bool,      // selected row allocation policy, not a promise of space
+}
+
+/// P2 Paths::bits. Intent is provenance only. Identity uses the selected
+/// recipe, and publication requires the producer's matching final report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathChoice {
+    pub requested: u32,
+    pub selected: u32,
+}
+
+const PATH_DIRECT: u32 = 1;
+const PATH_ROWS: u32 = 1 << 1;
+const PATH_RUNS: u32 = 1 << 2;
+const PATH_DAY: u32 = 1 << 3;
+const PATH_QUAD: u32 = 3 << 4;
+const PATH_FUSED: u32 = 1 << 6;
+const PATH_CLUSTER: u32 = 1 << 11;
+const PATH_KNOWN: u32 = (1 << 12) - 1;
+const RECIPE_MASK: u64 = 0xffff_00ff_ffff_0000;
+const UNREPORTED: u8 = 0;
+const MATCHED: u8 = 1;
+const MISMATCHED: u8 = 2;
+const CLOSED: u8 = 3;
+
+impl PathChoice {
+    pub fn algorithm(self, recipe: u64, columns: u32) -> Result<u64, Error> {
+        let p = self.selected;
+        if recipe & !RECIPE_MASK != 0 || columns > 0xff || p & !PATH_KNOWN != 0
+            || p & PATH_QUAD == PATH_QUAD
+            || (p & PATH_ROWS != 0) != (columns & layout::COL_ROWS != 0)
+        {
+            return Err(Error::Mismatch);
+        }
+        Ok(recipe | (u64::from(columns) << 40) | u64::from(p))
+    }
+
+    fn permits(self, key: Key, deps: Dependencies) -> bool {
+        let p = self.selected;
+        let algorithm = key.inputs.algorithm;
+        self.algorithm(algorithm & RECIPE_MASK, deps.columns) == Ok(algorithm)
+            && (p & PATH_DIRECT != 0) == deps.direct
+            && (p & PATH_RUNS != 0) == deps.runs
+            && (p & PATH_DAY == 0 || (key.inputs.light.id == 1
+                && p & (PATH_QUAD | PATH_FUSED) == 0
+                && deps.columns & (layout::COL_AUX_COVER | layout::COL_NEAR) == 0))
+    }
+}
+
+pub fn abi_for_columns(columns: u32) -> u32 {
+    layout::columns_abi(columns)
+}
+
+impl Dependencies {
+    // Only changes covered by two complete object inventories can be local.
+    // Any inclusion/fit or receiver-domain policy change must also advance
+    // Inputs::selection. collect checks each changed set has an actual delta.
+    fn same_policy(self, old: Self) -> bool {
+        self == Self { casters: self.casters, receivers: self.receivers, ..old }
+    }
+
+    fn valid(self, key: Key, view: &View) -> bool {
+        self.directions != 0 && self.casters != 0 && self.receivers != 0
+            && key.city != 0 && key.inputs.resource.version != 0
+            && (0x0080_0000..0x7f80_0000).contains(&self.sun_w)
+            && light07::day_of(view.s) == Some(self.sun_w > 0x3f00_0000)
+            && columns_match(view.s, self.columns)
+    }
+}
+
+/// Issued by the producer of the *actual*, immutable, post-fit AS stream.
+/// No pointer, Buffer, or geometry copy is retained in a plan or a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsStamp {
+    pub snapshot: u32,
+    pub city: u64,
+    pub resource: Resource,
+    pub triangles: usize,
+}
+
+impl AsStamp {
+    pub fn vertex_count(self) -> Result<usize, Error> {
+        // Same city limit as trace::finish_fleet, before any slice creation.
+        if self.triangles == 0 || self.triangles > (1 << 24) {
+            return Err(Error::InvalidInput);
+        }
+        self.triangles.checked_mul(3).ok_or(Error::InvalidInput)
+    }
+
+    pub fn byte_len(self) -> Result<usize, Error> {
+        self.vertex_count()?
+            .checked_mul(std::mem::size_of::<[f32; 3]>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(Error::InvalidInput)
+    }
+
+    pub fn matches(self, key: Key) -> bool {
+        self.snapshot != 0 && self.snapshot == key.snapshot
+            && self.city != 0 && self.city == key.city
+            && self.resource.version != 0 && self.resource == key.inputs.resource
+            && self.byte_len().is_ok()
+    }
+}
+
+impl Plan {
+    fn require_source(&self, actual: AsStamp) -> Result<(), Error> {
+        if !self.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if !actual.matches(self.key()) || self.next.source.is_some_and(|s| s != actual) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
+    /// Borrow only during a private build. P2 must discard a staged result
+    /// if the ticket dies while building. Publication is a separate step.
+    /// The result cannot borrow the callback's slice.
+    pub fn with_as_points<T>(
+        &self,
+        actual: AsStamp,
+        points: &[[f32; 3]],
+        build: impl FnOnce(&[[f32; 3]]) -> T,
+    ) -> Result<T, Error> {
+        self.require_source(actual)?;
+        if points.len() != actual.vertex_count()? {
+            return Err(Error::Mismatch);
+        }
+        let result = build(points);
+        self.require_source(actual)?;
+        Ok(result)
+    }
+
+    /// Producer replays fit and the exact class/primitive order on demand.
+    /// Never infer a stream from the compacted acceleration structure.
+    pub fn with_rebuilt_points<T>(
+        &self,
+        expected: AsStamp,
+        acquire: impl FnOnce() -> Result<(AsStamp, Vec<[f32; 3]>), Error>,
+        build: impl FnOnce(&[[f32; 3]]) -> T,
+    ) -> Result<T, Error> {
+        self.require_source(expected)?;
+        let (actual, points) = acquire()?;
+        if actual != expected {
+            return Err(Error::Mismatch);
+        }
+        self.require_source(actual)?;
+        if points.len() != actual.vertex_count()?
+            || points.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.with_as_points(actual, &points, build)
+    }
+}
+
+/// A profile is identified by the exact projection AND this resource.
+/// The publisher may intentionally inherit the same light generation
+/// through a geometry-only edit. Sky direction is always checked as well.
+pub fn solar_light(period: u32, sun: [f32; 3], light_gen: u64) -> Result<Resource, Error> {
+    guard_build(sun).map_err(|_| Error::InvalidInput)?;
+    let expected = match light07::day_of(sun) {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => return Err(Error::InvalidInput),
+    };
+    if period != expected || light_gen == 0 {
+        return Err(Error::InvalidInput);
+    }
+    Ok(Resource { id: u64::from(period), version: light_gen })
+}
+
+impl Key {
+    fn valid_light(&self) -> bool {
+        let light = self.inputs.light;
+        let Ok(period) = u32::try_from(light.id) else {
+            return false;
+        };
+        light.version <= self.world
+            && solar_light(period, self.inputs.projection.sun.map(f32::from_bits), light.version)
+                == Ok(light)
+    }
+}
+
+/// C05 Snapshot::mirror(). Indices 0..7 are Geometry, Rt, Material, Shadow,
+/// Lighting, GlassMask, Segments. Index 7 is reserved and must stay empty.
+pub type CoreMirror = (u64, [u64; 3], [u64; 8]);
+
+/// Actual submission records, never copied from the candidate DIR. Passes
+/// are logical snapshot stamps. Subresources carry their physical part IDs.
+pub struct CoreUse {
+    pub bound: CoreMirror,
+    pub required: u8,
+    pub main: u32,
+    pub shadow: u32,
+    pub mirror: u32,
+    pub instances: u64,
+    pub hits: u64,
+    pub blocks: u64,
+}
+
+/// A frame comes from one immutable scene. Validate the independent stamps
+/// from the actual bound resources, never derive them from the solar header.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub key: Key,
+    pub main: u32,
+    pub shadow: u32,
+    pub mirror: u32,
+    pub geometry: u32,
+    pub instances: u32,
+    pub materials: u32,
+    pub hits: u32,
+    pub acceleration: u32,
+    /// Includes the 64 m height early-out in town_sun (runs *before* RT).
+    pub blocks: u32,
+}
+
+impl Frame {
+    /// Required when attached to CORE. Snapshot::mirror is the *committed*
+    /// vector. Inherited older physical versions are legal only if that exact
+    /// version is still named by the publisher and is the one being bound.
+    pub fn from_core(key: Key, committed: CoreMirror, used: CoreUse) -> Result<Self, Error> {
+        let (world, vv, parts) = committed;
+        let present = parts
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (i, &g)| mask | (u8::from(g != 0) << i));
+        const SOLAR_REQUIRED: u8 = 0b0001_1111;
+        if key.world != world
+            || !key.valid_light()
+            || key.snapshot == 0
+            || world == 0
+            || u32::try_from(world).ok() != Some(key.snapshot)
+            || vv.iter().any(|&n| n == 0 || n > world)
+            || vv
+                != [
+                    key.city,
+                    key.inputs.light.version,
+                    key.inputs.resource.version,
+                ]
+            || committed != used.bound
+            || parts[7] != 0
+            || parts.iter().any(|&g| g > world)
+            || present != used.required
+            || present & SOLAR_REQUIRED != SOLAR_REQUIRED
+            || used.instances != parts[0]
+            || used.hits != parts[1]
+            || used.blocks != parts[3]
+        {
+            return Err(Error::Mismatch);
+        }
+        let frame = Self {
+            key,
+            main: used.main,
+            shadow: used.shadow,
+            mirror: used.mirror,
+            geometry: key.snapshot,
+            instances: key.snapshot,
+            materials: key.snapshot,
+            hits: key.snapshot,
+            acceleration: key.snapshot,
+            blocks: key.snapshot,
+        };
+        if !frame.coherent() {
+            return Err(Error::Mismatch);
+        }
+        Ok(frame)
+    }
+
+    /// A re-used allocation still needs a C05 proof for the new snapshot.
+    /// These are independent logical publication stamps, never DIR values.
+    pub fn coherent(&self) -> bool {
+        self.key.world != 0
+            && self.key.snapshot != 0
+            && [
+                self.main,
+                self.shadow,
+                self.mirror,
+                self.geometry,
+                self.instances,
+                self.materials,
+                self.hits,
+                self.acceleration,
+                self.blocks,
+            ]
+            .iter()
+            .all(|&s| s == self.key.snapshot)
+    }
+}
+
+struct Scene {
+    view: View,
+    key: Key,
+    inventory: Inventory,
+    columns: Option<u32>,
+    deps: Option<Dependencies>,
+    source: Option<AsStamp>,
+    paths: Option<PathChoice>,
+}
+
+pub struct Plan {
+    ticket: Ticket,
+    path_state: AtomicU8,
+    base: Option<Arc<Scene>>,
+    next: Arc<Scene>,
+    reason: Option<Reason>,
+    // Sorted closure shared with Upload. Full builds use an implicit range.
+    ids: Arc<Vec<u32>>,
+    changes: Vec<Impact>,
+    world_sweep: Option<Bounds>,
+    receivers: Vec<u64>,
+}
+
+fn footprint(v: &View, object: Option<&Object>) -> Result<Option<Footprint>, Error> {
+    let Some(o) = object.filter(|o| o.caster) else {
+        return Ok(None);
+    };
+    Ok(rect(v, o.bounds, false)?.map(|rect| Footprint {
+        object: o.id,
+        version: o.revision,
+        rect,
+    }))
+}
+
+impl Plan {
+    pub fn paths(&self) -> Option<PathChoice> {
+        self.next.paths
+    }
+
+    /// A contradictory observation poisons this candidate, including
+    /// when the producer reported success earlier. Close once at commit.
+    pub fn confirm_paths(&self, actual: u32) -> Result<(), Error> {
+        if !self.ticket.live() {
+            return Err(Error::Stale);
+        }
+        let choice = self.paths().ok_or(Error::InvalidInput)?;
+        let matched = actual == choice.selected;
+        let state = self.path_state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            match old {
+                UNREPORTED | MATCHED => Some(if matched { MATCHED } else { MISMATCHED }),
+                _ => None,
+            }
+        });
+        if !self.ticket.live() || state == Err(CLOSED) {
+            return Err(Error::Stale);
+        }
+        if !matched || state.is_err() {
+            // Close only this in-progress capability. A finalizer that
+            // already closed the report won the race and returned above.
+            let _ = self.ticket.revoke(Revoker::Producer);
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
+    fn close_paths(&self, flags: u32) -> bool {
+        let Some(paths) = self.paths() else { return true };
+        (paths.selected & PATH_DAY == 0 || flags == layout::FLAG_UPPER)
+            && self.path_state.compare_exchange(
+                MATCHED, CLOSED, Ordering::AcqRel, Ordering::Acquire,
+            ).is_ok()
+    }
+
+    /// Physical clustering is permitted only on a new full directory.
+    /// Even four dirty corners don't grant a second local commit order.
+    pub fn allows_cluster(&self) -> bool {
+        self.ticket.live() && self.all()
+            && self.paths().is_some_and(|p| p.selected & PATH_CLUSTER != 0)
+    }
+
+    /// Check the scope of a Grant. An empty local edit is
+    /// Some(&[]), never permission to replace the entire table.
+    pub fn matches_scope(&self, resident: Option<Key>, ids: Option<&[u32]>) -> bool {
+        if !self.ticket.live() {
+            return false;
+        }
+        if self.all() {
+            return ids.is_none();
+        }
+        resident.is_some() && resident == self.base_key() && ids.is_some_and(|given| {
+            std::ptr::eq(given, self.ids.as_slice()) || given == self.ids.as_slice()
+        })
+    }
+
+    fn cells(&self) -> u32 {
+        let [cw, ch] = self.next.view.grid.map(|n| n / PAGE_SIDE);
+        cw * ch
+    }
+
+    fn contains_page(&self, ci: u32) -> bool {
+        ci < self.cells() && (self.all() || self.ids.binary_search(&ci).is_ok())
+    }
+
+    fn intersects_pages(&self, r: Rect) -> bool {
+        let cw = self.next.view.grid[0] / PAGE_SIDE;
+        let mut y = r.y0;
+        while y < r.y1 {
+            let i = self.ids.partition_point(|&ci| ci < y * cw + r.x0);
+            let Some(&ci) = self.ids.get(i) else { return false };
+            let row = ci / cw;
+            if row >= r.y1 {
+                return false;
+            }
+            let x = ci % cw;
+            if x >= r.x0 && x < r.x1 {
+                return true;
+            }
+            // Jump across empty rows. A hit left of x0 must be on a
+            // later row, so that row must still be searched from x0.
+            y = if x < r.x0 { row } else { row + 1 };
+        }
+        false
+    }
+
+    /// S3 admission for a local raster. The list is strictly increasing,
+    /// so checking the distance between endpoints also excludes every gap.
+    pub fn allows_strip(&self, rect: Rect) -> bool {
+        let [w, h] = self.next.view.grid;
+        if !self.ticket.live() || self.all() || !rect.aligned()
+            || rect.x0 >= rect.x1 || rect.x1 > w || rect.y1 > h
+            || rect.y0.checked_add(PAGE_SIDE) != Some(rect.y1)
+        {
+            return false;
+        }
+        let r = rect.pages();
+        let row = r.y0 * (w / PAGE_SIDE);
+        let first = row + r.x0;
+        let Ok(i) = self.ids.binary_search(&first) else { return false };
+        self.ids.get(i + r.w() - 1) == Some(&(row + r.x1 - 1))
+    }
+
+    pub fn ticket(&self) -> &Ticket {
+        &self.ticket
+    }
+    pub fn key(&self) -> Key {
+        self.next.key
+    }
+    pub fn light_key(&self) -> light07::LightKey {
+        let key = self.key();
+        light07::LightKey {
+            sun: key.inputs.projection.sun,
+            snapshot: key.snapshot,
+            epoch: key.epoch,
+        }
+    }
+    pub fn layout_ticket(&self) -> layout::Ticket {
+        self.ticket.layout_ticket()
+    }
+    pub fn base_key(&self) -> Option<Key> {
+        self.base.as_ref().map(|s| s.key)
+    }
+    /// A change of projection, scene casters or shared opacity policy can
+    /// invalidate the 64 m height early-out even outside the fine table.
+    /// False allows only explicitly stamped inheritance from the publisher.
+    pub fn rebuild_blocks(&self) -> bool {
+        // Height inputs can include a non-caster (e.g. a building omitted
+        // by the opaque fit). The world must also version block-only edits.
+        self.all() || !self.changes.is_empty()
+    }
+
+    pub fn old(&self) -> &[Object] {
+        self.base
+            .as_ref()
+            .map_or(&[], |s| s.inventory.objects.as_slice())
+    }
+    pub fn new_objects(&self) -> &[Object] {
+        &self.next.inventory.objects
+    }
+    pub fn changes(&self) -> &[Impact] {
+        &self.changes
+    }
+    pub fn receivers(&self) -> &[u64] {
+        &self.receivers
+    }
+
+    /// Resolve edits lazily, including otherwise unchanged casters on a
+    /// global relight. No second city-size array of footprints is needed.
+    pub fn edit_footprint(&self, id: u64) -> Result<Option<EditFootprint>, Error> {
+        let old = self.old();
+        let new = self.new_objects();
+        let a = old.binary_search_by_key(&id, |o| o.id).ok().map(|i| &old[i]);
+        let b = new.binary_search_by_key(&id, |o| o.id).ok().map(|i| &new[i]);
+        let change = self.changes.binary_search_by_key(&id, |c| c.id)
+            .ok().map(|i| &self.changes[i]);
+        let swept = match change {
+            Some(c) => c.swept,
+            None if self.all() => match a.or(b) {
+                Some(o) => o.bounds,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        let prior = match &self.base {
+            Some(s) => rect(&s.view, swept, false)?,
+            None => None,
+        };
+        Ok(Some(EditFootprint {
+            old_region: a.map(|o| o.region),
+            new_region: b.map(|o| o.region),
+            swept,
+            prior,
+            target: rect(&self.next.view, swept, false)?,
+        }))
+    }
+
+    /// In-grid objects use the actual dirty page union. A clipped target
+    /// may share a column entirely outside the table. Test that part in
+    /// world space, without imposing the receiver ray lift on a caster.
+    fn touches_edit(&self, bounds: Bounds, receiver: bool) -> Result<bool, Error> {
+        let view = &self.next.view;
+        if let Some(r) = rect(view, bounds, receiver)? {
+            if self.intersects_pages(r.pages()) {
+                return Ok(true);
+            }
+            if r.x0 > 0 && r.y0 > 0 && r.x1 < view.grid[0] && r.y1 < view.grid[1] {
+                return Ok(false);
+            }
+        }
+        let Some(envelope) = self.world_sweep else { return Ok(false) };
+        if !overlaps_column(view, envelope, bounds, receiver) {
+            return Ok(false);
+        }
+        // Avoid filling the gap between unrelated edits. On large batches
+        // keep the conservative union instead of a quadratic rescan.
+        Ok(self.changes.len() > 64 || self.changes.iter().any(|edit| {
+            edit.affects_columns && overlaps_column(view, edit.swept, bounds, receiver)
+        }))
+    }
+
+    /// Report the sources to revisit, including *unchanged* buildings behind
+    /// a removal. None means the whole final stream, never an empty district.
+    /// S3 still bins the full final AS: IDs are not triangle ownership proof.
+    pub fn rebuild_casters(&self) -> Result<Option<Vec<u64>>, Error> {
+        if self.all() || !self.next.inventory.complete {
+            return Ok(None);
+        }
+        let mut ids = Vec::new();
+        for o in self.new_objects().iter().filter(|o| o.caster) {
+            if self.touches_edit(o.bounds, false)? {
+                ids.try_reserve(1).map_err(|_| Error::Allocation)?;
+                ids.push(o.id);
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Both endpoint districts, exposed casters and receivers. None means
+    /// a global invalidation. This list never clips a swept edit or a ray.
+    pub fn affected_regions(&self) -> Result<Option<Vec<u64>>, Error> {
+        let Some(casters) = self.rebuild_casters()? else {
+            return Ok(None);
+        };
+        // A transient has no endpoint district. Report global scope to
+        // other caches even if the solar columns alone are known exactly.
+        if self.changes.iter().any(|c| {
+            self.old().binary_search_by_key(&c.id, |o| o.id).is_err()
+                && self.new_objects().binary_search_by_key(&c.id, |o| o.id).is_err()
+        }) {
+            return Ok(None);
+        }
+        let mut regions = Vec::new();
+        for o in self.old().iter().chain(self.new_objects()) {
+            if self.changes.binary_search_by_key(&o.id, |c| c.id).is_ok()
+                || self.receivers.binary_search(&o.id).is_ok()
+                || casters.binary_search(&o.id).is_ok()
+            {
+                regions.try_reserve(1).map_err(|_| Error::Allocation)?;
+                regions.push(o.region);
+            }
+        }
+        regions.sort_unstable();
+        regions.dedup();
+        Ok(Some(regions))
+    }
+    pub fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+    pub fn all(&self) -> bool {
+        self.reason.is_some()
+    }
+    pub fn dirty(&self) -> impl Iterator<Item = u32> + '_ {
+        let count = if self.all() { self.cells() } else { 0 };
+        (0..count).chain(self.ids.iter().copied())
+    }
+
+    /// Row-major P1 SUPER indices. A boundary tile may have <16 children.
+    /// S3 re-reduces every touched tile, including its clean neighbours.
+    pub fn dirty_super(&self) -> impl Iterator<Item = u32> + '_ {
+        let [w, h] = self.next.view.grid.map(|n| n / PAGE_SIDE);
+        let [cols, rows] = layout::super_grid(w, h);
+        (0..cols * rows).filter(move |&i| {
+            let x = (i % cols) * 4;
+            let y = (i / cols) * 4;
+            self.all() || self.intersects_pages(Rect {
+                x0: x, x1: (x + 4).min(w), y0: y, y1: (y + 4).min(h),
+            })
+        })
+    }
+
+    fn collect(&mut self, motion: &[Motion], width: u32) -> Result<(), Error> {
+        let v = &self.next.view;
+        let baseline = self.base.as_deref();
+        let old_view = baseline.map_or(v, |s| &s.view);
+        let old = baseline.map_or(&[][..], |s| s.inventory.objects.as_slice());
+        let new = &self.next.inventory.objects;
+        let (mut a, mut b, mut m) = (0, 0, 0);
+        let mut caster_edit = false;
+        let mut receiver_edit = false;
+        // Three-way merge. A transient object can exist only in the edit
+        // log, before, between or after the two sorted endpoint streams.
+        while a < old.len() || b < new.len() || m < motion.len() {
+            let id = old
+                .get(a)
+                .map_or(u64::MAX, |o| o.id)
+                .min(new.get(b).map_or(u64::MAX, |o| o.id))
+                .min(motion.get(m).map_or(u64::MAX, |p| p.id));
+            let before = old.get(a).filter(|o| o.id == id);
+            let after = new.get(b).filter(|o| o.id == id);
+            a += usize::from(before.is_some());
+            b += usize::from(after.is_some());
+            let path = motion.get(m).filter(|p| p.id == id);
+            m += usize::from(path.is_some());
+            if before == after && path.is_none() {
+                continue;
+            }
+            let mut swept = match (before, after) {
+                (Some(x), Some(y)) => {
+                    if path.is_none()
+                        && (x.transform != y.transform
+                            || x.mesh != y.mesh
+                            || x.bounds != y.bounds
+                            || x.region != y.region)
+                    {
+                        self.reason.get_or_insert(Reason::MissingSweep);
+                    }
+                    x.bounds.union(y.bounds)
+                }
+                (Some(o), None) | (None, Some(o)) => o.bounds,
+                (None, None) => path.ok_or(Error::InvalidInput)?.swept,
+            };
+            if let Some(p) = path {
+                swept = swept.union(p.swept);
+            }
+            // No endpoints means unknown casting policy during the motion.
+            // Invalidate its complete envelope. A transient alone cannot
+            // explain different final geometry between the two endpoints.
+            let transient = before.is_none() && after.is_none();
+            let endpoint_casts = before.is_some_and(|o| o.caster)
+                || after.is_some_and(|o| o.caster);
+            // The log carries an envelope, not a continuous visibility
+            // history. Even a noncaster at both ends may have cast inside
+            // the sweep, but cannot explain a change of final AS content.
+            let casts = endpoint_casts || transient || path.is_some();
+            caster_edit |= endpoint_casts && before != after;
+            receiver_edit |= before != after && (before.is_some_and(|o| o.receiver)
+                || after.is_some_and(|o| o.receiver));
+            if casts {
+                self.world_sweep = Some(self.world_sweep.map_or(swept, |b| b.union(swept)));
+            }
+            let previous = footprint(old_view, before)?;
+            let current = footprint(v, after)?;
+            // Form the union in ONE basis. A change of basis forces a full
+            // build, but the impact log still records both native footprints.
+            let mut affected = if casts { rect(v, swept, false)? } else { None };
+            let old_in_target = if baseline.is_some_and(|s|
+                s.key.inputs.projection != self.next.key.inputs.projection)
+            {
+                footprint(v, before)?.map(|p| p.rect)
+            } else {
+                previous.as_ref().map(|p| p.rect)
+            };
+            for r in [old_in_target, current.as_ref().map(|p| p.rect)].into_iter().flatten() {
+                affected = Some(affected.map_or(r, |all| all.union(r)));
+            }
+            self.changes.try_reserve(1).map_err(|_| Error::Allocation)?;
+            self.changes.push(Impact {
+                id,
+                swept,
+                affects_columns: casts,
+                old: previous,
+                new: current,
+                affected,
+            });
+        }
+        if !caster_edit && baseline.is_some_and(|s| s.key.city != self.next.key.city) {
+            self.reason.get_or_insert(Reason::UnexplainedCityChange);
+        }
+        if let (Some(a), Some(b)) = (baseline.and_then(|s| s.deps), self.next.deps) {
+            if (a.casters != b.casters && !caster_edit)
+                || (a.receivers != b.receivers && !receiver_edit)
+            {
+                self.reason.get_or_insert(Reason::InputsChanged);
+            }
+        }
+        if self.reason.is_none() {
+            self.ids = Arc::new(closure(&self.changes, width, v.grid[1] / PAGE_SIDE)?);
+        }
+        // List old and new receivers, including removals. A source edit also
+        // changes its own reception even when no caster column changed.
+        for o in old.iter().chain(new).filter(|o| o.receiver) {
+            let affected = self.reason.is_some()
+                || self.changes.binary_search_by_key(&o.id, |c| c.id).is_ok()
+                || self.touches_edit(o.bounds, true)?;
+            if !affected {
+                continue;
+            }
+            self.receivers
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+            self.receivers.push(o.id);
+        }
+        self.receivers.sort_unstable();
+        self.receivers.dedup();
+        Ok(())
+    }
+}
+
+/// Single owner, including during the final completion/encoding handoff.
+/// Keep the prior immutable scene alive on the renderer until its GPU fence.
+#[derive(Default)]
+pub struct Tracker {
+    published: Option<Arc<Scene>>,
+    published_header: Option<[u32; layout::HEAD_WORDS]>,
+    published_words: usize,
+    minimum_snapshot: u32,
+    // After a frame-boundary edit the old table is unbindable. Only a
+    // complete, uninterrupted edit log may still use it as a COW base.
+    fork_for: Option<u32>,
+    owner: Option<Ticket>,
+    latest: Option<Key>,
+    latest_columns: Option<u32>,
+    latest_deps: Option<Dependencies>,
+    latest_source: Option<AsStamp>,
+    latest_paths: Option<PathChoice>,
+    keep_previous: bool,
+    previous: Option<Ticket>,
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Tracker {
+    /// Optional active-period experiment. Only a still-bound *old* scene
+    /// can use its authorization while a new candidate is being prepared.
+    pub fn with_previous(enabled: bool) -> Self {
+        let mut tracker = Self::default();
+        tracker.keep_previous = enabled;
+        tracker
+    }
+
+    fn revoke(slot: &mut Option<Ticket>) {
+        if let Some(t) = slot.take() {
+            let _ = t.revoke(Revoker::Owner);
+        }
+    }
+
+    /// Call on background transition, resource loss or GPU error. An ordinary
+    /// edit uses begin() which performs its own invalidation.
+    /// No late worker can restore eligibility; resume needs a fresh epoch.
+    pub fn cancel(&mut self) {
+        self.fork_for = None;
+        Self::revoke(&mut self.owner);
+        Self::revoke(&mut self.previous);
+    }
+
+    /// Advance on a committed edit notification, never on a speculative
+    /// request. A duplicate notification must not cancel the replacement.
+    /// CPU metadata can remain as a clean base; the old ticket cannot bind.
+    pub fn invalidate_before(&mut self, snapshot: u32) -> Result<(), Error> {
+        if snapshot == 0 {
+            return Err(Error::InvalidInput);
+        }
+        if snapshot < self.minimum_snapshot
+            || self.published.as_ref().is_some_and(|s| s.key.snapshot > snapshot)
+        {
+            return Err(Error::Stale);
+        }
+        if snapshot == self.minimum_snapshot {
+            return Ok(());
+        }
+        self.minimum_snapshot = snapshot;
+        if self.owner.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
+            self.fork_for = self.owner.as_ref()
+                .filter(|t| t.authorized())
+                .map(|_| snapshot);
+            Self::revoke(&mut self.owner);
+        } else {
+            // A skipped edit may have supplied the only motion envelope.
+            self.fork_for = None;
+        }
+        // A newer pending candidate must not shield the older retained
+        // authorization from an intervening committed edit.
+        if self.previous.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
+            Self::revoke(&mut self.previous);
+        }
+        Ok(())
+    }
+
+    /// Completion-side failure only revokes its own in-progress request.
+    /// A late failure must not tear down the new binding.
+    pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
+        // Direct cleanup may already have stopped the worker. Only remove
+        // that exact owner and never tear down an authorized generation.
+        if ticket.authorized() || !self.owner.as_ref().is_some_and(|t| t.same(ticket)) {
+            return Err(Error::Stale);
+        }
+        Self::revoke(&mut self.owner);
+        Ok(())
+    }
+
+    pub fn current(&self, t: &Ticket) -> bool {
+        t.stamp.snapshot >= self.minimum_snapshot
+            && self.owner.as_ref().is_some_and(|p| p.same(t))
+            && t.live()
+    }
+
+    fn ready(&self) -> bool {
+        self.owner.as_ref().is_some_and(Ticket::authorized)
+            || self.previous.as_ref().is_some_and(Ticket::authorized)
+    }
+
+    /// An old ticket may still serve its own, fully retained scene while a
+    /// different light is building. Never transplant that ticket to a new AS.
+    pub fn authorized_ticket(&self, key: Key) -> Option<&Ticket> {
+        if key.snapshot < self.minimum_snapshot || self.published.as_ref()?.key != key {
+            return None;
+        }
+        self.owner.iter().chain(self.previous.iter()).find(|t| {
+            t.authorized() && t.stamp.snapshot == key.snapshot && t.stamp.epoch == key.epoch
+        })
+    }
+
+    /// Only the scene owner calls begin. The caller supplies the scene
+    /// snapshot, never an epoch. All fallible planning precedes revocation.
+    /// A rejected request cannot consume an epoch or evict the current job.
+    pub fn begin(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+    ) -> Result<Plan, Error> {
+        self.prepare(key, view, inventory, motion, None, None, None, None)
+    }
+
+    /// Pin an explicit P1 column mode before superseding another job.
+    pub fn begin_with_columns(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        columns: u32,
+    ) -> Result<Plan, Error> {
+        if !columns_match(view.s, columns) {
+            return Err(Error::InvalidInput);
+        }
+        self.prepare(key, view, inventory, motion, Some(columns), None, None, None)
+    }
+
+    /// Optional R5 admission for the current 218 period and light uniform.
+    /// No ticket is consumed on a transient/unsupported direction. The
+    /// host callback passes this exact build view to C02 admit07. Keeping
+    /// it as an argument lets the whole-pool host omit the optional module.
+    pub fn begin_preflight(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        columns: u32,
+        preflight: impl FnOnce(&View) -> Result<([u32; 3], bool), light07::Reject>,
+    ) -> Result<Plan, Error> {
+        let (sun, day) = preflight(&view).map_err(|_| Error::InvalidInput)?;
+        let profile = if day { 1 } else { 2 };
+        if key.inputs.light.id != profile
+            || sun != key.inputs.projection.sun
+            || sun != view.s.map(f32::to_bits)
+        {
+            return Err(Error::Mismatch);
+        }
+        self.begin_with_columns(key, view, inventory, motion, columns)
+    }
+
+    /// Bind an independent AS publication stamp *before* superseding a
+    /// worker. Reacquiring this job's stream may not change its point count.
+    pub fn begin_for_stream(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        columns: u32,
+        source: AsStamp,
+    ) -> Result<Plan, Error> {
+        self.prepare(key, view, inventory, motion, Some(columns), None, Some(source), None)
+    }
+
+    /// Initial build and recovery share this entry. On a committed edit
+    /// advance invalidate_before first, including when admission may fail.
+    pub fn begin_versioned(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        deps: Dependencies,
+        source: Option<AsStamp>,
+    ) -> Result<Plan, Error> {
+        if !deps.valid(key, &view) {
+            return Err(Error::InvalidInput);
+        }
+        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, None)
+    }
+
+    pub fn begin_paths(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        deps: Dependencies,
+        source: Option<AsStamp>,
+        paths: PathChoice,
+    ) -> Result<Plan, Error> {
+        if !deps.valid(key, &view) || !paths.permits(key, deps) {
+            return Err(Error::Mismatch);
+        }
+        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, Some(paths))
+    }
+
+    /// Same committed snapshot only. A pending replacement, even one for
+    /// the same geometry, disallows this shortcut. This never bypasses
+    /// actual uniforms, passes, authorization or DIR/POOL binding checks.
+    pub fn can_reuse_camera(&self, frame: &Frame, deps: Dependencies) -> bool {
+        self.latest == Some(frame.key)
+            && self.fork_for.is_none()
+            && self.owner.as_ref().is_some_and(Ticket::authorized)
+            && self.route(frame) == Route::UseTable
+            && self.published.as_ref().is_some_and(|s|
+                s.deps == Some(deps) && (s.inventory.complete || s.source.is_some()))
+            && self.published_header.as_ref().is_some_and(|h|
+                h[layout::H_MAGIC] == abi_for_columns(deps.columns))
+    }
+
+    fn prepare(
+        &mut self,
+        key: Key,
+        view: View,
+        inventory: Inventory,
+        motion: &[Motion],
+        columns: Option<u32>,
+        deps: Option<Dependencies>,
+        source: Option<AsStamp>,
+        paths: Option<PathChoice>,
+    ) -> Result<Plan, Error> {
+        if source.is_some_and(|s| !s.matches(key)) {
+            return Err(Error::Mismatch);
+        }
+        if key.epoch != 0 || key.snapshot == 0 || key.world == 0 || !key.valid_light() {
+            return Err(Error::InvalidInput);
+        }
+        if key.snapshot < self.minimum_snapshot {
+            return Err(Error::Stale);
+        }
+        if let Some(last) = self.latest {
+            // Undo/redo and relighting are new scene submissions. Same-world
+            // retry is only for the original inputs after explicit abort.
+            if key.world < last.world
+                || (key.world > last.world && key.snapshot <= last.snapshot)
+                || (key.world == last.world
+                    && (self.owner.as_ref().is_some_and(|t|
+                            t.state.load(Ordering::Acquire) != REVOKED)
+                        || key != (Key { epoch: 0, ..last })
+                        || self.latest_columns != columns
+                        || self.latest_deps != deps
+                        || self.latest_paths.map(|p| p.selected) != paths.map(|p| p.selected)
+                        || (self.latest_source.is_some() && self.latest_source != source)))
+            {
+                return Err(Error::Stale);
+            }
+        }
+        if !columns_match(view.s, columns.unwrap_or(0))
+            || Projection::of(&view)? != key.inputs.projection
+            || inventory.objects.iter().any(|o| !o.bounds.valid())
+            || inventory.objects.windows(2).any(|w| w[0].id >= w[1].id)
+            || motion.iter().any(|p| !p.swept.valid())
+            || motion.windows(2).any(|w| w[0].id >= w[1].id)
+        {
+            return Err(Error::InvalidInput);
+        }
+        check_references(&inventory)?;
+        let [width, height] = view.grid.map(|n| n / PAGE_SIDE);
+        let count = width.checked_mul(height).ok_or(Error::InvalidInput)?;
+        // A v1 DIR is addressed in u32 words. Full builds allocate no IDs.
+        if count > (u32::MAX - layout::HEAD_WORDS as u32) / layout::COARSE_WORDS as u32 {
+            return Err(Error::InvalidInput);
+        }
+        let reason = match self.published.as_deref() {
+            None => Some(Reason::Initial),
+            Some(s)
+                if key.world < s.key.world
+                    || (key.world != s.key.world && key.snapshot == s.key.snapshot)
+                    || (key.world == s.key.world
+                        && (key.city != s.key.city
+                            || inventory.objects != s.inventory.objects)) =>
+            {
+                return Err(Error::Stale)
+            }
+            Some(s) if self.latest != Some(s.key)
+                || (!self.ready() && self.fork_for != Some(key.snapshot)) =>
+            {
+                Some(Reason::Interrupted)
+            }
+            Some(s) if s.key.inputs != key.inputs || s.columns != columns
+                || s.paths.map(|p| p.selected) != paths.map(|p| p.selected)
+                || s.deps.zip(deps).map_or(s.deps != deps, |(old, new)| !new.same_policy(old))
+                || s.source.is_some() != source.is_some()
+                || (s.key.city == key.city
+                    && s.source.map(|v| v.triangles) != source.map(|v| v.triangles)) => {
+                Some(Reason::InputsChanged)
+            }
+            Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
+            _ => None,
+        };
+        let mut plan = Plan {
+            path_state: AtomicU8::new(UNREPORTED),
+            ticket: Ticket {
+                state: Arc::new(AtomicU8::new(BUILDING)),
+                stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
+            },
+            base: self.published.clone(),
+            next: Arc::new(Scene {
+                view,
+                key,
+                inventory,
+                columns,
+                deps,
+                source,
+                paths,
+            }),
+            reason,
+            ids: Arc::new(Vec::new()),
+            changes: Vec::new(),
+            world_sweep: None,
+            receivers: Vec::new(),
+        };
+        plan.collect(motion, width)?;
+        // Plan is still private: no worker can observe the unissued key.
+        let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
+        next.key.epoch = issue(&LAST_EPOCH)?;
+        plan.ticket.stamp.epoch = next.key.epoch;
+        self.fork_for = None;
+        if self.keep_previous && self.owner.as_ref().is_some_and(Ticket::authorized) {
+            self.previous = self.owner.take();
+        } else {
+            Self::revoke(&mut self.owner);
+        }
+        self.latest = Some(next.key);
+        self.latest_columns = columns;
+        self.latest_deps = deps;
+        self.latest_source = source;
+        self.latest_paths = paths;
+        self.owner = Some(plan.ticket.clone());
+        Ok(plan)
+    }
+
+    /// P2 holds its exclusive owner lock across publish and the infallible
+    /// activation of exactly this candidate. No acquire/pump may interleave.
+    pub fn publish(
+        &mut self,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        pool_words: usize,
+    ) -> Result<(), Error> {
+        self.publish_with(plan, frame, dir, pool_words, || true)
+    }
+
+    /// An alternative atomic frame-boundary swap. All allocation, GPU copies
+    /// and waiting for a free ring slot must finish before this call.
+    /// On false the closure guarantees that neither live nor cpu_dir changed.
+    pub fn publish_with(
+        &mut self,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        pool_words: usize,
+        activate: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
+        self.commit(plan, frame, dir, pool_words, false, activate)
+    }
+
+    // Only SlotLedger can select Direct. A lease must be created inside
+    // the same decision that authorizes its immutable directory.
+    fn commit(
+        &mut self,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        pool_words: usize,
+        direct: bool,
+        activate: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
+        if !self.current(plan.ticket()) || self.latest != Some(plan.key()) {
+            return Err(Error::Stale);
+        }
+        let mut header = [0u32; layout::HEAD_WORDS];
+        let expected_state = if direct { STAGING } else { BUILDING };
+        if !frame.coherent()
+            || plan.ticket.state.load(Ordering::Acquire) != expected_state
+            || frame.key != plan.key()
+            || self.latest_deps != plan.next.deps
+            || self.latest_source != plan.next.source
+            || self.latest_paths != plan.paths()
+            || plan.next.deps.is_some_and(|d| d.direct != direct)
+            || check_dir(dir, frame.key, pool_words, plan.abi()).is_err()
+            || (dir.words[layout::H_PAGE_CAP] as usize).checked_mul(layout::PAGE_WORDS)
+                != Some(pool_words)
+            || plan.next.columns.is_some_and(|c| column_flags(dir) != Ok(c))
+        {
+            Self::revoke(&mut self.owner);
+            return Err(Error::Mismatch);
+        }
+        header.copy_from_slice(&dir.words[..layout::HEAD_WORDS]);
+        // A partial directory inherits clean cells. The candidate may not
+        // change the pool geometry or the meaning of those cells, even
+        // for a legacy caller that didn't pin columns at begin time.
+        if !plan.all() && !self.published_header.as_ref().is_some_and(|old| {
+            plan.base_key().is_some_and(|key| {
+                self.published.as_ref().is_some_and(|s| s.key == key)
+                    && old[layout::H_SNAPSHOT] == key.snapshot
+                    && old[layout::H_EPOCH] == key.epoch
+            }) && [
+                layout::H_MAGIC,
+                layout::H_PAGE_CAP,
+                layout::H_FLAGS,
+                layout::H_NEAR_BASE,
+                layout::H_AUX_BASE,
+                layout::H_AUX_MODE,
+                layout::H_SUPER_BASE,
+            ]
+            .into_iter()
+            .all(|i| old[i] == header[i])
+        }) {
+            Self::revoke(&mut self.owner);
+            return Err(Error::Mismatch);
+        }
+        if !plan.close_paths(header[layout::H_FLAGS]) || !activate() {
+            Self::revoke(&mut self.owner);
+            return Err(Error::Mismatch);
+        }
+        Self::revoke(&mut self.previous);
+        self.published_header = Some(header);
+        self.published_words = dir.words.len();
+        self.published = Some(plan.next.clone());
+        plan.ticket.state.store(PUBLISHED, Ordering::Release);
+        Ok(())
+    }
+
+    /// Optional S4 sun219_checked uniform. Values come from the frame and
+    /// the actual bound allocations (word counts, not bytes). Do not derive
+    /// them from DIR. None disables the candidate for this complete frame.
+    pub fn checked_binding(
+        &self,
+        frame: &Frame,
+        bound: Key,
+        dir: &DirBuf,
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+    ) -> Option<[u32; 4]> {
+        self.checked_binding_abi(frame, bound, dir, dir_words, pool_words, layout::MAGIC)
+    }
+
+    /// abi comes from the selected control/shader interface, never DIR.
+    pub fn checked_binding_abi(
+        &self,
+        frame: &Frame,
+        bound: Key,
+        dir: &DirBuf,
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+        abi: u32,
+    ) -> Option<[u32; 4]> {
+        let dir_words = dir_words.try_into().ok()?;
+        let pool_words = pool_words.try_into().ok()?;
+        let control = self.checked_binding_header_abi(
+            frame, bound, dir.words.get(..layout::HEAD_WORDS)?, dir_words, pool_words, abi,
+        )?;
+        check_dir(dir, bound, pool_words, abi).ok()?;
+        layout::frame_fits_abi(&dir.words, control, abi).then_some(control)
+    }
+
+    /// Optional compact ring. The caller pins the exact immutable resource
+    /// pair that supplied this header. Publication still validates the full
+    /// directory, including tail columns. Never take sizes from the header.
+    pub fn checked_binding_header(
+        &self,
+        frame: &Frame,
+        bound: Key,
+        header: &[u32],
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+    ) -> Option<[u32; 4]> {
+        self.checked_binding_header_abi(frame, bound, header, dir_words, pool_words, layout::MAGIC)
+    }
+
+    pub fn checked_binding_header_abi(
+        &self,
+        frame: &Frame,
+        bound: Key,
+        header: &[u32],
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+        abi: u32,
+    ) -> Option<[u32; 4]> {
+        let dir_words = dir_words.try_into().ok()?;
+        let pool_words = pool_words.try_into().ok()?;
+        let approved = self.published_header.as_ref()?;
+        // Use the published scene, never the pending replacement's ABI.
+        let configured = abi_for_columns(self.published.as_ref()?.columns.unwrap_or(0));
+        if self.route(frame) != Route::UseTable
+            || bound != frame.key
+            || layout::abi_agree(&[configured, abi, approved[layout::H_MAGIC]]) != Some(abi)
+            || header != approved.as_slice()
+            || self.published_words < layout::HEAD_WORDS
+            || dir_words < self.published_words
+            || pool_words < 4
+            || approved[layout::H_PAGE_CAP] as usize > pool_words / layout::PAGE_WORDS
+        {
+            return None;
+        }
+        Some([
+            frame.acceleration,
+            bound.epoch,
+            u32::try_from(dir_words).ok()?,
+            u32::try_from(pool_words).ok()?,
+        ])
+    }
+
+    /// Validate the exact capability, not just a copied header. 'pin' and
+    /// acquisition of the actual immutable buffers remain under P2's lock.
+    pub fn checked_lease(
+        &self,
+        frame: &Frame,
+        lease: &SlotLease,
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+    ) -> Option<[u32; 4]> {
+        self.checked_lease_abi(frame, lease, dir_words, pool_words, layout::MAGIC)
+    }
+
+    pub fn checked_lease_abi(
+        &self,
+        frame: &Frame,
+        lease: &SlotLease,
+        dir_words: impl TryInto<usize>,
+        pool_words: impl TryInto<usize>,
+        abi: u32,
+    ) -> Option<[u32; 4]> {
+        let ticket = self.authorized_ticket(frame.key)?;
+        if !lease.matches_abi(frame.key, ticket.layout_ticket(), abi)
+            || !ticket.same(lease.ticket())
+        {
+            return None;
+        }
+        self.checked_binding_header_abi(frame, lease.key(), lease.header(), dir_words, pool_words, abi)
+    }
+
+    /// Optional C02 light gate, invoked with actual per-frame uniforms and
+    /// independently recorded AS/blocks/DIR/POOL stamps. Never read GPU data.
+    pub fn route_light(&self, frame: &Frame, light: &light07::FrameGen) -> Route {
+        let scene = self.route(frame);
+        if scene == Route::HoldPreviousScene
+            || light.accel != frame.acceleration
+            || light.blocks != frame.blocks
+            || light.publisher != frame.key.snapshot
+        {
+            return Route::HoldPreviousScene;
+        }
+        let optics = light.optics_x.to_bits();
+        let strength = light.sun_w.to_bits();
+        if scene != Route::UseTable
+            || self.published.as_ref().and_then(|s| s.deps).is_some_and(|d| d.sun_w != strength)
+            || !(0x3f00_0001..0x7f80_0000).contains(&optics)
+            || !(0x0080_0000..0x7f80_0000).contains(&strength)
+            || !columns_match(light.sun, 0)
+            || light07::day_of(light.sun) != Some(strength > 0x3f00_0000)
+            || light.ticket_snapshot != frame.key.snapshot
+            || light.ticket_epoch != frame.key.epoch
+            || light.sun.map(f32::to_bits) != frame.key.inputs.projection.sun
+        {
+            return Route::Original;
+        }
+        match light07::route(light) {
+            light07::Route::Table => Route::UseTable,
+            light07::Route::HoldPrevious => Route::HoldPreviousScene,
+            light07::Route::Original => Route::Original,
+        }
+    }
+
+    /// Dynamic host entry. Moving light inputs belong to this logical
+    /// scene even though 07 handles only the direct solar visibility term.
+    pub fn route_scene(
+        &self,
+        frame: &Frame,
+        light: &light07::FrameGen,
+        extra: &light07::SceneExtra<'_>,
+    ) -> Route {
+        if extra.lights == 0 || extra.lights != frame.key.snapshot {
+            return Route::HoldPreviousScene;
+        }
+        let scene = self.route_light(frame, light);
+        if scene != Route::UseTable {
+            return scene;
+        }
+        if extra.passes.is_empty() {
+            return Route::Original;
+        }
+        match light07::route_scene(light, extra) {
+            light07::Route::Table => Route::UseTable,
+            light07::Route::HoldPrevious => Route::HoldPreviousScene,
+            light07::Route::Original => Route::Original,
+        }
+    }
+
+    /// Use the actual frame's dependency record, never the latest request.
+    /// This also works for an explicitly retained, still-authorized old
+    /// frame while an unrelated replacement is building. A caller with a
+    /// different target geometry must run route_pending first.
+    pub fn route_versioned(
+        &self,
+        frame: &Frame,
+        light: &light07::FrameGen,
+        extra: &light07::SceneExtra<'_>,
+        actual: Dependencies,
+    ) -> Route {
+        let route = self.route_scene(frame, light, extra);
+        if route != Route::UseTable {
+            return route;
+        }
+        if self.published.as_ref().and_then(|s| s.deps) == Some(actual) {
+            Route::UseTable
+        } else {
+            Route::Original
+        }
+    }
+
+    /// Compare the desired scene with the actual frame before resolving a
+    /// pending activation. A coherent AS for that geometry can always run A.
+    /// A different AS may only be presented with its entire previous scene.
+    pub fn route_pending(&self, frame: &Frame, requested: Key) -> Route {
+        let actual = frame.key;
+        if !frame.coherent() || actual.snapshot < self.minimum_snapshot
+            || requested.snapshot == 0 || requested.world == 0
+            || requested.city == 0 || actual.city != requested.city
+            || actual.inputs.resource != requested.inputs.resource
+        {
+            return Route::HoldPreviousScene;
+        }
+        if actual != requested || requested.epoch == 0 {
+            return Route::Original;
+        }
+        self.route(frame)
+    }
+
+    pub fn route(&self, frame: &Frame) -> Route {
+        if !frame.coherent() || frame.key.snapshot < self.minimum_snapshot {
+            return Route::HoldPreviousScene;
+        }
+        if self.authorized_ticket(frame.key).is_some() {
+            Route::UseTable
+        } else {
+            Route::Original
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    HoldPreviousScene,
+    Original,
+    UseTable,
+}
+
+/// Stable ordering for the optional active-period build. A preference
+/// changes neither which profiles are enabled nor the actual light key.
+pub fn profile_order(active: u32, enabled: bool) -> [u32; 2] {
+    const DAY: u32 = 1;
+    const DUSK: u32 = 2;
+    if enabled && active == DUSK {
+        [DUSK, DAY]
+    } else {
+        [DAY, DUSK]
+    }
+}
+
+/// Check the requested direction and column set before allocating a DIR.
+/// Reject unknown bits, both AUX modes at once, and non-finite directions.
+pub fn columns_match(sun: [f32; 3], columns: u32) -> bool {
+    if guard_build(sun).is_err() {
+        return false;
+    }
+    let aux = match light07::day_of(sun) {
+        Some(true) => layout::COL_AUX_EMPTY,
+        Some(false) => layout::COL_AUX_COVER,
+        None => return false,
+    };
+    columns & !(layout::COL_NEAR | layout::COL_SUPER | aux | layout::COL_AUX_SOLO
+        | layout::COL_ROWS) == 0
+        && (columns & layout::COL_AUX_SOLO == 0 || columns & aux != 0)
+}
+
+// Interpret only a validated CPU header.
+fn column_flags(dir: &DirBuf) -> Result<u32, Error> {
+    let w = &dir.words;
+    let near = if w[layout::H_NEAR_BASE] != 0 {
+        layout::COL_NEAR
+    } else {
+        0
+    };
+    let mode = w[layout::H_AUX_MODE];
+    let solo = if mode & layout::AUX_SOLO != 0 {
+        layout::COL_AUX_SOLO
+    } else {
+        0
+    };
+    let aux = match mode & !layout::AUX_SOLO {
+        0 if w[layout::H_AUX_BASE] == 0 => 0,
+        layout::AUX_EMPTY if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_EMPTY,
+        layout::AUX_COVER if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_COVER,
+        _ => return Err(Error::Mismatch),
+    };
+    let summary = if w[layout::H_SUPER_BASE] != 0 {
+        layout::COL_SUPER
+    } else {
+        0
+    };
+    let rows = match w[layout::H_MAGIC] {
+        layout::MAGIC => 0,
+        layout::MAGIC_ROWS => layout::COL_ROWS,
+        _ => return Err(Error::Mismatch),
+    };
+    Ok(near | aux | summary | solo | rows)
+}
+
+fn check_dir(dir: &DirBuf, key: Key, pool_words: usize, abi: u32) -> Result<(), Error> {
+    if key.snapshot == 0
+        || key.epoch == 0
+        || dir.words.len() < layout::HEAD_WORDS
+        || u32::try_from(pool_words).is_err()
+        || u32::try_from(dir.words.len()).is_err()
+    {
+        return Err(Error::Mismatch);
+    }
+    let p = key.inputs.projection;
+    dir.check(
+        pool_words,
+        p.sun.map(f32::from_bits),
+        layout::Ticket {
+            snapshot: key.snapshot,
+            epoch: key.epoch,
+        },
+        abi,
+    )
+    .map_err(|_| Error::Mismatch)?;
+    let w = &dir.words;
+    // S3 places proofs only on whole Upper entries with a physical page.
+    // Neither a partial bound nor a whole-cell cover proves an empty row.
+    if abi == layout::MAGIC_ROWS && w[layout::HEAD_WORDS..w[layout::H_DIR_WORDS] as usize]
+        .chunks_exact(layout::COARSE_WORDS)
+        .enumerate()
+        .any(|(ci, e)| {
+            if e[2] & !layout::PAGE_MASK == 0 {
+                return false;
+            }
+            let cell = dir.get(ci);
+            cell.page == 0 || cell.partial() || cell.state() != layout::State::Upper
+        })
+    {
+        return Err(Error::Mismatch);
+    }
+    if w[layout::H_SNAPSHOT] != key.snapshot
+        || w[layout::H_EPOCH] != key.epoch
+        || w[layout::H_U..layout::H_U + 3] != p.axes[0]
+        || w[layout::H_V..layout::H_V + 3] != p.axes[1]
+        || [w[layout::H_U + 3], w[layout::H_V + 3]] != p.origin
+        || w[layout::H_W..layout::H_DX] != p.fine.map(|n| (n as f32).to_bits())
+        || w[layout::H_DX..layout::H_SNAPSHOT] != p.pitch
+    {
+        return Err(Error::Mismatch);
+    }
+    if !columns_match(p.sun.map(f32::from_bits), column_flags(dir)?) {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+impl Plan {
+    /// Page-aligned fine rectangles, merged along each dirty row. Full builds
+    /// can be split into strips by P2 without rescanning the AS once per page.
+    pub fn strips(&self) -> impl Iterator<Item = Rect> + '_ {
+        let [w, h] = self.next.view.grid;
+        let full = self.all().then_some(Rect { x0: 0, y0: 0, x1: w, y1: h });
+        // closure() checked this immutable list before issuing the ticket.
+        // This iterator is descriptive. prepare_local is the fallible gate.
+        let local = layout::dirty_runs(&self.ids, w / PAGE_SIDE, h / PAGE_SIDE);
+        full.into_iter().chain(local.into_iter().flatten().map(layout::PageRun::fine))
+    }
+
+    /// Only a private, fresh DIR may be passed. Copy from the exact published
+    /// base with its pool still pinned. Clear whole coarse certificates first;
+    /// clearing just a fine validity bit would leave a stale coarse winner.
+    pub fn directory(
+        &self,
+        base: Option<(&DirBuf, Key)>,
+        page_cap: u32,
+        flags: u32,
+    ) -> Result<(DirBuf, layout::Dirty), Error> {
+        self.directory_with_columns(base, page_cap, flags, 0)
+    }
+
+    /// Optional allMin / day-empty / dusk-cover / SUPER columns follow the same
+    /// ticket and dirty rects as the primary table. Never fork across modes.
+    pub fn directory_with_columns(
+        &self,
+        base: Option<(&DirBuf, Key)>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<(DirBuf, layout::Dirty), Error> {
+        self.make_directory(base, page_cap, flags, columns, false)
+    }
+
+    /// Only SlotLedger owns Direct references. The returned Dirty never
+    /// includes a release or upload list, even on a partial fork.
+    pub fn directory_direct(
+        &self,
+        base: Option<(&DirBuf, Key)>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<(DirBuf, layout::Dirty), Error> {
+        self.make_directory(base, page_cap, flags, columns, true)
+    }
+
+    fn make_directory(
+        &self,
+        base: Option<(&DirBuf, Key)>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+        direct: bool,
+    ) -> Result<(DirBuf, layout::Dirty), Error> {
+        if self.ticket.cancelled() {
+            return Err(Error::Stale);
+        }
+        self.check_columns(columns)?;
+        if self.next.deps.is_some_and(|d| d.direct != direct) {
+            return Err(Error::Mismatch);
+        }
+        if flags & layout::FLAG_LOWER == 0 && columns & layout::COL_AUX_COVER != 0 {
+            return Err(Error::InvalidInput);
+        }
+        let k = self.key();
+        let mut delta = layout::Dirty::default();
+        if self.all() {
+            // A full replacement leaves retirement of the complete previous
+            // generation (possibly in a different pool) with its original owner.
+            let dir = DirBuf::with_abi(
+                &self.next.view,
+                self.layout_ticket(),
+                page_cap,
+                flags,
+                columns,
+                self.abi(),
+            )
+            .map_err(|_| Error::Allocation)?;
+            return Ok((dir, delta));
+        }
+        let (src, old) = base.ok_or(Error::Mismatch)?;
+        if self.base_key() != Some(old) || old.inputs != k.inputs {
+            return Err(Error::Mismatch);
+        }
+        let words = (page_cap as usize)
+            .checked_mul(layout::PAGE_WORDS)
+            .ok_or(Error::InvalidInput)?;
+        check_dir(src, old, words, self.abi())?;
+        if src.words[layout::H_PAGE_CAP] != page_cap
+            || src.words[layout::H_FLAGS] != flags
+            || column_flags(src)? != columns
+        {
+            return Err(Error::Mismatch);
+        }
+        let mut dir = src
+            .fork(k.snapshot, k.epoch)
+            .map_err(|_| Error::Allocation)?;
+        let (strips, retired) = prepare_local(&mut dir, self.layout_ticket(), &self.ids, direct)?;
+        if !self.ticket.live() {
+            return Err(Error::Stale);
+        }
+        delta.retired = retired;
+        // This bounding box is a transfer hint only. Never rasterize it.
+        for r in strips {
+            let pages = r.pages();
+            delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+        }
+        // P1 clears the coarse item and near/aux plus each intersected
+        // 4x4 summary. S3 reduces all 16 children after rebuilding strips.
+        // P2 alone retires the old slots, once the last reference completes.
+        dir.seal_header();
+        Ok((dir, delta))
+    }
+}
+
+/// Owned request for P2's private build. Keep the guard alive through a
+/// staging wait. P2 rechecks the original ticket under its activation lock.
+#[derive(Clone)]
+pub struct Upload {
+    ticket: Ticket,
+    ids: Option<Arc<Vec<u32>>>,
+    key: Key,
+    view: View,
+    columns: Option<u32>,
+    deps: Option<Dependencies>,
+    source: Option<AsStamp>,
+}
+
+impl Plan {
+    pub fn abi(&self) -> u32 {
+        abi_for_columns(self.next.columns.unwrap_or(0))
+    }
+
+    pub fn matches_backend(&self, columns: u32, direct: bool, runs: bool) -> bool {
+        self.ticket.live() && self.check_columns(columns).is_ok()
+            && self.next.deps.map_or(true, |d| d.direct == direct && d.runs == runs)
+    }
+
+    fn check_columns(&self, columns: u32) -> Result<(), Error> {
+        if !columns_match(self.next.view.s, columns)
+            || (columns & layout::COL_ROWS != 0 && self.next.columns.is_none())
+            || self.next.columns.is_some_and(|pinned| pinned != columns)
+        {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
+    pub fn upload_with_columns(
+        &self,
+        resident: Option<Key>,
+        columns: u32,
+    ) -> Result<Upload, Error> {
+        self.check_columns(columns)?;
+        let mut request = self.upload(resident)?;
+        request.columns = Some(columns);
+        Ok(request)
+    }
+
+    /// A missing or different resident requires abort and a new full
+    /// ticket. Never silently turn a local lease into a full write grant.
+    pub fn upload(&self, resident: Option<Key>) -> Result<Upload, Error> {
+        if self.ticket.cancelled() {
+            return Err(Error::Stale);
+        }
+        let ids = (!self.all()).then(|| self.ids.clone());
+        if !self.matches_scope(resident, ids.as_ref().map(|v| v.as_slice())) {
+            return Err(Error::Mismatch);
+        }
+        Ok(Upload {
+            ticket: self.ticket.clone(),
+            ids,
+            key: self.key(),
+            view: self.next.view,
+            columns: self.next.columns,
+            deps: self.next.deps,
+            source: self.next.source,
+        })
+    }
+}
+
+impl Upload {
+    pub fn layout_ticket(&self) -> layout::Ticket {
+        self.ticket.layout_ticket()
+    }
+    pub fn ticket(&self) -> &Ticket {
+        &self.ticket
+    }
+    pub fn authorized(&self) -> bool {
+        self.ticket.authorized()
+    }
+    pub fn live(&self) -> bool {
+        self.ticket.live()
+    }
+    pub fn key(&self) -> Key {
+        self.key
+    }
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+    /// None = Scope::All, Some(&[]) = validated clean restamp only.
+    pub fn coarse(&self) -> Option<&[u32]> {
+        self.ids.as_deref().map(Vec::as_slice)
+    }
+
+    /// Key for complete projected bins only. Strip scheduling order,
+    /// merge gaps and ticket retries do not change triangle membership.
+    pub fn bin_key(&self, point_count: usize, strip_rows: u32) -> Option<BinKey> {
+        if !self.live()
+            || self.source.is_some_and(|s| s.vertex_count() != Ok(point_count))
+            || point_count == 0
+            || point_count % 3 != 0
+            || u32::try_from(point_count / 3).is_err()
+            || strip_rows == 0
+            || strip_rows % PAGE_SIDE != 0
+            || self.view.grid[1].div_ceil(strip_rows) >= u16::MAX as u32
+        {
+            return None;
+        }
+        Some(BinKey {
+            inputs: self.key.inputs,
+            world: self.key.world,
+            city: self.key.city,
+            snapshot: self.key.snapshot,
+            columns: self.columns,
+            deps: self.deps,
+            source: self.source,
+            point_count,
+            strip_rows,
+        })
+    }
+}
+
+/// Equality is deliberately stricter than just the point count or sun ID.
+/// Independent directions may share workspace, never each other's bins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinKey {
+    inputs: Inputs,
+    world: u64,
+    city: u64,
+    snapshot: u32,
+    columns: Option<u32>,
+    deps: Option<Dependencies>,
+    source: Option<AsStamp>,
+    point_count: usize,
+    strip_rows: u32,
+}
+
+/// Optional owner-side cache of one complete, successfully built CSR. Its
+/// source is borrowed read-only, so its allocation cannot be recycled
+/// underneath it. This object holds no POOL or DIR publication privileges.
+pub struct Bins<'a, B> {
+    source: &'a [[f32; 3]],
+    key: BinKey,
+    data: B,
+}
+
+impl<'a, B> Bins<'a, B> {
+    pub fn retain(
+        tracker: &Tracker,
+        req: &Upload,
+        source: &'a [[f32; 3]],
+        strip_rows: u32,
+        data: B,
+    ) -> Option<Self> {
+        if !tracker.current(req.ticket()) {
+            return None;
+        }
+        let key = req.bin_key(source.len(), strip_rows)?;
+        Some(Self { source, key, data })
+    }
+
+    pub fn reuse(
+        &self,
+        tracker: &Tracker,
+        req: &Upload,
+        source: &[[f32; 3]],
+        strip_rows: u32,
+    ) -> Option<&B> {
+        if !tracker.current(req.ticket())
+            || req.bin_key(source.len(), strip_rows)? != self.key
+            || !std::ptr::eq(self.source, source)
+        {
+            return None;
+        }
+        Some(&self.data)
+    }
+}
+
+impl Plan {
+    /// A candidate directory is still private. Only its coarse entries own
+    /// physical slots. In particular, AUX_SOLO, NEAR and SUPER never own any.
+    pub fn held_slots(&self, dir: &DirBuf, logical_pool_words: usize) -> Result<Vec<u64>, Error> {
+        if !self.ticket.live() {
+            return Err(Error::Stale);
+        }
+        check_dir(dir, self.key(), logical_pool_words, self.abi())?;
+        self.check_columns(column_flags(dir)?)?;
+        let cap = dir.words[layout::H_PAGE_CAP] as usize;
+        if cap.checked_mul(layout::PAGE_WORDS) != Some(logical_pool_words) {
+            return Err(Error::Mismatch);
+        }
+        self.checked_pages(dir, |_, _, _| Ok(()))
+    }
+
+    // Internal only. Call either after held_slots' full directory checks or
+    // inside Tracker::commit, which has already validated the same DIR.
+    fn checked_pages(
+        &self,
+        dir: &DirBuf,
+        mut visit: impl FnMut(u32, usize, u32) -> Result<(), Error>,
+    ) -> Result<Vec<u64>, Error> {
+        let cap = dir.words[layout::H_PAGE_CAP] as usize;
+        let n = cap.div_ceil(64);
+        let mut held = reserved::<u64>(n)?;
+        held.resize(n, 0);
+        for (ci, slot, code) in named_pages(dir) {
+            if !layout::claim(&mut held, cap as u32, slot as u32) {
+                return Err(Error::Mismatch);
+            }
+            visit(ci, slot, code)?;
+        }
+        if !self.ticket.live() {
+            return Err(Error::Stale);
+        }
+        Ok(held)
+    }
+}
+
+// Only after check_dir. The main table ends before the optional columns.
+fn named_pages(dir: &DirBuf) -> impl Iterator<Item = (u32, usize, u32)> + '_ {
+    let end = dir.words[layout::H_DIR_WORDS] as usize;
+    dir.words[layout::HEAD_WORDS..end]
+        .chunks_exact(layout::COARSE_WORDS)
+        .enumerate()
+        .filter_map(|(ci, e)| {
+            let page = e[2] & layout::PAGE_MASK;
+            Some((ci as u32, page.checked_sub(1)? as usize, e[3] >> 2))
+        })
+}
+
+fn held_indices(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().copied().enumerate().flat_map(|(word, mut mask)| {
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(word * 64 + bit)
+        })
+    })
+}
+
+/// A borrowed, fully reduced cell. No page data is retained by the ledger.
+#[derive(Clone, Copy)]
+pub struct PageInput<'a> {
+    pub ci: u32,
+    pub valid: u64,
+    pub hi: &'a [f32; layout::PAGE_CELLS],
+    pub lo: &'a [f32; layout::PAGE_CELLS],
+}
+
+const MAX_RUN: usize = 64;
+
+/// Only four CPU indices, never copies of the pages. Swaps are reversible
+/// until the first page is emitted. Later failures discard the whole job.
+#[derive(Clone, Copy, Debug)]
+struct ClusterReservation {
+    cells: [u32; 4],
+    count: usize,
+    first: u32,
+    swapped_from: [u32; 4],
+    prior_search: u32,
+}
+
+// Optional P2 backend. Use INSTEAD OF PoolBuf on one fresh physical pool.
+// There is no second publication counter and no CPU copy of page contents.
+// code == 0: FREE. code != 0 and refs == 0: STAGING. refs > 0: read-only,
+// even when only a retired, in-flight directory still holds the slot.
+#[derive(Clone, Copy, Default, Debug)]
+struct Slot {
+    code: u32,
+    // While FREE this is the inverse index in free[]. While STAGING or
+    // referenced it is the coarse cell (low 24) plus proven empty rows
+    // (high 8). Neither field is packed into the actual POOL owner word.
+    owner: u32,
+    refs: u32,
+    last_epoch: u32,
+}
+
+#[derive(Debug)]
+pub struct SlotLedger {
+    identity: Arc<()>,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    staged: Vec<u32>,
+    job: Option<Ticket>,
+    // The immediate physical base, even when it names zero fine pages.
+    // A fresh ledger or a retired base cannot service a local plan.
+    resident: Option<Key>,
+    fork_epoch: Option<u32>,
+    failed: bool,
+    next_code: u32,
+    // Until another release, all earlier starts for that length have
+    // already been ruled out. No rescanning a fragmented full pool.
+    search: [u32; MAX_RUN + 1],
+    remaining: usize,
+    cluster: Option<ClusterReservation>,
+    cluster_usage: (u32, u32),
+}
+
+/// Exactly one per published physical ring entry, never cloned. Keep this
+/// together with its immutable DIR and POOL until retire succeeds.
+#[must_use]
+#[derive(Debug)]
+pub struct SlotLease {
+    identity: Arc<()>,
+    ticket: Ticket,
+    key: Key,
+    abi: u32,
+    cluster_usage: (u32, u32),
+    held: Vec<u64>,
+    header: [u32; layout::HEAD_WORDS],
+    last_use: u64,
+    retired: bool,
+}
+
+impl SlotLease {
+    /// Fully written groups and pages, excluding row runs, singles and
+    /// inherited pages. A configured policy is not evidence of a hit.
+    pub fn cluster_usage(&self) -> (u32, u32) {
+        self.cluster_usage
+    }
+
+    pub fn ticket(&self) -> &Ticket {
+        &self.ticket
+    }
+
+    pub fn key(&self) -> Key {
+        self.key
+    }
+
+    pub fn header(&self) -> &[u32; layout::HEAD_WORDS] {
+        &self.header
+    }
+
+    pub fn last_use(&self) -> u64 {
+        self.last_use
+    }
+
+    pub fn abi(&self) -> u32 {
+        self.abi
+    }
+
+    pub fn matches(&self, key: Key, ticket: layout::Ticket) -> bool {
+        self.matches_abi(key, ticket, layout::MAGIC)
+    }
+
+    pub fn matches_abi(&self, key: Key, ticket: layout::Ticket, abi: u32) -> bool {
+        !self.retired && self.ticket.authorized()
+            && layout::abi_agree(&[self.abi, self.header[layout::H_MAGIC], abi]) == Some(abi)
+            && key == self.key && key.snapshot != 0 && key.epoch != 0
+            && self.ticket.layout_ticket() == ticket
+            && ticket.snapshot == key.snapshot && ticket.epoch == key.epoch
+            && self.header[layout::H_SNAPSHOT] == key.snapshot
+            && self.header[layout::H_EPOCH] == key.epoch
+    }
+
+    pub fn pin_for(
+        &mut self,
+        key: Key,
+        ticket: layout::Ticket,
+        serial: u64,
+    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+        self.pin_for_abi(key, ticket, serial, layout::MAGIC)
+    }
+
+    pub fn pin_for_abi(
+        &mut self,
+        key: Key,
+        ticket: layout::Ticket,
+        serial: u64,
+        abi: u32,
+    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+        if !self.matches_abi(key, ticket, abi) || serial == 0 || serial <= self.last_use {
+            return Err(Error::Stale);
+        }
+        self.last_use = serial;
+        Ok(&self.header)
+    }
+
+    /// Called once for a whole frame, before encoding any pass. The owner
+    /// also registers an abandoned submission in the same serial queue.
+    pub fn pin(&mut self, serial: u64) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+        self.pin_abi(serial, layout::MAGIC)
+    }
+
+    pub fn pin_abi(
+        &mut self,
+        serial: u64,
+        abi: u32,
+    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+        self.pin_for_abi(self.key, self.ticket.layout_ticket(), serial, abi)
+    }
+}
+
+impl SlotLedger {
+    pub fn new(cap: u32) -> Result<Self, Error> {
+        if cap >= 1 << 24 {
+            return Err(Error::InvalidInput);
+        }
+        let mut slots = reserved(cap as usize)?;
+        slots.resize(cap as usize, Slot::default());
+        let mut free = reserved(cap as usize)?;
+        free.extend((0..cap).rev());
+        for (i, &slot) in free.iter().enumerate() {
+            slots[slot as usize].owner = i as u32;
+        }
+        Ok(Self {
+            identity: Arc::new(()),
+            slots,
+            free,
+            staged: reserved(cap as usize)?,
+            job: None,
+            resident: None,
+            fork_epoch: None,
+            failed: false,
+            next_code: 1,
+            search: [0; MAX_RUN + 1],
+            remaining: 0,
+            cluster: None,
+            cluster_usage: (0, 0),
+        })
+    }
+
+    pub fn page_cap(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    pub fn free_count(&self) -> usize {
+        // Reserved but not yet emitted slots stay on top of the private
+        // stack. They cannot fund a second admission.
+        self.free.len() - self.remaining
+    }
+
+    pub fn staged_count(&self) -> usize {
+        self.staged.len()
+    }
+
+    fn sink_fits(&self, sink: &dyn layout::PageSink) -> bool {
+        let words = sink.sink_words();
+        words >= 4 && u32::try_from(words).is_ok()
+            && self.slots.len() <= words / layout::PAGE_WORDS
+    }
+
+    pub fn begin(&mut self, plan: &Plan) -> Result<(), Error> {
+        if self.job.is_some() || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if plan.next.deps.is_some_and(|d| !d.direct)
+            || (!plan.all() && (self.resident.is_none() || self.resident != plan.base_key()))
+        {
+            return Err(Error::Mismatch);
+        }
+        // Even a second ledger with identical capacity and page stamps
+        // cannot open another staging job on the same ticket.
+        plan.ticket.state.compare_exchange(
+            BUILDING, STAGING, Ordering::AcqRel, Ordering::Acquire,
+        ).map_err(|_| Error::Stale)?;
+        self.job = Some(plan.ticket.clone());
+        self.cluster_usage = (0, 0);
+        self.fork_epoch = plan.base_key().filter(|_| !plan.all()).map(|key| key.epoch);
+        self.failed = false;
+        Ok(())
+    }
+
+    fn owns(&self, plan: &Plan) -> bool {
+        self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
+    }
+
+    /// S3 has already frozen admission in ordinary row order. Only the
+    /// physical slots of that admitted subset may change. A sparse cluster
+    /// is passed as ordered global coarse indices, without placeholders.
+    pub fn reserve_cluster(&mut self, plan: &Plan, cis: &[u32]) -> Result<bool, Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if self.failed || self.remaining != 0 || self.cluster.is_some() || cis.len() > 4 {
+            self.failed = true;
+            return Err(Error::InvalidInput);
+        }
+        if !plan.all() || cis.len() < 2 {
+            return Ok(false);
+        }
+        if !plan.allows_cluster() {
+            self.failed = true;
+            return Err(Error::Mismatch);
+        }
+        self.failed = true;
+        let [cw, ch] = plan.next.view.grid.map(|n| n / PAGE_SIDE);
+        let mut want = 0u8;
+        for &ci in cis {
+            if ci > layout::PAGE_MASK || ci >= plan.cells() {
+                return Err(Error::InvalidInput);
+            }
+            want |= 1 << layout::cluster_index(ci % cw, ci / cw);
+        }
+        // Reconstruct the compact list in the first member's cluster.
+        // Count rejects duplicates and phantom edge members. Equality
+        // also rejects any crossed cluster or noncanonical write order.
+        let (cells, n) = layout::cluster_cis(cis[0] % cw, cis[0] / cw, cw, ch, want);
+        let run = layout::cluster_run(want);
+        if n != cis.len() || run.count as usize != n || &cells[..n] != cis {
+            return Err(Error::Mismatch);
+        }
+        let mut reservation = ClusterReservation {
+            cells,
+            count: cis.len(),
+            first: 0,
+            swapped_from: [u32::MAX; 4],
+            prior_search: self.search[cis.len()],
+        };
+        self.failed = false;
+        if !self.reserve_physical(plan, cis.len(), Some(&mut reservation))? {
+            return Ok(false);
+        }
+        reservation.first = *self.free.last().ok_or(Error::Mismatch)?;
+        self.cluster = Some(reservation);
+        for (i, &ci) in cis.iter().enumerate() {
+            let member = layout::cluster_index(ci % cw, ci / cw);
+            let slot = layout::cluster_slot(&run, reservation.first, self.page_cap(), member);
+            if slot != Some(self.free[self.free.len() - 1 - i]) {
+                self.failed = true;
+                return Err(Error::Mismatch);
+            }
+        }
+        if !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        Ok(true)
+    }
+
+    /// Withdraw an unstarted cluster without disturbing subsequent single
+    /// page allocation. Never erase a completed prefix or a new job.
+    pub fn release_cluster(&mut self, plan: &Plan) -> Result<(), Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        let group = self.cluster.ok_or(Error::InvalidInput)?;
+        if self.failed || self.remaining != group.count {
+            self.failed = true;
+            return Err(Error::Mismatch);
+        }
+        self.restore_unwritten(group);
+        Ok(())
+    }
+
+    fn restore_unwritten(&mut self, group: ClusterReservation) {
+        for i in (0..group.count).rev() {
+            let from = group.swapped_from[i];
+            if from != u32::MAX {
+                self.swap_free(from as usize, self.free.len() - 1 - i);
+            }
+        }
+        self.search[group.count] = group.prior_search;
+        self.remaining = 0;
+        self.cluster = None;
+    }
+
+    fn swap_free(&mut self, a: usize, b: usize) {
+        self.free.swap(a, b);
+        self.slots[self.free[a] as usize].owner = a as u32;
+        self.slots[self.free[b] as usize].owner = b as u32;
+    }
+
+    /// One writer holds this ledger until end(). Arrange the next 'count'
+    /// pops in ascending physical order. No DIR can name a FREE slot. A miss
+    /// changes neither free order nor page data, so single writes can follow.
+    pub fn reserve_run(&mut self, plan: &Plan, count: usize) -> Result<bool, Error> {
+        self.reserve_physical(plan, count, None)
+    }
+
+    fn reserve_physical(
+        &mut self,
+        plan: &Plan,
+        count: usize,
+        mut cluster: Option<&mut ClusterReservation>,
+    ) -> Result<bool, Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if self.failed || self.remaining != 0 || !(1..=MAX_RUN).contains(&count) {
+            self.failed = true;
+            return Err(Error::InvalidInput);
+        }
+        if self.free.len() < count
+            || (count > 1 && (!plan.all()
+                || (cluster.is_none() && plan.next.deps.is_some_and(|d| !d.runs))))
+        {
+            return Ok(false);
+        }
+        if self.next_code > layout::CODE_LIMIT - count as u32 {
+            self.failed = true;
+            return Err(Error::Exhausted);
+        }
+        let top = self.free.len() - 1;
+        let first = self.free[top];
+        // Fresh pool: no search and no stack shuffling.
+        if (1..count).all(|i| self.free[top - i] == first + i as u32) {
+            self.remaining = count;
+            return Ok(true);
+        }
+        let mut len = 0;
+        let mut start = None;
+        for i in self.search[count] as usize..self.slots.len() {
+            if i & 1023 == 0 && !plan.ticket.live() {
+                return Err(Error::Stale);
+            }
+            let s = self.slots[i];
+            len = if s.code == 0 && s.refs == 0 { len + 1 } else { 0 };
+            if len == count {
+                start = Some(i + 1 - count);
+                break;
+            }
+        }
+        let Some(start) = start else {
+            self.search[count] = self.page_cap();
+            return Ok(false);
+        };
+        if !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        for i in 0..count {
+            let index = start + i;
+            let from = self.slots[index].owner as usize;
+            let to = top - i;
+            if from > to || self.free[from] as usize != index {
+                self.failed = true;
+                return Err(Error::Mismatch);
+            }
+            if let Some(group) = cluster.as_deref_mut() {
+                group.swapped_from[i] = from as u32;
+            }
+            self.swap_free(from, to);
+        }
+        self.search[count] = (start + count) as u32;
+        self.remaining = count;
+        Ok(true)
+    }
+
+    fn return_slot(&mut self, index: u32) {
+        self.slots[index as usize] = Slot {
+            owner: self.free.len() as u32,
+            ..Slot::default()
+        };
+        self.free.push(index);
+    }
+
+    fn batch(
+        &mut self,
+        plan: &Plan,
+        pages: &[PageInput<'_>],
+        out: &mut [(u32, u32)],
+        mut write: impl FnMut(&mut Self, &PageInput<'_>) -> Result<Option<(u32, u32)>, Error>,
+    ) -> Result<bool, Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if pages.len() != out.len() || pages.len() > MAX_RUN
+            || pages.iter().enumerate().any(|(i, p)| {
+                !plan.contains_page(p.ci) || p.valid == 0
+                    || pages[..i].iter().any(|other| other.ci == p.ci)
+            })
+        {
+            self.failed = true;
+            return Err(Error::InvalidInput);
+        }
+        if !self.reserve_run(plan, pages.len())? {
+            return Ok(false);
+        }
+        // Only publish page/code pairs to the caller after the entire run
+        // succeeds. On partial failure every touched slot stays in staged.
+        let mut pairs = [(0u32, 0u32); MAX_RUN];
+        for (i, page) in pages.iter().enumerate() {
+            let Some(pair) = write(self, page)? else {
+                self.failed = true;
+                return Err(Error::Mismatch);
+            };
+            if i > 0 && pair.0 != pairs[i - 1].0 + 1 {
+                self.failed = true;
+                return Err(Error::Mismatch);
+            }
+            pairs[i] = pair;
+        }
+        if !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        out.copy_from_slice(&pairs[..pages.len()]);
+        Ok(true)
+    }
+
+    pub fn write_run<'a>(
+        &mut self,
+        plan: &Plan,
+        pages: &[PageInput<'_>],
+        out: &mut [(u32, u32)],
+        mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+    ) -> Result<bool, Error> {
+        self.batch(plan, pages, out, |ledger, p| {
+            ledger.write(plan, p.ci, p.valid, p.hi, p.lo, &mut destination)
+        })
+    }
+
+    pub fn write_run_to(
+        &mut self,
+        plan: &Plan,
+        pages: &[PageInput<'_>],
+        out: &mut [(u32, u32)],
+        sink: &mut dyn layout::PageSink,
+    ) -> Result<bool, Error> {
+        self.batch(plan, pages, out, |ledger, p| {
+            ledger.write_to(plan, p.ci, p.valid, p.hi, p.lo, sink)
+        })
+    }
+
+    /// P2 supplies only the exclusive, zero-based FREE slot, never an alias
+    /// to the entire shared allocation. The result is (one-based page, code)
+    /// for S3. None means budget drop: no page, no AUX/NEAR on that entry.
+    /// On Err, discard the private job before trying a fallback.
+    pub fn write<'a>(
+        &mut self,
+        plan: &Plan,
+        ci: u32,
+        valid: u64,
+        hi: &[f32; layout::PAGE_CELLS],
+        lo: &[f32; layout::PAGE_CELLS],
+        destination: impl FnOnce(u32) -> Option<&'a mut [u32]>,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        self.write_with(plan, ci, valid, hi, lo, |slot, code| {
+            let Some(words) = destination(slot) else {
+                return false;
+            };
+            if words.len() != layout::PAGE_WORDS {
+                return false;
+            }
+            // The caller already selected the real slot. Offset zero in
+            // this single-page sink is that slot's stamp, not POOL[0].
+            let mut sink = layout::SliceSink { words };
+            layout::write_page_to(&mut sink, 1, 0, code, ci, valid, hi, lo)
+        })
+    }
+
+    /// Direct S3 callback with P1 owning the word offsets and write order.
+    pub fn write_to(
+        &mut self,
+        plan: &Plan,
+        ci: u32,
+        valid: u64,
+        hi: &[f32; layout::PAGE_CELLS],
+        lo: &[f32; layout::PAGE_CELLS],
+        sink: &mut dyn layout::PageSink,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if !self.sink_fits(sink) {
+            self.failed = true;
+            return Err(Error::Allocation);
+        }
+        let cap = self.page_cap();
+        self.write_with(plan, ci, valid, hi, lo, |slot, code| {
+            layout::write_page_to(sink, cap, slot, code, ci, valid, hi, lo)
+        })
+    }
+
+    /// Adapter for S3 index_strip_direct and a fallible P1 page sink.
+    /// The sink receives exactly one zero-based index and its fresh stamp.
+    /// Reserve BEFORE invoking the sink: a failed callback may already have
+    /// modified a prefix. That slot stays private until explicitly cleared.
+    pub fn write_with(
+        &mut self,
+        plan: &Plan,
+        ci: u32,
+        valid: u64,
+        hi: &[f32; layout::PAGE_CELLS],
+        lo: &[f32; layout::PAGE_CELLS],
+        emit: impl FnOnce(u32, u32) -> bool,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        if !self.owns(plan) || !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if self.failed {
+            return Err(Error::Mismatch);
+        }
+        self.failed = true;
+        if ci >= plan.cells() || ci > layout::PAGE_MASK || valid == 0 {
+            return Err(Error::InvalidInput);
+        }
+        // Every local order, including Row, is limited to the same closure.
+        if !plan.contains_page(ci) {
+            return Err(Error::Mismatch);
+        }
+        for k in 0..layout::PAGE_CELLS {
+            if valid & (1u64 << k) == 0 {
+                continue;
+            }
+            let (a, b) = (hi[k], lo[k]);
+            let no_lower = b.to_bits() == layout::EMPTY[1].to_bits();
+            let empty = a.to_bits() == layout::EMPTY[0].to_bits() && no_lower;
+            if !empty && (!light07::depth_ok(a) || light07::zero_pair(a, b)
+                || !(no_lower || (light07::depth_ok(b) && b <= a)))
+            {
+                return Err(Error::InvalidInput);
+            }
+        }
+        let Some(&index) = self.free.last() else {
+            if self.remaining != 0 {
+                return Err(Error::Mismatch);
+            }
+            self.failed = false;
+            return Ok(None);
+        };
+        let slot = self.slots[index as usize];
+        if let Some(group) = &self.cluster {
+            let offset = group.count - self.remaining;
+            if group.cells.get(offset) != Some(&ci) || index != group.first + offset as u32 {
+                return Err(Error::Mismatch);
+            }
+        }
+        if slot.code != 0 || slot.refs != 0 || slot.owner as usize != self.free.len() - 1 {
+            return Err(Error::Mismatch);
+        }
+        if self.next_code >= layout::CODE_LIMIT {
+            return Err(Error::Exhausted);
+        }
+        // The staging log was reserved up front. With a FREE slot left,
+        // staging cannot exceed capacity, including partial write failures.
+        let code = self.next_code;
+        self.next_code += 1;
+        let _ = self.free.pop();
+        self.remaining = self.remaining.saturating_sub(1);
+        let owner = if plan.abi() == layout::MAGIC_ROWS && valid == u64::MAX {
+            ci | (u32::from(layout::empty_rows(valid, hi)) << 24)
+        } else {
+            ci
+        };
+        self.slots[index as usize] = Slot { code, owner, refs: 0, last_epoch: 0 };
+        self.staged.push(index);
+        if !emit(index, code) {
+            return Err(Error::Allocation);
+        }
+        if !plan.ticket.live() {
+            return Err(Error::Stale);
+        }
+        if self.remaining == 0 {
+            if let Some(group) = self.cluster.take() {
+                // Bounded by the physical cap (< 2^24). No slot is returned
+                // to the free list while it belongs to this candidate.
+                self.cluster_usage.0 += 1;
+                self.cluster_usage.1 += group.count as u32;
+            }
+        }
+        self.failed = false;
+        Ok(Some((index + 1, code)))
+    }
+
+    /// Called by the owner on cancellation, upload failure or replacement.
+    /// Clear only the first word of each private page before returning it.
+    /// A late callback cannot roll back a different job or a live page.
+    pub fn discard(&mut self, plan: &Plan, mut clear_code: impl FnMut(u32)) -> Result<(), Error> {
+        self.discard_checked(plan, |slot| {
+            clear_code(slot);
+            true
+        })
+    }
+
+    pub fn discard_to(
+        &mut self,
+        plan: &Plan,
+        sink: &mut dyn layout::PageSink,
+    ) -> Result<(), Error> {
+        let cap = self.page_cap();
+        self.discard_checked(plan, |slot| layout::clear_private(sink, cap, &[slot]) == 0)
+    }
+
+    /// On a short mapping keep the uncleared suffix here. No new job may
+    /// acquire this pool until cleanup succeeds or the entire pool retires.
+    pub fn discard_checked(
+        &mut self,
+        plan: &Plan,
+        mut clear_code: impl FnMut(u32) -> bool,
+    ) -> Result<(), Error> {
+        if !self.owns(plan) {
+            return Err(Error::Stale);
+        }
+        // Stop the worker before clearing even a single page. A failed
+        // clear is retryable, but the candidate can never be published.
+        plan.ticket.revoke(Revoker::Ledger)?;
+        self.failed = true;
+        self.fork_epoch = None;
+        if let Some(group) = self.cluster.filter(|r| r.count == self.remaining) {
+            self.restore_unwritten(group);
+        }
+        self.remaining = 0;
+        self.cluster = None;
+        self.cluster_usage = (0, 0);
+        self.search.fill(0);
+        while let Some(&index) = self.staged.last() {
+            if !clear_code(index) {
+                return Err(Error::Allocation);
+            }
+            self.return_slot(index);
+            let _ = self.staged.pop();
+        }
+        self.job = None;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn validated_lease(&self, plan: &Plan, dir: &DirBuf) -> Result<SlotLease, Error> {
+        if self.failed || self.remaining != 0 || self.cluster.is_some()
+            || self.page_cap() != dir.words[layout::H_PAGE_CAP]
+        {
+            return Err(Error::Mismatch);
+        }
+        let mut fresh = 0;
+        let held = plan.checked_pages(dir, |ci, index, code| {
+            let slot = self.slots[index];
+            if slot.owner & layout::PAGE_MASK != ci || code == 0
+                || slot.code != code || slot.refs == u32::MAX
+                || (plan.abi() == layout::MAGIC_ROWS
+                    && dir.rows(ci as usize) & !((slot.owner >> 24) as u8) != 0)
+            {
+                return Err(Error::Mismatch);
+            }
+            if slot.refs == 0 {
+                if !plan.contains_page(ci) {
+                    return Err(Error::Mismatch);
+                }
+                fresh += 1;
+            } else if plan.contains_page(ci)
+                || plan.base_key().map(|key| key.epoch) != Some(slot.last_epoch)
+                || (plan.abi() == layout::MAGIC_ROWS
+                    && dir.rows(ci as usize) != (slot.owner >> 24) as u8)
+            {
+                return Err(Error::Mismatch);
+            }
+            Ok(())
+        })?;
+        // P1 and checked_pages reject duplicates. A stray STAGING page cannot
+        // disappear silently on a partial upload or a changed slot budget.
+        if fresh != self.staged.len() {
+            return Err(Error::Mismatch);
+        }
+        if !plan.all() {
+            // Also reject silently dropping a clean page, which would
+            // otherwise need no write callback at all. A prior generation
+            // may still be in flight, so inspect only the immediate base.
+            let base = self.fork_epoch.ok_or(Error::Mismatch)?;
+            for (index, slot) in self.slots.iter().enumerate() {
+                if slot.refs == 0 || slot.last_epoch != base {
+                    continue;
+                }
+                let ci = slot.owner & layout::PAGE_MASK;
+                if ci >= plan.cells() || (!plan.contains_page(ci)
+                    && held[index / 64] & (1u64 << (index % 64)) == 0)
+                {
+                    return Err(Error::Mismatch);
+                }
+            }
+        }
+        let mut header = [0; layout::HEAD_WORDS];
+        header.copy_from_slice(&dir.words[..layout::HEAD_WORDS]);
+        Ok(SlotLease {
+            identity: self.identity.clone(),
+            ticket: plan.ticket.clone(),
+            key: plan.key(),
+            abi: plan.abi(),
+            cluster_usage: self.cluster_usage,
+            held,
+            header,
+            last_use: 0,
+            retired: false,
+        })
+    }
+
+    /// After the private DIR upload, under P2's exclusive activation lock.
+    /// Success requires an infallible ring flip before unlocking. On error
+    /// only this job's writes are discarded and its S6 ticket is aborted.
+    pub fn publish(
+        &mut self,
+        tracker: &mut Tracker,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        logical_pool_words: usize,
+        mut clear_code: impl FnMut(u32),
+    ) -> Result<SlotLease, Error> {
+        self.publish_checked(tracker, plan, frame, dir, logical_pool_words, |slot| {
+            clear_code(slot);
+            true
+        })
+    }
+
+    /// P2 has already reserved a DIR ring entry and confirmed its size.
+    /// The POOL may be padded; only its logical length is passed to P1.
+    pub fn publish_to(
+        &mut self,
+        tracker: &mut Tracker,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        sink: &mut dyn layout::PageSink,
+    ) -> Result<SlotLease, Error> {
+        if !self.owns(plan) {
+            return Err(Error::Stale);
+        }
+        if !self.sink_fits(sink) {
+            let _ = tracker.abort(plan.ticket());
+            self.discard_to(plan, sink)?;
+            return Err(Error::Allocation);
+        }
+        let cap = self.page_cap();
+        let words = cap as usize * layout::PAGE_WORDS;
+        self.publish_checked(tracker, plan, frame, dir, words, |slot| {
+            layout::clear_private(sink, cap, &[slot]) == 0
+        })
+    }
+
+    pub fn publish_checked(
+        &mut self,
+        tracker: &mut Tracker,
+        plan: &Plan,
+        frame: &Frame,
+        dir: &DirBuf,
+        logical_pool_words: usize,
+        clear_code: impl FnMut(u32) -> bool,
+    ) -> Result<SlotLease, Error> {
+        if !self.owns(plan) {
+            return Err(Error::Stale);
+        }
+        // Run P1's complete directory validation once. The callback can
+        // refuse until the lease and all ownership checks are complete.
+        let mut result = Err(Error::Mismatch);
+        let published = tracker.commit(plan, frame, dir, logical_pool_words, true, || {
+            let lease = match self.validated_lease(plan, dir) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    result = Err(error);
+                    return false;
+                }
+            };
+            for i in held_indices(&lease.held) {
+                let slot = &mut self.slots[i];
+                // Limit subsequent forks to the bits actually published.
+                // A dropped bit cannot reappear without a new physical page.
+                // Only private CPU ownership metadata changes here.
+                if lease.abi == layout::MAGIC_ROWS {
+                    let ci = slot.owner & layout::PAGE_MASK;
+                    slot.owner = ci | (u32::from(dir.rows(ci as usize)) << 24);
+                }
+                slot.refs += 1;
+                slot.last_epoch = lease.key.epoch;
+            }
+            self.staged.clear();
+            self.job = None;
+            self.fork_epoch = None;
+            self.resident = Some(lease.key);
+            result = Ok(lease);
+            true
+        });
+        if let Err(error) = published {
+            // A newer worker may already be current. abort checks Arc
+            // identity before revoking anything. Never undo a live flip.
+            let _ = tracker.abort(plan.ticket());
+            self.discard_checked(plan, clear_code)?;
+            return Err(result.err().filter(|e| *e != Error::Mismatch).unwrap_or(error));
+        }
+        result
+    }
+
+    /// completed is a contiguous completion watermark, never the largest
+    /// serial observed out of order. Keep the lease on any refusal.
+    pub fn retire(&mut self, lease: &mut SlotLease, completed: u64) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.identity, &lease.identity)
+            || self.remaining != 0
+            || lease.retired || lease.ticket.authorized() || completed < lease.last_use
+            || self.fork_epoch == Some(lease.key.epoch)
+        {
+            return Err(Error::Stale);
+        }
+        // A refused retirement is atomic, including on inconsistent counts.
+        if held_indices(&lease.held).any(|i| self.slots[i].refs == 0) {
+            return Err(Error::Mismatch);
+        }
+        self.search.fill(0);
+        for i in held_indices(&lease.held) {
+            let slot = &mut self.slots[i];
+            slot.refs -= 1;
+            if slot.refs == 0 {
+                self.return_slot(i as u32);
+            }
+        }
+        if self.resident == Some(lease.key) {
+            self.resident = None;
+        }
+        lease.retired = true;
+        Ok(())
+    }
+}

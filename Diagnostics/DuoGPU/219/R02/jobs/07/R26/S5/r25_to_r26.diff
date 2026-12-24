@@ -1,0 +1,171 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,12 @@
+-"""07/S5 R25. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R26. M2 is the only aggregator. No global mutation or host wiring.
+ 
+-M2 calls with_floor() after embedding. with_branch() uses the same transform.
++make_post() binds one reader and checks each final library after embedding.
+ Bare A1 and the archived candidate experiment have no injection path.
+ """
+ from contextlib import ExitStack
+ from hashlib import sha256
+ from pathlib import Path
++import json
+ import os
+ import re
+ import stat
+@@ -113,6 +114,8 @@
+     isolate = live or s5_scope or outline_fence
+     if branch == "split" and isolate:
+         raise ValueError("S5: pure split cannot isolate")
++    if branch == "split" and s4_lazy_head:
++        raise ValueError("S5: M2 split excludes lazy_head")
+     if branch == "off" and isolate:
+         branch = "full"
+     if (s5_prune or lazy or s5_compact) and branch != "near":
+@@ -1221,7 +1224,30 @@
+     return _edit(src, code, edits)
+ 
+ 
+-def checked_post(src: str, *, a_lib: str, s4_msl_sha256, **options):
++def _check_glue(src, split, rows=None):
++    """Pin the entire gap between S4 and town_sun, including unused S07S glue."""
++    start = _one(src, "// 07/M2 ")
++    end = _one(src, _HEAD)
++    glue = " ".join(_mask(src[start:end]).split())
++    prefix = ("struct M2Control07 { metal::uint4 frame; uint flags; uint version; "
++              "uint pad1; uint pad2; }; inline int m2_lookup07(device const uint* dir07, "
++              "device const uint* pool07, constant M2Control07& k07, metal::float3 o, "
++              "metal::float3 ray, float sunw, float optics) { "
++              "const bool day = as_type<uint>(ray.y) > 0x3f000000u;")
++    flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++    if split:
++        return glue == " ".join((prefix, flags, "return -1; }"))
++    gate = _version_gate(glue)
++    if rows is not None and rows != ("0x07219002u" in gate):
++        return False
++    # The three M2 output libraries all use 'both'. Direct R25 calls
++    # without a recipe retain the explicitly gated day/dusk variants.
++    periods = ("",) if rows is not None else ("", "if (!day) return -1;", "if (day) return -1;")
++    return any(glue == " ".join(filter(None, (prefix, period, flags, gate, _READ_ABI, "}")))
++               for period in periods)
++
++
++def checked_post(src: str, *, a_lib: str, s4_msl_sha256, s4_rows=None, **options):
+     """Return one generated library and C02's one-argument POOL predicate.
+ 
+     The predicate is scoped to this immutable output, not a remembered
+@@ -1231,10 +1257,21 @@
+     if (type(src) is not str or type(a_lib) is not str or
+             sha256(a_lib.encode("utf-8")).hexdigest() not in _SUN_A1):
+         raise ValueError("S5: checked post requires this library's frozen A")
++    if s4_rows is not None and type(s4_rows) is not bool:
++        raise ValueError("S5: invalid row selection")
+     if s4_msl_sha256 is None:
+-        # M2's S07S comparison has no C02/S4 glue or reachable lookup.
+-        if options.get("s5_branch") != "split" or _SITE not in _mask(src):
++        # Bare A is distinct from both S5-off over S4 and M2's interface arm.
++        branch = validate_options(**options)
++        if (s4_rows or options.get("s4_shared") or options.get("s4_lean_page") is not None or
++                options.get("s4_lazy_head") or options.get("s4_no_tail")):
++            raise ValueError("S5: no reader options on a readerless arm")
++        if src == a_lib:
++            if branch != "off":
++                raise ValueError("S5: active branch cannot consume bare A")
++        elif branch != "split" or _SITE not in _mask(src) or not _check_glue(src, True):
+             raise ValueError("S5: missing S4 reader identity for the on arm")
++    elif not _check_glue(src, False, s4_rows):
++        raise ValueError("S5: wrong M2 control, flags, period or row gate")
+     final = with_floor(src, a_lib=a_lib, s4_msl_sha256=s4_msl_sha256, **options)
+ 
+     def pool_check(lib):
+@@ -1243,6 +1280,88 @@
+     return final, pool_check
+ 
+ 
++def _registered_inputs(s4, c02, manifest, record):
++    """Keep owner names on both patch.py files. Never trust loose payload text."""
++    root = _source("patch.py").parent.parent
++    for owner, module in (("C02", c02), ("S4", s4)):
++        path = root / owner / "patch.py"
++        if (Path(module.__file__).absolute() != path or
++                _digest(path) != manifest[owner]["patch.py"]):
++            raise ValueError("S5: foreign or changed owner " + owner)
++    if _digest(root / "C02" / "light07.metal") != manifest["C02"]["light07.metal"]:
++        raise ValueError("S5: C02 site source drift")
++    inputs = {"S4": s4.source_fingerprints(), "S5": source_fingerprints()}
++    if (inputs["S4"] != record["sources"] or
++            set(inputs["S4"]) != {"patch.py", *s4.PAYLOADS} or
++            any(inputs["S5"][name] != value for name, value in _PAYLOAD_DIGESTS.items())):
++        raise ValueError("S5: mixed reader sources")
++    texts, hashes = {}, {}
++    for owner, names in inputs.items():
++        for name, digest in names.items():
++            if Path(name).name != name or digest != manifest[owner][name]:
++                raise ValueError("S5: mismatched source manifest")
++            key = owner + "/" + name
++            data = (root / key).read_bytes()
++            if sha256(data).hexdigest() != digest:
++                raise ValueError("S5: source changed during registration")
++            texts[key], hashes[key] = data.decode("utf-8"), digest
++    return texts, hashes
++
++
++def make_post(*, s4, c02, s4_options, s5_options, manifest_sources, reader=None):
++    """Return M2.variants' per-library callback, including S5-off and either head."""
++    x4, x5 = dict(s4_options), dict(s5_options)
++    for name in ("shared", "lean_page", "lazy_head", "no_tail"):
++        value = x4.get(name, None if name == "lean_page" else False)
++        if x5.setdefault("s4_" + name, value) is not value:
++            raise ValueError("S5: conflicting S4 option " + name)
++    branch = validate_options(**x5)
++    record = s4.host_manifest(s5_branch=branch, **x4)
++    if reader is not None and json.dumps(reader, sort_keys=True) != json.dumps(record, sort_keys=True):
++        raise ValueError("S5: reader changed since preflight")
++    selected = record["options"]
++    header = 1 if x5["s4_lazy_head"] else 2 if x5["s4_no_tail"] else 0
++    lean = x5["s4_lean_page"]
++    lean_code = 0 if lean is None else 1 if lean else 2
++    if (record["header_code"] != header or record["lean_code"] != lean_code or
++            record["version_tag"] != 0x0710 + 4 * header + lean_code or
++            any(selected[key] != value for key, value in x4.items() if key != "columns")):
++        raise ValueError("S5: reader recipe mismatch")
++    sources, fingerprints = _registered_inputs(s4, c02, manifest_sources, record)
++    digest = record["msl_sha256"]
++    rows = selected["row_mask"]
++    check = c02.check_variants
++    bare_ok = (branch == "off" and lean is None and not x4.get("columns") and
++               selected["fine_rounds"] == 2 and
++               all(value is False for key, value in selected.items()
++                   if key not in ("fine_rounds", "lean_page")))
++
++    def post(text, a_lib=None):
++        bare = type(text) is str and text == a_lib
++        if bare and not bare_ok:
++            raise ValueError("S5: missing M2 site for the selected reader")
++        final, pool_check = checked_post(text, a_lib=a_lib, s4_rows=rows,
++                                         s4_msl_sha256=None if bare else digest, **x5)
++        # A successful return from a checker which never asked about POOL
++        # is insufficient. The receipt lives for this one call only.
++        consumed = False
++
++        def exact_pool(lib):
++            nonlocal consumed
++            if consumed or bare or not pool_check(lib):
++                raise ValueError("S5: unexpected POOL consumer")
++            consumed = True
++            return True
++
++        result = check({"on": final}, a_lib, sources=sources,
++                       fingerprints=fingerprints, pool_check=exact_pool)
++        if result != {"on": "A" if bare else "site"} or consumed != (not bare):
++            raise ValueError("S5: C02 did not attest this final library")
++        return final
++
++    return post
++
++
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,

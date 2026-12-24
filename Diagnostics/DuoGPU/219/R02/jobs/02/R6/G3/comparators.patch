@@ -1,0 +1,84 @@
+--- a/G1/pair.py
++++ b/G1/pair.py
+@@ -13,6 +13,7 @@
+ import decode
+ from decode import check
+ 
++CITY_BIAS_BITS=0x3de147ae  # FP32(0.11), compared after the positive finite check
+ PLANES=('A-E','G-E','A-C','G-C')
+ KINDS=('no_ray','miss','air_0','air_1','air_2','city','terrain')
+ 
+@@ -57,7 +58,7 @@
+         else:
+             if not (65536<=tag<2**24 and tag.is_integer()):
+                 raise ValueError('invalid packed surface')
+-            if kind==5 and (primitive>=limits[0] or v>=1100):
++            if kind==5 and (primitive>=limits[0] or d<CITY_BIAS_BITS or v>=1100):
+                 raise ValueError('city ID or reach out of range')
+             if kind<5 and (int(tag)>>16!=2 or primitive>=limits[2]):
+                 raise ValueError('invalid aircraft primitive or finish')
+--- a/G2/hit_pair.py
++++ b/G2/hit_pair.py
+@@ -10,6 +10,7 @@
+ import re
+ import struct
+ 
++CITY_BIAS = struct.unpack('<f', struct.pack('<f', 0.11))[0]
+ KEYS = ('A-E', 'A-C', 'G-E', 'G-C')
+ EFFECTS = {'main', 'shadow', 'mirror', 'as', 'hit', 'geometry', 'materials', 'lights'}
+ SIZES = {1: (1536, 1081), 2: (2853, 2007)}
+@@ -200,6 +201,12 @@
+ 
+ 
+ def _kinds(planes, expected):
++    """Preserve the raw diagnostic iterator for pre-existing callers."""
++    for kind, _ in _hits(planes, expected):
++        yield kind
++
++
++def _hits(planes, expected):
+     """Validate the raw words. Kind alone carries no receiver identity."""
+     for pos,(ae,ac,ge,gc) in enumerate(zip(*(PIXEL.iter_unpack(planes[k]) for k in KEYS))):
+         if ae!=ge or ac!=gc:
+@@ -221,12 +228,12 @@
+                 raise ValueError(f'pixel {pos}: invalid terrain branch')
+         elif (not 65536<=tag<1<<24 or not tag.is_integer()
+                 or (kind<5 and (int(tag)>>16!=2 or prim>=expected['vehicle_triangles']))
+-                or (kind==5 and (prim>=expected['city_triangles'] or v>=1100))):
++                or (kind==5 and (prim>=expected['city_triangles'] or not CITY_BIAS<=v<1100))):
+             raise ValueError(f'pixel {pos}: invalid city or aircraft hit')
+-        yield kind
+-
+-
+-def _receiver_at(pos, receiver, kind, period):
++        yield kind, v
++
++
++def _receiver_at(pos, receiver, kind, period, distance):
+     bits, weight = D_PIXEL.unpack_from(receiver, pos * D_PIXEL.size)
+     tag, win, flags = classify(bits)
+     if not (0 <= weight <= 1) or (weight and not win):
+@@ -238,6 +245,10 @@
+     emitted = bool(flags['emitted'] and tag in GLASS)
+     if emitted != bool(kind) or (emitted and win != D_WINNER[kind]):
+         raise ValueError(f'pixel {pos}: receiver emission or winner disagrees with E/C')
++    # A surviving city/aircraft winner supplied the bound before reliefHit.
++    # A terrain winner's own distance cannot reconstruct that bound.
++    if 2 <= kind <= 5 and distance <= 6.0 and flags['terrain_issued']:
++        raise ValueError(f'pixel {pos}: terrain issued behind a near city or aircraft winner')
+     if emitted:
+         # Procedural panes call city_reflection directly. Facades enter
+         # through facade_glass. Only curtain and window-wall count below.
+@@ -269,10 +280,10 @@
+     counts = Counter()
+     by_tag = Counter()
+     positive = Counter()
+-    for pos, kind in enumerate(_kinds(planes, expected)):
++    for pos, (kind, distance) in enumerate(_hits(planes, expected)):
+         counts[kind] += 1
+         if receiver is not None:
+-            tag, weight = _receiver_at(pos, receiver, kind, expected['period'])
++            tag, weight = _receiver_at(pos, receiver, kind, expected['period'], distance)
+             if kind == 5:
+                 by_tag[tag] += 1
+                 positive[tag] += int(weight > 0)

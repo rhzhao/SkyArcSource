@@ -1,0 +1,1268 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R2. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R3. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+@@ -32,7 +32,8 @@
+          '''    #[cfg(target_os = "ios")]
+     c.button(
+         R::new(w - r - 104. * k, t + 42. * k, 104. * k, 44. * k),
+-        "开发者", 14., Style::Plain, Some(Action::Meter(super::meter::Button::Developer)),
++        "开发者", 14., if s.loading { Style::Disabled } else { Style::Plain },
++        (!s.loading).then_some(Action::Meter(super::meter::Button::Developer)),
+     );
+     // Top-right status.'''),
+     ),
+@@ -119,6 +120,19 @@
+     ),
+ }
+ 
++# C03 checks all per-file markers before deciding that the hooks exist.
++# These tokens survive unrelated V3/G1 and map insertions around our sites.
++HOOK_MARKERS = {
++    str(APPLE/'mod.rs'): ['mod meter;', 'Meter(meter::Button),',
++        'meter: Option<std::sync::Arc<meter::Page>>', 'meter: Option<Box<meter::Panel>>',
++        'meter: None,', 'if c.meter_launch(&args)', 'self.meter_stop("background")',
++        'return self.meter_action(b)', 'self.meter.is_some() && self.meter_tick()',
++        'self.meter.as_ref().and_then(|p| p.notice.as_ref())'],
++    str(APPLE/'host.rs'): ['// I1 meter memory','c.meter_stop("memory")'],
++    str(APPLE/'render.rs'): ['fn meter_streaming(', 'meter_notice: Option<&super::meter::Notice>',
++        'notice.attach(drawable, out);'],
++}
++
+ def sha(data):
+     return hashlib.sha256(data).hexdigest()
+ 
+@@ -180,6 +194,16 @@
+             raise ValueError(f'I1 unsafe clone entry: {name}')
+     return apple
+ 
++def check_hook_set(sources, require_installed):
++    """Never silently fill a missing file of an earlier hooks installation."""
++    counts = [sources[name].count(token)
++              for name,tokens in HOOK_MARKERS.items() for token in tokens]
++    if all(n == 1 for n in counts):
++        return True
++    if any(counts) or require_installed:
++        raise ValueError("I1 incomplete or duplicate cross-file hooks")
++    return False
++
+ def change(root, hooks, undo):
+     apple = private(root)
+     sources = payload()
+@@ -188,6 +212,8 @@
+         expected = data if hooks or undo else None
+         if (dst.read_bytes() if dst.exists() else None) != expected:
+             raise ValueError('I1 payload drift or duplicate operation: '+name)
++    if hooks:
++        check_hook_set({rel: (Path(root)/rel).read_text() for rel in HOOK_MARKERS}, undo)
+     changes = {}
+     for name in (('mod.rs','host.rs','render.rs') if hooks else ('ui.rs',)):
+         path = apple/name
+@@ -199,7 +225,8 @@
+             frozen(name, new if undo else old)
+         if new != old:
+             changes[path] = new.encode()
+-    if not hooks and undo and 'mod meter;' in (apple/'mod.rs').read_text():
++    if not hooks and undo and check_hook_set(
++            {rel: (Path(root)/rel).read_text() for rel in HOOK_MARKERS}, False):
+         raise ValueError('undo I1 hooks before removing the module')
+     if not hooks and not undo:
+         (apple/'meter').mkdir(exist_ok=True)
+--- a/meter.rs
++++ b/meter.rs
+@@ -49,25 +49,80 @@
+ // Only created for --meter menu. A dismissed or superseded request can
+ // never publish a late screenshot signal. A submitted drawable is not proof.
+ #[derive(Default)]
+-pub(super) struct Notice(Arc<AtomicU64>);
++pub(super) struct Notice {
++    state: Arc<AtomicU64>,
++    retry_ticks: std::cell::Cell<u8>,
++}
+ impl Notice {
+-    fn waiting(&self) -> bool {
+-        self.0.load(Ordering::Acquire) % 2 == 0
++    // Low two bits: 0 ready to request, 1 attached, 2 confirmed, 3 backoff.
++    // Reuse the upper bits only while the same page and epoch are current.
++    fn request(&self) -> bool {
++        let value = self.state.load(Ordering::Acquire);
++        match value & 3 {
++            0 => true,
++            3 if value != u64::MAX => {
++                let ticks = self.retry_ticks.get();
++                if ticks < 15 {
++                    self.retry_ticks.set(ticks + 1);
++                    return false;
++                }
++                self.retry_ticks.set(0);
++                self.state
++                    .compare_exchange(value, value + 1, Ordering::AcqRel, Ordering::Acquire)
++                    .is_ok()
++            }
++            _ => false,
++        }
++    }
++    fn invalidate(&self) {
++        self.retry_ticks.set(0);
++        let mut v = self.state.load(Ordering::Acquire);
++        while v & 3 != 2 && v != u64::MAX {
++            match self.state.compare_exchange_weak(
++                v,
++                (v & !3) + 4,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => break,
++                Err(current) => v = current,
++            }
++        }
++    }
++    fn unsubmitted(&self) {
++        let v = self.state.load(Ordering::Acquire);
++        if v & 3 == 0 {
++            let _ = self
++                .state
++                .compare_exchange(v, v + 3, Ordering::AcqRel, Ordering::Acquire);
++        }
++    }
++    fn begin(&self) -> Option<u64> {
++        let v = self.state.load(Ordering::Acquire);
++        if v & 3 != 0 {
++            return None;
++        }
++        self.state
++            .compare_exchange(v, v + 1, Ordering::AcqRel, Ordering::Acquire)
++            .ok()
++            .map(|_| v + 1)
+     }
+     fn presented(state: &AtomicU64, epoch: u64, t: f64) -> bool {
+-        epoch % 2 == 0
+-            && t.is_finite()
+-            && t > 0.
++        let valid = t.is_finite() && t > 0.;
++        epoch & 3 == 1
+             && state
+-                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
++                .compare_exchange(
++                    epoch,
++                    if valid { epoch + 1 } else { epoch + 2 },
++                    Ordering::AcqRel,
++                    Ordering::Acquire,
++                )
+                 .is_ok()
++            && valid
+     }
+     pub(super) fn attach(&self, drawable: &metal::MetalDrawableRef, out: [u32; 2]) {
+-        let epoch = self.0.load(Ordering::Acquire);
+-        if epoch % 2 != 0 {
+-            return;
+-        }
+-        let state = self.0.clone();
++        let Some(epoch) = self.begin() else { return };
++        let state = self.state.clone();
+         let handler = RcBlock::new(move |raw: *mut std::ffi::c_void| {
+             let obj = raw.cast::<Object>();
+             let t: f64 = unsafe { msg_send![obj, presentedTime] };
+@@ -86,7 +141,7 @@
+ }
+ impl Drop for Notice {
+     fn drop(&mut self) {
+-        self.0.store(u64::MAX, Ordering::Release)
++        self.state.store(u64::MAX, Ordering::Release)
+     }
+ }
+ 
+@@ -112,6 +167,10 @@
+         }
+         .into();
+         r.retirement_unknown = panic;
++        r.backgrounded = self.gate.backgrounded();
++        if error.starts_with("RT OFF") {
++            r.rt_reason = error.into();
++        }
+         r.finish(Err(error.into()), stop);
+         r.log_retired();
+         if self.req.automatic {
+@@ -132,14 +191,25 @@
+             return;
+         }
+         self.gate.cancel("closed");
+-        // Host::exiting drains the display queue only. Never detach a worker
+-        // still consuming its private command, or still publishing an export.
+-        let r = if self.worker.is_some() {
+-            self.join()
+-        } else {
+-            self.terminal("cancelled", self.gate.stopped(), false)
++        // Never join an unfinished thread on UIKit's exit path. The system
++        // queue takes the sole join handle and owns it through file export.
++        // No UI state or reference to Client is captured.
++        let mut exit = Task {
++            req: self.req.clone(),
++            recovery_blocked: std::cell::Cell::new(true),
++            gate: self.gate.clone(),
++            worker: self.worker.take(),
++            resolved: true,
+         };
+-        r.log();
++        eprintln!("Duo meter exit queued run={}", exit.req.run);
++        platform::retire(move || {
++            let r = if exit.worker.is_some() {
++                exit.join()
++            } else {
++                exit.terminal("cancelled", exit.gate.stopped(), false)
++            };
++            r.log();
++        });
+     }
+ }
+ 
+@@ -178,6 +248,14 @@
+             p.detail = "停止后等待最后一次提交完成".into();
+             p.footer = t.req.run.clone();
+         } else if let Some(r) = &self.report {
++            if r.reason.starts_with("RT OFF") {
++                p.status = "光线追踪已关闭".into();
++                p.sub = "本次未启动标尺".into();
++                p.metric = "需要硬件光线追踪".into();
++                p.detail = "请返回首页选择均衡或原生画质，并开启光追".into();
++                p.footer = r.run.clone();
++                return p;
++            }
+             let status = match r.status {
+                 "passed" => "已通过",
+                 "cancelled" => "已停止",
+@@ -247,12 +325,8 @@
+                 task.recovery_blocked.set(true);
+                 task.gate.cancel(reason);
+             }
+-            if reason == "background" {
+-                if let Some(notice) = m.notice.as_ref() {
+-                    // Even epochs are waiting. Odd epochs already presented.
+-                    // Invalidate only the prior epoch's outstanding callbacks.
+-                    notice.0.fetch_add(2, Ordering::AcqRel);
+-                }
++            if let Some(notice) = m.notice.as_ref() {
++                notice.invalidate();
+             }
+         }
+     }
+@@ -294,6 +368,9 @@
+         {
+             return;
+         }
++        if b == Developer && self.ui.loading {
++            return;
++        }
+         if b == Developer && self.meter.is_none() {
+             self.meter = Some(Box::new(Panel {
+                 developer: true,
+@@ -321,6 +398,7 @@
+                     mode: if b == Full { Mode::Full } else { Mode::Quick },
+                     run: plan::unique(),
+                     automatic: false,
++                    dvfs_guard: false,
+                     recovery: None,
+                 });
+             }
+@@ -348,8 +426,16 @@
+             return false;
+         };
+         let Some(t) = m.task.as_mut() else {
+-            if m.notice.as_ref().is_some_and(Notice::waiting) && self.gpu.ready() {
+-                self.redraw = true
++            if let Some(notice) = m.notice.as_ref().filter(|_| self.gpu.ready()) {
++                if self.redraw && !self.dirty {
++                    // The previous draw did not submit. Do not turn a lost
++                    // drawable into a forced series of 3D home frames.
++                    notice.unsubmitted();
++                    self.redraw = false;
++                }
++                if notice.request() {
++                    self.redraw = true;
++                }
+             }
+             return false;
+         };
+@@ -378,8 +464,8 @@
+                 "Duo meter isolated run={} streaming=false main_drained=true rt={rt}",
+                 t.req.run
+             );
+-            if !rt && t.req.recovery.is_some() {
+-                t.terminal("RT OFF: recovery unavailable", None, false)
++            if !rt {
++                t.terminal("RT OFF: meter unavailable", None, false)
+             } else {
+                 let gate = t.gate.clone();
+                 let req = t.req.clone();
+@@ -400,19 +486,18 @@
+         let recovery = if t.req.recovery.is_some()
+             && !t.recovery_blocked.get()
+             && report.saved
+-            && report.recovery_safe()
++            && report.handoff_safe()
+             && self.active
+             && self.rt
+             && self.ui.quality != 0
+             && self.gpu.supports_rt()
+             && !self.gpu.meter_streaming()
+-            && super::lab218::seal() == report.seal_after
+         {
+             t.req.recovery.take()
+         } else {
+             if t.req.recovery.is_some() {
+                 eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
+-                    report.run, report.saved, report.recovery_safe(), t.recovery_blocked.get(),
++                    report.run, report.saved, report.handoff_safe(), t.recovery_blocked.get(),
+                     self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
+             }
+             None
+@@ -426,7 +511,7 @@
+             .unwrap_or(0);
+         m.report = Some(report);
+         if let Some(args) = recovery {
+-            eprintln!("{}", super::lab218::summary());
++            super::lab218::announce();
+             if let Some(trial) = trial::Trial::new(&args) {
+                 self.meter = None;
+                 self.meter_refresh();
+--- a/meter/plan.rs
++++ b/meter/plan.rs
+@@ -27,6 +27,7 @@
+     pub run: String,
+     pub mode: Mode,
+     pub automatic: bool,
++    pub dvfs_guard: bool,
+     pub recovery: Option<Vec<String>>,
+ }
+ 
+@@ -65,6 +66,7 @@
+                 | "--run"
+                 | "--meter"
+                 | "--meter-recover"
++                | "--meter-dvfs-guard"
+                 | "--quality"
+                 | "--only-period"
+                 | "--experiment219"
+@@ -130,7 +132,13 @@
+         }
+         _ => return Err("recovery requires nora, RT and run length <=43".into()),
+     };
++    let dvfs_guard = match option(args, "--meter-dvfs-guard")?.unwrap_or("off") {
++        "off" => false,
++        "on" if matches!(mode, Mode::Quick | Mode::Full) && recovery.is_none() => true,
++        _ => return Err("guard requires independent quick or full".into()),
++    };
+     Ok(Request {
++        dvfs_guard,
+         run,
+         mode,
+         automatic: true,
+@@ -282,6 +290,53 @@
+ 
+ // MTLCommandBuffer.h: NotPermitted = 7. Internal = 1 is a real fault,
+ // even during backgrounding. Never relabel device loss or an unrelated error.
+-pub fn background_abort(stop: Option<&str>, code: isize) -> bool {
+-    stop == Some("background") && code == 7
+-}
++pub fn background_abort(backgrounded: bool, code: isize) -> bool {
++    backgrounded && code == 7
++}
++
++pub const MAX_SETTLE: usize = 4;
++pub const IDLE_MS: f64 = 5.0;
++pub fn settled(previous: f64, current: f64) -> bool {
++    previous > 0. && current > 0. && (current - previous).abs() < 0.1 * previous
++}
++
++// Descriptive signatures only. There is no observation of clock frequency.
++pub fn drift_class(
++    thermal: bool,
++    skipped: bool,
++    changed: bool,
++    before: Option<f64>,
++    after: Option<f64>,
++    gap: Option<f64>,
++    times: &[f64],
++) -> &'static str {
++    if thermal {
++        return "thermal_tier";
++    }
++    if skipped {
++        return "incomplete";
++    }
++    if !changed {
++        return "none";
++    }
++    let (Some(a), Some(b)) = (before, after) else {
++        return "incomplete";
++    };
++    if a.min(b) > 0. && a.max(b) / a.min(b) >= 1.8 && gap.is_some_and(|g| g > IDLE_MS) {
++        return "dvfs_idle_step";
++    }
++    // Require a monotone trend as well as a matching median pairwise slope.
++    // For complete measured blocks the sample ordinals are contiguous.
++    if times.len() >= 3 && times.windows(2).all(|w| (w[1] - w[0]) * (b - a) >= 0.) {
++        let mut slopes = Vec::new();
++        for i in 0..times.len() {
++            for j in i + 1..times.len() {
++                slopes.push((times[j] - times[i]) / (j - i) as f64);
++            }
++        }
++        if stats(&slopes).0.is_some_and(|s| s * (b - a) > 0.) {
++            return "subtier_power_ramp";
++        }
++    }
++    "unclassified"
++}
+--- a/meter/platform.rs
++++ b/meter/platform.rs
+@@ -78,3 +78,33 @@
+     let result = unsafe { task_info(mach_task_self_, 22, words.as_mut_ptr().cast(), &mut count) };
+     (result == 0 && count >= 38 && words[18] > 0).then_some(words[18])
+ }
++
++// Transfer the join handle on exit. Normal completion still joins from tick
++// only once is_finished() is true. No UIKit or borrowed Client state escapes.
++pub(super) fn retire<F: FnOnce() + Send + 'static>(task: F) {
++    extern "C" {
++        fn dispatch_get_global_queue(priority: isize, flags: usize) -> *mut c_void;
++        fn dispatch_async_f(
++            queue: *mut c_void,
++            context: *mut c_void,
++            work: extern "C" fn(*mut c_void),
++        );
++    }
++    extern "C" fn finish<F: FnOnce() + Send + 'static>(context: *mut c_void) {
++        // SAFETY: dispatch_async_f invokes this function once with the same
++        // boxed F. Nothing else has ownership after Box::into_raw below.
++        let work = unsafe { Box::from_raw(context.cast::<F>()) };
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            objc::rc::autoreleasepool(|| work());
++        }));
++        if result.is_err() {
++            eprintln!("Duo meter exit retirement unconfirmed");
++        }
++    }
++    // SAFETY: DISPATCH_QUEUE_PRIORITY_DEFAULT and flags=0 select the
++    // system global queue. F owns every captured value and is Send + 'static.
++    unsafe {
++        let queue = dispatch_get_global_queue(0, 0);
++        dispatch_async_f(queue, Box::into_raw(Box::new(task)).cast(), finish::<F>);
++    }
++}
+--- a/meter/report.rs
++++ b/meter/report.rs
+@@ -23,6 +23,13 @@
+     pub thermal1: isize,
+     pub peak_bytes: u64,
+     pub drift: bool,
++    pub run_thermal_drift: bool,
++    pub drift_class: &'static str,
++    pub gpu_duty: Option<f64>,
++    pub max_gap_ms: Option<f64>,
++    pub post_warmup_cpu_ms: Option<f64>,
++    pub settle_trigger_ms: Option<f64>,
++    pub pstate_unsettled: bool,
+     pub thermal_drift: bool,
+     pub control_drift: bool,
+     pub control_skipped: bool,
+@@ -48,6 +55,13 @@
+             thermal1: h,
+             peak_bytes: 0,
+             drift: false,
++            run_thermal_drift: false,
++            drift_class: "incomplete",
++            gpu_duty: None,
++            max_gap_ms: None,
++            post_warmup_cpu_ms: None,
++            settle_trigger_ms: None,
++            pstate_unsettled: false,
+             thermal_drift: false,
+             control_drift: false,
+             control_skipped: false,
+@@ -69,6 +83,71 @@
+         self.control_skipped = cancelled || self.drift_incomplete;
+         self.control_drift = !self.control_skipped && drift(before, after);
+         self.drift = self.thermal_drift || self.control_drift;
++    }
++}
++
++fn thermal_changed(s: &Value, baseline: isize) -> bool {
++    ["thermal0", "thermal1"]
++        .iter()
++        .any(|&k| s[k].as_i64().is_some_and(|t| t != baseline as i64))
++}
++
++impl Row {
++    fn diagnose(&mut self, base: isize, samples: &[Value], controls: &[Value]) {
++        let mut group: Vec<_> = samples
++            .iter()
++            .chain(controls)
++            .filter(|s| {
++                s["block"] == self.test && s["block_n"] == self.n && s["role"] != "reference_warmup"
++            })
++            .collect();
++        group.sort_by_key(|s| s["command"].as_u64());
++        self.run_thermal_drift = self.thermal0 != base
++            || self.thermal1 != base
++            || group.iter().any(|s| thermal_changed(s, base));
++        self.max_gap_ms = group
++            .iter()
++            .filter_map(|s| s["gpu_gap_ms"].as_f64())
++            .reduce(f64::max);
++        // Never bridge missing/overlapping stamps, or infer a duty cycle
++        // from endpoints when a command in between was not observed.
++        self.gpu_duty = (|| {
++            if self.drift_incomplete {
++                return None;
++            }
++            let first = group.first()?["gpu_start"].as_f64()?;
++            let last = group.last()?["gpu_end"].as_f64()?;
++            if first <= 0. || last <= first {
++                return None;
++            }
++            let mut sum = 0.;
++            for (i, s) in group.iter().enumerate() {
++                if i > 0 && s["gpu_gap_ms"].is_null() {
++                    return None;
++                }
++                sum += s["gpu_ms"].as_f64()?;
++            }
++            let duty = sum / ((last - first) * 1000.);
++            (0.0..=1.0000001).contains(&duty).then_some(duty.min(1.))
++        })();
++        let times: Vec<_> = group
++            .iter()
++            .filter(|s| s["valid"] == true && s["role"] == "sample")
++            .filter_map(|s| s["gpu_ms"].as_f64())
++            .collect();
++        self.drift_class = super::plan::drift_class(
++            self.run_thermal_drift || self.thermal_drift,
++            self.control_skipped,
++            self.control_drift,
++            self.control_before_ms,
++            self.control_after_ms,
++            self.max_gap_ms,
++            if self.missed_timestamps == 0 {
++                &times
++            } else {
++                &[]
++            },
++        );
+     }
+ }
+ 
+@@ -101,6 +180,12 @@
+     pub warmup_ms: f64,
+     pub setup_ms: f64,
+     pub samples: Vec<Value>,
++    pub settle_samples: Vec<Value>,
++    pub dvfs_guard: bool,
++    pub backgrounded: bool,
++    pub missing_callback: Option<(isize, isize, u64)>,
++    pub recovery_requested: bool,
++    last_stamp: Option<(u64, f64)>,
+     pub tests: Vec<Row>,
+     pub errors: u64,
+     pub submitted: u64,
+@@ -146,6 +231,12 @@
+             warmup_ms: 0.,
+             setup_ms: 0.,
+             samples: vec![],
++            settle_samples: vec![],
++            dvfs_guard: req.dvfs_guard,
++            backgrounded: false,
++            missing_callback: None,
++            recovery_requested: req.recovery.is_some(),
++            last_stamp: None,
+             tests: vec![],
+             errors: 0,
+             submitted: 0,
+@@ -161,15 +252,60 @@
+     pub fn valid(&self) -> usize {
+         self.tests.iter().map(|r| r.valid).sum()
+     }
++    pub fn missing_receipt(&mut self, status: isize, code: isize, gpu_error: bool) {
++        let record = (status, code, self.submitted);
++        self.missing_callback = Some(record);
++        if gpu_error {
++            self.metal_error = Some(record);
++        }
++    }
++    pub fn record_sample(&mut self, mut sample: Value) {
++        let start = sample["gpu_start"].as_f64().unwrap_or(0.);
++        let end = sample["gpu_end"].as_f64().unwrap_or(0.);
++        let stamp_valid = start > 0. && end >= start && !sample["gpu_ms"].is_null();
++        let gap = self.last_stamp.and_then(|(cmd, prev)| {
++            (stamp_valid && cmd + 1 == self.submitted && start >= prev)
++                .then_some((start - prev) * 1000.)
++        });
++        self.last_stamp = stamp_valid.then_some((self.submitted, end));
++        sample["command"] = json!(self.submitted);
++        sample["gpu_gap_ms"] = json!(gap);
++        if sample["role"] == "dvfs_settle" {
++            self.settle_samples.push(sample);
++        } else {
++            self.samples.push(sample);
++        }
++    }
+     pub fn drift(&self) -> bool {
+-        self.thermal0 != self.thermal1 || self.tests.iter().any(|r| r.drift)
++        self.thermal0 != self.thermal1
++            || self.tests.iter().any(|r| {
++                r.drift
++                    || r.run_thermal_drift
++                    || r.thermal0 != self.thermal0
++                    || r.thermal1 != self.thermal0
++            })
++            || self
++                .samples
++                .iter()
++                .chain(&self.settle_samples)
++                .any(|s| thermal_changed(s, self.thermal0))
+     }
+     fn drift_reasons(&self) -> Vec<String> {
+         let mut reasons = vec![];
+         if self.thermal0 != self.thermal1 {
+             reasons.push("thermal:run".into());
+         }
++        if self
++            .samples
++            .iter()
++            .any(|s| s["role"] == "reference_warmup" && thermal_changed(s, self.thermal0))
++        {
++            reasons.push("thermal:reference_warmup".into());
++        }
+         for r in &self.tests {
++            if r.run_thermal_drift || r.thermal0 != self.thermal0 || r.thermal1 != self.thermal0 {
++                reasons.push(format!("thermal:run:{}:{}", r.test, r.n));
++            }
+             if r.thermal_drift {
+                 reasons.push(format!("thermal:{}:{}", r.test, r.n));
+             }
+@@ -178,6 +314,23 @@
+             }
+         }
+         reasons
++    }
++    pub fn content_bound(&self) -> bool {
++        self.app_libraries["seal_version"] == 2
++            && self.app_libraries["content"].as_str().is_some_and(|s| {
++                s.len() == 16
++                    && s.bytes()
++                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++            })
++    }
++    pub fn handoff_safe(&self) -> bool {
++        self.recovery_requested
++            && !self.dvfs_guard
++            && self.content_bound()
++            && self.recovery_safe()
++            && self.seal_after == super::super::lab218::seal()
++            && serde_json::from_str::<Value>(&super::super::lab218::meta_json())
++                .is_ok_and(|current| current == self.app_libraries)
+     }
+     pub fn retired(&self) -> bool {
+         !self.retirement_unknown && self.live == 0 && self.submitted == self.completed
+@@ -204,7 +357,11 @@
+         self.footprint_after = platform::footprint();
+         self.thermal1 = heat();
+         self.seal_after = super::super::lab218::seal();
+-        self.metadata_stable = !self.seal_before.is_empty()
++        for row in &mut self.tests {
++            row.diagnose(self.thermal0, &self.samples, &self.settle_samples);
++        }
++        self.metadata_stable = (!self.recovery_requested || self.content_bound())
++            && !self.seal_before.is_empty()
+             && self.seal_before == self.seal_after
+             && self.app_libraries["seal"] == self.seal_before
+             && self.app_libraries["resources"]
+@@ -220,7 +377,12 @@
+             self.reason = "meter resource leak".into();
+             self.errors += 1;
+         } else if self.completed != self.submitted {
+-            self.reason = "callback count mismatch".into();
++            self.reason = if self.missing_callback.is_some() {
++                "missing Metal completion callback"
++            } else {
++                "callback count mismatch"
++            }
++            .into();
+             self.errors += 1;
+         } else if self.submitted > 0 && !self.metadata_stable {
+             self.reason = "invalid or changed app library / resource snapshot".into();
+@@ -249,6 +411,13 @@
+         }
+     }
+     pub fn expected(&self) -> bool {
++        if !self.rt
++            || self.backgrounded
++            || self.metal_error.is_some()
++            || self.missing_callback.is_some()
++        {
++            return false;
++        }
+         match self.mode {
+             Mode::Fail => {
+                 self.status == "failed"
+@@ -343,7 +512,7 @@
+             ),
+             ("compile_ms", json!(self.compile_ms)),
+             ("warmup_ms", json!(self.warmup_ms)),
+-            ("warmup_scope", json!("reference_warmup + warmup commit-to-callback wall time, no CPU poison or inspection")),
++            ("warmup_scope", json!("reference_warmup + warmup commit-to-completion and callback wall time, no CPU poison or inspection")),
+             ("setup_ms", json!(self.setup_ms)),
+             ("rt", json!(self.rt)),
+             ("rt_reason", json!(self.rt_reason)),
+@@ -357,6 +526,15 @@
+         checks["errors"] = json!(self.errors);
+         checks["valid"] = json!(self.valid());
+         checks["drift"] = json!(self.drift());
++        checks["drift_version"] = json!(3);
++        checks["dvfs_guard"] = json!(self.dvfs_guard);
++        checks["settle_samples"] = json!(self.settle_samples);
++        checks["backgrounded"] = json!(self.backgrounded);
++        checks["missing_callback"] = json!(self
++            .missing_callback
++            .map(|(status, code, command)| json!({"status":status,"code":code,"command":command})));
++        checks["recovery_requested"] = json!(self.recovery_requested);
++        checks["content_bound"] = json!(self.content_bound());
+         checks["drift_rule"]=json!("thermal change or complete 3+3 pair with |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
+         checks["drift_reasons"] = json!(self.drift_reasons());
+         checks["drift_incomplete"] =
+@@ -364,6 +542,7 @@
+         checks["retired"] = json!(self.retired());
+         checks["recovery_seal"] = json!({
+             "seal":[self.seal_before,self.seal_after],
++            "content":self.app_libraries["content"],"seal_version":self.app_libraries["seal_version"],
+             "thermal":[self.thermal0,self.thermal1],
+             "metal_allocated_bytes":[self.initial_bytes,self.retired_bytes],
+             "process_phys_footprint_bytes":[self.footprint_before,self.footprint_after],
+--- a/meter/worker.rs
++++ b/meter/worker.rs
+@@ -17,18 +17,20 @@
+     ffi::c_void,
+     ops::Deref,
+     rc::Rc,
+-    sync::{mpsc, Mutex},
++    sync::{mpsc, Condvar, Mutex},
+     time::{Duration, Instant},
+ };
+ 
+ #[derive(Default)]
+ struct Life {
+     stop: Option<&'static str>,
++    backgrounded: bool,
++    scheduling: bool,
+     pending: Option<CommandBuffer>,
+     closed: bool,
+ }
+ #[derive(Default)]
+-pub(super) struct Control(Mutex<Life>);
++pub(super) struct Control(Mutex<Life>, Condvar);
+ 
+ struct Stamp {
+     start: f64,
+@@ -47,13 +49,26 @@
+             return;
+         }
+         life.stop.get_or_insert(reason);
+-        if reason == "background" {
+-            // Do not retain a second command beyond worker retirement. The
+-            // callback only sends a receipt, it never acquires this lock.
+-            if let Some(cmd) = life.pending.as_ref() {
+-                cmd.wait_until_scheduled()
+-            }
+-        }
++        if reason != "background" || life.backgrounded {
++            return;
++        }
++        // Suspension is independent of whichever event stopped the run first.
++        life.backgrounded = true;
++        let Some(cmd) = life.pending.clone() else {
++            return;
++        };
++        life.scheduling = true;
++        drop(life);
++        cmd.wait_until_scheduled();
++        drop(cmd);
++        self.0.lock().unwrap_or_else(|p| p.into_inner()).scheduling = false;
++        self.1.notify_all();
++    }
++    pub(super) fn backgrounded(&self) -> bool {
++        self.0
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .backgrounded
+     }
+     pub(super) fn drain_after_panic(&self) {
+         let pending = {
+@@ -78,6 +93,12 @@
+     fn close(&self) -> Option<&'static str> {
+         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+         state.closed = true;
++        // Do not certify retirement while a suspension call still owns its
++        // temporary command reference. No lock is held while it schedules.
++        let state = self
++            .1
++            .wait_while(state, |life| life.scheduling)
++            .unwrap_or_else(|p| p.into_inner());
+         state.stop
+     }
+     fn submit(
+@@ -120,22 +141,36 @@
+         if cancel {
+             self.cancel("auto-cancel")
+         }
+-        // Never inspect output until the completion handler has signalled.
+-        // Even on a missing callback, retain all resources until GPU retirement.
+-        let receipt = rx.recv_timeout(Duration::from_secs(30));
++        // The worker always waits for hardware retirement before releasing
++        // attachments. A missing handler cannot add a 30 s wait on exit.
++        cmd.wait_until_completed();
++        let receipt = rx.recv_timeout(Duration::from_millis(250));
+         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+-        // The receipt can race the tail of the handler itself. Wait for it
+-        // to return, even after a lost receipt, before releasing attachments.
+-        cmd.wait_until_completed();
+         let h1 = heat();
+         self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+-        let (start, end, status, code) =
+-            receipt.map_err(|_| "missing Metal completion callback")?;
++        let (start, end, status, code) = match receipt {
++            Ok(value) => value,
++            Err(_) => {
++                let status = cmd.status() as isize;
++                let error: *mut Object = unsafe { msg_send![cmd, error] };
++                let code: isize = if error.is_null() {
++                    0
++                } else {
++                    unsafe { msg_send![error, code] }
++                };
++                report.missing_receipt(
++                    status,
++                    code,
++                    status != MTLCommandBufferStatus::Completed as isize,
++                );
++                return Err("missing Metal completion callback".into());
++            }
++        };
+         report.completed += 1;
+         if status != MTLCommandBufferStatus::Completed as isize {
+             report.metal_error = Some((status, code, report.submitted));
+             if status == MTLCommandBufferStatus::Error as isize
+-                && super::plan::background_abort(self.stopped(), code)
++                && super::plan::background_abort(self.backgrounded(), code)
+             {
+                 return Err("cancelled".into());
+             }
+@@ -510,10 +545,11 @@
+         let job = b.job;
+         let cb = command(&self.q)?;
+         self.encode(cb, b)?;
+-        let control = matches!(role, "before" | "after");
++        let control = matches!(role, "before" | "after" | "dvfs_settle");
+         let first = job.label == "writes" && role == "sample" && ordinal == 0;
+         let cancel = first && r.mode == Mode::Cancel;
+         let stamp = self.gate.submit(cb, r, cancel)?;
++        let retired = (r.dvfs_guard && role == "warmup").then(Instant::now);
+         if matches!(role, "warmup" | "reference_warmup") {
+             r.warmup_ms += stamp.wall_ms;
+         }
+@@ -530,7 +566,7 @@
+         r.peak_bytes = r.peak_bytes.max(allocated);
+         row.thermal_drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
+         if self.gate.check().is_err() {
+-            r.samples.push(
++            r.record_sample(
+                 json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
+                 "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
+                 "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,
+@@ -568,7 +604,23 @@
+                 "closest_high":c.high,"errors":c.errors
+             })).collect::<Vec<_>>());
+         }
+-        r.samples.push(data);
++        r.record_sample(data);
++        if let Some(completed) = retired {
++            // The completed warmup gives the last measured inter-command
++            // gap. CPU work since its retirement is a second, conservative
++            // lower bound on idle time before the next real submission.
++            let gap = r
++                .samples
++                .last()
++                .and_then(|s| s["gpu_gap_ms"].as_f64())
++                .unwrap_or_default();
++            let cpu_ms = milliseconds(completed);
++            row.post_warmup_cpu_ms = Some(cpu_ms);
++            let trigger = gap.max(cpu_ms);
++            if trigger > super::plan::IDLE_MS {
++                row.settle_trigger_ms = Some(trigger);
++            }
++        }
+         if check.errors != 0 {
+             let why = if inject { "injected" } else { "verification" };
+             return Err(format!(
+@@ -596,6 +648,30 @@
+             row.peak_bytes = self.d.current_allocated_size();
+             r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
+             autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
++            if r.dvfs_guard && row.settle_trigger_ms.is_some() {
++                row.pstate_unsettled = true;
++                let mut previous: Option<(f64, i64)> = None;
++                for i in 0..super::plan::MAX_SETTLE {
++                    let ms =
++                        autoreleasepool(|| self.sample(reference, &mut row, r, "dvfs_settle", i))?
++                            .ok_or("missing settle timestamp")?;
++                    let sample = r.settle_samples.last().ok_or("missing settle receipt")?;
++                    let h = sample["thermal1"]
++                        .as_i64()
++                        .ok_or("missing settle thermal")?;
++                    if sample["thermal0"].as_i64() == Some(h) {
++                        if previous
++                            .is_some_and(|(prev, heat)| heat == h && super::plan::settled(prev, ms))
++                        {
++                            row.pstate_unsettled = false;
++                            break;
++                        }
++                        previous = Some((ms, h));
++                    } else {
++                        previous = None;
++                    }
++                }
++            }
+             for (role, pair) in [("before", &mut before), ("after", &mut after)] {
+                 for i in 0..3 {
+                     if let Some(ms) =
+@@ -703,9 +779,6 @@
+             gpu.alu_reference = Vec::new();
+         }
+     }
+-    if !r.rt {
+-        return Err(format!("RT OFF: {}", r.rt_reason));
+-    }
+     if matches!(r.mode, Mode::Fail | Mode::Cancel) {
+         return Err("negative control did not trigger".into());
+     }
+@@ -716,12 +789,13 @@
+     autoreleasepool(|| {
+         let mut r = Report::new(req);
+         let ledger = Rc::new(Ledger::default());
+-        let result = if let Some(d) = Device::system_default() {
++        let device = Device::system_default();
++        let result = if let Some(d) = device.as_ref() {
+             r.gpu = d.name().to_owned();
+             r.initial_bytes = d.current_allocated_size();
+             r.peak_bytes = r.initial_bytes;
+             r.rt_reason = if rt_enabled {
+-                ray::support(&d).err().unwrap_or_default()
++                ray::support(d).err().unwrap_or_default()
+             } else {
+                 "RT disabled or power-saving quality".into()
+             };
+@@ -737,11 +811,11 @@
+                 r.library_sha256,
+                 r.initial_bytes
+             );
+-            let result = autoreleasepool(|| execute(&d, gate, &ledger, &mut r));
+-            // No queue, resource, pipeline, autoreleased command or retained
+-            // in-flight command is owned by the worker after this point.
+-            r.retired_bytes = d.current_allocated_size();
+-            result
++            if r.rt {
++                autoreleasepool(|| execute(d, gate, &ledger, &mut r))
++            } else {
++                Err(format!("RT OFF: {}", r.rt_reason))
++            }
+         } else {
+             Err("no Metal device".into())
+         };
+@@ -749,6 +823,11 @@
+         r.live = ledger.live.get();
+         r.peak_objects = ledger.peak.get();
+         let stop = gate.close();
++        if let Some(d) = device {
++            // Includes the last temporary reference used by suspension.
++            r.retired_bytes = d.current_allocated_size();
++        }
++        r.backgrounded = gate.backgrounded();
+         r.finish(result, stop);
+         r.log_retired();
+         if req.automatic {
+--- a/slope.py
++++ b/slope.py
+@@ -6,6 +6,7 @@
+ import io
+ import json
+ import math
++import re
+ from pathlib import Path
+ from statistics import median
+ from itertools import combinations
+@@ -48,6 +49,109 @@
+     return analyse(c, d, hashes)
+ 
+ 
++def same_time(a, b):
++    return (a is None and b is None) or (finite(a) and finite(b) and math.isclose(a, b, abs_tol=2e-6))
++
++
++def heat_changed(row, base):
++    levels = row["thermal0"], row["thermal1"]
++    require(all(type(x) is int and 0 <= x <= 3 for x in levels), "missing or invalid thermal state")
++    return any(x != base for x in levels)
++
++
++def timeline(c, ok):
++    """Merge only for audit. Neither original sample array is altered."""
++    modern = c.get("drift_version") == 3
++    require(modern or int(c["build"]) < 221, "missing v3 diagnostics")
++    if modern:
++        require("dvfs_guard" in c and "settle_samples" in c, "missing guard fields")
++    guard = c.get("dvfs_guard", False)
++    extras = c.get("settle_samples", [])
++    require(isinstance(guard, bool) and isinstance(extras, list), "bad guard fields")
++    require(not guard or (modern and c["mode"] in ("quick", "full") and not c["recovery_requested"]),
++            "invalid guard mode")
++    require(guard or not extras, "unexpected settle samples")
++    items = [dict(s) for s in c["samples"] + extras]
++    require(all(s["role"] != "dvfs_settle" for s in c["samples"]), "guard mixed into core plan")
++    require(all(s["role"] == "dvfs_settle" and s["test"] == "writes" and s["n"] == N
++                and s["valid"] is False for s in extras), "bad guard probe")
++    if modern:
++        require(all(type(s["command"]) is int and 0 < s["command"] <= c["submitted"] for s in items),
++                "invalid command number")
++        for rows in (extras, c["samples"]):
++            require(all(x["command"] < y["command"] for x, y in zip(rows, rows[1:])), "out of order")
++        items.sort(key=lambda s: s["command"])
++        require(len({s["command"] for s in items}) == len(items), "duplicate command")
++        if ok:
++            first = 3 if c["mode"] == "full" else 2
++            require([s["command"] for s in items] == list(range(first, c["submitted"] + 1)),
++                    "missing command after BLAS")
++    else:
++        require("drift_version" not in c and "settle_samples" not in c
++                and all("command" not in s for s in items), "unrecognized drift version")
++    if ok:
++        require(items and items[0]["role"] == "reference_warmup"
++                and sum(s["role"] == "reference_warmup" for s in items) == 1, "missing reference")
++    last = None
++    for i, s in enumerate(items):
++        start, end = s.get("gpu_start"), s.get("gpu_end")
++        timed = finite(start) and start > 0 and finite(end) and end >= start and finite(s.get("gpu_ms"))
++        gap = None
++        if timed:
++            if ok:
++                require(same_time(s["gpu_ms"], (end - start) * 1000), "inconsistent GPU span")
++            if last is not None and start >= last and (not modern or items[i - 1]["command"] + 1 == s["command"]):
++                gap = (start - last) * 1000
++        if modern:
++            require(same_time(gap, s["gpu_gap_ms"]), "bad gap")
++            if ok:
++                require(timed or s["test"] == "empty", "missing stamps")
++        last = end if timed else None
++        s["_gap"] = gap
++    return items
++
++
++def validate_guard(row, group, modern, enabled):
++    probes = [s for s in group if s["role"] == "dvfs_settle"]
++    if not modern:
++        return
++    trigger = row["settle_trigger_ms"]
++    cpu = row["post_warmup_cpu_ms"]
++    require(finite(cpu) if enabled else cpu is None, "spurious or missing CPU guard observation")
++    candidate = max(cpu, group[0]["_gap"] or 0) if enabled else 0
++    require(same_time(trigger, candidate if candidate > 5 else None), "wrong settle trigger")
++    require((not probes and trigger is None and row["pstate_unsettled"] is False)
++            or (2 <= len(probes) <= 4 and finite(trigger) and trigger > 5), "bad guard bounds")
++    require([s["ordinal"] for s in probes] == list(range(len(probes))), "bad guard ordinal")
++    for i, (a, b) in enumerate(zip(probes, probes[1:]), 2):
++        stable = (a["thermal0"] == a["thermal1"] == b["thermal0"] == b["thermal1"]
++                  and a["gpu_ms"] > 0 and b["gpu_ms"] > 0
++                  and abs(b["gpu_ms"] - a["gpu_ms"]) < .1 * a["gpu_ms"])
++        if stable:
++            require(i == len(probes) and row["pstate_unsettled"] is False, "late settle stop")
++            break
++    else:
++        require(not probes or (len(probes) == 4 and row["pstate_unsettled"] is True), "short guard")
++
++
++def signature(hot, skipped, drift, before, after, gap, points, missing):
++    if hot:
++        return "thermal_tier"
++    if skipped:
++        return "incomplete"
++    if not drift:
++        return "none"
++    if min(before, after) > 0 and max(before, after) / min(before, after) >= 1.8 and (gap or 0) > 5:
++        return "dvfs_idle_step"
++    direction = after - before
++    if not missing and len(points) >= 3 and all((p[1] - q[1]) * direction >= 0
++                                               for q, p in zip(points, points[1:])):
++        trend = median((y - x) / (j - i) for (i, x), (j, y) in combinations(points, 2))
++        if trend * direction > 0:
++            return "subtier_power_ramp"
++    return "unclassified"
++
++
+ def analyse(c, d, hashes):
+     out = {k: c[k] for k in ("run", "build", "mode", "status", "valid", "drift", "submitted", "completed")}
+     out.update(sha256=hashes, blocks=[], slopes=[], contrasts=[], live=c["resources"]["live"],
+@@ -61,13 +165,41 @@
+             require(c["retired"] and c["metadata_stable"] and c["recovery_safe"]
+                     and c["seal_before"] == c["seal_after"] == d["app_libraries"]["seal"],
+                     "uncertified snapshot")
++    modern = c.get("drift_version") == 3
++    items = timeline(c, ok)
++    if modern and c["submitted"]:
++        lab, receipt = d["app_libraries"], c["recovery_seal"]
++        bound = bool(re.fullmatch(r"[0-9a-f]{16}", lab["content"]))
++        require(receipt["seal_version"] == lab["seal_version"] == 2
++                and receipt["content"] == lab["content"] and c["content_bound"] is bound
++                and (not c["recovery_requested"] or bound)
++                and receipt["seal"] == [c["seal_before"], c["seal_after"]], "unbound handoff")
++        if ok:
++            require(c["backgrounded"] is False and c["missing_callback"] is None
++                    and c["metal_error"] is None and c["drift_incomplete"] is False,
++                    "uncertified completion")
+     samples = {}
+-    for item in c["samples"]:
++    base = d["thermal0"]
++    thermal_change = heat_changed(d, base)
++    seen = []
++    reasons = ["thermal:run"] if thermal_change else []
++    for item in items:
++        thermal_change |= heat_changed(item, base)
+         key = (item["block"], item["block_n"])
+-        if item["role"] != "reference_warmup":
++        if item["role"] == "reference_warmup":
++            if heat_changed(item, base):
++                reasons.append("thermal:reference_warmup")
++        else:
++            if not seen or seen[-1] != key:
++                seen.append(key)
+             samples.setdefault(key, []).append(item)
++    if ok:
++        require(seen == [(t["test"], t["n"]) for t in c["tests"]], "reordered blocks")
+     values = {}
+-    changed = d["thermal0"] != d["thermal1"]
++    changed = thermal_change
++    out["dvfs_guard"] = c.get("dvfs_guard", False)
++    out["settle_count"] = len(c.get("settle_samples", []))
++    out["drift_version"] = c.get("drift_version", "legacy")
+     for row in c["tests"]:
+         test, n = key = (row["test"], row["n"])
+         require(key not in values, "duplicate block")
+@@ -84,30 +216,57 @@
+             pairs.append(m)
+         a, b = pairs
+         incomplete = None in pairs
+-        thermal = row["thermal0"] != row["thermal1"] or any(
+-            s.get("thermal0", row["thermal0"]) != row["thermal0"]
+-            or s.get("thermal1", row["thermal0"]) != row["thermal0"] for s in group)
+-        drift = not incomplete and not row.get("control_skipped") and abs(b - a) > max(.05, .20 * a)
+-        changed |= thermal or drift
++        thermal = heat_changed(row, row["thermal0"]) or any(heat_changed(s, row["thermal0"]) for s in group)
++        run_thermal = heat_changed(row, base) or any(heat_changed(s, base) for s in group)
++        thermal_change |= run_thermal
++        skipped = incomplete or row.get("control_skipped", False)
++        drift = not skipped and abs(b - a) > max(.05, .20 * a)
++        if run_thermal:
++            reasons.append(f"thermal:run:{test}:{n}")
++        if thermal:
++            reasons.append(f"thermal:{test}:{n}")
++        if drift:
++            reasons.append(f"writes:{test}:{n}")
++        changed |= run_thermal or thermal or drift
+         out["incomplete"] |= incomplete
++        gap = max((s["_gap"] for s in group if s["_gap"] is not None), default=None)
++        duty = None
++        if not incomplete and group and all(s["_gap"] is not None for s in group[1:]):
++            span = group[-1]["gpu_end"] - group[0]["gpu_start"]
++            if span > 0 and all(finite(s.get("gpu_ms")) for s in group):
++                duty = sum(s["gpu_ms"] for s in group) / (span * 1000.)
++                require(duty <= 1.0000001, "overlapping work")
++                duty = min(duty, 1.)
++        points = [(s["ordinal"], s["gpu_ms"]) for s in group if s["valid"]]
++        cls = signature(run_thermal or thermal, skipped, drift, a, b, gap, points, row["missed_timestamps"])
+         block = dict(test=test, n=n, before_ms=a, after_ms=b, thermal=thermal,
+-                     writes_drift=drift, incomplete=incomplete, recorded_drift=row["drift"])
++                     run_thermal_drift=run_thermal, drift_class=cls, gpu_duty=duty, max_gap_ms=gap,
++                     settle_count=sum(s["role"] == "dvfs_settle" for s in group),
++                     pstate_unsettled=row.get("pstate_unsettled"), writes_drift=drift,
++                     incomplete=incomplete, recorded_drift=row["drift"])
+         out["blocks"].append(block)
+         values[key] = block
+         if not ok:
+             continue
++        if modern:
++            require(not skipped and not row["drift_incomplete"]
++                    and row["thermal_drift"] is thermal and row["control_drift"] is drift
++                    and row["run_thermal_drift"] == run_thermal and row["drift_class"] == cls
++                    and same_time(row["gpu_duty"], duty) and same_time(row["max_gap_ms"], gap),
++                    "drift diagnostics mismatch")
++        validate_guard(row, group, modern, out["dvfs_guard"])
+         require(not incomplete and not row["errors"] and row["drift"] == (thermal or drift),
+                 "incomplete or inconsistent passing block")
+         check = test.startswith("checkTrace")
+         count = 2 if check else 16 if test == "repeatWrites" else 8 if c["mode"] == "full" else 4
+-        order = ([("warmup", 0)] + [("before", i) for i in range(3)]
++        order = ([("warmup", 0)] + [("dvfs_settle", i) for i in range(block["settle_count"])]
++                 + [("before", i) for i in range(3)]
+                  + [("check" if check else "sample", i) for i in range(count)]
+                  + [("after", i) for i in range(3)])
+         require(order == [(s["role"], s["ordinal"]) for s in group], "wrong sample order")
+         require(all(not s.get("errors") and not s.get("cancelled")
+-                    and ((s["test"], s["n"]) == key or s["role"] in ("before", "after"))
++                    and ((s["test"], s["n"]) == key or s["role"] in ("before", "after", "dvfs_settle"))
+                     and (not s["valid"] or s["role"] == "sample") for s in group), "bad sample")
+-        points = [(s["ordinal"], s["gpu_ms"]) for s in group if s["valid"]]
+         require(len(points) == row["valid"] and all(finite(ms) for _, ms in points), "bad times")
+         if check:
+             require(not points and row["checks"] == 2, "missing boundary checks")
+@@ -122,13 +281,20 @@
+             block["ms_per_ordinal"] = median((y1 - y0) / (x1 - x0)
+                                               for (x0, y0), (x1, y1) in combinations(points, 2))
+     out["incomplete"] |= not out["blocks"]
+-    out["thermal_changed_run"] = d["thermal0"] != d["thermal1"]
++    out["thermal_changed_run"] = thermal_change
++    out["legacy_thermal_omission"] = bool(not modern and thermal_change and not c["drift"])
+     out["observed_drift"] = changed
++    out["observed_reasons"] = reasons
++    out["unsettled_blocks"] = sum(b["pstate_unsettled"] is True for b in out["blocks"])
+     if not ok:
+         out["use"] = "outcome only, no slope"
+         return out
++    if modern:
++        require(reasons == c["drift_reasons"], "inconsistent drift reasons")
+     require(not samples and c["valid"] == sum(t["valid"] for t in c["tests"])
+-            and changed == c["drift"], "inconsistent run")
++            and (changed == c["drift"] or out["legacy_thermal_omission"]), "inconsistent run")
++    if out["unsettled_blocks"]:
++        out["use"] = "unsettled guard, independent repeat needed"
+     if changed:
+         out["use"] = "drift, independent repeat needed"
+     full = c["mode"] == "full"
+@@ -139,7 +305,8 @@
+         diff = right["median_ms"] - left["median_ms"]
+         out[kind].append(dict(lo=list(lo), hi=list(hi), delta_ms=diff, units=units,
+                                value=diff / delta, signed_nonpositive=diff <= 0,
+-                               drift_endpoint=left["recorded_drift"] or right["recorded_drift"]))
++                               drift_endpoint=(left["recorded_drift"] or right["recorded_drift"]
++                                               or left["run_thermal_drift"] or right["run_thermal_drift"])))
+     for name in MEMORY:
+         for a, b in zip(sizes, sizes[1:]):
+             compare((name, a << 16), (name, b << 16), "ms/source_MiB", b - a, "slopes")
+@@ -160,6 +327,7 @@
+     require(len({r["run"] for r in runs}) == len(runs), "duplicate run")
+     print(json.dumps(dict(schema=1, runs=runs, scope=[
+         "Each run stands alone. No FPS correction or ranking.",
++        "Idle-step and ramp names describe signatures only. No clock counter or causal attribution.",
+         "Ordinal slopes are median pairwise differences within one measured block.",
+         "Working-set slopes include dispatch size and equal-sized writeback.",
+         "Contrasts include setup arithmetic. Pure ALU, RT per-ray slopes and overlap are unidentifiable."

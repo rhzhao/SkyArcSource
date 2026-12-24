@@ -1,0 +1,359 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R17/P2/upload.rs	2026-12-20 07:12:19
++++ upload.rs	2026-12-20 07:28:08
+@@ -1,4 +1,13 @@
+-//! 07 / P2 · R17 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R18 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R18 (D/reviews/R17/07/development.md): full builds commit through ONE
++//! S3 R18 `Writer` (exclusive DIR + occupancy map held for the whole
++//! build, no per-band table scan), sealed by `finish` → `FullSeal`, which
++//! `end` validates instead of seal_header + validate_abi; unsealed exits
++//! drop it (DIR private, slots returned by the R17 cleanup, in-flight pages
++//! untouched). `peak_split` drops the gather reservation only when both
++//! directions certainly take S3 Indexed (verified against S3 R17 code);
++//! `PoolCharge.ledger_from_owner`; one fee meter (LIVE_BYTES ⇒ pools None).
+ //!
+ //! R17 (D/reviews/R16/07/development.md): one pair entry
+ //! (`admit_pair_pools`) with the shared workspace charged once also on
+@@ -849,6 +858,9 @@
+     /// the workspace shared by both directions (charge ONCE per pair).
+     pub shared_workspace: u64,
+     pub conservative: bool,
++    /// R18: the Direct ledger part came from the owner credential bound
++    /// (ledger lent to a Job) — for M2 / S6 reconciliation, never zero.
++    pub ledger_from_owner: bool,
+ }
+ 
+ /// R16: one direction with its existing pool (if any): the candidate's
+@@ -2635,6 +2647,21 @@
+             direct: self.direct,
+             slim: self.slim,
+         }
++    }
++
++    /// R18: both directions of this configuration certainly take the S3
++    /// R17 `Indexed` path in `Job::run` (day: full build, flags 3, no
++    /// projection; dusk: PAGE_DUSK + STRIP_REUSE; both: non-fused,
++    /// Quad::Off). Only then is no gather copy ever made. Conservative:
++    /// any doubt (partial, flags 2, projection on) keeps the reservation.
++    fn indexed_certain(&self, plan: &Plan, spec: &PeakSpec) -> bool {
++        spec.authorised_cells.is_none()
++            && self.flags == 3
++            && !plan.fused
++            && self.quad == Quad::Off
++            && !self.day_eligible(plan)
++            && lower::PAGE_DUSK
++            && lower::STRIP_REUSE
+     }
+ 
+     /// R14: revocable budget admission for M2 (call again on any change;
+@@ -2729,7 +2756,15 @@
+             None
+         };
+         let batched = self.runs || self.order == PageOrder::Cluster2x2;
+-        peak_split_for(&self.shape(), plan, &s, oh, self.low_memory, batched)
++        // R18: drop the gather reservation only when BOTH directions of
++        // this configuration certainly take the S3 Indexed path (verified
++        // against S3 R17 `Indexed` code); otherwise keep it.
++        let opts = SplitOpts {
++            low_memory: self.low_memory,
++            batched,
++            dusk_indexed: self.indexed_certain(plan, &s),
++        };
++        candidate_split(&self.shape(), plan, &s, oh, &opts)
+     }
+ 
+     /// R16: what this Solar already holds, by owner class, for the pair
+@@ -2845,6 +2880,7 @@
+             workspace,
+             shared_workspace,
+             conservative,
++            ledger_from_owner: self.direct && self.ledger.is_none(),
+         })
+     }
+ 
+@@ -3313,6 +3349,7 @@
+             explicit_empty,
+             both_bounds: self.flags == 3,
+             day_charge: upper::ProjectionCharge::default(),
++            full_seal: None,
+         })
+     }
+ 
+@@ -3342,6 +3379,7 @@
+             mut lend,
+             local,
+             day_charge,
++            full_seal,
+             ..
+         } = job;
+         // R9: disarm before the workspace goes back (return_scratch clears
+@@ -3463,10 +3501,21 @@
+             }
+             return o;
+         }
+-        dir.seal_header();
+-        if let Err(f) =
++        // R18 (S3 R18): a full build's table is sealed and validated by its
++        // own FullSeal (one pass over the map held since `Writer::begin`,
++        // same gates as seal_header + validate_abi); a full build without
++        // a seal is refused — never the old validation as a fallback.
++        // Partial builds keep R17: Local double seal, then P1 validation.
++        let checked = if full {
++            full_seal
++                .ok_or(Fault::Snapshot)
++                .and_then(|s| s.validate(&mut dir, self.pool_words(), view.s, ticket, self.abi()))
++        } else {
++            drop(full_seal);
++            dir.seal_header();
+             DirBuf::validate_abi(&dir.words, self.pool_words(), view.s, ticket, self.abi())
+-        {
++        };
++        if let Err(f) = checked {
+             drop_new(self);
+             if let Some(pl) = plan {
+                 self.discard_plan(pl);
+@@ -3875,6 +3924,9 @@
+     both_bounds: bool,
+     /// R17 (S1 R16): projection charge recorded by `build_recorded`.
+     day_charge: upper::ProjectionCharge,
++    /// R18 (S3 R18): the full-table seal of this build (full builds only;
++    /// never staged, never carried across tickets). None until `run` seals.
++    full_seal: Option<index::FullSeal>,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -3941,9 +3993,70 @@
+         buf.2.fill(f32::INFINITY);
+     }
+     Ok([0, 0])
++}
++
++/// R18 (S3 R18): one band of a full Whole build through this build's
++/// Writer (exclusive DIR + occupancy map held since `begin`). Page order
++/// (2×2 → runs → single) is chosen inside S3 from `runs` / `cluster`.
++#[allow(clippy::too_many_arguments)]
++fn commit_full_whole(
++    w: &mut index::Writer<'_>,
++    ticket: Ticket,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++    runs: bool,
++    cluster: bool,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    w.whole(ticket, rect, &buf.0, &buf.1, all_min, pool, policy, dirty, runs, cluster)
+ }
+ 
++/// R18 (S3 R18): one band of a full Direct build through the Writer. S6
++/// stays the only allocator; pages go straight into the GPU POOL below
++/// the logical capacity. Any P1 page list here would be a second ledger.
+ #[allow(clippy::too_many_arguments)]
++fn commit_full_direct(
++    w: &mut index::Writer<'_>,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    pool_words: usize,
++    policy: &Policy,
++    dirty: &mut Dirty,
++    ledger: &mut dirty::SlotLedger,
++    plan: &dirty::Plan,
++    gpu: &dyn GpuMem,
++    runs: bool,
++    cluster: bool,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
++    w.direct(
++        plan,
++        rect,
++        &buf.0,
++        &buf.1,
++        all_min,
++        pool_words,
++        policy,
++        dirty,
++        ledger,
++        runs,
++        cluster,
++        |slot| page_slice(gpu, cap, slot),
++    )?;
++    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
++        return Err(Fault::Pool);
++    }
++    Ok(())
++}
++
++#[allow(clippy::too_many_arguments)]
++#[allow(dead_code)] // R18: full builds go through the S3 Writer; kept as the R17 reference path.
+ fn commit(
+     ticket: Ticket,
+     rect: Rect,
+@@ -3973,6 +4086,7 @@
+ /// Fault that rejects the whole direction; the caller then discards the
+ /// plan, which clears and returns every STAGING page of this job.
+ #[allow(clippy::too_many_arguments)]
++#[allow(dead_code)] // R18: full builds go through the S3 Writer; kept as the R17 reference path.
+ fn commit_direct(
+     ticket: Ticket,
+     rect: Rect,
+@@ -4059,6 +4173,7 @@
+ 
+ /// Whole backend with S3 contiguous runs (full builds only, S3 R6).
+ #[allow(clippy::too_many_arguments)]
++#[allow(dead_code)] // R18: full builds go through the S3 Writer; kept as the R17 reference path.
+ fn commit_runs(
+     ticket: Ticket,
+     rect: Rect,
+@@ -4137,6 +4252,7 @@
+ 
+ /// R8: Whole backend with S3 2×2 local page order (full builds only).
+ #[allow(clippy::too_many_arguments)]
++#[allow(dead_code)] // R18: full builds go through the S3 Writer; kept as the R17 reference path.
+ fn commit_clusters(
+     ticket: Ticket,
+     rect: Rect,
+@@ -4161,6 +4277,11 @@
+         policy: &Policy,
+         guard: &dyn Guard,
+     ) -> Result<(), Outcome> {
++        // R18 (S3 R18): a job whose full table is already sealed never runs
++        // again (no second build under one seal).
++        if job.full_seal.is_some() {
++            return Err(Outcome::Rejected(Fault::Snapshot));
++        }
+         let n = job.strips.len();
+         let ticket = job.ticket;
+         // R11: no empty early success (R10 returned Ok here for any empty
+@@ -4339,6 +4460,23 @@
+             None
+         };
+         let source = source.as_ref();
++        // R18 (S3 R18 Writer): a full build holds ONE exclusive mutable DIR
++        // and the real occupancy map for the whole build (built once, reused
++        // across bands — no per-band table scan). Partial builds keep the
++        // plain `&mut dir` for the R10 Exact path. Created before gather /
++        // planes are taken, so a refusal loses no workspace. Workers never
++        // capture `writer` / `local_dir`; only the single committer does.
++        let (mut writer, mut local_dir) = if job.full {
++            (
++                Some(
++                    index::Writer::begin(ticket, &mut job.dir, &job.strips, job.ledger.is_some())
++                        .map_err(Outcome::Rejected)?,
++                ),
++                None,
++            )
++        } else {
++            (None, Some(&mut job.dir))
++        };
+         if indexed {
+             // Free the retained gather capacity for real (S2: only a freed
+             // gather may leave the budget); workers keep empty lists.
+@@ -4354,7 +4492,6 @@
+         let wake = Condvar::new();
+         let (tx, rx) = mpsc::channel::<Msg>();
+         let strips = &job.strips;
+-        let dir = &mut job.dir;
+         let pool = &mut job.pool;
+         let ledger = &mut job.ledger;
+         let dplan = job.plan.clone();
+@@ -4514,37 +4651,41 @@
+                                     // each slice submitted by S3 through the
+                                     // S6 Local (registration + write in one
+                                     // place; P2 does not register again).
+-                                    (Some(p), _, _, _) if !full => match local.as_mut() {
+-                                        Some(lc) => commit_exact(
+-                                            &mut exact, lc, ticket, strips[k], &buf, min, dir, p,
+-                                            policy, dirty,
+-                                        ),
+-                                        None => Err(Fault::Snapshot),
+-                                    },
++                                    (Some(p), _, _, _) if !full => {
++                                        match (local.as_mut(), local_dir.as_deref_mut()) {
++                                            (Some(lc), Some(d)) => commit_exact(
++                                                &mut exact, lc, ticket, strips[k], &buf, min, d,
++                                                p, policy, dirty,
++                                            ),
++                                            _ => Err(Fault::Snapshot),
++                                        }
++                                    }
+                                     (None, Some(l), Some(pl), Some(g)) if !full => {
+-                                        match local.as_mut() {
+-                                            Some(lc) => commit_direct_exact(
+-                                                &mut exact, lc, strips[k], &buf, min, dir,
++                                        match (local.as_mut(), local_dir.as_deref_mut()) {
++                                            (Some(lc), Some(d)) => commit_direct_exact(
++                                                &mut exact, lc, strips[k], &buf, min, d,
+                                                 pool_words, policy, dirty, l, pl, g,
+                                             ),
+-                                            None => Err(Fault::Snapshot),
++                                            _ => Err(Fault::Snapshot),
+                                         }
+                                     }
+-                                    // Full builds: 2×2 clusters (R8) → runs
+-                                    // (R6) → single pages (S3 R8 order).
+-                                    (Some(p), _, _, _) if cluster && full => commit_clusters(
+-                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
+-                                    ),
+-                                    (Some(p), _, _, _) if runs && full => commit_runs(
+-                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
+-                                    ),
+-                                    (Some(p), _, _, _) => {
+-                                        commit(ticket, strips[k], &buf, min, dir, p, policy, dirty)
+-                                    }
+-                                    (None, Some(l), Some(pl), Some(g)) => commit_direct(
+-                                        ticket, strips[k], &buf, min, dir, pool_words, policy,
+-                                        dirty, l, pl, g, runs, cluster && full,
+-                                    ),
++                                    // R18 full builds: the S3 Writer of this
++                                    // build (2×2 → runs → single pages inside
++                                    // S3, same order as R8 / R6).
++                                    (Some(p), _, _, _) => match writer.as_mut() {
++                                        Some(w) => commit_full_whole(
++                                            w, ticket, strips[k], &buf, min, p, policy, dirty,
++                                            runs, cluster,
++                                        ),
++                                        None => Err(Fault::Snapshot),
++                                    },
++                                    (None, Some(l), Some(pl), Some(g)) => match writer.as_mut() {
++                                        Some(w) => commit_full_direct(
++                                            w, strips[k], &buf, min, pool_words, policy, dirty,
++                                            l, pl, g, runs, cluster,
++                                        ),
++                                        None => Err(Fault::Snapshot),
++                                    },
+                                     _ => Err(Fault::Pool),
+                                 };
+                                 if let Err(f) = done {
+@@ -4595,11 +4736,23 @@
+             // `Local::finish_exact`, which checks `matches_local` (original
+             // run count) and calls `exact.finish()` once; never directly.
+             // Failure arms above drop `exact` unfinished (S3: stopped).
+-            (false, None) if !full => match local.as_mut() {
+-                Some(lc) => lc.finish_exact(&*dir, exact).map_err(Outcome::Rejected),
++            (false, None) if !full => match (local.as_mut(), local_dir.as_deref()) {
++                (Some(lc), Some(d)) => lc.finish_exact(d, exact).map_err(Outcome::Rejected),
++                _ => Err(Outcome::Rejected(Fault::Snapshot)),
++            },
++            // R18 (S3 R18): a full build is complete only when its Writer
++            // seals the whole table (no cancellation, no error, guard and
++            // grant still live). Every other exit just drops the Writer —
++            // the DIR stays private, nothing is staged, the map dies here.
++            (false, None) => match writer.take() {
++                Some(w) if job.live.live() => {
++                    let seal = w.finish().map_err(Outcome::Rejected)?;
++                    job.full_seal = Some(seal);
++                    Ok(())
++                }
++                Some(_) => Err(Outcome::Cancelled),
+                 None => Err(Outcome::Rejected(Fault::Snapshot)),
+             },
+-            (false, None) => Ok(()),
+         }
+     }
+ }

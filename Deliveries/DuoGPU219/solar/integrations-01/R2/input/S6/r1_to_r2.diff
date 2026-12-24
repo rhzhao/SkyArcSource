@@ -1,0 +1,924 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -2,9 +2,9 @@
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+-use super::light07::{guard_build, DOMAIN, ORIGIN_LIFT, PAD};
++use super::light07::{self, guard_build, DOMAIN, ORIGIN_LIFT, PAD};
+ use std::sync::{
+-    atomic::{AtomicBool, Ordering},
++    atomic::{AtomicU32, AtomicU8, Ordering},
+     Arc,
+ };
+ 
+@@ -87,20 +87,56 @@
+     pub affected: Option<Rect>,
+ }
+ 
++// The isolated 218 host has no C05 publisher. Issue one ID per complete
++// scene there, not one per light. With CORE, use its actual scene ID instead.
++static LAST_SNAPSHOT: AtomicU32 = AtomicU32::new(0);
++// Across all profiles and tracker lifetimes. Never wrap or silently reuse an ID.
++static LAST_EPOCH: AtomicU32 = AtomicU32::new(0);
++
++fn issue(seq: &AtomicU32) -> Result<u32, Error> {
++    seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
++        .map(|n| n + 1)
++        .map_err(|_| Error::Exhausted)
++}
++
++pub fn new_snapshot() -> Result<u32, Error> {
++    issue(&LAST_SNAPSHOT)
++}
++
++const BUILDING: u8 = 0;
++const PUBLISHED: u8 = 1;
++const REVOKED: u8 = 2;
++
++/// A layout::Ticket only identifies a header. This non-forgeable capability
++/// must accompany the candidate even while it waits for a free ring slot.
+ #[derive(Clone, Debug)]
+ pub struct Ticket {
+-    live: Arc<AtomicBool>,
++    state: Arc<AtomicU8>,
+ }
+ 
+ impl Ticket {
+-    /// Cheap cooperative cancellation. Recheck Tracker::current on the owner.
++    pub fn live(&self) -> bool {
++        self.state.load(Ordering::Acquire) == BUILDING
++    }
++
++    /// Build-side stop condition. Also true once published: a worker
++    /// must not keep editing an already authorized directory.
+     pub fn cancelled(&self) -> bool {
+-        !self.live.load(Ordering::Acquire)
++        !self.live()
++    }
++
++    pub fn authorized(&self) -> bool {
++        self.state.load(Ordering::Acquire) == PUBLISHED
++    }
++
++    pub fn same(&self, other: &Ticket) -> bool {
++        Arc::ptr_eq(&self.state, &other.state)
+     }
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Error {
++    Exhausted,
+     InvalidInput,
+     Allocation,
+     Stale,
+@@ -153,10 +189,20 @@
+     pub fn of(v: &View) -> Result<Self, Error> {
+         let exact = |x: f64| x.is_finite() && (x as f32) as f64 == x;
+         guard_build(v.s).map_err(|_| Error::InvalidInput)?;
+-        if v.grid
+-            .iter()
+-            .any(|&n| n == 0 || n % PAGE_SIDE != 0 || n > 16384)
+-            || v.d != v.s.map(f64::from)
++        // Use the same coefficient, pitch, grid and extent checks as DIR
++        // publication before a malformed request could supersede a live job.
++        View::from_parts(
++            v.s,
++            v.uf,
++            v.vf,
++            v.u0 as f32,
++            v.v0 as f32,
++            v.grid,
++            v.dx as f32,
++            v.dy as f32,
++        )
++        .map_err(|_| Error::InvalidInput)?;
++        if v.d != v.s.map(f64::from)
+             || v.u != v.uf.map(f64::from)
+             || v.v != v.vf.map(f64::from)
+             || !v
+@@ -167,9 +213,7 @@
+             || ![v.u0, v.v0]
+                 .into_iter()
+                 .all(|x| exact(x) && x.abs() <= 131072.)
+-            || ![v.dx, v.dy]
+-                .into_iter()
+-                .all(|x| exact(x) && (0.0001..=131072.).contains(&x))
++            || ![v.dx, v.dy].into_iter().all(exact)
+         {
+             return Err(Error::InvalidInput);
+         }
+@@ -196,7 +240,7 @@
+ 
+ // Dot-product extrema at AABB corners. Do not clip by camera, district,
+ // slope, z distance or height: every receiver in a column is a candidate.
+-fn rect(view: &View, b: Bounds, receiver: bool) -> Option<Rect> {
++fn rect(view: &View, b: Bounds, receiver: bool) -> Result<Option<Rect>, Error> {
+     let corners: [[f32; 3]; 8] = std::array::from_fn(|i| {
+         let mut p = std::array::from_fn(|j| if i & (1 << j) == 0 { b.lo[j] } else { b.hi[j] });
+         if receiver {
+@@ -206,6 +250,7 @@
+     });
+     // Slightly outside the SS07 broad phase, including exact contacts.
+     view.footprint(&corners, PAD + 1e-6)
++        .map_err(|_| Error::InvalidInput)
+ }
+ 
+ fn rows(fine: Rect, width: u32) -> impl Iterator<Item = std::ops::Range<usize>> {
+@@ -232,6 +277,23 @@
+     pub city: u64, // version of the final opaque caster stream
+     pub snapshot: u32,
+     pub epoch: u32,
++}
++
++/// C05 Snapshot::mirror(). Indices 0..7 are Geometry, Rt, Material, Shadow,
++/// Lighting, GlassMask, Segments. Index 7 is reserved and must stay empty.
++pub type CoreMirror = (u64, [u64; 3], [u64; 8]);
++
++/// Actual submission records, never copied from the candidate DIR. Passes
++/// are logical snapshot stamps. Subresources carry their physical part IDs.
++pub struct CoreUse {
++    pub bound: CoreMirror,
++    pub required: u8,
++    pub main: u32,
++    pub shadow: u32,
++    pub mirror: u32,
++    pub instances: u64,
++    pub hits: u64,
++    pub blocks: u64,
+ }
+ 
+ /// A frame comes from one immutable scene. Validate the independent stamps
+@@ -247,11 +309,66 @@
+     pub materials: u32,
+     pub hits: u32,
+     pub acceleration: u32,
++    /// Includes the 64 m height early-out in town_sun (runs *before* RT).
++    pub blocks: u32,
+ }
+ 
+ impl Frame {
++    /// Required when attached to CORE. Snapshot::mirror is the *committed*
++    /// vector. Inherited older physical versions are legal only if that exact
++    /// version is still named by the publisher and is the one being bound.
++    pub fn from_core(key: Key, committed: CoreMirror, used: CoreUse) -> Result<Self, Error> {
++        let (world, vv, parts) = committed;
++        let present = parts
++            .iter()
++            .enumerate()
++            .fold(0u8, |mask, (i, &g)| mask | (u8::from(g != 0) << i));
++        const SOLAR_REQUIRED: u8 = 0b0001_1111;
++        if key.world != world
++            || key.snapshot == 0
++            || world == 0
++            || u32::try_from(world).ok() != Some(key.snapshot)
++            || vv.iter().any(|&n| n == 0 || n > world)
++            || vv
++                != [
++                    key.city,
++                    key.inputs.light.version,
++                    key.inputs.resource.version,
++                ]
++            || committed != used.bound
++            || parts[7] != 0
++            || parts.iter().any(|&g| g > world)
++            || present != used.required
++            || present & SOLAR_REQUIRED != SOLAR_REQUIRED
++            || used.instances != parts[0]
++            || used.hits != parts[1]
++            || used.blocks != parts[3]
++        {
++            return Err(Error::Mismatch);
++        }
++        let frame = Self {
++            key,
++            main: used.main,
++            shadow: used.shadow,
++            mirror: used.mirror,
++            geometry: key.snapshot,
++            instances: key.snapshot,
++            materials: key.snapshot,
++            hits: key.snapshot,
++            acceleration: key.snapshot,
++            blocks: key.snapshot,
++        };
++        if !frame.coherent() {
++            return Err(Error::Mismatch);
++        }
++        Ok(frame)
++    }
++
++    /// A re-used allocation still needs a C05 proof for the new snapshot.
++    /// These are independent logical publication stamps, never DIR values.
+     pub fn coherent(&self) -> bool {
+-        self.key.snapshot != 0
++        self.key.world != 0
++            && self.key.snapshot != 0
+             && [
+                 self.main,
+                 self.shadow,
+@@ -261,6 +378,7 @@
+                 self.materials,
+                 self.hits,
+                 self.acceleration,
++                self.blocks,
+             ]
+             .iter()
+             .all(|&s| s == self.key.snapshot)
+@@ -283,15 +401,15 @@
+     receivers: Vec<u64>,
+ }
+ 
+-fn footprint(v: &View, o: &Object) -> Option<Footprint> {
+-    if !o.caster {
+-        return None;
+-    }
+-    Some(Footprint {
++fn footprint(v: &View, object: Option<&Object>) -> Result<Option<Footprint>, Error> {
++    let Some(o) = object.filter(|o| o.caster) else {
++        return Ok(None);
++    };
++    Ok(rect(v, o.bounds, false)?.map(|rect| Footprint {
+         object: o.id,
+         version: o.revision,
+-        rect: rect(v, o.bounds, false)?,
+-    })
++        rect,
++    }))
+ }
+ 
+ impl Plan {
+@@ -300,6 +418,14 @@
+     }
+     pub fn key(&self) -> Key {
+         self.next.key
++    }
++    pub fn light_key(&self) -> light07::LightKey {
++        let key = self.key();
++        light07::LightKey {
++            sun: key.inputs.projection.sun,
++            snapshot: key.snapshot,
++            epoch: key.epoch,
++        }
+     }
+     pub fn layout_ticket(&self) -> layout::Ticket {
+         layout::Ticket {
+@@ -310,6 +436,15 @@
+     pub fn base_key(&self) -> Option<Key> {
+         self.base.as_ref().map(|s| s.key)
+     }
++    /// A change of projection, scene casters or shared opacity policy can
++    /// invalidate the 64 m height early-out even outside the fine table.
++    /// False allows only explicitly stamped inheritance from the publisher.
++    pub fn rebuild_blocks(&self) -> bool {
++        // Height inputs can include a non-caster (e.g. a building omitted
++        // by the opaque fit). The world must also version block-only edits.
++        self.all() || !self.changes.is_empty()
++    }
++
+     pub fn old(&self) -> &[Object] {
+         self.base
+             .as_ref()
+@@ -378,7 +513,7 @@
+             }
+             let casts = before.is_some_and(|o| o.caster) || after.is_some_and(|o| o.caster);
+             caster_edit |= casts;
+-            let affected = if casts { rect(v, swept, false) } else { None };
++            let affected = if casts { rect(v, swept, false)? } else { None };
+             if let Some(r) = affected {
+                 for row in rows(r, width) {
+                     self.mask[row].fill(true);
+@@ -388,8 +523,8 @@
+             self.changes.push(Impact {
+                 id,
+                 swept,
+-                old: before.and_then(|o| footprint(old_view, o)),
+-                new: after.and_then(|o| footprint(v, o)),
++                old: footprint(old_view, before)?,
++                new: footprint(v, after)?,
+                 affected,
+             });
+         }
+@@ -404,14 +539,14 @@
+         }
+         // List old and new receivers, including removals. A source edit also
+         // changes its own reception even when no caster column changed.
+-        let affected = |o: &Object| {
+-            o.receiver
+-                && (self.reason.is_some()
+-                    || self.changes.binary_search_by_key(&o.id, |c| c.id).is_ok()
+-                    || rect(v, o.bounds, true)
+-                        .is_some_and(|r| rows(r, width).any(|row| self.mask[row].contains(&true))))
+-        };
+-        for o in old.iter().chain(new).filter(|o| affected(o)) {
++        for o in old.iter().chain(new).filter(|o| o.receiver) {
++            let affected = self.reason.is_some()
++                || self.changes.binary_search_by_key(&o.id, |c| c.id).is_ok()
++                || rect(v, o.bounds, true)?
++                    .is_some_and(|r| rows(r, width).any(|row| self.mask[row].contains(&true)));
++            if !affected {
++                continue;
++            }
+             self.receivers
+                 .try_reserve(1)
+                 .map_err(|_| Error::Allocation)?;
+@@ -428,9 +563,8 @@
+ #[derive(Default)]
+ pub struct Tracker {
+     published: Option<Arc<Scene>>,
+-    pending: Option<Ticket>,
++    owner: Option<Ticket>,
+     latest: Option<Key>,
+-    ready: bool,
+ }
+ 
+ impl Drop for Tracker {
+@@ -444,21 +578,32 @@
+     /// edit uses begin() which performs its own invalidation.
+     /// No late worker can restore eligibility; resume needs a fresh epoch.
+     pub fn cancel(&mut self) {
+-        self.ready = false;
+-        if let Some(t) = self.pending.take() {
+-            t.live.store(false, Ordering::Release);
+-        }
++        if let Some(t) = self.owner.take() {
++            t.state.store(REVOKED, Ordering::Release);
++        }
++    }
++
++    /// Completion-side failure only revokes its own in-progress request.
++    /// A late failure must not tear down the new binding.
++    pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
++        if !self.current(ticket) {
++            return Err(Error::Stale);
++        }
++        self.cancel();
++        Ok(())
+     }
+ 
+     pub fn current(&self, t: &Ticket) -> bool {
+-        self.pending
+-            .as_ref()
+-            .is_some_and(|p| Arc::ptr_eq(&p.live, &t.live))
+-            && !t.cancelled()
+-    }
+-
+-    /// Call directly on an edit; superseding an unfinished build forces a full
+-    /// rebuild because the intermediate motion journal may have been discarded.
++        self.owner.as_ref().is_some_and(|p| p.same(t)) && t.live()
++    }
++
++    fn ready(&self) -> bool {
++        self.owner.as_ref().is_some_and(Ticket::authorized)
++    }
++
++    /// Only the scene owner calls begin. The caller supplies the scene
++    /// snapshot, never an epoch. All fallible planning precedes revocation.
++    /// A rejected request cannot consume an epoch or evict the current job.
+     pub fn begin(
+         &mut self,
+         key: Key,
+@@ -466,21 +611,20 @@
+         inventory: Inventory,
+         motion: &[Motion],
+     ) -> Result<Plan, Error> {
+-        let interrupted = !self.ready;
+-        self.cancel();
+-        if key.epoch == 0
+-            || key.snapshot == 0
+-            || key.world == 0
+-            || self.latest.is_some_and(|last| {
+-                key.epoch <= last.epoch
+-                    || key.world < last.world
+-                    || (key.world > last.world && key.snapshot == last.snapshot)
+-                    || (key.world == last.world && key.city != last.city)
+-            })
+-        {
+-            return Err(Error::Stale);
+-        }
+-        self.latest = Some(key);
++        if key.epoch != 0 || key.snapshot == 0 || key.world == 0 {
++            return Err(Error::InvalidInput);
++        }
++        if let Some(last) = self.latest {
++            // Undo/redo and relighting are new scene submissions. Same-world
++            // retry is only for the original inputs after explicit abort.
++            if key.world < last.world
++                || (key.world > last.world && key.snapshot <= last.snapshot)
++                || (key.world == last.world
++                    && (self.owner.is_some() || key != (Key { epoch: 0, ..last })))
++            {
++                return Err(Error::Stale);
++            }
++        }
+         if Projection::of(&view)? != key.inputs.projection
+             || inventory.objects.iter().any(|o| !o.bounds.valid())
+             || inventory.objects.windows(2).any(|w| w[0].id >= w[1].id)
+@@ -510,14 +654,14 @@
+             {
+                 return Err(Error::Stale)
+             }
+-            Some(_) if interrupted => Some(Reason::Interrupted),
++            Some(_) if !self.ready() => Some(Reason::Interrupted),
+             Some(s) if s.key.inputs != key.inputs => Some(Reason::InputsChanged),
+             Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
+             _ => None,
+         };
+         let mut plan = Plan {
+             ticket: Ticket {
+-                live: Arc::new(AtomicBool::new(true)),
++                state: Arc::new(AtomicU8::new(BUILDING)),
+             },
+             base: self.published.clone(),
+             next: Arc::new(Scene {
+@@ -531,12 +675,17 @@
+             receivers: Vec::new(),
+         };
+         plan.collect(motion, width)?;
+-        self.pending = Some(plan.ticket.clone());
++        // Plan is still private: no worker can observe the unissued key.
++        let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
++        next.key.epoch = issue(&LAST_EPOCH)?;
++        self.cancel();
++        self.latest = Some(next.key);
++        self.owner = Some(plan.ticket.clone());
+         Ok(plan)
+     }
+ 
+-    /// Run only at a frame boundary after P2 has completed the private upload.
+-    /// A stale completion must not cancel a newer request or unbind its table.
++    /// P2 holds its exclusive owner lock across publish and the infallible
++    /// activation of exactly this candidate. No acquire/pump may interleave.
+     pub fn publish(
+         &mut self,
+         plan: &Plan,
+@@ -544,16 +693,33 @@
+         dir: &DirBuf,
+         pool_words: usize,
+     ) -> Result<(), Error> {
+-        if !self.current(plan.ticket()) {
++        self.publish_with(plan, frame, dir, pool_words, || true)
++    }
++
++    /// An alternative atomic frame-boundary swap. All allocation, GPU copies
++    /// and waiting for a free ring slot must finish before this call.
++    /// On false the closure guarantees that neither live nor cpu_dir changed.
++    pub fn publish_with(
++        &mut self,
++        plan: &Plan,
++        frame: &Frame,
++        dir: &DirBuf,
++        pool_words: usize,
++        activate: impl FnOnce() -> bool,
++    ) -> Result<(), Error> {
++        if !self.current(plan.ticket()) || self.latest != Some(plan.key()) {
+             return Err(Error::Stale);
+         }
+-        self.cancel();
+-        if !frame.coherent() || frame.key != plan.key() {
++        if !frame.coherent()
++            || frame.key != plan.key()
++            || check_dir(dir, frame.key, pool_words).is_err()
++            || !activate()
++        {
++            self.cancel();
+             return Err(Error::Mismatch);
+         }
+-        check_dir(dir, frame.key, pool_words)?;
+         self.published = Some(plan.next.clone());
+-        self.ready = true;
++        plan.ticket.state.store(PUBLISHED, Ordering::Release);
+         Ok(())
+     }
+ 
+@@ -565,12 +731,12 @@
+         frame: &Frame,
+         bound: Key,
+         dir: &DirBuf,
+-        dir_words: usize,
+-        pool_words: usize,
++        dir_words: impl TryInto<usize>,
++        pool_words: impl TryInto<usize>,
+     ) -> Option<[u32; 4]> {
+-        if self.route(frame) != Route::UseTable
+-            || bound != frame.key
+-            || dir.words.len() != dir_words
++        let dir_words = dir_words.try_into().ok()?;
++        let pool_words = pool_words.try_into().ok()?;
++        if self.route(frame) != Route::UseTable || bound != frame.key || dir.words.len() > dir_words
+         {
+             return None;
+         }
+@@ -583,11 +749,36 @@
+         ])
+     }
+ 
++    /// Optional C02 light gate, invoked with actual per-frame uniforms and
++    /// independently recorded AS/blocks/DIR/POOL stamps. Never read GPU data.
++    pub fn route_light(&self, frame: &Frame, light: &light07::FrameGen) -> Route {
++        let scene = self.route(frame);
++        if scene == Route::HoldPreviousScene
++            || light.accel != frame.acceleration
++            || light.blocks != frame.blocks
++            || light.publisher != frame.key.snapshot
++        {
++            return Route::HoldPreviousScene;
++        }
++        if scene != Route::UseTable
++            || light.ticket_snapshot != frame.key.snapshot
++            || light.ticket_epoch != frame.key.epoch
++            || light.sun.map(f32::to_bits) != frame.key.inputs.projection.sun
++        {
++            return Route::Original;
++        }
++        match light07::route(light) {
++            light07::Route::Table => Route::UseTable,
++            light07::Route::HoldPrevious => Route::HoldPreviousScene,
++            light07::Route::Original => Route::Original,
++        }
++    }
++
+     pub fn route(&self, frame: &Frame) -> Route {
+         if !frame.coherent() {
+             return Route::HoldPreviousScene;
+         }
+-        if self.ready && self.published.as_ref().is_some_and(|s| s.key == frame.key) {
++        if self.ready() && self.published.as_ref().is_some_and(|s| s.key == frame.key) {
+             Route::UseTable
+         } else {
+             Route::Original
+@@ -602,23 +793,58 @@
+     UseTable,
+ }
+ 
++// P1 v2 keeps the v1 prefix. Interpret only a validated CPU header.
++fn column_flags(dir: &DirBuf) -> Result<u32, Error> {
++    let w = &dir.words;
++    let near = if w[layout::H_NEAR_BASE] != 0 {
++        layout::COL_NEAR
++    } else {
++        0
++    };
++    let aux = match w[layout::H_AUX_MODE] {
++        0 if w[layout::H_AUX_BASE] == 0 => 0,
++        layout::AUX_EMPTY if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_EMPTY,
++        layout::AUX_COVER if w[layout::H_AUX_BASE] != 0 => layout::COL_AUX_COVER,
++        _ => return Err(Error::Mismatch),
++    };
++    Ok(near | aux)
++}
++
+ fn check_dir(dir: &DirBuf, key: Key, pool_words: usize) -> Result<(), Error> {
++    if key.snapshot == 0
++        || key.epoch == 0
++        || dir.words.len() < layout::HEAD_WORDS
++        || u32::try_from(pool_words).is_err()
++        || u32::try_from(dir.words.len()).is_err()
++    {
++        return Err(Error::Mismatch);
++    }
+     let p = key.inputs.projection;
+     DirBuf::validate(
+         &dir.words,
+         pool_words,
+         p.sun.map(f32::from_bits),
+-        key.snapshot,
++        layout::Ticket {
++            snapshot: key.snapshot,
++            epoch: key.epoch,
++        },
+     )
+     .map_err(|_| Error::Mismatch)?;
+     let w = &dir.words;
+-    if w.len() < layout::HEAD_WORDS
++    if w[layout::H_SNAPSHOT] != key.snapshot
+         || w[layout::H_EPOCH] != key.epoch
+         || w[layout::H_U..layout::H_U + 3] != p.axes[0]
+         || w[layout::H_V..layout::H_V + 3] != p.axes[1]
+         || [w[layout::H_U + 3], w[layout::H_V + 3]] != p.origin
+         || w[layout::H_W..layout::H_DX] != p.fine.map(|n| (n as f32).to_bits())
+         || w[layout::H_DX..layout::H_SNAPSHOT] != p.pitch
++    {
++        return Err(Error::Mismatch);
++    }
++    let columns = column_flags(dir)?;
++    let day = f32::from_bits(p.sun[1]) > 0.5;
++    if (day && columns & layout::COL_AUX_COVER != 0)
++        || (!day && columns & layout::COL_AUX_EMPTY != 0)
+     {
+         return Err(Error::Mismatch);
+     }
+@@ -672,6 +898,18 @@
+         page_cap: u32,
+         flags: u32,
+     ) -> Result<(DirBuf, layout::Dirty), Error> {
++        self.directory_with_columns(base, page_cap, flags, 0)
++    }
++
++    /// Optional allMin / day-empty / dusk-cover columns follow the same
++    /// ticket and dirty rects as the primary table. Never fork across modes.
++    pub fn directory_with_columns(
++        &self,
++        base: Option<(&DirBuf, Key)>,
++        page_cap: u32,
++        flags: u32,
++        columns: u32,
++    ) -> Result<(DirBuf, layout::Dirty), Error> {
+         if self.ticket.cancelled() {
+             return Err(Error::Stale);
+         }
+@@ -680,8 +918,14 @@
+         if self.all() {
+             // A full replacement leaves retirement of the complete previous
+             // generation (possibly in a different pool) with its original owner.
+-            let dir = DirBuf::new(&self.next.view, k.snapshot, k.epoch, page_cap, flags)
+-                .map_err(|_| Error::Allocation)?;
++            let dir = DirBuf::with_columns(
++                &self.next.view,
++                self.layout_ticket(),
++                page_cap,
++                flags,
++                columns,
++            )
++            .map_err(|_| Error::Allocation)?;
+             return Ok((dir, delta));
+         }
+         let (src, old) = base.ok_or(Error::Mismatch)?;
+@@ -692,7 +936,10 @@
+             .checked_mul(layout::PAGE_WORDS)
+             .ok_or(Error::InvalidInput)?;
+         check_dir(src, old, words)?;
+-        if src.words[layout::H_PAGE_CAP] != page_cap || src.words[layout::H_FLAGS] != flags {
++        if src.words[layout::H_PAGE_CAP] != page_cap
++            || src.words[layout::H_FLAGS] != flags
++            || column_flags(src)? != columns
++        {
+             return Err(Error::Mismatch);
+         }
+         let mut dir = src
+@@ -703,22 +950,19 @@
+             let pages = layout::invalidate(&mut dir, r, &mut delta.retired);
+             delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+         }
+-        // P1 preserves the old page number for accounting. After recording
+-        // retirement detach it, including on incomplete strips, so neither
+-        // the next commit nor a future generation can retire the slot twice.
+-        for ci in self.dirty() {
+-            dir.set(ci as usize, layout::Coarse::UNKNOWN);
+-        }
++        // P1 v2 invalidates the whole item, including both tail columns,
++        // and records each replaced slot once. Never release it here.
+         dir.seal_header();
+         Ok((dir, delta))
+     }
+ }
+ 
+ /// Owned request for P2's private build. Keep the guard alive through a
+-/// pending ring upload. P2 must recheck it at pump, not only at raster.
++/// staging wait. P2 rechecks the original ticket under its activation lock.
++#[derive(Clone)]
+ pub struct Upload {
+     ticket: Ticket,
+-    ids: Option<Vec<u32>>,
++    ids: Option<Arc<Vec<u32>>>,
+     key: Key,
+     view: View,
+ }
+@@ -733,7 +977,7 @@
+         let ids = if !self.all() && resident.is_some() && resident == self.base_key() {
+             let mut v = reserved(self.dirty().count())?;
+             v.extend(self.dirty());
+-            Some(v)
++            Some(Arc::new(v))
+         } else {
+             None
+         };
+@@ -747,8 +991,20 @@
+ }
+ 
+ impl Upload {
++    pub fn layout_ticket(&self) -> layout::Ticket {
++        layout::Ticket {
++            snapshot: self.key.snapshot,
++            epoch: self.key.epoch,
++        }
++    }
++    pub fn ticket(&self) -> &Ticket {
++        &self.ticket
++    }
++    pub fn authorized(&self) -> bool {
++        self.ticket.authorized()
++    }
+     pub fn live(&self) -> bool {
+-        !self.ticket.cancelled()
++        self.ticket.live()
+     }
+     pub fn key(&self) -> Key {
+         self.key
+@@ -758,6 +1014,6 @@
+     }
+     /// None = Scope::All, Some(&[]) = validated clean restamp only.
+     pub fn coarse(&self) -> Option<&[u32]> {
+-        self.ids.as_deref()
+-    }
+-}
++        self.ids.as_deref().map(Vec::as_slice)
++    }
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage only the independent 07/S6 module. No public renderer wiring."""
++"""Stage the complete R2 S6 module before M2 host aggregation. No public renderer wiring."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+ def apply(root: Path):
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    root = root.resolve(strict=True)
++    root = Path(root).resolve(strict=True)
+     apple = root / "graphics/src/apple"
+     if work not in root.parents or apple.resolve(strict=True) != apple:
+         raise ValueError("S6 requires a private 218 clone below R02/work")
+@@ -17,6 +17,8 @@
+             raise ValueError(f"S6: 218 anchor drift in {name}")
+     source = Path(__file__).with_name("dirty.rs").read_bytes()
+     target = apple / "solar219"
++    if target.is_symlink():
++        raise ValueError("S6 refuses symlink target")
+     target.mkdir(exist_ok=True)
+     if target.resolve(strict=True) != target:
+         raise ValueError("S6 refuses symlink target")
+--- a/repro.rs
++++ b/repro.rs
+@@ -1,5 +1,5 @@
+ //! Reproduction source for the integrator, outside the package. No GPU.
+-//! Build from an unchanged R1 directory with C02/light07.rs and P1/layout.rs.
++//! Build from a standalone R2 directory with C02/light07.rs and P1/layout.rs.
+ #![allow(dead_code)]
+ mod dirty;
+ #[path = "../P1/layout.rs"]
+@@ -24,7 +24,7 @@
+         world: u64::from(n),
+         city: u64::from(n),
+         snapshot: n,
+-        epoch: n,
++        epoch: 0,
+     };
+     let frame = Frame {
+         key,
+@@ -36,6 +36,7 @@
+         materials: n,
+         hits: n,
+         acceleration: n,
++        blocks: n,
+     };
+     (view, key, frame)
+ }
+@@ -70,15 +71,17 @@
+     let mut tracker = Tracker::default();
+     let (v1, k1, f1) = keys(1);
+     let first = tracker.begin(k1, v1, inventory(&[a, b, c]), &[]).unwrap();
++    let k1 = first.key();
++    let f1 = Frame { key: k1, ..f1 };
+     assert!(first.all());
+     // Give page zero a deliberately loose upper bound for the lifetime
+     // example. Its fine cells remain invalid. No shadow is inferred.
+     let (mut d1, _) = first.directory(None, 1, 3).unwrap();
+     let mut pool = layout::PoolBuf::new(1).unwrap();
+     let slot = pool.alloc().unwrap();
+-    let code = pool.write(slot, 0, 0, &[65536.; 64], &[-100000.; 64]);
++    let code = pool.write(slot, 0, 0, &[60000.; 64], &[-100000.; 64]);
+     let e = layout::Coarse {
+-        hi: 65536.,
++        hi: 60000.,
+         lo: f32::NEG_INFINITY,
+         page: slot + 1,
+         seal: (code << 2) | layout::State::Upper as u32,
+@@ -87,8 +90,46 @@
+     d1.seal_header();
+     tracker.publish(&first, &f1, &d1, PAGE_WORDS).unwrap();
+     assert_eq!(tracker.route(&f1), Route::UseTable);
++    assert!(first.ticket().authorized());
++    assert!(tracker
++        .checked_binding(&f1, k1, &d1, d1.words.len() + 4, PAGE_WORDS)
++        .is_some());
++    assert!(tracker
++        .checked_binding(&f1, k1, &d1, d1.words.len() - 1, PAGE_WORDS)
++        .is_none());
++    let mut light = light07::FrameGen {
++        sun: k1.inputs.projection.sun.map(f32::from_bits),
++        sun_w: 1.,
++        optics_x: 1.,
++        publisher: 1,
++        accel: 1,
++        blocks: 1,
++        dir_snapshot: 1,
++        dir_epoch: k1.epoch,
++        ticket_snapshot: 1,
++        ticket_epoch: k1.epoch,
++        binding_ok: true,
++    };
++    assert_eq!(tracker.route_light(&f1, &light), Route::UseTable);
++    light.dir_epoch = 0;
++    assert_eq!(tracker.route_light(&f1, &light), Route::Original);
++    light.blocks = 2;
++    assert_eq!(tracker.route_light(&f1, &light), Route::HoldPreviousScene);
++    let (bad_view, bad_key, _) = keys(999);
++    assert!(tracker
++        .begin(bad_key, bad_view, inventory(&[b, a]), &[])
++        .is_err());
++    assert_eq!(tracker.route(&f1), Route::UseTable);
+     let (v2, k2, f2) = keys(2);
+     let deleted = tracker.begin(k2, v2, inventory(&[b, c]), &[]).unwrap();
++    let k2 = deleted.key();
++    let f2 = Frame { key: k2, ..f2 };
++    assert!(deleted.rebuild_blocks());
++    let (stale_view, stale_key, _) = keys(1);
++    assert!(tracker
++        .begin(stale_key, stale_view, inventory(&[a, b, c]), &[])
++        .is_err());
++    assert!(tracker.current(deleted.ticket()));
+     assert_eq!(deleted.dirty().collect::<Vec<_>>(), vec![0]);
+     assert_eq!(deleted.receivers(), &[1, 2]);
+     assert!(deleted.changes()[0].new.is_none());
+@@ -117,9 +158,17 @@
+     assert_eq!(travel.dirty().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+     assert!(!travel.all());
+     let (d3, _) = travel.directory(Some((&d2, k2)), 1, 3).unwrap();
++    let f3 = Frame {
++        key: travel.key(),
++        ..f3
++    };
+     let pending = travel.upload(Some(k2)).unwrap();
+     let (v4, k4, f4) = keys(4);
+     let undo = tracker.begin(k4, v4, inventory(&[b, c]), &[]).unwrap();
++    let f4 = Frame {
++        key: undo.key(),
++        ..f4
++    };
+     assert_eq!(undo.reason(), Some(Reason::Interrupted));
+     assert!(travel.ticket().cancelled());
+     assert!(!pending.live());
+@@ -132,6 +181,11 @@
+         tracker.route(&Frame { mirror: 3, ..f4 }),
+         Route::HoldPreviousScene
+     );
++    assert_eq!(
++        tracker.route(&Frame { blocks: 3, ..f4 }),
++        Route::HoldPreviousScene
++    );
++    assert_eq!(tracker.abort(travel.ticket()), Err(Error::Stale));
+     let (d4, _) = undo.directory(None, 1, 3).unwrap();
+     tracker.publish(&undo, &f4, &d4, PAGE_WORDS).unwrap();
+     let (v5, k5, _) = keys(5);
+@@ -141,5 +195,46 @@
+         tracker.begin(k5, v5, inventory(&[changed, c]), &[]),
+         Err(Error::Mismatch)
+     ));
+-    assert_eq!(tracker.route(&f4), Route::Original);
+-}
++    assert_eq!(tracker.route(&f4), Route::UseTable);
++    let mut other = c;
++    other.material.version += 1;
++    let corrected = tracker
++        .begin(k5, v5, inventory(&[changed, other]), &[])
++        .unwrap();
++    assert_eq!(corrected.dirty().collect::<Vec<_>>(), vec![0, 3]);
++    let first_attempt = corrected.layout_ticket();
++    tracker.abort(corrected.ticket()).unwrap();
++    let retry = tracker
++        .begin(k5, v5, inventory(&[changed, other]), &[])
++        .unwrap();
++    assert_ne!(retry.layout_ticket(), first_attempt);
++    assert!(retry.all());
++    let (dir, _) = retry.directory(None, 0, 3).unwrap();
++    let (_, _, f5) = keys(5);
++    let failed = Frame {
++        key: retry.key(),
++        blocks: 4,
++        ..f5
++    };
++    assert_eq!(
++        tracker.publish_with(&retry, &failed, &dir, 0, || panic!("old blocks")),
++        Err(Error::Mismatch)
++    );
++    assert!(!retry.ticket().authorized());
++    // Seven-part CORE mirror. Inherited parts use the exact older lease.
++    let mirror = (5, [5, 1, 1], [5, 5, 5, 5, 5, 5, 5, 0]);
++    let mut use_set = CoreUse {
++        bound: mirror,
++        required: 0x7f,
++        main: 5,
++        shadow: 5,
++        mirror: 5,
++        instances: 5,
++        hits: 5,
++        blocks: 5,
++    };
++    let valid = Frame::from_core(retry.key(), mirror, CoreUse { ..use_set }).unwrap();
++    assert!(valid.coherent());
++    use_set.bound.2[6] = 3;
++    assert!(Frame::from_core(retry.key(), mirror, use_set).is_err());
++}

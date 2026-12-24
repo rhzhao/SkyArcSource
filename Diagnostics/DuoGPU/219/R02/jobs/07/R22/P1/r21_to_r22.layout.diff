@@ -1,0 +1,306 @@
+--- ../../../../reviews/R21/07/input/P1/layout.rs	2026-12-20 08:17:31
++++ layout.rs	2026-12-20 08:22:22
+@@ -1,5 +1,16 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R21 (v21).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R22 (v22).
+ //!
++//! R22 on top of R21: the gap R21 left open, and the R11 to R14 review items
++//! of this station. No format, addressing, switch or public signature
++//! change. The mask kind of the aux column must follow the sun of its own
++//! table, as S4 decodes it: the empty mask by day (y above 0.5), the cover
++//! mask below. `validate_gate` refuses a table whose kind does not match
++//! (`Fault::Check`) and the reference reader answers -1 for it (`query_abi`,
++//! MSL `sun219_ref_abi`). MSL `s219_depth` refuses subnormals as S4 does.
++//! The builder is unchanged and still makes such a table; it fails at the
++//! gate. Tests that built a cover mask under the day sun were rewritten.
++//! R22 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R21 on top of R20: the R7 to R10 review items of this station, no format,
+ //! addressing, switch or public signature change, no new public function.
+ //! (A) N07-R9-05: a dirty cluster belongs to a local rebuild and is placed
+@@ -1308,6 +1319,13 @@
+         if (aux != 0) != (mode != 0) || (mode == AUX_COVER && !lower) {
+             return Err(Fault::Check);
+         }
++        // R22 (N07-R9-09): the mask kind follows the sun of this very table,
++        // as S4 decodes it: a day sun (y above 0.5) carries the empty mask, a
++        // lower sun the cover mask. A table whose kind does not match would
++        // be refused by every ray on the GPU, so it is refused here.
++        if aux != 0 && mode != aux_mode_for(words[H_SUN + 1]) {
++            return Err(Fault::Check);
++        }
+         if aux != 0 {
+             if aux != total {
+                 return Err(Fault::Check);
+@@ -3712,6 +3730,17 @@
+         return never.then_some(0);
+     }
+     (bit && lower && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
++}
++/// R22 (N07-R9-09): the mask kind a sun of this height carries, from the bits
++/// of its y component: `AUX_EMPTY` by day (y above 0.5), `AUX_COVER` below.
++/// The same comparison as `is_day` and as S4 (`sun.y > 0x3f000000`). The
++/// caller has gated the sun elsewhere; a non-positive y never gets this far.
++fn aux_mode_for(sun_y_bits: u32) -> u32 {
++    if sun_y_bits > 0x3f00_0000 {
++        AUX_EMPTY
++    } else {
++        AUX_COVER
++    }
+ }
+ /// R21 (N07-R9-09): the one rule for an aux record that is not all zero,
+ /// used by the publication gate and by the reference reader, and the rule of
+@@ -3790,6 +3819,11 @@
+         || dir[H_PAGE_WORDS] != PAGE_WORDS as u32
+         || !flags_legal(dir[H_FLAGS])
+     {
++        return -1;
++    }
++    // R22 (N07-R9-09): a mask column whose kind does not follow this table's
++    // sun makes the whole table unusable, as in S4 `s4_decode07`.
++    if dir[H_AUX_BASE] != 0 && dir[H_AUX_MODE] & 3 != aux_mode_for(dir[H_SUN + 1]) {
+         return -1;
+     }
+     let (cw, ch) = (dir[H_CW], dir[H_CH]);
+@@ -4786,7 +4820,7 @@
+     }
+ }
+ 
+-// R3 to R21: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R22: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -5474,7 +5508,9 @@
+     #[test]
+     fn aux_masks_agree_with_pages() {
+         let (hi, lo) = scene();
+-        for columns in [COL_AUX_EMPTY, COL_AUX_COVER] {
++        // R22: under this day sun only the empty mask is legal. The cover
++        // mask is exercised under a dusk sun in `r22_mask_kind_follows_the_sun`.
++        for columns in [COL_AUX_EMPTY] {
+             for cap in [8, 1, 0] {
+                 let (dir, pool, _) = build_with([16, 16], cap, columns, &hi, &lo, None);
+                 assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));
+@@ -5483,7 +5519,9 @@
+         }
+         // R3: the mask exists only beside an allocated, fully valid page.
+         // Without a page there is no aux entry and therefore no claim.
+-        for columns in [COL_AUX_EMPTY, COL_AUX_COVER] {
++        // R22: under this day sun only the empty mask is legal. The cover
++        // mask is exercised under a dusk sun in `r22_mask_kind_follows_the_sun`.
++        for columns in [COL_AUX_EMPTY] {
+             let (dir, pool, _) = build_with([16, 16], 0, columns, &hi, &lo, None);
+             let base = dir.words[H_AUX_BASE] as usize;
+             assert!(dir.words[base..].iter().all(|x| *x == 0));
+@@ -5620,10 +5658,9 @@
+         let never = Policy {
+             min_gain: f32::INFINITY,
+         };
+-        let kinds = [
+-            (COL_AUX_EMPTY | COL_AUX_SOLO, AUX_EMPTY | AUX_SOLO),
+-            (COL_AUX_COVER | COL_AUX_SOLO, AUX_COVER | AUX_SOLO),
+-        ];
++        // R22: the cover kind moved to `r22_mask_kind_follows_the_sun`, it is
++        // not legal under this day sun any more.
++        let kinds = [(COL_AUX_EMPTY | COL_AUX_SOLO, AUX_EMPTY | AUX_SOLO)];
+         for (columns, mode) in kinds {
+             let mut dir = DirBuf::with_columns(&v, T, 0, 3, columns).unwrap();
+             let mut pool = PoolBuf::new(0).unwrap();
+@@ -6517,7 +6554,7 @@
+         let t = switch_bytes([1024, 1024], 0, 16384, 2, 2, false).unwrap();
+         assert_eq!((t.dir, t.pool, t.cpu()), (1_049_088, 17_301_504, 1_049_088));
+         assert_eq!(t.gpu(), 18_350_592);
+-        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
+         let whole = switch_bytes([1024, 1024], all, 16384, 2, 2, true).unwrap();
+         assert_eq!((whole.dir, whole.cpu_pool), (4 * 606_336, 17_301_504));
+         assert_eq!(switch_bytes([1024, 1020], 0, 16384, 2, 2, false), None);
+@@ -6615,7 +6652,7 @@
+ 
+     #[test]
+     fn r14_items() {
+-        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
+         let it = dir_items([1024, 1024], all).unwrap();
+         assert_eq!((it.head, it.coarse, it.near), (128, 262_144, 65_536));
+         assert_eq!((it.aux, it.summary), (262_144, 16_384));
+@@ -6699,7 +6736,7 @@
+         assert_eq!((it.mirror_free_bytes, it.dir_bytes()), (65_536, Some(262_272)));
+         assert_eq!((it.gpu_bytes(), it.cpu_bytes()), (Some(8_929_280), Some(8_978_560)));
+         assert_eq!(it.frame_words(), Some([69_632, 2_162_688]));
+-        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
+         let cols = budget_items(&BudgetAsk { columns: all, ..ask }).unwrap();
+         assert_eq!((cols.tail_words, cols.dir_bytes()), (86_016, Some(606_336)));
+         assert_eq!(cols.dir_bound_bytes, 622_592);
+@@ -6814,7 +6851,7 @@
+         assert_eq!(strict.rebound(278_528, 8_650_748).err(), Some(Fault::Pool));
+ 
+         // After the build: the directory must be the one that was budgeted.
+-        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
+         let small = BudgetAsk {
+             grid: [16, 16],
+             columns: all,
+@@ -6829,7 +6866,7 @@
+         assert_eq!(wrong(BudgetAsk { abi: MAGIC_ROWS, ..small }), Some(Fault::Magic));
+         assert_eq!(wrong(BudgetAsk { grid: [16, 24], ..small }), Some(Fault::Grid));
+         assert_eq!(wrong(BudgetAsk { columns: COL_NEAR, ..small }), Some(Fault::Check));
+-        let other_mode = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
++        let other_mode = COL_NEAR | COL_AUX_COVER | COL_SUPER;
+         assert_eq!(wrong(BudgetAsk { columns: other_mode, ..small }), Some(Fault::Check));
+         assert_eq!(wrong(BudgetAsk { page_cap: 9, ..small }), Some(Fault::Pool));
+         assert_eq!(budget_check(&small, &dir.words[..dir.words.len() - 1]).err(), Some(Fault::Size));
+@@ -6960,7 +6997,7 @@
+         assert_eq!(z.seal_claims(4, &mut none), Ok(0));
+         assert_eq!(z.words, zero.words);
+         // Tail columns are not entries: the seal of a table with all three is its own.
+-        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
+         let (cols, cpool, _) = build_with([16, 16], 8, all, &hi, &lo, None);
+         let mut c = cols.fork(7, 1).unwrap();
+         let mut cb = [0u64; 1];
+@@ -7007,21 +7044,8 @@
+         // Neither does a page-less entry without the solo modifier.
+         assert_eq!(probe(&with(&day, &[(e + 2, 0), (e + 3, 2)]), &pool), (0, 0));
+ 
+-        let (dusk, pool, _) = build_with([16, 16], 8, COL_AUX_COVER, &hi, &lo, None);
+-        let a = dusk.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
+-        assert!(dusk.get(2).page != 0 && dusk.words[a + 2] != 0);
+-        // Lit from the page, dark from the mask.
+-        assert_eq!(probe(&dusk, &pool), (1, 2));
+-        // Above the coarse bound, bounds out of order, a mask of no cell.
+-        let bad = [
+-            vec![(a + 1, 11.0f32.to_bits())],
+-            vec![(a, 12.0f32.to_bits())],
+-            vec![(a + 2, 0), (a + 3, 0)],
+-        ];
+-        for edits in bad {
+-            assert_eq!(probe(&with(&dusk, &edits), &pool), (0, 0));
+-        }
+-        assert_eq!(probe(&with(&dusk, &claims_all), &pool), (1, 2));
++        // R22: the cover-mask half of this test needs a dusk sun now and lives
++        // in `r22_mask_kind_follows_the_sun`.
+     }
+ 
+     #[test]
+@@ -7149,7 +7173,105 @@
+             d.words[word] = 11.0f32.to_bits();
+             d.seal_header();
+             assert_eq!(d.check(n, S, T, MAGIC), Err(Fault::Check));
++        }
++    }
++
++    // R22: a low sun for the cover mask. y = 0.28 is below the 0.5 that
++    // separates day from dusk. u = X, v and s span the Y-Z plane, with the
++    // same handedness as the day frame above (u x v = -s).
++    const SD: V = [0.0, 0.28, 0.96];
++    fn view_dusk(grid: [u32; 2]) -> View {
++        View::from_parts(
++            SD,
++            [1.0, 0.0, 0.0],
++            [0.0, -0.96, 0.28],
++            0.0,
++            0.0,
++            grid,
++            1.0,
++            1.0,
++        )
++        .unwrap()
++    }
++    /// The centre of fine cell (x, y) at depth z along the dusk sun.
++    fn at_dusk(x: u32, y: u32, z: f32) -> V {
++        let (a, b) = (x as f32 + 0.5, y as f32 + 0.5);
++        [a, -0.96 * b + 0.28 * z, 0.28 * b + 0.96 * z]
++    }
++
++    #[test]
++    fn r22_mask_kind_follows_the_sun() {
++        assert_eq!((is_day(S), is_day(SD)), (Some(true), Some(false)));
++        let (hi, lo) = scene();
++        let flags = FLAG_LOWER | FLAG_UPPER;
++        let make = |v: &View, cap: u32, columns: u32, policy: &Policy| {
++            let mut dir = DirBuf::with_columns(v, T, cap, flags, columns).unwrap();
++            let mut pool = PoolBuf::new(cap).unwrap();
++            let mut dirty = Dirty::default();
++            commit_strip(T, v.whole(), &hi, &lo, &mut dir, &mut pool, policy, &mut dirty).unwrap();
++            dir.seal_header();
++            (dir, pool)
++        };
++        let usual = Policy::default();
++        let vd = view_dusk([16, 16]);
++        let vs = view([16, 16]);
++
++        // The cover mask under a dusk sun: legal, and it answers.
++        let (dusk, pool) = make(&vd, 8, COL_AUX_COVER, &usual);
++        let n = pool.words.len();
++        assert_eq!(DirBuf::validate(&dusk.words, n, SD, T), Ok(()));
++        let frame = [7, 1, dusk.words.len() as u32, n as u32];
++        let probe = |d: &DirBuf| {
++            let q = |o: V| query(&d.words, &pool.words, frame, o, SD);
++            (q(at_dusk(1, 9, 0.0)), q(at_dusk(5, 9, 0.0)))
++        };
++        let a = dusk.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++        assert!(dusk.get(2).page != 0 && dusk.words[a + 2] != 0);
++        // Entry 2: columns 0..4 empty, lit from the page; columns 4..8 covered
++        // (10, 5), dark from the mask.
++        assert_eq!(probe(&dusk), (1, 2));
++        // Above the coarse bound, bounds out of order, a mask of no cell: a
++        // bad record, the original query for the whole entry.
++        let bad = [
++            vec![(a + 1, 11.0f32.to_bits())],
++            vec![(a, 12.0f32.to_bits())],
++            vec![(a + 2, 0), (a + 3, 0)],
++        ];
++        for edits in bad {
++            let mut d = DirBuf {
++                words: dusk.words.clone(),
++            };
++            for (i, word) in edits {
++                d.words[i] = word;
++            }
++            assert_eq!(probe(&d), (0, 0));
+         }
++        // Page-less under the solo modifier, a policy that never asks for a page.
++        let never = Policy {
++            min_gain: f32::INFINITY,
++        };
++        let (solo, spool) = make(&vd, 0, COL_AUX_COVER | COL_AUX_SOLO, &never);
++        assert_eq!(solo.words[H_AUX_MODE], AUX_COVER | AUX_SOLO);
++        assert_eq!(DirBuf::validate(&solo.words, 0, SD, T), Ok(()));
++        let f0 = [7, 1, solo.words.len() as u32, 0];
++        let q0 = |o: V| query(&solo.words, &spool.words, f0, o, SD);
++        assert_eq!((q0(at_dusk(1, 9, 0.0)), q0(at_dusk(5, 9, 0.0))), (0, 2));
++
++        // The wrong kind for the sun: the builder still makes the table, the
++        // gate refuses it and the reference reader refuses the whole table.
++        let (wrong_day, wpool) = make(&vs, 8, COL_AUX_COVER, &usual);
++        let wn = wpool.words.len();
++        assert_eq!(DirBuf::validate(&wrong_day.words, wn, S, T), Err(Fault::Check));
++        assert_eq!(ask(&wrong_day, &wpool, at(5, 9, 0.0)), -1);
++        let (wrong_dusk, dpool) = make(&vd, 8, COL_AUX_EMPTY, &usual);
++        let dn = dpool.words.len();
++        assert_eq!(DirBuf::validate(&wrong_dusk.words, dn, SD, T), Err(Fault::Check));
++        let fd = [7, 1, wrong_dusk.words.len() as u32, dn as u32];
++        let refused = query(&wrong_dusk.words, &dpool.words, fd, at_dusk(5, 9, 0.0), SD);
++        assert_eq!(refused, -1);
++        // Without the column the sun does not matter.
++        let (plain, ppool) = make(&vd, 8, 0, &usual);
++        assert_eq!(DirBuf::validate(&plain.words, ppool.words.len(), SD, T), Ok(()));
+     }
+ 
+     #[test]
+@@ -7207,8 +7329,10 @@
+                 }
+             }
+             let cap = [0u32, 3, 12][round % 3];
+-            let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
+-            let columns = [0, COL_AUX_EMPTY, COL_AUX_COVER, COL_NEAR, COL_SUPER, all][round / 3 % 6];
++            let all = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
++            // R22: no cover mask under this day sun, the gate refuses it.
++            let near_mask = COL_AUX_EMPTY | COL_NEAR;
++            let columns = [0, COL_AUX_EMPTY, near_mask, COL_NEAR, COL_SUPER, all][round / 3 % 6];
+             let (dir, pool, dirty) = build_with(grid, cap, columns, &hi, &lo, None);
+             assert!(dirty.pages.len() as u32 <= cap);
+             assert_eq!(DirBuf::validate(&dir.words, pool.words.len(), S, T), Ok(()));

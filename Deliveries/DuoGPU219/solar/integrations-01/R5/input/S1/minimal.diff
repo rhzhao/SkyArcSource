@@ -1,0 +1,321 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,7 +1,10 @@
+-//! R02 07/S1 R4. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R5. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+-use super::layout::{Coarse, Rect, State, View, COARSE_AXIS_MAX, PAGE_SIDE, V};
++use super::layout::{
++    Coarse, DirBuf, Dirty, Fault, PoolBuf, Rect, State, Ticket, View,
++    COARSE_AXIS_MAX, FLAG_UPPER, PAGE_SIDE, V,
++};
+ use super::light07;
+ 
+ type Point = [f64; 3];
+@@ -471,6 +474,202 @@
+ #[inline]
+ fn valid_rect(view: &View, r: Rect) -> bool {
+     r.x0 < r.x1 && r.y0 < r.y1 && r.x1 <= view.grid[0] && r.y1 <= view.grid[1] && r.aligned()
++}
++
++/// Opt in once per S6 grant, after C02 admission. All workers share the
++/// immutable, complete city point stream. There is no constructor from
++/// external bins, visible objects, a changed-object list or a previous DIR.
++pub struct DayBins<'a> {
++    ticket: Ticket,
++    grid: BinGrid,
++    tris: &'a [V],
++    words: Vec<[u16; 2]>,
++    offsets: Vec<u32>,
++    ids: Vec<u32>,
++}
++
++impl<'a> DayBins<'a> {
++    /// scratch_bytes covers the three arrays, excluding the borrowed AS,
++    /// private worker outputs and destination DIR. live checks this grant,
++    /// not merely that the same scene still exists.
++    pub fn build(
++        view: &View,
++        tris: &'a [V],
++        strip_rows: u32,
++        ticket: Ticket,
++        scratch_bytes: usize,
++        live: impl Fn() -> bool,
++    ) -> Option<Self> {
++        if !ticket.live() || !live() || light07::day_of(view.s) != Some(true)
++            || tris.is_empty() || tris.len() % 3 != 0
++        {
++            return None;
++        }
++        let grid = BinGrid::new(view, strip_rows)?;
++        let bands = view.grid[1].div_ceil(strip_rows) as usize;
++        let count = tris.len() / 3;
++        // Every array element occupies four bytes. Budget before allocating,
++        // then account for any extra capacity returned by the allocator.
++        let room = scratch_bytes / 4;
++        if count > u32::MAX as usize || count.checked_add(bands + 1)? > room {
++            return None;
++        }
++        let mut words = Vec::new();
++        let mut offsets = Vec::new();
++        words.try_reserve_exact(count).ok()?;
++        offsets.try_reserve_exact(bands + 1).ok()?;
++        offsets.resize(bands + 1, 0u32);
++        let limit = room.checked_sub(words.capacity())?.checked_sub(offsets.capacity())?;
++        let mut refs = 0usize;
++        for (i, t) in tris.chunks_exact(3).enumerate() {
++            if i % 256 == 0 && !live() {
++                return None;
++            }
++            let word = grid.packed([t[0], t[1], t[2]])?;
++            words.push(word);
++            let [first, last] = grid.packed_bands(word)?;
++            if first > last {
++                continue; // Only the explicit, successfully projected MISS.
++            }
++            refs = refs.checked_add(usize::from(last - first) + 1)?;
++            if refs > limit || refs > u32::MAX as usize {
++                return None;
++            }
++            for n in &mut offsets[usize::from(first)..=usize::from(last)] {
++                *n = n.checked_add(1)?;
++            }
++        }
++        if !live() {
++            return None;
++        }
++        // Inclusive prefix sums are per-band end cursors. Scatter in reverse
++        // AS order; the very same cursors become the final CSR starts. The
++        // extra zero count leaves offsets[bands] at the total throughout.
++        let mut end = 0u32;
++        for n in &mut offsets {
++            end = end.checked_add(*n)?;
++            *n = end;
++        }
++        if end as usize != refs {
++            return None;
++        }
++        let mut ids = Vec::new();
++        ids.try_reserve_exact(refs).ok()?;
++        if ids.capacity() > limit {
++            return None;
++        }
++        ids.resize(refs, u32::MAX);
++        for (i, &word) in words.iter().enumerate().rev() {
++            if i % 256 == 0 && !live() {
++                return None;
++            }
++            let [first, last] = grid.packed_bands(word)?;
++            for band in first..=last {
++                let cursor = &mut offsets[usize::from(band)];
++                *cursor = cursor.checked_sub(1)?;
++                *ids.get_mut(*cursor as usize)? = i as u32;
++            }
++        }
++        if offsets[0] != 0 || !live() {
++            return None;
++        }
++        Some(Self { ticket, grid, tris, words, offsets, ids })
++    }
++
++    /// Worker path. A successful empty range proves absence even when this
++    /// strip has no faces at all. A malformed or wrong-band range cannot.
++    pub fn coarse_strip(
++        &self,
++        ticket: Ticket,
++        rect: Rect,
++        out: &mut [Coarse],
++        live: impl Fn() -> bool,
++    ) -> Option<u64> {
++        let grid = &self.grid;
++        if ticket != self.ticket || !valid_rect(&grid.view, rect)
++            || rect.y0 / grid.strip_rows != (rect.y1 - 1) / grid.strip_rows
++        {
++            out.fill(Coarse::UNKNOWN);
++            return None;
++        }
++        let band = (rect.y0 / grid.strip_rows) as usize;
++        let start = self.offsets[band] as usize;
++        let end = self.offsets[band + 1] as usize;
++        let Some(ids) = self.ids.get(start..end) else {
++            out.fill(Coarse::UNKNOWN);
++            return None;
++        };
++        // The band already excludes every miss on either grid axis.
++        // A full-width strip needs no second read of the packed X buckets.
++        let full_width = rect.x0 == 0 && rect.x1 == grid.view.grid[0];
++        coarse_pages(
++            &grid.view, self.tris, rect, out, live,
++            ids.iter().map(|&id| id as usize),
++            |i| {
++                if full_width {
++                    return Some(true);
++                }
++                grid.packed_touches_x(*self.words.get(i)?, rect)
++            },
++        )
++    }
++
++    /// Optional single-writer adapter for P2. Own the entire unpublished
++    /// candidate so no error, including a late cancellation, can hand back
++    /// a partially filled DIR. Use either this or the parallel strip API.
++    pub fn index_day(
++        &self,
++        ticket: Ticket,
++        strip: &mut [Coarse],
++        live: impl Fn() -> bool,
++    ) -> Result<(DirBuf, Dirty, [u64; 2]), Fault> {
++        let result = self.index_private(ticket, strip, live);
++        if result.is_err() {
++            strip.fill(Coarse::UNKNOWN);
++        }
++        result
++    }
++
++    fn index_private(
++        &self,
++        ticket: Ticket,
++        strip: &mut [Coarse],
++        live: impl Fn() -> bool,
++    ) -> Result<(DirBuf, Dirty, [u64; 2]), Fault> {
++        use super::index::{charge, index_coarse_day};
++
++        let v = &self.grid.view;
++        let [w, h] = v.grid;
++        let rows = self.grid.strip_rows.min(h);
++        let width = (w / PAGE_SIDE) as usize;
++        if self.ticket != ticket || !live() {
++            return Err(Fault::Snapshot);
++        }
++        if strip.len() < width * (rows / PAGE_SIDE) as usize {
++            return Err(Fault::Size);
++        }
++        let mut dir = DirBuf::with_columns(v, ticket, 0, FLAG_UPPER, 0)?;
++        let pool = PoolBuf::new(0)?;
++        let mut dirty = Dirty::default();
++        let mut total = [0u64; 2];
++        for y0 in (0..h).step_by(rows as usize) {
++            let y1 = (y0 + rows).min(h);
++            let rect = Rect { x0: 0, x1: w, y0, y1 };
++            let out = &mut strip[..width * rect.pages().h()];
++            let visits = self.coarse_strip(ticket, rect, out, &live)
++                .ok_or_else(|| if live() { Fault::Check } else { Fault::Snapshot })?;
++            charge(&mut total, [visits, 0])?;
++            if !live() {
++                return Err(Fault::Snapshot);
++            }
++            index_coarse_day(ticket, rect, out, &mut dir, &pool, &mut dirty)?;
++        }
++        DirBuf::validate(&dir.words, pool.words.len(), v.s, ticket)?;
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok((dir, dirty, total))
++    }
+ }
+ 
+ /// Independent, opt-in daylight upper-only build. Out is the caller's
+@@ -479,11 +678,25 @@
+ /// contains all 64 expanded fine boxes, a disjoint box excludes the whole
+ /// page. A hit is only an upper bound; it does not establish coverage.
+ pub fn coarse_day(
++    view: &View,
++    tris: &[V],
++    rect: Rect,
++    out: &mut [Coarse],
++    live: impl Fn() -> bool,
++) -> Option<u64> {
++    coarse_pages(view, tris, rect, out, live, 0..tris.len() / 3, |_| Some(true))
++}
++
++/// Both full scans and complete band lists feed exactly the same geometric
++/// reduction. Only an explicit false may skip a face before vertex fetch.
++fn coarse_pages(
+     view: &View,
+     tris: &[V],
+     rect: Rect,
+     out: &mut [Coarse],
+     live: impl Fn() -> bool,
++    ids: impl Iterator<Item = usize>,
++    touches_x: impl Fn(usize) -> Option<bool>,
+ ) -> Option<u64> {
+     out.fill(Coarse::UNKNOWN);
+     let result = (|| {
+@@ -499,10 +712,14 @@
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+         let mut visits = 0u64;
+-        for (i, tri) in tris.chunks_exact(3).enumerate() {
++        for (i, id) in ids.enumerate() {
+             if i % 1024 == 0 && !live() {
+                 return None;
++            }
++            if !touches_x(id)? {
++                continue;
+             }
++            let tri = tris.get(id.checked_mul(3)?..)?.get(..3)?;
+             let face = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])?;
+             let Some(span) = face.span(view, rect) else {
+                 continue;
+@@ -537,7 +754,10 @@
+         }
+         // Only a complete enumeration can turn an untouched entry into
+         // Empty. Nothing from an old page, mask or visibility list survived.
+-        for dst in out.iter_mut() {
++        for (i, dst) in out.iter_mut().enumerate() {
++            if i % 4096 == 0 && !live() {
++                return None;
++            }
+             if dst.state() == State::Unknown {
+                 *dst = Coarse {
+                     hi: light07::EMPTY[0], lo: light07::EMPTY[1], page: 0, seal: State::Empty as u32,
+@@ -679,6 +899,9 @@
+     // (where provided), ticket, optics and sun.w before profile selection.
+     light07::guard_build(frame.sun).is_ok()
+         && light07::day_of(frame.sun) == Some(true)
++        // route already rejected non-positive and non-normal sun.w.
++        // C02 requires the blocks field to agree with the ray profile.
++        && frame.sun_w.to_bits() > light07::HALF_BITS
+         && key.snapshot == frame.dir_snapshot
+         && key.epoch == frame.dir_epoch
+         && key.sun == frame.sun.map(f32::to_bits)
+@@ -699,6 +922,11 @@
+     if (e.page == 0) != (e.code() == 0) || (state == State::Empty && e.page != 0) {
+         return false;
+     }
++    // Respect town_sun's receiver boundary, never use it to trim casters.
++    // The caller still owns the original distance and 64 m blocks gates.
++    if !(p[0].abs() < 24576.0 && p[2].abs() < 24576.0) {
++        return false;
++    }
+     let o = light07::origin(p);
+     if !o.iter().copied().all(light07::in_domain) {
+         return false;
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R4 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R5 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "e6c91df731a4177ffbd3f0c4dff844a95ace4237ddd5f76a4a11d0fee490157f"
++PAYLOAD_SHA = "5dfac571a48be93b16520da6e7275af6d5803aafa099bd94dca84543604aad77"
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -19,10 +19,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R4 S1.') or not src.startswith(b"//! R02 07/S1 R4."):
+-        raise ValueError("S1 requires the R4 pair")
++    if not body.startswith(b'"""R5 S1.') or not src.startswith(b"//! R02 07/S1 R5."):
++        raise ValueError("S1 requires the R5 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R4 patch")
++        raise ValueError("S1 payload differs from this R5 patch")
+     return src, sha256(body).digest()
+ 
+ 

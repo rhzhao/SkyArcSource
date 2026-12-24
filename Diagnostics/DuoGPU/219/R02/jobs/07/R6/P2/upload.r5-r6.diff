@@ -1,0 +1,501 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R5/P2/upload.rs	2026-12-20 04:21:29
++++ upload.rs	2026-12-20 04:36:05
+@@ -1,5 +1,14 @@
+-//! 07 / P2 · R5 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R6 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R6 (D/reviews/R5/07/development.md): Direct keeps `dirty.pages/retired`
++//! empty (S6 ledger is the only page account; violation rejects the
++//! direction); GPU page views are bounded by the LOGICAL capacity (no
++//! cross-slot writes); optional S3 contiguous fine-page runs
++//! (`contiguous_pages`, Whole full builds / Direct via S6 `reserve_run`);
++//! SlotLease.key cross-checked (mismatch → never certified); Direct → Whole
++//! constructor fallback; explicit `Capacity`; `acquire` mutates nothing
++//! before every fallible step; queued plan discards de-duplicated.
++//!
+ //! R5 (D/reviews/R4/07/development.md): optional Direct backend
+ //! (`Solar::new_direct`, Whole stays default) wires mirror-free page writes
+ //! into the real chain. commit: S3 `index_strip_direct` → S6
+@@ -209,6 +218,29 @@
+     pub bins_reused: u64,
+     /// N07-R3-04: stages discarded because a ring buffer allocation failed.
+     pub no_memory: u64,
++    /// R6 Direct: S6 `free_count` at the last ledger flush (S6's own count).
++    pub direct_ledger_free: u64,
++    /// R6 Direct: published leases whose S6 key differed from the stage.
++    pub key_mismatch: u64,
++}
++
++/// R6: explicit CPU / GPU capacities of one profile (bytes unless noted).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Capacity {
++    pub backend: Backend,
++    /// Logical slots (0 = coarse only).
++    pub page_cap: u32,
++    /// Real GPU POOL (>= max(page_cap × 528, 16)).
++    pub gpu_pool_bytes: usize,
++    /// Whole: page_cap × 528 CPU mirror; Direct: 0.
++    pub cpu_pool_bytes: usize,
++    pub ring_gpu_bytes: usize,
++    pub ring_cpu_bytes: usize,
++    pub staged_cpu_bytes: usize,
++    /// Own scratch (0 when shared; the sharer accounts it once).
++    pub scratch_bytes: usize,
++    /// Direct: S6 `free_count` (None while a Job holds the ledger, or Whole).
++    pub ledger_free: Option<usize>,
+ }
+ 
+ /// Outcome of moving a stage into a ring slot (N07-R3-04).
+@@ -270,6 +302,8 @@
+     last_use: u64,
+     /// Direct backend: the unique S6 lease of this published generation.
+     lease: Option<dirty::SlotLease>,
++    /// Direct: the lease S6 issued names this slot's key (R6 check).
++    lease_ok: bool,
+ }
+ 
+ struct Stage<K> {
+@@ -386,6 +420,8 @@
+     slim: bool,
+     /// J07-R3-01 shared-edge full-cover pass (S2), default Off.
+     quad: Quad,
++    /// R6 S3 contiguous fine-page runs (default off).
++    runs: bool,
+     pub stats: Stats,
+ }
+ 
+@@ -409,29 +445,45 @@
+     Direct,
+ }
+ 
+-/// One page of the GPU POOL as a writable 132-word slice, or None if the
+-/// slot is outside the real buffer. The only place a mutable view of GPU
+-/// memory is created. Callers pass a slot the S6 ledger has just handed to
+-/// this job (FREE → STAGING) or that this job owns as STAGING: no bindable
+-/// DIR (live, prev, in flight, old ticket) names it, and only the single
+-/// committer thread writes, so the slice aliases nothing the GPU or another
+-/// thread reads.
+-fn page_slice<'a, G: GpuMem + ?Sized>(gpu: &'a G, slot: u32) -> Option<&'a mut [u32]> {
+-    let off = (slot as usize).checked_mul(layout::PAGE_BYTES)?;
+-    let end = off.checked_add(layout::PAGE_BYTES)?;
++/// `n` consecutive pages starting at `first` as one writable `n × 132` word
++/// slice of the GPU POOL, or None. The only place a mutable view of GPU
++/// memory is created. R6 (no cross-slot writes): the run must lie inside the
++/// LOGICAL capacity (`first + n <= cap`), not merely inside the real buffer
++/// (which may be longer because of alignment), and inside the real buffer.
++/// Callers pass slots the S6 ledger has just handed to this job (FREE →
++/// STAGING) or that this job owns as STAGING: no bindable DIR (live, prev,
++/// in flight, old ticket) names them, and only the single committer thread
++/// writes, so the slice aliases nothing the GPU or another thread reads.
++fn page_run<'a, G: GpuMem + ?Sized>(gpu: &'a G, cap: u32, first: u32, n: u32) -> Option<&'a mut [u32]> {
++    if n == 0 || first.checked_add(n)? > cap {
++        return None;
++    }
++    let off = (first as usize).checked_mul(layout::PAGE_BYTES)?;
++    let len = (n as usize).checked_mul(layout::PAGE_BYTES)?;
++    let end = off.checked_add(len)?;
+     if end > gpu.len() {
+         return None;
+     }
+-    // SAFETY: range checked against the real allocation; 4-byte aligned
+-    // (Metal contents are page aligned, PAGE_BYTES is a multiple of 4);
+-    // exclusivity per the contract above.
+-    Some(unsafe { std::slice::from_raw_parts_mut(gpu.ptr().add(off) as *mut u32, layout::PAGE_WORDS) })
++    // SAFETY: range checked against logical capacity and the real
++    // allocation; 4-byte aligned (Metal contents are page aligned,
++    // PAGE_BYTES is a multiple of 4); exclusivity per the contract above.
++    Some(unsafe {
++        std::slice::from_raw_parts_mut(
++            gpu.ptr().add(off) as *mut u32,
++            n as usize * layout::PAGE_WORDS,
++        )
++    })
+ }
+ 
++/// Exactly one page (`slot < cap`), see `page_run`.
++fn page_slice<'a, G: GpuMem + ?Sized>(gpu: &'a G, cap: u32, slot: u32) -> Option<&'a mut [u32]> {
++    page_run(gpu, cap, slot, 1)
++}
++
+ /// Clear the code word of a private (STAGING) page before it returns to
+ /// FREE, as the S6 ledger requests on discard / failed publish.
+-fn clear_page<G: GpuMem + ?Sized>(gpu: &G, slot: u32) {
+-    if let Some(p) = page_slice(gpu, slot) {
++fn clear_page<G: GpuMem + ?Sized>(gpu: &G, cap: u32, slot: u32) {
++    if let Some(p) = page_slice(gpu, cap, slot) {
+         p[0] = 0;
+     }
+ }
+@@ -532,12 +584,22 @@
+             reuse_bins: false,
+             slim: false,
+             quad: Quad::Off,
++            runs: false,
+             stats: Stats::default(),
+         })
+     }
+ 
+     /// J07-R3-01 switch (see `Quad`). Takes effect for the next `begin`; a
+     /// mode change must come with a new S6 grant (full rebuild).
++    /// R6 switch: S3 contiguous runs of adjacent fine pages (2–4 per coarse
++    /// row). Whole: full builds only (`index_strip_runs`); Direct:
++    /// `index_strip_direct_runs` with S6 `reserve_run` (S3 falls back to
++    /// single pages for partial plans). Takes effect at the next `begin`; a
++    /// mode change must come with a new S6 grant (full rebuild).
++    pub fn contiguous_pages(&mut self, on: bool) {
++        self.runs = on;
++    }
++
+     pub fn quad_cover(&mut self, mode: Quad) {
+         self.quad = mode;
+     }
+@@ -630,35 +692,42 @@
+     /// * None: no activated table → arm A / original library.
+     pub fn acquire(&mut self, serial: u64, as_snapshot: u32) -> Option<Bound<'_, M, K>> {
+         let live = self.live?;
+-        let (i, certified) = if as_snapshot == 0 {
+-            (live, false)
++        // R6: decide everything (and every fallible conversion) before any
++        // state changes, so an early `None` leaves no pin, no use record and
++        // no lost `prev`.
++        let (i, certified, swapped) = if as_snapshot == 0 {
++            (live, false, false)
+         } else if self.ring[live].ticket.snapshot == as_snapshot {
+             // The AS has swapped to the live snapshot: the old pair retires.
+-            self.prev = None;
+-            (live, true)
++            (live, true, true)
+         } else if let Some(p) = self
+             .prev
+             .filter(|&p| self.ring[p].ticket.snapshot == as_snapshot)
+         {
+-            (p, true)
++            (p, true, false)
+         } else {
+-            (live, false)
++            (live, false, false)
+         };
+         let dir_words = u32::try_from(self.ring[i].mem.len() / 4).ok()?;
+         let pool_words = u32::try_from(self.gpu_pool.len() / 4).ok()?;
+         let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
++        let key = self.ring[i].key?;
+         let direct = self.direct;
++        if swapped {
++            self.prev = None;
++        }
+         let r = &mut self.ring[i];
+         r.last_use = r.last_use.max(serial);
+-        // Direct: pin the S6 lease once for this frame; an old ticket that
+-        // lost authorisation is still bound for in-flight safety but never
+-        // certified (S6 R5: no new pin after revocation).
++        // Direct: pin the S6 lease once for this frame, only if the lease S6
++        // issued names the same key (R6 SlotLease.key check). An old ticket
++        // that lost authorisation is still bound for in-flight safety but
++        // never certified (S6: no new pin after revocation).
++        let lease_ok = r.lease_ok;
+         let certified = certified
+             && match r.lease.as_mut() {
+-                Some(lease) => lease.pin(serial).is_ok(),
++                Some(lease) => lease_ok && lease.pin(serial).is_ok(),
+                 None => !direct,
+             };
+-        let key = r.key?;
+         Some(Bound {
+             dir: &r.mem,
+             pool: &*self.gpu_pool,
+@@ -815,13 +884,19 @@
+     /// Queued if a Job holds the ledger; flushed when it comes back.
+     fn discard_plan(&mut self, plan: Arc<dirty::Plan>) {
+         let gpu = self.gpu_pool.clone();
++        let cap = self.page_cap;
+         match self.ledger.as_mut() {
+             Some(l) => {
+                 // Err = not this ledger's current job (already discarded or
+                 // superseded): nothing of ours is staged, nothing to clear.
+-                let _ = l.discard(&plan, |s| clear_page(&*gpu, s));
++                let _ = l.discard(&plan, |s| clear_page(&*gpu, cap, s));
+             }
+-            None => self.dead_plans.push(plan),
++            // R6: queue each plan once (no repeated recycling of a stage).
++            None => {
++                if !self.dead_plans.iter().any(|p| Arc::ptr_eq(p, &plan)) {
++                    self.dead_plans.push(plan);
++                }
++            }
+         }
+     }
+ 
+@@ -830,14 +905,17 @@
+     fn flush_direct(&mut self) {
+         let done = self.completed;
+         let gpu = self.gpu_pool.clone();
++        let cap = self.page_cap;
+         let Some(l) = self.ledger.as_mut() else {
+             return;
+         };
+         for plan in self.dead_plans.drain(..) {
+-            let _ = l.discard(&plan, |s| clear_page(&*gpu, s));
++            let _ = l.discard(&plan, |s| clear_page(&*gpu, cap, s));
+         }
+         // Refused (ticket still authorised, watermark short) → keep, retry.
+         self.retiring.retain_mut(|lease| l.retire(lease, done).is_err());
++        // R6: free / held counts come from S6, never from a P2 copy.
++        self.stats.direct_ledger_free = l.free_count() as u64;
+     }
+ 
+     /// Copy staged pages + DIR into a retired ring slot (unbound). Pages go
+@@ -1019,6 +1097,7 @@
+                     gen: 0,
+                     last_use: 0,
+                     lease: None,
++                    lease_ok: false,
+                 });
+                 Ok(self.ring.len() - 1)
+             }
+@@ -1049,6 +1128,32 @@
+                 }
+             }
+             None => shrink(&mut self.scratch),
++        }
++    }
++
++    /// R6: CPU / GPU capacities right now (no GPU readback).
++    pub fn capacity(&self) -> Capacity {
++        Capacity {
++            backend: self.backend(),
++            page_cap: self.page_cap,
++            gpu_pool_bytes: self.gpu_pool.len(),
++            cpu_pool_bytes: if self.direct {
++                0
++            } else {
++                self.page_cap as usize * layout::PAGE_BYTES
++            },
++            ring_gpu_bytes: self.ring.iter().map(|r| r.mem.len()).sum(),
++            ring_cpu_bytes: self.ring.iter().map(|r| r.cpu.words.capacity() * 4).sum(),
++            staged_cpu_bytes: self
++                .staged
++                .as_ref()
++                .map_or(0, |s| s.dir.words.capacity() * 4),
++            scratch_bytes: self.scratch.bytes() as usize,
++            ledger_free: if self.direct {
++                self.ledger.as_ref().map(|l| l.free_count())
++            } else {
++                None
++            },
+         }
+     }
+ 
+@@ -1241,6 +1346,11 @@
+         for r in &strips {
+             clear_rect(&mut dir, *r, cw, ch, &mut retired);
+         }
++        if self.direct {
++            // R6: Direct slot lifetimes belong to the S6 ledger (refcounted
++            // leases). P2 keeps no retired list there — no second ledger.
++            retired.clear();
++        }
+         let mut scratch = self.borrow_scratch();
+         let tag = BinTag {
+             view: *view,
+@@ -1314,6 +1424,7 @@
+             base_gen: self.live_generation(),
+             live: grant.live.clone(),
+             quad: self.quad,
++            runs: self.runs,
+         })
+     }
+ 
+@@ -1422,6 +1533,24 @@
+         columns: u32,
+     ) -> Result<Self, Fault> {
+         Self::make(alloc, page_cap, flags, columns, true)
++    }
++
++    /// R6: Direct first; on any construction failure fall back to Whole with
++    /// the same allocator (hence `Arc`). Both failing → Err (host keeps A).
++    /// The backend is then fixed for this Solar's life.
++    pub fn new_preferring_direct(
++        alloc: Arc<dyn Fn(usize) -> Option<M> + Send + Sync>,
++        page_cap: u32,
++        flags: u32,
++        columns: u32,
++    ) -> Result<Self, Fault> {
++        let a = alloc.clone();
++        match Self::make(Box::new(move |n: usize| a(n)), page_cap, flags, columns, true) {
++            Ok(s) => Ok(s),
++            Err(_) => {
++                Self::make(Box::new(move |n: usize| alloc(n)), page_cap, flags, columns, false)
++            }
++        }
+     }
+ 
+     pub fn build_direct(
+@@ -1560,21 +1689,30 @@
+             return fail(self, tracker, false);
+         };
+         let gpu = self.gpu_pool.clone();
++        let cap = self.page_cap;
+         let published = match self.ledger.as_mut() {
+             Some(l) => l.publish(tracker, &plan, frame, &st.dir, pool_words, |s| {
+-                clear_page(&*gpu, s)
++                clear_page(&*gpu, cap, s)
+             }),
+             None => Err(dirty::Error::Stale),
+         };
+         let lease = match published {
+             Ok(lease) => lease,
+             Err(_) => {
+-                // The ledger already discarded this job's STAGING pages.
++                // The ledger already discarded this job's STAGING pages; the
++                // stage was taken above, so nothing is recycled a second time.
+                 let _ = tracker.abort(plan.ticket());
+                 self.stats.discarded += 1;
+                 return Activate::Refused;
+             }
+         };
++        // R6: cross-check the lease identity S6 issued against the stage.
++        // The flip itself must not fail after publish; a mismatch only makes
++        // `acquire` refuse certification for this generation.
++        let lease_ok = lease.key() == st.key;
++        if !lease_ok {
++            self.stats.key_mismatch += 1;
++        }
+         let gen = self.next_gen;
+         self.next_gen += 1;
+         if let Some(l) = self.live {
+@@ -1588,6 +1726,7 @@
+         r.key = Some(st.key);
+         r.ticket = st.ticket;
+         r.lease = Some(lease);
++        r.lease_ok = lease_ok;
+         self.gens.push_back((gen, i));
+         self.live = Some(i);
+         self.live_view = Some(st.view);
+@@ -1659,6 +1798,8 @@
+     live: Live,
+     /// J07-R3-01 mode captured at `begin`.
+     quad: Quad,
++    /// R6 contiguous-runs switch captured at `begin`.
++    runs: bool,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -1757,27 +1898,73 @@
+     ledger: &mut dirty::SlotLedger,
+     plan: &dirty::Plan,
+     gpu: &dyn GpuMem,
++    runs: bool,
+ ) -> Result<(), Fault> {
+     let all_min = if min { Some(&buf.2[..]) } else { None };
+-    index::index_strip_direct(
+-        ticket,
+-        rect,
+-        &buf.0,
+-        &buf.1,
+-        all_min,
+-        dir,
+-        pool_words,
+-        policy,
+-        dirty,
+-        |ci, valid, hi, lo| {
+-            ledger
+-                .write(plan, ci, valid, hi, lo, |slot| page_slice(gpu, slot))
+-                .map_err(|e| match e {
+-                    dirty::Error::Allocation => Fault::Budget,
+-                    _ => Fault::Snapshot,
+-                })
+-        },
+-    )
++    // Logical capacity: no slot at or beyond it is ever mapped (R6).
++    let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
++    let r = if runs {
++        // R6 S3 contiguous runs (2–4 adjacent full pages in one coarse row,
++        // S6 reserve_run); S3 itself falls back to single pages for partial
++        // plans or when S6 has no whole run. Still one 132-word page per
++        // destination call.
++        index::index_strip_direct_runs(
++            plan,
++            rect,
++            &buf.0,
++            &buf.1,
++            all_min,
++            dir,
++            pool_words,
++            policy,
++            dirty,
++            ledger,
++            |slot| page_slice(gpu, cap, slot),
++        )
++    } else {
++        index::index_strip_direct(
++            ticket,
++            rect,
++            &buf.0,
++            &buf.1,
++            all_min,
++            dir,
++            pool_words,
++            policy,
++            dirty,
++            |ci, valid, hi, lo| {
++                ledger
++                    .write(plan, ci, valid, hi, lo, |slot| page_slice(gpu, cap, slot))
++                    .map_err(|e| match e {
++                        dirty::Error::Allocation => Fault::Budget,
++                        _ => Fault::Snapshot,
++                    })
++            },
++        )
++    };
++    r?;
++    // R6: Direct pages are accounted only by the S6 ledger. Anything in the
++    // P1 page lists here would be a second ledger: reject the direction.
++    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
++        return Err(Fault::Pool);
++    }
++    Ok(())
++}
++
++/// Whole backend with S3 contiguous runs (full builds only, S3 R6).
++#[allow(clippy::too_many_arguments)]
++fn commit_runs(
++    ticket: Ticket,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    dir: &mut DirBuf,
++    pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    index::index_strip_runs(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
+ }
+ 
+ impl<K> Job<K> {
+@@ -1825,6 +2012,7 @@
+         let pool_words = job.pool_words;
+         let dirty = &mut job.dirty;
+         let (fused, min, quad) = (plan.fused, job.min, job.quad);
++        let (runs, full) = (job.runs, job.full);
+         let visits = &mut job.visits;
+         let mut fatal: Option<Fault> = None;
+         let mut cancelled = false;
+@@ -1941,12 +2129,16 @@
+                                     dplan.as_deref(),
+                                     gpu.as_deref(),
+                                 ) {
++                                    // Whole runs only for full builds (S3 R6).
++                                    (Some(p), _, _, _) if runs && full => commit_runs(
++                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
++                                    ),
+                                     (Some(p), _, _, _) => {
+                                         commit(ticket, strips[k], &buf, min, dir, p, policy, dirty)
+                                     }
+                                     (None, Some(l), Some(pl), Some(g)) => commit_direct(
+                                         ticket, strips[k], &buf, min, dir, pool_words, policy,
+-                                        dirty, l, pl, g,
++                                        dirty, l, pl, g, runs,
+                                     ),
+                                     _ => Err(Fault::Pool),
+                                 };

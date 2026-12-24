@@ -1,0 +1,26 @@
+--- F4-split/hardware.metal
++++ F4-on/hardware.metal
+@@ -4035,7 +4035,7 @@
+     float scale_1 = metal::length((p_54 - _e46.xyz) - _e51.xyz) * 0.0013;
+     float _e65 = noise((p_54.xz * 0.049) + metal::float2(_e17, 0.08 * p_54.y), noise_tex, repeat_samp);
+     float trees = metal::mix(0.87 + (0.29 * _e17), 0.49 + (0.92 * _e65), metal::smoothstep(0.09, 0.38, _e13) * (1.0 - metal::smoothstep(700.0, 1120.0, p_54.y)));
+-    metal::float3 _e86 = crags(p_54, scale_1, noise_tex, repeat_samp);
++    metal::float3 _e86 = (rock_2 != 0.0) ? crags(p_54, scale_1, noise_tex, repeat_samp) : metal::float3(0.0);
+     metal::float3 ridge_3 = metal::mix(grass * trees, _e86 * ((0.65 + (0.48 * _e13)) + (0.31 * _e17)), rock_2);
+     stone = ridge_3;
+     if (p_54.y > SNOW_START) {
+@@ -4939,7 +4939,7 @@
+     float local_7 = metal::mix(1.0, 0.32 + (0.99 * canopy), grove);
+     metal::float3 _e1313 = c_23;
+     c_23 = _e1313 * ((local_7 * (0.75 + (0.43 * _e1283))) * (0.88 + (0.22 * _e1186)));
+-    metal::float3 _e1315 = crags(p_72, footprint_1, noise_tex, repeat_samp);
++    metal::float3 _e1315 = (rock_3 != 0.0) ? crags(p_72, footprint_1, noise_tex, repeat_samp) : metal::float3(0.0);
+     metal::float3 outcrop = _e1315 * ((0.61 + (0.57 * _e1283)) + (0.35 * _e1088));
+     metal::float3 _e1324 = c_23;
+     c_23 = metal::mix(_e1324, outcrop, (0.84 * rock_3) * (1.0 - metal::smoothstep(890.0, 1270.0, (p_72.y - (400.0 * rock_3)) + ((_e1088 - 0.5) * 262.0))));
+@@ -9988,4 +9988,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R7 F4 split
++// duo219 F4-R7 F4 on

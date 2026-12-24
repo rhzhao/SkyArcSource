@@ -1,0 +1,499 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R19 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
++//! R20 keeps the R12 assembly marker, R18 Writer calls and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -137,7 +137,10 @@
+         return Err(Fault::Size);
+     }
+     if local_cells == Some(0) {
+-        return Ok(WriterBudget::default());
++        // P2 takes its early restamp arm. It still constructs the Exact
++        // receipt, but no page, worker, heap bitmap or staging list.
++        let scratch = u64::try_from(std::mem::size_of::<Exact<'_>>()).map_err(|_| Fault::Size)?;
++        return Ok(WriterBudget { scratch, ..WriterBudget::default() });
+     }
+     let axis = u64::from(COARSE_AXIS_MAX);
+     let max_cells = axis.checked_mul(axis).ok_or(Fault::Size)?;
+@@ -280,6 +283,22 @@
+     lo.fill(UNKNOWN[1]);
+     if let Some(f) = floor {
+         f.fill(f32::NEG_INFINITY);
++    }
++}
++
++/// Recipe only. None means both legal lights must fit the reservation.
++/// A failed day_of must be rejected before this call. Projection includes
++/// a pending choice or a gather fallback. Retained workspace costs extra.
++pub fn indexed_ok(
++    day: Option<bool>, full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool,
++) -> bool {
++    let daylight = upper::day_indexed_ok(full, flags, fused, quad_off, projection);
++    let dusk = (flags == FLAG_UPPER || flags == (FLAG_UPPER | FLAG_LOWER))
++        && lower::PAGE_DUSK && lower::STRIP_REUSE && !fused && quad_off && !projection;
++    match day {
++        Some(true) => daylight,
++        Some(false) => dusk,
++        None => daylight && dusk,
+     }
+ }
+ 
+@@ -296,17 +315,44 @@
+     start: &'a [u32],
+     list: &'a [u32],
+     day: bool,
++    full: Option<bool>,
+ }
+ 
+ impl<'a> Indexed<'a> {
++    /// P2 has already selected the route. Dusk can be full or Local,
++    /// distinguished by the separately authorised dispatch list.
+     pub fn borrow(
+         ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
+         band: &'a [[u16; 2]], start: &'a [u32], list: &'a [u32],
+     ) -> Result<Self, Fault> {
++        Self::checked(ticket, view, tris, rows, band, start, list, None)
++    }
++
++    /// Same single CSR proof, with a pinned job recipe and strip shape.
++    #[allow(clippy::too_many_arguments)]
++    pub fn borrow_for(
++        ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
++        band: &'a [[u16; 2]], start: &'a [u32], list: &'a [u32],
++        full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool,
++    ) -> Result<Self, Fault> {
++        Self::checked(ticket, view, tris, rows, band, start, list,
++            Some((full, flags, fused, quad_off, projection)))
++    }
++
++    fn checked(
++        ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
++        band: &'a [[u16; 2]], start: &'a [u32], list: &'a [u32],
++        recipe: Option<(bool, u32, bool, bool, bool)>,
++    ) -> Result<Self, Fault> {
+         if !ticket.live() {
+             return Err(Fault::Snapshot);
+         }
+         let day = day_of(view.s).ok_or(Fault::Sun)?;
++        if let Some((full, flags, fused, quad_off, projection)) = recipe {
++            if !indexed_ok(Some(day), full, flags, fused, quad_off, projection) {
++                return Err(Fault::Check);
++            }
++        }
+         if day {
+             if !upper::supported(view) {
+                 return Err(Fault::Grid);
+@@ -322,7 +368,8 @@
+             }
+         }
+         lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
+-        Ok(Self { ticket, view, tris, rows, start, list, day })
++        let full = if day { Some(true) } else { recipe.map(|r| r.0) };
++        Ok(Self { ticket, view, tris, rows, start, list, day, full })
+     }
+ 
+     pub fn raster_strip(
+@@ -337,9 +384,10 @@
+             let ids = lower::dusk_band(grid, self.rows, rect, self.start, self.list)?;
+             // A dusk local page row may be narrower than a full band.
+             // The daylight path only admits complete full-build strips.
+-            if self.day && (rect.x0 != 0 || rect.x1 != grid[0]
+-                || rect.y0 % self.rows != 0 || rect.y1 - rect.y0 != self.rows.min(grid[1] - rect.y0))
+-            {
++            let height = rect.y1 - rect.y0;
++            if (self.full == Some(true) && (rect.x0 != 0 || rect.x1 != grid[0]
++                || rect.y0 % self.rows != 0 || height != self.rows.min(grid[1] - rect.y0)))
++                || (self.full == Some(false) && height != PAGE_SIDE) {
+                 return Err(Fault::Grid);
+             }
+             if ids.is_empty() {
+@@ -1264,18 +1312,53 @@
+ enum Claims<'a> {
+     #[default]
+     Fresh,
+-    Fixed(&'a mut [u64], bool),
++    // Only the compatibility one-strip path may defer its first scan.
++    Unseeded(&'a mut [u64]),
++    Seeded(&'a mut [u64]),
+     Owned(Vec<u64>),
+ }
+ 
+ impl Claims<'_> {
++    // The local fork can inherit live references. Seed and check them
++    // together: a page on Unknown/Empty or a missing stamp cannot be
++    // legitimised merely by setting a bit. Format already checked extent.
++    fn fork(dir: &DirBuf, format: &Format) -> Result<Self, Fault> {
++        let cap = format.cap;
++        let n = layout::claim_words(cap);
++        let mut held = Vec::new();
++        held.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
++        held.resize(n, 0u64);
++        let end = dir.words[layout::H_DIR_WORDS] as usize;
++        let table = dir.words.get(HEAD_WORDS..end).ok_or(Fault::Size)?;
++        for entry in table.chunks_exact(layout::COARSE_WORDS) {
++            let slot = layout::entry_ref(entry, cap)?;
++            let rows = entry[2] >> layout::ROWS_SHIFT;
++            let partial = entry[3] & 3 == State::Upper as u32
++                && entry[0] == f32::INFINITY.to_bits() && entry[1] == f32::NEG_INFINITY.to_bits();
++            if partial && slot.is_none() {
++                return Err(Fault::Pool);
++            }
++            if rows != 0 && (!format.rows || rows == 0xff || slot.is_none()
++                || entry[3] & 3 != State::Upper as u32 || partial)
++            {
++                return Err(Fault::Check);
++            }
++            if let Some(slot) = slot {
++                if !layout::claim(&mut held, cap, slot) {
++                    return Err(Fault::Pool);
++                }
++            }
++        }
++        Ok(Self::Owned(held))
++    }
++
+     fn ready(&self) -> bool {
+-        matches!(self, Self::Fixed(_, true) | Self::Owned(_))
++        matches!(self, Self::Seeded(_) | Self::Owned(_))
+     }
+ 
+     fn withdraw(&mut self, slot: u32) {
+         match self {
+-            Self::Fixed(bits, true) => layout::unclaim(bits, slot),
++            Self::Seeded(bits) => layout::unclaim(bits, slot),
+             Self::Owned(bits) => layout::unclaim(bits, slot),
+             _ => {} // First scan will see the already withdrawn victim.
+         }
+@@ -1289,17 +1372,15 @@
+             let mut held = Vec::new();
+             layout::claimed_into(&dir.words, &mut held)?;
+             *self = Self::Owned(held);
++        } else if let Self::Unseeded(bits) = self {
++            layout::claimed_slice(&dir.words, bits)?;
++            let seeded = std::mem::take(bits);
++            *self = Self::Seeded(seeded);
+         }
+         match self {
+             Self::Owned(held) => Ok(held.as_mut_slice()),
+-            Self::Fixed(bits, seeded) => {
+-                if !*seeded {
+-                    layout::claimed_slice(&dir.words, bits)?;
+-                    *seeded = true;
+-                }
+-                Ok(&mut **bits)
+-            }
+-            Self::Fresh => Err(Fault::Check),
++            Self::Seeded(bits) => Ok(&mut **bits),
++            Self::Fresh | Self::Unseeded(_) => Err(Fault::Check),
+         }
+     }
+ 
+@@ -1316,6 +1397,8 @@
+ 
+ trait Admission {
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault>;
++    // No unfinished run or cluster may survive a successful strip.
++    fn settled(&mut self) -> Result<(), Fault> { Ok(()) }
+     // Only a full build with an exclusive allocator may reorder writes.
+     // Some(0) still means cluster mode, with no page admissions left.
+     fn cluster_budget(&self) -> Option<usize> {
+@@ -1508,14 +1591,20 @@
+             || ((self.plan.all() || self.clusters) && cluster != self.clusters)
+             || self.runs.is_some_and(|selected| selected != runs)
+             || self.ledger.page_cap() != format.cap
+-            || self.ledger.cleanup_pending() || self.ledger.abandoned()
+             || !self.plan.matches_backend(format.columns(), true, runs)
+         {
+             return Err(Fault::Snapshot);
+         }
+-        // S6 checks owns(plan), live, failure and unfinished reservations
+-        // BEFORE its <2 members exit. An empty request must reserve nothing.
+-        // This also authenticates an entirely coarse or zero-capacity strip.
++        self.settled()
++    }
++
++    fn settled(&mut self) -> Result<(), Fault> {
++        // S6 checks ownership, live ticket, failure and open reservations
++        // before the short-cluster exit. This must not take a single slot.
++        // Check both sides of the strip, including zero-capacity output.
++        if self.ledger.cleanup_pending() || self.ledger.abandoned() {
++            return Err(Fault::Snapshot);
++        }
+         if self.ledger.reserve_cluster(self.plan, &[]).map_err(ledger_fault)? {
+             return Err(Fault::Pool);
+         }
+@@ -1536,6 +1625,7 @@
+         // The claim lives only inside this candidate; it is never a lease.
+         let mut claimed = None;
+         let mut refusal = None;
++        let before = self.ledger.staged_count();
+         let written = self.ledger.write_with(self.plan, ci, page.valid, &body.hi, &body.lo, |slot, code| {
+             if let Err(fault) = claims.add(dir, format.cap, slot) {
+                 refusal = Some(fault);
+@@ -1558,9 +1648,10 @@
+         if let Some(fault) = refusal {
+             return Err(fault);
+         }
+-        match (written.map_err(ledger_fault)?, claimed) {
+-            (Some(pair), Some(expected)) if pair == expected => Ok(Some(pair)),
+-            (None, None) => {
++        let added = self.ledger.staged_count().checked_sub(before);
++        match (written.map_err(ledger_fault)?, claimed, added) {
++            (Some(pair), Some(expected), Some(1)) if pair == expected => Ok(Some(pair)),
++            (None, None, Some(0)) => {
+                 dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
+                 Ok(None)
+             }
+@@ -1834,7 +1925,7 @@
+         }
+         // A short reborrow of the same seeded storage. Never attach a
+         // self-reference to a movable Writer or reseed on the first page.
+-        let mut claims = Claims::Fixed(self.bits.slice(self.format.cap)?, true);
++        let mut claims = Claims::Seeded(self.bits.slice(self.format.cap)?);
+         if cluster || (runs && !SCORE_CAP) {
+             commit_prepared::<RUN_MAX, false>(
+                 self.format, rect, hi, lo, all_min, self.dir, sink, policy, dirty, &mut claims,
+@@ -1959,6 +2050,8 @@
+ struct ExactBinding {
+     ticket: Ticket,
+     direct: bool,
++    grant: Option<super::dirty::Ticket>,
++    pool_id: Option<super::dirty::DirectOwner>,
+     format: Format,
+     header: [u32; HEAD_WORDS],
+     // Guard the scratch bitmap against accidental changes of backing
+@@ -2014,6 +2107,8 @@
+         let binding = ExactBinding {
+             ticket,
+             direct,
++            grant: None,
++            pool_id: None,
+             format,
+             header: dir.words[..HEAD_WORDS].try_into().map_err(|_| Fault::Size)?,
+             directory: dir.words.as_ptr() as usize,
+@@ -2023,13 +2118,11 @@
+         };
+         // Explicit restamp: no allocation and no search for free pages.
+         // For a nonempty list even a zero-capacity table must contain no
+-        // surviving references. P1 scans once with a zero-length bitmap.
+-        let mut claims = Claims::default();
+-        let progress = if strips.is_empty() {
+-            Progress::Restamp
++        // surviving references. Check P1 entry_ref even with zero bits.
++        let (claims, progress) = if strips.is_empty() {
++            (Claims::default(), Progress::Restamp)
+         } else {
+-            claims.ensure(dir)?;
+-            Progress::Open
++            (Claims::fork(dir, &format)?, Progress::Open)
+         };
+         Ok(Self {
+             strips, remaining_pages, binding: Some(binding), claims, progress, ..Self::default()
+@@ -2048,9 +2141,15 @@
+         }
+         // Zero capacity still has Some(empty bitmap) on a real run.
+         // Only Local::finish_exact can authorise a zero-run restamp.
++        let binding = self.binding.as_ref()?;
++        let direct_write = binding.direct && !self.strips.is_empty();
++        if binding.pool_id.is_some() != direct_write || binding.grant.is_some() != direct_write
++            || binding.grant.as_ref().is_some_and(|g| !g.live() || g.layout_ticket() != binding.ticket)
++        {
++            return None;
++        }
+         match (self.progress, self.strips.is_empty(), self.claims.ready()) {
+-            (Progress::Restamp, true, false) | (Progress::Complete, false, true) =>
+-                self.binding.as_ref(),
++            (Progress::Restamp, true, false) | (Progress::Complete, false, true) => Some(binding),
+             _ => None,
+         }
+     }
+@@ -2086,7 +2185,9 @@
+         let expected = self.strips.get(self.next) == Some(&rect)
+             && local.ticket() == binding.ticket && local.direct() == binding.direct
+             && binding.direct == matches!(source, LocalSource::Direct(_))
+-            && self.staged == dirty.pages.len() && self.dropped == dirty.dropped;
++            && (binding.direct || self.staged == dirty.pages.len())
++            && (binding.format.near == 0 || floor.is_some())
++            && self.dropped == dirty.dropped;
+         // Split field borrows before borrowing Local exclusively. No
+         // reference into Local or into the directory crosses submit.
+         let claims = &mut self.claims;
+@@ -2148,7 +2249,9 @@
+         };
+         self.remaining_pages = remaining;
+         self.next = next;
+-        self.staged = dirty.pages.len();
++        if !binding.direct {
++            self.staged = dirty.pages.len();
++        }
+         self.dropped = dirty.dropped;
+         self.progress = progress;
+         Ok(())
+@@ -2181,10 +2284,26 @@
+     dirty: &mut Dirty, ledger: &mut super::dirty::SlotLedger,
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+-    let sink = LedgerRuns {
+-        plan, ledger, pool_words, clusters: false, runs: None, destination: Destination::Page(&mut destination),
++    // Even a run with no fine requests belongs to the same job and
++    // physical ledger. The numeric layout ticket alone is insufficient.
++    let same = exact.binding.as_mut().is_some_and(|b| {
++        b.direct && !plan.all() && b.ticket == plan.layout_ticket()
++            && b.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket())
++            && b.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
++    });
++    if !same || ledger.staged_count() != exact.staged {
++        exact.interrupt();
++        return Err(Fault::Snapshot);
++    }
++    let sink = LedgerRuns {
++        plan, ledger: &mut *ledger, pool_words, clusters: false, runs: None,
++        destination: Destination::Page(&mut destination),
+     };
+-    exact.submit(local, LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)
++    exact.submit(local, LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)?;
++    // Each write was accounted inside place. Never use the empty Whole
++    // cleanup list for Direct, nor retain another copy of S6's slot list.
++    exact.staged = ledger.staged_count();
++    Ok(())
+ }
+ 
+ /// Full builds only. Local grants must enter via Local::submit.
+@@ -2474,6 +2593,9 @@
+                     demand == Demand::Solo)?;
+             }
+             if n == 0 {
++                // No place() call will check this tile. Require a live
++                // owner even when quota or geometry admitted no pages.
++                sink.settled()?;
+                 continue;
+             }
+             free = free.checked_sub(n).ok_or(Fault::Pool)?;
+@@ -2544,7 +2666,7 @@
+     dir: &mut DirBuf, sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let mut bits = [0u64; FULL_WORDS];
+-    let mut claims = Claims::Fixed(&mut bits, false);
++    let mut claims = Claims::Unseeded(&mut bits);
+     commit_prepared::<N, false>(
+         format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut claims,
+     )
+@@ -2647,7 +2769,7 @@
+         }
+         Ok(())
+     };
+-    if let Err(fault) = write() {
++    if let Err(fault) = write().and_then(|()| sink.settled()) {
+         // The writer cannot restore SUPER. Leave it silent and withdraw
+         // just the members. S6/P2 still have the complete cleanup record.
+         clear_rejected_cells(dir, p, cw);
+--- a/patch.py
++++ b/patch.py
+@@ -1,13 +1,34 @@
+-"""R12 S3. R19 keeps the two frozen host profiles and exclusive output."""
++"""R12 S3. R20 keeps the two frozen host profiles and exclusive output."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+ from pathlib import Path
+-from stat import S_ISREG
++from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
++def _chain(path: Path, *, optional=False):
++    """Inspect the lexical path before any resolve, stat or file discovery."""
++    if not path.is_absolute() or ".." in path.parts or path.anchor != "/":
++        raise ValueError(f"S3 requires an absolute path without traversal: {path}")
++    part = Path(path.anchor)
++    info = part.lstat()
++    for name in path.parts[1:]:
++        if not S_ISDIR(info.st_mode):
++            raise ValueError(f"S3 requires directory parents: {part}")
++        part /= name
++        try:
++            info = part.lstat()
++        except FileNotFoundError:
++            if optional:
++                return None
++            raise
++        if S_ISLNK(info.st_mode):
++            raise ValueError(f"S3 refuses a link in the selected path: {part}")
++    return info
++
++
+ def _read(path: Path) -> bytes:
+-    info = path.lstat()
++    info = _chain(path)
+     if (not S_ISREG(info.st_mode) or info.st_nlink != 1
+             or path.resolve(strict=True) != path):
+         raise ValueError(f"S3 refuses linked or non-regular input: {path}")
+@@ -24,9 +45,9 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R19 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R19 "):
+-        raise ValueError("S3 requires adjacent R19 sources")
++    if not step.startswith(b'"""R12 S3. R20 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R20 "):
++        raise ValueError("S3 requires adjacent R20 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 
+@@ -64,6 +85,7 @@
+         raise ValueError("S3 score_cap must be boolean")
+     owner = Path(__file__).absolute().parent
+     src = owner.parent if src is None else Path(src).absolute()
++    _chain(src)
+     if ".." in src.parts or src / "S3" != owner or src.resolve(strict=True) != src:
+         raise ValueError("S3 must be loaded from the selected source tree")
+     data, pinned = _sources()
+@@ -75,9 +97,11 @@
+     # M2 supplies D explicitly. Standalone assembly may use the enclosing
+     # snapshot, never a fixed installation or a previous round's sources.
+     if d is None:
+-        base = next((p for p in src.parents if (p / "baseline/218.sha256").is_file()), None)
++        base = next((p for p in src.parents
++                     if _chain(p / "baseline/218.sha256", optional=True) is not None), None)
+     else:
+         base = Path(d).absolute()
++        _chain(base)
+     if (base is None or ".." in base.parts or base.resolve(strict=True) != base
+             or base not in src.parents or src.relative_to(base).parts[0].casefold()
+             in {"work", "baseline", "packages"}):
+@@ -90,6 +114,8 @@
+     work = allowed if work is None else Path(work).absolute()
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
++    _chain(work)
++    host = _chain(apple)
+     if ((work != allowed and allowed not in work.parents)
+             or work not in root.parents or ".." in root.parts or ".." in work.parts
+             or work.resolve(strict=True) != work or root == src or src in root.parents or root in src.parents
+@@ -98,18 +124,14 @@
+             or root.resolve(strict=True) != root or apple.resolve(strict=True) != apple
+             or not apple.is_dir()):
+         raise ValueError("S3 requires a private plain218 or dev221c clone beneath work")
+-    host = apple.stat()
+     _frozen_host(apple)
+     solar = apple / "solar219"
+-    if (solar.is_symlink() or solar.resolve(strict=False) != solar
+-            or (solar.exists() and not solar.is_dir())):
++    folder = _chain(solar, optional=True)
++    if folder is not None and not S_ISDIR(folder.st_mode):
+         raise ValueError("S3 refuses a redirected solar219")
+     target = solar / "index.rs"
+-    try:
+-        info = target.lstat()
+-    except FileNotFoundError:
+-        pass
+-    else:
++    info = _chain(target, optional=True)
++    if info is not None:
+         if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+             raise ValueError("S3 refuses a linked or non-regular destination")
+         raise ValueError("S3 target already occupied")

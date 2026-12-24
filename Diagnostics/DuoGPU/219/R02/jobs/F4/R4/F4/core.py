@@ -1,0 +1,128 @@
+"""Build 218 A1 -> R4 frozen source validation and atomic publication. No global edits."""
+from hashlib import sha256
+from pathlib import Path
+import os
+import tempfile
+import shutil
+import re
+
+D = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
+HERE = Path(__file__).resolve().parent
+HASHES = {
+    "hardware": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+    "daylight": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+    "clear_dusk": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
+    "nocturnal": "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+    "night": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+}
+UNTOUCHED = (
+    "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
+    "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+)
+
+
+def _active(src, mode):
+    if mode not in ("off", "split", "on"):
+        raise ValueError("F4 mode must be off, split or on")
+    digest = sha256(src.encode()).hexdigest()
+    if digest in UNTOUCHED:
+        return False
+    if digest not in HASHES.values():
+        raise ValueError("F4 requires unmodified Build 218 A1 (drift or double patch)")
+    return mode != "off"
+
+
+def _edit(src, old, new, count=1):
+    if not old or src.count(old) != count:
+        raise ValueError(f"F4 anchor drift: {old[:70]!r}")
+    return src.replace(old, new)
+
+
+def _func(src, name):
+    head = re.findall(r"^(?:inline |fragment |vertex )?[\w:]+ " + re.escape(name) + r"\(\n", src, re.M)
+    if len(head) != 1:
+        raise ValueError("F4 function drift: " + name)
+    start = src.index(head[0])
+    return src[start:src.index("\n}", start) + 2]
+
+
+def _part(src, begin, end):
+    if src.count(begin) != 1:
+        raise ValueError("F4 block drift: " + begin)
+    i = src.index(begin)
+    return src[i:src.index(end, i)]
+
+
+def _msl(name):
+    return (HERE / (name + ".metal")).read_text(encoding="utf-8").rstrip()
+
+
+def _rename_exclusive(stage, dest):
+    # Darwin sys/stdio.h: RENAME_EXCL. No POSIX overwrite fallback.
+    import ctypes
+    fn = getattr(ctypes.CDLL(None, use_errno=True), "renamex_np", None)
+    if fn is None:
+        raise OSError("F4 requires exclusive directory rename")
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(os.fsencode(stage), os.fsencode(dest), 0x00000004):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(dest))
+
+
+def _stage(dest, files):
+    """Publish all related sets as one directory. Staging is never selected."""
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(dest)
+    stage = Path(tempfile.mkdtemp(prefix=".f4-unpublished-", dir=dest.parent))
+    try:
+        hashes = []
+        for name, data in sorted(files.items()):
+            if not name or Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("unsafe output name")
+            path = stage/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            digest = sha256(data).hexdigest()
+            if sha256(path.read_bytes()).hexdigest() != digest:
+                raise OSError("F4 readback mismatch: " + name)
+            hashes.append(f"{digest}  {name}\n")
+        with (stage/"SHA256SUMS").open("x") as stream:
+            stream.writelines(hashes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if (stage/"SHA256SUMS").read_bytes() != "".join(hashes).encode():
+            raise OSError("F4 manifest readback mismatch")
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(dest)
+        _rename_exclusive(stage, dest)
+    except BaseException as primary:
+        try:
+            shutil.rmtree(stage)
+        except BaseException as secondary:
+            # The caller must see the original I/O failure, even on Python 3.9.
+            raise primary from secondary
+        raise
+    return dest
+
+
+def publish(root, name, trials):
+    root = Path(root).resolve(strict=True)
+    if D/"work" not in root.parents or not (root/"Cargo.toml").is_file():
+        raise ValueError("F4 requires a clone under D/work")
+    bench = root/"graphics/src/apple/bench219"
+    if not bench.parent.is_dir() or bench.resolve() != bench:
+        raise ValueError("redirected or invalid bench219")
+    files = {}
+    for lib, expected in HASHES.items():
+        raw = (D/"baseline/A1"/(lib+".metal")).read_bytes()
+        if sha256(raw).hexdigest() != expected:
+            raise ValueError("A1 drift: " + lib)
+        for tag, transform in trials.items():
+            for mode in ("split", "on"):
+                files[f"{tag}-{mode}/{lib}.metal"] = transform(raw.decode(), mode).encode()
+    bench.mkdir(exist_ok=True)
+    return _stage(bench/name, files)

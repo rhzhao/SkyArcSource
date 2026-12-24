@@ -1,0 +1,507 @@
+--- /dev/null
++++ b/assemble.sh
+@@ -0,0 +1,17 @@
++#!/bin/zsh
++set -eu
++cd "$(dirname "$0")"
++export TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
++mkdir -p "$TMPDIR" evidence
++D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
++M=$D/jobs/MSL/R4/M1
++A=$D/baseline/A1
++for branch in main zero lifetime profile rough; do
++dir="$PWD"; flags=(); modes=(split on)
++if [[ $branch != main ]]; then dir="$PWD/$branch"; fi
++if [[ $branch = profile ]]; then flags=(--allow-bind 'function_constant(0)'); modes=(on); fi
++for mode in $modes; do dest="$dir/libraries/$mode"; if [[ $branch = profile ]]; then dest="$dir/libraries"; fi
++log="evidence/$branch"_"$mode"
++[[ ! -e "$dest" && ! -e "$log.json" ]] || { echo "Output exists: $dest"; exit 1; }
++python3 -B "$M/apply219.py" "$dir/patch.py" "$mode" "$A" "$dest" $flags --night-a1 --json "$log.json" > "$log.log" || { grep FAIL "$log.log"; exit 1; }
++echo "$branch $mode"; grep '合计' "$log.log";done;done
+--- a/cases.hpp
++++ b/cases.hpp
+@@ -7,6 +7,15 @@
+     const float distances[]={-8.f,-4.f,-5.73f,-1.43f,-3.51f,-6.0f,6.65f,7.f};
+     const float sun[]={1.f,0.24f,0.f,0.f};
+     const float width[]={0.00023f,0.001f,0.016f,0.042f,0.178f,0.31f};
++    int switches=0;
++    auto matches=[&](int i,const Surface& s,const Globals& g) {
++        int m=i%4;
++        return g.sun.w==sun[i/16] && g.sunset==(i/16==2) && g.optics.x==1.f &&
++            g.origin.w==float((i/4)%2) && g.seat.w==float((i/8)%2) &&
++            g.seat.z==(m==1?-6.0f:-3.51f) && g.flap.w==float(m==2) &&
++            s.part==(m==2?20.f:m==1?1.f:0.f) && s.paint.w==(m==1?5.f:1.f) &&
++            s.occlusion.x==float(m==1);
++    };
+     for (int i=0;i<4096;i++) {
+         Globals g{};
+         g.body=Matrix{{F4{0.8f,0.6f,0,0},F4{-0.6f,0.8f,0,0},F4{0,0,1,0},F4{0,0,0,1}}};
+@@ -55,7 +64,7 @@
+         const F3 u{dx,0,0}, v=quad.branch==2?u:F3{0,quad.branch==1?-dx:dx,0};
+         for (int j=0;j<4;++j) quad.points[j]=F3{0.f,0.f,-0.85f}+(j&1?u:F3{})+(j&2?v:F3{});
+         s.p=quad.points[quad.lane];
+-        if (i%32<4) {
++        if (i>=64 && i%32<4) {
+             s.n=F3{};
+             s.part=1.f;g.seat.z=-6.0f;s.occlusion.x=1.f;
+             s.paint.w=quad.lane<2?5.f:4.899f;
+@@ -68,29 +77,63 @@
+             if(i==4095) {g.sun=F4{0.f,0.98f,-0.2f,1.f}; g.sunset=false;}
+         }
+ #endif
++#if F6_ROUGH
++        if(i>=128 && i<128+3456){
++            int k=i-128;
++            const float tags[]={4.9f,5.1f,7.9f,8.1f,6.65f,7.35f,6.f,1.f,
++                               2.f,7.f,5.f,8.f,0.f,9.f,2.49f,11.f};
++            auto edge=[](float x,int side){return side==0?x:std::nextafter(x,side==1?-100.f:100.f);};
++            g.origin.w=float(k%2);g.seat.w=0.f;g.flap.w=0.f;
++            g.sun.w=sun[(k/2)%4];g.sunset=(k/2)%4==2;
++            g.seat.z=edge(-5.f,(k/8)%3);
++            s.occlusion.x=edge(0.5f,(k/24)%3);
++            s.paint.w=edge(tags[k/216],(k/72)%3);
++            s.part=k/216==7 ? 0.f:1.f;
++            if(k/216==12) s.part=2.f;
++            if(k/216==7) footprint=0.31f;
++            g.pulse.x=0.00701f;
++        }
++        classify(s,g);
++#endif
++        if(i<64){
++            if(!matches(i,s,g)) return 7;
++            ++switches;
++            if(i==2){
++                Surface bad=s;Globals wrong=g;
++                bad.part=1.f;bad.paint.w=5.f;bad.occlusion.x=1.f;wrong.seat.z=-6.0f;
++                if(matches(i,bad,wrong))return 8;
++            }
++        }
+         compareAircraft(i,s,g);
+         s.part=deck[i%16];s.paint.w=r();s.local=F3{0.6f*sym(),0.6f*sym(),-0.56f+0.1f*sym()};
+         if (i%16>=10 && i%3==0) {s.n=F3{-0.44f,0.54f,0.75f};s.paint.w=0.29f;}
+         compareCockpit(i,s,g);
+     }
++    if(switches!=64)return 9;
++    printf("64 final switch inputs intact, mixed quad/49 control rejected\n");
+     if(!(flipped && degenerate && brightSky && closeHit && backHit && farHit && missHit)) return 3;
+     printf("per side reversed=%d degenerate=%d brightSky=%d hitNear=%d backFace=%d fade=%d miss=%d\n",
+         flipped/2,degenerate/2,brightSky/2,closeHit/2,backHit/2,farHit/2,missHit/2);
+ #if F6_ZERO
+     printf("cloud pairs skipped=%d retained=%d exact horizon=%d positive near horizon=%d\n", skippedPairs,keptPairs,exactHorizon,smallPositive);
+     if(!skippedPairs || !keptPairs || !exactHorizon || !smallPositive) return 4;
++#elif F6_ROUGH
++    for(int a=0;a<2;a++)for(int v=0;v<2;v++)for(int c=0;c<4;c++)
++        if(!roughSeen[a][v][c])return 10;
++    printf("material pairs retained=%d skipped paint=%d glass=%d rubber=%d, both views air/skin\n",
++           roughCounts[0],roughCounts[1],roughCounts[2],roughCounts[3]);
+ #elif F6_LIFETIME
+     printf("deck material groups moved=%d including rays=%d\n",movedReads,rtHits);
+     if(!movedReads || !rtHits) return 5;
+ #endif
+-#if F6_ZERO || F6_LIFETIME
++#if F6_ZERO || F6_LIFETIME || F6_ROUGH
+     printf("exact CPU RGBA, discard, pre-tonemap and predicted event sequence: %d pairs\n",checked);
+ #else
+     printf("exact CPU output + pre-tonemap + ordered stub argument traces: %d pairs\n",checked);
+ #endif
+     for(int i=1;i<=24;i++){
+         if(!calls[i] || calls[i]%2) return 2;
+-#if F6_ZERO
++#if F6_ZERO || F6_ROUGH
+         printf("combined[%d]=%d%s",i,calls[i],i==24?"\n":" ");
+ #else
+         printf("%d=%d%s",i,calls[i]/2,i==24?"\n":" ");
+--- a/cpu.hpp
++++ b/cpu.hpp
+@@ -36,7 +36,7 @@
+ struct MistPixel {F4 color; float z;};
+ struct Trace {
+     uint n, words[256];
+-#if F6_ZERO || F6_LIFETIME
++#if F6_ZERO || F6_LIFETIME || F6_ROUGH
+     int used, kind[64];
+     uint start[64];
+ #endif
+@@ -47,7 +47,7 @@
+ } events;
+ static int calls[32];
+ template<class... Args> void record(int k, Args... args) {
+-#if F6_ZERO || F6_LIFETIME
++#if F6_ZERO || F6_LIFETIME || F6_ROUGH
+     if(events.used>=64) abort();
+     events.start[events.used]=events.n;
+     events.kind[events.used++]=k;
+@@ -172,7 +172,7 @@
+ static float r() {seed=1664525u*seed+1013904223u;return float(seed>>8)/16777216.f;}
+ static float sym() {return 2.f*r()-1.f;}
+ static int checked=0;
+-#if F6_ZERO || F6_LIFETIME
++#if F6_ZERO || F6_LIFETIME || F6_ROUGH
+ #include "trial_trace.hpp"
+ #else
+ static bool verifyEvents(const char*,const Trace& a,const Trace& b) {
+--- a/trial_trace.hpp
++++ b/trial_trace.hpp
+@@ -1,6 +1,21 @@
+ // A precise per-call prediction of the only permitted event differences.
+ // Keep all argument words (including resource identities) and their order.
+ static int skippedPairs, keptPairs, movedReads, rtHits, exactHorizon, smallPositive;
++#if F6_ROUGH
++static int materialClass, roughCounts[4], roughView, roughSeen[2][2][4];
++static void classify(const Surface& s,const Globals& g) {
++    float tag=s.paint.w;
++    bool painted=false;
++    materialClass=painted ? 1 : s.part==2.f ? 2 : fabsf(tag-7.f)<0.35f ? 3 : 0;
++    roughView=g.origin.w>0.5f;
++    if(materialClass && ((s.part==0.f && tag<2.5f) ||
++       (s.part==1.f && fabsf(tag-2.f)<0.35f && s.local[2]<6.51f))) abort();
++}
++static float word(const Trace& a,int event,int k) {
++    float value;memcpy(&value,&a.words[a.start[event]+k],sizeof(value));return value;
++}
++#endif
+ static bool verifyEvents(const char *label, const Trace& a, const Trace& b) {
+     int seq[64], count=0;
+     for(int i=0;i<a.used;++i) seq[count++]=i;
+@@ -16,6 +31,24 @@
+                 for(int j=i+1;j<count-2;++j) seq[j]=j+2;
+                 count-=2; ++skippedPairs;
+             } else ++keptPairs;
++            break;
++        }
++    }
++#elif F6_ROUGH
++    if(strstr(label,"/air_fs") || strstr(label,"/skin_fs")) {
++        for(int i=0;i<a.used;++i) if(a.kind[i]==5) {
++            // The pair immediately after UV fwidth, not the cloud pair after sky.
++            if(i+2>=a.used || a.kind[i+1]!=7 || a.kind[i+2]!=7) return false;
++            const float u=word(a,i,1), v=word(a,i,2);
++            if(word(a,i+1,1)!=floorf(u)*0.41f || word(a,i+1,2)!=floorf(v)*0.41f ||
++               word(a,i+2,1)!=u*96.f || word(a,i+2,2)!=v*13.f ||
++               word(a,i+1,3)!=word(a,i+2,3) || word(a,i+1,4)!=word(a,i+2,4)) return false;
++            ++roughCounts[materialClass];
++            ++roughSeen[strstr(label,"/skin_fs")!=nullptr][roughView][materialClass];
++            if(materialClass) {
++                for(int j=i+1;j<count-2;++j) seq[j]=j+2;
++                count-=2;
++            }
+             break;
+         }
+     }
+--- a/check.py
++++ b/check.py
+@@ -57,6 +57,16 @@
+         init, original = ob.split('\n', 1)
+         assert wb.startswith(init + '\n')
+         new = helper.split(') {\n', 1)[1]
++        if name=='air_fs':
++            # Inline the two stage values to reverse the interface split.
++            arg=re.search(r'const Surface (\w+) = ',init)[1]
++            assert ', f6_dx, f6_dy) };' in wb
++            for axis in ('x','y'):
++                expr='metal::dfd'+axis+'('+arg+'.p)'
++                ident='f6_d'+axis
++                assert wb.count('const metal::float3 '+ident+' = '+expr+';')==1
++                assert new.count(ident)==1 and 'metal::dfd'+axis+'(' not in new
++                new=new.replace(ident,expr)
+         if mode == 'split':
+             restored = re.sub(r'\breturn ([^;{}]+);', r'return '+name+r'Output { \1 };',new)
+             assert restored == original, name
+@@ -126,7 +136,7 @@
+         pieces += ['void compare' + name + '(int i, Surface s, Globals g) {', *group, '}']
+     pieces.append('#include "cases.hpp"')
+     if trial:
+-        assert trial in ('zero','lifetime')
++        assert trial in ('zero','lifetime','rough')
+         pieces.insert(0, '#define F6_'+trial.upper()+' 1')
+     source = '\n'.join(pieces)
+     temp = HERE / 'tmp'
+@@ -199,6 +209,16 @@
+                     ('&shader, vs, fs, false','&shader, vs, fs, true')]:
+         assert old in pipe
+         expect_error(patch.dispatch,reference,pipe.replace(old,bad),reference)
++    extras=['pass("Articulated aircraft sunlight",None,None);',
++            'pass("other",None,Some(&self.shadow));','let x=self.landing_depth.as_ref();',
++            'self.jet_depth(&u);','e.set_fragment_texture(5, Some(&other));',
++            'e.set_fragment_texture(5u64, Some(&other));','e.set_fragment_texture(0x05, None);']
++    for extra in extras:
++        expect_error(patch.dispatch,reference+extra,pipe,reference)
++    draw=reference[reference.index('let aircraft = !map'):reference.index('let detail = if v.preview')]
++    assert patch.dispatch(reference+draw,pipe,reference)==2
++    expect_error(patch.dispatch,reference+draw+extras[4],pipe,reference)
++    print('extra caster/depth/slot copies rejected, shared shadow + two body dispatches accepted')
+     for name in patch.SHADOW:
+         body=patch.block(original,name)
+         changed=original.replace(body,body.replace('{','{ ',1))
+@@ -214,7 +234,7 @@
+ 
+ 
+ def main():
+-    sys.path.insert(0, str(D / 'jobs/MSL/R3/M1'))
++    sys.path.insert(0, str(D / 'jobs/MSL/R4/M1'))
+     import msl219
+     print('M1 sha256', sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals = {n: (BASE / 'A1' / (n + '.metal')).read_bytes().decode() for n in LIBS + ['apple', 'post']}
+@@ -245,7 +265,7 @@
+             if mode != 'off':
+                 static_check(originals[n], outputs[n], mode)
+                 if assembled is not None:
+-                    assert outputs[n] == assembled[mode][n + '.metal']
++                    assert (originals[n] if n=='night' else outputs[n]) == assembled[mode][n + '.metal']
+             print(mode, n, sha256(outputs[n].encode()).hexdigest())
+         for n in ('apple', 'post'):
+             assert originals[n] == outputs[n]
+@@ -253,8 +273,9 @@
+             'g.climate.x','0.0f').replace('g.atmosphere.x','0.0f')
+         flags = msl219.check_texts(originals, outputs, mode)
+         issues = [f for f in flags if f['level'] != 'INFO']
+-        assert len(issues)==int(mode!='off') and all(
+-            f['level']=='WARN' and f['lib']=='night' and f['cat']=='链' for f in issues),issues
++        assert len(issues)==(0 if mode=='off' else len(LIBS)) and all(
++            f['level']=='WARN' and f['cat']=='丢弃' and f['where']=='canopy_fs'
++            and '静态路径 1 → 1' in f['msg'] for f in issues),issues
+         print('M1', mode, 'FAIL=0 WARN=',len(issues), issues)
+         if mode in ('split','on'):
+             print('CPU', mode, flush=True)
+--- a/check_chain.py
++++ b/check_chain.py
+@@ -1,4 +1,4 @@
+-"""Resolve every M1 night warning directly against the exact two A1 signatures."""
++"""Verify A1 night in every independently assembled set."""
+ import json
+ from check import HERE, BASE, sha256
+ import patch
+@@ -7,22 +7,17 @@
+     for directory in (BASE/'A1', HERE/'libraries/split', HERE/'libraries/on',
+                       HERE/'zero/libraries/split', HERE/'zero/libraries/on',
+                       HERE/'lifetime/libraries/split', HERE/'lifetime/libraries/on',
+-                      HERE/'profile/libraries'):
++                      HERE/'rough/libraries/split', HERE/'rough/libraries/on', HERE/'profile/libraries'):
+         a,b=[(directory/(n+'.metal')).read_text() for n in ('hardware','night')]
+         if directory==BASE/'A1':
+             reference=[patch.block(lib,'at_night') for lib in (a,b)]
+         assert [patch.block(lib,'at_night') for lib in (a,b)]==reference
+-        entries=patch.ENTRIES+('brdf',)
+-        if 'f6_air_fs(' in a:
+-            entries+=tuple('f6_'+e for e in patch.ENTRIES)
+-        for entry in entries:
+-            x,y=patch.block(a,entry),patch.block(b,entry)
+-            assert 'at_night()' not in x and 'at_night(g)' not in y
+-            assert x.replace('at_night(g)','at_night()')==y,entry
+-        print(directory,len(entries),'exact except A1 at_night argument, original predicates retained')
++        assert b==(BASE/'A1/night.metal').read_text()
++        print(directory,'night A1 exact; hardware/vehicle time predicates retained')
++    assert len(list((HERE/'evidence').glob('*_*.json')))==9
+     for file in sorted((HERE/'evidence').glob('*_*.json')):
+         data=json.loads(file.read_text())
+-        assert data['written'] and not data['package']
++        assert data['written'] and not data['package'] and data['night_policy']=='a1'
+         assert data['out_sha256']==data['cand_sha256']
+         assert data['allow_bind']==(['function_constant(0)'] if file.name.startswith('profile') else [])
+         print(file.name,'ordinary mode, exact disk output',sha256(file.read_bytes()).hexdigest())
+--- a/check_groups.py
++++ b/check_groups.py
+@@ -20,7 +20,7 @@
+ def audit(root, write=False):
+     tables={}
+     instances={}
+-    for branch in ('main','profile','zero','lifetime'):
++    for branch in ('main','profile','zero','lifetime','rough'):
+         directory=HERE if branch=='main' else HERE/branch
+         code=module(directory/'patch.py')
+         sources=['patch.py','anchors.json','group.py']
+@@ -42,27 +42,32 @@
+             assert proof['written'] and proof['patch_sha256']==group.digest((directory/'patch.py').read_bytes())
+             hashes={k:group.digest(v) for k,v in by_name.items()}
+             assert hashes=={n+'.metal':h for n,h in proof['out_sha256'].items()}
+-            assert all((b'function_constant(' in data)==(branch=='profile') for data in by_name.values())
++            assert proof['night_policy']=='a1'
++            assert by_name['night.metal']==(check.BASE/'A1/night.metal').read_bytes()
++            assert all((b'function_constant(' in data)==(branch=='profile' and n!='night.metal') for n,data in by_name.items())
+             tables[tag]=dict(sources=inputs,libraries=hashes)
+             instances[tag]=by_name
+-            for n, data in by_name.items():
+-                old=(check.D/'reviews/R3/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
+-                if tag=='main/on':
+-                    # Independent reconstruction of R3 from the approved
+-                    # statement split. No other changed byte is accepted.
++            if branch!='rough':
++                for n, data in by_name.items():
++                    if n=='night.metal':
++                        continue
++                    old=(check.D/'reviews/R4/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
++                    if branch=='profile':
++                        assert data==old
++                        continue
+                     text=data.decode()
+-                    sig='at_night()' if n=='night.metal' else 'at_night(g)'
+-                    for num,count in [(38,2),(19,1),(438,1),(102,1)]:
+-                        pair=f'bool _e{num} = {sig};\n    const bool night = _e{num};'
+-                        assert text.count(pair)==count
+-                        if num==102:
+-                            text=text.replace(pair+'\n    const metal::float4 mapped = tonemap(color * (night ?',f'const metal::float4 mapped = tonemap(color * ({sig} ?')
+-                        else:
+-                            text=text.replace(pair,'const bool night = '+sig+';')
+-                    text=text.replace('const bool noSun = no_direct_sun(g);\n    const bool night = ', 'const bool noSun = no_direct_sun(g), night = ')
+-                    assert text.encode()==old
+-                else:
+-                    assert data==old
++                    if branch=='main' and mode=='on':
++                        surface='s'
++                    else:
++                        surface='s_2'
++                    for x in ('x','y'):
++                        ident='f6_d'+x
++                        expr='metal::dfd'+x+'(s_2.p)'
++                        text=text.replace('\n    const metal::float3 '+ident+' = '+expr+';','')
++                        text=text.replace(',\n    const metal::float3 '+ident,'')
++                        text=text.replace(', '+ident,'')
++                        text=text.replace(ident,'metal::dfd'+x+'('+surface+'.p)')
++                    assert text.encode()==old,(branch,mode,n)
+     raw=(json.dumps(tables,sort_keys=True,indent=2)+'\n').encode()
+     path=HERE/'groups.json'
+     if write and not path.exists():
+@@ -103,12 +108,19 @@
+             cabin=tag.startswith('lifetime/')
+             f=snap._replace(camera=7) if cabin else snap
+             air=active-{'night'}
+-            ready={(n,i) for n in air for i in range(4)} if profile else active
++            values=(0,) if tag.endswith('/split') else (1,2,3)
++            ready={(n,i) for n in air for i in values} if profile else air
+             def trial(b=blobs,r=ready,**kw):
+                 return pick(tag,b,r,f=kw.pop('f',f),**kw)
+             ok=trial()
+             assert ok.branch==tag and not hasattr(ok,'libraries')
+             assert dict(ok.primary_libraries)==(orig if profile else {n:blobs.get(n,orig[n]) for n in orig})
++            minimal={n+'.metal':blobs[n+'.metal'] for n in air}
++            assert trial(minimal)==ok
++            assert trial(dict(blobs,**{'night.metal':b'ignored'}))==ok
++            if 'night' in active:
++                assert dict(ok.primary_libraries)['night.metal']==orig['night.metal']
++                hold(tag=tag,b=blobs,r=ready,f=f,ar=a1-{'night'})
+             if profile:
+                 assert dict(ok.dedicated_libraries)=={n+'.metal':blobs[n+'.metal'] for n in air}
+                 assert set(ok.required_constants)==ready
+@@ -116,25 +128,30 @@
+                 assert not ok.dedicated_libraries and not ok.required_constants
+             mixed=dict(blobs)
+             mixed['daylight.metal']=orig['daylight.metal']
+-            bad=[trial(mixed),trial(dict(list(blobs.items())[1:])),trial(d='wrong'),trial(g=1),
++            bad=[trial(mixed),trial({n:v for n,v in blobs.items() if n!='hardware.metal'}),trial(d='wrong'),trial(g=1),
+                  trial(dict(blobs,extra=b'x')),trial(r=[])]
+             bad.extend(trial(r=ready-{k}) for k in ready)
+             with mock.object(Path,'read_bytes',lambda p: read(p)+(b'!' if p==HERE/'patch.py' else b'')):
+                 bad.append(trial())
+             if profile:
+                 bad.extend([trial(r=active),trial(r=ready|{('night',0)}),
+-                            trial(r=list(ready-{('hardware',1)})+[('hardware',True)])])
++                            trial(r=list(ready-{('hardware',values[0])})+[('hardware',bool(values[0]))])])
++                if tag=='profile/split':
++                    assert {v for n,v in ready}=={0}
++                else:
++                    assert {v for n,v in ready}=={1,2,3}
++                    assert trial(r=ready-{('hardware',2)}).branch=='A'
+             if cabin:
+                 bad.extend([trial(f=snap),trial(f=f._replace(quad=True)),trial(f=f._replace(map_or_preview=True))])
+             for fail in bad:
+                 assert fail.branch=='A' and fail.primary_libraries==off.primary_libraries
+                 assert not fail.dedicated_libraries and not fail.required_constants
+-            print(platform,tag,len(ready),'required ready,',len(bad),'whole-group negatives -> A')
++            print(platform,tag,len(ready),'required ready,',len(bad),'whole-group negatives -> A, night original / candidate optional, constants',values if profile else ())
+         print(platform,'off, RT disabled, damaged apple/post, manifest, stale/unready A1 -> hold checked')
+     for name in ['scene','pipeline','trace','frame']:
+         rel='graphics/src/apple/'+name+'.rs'
+         print('clone',rel,group.digest((root/rel).read_bytes()))
+-    print('A1, R3 byte match 30/35, main/on 5/35 exact after restoring night locals. All M1 disk and regenerated groups match')
++    print('A1, R4 four active sources per existing set identical after restoring two derivative locals; all night=A1. All M1 disk and regenerated groups match')
+ 
+ 
+ if __name__=='__main__':
+--- a/check_trials.py
++++ b/check_trials.py
+@@ -1,15 +1,15 @@
+-"""CPU-only checks for the two independent changes relative to pure A1 split."""
++"""CPU-only checks for the three independent changes relative to pure A1 split."""
+ from pathlib import Path
+ import sys
+ import check
+ import patch
+ 
+ def run():
+-    sys.path.insert(0, str(check.D/'jobs/MSL/R3/M1'))
++    sys.path.insert(0, str(check.D/'jobs/MSL/R4/M1'))
+     import msl219,apply219
+     print('M1',check.sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals={n:(check.BASE/'A1'/(n+'.metal')).read_text() for n in check.LIBS+['apple','post']}
+-    for trial in ('zero','lifetime'):
++    for trial in ('zero','lifetime','rough'):
+         fn=apply219.load(check.HERE/trial/'patch.py')
+         test={}
+         for lib,a in originals.items():
+@@ -22,7 +22,7 @@
+             tag='// duo219 F1 on\n'
+             for mode,result in [('split',split),('on',b)]:
+                 orthogonal=fn(tag+a,mode)
+-                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R4 ')
++                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R5 ')
+                 assert orthogonal.count('// duo219 ')==1
+                 check.expect_error(fn,tag+tag+a,mode)
+             check.stage_guard(b)
+@@ -30,25 +30,25 @@
+             assert b.count('metal::discard_fragment()')==a.count('metal::discard_fragment()')
+             check.expect_error(fn,split)
+             check.expect_error(fn,b)
+-            for other in ('profile','zero','lifetime'):
++            for other in ('profile','zero','lifetime','rough'):
+                 check.expect_error(apply219.load(check.HERE/other/'patch.py'),b)
+-            changed={'air_fs','skin_fs'} if trial=='zero' else {'deck_fs'}
+-            normalized=b.replace('// duo219 F6 '+('cloud' if trial=='zero' else 'deck')+' on','// duo219 F6 split')
++            changed={'air_fs','skin_fs'} if trial!='lifetime' else {'deck_fs'}
++            normalized=b.replace('// duo219 F6 '+{'zero':'cloud','lifetime':'deck','rough':'rough'}[trial]+' on','// duo219 F6 split')
+             for name in changed:
+                 x,y=(patch.block(t,'f6_'+name) for t in (split,b))
+                 assert x!=y
+                 normalized=normalized.replace(y,x)
+             assert normalized==split
+-            dep='noise' if trial=='zero' else 'night_air_reflection'
++            dep='noise' if trial!='lifetime' else 'night_air_reflection'
+             text=patch.block(a,dep)
+             check.expect_error(fn,a.replace(text,text.replace('{','{ ',1)))
+             print(trial,lib,check.sha256(b.encode()).hexdigest(), 'isolated, orthogonal marker and dependencies checked')
+         warnings=[i for i in msl219.check_texts(originals,test,'on') if i['level']!='INFO']
+-        chain=[w for w in warnings if w['lib']=='night' and w['level']=='WARN' and w['cat']=='链']
+-        assert len(chain)==1, warnings
+-        print(chain)
+-        warnings.remove(chain[0])
+-        if trial=='zero':
++        canopy=[w for w in warnings if w['level']=='WARN' and w['cat']=='丢弃'
++                and w['where']=='canopy_fs' and '静态路径 1 → 1' in w['msg']]
++        assert len(canopy)==len(check.LIBS), warnings
++        warnings=[w for w in warnings if w not in canopy]
++        if trial!='lifetime':
+             expected={(n,k) for n in check.LIBS for k in ('air_fs','skin_fs')}
+             assert len(warnings)==len(expected)
+             for w in warnings:
+--- a/negative.py
++++ b/negative.py
+@@ -1,4 +1,4 @@
+-"""Two intentional CPU mutations. Require an actual differential mismatch."""
++"""Three intentional CPU mutations. Require an actual differential mismatch."""
+ from pathlib import Path
+ import subprocess
+ import check
+@@ -6,9 +6,14 @@
+ def run():
+     originals={n:(check.BASE/'A1'/(n+'.metal')).read_text() for n in check.LIBS}
+     for trial,before,after in [('zero','if (_e703 != 0.0)','if (_e703 > 0.0001)'),
++                               ('rough','if (!(glass_5 || rubber_1))',
++                                'if (!(glass_5 || rubber_1 || s_2.paint.w == 6.0))'),
+                                ('lifetime','city_ray(origin_1, environment_1, 620.0',
+                                 'city_ray(origin_1, environment_1, 619.0')]:
+         outputs={n:(check.HERE/trial/'libraries/on'/(n+'.metal')).read_text() for n in check.LIBS}
++        # Exercise the full transform matrix, including the offline-only night variant.
++        from check_groups import module
++        outputs['night']=module(check.HERE/trial/'patch.py').transform(originals['night'])
+         assert before in outputs['hardware']
+         outputs['hardware']=outputs['hardware'].replace(before,after,1)
+         try:

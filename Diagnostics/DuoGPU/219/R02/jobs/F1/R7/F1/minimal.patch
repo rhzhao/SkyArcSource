@@ -1,0 +1,422 @@
+--- a/jf1_route.rs
++++ b/jf1_route.rs
+@@ -1,9 +1,9 @@
+ // CPU-only model. Public C03 stays A. There is no application-facing switch.
+ #[cfg(not(test))]
+-compile_error!("R5 does not install JF1-01");
++compile_error!("R7 does not install JF1-01");
+ use super::lab218 as lab;
+ use lab::{Lib, Pick};
+-use std::sync::OnceLock;
++use std::sync::{Mutex, OnceLock};
+ 
+ const ALL: [Lib; 6] = [
+     Lib::Raster,
+@@ -119,16 +119,18 @@
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) struct Binding {
+     pub library: u8,
++    pub resource: (u64, u64),
+     pub ordinary_sha: &'static str,
+     pub origin: &'static str,
+     pub full_sha: &'static str,
+     pub companion_sha: &'static str,
+ }
+ impl Binding {
+-    fn from_row(p: &Pair) -> Self {
++    fn from_row(p: &Pair, resource: Epoch) -> Self {
+         let library = lib_id(p.lib);
+         Self {
+             library,
++            resource,
+             ordinary_sha: A_INPUT[library as usize].1,
+             origin: p.origin,
+             full_sha: p.full_sha,
+@@ -137,96 +139,204 @@
+     }
+ }
+ 
+-// Independent seal is an exact ordered tuple of successful sidecar builds.
+-// Full page text is provenance only. It never enters either build callback.
+-#[derive(Debug, PartialEq, Eq)]
++// Only a verified A build lives for the process. A companion failure or a
++// temporary loader error is never installed as a process-wide Result::Err.
++struct Ordinary {
++    mode: Mode,
++    available: [bool; 6],
++    scene_seal: OnceLock<String>,
++}
++static ORDINARY: OnceLock<Ordinary> = OnceLock::new();
++static START: Mutex<()> = Mutex::new(());
++
++type Epoch = (u64, u64); // immutable world and table versions, never A's count digest
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Programs {
+-    ordinary_seal: OnceLock<String>,
++    available: [bool; 6],
++    resource: Epoch,
++    companion_seal: [Option<Binding>; 3],
++}
++impl Programs {
++    fn plain(a: &Ordinary, resource: Epoch) -> Self {
++        Self {
++            available: a.available,
++            resource,
++            companion_seal: [None; 3],
++        }
++    }
++}
++
++// One attempt per verified resource generation. A reservation exposes only A
++// while the build runs. No callbacks or compilation under this state lock.
++#[derive(Clone, Copy)]
++struct Attempt {
++    view: Programs,
++    claimed: bool,
++}
++static ACTIVE: Mutex<Option<Attempt>> = Mutex::new(None);
++
++fn healthy(a: &Ordinary) -> Result<(), String> {
++    for (i, lib) in ALL.into_iter().enumerate() {
++        if (a.available[i] && !frozen_a(lib))
++            || (!a.available[i] && lab::actual_for(i as u8) != "-")
++        {
++            return Err("incompatible ordinary snapshot".into());
++        }
++    }
++    if lab::actual() != "A" || !lab::partial().is_empty() {
++        return Err("partial ordinary libraries".into());
++    }
++    if a.scene_seal.get().is_some_and(|s| s != &lab::seal()) {
++        return Err("ordinary seal drift".into());
++    }
++    Ok(())
++}
++
++fn start(
+     mode: Mode,
+-    companion_seal: [Option<Binding>; 3],
+-    available: [bool; 6],
+-}
+-static PROGRAMS: OnceLock<Result<Programs, String>> = OnceLock::new();
++    build: &mut impl FnMut(Kind, Lib, &str) -> Result<(), String>,
++) -> Result<&'static Ordinary, String> {
++    if let Some(a) = ORDINARY.get() {
++        healthy(a)?;
++        return Ok(a);
++    }
++    let _start = START.try_lock().map_err(|_| "ordinary A not ready")?;
++    if let Some(a) = ORDINARY.get() {
++        healthy(a)?;
++        return Ok(a);
++    }
++    for lib in ALL {
++        ordinary(lib, A_INPUT[lib_id(lib) as usize].0)?;
++    }
++    let mut loaded = [false; 6];
++    let mut load = |lib| {
++        let id = lib_id(lib) as usize;
++        let src = A_INPUT[id].0;
++        let result = picked(lib, src, |s| build(Kind::Ordinary, lib, s));
++        if result.is_ok() {
++            if !frozen_a(lib) {
++                return Err("invalid ordinary record".into());
++            }
++            loaded[id] = true;
++        } else if !lab::lib_sha(id as u8).is_empty() {
++            return Err("unexpected frozen winner".into());
++        }
++        result
++    };
++    load(Lib::Raster)?;
++    load(Lib::Hardware)?;
++    if load(Lib::Nocturnal).is_err() {
++        let _ = load(Lib::Night);
++    }
++    if load(Lib::Daylight).is_ok() {
++        let _ = load(Lib::ClearDusk);
++    }
++    let a = Ordinary {
++        mode,
++        available: loaded,
++        scene_seal: OnceLock::new(),
++    };
++    healthy(&a)?;
++    ORDINARY.set(a).map_err(|_| "ordinary collision")?;
++    Ok(ORDINARY.get().unwrap())
++}
+ 
+ fn boot(
+     mode: Mode,
++    scene: Option<&Publication>,
++    build: impl FnMut(Kind, Lib, &str) -> Result<(), String>,
++) -> Result<Programs, String> {
++    prepare(mode, scene, pair, build)
++}
++
++fn prepare(
++    mode: Mode,
++    scene: Option<&Publication>,
++    mut lookup: impl FnMut(Lib, Mode) -> Option<&'static Pair>,
+     mut build: impl FnMut(Kind, Lib, &str) -> Result<(), String>,
+-) -> Result<&'static Programs, String> {
+-    let result = PROGRAMS.get_or_init(|| {
+-        for lib in ALL {
+-            ordinary(lib, A_INPUT[lib_id(lib) as usize].0)?;
+-        }
+-        let mut loaded = [false; 6];
+-        let mut load = |lib| {
+-            let id = lib_id(lib) as usize;
+-            let a = A_INPUT[id].0;
+-            let result = picked(lib, a, |src| build(Kind::Ordinary, lib, src));
+-            if result.is_ok() {
+-                if !frozen_a(lib) {
+-                    return Err("invalid ordinary record".into());
++) -> Result<Programs, String> {
++    let a = start(mode, &mut build)?;
++    let Some((scene, resource)) = scene.and_then(|s| s.epoch().map(|e| (s, e))) else {
++        return Ok(Programs::plain(a, (0, 0)));
++    };
++    let plain = Programs::plain(a, resource);
++    if lab::resources().is_empty() {
++        return Ok(plain);
++    }
++    let sealed = a.scene_seal.get_or_init(lab::seal);
++    healthy(a)?;
++    {
++        let Ok(mut current) = ACTIVE.lock() else {
++            return Ok(plain);
++        };
++        if let Some(x) = *current {
++            if resource < x.view.resource {
++                return Ok(plain);
++            }
++            if resource == x.view.resource {
++                if mode != a.mode {
++                    return Ok(plain);
+                 }
+-                loaded[id] = true;
+-            } else if !lab::lib_sha(id as u8).is_empty() {
+-                return Err("unexpected frozen winner".into());
+-            }
+-            result
+-        };
+-        load(Lib::Raster)?;
+-        load(Lib::Hardware)?;
+-        // Mirror 218 mobile boot order. Night town is a fallback for
+-        // Nocturnal, not an additional mandatory companion target.
+-        if load(Lib::Nocturnal).is_err() {
+-            let _ = load(Lib::Night);
+-        }
+-        if load(Lib::Daylight).is_ok() {
+-            let _ = load(Lib::ClearDusk);
+-        }
+-        for (i, lib) in ALL.into_iter().enumerate() {
+-            if (loaded[i] && !frozen_a(lib)) || (!loaded[i] && lab::actual_for(i as u8) != "-") {
+-                return Err("incompatible ordinary snapshot".into());
+-            }
+-        }
+-        if lab::actual() != "A" || !lab::partial().is_empty() {
+-            return Err("partial ordinary libraries".into());
+-        }
+-        let ordinary_seal = lab::seal();
+-        let mut slots = [None; 3];
+-        if mode != Mode::Off {
+-            for lib in [Lib::Hardware, Lib::Daylight, Lib::ClearDusk] {
+-                let id = lib_id(lib) as usize;
+-                if loaded[id] {
+-                    let row = pair(lib, mode).ok_or("unbound companion")?;
+-                    if build(Kind::Companion, lib, row.companion).is_ok() {
+-                        slots[id - 1] = Some(Binding::from_row(row));
+-                    }
++                if x.claimed {
++                    return Ok(x.view);
+                 }
+             }
+         }
+-        if lab::seal() != ordinary_seal {
+-            return Err("ordinary state changed during companion build".into());
+-        }
+-        Ok(Programs {
+-            ordinary_seal: OnceLock::new(),
+-            mode,
+-            companion_seal: slots,
+-            available: loaded,
+-        })
+-    });
+-    match result {
+-        Ok(p) if p.mode == mode => Ok(p),
+-        Ok(_) => Err("process mode already sealed".into()),
+-        Err(e) => Err(e.clone()),
+-    }
+-}
+-
+-// C03 seal includes scene resource/content records published after library
+-// preparation. Capture it once at scene-ready, never from a render request.
+-fn seal_scene(p: &Programs) -> bool {
+-    if lab::resources().is_empty() || lab::actual() != "A" || !lab::partial().is_empty() {
+-        return false;
+-    }
+-    let now = lab::seal();
+-    p.ordinary_seal.get_or_init(|| now.clone()) == &now
++        // Invalidate older bindings even if this caller asked for the wrong
++        // mode. A mismatch never claims the attempt for the configured mode.
++        *current = Some(Attempt {
++            view: plain,
++            claimed: mode == a.mode,
++        });
++        if mode != a.mode || mode == Mode::Off {
++            return Ok(plain);
++        }
++    }
++    let still_ours = || {
++        scene.epoch() == Some(resource)
++            && ACTIVE
++                .lock()
++                .is_ok_and(|state| state.is_some_and(|x| x.claimed && x.view == plain))
++    };
++    let mut next = plain;
++    for lib in [Lib::Hardware, Lib::Daylight, Lib::ClearDusk] {
++        let id = lib_id(lib) as usize;
++        if !a.available[id] {
++            continue;
++        }
++        // Treat unavailable rows, wrong source/label and build errors alike.
++        // A partly assembled set is never advertised to the consumer.
++        let Some(row) = lookup(lib, mode).filter(|r| Some(*r) == pair(lib, mode)) else {
++            healthy(a)?;
++            return Ok(plain);
++        };
++        healthy(a)?;
++        if !still_ours() {
++            return Ok(plain);
++        }
++        let result = build(Kind::Companion, lib, row.companion);
++        healthy(a)?;
++        if result.is_err() || !still_ours() {
++            return Ok(plain);
++        }
++        next.companion_seal[id - 1] = Some(Binding::from_row(row, resource));
++    }
++    healthy(a)?;
++    if *sealed != lab::seal() {
++        return Err("ordinary changed during companion build".into());
++    }
++    let Ok(mut current) = ACTIVE.lock() else {
++        return Ok(plain);
++    };
++    let Some(x) = current.as_mut() else {
++        return Ok(plain);
++    };
++    // A later generation may have finished during a callback. No late writes.
++    if x.view != plain || !x.claimed || scene.epoch() != Some(resource) {
++        return Ok(plain);
++    }
++    x.view = next;
++    Ok(next)
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -239,6 +349,7 @@
+ 
+ #[derive(Clone, Copy)]
+ struct Request {
++    view: Option<Programs>,
+     selected: u8,
+     quality: u8,
+     main_day_or_dusk: bool,
+@@ -261,32 +372,38 @@
+         if !self.allows(lib) {
+             return None;
+         }
+-        let p = PROGRAMS.get()?.as_ref().ok()?;
++        let p = self.view?;
+         let entry = p.companion_seal[self.selected as usize - 1]?;
+         bound(entry).then_some(entry)
+     }
+ }
+ 
+ pub(super) fn bound(b: Binding) -> bool {
+-    let Some(Ok(p)) = PROGRAMS.get() else {
++    let Some(a) = ORDINARY.get() else {
+         return false;
+     };
+     let Some(&lib) = ALL.get(b.library as usize) else {
+         return false;
+     };
+-    let Some(row) = pair(lib, p.mode) else {
++    let Some(row) = pair(lib, a.mode) else {
+         return false;
+     };
+-    // Ordinary and full-page SHA are deliberately distinct. Check the
+-    // former against real FROZEN and the latter against the sidecar table.
+-    frozen_a(lib)
+-        && lab::lib_sha(b.library) == b.ordinary_sha
+-        && lab::partial().is_empty()
+-        && lab::actual() == "A"
+-        && p.ordinary_seal.get() == Some(&lab::seal())
+-        && p.available[b.library as usize]
+-        && Binding::from_row(row) == b
+-        && p.companion_seal[b.library as usize - 1] == Some(b)
++    if healthy(a).is_err()
++        || a.scene_seal.get().is_none()
++        || !a.available[b.library as usize]
++        || lab::lib_sha(b.library) != b.ordinary_sha
++        || Binding::from_row(row, b.resource) != b
++    {
++        return false;
++    }
++    let Ok(current) = ACTIVE.lock() else {
++        return false;
++    };
++    current.is_some_and(|c| {
++        c.claimed
++            && c.view.resource == b.resource
++            && c.view.companion_seal[b.library as usize - 1] == Some(b)
++    })
+ }
+ 
+ // Only a validated main-view request can issue a frame permit. A permit is
+--- a/jf1_caps.rs
++++ b/jf1_caps.rs
+@@ -1,7 +1,7 @@
+ //! Immutable facade-page proof. No screen-space, visibility or lighting cache.
+ //! CPU-only. No accessible flags without world, page and command evidence.
+ #[cfg(not(test))]
+-compile_error!("R5 is an offline publication model only");
++compile_error!("R7 is an offline publication model only");
+ use crate::world::{Tile, Vertex};
+ use std::ops::Range;
+ 
+@@ -344,8 +344,22 @@
+         self.revoked.store(true, Ordering::Release);
+     }
+ 
++    // Only return a generation from a live, complete immutable publication.
++    // A command serial is not a resource epoch. Equal counts are not proof.
++    pub(super) fn epoch(&self) -> Option<(u64, u64)> {
++        (self.world != 0
++            && self.table != 0
++            && self.serial != 0
++            && self.pages.len() == self.expected.len()
++            && !self.expected.is_empty()
++            && self.resources.iter().all(|&v| v == self.world)
++            && !self.revoked.load(Ordering::Acquire))
++        .then_some((self.world, self.table))
++    }
++
+     fn current(&self, k: Key) -> bool {
+-        self.world == k.world
++        self.epoch() == Some(k.binding.resource)
++            && self.world == k.world
+             && self.table == k.table
+             && self.serial == k.serial
+             && self.resources.iter().all(|&v| v == self.world)
+@@ -392,6 +406,7 @@
+             );
+         }
+         if !self.current(key)
++            || !bound(key.binding)
+             || !counts.counts_valid()
+             || counts.pages != self.expected.len() as u64
+         {

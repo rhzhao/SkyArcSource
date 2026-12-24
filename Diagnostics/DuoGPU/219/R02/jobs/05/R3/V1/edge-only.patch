@@ -1,0 +1,11 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -38,7 +38,7 @@
+ mod c04b219;
+ pub(crate) use c04b219::shore;
+ 
+-pub(crate) const EDGE_ENABLED: bool = false;
++pub(crate) const EDGE_ENABLED: bool = true;
+ const WORLD: f32 = 32768.;
+ type Box3 = [f32; 6];
+ 

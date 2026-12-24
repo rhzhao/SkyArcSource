@@ -1,0 +1,799 @@
+diff -ruN a/api.md b/api.md
+--- a/api.md	2026-12-20 08:47:11
++++ b/api.md	2026-12-20 08:38:12
+@@ -1,77 +1,55 @@
+-# MSL / M1 R5 · 静态合规检查、进包口径、唯一收据分级与收件验证 v5（离线收口稿）
++# MSL / M1 R6 · 静态合规检查、进包口径、收据分级与收件验证 v6
+ 
+-母本 D/baseline/A1 五库（A1.sha256 03bae897…）。本目录是可独立使用的全量稿，不依赖 R1 至 R4 目录。全部离线 Python，纯标准库，导入无副作用，不写项目树，不读写 dry222a。未编译、未上 GPU。相对 R4 的改动见 `r4-to-r5.patch`（含新增文件，可从 R4 逐字节还原出 R5，见 `evidence/patch-proof.log`）。逐条处理见 [report.md](report.md)。
++父本是冻结的 `D/reviews/R5/MSL/input/M1`。母本 D/baseline/A1 五库（A1.sha256 03bae897…）。本目录是可独立使用的全量稿。全部离线 Python，纯标准库，不写项目树，不读写 dry222a。未编译、未上 GPU。相对父本的改动见 `r5-to-r6.patch`，可逐字节还原，见 `evidence/patch-proof.log`。逐条处理见 [report.md](report.md)。
+ 
++## 公共实现不再改
++
++`grade.py` 是 M1 与 M5 共用的唯一收据分级，指纹 `1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146`。本目录里的是父本原文，一字未动，今后也不改。
++
++- 所有 M1 工具通过 `gradelock.load()` 加载它，指纹不符直接拒绝运行，不回退旧稿。
++- 核对任意位置的副本：`python3 -B gradelock.py <路径>…`，任一不是终稿则退出码 1。
++- 新增的判断全部放在 `receipt_guard.py`，不进 `grade.py`。
++
+ ## 文件
+ 
+ | 文件 | 用途 |
+ |---|---|
+-| `msl219.py` | 解析、编辑器、合规检查、五条特化链、进包口径、命令行 |
+-| `apply219.py` | 主线程用。契约负控加整组检查，全部通过才写出。`--package` 为进包唯一产出入口 |
+-| `grade.py` | **M1 与 M5 共用的唯一收据分级。** M5 同轮目录里是逐字节相同的副本 |
+-| `sync/receipt-fields.md` | 与 M5 同步的最小收件字段和等级定义 |
+-| `intake.py` | 收件验证器。逐运行、逐帧标 已证 / 缺证 / 违例，并给证据等级 |
+-| `planes.py` | 由 A1 和增量文件复原四个诊断平面的源文 |
+-| `regrade.sh`、`grades.py` | 回读冻结的 220、221 实采，写进新的 `evidence/regrade-<时刻>/`，不覆盖旧结果 |
++| `grade.py` | 冻结终稿，收据分级：准入、受限准入、诊断、无效 |
++| `gradelock.py` | 终稿锁 |
++| `receipt_guard.py` | 补充拒绝项（入口混用、自称独立冻结、迟到签名）和四种证据类别 |
++| `reread.py` | 复读一组实物收据，用旧稿和终稿各分一次级并列差异 |
++| `entrycheck.py` | 核对两个进包入口对同一补丁结论相同，不同就挡住。给 F1 等作者用，见 [f1-advice.md](f1-advice.md) |
++| `msl219.py`、`apply219.py` | 检查与进包产出。收据新增 `at`（出具时间）和 `tool_build: "R6"`；`tool` 仍写 `… R5`，因为冻结的 grade.py 只认它 |
++| `intake.py`、`planes.py`、`regrade.sh`、`grades.py` | 收件验证与回读复算，输出多一列证据类别 |
+ | `negctl.py` | 负控自测 |
+-| `semcheck.py` | R3 的报告版，未动 |
+-| `scan_candidates.py`、`template_patch.py`、`repro/`、`run_checks.sh` | 同前 |
++| `semcheck.py`、`scan_candidates.py`、`template_patch.py`、`repro/`、`run_checks.sh`、`sync/` | 同父本 |
+ 
+-## 收据与分级
++## 四种证据类别
+ 
+-所有 `--json` 收据带 `tool`（`msl219 R5` 或 `apply219 R5`）、`schema: 5`、`mode`、`package`、`night_policy`、`cand_sha256`、`frozen`、`frozen_from`、四个放行列表、`findings`、`blind`。字段定义以 `sync/receipt-fields.md` 为准。
++对外报告只用这四个词。由 `receipt_guard.classify(收据, 冻结文件, 封包时间)` 给出。
+ 
+-`grade.receipt_grade(收据) -> (等级, 理由)`：
++| 类别 | 条件 | 能说明什么 |
++|---|---|---|
++| 真正独立签章 | 准入级收据；冻结文件经复读确认是 `apply219 --package` 的产出报告、已写出、指纹与收据一致；出具时间早于该包封包时间 | 这份文本在进包前就被冻结并通过了静态规则 |
++| 同版资料 | 收据有效，但冻结值是回读同一份材料得到的；或自称独立冻结却给不出冻结文件、复读不过、没有封包时间；或冻结晚于封包 | 这份文本现在过静态规则。不能替历史包补证 |
++| 诊断观测 | 诊断级收据 | 只用于独立诊断包取证 |
++| 不可达 | 没有收据、收据无效、入口混用，或运行记录缺证、拒收 | 现有材料下无法判断 |
+ 
+-| 等级 | 条件 |
+-|---|---|
+-| 准入 | 结构合格、0 FAIL、进包口径、零放行、mode=on、night 入链或 night 与 hardware 同为 A1、冻结值来自 `apply219 --package` 的产出报告 |
+-| 受限准入 | 进包口径且 0 FAIL，但有限制，理由里逐条写：night 逐库原文回退而 hardware 为候选（混源，禁夜间混态，需 C03 运行时锁）；mode=split；回读自冻 |
+-| 诊断 | 结构合格、0 FAIL、非进包口径，放行只能是 `["reflectedHit"]` 或空 |
+-| 无效 | 其余一切，包括没有冻结值、指纹不是 64 位小写 hex、night_policy 越界、findings 被删减或含已豁免项、R4 及更早的收据 |
++四种类别都不含逐像素、命中、相机、同代快照、编译的结论，也都不是发布批准。
+ 
+-同一（库名, 指纹）有多份收据时取最低（`grade.lowest`），结果与顺序无关。等级只描述静态收据，不是发布批准。
+-
+-**冻结的两种来源必须分清：**
+-
+ ```sh
+-# 独立进包冻结：apply219 产出时即冻结，之后装进源码树再复核 → 可到准入
+-python3 -B $M/apply219.py <patch.py> on $A1 <空目录> --package --json <冻结报告>
+-python3 -B $M/msl219.py check $A1 <bench219/ARM> on --package --frozen <冻结报告> --json <收据>
+-# 回读自冻：对已经装好的目录先读一遍再拿它当冻结值 → 最高受限准入
+-python3 -B $M/msl219.py check $A1 <目录> on --json <回读>
+-python3 -B $M/msl219.py check $A1 <目录> on --package --frozen <回读> --json <收据>
++python3 -B $M/receipt_guard.py <收据.json> [冻结文件.json] [封包时间 ISO]   # 打印类别与理由；不可达时退出码 1
++python3 -B $M/reread.py <新目录> <旧稿 grade.py> <收据根目录>…
+ ```
+ 
+-## night 两种策略
++## 入口混用
+ 
+-- `chain`（默认）：候选 night 逐字节等于 `特化(候选 hardware, night)`。
+-- `a1`（`--night-a1`）：**逐库**原文回退，只回退 night 这一个库。`apply219` 此时不对 night 调用 transform，直接写 A1 原文，所以不改 night 或拒绝 night 的补丁也能装配。hardware 若是候选，这个包就是混源，收据最高受限准入，理由写明禁夜间混态。它不代表整组五库同源，也不能当作 hardware 的证据。
++`receipt_guard.entry_mixing()`：`apply219` 的产出报告必须带 `patch`、`patch_sha256`、`written`、`out_sha256` 且 `out_sha256 == cand_sha256`，不得带 `cand_dir`；`check` 的收据必须带 `cand_dir`，不得带那四个产出字段。混在一起的收据不可达。
+ 
+-## 检查项相对 R4 的变化
++## 检查项相对父本的变化
+ 
+-| 类别 | 变化 |
+-|---|---|
+-| 同距 | 豁免求交核改为**复原比对**：把探针的旁路写入剥掉后，整个函数必须与 A 原文逐字相同。能剥的只有位于语句边界的整条语句，写入对象必须是签名里新增的 `thread T&` 形参（T 不是光线或求交类型），右值只许无符号字面量、该对象自己的成员、`<<`、`\|`、`+`，以及 `metal::min/max(字面量, 对象.成员 + 字面量)`；可带一个只读比较的单句 if。首次求交之前的光线设置因此也被锁住 |
+-| 导数 | `and`、`or` 替代记号算短路；直接写的 `discard_fragment()` 从所在语句起点起算早退后 |
+-| 解析 | lambda 检测看前导完整标识符：关键字（return、else、and、or、not、case、throw 等）后面的 `[` 不再当成下标 |
+-| 特化 | 畸形定义以 `Drift` 拒绝，不抛 `ValueError` |
+-| 派生 | `derive --verify` 补齐 night |
++只有一处：`quad_*`、`simd_*` 整族调用都按跨泳道原语处理（父本只认 shuffle 和 broadcast）。A1 里没有这类调用，所以不影响任何已有结论。其余规则、进包口径、night 两种策略、收件字段都与父本相同，见父本 api.md。
+ 
+-## 收件验证相对 R4 的变化
+-
+-| 项 | 变化 |
+-|---|---|
+-| 三态语义 | 读到且矛盾一律 **违例**（运行拒收，退出码 1）。只有材料不在或没核才是缺证。R4 把启动行矛盾和 GP 元数据矛盾降成缺证，已改回 |
+-| 启动日志 | 出现 `Duo… stale` 即违例；启动行多于一条违例；没有启动行缺证 |
+-| 文件指纹 | 根目录的 launch.log、run.json、before.json、after.json 也必须在 complete.json 封签内 |
+-| M1 静审 | 多份收据取最低等级；正式臂需要准入或受限准入 |
+-| night 联动 | 收据声明 `night_policy=a1` 时，实跑 night 为 A1 原文不算静默回 A；启动时 hardware 为候选而 night 为 A1 的运行带“混源”限制 |
+-| 归档转述 | `--archive <目录>` 读 M5 归档里的 json 和日志失败行，原样转述，并把自报的配对失败挂到同名的平面运行上 |
+-| 等级名 | 拒收、缺证、A 基线记录、诊断取证、诊断取证·M5 配对失败、静态与记录齐备·受限、静态与记录齐备（未验画质/命中/同代） |
+-
+-逐像素、命中、相机、同代快照、编译，对每个运行、每一帧恒为缺证。gp219 元数据里的 `town_sha256`、`same_command`、`seal` 由 M5 核对，M1 只标缺证。
+-
+ ## 工具盲区
+ 
+-每份报告末尾都会打印。未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。
++每份报告末尾都会打印。未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。收据里的 `at` 是工具自己写的本机时间，`receipt_guard` 用它判断迟到；它防的是无意的事后补签，防不了有意改时间。
+diff -ruN a/apply219.py b/apply219.py
+--- a/apply219.py	2026-12-20 08:47:11
++++ b/apply219.py	2026-12-20 08:33:26
+@@ -15,6 +15,7 @@
+ """
+ import importlib.util
+ import json
++import time
+ import sys
+ from pathlib import Path
+ 
+@@ -146,7 +147,7 @@
+     print('\n'.join('%s  %s.metal  (A %s)' % (msl219.sha256(outs[l]), l, msl219.A1_SHA[l][:12]) for l in msl219.LIBS if l in outs))
+     for js in opts['--json']:
+         Path(js).write_text(json.dumps({'patch': str(patch), 'patch_sha256': msl219.sha256(msl219.read(patch)), 'mode': mode,
+-                                        'tool': 'apply219 R5', 'schema': 5, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'allow_bind': opts['--allow-bind'],
++                                        'tool': 'apply219 R5', 'schema': 5, 'tool_build': 'R6', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'allow_bind': opts['--allow-bind'],
+                                         'cand_sha256': {l: msl219.sha256(t) for l, t in outs.items()},
+                                         'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'],
+                                         'allow_ray_kernel': opts['--allow-ray-kernel'],
+diff -ruN a/entrycheck.py b/entrycheck.py
+--- a/entrycheck.py	1969-12-31 16:00:00
++++ b/entrycheck.py	2026-12-20 08:34:38
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python3
++"""entrycheck · 核对两个进包入口对同一份补丁给出相同结论，不一致就挡住。供 F1 等作者在不改已冻材料的前提下调用。
++
++    python3 -B entrycheck.py <A1 目录> <patch.py> <on|split> [--night-a1] [--dir <已生成的五库目录>] [--json 报告]
++
++做的事：
++  1. 核对本目录 grade.py 是冻结终稿（gradelock）。
++  2. 入口一：apply219.build(…, package=True)，在内存里出五库。
++  3. 入口二：msl219.check_texts(…, package=True)，对同一组文本再判一次；给了 --dir 时，另对磁盘上的五库判一次，
++     并要求磁盘文件与入口一的产物逐字节相同。
++  4. 两个入口的 FAIL 集合、night 链记录、逐库“新增与被改函数”清单必须相同，否则退出码 1。
++  5. 另列 night 与 hardware 不同的函数，确认只是 at_night 的定义和调用写法（即 night 等于特化结果）。
++不写任何库文件。退出码 0 表示两个入口一致且都 0 FAIL。
++"""
++import json
++import sys
++from pathlib import Path
++
++sys.dont_write_bytecode = True
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import apply219  # noqa: E402
++import gradelock  # noqa: E402
++import msl219 as m  # noqa: E402
++
++
++def key(fs, cats=None):
++    return sorted((f['cat'], f['lib'], f['where'], f['msg']) for f in fs if f['level'] == 'FAIL' and (cats is None or f['cat'] in cats))
++
++
++def main(argv):
++    night_a1, dirp, js, rest, i = False, None, None, [], 1
++    while i < len(argv):
++        if argv[i] == '--night-a1':
++            night_a1, i = True, i + 1
++        elif argv[i] in ('--dir', '--json'):
++            if argv[i] == '--dir':
++                dirp = Path(argv[i + 1])
++            else:
++                js = argv[i + 1]
++            i += 2
++        else:
++            rest.append(argv[i])
++            i += 1
++    if len(rest) != 3 or rest[2] not in ('on', 'split'):
++        print(__doc__)
++        return 2
++    a1, patch, mode = rest
++    gradelock.load()
++    bases, outs, fs1 = apply219.build(apply219.load(patch), a1, mode, package=True, night_a1=night_a1)
++    fs2 = m.check_texts(bases, outs, mode, package=True, night_a1=night_a1)
++    static1 = [f for f in fs1 if f['cat'] != '契约']          # 契约项只有入口一有，单列
++    lines, ok = [], True
++
++    def say(good, text):
++        nonlocal ok
++        ok &= bool(good)
++        lines.append('%s %s' % ('一致' if good else '不一致', text))
++    say(key(static1) == key(fs2), '两个入口的静态 FAIL 集合（入口一 %d 条，入口二 %d 条）' % (len(key(static1)), len(key(fs2))))
++    pick = lambda fs, cat: sorted((f['lib'], f['level'], f['msg']) for f in fs if f['cat'] == cat)
++    say(pick(static1, '链') == pick(fs2, '链'), '特化链记录（含 night）')
++    say(pick(static1, '形状') == pick(fs2, '形状'), '逐库新增与被改函数清单')
++    contract = [f for f in fs1 if f['cat'] == '契约' and f['level'] == 'FAIL']
++    if dirp is not None:
++        disk = {l: m.read(dirp / (l + '.metal')) for l in m.LIBS if (dirp / (l + '.metal')).is_file()}
++        same = [l for l in m.LIBS if disk.get(l) == outs.get(l)]
++        say(len(same) == 5, '磁盘上的五库与补丁现场产物逐字节相同（%d/5）' % len(same))
++        fs3 = m.check_texts(bases, disk, mode, package=True, night_a1=night_a1)
++        say(key(fs3) == key(fs2), '对磁盘五库再判一次的 FAIL 集合')
++    diff = []
++    if 'hardware' in outs and 'night' in outs:
++        uh, un = m.Unit(outs['hardware']), m.Unit(outs['night'])
++        diff = sorted(n for n in set(uh.fns) | set(un.fns) if n not in uh.fns or n not in un.fns or m.norm(uh.fns[n].code) != m.norm(un.fns[n].code))
++        try:
++            exact = m.specialize(outs['hardware'], 'night') == outs['night']
++        except m.Drift:
++            exact = False
++        lines.append('说明 night 与 hardware 文本不同的函数 %d 个；night 逐字节等于 特化(hardware, night)：%s%s' % (
++            len(diff), exact, '（已声明原文回退）' if night_a1 else ''))
++    fails = len(key(fs2)) + len(contract)
++    lines.append('入口二静态 FAIL %d 条，入口一契约 FAIL %d 条' % (len(key(fs2)), len(contract)))
++    verdict = ok and fails == 0
++    lines.append('结论：%s' % ('两个入口一致且 0 FAIL' if verdict else '挡住：入口不一致或有 FAIL'))
++    print('\n'.join(lines))
++    for f in (contract + [f for f in fs2 if f['level'] == 'FAIL'])[:8]:
++        print('FAIL %s %s %s · %s' % (f['lib'], f['cat'], f['where'], f['msg'][:160]))
++    if js:
++        Path(js).write_text(json.dumps({'tool': 'entrycheck R6', 'patch': str(patch), 'patch_sha256': m.sha256(m.read(patch)), 'mode': mode, 'night_a1': night_a1,
++                                        'tools': {n: gradelock.digest(Path(__file__).resolve().with_name(n)) for n in ('msl219.py', 'apply219.py', 'grade.py')},
++                                        'lines': lines, 'out_sha256': {l: m.sha256(t) for l, t in outs.items()}, 'night_diff_functions': diff,
++                                        'verdict': verdict}, ensure_ascii=False, indent=1), encoding='utf-8')
++    return 0 if verdict else 1
++
++
++if __name__ == '__main__':
++    sys.exit(main(sys.argv))
+diff -ruN a/f1-advice.md b/f1-advice.md
+--- a/f1-advice.md	1969-12-31 16:00:00
++++ b/f1-advice.md	2026-12-20 08:37:53
+@@ -0,0 +1,37 @@
++# 给 F1 的调用建议（对应 NF1-R4-04 第 3 点）· M1 R6
++
++**结论先说：F1 已冻结的补丁和产物一个字都不用改。** 问题出在 F1 `evidence/tools/` 里放的是 M1 R3 的工具副本，那一版的两个进包入口对 night 的处理确实不同。换用 R6 的工具即可，旧副本留着不动。
++
++## 一、差异是什么
++
++| | M1 R3（F1 目录里的副本） | M1 R6 |
++|---|---|---|
++| night 怎么查 | 逐函数与 hardware 比，A 里本就不同的函数无法比，给 WARN | night 必须逐字节等于 `特化(候选 hardware, night)` |
++| 两个入口 | `msl219.py check --package` 把这条 WARN 升成 FAIL；`apply219.py --package` 没升。同一补丁一个过一个不过 | 判定只在 `msl219.check_texts(package=True)` 一处，两个入口都调它 |
++| F1 的 13 组 `at_night(g)` ↔ `at_night()` | 被当成“night 与 hardware 不同”而挡住 | 这正是特化本身：A1 的 night 相对 hardware 只差 `at_night` 的定义和 44 处调用写法。逐字节相等，通过 |
++| 抽出的新函数（`f1_landscape`、`f1_facade_place` 等） | 克隆自 A 中两库不同的函数时无法对链 | 新函数同样随 hardware 特化到 night，逐字节比对，没有特殊情况 |
++
++## 二、已对 F1 冻结材料实测（只读，`D/reviews/R4/F1/input/F1`）
++
++主稿 `patch.py` 的 on、split 两种模式：两个入口的 FAIL 集合、特化链记录、逐库新增与被改函数清单全部相同，都是 0 FAIL；`on/`、`split/` 目录里的五库与补丁现场产物 5/5 逐字节相同；night 与 hardware 有 27 个函数文本不同，night 逐字节等于特化结果。`jf1/` 下各独立生成器的结果见 `evidence/f1-entry-jf1-*.log` 和本目录 report.md 第三节。
++
++这只是静态结论。没有编译，不代表同图。
++
++## 三、建议的调用方式
++
++```sh
++M=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/MSL/R6/M1
++A1=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/A1
++# 一条命令核两个入口，不写任何库文件。退出码 0 才算过
++python3 -B $M/entrycheck.py $A1 <F1 的 patch.py> on    --dir <F1 已生成的 on 目录>    --json <报告>
++python3 -B $M/entrycheck.py $A1 <F1 的 patch.py> split --dir <F1 已生成的 split 目录> --json <报告>
++```
++
++- 不要再用 `evidence/tools/` 里的 R3 副本下结论。它们可以原样留作历史。
++- `entrycheck.py` 开头会核对同目录的 `grade.py` 是冻结终稿，不是就拒绝运行。
++- 要出进包收据时，由主线程跑 `apply219.py … --package --json`，再对装好的目录跑 `msl219.py check … --package --frozen`。作者一侧不需要自己出收据。
++- 只想让方案在白天或黄昏生效、不想碰 night 时，加 `--night-a1`。那是 night 这一个库的原文回退，收据会标成受限准入并写明混源，不等于五库同源。
++
++## 四、NF1-R4-04 的另外两点
++
++`guard.py` 漏审 `facade_vs` 闭包、`check_period.py` 负控失靶，是 F1 自己工具的问题，M1 不改 F1 的文件。可以顺带说明的只有一条：M1 的检查对顶点入口和片元入口一视同仁，`f1_facade_place` 里若出现隐式 LOD 采样、导数，或任何 `quad_*`、`simd_*` 调用（R6 起整族都算，包括 `quad_sum` 和 `simd_is_helper_thread`），只要它相对 A 新增在条件、短路或早退之后，或减少了直通求值，就按入口 `facade_vs` 的静态路径报 FAIL。直通位置新增的这类调用只报 WARN，不会挡。`gather` 属显式采样，路径变化也只报 WARN。所以它不能替代 F1 自己的 `guard.py`。
+diff -ruN a/gradelock.py b/gradelock.py
+--- a/gradelock.py	1969-12-31 16:00:00
++++ b/gradelock.py	2026-12-20 08:33:26
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""gradelock · 只加载冻结终稿 grade.py。指纹不是 1168d5df… 就拒绝，不回退、不兼容旧稿。
++
++    import gradelock; grade = gradelock.load()             # 同目录的 grade.py
++    grade = gradelock.load('/别处/grade.py')               # 核对另一端的副本
++    python3 -B gradelock.py [路径…]                         # 逐个报告是否为终稿，任一不是则退出码 1
++
++grade.py 是 M1 与 M5 的公共实现，本轮起不再修改。后续建议写在 receipt_guard.py 和 sync/ 里，不进 grade.py。
++"""
++import hashlib
++import importlib.util
++import sys
++from pathlib import Path
++
++FINAL = '1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146'
++STALE = {'7786c394da29c247a41b5b38ef890d5e214bdcce3f0fce4205e00c1a9b17c648': 'R5 08:12 首稿，已被终稿取代'}
++
++
++class Mismatch(Exception):
++    pass
++
++
++def digest(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def load(path=None):
++    path = Path(path) if path else Path(__file__).resolve().with_name('grade.py')
++    h = digest(path)
++    if h != FINAL:
++        raise Mismatch('%s 不是 grade.py 终稿（%s…%s），拒绝使用' % (path, h[:12], '，' + STALE[h] if h in STALE else ''))
++    spec = importlib.util.spec_from_file_location('grade_final_' + h[:8], path)
++    mod = importlib.util.module_from_spec(spec)
++    sys.dont_write_bytecode = True
++    spec.loader.exec_module(mod)
++    return mod
++
++
++if __name__ == '__main__':
++    bad = 0
++    for p in sys.argv[1:] or [Path(__file__).resolve().with_name('grade.py')]:
++        h = digest(p) if Path(p).is_file() else '文件不存在'
++        ok = h == FINAL
++        bad += not ok
++        print('%s  %s  %s' % ('终稿' if ok else '失配', h, p), STALE.get(h, '') if not ok else '')
++    sys.exit(1 if bad else 0)
+diff -ruN a/grades.py b/grades.py
+--- a/grades.py	2026-12-20 08:47:11
++++ b/grades.py	2026-12-20 08:35:46
+@@ -14,9 +14,10 @@
+     if dst.exists():
+         print('%s 已存在，拒绝覆盖' % dst)
+         return 1
+-    out = ['# 220、221 冻结实采 · 复算后的证据等级（M1 R5）', '',
++    out = ['# 220、221 冻结实采 · 复算后的证据等级（M1 R6）', '',
+            '来源 `%s`。输入只读，没有改动任何判分工具，没有读写 dry222a。' % src, '',
+            '**任何等级都不含逐像素、命中、相机、同代快照、编译的结论**，这些对每个运行、每一帧都是缺证。等级也不是发布批准。', '',
++           '证据类别四种：真正独立签章、同版资料、诊断观测、不可达。220、221 两个包都是先装后读，没有独立进包冻结，所以没有任何运行是“真正独立签章”；本轮新出的任何收据都晚于封包，不能替这两个历史包补证。', '',
+            '| 等级 | 含义 |', '|---|---|',
+            '| 静态与记录齐备（未验画质/命中/同代） | 运行记录 13 个字段全部已证，所跑的库有准入级 M1 收据 |',
+            '| 静态与记录齐备·受限 | 同上，但收据是受限准入，或运行带限制（回读自冻、split 对照、night 混源） |',
+@@ -32,14 +33,14 @@
+         c = Counter(r['grade'] for r in runs)
+         out += ['## 构建 ' + b, '', '%d 个运行、%d 个帧文件：%s。该构建 scene.rs 的选库代码与 218 逐字相同：%s。' % (
+             len(runs), sum(len(r['frames']) for r in runs), '，'.join('%s %d' % kv for kv in sorted(c.items())), '是' if j['rule_checked_builds'].get(b) else '否'), '',
+-            '| 批次 | 臂 / 平面 | 运行数 | 等级 | 未已证的字段 | 限制 |', '|---|---|---|---|---|---|']
++            '| 批次 | 臂 / 平面 | 运行数 | 等级 | 证据类别 | 未已证的字段 | 限制 |', '|---|---|---|---|---|---|---|']
+         g = defaultdict(list)
+         for r in runs:
+             g[(r['dir'].split('/')[-2], r['arm'] + (' / ' + r['plane'] if r['plane'] else ''), r['grade'])].append(r)
+         for (batch, arm, gr), rs in sorted(g.items()):
+             miss = sorted({'%s(%s)' % (k, v['state']) for r in rs for k, v in r['fields'].items() if v['state'] != '已证'})
+             lim = sorted({x[:40] for r in rs for x in r.get('limits', [])})
+-            out.append('| %s | %s | %d | %s | %s | %s |' % (batch, arm, len(rs), gr, '、'.join(miss) or '—', '；'.join(lim) or '—'))
++            out.append('| %s | %s | %d | %s | %s | %s | %s |' % (batch, arm, len(rs), gr, rs[0].get('class', '?'), '、'.join(miss) or '—', '；'.join(lim) or '—'))
+         for p in j.get('pairs', []):
+             out += ['', 'M5 配对报告 `%s`（转述）：自报 status=%s，release_approved=%s，review=%s。' % (p['file'].split('images/')[-1], p['self_status'], p['release_approved'], p['review'])]
+         for a in j.get('archives', []):
+diff -ruN a/intake.py b/intake.py
+--- a/intake.py	2026-12-20 08:47:11
++++ b/intake.py	2026-12-20 08:35:46
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""intake · M1 R5 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
++"""intake · M1 R6 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
+ 
+     python3 -B intake.py --out <目录> --baseline-src <src218> --a1 <A1 目录>
+         --images <运行批次目录>…            每个目录下的 <批次>/<运行>/run.json，或直接是运行目录
+@@ -34,7 +34,10 @@
+ 
+ sys.dont_write_bytecode = True
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+-import grade  # noqa: E402
++import gradelock  # noqa: E402
++import receipt_guard  # noqa: E402
++
++grade = gradelock.load()        # 只认冻结终稿，指纹不符即拒绝运行
+ import msl219  # noqa: E402
+ 
+ LIB_ID = {0: 'raster', 1: 'hardware', 2: 'daylight', 3: 'clear_dusk', 4: 'nocturnal', 5: 'night'}
+@@ -353,6 +356,15 @@
+         run.grade = '静态与记录齐备·受限'
+ 
+ 
++def evidence_class(run_grade):
++    """运行等级 → 对外的四种证据类别。收件验证拿不到冻结文件和封包时间，所以这里到不了“真正独立签章”。"""
++    if run_grade in ('拒收', '缺证'):
++        return '不可达'
++    if run_grade.startswith('诊断取证'):
++        return '诊断观测'
++    return '同版资料'
++
++
+ def main(argv):
+     opt = {'--images': [], '--proof': [], '--libs': [], '--archive': [], '--m1': [], '--pair': [], '--out': [], '--baseline-src': [], '--a1': []}
+     no_hash, i = False, 1
+@@ -431,13 +443,13 @@
+                     if r.grade == '诊断取证':
+                         r.grade = '诊断取证·M5 配对失败'
+     names = ['选臂', '单一库', '跨表序号', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
+-    md = ['# 收件验证 · M1 R5', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
+-          '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 证据等级 |', '|---|---|---|---|---|' + '---|' * (len(names) + 1)]
++    md = ['# 收件验证 · M1 R6', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
++          '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 证据等级 | 证据类别 |', '|---|---|---|---|---|' + '---|' * (len(names) + 2)]
+     for r in runs:
+         h = r.head
+         md.append('| %s | %s | %s | %s | %s/%s | %s | %s |' % (
+             '/'.join(r.path.parts[-2:]), h['build'], h['arm'], h['plane'] or '—', h['period'], h['quality'],
+-            ' | '.join(r.fields.get(n, {'state': '缺证'})['state'] for n in names), r.grade))
++            ' | '.join(r.fields.get(n, {'state': '缺证'})['state'] for n in names) + ' | ' + r.grade, evidence_class(r.grade)))
+     md += ['', '## 缺证与违例明细', '']
+     for r in runs:
+         for n in names:
+@@ -468,8 +480,8 @@
+     c = Counter(r.grade for r in runs)
+     md += ['', '共 %d 个运行：%s。' % (len(runs), '，'.join('%s %d' % kv for kv in sorted(c.items())))]
+     (out / 'intake.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
+-    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R5', 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
+-        'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'grade': r.grade, 'limits': sorted(set(r.limits)), 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
++    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R6', 'grade_py': gradelock.FINAL, 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
++        'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'grade': r.grade, 'class': evidence_class(r.grade), 'limits': sorted(set(r.limits)), 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
+     print(md[-1])
+     return 1 if c['拒收'] else 0
+ 
+diff -ruN a/msl219.py b/msl219.py
+--- a/msl219.py	2026-12-20 08:47:11
++++ b/msl219.py	2026-12-20 08:37:53
+@@ -7,6 +7,7 @@
+ import bisect
+ import hashlib
+ import json
++import time
+ import re
+ import sys
+ from collections import Counter
+@@ -482,7 +483,7 @@
+ _FLAGS = {0: '直通', BLK: '条件块', EXPR: '短路/三目', EXIT: '早退后'}
+ _CF = ('if', 'for', 'while', 'switch')
+ _OPS = re.compile(
+-    r'\b(dfdx|dfdy|fwidth|quad_shuffle\w*|quad_broadcast\w*|simd_shuffle\w*|simd_broadcast\w*)\s*\('
++    r'\b(dfdx|dfdy|fwidth|quad_\w+|simd_\w+)\s*\('       # A1 不含任何 quad_/simd_ 调用，整族都按跨泳道原语处理
+     r'|(\w+)\s*\.\s*(sample_compare|sample|read|gather_compare|gather|calculate_clamped_lod|calculate_unclamped_lod)\s*\('
+     r'|(\w+)\s*\.\s*(intersect|reset|next)\s*\('
+     r'|\b(discard_fragment)\s*\(')
+@@ -1266,7 +1267,7 @@
+         print(render(fs, 'msl219 check · 模式 %s%s · %s' % (mode, ' · 进包' if package else '', rest[1])))
+         print('\n'.join('%s  %s.metal' % (v, k) for k, v in shas.items()))
+         for js in opts['--json']:
+-            Path(js).write_text(json.dumps({'tool': 'msl219 R5', 'schema': 5, 'frozen_from': frozen_from, 'mode': mode, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'cand_dir': str(rest[1]),
++            Path(js).write_text(json.dumps({'tool': 'msl219 R5', 'schema': 5, 'tool_build': 'R6', 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'frozen_from': frozen_from, 'mode': mode, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'cand_dir': str(rest[1]),
+                                             'cand_sha256': shas, 'frozen': frozen, 'waive': opts['--waive'],
+                                             'allow_missing': opts['--allow-missing'], 'allow_bind': opts['--allow-bind'],
+                                             'allow_ray_kernel': opts['--allow-ray-kernel'], 'findings': fs, 'blind': BLIND},
+diff -ruN a/negctl.py b/negctl.py
+--- a/negctl.py	2026-12-20 08:47:11
++++ b/negctl.py	2026-12-20 08:37:53
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""negctl · M1 R5 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
++"""negctl · M1 R6 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
+ 
+     python3 -B negctl.py [A1 目录]
+ 
+@@ -17,7 +17,10 @@
+ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE))
+ import apply219  # noqa: E402
+-import grade  # noqa: E402
++import gradelock  # noqa: E402
++import receipt_guard  # noqa: E402
++
++grade = gradelock.load()
+ import msl219 as m  # noqa: E402
+ import template_patch  # noqa: E402
+ 
+@@ -596,6 +599,65 @@
+             return json.loads((o / 'intake.json').read_text())['runs'][0]['fields']['文件指纹']
+         expect('M4-R4-04', '正控：全部文件在封签内，文件指纹已证', stage_h('sealed', ())['state'] == '已证')
+         expect('M4-R4-04', '根目录 launch.log 不在封签内：文件指纹缺证', stage_h('unsealed', ('launch.log',))['state'] == '缺证')
++
++# ============================================================ R6：终稿锁、收据守卫、入口核对
++with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
++    td = Path(td)
++    (td / 'grade.py').write_text((HERE / 'grade.py').read_text() + '\n')
++    for name, path in (('多一个换行的副本', td / 'grade.py'), ('R5 冻结输入里 M5 用的旧稿', Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/MSL/input/M5/grade.py'))):
++        try:
++            gradelock.load(path)
++            expect('R6 终稿锁', 'gradelock 拒绝%s' % name, False)
++        except gradelock.Mismatch:
++            expect('R6 终稿锁', 'gradelock 拒绝%s' % name, True)
++        except FileNotFoundError:
++            expect('R6 终稿锁', 'gradelock 拒绝%s（文件不在）' % name, False)
++    expect('R6 终稿锁', '本目录 grade.py 即终稿 1168d5df…', gradelock.digest(HERE / 'grade.py') == gradelock.FINAL)
++    C = lambda r, *a: receipt_guard.classify(r, *a)
++    chk = dict(good, cand_dir='x')
++    expect('R6 守卫', '自称 apply 冻结但不给冻结文件 → 同版资料', C(chk)['class'] == '同版资料')
++    expect('R6 守卫', '回读自冻 → 同版资料', C(dict(chk, frozen_from={'kind': 'readback', 'sha256': 'a' * 64, 'tool': None}))['class'] == '同版资料')
++    expect('R6 守卫', '诊断级 → 诊断观测', C(dict(chk, package=False))['class'] == '诊断观测')
++    expect('R6 守卫', '无效收据 → 不可达', C(dict(chk, frozen=None))['class'] == '不可达')
++    expect('R6 守卫', '入口混用：check 收据带产出字段 → 不可达', C(dict(chk, written=True, patch='p'))['class'] == '不可达')
++    expect('R6 守卫', '入口混用：check 收据缺 cand_dir → 不可达', C(good)['class'] == '不可达')
++    expect('R6 守卫', '入口混用：apply219 报告缺 written → 不可达', C(dict(good, tool='apply219 R5', patch='p', patch_sha256='a' * 64, out_sha256=dict(Z)))['class'] == '不可达')
++    # 真实流程：apply219 --package 产出 → 装到目录 → check --package --frozen
++    r = subprocess.run([sys.executable, '-B', str(HERE / 'apply219.py'), str(HERE / 'repro/chain_patch.py'), 'on', str(A1), str(td / 'p'), '--package', '--json', str(td / 'apply.json')],
++                       capture_output=True, text=True)
++    r2 = subprocess.run([sys.executable, '-B', str(HERE / 'msl219.py'), 'check', str(A1), str(td / 'p'), 'on', '--package', '--frozen', str(td / 'apply.json'), '--json', str(td / 'chk.json')],
++                        capture_output=True, text=True)
++    if r.returncode or r2.returncode:
++        expect('R6 守卫', '真实流程准备失败', False, 'apply=%d check=%d' % (r.returncode, r2.returncode))
++    else:
++        rc = json.loads((td / 'chk.json').read_text())
++        expect('R6 守卫', '真实流程的 check 收据为准入级', grade.receipt_grade(rc)[0] == '准入', str(grade.receipt_grade(rc)))
++        expect('R6 守卫', '冻结文件复读通过且封包时间在其后 → 真正独立签章', C(rc, td / 'apply.json', '2099-01-01T00:00:00-08:00')['class'] == '真正独立签章',
++               str(C(rc, td / 'apply.json', '2099-01-01T00:00:00-08:00')))
++        late = C(rc, td / 'apply.json', '2026-12-20T03:55:05.856-08:00')
++        expect('R6 守卫', '迟到签名：冻结晚于 221 封包时间 → 只是同版资料', late['class'] == '同版资料' and any('迟到' in w for w in late['why']), str(late))
++        expect('R6 守卫', '不给封包时间 → 同版资料', C(rc, td / 'apply.json')['class'] == '同版资料')
++        (td / 'forged.json').write_text((td / 'apply.json').read_text().replace('"written": true', '"written": false'))
++        expect('R6 守卫', '冻结文件被改（指纹不符）→ 同版资料', C(rc, td / 'forged.json', '2099-01-01T00:00:00-08:00')['class'] == '同版资料')
++        other = dict(rc, frozen_from=dict(rc['frozen_from'], sha256=gradelock.digest(td / 'forged.json')))
++        expect('R6 守卫', '冻结文件自称未写出 → 同版资料', C(other, td / 'forged.json', '2099-01-01T00:00:00-08:00')['class'] == '同版资料')
++        ra = json.loads((td / 'apply.json').read_text())
++        expect('R6 守卫', 'apply219 自己的报告不带封包时间 → 同版资料，不自证独立', C(ra, td / 'apply.json')['class'] == '同版资料')
++    for prim in ('metal::quad_sum(s_22.p.x)', 'simd_is_helper_thread()'):
++        c = edit(prepend('landscape', '    if (g.sun.x > 0.0) { float q = float(%s); }\n' % prim))
++        caught('NF1-R4-04', '条件内出现 %s' % prim.split('(')[0], c, '导数')
++    # 入口核对
++    r = subprocess.run([sys.executable, '-B', str(HERE / 'entrycheck.py'), str(A1), str(HERE / 'template_patch.py'), 'split'], capture_output=True, text=True)
++    expect('NF1-R4-04', 'entrycheck：两个进包入口对模板补丁结论一致且 0 FAIL', r.returncode == 0 and '两个入口一致' in r.stdout, r.stdout[-120:].replace('\n', ' '))
++    (td / 'negctl_night6.py').write_text(
++        'import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\nimport msl219 as m\nimport template_patch\n\n\n'
++        'def transform(src, mode="on"):\n    if mode == "off":\n        return src\n    if mode not in ("split", "on"):\n        raise m.Drift("mode")\n'
++        '    if m.require_a1(src) == "night":\n        e = m.Editor(src)\n        e.mark("x")\n        return e.src\n    return template_patch.transform(src, mode)\n' % str(HERE))
++    r = subprocess.run([sys.executable, '-B', str(HERE / 'entrycheck.py'), str(A1), str(td / 'negctl_night6.py'), 'split'], capture_output=True, text=True)
++    expect('NF1-R4-04', 'entrycheck：night 没跟着改的补丁被挡住，两个入口同时报 FAIL', r.returncode == 1 and '一致 两个入口的静态 FAIL 集合' in r.stdout and '挡住' in r.stdout,
++           r.stdout[-160:].replace('\n', ' '))
++    r = subprocess.run([sys.executable, '-B', str(HERE / 'entrycheck.py'), str(A1), str(td / 'negctl_night6.py'), 'split', '--night-a1'], capture_output=True, text=True)
++    expect('NF1-R4-04', 'entrycheck：同一补丁声明 night 原文回退后两个入口一致通过', r.returncode == 0, r.stdout[-160:].replace('\n', ' '))
+ 
+ print('负控与正控共 %d 项，%d 项符合预期' % (len(RESULTS), sum(RESULTS)))
+ sys.exit(0 if all(RESULTS) else 1)
+diff -ruN a/receipt_guard.py b/receipt_guard.py
+--- a/receipt_guard.py	1969-12-31 16:00:00
++++ b/receipt_guard.py	2026-12-20 08:33:26
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""receipt_guard · grade.py 之外的补充拒绝项和证据类别。grade.py 是冻结终稿，一字不改；新增判断都放在这里。
++
++    classify(收据, frozen_file=None, package_at=None, grade=None) -> {'grade', 'class', 'why'}
++
++证据类别只有四种，对外报告一律用这四个词：
++    真正独立签章  准入级收据，且冻结文件经本函数独立复读确认：它是 apply219 --package 的产出报告、
++                  已写出、指纹与收据一致，并且出具时间早于该包的封包时间
++    同版资料      收据有效，但冻结值是对同一份已装好的材料回读得到的，或自称 apply 却无法独立确认、
++                  或冻结文件晚于封包（迟到签名）。它只说明“这份文本现在过静态规则”，不能替历史包补证
++    诊断观测      诊断级收据
++    不可达        没有收据、收据无效、入口混用，或材料不足以判断
++
++补充拒绝（grade.py 不管、这里管）：
++    入口混用      apply219 的产出报告必须带 patch、patch_sha256、written、out_sha256；check 的收据必须带 cand_dir
++                  且不得带这些产出字段。两类字段混在一起的收据不可达
++    自称独立冻结  frozen_from.kind=apply 时必须给出冻结文件并复读：文件指纹等于 frozen_from.sha256，
++                  或（对 apply219 自己的报告）patch_sha256 等于 frozen_from.sha256
++    迟到签名      冻结文件的出具时间不早于封包时间，降为同版资料
++"""
++import hashlib
++import json
++import re
++import sys
++from pathlib import Path
++
++sys.dont_write_bytecode = True
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import gradelock  # noqa: E402
++
++CLASSES = ('真正独立签章', '同版资料', '诊断观测', '不可达')
++_APPLY_ONLY = ('patch', 'patch_sha256', 'written', 'out_sha256')
++
++
++def _when(text):
++    """ISO 时间转成可比较的 (日期时间, 时区偏移分钟) 归一 UTC 秒近似；解析不了返回 None。"""
++    m = re.match(r'(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[-+]\d\d:?\d\d)?$', str(text))
++    if not m:
++        return None
++    import calendar
++    y, mo, d, h, mi, s = (int(x) for x in m.groups()[:6])
++    off = m.group(7)
++    mins = 0 if off in (None, 'Z') else (1 if off[0] == '+' else -1) * (int(off[1:3]) * 60 + int(off[-2:]))
++    return calendar.timegm((y, mo, d, h, mi, s)) - mins * 60 if off else None
++
++
++def entry_mixing(r):
++    """返回入口混用的理由列表，空表示没有混用。"""
++    why = []
++    tool = r.get('tool', '')
++    has = [k for k in _APPLY_ONLY if k in r]
++    if tool.startswith('apply219'):
++        miss = [k for k in _APPLY_ONLY if k not in r]
++        if miss:
++            why.append('apply219 报告缺产出字段 %s' % miss)
++        elif r.get('out_sha256') != r.get('cand_sha256'):
++            why.append('apply219 报告的 out_sha256 与 cand_sha256 不同')
++        if 'cand_dir' in r:
++            why.append('apply219 报告不应带 cand_dir')
++    elif tool.startswith('msl219'):
++        if has:
++            why.append('check 收据不应带产出字段 %s' % has)
++        if not r.get('cand_dir'):
++            why.append('check 收据缺 cand_dir')
++    return why
++
++
++def classify(r, frozen_file=None, package_at=None, grade=None):
++    grade = grade or gradelock.load()
++    g, why = grade.receipt_grade(r)
++    out = {'grade': g, 'class': '不可达', 'why': list(why)}
++    if g == '无效':
++        return out
++    mix = entry_mixing(r)
++    if mix:
++        out['why'] = ['入口混用：' + '；'.join(mix)]
++        return out
++    if g == '诊断':
++        out['class'] = '诊断观测'
++        return out
++    out['class'] = '同版资料'
++    ff = r['frozen_from']
++    if ff['kind'] != 'apply':
++        out['why'].append('回读自冻，只说明这份文本现在过静态规则')
++        return out
++    if frozen_file is None:
++        out['why'].append('自称 apply 冻结但没有给出冻结文件，无法独立确认')
++        return out
++    raw = Path(frozen_file).read_bytes()
++    try:
++        fz = json.loads(raw.decode('utf-8'))
++    except ValueError:
++        out['why'].append('冻结文件不是可读的 JSON')
++        return out
++    same_file = hashlib.sha256(raw).hexdigest() == ff['sha256'] or (r.get('tool', '').startswith('apply219') and fz.get('patch_sha256') == ff['sha256'])
++    okay = (isinstance(fz, dict) and fz.get('tool') == 'apply219 R5' and fz.get('package') is True and fz.get('written') is True
++            and fz.get('cand_sha256') == r['cand_sha256'] and not entry_mixing(fz) and grade.receipt_grade(fz)[0] in ('准入', '受限准入'))
++    if not same_file or not okay:
++        out['why'].append('冻结文件复读未通过：%s' % ('指纹与 frozen_from 不符' if not same_file else '不是有效的 apply219 --package 产出或指纹与收据不同'))
++        return out
++    if package_at is None:
++        out['why'].append('没有给出封包时间，无法确认冻结先于封包')
++        return out
++    t0, t1 = _when(fz.get('at')), _when(package_at)
++    if t0 is None or t1 is None:
++        out['why'].append('冻结文件或封包的时间无法解析（%r / %r）' % (fz.get('at'), package_at))
++        return out
++    if t0 >= t1:
++        out['why'].append('迟到签名：冻结文件出具于 %s，不早于封包 %s，不能替历史包补证' % (fz.get('at'), package_at))
++        return out
++    if g == '准入':
++        out['class'] = '真正独立签章'
++        out['why'] = ['准入级；冻结文件经复读确认，出具于封包之前']
++    else:
++        out['why'].append('冻结独立，但收据为受限准入')
++    return out
++
++
++if __name__ == '__main__':
++    args = sys.argv[1:]
++    if not args:
++        print(__doc__)
++        sys.exit(2)
++    r = json.loads(Path(args[0]).read_text(encoding='utf-8'))
++    res = classify(r, args[1] if len(args) > 1 else None, args[2] if len(args) > 2 else None)
++    print(json.dumps(res, ensure_ascii=False, indent=1))
++    sys.exit(0 if res['class'] != '不可达' else 1)
+diff -ruN a/regrade.sh b/regrade.sh
+--- a/regrade.sh	2026-12-20 08:47:11
++++ b/regrade.sh	2026-12-20 08:35:46
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# 回读冻结的 220、221 实采并复算证据等级（R5）。输入只读。每次运行写进一个新的 evidence/regrade-<时刻>/，不覆盖旧结果。
++# 回读冻结的 220、221 实采并复算证据等级（R6）。输入只读。每次运行写进一个新的 evidence/regrade-<时刻>/，不覆盖旧结果。
+ # 这里的冻结是“回读自冻”：冻结值取自包内已装好的目录本身，只能得到受限准入，不是 apply219 --package 的独立进包冻结。
+ cd "$(dirname "$0")"; M="$PWD"; export TMPDIR="$M/tmp" PYTHONDONTWRITEBYTECODE=1
+ D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02; A=$D/baseline/A1
+diff -ruN a/reread.py b/reread.py
+--- a/reread.py	1969-12-31 16:00:00
++++ b/reread.py	2026-12-20 08:34:38
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""reread · M1 端独立复读同一组实物收据，用终稿和旧稿各分一次级，列出差异。只读输入。
++
++    python3 -B reread.py <新输出目录> <旧稿 grade.py 路径> <收据根目录>…
++
++终稿经 gradelock 加载（指纹不符即拒绝）。旧稿只为对照而加载，结果不作任何用途。
++每份带 tool 字段的 JSON 记：文件指纹、tool、旧稿等级、终稿等级、证据类别（receipt_guard，没有冻结文件和封包时间可用，
++所以这里最多到“同版资料”）。
++"""
++import hashlib
++import importlib.util
++import json
++import sys
++from collections import Counter
++from pathlib import Path
++
++sys.dont_write_bytecode = True
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import gradelock  # noqa: E402
++import receipt_guard  # noqa: E402
++
++
++def main(argv):
++    out, old_path, roots = Path(argv[1]), Path(argv[2]), [Path(x) for x in argv[3:]]
++    if out.exists():
++        print('%s 已存在，拒绝覆盖' % out)
++        return 1
++    final = gradelock.load()
++    spec = importlib.util.spec_from_file_location('grade_old', old_path)
++    old = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(old)
++    old_sha = gradelock.digest(old_path)
++    rows = []
++    for root in roots:
++        for f in sorted(root.rglob('*.json')):
++            raw = f.read_bytes()
++            try:
++                r = json.loads(raw.decode('utf-8'))
++            except ValueError:
++                continue
++            if not isinstance(r, dict) or 'tool' not in r or 'findings' not in r:
++                continue
++
++            def run(mod):
++                try:
++                    g, why = mod.receipt_grade(json.loads(raw.decode('utf-8')))
++                    return g, '；'.join(why)[:160]
++                except Exception as e:           # 旧稿对畸形输入会抛异常，如实记下
++                    return '抛出 %s' % type(e).__name__, str(e)[:120]
++            go, wo = run(old)
++            gn, wn = run(final)
++            cls = receipt_guard.classify(r, grade=final)
++            rows.append({'root': str(root), 'file': str(f.relative_to(root)), 'sha256': hashlib.sha256(raw).hexdigest(), 'tool': r.get('tool'),
++                         'old': go, 'old_why': wo, 'final': gn, 'final_why': wn, 'class': cls['class']})
++    out.mkdir(parents=True)
++    md = ['# 实物收据复读 · M1 端（R6）', '', '终稿 grade.py `%s`，旧稿 `%s`（%s）。' % (gradelock.FINAL, old_sha, old_path), '',
++          '| 收据根目录 | 份数 | 旧稿等级 → 终稿等级 | 证据类别 |', '|---|---|---|---|']
++    for root in roots:
++        rs = [x for x in rows if x['root'] == str(root)]
++        pair = Counter((x['old'], x['final']) for x in rs)
++        cls = Counter(x['class'] for x in rs)
++        md.append('| `%s` | %d | %s | %s |' % (root, len(rs), '；'.join('%s → %s ×%d' % (a, b, n) for (a, b), n in sorted(pair.items())) or '—',
++                                              '；'.join('%s %d' % kv for kv in sorted(cls.items())) or '—'))
++    diff = [x for x in rows if x['old'] != x['final']]
++    md += ['', '## 新旧等级不同的收据（%d 份）' % len(diff), '']
++    md += ['- `%s/%s`：旧稿 %s，终稿 %s（%s）' % (Path(x['root']).parts[-4] + '/' + Path(x['root']).parts[-2], x['file'], x['old'], x['final'], x['final_why']) for x in diff[:80]] or ['没有。']
++    md += ['', '共 %d 份收据。终稿等级：%s。证据类别：%s。' % (len(rows), dict(Counter(x['final'] for x in rows)), dict(Counter(x['class'] for x in rows)))]
++    # 边界例：合成收据，只为列出两版 grade.py 的行为差异，不是实物
++    Z = {l: '0' * 64 for l in final.LIBS}
++    good = {'tool': 'msl219 R5', 'schema': 5, 'mode': 'on', 'package': True, 'night_policy': 'chain', 'cand_sha256': dict(Z), 'frozen': dict(Z),
++            'frozen_from': {'kind': 'apply', 'sha256': 'a' * 64, 'tool': 'apply219 R5'}, 'blind': ['x'], 'waive': [], 'allow_missing': [], 'allow_bind': [],
++            'allow_ray_kernel': [], 'cand_dir': 'x',
++            'findings': [{'level': 'INFO', 'cat': '形状', 'lib': l, 'where': l, 'msg': '{"changed": [], "added": [], "removed": []}'} for l in final.LIBS]
++            + [{'level': 'INFO', 'cat': '链', 'lib': l, 'where': l, 'msg': 'ok'} for l in final.CHAINED]}
++    shape = lambda msg: [dict(good['findings'][0], msg=msg)] + good['findings'][1:]
++    cases = (('合格基准', {}), ('schema 为 5.0', {'schema': 5.0}), ('schema 为 True', {'schema': True}),
++             ('形状 msg 为 null', {'findings': shape('null')}), ('形状 msg 为列表', {'findings': shape('[]')}),
++             ('形状 msg 有重复键', {'findings': shape('{"changed": [], "changed": [], "added": [], "removed": []}')}),
++             ('blind 不是字符串列表', {'blind': 'x'}), ('缺 blind', {'blind': None}),
++             ('自称 apply 冻结但冻结文件 tool 不是 apply219 R5', {'frozen_from': {'kind': 'apply', 'sha256': 'a' * 64, 'tool': 'msl219 R5'}}),
++             ('多出未知库名的链记录', {'findings': good['findings'] + [{'level': 'INFO', 'cat': '链', 'lib': 'extra', 'where': 'extra', 'msg': 'x'}]}),
++             ('非进包 night_policy=a1 但 night 不是 A1', {'package': False, 'night_policy': 'a1'}),
++             ('进包 night_policy=a1 但 night 不是 A1', {'night_policy': 'a1'}))
++    md += ['', '## 两版 grade.py 的边界差异（合成例）', '', '| 例 | 旧稿 7786c394 | 终稿 1168d5df |', '|---|---|---|']
++    bound = []
++    for name, kw in cases:
++        res = []
++        for mod in (old, final):
++            try:
++                res.append(mod.receipt_grade(json.loads(json.dumps(dict(good, **kw))))[0])
++            except Exception as e:
++                res.append('抛出 %s' % type(e).__name__)
++        bound.append({'case': name, 'old': res[0], 'final': res[1]})
++        md.append('| %s | %s | %s |' % (name, res[0], res[1]))
++    md.append('')
++    md.append('旧稿会把上表中终稿判无效的若干例判成有效，个别还会抛异常。实物收据里没有落在这些边界上的，所以上面实物表的新旧等级全部相同。')
++    (out / 'reread.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
++    (out / 'reread.json').write_text(json.dumps({'final': gradelock.FINAL, 'old': old_sha, 'boundary': bound, 'rows': rows}, ensure_ascii=False, indent=1), encoding='utf-8')
++    print(md[-1])
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main(sys.argv))
+diff -ruN a/run_checks.sh b/run_checks.sh
+--- a/run_checks.sh	2026-12-20 08:47:11
++++ b/run_checks.sh	2026-12-20 08:35:46
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# 重跑 M1 R5 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
++# 重跑 M1 R6 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
+ set -uo pipefail
+ cd "$(dirname "$0")"
+ M="$PWD"

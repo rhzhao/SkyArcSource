@@ -1,0 +1,72 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R3/M3/selftest.py	2026-12-20 03:38:42
++++ selftest.py	2026-12-20 03:41:47
+@@ -1,4 +1,4 @@
+-"""02/M3 R3 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R3msl CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -481,7 +481,62 @@
+     return bool(ok)
+ 
+ 
++def msl_rule_tests():
++    """MSL R2 public rules adapted to M3 (M4-R2-03/04, frozen production, derivatives)."""
++    ok = True
++    hw = (A1 / "hardware.metal").read_text()
++    cd = (A1 / "clear_dusk.metal").read_text()
++    on = P.transform(hw, "on")
++    # frozen production: every derived library equals the frozen table
++    for name in P.NAMES:
++        src = (A1 / name).read_text()
++        for mode in ("split", "on", "sea"):
++            ok &= sha256(P.transform(src, mode).encode()).hexdigest() == P._PRODUCTION[mode][P._h(src)]
++    saved = dict(P._PRODUCTION["on"])
++    P._PRODUCTION["on"][P._h(hw)] = "0" * 64
++    ok &= raises(lambda: P.transform(hw, "on"), "production mismatch")
++    P._PRODUCTION["on"].update(saved)
++    # period chain: clear_dusk scene_ray pasted into hardware / night is refused
++    for name in ("hardware.metal", "night.metal"):
++        src = (A1 / name).read_text()
++        mixed = src.replace(P.function(src, "Bounce scene_ray"), P.function(cd, "Bounce scene_ray"))
++        ok &= raises(lambda: P.inject(mixed), f"period mix {name}")
++    hot = cd.replace(P.function(cd, "Bounce scene_ray"), P.function(hw, "Bounce scene_ray"))
++    ok &= raises(lambda: P.inject(hot), "unfolded scene_ray in clear_dusk")
++    # M4-R2-03 adapted: verbatim restoration of an allowed reflectedHit
++    allow = ("water_radiance", "reflectedHit")
++    bad = {
++        "state update removed": on.replace("            closest = distance;\n            index = candidate;\n", "", 1),
++        "early return before recheck": on.replace("    r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);",
++                                                  "    return metal::float2(hit.distance, float(hit.primitive_id));\n    r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);", 1),
++        "rule kept only in a comment": on.replace("    // Committing a hit could prune equal-distance candidates.",
++                                                  "    // (distance < closest || (distance == closest && candidate < index))", 1)
++                                         .replace("        if (distance < closest || (distance == closest && candidate < index)) {", "        if (distance < closest) {", 1),
++    }
++    for label, txt in bad.items():
++        errs, _ = C.check(hw, txt, allow, (), True)
++        if not any("verbatim restoration" in e or "lost coplanar" in e for e in errs):
++            print("FAIL reflectedHit bypass accepted:", label, errs)
++            ok = False
++    G1 = load("g1r1b", D / "jobs/02/R1/G1/patch.py")
++    g = G1.transform(hw, "on")
++    ok &= not [e for e in C.check(hw, g, ("reflectedHit",), (), False)[0] if "reflectedHit" in e]
++    evil = g.replace("    if (index != hit.primitive_id) gp.bits |= 1u << 14u;",
++                     "    if (index != hit.primitive_id) gp.bits |= 1u << 14u; index = 0u;", 1)
++    ok &= any("verbatim restoration" in e for e in C.check(hw, evil, ("reflectedHit",), (), False)[0])
++    # derivatives / implicit LOD in added code
++    for label, fn in (("dfdx", "metal::float3 m3_bad(metal::float3 p) { return metal::dfdx(p); }"),
++                      ("implicit sample", "float m3_bad2(metal::texture2d<float, metal::access::sample> t, metal::sampler s) { return t.sample(s, metal::float2(0.0)).x; }")):
++        errs, _ = C.check(hw, on + "\n" + fn + "\n", ("water_radiance",), ("m3_bad", "m3_bad2"), True)
++        ok &= any("derivatives" in e or "implicit LOD" in e for e in errs) or print("FAIL", label, errs)
++    errs, _ = C.check(hw, on + "\nfloat m3_ok(metal::texture2d<float, metal::access::sample> t, metal::sampler s) { return t.sample(s, metal::float2(0.0), metal::level(0.0)).x; }\n",
++                      ("water_radiance",), ("m3_ok",), True)
++    ok &= not errs or print("FAIL explicit level rejected", errs)
++    print("msl rules:", "PASS" if ok else "FAIL")
++    return bool(ok)
++
++
+ if __name__ == "__main__":
+-    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests()]
++    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

@@ -1,0 +1,28 @@
+--- a/api.md
++++ b/api.md
+@@ -1,18 +1,10 @@
+-# 07 / R28 / S3　接口冻结
++# 07 / S3 / R29　共享签名冻结
+ 
+-父稿 R27 ab75a5d6b7844cf1。原 Writer、Exact、占用图、双封口、预算与 ABI 均保留。
++父本 reviews/R28/07/input/S3。保留 R28 所有调用、布局及装配参数，无新增必接接口。
+ 
+-**P2 的聚集分支**可将私有 raster 内分派替换为一次委托。index 模块新增
++- P2 使用 index::writer_peak_parts(page_cap, direct, batched, local_cells) → Result<(u64,u64),Fault>。分别为每向保留和一次写者工作额，另列 claimed 与全建 held_map。仅 Local::finish_checked 可用 writer_peak_checked_parts。不得再叠加 s3_staging_bytes。
++- worker_payload_bytes(planes,gather) → Result<[u64;2],Fault> 仍按实容分开两列，不含 CSR、普通工人、页路和写者。prepare_worker_column(&mut Vec<T>, need, limit, &mut peak) 只收独占可弃列，先核、退旧、再申请，预测拒绝不计入实峰。它不代替 P2 的并发总预占。零聚集额度下有旧列必须在上个借期内先退。
++- P2 使用 lower::dusk_metered(day, fused) 同义条件。普通工人另计 lower::dusk_plain_worker_base()，页路由 tracked 工人含固定额计峰。非复用页路也要 tracked。聚集可直接调 lower::raster_dusk_with_scratch，或用 index::raster_strip_with_worker。仅按面号直读另需 STRIP_REUSE。无工人的兼容入口不接计量页。
++- M2/P2 同票一次装齐工作区限额，日向另核独立准入，黄昏另核本票页与分箱，借前拒缺。S3 不持外部限额、不替发票、不得据 S3 封口推定准入。Busy 续用原封口与账，失败撤本票，不猜共享丢位。
+ 
+-~~~rust
+-pub fn raster_strip_with_worker(
+-    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+-    all_min: Option<&mut [f32]>, fused: bool, scratch: &mut lower::DuskScratch,
+-) -> Result<[u64; 2], Fault>
+-~~~
+-
+-这一路用 lower::dusk_metered(day, fused) 判定页路。非融合、黄昏、PAGE_DUSK 开时，无论 STRIP_REUSE 开关，P2 都要持有 tracked 或 S2 的批次工人。S3 直接把该工人的 scratch 传给 lower::raster_dusk_with_scratch。P2 直接按同一条件调用 S2 也可，无需再进 S3。无工人参数的兼容入口不能自行证明开支，生产页路务必走带账入口。Indexed 的按面号读仍另需 STRIP_REUSE，不能据此缩小计量条件。空带也计工人固定份额。
+-
+-**容量**　仍提供 worker_payload_bytes(planes,gather) → Result<[u64;2],Fault>，按容量返回平面、聚集两个独立字节数，含闲列，不含 CSR。prepare_worker_column(&mut Vec<T>, need, limit, &mut peak) 只用于独占可弃列，单列限额由同一借区剩余可用字节决定。P2 或 S2 的工作区账须覆盖借入、增长前、实容、退借和失败高水。每向分项各自受限，不能用总额补差。已有等效工作区账时勿重复计。
+-
+-**退出**　失败作废本带与本生产票，禁止同票补建；S3 不发票、不合并故障位、不直接发布。M2/P2 在点源借期内冻结日昏各自凭据后才派工，先收两向故障再决定发布或重发。iOS 保持默认关，候选只在独立研发副本。
++**同轮分项落点**　按 P2 的分列方案，普通工人固定额在 PeakItems.plain_workers 时，M2 传 held.items.plain_workers 给 S1 admitted_with_plain 的 ordinary，S2 页峰只收 tracked。若最终统一归到 items.dusk 才可传 0 并使用 S2 含普通工人的整项结算。两种口径只能选一个；S3 的 writer_peak_parts、worker_payload_bytes 都不含普通工人费。日向即使启用 PAGE_DUSK 也用 plain，不能仅以 PAGE_DUSK 开关认作已付。

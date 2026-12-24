@@ -1,0 +1,881 @@
+--- a/api.md
++++ b/api.md
+@@ -1,3 +1,3 @@
+-# 03 / X1 · R5 v5 · 预研接口
++# 03 / X1 · R6 v6 · 预研接口
+ 
+ 仅供[独立报告](report.md)及离线反例复算。支持范围为 Python 标准库标量模型。未创建客户端开关、接包、改动 218 或正式 MetalFX。
+@@ -12,5 +12,11 @@
+ 8. `reconstruct(validLinearInputs) -> LinearOutput -> toneMapAndPost -> BGRA8Unorm_sRGB -> observe/Composite`。先过内部与输出尺寸两道线性化对照。缺输入或安全上限不明即停，回完整原空间设置。
+ 
+-**R5 接口差异**
++**R6 接口差异**
++
++- `motion → compare(rawFootprint, submittedHalfFootprint) → fourPointHistory`。按最终提交的运动重建坐标。两轴任一跨格或任一四点越界均拒历史。
++- `Chain.submit(..., a_ready, a_commit) → Decision`。a_ready 表示独立资源可用，A 与 T 的总额度另检。a_commit 是模型内的提交确认。当前代完成错误立即锁存 a_pending，跨 fresh 和 hold 保留，成功提交 A 后才解除。a_intents 与 a_frames 分列。A 保留本次快照，独立 finish_a 退休。旧代迟错仅 retired_discard。
++- [块内写回模型](rank.py)仅在 CPU 比对 L/G 原序及紧排地址。`begin → produce → acquire → consume → release → cancel`。按原行序排槽，完整批头加 u64 帧号，最后读者退出后才可换槽。未证明记录完整性不得消费。新头配旧记录只能由额外独立核对发现，禁止启用。
++
++**沿用 R5 接口**
+ 
+ - `clock(prevSubmitted,Stamp) -> pause | advance | reset | reject_reset`。先验时钟，后取 drawable。按 tick 的二维风分量重算漂移。内容变化由同一 scaler 在下次提交设置 shouldResetHistory，不读前驱，不毒化在途帧。资源换代与错误隔离另行处理。
+--- a/report.md
++++ b/report.md
+@@ -1,3 +1,3 @@
+-# 03 / X1 · R5 v5 · 射线调度、运动矢量和 MetalFX 降噪超分
++# 03 / X1 · R6 v6 · 射线调度、运动矢量和 MetalFX 降噪超分
+ 
+ **结论**　建议维持 218 原片元硬件求交与现有显示路径。先证明同代命中、原像素回写和整帧收益，再单独判断降噪。若可见问题来自错误遮挡、共面取错楼、时段错配或陈旧倒影，先修确定性错误。没有随机噪声证据，不能预设降噪有益。当前只交[接口草案](api.md)、离线置换、拉取、坏帧及成本模型、静态核查和后续试验规格。无接线、无新开关、无版本消耗、无设备或 GPU 操作，性能、画质和支持性均缺测。文档不改变任何对象、区域、资产或缓存，无重烘焙项。
+@@ -13,5 +13,5 @@
+ ```
+ 
+-另依清单逐项校验 52 份 Apple、共用 WGSL、仿真与气动源文件及 A1 七份 MSL，均匹配。源码定位只代表冻结输入。
++R5 已依清单逐项校验 52 份 Apple、共用 WGSL、仿真与气动源文件及 A1 七份 MSL，均匹配。源码定位只代表冻结输入。
+ 
+ - [旧验证表](../../../../../../../../Deliveries/Metal217/Data/03-verification.csv) 的 A、A′、B、C 各有 245,717,489 条有效射线，49,856,895 次窄查，未报距离位差、漏写、重复或溢出。[旧独立复核](../../../../../../../Metal217/jobs/O03/report.md) §2–5 指出 A 是捕获后 compute 回放，A′ 同时改了压紧、执行形状和存储。捕获没支付完整的片元导出和回填成本，零射线帧也不能证明覆盖。不能据此宣称分组提速或外推至 218。
+@@ -20,7 +20,22 @@
+ 
+ 
+-### R4 逐项答复
+-
+-本稿唯一父本为 D/reviews/R4/03/input/X1。核对 intake.json 所指清单 `9f511c4b80cdd5d28f6b2d0923be3e50d9de410377a0df4269f21c9220b78cb2` 12/12 项及 X1/SHA256SUMS。已读 jobs/03/R4 下 N03、J03 两份原件，指纹逐一匹配 reviews/R4/03/decision.md。见 [输入指纹](inputs.sha256) 与 [模型输出](evidence.txt)。责任人 X1，收件主线程。以下更改只在预研规格和 CPU 模型成立，不能据此解除运行时门槛。
++### R5 逐项答复
++
++R6 的补丁父本为 D/reviews/R5/03/input/X1。intake 清单 `60b54ef27c3fb9341866246aba65ec46e873b998a725b9e84c04c01350b0a3fc` 共 9 项，含合同、假设和 7 个 X1 文件。已逐项核验。两份 R5 评审原件与 decision.md 指纹一致。责任人 X1，交主线程。只改 CPU 模型与说明，维持 218 同画质 A，默认关闭所有候选。
++
++**冻结差异**　冻结目录没有 evidence.txt、inputs.sha256、作者校验表和上一轮补丁。与 jobs/03/R5/X1 最终交付相比，七份共有文件中 badframes.py 和 report.md 字节不同。独立核验后保留作者终稿中的时钟、回退初稿和 §6 归因表，再相对冻结版完整出差异。评审以冻结版为准，不把后补文件算作当时已验证的证据。见 [输入指纹](inputs.sha256)、[本次输出](evidence.txt) 与 §8。两份原件均保留原样。
++
++| 收件 | 裁定与本次处理 | 可复算证据与限制 |
++|---|---|---|
++| N03-R5-01 · P1 | 本轮改 §4.2、badframes.Chain。当前代错误先锁存回 A，旧代迟错仅退役 | 单帧故障后四次 hold 再提交同快照 A，乱序 2 先于 1、复入 reset、旧错不打断新代。实际调度未验 |
++| N03-R5-02 · P1 | 本轮改 §4.1、motion。原投影与最终 half 的四点范围必须完全相同 | x/y 正负方向 12 个跨格反例、同 ID 近墙、边界与静态抖动。SDK 实际采样域未验 |
++| N03-R5-03 | 本轮改 §4.2、§5.1。意向与确认分离，A 有独立在途表和完成入口 | 三个 T 阻止第四帧，释放一额后 A 占用，混合总数不超过三。共享资源实寿命待核 |
++| N03-R5-04 | 本轮改 §6、§8。补齐 O/J/D/T、L/G/H、所有复算入口、全稿和 R5→R6 补丁 | 本轮重跑 grid.py 的 96 组及 37 项负控，不追认冻结时成绩。由主线程重新冻结复审 |
++| J03-R5-01 | 并行试 §2.5、§5.3。rank.py 比对 L、G 两种块来源的原址和紧排结果 | 每路 96 组加 7 个边界夹具。验证四字归属令牌、秩和唯一消费，非 RT 实测 |
++| J03-R5-02 | 并行试 §2.5。同帧双读者、代号、封存和释放，回绕前停 | 旧头、漏写、错批、重复序号均拒。新头配旧记录能骗过帧号，独立对照拒绝，仍阻断接入 |
++
++### R4 逐项答复归档
++
++R5 的父本为 D/reviews/R4/03/input/X1，以下为历史处理记录。
+ 
+ | 收件 | 裁定及处理位置 | 证据与剩余缺口 |
+@@ -228,4 +243,23 @@
+ 越界 lane 在 L/G 仍参加所有适用屏障。每个有效 lane 独占一个秩，组间前缀不相交，所有非空槽形成 [0,R_tile)。读取转发后的原像素标志，禁止用消费 lane 自己的标志。空组不读载荷，组内块大小、原行序和原 p 写回始终一致。H 不将稀疏槽当紧排槽。CPU 核完整块覆盖、唯一 writer、P3 唯一消费，与反序等深参照及三路原像素集合核对。测试 16×16 仅末 lane、17×19 末行末列、同深覆盖与 discard、满块、全空、随机分层，注入错代、漏块、重复块、非法组号、异 lane 标志、坏浮点、丢写与错写。令牌不代表真实命中或像素。见 [共享拉取逻辑](pull.py) 与 [双射和成本](grid.py)。
+ 
++### 2.5　原序块掩码与同帧复用
++
++[rank.py](rank.py) 是独立 CPU 对照。对 §2.4 的 L 和 G 分别比较原像素 BounceMap 与紧排写回。H 不参与。保留 P1、原照明、同代硬件查询规格、12 项绑定、P3 导数、深度、owner64 和等深败者拒绝。仅对非夜间主图建筑 2/3/5/6/7 考察用临时 buffer 替代 texture 15 的结果区。未占宿主槽、未分配任何新常驻，未应用于阴影、镜像、水面、机体、夜间或跨帧历史。
++
++**寻址**　16×16 块 t 有固定 256 个 16 B 结果位。块头小端打包 8 个 u32 掩码、8 个 u8 独占前缀和 1 个完整 u64 frameGen，共 48 B。最大前缀 224，总数 256，计数与地址乘加采用足宽受检整数。原格 i=16·localY+localX，s=i>>5，b=i&31。P2 仅以原行序生成有效集，越界位恒零。槽 j 的写址为 256t+j。G 为空也写零掩码头，L 不派空块。P3 先完成导数与原裁剪，再过深度、owner、站点、发射谓词和本像素 flags.valid，非委托不得探测块头。核对批头和帧号，要求 mask[s] 本位为一，按下式回读。
++
++```text
++rank = prefix[s] + popcount(mask[s] & ((1u << b)-1u))
++require rank < sum(popcount(mask)) <= 256
++address = checked_add(checked_mul(t,256),rank)
++require address < 256*N
++```
++
++每段按低位个数取唯一秩，八段前缀互斥，合并后与原顺序双射。CPU 逐项对照 pull.run 的 (t,slot)→p 表及独立逆序等深参照。P3 与 audit 使用相同不可变结果，审计读取不计入 P3 消费。P2 发射集合、唯一写回和 P3 消费集合必须一一对应，包括“已写但无人读”。任一异常使整帧不可发布，回同快照完整 A，禁止局部补直查。
++
++**寿命与故障**　批头固定命名空间、场景、资源、池、视图和本次帧号。每槽 frameGen 在同一命名空间严格递增，0 禁用，弃交也消耗号。此号独立于 T 成功提交计数，同帧重试必须取新号。达到 u64 上限时禁止回绕，先排空所有槽和读者，再用新命名空间与新后备存储，不在同一旧存储上从 1 重来。CPU 单槽模拟保留残字节，L 未派块不得沿用旧头。失败代先隔离，不准新读者。写完各记录后先核完成数，组内写入可见后再由唯一写者发布头，编码器边界同步后才封存供读。每次读前复核完整 Lease 和持有权，两个读者均释放再关闭。若真实资源或同步不支持就停。不得据反射 weight 自动改变遮罩语义，D/T 仍按原输入单独验证。
++
++**负控限制**　旧头、漏块、记录已写而头未写、同低 32 位不同帧、头位缺失、秩越界、伪批头、漏消费、活跃读者覆盖与重试复号均可拦。正常写入不完整时禁止封存。强行在封存后替换一个记录为旧代值，帧号仍能通过，独立原序令牌对照才会拒绝。故块头不能证明每条记录完整。模型的 read 仅为诊断取值，consume 必须通过对照方能接收。没有独立证明时保持 A。未引入逐像素代号、跨帧结果缓存或额外常驻校验表。
++
+ ## 3　原生缺口、线性化和 SDK 门槛
+ 
+@@ -296,14 +330,19 @@
+ else:
+     mv = pixel(pc) - pixel(nc)
+-    prevSample = pixel(pc) - jPrev
+-    if footprintOutside or mismatchedIDOrDependency or incompatiblePreviousDepth:
+-        reactive = 1                           # keep mv
+-if !finite2(mv) or any(abs(mv)>65504): mv=0, reactive=1
+-else if !finite2(half2(mv)): mv=0, reactive=1
+-else if maxAbs(float2(half2(mv))-mv)>0.25: reactive=1
++    if !finite2(mv) or any(abs(mv)>65504): mv=0, reactive=1
++    else if !finite2(half2(mv)): mv=0, reactive=1
++    else:
++        submitted = float2(half2(mv))
++        prevSample = pixel(pc) - jPrev
++        submittedSample = pixel(nc) + submitted - jPrev
++        if maxAbs(submitted-mv)>0.25 or reset or missingHistory: reactive=1
++        else if eitherStencilOutside or stencil(prevSample)!=stencil(submittedSample): reactive=1
++        else if !compatible(load4(submittedSample),ID,pc.z/pc.w,near,slope,skyCoverage): reactive=1
+ if skyCoverage: reactive=max(reactive,1-layer.a,cirrus_weight)
+ ```
+ 
+ 左上输入像素，x 右、y 下，中心 (x+.5,y+.5)，motionVectorScaleX/Y=1。只以实际光栅覆盖判断当前样本，不能因去抖后 x/y 略越界误删。有限点无对应、非有限、w≤ε 或当前和前一位置任一深度越界均无有效投影，超出纹理边界有有限投影仍保留 mv。遮挡检验用前一帧预测的 pc.z/pc.w 和相同投影约定的反向深度，从前帧连续像素位置计算左上邻点 floor(prevSample−0.5)，按整数地址读 2×2 的 prevDepth 与 prevID，禁止双线性。任一点越界、非有限、缺失、身份或依赖不符、离预测深度超容差均拒历史。天空只接受背景 ID 和零深。有限点用上帧投影近面 n，分别算 d_pred=n/(pc.z/pc.w)、d_i=n/z_i。四点逐个检查 |d_i−d_pred|≤tol，同时 min(d_i)≥d_pred−tol。视距取沿相机前轴的米数，不使用固定的反向 Z 差。无效 near、零深或非有限视距直接拒绝历史。无可信候选仅拒历史。远天分支不做 z=0 有限点逆投影，非天空零深度不伪造天空。
++
++**最终采样范围**　当前未抖动坐标 a 对应 rasterCenter+jNow，上一帧原投影为 b。分别对 b−jPrev 与 a+float2(half2(b−a))−jPrev 求 floor(xy−0.5) 及右、下、右下邻点。任一坐标非有限、越出输入或两轴任一邻点集合不等时，在读取历史前拒绝。通过后仅取最终集合四点，不作并集，额外纹素读取为零。额外支付转换与两轴取整比较。x=100.5 到 1124.375，jPrev=−0.0625 时误差只有 0.125 px，但中心 1124.4375→1124.5625，列集从 {1123,1124} 变为 {1124,1125}，拒绝。横纵双向、同 ID 更近墙、异 ID 和同深跨格都拒。同格且合法的舍入可保留。真实滤波域不明时停止 T。
+ 
+ **线性容差模型**　tol=max(0.002 m,0.001·d_pred)+s。s 是由预测同一物质面斜率和采样足迹给出的保守距离变化上界，不得从历史遮挡差反推。模型仅接受 0≤s≤0.02·d_pred，无法界定斜率则拒历史。常数均为反例夹具，需用同输入复拍、量化和几何误差另行标定。camera.rs:62 的 n=0.15 m 时 2000 m 与 1500 m 的反向深度仅差 0.000025，固定 0.0001 会放行。新门限在平面为 2 m，拒绝 500 m 同 ID 偏差。0.4 m 的斜面四点为 0.396、0.399、0.401、0.404 m，取独立 s=0.0041 m 时容差 0.0061 m，全部通过。近面取实际前帧值，不跨相机硬编码。测试中 history=None 只用于分离运动算术，真实缺历史按 reset 处理。
+@@ -332,10 +371,15 @@
+ 
+ - **已知时钟来源**。mod.rs:1053–1080 地图泵送可能在静止时以 start.elapsed 重采墙钟，frame.rs:185 把 s.time 放入 eye.w。飞行 s.update 和回放 t.advance 在 mod.rs:1061,1114 已先于 1221 的 gpu.draw 推进。render.rs:480–482,565–571 的满队列或 drawable 拒交不能回滚外部 Session。trial.rs:238–245,422–428 首次按帧号求时，首个成功提交后重锚 epoch。照片及诊断保持 FixedReplay30Hz，实时 Nora 后续转 RealtimeNora，域切换 reset。不可用固定 tick 反推前驱。
+-- **快照规则**。每视图按提交号保存 clockDomain、实际 eye.w、cloud_drift、完整 uniforms、pose、mist、车辆、相机与依赖。FrozenMap 冻结时钟和云漂移，流送、预览结束和 UI 补帧沿用同一冻结值，仅显式编辑切换。218 未冻结，未与同输入 A 对齐前地图不接 T。FlightSim 使用已提交时间差。相同时间且动画状态不变时仅时间位移为零，转镜照算。拒交不推进渲染前驱，下一次用两次实际提交之差。跨域、倒退、冻结值漂移、后台或 Δt>dt_max 重置后重新取快照。0.1 s 仅为 CPU 反例阈值，须按动态误差标定。非有限时间或漂移立即拒交并隔离历史，等有效新输入。
+-- **初始化**。`scene.rs:858–910` 的 first_city 初始化与稳定化 encode_snapshot 禁止读写时域历史、推进相位或调用时域 scaler。正式首帧 reset。每个视图、臂、尺寸、历史世代独占有序实例。上一帧指同实例上一次真实编码且成功提交的前驱，不是仿真 tick、任一环槽或最后上屏帧。
++- **快照规则**。每视图按提交号保存 clockDomain、tick、实际 eye.w、二维 cloud_drift、完整 uniforms、pose、mist、车辆、相机与依赖。FrozenMap 冻结时钟和云漂移，流送、预览结束和 UI 补帧沿用同一冻结值，仅显式编辑切换。218 未冻结，未与同输入 A 对齐前地图不接 T。FlightSim 使用已提交时间差。相同时间且动画状态不变时仅时间位移为零，转镜照算。拒交不推进渲染前驱，下一次用两次实际提交之差。跨域、倒退、冻结值漂移、后台或 Δt>dt_max 触发内容 reset。0.1 s 仅为 CPU 反例阈值，须按动态误差标定。非有限时间或漂移立即拒交并隔离历史，等有效新输入。
++- **二维漂移**。graphics/src/session.rs:128,181,304–305,344–345 的 [f32;2] 初值为零，每步累加 [wx,wz]/120，frame.rs:156–157 各取一轴。以实际 T 前驱的 drift 为起点，对声明跨度内每 tick 的风逐轴按 FP32 除、加并舍入。恒风近似 Δtick·wind/120 仅作解释。缺风记录、任一轴不一致、非暂停时 tick 不递增、跨多 tick 未声明、时间不动而漂移变化，都做内容 reset。静止时 tick、时间、漂移均相同且无新风记录才算暂停。固定回放可显式声明多步，不能假设每次提交仅一个仿真步。时钟、风或漂移非有限先拒交，后续有效 T 重置。先核 Lease 与时间，再查资源和 drawable。
++- **初始化**。`scene.rs:858–910` 的 first_city 初始化与稳定化 encode_snapshot 禁止读写时域历史、推进相位或调用时域 scaler。正式首帧 reset。每个视图、臂和资源配置独占有序实例，历史 epoch 可在同实例递增。上一帧指同实例上一次真实编码且成功提交的前驱，不是仿真 tick、任一环槽或最后上屏帧。
+ - **只读准备**。218 的 render.rs:534–575 先执行 scene.encode 再获取 drawable。scene.rs:854,941,1068,1101,1272 会改变 stream.active、effects、cell、leaves 和 poses，取消上传不能逆转这些变化。未来 T 必须先确认有效快照和可用槽，获取 drawable 前只读试算。失败不得推进上述状态、历史、事件号和抖动。外部仿真或流送若已独立跳变，按影响区拒历史，无法界定则全局 reset。
+ - **成功获取后**。分配与旧代隔离的写槽和暂存状态，冻结 advance 后的流送清单，重新校核所有版本。完成场景、引导和 scaler 编码，再后处理、Composite/observe、present、commit。弃交则撤销预留、取消上传并作废试写键。已触及暂存或实例则以独立 attempt 标记试写槽，销毁未提交编码后整代退役，不复用污染槽。attempt 与成功提交号分开，不发信号、不推进成功序号、不把试写发布。旧场景保留。
+ - **提交后**。同一串行提交锁内发布前驱号、相位、矩阵和场景写代。错误回调在同一锁下立即标毒本代、阻断新链入并撤销暂存等待，之后才缓冲乱序完成记录。提交前在锁内复核 generation，防止已编码未提交帧越过隔离点。只有资源释放与统计按提交序核销。失败使依赖的后继失效，旧代迟到不得覆盖新头部。故障仅能阻断后续发布，不能撤回已发出的 present。验证阶段先隔离离屏结果，证明安全再进入显示路径。旧 Surface 与元数据最后一次引用退休后方能释放。
+-- **失效**。切镜、跳播、模式/尺寸/档位/时段改变、锚点变化、后台、断链、闪电和未知影响范围均全局 reset。局部失效须有完整接收者覆盖。重建 Surface 或销毁前排空或将旧资源挂到退休队列，最后使用者达到 Completed/Error 才回收。地图保持预览和静止补帧停绘，不为历史持续唤醒。
++- **内容 reset**。切镜、跳播、时段、锚点、闪电、时钟断链、后台恢复、未知影响范围或 A 间隔置 reset_pending。下次有效 T 在原 Surface、原 scaler 设置 shouldResetHistory=true，不读 prevID、prevDepth 或历史运动。当前引导仍须齐全，运动无对应时写定义良好的零占位并置 reactive=1。提交时才递增 history_epoch，重启相位。旧在途正常结果按序 complete，不允许旧内容恢复为新头部。局部失效须证明接收者完整。地图仍按需补帧停绘。
++- **资源换代**。I/O 大小、格式或档位变化时 retire(poison=false)。正常在途帧保留完成状态，默认排空再分配。仅非原生且另获峰值核准时 overlap_approved=true 才可双代并存。GPU Error、已触及实例的 encode abort 或 Lease 错代用 poison=true 隔离故障代，不将普通内容 reset 记为故障。隔离槽按 (generation,slot,historySlot,attempt) 登记，未提交编码已销毁且零引用则立即释放，否则最后一条 live 引用完成或报错再从 quarantine 移除。旧代迟错不得使新代失效。
++- **完整 A**。所有 T 非提交决定显式返回 fallback=A。T 无能力、槽满、等待排空或弃交时，若同一有效快照、独立 A 资源与显示目标可用，直接从头按原设置走 A。A 不等待 T 的 pool、ring 或事件，不消费任何部分结果，不推进 T 的提交号、相位或前驱。模型的 route=A 表示模拟提交已确认，不代表实际显示。A 也必须服从共同资源与在途上限。a_ready=false、快照错误、时钟非法或无 drawable 时 route=hold，保留上一完整场景，在首次可用机会重取同代快照再走 A，不允许在污染输入上伪造 A。当前代已提交报错返回 discard_fallback_A，首次安全请求强制完整 A。旧代迟错只隔离旧代，不能重新发布过时画面，不能撤销已发 present。stale 和 defer 是回调核销状态，不是新的绘制请求。A 不写 T 历史，切回 T 的首帧强制 reset。
++
++**提交和退休**　当前代 T 完成报错先锁存 a_pending，再隔离资源。fresh 只初始化资源与 reset_pending，不能消费回退义务。A 意向按 a_intents 计数，快照、时钟、目标、额度或确认缺失均 hold，只有 a_commit 确认才清锁存、增加 a_frames 并登记 a_jobs[serial]=本次有效快照。finish_a 仅释放对应的 A 引用和额度，重复回调无效。A 报错重新锁存。旧 T 迟错返回 retired_discard，不能改健康新代的锁存、相位或前驱。T 复入 reset，不读旧历史。所有检查和登记未来须在同一提交锁内完成，模型仅串行推演。
+ 
+ ## 5　同步、存储与写回分解
+@@ -347,9 +391,10 @@
+ | A、group32 | 一遍主光栅。group32 需一致归约、交换、求交后汇合 | 不假定零寄存器溢出或有效组占比 |
+ | 稠密 | 三遍光栅，visibility → 预检 → emit → trace → replay。预检独立 compute 时有四处编码器边界 | 额外顶点、深度、排序、同步全计。水体默认不入队 |
+-| 拉取 MRT | 两遍光栅。P1 → compute 2a/2b → P3，两处边界。2a 与 2b 之间列表和间接参数写后读屏障，组内分两次屏障 | 32P 全幅写回，非 32R。若间接参数需分编码器或显式 fence，另计切换与等待 |
++| 拉取 L MRT | 两遍光栅。P1 → compute 2a/2b → P3，两处边界。2a 与 2b 之间列表和间接参数写后读屏障，组内分两次屏障 | 32P 全幅写回，非 32R。若间接参数需分编码器或显式 fence，另计切换与等待 |
++| G、H MRT | P1 → 全网格 compute → P3。两侧边界不变，无列表写后读 | G 空块一次组屏障，非空两次，H 无压紧屏障。空组仍占用调度和核资源 |
+ | 拉取 ROG 假设 | 同上，另有同像素有序写竞争 | 32αR 写回，α 为覆盖倍率。若最终 R=0 仍有过绘，直接按实际写数 E 计 32E。同步不成立退回 MRT 或 A |
+ | 时域附加 | 主图或 P3 → unpackMasks → scaler。新增独立解包编码器，前后两处依赖边界 | RG8 Store 可见后读 2P，写两张 R8 共 2P。写后读同步，同时等 motion、深度、其他引导和曝光。scaler 内部编码器数未知 |
+ 
+-使用 tracked 资源和有序依赖，跨队列须显式同步。P1 深度、标志、身份与射线在 P2 使用前可见。P2b 写完 BounceMap 后 P3 才可读。解包与重建间禁止提前回收附件。M=1/2/3 份拉取暂存按成功提交号轮转，每代独立 Surface、pool、ring4、scaler、live 与事件表。总在途上限三帧，包括退休代。当前代发生失败立即切断并丢弃全部在途结果。旧代报错只核销旧代。提前完成的回调只入表，错误隔离不等队首。
++使用 tracked 资源和有序依赖，跨队列须显式同步。P1 深度、标志、身份与射线在 P2 使用前可见。P2b 写完 BounceMap 后 P3 才可读。解包与重建间禁止提前回收附件。M=1/2/3 份拉取暂存按成功提交号轮转，每代独立 Surface、pool、ring4、scaler、live 与事件表。总在途上限三帧，包括退休代。模型按 len(jobs)+len(a_jobs) 统一计入 T、退休代与 A，a_ready 仅表示独立 A 目标和资源就绪，不能覆盖全局额度，不能据此突破总上限。仅故障隔离时切断并丢弃该代未核销的在途结果。旧代报错只核销旧代。提前完成的回调只入表，错误隔离不等队首。
+ 
+ **无信号故障**　M-1/M-2 不预排 GPU encodeWaitForEvent。pending_waits 仅为 CPU 复用意向，槽仍被占用则返回 wait，不提交消费者。保守等包括 P3 的命令完成，成功核销才确认 signaled_val 并允许复用。生产者中途 Error 即使永远无事件信号也能取消意向、整代隔离，绝不伪造成功。若完成状态也未知，停止新提交且保留资源，不以超时当完成。M-3 同样受在途和历史读者约束。该方案可能降低并行度，等待和回调延迟全额计入。没有模拟真实事件或假设已排等待可撤回。
+@@ -402,7 +447,33 @@
+ 单点时域 P 项含七输入和分离遮罩写读 72P、当前身份写与历史身份和深度读 20P、紧凑分类写读 4P。解包的 2P 读和 2P 写分别已在紧凑分类与分离遮罩中，不能再加一次。四点按每像素多三次 (8+4) B 整数地址读取，天空 motion 只在拉取共存时加一次全屏读写，无新分配。合并拉取和时域时减去共享深度同一次写的 4P，保留 P3 Load 和时域消费者各自读取。稠密对照的 80P 为 owner 一写三读 64P、深度 16P。192R 为 ray 一写两读 96R、续算 64R、结果 32R。未来若三水体各扩 Δᵢ 字节且分区容量为 Cᵢ，另加 ΣΔᵢCᵢ 驻留与 2ΣΔᵢRᵢ 字节/帧，未核定前一律直查。物理 DRAM 无法据此推断。
+ 
++**L/G/H 成本界**　L 的单槽为 57P+4N+12 B。G/H 为 57P，均衡每槽减少 26124 B，原生减少 90228 B，m 槽乘 m。G/H 的逻辑 MRT 流量为 59P+64R B/帧，包含 32P 载荷 Store、8P 深度、16P owner、3P 标志及 64R 射线与结果。相对 L 少 Fₜ+24+16Aₜ B，范围 [24,P+24+16N]。按 L 旧口径含空路参数读写，若实际空表不读参数按实扣除。G 与 L 在 localXY 之外暂存最多 256 B 标志，组内计数另计。若跨 lane 再读全局标志按实际字节扣回。H 无此暂存。G 还会运行 N−Aₜ 个空组。模型仅计逻辑流量，不预判缓存、溢出、占用率或整帧收益。
++
++| 同分辨率内的独立夹具 | 均衡 | 原生 |
++|---|---:|---:|
++| R=N，每块一条，L−G 字节/帧 | 1,764,888 | 6,086,859 |
++| 同 R 集中在完整块，活跃 / 空块 | 26 / 6502 | 89 / 22465 |
++| 集中时 L−G 字节/帧 | 7096 | 24232 |
++| R=P/4，45 帧/s 假设，G/H GB/s | 5.604 | 19.325 |
++
++**紧排差额**　替代 16P 结果区，单槽另计 16(256N−P)+48N B。均衡 172032+313344=485376 B，原生 765648+1082592=1848240 B。m 槽按 m 倍，双代再分开计。仅 16 B 结果本身仍为 32R 读写。G 头写 48N、L 写 48Aₜ。理想读取帧号、掩码与前缀按 16R 估计。若校验完整头，按每读者 48R 计。R=P/4、45 帧/s 单个 P3 读者加 G 写头为 0.9107 / 3.1407 GB/s。验证读者、额外校验和屏障另计。不能以缓存命中抵扣，不能据此确认散写消失或整帧获益。后续只允许 L 原址对 L 紧排、G 原址对 G 紧排，分别固定相位、消费者与提交序，不混换块来源。
++
+ **硬停止**　先核准每档进程安全驻留上限和预留量。若上限未知，或同包 A 实际驻留 + 去重后的候选额外峰值 + 在途重叠 + 新旧代重建 + scaler 内部历史 + 安全余量 ≥ 核准上限，则禁止进入该档飞行。原生先单独核紧凑池与峰值。无法界定内部历史或退役上界、持续增长、分配失败或内存压力均退出，不靠降分辨率过关。所有数值来自 [离线模型](model.py)，无 DRAM、GPU 或机型成绩。
+ 
+ ## 6　未来独立试验和退出
++
++**先隔离拉取成本**　先用原空间尾段、同一组建筑胜者和同一输入，分别跑 L、G、H 和 A。各差值为前者整帧耗时减后者。L−G 同时包含列表生产、间接调度、避免空组与局部性变化，不能解释为单个原子代价。G−H 仅比较格内压紧相对稀疏 lane 的净成本。H−A 还包含双遍、可见性、导出、求交阶段迁移及回写，L−A 独立实测总差。固定 R 的分散和集中场景各自配对，不跨场景相减。R=0 只核退出。若 L 慢而 G 快，查跨块调度。若两者均显著慢于 H，停止压紧方向。每项须过各自同码波动，禁止相加推导整帧。
++
++**再隔离采样、引导与重建**　先过 §3 两级线性化与 AA 步长门槛。上游 q 先固定为直查，再对单一入围队列独立重复。下表 O 为离屏对照标签，输出尺寸仍用 §3 的 O。每条完整序列从独立 reset 与预滚开始，仅有一个末端消费者。输出统一为 RGBA16Float，之后同尺寸 tone-map、post 和合成。J、D 只作离屏定位，不显示，不报同画质收益。
++
++| 诊断臂 | 固定 q 后的唯一变化 | 可归因的整帧差 |
++|---|---|---|
++| O | 无抖动，线性颜色固定重采样到输出 | 对 S 单列颜色域与后处理迁移 |
++| J | 加真实相位、视锥余量、镜像与云投影 | J−O 为采样变动，含覆盖及光线变化 |
++| D | 加完整引导、四点核查、深度 Store、遮罩解包、曝光与独立提交前驱，仍固定重采样 | D−J 为引导及引擎历史成本，含附件与等待 |
++| T | 与 D 同一生产路径，仅换降噪重建器 | T−D 为相对固定重采样的净增量，含额外读取、内部历史和等待 |
++
++D 与 T 的生产 PSO、格式、Store、读写顺序、目标池及四槽寿命相同。D 不调用 scaler，不复制其私有历史。固定尾段也等解包完成，非计时序列检查所有写入与有效使用。若保活必须添加额外读回或无法证明写入，则两项相关差值都不判。T 的实例初始化、内部历史峰值、首个 reset 帧与稳态分报。若 D−J 已耗尽队列可确认的节省，先排查引导和等待。
++
++若 T−D 随 q 改变，先逐帧核对同相位和同提交序的原色、深度、引导、遮罩、曝光、前驱和 reset，再查两种 q 的射线、命中和散回。任一输入有差即退回上游。输入一致仍有差只列为排队、驻留或带宽交互未决。拒交、切镜或错代造成不同前驱则整段不配对，从 reset 重跑预滚。固定 690 姿态仅定位。无可靠高精度原点、线性化失败、退役或安全上限不明、原生不支持 1× 时相应 T 留空。下列四格只保留端到端对照，不能据此分离重建器或队列的单项成本。
+ 
+ 1. 复现同包全关 A。先单独考察 §2.1 SIMD，再在预算许可时独立考察 §2.2。A 为原片元直查，依次加入拆分同格不压紧、同核压紧、U 原序进出队、B 按用途、C 按用途加方向。U/B/C 统一工作组、载荷、有效集及同步。A−U 看总路径差，U−B 看用途，B−C 看方向。若 U 独自获益只报布局收益。计入可见性、导出、压紧、溢出、排序、两阶段求交、散回、透明、同步、编码、峰值与实显，禁止加总通道推整帧。
+@@ -441,5 +512,5 @@
+ ## 8　复算与交接
+ 
+-在当前目录依次执行下列命令。四个脚本只使用 Python 标准库，标准输出依次拼接对应 [evidence.txt](evidence.txt)。模型使用断言，须保留断言检查。
++在当前目录依次执行下列命令。六个脚本只使用 Python 标准库，标准输出依次拼接对应 [evidence.txt](evidence.txt)。模型使用断言，须保留断言检查。
+ 
+ ```sh
+@@ -448,9 +519,11 @@
+ python3 -I -B badframes.py
+ python3 -I -B ballot.py
+-```
+-
+-[坏帧模型](badframes.py) 覆盖近面、前后抖动、离屏、失遮挡、透明和时钟。M=1/2/3 均测无信号错误、跨代隔离、迟报错、弃交与原生排空。M=3 另测 2 先于 1 报错、重复回调和四槽被引用。有效提交序号与失败尝试号分开。只验证标量分支、归属与容量算术。真实回调、SDK、资源同步、舍入、渲染与设备压力均不在模型内。
++python3 -I -B grid.py
++python3 -I -B rank.py
++```
++
++[坏帧模型](badframes.py) 覆盖线性视距、半精度误差、前后抖动、失遮挡、深测、漂移与时钟。M=1/2/3 均测无信号错误、默认及原生排空下三次 A 后 T 重置、获准重叠与迟报错。另测四槽同时引用、2 早于 1 报错、弃交退役、两代排空、无显示目标、反复内容 reset 与乱序回调。有效提交序号与失败尝试号分开。只验证标量分支、归属与容量算术。真实回调、SDK、资源同步、舍入、渲染与设备压力均不在模型内。
+ 
+ **责任和边界**　X1 交付预研接口、答复及 CPU 模型。C01/C05 后续复核时钟、高精度原点、地形索引、资源代际与寿命。C03 仅在另批后接线。主线程负责收件、独立复审、设备授权及最终裁定。Standard 同画质动态同代仍以同包 A 为参照。未触碰 218、源码、运行包或 07，未验证机型支持、画质、稳定性、实际带宽、驻留和性能，不计收益。
+ 
+-**独立组装**　同目录 api.md、report.md、model.py、pull.py、badframes.py、ballot.py、evidence.txt、inputs.sha256 构成独立全稿。输入清单仅供追溯，运行模型不读取外部材料。[最小补丁](r3-to-r4.patch) 只表达相对 R3 X1 的上述八项差异。仅对七份既有文件的隔离副本以 patch -p1 重放，新增 ballot.py。严禁写回前版、源码树或签名包。SHA256SUMS 单列本版交付件指纹。
++**独立组装**　api.md、report.md、model.py、pull.py、badframes.py、ballot.py、grid.py、rank.py、evidence.txt、inputs.sha256 共十份核心件。模型只读同目录代码，无外部依赖。另附 [最小补丁](r5-to-r6.patch) 和 [校验表](SHA256SUMS)。以 reviews/R5/03/input/X1 的七份冻结文件在隔离副本执行 patch -p1。未改的四个脚本直接沿用原字节，新增 rank.py 和两份证据文件。严禁写回冻结件、作者旧稿、源码树或锁定包。核对 SHA256SUMS 覆盖十份核心件及补丁，再从独立副本重跑六个入口逐字节比对 evidence.txt。主线程复冻时应收齐上述十二件。未验仍以 §6–7 的停止条件为准。
+--- a/badframes.py
++++ b/badframes.py
+@@ -47,6 +47,15 @@
+     sample=tuple(x-j for x,j in zip(b,j_prev))
+     outside=not all(0<=x<limit for x,limit in zip(sample,dim))
+-    if history is not None and not outside:
+-        x,y=(floor(t-.5) for t in sample)
++    actual=tuple(x+mv-j for x,mv,j in zip(a,half,j_prev))
++    outside |= not all(0<=x<limit for x,limit in zip(actual,dim))
++    if history is not None and not outside and not occluded:
++        # Reject before any lookup if the actual half vector moves the stencil.
++        def footprint(pos):
++            return tuple(floor(v-.5) for v in pos)
++        if footprint(sample)!=footprint(actual):
++            return half,1.
++        x,y=footprint(actual)
++        if not (0<=x<dim[0]-1 and 0<=y<dim[1]-1):
++            return half,1.
+         taps=[history.get((i,j)) if 0<=i<dim[0] and 0<=j<dim[1] else None
+               for i in (x,x+1) for j in (y,y+1)]
+@@ -146,4 +155,7 @@
+         self.done={}
+         self.quarantine=set()
++        self.a_pending=False
++        self.a_jobs={}  # independent A serial -> immutable pinned scene
++        self.a_intents=0
+         self.fresh()
+ 
+@@ -174,15 +186,37 @@
+             self.fresh()
+ 
++    @property
++    def inflight(self):
++        total=len(self.jobs)+len(self.a_jobs)
++        assert total<=3
++        return total
++
++    def finish_a(self,serial,error=False):
++        if serial not in self.a_jobs:
++            return 'stale'
++        del self.a_jobs[serial]
++        if error:
++            self.a_pending=self.reset_pending=True
++            return 'a_error'
++        return 'complete'
++
+     def submit(self,stamp=Stamp('FlightSim',0.),valid=True,drawable=True,
+                encoded_abort=False,content_reset=False,snapshot=1,a_ready=True,
+-               available=True):
++               available=True,a_commit=True):
+         s=self.s
+         def fallback(reason):
+             self.reset_pending=True
+-            d=original_a(snapshot,reason,valid and drawable and a_ready
+-                         and reason!='invalid_clock')
+-            self.a_frames+=int(d.route=='A')
++            self.a_intents+=1
++            self.a_pending=True
++            ready=(valid and snapshot is not None and drawable and a_ready
++                   and self.inflight<3 and reason!='invalid_clock')
++            d=original_a(snapshot,reason,ready and a_commit)
++            if d.route=='A':  # commit acknowledgement, not a route suggestion
++                self.a_frames+=1
++                self.a_jobs[self.a_frames]=snapshot
++                self.a_pending=False
++                assert self.inflight<=3
+             return d
+-        if not valid:
++        if not valid or snapshot is None:
+             self.retire(poison=True)
+             return fallback('lease')
+@@ -190,7 +224,9 @@
+         if how=='reject_reset':
+             return fallback('invalid_clock')
++        if self.a_pending:
++            return fallback('recover')
+         if not available:
+             return fallback('unsupported')
+-        if s is None or len(self.jobs)>=3:
++        if s is None or self.inflight>=3:
+             return fallback('drain_or_busy')
+         n=self.serial+1
+@@ -228,7 +264,9 @@
+             return 'stale'
+         s=self.jobs[n]
++        current_error=error and s is self.s
+         self.done[n]=error
+         if error:
+             if s is self.s:
++                self.a_pending=True
+                 self.retire(poison=True)  # before ordered retirement
+             else:
+@@ -251,5 +289,9 @@
+         if self.s is None and not self.retired:
+             self.fresh()
+-        return 'discard_fallback_A' if s.poison else ('defer' if n in self.jobs else 'complete')
++        if current_error:
++            return 'discard_fallback_A'
++        if s.poison:
++            return 'retired_discard'
++        return 'defer' if n in self.jobs else 'complete'
+ 
+ def mirror(encoded,proof,weight,terrain=1,relief=1,cover=1):
+@@ -340,5 +382,6 @@
+     assert s.submit(Stamp(f.domain,float('nan')),drawable=False).reason=='invalid_clock'
+     assert s.submit(Stamp(f.domain,1.,(0.,float('inf')))).route=='hold'
+-    assert s.s is old and s.submit(f).reset
++    assert s.s is old and s.submit(f).route=='A' and s.submit(f).reset
++    assert s.finish_a(1)=='complete'
+     assert s.submit(step,drawable=False).reason=='cancel' and s.s.prev==f
+     assert s.submit(step,available=False).route=='A' and s.s.prev==f
+@@ -350,5 +393,5 @@
+         for _ in range(m):
+             assert s.submit().route=='T'
+-        assert s.submit().route=='A'
++        assert s.submit().route==('A' if m<3 else 'hold')
+         if m<3:
+             assert old.pending_waits=={0:1}
+@@ -356,5 +399,6 @@
+         assert not old.pending_waits and old.signaled_val[0]==0
+         for k in range(2,m+1):
+-            assert s.finish(k)=='discard_fallback_A'
++            assert s.finish(k)=='retired_discard'
++        assert s.submit().reason=='recover' and not s.a_pending
+         assert not s.retired and s.s is not old and s.submit().reset
+         for native,approved in ((False,False),(True,True)):
+@@ -368,4 +412,5 @@
+                 d=s.submit(snapshot=snap)
+                 assert s.s is None and d.route==d.fallback=='A' and d.snapshot is snap
++                assert s.finish_a(s.a_frames)=='complete'
+             assert s.a_frames==3 and frozen==(s.serial,old.head,old.phase,old.prev,old.pool,repr(old.ring))
+             assert s.finish(1)=='complete' and s.submit().reset and s.s.live[2][0] is None
+@@ -377,5 +422,5 @@
+         new=s.s
+         assert old.pool is not new.pool and old.ring is not new.ring and old.scaler is not new.scaler
+-        assert s.finish(1,True)=='discard_fallback_A' and s.s is new and not s.retired
++        assert s.finish(1,True)=='retired_discard' and not s.a_pending and s.s is new and not s.retired
+         assert s.finish(2)=='complete' and not any(new.ring)
+         assert s.submit(encoded_abort=True).route=='A' and not s.quarantine
+@@ -384,8 +429,9 @@
+     assert s.submit().route=='T' and s.submit(encoded_abort=True).route=='A'
+     assert s.serial==1 and len(s.quarantine)==1 and s.s is None
+-    assert s.finish(1)=='discard_fallback_A' and not s.quarantine
++    assert s.finish(1)=='retired_discard' and not s.quarantine
+     assert s.submit(valid=False)==Decision('hold','lease',1,False,'A')
+     assert s.submit(a_ready=False,available=False).route=='hold'
+-    assert s.submit().reset and s.finish(2)=='complete'
++    assert s.submit().route=='A' and s.submit().reset and s.finish(2)=='complete'
++    assert s.finish_a(1)==s.finish_a(2)=='complete'
+     for _ in range(3):
+         assert s.submit().route=='T'
+@@ -393,6 +439,6 @@
+     assert all(old.ring)
+     assert s.finish(4,True)=='discard_fallback_A' and old.poison and s.s is None
+-    assert s.finish(3)=='discard_fallback_A' and s.submit().route=='A'
+-    assert s.finish(5)=='discard_fallback_A' and s.finish(4,True)=='stale'
++    assert s.finish(3)=='retired_discard' and s.submit().route=='A'
++    assert s.finish(5)=='retired_discard' and s.finish(4,True)=='stale'
+     assert s.submit().reset and s.submit().route=='T'
+     assert s.finish(7)=='defer' and s.finish(6)=='complete' and not s.jobs
+@@ -408,9 +454,87 @@
+         assert s.submit().route=='T'
+     assert s.finish(2,True)=='discard_fallback_A' and s.s is None
+-    assert s.finish(1)=='discard_fallback_A' and s.submit().route=='A'
+-    assert s.finish(3)=='discard_fallback_A' and s.submit().reset
++    assert s.finish(1)=='retired_discard' and s.submit().route=='A'
++    assert s.finish(3)=='retired_discard' and s.submit().reset
+     print('PASS two retired generations, early frame-2 error before frame 1')
+     print('PASS quarantine release after final reader, stale lease hold, ordered retirement, error isolates descendants')
+ 
++def recovery_cases():
++    c=Chain(1)
++    assert c.submit().route=='T' and c.a_frames==0
++    assert c.finish(1,True)=='discard_fallback_A' and c.a_pending and c.s.gen==2
++    for kw in (dict(drawable=False),dict(a_ready=False),dict(snapshot=None),dict(a_commit=False)):
++        assert c.submit(**kw).route=='hold' and c.a_pending and c.a_frames==c.inflight==0
++    snap=object()
++    assert c.submit(snapshot=snap).route=='A' and c.a_jobs[1] is snap
++    assert not c.a_pending and c.a_intents==5 and c.a_frames==1 and c.serial==1
++    assert c.s.prev is None and not any(c.s.ring) and not any(c.s.pool)
++    assert c.submit().reset and c.s.live[2][0] is None
++    assert c.finish_a(1)=='complete' and c.finish_a(1)=='stale'
++    assert c.finish(2)=='complete' and c.inflight==0
++    print('PASS current error survives fresh + four holds, 5 A intents / 1 commit, snapshot pinned, zero history')
++    c=Chain(3)
++    for _ in range(3):
++        assert c.submit().route=='T'
++    assert c.inflight==3 and c.submit().route=='hold' and c.a_frames==0
++    assert c.finish(1)=='complete' and c.submit().route=='A'
++    assert c.inflight==3 and c.submit().route=='hold'
++    assert c.finish(2)=='complete' and c.submit().route=='A'
++    assert c.inflight==3 and c.finish_a(1)=='complete'
++    assert c.submit().reset and c.inflight==3
++    assert c.finish_a(2)=='complete' and c.finish(3)=='complete' and c.finish(4)=='complete'
++    assert c.inflight==0
++    c=Chain(3,overlap_approved=True)
++    assert c.submit().route=='T'
++    c.retire()
++    assert c.submit().route=='T'
++    assert c.finish(1,True)=='retired_discard' and not c.a_pending
++    d=c.submit()
++    assert d.route=='T' and not d.reset and c.s.live[3][0]==2 and not c.a_frames
++    print('PASS mixed A/T cap 3 incl retired, one freed credit, late old error leaves new chain intact')
++
++def footprint_cases():
++    size=(2048,2048)
++    def clip(u):
++        return (u[0]/1024-1,1-u[1]/1024,.15,1.)
++    for axis in (0,1):
++        for sign in (1,-1):
++            a=[800.5,800.5]
++            a[axis]=100.5 if sign==1 else 1900.5
++            b=a[:]
++            b[axis]+=sign*1023.875
++            j=[0.,0.]
++            j[axis]=-sign*.0625
++            raw=b[axis]-j[axis]
++            final=a[axis]+sign*1024-j[axis]
++            assert abs(raw-final)==.125 and floor(raw-.5)!=floor(final-.5)
++            if axis==0 and sign==1:
++                assert (raw,final)==(1124.4375,1124.5625)
++            other=800
++            for obstruction in ((2,.15),(1,.25),(1,.15)):
++                hx=floor(raw-.5)
++                cells={(i,k) if axis==0 else (k,i):(1,.15)
++                       for i in (hx,hx+1) for k in (other,other+1)}
++                alien=hx+2 if sign==1 else hx-1
++                cells[(alien,other) if axis==0 else (other,alien)]=obstruction
++                mv,r=motion(clip(a),clip(b),dim=size,j_prev=j,history=cells)
++                assert mv[axis]==sign*1024 and r==1
++    h={(u,v):(1,.15) for u in (799,800,801) for v in (799,800,801)}
++    c=clip((800.5,800.5))
++    assert motion(c,c,dim=size,j_now=(.25,-.25),j_prev=(-.25,.25),history=h)==((0.,0.),0.)
++    # Same cell, same depth, sub-quarter-pixel rounding is permitted.
++    stable={(i,j):(1,.15) for i in (1124,1125) for j in (800,801)}
++    near=clip((100.75,800.5))
++    far=clip((1124.625,800.5))
++    assert motion(near,far,dim=size,history=stable)==((1024.,0.),0.)
++    # Raw stencil ends at the last valid column, rounded stencil spills out.
++    border={(i,j):(1,.15) for i in (2046,2047) for j in (800,801)}
++    assert motion(clip((1023.5,800.5)),clip((2047.375,800.5)),
++                  dim=size,j_prev=(-.0625,0.),history=border)[1]==1
++    edge=clip((2047.5,800.5))
++    assert motion(edge,edge,dim=size,history=h)[1]==1
++    print('PASS half footprints +/- x/y: 12 crossings incl 1124.4375 to 1124.5625, foreign ID, closer same ID, edge, static jitter')
++
+ if __name__=='__main__':
+     cases()
++    recovery_cases()
++    footprint_cases()
+--- /dev/null
++++ b/rank.py
+@@ -0,0 +1,280 @@
++"""X1 R6, isolated CPU protocol. No Metal, timing, or cross-frame image reuse."""
++from dataclasses import dataclass,replace
++from pathlib import Path
++from random import Random
++from runpy import run_path
++from struct import pack,unpack,calcsize
++
++base=run_path(str(Path(__file__).with_name('pull.py')))
++F,run,token=base['Fragment'],base['run'],base['token']
++MAX=(1<<64)-1
++FMT='<8I8BQ'
++assert calcsize(FMT)==48
++
++class Reject(Exception):
++    pass
++
++def need(ok,reason):
++    if not ok:
++        raise Reject(reason)
++
++def bits(v):
++    return bin(v).count('1')
++
++@dataclass(frozen=True)
++class Lease:
++    space:int
++    frame:int
++    scene:int=218
++    resource:int=3
++    pool:int=4
++    view:int=1
++
++def index(w,p):
++    x,y=p%w,p//w
++    return (y//16*((w+15)//16)+x//16, (y%16)*16+x%16)
++
++def encode(lanes,frame):
++    masks=[0]*8
++    for i in lanes:
++        need(0<=i<256,'lane')
++        masks[i//32]|=1<<(i%32)
++    offsets=[]
++    count=0
++    for m in masks:
++        offsets.append(count)
++        count+=bits(m)
++    need(max(offsets)<=224 and count==len(lanes)<=256,'count')
++    return pack(FMT,*masks,*offsets,frame)
++
++def rank(header,i,frame):
++    fields=unpack(FMT,header)
++    masks,offsets,epoch=fields[:8],fields[8:16],fields[16]
++    need(epoch==frame,'stale header')
++    s,b=divmod(i,32)
++    need(masks[s]>>b&1,'missing bit')
++    result=offsets[s]+bits(masks[s]&((1<<b)-1))
++    total=sum(map(bits,masks))
++    need(result<total<=256,'rank overflow')
++    return result
++
++class Slot:
++    """Storage persists only to simulate stale bytes. No per-record epoch in the layout."""
++    def __init__(self,w,h,space=1):
++        self.w,self.h=w,h
++        self.n=((w+15)//16)*((h+15)//16)
++        self.space=space
++        self.last=0
++        self.headers={}
++        self.data={}
++        self.readers=set()
++        self.live=None
++        self.sealed=False
++
++    def begin(self,key):
++        need(not self.readers and self.live is None,'busy')
++        need(key.space==self.space and self.last<key.frame<=MAX,'frame reuse')
++        self.last=key.frame  # consumed even on abort
++        self.live=key
++        self.failed=False
++        self.sealed=False
++
++    def invalidate(self,key):
++        need(self.live==key,'batch')
++        self.sealed=False
++        self.failed=True
++
++    def cancel(self):
++        need(not self.readers,'busy')
++        self.live=None
++        self.sealed=False
++
++    def produce(self,key,mode,flags,results,fault=''):
++        need(key==self.live and not self.failed and not self.sealed and mode in ('L','G'),'batch')
++        tiles={}
++        for p in flags:
++            need(0<=p<self.w*self.h,'edge')
++            t,i=index(self.w,p)
++            tiles.setdefault(t,{})[i]=p
++        for t in (sorted(tiles,reverse=True) if mode=='L' else range(self.n)):
++            lanes=tiles.get(t,{})
++            if not lanes:
++                need(mode=='G','empty list')
++                self.headers[t]=encode([],key.frame)
++                continue
++            if fault=='omit_tile':
++                continue
++            ordered=sorted(lanes)
++            written=0  # transient completion reduction; no persistent validity map
++            for j,i in enumerate(ordered):
++                p=lanes[i]
++                need(p in results,'missing result')
++                if fault=='missing_record' and not j:
++                    continue
++                self.data[t*256+j]=results[p]
++                written+=1
++            need(written==len(ordered),'partial block')
++            if fault!='missing_header':
++                self.headers[t]=encode(ordered,key.frame)
++        self.sealed=True
++
++    def acquire(self,key,reader):
++        need(key==self.live and self.sealed and reader not in self.readers,'batch')
++        self.readers.add(reader)
++
++    def read(self,key,reader,p,valid):
++        need(key==self.live and self.sealed and reader in self.readers,'batch')
++        need(valid and 0<=p<self.w*self.h,'predicate')
++        t,i=index(self.w,p)
++        need(t in self.headers,'no header')
++        j=rank(self.headers[t],i,key.frame)
++        need(t*256+j in self.data,'unwritten')
++        return self.data[t*256+j],(t,j)
++
++    def consume(self,key,reader,p,expected):
++        # CPU diagnostic oracle only. A header is not a per-record commit bit.
++        v,addr=self.read(key,reader,p,True)
++        need(v==expected,'oracle mismatch')
++        return addr
++
++    def release(self,reader):
++        need(reader in self.readers,'reader')
++        self.readers.remove(reader)
++
++def compare(w,h,draws):
++    # Independent reverse-order visibility and exact four-word ownership oracle.
++    win={}
++    for f in reversed(draws):
++        if not f.discard and (f.p not in win or f.z>win[f.p].z):
++            win[f.p]=f
++    ids={p for p,f in win.items() if f.site in (2,3,5,6,7)}
++    for mode in 'LG':
++        stats={}
++        out,used,_=run(w,h,draws,mode=mode,stats=stats)
++        need(used==ids,'membership')
++        k=Lease(1,1)
++        slot=Slot(w,h)
++        slot.begin(k)
++        slot.produce(k,mode,ids,out)
++        if mode=='G':
++            assert len(slot.headers)==slot.n
++        slot.acquire(k,'P3')
++        slot.acquire(k,'audit')
++        seen={}
++        for p in sorted(ids,reverse=True):
++            addr=slot.consume(k,'P3',p,token(win[p]))
++            need(addr not in seen,'writeback')
++            seen[addr]=p
++            assert slot.consume(k,'audit',p,token(win[p]))==addr
++        need(seen==stats['route'] and len(seen)==len(ids),'bijection')
++        slot.release('P3')
++        slot.release('audit')
++        slot.cancel()
++
++def negative_cases():
++    def reject(reason,op):
++        try:
++            op()
++        except Reject as err:
++            assert str(err)==reason,(str(err),reason)
++            return
++        raise AssertionError(reason)
++    k=Lease(1,1)
++    q=Lease(1,2)
++    ids={0,2,255}
++    old={p:(1,p,3,4) for p in ids}
++    new={p:(2,p,3,4) for p in ids}
++    for mode in 'LG':
++        for fault in ('omit_tile','missing_header','missing_record','stale_record'):
++            s=Slot(16,16)
++            s.begin(k)
++            s.produce(k,mode,ids,old)
++            s.cancel()
++            s.begin(q)
++            if fault=='missing_record':
++                reject('partial block',lambda:s.produce(q,mode,ids,new,fault))
++                reject('batch',lambda:s.acquire(q,'P3'))
++            else:
++                s.produce(q,mode,ids,new,fault)
++                s.acquire(q,'P3')
++                if fault=='stale_record':
++                    # Adversarial corruption AFTER publication. Epoch alone cannot tell.
++                    s.data[0]=old[0]
++                    value,_=s.read(q,'P3',0,True)
++                    assert value==old[0]
++                    reject('oracle mismatch',lambda:s.consume(q,'P3',0,new[0]))
++                else:
++                    reject('stale header',lambda:s.read(q,'P3',0,True))
++                s.release('P3')
++            s.cancel()
++            reject('frame reuse',lambda:s.begin(q))
++    print('PASS L/G missing block, record without header, incomplete publish, retry reuse rejected')
++    print('LIMIT fresh header + stale record after publication: header alone accepts; independent oracle rejects')
++    s=Slot(16,16)
++    s.begin(k)
++    s.produce(k,'L',ids,old)
++    s.acquire(k,'P3')
++    s.acquire(k,'audit')
++    reject('missing bit',lambda:s.read(k,'P3',1,True))
++    reject('predicate',lambda:s.read(k,'P3',0,False))
++    reject('rank overflow',lambda:rank(encode([255],1)[:39]+bytes([255])+encode([255],1)[40:],255,1))
++    for name in ('space','scene','resource','pool','frame','view'):
++        reject('batch',lambda:s.read(replace(k,**{name:99}),'P3',0,True))
++    actual={s.consume(k,'P3',p,old[p]) for p in ids if p!=2}
++    reject('bijection',lambda:need(actual=={(0,j) for j in range(len(ids))},'bijection'))
++    s.invalidate(k)
++    reject('batch',lambda:s.read(k,'audit',0,True))
++    reject('batch',lambda:s.acquire(k,'late'))
++    reject('batch',lambda:s.produce(k,'G',ids,new))
++    s.release('P3')
++    reject('busy',s.cancel)
++    reject('busy',lambda:s.begin(q))
++    s.release('audit')
++    s.cancel()
++    reject('batch',lambda:s.read(k,'audit',0,True))
++    alias=replace(k,frame=(1<<32)+1)
++    s.begin(alias)
++    s.produce(alias,'L',ids,new,'omit_tile')
++    s.acquire(alias,'P3')
++    reject('stale header',lambda:s.read(alias,'P3',0,True))
++    s.release('P3')
++    s.cancel()
++    top=replace(k,frame=MAX)
++    s.begin(top)
++    s.produce(top,'G',ids,new)
++    s.cancel()
++    for v in (0,1,MAX,MAX+1):
++        reject('frame reuse',lambda:s.begin(replace(k,frame=v)))
++    # A new namespace uses fresh, disjoint backing after drain.
++    fresh=Slot(16,16,space=2)
++    fresh.begin(Lease(2,1))
++    assert not fresh.headers and not fresh.data
++    print('PASS wrong bit/predicate/rank, six Lease fields, unconsumed, pinned readers, expired read, u64 wrap blocked')
++
++def cases():
++    def rays(ps):
++        return [F(p,.2,(1<<32)+p,2,False,p%8) for p in ps]
++    compare(17,19,[])
++    compare(16,16,rays([255]))
++    compare(17,19,rays([322]))
++    compare(16,16,rays(range(256)))
++    compare(17,19,rays([0,1])+[F(0,.2,2<<32,0),F(1,.4,3<<32,0,True)])
++    compare(64,32,rays([y*64+x for y in (0,16) for x in (0,16,32,48)]))
++    compare(64,32,rays(range(8)))
++    rng=Random(219)
++    for _ in range(96):
++        w,h=rng.randint(1,49),rng.randint(1,37)
++        draws=[F(rng.randrange(w*h),rng.choice([.2,.6,.6,1.]),(1<<32)+i,
++                 rng.randrange(12),rng.random()<.2,rng.randrange(8)) for i in range(2*w*h)]
++        compare(w,h,draws)
++    print('PASS compact vs original L/G: 96 layered + 7 targeted fixtures, P3 and audit, mask/prefix inverse')
++    negative_cases()
++    for w,h in ((1536,1081),(2853,2007)):
++        P=w*h
++        N=((w+15)//16)*((h+15)//16)
++        extra=16*(256*N-P)+48*N
++        print(w,h,'padding B',16*(256*N-P),'header B',48*N,'delta B/slot',extra,
++              'full header reads+writes GB/s @45 R=P/4',round((48*N+12*P)*45/1e9,4))
++
++if __name__=='__main__':
++    cases()
+--- /dev/null
++++ b/evidence.txt
+@@ -0,0 +1,123 @@
++fixture U, C: [1, 4, 8, 17, 31] [4, 31, 1, 8, 17]
++PASS off selects A without payload, stale, bypass underbound, 45 invalid-ray cases
++PASS 1056 masks/key sets x 3 modes, inverse, exact/under capacity, fallback, stale rejection
++No GPU, shader, image or timing evidence.
++INPUT 1536 1081 M 768 541 tiles 6528 metadata B 26124 control B/frame 104472
++  dense: 166041600 B = 158.35 MiB
++  raw_pull: 88028172 B = 83.95 MiB
++  tagged_pull: 101311500 B = 96.62 MiB
++  scratch: 94669836 B = 90.28 MiB
++  ring4: 79699968 B = 76.01 MiB
++  nonhist: 126827748 B = 120.95 MiB
++  fx_one: 166677734 B = 158.96 MiB
++  pull_fx_one: 261347570 B = 249.24 MiB
++  masks_extra: 3320832 B = 3.17 MiB
++  albedo_extra: 13283328 B = 12.67 MiB
++  motion_extra: 6641664 B = 6.33 MiB
++  M3: 744192722 B = 709.72 MiB
++  M2: 649522886 B = 619.43 MiB
++  M1: 554853050 B = 529.15 MiB
++  overlap3: 1488385444 B = 1419.43 MiB
++  color_adjusted3: 714647174 B = 681.54 MiB
++  overlap2: 1299045772 B = 1238.87 MiB
++  color_adjusted2: 619977338 B = 591.26 MiB
++  overlap1: 1109706100 B = 1058.30 MiB
++  color_adjusted1: 525307502 B = 500.97 MiB
++  baseline_color_credit: 29545548 B = 28.18 MiB
++  sky_motion_load_store: 13283328 B/frame = 0.598 GB/s
++  extra_depth_id_taps: 59774976 B/frame = 2.690 GB/s
++  fx_4tap: 359922124 B/frame = 16.196 GB/s
++  combined_mrt: 492859876 B/frame = 22.179 GB/s
++  dense: 212533248 B/frame = 9.564 GB/s
++  raw_mrt: 97964544 B/frame = 4.408 GB/s
++  mrt: 126296088 B/frame = 5.683 GB/s
++  rog1: 86446104 B/frame = 3.890 GB/s
++  rog15: 93087768 B/frame = 4.189 GB/s
++  fx: 300147148 B/frame = 13.507 GB/s
++  mask_extra: 6641664 B/frame = 0.299 GB/s
++  scatter2_extra: 6641664 B/frame = 0.299 GB/s
++  scatter4_extra: 19924992 B/frame = 0.897 GB/s
++INPUT 2853 2007 M 1427 1004 tiles 22554 metadata B 90228 control B/frame 360888
++  dense: 572597100 B = 546.07 MiB
++  raw_pull: 303566691 B = 289.50 MiB
++  tagged_pull: 349374459 B = 333.19 MiB
++  scratch: 326470575 B = 311.35 MiB
++  ring4: 274846608 B = 262.11 MiB
++  nonhist: 269125498 B = 256.66 MiB
++  fx_one: 406548804 B = 387.72 MiB
++  pull_fx_one: 733019379 B = 699.06 MiB
++  masks_extra: 11451942 B = 10.92 MiB
++  albedo_extra: 45807768 B = 43.69 MiB
++  motion_extra: 22903884 B = 21.84 MiB
++  M3: 2061634829 B = 1966.13 MiB
++  M2: 1735164254 B = 1654.78 MiB
++  M1: 1408693679 B = 1343.43 MiB
++  overlap3: 4123269658 B = 3932.26 MiB
++  color_adjusted3: 2038730945 B = 1944.29 MiB
++  overlap2: 3470328508 B = 3309.56 MiB
++  color_adjusted2: 1712260370 B = 1632.94 MiB
++  overlap1: 2817387358 B = 2686.87 MiB
++  color_adjusted1: 1385789795 B = 1321.59 MiB
++  baseline_color_credit: 22903884 B = 21.84 MiB
++  sky_motion_load_store: 45807768 B/frame = 2.061 GB/s
++  extra_depth_id_taps: 206134956 B/frame = 9.276 GB/s
++  fx_4tap: 904713144 B/frame = 40.712 GB/s
++  combined_mrt: 1363151712 B/frame = 61.342 GB/s
++  dense: 732924288 B/frame = 32.982 GB/s
++  raw_mrt: 337832289 B/frame = 15.202 GB/s
++  mrt: 435534684 B/frame = 19.599 GB/s
++  rog1: 298111380 B/frame = 13.415 GB/s
++  rog15: 321015264 B/frame = 14.446 GB/s
++  fx: 698578188 B/frame = 31.436 GB/s
++  mask_extra: 22903884 B/frame = 1.031 GB/s
++  scatter2_extra: 22903884 B/frame = 1.031 GB/s
++  scatter4_extra: 68711652 B/frame = 3.092 GB/s
++PASS 1-based owner64, maximum and overflow, sentinel, zero depth, water, empty dispatch skipped
++rejected stale_emit lease
++rejected stale_scan lease
++rejected stale_pull lease
++rejected stale_shade lease
++rejected stale_publish lease
++rejected dup_tile tile range
++rejected lost_tile writeback
++rejected bad_args tile range
++rejected lost writeback
++rejected swap writeback
++rejected old unconsumed
++rejected nonfinite_A ray pull
++rejected nonfinite_B ray pull
++PASS pull: 128 layered fixtures plus equal, cutout, empty, 256, partial tiles; 13 faults
++Tokens validate ownership, not RT or pixel colors.
++PASS finite reverse-Z, sky rotation, jittered edge, half, 4 point taps, occlusion, terrain invalidation
++PASS same ID 2000 vs 1500/2500 m rejected, 0.4 m sloped panel accepted, half 0.25/0.375 px
++PASS zero contribution, additive plume, windscreen, sky, grove pass/fail/discard, transparent failed depth
++PASS 2D drift, exact f32 per-tick wind, axis jump, paused drift, gap declaration, reversal, long gap
++PASS content resets retain Surface/scaler and valid in-flight jobs, invalid clock before drawable, A gap reset
++PASS M-1: unsignaled error, default/native drain 3A+0T then reset, approved overlap late error
++PASS M-2: unsignaled error, default/native drain 3A+0T then reset, approved overlap late error
++PASS M-3: unsignaled error, default/native drain 3A+0T then reset, approved overlap late error
++PASS two retired generations, early frame-2 error before frame 1
++PASS quarantine release after final reader, stale lease hold, ordered retirement, error isolates descendants
++PASS current error survives fresh + four holds, 5 A intents / 1 commit, snapshot pinned, zero history
++PASS mixed A/T cap 3 incl retired, one freed credit, late old error leaves new chain intact
++PASS half footprints +/- x/y: 12 crossings incl 1124.4375 to 1124.5625, foreign ID, closer same ID, edge, static jitter
++PASS ballot: 1056 x (identity, U, C, C_fast) vs Bitonic + stable sort, full inverse, sparse lane 31
++PASS 14 stream lengths, empty, odd tail and multi-group offsets. No GPU or shader evidence.
++PASS L/G/H: 96 layered sets, empty, lane 255, odd edge, full, equal, same 8 rays spread/clustered
++PASS 37 faults rejected, bitwise owner tokens only, no RT or pixels
++grid 1536 1081 P 1660416 N 6528 slot reduction B 26124 full flag/control savings B/frame 1764888
++empty R 0 A 0 Ft 0 L/G B/frame 97964568 97964544 L-G B/frame 24 empty groups G 6528 G/H GB/s at 45 4.408
++spread R 6528 A 6528 Ft 1660416 L/G B/frame 100147224 98382336 L-G B/frame 1764888 empty groups G 0 G/H GB/s at 45 4.427
++cluster R 6528 A 26 Ft 6656 L/G B/frame 98389432 98382336 L-G B/frame 7096 empty groups G 6502 G/H GB/s at 45 4.427
++quarter R 415104.0 A 6528 Ft 1660416 L/G B/frame 126296088 124531200 L-G B/frame 1764888 empty groups G 0 G/H GB/s at 45 5.604
++grid 2853 2007 P 5725971 N 22554 slot reduction B 90228 full flag/control savings B/frame 6086859
++empty R 0 A 0 Ft 0 L/G B/frame 337832313 337832289 L-G B/frame 24 empty groups G 22554 G/H GB/s at 45 15.202
++spread R 22554 A 22554 Ft 5725971 L/G B/frame 345362604 339275745 L-G B/frame 6086859 empty groups G 0 G/H GB/s at 45 15.267
++cluster R 22554 A 89 Ft 22784 L/G B/frame 339299977 339275745 L-G B/frame 24232 empty groups G 22465 G/H GB/s at 45 15.267
++quarter R 1431492.75 A 22554 Ft 5725971 L/G B/frame 435534684 429447825 L-G B/frame 6086859 empty groups G 0 G/H GB/s at 45 19.325
++PASS compact vs original L/G: 96 layered + 7 targeted fixtures, P3 and audit, mask/prefix inverse
++PASS L/G missing block, record without header, incomplete publish, retry reuse rejected
++LIMIT fresh header + stale record after publication: header alone accepts; independent oracle rejects
++PASS wrong bit/predicate/rank, six Lease fields, unconsumed, pinned readers, expired read, u64 wrap blocked
++1536 1081 padding B 172032 header B 313344 delta B/slot 485376 full header reads+writes GB/s @45 R=P/4 0.9107
++2853 2007 padding B 765648 header B 1082592 delta B/slot 1848240 full header reads+writes GB/s @45 R=P/4 3.1407
+--- /dev/null
++++ b/inputs.sha256
+@@ -0,0 +1,20 @@
++7444e34306c9f7214f2f08165234ab3e54eff30646e5ca3d7edc7e8166534f06  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/N03/report.md
++f4cbf6af1193c5a90a1e8746da00593153880f9ffa76b892df79703f1dc75c82  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/J03/report.md
++048892b2b62de612fdaf15a15be3c757f11b66726ec2683c0a6fd4aa0ed24923  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/decision.md
++60b54ef27c3fb9341866246aba65ec46e873b998a725b9e84c04c01350b0a3fc  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input.sha256
++638db28a73be4aa4d9d44ceb875eb69b8238f78a4e6150361067fe816eb07641  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/intake.json
++b23822b053290c414aafd3813e0f0dd9851ec040f0bd8cf4d66ad081e9a2b587  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/hypotheses.md
++0f74168b3507bc244129b2929190da09624627c90519bd97c9914485be63c267  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/CONTRACT.md
++5bb26a101a5edbc852c88c8fd5a5b503e984e5706ef0f9fda60c151dd5bf1ea9  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/api.md
++5b972b305f3e7aa2a4e4f2f7edd0c92013da972f87cd0b44c32aca2fc0b7767b  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/report.md
++90623731451fd260c013968623ab947c7dafdde19ac63b9945c0f02d598fca6a  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/model.py
++adab56235ef6f551036c45d74d5eb8d1bd702c756360a13af74b3e4c3cd9ec66  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/pull.py
++e82581854ae77f14cbac4f73e489c988b56a8df20bd477e7ad3450f604d0737e  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/badframes.py
++c2a9eb79de401dda19a5d9b5061df47ea5c33b141fd5c5e3e775446dc4f2d8ca  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/ballot.py
++54c4e08b4657ded92c008ba8ccad9ea5e007a62fef56d95c7b042a2d2d16fbc5  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/grid.py
++8948e38efb8bd3fae487055a2722ca955272c8431e527374349c1288b0eed63a  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/SHA256SUMS
++7eae43109376a93f21728412b1b3d4645018c13ff701cc08cf10840003879a4e  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/badframes.py
++855b820fc64ef9d3e4e4ea589628eead0d2c300aceb5ed8d01e75bae560e8b8b  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/report.md
++a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc  /Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md
++82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/218.sha256
++03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/A1.sha256

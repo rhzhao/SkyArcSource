@@ -1,0 +1,139 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R28. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R29. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ make_post() binds one reader and checks each final library after embedding.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -1390,6 +1390,13 @@
+         if final != src:
+             raise ValueError("S5: period trial lost the original certified lookup")
+         final = _restrict_period(final, period)
++    if s4_msl_sha256 is not None:
++        # The old M2 callback only consumes this predicate. C02 still sees
++        # a valid 'site' when a local proof failure replaced the call by 0.
++        # Never endorse that safe fallback under a requested lookup key.
++        expected = 0 if validate_options(**options) == "split" else 1
++        if _mask(final).count(_CALL) != expected:
++            raise ValueError("S5: lookup request lost, rebuild explicitly as split or A")
+ 
+     def pool_check(lib):
+         return type(lib) is str and lib == final
+@@ -1438,7 +1445,7 @@
+     return texts, hashes
+ 
+ 
+-def _final_path(final, bare, period):
++def _final_path(final, bare, period, branch):
+     """Classify actual output, never infer a successful proof from options."""
+     if bare:
+         return "original"
+@@ -1452,6 +1459,10 @@
+     _one(town, _period_site(period) if period else _C02_SITE + " ? (" + _CALL + ") : -1")
+     if town.count(_ORIGINAL) + town.count(_FULL_CALL) != 1:
+         raise ValueError("S5: missing the original fallback in town_sun")
++    # Both off and full report visibility, but only off keeps the CityHit
++    # assignment. A key change must not relabel one as the other.
++    if (_ORIGINAL in town) != (branch == "off"):
++        raise ValueError("S5: wrong original-query form for the selected branch")
+     # Both flags may be withdrawn after construction. Even outlined readers
+     # must return unresolved before loading a version, frame or table word.
+     lookup = " ".join(code[_one(code[:head], "m2_lookup07("):head].split())
+@@ -1475,7 +1486,29 @@
+ 
+ _PATHS = {"split": "original", "off": "visibility", "full": "visibility", "near": "near"}
+ 
++# M2.ASSEMBLY_KEYS uses the request, not the branch after resolving aliases.
++# For example, floor + off and explicit near can emit the same site.
++_S5_FLAGS = {0: "enabled", 1: "outline_fence", 2: "s5_ctx", 6: "zero_mul_guard",
++             8: "s5_prune", 11: "s5_compact", 18: "live", 21: "lazy"}
++_S5_BRANCHES = {14: "split", 15: "near", 16: "full"}
++_S5_MASK = sum(1 << i for i in (*_S5_FLAGS, *_S5_BRANCHES))
+ 
++
++def _requested_bits(options):
++    bits = sum(1 << i for i, key in _S5_FLAGS.items() if options.get(key, False))
++    return bits | sum(1 << i for i, key in _S5_BRANCHES.items() if options.get("s5_branch") == key)
++
++
++def _receipt_branch(assembly, bits):
++    if type(bits) is not int or bits != (assembly & _S5_MASK):
++        raise ValueError("S5: assembly differs from the original S5 switches")
++    explicit = [key for i, key in _S5_BRANCHES.items() if bits & (1 << i)]
++    if len(explicit) > 1:
++        raise ValueError("S5: multiple explicit branches in final assembly")
++    flags = {key: bool(bits & (1 << i)) for i, key in _S5_FLAGS.items()}
++    return validate_options(s5_branch=explicit[0] if explicit else "off", **flags)
++
++
+ def make_post(*, s4, c02, s4_options, s5_options, manifest_sources, reader=None, period=0):
+     """Return M2.variants' per-library callback, including S5-off and either head."""
+     x4, x5 = dict(s4_options), dict(s5_options)
+@@ -1551,7 +1584,7 @@
+                        fingerprints=fingerprints, pool_check=exact_pool)
+         if result != {name: "A" if bare else "site"} or consumed != (not bare):
+             raise ValueError("S5: C02 did not attest this final library")
+-        paths[name] = _final_path(final, bare, period)
++        paths[name] = _final_path(final, bare, period, branch)
+         outputs[name] = sha256(final.encode()).hexdigest()
+         closed = False
+         return final
+@@ -1573,14 +1606,18 @@
+         return {"libraries": dict(outputs), "a1_sha256": dict(_SUN_BY_NAME),
+                 "paths": dict(paths), "s5_branch": branch, "period": period,
+                 "msl_sha256": digest, "recipe_sha256": record["recipe_sha256"],
+-                "m2_sha256": pins["M2/patch.py"]}
++                "m2_sha256": pins["M2/patch.py"], "s5_bits": _requested_bits(x5)}
+ 
+     post.finish = finish
+     return post
+ 
+ 
+-def checked_split(split, *, a_libs, on_receipt, chain):
+-    """Check M2's separate S07S arm against the originals of a closed batch."""
++def checked_split(split, *, a_libs, on_receipt, chain, on=None, expected_assembly=None):
++    """Check S07S against the closed batch. Bind the pending write when supplied.
++
++    The R28 calling convention leaves the final byte and assembly comparison
++    to M2. Supply both new keywords to perform it here without a second post.
++    """
+     r = on_receipt
+     if type(r) is not dict or type(r.get("s5")) is not dict:
+         raise ValueError("S5: incomplete terminal reader receipt")
+@@ -1594,6 +1631,12 @@
+             type(r.get("row_mask")) is not bool or r["row_mask"] != bool(r["assembly"] & (1 << 13)) or
+             r.get("issuable") is False or type(branch) is not str or branch not in _PATHS):
+         raise ValueError("S5: expected a regular dual-direction assembly")
++    if _receipt_branch(r["assembly"], inner.get("s5_bits")) != branch:
++        raise ValueError("S5: resolved branch differs from the request")
++    if (on is None) != (expected_assembly is None):
++        raise ValueError("S5: supply both pending libraries and requested assembly")
++    if on is not None and (type(expected_assembly) is not int or expected_assembly != r["assembly"]):
++        raise ValueError("S5: assembly changed after reader preflight")
+     for key in ("libraries", "a1_sha256", "paths", "s5_branch", "period", "msl_sha256", "recipe_sha256"):
+         if key not in r or type(inner.get(key)) is not type(r[key]) or inner[key] != r[key]:
+             raise ValueError("S5: inconsistent final receipt for " + key)
+@@ -1613,6 +1656,22 @@
+             _digest(root / "M2" / "m2_219.metal") != r.get("glue_sha256") or
+             _digest(root / "C02" / "light07.metal") != r.get("c02_header_sha256")):
+         raise ValueError("S5: changed M2 chain, glue or C02 header")
++    if on is not None:
++        keys = chain.__globals__.get("ASSEMBLY_KEYS")
++        request = r.get("request")
++        if (type(keys) is not tuple or len(keys) != 24 or len(set(keys)) != 24 or
++                type(request) is not dict or request.keys() != set(keys) or
++                any(request[key] is not bool(expected_assembly & (1 << i))
++                    for i, key in enumerate(keys))):
++            raise ValueError("S5: pending assembly differs from the 24 requested switches")
++        pending = dict(on)
++        if pending.keys() != _SUN_BY_NAME.keys():
++            raise ValueError("S5: incomplete final on arm")
++        for name, text in pending.items():
++            if type(text) is not str or sha256(text.encode()).hexdigest() != r["libraries"][name]:
++                raise ValueError("S5: changed on library after finish: " + name)
++        # S4 already ran the chain and S5 checked every site before finish.
++        # Exact bytes pin those checks. Never transform those libraries again.
+     texts = dict(split)
+     hashes = {}
+     for name, expected in _SUN_BY_NAME.items():

@@ -1,0 +1,29 @@
+--- G/hardware.metal
++++ GT/hardware.metal
+@@ -2489,6 +2489,7 @@
+         return _e17;
+     }
+     const uint cityKind = 3u, terrainKind = 4u, missKind = 5u;
++    metal::float4 g3Tint = {};
+     G3Pick best = G3Pick {hit_3.d, -1.0f, missKind};
+     if (g.canopy_origin.z < 0.5) {
+         best = g3_flying(p_20 - g.origin.xyz, r_3, best, g, vehicleColors,
+@@ -2499,7 +2500,8 @@
+         float limit_6 = metal::min(reach_5, best.d);
+         metal::float2 city = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
+         if (!(city.y < 0.0)) {
+-            float tag = material(city.y, surfaceColors, _buffer_sizes).w;
++            g3Tint = material(city.y, surfaceColors, _buffer_sizes);
++            float tag = g3Tint.w;
+             if (!(tag < 0.5) && (city.x < limit_6)) {
+                 best = G3Pick {city.x, city.y, cityKind};
+             }
+@@ -2517,7 +2519,7 @@
+     if (best.kind == terrainKind) {
+         hit_3 = terrainReturn(p_20, r_3, best.d, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+     } else if (best.kind == cityKind) {
+-        metal::float4 tint = material(best.primId, surfaceColors, _buffer_sizes);
++        metal::float4 tint = g3Tint;
+         CityHit _e43 = surface_hit(best.d, r_3, tint);
+         metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+         hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};

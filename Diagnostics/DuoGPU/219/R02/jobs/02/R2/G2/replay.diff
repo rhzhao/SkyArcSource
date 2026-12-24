@@ -1,0 +1,114 @@
+--- before
++++ after
+@@ -12,4 +12,9 @@
+ //! There is no software intersection fallback: every failure is an `Err`.
+ 
++#[path = "gb219.rs"]
++mod g2;
++#[path = "g2_generation.rs"]
++mod g2_generation;
++
+ use super::ray::Rays;
+ use super::render::shared;
+@@ -101,4 +106,5 @@
+ 
+ pub(super) struct Trace {
++    g2_generation: u32,
+     rays: Rays,
+     terrain: Rays,
+@@ -185,4 +191,17 @@
+ 
+ impl Trace {
++    // Caller retains this Trace (including slots 2/3) until completion.
++    pub(super) fn g2_replay_sizes(&self, count: u32) -> Option<[u32; 4]> {
++        if self.g2_generation == 0 || count == 0 {
++            return None;
++        }
++        Some([
++            self.rays.triangles() as u32,
++            self.surfaces.length() as u32,
++            self.g2_generation,
++            count,
++        ])
++    }
++
+     /// Arc07 (or the only loaded type) when Arc49 is absent.
+     fn vehicle(&self, quad: bool, arc49: bool) -> &Vehicle {
+@@ -535,7 +554,28 @@
+                 .each_mut()
+                 .map(|v| std::mem::take(&mut v.points)),
++            &[],
+         )?;
++        let g2_generation = g2_generation::next("replay");
++        let marks = if g2_generation != 0 && points.length() == (total * 36) as u64 {
++            // SAFETY: concatenate initialized exactly 3 * total packed
++            // float3s before the first GPU read of this Shared allocation.
++            let soup = unsafe {
++                std::slice::from_raw_parts(points.contents().cast::<[f32; 3]>(), total * 3)
++            };
++            g2::build(soup, total, g2_generation)
++        } else {
++            None
++        };
++        if g2_generation != 0 && marks.is_none() {
++            eprintln!("G2 fallback: no proof for generation {g2_generation}");
++        }
+         let rays = Rays::build_buffer(d, q, gate, points, total)?;
+-        let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
++        let surfaces = concatenate(
++            d,
++            total,
++            self.classes.map(|v| v.surfaces),
++            marks.as_deref().unwrap_or_default(),
++        )?;
++        drop(marks);
+         let terrain = if self.cap >= 7_500_000 {
+             Rays::survey(d, q, gate, survey, &self.indices)?
+@@ -558,4 +598,5 @@
+         let drone = Vehicle::new(d, q, gate, drone)?;
+         Ok(Trace {
++            g2_generation,
+             rays,
+             terrain,
+@@ -571,9 +612,24 @@
+     count: usize,
+     chunks: [Vec<T>; CLASSES],
++    tail: &[u32],
+ ) -> Result<Buffer, String> {
+     let bytes = count
+         .checked_mul(std::mem::size_of::<T>())
+         .ok_or("ray: allocation overflow")?;
+-    let out = shared(d, bytes as u64)?;
++    let extra: &[u8] = bytemuck::cast_slice(tail);
++    let (out, append) = if extra.is_empty() {
++        (shared(d, bytes as u64)?, false)
++    } else {
++        match bytes
++            .checked_add(extra.len())
++            .and_then(|n| shared(d, n as u64).ok())
++        {
++            Some(buffer) => (buffer, true),
++            None => {
++                eprintln!("G2 fallback: optional surface extension unavailable");
++                (shared(d, bytes as u64)?, false)
++            }
++        }
++    };
+     let mut offset = 0;
+     for chunk in chunks {
+@@ -592,4 +648,15 @@
+     }
+     assert_eq!(offset, bytes);
++    if append {
++        // SAFETY: append is set only for the checked extended allocation.
++        // No existing material byte is overwritten or moved.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                extra.as_ptr(),
++                out.contents().cast::<u8>().add(bytes),
++                extra.len(),
++            );
++        }
++    }
+     Ok(out)
+ }

@@ -1,0 +1,266 @@
+--- ../../R25/C02/admit07.rs	2026-12-20 09:03:46
++++ admit07.rs	2026-12-20 09:20:15
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1632,11 +1632,13 @@
+     floor: u32,
+     last_started: u32,
+     inflight: Option<u32>,
++    /// R26: serial of the last frame credential that ticked (one tick per frame).
++    last_frame: u64,
+ }
+ 
+ impl Backoff07 {
+     pub fn new() -> Backoff07 {
+-        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None }
++        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None, last_frame: 0 }
+     }
+     /// Call ONLY after S6 returned Ok for invalidate_before / cancel. A refused revoke
+     /// changes nothing. An in-flight build below the new floor is abandoned: its result
+@@ -1959,7 +1961,150 @@
+     pub fn on_revoke_all(&mut self) {
+         let floor = self.last_started.saturating_add(1);
+         self.on_revoke_accepted(floor);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R26: one credential per frame; backoff output and refusal boundary; J03 batch
++
++/// The frozen world plus the frame serial. begin makes ONE per command buffer (after
++/// M2 `s.serial += 1`); settle, restart, resume and the exit of that lock section all
++/// take it. resume / poll do not advance frames: they re-freeze with the current serial.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FrameCred07 {
++    wf: WorldFreeze07,
++    serial: u64,
++}
++
++pub fn frame_cred(wf: WorldFreeze07, serial: u64) -> FrameCred07 {
++    FrameCred07 { wf, serial }
++}
++
++impl FrameCred07 {
++    pub fn world(&self) -> &WorldFreeze07 {
++        &self.wf
++    }
++    pub fn serial(&self) -> u64 {
++        self.serial
++    }
++}
++
++/// Why a rebuild request is refused outright (not merely deferred).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Refuse07 {
++    NoCommit(Reject),
++    Unknown,
++    NoRt,
++    NoAbi,
++}
++
++/// The per-frame backoff output. Only Request may call start_rebuild.
++#[must_use = "only Request may start a rebuild"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BackoffOut07 {
++    Request,
++    /// Frames still to wait.
++    Wait(u32),
++    /// Epoch of the build still in flight.
++    InFlight(u32),
++    Refuse(Refuse07),
++    /// Nothing to rebuild.
++    Idle,
++}
++
++impl Backoff07 {
++    /// Ticks at most once per frame credential (a repeated call with the same serial
++    /// does not count a frame), then the refusal boundary, first hit wins: world
++    /// NoCommit; Unknown; no RT; no ABI; not wanted; in flight; waiting; Request.
++    pub fn step(&mut self, c: &FrameCred07, caps: Caps07, wants: bool) -> BackoffOut07 {
++        if c.serial > self.last_frame {
++            self.last_frame = c.serial;
++            self.tick();
++        }
++        match c.wf.state {
++            Wf07::NoCommit(r) => return BackoffOut07::Refuse(Refuse07::NoCommit(r)),
++            Wf07::Unknown => return BackoffOut07::Refuse(Refuse07::Unknown),
++            Wf07::Known(_) => {}
++        }
++        if !caps.rt {
++            return BackoffOut07::Refuse(Refuse07::NoRt);
++        }
++        if !caps.abi {
++            return BackoffOut07::Refuse(Refuse07::NoAbi);
++        }
++        if !wants {
++            return BackoffOut07::Idle;
++        }
++        if let Some(e) = self.inflight {
++            return BackoffOut07::InFlight(e);
++        }
++        if self.wait > 0 {
++            return BackoffOut07::Wait(self.wait);
++        }
++        BackoffOut07::Request
++    }
++}
++
++/// `frame_outcome` under the frame credential plus one `step` (no double tick).
++pub fn frame_exit_cred(
++    c: &FrameCred07,
++    f: &FrameFacts07,
++    x: &Extra07,
++    b: &mut Backoff07,
++    wants: bool,
++    consult: impl FnOnce(WorldOk07) -> Decision07,
++) -> (Outcome07, BackoffOut07) {
++    let out = b.step(c, x.caps, wants);
++    let outcome = match c.wf.state {
++        Wf07::NoCommit(r) => Outcome07::NoCommit(r),
++        Wf07::Known(w) => frame_outcome(&f.with(World07::Known(w)), x, consult),
++        Wf07::Unknown => frame_outcome(&f.with(World07::Unknown), x, consult),
++    };
++    (outcome, out)
++}
++
++/// J03: both directions of one recovery batch rebuild for the SAME world, admitted
++/// under ONE frame credential. Not Clone: a batch never outlives its lock section
++/// (serial check), and C02 never holds the point stream (S6 with_as_points lends it).
++#[derive(Debug, PartialEq, Eq)]
++pub struct Batch07 {
++    world: SceneStamps07,
++    serial: u64,
++    epochs: [Option<u32>; 2],
++}
++
++/// Known world only; Unknown / NoCommit open no batch.
++pub fn batch_open(c: &FrameCred07) -> Option<Batch07> {
++    c.wf.stamps().map(|w| Batch07 { world: w, serial: c.serial, epochs: [None, None] })
++}
++
++impl Batch07 {
++    /// dir 0 = Day, 1 = Dusk. Refused: another frame, another world, the direction
++    /// already in this batch, the backoff not stepped this frame, or a ticket the
++    /// backoff rejects (0, below its floor, not newer, waiting, in flight).
++    pub fn admit(&mut self, dir: usize, c: &FrameCred07, b: &mut Backoff07, ticket_epoch: u32) -> bool {
++        if dir > 1 || c.serial != self.serial || c.wf.stamps() != Some(self.world) {
++            return false;
++        }
++        if self.epochs[dir].is_some() || b.last_frame != c.serial {
++            return false;
++        }
++        if !b.on_rebuild_started(ticket_epoch) {
++            return false;
++        }
++        self.epochs[dir] = Some(ticket_epoch);
++        true
+     }
++    /// The one `built_for` of every direction in this batch.
++    pub fn built_for(&self) -> SceneStamps07 {
++        self.world
++    }
++    pub fn admitted(&self, dir: usize) -> Option<u32> {
++        if dir > 1 {
++            return None;
++        }
++        self.epochs[dir]
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -2922,5 +3067,74 @@
+         }
+         assert!(!b.on_rebuild_started(9));
+         assert!(b.on_rebuild_started(10));
++    }
++
++    // R26 (written, not executed)
++    #[test]
++    fn r26_cred_step_batch() {
++        let w5 = SceneStamps07::single(5);
++        let known = world_host::<()>(Ok(World07::Known(w5)));
++        let unknown = world_host::<()>(Ok(World07::Unknown));
++        let err = world_host::<u8>(Err(1));
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let c1 = frame_cred(known, 1);
++        let mut b = Backoff07::new();
++        // refusal boundary
++        assert_eq!(b.step(&frame_cred(err, 1), caps, true), BackoffOut07::Refuse(Refuse07::NoCommit(Reject::SceneStale)));
++        assert_eq!(b.step(&frame_cred(unknown, 1), caps, true), BackoffOut07::Refuse(Refuse07::Unknown));
++        assert_eq!(b.step(&c1, Caps07 { rt: false, ..caps }, true), BackoffOut07::Refuse(Refuse07::NoRt));
++        assert_eq!(b.step(&c1, Caps07 { abi: false, ..caps }, true), BackoffOut07::Refuse(Refuse07::NoAbi));
++        assert_eq!(b.step(&c1, caps, false), BackoffOut07::Idle);
++        assert_eq!(b.step(&c1, caps, true), BackoffOut07::Request);
++        // one tick per frame: wait 2 needs two new serials, not two calls
++        b.on_revoke_accepted(1);
++        assert_eq!(b.step(&c1, caps, true), BackoffOut07::Wait(2));
++        assert_eq!(b.step(&c1, caps, true), BackoffOut07::Wait(2));
++        let c2 = frame_cred(known, 2);
++        assert_eq!(b.step(&c2, caps, true), BackoffOut07::Wait(1));
++        assert_eq!(b.step(&c2, caps, true), BackoffOut07::Wait(1));
++        let c3 = frame_cred(known, 3);
++        assert_eq!(b.step(&c3, caps, true), BackoffOut07::Request);
++        // J03: one batch, both directions, same world, same frame
++        let mut day = b;
++        let mut dusk = Backoff07::new();
++        assert_eq!(dusk.step(&c3, caps, true), BackoffOut07::Request);
++        let mut batch = batch_open(&c3).unwrap();
++        assert!(batch_open(&frame_cred(unknown, 3)).is_none());
++        assert!(batch.admit(0, &c3, &mut day, 11));
++        assert!(!batch.admit(0, &c3, &mut day, 12)); // already in batch
++        assert!(!batch.admit(1, &c2, &mut dusk, 12)); // other frame
++        assert!(!batch.admit(1, &frame_cred(world_host::<()>(Ok(World07::Known(SceneStamps07::single(6)))), 3), &mut dusk, 12));
++        assert!(batch.admit(1, &c3, &mut dusk, 12));
++        assert_eq!(batch.built_for(), w5);
++        assert_eq!((batch.admitted(0), batch.admitted(1)), (Some(11), Some(12)));
++        assert_eq!(day.step(&frame_cred(known, 4), caps, true), BackoffOut07::InFlight(11));
++        // a backoff not stepped this frame cannot join
++        let mut fresh = Backoff07::new();
++        let mut b4 = batch_open(&frame_cred(known, 4)).unwrap();
++        assert!(!b4.admit(1, &frame_cred(known, 4), &mut fresh, 20));
++        // day revoke does not kill dusk
++        day.on_revoke_all();
++        assert_eq!(dusk.inflight(), Some(12));
++        let pin = PublishIn07 { built_for: Some(batch.built_for()), ticket_epoch: 12, ticket_current: true, withdrawn: false };
++        assert_eq!(known.publish(&dusk, &pin), Publish07::Publish);
++        // exit under the credential: NoCommit first, one step
++        let f = FrameFacts07 {
++            drawable: false,
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        let x = Extra07 { init: None, caps, canon_ok: true };
++        let mut eb = Backoff07::new();
++        let (o, out) = frame_exit_cred(&frame_cred(err, 5), &f, &x, &mut eb, true, |_| Decision07::Table);
++        assert_eq!(o, Outcome07::NoCommit(Reject::SceneStale));
++        assert_eq!(out, BackoffOut07::Refuse(Refuse07::NoCommit(Reject::SceneStale)));
++        let (o, out) = frame_exit_cred(&frame_cred(known, 6), &FrameFacts07 { drawable: true, ..f }, &x, &mut eb, true, |_| Decision07::Table);
++        assert_eq!((o, out), (Outcome07::Table, BackoffOut07::Request));
+     }
+ }
+--- ../../R25/C02/patch.py	2026-12-20 09:03:46
++++ patch.py	2026-12-20 09:20:29
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R25). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R26). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '372ff766d96f586da7f8322f0681bda0a86a3d471928a182f63e760f5f8abd5e',
++    'admit07.rs': 'dcee9edb98653845b40f766e2d4d40c2c42d7f74823a765946e1c9ce3b0ebc9a',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

@@ -1,0 +1,278 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R23. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R27. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -5,6 +5,5 @@
+ // Neither internal code is ever a ray verdict.
+ inline bool s4_depth07(uint bits) {
+-    const uint a = bits & 0x7fffffffu;
+-    return a == 0u || (a >= 0x00800000u && a < 0x47800000u);
++    return p1_depth_read07(bits);
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R26 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R27 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -9,5 +9,5 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "ab8c8c9be0d09f8c5e2df6747c769790eb1977c48c8616640ee9def755ca5518",
++    "lookup07.metal": "196466fda20521ab069329aa94a0e46d6639ee7aeec9199386d99a2c7198c244",
+     "tiered07.metal": "5e1d7a54028668b87b9f2ccb2191d26ffb95109d10a0538191e9dffa3533d3a2",
+     "order07.metal": "8a4aca42c0af57834cdc24a434f4d01ded130e900d2f5f1b038584a439051a1d",
+@@ -18,4 +18,5 @@
+ }
+ PAYLOADS = tuple(_DIGESTS)
++_DEPTH_SHA = "68eb0d6727a8626b1f541ac3902062886a1c4a797c43a6efd3b0e6598d720522"
+ 
+ # Indexed by header_code, then the *requested* lean_code. These are the
+@@ -59,4 +60,24 @@
+ 
+ 
++def _depth_source():
++    """Use the checked MSL from this snapshot's P1, never a staged clone."""
++    path = Path(__file__).absolute().parent.parent / "P1" / "layout219.metal"
++    digest = _digest(path)
++    data = path.read_bytes()
++    begin, end = "// P1_DEPTH_READ07 BEGIN\n", "// P1_DEPTH_READ07 END\n"
++    text = data.decode("utf-8")
++    if (sha256(data).hexdigest() != digest or text.count(begin) != 1 or text.count(end) != 1 or
++            text.count("inline bool p1_depth_read07(") != 1):
++        raise ValueError("S4 requires one stable P1 depth source")
++    source = text[text.index(begin):text.index(end) + len(end)]
++    if sha256(source.encode()).hexdigest() != _DEPTH_SHA:
++        raise ValueError("S4 unrecognized P1 depth predicate")
++    return source, {path.name: digest}
++
++
++def depth_fingerprints():
++    return _depth_source()[1]
++
++
+ def _group_reads(src, fine_rounds, wave):
+     group = _read("coalesce07.metal")
+@@ -338,5 +359,6 @@
+         src = _one(src, "const bool allowRows = false; // S4_ABI_ROWS",
+                    "const bool allowRows = true; // S4_ABI_ROWS")
+-    return _linked(src.rstrip() + "\n\n" + _read("rows07.metal"), shared, periods,
++    depth, _ = _depth_source()
++    return _linked(depth + src.rstrip() + "\n\n" + _read("rows07.metal"), shared, periods,
+                    lazy_head, no_tail)
+ 
+@@ -411,4 +433,5 @@
+     # alone cannot distinguish mixed revisions of the seven fragments.
+     try:
++        depth_fingerprints()
+         for name in _DIGESTS:
+             _read(name)
+@@ -447,10 +470,20 @@
+ 
+ 
+-def _render(opts):
++def _render(opts, *, period=0):
+     """Hash the very fragment returned for writing, with explicit defaults."""
++    if type(period) is not int or period not in (0, 1, 2):
++        raise ValueError("S4 unknown reader direction")
+     bound = signature(msl).bind(**opts)
+     bound.apply_defaults()
+     selected = dict(bound.arguments)
+     fragment = msl(**selected)
++    if period:
++        # Source-only, one selection for the entire M2.chain. The ray and
++        # projection have passed S4; this exit precedes SUPER and evidence.
++        if selected != _period_options():
++            raise ValueError("S4 period trial requires the exact shared recipe")
++        anchor = "        day = head.columns.w == 1u;\n"
++        guard = _PERIOD_GUARD[period]
++        fragment = _one(fragment, anchor, anchor + "        " + guard + "\n")
+     # M2.snippet appends exactly one LF before its glue. S5 checks that
+     # byte range and the landed file against this same digest.
+@@ -467,5 +500,7 @@
+         raise ValueError("S4 emitted reader disagrees with its recipe")
+     record = {
+-        "schema": "S4-R26",
++        "schema": "S4-R27",
++        "p1_depth": depth_fingerprints(),
++        "depth_sha256": _DEPTH_SHA,
+         "header_mode": ("regular", "lazy_head", "no_tail")[header],
+         "header_code": header,
+@@ -477,4 +512,6 @@
+         "msl_sha256": sha256(fragment.encode("utf-8")).hexdigest(),
+     }
++    if period:
++        record.update(period=period, issuable=False)
+     canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+     record["recipe_sha256"] = sha256(canonical).hexdigest()
+@@ -482,4 +519,24 @@
+ 
+ 
++_PERIOD_GUARD = {1: "if (!day) return 0;", 2: "if (day) return 0;"}
++
++
++def _period_options():
++    args = signature(msl).bind(shared=True, mono_period=True, day_empty=True, dusk_range=True)
++    args.apply_defaults()
++    return dict(args.arguments)
++
++
++def _period_reader(period, options):
++    if type(period) is not int or period not in (1, 2):
++        raise ValueError("S4 period candidate requires day or dusk")
++    return _render(options, period=period)
++
++
++def period_manifest(*, period, **opts):
++    """The version_tag describes the parent ABI only. No S6 ticket."""
++    return _period_reader(period, opts or _period_options())[1]
++
++
+ def reader_manifest(*, lazy_head=False, no_tail=False, **opts):
+     """M2 discovers both header keywords by name, even for a false value."""
+@@ -524,4 +581,9 @@
+     if not start < stop < text.index(town) or sha256(text[start:stop].encode()).hexdigest() != digest:
+         raise ValueError("S4 embedded reader differs from the selected source")
++    if (text.count("inline bool p1_depth_read07(") != 1 or
++            text.count("inline bool s4_depth07(") != 1 or
++            ("inline bool s5_depth07(" in text and
++             text.count("inline bool s5_depth07(uint bits) { return p1_depth_read07(bits); }") != 1)):
++        raise ValueError("S4 requires a single P1 depth predicate for all active readers")
+ 
+ 
+@@ -551,4 +613,23 @@
+                 manifest_sources):
+     """One M2 variants callback. S5 alone rewrites the site and proves POOL."""
++    return _reader_batch(manifest, expected_version, expected_assembly, s5, s5_options,
++                         s4, c02, manifest_sources, 0)
++
++
++def period_candidate(*, period, s4, s5, c02, m2, manifest_sources):
++    """One source-only triplet. Never write it or allocate an S6 key for it."""
++    fragment, record = _period_reader(period, _period_options())
++    script = Path(__file__).absolute().parent.parent / "M2" / "patch.py"
++    if (Path(m2.__file__).absolute() != script or
++            _digest(script) != manifest_sources["M2"]["patch.py"] or
++            _digest(script.with_name("m2_219.metal")) != manifest_sources["M2"]["m2_219.metal"]):
++        raise ValueError("S4 trial needs the same M2 generator and glue")
++    post = _reader_batch(record, None, None, s5, {}, s4, c02, manifest_sources, period)
++    libs = m2.variants(fragment, post=post, rows=False, embed=m2.c02_embed(c02))
++    return libs, post.finish(libs, chain=m2.chain)
++
++
++def _reader_batch(manifest, expected_version, expected_assembly, s5, s5_options,
++                  s4, c02, manifest_sources, period):
+     if type(manifest) is not dict or type(manifest.get("options")) is not dict:
+         raise ValueError("S4 requires a frozen reader manifest")
+@@ -565,9 +646,17 @@
+             raise ValueError(f"S4 conflicting S5 option: {key}")
+     branch = s5.validate_options(**x5)
+-    pinned = host_manifest(s5_branch=branch, **x4)
+-    _assembly_selection(expected_assembly, x4, x5)
+-    if (type(expected_version) is not int or expected_version != pinned["version_tag"] or
+-            json.dumps(manifest, sort_keys=True) != json.dumps(pinned, sort_keys=True)):
+-        raise ValueError("S4 stale reader or wrong host version")
++    if period:
++        if branch != "off" or expected_version is not None or expected_assembly is not None:
++            raise ValueError("S4 period trial has no runtime key or residual path")
++        pinned = period_manifest(period=period, **x4)
++    else:
++        pinned = host_manifest(s5_branch=branch, **x4)
++        _assembly_selection(expected_assembly, x4, x5)
++        if type(expected_version) is not int or expected_version != pinned["version_tag"]:
++            raise ValueError("S4 wrong host version")
++    if json.dumps(manifest, sort_keys=True) != json.dumps(pinned, sort_keys=True):
++        raise ValueError("S4 stale reader")
++    if any(manifest_sources["P1"].get(n) != h for n, h in pinned["p1_depth"].items()):
++        raise ValueError("S4 unpinned P1 depth source")
+     if any(manifest_sources["S4"].get(n) != h for n, h in pinned["sources"].items()):
+         raise ValueError("S4 unpinned reader payload")
+@@ -576,5 +665,6 @@
+     m2_pin = manifest_sources["M2"]["patch.py"]
+     process = s5.make_post(s4=s4, c02=c02, s4_options=x4, s5_options=x5,
+-                           manifest_sources=manifest_sources, reader=pinned)
++                           manifest_sources=manifest_sources, reader=pinned,
++                           **({"period": period} if period else {}))
+     outputs = {}
+     closed = False
+@@ -593,10 +683,21 @@
+         result = process(text, a_lib=a_lib)
+         _post_output(result, pinned["msl_sha256"])
+-        if pinned["header_code"] and branch != "split":
++        if (period or pinned["header_code"]) and branch != "split":
+             # S5 may replace a locally unproven site with 0. Never issue
+             # an independent reader receipt for that fallback library.
+             call = "m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)"
+             if result.count(call, result.index("float town_sun(\n")) != 1:
+-                raise ValueError("S4 independent head lost its proven site")
++                raise ValueError("S4 alternate reader lost its proven site")
++            if period:
++                site = c02.site_block(call, period=period).rstrip("\n")
++                if site == c02.site_block(call).rstrip("\n") or result.count(site) != 1:
++                    raise ValueError("S4 trial missing the C02 same-library field gate")
++                # The host's table direction and the blocks selector must
++                # independently agree. Require both even on a fallback edit.
++                ray = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
++                flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++                glue = result[result.index("inline int m2_lookup07("):result.index("float town_sun(\n")]
++                if " ".join(glue.split()).count(" ".join((ray, _PERIOD_GUARD[period], flags))) != 1:
++                    raise ValueError("S4 trial missing the direction exit before flags")
+         outputs[name] = sha256(result.encode()).hexdigest()
+         closed = False
+@@ -618,8 +719,14 @@
+         if (getattr(chain, "__name__", None) != "chain" or
+                 Path(chain.__code__.co_filename).absolute() != script or
+-                _digest(script) != m2_pin):
+-            raise ValueError("S4 requires this round's M2.chain")
++                _digest(script) != m2_pin or depth_fingerprints() != pinned["p1_depth"]):
++            raise ValueError("S4 batch no longer matches its M2 or P1 source")
+         chain(dict(libraries))
+-        return {"version_tag": expected_version, "assembly": expected_assembly,
++        depth = {"p1_depth": dict(pinned["p1_depth"]), "depth_sha256": _DEPTH_SHA}
++        if period:
++            return {**depth, "period": period, "issuable": False,
++                    "recipe_sha256": pinned["recipe_sha256"],
++                    "msl_sha256": pinned["msl_sha256"], "libraries": dict(outputs),
++                    "a1_sha256": dict(_SUN)}
++        return {**depth, "version_tag": expected_version, "assembly": expected_assembly,
+                 "recipe_sha256": pinned["recipe_sha256"],
+                 "s5_branch": branch, "a1_sha256": dict(_SUN), "libraries": dict(outputs)}
+@@ -704,4 +811,5 @@
+     """No writes. A broken link occupies a destination just like a regular file."""
+     root = _clone(root, work, src, d)
++    depth_fingerprints()
+     for name in _DIGESTS:
+         _read(name)
+@@ -739,4 +847,10 @@
+         raise ValueError("S4 recipe changed after preflight")
+     dst = preflight_destination(root, work=work, src=src, d=d)
++    # M2 stages P1 first. A standalone S4 fragment also works without
++    # staging, but it cannot sit beside an unrelated copy of the layout.
++    layout = dst.with_name("layout219.metal")
++    if layout.is_symlink() or (layout.exists() and
++            _digest(layout) != record["p1_depth"][layout.name]):
++        raise ValueError("S4 staged P1 differs from the selected depth source")
+     # Pin each directory, opening even the last component without following
+     # links. Never truncate an existing file or follow a new alias.
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R26 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R27 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "a586fac59b29395a5b4db7460142db0f4714af7310d009882a373c7645d2dc57":
++    if sha256(data).hexdigest() != "03d42ee6c97477d2db74cb64f6336e54c9db62735300593aefcdab171c6ca431":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r26_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r27_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

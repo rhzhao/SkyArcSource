@@ -1,0 +1,562 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,12 +1,12 @@
+-//! R3 S2. A lower bound on the depth of ONE opaque city-AS triangle covering
+-//! the entire expanded cell. Never combine partial coverage across triangles.
++//! R4 S2. Default witness: one opaque city-AS face over an expanded cell.
++//! Optional quad pass: exact common edge, coplanarity and certified coverage.
+ //! S3 must independently accumulate S1's upper bound for EVERY possible hit.
+ use super::dirty::Upload;
+-use super::layout::{Coarse, Rect, State, View, V};
++use super::layout::{Coarse, Fault, Rect, State, View, V};
+ use super::light07::{self, Cert, FrameGen, LightKey, Route, SceneExtra, PAD};
+ // One preflight for separate and fused paths. It applies P1 STEP_MIN/MAX,
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+-use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, MAX_VISITS};
++use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, Upper, MAX_VISITS};
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
+ 
+@@ -15,8 +15,7 @@
+ // M2 rejects subnormal light inputs before fast-math can flush them to zero.
+ #[inline]
+ fn dusk_sun(sun: V) -> bool {
+-    (0x0080_0000..=0x3f00_0000).contains(&sun[1].to_bits())
+-        && light07::guard_build(sun).is_ok()
++    light07::day_of(sun) == Some(false) && light07::guard_build(sun).is_ok()
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -129,9 +128,7 @@
+         let f = self.0.as_ref()?;
+         // The world-space normal must also be stable. With cell-space
+         // z slopes gx,gy the metric slopes are gx/dx,gy/dy respectively.
+-        let gx = f.depth.x / view.dx;
+-        let gy = f.depth.y / view.dy;
+-        if !(1.0 > 1e-10 * (gx * gx + gy * gy + 1.0)) {
++        if !f.stable(view) {
+             return None;
+         }
+         let axis = |k: usize, pitch: f64, start: u32, end: u32| {
+@@ -155,22 +152,39 @@
+     #[inline]
+     pub fn lower(&self, lo: [f64; 2], hi: [f64; 2]) -> Option<f32> {
+         let face = self.0.as_ref()?;
+-        if !(hi[0] - lo[0] > 1.0
+-            && hi[1] - lo[1] > 1.0
+-            && lo[0] >= -face.scale
+-            && lo[1] >= -face.scale
+-            && hi[0] <= face.scale
+-            && hi[1] <= face.scale)
+-        {
++        if !(hi[0] - lo[0] > 1.0 && hi[1] - lo[1] > 1.0) {
+             return None;
+         }
+-        if !face
+-            .edges
+-            .iter()
+-            .all(|e| e.minimum(lo, hi) > face.edge_guard)
+-        {
++        if !face.inside(lo, hi) {
+             return None;
+         }
++        face.bound(lo, hi)
++    }
++}
++
++impl Cover {
++    #[inline]
++    fn stable(&self, view: &View) -> bool {
++        let gx = self.depth.x / view.dx;
++        let gy = self.depth.y / view.dy;
++        1.0 > 1e-10 * (gx * gx + gy * gy + 1.0)
++    }
++
++    // Only the private guard pass can submit subcells. Each is separately
++    // padded by the full metre-space error budget, never a fraction of it.
++    #[inline]
++    fn inside(&self, lo: [f64; 2], hi: [f64; 2]) -> bool {
++        let face = self;
++        lo[0] >= -face.scale
++            && lo[1] >= -face.scale
++            && hi[0] <= face.scale
++            && hi[1] <= face.scale
++            && face.edges.iter().all(|e| e.minimum(lo, hi) > face.edge_guard)
++    }
++
++    #[inline]
++    fn bound(&self, lo: [f64; 2], hi: [f64; 2]) -> Option<f32> {
++        let face = self;
+         let min_z = face.depth.minimum(lo, hi);
+         if !min_z.is_finite() {
+             return Some(light07::UNKNOWN[1]);
+@@ -197,10 +211,11 @@
+         return false;
+     };
+     light07::rt_gate(frame.optics_x)
+-        && (0x0080_0000..0x7f80_0000).contains(&frame.sun_w.to_bits())
++        && light07::sun_gate(frame.sun_w)
+         && dusk_sun(frame.sun)
+         && light07::zok(upper)
+         && light07::zok(lower)
++        && !light07::zero_pair(upper, lower)
+         && lower <= upper
+         && light07::certify(key, frame, p, range, None) == Cert::Dark
+ }
+@@ -415,4 +430,365 @@
+         }
+     }
+     Some(visits)
++}
++
++// J07-R3-01. This optional pass is separate from both S3 rasterizers.
++// No geometric adjacency, opacity or seam guarantee follows from two
++// consecutive indices. The production stream must be the final opaque,
++// unculled, packed Float3 city AS, with exactly the native shadow semantics.
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum QuadMode {
++    #[default]
++    Off,
++    Guarded,
++    Exact,
++}
++
++/// Host attestations for the real bound AS, not facts read back from DIR.
++/// A change to acceptance or edge rules must advance the S6 selection key.
++pub struct QuadEvidence<'a> {
++    pub key: super::dirty::Key,
++    pub ticket: &'a super::dirty::Ticket,
++    pub as_snapshot: u32,
++    pub material_snapshot: u32,
++    pub hit_snapshot: u32,
++    pub city_version: u64,
++    pub light_version: u64,
++    pub active_sun: V,
++    pub final_points: &'a [V],
++    pub opaque_unculled: bool,
++    pub native_float3: bool,
++    pub watertight_shared_edges: bool,
++}
++
++/// Strict owner entry. The point slice belongs to the indicated AS, in
++/// original order. Missing semantic evidence cannot create a new witness.
++/// A stale request, by contrast, invalidates the complete private strip.
++pub fn quad_cover_for_upload(
++    mode: QuadMode, req: &Upload, evidence: &QuadEvidence<'_>, rect: Rect,
++    hi: &[f32], lo: &mut [f32], visits: &mut [u64; 2],
++) -> Result<(), Fault> {
++    if mode == QuadMode::Off {
++        return Ok(());
++    }
++    let key = req.key();
++    if !req.live() || !req.ticket().same(evidence.ticket)
++        || key != evidence.key || key.snapshot == 0 || key.epoch == 0
++        || evidence.city_version != key.city
++        || evidence.light_version != key.inputs.light.version
++        || key.inputs.projection.sun != evidence.active_sun.map(f32::to_bits)
++        || [evidence.as_snapshot, evidence.material_snapshot, evidence.hit_snapshot]
++            != [key.snapshot; 3]
++        || evidence.active_sun.map(f32::to_bits) != req.view().s.map(f32::to_bits)
++    {
++        lo.fill(light07::UNKNOWN[1]);
++        return Err(Fault::Snapshot);
++    }
++    if !evidence.opaque_unculled || !evidence.native_float3 {
++        lo.fill(light07::UNKNOWN[1]);
++        return Err(Fault::Check);
++    }
++    if mode == QuadMode::Exact && !evidence.watertight_shared_edges {
++        return Ok(());
++    }
++    let mut next = *visits;
++    let worker = if mode == QuadMode::Guarded { quad_cover_guarded } else { quad_cover };
++    let result = worker(req.view(), evidence.final_points, rect, hi, lo, &mut next);
++    if !req.live() {
++        lo.fill(light07::UNKNOWN[1]);
++        return Err(Fault::Snapshot);
++    }
++    result?;
++    *visits = next;
++    Ok(())
++}
++
++/// Low-level worker for a host-attested watertight opaque Float3 AS ONLY.
++/// A user preference or exact vertex equality alone is insufficient. Use
++/// quad_cover_guarded if the hardware shared-edge contract is unavailable.
++/// Both entries require immutable same-ticket geometry and finished hi/lo.
++pub fn quad_cover(
++    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
++    visits: &mut [u64; 2],
++) -> Result<(), Fault> {
++    supplement(view, tris, rect, hi, lo, visits, false)
++}
++
++/// Same opaque, unculled AS contract, but no assumption about a shared-edge
++/// hit. Every subcell crossing the seam needs an independent interior hit.
++pub fn quad_cover_guarded(
++    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
++    visits: &mut [u64; 2],
++) -> Result<(), Fault> {
++    supplement(view, tris, rect, hi, lo, visits, true)
++}
++
++// Exact predicate on a subset of Float3. A rejected coordinate is never
++// rounded to fit. With |p| <= 2^15 the scaled coordinates are <= 2^39,
++// differences <= 2^40 and the six signed products sum to < 2^123.
++fn coplanar(world: [V; 4]) -> bool {
++    let mut t = [[0_i128; 3]; 4];
++    for (out, v) in t.iter_mut().zip(world) {
++        for (dst, x) in out.iter_mut().zip(v) {
++            if !(x.abs() <= 32768.0) {
++                return false;
++            }
++            let exact = f64::from(x) * 16_777_216.0;
++            *dst = exact as i128;
++            if *dst as f64 != exact {
++                return false;
++            }
++        }
++    }
++    let diff = |p: [i128; 3]| [0, 1, 2].map(|k| p[k] - t[0][k]);
++    let [x, y, z] = diff(t[1]);
++    let [u, v, w] = diff(t[2]);
++    let [i, j, k] = diff(t[3]);
++    (y * w - z * v) * i + (z * u - x * w) * j + (x * v - y * u) * k == 0
++}
++
++// Require exactly one oppositely traversed shared edge, and four distinct
++// vertices. Compare original world bits (including the sign of zero).
++fn common_edge(a: [V; 3], b: [V; 3]) -> Option<(usize, usize)> {
++    let bits = |p: V| p.map(f32::to_bits);
++    let (a, b) = (a.map(bits), b.map(bits));
++    let mut edge = None;
++    for i in 0..3 {
++        for j in 0..3 {
++            if a[i] == b[(j + 1) % 3] && a[(i + 1) % 3] == b[j] {
++                if edge.is_some() || a[(i + 2) % 3] == b[(j + 2) % 3] {
++                    return None;
++                }
++                edge = Some((i, j));
++            }
++        }
++    }
++    edge
++}
++
++struct Member {
++    cover: Cover,
++    roof: Upper,
++}
++
++impl Member {
++    fn new(face: &ProjectedFace, view: &View) -> Option<Self> {
++        let cover = Lower::from_face(face).0?;
++        cover.stable(view).then(|| Self { cover, roof: Upper::from_face(face) })
++    }
++
++    // Both quantities are extrema over SUPERSETS of the actual intersection.
++    // Never clip the lower support to a partial projected triangle.
++    fn interval(&self, a: [f64; 2], b: [f64; 2], hi: f32) -> Result<Option<f32>, Fault> {
++        let Some(z) = self.cover.bound(a, b) else { return Ok(None) };
++        let Some(top) = self.roof.upper(a, b) else { return Ok(None) };
++        if !light07::zok(z) || !light07::zok(top) || z > top || top > hi
++            || light07::zero_pair(top, z)
++        {
++            return Err(Fault::NonFinite);
++        }
++        Ok(Some(z))
++    }
+ }
++
++struct QuadCover {
++    pair: [Member; 2],
++    outside: [Plane; 4],
++    seam: Plane,
++    guard: f64,
++    span: Rect,
++}
++
++impl QuadCover {
++    fn try_pair(
++        view: &View, rect: Rect, a: [V; 3], b: [V; 3],
++        fa: &ProjectedFace, fb: &ProjectedFace,
++    ) -> Option<Self> {
++        let (i, j) = common_edge(a, b)?;
++        let (q, r, s) = ((i + 1) % 3, (i + 2) % 3, (j + 2) % 3);
++        if !coplanar([a[i], a[q], a[r], b[s]]) {
++            return None;
++        }
++        let pair = [Member::new(fa, view)?, Member::new(fb, view)?];
++        let guard = pair[0].cover.edge_guard.max(pair[1].cover.edge_guard);
++        let sign = fa.normal[2].signum();
++        if fb.normal[2].signum() != sign {
++            return None;
++        }
++        // Faces P-Q-R and Q-P-S, boundary P-S-Q-R. Demand that BOTH
++        // nonincident vertices are strictly inside every directed edge.
++        let v = [fa.tri[i], fb.tri[s], fa.tri[q], fa.tri[r]];
++        let edge = |p: Point, q: Point| {
++            Plane::edge(p, [sign * (p[1] - q[1]), sign * (q[0] - p[0])])
++        };
++        let at = |e: Plane, p: Point| e.minimum([p[0], p[1]], [p[0], p[1]]);
++        let seam = edge(v[0], v[2]);
++        if !(at(seam, v[3]) > guard && at(seam, v[1]) < -guard) {
++            return None;
++        }
++        let outside = [0, 1, 2, 3].map(|k| edge(v[k], v[(k + 1) % 4]));
++        for (k, &e) in outside.iter().enumerate() {
++            if !(at(e, v[(k + 2) % 4]) > guard && at(e, v[(k + 3) % 4]) > guard) {
++                return None;
++            }
++        }
++        // Only straddling cells are interesting. Each must be in both
++        // conservative outer spans, including on the last row of a strip.
++        let l = fa.span(view, rect)?;
++        let h = fb.span(view, rect)?;
++        let span = Rect {
++            x0: l.x0.max(h.x0), y0: l.y0.max(h.y0),
++            x1: l.x1.min(h.x1), y1: l.y1.min(h.y1),
++        };
++        (span.x0 < span.x1 && span.y0 < span.y1)
++            .then_some(Self { pair, outside, seam, guard, span })
++    }
++
++    fn crosses(&self, a: [f64; 2], b: [f64; 2]) -> bool {
++        self.seam.minimum(a, b) < -self.guard
++            && self.seam.minimum(b, a) > self.guard // maximum on the same box
++            && self.outside.iter().all(|e| e.minimum(a, b) > self.guard)
++    }
++
++    // Cover the nominal cell by sixteen CLOSED rectangles. Each rectangle
++    // gets the entire PAD on both sides, so this never samples or assumes
++    // that nearby rays hit the same triangle. Any uncertainty leaves a gap.
++    fn guarded(&self, origin: [f64; 2], pad: [f64; 2], third: &Member) -> bool {
++        for j in 0..4 {
++            for i in 0..4 {
++                let x = origin[0] + f64::from(i) * 0.25;
++                let y = origin[1] + f64::from(j) * 0.25;
++                let a = [x - pad[0], y - pad[1]];
++                let b = [x + 0.25 + pad[0], y + 0.25 + pad[1]];
++                if !self.pair[0].cover.inside(a, b)
++                    && !self.pair[1].cover.inside(a, b)
++                    && !third.cover.inside(a, b)
++                {
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
++    fn fill(
++        &self, view: &View, rect: Rect, hi: &[f32], lo: &mut [f32],
++        third: Option<&Member>, count: &mut u64,
++    ) -> Result<(), Fault> {
++        let pad = [PAD / view.dx, PAD / view.dy];
++        let cells = u64::from(self.span.x1 - self.span.x0)
++            * u64::from(self.span.y1 - self.span.y0);
++        charge_lower(count, cells)?;
++        for j in self.span.y0..self.span.y1 {
++            let row = (j - rect.y0) as usize * rect.w();
++            for i in self.span.x0..self.span.x1 {
++                let k = row + (i - rect.x0) as usize;
++                if lo[k] != light07::EMPTY[1] {
++                    continue;
++                }
++                let (x, y) = (f64::from(i), f64::from(j));
++                let a = [x - pad[0], y - pad[1]];
++                let b = [x + 1.0 + pad[0], y + 1.0 + pad[1]];
++                if !self.crosses(a, b) {
++                    continue;
++                }
++                let h = hi[k];
++                if !light07::zok(h) {
++                    return Err(Fault::NonFinite);
++                }
++                charge_lower(count, 2)?;
++                let Some(left) = self.pair[0].interval(a, b, h)? else { continue };
++                let Some(right) = self.pair[1].interval(a, b, h)? else { continue };
++                let mut z = left.min(right);
++                if let Some(extra) = third {
++                    charge_lower(count, 16 * 3 + 1)?;
++                    if !self.guarded([x, y], pad, extra) {
++                        continue;
++                    }
++                    let Some(back) = extra.interval(a, b, h)? else { continue };
++                    z = z.min(back);
++                }
++                if light07::zero_pair(h, z) || z > h {
++                    return Err(Fault::Check);
++                }
++                // A receiver must still pass BOTH original strict C02 gates.
++                // A far caster can veto this witness. No private upper column.
++                if f64::from(h) - f64::from(z)
++                    < f64::from(light07::DARK_FAR) - f64::from(light07::DARK_NEAR)
++                {
++                    lo[k] = z;
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++fn charge_lower(count: &mut u64, n: u64) -> Result<(), Fault> {
++    *count = count.checked_add(n).filter(|&v| v <= MAX_VISITS).ok_or(Fault::Budget)?;
++    Ok(())
++}
++
++fn supplement(
++    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
++    visits: &mut [u64; 2], guarded: bool,
++) -> Result<(), Fault> {
++    let result = (|| {
++        if !supported(view) || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
++            || !rect.aligned() || rect.x1 > view.grid[0] || rect.y1 > view.grid[1]
++        {
++            return Err(Fault::Grid);
++        }
++        if tris.is_empty() || tris.len() % 3 != 0 || hi.len() != lo.len()
++            || rect.w().checked_mul(rect.h()) != Some(lo.len())
++        {
++            return Err(Fault::Size);
++        }
++        if visits.iter().any(|&n| n > MAX_VISITS) {
++            return Err(Fault::Budget);
++        }
++        if !hi.iter().zip(lo.iter()).all(|(&h, &l)| {
++            (h == light07::EMPTY[0] && l == light07::EMPTY[1])
++                || (light07::zok(h) && (l == light07::EMPTY[1]
++                    || (light07::zok(l) && l <= h && !light07::zero_pair(h, l))))
++        }) {
++            return Err(Fault::NonFinite);
++        }
++        if !dusk_sun(view.s) {
++            return Ok(());
++        }
++        let mut count = visits[1];
++        let tri = |i: usize| [tris[i * 3], tris[i * 3 + 1], tris[i * 3 + 2]];
++        let projected = |t| ProjectedFace::project(view, t).ok_or(Fault::NonFinite);
++        let mut a = tri(0);
++        let mut fa = projected(a)?;
++        let n = tris.len() / 3;
++        for i in 1..n {
++            let b = tri(i);
++            let fb = projected(b)?;
++            if let Some(quad) = QuadCover::try_pair(view, rect, a, b, &fa, &fb) {
++                if guarded {
++                    // Bounded search. A missed candidate can only lose a shortcut.
++                    let next = if i + 1 < n { Some(i + 1) } else { None };
++                    for idx in [next, i.checked_sub(2)].into_iter().flatten() {
++                        let fc = projected(tri(idx))?;
++                        if let Some(backup) = Member::new(&fc, view) {
++                            quad.fill(view, rect, hi, lo, Some(&backup), &mut count)?;
++                        }
++                    }
++                } else {
++                    quad.fill(view, rect, hi, lo, None, &mut count)?;
++                }
++            }
++            a = b;
++            fa = fb;
++        }
++        visits[1] = count;
++        Ok(())
++    })();
++    if result.is_err() {
++        lo.fill(light07::UNKNOWN[1]);
++    }
++    result
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,35 +1,58 @@
+-"""Stage R3 S2 from one snapshot only. M2 owns module wiring."""
++"""R4 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
++def _local(path: Path) -> bytes:
++    if (path.resolve(strict=True) != path or not path.is_file()
++            or path.stat().st_nlink != 1):
++        raise ValueError(f"S2 refuses redirected or linked source {path}")
++    return path.read_bytes()
++
++
++def _snapshot():
++    script = Path(__file__).absolute()
++    if script.name != "patch.py" or script.parent.name != "S2":
++        raise ValueError("S2 requires the local script and payload")
++    payload = script.with_name("lower.rs")
++    code = _local(script)
++    body = _local(payload)
++    if not code.startswith(b'"""R4 S2.') or not body.startswith(b"//! R4 S2."):
++        raise ValueError("S2 requires both R4 sources")
++    # M2 pins the manifest as well as both sources before loading the module.
++    # Do not search peer trees, even if one file is absent from this snapshot.
++    manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
++    expected = [[sha256(code).hexdigest(), script.name],
++                [sha256(body).hexdigest(), payload.name]]
++    if [line.split() for line in manifest] != expected:
++        raise ValueError("S2 assembly source drift")
++    return body
++
++
+ def apply(root: Path):
+-    base = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    root = Path(root).resolve(strict=True)
+-    if base not in root.parents or base.resolve(strict=True) != base:
+-        raise ValueError("S2 only stages in a development clone below D/work/")
+-    here = Path(__file__).absolute()
+-    src = here.with_name("lower.rs")
+-    if (here.parent.name != "S2" or here.resolve(strict=True) != here
+-            or src.resolve(strict=True) != src or not src.is_file()):
+-        raise ValueError("S2 requires local snapshot sources")
+-    body = src.read_bytes()
+-    if not body.startswith(b"//! R3 S2."):
+-        raise ValueError("S2 requires R3 lower.rs")
++    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++    root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+-    if apple.resolve(strict=True) != apple:
+-        raise ValueError("unexpected symlink in 07 staging path")
+-    anchor = apple / "lighting.wgsl"
+-    if anchor.resolve(strict=True) != anchor or sha256(anchor.read_bytes()).hexdigest() != "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0":
+-        raise ValueError("changed 218 city_query reference")
+-    sun = root / "graphics/shaders/sun.wgsl"
+-    if sun.resolve(strict=True) != sun or sha256(sun.read_bytes()).hexdigest() != "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d":
+-        raise ValueError("changed 218 town_sun reference")
++    if (work not in root.parents or root.resolve(strict=True) != root
++            or apple.resolve(strict=True) != apple or not apple.is_dir()):
++        raise ValueError("S2 requires a real clone below D/work")
++    body = _snapshot()
++    for path, digest in (
++        (apple / "lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
++        (root / "graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
++    ):
++        if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != digest:
++            raise ValueError(f"S2 drift in 218 anchor {path}")
+     target = apple / "solar219"
++    dest = target / "lower.rs"
++    if target.is_symlink() or dest.is_symlink() or dest.exists():
++        raise ValueError("S2 requires an unoccupied, local destination")
++    if _snapshot() != body:
++        raise ValueError("S2 changed during assembly")
+     target.mkdir(exist_ok=True)
+-    if target.resolve(strict=True) != target:
+-        raise ValueError("unexpected symlink in solar219")
+-    with (target / "lower.rs").open("xb") as out:
++    if target.resolve(strict=True) != target or not target.is_dir():
++        raise ValueError("S2 refuses a redirected solar219 directory")
++    with dest.open("xb") as out:
+         out.write(body)
+-    return [target / "lower.rs"]
++    return [dest]
+--- /dev/null
++++ b/sources.sha256
+@@ -0,0 +1,2 @@
++c737a9d0d93833c37af1e2c99827a3ab8b43d8f82afc9323db61c355371eb0e6 patch.py
++d9395929716590891fa5c943e37687705a0d2eb3f6b2ec9975919207759a91fa lower.rs

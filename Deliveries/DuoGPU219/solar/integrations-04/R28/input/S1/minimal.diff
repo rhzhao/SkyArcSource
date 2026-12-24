@@ -1,0 +1,219 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R27. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R28. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -3031,6 +3031,10 @@
+ #[must_use]
+ pub struct FrozenDay {
+     ticket: dirty::Ticket,
++    recipe: super::upload::Plan,
++    flags: u32,
++    workspace: [u64; 2],
++    admitted: bool,
+     workers: usize,
+     gather_free: bool,
+     bins: u64,
+@@ -3047,15 +3051,38 @@
+     pub fn csr_bound(&self) -> u64 { self.bins }
+     pub fn matches_ticket(&self, ticket: &dirty::Ticket) -> bool {
+         self.ticket.same(ticket) && self.ticket.live()
++    }
++
++    /// Strong checkout gate for callers carrying the independently held split.
++    pub fn matches_job(
++        &self, ticket: &dirty::Ticket, actual: &super::upload::Plan, flags: u32,
++    ) -> bool {
++        self.admitted && self.matches_ticket(ticket) && flags == self.flags
++            && actual.strip_rows == self.recipe.strip_rows && actual.threads == self.recipe.threads
++            && actual.window == self.recipe.window && actual.focus_row == self.recipe.focus_row
++            && actual.merge_gap == self.recipe.merge_gap && actual.fused == self.recipe.fused
+     }
+ 
++    /// Day workers construct plain scratch, even on Indexed. No dusk page heap.
++    pub fn plain_bound(&self) -> u64 {
++        self.workers as u64 * super::lower::dusk_plain_worker_base()
++    }
++
+     /// Compare with the independent reservation, not with numbers reported
+     /// by a projection attempt. No mutable pending state survives a refusal.
+     /// The scheduler must still compare the job's ticket again at checkout.
+     pub fn admitted(
+         self, ticket: &dirty::Ticket, held: &super::upload::PeakSplit,
+     ) -> Result<Self, Fault> {
+-        if !self.matches_ticket(ticket) {
++        self.admitted_with_plain(ticket, held, 0)
++    }
++
++    /// ordinary is an already funded allowance for the same plain workers.
++    /// Never sum it with a duplicate allowance or use slack from another item.
++    pub fn admitted_with_plain(
++        mut self, ticket: &dirty::Ticket, held: &super::upload::PeakSplit, ordinary: u64,
++    ) -> Result<Self, Fault> {
++        if self.admitted || !self.matches_ticket(ticket) {
+             return Err(Fault::Snapshot);
+         }
+         let items = &held.items;
+@@ -3064,7 +3091,11 @@
+         {
+             return Err(Fault::Check);
+         }
+-        if self.bins > items.bins || self.exclusive > held.exclusive {
++        if [ordinary, items.dusk, items.bins, held.exclusive, items.planes, items.gather]
++            .contains(&u64::MAX) || self.plain_bound() > ordinary.max(items.dusk)
++            || self.workspace[0] > items.planes || self.workspace[1] > items.gather
++            || self.bins > items.bins || self.exclusive > held.exclusive
++        {
+             return Err(Fault::Budget);
+         }
+         if let Some(bytes) = self.projection {
+@@ -3073,6 +3104,7 @@
+                 return Err(Fault::Budget);
+             }
+         }
++        self.admitted = true;
+         Ok(self)
+     }
+ 
+@@ -3097,16 +3129,19 @@
+ 
+     /// Consume even for a cancelled job. Keep the numbers on refusal.
+     /// A dead grant, missing attempt or a changed route cannot certify fit.
++    /// This receipt covers CSR, projection and masks only. The host still
++    /// needs independent work limits and both measured workspace peaks.
+     pub fn finish(
+         self, charge: &ProjectionCharge, csr: &DayCsrCharge,
+         concurrent_csr: u64, workers: usize, released: bool,
+     ) -> Result<DayReceipt, Fault> {
+         let mut r = charge.receipt(csr, concurrent_csr, workers, released)?;
+-        r.over |= !self.ticket.live() || workers > self.workers || !csr.seen
++        r.over |= !self.ticket.live() || !csr.seen
+             || r.csr_peak > self.bins || r.peak > self.exclusive
+             || match self.projection {
+                 Some(allowed) => charge.reserved != allowed || charge.peak > allowed
+                     || charge.budget_refused || charge.retained == 0 || workers == 0
++                    || workers != self.workers
+                     || concurrent_csr != 0 || csr.held != 0 || csr.packed.is_some()
+                     || csr.scatter != [0; 3] || csr.projection_csr.unwrap_or(csr.peak) != 0,
+                 None => *charge != ProjectionCharge::default() || workers != 0
+@@ -3143,6 +3178,7 @@
+         .ok_or(Fault::Check)?;
+     let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
+     let view = req.view();
++    let day = light07::day_of(view.s).ok_or(Fault::Sun)?;
+     let rows = schedule.strip_rows;
+     let restamp = req.coarse().is_some_and(|ids| ids.is_empty());
+     if !req.ticket().same(plan.ticket()) || req.key() != key || !req.live()
+@@ -3150,7 +3186,7 @@
+         || !plan.matches_scope(plan.base_key(), req.coarse())
+         || restamp && (plan.all() || projection.is_some())
+         || req.bin_key(points.len(), rows).is_none()
+-        || !supported(view) || light07::day_of(view.s) != Some(true)
++        || !supported(view) || !day || super::lower::dusk_metered(day, schedule.fused)
+         || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
+     {
+         return Err(Fault::Snapshot);
+@@ -3175,9 +3211,19 @@
+     } else {
+         plan.with_as_chunks(actual, points, 1024, |_, _| Ok(())).map_err(|_| Fault::Snapshot)?;
+     }
+-    let workers = schedule.threads.clamp(1, 64);
++    let threads = schedule.threads.clamp(1, 64);
+     let bins = day_csr_bound(view.grid, actual.triangles, rows)?;
+     let bands = view.grid[1].div_ceil(rows) as usize;
++    // P2 uses min(threads, job.strips.len()). S6 local strips are whole
++    // coarse runs, not the count of touched rows or dirty pages.
++    let strips = match req.coarse() {
++        Some(ids) if !plan.all() => super::layout::dirty_runs(
++            ids, view.grid[0] / PAGE_SIDE, view.grid[1] / PAGE_SIDE,
++        )?.count(),
++        None if plan.all() => bands,
++        _ => return Err(Fault::Snapshot),
++    };
++    let workers = threads.min(strips);
+     let projected = match projection {
+         Some(n) => n.checked_add((workers * DAY_ROW_BYTES) as u64).ok_or(Fault::Size)?,
+         None => 0,
+@@ -3188,13 +3234,28 @@
+         flags, full: plan.all(), fused: schedule.fused,
+         quad_off: path.quad == super::upload::Quad::Off, projection: path.day_projection,
+     };
+-    let gather_free = !restamp && !path.reuse_bins && super::upload::gather_free_route(&ask, true)
+-        && super::index::indexed_ok(Some(true), ask.full, flags, ask.fused, ask.quad_off, ask.projection);
++    let gather_free = !restamp && !path.reuse_bins && super::upload::gather_free_route(&ask, day)
++        && super::index::indexed_ok(Some(day), ask.full, flags, ask.fused, ask.quad_off, ask.projection);
++    // P2's plane pool covers the configured window PLUS worker slots.
++    // Keep the full column width even for narrow local rectangles.
++    let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
++    let fine = u64::from(view.grid[0]) * u64::from(rows);
++    let near = if columns & super::layout::COL_NEAR != 0 { fine / 64 * 4 } else { 0 };
++    let planes = fine.checked_mul(8).and_then(|n| n.checked_add(near))
++        .and_then(|n| n.checked_mul(lanes as u64)).ok_or(Fault::Size)?;
++    let gather = if gather_free { 0 } else {
++        (points.len() as u64).checked_mul(std::mem::size_of::<V>() as u64)
++            .and_then(|n| n.checked_mul(workers as u64)).ok_or(Fault::Size)?
++    };
+     let packed = (plan.all() && flags == FLAG_UPPER && !path.fused
+         && !path.reuse_bins && projection.is_none()).then_some(PackedScatter {
+             ticket: req.layout_ticket(), basis: key.inputs.projection, rows, faces: actual.triangles,
+         });
++    if !req.live() || !plan.ticket().live() {
++        return Err(Fault::Snapshot);
++    }
+     Ok(FrozenDay {
++        recipe: *schedule, flags, workspace: [planes, gather], admitted: false,
+         ticket: plan.ticket().clone(), workers, gather_free, bins, projection, exclusive,
+         scatter: [actual.triangles, bands + 1, bands], packed, restamp,
+     })
+@@ -3267,13 +3328,12 @@
+         }
+         items.gather = 0;
+     }
+-    // Preserve any larger worker allowance supplied by P2. A disabled
+-    // variable page heap alone does not prove zero inline worker storage.
+-    let workers = super::lower::dusk_worker_base().checked_mul(threads).ok_or(Fault::Size)?;
+-    if workers > items.dusk {
+-        split.build = split.build.checked_add(workers - items.dusk).ok_or(Fault::Size)?;
+-        items.dusk = workers;
+-    }
++    // Replace the direction-agnostic worker item once. On day only plain
++    // scratch is live. This allowance is not a measured dusk page peak.
++    let plain = frozen.plain_bound();
++    split.build = split.build.checked_sub(items.dusk).ok_or(Fault::Check)?
++        .checked_add(plain).ok_or(Fault::Size)?;
++    items.dusk = plain;
+     // Retain P2's own plane/window, writer, ledger and lifetime split.
+     // candidate_split may zero gather after constructing the raw totals.
+     // Reconstruct those totals once, using the final columns only.
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R27 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R28 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "bb3658d55d077d014c2af375b1f1131551c70705962cb59162dc9dcf5c1be85a"
++PAYLOAD_SHA = "27e3359b045ac5d89104d14eacbf0780c7d9ede670c50b5432b69e38a7be5841"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R27 S1.') or not src.startswith(b"//! R02 07/S1 R27."):
+-        raise ValueError("S1 requires the R27 pair")
++    if not body.startswith(b'"""R28 S1.') or not src.startswith(b"//! R02 07/S1 R28."):
++        raise ValueError("S1 requires the R28 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R27 patch")
++        raise ValueError("S1 payload differs from this R28 patch")
+     return src, sha256(body).digest()
+ 
+ 

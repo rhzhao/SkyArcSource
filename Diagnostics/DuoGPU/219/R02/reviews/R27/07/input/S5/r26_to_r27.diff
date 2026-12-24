@@ -1,0 +1,248 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R26. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R27. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ make_post() binds one reader and checks each final library after embedding.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -493,8 +493,58 @@
+     if state != "split":
+         _binding(code, near or require_near)
+     return block
++
++
++_DEPTH_BEGIN = "// P1_DEPTH_READ07 BEGIN"
++_DEPTH_END = "// P1_DEPTH_READ07 END"
++# Same fragment as S4 R27, including the LF after the end marker.
++_DEPTH_SHA = "68eb0d6727a8626b1f541ac3902062886a1c4a797c43a6efd3b0e6598d720522"
++
++
++def _depth_slice(text):
++    start = _one(text, _DEPTH_BEGIN)
++    stop = _one(text, _DEPTH_END)
++    if start >= stop:
++        raise ValueError("S5: invalid P1 depth boundaries")
++    return text[start:stop + len(_DEPTH_END)]
++
++
++def _depth_source(src, code):
++    """R26 standalone readers retain their own checks. Do not mix generations."""
++    if not any(marker in src for marker in (_DEPTH_BEGIN, _DEPTH_END, "p1_depth_read07",
++                                             "P1_DEPTH_READ07")):
++        return False
++    path = _source("patch.py").parent.parent / "P1" / "layout219.metal"
++    digest = _digest(path)
++    data = path.read_bytes()
++    if sha256(data).hexdigest() != digest:
++        raise ValueError("S5: P1 depth source changed")
++    block = _depth_slice(data.decode("utf-8"))
++    if sha256((block + "\n").encode()).hexdigest() != _DEPTH_SHA or _depth_slice(src) != block:
++        raise ValueError("S5: foreign P1 depth function")
++    start = _one(src, _DEPTH_BEGIN)
++    end = start + len(block)
++    alias = _s4_anchor(code, "inline bool s4_depth07(uint bits) { return p1_depth_read07(bits); }")
++    if not (_one(src, "// ---- end light07 v9 ----") < start <
++            _one(code, "inline bool p1_depth_read07(") < end <= alias < _one(src, "// 07/M2 ")):
++        raise ValueError("S5: misplaced depth function or alias")
++    outside = code[:start] + code[end:]
++    if re.search(r"(?m)^\s*#\s*(?:define|undef)\s+(?:P1_DEPTH_\w+|p1_depth_read07|"
++                 r"s[45]_depth07)\b", outside):
++        raise ValueError("S5: shadowed depth function")
++    return True
+ 
+ 
++def _depth_adapter(fragment):
++    # The input is the pinned residual, with possible S5 scope edits.
++    # Only replace this definition. Keep every call, including raw allMin.
++    masked = _mask(fragment)
++    start = _one(masked, "inline bool s5_depth07(uint bits) {")
++    stop = masked.index("\n}", start) + 2
++    replacement = "inline bool s5_depth07(uint bits) { return p1_depth_read07(bits); }"
++    return fragment[:start] + replacement + fragment[stop:]
++
++
+ def _same_library(src, block, a_lib, s4_msl_sha256=None):
+     """Undo only M2's fixed splices in memory. Do not guess the period.
+ 
+@@ -1247,7 +1297,61 @@
+                for period in periods)
+ 
+ 
+-def checked_post(src: str, *, a_lib: str, s4_msl_sha256, s4_rows=None, **options):
++_PERIOD_FIELD = {1: "(as_type<uint>(_e57.w) > 0x3f000000u)",
++                 2: "(as_type<uint>(_e57.w) <= 0x3f000000u)"}
++_PERIOD_RAY = {1: "if (!day) return 0;", 2: "if (day) return 0;"}
++
++
++def _period_request(period):
++    if type(period) is not int or period not in (0, 1, 2):
++        raise ValueError("S5: expected 0 (both), 1 (day) or 2 (dusk)")
++
++
++def _period_site(period):
++    # C02 selects the effective light by sun.w. A false arm is unresolved,
++    # never a zero visibility or a return from town_sun.
++    return _SITE_BLOCK.replace(_CALL, _PERIOD_FIELD[period] + " ? (" + _CALL + ") : 0")
++
++
++def _period_reader(code, period):
++    """The specialised S4 guard must precede even a SUPER or row verdict."""
++    head = "inline int s4_shared_read07("
++    if head not in code:
++        if period:
++            raise ValueError("S5: period candidate requires the shared reader")
++        return
++    begin = _one(code, head)
++    body = " ".join(code[begin:_one(code, _LOOKUP)].split())
++    pivot = "day = head.columns.w == 1u;"
++    _, found, rest = body.partition(pivot)
++    matched = [p for p, guard in _PERIOD_RAY.items() if rest.startswith(" " + guard)]
++    if matched != ([period] if period else []):
++        raise ValueError("S5: S4 direction and site selection disagree")
++    if period and (not found or body.count(pivot) != 1 or
++                   not rest.startswith(" " + _PERIOD_RAY[period] + " if (head.columns.y != 0u) {") or
++                   "p1_depth_read07(" not in code or "s4_lean_page07(" not in code):
++        raise ValueError("S5: incomplete one-direction reader")
++
++
++def _restrict_period(src, period):
++    """Source trial only. Keep all three libraries on the same period."""
++    code = _mask(src)
++    selector = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
++    gate = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++    if not (_one(code, _LOOKUP) < _one(code, selector) < _one(code, gate) <
++            _one(code, _READ_ABI) < _one(code, _HEAD) < _one(code, _SITE_BLOCK + _FADE)):
++        raise ValueError("S5: misplaced period check")
++    # The first predicate tests the live C02 gain. In clear_dusk the
++    # earlier blocks selector is frozen, so the host must independently
++    # prove the library selection. The second predicate tests M2's ray.
++    # Neither predicate grants any table authority.
++    return _edit(src, code, (
++        (_SITE_BLOCK, _period_site(period)),
++        (selector, selector + "\n    " + _PERIOD_RAY[period]),
++    ))
++
++
++def checked_post(src: str, *, a_lib: str, s4_msl_sha256, s4_rows=None, period=0, **options):
+     """Return one generated library and C02's one-argument POOL predicate.
+ 
+     The predicate is scoped to this immutable output, not a remembered
+@@ -1259,6 +1363,12 @@
+         raise ValueError("S5: checked post requires this library's frozen A")
+     if s4_rows is not None and type(s4_rows) is not bool:
+         raise ValueError("S5: invalid row selection")
++    _period_request(period)
++    if period and (s4_msl_sha256 is None or s4_rows is not False or
++                   validate_options(**options) != "off" or options.get("s4_shared") is not True or
++                   options.get("s4_lazy_head") or options.get("s4_no_tail") or
++                   options.get("s4_lean_page") is not None):
++        raise ValueError("S5: period trial requires shared, regular, base ABI and S5 off")
+     if s4_msl_sha256 is None:
+         # Bare A is distinct from both S5-off over S4 and M2's interface arm.
+         branch = validate_options(**options)
+@@ -1272,7 +1382,13 @@
+             raise ValueError("S5: missing S4 reader identity for the on arm")
+     elif not _check_glue(src, False, s4_rows):
+         raise ValueError("S5: wrong M2 control, flags, period or row gate")
++    else:
++        _period_reader(_mask(src), period)
+     final = with_floor(src, a_lib=a_lib, s4_msl_sha256=s4_msl_sha256, **options)
++    if period:
++        if final != src:
++            raise ValueError("S5: period trial lost the original certified lookup")
++        final = _restrict_period(final, period)
+ 
+     def pool_check(lib):
+         return type(lib) is str and lib == final
+@@ -1291,6 +1407,12 @@
+     if _digest(root / "C02" / "light07.metal") != manifest["C02"]["light07.metal"]:
+         raise ValueError("S5: C02 site source drift")
+     inputs = {"S4": s4.source_fingerprints(), "S5": source_fingerprints()}
++    if "p1_depth" in record or hasattr(s4, "depth_fingerprints"):
++        depth = s4.depth_fingerprints()
++        if ("layout219.metal" not in depth or depth != record.get("p1_depth") or
++                set(depth) - {"layout219.metal", "layout.rs", "patch.py"}):
++            raise ValueError("S5: incomplete or foreign P1 depth manifest")
++        inputs["P1"] = depth
+     if (inputs["S4"] != record["sources"] or
+             set(inputs["S4"]) != {"patch.py", *s4.PAYLOADS} or
+             any(inputs["S5"][name] != value for name, value in _PAYLOAD_DIGESTS.items())):
+@@ -1301,14 +1423,21 @@
+             if Path(name).name != name or digest != manifest[owner][name]:
+                 raise ValueError("S5: mismatched source manifest")
+             key = owner + "/" + name
+-            data = (root / key).read_bytes()
++            path = root / key
++            if owner == "P1" and _digest(path) != digest:
++                raise ValueError("S5: P1 depth input drift")
++            data = path.read_bytes()
+             if sha256(data).hexdigest() != digest:
+                 raise ValueError("S5: source changed during registration")
+             texts[key], hashes[key] = data.decode("utf-8"), digest
++    if "P1" in inputs:
++        fragment = _depth_slice(texts["P1/layout219.metal"]) + "\n"
++        if record.get("depth_sha256") != _DEPTH_SHA or sha256(fragment.encode()).hexdigest() != _DEPTH_SHA:
++            raise ValueError("S5: P1 fragment and S4 receipt disagree")
+     return texts, hashes
+ 
+ 
+-def make_post(*, s4, c02, s4_options, s5_options, manifest_sources, reader=None):
++def make_post(*, s4, c02, s4_options, s5_options, manifest_sources, reader=None, period=0):
+     """Return M2.variants' per-library callback, including S5-off and either head."""
+     x4, x5 = dict(s4_options), dict(s5_options)
+     for name in ("shared", "lean_page", "lazy_head", "no_tail"):
+@@ -1316,7 +1445,17 @@
+         if x5.setdefault("s4_" + name, value) is not value:
+             raise ValueError("S5: conflicting S4 option " + name)
+     branch = validate_options(**x5)
+-    record = s4.host_manifest(s5_branch=branch, **x4)
++    _period_request(period)
++    if period:
++        if (branch != "off" or c02.site_block(_CALL) != _SITE_BLOCK or
++                c02.site_block(_CALL, period=period) != _period_site(period)):
++            raise ValueError("S5: incompatible C02 period site")
++        record = s4.period_manifest(period=period, **x4)
++        if (record.get("period") != period or record.get("issuable") is not False or
++                not record.get("p1_depth") or not record["lean_enabled"]):
++            raise ValueError("S5: missing non-issuable period recipe")
++    else:
++        record = s4.host_manifest(s5_branch=branch, **x4)
+     if reader is not None and json.dumps(reader, sort_keys=True) != json.dumps(record, sort_keys=True):
+         raise ValueError("S5: reader changed since preflight")
+     selected = record["options"]
+@@ -1331,7 +1470,7 @@
+     digest = record["msl_sha256"]
+     rows = selected["row_mask"]
+     check = c02.check_variants
+-    bare_ok = (branch == "off" and lean is None and not x4.get("columns") and
++    bare_ok = (not period and branch == "off" and lean is None and not x4.get("columns") and
+                selected["fine_rounds"] == 2 and
+                all(value is False for key, value in selected.items()
+                    if key not in ("fine_rounds", "lean_page")))
+@@ -1340,7 +1479,7 @@
+         bare = type(text) is str and text == a_lib
+         if bare and not bare_ok:
+             raise ValueError("S5: missing M2 site for the selected reader")
+-        final, pool_check = checked_post(text, a_lib=a_lib, s4_rows=rows,
++        final, pool_check = checked_post(text, a_lib=a_lib, s4_rows=rows, period=period,
+                                          s4_msl_sha256=None if bare else digest, **x5)
+         # A successful return from a checker which never asked about POOL
+         # is insufficient. The receipt lives for this one call only.
+@@ -1413,6 +1552,7 @@
+         return src
+     original = _variant(code, "on")
+     _same_library(src, original, a_lib, s4_msl_sha256)
++    shared_depth = _depth_source(src, code)
+     # Wiring/recipe conflicts are errors. Missing positive evidence on
+     # an otherwise well-formed arm never upgrades an ambiguous site.
+     tail = bool(re.search(r"\bs4_tail07\b", code))
+@@ -1485,6 +1625,8 @@
+             return _edit(src, code, ((_CALL, "0"),))
+         if s4_ray_proof and not ray_checked:
+             raise ValueError("S5: missing mandatory S4 ray checks")
++        if shared_depth:
++            fragment = _depth_adapter(fragment)
+         if lazy and not share_site:
+             # Preserve the compatibility signature and use its existing
+             # sameField value once, before either type of S4 lookup.

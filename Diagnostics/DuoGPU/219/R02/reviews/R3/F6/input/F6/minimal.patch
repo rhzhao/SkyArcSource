@@ -1,0 +1,375 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F6 R2. Standalone assembly from a validated aircraft slice. No file writes."""
++"""F6 R3. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+@@ -79,7 +79,6 @@
+     expected = {**manifest['common'], **manifest[variant]}
+     for name, code in data.items():
+         _require(sha256(code.encode()).hexdigest() == expected[name], 'anchor drift: ' + name)
+-    _require(len(re.findall(r'\bbrdf\s*\(', _mask(src))) == 3, 'unexpected BRDF consumer')
+     return data, variant
+ 
+ 
+@@ -152,6 +151,7 @@
+         return src
+     data, variant = validate(src)
+     if mode == 'on':
++        _require(len(re.findall(r'\bbrdf\s*\(', _mask(src))) == 3, 'unexpected BRDF consumer')
+         _require(src.count(data['brdf']) == 1, 'ambiguous BRDF')
+         src = src.replace(data['brdf'], _source('brdf'), 1)
+     for name in ENTRIES:
+@@ -161,17 +161,77 @@
+     anchor = '// language: metal2.4\n'
+     _require(src.count(anchor) == 1, 'language marker drift')
+     # Keep the single M1 unit marker when another, disjoint module owns it.
+-    marker = '// F6 R2 ' if '// duo219 ' in src else '// duo219 F6 '
++    marker = '// F6 R3 ' if '// duo219 ' in src else '// duo219 F6 '
+     return src.replace(anchor, anchor + marker + mode + '\n')
+ 
+ 
+-def _compact(rust):
+-    return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*.*?\*/', '', rust, flags=re.S))
++def _compact(rust, shader_tokens=False):
++    """Strip Rust whitespace/comments outside literals. Preserve string contents."""
++    # Keep lifetimes distinct from character literals. Raw strings end only at
++    # a double quote followed by their full hash delimiter.
++    tokens = re.compile(r'\s+|//[^\n]*|/\*|(?:br|cr|r)(#*)"|(?:b|c)?"(?:\\.|[^"\\])*"|'
++                        r"""b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|.""", re.S)
++    out = []
++    pos = 0
++    while pos < len(rust):
++        token = tokens.match(rust, pos)
++        value, pos = token[0], token.end()
++        if value.isspace() or value.startswith('//'):
++            continue
++        if value == '/*':
++            depth = 1
++            for delimiter in re.finditer(r'/\*|\*/', rust[pos:]):
++                depth += 1 if delimiter[0] == '/*' else -1
++                if depth == 0:
++                    pos += delimiter.end()
++                    break
++            _require(not depth, 'unterminated Rust comment')
++        elif token[1] is not None:
++            end = '"' + token[1]
++            close = rust.find(end, pos)
++            _require(close >= pos, 'unterminated raw string')
++            pos = close + len(end)
++            text = rust[token.start():pos]
++            if shader_tokens:
++                inner = rust[token.end():close]
++                text = '"'+inner+'"' if re.fullmatch(r'\w+_(?:vs|fs)', inner) else '""'
++            out.append(text)
++        else:
++            _require(value != '"', 'unterminated string')
++            if shader_tokens and '"' in value and not re.fullmatch(r'"\w+_(?:vs|fs)"', value):
++                value = '""'
++            out.append(value)
++    return ''.join(out)
++
++
++def _pipeline_pairs(pipes):
++    pairs = {'air': 'air', 'skin': 'air', 'canopy': 'air', 'rotor': 'air',
++             'deck': 'deck', 'glass': 'glass', 'windscreen': 'windscreen'}
++    # Preserve the exact A defaults. Additional constructors can be renamed,
++    # take more arguments or use a different receiver. The entry pair and
++    # its alpha semantics remain fixed. Only inspect shader assignments.
++    for fs, vs in pairs.items():
++        style = 'pipe' if fs in ('air', 'skin', 'deck') else 'alpha'
++        pair = f'"{vs}_vs","{fs}_fs"'
++        _require(pipes.count(f'{fs}:{style}({pair})?') == 1, 'pipeline drift: ' + fs)
++        for rhs in re.findall(r'\.' + fs + r'=(?!=)([^;]+);', pipes):
++            _require(rhs.count(pair) == 1, 'alternate entry drift: ' + fs)
++            tail = rhs.split(pair)[1]
++            alpha = re.match(r',(true|false)(?=[,)])', tail)
++            if alpha:
++                _require((alpha[1] == 'true') == (style == 'alpha'), 'alternate alpha: ' + fs)
++            else:
++                _require(rhs.startswith(style+'(') and tail.startswith(')'), 'unknown blend: ' + fs)
++    # Reject wrong vertex roles even if a foreign constructor uses a new field.
++    for vs, fs in re.findall(r'"(\w+)_vs","(\w+)_fs"', pipes):
++        if fs in pairs:
++            _require(pairs[fs] == vs, 'vertex mismatch: ' + fs)
+ 
+ 
+ def dispatch(scene, pipeline, reference):
+     """Check every dispatch copy, including the V1 split encoder."""
+-    src, pipes, ref = map(_compact, (scene, pipeline, reference))
++    src, ref = map(_compact, (scene, reference))
++    pipes = _compact(pipeline, shader_tokens=True)
+     start = 'letaircraft=!map&&!(quad&&v.camera==0)'
+     draw = ref[ref.index(start):ref.index('letdetail=ifv.preview', ref.index(start))]
+     copies = src.count('plane.mid.draw(')
+@@ -190,24 +250,17 @@
+                   'triangle(e,&pipes.windscreen,6*56*20);triangle(e,&pipes.glass,6);',
+                   'world::skin_finish(v.paint[3])<9.75'):
+         _require(src.count(token) == 1, 'mirror, overlay or skin drift: ' + token)
+-    pairs = {'air': 'air', 'skin': 'air', 'canopy': 'air', 'rotor': 'air',
+-             'deck': 'deck', 'glass': 'glass', 'windscreen': 'windscreen'}
+-    for fs, vs in pairs.items():
+-        style = 'pipe' if fs in ('air', 'skin', 'deck') else 'alpha'
+-        binding = f'{fs}:{style}("{vs}_vs","{fs}_fs")?'
+-        _require(pipes.count(binding) == 1, 'pipeline drift: ' + fs)
+-        for rhs in re.findall(r'raw\.' + fs + r'=([^;]+);', pipes):
+-            _require(rhs == f'make219(d,&shader,"{vs}_vs","{fs}_fs",false,true)?'
+-                     and style == 'pipe', 'alternate pipeline: ' + fs)
++    _pipeline_pairs(pipes)
+     _require('ifmatches!(fs,"plume_fs"|"glass_fs"|"windscreen_fs"){One}else{SourceAlpha}' in pipes,
+              'premultiplied overlay drift')
+     region = pipes.partition('fnnight_town(')[2].partition('fncompile(')[0]
+-    _require(region.count('make(d,&shader,"settlement_vs","land_fs",false)') == 1
++    towns = re.findall(r'"(\w+_vs)","(\w+_fs)",(true|false)', region)
++    _require(towns and len(towns) == region.count('"settlement_vs"') and all(t == ('settlement_vs', 'land_fs', 'false') for t in towns)
+              and not any(f'"{n}"' in region for n in ENTRIES), 'night_town drift')
+     return copies
+ 
+ 
+-def apply(root: Path):
++def assemble(root: Path, edit):
+     """No I/O beyond reads. Assemble from this work clone's frozen sibling."""
+     root = Path(root).resolve(strict=True)
+     work = next((p for p in root.parents if p.name == 'work' and (p.parent/'baseline').is_dir()), None)
+@@ -226,9 +279,24 @@
+         return data
+ 
+     for name in FIXED:
+-        checked(root, name)
++        if name == 'graphics/src/apple/trace.rs':
++            # Also allow the reviewed GP probe (only adds CRC metadata).
++            # Reject any other byte change including mismatched RT selectors.
++            ref = checked(base/'src218', name)
++            trace = (root/name).read_bytes()
++            _require(trace == ref or sha256(trace).hexdigest() ==
++                     'c7db0568fb63dec36ff4aafef9e298753610b6181ab48bed4b933813fdea83e8',
++                     'unreviewed trace source')
++            region = ref[ref.index(b'    fn vehicle('):ref.index(b'impl TraceBuilder {', ref.index(b'    fn vehicle('))]
++            _require(trace.count(region) == 1, 'RT vehicle/bind/size drift')
++        else:
++            checked(root, name)
+     scene = 'graphics/src/apple/scene.rs'
+     pipeline = 'graphics/src/apple/pipeline.rs'
+     dispatch((root/scene).read_text(), (root/pipeline).read_text(), checked(base/'src218', scene).decode())
+     sources = {f: checked(base/'A1', f, 'A1').decode() for f in (n+'.metal' for n in LIBS)}
+-    return {m: {n: transform(t,m) for n,t in sources.items()} for m in ('split', 'on')}
++    return {m: {n: edit(t,m) for n,t in sources.items()} for m in ('split', 'on')}
++
++
++def apply(root: Path):
++    return assemble(root, transform)
+--- /dev/null
++++ b/group.py
+@@ -0,0 +1,65 @@
++"""Offline, fail-closed preflight for one complete F6 set. No file writes."""
++from hashlib import sha256
++import json
++from pathlib import Path
++from typing import NamedTuple
++
++NAMES = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
++A1 = '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513'
++
++
++class Selection(NamedTuple):
++    branch: str
++    reason: str
++    libraries: tuple  # immutable (filename, bytes) pairs
++
++
++def digest(data):
++    return sha256(data).hexdigest()
++
++
++def _verify(blobs, hashes):
++    names = {n+'.metal' for n in NAMES}
++    if set(blobs)!=names or set(hashes)!=names:
++        raise ValueError('incomplete or mixed group')
++    ready = []
++    for k in sorted(names):
++        data = bytes(blobs[k])
++        if digest(data)!=hashes[k]:
++            raise ValueError('wrong library: '+k)
++        ready.append((k,data))
++    return tuple(ready)
++
++
++def select(baseline, lock_digest, branch, candidates, *, generation, current, ready):
++    """C03 must also guard generation at publication. Neither mode compiles PSOs.
++
++    ready is the complete set of successful PSO/reflection checks including the
++    requested function constants. Pass an empty set on any failure. 'current'
++    comes from the immutable frame snapshot, never the async task.
++    """
++    base=Path(baseline)
++    manifest=(base/'A1.sha256').read_bytes()
++    if digest(manifest)!=A1:
++        raise ValueError('A1 manifest drift: hold previous complete frame')
++    hashes={name:h for h,name in (x.split('  ',1) for x in manifest.decode().splitlines())}
++    originals={n+'.metal':(base/'A1'/(n+'.metal')).read_bytes() for n in NAMES}
++    original=_verify(originals,{k:hashes[k] for k in originals})
++    if branch=='off':
++        return Selection('A','off',original)
++    try:
++        root=Path(__file__).resolve().parent
++        raw=(root/'groups.json').read_bytes()
++        if digest(raw)!=lock_digest:
++            raise ValueError('release manifest drift')
++        target=json.loads(raw)[branch]
++        if generation!=current:
++            raise ValueError('stale candidate')
++        if set(ready)!=set(NAMES):
++            raise ValueError('not all pipelines ready')
++        for path, expected in target['sources'].items():
++            if digest((root/path).read_bytes())!=expected:
++                raise ValueError('source drift: '+path)
++        return Selection(branch,'complete',_verify(candidates,target['libraries']))
++    except (OSError, KeyError, TypeError, ValueError) as e:
++        return Selection('A',str(e),original)
+--- /dev/null
++++ b/groups.json
+@@ -0,0 +1,142 @@
++{
++  "lifetime/on": {
++    "libraries": {
++      "clear_dusk.metal": "d051dee63c6e7e3fcc701b28a3131848833e95e6548aec6e1fa46f3c4c9838b3",
++      "daylight.metal": "a9de193fadd1a9976490842c55cda502eb1d2e4170426351139aadd2e536d013",
++      "hardware.metal": "b9d0c1d27ad6da1527c5dcf558f09ded33c14b3ccff8ac73244ca555990d9d5a",
++      "night.metal": "65b287cf152361ef27336196ce14c250294ce771e110721cc9f5b15a7061f911",
++      "nocturnal.metal": "f42d5d30c342c8b02b38d1b9ebc45870d42df5819c4ea214c4d2eecd673843df"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "lifetime/patch.py": "dfd67be770be573c66f1a08871cc0c641ee389c14bce9e14098261dc7a95b9a8",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8"
++    }
++  },
++  "lifetime/split": {
++    "libraries": {
++      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
++      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
++      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
++      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
++      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "lifetime/patch.py": "dfd67be770be573c66f1a08871cc0c641ee389c14bce9e14098261dc7a95b9a8",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8"
++    }
++  },
++  "main/on": {
++    "libraries": {
++      "clear_dusk.metal": "6d41bae953cb8e82ef1f10b471902efb6a440310489ab8a25f0faf438944faae",
++      "daylight.metal": "7d905ce48127e250b89ddcc8c4e7643d74ce4efb2575c94f17bf81509ee007dd",
++      "hardware.metal": "75789f5ae32d026f73780f2bc2607ed71696fc31c3f61a61be15ca44848a1762",
++      "night.metal": "5051299680762e4ec512402c0ed7fa2698bcc9420123e73f5028dec428bc97f4",
++      "nocturnal.metal": "09141aa7a3c2d7fc69750c357442c1a335fa536140b7e73ac6aabd28c513d375"
++    },
++    "sources": {
++      "air_fs.msl": "1582e9401c218bdc8533065e4ad893c65b4e3d758312e0fdd790ea0c9b437c95",
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "brdf.msl": "17eec1a8e65c54484886ea8d27305fa77a987567572c153eb9d97c9c300c9bc1",
++      "canopy_fs.msl": "ff76828f4618b1f25081a1e7a760f452b12f7dac5f628879031fecc610f16d1a",
++      "deck_fs.msl": "7d6e0412df112f67e4a4c92d81ea0e187719e608e174a699cdbb68ed48d20627",
++      "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
++      "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "rotor_fs.msl": "d25771f6a245d0dc0b64d0dee7c24c3b6a74ac5d50029a8a053d4886107c302d",
++      "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
++    }
++  },
++  "main/split": {
++    "libraries": {
++      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
++      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
++      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
++      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
++      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++    },
++    "sources": {
++      "air_fs.msl": "1582e9401c218bdc8533065e4ad893c65b4e3d758312e0fdd790ea0c9b437c95",
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "brdf.msl": "17eec1a8e65c54484886ea8d27305fa77a987567572c153eb9d97c9c300c9bc1",
++      "canopy_fs.msl": "ff76828f4618b1f25081a1e7a760f452b12f7dac5f628879031fecc610f16d1a",
++      "deck_fs.msl": "7d6e0412df112f67e4a4c92d81ea0e187719e608e174a699cdbb68ed48d20627",
++      "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
++      "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "rotor_fs.msl": "d25771f6a245d0dc0b64d0dee7c24c3b6a74ac5d50029a8a053d4886107c302d",
++      "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
++    }
++  },
++  "profile/on": {
++    "libraries": {
++      "clear_dusk.metal": "58c47dfcda05dfd0fe1a2026a0aebe29eb36f3a6d53d56470a2d469bd86e80dc",
++      "daylight.metal": "63d9c1d25725074db44ae08c858b498fa99b154e0fce7a628c44ad833c9503ea",
++      "hardware.metal": "b67b536f7edb4e8ec1573fbc5d14c633a3b34dd2bb5541504756bf5cfae765b2",
++      "night.metal": "bfdb5ebd3a915605d9c2dd9e1503b2a8138893c1e06850901d8393cdb7ae586d",
++      "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
++      "profile/selector.rs": "0ef9dcffa9a1dd310be6b5a093ff10e760a394eaa8d40d7d01e0c2ba72a9a32f"
++    }
++  },
++  "profile/split": {
++    "libraries": {
++      "clear_dusk.metal": "58c47dfcda05dfd0fe1a2026a0aebe29eb36f3a6d53d56470a2d469bd86e80dc",
++      "daylight.metal": "63d9c1d25725074db44ae08c858b498fa99b154e0fce7a628c44ad833c9503ea",
++      "hardware.metal": "b67b536f7edb4e8ec1573fbc5d14c633a3b34dd2bb5541504756bf5cfae765b2",
++      "night.metal": "bfdb5ebd3a915605d9c2dd9e1503b2a8138893c1e06850901d8393cdb7ae586d",
++      "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
++      "profile/selector.rs": "0ef9dcffa9a1dd310be6b5a093ff10e760a394eaa8d40d7d01e0c2ba72a9a32f"
++    }
++  },
++  "zero/on": {
++    "libraries": {
++      "clear_dusk.metal": "5cd05a477047cc364c8becf9c0e5706add9fcba35ea48bffcbce0c01bb5a5e33",
++      "daylight.metal": "7650ee3d3a91f6a2a3c262942bb10ec5113062bee7600c9c590829b724f3ed12",
++      "hardware.metal": "519e9dd7430d451b1f683c06ed40f96aabbe96f9b05ba0b05d5c1e34684ad22f",
++      "night.metal": "a3b422a8608a59809e7267b13e82a56d8755e0bf43575f32930a2436606aeb9f",
++      "nocturnal.metal": "4982ab30f1e8775c6a3434c9779841b6994c7db31146d57a5481d49a630b5d2a"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8",
++      "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
++    }
++  },
++  "zero/split": {
++    "libraries": {
++      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
++      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
++      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
++      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
++      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++    },
++    "sources": {
++      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
++      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8",
++      "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
++    }
++  }
++}

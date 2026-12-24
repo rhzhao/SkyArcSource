@@ -1,0 +1,593 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Duo R02 R3 / GP. Source transformations only. Import has no I/O."""
++"""Duo R02 R4 / GP. Source transformations only. Import has no I/O."""
+ from hashlib import sha256
+ from pathlib import Path
+ import json
+@@ -226,7 +226,10 @@
+         // GP219 is never an arm for timing, stages, meters or gameplay.
+         let gp219 = arg("--experiment219") == Some("GP")
+             && args.iter().filter(|a| a.as_str() == "--experiment219").count() == 1;
+-        if !super::gp219::configure(args, mode, gp219) {
++        if (!gp219 && args.windows(2).any(|a| a[0]=="--experiment219" && a[1]=="GP"))
++            || (gp219 && (args.iter().filter(|a| a.as_str()=="--quality").count()!=1
++                || !matches!(arg("--quality"),Some("1" | "2"))))
++            || !super::gp219::configure(args, mode, gp219) {
+             eprintln!("Duo save error GP219 invalid or unavailable diagnostic plane");
+             return None;
+         }
+@@ -311,7 +314,7 @@
+     draw = one(draw, '&mut self.car_upload,', '&mut gp_upload,')
+     # Only the GP scratch copy of direction.w changes. The renderer always
+     # initializes it to zero. This field has no other reader in opaque paths.
+-    extra = """        if let (Some(gp), Some(pipes)) = (&t.gp219, pipes.gp219.as_deref()) {
++    extra = """        if let (Some(gp), Some(pipes)) = (gp219_pass, pipes.gp219.as_deref()) {
+             #[cfg(any(target_os = "ios", test))]
+             let mixed_night = eligible_night && self.night_town.is_some();
+             #[cfg(not(any(target_os = "ios", test)))]
+@@ -320,7 +323,7 @@
+             let has_town = !mixed_night || self.gp219_night.is_some();
+             #[cfg(not(any(target_os = "ios", test)))]
+             let has_town = true;
+-            if gp.requested.get() && measured && has_town && !map && !v.map && !v.preview
++            if has_town && !map && !v.map && !v.preview
+                 && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
+             {
+                 gp.before.set(self.gp219_snapshot(&u, v, mixed_night));
+@@ -343,21 +346,21 @@
+     # (including a missing car batch in both passes) before CPU readback.
+     scene = one(scene, main, extra + main)
+     key = '        if let Some((batch, n)) = traffic.filter(|_| night) {'
+-    return one(scene, key, """        if let Some(gp) = &t.gp219 {
++    return one(scene, key, """        if let Some(gp) = gp219_pass {
+             let n = traffic.as_ref().map_or(0, |(_, n)| *n);
+-            if measured && gp.requested.get() {
+-                #[cfg(any(target_os = "ios", test))]
+-                let mixed = eligible_night && self.night_town.is_some();
+-                #[cfg(not(any(target_os = "ios", test)))]
+-                let mixed = false;
+-                gp.confirm(cmd, self.gp219_snapshot(&u, v, mixed), &self.poses, n, &u, direct);
+-            }
++            #[cfg(any(target_os = "ios", test))]
++            let mixed = eligible_night && self.night_town.is_some();
++            #[cfg(not(any(target_os = "ios", test)))]
++            let mixed = false;
++            gp.confirm(cmd, self.gp219_snapshot(&u, v, mixed), &self.poses, n, &u, direct);
+         }
+ """ + key)
+ 
+ 
+ def host_sources(files, g3=False, gc3=False):
+     """In-memory version for the integrator and CPU-only fixture tests."""
++    import runpy
++    selector=runpy.run_path(str(Path(__file__).with_name('selector_policy.py')))['digest'](files['scene.rs'])
+     files = dict(files)
+     if 'g2_generation' in files['trace.rs'] or 'gb219' in files['trace.rs']:
+         raise ValueError('G1 and G2 require isolated research clones')
+@@ -374,11 +377,20 @@
+     files['scene.rs'] = replay(files['scene.rs'])
+     scene=files['scene.rs']
+     head,tail=scene.split('    fn encode_snapshot(')
++    # prime_first is an unmeasured macOS pass. Never infer capture from Targets
++    # inside bind: the measured request is already live during before/settle.
++    signature='fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets'
++    head=one(head,signature+') {',signature+', gp: Option<&super::gp219::Targets>) {')
++    head=one(head,'self.bind(e, &u, t);','self.bind(e, &u, t, None);')
++    if tail.count('self.bind(e, &u, t);') != 2 or scene.count('self.bind(')!=4:
++        raise ValueError('GP219 unexpected scene bind sites')
++    tail=tail.replace('self.bind(e, &u, t);','self.bind(e, &u, t, gp219_pass);')
++    tail=one(tail,'self.bind(e, &rev, t);','self.bind(e, &rev, t, gp219_pass);')
+     site='e.set_fragment_texture(8, Some(&t.mirror));'
+     if tail.count(site)!=2:
+         raise ValueError('GP replay and main mirror attachment drift')
+     files['scene.rs']=head+'    fn encode_snapshot('+tail.replace(site,site+
+-        '\n        if let Some(gp)=&t.gp219 {gp.mirror_reader(&t.mirror);}')
++        '\n        if let Some(gp)=gp219_pass {gp.mirror_reader(&t.mirror);}')
+     # The original main and its replay are now both present. Observe actual
+     # submitted pages and draw ranges without advancing either iterator.
+     scene=files['scene.rs']
+@@ -389,24 +401,25 @@
+         at=scene.rindex(source,0,pos)
+         if scene[at+len(source):pos].strip():
+             raise ValueError('GP producer input changed')
+-        scene=scene[:at]+"""if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
++        scene=scene[:at]+"""if let Some(gp)=gp219_pass {
+                     gp.producer("""+str(slot)+""",&u,self.inputs.gp219_bind(e,true));
+                 } else { self.inputs.bind(e); }"""+scene[at+len(source):]
+-    for anchor,body in (('for (_, m) in &fine {', """if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
++    for anchor,body in (('for (_, m) in &fine {', """if let Some(gp)=gp219_pass {
+             gp.fine(serde_json::json!(fine.iter().map(|(tile,m)|
+                 (tile.id,m.gp219_input,m.gp219_packed,m.cut)).collect::<Vec<_>>()), self.grid.length());
+         }
+         for (_, m) in &fine {"""),
+                         ('for i in sea {', """for i in sea {
+-            if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {gp.sea(&i);}""")):
++            if let Some(gp)=gp219_pass {gp.sea(&i);}""")):
+         if scene.count(anchor)!=2:
+             raise ValueError('GP draw anchor drift '+anchor)
+         scene=scene.replace(anchor,body)
+-    files['scene.rs']=scene
++    files['scene.rs']=one(scene,'"selection": [daylight, clear, nocturnal, mixed],',
++        '"selector_sha256": "'+selector+'", "selection": [daylight, clear, nocturnal, mixed],')
+     files['trial.rs'] = cold_route(files['trial.rs'])
+     files['gp219.rs'] = Path(__file__).with_name('gp219.rs').read_text()
+     if type(g3) is not bool or type(gc3) is not bool or gc3!=g3:
+-        raise ValueError('R3 only accepts g3=True and gc3=True together')
++        raise ValueError('R4 only accepts g3=True and gc3=True together')
+     if g3:
+         variant = 'GC3'
+         files['gp219.rs'] = one(files['gp219.rs'], 'const EXTRA: &[Plane] = &[];', extra_planes(variant))
+@@ -438,8 +451,7 @@
+     files = {name: (apple / name).read_text() for name in names}
+     if any(k not in (apple/'lab218.rs').read_text() for k in ('fn lib_origin(', 'fn partial(', 'fn seal(')):
+         raise ValueError('Install C03 before GP219')
+-    if gc3:
+-        reject_foreign_arms(apple/'bench219')
++    reject_foreign_arms(apple/'bench219')
+     out = host_sources(files, g3, gc3)
+     for name, body in out.items():
+         (apple / name).write_text(body)
+@@ -455,11 +467,23 @@
+ }
+ 
+ 
++def check_observation(value):
++    """Additional invariants for the sealed, byte-pinned diagnostic inputs."""
++    start=value.index('inline void g3_commit(')
++    commit=value[start:value.index('\n}',start)+2]
++    if (sha256(commit.encode()).hexdigest()!='b10d228b33098b069f0f69a56dd7cbf7ff4e37d816f87576abe8696e2155c377'
++            or value.count('g3_commit(')!=2 or value.count('g3_commit(obs, winner, _e41.d);')!=1
++            or value.count('G3Observation obs = {};')!=13 or value.count('obs =')!=13
++            or value.count('= g3obs_flying(winner,')!=1 or value.count('= flying(')!=1
++            or 'm3_' in value):
++        raise ValueError('GP219 duplicate handling or original aircraft evaluation changed')
++
++
+ def pair_sources(variant='GC3'):
+     """No import of another author's code at assembly. Rehydrate only from A1."""
+     here = Path(__file__).resolve().parent
+     if variant!='GC3':
+-        raise ValueError('R3 only supports GC3')
++        raise ValueError('R4 only supports GC3')
+     stem, h1, h2 = DIAGNOSTICS[variant]
+     def pinned(suffix, digest):
+         data = (here/(stem+suffix)).read_bytes()
+@@ -490,6 +514,7 @@
+                    value.count('= scene_ray(')!=2 or 'g3Unused' in value or
+                    ('// duo219 R02 GC3 glass local' in value)!=(plane[0]=='G')):
+                 raise ValueError('GP219 GC3 glass routing drift')
++            check_observation(value)
+             seen.add(digest)
+             yield plane,i,digest,value
+ 
+@@ -553,8 +578,8 @@
+         Ok(Trace {
+             gp219_stamp,
+             rays,'''),
+-        ('scene.rs','        if !map && direct {','''        let gp219_pass = t.gp219.as_ref().filter(|gp| measured && gp.requested.get());
+-        if !map && direct {'''),
++        ('scene.rs','        if let (Some(layer), Some(bounds)) = (shock, mist) {','''        let gp219_pass = t.gp219.as_ref().filter(|gp| measured && gp.capturing(cmd));
++        if let (Some(layer), Some(bounds)) = (shock, mist) {'''),
+         ('scene.rs','            if let Some(solar) = &pipes.solar {','''            if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                 gp.observe_pass(cmd, trace, &u, false);
+             }
+@@ -667,19 +692,15 @@
+ 
+ # Frozen R3/G3 outputs. No code from another job is executed during assembly.
+ PROBE = '8cceaeb3cdcbb1e464d8523fc5ff75eb90eee4103bbdcb37ea2d7528789d1a2b'
+-GC3_FORMAL = {'G': ('a10261f0bc28db1e7a6068cfac25a2e2ac3c981ac38b27cd68a0d736098dd883', '6f4c93ea8faffe303d2089c6789fd7593c2447efbad213bf1d77d807b60626cf', 'b0920fa351ab64b6ad295a6398da767f5b8d16a3c7f474544f28ecb3947c90f9', 'f3239ffd9062e05b909e5a15aa56890ff3bdee80a097e04c7874e369af056b5d', '2f36b9224f481a8589a4340ed2166d969a4685dead7a98a78baa20776fc12b6b'), 'GS': ('2283c83440e8bfd160c9d1929e4ca02fb246225de390334edcf982b1c47884ec', '507f90503533a27654849d004f9240600911d1ad9dc1e64ee6260b415733c64e', '4dd5e3551153349f73ccf5530313a388d62f5f126f43eede97f218be987477e6', '6cc5b007ddec5bf0e7058ee8bcc93ed31021f257edf2c49d416f2cd2e377af48', '61bc9beea314f7cee231894fad88c5f8f6c2a2d5412e969d5fccd9de25ceb41d')}
+ 
+ 
+ def reject_foreign_arms(root):
+-    """Absent formal slots are fine. Only the pinned GC3 family may coexist."""
+-    for arm, hashes in GC3_FORMAL.items():
++    """This diagnostic cannot be installed alongside a sealed formal G arm."""
++    for arm in ('G','GS','GI','GC','GC3','GCS3','GH'):
+         folder = root / arm
+-        if folder.is_symlink():
+-            raise ValueError('GP219 linked arm ' + arm)
+-        for name, digest in zip(LIBS, hashes):
+-            file = folder / (name+'.metal')
+-            if file.is_symlink() or (file.exists() and sha256(file.read_bytes()).hexdigest()!=digest):
+-                raise ValueError('GP219 GC3 refuses previous G/GS or unknown source: '+str(file))
++        if folder.is_symlink() or folder.exists():
++            raise ValueError('GP219 refuses sealed or foreign arm ' + arm)
++
+ 
+ def source_edits():
+     """All receipts come from live producer and binding sites. Never infer publication."""
+@@ -753,7 +774,6 @@
+     }
+     pub fn triangles(&self) -> usize {'''),
+         ('scene.rs','        send(e, u);\n        self.inputs.bind(e);\n        for (slot, t) in [','''        send(e, u);
+-        let gp=targets.gp219.as_ref().filter(|x| x.requested.get());
+         let samples=self.inputs.gp219_bind(e,gp.is_some());
+         let textures=['''),
+         ('scene.rs','''        ] {
+@@ -774,14 +794,14 @@
+         ('scene.rs','        e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());','''        e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+         sizes'''),
+         ('scene.rs','            let e = pass("Condensation", Some(layer), None);','''            let e = pass("Condensation", Some(layer), None);
+-            if let Some(gp)=&t.gp219 {gp.produced(cmd,10,layer);}'''),
++            if let Some(gp)=gp219_pass {gp.produced(cmd,10,layer);}'''),
+         ('scene.rs','        let e = pass("Cloud volume", Some(&t.cloud), None);','''        let e = pass("Cloud volume", Some(&t.cloud), None);
+-        if let Some(gp)=&t.gp219 {gp.produced(cmd,6,&t.cloud);}'''),
++        if let Some(gp)=gp219_pass {gp.produced(cmd,6,&t.cloud);}'''),
+         ('scene.rs','                gp.observe_pass(cmd, trace, &u, false);','''                gp.produced(cmd,5,self.jet_depth(&u));
+                 gp.observe_pass(cmd, trace, &u, false);'''),
+         ('scene.rs','                gp.observe_pass(cmd, trace, &rev, true);','''                gp.produced(cmd,8,&t.mirror);
+                 gp.observe_pass(cmd, trace, &rev, true);'''),
+-        ('scene.rs','                self.gp219_leaf = self.gp219_leaf_inputs(&key);','''                if let Some(gp)=&t.gp219 {gp.produced(cmd,9,&self.foliage);}
++        ('scene.rs','                self.gp219_leaf = self.gp219_leaf_inputs(&key);','''                if let Some(gp)=gp219_pass {gp.produced(cmd,9,&self.foliage);}
+                     self.gp219_leaf = self.gp219_leaf_inputs(&key);'''),
+         ('scene.rs','    gp219_world: [u32; 5],','''    gp219_world: [u32; 5],
+     gp219_sources: Option<Box<serde_json::Value>>,'''),
+--- a/gp219.rs
++++ b/gp219.rs
+@@ -24,6 +24,10 @@
+ static SELECTED: OnceLock<&'static str> = OnceLock::new();
+ 
+ pub(super) fn configure(args: &[String], mode: &str, gp: bool) -> bool {
++    if args.iter().any(|k| k.starts_with("--gp219") &&
++        !matches!(k.as_str(), "--gp219-plane" | "--gp219-east-window")) {
++        return false;
++    }
+     let mut values = args
+         .iter()
+         .enumerate()
+@@ -116,7 +120,7 @@
+ 
+ pub(super) struct Targets {
+     pub(super) primary: Texture,
+-    pub(super) requested: Cell<bool>,
++    requested: Cell<bool>,
+     pub(super) poses: Cell<Option<Vec<[f32; 11]>>>,
+     pub(super) before: Cell<Option<Value>>,
+     verified: Cell<Option<Value>>,
+@@ -178,6 +182,18 @@
+         } else {
+             0
+         });
++    }
++
++    // Called only for a measured snapshot. A different measured command
++    // invalidates the request. Warm-up encoders must never enter this method.
++    pub(super) fn capturing(&self, cmd: &CommandBufferRef) -> bool {
++        if !self.requested.get() { return false; }
++        if self.command.get() != cmd as *const CommandBufferRef as usize {
++            self.command.set(0);
++            self.verified.set(None);
++            return false;
++        }
++        true
+     }
+ 
+     pub(super) fn produced(&self, cmd: &CommandBufferRef, slot: u64, tex: &Texture) {
+--- a/host_hooks.py
++++ b/host_hooks.py
+@@ -16,9 +16,9 @@
+     if len(calls)>1:
+         raise ValueError('duplicate I2 --experiment219')
+     if not calls:
+-        # Same choices as I2. Reject GP outside photos without fencing off the other arms.
++        # Do not add a selector for any sealed G arm.
+         return src, ("    ap.add_argument('--experiment219',dest='arm',"
+-                     "choices=('A','VS','VO','V','G','GS','FS','F','F2','GP'),"
++                     "choices=('A','VS','VO','V','FS','F','F2','GP'),"
+                      "default=argparse.SUPPRESS)\n"), ''
+     call = calls[0]
+     kwargs = {k.arg:k.value for k in call.keywords}
+--- /dev/null
++++ b/selector_policy.py
+@@ -0,0 +1,36 @@
++"""Offline GP selector identity. Never modify production routing or trust a receipt alone."""
++from hashlib import sha256
++
++FROZEN = 'ce8e0ad850fd9a6173390446e76c0a24c3f1f155e93066e0060ea7a15475da0e'
++# Exact audited Rust function texts. Only FROZEN is the default. Other digests
++# differ solely in one/both quality guards, and require a separate source pin.
++QUALITY = {
++    FROZEN: ((1,), (1,)),
++    '4de071c58d2ccf6df43a71907381ced6bb86fe967f22472727fd965574345970': ((1,2), (1,)),
++    '6d3583c23f162d1599ff1faa69590a7b43ceef8d9d3df90b810942e28a13cc7e': ((1,), (1,2)),
++    '08cbfd3c97fe30132e8fe749996cbbc1e7a1cf593c89efe15b070303db67ee2e': ((1,2), (1,2)),
++}
++
++
++def digest(scene):
++    bodies=[]
++    for name in ('use_daylight','use_clear_dusk','use_night_town'):
++        token='fn '+name+'('
++        if scene.count(token)!=1:
++            raise ValueError('missing or duplicate GP selector '+name)
++        start=scene.index(token)
++        bodies.append(scene[start:scene.index('\n}',start)+2])
++    key=sha256('\n'.join(bodies).encode()).hexdigest()
++    if key not in QUALITY:
++        raise ValueError('unreviewed GP selector code')
++    return key
++
++
++def expected(key, quality, period, full):
++    if (type(key) is not str or key not in QUALITY or type(quality) is not int or quality not in (1,2)
++            or type(period) is not int or period not in range(4) or type(full) is not bool):
++        raise ValueError('unknown GP selector, quality, time or night state')
++    day_q,night_q=QUALITY[key]
++    day=quality in day_q and period in (0,1)
++    night=quality in night_q and period==3
++    return [day,day and period==1,night and full,night and not full]
+--- a/decode.py
++++ b/decode.py
+@@ -1,5 +1,6 @@
+ """Read unscaled little-endian RG32Float GP219 sidecars, without a GPU or packages."""
+ import argparse
++import selector_policy as policy
+ from gc3_sources import SUN_BITS,validate_sources
+ import csv
+ import hashlib
+@@ -164,9 +165,12 @@
+ 
+ 
+ def hash_for(plane, lib, variant='GC3'):
++    check(str(lib) in ('1','2','3','4','5') and plane in ('D','A-E','G-E','A-C','G-C'),
++          'unknown GP plane or library')
+     if plane=='D':
++        check(variant in ('GC3','D'),'unknown D family')
+         return manifest('D')[str(lib)]['on']
+-    check(variant=='GC3','R3 requires GC3')
++    check(variant=='GC3','sealed diagnostic requires GC3')
+     return manifest(variant)[plane][str(lib)]
+ 
+ 
+@@ -228,7 +232,7 @@
+             all(type(x) is int and 0<=x<2**32 for x in values))
+ 
+ 
+-def check_receipt(path, meta, row, arm):
++def check_receipt(path, meta, row, arm, selector=policy.FROZEN):
+     receipt=json.loads(path.with_suffix('.gp219.json').read_text())
+     check(receipt['schema']=='GP219-R2' and receipt['same_command'] is True
+           and receipt['cold'] is bool(meta['cold']) and numbers([receipt['payload_crc32']],1)
+@@ -243,16 +247,18 @@
+     check(installed['resources']==meta['resources'] and installed['content']==receipt['lab'].get('content'),
+           'wrong scene content at handoff')
+     selection=state['selection']
+-    check(len(selection)==4 and all(type(x) is bool for x in selection),'invalid library selector evidence')
++    check(type(selection) is list and len(selection)==4 and all(type(x) is bool for x in selection),'invalid library selector evidence')
+     day,clear,night,mixed=selection
+     period=meta['period']
++    check(row['quality'] in ('1','2'),'unknown GP quality')
+     q=int(row['quality'])
+     full=receipt['lab']['libs']['nocturnal']['loaded']
+-    # Frozen Scene::use_daylight/use_clear_dusk/use_night_town, mobile RT.
++    # No inferred native specialization. Only a separately pinned host policy
++    # may select it. Legacy build 221 is checked in validate below.
++    check(state.get('selector_sha256',policy.FROZEN)==selector,'wrong compiled selectors')
+     check(all(type(state[k]) is int for k in ('period','quality','library','town','camera'))
+           and state['period']==period and state['quality']==q and row['weather']=='0'
+-          and selection==[q==1 and period<2,q==1 and period==1,
+-                          q==1 and period==3 and full,q==1 and period==3 and not full]
++          and selection==policy.expected(selector,q,period,full)
+           and lib==state['library']==(4 if night else 3 if clear else 2 if day else 1)
+           and town==(5 if mixed else lib) and receipt['town_sha256']==hash_for(meta['plane'],town,meta['variant']),
+           'wrong period, mixed town or specialization')
+@@ -333,7 +339,7 @@
+     return fingerprint(poses)
+ 
+ 
+-def validate(path, meta):
++def validate(path, meta, selector=policy.FROZEN):
+     serial, shot, period, clock = (meta[k] for k in ('serial','shot','period','t'))
+     extra = path.parent.name == 'GP-East'
+     cold = bool(meta['cold'])
+@@ -350,10 +356,11 @@
+           'frame stamp mismatch')
+     check(row['status']=='4' and row['rt']=='1' and all(row[k]=='0' for k in
+           ('interrupted','low_power','mist_test','full_mirror','weather')), 'failed frame or override')
++    check(row['quality'] in ('1','2'), 'unknown GP quality')
+     q = int(row['quality'])
+     check((meta['w'],meta['h']) == SIZES[q] == (int(row['w']),int(row['h'])) and
+           (row['out_w'],row['out_h'],row['fx']) == ('2853','2007',str(int(q==1))), 'wrong quality or size')
+-    receipt, state, globals_f32 = check_receipt(path, meta, row, arm)
++    receipt, state, globals_f32 = check_receipt(path, meta, row, arm, selector)
+     check(int(arm['serial']) == serial and all(arm[k] == 'GP' for k in ('requested','actual','arm','library_origin'))
+           and all(arm[k] == meta[k] for k in ('library','library_sha256','resources')), 'stale route, arm or resource')
+     check(arm['hidden_sea']=='0', 'hidden sea override')
+@@ -383,6 +390,7 @@
+               and app['rows']==690 and app['end_low_power']==0 and app['interrupted'] is False and app['selectors']==1 and app['recovery'] is False
+               and app['lab']==receipt['lab'] and app['lab']['resources'] == meta['resources']
+               and app['lab']['actual']=='GP' and app['lab']['partial']==''
++              and type(app['quality']) is int and type(app['period']) is int
+               and app['lab']['seal']==receipt['seal'] and app['quality']==q and app['period']==period,
+               'wrong Nora run')
+         active = [v for v in app['lab']['libs'].values() if v['id']==int(meta['library'])]
+@@ -400,9 +408,11 @@
+         check(prefix[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',prefix[16:]) == SIZES[2],
+               'missing or wrong full-size capture')
+     run_file = base.parent/'run.json'
++    launch={}
+     if run_file.is_file():
+         launch=json.loads(run_file.read_text())
+         check(launch['run']==meta['run'] and launch.get('arm','GP')=='GP'
++              and type(launch.get('quality',q)) is int and type(launch.get('period',period)) in (int,type(None))
+               and launch.get('quality',q)==q and launch.get('period',period) in (None,period),
+               'wrong run label, arm, quality or period')
+         check(not launch.get('recovery',False) and launch['mode']==('nora-photos' if meta['nora'] else 'photos')
+@@ -414,17 +424,28 @@
+               and (not meta['nora'] or str(launch['build'])==str(app['build'])), 'wrong launch or host evidence')
+         args=launch.get('args',[])
+         if args:
+-            check(args.count('--experiment219')==1 and args[args.index('--experiment219')+1]=='GP'
++            check(args.count('--quality')==1 and args[args.index('--quality')+1]==str(q)
++                  and args.count('--duo')==1 and args[args.index('--duo')+1]==launch['mode']
++                  and all(not a.startswith('--gp219') or a in ('--gp219-plane','--gp219-east-window') for a in args)
++                  and (meta['nora'] or '--gp219-east-window' not in args)
++                  and args.count('--experiment219')==1 and args[args.index('--experiment219')+1]=='GP'
+                   and '--meter-recover' not in args and args.count('--gp219-east-window')<=1
+                   and (not extra or '--gp219-east-window' in args),'wrong launch selector')
+             check(('--gp219-plane' in args)==(meta['plane']!='D'),'missing or unexpected requested plane')
+         if '--gp219-plane' in args:
+             check(args.count('--gp219-plane')==1 and args[args.index('--gp219-plane')+1]==meta['plane'],
+                   'wrong requested plane')
++    build=app['build'] if meta['nora'] else launch.get('build')
++    if 'selector_sha256' in state:
++        check(bool(launch.get('args')),'missing R4 launch selectors')
++    if 'selector_sha256' not in state:
++        check(str(build)=='221' and selector==policy.FROZEN,'missing selector evidence outside frozen 221')
++    if meta['plane']!='D':
++        check(str(build).isascii() and str(build).isdecimal() and int(build)>=221,'pre-221 or unknown build')
+     log = base.parent/'launch.log'
+     if log.is_file():
+         check('Duo219 stale' not in log.read_text(errors='replace'), 'stale result logged')
+-    return dict(meta, content=receipt['lab'].get('content'), quality=q, planar=arm['planar'], streaming=row['streaming'],
++    return dict(meta, selector_sha256=selector, content=receipt['lab'].get('content'), quality=q, planar=arm['planar'], streaming=row['streaming'],
+                 payload_crc32=receipt['payload_crc32'], seal=receipt['seal'],
+                 town=state['town'], town_sha256=receipt['town_sha256'],
+                 install_serial=state['sources']['installed']['serial'],path_sha256=path_sha,
+@@ -434,9 +455,9 @@
+                 status='DIAGNOSTIC_ONLY')
+ 
+ 
+-def decode(path):
++def decode(path,selector=policy.FROZEN):
+     with path.open('rb') as f:
+-        meta = validate(path, parse_header(f.readline(512)))
++        meta = validate(path, parse_header(f.readline(512)),selector)
+         totals = summarize(f, meta['w'], meta['h'],meta['payload_crc32'])
+     return meta, totals
+ 
+@@ -514,11 +535,13 @@
+     ap.add_argument('path', type=Path)
+     ap.add_argument('--east', action='store_true', help='require all 30 diagnostic east window poses')
+     ap.add_argument('--reference',type=Path,help='paired A capture directory, require identical encoded PNGs')
++    ap.add_argument('--selector-scene',type=Path,help='independently trusted compiled scene.rs source')
+     a = ap.parse_args()
++    selector=policy.digest(a.selector_scene.read_text()) if a.selector_scene else policy.FROZEN
+     result = []
+     identity = None
+     for path in select(a.path,a.east):
+-        meta, totals = decode(path)
++        meta, totals = decode(path,selector)
+         current = tuple(meta[k] for k in ('run','resources','content','quality','nora','cold','trace_generation','install_serial','seal','path_sha256'))
+         check(identity is None or identity == current, 'mixed captures')
+         identity = current
+--- a/pair.py
++++ b/pair.py
+@@ -21,7 +21,17 @@
+     return struct.unpack('<f',struct.pack('<I',bits))[0]
+ 
+ 
++def bounds(limits):
++    check(type(limits) in (tuple,list) and len(limits)==3 and
++          all(type(n) is int and 0<n<=1<<24 for n in limits),'missing or invalid AS limits')
++
++
+ def inspect(words,limits):
++    bounds(limits)
++    return _inspect(words,limits)
++
++
++def _inspect(words,limits):
+     """Use raw words, preserving every integer bit and both FP32 encodings."""
+     (ae,d),(ge,gd),(ac,m),(gc,gm)=words
+     if ae>>28!=14 or ge>>28!=14 or ac>>28!=12 or gc>>28!=12:
+@@ -55,6 +65,7 @@
+ 
+ 
+ def compare_rows(files,w,h,checksums,limits):
++    bounds(limits)
+     crc=[0]*4
+     cases=Counter()
+     for y in range(h):
+@@ -63,7 +74,7 @@
+         crc=[zlib.crc32(row,c) for row,c in zip(rows,crc)]
+         for x, words in enumerate(zip(*(struct.iter_unpack('<II',r) for r in rows))):
+             try:
+-                cases[inspect(words,limits)] += 1
++                cases[_inspect(words,limits)] += 1
+             except ValueError as exc:
+                 raise ValueError(f'x={x}, y={y}: {exc}, {words}') from exc
+     check(crc==checksums and all(f.read(5)==struct.pack('<I',c) for f,c in zip(files,crc)),
+@@ -93,24 +104,29 @@
+ 
+ 
+ def observation(m,hits,allow_empty_night=False):
++    check(type(m['period']) is int and m['period'] in range(4)
++          and type(m['shot']) is int and type(m['nora']) is int and m['nora'] in (0,1)
++          and all(type(m[k]) is int and m[k]>0 for k in ('w','h'))
++          and set(hits)==set(KINDS) and all(type(x) is int and x>=0 for x in hits.values())
++          and sum(hits.values())==m['w']*m['h'],'invalid observation counts or metadata')
+     winners=sum(hits[k] for k in KINDS[2:])
+-    if winners:
+-        return winners,'DIAGNOSTIC_ONLY'
+     if m['period']==3:
+-        check(allow_empty_night and not m['nora'] and m['shot'] in (46,49)
++        check(allow_empty_night is True and not winners and not m['nora'] and m['shot'] in (46,49)
+               and hits['no_ray']==m['w']*m['h'] and hits['miss']==0,
+               'only explicit all-no-ray night controls 46/49 are supported')
+         return 0,'NIGHT_NEGATIVE_ONLY'
++    if winners:
++        return winners,'DIAGNOSTIC_ONLY'
+     check(not ((m['nora'] and m['shot']==4) or (not m['nora'] and m['shot'] in (7,21))),
+           'empty eastern glass observation')
+     return 0,'NO_WINNER'
+ 
+ 
+-def compare(paths,variant,build=None,allow_empty_night=False):
++def compare(paths,variant,build=None,allow_empty_night=False,selector=decode.policy.FROZEN):
+     check(len(paths)==4 and len({p.stem for p in paths})==1,'frame set mismatch')
+     with ExitStack() as stack:
+         files=[stack.enter_context(p.open('rb')) for p in paths]
+-        meta=[decode.validate(p,decode.parse_header(f.readline(512),plane,variant))
++        meta=[decode.validate(p,decode.parse_header(f.readline(512),plane,variant),selector)
+               for p,f,plane in zip(paths,files,PLANES)]
+         first=identity(paths[0],meta[0])
+         check(all(first==identity(p,m) for p,m in zip(paths,meta)), 'build, camera or input generation mismatch')
+@@ -120,11 +136,10 @@
+         selected=int(first[0][0])
+         check(build is None or build==selected,'unexpected build')
+         limits=m['city_triangles'],m['terrain_triangles'],m['vehicle_triangles']
+-        check(all(0<n<=1<<24 for n in limits),'AS outside 24-bit ID range')
+         hits=compare_rows(files,meta[0]['w'],meta[0]['h'],[m['payload_crc32'] for m in meta],limits)
+         report={'variant':variant,'shot':paths[0].stem,'serial':meta[0]['serial'],'inputs_sha256':meta[0]['inputs_sha256'],
+                 'status':'DIAGNOSTIC_ONLY','pixels':hits,'runs':[m['run'] for m in meta]}
+-        report.update(build=selected,device=first[0][1:],period=m['period'],quality=m['quality'],
++        report.update(build=selected,selector_sha256=selector,device=first[0][1:],period=m['period'],quality=m['quality'],
+                       resources=m['resources'],content=m['content'],library=m['library'],town=m['town'],
+                       path_sha256=m['path_sha256'],trace_generation=m['trace_generation'],
+                       install_serial=m['install_serial'],planes=[
+@@ -145,10 +160,12 @@
+     parser.add_argument('--variant',choices=('GC3',),required=True)
+     parser.add_argument('--build',type=int)
+     parser.add_argument('--allow-empty-night',action='store_true')
++    parser.add_argument('--selector-scene',type=Path,help='independently trusted compiled scene.rs source')
+     args=parser.parse_args()
++    selector=decode.policy.digest(args.selector_scene.read_text()) if args.selector_scene else decode.policy.FROZEN
+     sets=[decode.select(p,args.east) for p in args.runs]
+     check(len({len(s) for s in sets})==1,'unequal frame counts')
+-    reports=[compare(paths,args.variant,args.build,args.allow_empty_night) for paths in zip(*sets)]
++    reports=[compare(paths,args.variant,args.build,args.allow_empty_night,selector) for paths in zip(*sets)]
+     keys=('runs','build','device','quality','resources','content','period','library','town','trace_generation','install_serial','path_sha256')
+     check(all(all(r[k]==reports[0][k] for k in keys) for r in reports),'mixed runs or object generations')
+     check(all([v['seal'] for v in r['planes']]==[v['seal'] for v in reports[0]['planes']]
+--- a/gc3_sources.py
++++ b/gc3_sources.py
+@@ -76,7 +76,15 @@
+               aircraft=pairs(air,packed['aircraft']),assets=assets,
+               images=dict(textures=[d for _,d in images],blocks=grid)), 'scene installation vs consumption')
+     count=sum(r[0] for r in raw['city'])
+-    plane=raw['vehicle_triangles']
++    plane=raw.get('vehicle_triangles')
++    check(uint(plane) and uint(installed['objects']['trace'].get('vehicle_triangles')),
++          'missing aircraft triangle count')
++    for key in ('main','probe','mirror','shadow_ray'):
++        event=bindings[key]
++        if event is not None:
++            bound=event if key=='shadow_ray' else event['ray']
++            check(uint(bound.get('vehicle6')) and uint(bound.get('paint7')),
++                  'invalid aircraft AS or paint binding')
+     check(all(uint(v) and 0<v<=2**24 for v in (count,plane,raw['terrain'][0])),'AS addressable range')
+     ray=dict(generation=raw['generation'],sizes20=[n*16,count*16,(plane+18)*16],
+              scene2=count,colors3=count*16,relief5=raw['terrain'][0],vehicle6=plane,

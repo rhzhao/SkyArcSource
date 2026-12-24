@@ -1,0 +1,829 @@
+--- a/gp219.rs
++++ b/gp219.rs
+@@ -118,15 +118,94 @@
+     matches!(lab218::arm(), lab218::Arm::GP)
+ }
+ 
++// Stable GP219-R5 diagnostic codes. 0 is reserved for a completed receipt.
++// No command address or resource identity is persisted.
++#[derive(Debug, Clone, Copy)]
++#[repr(u8)]
++enum Fault {
++    UnmeasuredWriter = 1,
++    CaptureCommand = 2,
++    WriterCommand = 3,
++    DuplicateWriter = 4,
++    SeaBeforeFine = 5,
++    MirrorTexture = 6,
++    AttachmentTexture = 7,
++    PassCommand = 8,
++    DuplicateShadow = 9,
++    DuplicateMirror = 10,
++    PassTraceMissing = 11,
++    ProducerInputs = 12,
++    StaticInputs = 13,
++    RayBinding = 14,
++    ProbeSnapshot = 15,
++    ProbePoseCount = 16,
++    ShadowBinding = 17,
++    ConfirmCommand = 20,
++    MissingReplay = 21,
++    MissingMain = 22,
++    MissingPoses = 23,
++    TraceGeneration = 24,
++    SnapshotDrift = 25,
++    PoseCount = 26,
++    PoseBytes = 27,
++    ShadowPresence = 28,
++    MirrorPresence = 29,
++    ShadowGeneration = 30,
++    ShadowGlobals = 31,
++    MirrorGeneration = 32,
++    MirrorGlobals = 33,
++    MissingBindings = 34,
++    MainGlobals = 35,
++    ProbeGlobals = 36,
++    MirrorReaders = 37,
++    BindingCount = 38,
++    MirrorWriter = 39,
++    MissingMainStatic = 40,
++    MissingMainRay = 41,
++    RayGeneration = 42,
++    BoundMirrorGlobals = 43,
++    Attachments = 44,
++    StaticDrift = 45,
++    RayDrift = 46,
++    ShadowRayPresence = 47,
++    ShadowRayDrift = 48,
++    ProducerCount = 49,
++    ProducerSlot = 50,
++    ProducerGlobals = 51,
++    ProducerStatic = 52,
++    DrawCount = 53,
++    DrawDrift = 54,
++    NoCloudWriter = 55,
++    NoConfirmation = 60,
++    Inactive = 61,
++    NoRequest = 62,
++    ReadCommand = 63,
++    CommandStatus = 64,
++    FrameLibrary = 65,
++    FramePeriod = 66,
++    TownLibrary = 67,
++    LibrarySeal = 68,
++    TargetFormat = 69,
++    EmptyExtent = 70,
++    SceneDigest = 71,
++    Interrupted = 72,
++    OutputIo = 73,
++    InvalidRun = 74,
++    LabMetadata = 75,
++    PriorRejection = 76,
++    MissingTarget = 77,
++}
++
+ pub(super) struct Targets {
++    poison: Cell<Option<Fault>>,
+     pub(super) primary: Texture,
+     requested: Cell<bool>,
+-    pub(super) poses: Cell<Option<Vec<[f32; 11]>>>,
+-    pub(super) before: Cell<Option<Value>>,
++    poses: Cell<Option<Vec<[f32; 11]>>>,
++    before: Cell<Option<Value>>,
+     verified: Cell<Option<Value>>,
+     command: Cell<usize>,
+     shadow: Cell<Option<Value>>,
+-    pub(super) shadow_binding: Cell<Option<Value>>,
++    shadow_binding: Cell<Option<Value>>,
+     mirror: Cell<Option<Value>>,
+     bound: std::cell::RefCell<Vec<Value>>,
+     writers: std::cell::RefCell<Vec<(u64,usize)>>,
+@@ -149,6 +228,7 @@
+         Some(Some(Self {
+             primary,
+             requested: Cell::new(false),
++            poison: Cell::new(None),
+             poses: Cell::new(None),
+             before: Cell::new(None),
+             verified: Cell::new(None),
+@@ -165,6 +245,7 @@
+     }
+ 
+     pub(super) fn request(&self, cmd: &CommandBufferRef, capture: bool) {
++        self.poison.set(None);
+         self.requested.set(capture);
+         self.bound.borrow_mut().clear();
+         self.writers.borrow_mut().clear();
+@@ -184,31 +265,66 @@
+         });
+     }
+ 
++    // Latch the first failed invariant, even when a later check also fails.
++    fn fail(&self, reason: Fault) {
++        if self.poison.get().is_none() {
++            self.poison.set(Some(reason));
++            // Even if Trial aborts before a file can be named, retain the cause.
++            eprintln!("GP219 first failure {} {reason:?}",reason as u8);
++        }
++        self.requested.set(false);
++        self.command.set(0);
++        self.verified.set(None);
++    }
++
++    fn reject(&self, reason: Fault) -> io::Error {
++        self.fail(reason);
++        io::Error::other("GP219 capture rejected")
++    }
++
++    pub(super) fn snapshot(&self, value: Option<Value>) {
++        if value.is_none() { self.fail(Fault::ProbeSnapshot); }
++        self.before.set(value);
++    }
++
++    pub(super) fn replay_poses(&self, poses: Vec<[f32; 11]>, expected: u64) {
++        if poses.len() as u64 != expected { return self.fail(Fault::ProbePoseCount); }
++        self.poses.set(Some(poses));
++    }
++
++    pub(super) fn shadow_ray(&self, value: Option<Value>) {
++        if value.is_none() { self.fail(Fault::ShadowBinding); }
++        self.shadow_binding.set(value);
++    }
++
+     // Called only for a measured snapshot. A different measured command
+     // invalidates the request. Warm-up encoders must never enter this method.
+     pub(super) fn capturing(&self, cmd: &CommandBufferRef) -> bool {
+         if !self.requested.get() { return false; }
+         if self.command.get() != cmd as *const CommandBufferRef as usize {
+-            self.command.set(0);
+-            self.verified.set(None);
++            self.fail(Fault::CaptureCommand);
+             return false;
+         }
+         true
+     }
+ 
+-    pub(super) fn produced(&self, cmd: &CommandBufferRef, slot: u64, tex: &Texture) {
++    pub(super) fn produced(&self, cmd: &CommandBufferRef, measured: bool, slot: u64, tex: &Texture) {
+         if !self.requested.get() { return; }
++        // Defensive check if a later integration ever bypasses gp219_pass.
++        if !measured { return self.fail(Fault::UnmeasuredWriter); }
++        if self.command.get() != cmd as *const CommandBufferRef as usize {
++            return self.fail(Fault::WriterCommand);
++        }
+         let mut writers = self.writers.borrow_mut();
+-        if self.command.get() != cmd as *const CommandBufferRef as usize
+-            || writers.iter().any(|&(s,_)| s==slot) {
+-            self.command.set(0);
+-            return;
++        if writers.iter().any(|&(s,_)| s==slot) {
++            return self.fail(Fault::DuplicateWriter);
+         }
+         writers.push((slot, object(tex)));
+     }
+ 
+     pub(super) fn producer(&self, slot: u64, u: &super::frame::Uniforms, inputs: Option<Value>) {
+         let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(u));
++        if inputs.is_none() { return self.fail(Fault::ProducerInputs); }
+         self.producers.borrow_mut().push(json!({"slot":slot,"globals":words,"static":inputs}));
+     }
+ 
+@@ -219,8 +335,7 @@
+     pub(super) fn sea(&self, r: &std::ops::Range<u32>) {
+         let mut draws=self.draws.borrow_mut();
+         let Some(rows)=draws.last_mut().and_then(|d|d["water"].as_array_mut()) else {
+-            self.command.set(0);
+-            return;
++            return self.fail(Fault::SeaBeforeFine);
+         };
+         rows.push(json!([r.start,r.end]));
+     }
+@@ -228,7 +343,7 @@
+     pub(super) fn mirror_reader(&self, tex: &Texture) {
+         if !self.requested.get() { return; }
+         if self.writers.borrow().iter().any(|&(s,id)| s==8 && id!=object(tex)) {
+-            self.command.set(0);
++            return self.fail(Fault::MirrorTexture);
+         }
+         self.mirrors.set(self.mirrors.get().saturating_add(1));
+     }
+@@ -238,11 +353,13 @@
+         &self, u: &super::frame::Uniforms, sampled: Option<Value>,
+         dynamic: &[(u64,&Texture)], ray: Option<Value>,
+     ) {
++        if sampled.is_none() { return self.fail(Fault::StaticInputs); }
++        if ray.is_none() { return self.fail(Fault::RayBinding); }
+         let writers=self.writers.borrow();
+         let mut attachments=Vec::new();
+         for &(slot,tex) in dynamic {
+             let writer=writers.iter().find(|&&(s,_)| s==slot);
+-            if writer.is_some_and(|&(_,id)| id!=object(tex)) { self.command.set(0); }
++            if writer.is_some_and(|&(_,id)| id!=object(tex)) { return self.fail(Fault::AttachmentTexture); }
+             attachments.push(json!([slot,tex.width(),tex.height(),tex.pixel_format() as u64,writer.is_some()]));
+         }
+         let words: &[u32]=bytemuck::cast_slice(std::slice::from_ref(u));
+@@ -259,15 +376,19 @@
+         mirror: bool,
+     ) {
+         let slot = if mirror { &self.mirror } else { &self.shadow };
+-        if self.command.get() != cmd as *const CommandBufferRef as usize || slot.take().is_some() {
+-            self.command.set(0);
+-            return;
++        if self.command.get() != cmd as *const CommandBufferRef as usize {
++            return self.fail(Fault::PassCommand);
++        }
++        if slot.take().is_some() {
++            return self.fail(if mirror { Fault::DuplicateMirror } else { Fault::DuplicateShadow });
+         }
+         if let Some(trace) = trace.gp219_stamp.as_deref() {
+             let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(globals));
+             slot.set(Some(
+                 json!({"generation":trace["generation"], "globals": words}),
+             ));
++        } else {
++            self.fail(Fault::PassTraceMissing);
+         }
+     }
+ 
+@@ -281,66 +402,77 @@
+         direct: bool,
+     ) {
+         self.verified.set(None);
+-        let (Some(mut stamp), Some(main), Some(raw)) =
+-            (self.before.take(), main, self.poses.take())
+-        else {
+-            return;
+-        };
+-        if self.command.get() != cmd as *const CommandBufferRef as usize
+-            || stamp != main
+-            || cars.len() as u64 != n
+-            || bytemuck::cast_slice::<_, u8>(&raw) != bytemuck::cast_slice::<_, u8>(cars)
+-        {
+-            return;
++        if self.poison.get().is_some() { return; } // Keep the earlier cause.
++        if self.command.get() != cmd as *const CommandBufferRef as usize {
++            return self.fail(Fault::ConfirmCommand);
++        }
++        let Some(mut stamp) = self.before.take() else { return self.fail(Fault::MissingReplay); };
++        let Some(main) = main else { return self.fail(Fault::MissingMain); };
++        let Some(raw) = self.poses.take() else { return self.fail(Fault::MissingPoses); };
++        if stamp["trace"]["generation"] != main["trace"]["generation"] {
++            return self.fail(Fault::TraceGeneration);
++        }
++        if stamp != main { return self.fail(Fault::SnapshotDrift); }
++        if cars.len() as u64 != n { return self.fail(Fault::PoseCount); }
++        if bytemuck::cast_slice::<_, u8>(&raw) != bytemuck::cast_slice::<_, u8>(cars) {
++            return self.fail(Fault::PoseBytes);
+         }
+         let shadow = self.shadow.take();
+         let mirror = self.mirror.take();
+-        if direct != shadow.is_some() || stamp["planar"] != mirror.is_some() {
+-            return;
+-        }
++        if direct != shadow.is_some() { return self.fail(Fault::ShadowPresence); }
++        if stamp["planar"] != mirror.is_some() { return self.fail(Fault::MirrorPresence); }
+         if let Some(tap) = &shadow {
+-            if tap["generation"] != stamp["trace"]["generation"]
+-                || tap["globals"] != stamp["globals"]
+-            {
+-                return;
+-            }
++            if tap["generation"] != stamp["trace"]["generation"] { return self.fail(Fault::ShadowGeneration); }
++            if tap["globals"] != stamp["globals"] { return self.fail(Fault::ShadowGlobals); }
+         }
+         if let Some(tap) = &mirror {
+             let reflected = u.mirror();
+             let bits: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&reflected));
+-            if tap["generation"] != stamp["trace"]["generation"] || tap["globals"] != json!(bits) {
+-                return;
+-            }
++            if tap["generation"] != stamp["trace"]["generation"] { return self.fail(Fault::MirrorGeneration); }
++            if tap["globals"] != json!(bits) { return self.fail(Fault::MirrorGlobals); }
+         }
+         let mut bound=self.bound.take();
+-        let (Some(main),Some(probe))=(bound.pop(),bound.pop()) else { return; };
++        let (Some(main),Some(probe))=(bound.pop(),bound.pop()) else {
++            return self.fail(Fault::MissingBindings);
++        };
+         let mut scratch=*u;
+         scratch.direction[3]=219.;
+         let bits: &[u32]=bytemuck::cast_slice(std::slice::from_ref(&scratch));
+-        if main["globals"]!=stamp["globals"] || probe["globals"]!=json!(bits)
+-            || self.mirrors.get()!=2 || bound.len()!=usize::from(mirror.is_some())
+-            || self.writers.borrow().iter().any(|&(slot,_)| slot==8)!=mirror.is_some()
+-            || main["static"].is_null() || main["ray"].is_null()
+-            || main["ray"]["generation"]!=stamp["trace"]["generation"]
+-            || main["ray"]["generation"].as_u64().unwrap_or(0)==0 {return;}
++        if main["globals"]!=stamp["globals"] { return self.fail(Fault::MainGlobals); }
++        if probe["globals"]!=json!(bits) { return self.fail(Fault::ProbeGlobals); }
++        if self.mirrors.get()!=2 { return self.fail(Fault::MirrorReaders); }
++        if bound.len()!=usize::from(mirror.is_some()) { return self.fail(Fault::BindingCount); }
++        if self.writers.borrow().iter().any(|&(slot,_)| slot==8)!=mirror.is_some() {
++            return self.fail(Fault::MirrorWriter);
++        }
++        if main["static"].is_null() { return self.fail(Fault::MissingMainStatic); }
++        if main["ray"].is_null() { return self.fail(Fault::MissingMainRay); }
++        if main["ray"]["generation"]!=stamp["trace"]["generation"]
++            || main["ray"]["generation"].as_u64().unwrap_or(0)==0 { return self.fail(Fault::RayGeneration); }
+         if let Some(tap)=&mirror {
+-            if bound[0]["globals"]!=tap["globals"] {return;}
++            if bound[0]["globals"]!=tap["globals"] { return self.fail(Fault::BoundMirrorGlobals); }
+         }
+         for event in bound.iter().chain(std::iter::once(&probe)) {
+-            for key in ["attachments","static","ray"] {
+-                if event[key]!=main[key] {return;}
+-            }
++            if event["attachments"]!=main["attachments"] { return self.fail(Fault::Attachments); }
++            if event["static"]!=main["static"] { return self.fail(Fault::StaticDrift); }
++            if event["ray"]!=main["ray"] { return self.fail(Fault::RayDrift); }
+         }
+         let shadow_ray=self.shadow_binding.take();
+-        if direct!=shadow_ray.is_some() ||
+-            shadow_ray.as_ref().is_some_and(|r|r!=&main["ray"]) {return;}
++        if direct!=shadow_ray.is_some() { return self.fail(Fault::ShadowRayPresence); }
++        if shadow_ray.as_ref().is_some_and(|r|r!=&main["ray"]) { return self.fail(Fault::ShadowRayDrift); }
+         let producers=self.producers.take();
+         let slots=self.writers.borrow().iter().map(|&(s,_)|s)
+             .filter(|s|matches!(*s,6|9|10)).collect::<Vec<_>>();
+-        if producers.len()!=slots.len() || producers.iter().zip(slots).any(|(p,s)|
+-            p["slot"]!=s || p["globals"]!=main["globals"] || p["static"]!=main["static"]) {return;}
++        if !slots.contains(&6) { return self.fail(Fault::NoCloudWriter); }
++        if producers.len()!=slots.len() { return self.fail(Fault::ProducerCount); }
++        for (p,s) in producers.iter().zip(slots) {
++            if p["slot"]!=s { return self.fail(Fault::ProducerSlot); }
++            if p["globals"]!=main["globals"] { return self.fail(Fault::ProducerGlobals); }
++            if p["static"]!=main["static"] { return self.fail(Fault::ProducerStatic); }
++        }
+         let draws=self.draws.take();
+-        if draws.len()!=2 || draws[0]!=draws[1] {return;}
++        if draws.len()!=2 { return self.fail(Fault::DrawCount); }
++        if draws[0]!=draws[1] { return self.fail(Fault::DrawDrift); }
+         stamp["sources"]["bindings"]=json!({
+             "producers":producers,"draws":draws,
+             "shadow_ray":shadow_ray,
+@@ -365,52 +497,99 @@
+ }
+ 
+ impl Frame<'_> {
+-    // The caller is still in Renderer::draw after this very command's
+-    // completion. No later encoder can clear the attachment until return.
+-    pub(super) fn write(
+-        &self,
+-        cmd: &CommandBufferRef,
+-        targets: &Targets,
+-        file: &Path,
+-    ) -> io::Result<()> {
++    // Never manufacture a successful receipt on error. The failure sidecar is
++    // exclusive and best effort; a storage failure must not hide the first cause.
++    fn failure(&self, file: &Path, reason: Fault, detail: &str) -> io::Error {
++        let code=reason as u8;
++        let label=format!("{reason:?}");
++        let receipt=json!({
++            "schema":"GP219-REJECT-R5", "accepted":false, "samples":0,
++            "failure_code":code, "failure_reason":label,
++            "run":self.run.file_name().and_then(|n|n.to_str()), "serial":self.serial,
++            "shot":self.id, "period":self.period, "cold":self.cold, "nora":self.nora,
++            "plane":SELECTED.get().copied().unwrap_or("D")
++        });
++        let save = || -> io::Result<()> {
++            if let Some(dir)=file.parent() { std::fs::create_dir_all(dir)?; }
++            let mut out=File::create_new(file.with_extension("gp219.failure.json"))?;
++            serde_json::to_writer(&mut out,&receipt).map_err(io::Error::other)?;
++            out.flush()
++        };
++        let extra=save().err().map(|e|format!("; rejection receipt unavailable ({e})")).unwrap_or_default();
++        io::Error::other(format!("GP219 failure {code} {reason:?} shot={} serial={} {detail}{extra}",self.id,self.serial))
++    }
++
++    // Also called before the normal PNG path can return an unrelated error.
++    pub(super) fn preflight<'a>(&self, cmd: &CommandBufferRef, target: Option<&'a Targets>,
++                                file: &Path, interrupted: bool) -> io::Result<&'a Targets> {
++        let Some(t)=target else {
++            return Err(self.failure(file,Fault::MissingTarget,"no GP attachment"));
++        };
++        let reason = if let Some(first)=t.poison.get() { first }
++            else if interrupted { Fault::Interrupted }
++            else if !active() { Fault::Inactive }
++            else if !t.requested.get() { Fault::NoRequest }
++            else if t.command.get()!=cmd as *const CommandBufferRef as usize { Fault::ReadCommand }
++            else if cmd.status()!=MTLCommandBufferStatus::Completed { Fault::CommandStatus }
++            else if let Some(stamp)=t.verified.take() {
++                t.verified.set(Some(stamp));
++                return Ok(t);
++            } else { Fault::NoConfirmation };
++        t.fail(reason);
++        Err(self.failure(file,reason,"preflight"))
++    }
++
++    // The caller is still in Renderer::draw after this very command's completion.
++    pub(super) fn write(&self, cmd:&CommandBufferRef, target:Option<&Targets>,
++                        file:&Path, interrupted:bool) -> io::Result<()> {
++        let targets=self.preflight(cmd,target,file,interrupted)?;
++        let result=self.write_verified(cmd,targets,file);
++        result.map_err(|error| {
++            let reason=targets.poison.get().unwrap_or(Fault::OutputIo);
++            targets.fail(reason);
++            self.failure(file,reason,&error.to_string())
++        })
++    }
++
++    fn write_verified(&self, cmd:&CommandBufferRef, targets:&Targets, file:&Path) -> io::Result<()> {
++        if file.with_extension("gp219.failure.json").try_exists()? {
++            return Err(targets.reject(Fault::PriorRejection));
++        }
++        let stamp=targets.verified.take().ok_or_else(||targets.reject(Fault::NoConfirmation))?;
++        if !targets.requested.replace(false) { return Err(targets.reject(Fault::NoRequest)); }
++        if targets.command.replace(0)!=cmd as *const CommandBufferRef as usize {
++            return Err(targets.reject(Fault::ReadCommand));
++        }
+         let texture = &targets.primary;
+         let (w, h) = (texture.width(), texture.height());
++        if w == 0 || h == 0 { return Err(targets.reject(Fault::EmptyExtent)); }
++        if texture.pixel_format()!=FORMAT { return Err(targets.reject(Fault::TargetFormat)); }
+         let lib = self.lib;
++        if !matches!(lib,1..=4) || stamp["library"]!=lib {
++            return Err(targets.reject(Fault::FrameLibrary));
++        }
++        if stamp["period"]!=self.period { return Err(targets.reject(Fault::FramePeriod)); }
++        let town=stamp["town"].as_u64().and_then(|n|u8::try_from(n).ok()).unwrap_or(0);
++        if (town!=lib && !(self.period==3 && town==5 && lib==1))
++            || lab218::lib_origin(town)!="GP" || lab218::lib_sha(town).len()!=64 {
++            return Err(targets.reject(Fault::TownLibrary));
++        }
+         let sha = lab218::lib_sha(lib);
+         let resource = lab218::resources();
+-        let stamp = targets.verified.take().ok_or_else(|| {
+-            io::Error::other("GP219 replay missing or scene/pose/trace generation changed")
+-        })?;
+-        let town = stamp["town"].as_u64().unwrap_or(0) as u8;
+-        if !active()
+-            || !targets.requested.replace(false)
+-            || targets.command.replace(0) != cmd as *const CommandBufferRef as usize
+-            || stamp["library"] != lib
+-            || stamp["period"] != self.period
+-            || (town != lib && !(self.period == 3 && town == 5 && lib == 1))
+-            || lab218::lib_origin(town) != "GP"
+-            || lab218::lib_sha(town).len() != 64
+-            || lab218::partial() != ""
+-            || cmd.status() != MTLCommandBufferStatus::Completed
+-            || !matches!(lib, 1..=4)
+-            || lab218::actual() != "GP"
+-            || lab218::requested() != "GP"
+-            || lab218::lib_origin(lib) != "GP"
+-            || sha.len() != 64
+-            || resource.len() != 16
+-            || texture.pixel_format() != FORMAT
+-            || w == 0
+-            || h == 0
+-        {
+-            return Err(io::Error::other(
+-                "GP219 rejected command, attachment or library",
+-            ));
+-        }
+-        let run = self
+-            .run
+-            .file_name()
+-            .and_then(|n| n.to_str())
+-            .ok_or_else(|| io::Error::other("GP219 invalid run"))?;
++        if lab218::partial()!="" || lab218::actual()!="GP" || lab218::requested()!="GP"
++            || lab218::lib_origin(lib)!="GP" || sha.len()!=64 || resource.len()!=16 {
++            return Err(targets.reject(Fault::LibrarySeal));
++        }
++        let run = self.run.file_name().and_then(|n|n.to_str())
++            .ok_or_else(|| targets.reject(Fault::InvalidRun))?;
++        let lab: Value = serde_json::from_str(&lab218::meta_json()).map_err(|_| targets.reject(Fault::LabMetadata))?;
++        let installed = &stamp["sources"]["installed"];
++        if installed["content"] != lab["content"] || installed["resources"] != lab["resources"]
++            || (!lab["seal_version"].is_null() &&
++                (lab["seal_version"] != 2 || lab["content"].as_str().map(str::len) != Some(16))) {
++            return Err(targets.reject(Fault::SceneDigest));
++        }
++        if let Some(dir)=file.parent() { std::fs::create_dir_all(dir)?; }
+         let mut out = File::create_new(file)?;
+         writeln!(
+             out,
+@@ -434,15 +613,8 @@
+         }
+         out.write_all(&crc.sum().to_le_bytes())?;
+         out.flush()?;
+-        let lab: Value = serde_json::from_str(&lab218::meta_json()).map_err(io::Error::other)?;
+-        let installed = &stamp["sources"]["installed"];
+-        if installed["content"] != lab["content"] || installed["resources"] != lab["resources"]
+-            || (!lab["seal_version"].is_null() &&
+-                (lab["seal_version"] != 2 || lab["content"].as_str().map(str::len) != Some(16))) {
+-            return Err(io::Error::other("GP219 scene digest drift"));
+-        }
+         let meta = json!({
+-            "lab": lab,
++            "lab": lab, "capture_rev":5, "failure_code":0, "failure_reason":"OK",
+             "schema": "GP219-R2", "variant": if SELECTED.get().is_some() { VARIANT } else { "D" }, "run": run, "serial": self.serial, "shot": self.id,
+             "cold": self.cold, "plane": SELECTED.get().copied().unwrap_or("D"),
+             "resources": resource, "seal": lab218::seal(),
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Duo R02 R4 / GP. Source transformations only. Import has no I/O."""
++"""Duo R02 R5 / GP. Source transformations only. Import has no I/O."""
+ from hashlib import sha256
+ from pathlib import Path
+ import json
+@@ -251,28 +251,39 @@
+         if self.gp219_east && self.picture.is_none() && !self.interrupted
+             && (550..580).contains(&self.frames.len())
+         {
+-            let targets = gp219.ok_or_else(|| io::Error::other("GP219 missing target"))?;
+             cmd.wait_until_completed();
+             let folder = self.path.join("GP-East");
+-            fs::create_dir_all(&folder)?;
+             let frame = super::gp219::Frame {
+                 serial: self.frames.len(), id: self.id, period: self.period,
+                 time: self.local, lib: self.sample218.library, nora: true, cold: false,
+                 run: &self.path,
+             };
+-            frame.write(cmd, targets, &folder.join(format!("frame-{:04}.gp219", frame.serial)))?;
++            frame.write(cmd, gp219, &folder.join(format!("frame-{:04}.gp219", frame.serial)), self.interrupted)?;
+         }'''),
+-        ('trial.rs', '        writer.finish()?;\n        if cold {', '''        writer.finish()?;
+-        if let Some(targets) = gp219 {
+-            if self.interrupted {
+-                return Err(io::Error::other("GP219 interrupted capture"));
+-            }
++        ('trial.rs', '''        cmd.wait_until_completed();
++        if cmd.status() != MTLCommandBufferStatus::Completed {
++            return Err(io::Error::other("GPU readback failed"));''','''        cmd.wait_until_completed();
++        if gp219.is_some() || super::gp219::active() {
++            let cold = self.nora.is_none() && self.cursor == 0 && self.cold_photo.is_none();
+             let frame = super::gp219::Frame {
+                 serial: self.frames.len(), id: self.id, period: self.period,
+                 time: self.local, lib: self.sample218.library, nora: self.nora.is_some(),
+                 cold, run: &self.path,
+             };
+-            frame.write(cmd, targets, &dest.with_extension("gp219"))?;
++            let dir=if cold { self.path.join("warmup") } else { self.path.clone() };
++            let prefix=if frame.nora { "Nora-" } else { "" };
++            frame.preflight(cmd,gp219,&dir.join(format!("{prefix}{:02}.gp219", self.id)),self.interrupted)?;
++        }
++        if cmd.status() != MTLCommandBufferStatus::Completed {
++            return Err(io::Error::other("GPU readback failed"));'''),
++        ('trial.rs', '        writer.finish()?;\n        if cold {', '''        writer.finish()?;
++        if let Some(targets) = gp219 {
++            let frame = super::gp219::Frame {
++                serial: self.frames.len(), id: self.id, period: self.period,
++                time: self.local, lib: self.sample218.library, nora: self.nora.is_some(),
++                cold, run: &self.path,
++            };
++            frame.write(cmd, Some(targets), &dest.with_extension("gp219"), self.interrupted)?;
+         }
+         if cold {'''),
+     ]
+@@ -326,7 +337,7 @@
+             if has_town && !map && !v.map && !v.preview
+                 && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
+             {
+-                gp.before.set(self.gp219_snapshot(&u, v, mixed_night));
++                gp.snapshot(self.gp219_snapshot(&u, v, mixed_night));
+                 let mut u = u;
+                 u.direction[3] = 219.;
+                 let mut gp_poses = Vec::new();
+@@ -336,9 +347,7 @@
+                 let e = begin_pass(cmd, "GP219 opaque", Some(&gp.primary), Some(&t.depth), false);
+ """ + ''.join('        '+line if line.strip() else line for line in draw.splitlines(True)) + """
+                 e.end_encoding();
+-                if gp_poses.len() as u64 == traffic.map_or(0, |(_, n)| n) {
+-                    gp.poses.set(Some(gp_poses));
+-                }
++                gp.replay_poses(gp_poses, traffic.map_or(0, |(_, n)| n));
+             }
+         }
+ """
+@@ -419,7 +428,7 @@
+     files['trial.rs'] = cold_route(files['trial.rs'])
+     files['gp219.rs'] = Path(__file__).with_name('gp219.rs').read_text()
+     if type(g3) is not bool or type(gc3) is not bool or gc3!=g3:
+-        raise ValueError('R4 only accepts g3=True and gc3=True together')
++        raise ValueError('R5 only accepts g3=True and gc3=True together')
+     if g3:
+         variant = 'GC3'
+         files['gp219.rs'] = one(files['gp219.rs'], 'const EXTRA: &[Plane] = &[];', extra_planes(variant))
+@@ -483,7 +492,7 @@
+     """No import of another author's code at assembly. Rehydrate only from A1."""
+     here = Path(__file__).resolve().parent
+     if variant!='GC3':
+-        raise ValueError('R4 only supports GC3')
++        raise ValueError('R5 only supports GC3')
+     stem, h1, h2 = DIAGNOSTICS[variant]
+     def pinned(suffix, digest):
+         data = (here/(stem+suffix)).read_bytes()
+@@ -794,14 +803,14 @@
+         ('scene.rs','        e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());','''        e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+         sizes'''),
+         ('scene.rs','            let e = pass("Condensation", Some(layer), None);','''            let e = pass("Condensation", Some(layer), None);
+-            if let Some(gp)=gp219_pass {gp.produced(cmd,10,layer);}'''),
++            if let Some(gp)=gp219_pass {gp.produced(cmd,measured,10,layer);}'''),
+         ('scene.rs','        let e = pass("Cloud volume", Some(&t.cloud), None);','''        let e = pass("Cloud volume", Some(&t.cloud), None);
+-        if let Some(gp)=gp219_pass {gp.produced(cmd,6,&t.cloud);}'''),
+-        ('scene.rs','                gp.observe_pass(cmd, trace, &u, false);','''                gp.produced(cmd,5,self.jet_depth(&u));
++        if let Some(gp)=gp219_pass {gp.produced(cmd,measured,6,&t.cloud);}'''),
++        ('scene.rs','                gp.observe_pass(cmd, trace, &u, false);','''                gp.produced(cmd,measured,5,self.jet_depth(&u));
+                 gp.observe_pass(cmd, trace, &u, false);'''),
+-        ('scene.rs','                gp.observe_pass(cmd, trace, &rev, true);','''                gp.produced(cmd,8,&t.mirror);
++        ('scene.rs','                gp.observe_pass(cmd, trace, &rev, true);','''                gp.produced(cmd,measured,8,&t.mirror);
+                 gp.observe_pass(cmd, trace, &rev, true);'''),
+-        ('scene.rs','                self.gp219_leaf = self.gp219_leaf_inputs(&key);','''                if let Some(gp)=gp219_pass {gp.produced(cmd,9,&self.foliage);}
++        ('scene.rs','                self.gp219_leaf = self.gp219_leaf_inputs(&key);','''                if let Some(gp)=gp219_pass {gp.produced(cmd,measured,9,&self.foliage);}
+                     self.gp219_leaf = self.gp219_leaf_inputs(&key);'''),
+         ('scene.rs','    gp219_world: [u32; 5],','''    gp219_world: [u32; 5],
+     gp219_sources: Option<Box<serde_json::Value>>,'''),
+@@ -933,7 +942,7 @@
+         sources["installed"]=installed.clone();'''),
+         ('scene.rs','                self.bind_rays(e, &u);','''                let sizes=self.bind_rays(e,&u);
+                 if let (Some(gp),Some((_,trace)))=(gp219_pass,hardware) {
+-                    gp.shadow_binding.set(trace.gp219_binding(u.flap[3]>0.5,u.seat[2]< -5.0,sizes));
++                    gp.shadow_ray(trace.gp219_binding(u.flap[3]>0.5,u.seat[2]< -5.0,sizes));
+                 }'''),
+         ('trial.rs','"--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz"',
+          '"--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz" | "--dynamic219"'),
+--- a/decode.py
++++ b/decode.py
+@@ -93,6 +93,7 @@
+ 
+ 
+ def summarize(stream, width, height, expected_crc=None):
++    check(all(type(n) is int and n>0 for n in (width,height)), 'zero or invalid GP extent')
+     histogram = Counter()
+     crc = 0
+     positive, weights = Counter(), Counter()
+@@ -232,9 +233,40 @@
+             all(type(x) is int and 0<=x<2**32 for x in values))
+ 
+ 
++def reject_failure(path):
++    """A failure sidecar outranks any old/partial output at the same stem."""
++    failed=path.with_suffix('.gp219.failure.json')
++    if failed.is_symlink():
++        raise ValueError('linked GP rejection record')
++    if failed.exists():
++        record=json.loads(failed.read_text())
++        check(type(record) is dict and record.get('schema')=='GP219-REJECT-R5'
++              and record.get('accepted') is False and type(record.get('samples')) is int
++              and record['samples']==0 and type(record.get('failure_code')) is int
++              and 0<record['failure_code']<=255 and type(record.get('failure_reason')) is str
++              and re.fullmatch('[A-Za-z][A-Za-z0-9]{0,63}',record['failure_reason']),
++              'invalid GP rejection record')
++        raise ValueError(f"{failed.name} GP219 failure {record['failure_code']} {record['failure_reason']}")
++
++
++def check_capture(receipt):
++    check(type(receipt) is dict and receipt.get('schema')=='GP219-R2'
++          and type(receipt.get('inputs')) is dict and 'accepted' not in receipt
++          and 'samples' not in receipt, 'not a GP success receipt')
++    fields=('capture_rev','failure_code','failure_reason')
++    if 'selector_sha256' not in receipt['inputs'] and not any(k in receipt for k in fields):
++        return  # validate() only accepts this legacy form on frozen 221.
++    check('selector_sha256' in receipt['inputs']
++          and type(receipt.get('capture_rev')) is int and receipt['capture_rev']==5
++          and type(receipt.get('failure_code')) is int and receipt['failure_code']==0
++          and receipt.get('failure_reason')=='OK','GP capture failed or missing R5 code')
++
++
+ def check_receipt(path, meta, row, arm, selector=policy.FROZEN):
++    reject_failure(path)
+     receipt=json.loads(path.with_suffix('.gp219.json').read_text())
+-    check(receipt['schema']=='GP219-R2' and receipt['same_command'] is True
++    check_capture(receipt)
++    check(receipt['same_command'] is True
+           and receipt['cold'] is bool(meta['cold']) and numbers([receipt['payload_crc32']],1)
+           and re.fullmatch('[0-9a-f]{16}',receipt['seal'])
+           and all(receipt[k]==meta[k] for k in ('run','plane','variant','resources','library_sha256','serial','shot')),
+@@ -437,7 +469,7 @@
+                   'wrong requested plane')
+     build=app['build'] if meta['nora'] else launch.get('build')
+     if 'selector_sha256' in state:
+-        check(bool(launch.get('args')),'missing R4 launch selectors')
++        check(bool(launch.get('args')),'missing GP launch selectors')
+     if 'selector_sha256' not in state:
+         check(str(build)=='221' and selector==policy.FROZEN,'missing selector evidence outside frozen 221')
+     if meta['plane']!='D':
+@@ -445,7 +477,8 @@
+     log = base.parent/'launch.log'
+     if log.is_file():
+         check('Duo219 stale' not in log.read_text(errors='replace'), 'stale result logged')
+-    return dict(meta, selector_sha256=selector, content=receipt['lab'].get('content'), quality=q, planar=arm['planar'], streaming=row['streaming'],
++    return dict(meta, capture_rev=receipt.get('capture_rev'), failure_code=receipt.get('failure_code'),
++                failure_reason=receipt.get('failure_reason'), selector_sha256=selector, content=receipt['lab'].get('content'), quality=q, planar=arm['planar'], streaming=row['streaming'],
+                 payload_crc32=receipt['payload_crc32'], seal=receipt['seal'],
+                 town=state['town'], town_sha256=receipt['town_sha256'],
+                 install_serial=state['sources']['installed']['serial'],path_sha256=path_sha,
+@@ -455,19 +488,40 @@
+                 status='DIAGNOSTIC_ONLY')
+ 
+ 
++def sample_counts(meta,totals):
++    # Count actual winners, not the number of rows in a histogram. Keep
++    # water, aircraft and terrain out of the east glass/city denominator.
++    winners=sum(c['winner_'+kind] for c in totals.values() for kind in WIN[1:])
++    check(winners>0,'GP zero winning samples')
++    codes=GROUPS['curtain']+GROUPS['window_wall']+GROUPS['kovik_59']+GROUPS['terminal']
++    city=sum(totals[k]['winner_city'] for k in codes)
++    if (meta['nora'] and meta['shot']==4) or (not meta['nora'] and meta['shot'] in (7,21)):
++        check(city>0,'GP zero eastern glass city winners')
++    return dict(winners=winners,glass_city_winners=city)
++
++
+ def decode(path,selector=policy.FROZEN):
++    reject_failure(path)
+     with path.open('rb') as f:
+         meta = validate(path, parse_header(f.readline(512)),selector)
+         totals = summarize(f, meta['w'], meta['h'],meta['payload_crc32'])
++    meta.update(sample_counts(meta,totals))
+     return meta, totals
+ 
+ 
+ def select(path, east=False):
++    if path.name.endswith('.gp219.failure.json'):
++        reject_failure(path.with_suffix('').with_suffix(''))
++    if path.suffix=='.gp219':
++        reject_failure(path)
+     if path.is_file():
+         check(not east, '--east requires a run directory')
+         return [path]
+     if (path/'data').is_dir():
+         path = path/'data'
++    for directory in (path,path/'warmup',path/'GP-East'):
++        for failed in sorted(directory.glob('*.gp219.failure.json')):
++            reject_failure(failed.with_suffix('').with_suffix(''))
+     if east:
+         return [path/'Nora-04.gp219' if i == 565 else path/'GP-East'/f'frame-{i:04}.gp219'
+                 for i in range(550,580)]
+@@ -548,6 +602,7 @@
+         if a.reference:
+             meta['A_result']=compare(path,meta,a.reference)
+         result.extend({**meta, **row} for row in rows(totals))
++    check(result, "empty GP sample set")
+     writer = csv.DictWriter(sys.stdout, fieldnames=list(result[0]))
+     writer.writeheader()
+     writer.writerows(result)
+--- a/pair.py
++++ b/pair.py
+@@ -66,6 +66,8 @@
+ 
+ def compare_rows(files,w,h,checksums,limits):
+     bounds(limits)
++    check(len(files)==4 and len(checksums)==4 and all(type(x) is int and x>0 for x in (w,h)),
++          'missing planes or zero extent')
+     crc=[0]*4
+     cases=Counter()
+     for y in range(h):
+@@ -115,15 +117,14 @@
+               and hits['no_ray']==m['w']*m['h'] and hits['miss']==0,
+               'only explicit all-no-ray night controls 46/49 are supported')
+         return 0,'NIGHT_NEGATIVE_ONLY'
+-    if winners:
+-        return winners,'DIAGNOSTIC_ONLY'
+-    check(not ((m['nora'] and m['shot']==4) or (not m['nora'] and m['shot'] in (7,21))),
+-          'empty eastern glass observation')
+-    return 0,'NO_WINNER'
++    check(hits['city']>0,'zero city winners for this pose')
++    return winners,'DIAGNOSTIC_ONLY'
+ 
+ 
+ def compare(paths,variant,build=None,allow_empty_night=False,selector=decode.policy.FROZEN):
+     check(len(paths)==4 and len({p.stem for p in paths})==1,'frame set mismatch')
++    for path in paths:
++        decode.reject_failure(path)
+     with ExitStack() as stack:
+         files=[stack.enter_context(p.open('rb')) for p in paths]
+         meta=[decode.validate(p,decode.parse_header(f.readline(512),plane,variant),selector)
+@@ -146,6 +147,10 @@
+                           {k:rec[k] for k in ('plane','library_sha256','town_sha256','seal','payload_crc32')}
+                           for rec in meta])
+         report['winners'],report['status']=observation(m,hits,allow_empty_night)
++        # kind=5 identifies the hit, not the receiving facade. G2/M5 must
++        # independently verify the receiver before any glass qualification.
++        report.update(city_samples=hits['city'],receiver_verified=False,
++                      capture_rev=m['capture_rev'],failure_code=m['failure_code'])
+         if not meta[0]['nora']:
+             report['missing']='device identity and external publication records'
+         else:
+@@ -164,7 +169,7 @@
+     args=parser.parse_args()
+     selector=decode.policy.digest(args.selector_scene.read_text()) if args.selector_scene else decode.policy.FROZEN
+     sets=[decode.select(p,args.east) for p in args.runs]
+-    check(len({len(s) for s in sets})==1,'unequal frame counts')
++    check(all(sets) and len({len(s) for s in sets})==1,'unequal frame counts')
+     reports=[compare(paths,args.variant,args.build,args.allow_empty_night,selector) for paths in zip(*sets)]
+     keys=('runs','build','device','quality','resources','content','period','library','town','trace_generation','install_serial','path_sha256')
+     check(all(all(r[k]==reports[0][k] for k in keys) for r in reports),'mixed runs or object generations')
+@@ -173,9 +178,10 @@
+     for key in ('library_sha256','town_sha256'):
+         check(all([v[key] for v in r['planes']]==[v[key] for v in reports[0]['planes']]
+                   for r in reports),'changed main or town library')
+-    check(any(r['winners'] for r in reports) or all(r['status']=='NIGHT_NEGATIVE_ONLY' for r in reports),
+-          'no positive comparison')
+     print(json.dumps(reports,indent=2))
++    if not all(r['city_samples']>0 for r in reports):
++        # Explicit negative controls are reportable but cannot pass a positive gate.
++        sys.exit(2)
+ 
+ 
+ if __name__=='__main__':

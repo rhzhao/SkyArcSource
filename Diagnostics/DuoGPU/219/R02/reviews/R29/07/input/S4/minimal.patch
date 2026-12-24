@@ -1,0 +1,120 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R28 S4. Stage one ABI-aware fragment and bind S5 to M2's final triplet."""
++"""R29 S4. Bind the requested reader and actual S5 exits to M2's final triplet."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -470,4 +470,28 @@
+ 
+ 
++def _reader_selection(fragment, options, lean):
++    """Check the emitted calls, not just the presence of dormant helpers."""
++    # The false arms carry an inline comment before the comma.
++    plain = re.sub(r"//[^\n]*|/\*.*?\*/", " ", fragment, flags=re.S)
++    code = " ".join(plain.split()).replace(" ,", ",")
++    rows = "true" if options["row_mask"] else "false"
++    if code.count(f"const bool allowRows = {rows};") != 1:
++        raise ValueError("S4 reader and row request disagree")
++    if not options["shared"]:
++        return
++    day, dusk = options["day_empty"], options["dusk_range"]
++    entry = "const int entry = s4_period_entry07("
++    if (code.count(entry) != int(day or dusk) or
++            code.count("if (day) { " + entry) != int(day and not dusk) or
++            code.count("if (!day) { " + entry) != int(dusk and not day) or
++            code.count("return s4_lean_page07(") != int(lean)):
++        raise ValueError("S4 selected a different coarse or fine route")
++    for side, enabled in (("day", day), ("dusk", dusk)):
++        flag = "true" if enabled else "false"
++        call = f"return s4_{side}_cell07(pool + addr, f.span, f.z, f.lower, keep, {flag}, hi);"
++        if code.count(call) != 1:
++            raise ValueError(f"S4 wrong fine reader for {side}")
++
++
+ def _render(opts, *, period=0):
+     """Hash the very fragment returned for writing, with explicit defaults."""
+@@ -499,6 +523,8 @@
+     if tag is None or enabled != (eligible and lean is not False):
+         raise ValueError("S4 emitted reader disagrees with its recipe")
++    if not header:
++        _reader_selection(fragment, selected, enabled)
+     record = {
+-        "schema": "S4-R28",
++        "schema": "S4-R29",
+         "p1_depth": depth_fingerprints(),
+         "depth_sha256": _DEPTH_SHA,
+@@ -600,4 +626,13 @@
+ 
+ 
++_REQUEST_KEYS = (
++    "floor", "outline_fence", "s5_ctx", "s4_wave", "s4_coalesce", "mono_period",
++    "zero_mul_guard", "s4_tiered", "s5_prune", "s2_local_dusk", "s3_score_cap",
++    "s5_compact", "s2_page_dusk", "s4_row_mask", "s5_split", "s5_near", "s5_full",
++    "s4_order", "s5_live", "s2_strip_reuse", "s4_shared", "s5_lazy", "s4_day_empty",
++    "s4_dusk_range",
++)
++
++
+ def _assembly_selection(bits, x4, x5):
+     """Compare M2's requested fields, including raw off + floor versus near."""
+@@ -612,4 +647,5 @@
+     selected.update({i: x5.get(name, False) for i, name in flags.items()})
+     selected.update({14: raw == "split", 15: raw == "near", 16: raw == "full"})
++    request = {name: bool(bits & (1 << i)) for i, name in enumerate(_REQUEST_KEYS)}
+     if any(bool(bits & (1 << i)) is not choice for i, choice in selected.items()):
+         raise ValueError("S4 assembly differs from the reader or its S5 consumer")
+@@ -620,4 +656,8 @@
+                                             "packed_s5_res", "site_proof", "s4_ray_proof")):
+         raise ValueError("S4 unversioned experimental option in M2 callback")
++    # A floor alias and an explicit near can generate identical MSL. Keep
++    # the caller's original bits in both receipts even in that case.
++    s5_bits = sum(1 << i for i, choice in selected.items() if i not in fields and choice)
++    return request, s5_bits
+ 
+ 
+@@ -666,5 +706,5 @@
+         if pinned["header_code"]:
+             raise ValueError("S4 independent headers have no production receipt")
+-        _assembly_selection(expected_assembly, x4, x5)
++        request, s5_bits = _assembly_selection(expected_assembly, x4, x5)
+         if type(expected_version) is not int or expected_version != pinned["version_tag"]:
+             raise ValueError("S4 wrong host version")
+@@ -740,4 +780,6 @@
+                 Path(chain.__code__.co_filename).absolute() != script or _digest(script) != m2_pin):
+             raise ValueError("S4 needs the same M2 expansion")
++        if not period and chain.__globals__.get("ASSEMBLY_KEYS") != _REQUEST_KEYS:
++            raise ValueError("S4 and M2 do not share the same assembly key ordering")
+         chain(dict(libraries))
+         sub = consume(dict(libraries))
+@@ -753,6 +795,12 @@
+         if period:
+             return {**receipt, "issuable": False}
+-        return {**receipt, "version_tag": expected_version, "assembly": expected_assembly}
++        if type(sub.get("s5_bits")) is not int or sub["s5_bits"] != s5_bits:
++            raise ValueError("S4 and S5 did not consume the same raw assembly request")
++        return {**receipt, "version_tag": expected_version, "assembly": expected_assembly,
++                "request": request, "lean_enabled": pinned["lean_enabled"]}
+ 
++    # M2.variants otherwise defaults to accepting bare A for callbacks.
++    # Even split here retains the C02 site. S07S is checked separately.
++    post.allow_a = False
+     post.finish = finish
+     return post
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R28 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R29 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "ed45c5b7b290091f9ecc76018f491081c1bbc54abcd6c201857bdf02e7d016c7":
++    if sha256(data).hexdigest() != "e46da01639e76464b27155b8983f5f0ea7b971f38e24e9292874ef067f138f4b":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r28_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r29_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

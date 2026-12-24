@@ -1,0 +1,303 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,9 @@
+-"""07/S5 R11. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R12. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+ """
+ from hashlib import sha256
+-import os
+ from pathlib import Path
+ import re
+ 
+@@ -50,8 +49,11 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R11." not in text.partition("\n")[0]:
++    if not text.startswith("// 07/S5 R12."):
+         raise ValueError("S5: mixed payload revisions")
++    # M2's clear pass counts literal occurrences, including comments.
++    if any(field in text for field in ("g.sun.w", "g.climate.x", "g.atmosphere.x")):
++        raise ValueError("S5: fragment would change the period chain")
+     return text
+ 
+ 
+@@ -121,53 +123,69 @@
+     return path
+ 
+ 
++def _digest(path):
++    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++        raise ValueError(f"S5: expected an unlinked file: {path}")
++    return sha256(path.read_bytes()).hexdigest()
++
++
++_TRACES = {
++    "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
++    "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": "packages/dev221c/proof/src",
++}
++
++
+ def _clone(root, work, src, d):
+     snapshot = _source("patch.py").parent.parent
+     if src is not None and _directory(src) != snapshot:
+         raise ValueError("S5: source is not the loaded snapshot")
+-    # M2 passes its own D/work. Never search another round for an owner.
+-    if work is not None:
+-        work = _directory(work)
+-        if d is None:
+-            d = work.parent
++    # Neither the caller's work root nor an environment variable selects D.
+     if d is None:
+-        d = os.environ.get("SKYARC_S07_D")
+-    if d is None:
+         d = next((p for p in (snapshot, *snapshot.parents)
+                   if (p / "baseline/A1.sha256").is_file()), None)
+     if d is None:
+-        raise ValueError("S5: provide D/work for a detached snapshot")
++        raise ValueError("S5: provide d for a detached snapshot")
+     d = _directory(d)
+-    marker = d / "baseline/A1.sha256"
+-    if marker.resolve(strict=True) != marker or not marker.is_file():
+-        raise ValueError("S5: missing baseline at supplied D")
+-    if work is None:
+-        work = _directory(d / "work")
++    if (_digest(d / "baseline/A1.sha256") !=
++            "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513" or
++            _digest(d / "baseline/218.sha256") !=
++            "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
++        raise ValueError("S5: unexpected frozen baseline")
++    base = _directory(d / "work")
++    work = base if work is None else _directory(work)
+     root = _directory(root)
+-    if work != d / "work" or work not in root.parents:
++    if (work != base and base not in work.parents) or work not in root.parents:
+         raise ValueError("S5: target outside D/work")
+-    parts = tuple(p.casefold() for p in root.relative_to(work).parts)
++    parts = tuple(p.casefold() for p in root.relative_to(base).parts)
+     if parts[0] == "app" or "packages" in parts:
+         raise ValueError("S5: refusing a public or package target")
+     if root == snapshot or root in snapshot.parents or snapshot in root.parents:
+         raise ValueError("S5: source and target overlap")
+-    return root
++    return root, d
+ 
+ 
+-def apply(root: Path, *, expected=None, work=None, src=None, d=None):
++def _baseline(root, d):
++    # One trace chooses the entire family; never mix per-file alternatives.
++    trace = "graphics/src/apple/trace.rs"
++    key = _digest(root / trace)
++    if key not in _TRACES:
++        raise ValueError("S5: unknown trace source")
++    frozen = _directory(d / _TRACES[key])
++    if _digest(frozen / trace) != key:
++        raise ValueError("S5: frozen trace drift")
++    for rel in ("graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
++                "graphics/src/apple/ray.rs", "graphics/native_shaders.rs"):
++        if _digest(root / rel) != _digest(frozen / rel):
++            raise ValueError(f"S5: mixed or changed input: {rel}")
++
++
++def apply(root: Path, *, work=None, src=None, d=None, expected=None):
+     """Stage unique source fragments only. Run after S4 and before S6."""
+-    root = _clone(root, work, src, d)
++    root, d = _clone(root, work, src, d)
++    _baseline(root, d)
+     target = root / "graphics/src/apple/solar219"
+     if target.resolve() != target or not target.parent.is_dir():
+         raise ValueError("S5: unexpected destination")
+-    for rel, baseline_hash in (
+-        ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+-        ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-        ("graphics/src/apple/ray.rs", "c4c05614634834bdcc82fe0178ab1a110313324e75a01df6d76eeb4979a9664d"),
+-    ):
+-        path = root / rel
+-        if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != baseline_hash:
+-            raise ValueError(f"S5: baseline drift in {rel}")
+     before = source_fingerprints()
+     if expected is not None and before != expected:
+         raise ValueError("S5: frozen source mismatch")
+@@ -204,8 +222,8 @@
+               "surfaceColors, _buffer_sizes).d;")
+ _DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene);\n"
+              "        if (_e60.d < 0.0f) {\n            " + _FULL_CALL + "\n        }")
+-_RT = "__attribute__((noinline)) float s07_residual_rt_outlined("
+-_CERT = "__attribute__((noinline)) int s07_certify_outlined("
++_RT = "__attribute__((noinline)) float s5_distance("
++_CERT = "__attribute__((noinline)) int m2_lookup07("
+ _C02_SITE = "l07_site_open(o07, _e57, g.optics.x, dist_5)"
+ _SITE_BLOCK = ("    const metal::float3 o07 = l07_origin(p_24);\n"
+                "    const int c07 = " + _C02_SITE + " ? (" + _CALL + ") : -1;\n"
+@@ -248,6 +266,25 @@
+     return hits[0]
+ 
+ 
++def _declaration(code, expected):
++    """Match one complete header. Ignore whitespace, not names or address spaces."""
++    head = expected.partition("(")[0].split()[-1]
++    hits = list(re.finditer(r"\b" + re.escape(head) + r"\s*\(", code))
++    tokens = r"\w+|[^\s\w]"
++    want = re.findall(tokens, expected)
++    found = []
++    for hit in hits:
++        start = code.rfind("\n", 0, hit.start()) + 1
++        stop = code.find(")", hit.end())
++        if stop < 0 or re.findall(tokens, code[start:stop + 1]) != want:
++            continue
++        if code[stop + 1:].lstrip().startswith("{"):
++            found.append(start)
++    if len(found) != 1:
++        raise ValueError(f"S5: missing or ambiguous signature: {head}")
++    return found[0]
++
++
+ def _variant(code, state):
+     """Match the C02 site embedded by M2, before RT edits or outlining."""
+     near = state == "near"
+@@ -256,9 +293,11 @@
+     if state == "split":
+         block = _SITE
+     else:
+-        for declaration in ("inline metal::float3 l07_origin(", "inline bool l07_site_open("):
+-            if _one(code, declaration) >= _one(code, _HEAD):
+-                raise ValueError("S5: C02 site must precede town_sun")
++        origin = _declaration(code, "inline metal::float3 l07_origin(metal::float3 p)")
++        gate = _declaration(code, "inline bool l07_site_open(metal::float3 o07, "
++                                  "metal::float4 sun, float optics, float dist)")
++        if not origin < gate < _one(code, "inline int sun219_checked_abi("):
++            raise ValueError("S5: expected C02 before S4")
+         block = _SITE_BLOCK.replace(_ORIGINAL, call)
+     anchors = ["CityHit city_query(\n", "struct M2Control07 {"]
+     if near:
+@@ -276,6 +315,7 @@
+               "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+               "s5_full_query07(": 0, "s5_closest07(": 0,
+               "s5_far_checked07(": 2 if near else 0,
++              "s5_exact_id07(": 2 if near else 0,
+               "s5_ray_ok(": 2 if near else 0, "s5_depth07(": 4 if near else 0,
+               "S5SunDistance07": 0,
+               "s5_min_at07(": 2 if near else 0,
+@@ -290,17 +330,24 @@
+ 
+ def _binding(code, near):
+     control = _one(code, "struct M2Control07 {")
+-    if "uint version;" not in code[control:_one(code, _LOOKUP)].partition("}")[0]:
++    lookup = _declaration(code, "inline int m2_lookup07(device const uint* dir07, "
++                          "device const uint* pool07, constant M2Control07& k07, "
++                          "metal::float3 o, metal::float3 ray, float sunw, float optics)")
++    if "uint version;" not in code[control:lookup].partition("}")[0]:
+         raise ValueError("S5: missing control version")
+-    if _one(code, "inline int sun219_checked_abi(") >= control:
++    args = ("device const uint* dir, device const uint* pool, metal::float3 o, "
++            "metal::float3 ray, metal::uint4 frame, uint version")
++    checked = _declaration(code, "inline int sun219_checked_abi(" + args + ")")
++    if not checked < control < lookup:
+         raise ValueError("S5: missing versioned S4 before M2")
+     if near:
+         record = _one(code, "struct S07NearMin { uint address; float ceiling, z; };")
+         # R8 could export a coarse-only address. Require the R9 no-op
+         # overload before accepting three words, even with lazy disabled.
+         page = _one(code, "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}")
+-        reader = _one(code, "inline int sun219_residual_min_abi(")
+-        if not record < page < reader < control:
++        reader = _declaration(code, "inline int sun219_residual_min_abi(" + args +
++                              ", thread S07NearMin& outMin)")
++        if not record < page < checked < reader < control:
+             raise ValueError("S5: missing current-page S4 before M2")
+ 
+ 
+@@ -314,12 +361,9 @@
+         return with_branch(src, branch="full", outline_fence=True)
+     near = _DISTANCE in code
+     _variant(code, "near" if near else "full")
+-    edits = [(_LOOKUP, _CERT),
+-             (_CALL, _CALL.replace("m2_lookup07(", "s07_certify_outlined("))]
++    edits = [(_LOOKUP, _CERT)]
+     if near:
+-        outlined = _DISTANCE.replace("s5_distance(", "s07_residual_rt_outlined(")
+         edits.append(("inline float s5_distance(", _RT))
+-        edits.append((_DISTANCE, outlined))
+     return _edit(src, code, edits)
+ 
+ 
+@@ -364,7 +408,7 @@
+         fragment = _edit(fragment, _mask(fragment), [
+             ("inline float s5_far_checked07(", "__attribute__((noinline)) float s5_far_checked07(")
+         ])
+-    isolate = "__attribute__((noinline)) int m2_lookup07(" if live or outline else _LOOKUP
++    isolate = _CERT if live or outline else _LOOKUP
+     header = "struct S5SunDistance07 { float d; };\n"
+     edits = [(_LOOKUP, header + fragment + "\n" + isolate), (original, result)]
+     if branch == "near":
+@@ -397,20 +441,22 @@
+         return _edit(src, code, ((_CALL, "0"),))
+     if branch == "near":
+         _binding(code, True)
+-    if lazy and "float sunw," not in code[_one(code, _LOOKUP):_one(code, _READ_ABI)].partition(")")[0]:
+-        raise ValueError("S5: expected M2 sun strength parameter")
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+     fragment = msl(branch=branch, s5_prune=s5_prune, live=live, lazy=lazy,
+                    s5_compact=s5_compact)
+     if live or s5_compact:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+                        s5_compact, live)
+-    edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
++    # Apply attributes at the original splice. Never rediscover a transformed
++    # call or rename M2's seven-argument function in the post callback.
++    if outline_fence and branch == "near":
++        fragment = _edit(fragment, _mask(fragment), [("inline float s5_distance(", _RT)])
++    edits = [(_LOOKUP, fragment + "\n" + (_CERT if outline_fence else _LOOKUP))]
+     if branch == "near":
+         edits.extend(((_READ_ABI, read), (_ORIGINAL, _DISTANCE)))
+     else:
+         edits.append((_ORIGINAL, _FULL_CALL))
+-    return with_outline(_edit(src, code, edits), enabled=outline_fence)
++    return _edit(src, code, edits)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R11. The fallback is the one original city_query in town_sun.
++// 07/S5 R12. The fallback is the one original city_query in town_sun.
+ // A helper may decline a certificate, never rerun the lookup or fallback.
+ 
+ // S5_NEAR_BEGIN
+@@ -69,6 +69,16 @@
+     return s5_min_at07(dir + address, cut, ceiling);
+ }
+ 
++// Both frozen AS builders cap the triangle count at 2^24. The hardware
++// produces +0 or an exact positive integer in [1, 2^24). Inspect bits
++// before any conversion so malformed float IDs never reach a uint cast.
++inline bool s5_exact_id07(uint bits) {
++    if (bits == 0u) return true;
++    if (bits < 0x3f800000u || bits >= 0x4b800000u) return false;
++    const uint exponent = (bits >> 23u) - 127u; // 0..23
++    return (bits & (0x007fffffu >> exponent)) == 0u;
++}
++
+ // Only for verdict 3 and an admitted ray. No bound or page is an RT
+ // argument. Keep the ID local and report a contradiction as negative.
+ inline float s5_far_checked07(
+@@ -79,12 +89,11 @@
+     const uint raw = as_type<uint>(hit.x);
+     const uint id = as_type<uint>(hit.y);
+     // Preserve the miss pair and distinguish it from a hit at tMax.
+-    // The 218 primitive AS is capped at 2^24 entries (exact float IDs).
+     if (id == as_type<uint>(-1.0f)) {
+         if (raw == as_type<uint>(1150.0f)) return hit.x;
+-    } else if (id < as_type<uint>(16777216.0f) &&
+-               raw > as_type<uint>(0.84f * 1150.0f) && raw <= as_type<uint>(1150.0f)) {
+-        if (as_type<uint>(float(uint(hit.y))) == id) return hit.x;
++    } else if (raw > as_type<uint>(0.84f * 1150.0f) &&
++               raw <= as_type<uint>(1150.0f) && s5_exact_id07(id)) {
++        return hit.x;
+     }
+     return -1.0f;
+ }

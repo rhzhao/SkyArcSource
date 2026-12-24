@@ -1,0 +1,95 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 JF1-R2-02 wall. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -107,27 +107,45 @@
+     return function, common
+ 
+ 
+-def _project(common):
+-    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
+-    start = "    if (s_22.part == 7.0) {\n"
+-    end = "    if (landing_1) {\n        float "
+-    left, rest = _cut(common, start)
+-    dispatch, right = _cut(rest, end)
+-    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
+-    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
+-                         "== 86.0", "== 85.0", "== 3.5"], "part path")
+-    invoke = _arm(dispatch)
+-    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
+-           "forward dispatch")
+-    # Drop only the five declarations used exclusively by eliminated arms.
+-    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
+-        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
+-        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
+-    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
++def _guard(body, begin, end, condition, targets):
++    """Guard assignments only. Leave the multiply, mix and add trees intact."""
++    first = re.findall(r"(?m)^( +)float " + begin + r" = ", body)
++    _check(len(first) == 1, "guard site " + begin)
++    pad = first[0]
++    head = pad + "float " + begin + " = "
++    left, rest = _cut(body, head)
++    tail = pad + end
++    mid, right = _cut(rest, tail)
++    chunk = head + mid
++    init = ""
++    for name, fallback in targets:
++        init += pad + "float " + name + " = " + fallback + ";\n"
++        chunk = _once(chunk, "float " + name + " = ", name + " = ")
++    return (left + init + pad + "if (!(" + condition + ")) {\n" +
++            textwrap.indent(chunk, "    ") + pad + "}\n" + tail + right)
++
++
++def _wall(src, fs, common):
++    t = _function(src, "metal::float3 wall_finish")
++    t = _once(t, " wall_finish(", " f1_wall_finish(")
++    # k=43,44: the low-frequency wear term is not faded.
++    t = _guard(t, "gap_4", "float _e79 =", "fade_2 == 0.0",
++               [(x,"0.0") for x in ("gap_4","bevel","fibre","board")])
++    # k=45: test the actual rounded weight, never infer it from a distance.
++    w = "1.0 - metal::smoothstep(0.04, 0.275, fp_7)"
++    t = _once(t, "(" + w + ")", "f1_rib_weight")
++    t = _once(t, "        float fold =", "        float f1_rib_weight = " + w + ";\n        float fold =")
++    t = _guard(t, "fold", "float _e136 =", "f1_rib_weight == 0.0",
++               [("fold","0.0"),("gleam","0.0")])
++    # k=38..41 and 64 via k=39. Do not move either sample across _e287.
++    t = _guard(t, "_e269", "float lime =", "clarity == 0.0",
++               [("joint_2","0.0"),("_e275","0.5")])
++    t = _guard(t, "_e290", "float variation_2 =", "clarity == 0.0", [("_e290","0.5")])
++    return t, _once(fs, "= wall_finish(", "= f1_wall_finish("), common
+ 
+ 
+ def _literal(src: str, mode="on") -> str:
+-    """Preserve FS bytes or project its only reachable geometry arm."""
++    """Preserve FS bytes or apply the isolated wall edit."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,9 +153,11 @@
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
++    helper = ""
+     if mode == "on":
+-        common = _project(common)
+-    functions = _RESULT + forward
++        helper, forward, common = _wall(src, forward, common)
++        helper += "\n\n"
++    functions = _RESULT + helper + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+     out = _once(src, original, functions + "\n" + common + "\n\n" + original)
+@@ -147,7 +167,7 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 wall " if mode == "on" else "") + mode + "\n")
+ 
+ 
+ # The original night library alone takes no Globals argument. Use the

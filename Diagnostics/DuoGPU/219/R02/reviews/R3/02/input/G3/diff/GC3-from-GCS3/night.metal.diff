@@ -1,0 +1,34 @@
+--- GCS3/night.metal
++++ GC3/night.metal
+@@ -2343,13 +2343,15 @@
+             hit_3 = g3Aircraft;
+         }
+         float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
++        CityHit _e43 = {};
++        bool g3City = false;
+         if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
+             float g3Limit = hit_3.d;
+             float limit_6 = metal::min(reach_5, g3Limit);
+-            CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
++            _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
+             if (_e43.d < limit_6) {
+-                metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+-                hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++                hit_3.d = _e43.d;
++                g3City = true;
+             }
+         }
+         float _e65 = hit_3.d;
+@@ -2359,7 +2361,12 @@
+             if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
+                 Bounce _e89 = terrainReturn(p_20, r_3, _e72.x, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+                 hit_3 = _e89;
++                g3City = false;
+             }
++        }
++        if (g3City) {
++            metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++            hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
+         }
+         float _e95 = g.atmosphere.x;
+         float _e102 = g.atmosphere.x;

@@ -1,0 +1,568 @@
+--- a/hit_pair.py
++++ b/hit_pair.py
+@@ -3,6 +3,7 @@
+ """
+ from collections import Counter
+ from hashlib import sha256
++from functools import lru_cache
+ from pathlib import Path
+ import json
+ import math
+@@ -67,6 +68,10 @@
+             or (p['nora'] and (period > 1 or shot > 5))
+             or (not p['nora'] and (shot > 56 or (shot-1)//14 != period))):
+         raise ValueError('wrong capture mode, shot, weather or period')
++    if p['nora']:
++        canonical = (211,325,490,565,610)[shot-1]
++        if p['serial'] != canonical and not (shot == 4 and 550 <= p['serial'] < 580):
++            raise ValueError('wrong Nora serial or east window pose')
+     s = p['selection']
+     if type(s) is not list or len(s) != 4 or not all(type(x) is bool for x in s):
+         raise ValueError('missing actual selection')
+@@ -81,9 +86,108 @@
+         raise ValueError('route does not match actual frame and town selectors')
+ 
+ 
+-def compare(planes, records, expected, *, allow_empty_night=False):
+-    if type(allow_empty_night) is not bool:
+-        raise ValueError('explicit boolean night policy required')
++# Frozen GP219 D receiver schema and event decoder. These two excerpts
++# are identical to R4 input/G1/decode.py. Only the pixel flags are cached.
++GROUPS = {
++    'curtain': (32, 37, 63), 'window_wall': (1, 2, 4, 5), 'soft_sky_49': (49,),
++    'window_3': (3,), 'kovik_59': (59,), 'procedural': (100,), 'terminal': (108,),
++    'still_lake': (7,), 'district_river': (31,), 'sea': (118,),
++    'flowing_inland': (119,), 'cascade': (120,), 'deck_excluded': (121,),
++    'air_skin_excluded': (122,), 'other': (0,),
++}
++CODES = {code: group for group, codes in GROUPS.items() for code in codes}
++EVENTS = {
++    8:'outer_sky', 9:'facade_glass', 10:'emitted', 11:'city_issued',
++    12:'city_first_hit', 13:'rechecked', 14:'changed_id', 15:'valid_surface',
++    16:'accepted_city', 17:'terrain_issued', 18:'aircraft_hit',
++    21:'coated', 22:'mask_gt_025', 23:'night_path',
++}
++WIN = ('miss', 'aircraft', 'city', 'terrain')
++
++def check(ok, msg):
++    if not ok:
++        raise ValueError(msg)
++
++
++@lru_cache(maxsize=4096)
++def classify(bits):
++    tag = bits & 255
++    check(bits >> 28 == 13 and tag in CODES, f'bad GP cookie or receiver {bits:#010x}')
++    b = {name: (bits >> n) & 1 for n, name in EVENTS.items()}
++    emit, issued, first, narrow, changed, valid, accepted, relief, aircraft = (
++        b[k] for k in ('emitted', 'city_issued', 'city_first_hit', 'rechecked', 'changed_id',
++                       'valid_surface', 'accepted_city', 'terrain_issued', 'aircraft_hit'))
++    win = (bits >> 19) & 3
++    count = (bits >> 24) & 15
++    ok = (first == narrow and changed <= narrow <= issued <= emit
++          and accepted <= valid <= first and relief <= emit and aircraft <= emit
++          and (not count or narrow) and (not changed or count)
++          and (win == 3 and relief or win == (2 if accepted else 1 if aircraft else 0))
++          and (not emit or tag != 0)
++          and (tag not in (0, 3, 49) or not emit)
++          and (tag in (1,2,3,4,5) or not (b['coated'] or b['mask_gt_025'])))
++    if b['night_path']:
++        ok &= not (b['facade_glass'] or b['outer_sky'] or relief or aircraft)
++        ok &= not emit or tag in (7,31,119,120)
++    else:
++        if tag in (32,37,63,59,108):
++            ok &= bool(b['facade_glass'])
++        elif tag in (1,2,3,4,5):
++            ok &= bool(b['outer_sky'])
++            ok &= not b['facade_glass'] or (not b['coated'] and b['mask_gt_025'] and tag != 3)
++            ok &= not emit or bool(b['facade_glass'])
++        elif tag == 49:
++            ok &= bool(b['outer_sky']) and not b['facade_glass']
++        else:
++            ok &= not b['facade_glass']
++        if tag not in (7,31,118,119,120):
++            ok &= issued == emit
++    if tag in (121,122):
++        ok &= bits == (0xd0000000 | tag)
++    if tag == 0:
++        ok &= (bits & ~((1<<23) | 0xd0000000)) == 0
++    check(ok, f'inconsistent GP event chain {bits:#010x}')
++    b.update(visible=1, no_ray=1-emit, sky_only_49=int(tag == 49 and b['outer_sky']),
++             nested_sky=b['outer_sky'] & b['facade_glass'],
++             recheck_candidates_lower_bound=count, rechecks_ge_15=int(count == 15),
++             city_displaced=int(accepted and win != 2), aircraft_displaced=int(aircraft and win != 1))
++    if emit:
++        b['winner_' + WIN[win]] = 1
++    return tag, win, b
++
++
++D_HASHES = 'e9d4165b6320356d30efe215fdbfb40b08f71500f79e54c7b6540242ad56c479'
++D_PIXEL = struct.Struct('<If')
++TARGET = frozenset(GROUPS['curtain'] + GROUPS['window_wall'])
++OTHER_GLASS = frozenset((59, 100, 108))
++GLASS = TARGET | OTHER_GLASS
++D_WINNER = (0, 0, 1, 1, 1, 2, 3)
++
++
++def receiver_manifest():
++    blob = Path(__file__).with_name('receiver_hashes.json').read_bytes()
++    if sha256(blob).hexdigest() != D_HASHES:
++        raise ValueError('D source registry drift')
++    return {key: item['on'] for key, item in json.loads(blob).items()}
++
++
++def _capture(k, payload, r, expected, hashes, runs):
++    if not isinstance(r, dict) or type(payload) is not bytes or type(r.get('run')) is not str:
++        raise ValueError('invalid capture record, payload or run in '+k)
++    verify_pose(r.get('pose'))
++    if (r.get('pose')!=expected or r.get('plane')!=k or r.get('variant')!=('D' if k=='D' else 'GC3')
++            or r.get('library_sha256')!=hashes[str(expected['library'])]
++            or r.get('town_sha256')!=hashes[str(expected['town'])]
++            or len(payload)!=expected['width']*expected['height']*8
++            or r.get('payload_sha')!=sha256(payload).hexdigest()
++            or not re.fullmatch('[A-Za-z0-9-]{1,48}',r['run'])):
++        raise ValueError('wrong source, pose, run or payload in '+k)
++    if r['run'] in runs:
++        raise ValueError('reused capture')
++    runs.add(r['run'])
++
++
++def _ec_runs(planes, records, expected):
+     if (not isinstance(planes, dict) or not isinstance(records, dict)
+             or set(planes)!=set(KEYS) or set(records)!=set(KEYS)):
+         raise ValueError('need A and GC3 identity and material planes')
+@@ -91,21 +195,12 @@
+     hashes = manifest()
+     runs = set()
+     for k in KEYS:
+-        r = records[k]
+-        if not isinstance(r, dict) or type(planes[k]) is not bytes or type(r.get('run')) is not str:
+-            raise ValueError('invalid capture record, payload or run in '+k)
+-        verify_pose(r.get('pose'))
+-        if (r.get('pose')!=expected or r.get('plane')!=k or r.get('variant')!='GC3'
+-                or r.get('library_sha256')!=hashes[k][str(expected['library'])]
+-                or r.get('town_sha256')!=hashes[k][str(expected['town'])]
+-                or len(planes[k])!=expected['width']*expected['height']*8
+-                or r.get('payload_sha')!=sha256(planes[k]).hexdigest()
+-                or not re.fullmatch('[A-Za-z0-9-]{1,48}',r.get('run',''))):
+-            raise ValueError('wrong source, pose, run or payload in '+k)
+-        runs.add(r['run'])
+-    if len(runs)!=4:
+-        raise ValueError('reused capture')
+-    counts = Counter()
++        _capture(k, planes[k], records[k], expected, hashes[k], runs)
++    return runs
++
++
++def _kinds(planes, expected):
++    """Validate the raw words. Kind alone carries no receiver identity."""
+     for pos,(ae,ac,ge,gc) in enumerate(zip(*(PIXEL.iter_unpack(planes[k]) for k in KEYS))):
+         if ae!=ge or ac!=gc:
+             raise ValueError(f'pixel {pos}: differing winner, ID, distance or material')
+@@ -128,10 +223,80 @@
+                 or (kind<5 and (int(tag)>>16!=2 or prim>=expected['vehicle_triangles']))
+                 or (kind==5 and (prim>=expected['city_triangles'] or v>=1100))):
+             raise ValueError(f'pixel {pos}: invalid city or aircraft hit')
+-        counts[kind]+=1
+-    control = (allow_empty_night and not expected['nora'] and expected['period']==3
+-               and expected['shot'] in (46,49) and counts[1]==0
+-               and counts[0]==expected['width']*expected['height'])
+-    if not any(k>=2 for k in counts) and not control:
+-        raise ValueError('no winning glass samples')
+-    return dict(counts)
++        yield kind
++
++
++def _receiver_at(pos, receiver, kind, period):
++    bits, weight = D_PIXEL.unpack_from(receiver, pos * D_PIXEL.size)
++    tag, win, flags = classify(bits)
++    if not (0 <= weight <= 1) or (weight and not win):
++        raise ValueError(f'pixel {pos}: invalid D weight')
++    if flags['night_path'] and period != 3:
++        raise ValueError(f'pixel {pos}: unexpected D night path')
++    # D also observes lake/sea and other non-glass paths. Their winners
++    # are unrelated to E/C and must never satisfy a glass observation.
++    emitted = bool(flags['emitted'] and tag in GLASS)
++    if emitted != bool(kind) or (emitted and win != D_WINNER[kind]):
++        raise ValueError(f'pixel {pos}: receiver emission or winner disagrees with E/C')
++    if emitted:
++        # Procedural panes call city_reflection directly. Facades enter
++        # through facade_glass. Only curtain and window-wall count below.
++        marker = 'outer_sky' if tag == 100 else 'facade_glass'
++        if flags['night_path'] or not flags[marker] or not flags['city_issued']:
++            raise ValueError(f'pixel {pos}: incomplete glass receiver path')
++    return tag, weight
++
++
++class CoverageError(ValueError):
++    """Well-formed observations that cannot establish city-on-glass coverage."""
++    def __init__(self, receipt):
++        self.receipt = receipt
++        super().__init__('insufficient city winners on target glass')
++
++
++def compare(planes, records, expected, *, receiver=None, receiver_record=None,
++            min_city=1, allow_empty_night=False):
++    """One pose only. D must be an independent run of the same published inputs."""
++    if type(allow_empty_night) is not bool:
++        raise ValueError('explicit boolean night policy required')
++    if type(min_city) is not int or min_city < 1:
++        raise ValueError('positive integer city minimum required')
++    runs = _ec_runs(planes, records, expected)
++    night = expected['period'] == 3
++    if not night or receiver is not None or receiver_record is not None:
++        _capture('D', receiver, receiver_record, expected, receiver_manifest(), runs)
++
++    counts = Counter()
++    by_tag = Counter()
++    positive = Counter()
++    for pos, kind in enumerate(_kinds(planes, expected)):
++        counts[kind] += 1
++        if receiver is not None:
++            tag, weight = _receiver_at(pos, receiver, kind, expected['period'])
++            if kind == 5:
++                by_tag[tag] += 1
++                positive[tag] += int(weight > 0)
++    qualified = sum(by_tag[k] for k in TARGET)
++    sources = dict(records)
++    if receiver is not None:
++        sources['D'] = receiver_record
++    evidence = {k: {field: r[field] for field in ('run','library_sha256','town_sha256','payload_sha')}
++                for k, r in sources.items()}
++    receipt = dict(status='INSUFFICIENT_CITY_ON_GLASS', release=False,
++                   kinds={k: counts[k] for k in range(7)}, city_by_receiver=dict(by_tag),
++                   positive_city_by_receiver=dict(positive), min_city=min_city,
++                   city_on_target=qualified, positive_on_target=sum(positive[k] for k in TARGET),
++                   sources=evidence, build=expected['build'], trace=expected['trace'],
++                   inputs_sha256=expected['inputs_sha256'],
++                   snapshot=expected['snapshot'], serial=expected['serial'], shot=expected['shot'],
++                   nora=expected['nora'], period=expected['period'], quality=expected['quality'])
++    if night:
++        if not (allow_empty_night and not expected['nora'] and expected['shot'] in (46,49)
++                and counts[0] == expected['width'] * expected['height'] and counts[1] == 0):
++            raise ValueError('only explicit all-no-ray fixed night controls 46/49')
++        receipt['status'] = 'NIGHT_NEGATIVE_ONLY'
++    elif counts[5] < min_city or qualified < min_city:
++        raise CoverageError(receipt)
++    else:
++        receipt['status'] = 'DIAGNOSTIC_ONLY'
++    return receipt
+--- /dev/null
++++ b/receiver_hashes.json
+@@ -0,0 +1,32 @@
++{
++  "1": {
++    "lib": "hardware",
++    "source": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++    "on": "5db383d8b70301e0686b7e766bd64745e8ba459d5885acd08694b5ae30b9c6ac",
++    "split": "f61b063aee4095bcd84badc7d678e1008c01a1506b00b0310ec7d38968a7b5d6"
++  },
++  "2": {
++    "lib": "daylight",
++    "source": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++    "on": "3e3b73a6b3c6c679a0c0db90480cbe86726d720df793733c7fc761b5b18f501f",
++    "split": "5c8e0bf241f58be3f571928eea0db092d3f5237d234604cf5e82fba8f13cf0bc"
++  },
++  "3": {
++    "lib": "clear_dusk",
++    "source": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++    "on": "d39994e0fe600d362c5926efd22b09055b38f6a362da8ef5700a58e272ac3811",
++    "split": "08f45da40506e68792c056dd0d7b270aa67e276f926c4ea9064a06dbde06e773"
++  },
++  "4": {
++    "lib": "nocturnal",
++    "source": "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
++    "on": "2b5666702dbf48711b0abce6c28baccea37a812111d67ef58cb9acde0e8aa757",
++    "split": "03fbac57cc6c25cb4d5b4449c8c9fb09c5db10a23fdd51c41d15948d002f51cf"
++  },
++  "5": {
++    "lib": "night",
++    "source": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++    "on": "788c3ee23b1159f54f4bc48a29c2aa582c412e0905a02289a0abbcb1f7604ceb",
++    "split": "699bca578c74c23c96d77d626d4f71d468e036b7e68e8c00e58cd9c145dcdbbf"
++  }
++}
+--- a/regression.py
++++ b/regression.py
+@@ -1,16 +1,17 @@
+-"""Optional differential fixture against the signed R3 G2 intake. No renderer."""
++"""R4 raw diagnostics vs R5 glass evidence. Synthetic fixtures only."""
+ from hashlib import sha256
+ from importlib.util import module_from_spec, spec_from_file_location
+ from unittest.mock import patch as substitute
+ import struct
++import sys
+ import check
+ import hit_pair
+ import patch
+ 
+ 
+ def parent():
+-    path = patch.BASE / 'reviews/R3/02/input/G2/hit_pair.py'
+-    if sha256(path.read_bytes()).hexdigest() != '508eba1b3344949ffdfd618ec86f32fba921f6286a6793dcdf5deb530d816881':
++    path = patch.BASE / 'reviews/R4/02/input/G2/hit_pair.py'
++    if sha256(path.read_bytes()).hexdigest() != '38ca4e26f6e011b5a4afe9ad9c374f8a36636907b216d59ea093b4669982fb0d':
+         raise ValueError('unexpected parent')
+     spec = spec_from_file_location('frozen_g2', path)
+     module = module_from_spec(spec)
+@@ -30,14 +31,16 @@
+             library_sha256=registry[key]['4'], town_sha256=registry[key]['4'],
+             payload_sha=sha256(planes[key]).hexdigest())
+     try:
+-        module.compare(planes, records, pose, allow_empty_night=True)
++        if module is hit_pair:
++            check.raw_observation(planes, records, pose, empty=True)
++        else:
++            module.compare(planes, records, pose, allow_empty_night=True)
+     except ValueError as err:
+         return 'reject '+str(err)
+     return 'accept'
+ 
+ 
+-def main():
+-    old = parent()
++def original_cases(old):
+     p = dict(check.fixture(), period=3, shot=46, nora=False, library=4, town=4,
+              selection=[False,False,True,False])
+     with substitute.dict(hit_pair.SIZES, {1:(1,1)}):
+@@ -51,10 +54,174 @@
+                 ('wrong-loaded-night', dict(p,loaded_night=5), 2, 1, False),
+                 ('wrong-quality-size', dict(p,quality=2), 2, 1, False),
+                 ('unknown-quality-bool', dict(p,quality=True), 2, 1, False)]:
+-            before, after = (exercise(m, pose, kind, primitive) for m in (old, hit_pair))
+-            assert (before == 'accept') == (name != 'unknown-quality-bool') and (after == 'accept') == ok, name
+-            print(name, 'R3='+before, 'R4='+after)
++            after = exercise(hit_pair, pose, kind, primitive)
++            assert (after == 'accept') == ok, name
++            if old:
++                with substitute.dict(old.SIZES,{1:(1,1)}):
++                    before = exercise(old, pose, kind, primitive)
++                assert (before == 'accept') == ok, (name,before)
++            print(name, 'R4-format=' + ('accept' if ok else 'reject'), 'R5-format='+after)
++
++
++def d_pixel(tag, kind, weight=None):
++    # Hand encoding independent of the decoder. D's winner only identifies
++    # aircraft as a class; E/C must still agree on the exact slot and ID.
++    bits = 0xd0000000 | tag
++    if tag in (32,37,63,59,108):
++        bits |= 1<<9
++    elif tag in (1,2,4,5):
++        bits |= (1<<8) | (1<<9) | (1<<22)
++    elif tag in (100,49,3):
++        bits |= 1<<8
++    if kind:
++        bits |= (1<<10) | (1<<11)
++    if kind in (2,3,4):
++        bits |= (1<<18) | (1<<19)
++    if kind == 5:
++        bits |= (1<<12) | (1<<13) | (1<<15) | (1<<16) | (2<<19) | (1<<24)
++    if kind == 6:
++        bits |= (1<<17) | (3<<19)
++    if weight is None:
++        weight = 0.5 if kind >= 2 else 0.
++    return struct.pack('<If',bits,weight)
++
++
++def ec_pixel(key, kind):
++    identity = key.endswith('E')
++    prefix = 0xe0000000 if identity else 0xc0000000
++    primitive = 13 if kind >= 2 else 0
++    distance = 0x40c00000 if kind >= 2 else 0
++    material = {0:0,1:0,2:0x48000000,3:0x48000000,4:0x48000000,5:0x47800000,6:0x40400000}[kind]
++    return struct.pack('<II', prefix | (kind << 24) | primitive, distance if identity else material)
++
++
++def sample(kinds, pixels, **updates):
++    p = dict(check.fixture(), width=len(kinds), town=3, library=3, selection=[True,True,False,False])
++    p.update(updates)
++    def record(key, payload, hashes):
++        return dict(plane=key, pose=p.copy(), variant='D' if key=='D' else 'GC3',
++                    run='case-'+key, library_sha256=hashes[str(p['library'])],
++                    town_sha256=hashes[str(p['town'])], payload_sha=sha256(payload).hexdigest())
++    registry = hit_pair.manifest()
++    planes = {k:b''.join(ec_pixel(k,v) for v in kinds) for k in hit_pair.KEYS}
++    records = {k:record(k,v,registry[k]) for k,v in planes.items()}
++    raw = b''.join(pixels)
++    return dict(planes=planes,records=records,expected=p,receiver=raw,
++                receiver_record=record('D',raw,hit_pair.receiver_manifest()))
++
++
++def compare(case, **extra):
++    p=case['expected']
++    with substitute.dict(hit_pair.SIZES,{p['quality']:(p['width'],1)}):
++        return hit_pair.compare(**case, **extra)
++
++
++def insufficient(case, minimum=1):
++    try:
++        compare(case, min_city=minimum)
++    except hit_pair.CoverageError as exc:
++        r=exc.receipt
++        assert not r['release'] and r['status']=='INSUFFICIENT_CITY_ON_GLASS'
++        assert r['city_on_target'] < minimum
++        return r
++    raise AssertionError('empty or insufficient sample accepted')
++
++
++def gate_cases(old):
++    for kind in (2,3,4,6):
++        case = sample([kind],[d_pixel(32,kind)])
++        if old:
++            with substitute.dict(old.SIZES,{1:(1,1)}):
++                assert old.compare(case['planes'],case['records'],case['expected']) == {kind:1}
++        r=insufficient(case)
++        assert r['kinds'][kind]==1 and r['kinds'][5]==0
++        print('PASS R5 rejected pure kind',kind,'city=0', 'R4 accepted' if old else '')
++    for kind in (0,1):
++        insufficient(sample([kind],[d_pixel(32,kind)]))
++    for tag in (32,37,63,1,2,4,5):
++        for pose in ({},dict(nora=False,shot=21),dict(nora=False,period=0,shot=7,
++                       library=2,town=2,selection=[True,False,False,False]),
++                     dict(quality=2,library=1,town=1,selection=[False]*4)):
++            r=compare(sample([5],[d_pixel(tag,5)],**pose))
++            assert r['city_by_receiver']=={tag:1} and r['positive_on_target']==1
++            assert r['status']=='DIAGNOSTIC_ONLY' and r['release'] is False
++    for serial in (550,565,579):
++        r=compare(sample([5],[d_pixel(32,5)],serial=serial))
++        assert r['serial']==serial and set(r['sources'])==set(hit_pair.KEYS)|{'D'}
++    for serial in (549,580):
++        check.reject(compare,sample([5],[d_pixel(32,5)],serial=serial))
++    for tag in (59,100,108):
++        r=insufficient(sample([5],[d_pixel(tag,5)]))
++        assert r['kinds'][5]==1 and r['city_by_receiver']=={tag:1}
++    for tag in (7,31,118,119,120):
++        # Match an actual D water winner with an E/C no-ray. Never count it.
++        r=compare(sample([0,5],[d_pixel(tag,5),d_pixel(32,5)]))
++        assert r['city_on_target']==1 and r['city_by_receiver']=={32:1}
++        check.reject(compare,sample([5],[d_pixel(tag,5)]))
++    for tag in (0,3,49,121,122):
++        check.reject(compare,sample([5],[d_pixel(tag,0)]))
++    # The two planes have the right histograms but disagree at both coordinates.
++    check.reject(compare,sample([5,0],[d_pixel(32,0),d_pixel(37,5)]))
++    check.reject(compare,sample([5,6],[d_pixel(32,6),d_pixel(32,5)]))
++    # True city winners on non-target panes cannot fill the target quota.
++    case=sample([5,2,6,5,5,0,1],[d_pixel(32,5),d_pixel(2,2),d_pixel(37,6),
++               d_pixel(100,5),d_pixel(4,5,0.),d_pixel(49,0),d_pixel(63,1)])
++    r=compare(case,min_city=2)
++    assert r['kinds']=={0:1,1:1,2:1,3:0,4:0,5:3,6:1}
++    assert r['city_on_target']==2 and r['positive_on_target']==1
++    assert insufficient(case,3)['city_on_target']==2
++    for minimum in (False,True,0,-1,1.0,'1',None):
++        check.reject(compare,case,min_city=minimum)
++    print('PASS 7 glass tags x Nora/21/07/q2, 3 auxiliary panes, water/sky exclusions, coordinate swaps')
++    print('PASS mixed kinds',r['kinds'],'city by tag',r['city_by_receiver'],'target=2 positive=1 threshold 2 accepted, 3 rejected')
++
++
++def negative_controls():
++    case=sample([5],[d_pixel(32,5)])
++    for name in ('receiver','receiver_record'):
++        check.reject(compare,{k:v for k,v in case.items() if k!=name})
++    check.reject(compare,{k:v for k,v in case.items() if not k.startswith('receiver')})
++    record=case['receiver_record']
++    for key in record:
++        check.reject(compare,dict(case,receiver_record={k:v for k,v in record.items() if k!=key}))
++    for changes in [dict(run='case-G-E'),dict(plane='A-C'),dict(variant='GC3'),
++                    dict(library_sha256='0'*64),dict(town_sha256='0'*64),dict(payload_sha='0'*64)]:
++        check.reject(compare,dict(case,receiver_record=dict(record,**changes)))
++    for change in (dict(trace='t5'),dict(serial=564),dict(camera=[1.,1.,3.]),
++                   dict(inputs_sha256='f'*64),dict(resources='another'),
++                   dict(snapshot='next',published={k:'next' for k in hit_pair.EFFECTS})):
++        check.reject(compare,dict(case,receiver_record=dict(record,pose=dict(case['expected'],**change))))
++    check.reject(compare,dict(case,receiver=d_pixel(37,5)))
++    for bad in (b'',case['receiver'][:-1],case['receiver']+b'\0',d_pixel(32,0),
++                d_pixel(32,1),d_pixel(32,2),d_pixel(32,6)):
++        check.reject(compare,sample([5],[bad]))
++    for weight in (-1.,1.1,float('nan'),float('inf')):
++        check.reject(compare,sample([5],[d_pixel(32,5,weight)]))
++    for tag,flag in [(32,28),(32,9),(32,10),(32,11),(32,12),(32,13),(32,15),(32,16),
++                     (32,23),(1,8),(1,22),(1,21)]:
++        bits,weight=struct.unpack('<If',d_pixel(tag,5))
++        check.reject(compare,sample([5],[struct.pack('<If',bits^(1<<flag),weight)]))
++    for key,kind in [('G-E',6),('G-C',2)]:
++        bad=sample([5],[d_pixel(32,5)])
++        bad['planes'][key]=ec_pixel(key,kind)
++        bad['records'][key]['payload_sha']=sha256(bad['planes'][key]).hexdigest()
++        check.reject(compare,bad)
++    for shot in (46,49):
++        cfg=dict(period=3,nora=False,shot=shot,library=4,town=4,selection=[False,False,True,False])
++        clean=sample([0],[d_pixel(0,0)],**cfg)
++        check.reject(compare,clean)
++        r=compare(clean,allow_empty_night=True)
++        assert r['status']=='NIGHT_NEGATIVE_ONLY' and r['city_on_target']==0 and not r['release']
++        for kind in (1,2,5,6):
++            check.reject(compare,sample([kind],[d_pixel(32,kind)],**cfg),allow_empty_night=True)
++    print('PASS Nora east serial 550/565/579, adjacent 549/580 rejected, five receipt sources')
++    print('PASS D independent run/source, pose, publication, payload hash, length, flags, finite weights, E/C mismatch, night controls')
+ 
+ 
+ if __name__ == '__main__':
+-    main()
++    if sys.argv[1:] not in ([], ['--against-r4']):
++        raise SystemExit('optional argument --against-r4')
++    old=parent() if sys.argv[1:] else None
++    original_cases(old)
++    gate_cases(old)
++    negative_controls()
+--- a/check.py
++++ b/check.py
+@@ -1,5 +1,6 @@
+-"""G2 R4 — only static assembly and CPU-fixture extraction in this folder."""
++"""G2 R5 — only static assembly and CPU-fixture extraction in this folder."""
+ from pathlib import Path
++from collections import Counter
+ from hashlib import sha256
+ import struct
+ from unittest.mock import patch as substitute
+@@ -128,6 +129,17 @@
+            terrain_triangles=23,vehicle_triangles=14,loaded_night=4)
+ 
+ 
++def raw_observation(planes, records, p, empty=False):
++    # R4 wire-format regression only. A well-formed aircraft hit remains a
++    # valid aircraft word. It cannot establish city-on-glass coverage.
++    hit_pair._ec_runs(planes, records, p)
++    counts = Counter(hit_pair._kinds(planes, p))
++    if counts[0] + counts[1] == p['width'] * p['height']:
++        receipt = hit_pair.compare(planes, records, p, allow_empty_night=empty)
++        assert receipt['status'] == 'NIGHT_NEGATIVE_ONLY' and not receipt['release']
++    return dict(counts)
++
++
+ def tiny_planes():
+     table=hit_pair.manifest()
+     p=fixture()
+@@ -139,7 +151,7 @@
+                         library_sha256=table[k][str(p['library'])],town_sha256=table[k][str(p['town'])],
+                         payload_sha=sha256(v).hexdigest()) for k,v in planes.items()}
+         if corrupt: records['G-E'].update(corrupt)
+-        return hit_pair.compare(planes,records,p,allow_empty_night=empty)
++        return raw_observation(planes, records, p, empty)
+     planes={k:data(k) for k in hit_pair.KEYS}
+     night={k:data(k,0,0,0,0) for k in hit_pair.KEYS}
+     for q in [1,2]:
+@@ -203,7 +215,7 @@
+         reject(hit_pair.verify_pose,{**p,**bad})
+         reject(compare,planes,{'pose':dict(p,**bad)})
+     print('PASS R4 build 220 / all missing keys / 3 aircraft slots at N-1,N,0xffffff / 24-bit bounds / 46,49 all no-ray only / full,mixed night loads and real quality sizes')
+-    print('PASS GC3 E/C 5 library selections x 2 qualities / mixed town / night opt-in / old variants, same-color different ID, t and tag ULP, duplicate run, invalid limits, stale publication rejected')
++    print('PASS GC3 E/C raw format only: 5 library selections x 2 qualities / mixed town / night opt-in / old variants, same-color different ID, t and tag ULP, duplicate run, invalid limits, stale publication rejected')
+ 
+ 
+ if __name__=='__main__':
+--- a/verify.sh
++++ b/verify.sh
+@@ -5,6 +5,7 @@
+ . ./env.sh
+ python3 -B assemble.py > assembly.log
+ python3 -B check.py > static.log
++python3 -B regression.py > regression.log
+ rustfmt --edition 2021 --check cases.rs replay_cases.rs sve_cases.rs rce_cases.rs vpi_cases.rs
+ : > cases.log
+ : > counts.log
+@@ -13,4 +14,4 @@
+     rustc --edition 2021 -D warnings "$@" "$unit.rs" -o "tmp/$unit"
+     "tmp/$unit" >> cases.log 2>> counts.log
+ done
+-cat static.log cases.log
++cat static.log regression.log cases.log

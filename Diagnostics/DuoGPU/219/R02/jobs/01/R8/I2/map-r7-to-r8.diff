@@ -1,0 +1,42 @@
+--- a/platform/Apple/duo-map-cut.py
++++ b/platform/Apple/duo-map-cut.py
+@@ -35,7 +35,7 @@
+ def parse(text,run,final=True):
+     events=[]
+     errors=[]
+-    for flag in ('Duo219 stale','Metal submission error','A1 scene error:',
++    for flag in ('Duo219 stale','Duo219 unbound','Metal submission error','A1 scene error:',
+                  'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
+                  'Metal render target allocation failed'):
+         if flag in text:
+@@ -334,6 +334,8 @@
+         peak_resident_bytes=max((r['resident_bytes'] for r in samples),default=None),
+         read_ms=cost('read'),decode_ms=cost('decode'),source='MapNotes.json only. Embedded assets have no separate file I/O.',
+         log_sha256=hashlib.sha256(text.encode()).hexdigest())
++    if events and 'launch' in events[0]:
++        result['launch']=events[0]['launch']
+     result['console']=meta.get('console')
+     return result,{'first60.csv':maps,'flight.csv':flights,'stream.csv':streams,'load.csv':phases,
+                    'startup.csv':startup},lab
+@@ -438,6 +440,11 @@
+             and type(end['reserved']) is int and end['reserved']==len(lines)-1,'Wrong run or record order')
+     required=dict(schema=2,run=meta['run'],build=meta['build'],entry=meta['entry'],bytes=len(body),
+                   lines=len(lines),crc32=f'{zlib.crc32(body):08x}',stop=end['stop'],reserved=end['reserved'])
++    if any('launch' in e or any(k.startswith('cause_') for k in e) for e in events):
++        launch=events[0].get('launch')
++        require(isinstance(launch,str) and re.fullmatch('[0-9a-f]{32}',launch) and int(launch,16)>0
++                and all(e.get('launch')==launch for e in events),'Mixed or missing launch')
++        required.update(schema=3,launch=launch)
+     require(canonical(marker)==canonical(required),'Invalid map file commitment')
+     console=plain(dest/'launch.log')
+     require(terminal(console.decode(errors='replace'),meta['run'])==end['stop']
+@@ -682,6 +689,9 @@
+     other=offline(cold,entry='cold',**expected)
+     require(first['status']!='incomplete' and other['status']!='incomplete'
+             and first['run']!=other['run'],'Invalid or reused control')
++    if 'launch' in first or 'launch' in other:
++        require('launch' in first and 'launch' in other and first['launch']!=other['launch'],
++                'Reused launch or mixed map protocols')
+     require(re.fullmatch('[a-f0-9]{64}',first.get('unit_digest') or '') and
+             first['unit_digest']==other.get('unit_digest'),'Different or unbound unit')
+     require(all(first[k]==other[k] for k in ('build','period','quality','map_pose','notes_io')),

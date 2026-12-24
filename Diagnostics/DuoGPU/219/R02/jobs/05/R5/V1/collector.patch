@@ -1,0 +1,67 @@
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -135,14 +135,63 @@
+     with log.open('xb') as f:
+         proc = subprocess.Popen(args, stdout=f, stderr=subprocess.STDOUT)
+         try:
++            def barrier(text, mode, run, now, expires=None, exited=False):
++                """Inspect a cumulative console snapshot. Return (may_copy, deadline).
++                The host supplies monotonic values. No incomplete line counts as a marker.
++                """
++                import math
++                import re
++                if not re.fullmatch('[A-Za-z0-9-]{1,48}', run) or mode not in ('nora-stages','nora-photos'):
++                    raise ValueError('invalid V219 fixed run identity')
++                if not math.isfinite(now) or (expires is not None and
++                        not (math.isfinite(expires) and expires-5.0 <= now < expires)):
++                    raise TimeoutError('V219 final marker absent, clock regressed or late')
++                starts = done = closed = 0
++                for line in text.rpartition('\n')[0].splitlines():
++                    if line.startswith(('Duo save error','Duo photo error','Duo219 stale',
++                                        'Metal submission error','Metal render target allocation failed',
++                                        'V1 invalid','V1 staging rejected','V1 receipt unavailable',
++                                        'V1 plan rejected','V3 INVALID','Duo capture allocation failed')):
++                        raise RuntimeError('V219 rejected or interrupted trial')
++                    if line.startswith('Duo start'):
++                        if starts or not re.fullmatch(fr'Duo start mode={mode} run={run} legs=[1-9][0-9]*',line):
++                            raise RuntimeError('V219 wrong or duplicate start')
++                        starts = 1
++                    elif line.startswith('Duo done'):
++                        if not starts or done or line!='Duo done rows=690 interrupted=false':
++                            raise RuntimeError('V219 invalid completion')
++                        done = 1
++                    elif line.startswith('V219 closed'):
++                        if not done or closed or line!='V219 closed valid=true':
++                            raise RuntimeError('V219 invalid ledger close')
++                        closed = 1
++                if expires is not None and not done:
++                    raise RuntimeError('V219 truncated console')
++                if closed:
++                    return True,expires
++                if exited:
++                    raise RuntimeError('V219 console exited without ledger close')
++                return False,now+5.0 if done and expires is None else expires
++
++            expires219 = None
++            fixed219 = (opts.mode in ('nora-stages','nora-photos')
++                        and getattr(opts,'arm','') in ('VS','VO'))
+             deadline = time.monotonic() + 700
+             last = ''
+             while time.monotonic() < deadline:
+-                lines = log.read_text(errors='replace').splitlines()
++                console219 = log.read_text(errors='replace')
++                lines = console219.splitlines()
+                 for line in lines[-1:]:
+                     if line != last:
+                         print(line, flush=True)
+                         last = line
++                if fixed219:
++                    ready219, expires219 = barrier(console219,opts.mode,run,time.monotonic(),
++                                                  expires219,proc.poll() is not None)
++                    if ready219:
++                        break
++                    time.sleep(1)
++                    continue
+                 if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
+                     break
+                 if opts.mode.startswith("nora") and any(

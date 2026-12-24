@@ -1,0 +1,151 @@
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -901,6 +901,11 @@
+         ] {
+             handoff[k] = checks[k].clone();
+         }
++        for k in ["pre_submit", "retirement_unknown", "receipt_grace_commands", "lean_host"] {
++            if let Some(value) = checks.get(k) {
++                handoff[k] = value.clone();
++            }
++        }
+         Some(handoff)
+     }
+ 
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -116,6 +116,8 @@
+     args = ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device,
+             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
+             '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
++    if opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO'):
++        raise RuntimeError('Install I2 ledger_patch before fixed VS/VO capture')
+     if hasattr(opts,'arm'):
+         args += ['--experiment219', opts.arm]
+     if getattr(opts,'motion219',None):
+--- a/platform/Apple/duo-meter-export.py
++++ b/platform/Apple/duo-meter-export.py
+@@ -91,6 +91,66 @@
+                     'Unreproducible sample summary')
+ 
+ 
++def check_extensions(c,all_samples):
++    submitted=c['submitted']
++    require(type(submitted) is int and type(c['completed']) is int and
++            0<=c['completed']<=submitted and type(c['recovery_requested']) is bool,
++            'Malformed submission count or recovery request')
++    modern=any(k in c for k in ('gap_version','retirement_unknown','pre_submit','receipt_grace_commands'))
++    unknown=c.get('retirement_unknown',False)
++    if not submitted:
++        require(c['status'] in ('failed','cancelled') and not all_samples and not c['tests']
++                and c['valid']==0 and c['recovery_safe'] is False,'Invalid zero-command receipt')
++    if modern:
++        require(c['gap_version']==2 and type(unknown) is bool
++                and c['pre_submit'] is (submitted==0 and not unknown)
++                and (not unknown or (not submitted and c['status']=='failed' and c['retired'] is False))
++                and (submitted or (c['metadata_stable'] is False and c['content_bound'] is False)),
++                'Unverified pre-submit or retirement')
++        grace=c['receipt_grace_commands']
++        require(type(grace) is list and all(type(i) is int and 1<=i<=submitted for i in grace)
++                and grace==sorted(set(grace)) and (not grace or c['backgrounded'] is True),
++                'Invalid callback grace')
++        for test in c['tests']:
++            group=sorted((s for s in all_samples if s['role']!='reference_warmup' and
++                          (s['block'],s['block_n'])==(test['test'],test['n'])),key=lambda s:s['command'])
++            gaps=[s['gpu_gap_ms'] for s in group]
++            require(all(g is None or type(g) in (int,float) and math.isfinite(g) and g>=0 for g in gaps),
++                    'Invalid gap')
++            first=next((i for i,s in enumerate(group) if s['role']=='before' and s['ordinal']==0),None)
++            last=next((i for i in reversed(range(len(group))) if group[i]['role']=='after'
++                       and group[i]['ordinal']==2),None)
++            inside=[] if test['drift_incomplete'] or first is None or last is None else gaps[first+1:last+1]
++            require(test['pre_warmup_gap_ms']==(gaps[0] if group and group[0]['role']=='warmup' else None)
++                    and test['max_gap_ms']==max((g for g in gaps if g is not None),default=None)
++                    and test['bracket_max_gap_ms']==(max(inside) if inside and None not in inside else None),
++                    'Inconsistent control bracket')
++    if any(k in c for k in ('lean_host','fixture_audit','deferred_verified','deferred_verify_ms')):
++        ms=c['deferred_verify_ms']
++        require(modern and c['lean_host'] is True and c['mode'] in ('quick','full')
++                and not c['recovery_requested'] and not c['dvfs_guard']
++                and type(c['deferred_verified']) is bool and 'fixture_audit' in c
++                and (ms is None or type(ms) in (float,int) and math.isfinite(ms) and ms>=0)
++                and (c['status']!='passed' or c['deferred_verified'] and ms is not None
++                     and isinstance(c['fixture_audit'],dict) and c['fixture_audit']),
++                'Invalid isolated host experiment')
++        if c['status']=='passed':
++            a=c['fixture_audit']
++            full=c['mode']=='full'
++            sizes=[65536,262144,4194304] if full else [262144]
++            words=max(sizes)+sum(sizes)
++            require(a['schema']==a['source_count']==1 and a['source_words']==max(sizes)
++                    and a['readers']==4*len(sizes)+1 and sorted(a['texture_words'])==sizes
++                    and a['planned_input_bytes']==words*16 and a['input_words_checked']==words
++                    and a['alu_outputs']==(9 if full else 5) and a['alu_words_checked']==262144
++                    and a['sealed_at']==submitted==c['completed'] and a['errors']==0
++                    and a['first_error'] is None and type(a['max_abs']) in (int,float)
++                    and math.isfinite(a['max_abs']) and 0<=a['max_abs']<=1e-5
++                    and all(s['oracle_checked'] is True and s['max_abs']==a['max_abs']
++                            for s in all_samples if s['test']=='alu'),'Incomplete deferred fixture audit')
++    return modern
++
++
+ def check_drift_v3(device,checks):
+     guard=checks['dvfs_guard']
+     probes=checks['settle_samples']
+@@ -131,18 +191,21 @@
+     if checks['status']=='passed':
+         require(prev and prev['role']!='dvfs_settle' and not any(s.get('cancelled') or s['errors'] for s in probes),
+                 'Unfinished or failed guard')
++    modern=check_extensions(checks,all_samples)
+     seal=checks['recovery_seal']
+     lab=device['app_libraries']
++    observed=bool(re.fullmatch('[0-9a-f]{16}',lab['content']))
+     require(seal['seal']==[checks['seal_before'],checks['seal_after']] and
+             seal['content']==lab['content'] and seal['seal_version']==lab['seal_version']==2
+-            and checks['content_bound'] is bool(re.fullmatch('[0-9a-f]{16}',lab['content']))
+-            and (not checks['recovery_requested'] or checks['content_bound'] is True),
++            and (observed or lab['content']=='')
++            and checks['content_bound'] is (observed and (not modern or checks['submitted']>0))
++            and (not checks['submitted'] or not checks['recovery_requested'] or checks['content_bound'] is True),
+             'Inconsistent content handoff')
+     if int(checks.get('build','0'))>=221 or 'libs' in lab:
+         # Standalone meter uses the unchanged v1 field order when content is empty.
+         nora=runpy.run_path(str(ROOT/'duo-nora.py'))
+         bound=dict(lab)
+-        if not checks['content_bound']:
++        if not observed:
+             require(bound.pop('content')=='','Malformed unbound content')
+             bound.pop('seal_version')
+         require(bound['requested']==bound['actual']=='A' and bound['partial']==''
+@@ -150,7 +213,7 @@
+         require(seal['thermal']==[device['thermal0'],device['thermal1']]
+                 and all(seal[k]==checks[k] for k in ('submitted','completed','retired','metadata_stable'))
+                 and seal['live']==checks['resources']['live'],'Inconsistent retirement snapshot')
+-    return (device['rt'] is True and checks['backgrounded'] is False and checks['missing_callback'] is None
++    return (checks['submitted']>0 and device['rt'] is True and checks['backgrounded'] is False and checks['missing_callback'] is None
+             and checks['metal_error'] is None and checks['metadata_stable'] is True)
+ 
+ 
+@@ -234,6 +297,10 @@
+                 drift_incomplete=checks.get('drift_incomplete'),
+                 drift_reasons=checks.get('drift_reasons'),valid=valid,errors=checks['errors'],drift=checks['drift'],
+                 submitted=checks['submitted'],completed=checks['completed'],reason=checks['reason'],
++                pre_submit=checks.get('pre_submit'),retirement_unknown=checks.get('retirement_unknown'),
++                content_bound=checks.get('content_bound'),lean_host=checks.get('lean_host',False),
++                receipt_grace_commands=checks.get('receipt_grace_commands'),
++                recovery_eligible=bool(expected and checks.get('recovery_requested') and checks.get('content_bound')),
+                 sha256={k:hashlib.sha256((dest/k).read_bytes()).hexdigest() for k in FILES})
+ 
+ 
+--- a/platform/Apple/duo-nora.py
++++ b/platform/Apple/duo-nora.py
+@@ -282,6 +282,9 @@
+ 
+ def check_handoff(meta,app):
+     h=app['meter_handoff']
++    require(all(h.get(k,False) is False for k in ('pre_submit','retirement_unknown','lean_host'))
++            and not h.get('receipt_grace_commands') and type(h['submitted']) is type(h['completed']) is int,
++            'Diagnostic-only or unverified meter receipt')
+     require(meta['arm']=='A' and meta['mode']=='nora' and h['run']+'-nora'==app['run']
+             and h['build']==app['build'] and h['app_libraries']==app['lab']
+             and h['seal_before']==h['seal_after']==app['lab']['seal']

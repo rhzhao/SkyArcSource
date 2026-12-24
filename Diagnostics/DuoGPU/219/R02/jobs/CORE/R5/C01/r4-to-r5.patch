@@ -1,0 +1,410 @@
+--- R4/C01/budget219.rs
++++ R5/C01/budget219.rs
+@@ -1,4 +1,4 @@
+-//! Duo219 R4 · C01 · allocation leases, submission tickets and physical reclamation.
++//! Duo219 R5 · C01 · allocation leases, submission tickets and physical reclamation.
+ //!
+ //! std only, no Metal types. This module never publishes a world: versions
+ //! come from C05's `Publisher` as plain integers in a `Snap`. Modules ask
+@@ -261,6 +261,11 @@
+     },
+     WrongClass(Class),
+     NotStarved,
++    /// A frame of this commit failed in probation; advance to the rollback
++    /// snapshot before drawing again.
++    RollbackPending {
++        gen: u64,
++    },
+     OverOwner {
+         owner: Owner,
+         held: Bytes,
+@@ -554,6 +559,9 @@
+     good: Option<Snap>,
+     /// Commit number whose first completed frame has been reported.
+     proven: Option<u64>,
++    /// A frame of this commit asked for a rollback that has not happened yet.
++    /// Its other frames settle as `Late`, whatever their outcome.
++    rollback_pending: Option<u64>,
+     slots: Vec<Slot>,
+     next_id: u32,
+     tickets: [Option<Live>; MAX_TICKETS],
+@@ -583,6 +591,7 @@
+             seen: None,
+             good: None,
+             proven: None,
++            rollback_pending: None,
+             slots: Vec::new(),
+             next_id: 1,
+             tickets: [None; MAX_TICKETS],
+@@ -610,6 +619,12 @@
+     pub fn last_good(&self) -> Option<Snap> {
+         self.good
+     }
++    /// The kept snapshot has been proven by a completed frame (or is a
++    /// re-issue of one that was). Only then can a failed commit roll back.
++    /// After a forfeit the kept snapshot is merely the one in use.
++    pub fn kept_is_proven(&self) -> bool {
++        self.good.is_some_and(|g| self.proven == Some(g.gen))
++    }
+     /// C05 gave up its hot standby under pressure: there is no older
+     /// snapshot to return to. The snapshot in use becomes the one to keep,
+     /// and the parts it replaced can be retired.
+@@ -885,6 +900,10 @@
+         }
+         if snap.parts.iter().any(|v| *v > snap.gen) {
+             return Err(Fault::BadSnapshot("part newer than its snapshot"));
++        }
++        // C05 parts: 1 is Rt, 5 is GlassMask. The mask is meaningless without Rt.
++        if snap.parts[5] != 0 && snap.parts[1] == 0 {
++            return Err(Fault::BadSnapshot("GlassMask without Rt"));
+         }
+         let Some(seen) = self.seen else {
+             if how != How::Publish || snap.parts.iter().any(|v| *v != 0 && *v != snap.gen) {
+@@ -919,7 +938,11 @@
+                 .zip(seen.parts)
+                 .all(|(v, used)| *v == 0 || *v == snap.gen || *v == used),
+             // Exactly the kept snapshot, which must differ from the one in use.
+-            How::Rollback => good.is_some_and(|g| g.gen != seen.gen && g.parts == snap.parts),
++            // It must also be proven: a forfeited, never-completed commit is kept
++            // but is not something to roll back to.
++            How::Rollback => good.is_some_and(|g| {
++                g.gen != seen.gen && g.parts == snap.parts && self.proven == Some(g.gen)
++            }),
+         };
+         if !ok {
+             return Err(Fault::BadSnapshot(match how {
+@@ -1007,18 +1030,13 @@
+         if let Some(fault) = fault {
+             // Give up only what was offered and is nobody else's: never a
+             // part a kept snapshot uses, never a running candidate's lease.
+-            let mine: Vec<u32> = rearm
+-                .iter()
+-                .flat_map(|r| &r.leases)
+-                .filter_map(|l| self.slots.iter().find(|s| s.id == l.id))
+-                .filter(|s| !self.active(s) && s.feature.is_none() && s.class != Class::Snapshot)
+-                .map(|s| s.id)
+-                .collect();
+-            for id in mine {
+-                self.mark_retiring(id);
+-            }
++            let offered: Vec<u32> = rearm.iter().flat_map(|r| &r.leases).map(|l| l.id).collect();
++            self.give_up(&offered);
+             return Err(fault);
+         }
++        if self.seen.is_some_and(|s| s.gen != snap.gen) {
++            self.rollback_pending = None;
++        }
+         self.seen = Some(*snap);
+         if how == How::Rollback {
+             // Re-issued proven content: nothing to confirm.
+@@ -1038,6 +1056,22 @@
+         Ok(())
+     }
+ 
++    /// A refused offer retires only candidate tables that are nobody else's:
++    /// never a core part, never a resident object, never a lease a kept
++    /// snapshot or a running candidate uses. Those stay live under their id.
++    fn give_up(&mut self, offered: &[u32]) {
++        let mine: Vec<u32> = self
++            .slots
++            .iter()
++            .filter(|s| offered.contains(&s.id))
++            .filter(|s| s.class == Class::Generation && !self.active(s) && s.feature.is_none())
++            .map(|s| s.id)
++            .collect();
++        for id in mine {
++            self.mark_retiring(id);
++        }
++    }
++
+     /// `advance_with(snap, How::Publish, vec![])`.
+     pub fn advance(&mut self, snap: &Snap) -> Result<(), Fault> {
+         self.advance_with(snap, How::Publish, Vec::new())
+@@ -1046,9 +1080,8 @@
+     /// Arm or re-arm one candidate on the snapshot in use.
+     pub fn arm(&mut self, f: FeatureId, bind: Bind, leases: Vec<Lease>) -> Result<(), Fault> {
+         let Some(seen) = self.seen else {
+-            for l in leases {
+-                self.mark_retiring(l.id);
+-            }
++            let offered: Vec<u32> = leases.iter().map(|l| l.id).collect();
++            self.give_up(&offered);
+             return Err(Fault::NoSnapshot);
+         };
+         self.advance_with(
+@@ -1094,6 +1127,9 @@
+         if !matches!(self.phase, Phase::Launch | Phase::Flight) {
+             return Err(Fault::WrongPhase { phase: self.phase });
+         }
++        if self.rollback_pending == Some(snap.gen) {
++            return Err(Fault::RollbackPending { gen: snap.gen });
++        }
+         match self.seen {
+             None => return Err(Fault::NoSnapshot),
+             Some(seen) if seen != *snap => {
+@@ -1241,8 +1277,12 @@
+             self.gpu_errors += 1;
+         }
+         let current = self.seen.is_some_and(|s| s.gen == p.gen);
++        let condemned = p.kind == Kind::Frame && self.rollback_pending == Some(p.gen);
+         Ok(match (p.kind, outcome) {
+             (_, Outcome::Suspended) => Verdict::Done,
++            // This commit is already being rolled back. Neither a late
++            // success nor a second failure of it decides anything.
++            _ if condemned => Verdict::Late,
+             (Kind::Frame, Outcome::Completed) => {
+                 self.cooling = self.cooling.saturating_sub(1);
+                 if current && self.proven != Some(p.gen) {
+@@ -1258,8 +1298,12 @@
+             // says nothing about what is in use now.
+             (Kind::Frame, Outcome::GpuError) if !current => Verdict::Late,
+             (Kind::Frame, Outcome::GpuError)
+-                if p.probation && self.good.is_some_and(|g| g.gen != p.gen) =>
++                if p.probation
++                    && self
++                        .good
++                        .is_some_and(|g| g.gen != p.gen && self.proven == Some(g.gen)) =>
+             {
++                self.rollback_pending = Some(p.gen);
+                 // Only what came in with the failed snapshot is suspect.
+                 for f in 0..self.features.len() {
+                     if p.on >> f & 1 == 1 && self.features[f].armed_gen == p.gen {
+@@ -2051,7 +2095,7 @@
+         let no_rt = Snap {
+             gen: 3,
+             vv: [1, 1, 1],
+-            parts: [2, 0, 2, 2, 2, 2, 2, 0],
++            parts: [2, 0, 2, 2, 2, 0, 2, 0],
+         };
+         l.advance(&no_rt).unwrap();
+ 
+@@ -2623,4 +2667,121 @@
+         assert_eq!(l.pressure(Level::Trim), vec![rt2.id()]);
+         assert_eq!(l.level(), Level::Emergency);
+     }
++
++    #[test]
++    fn c06_r4_01_a_forfeited_commit_is_kept_but_is_not_a_rollback_target() {
++        let mut l = flying("VS");
++        let (s1, s2, s3) = (snap(1, 1, 1), snap(2, 1, 2), snap(3, 3, 3));
++        let shadow1 = core(&mut l, SHADOW, 1, 2);
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        assert!(l.kept_is_proven());
++        l.advance(&s2).unwrap();
++        // Pressure during probation: commit 2 is kept, and it is not proven.
++        let r = l.forfeit_rollback(&[(SHADOW, 1)]);
++        assert_eq!((r.retired, r.refused.len()), (vec![shadow1.id()], 0));
++        assert_eq!(l.last_good(), Some(s2));
++        assert!(!l.kept_is_proven());
++        // It cannot be rolled back to, by any route.
++        let reissue = Snap {
++            gen: 4,
++            vv: [4, 4, 1],
++            parts: s2.parts,
++        };
++        // (first move on, so that it is not the snapshot in use)
++        l.advance(&s3).unwrap();
++        assert!(matches!(
++            l.advance_with(&reissue, How::Rollback, Vec::new()),
++            Err(Fault::BadSnapshot(_))
++        ));
++        // A failure of the next commit has no proven snapshot behind it.
++        assert_eq!(frame(&mut l, &s3, true, Outcome::GpuError), Verdict::Sticky);
++        // Once a frame proves a commit, rollback works again.
++        assert_eq!(
++            frame(&mut l, &s3, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        assert!(l.kept_is_proven());
++        let s5 = snap(5, 5, 5);
++        l.advance(&s5).unwrap();
++        assert_eq!(
++            frame(&mut l, &s5, true, Outcome::GpuError),
++            Verdict::Rollback
++        );
++    }
++
++    #[test]
++    fn c06_r4_03_one_failed_frame_settles_its_commit_for_every_other_frame() {
++        let mut l = flying("VS");
++        let (s1, s2) = (snap(1, 1, 1), snap(2, 2, 2));
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        l.advance(&s2).unwrap();
++        let tickets: Vec<_> = (0..3).map(|_| l.begin_frame(&s2, true).unwrap()).collect();
++        let mut pending: Vec<_> = tickets.into_iter().map(|t| l.submit(t).unwrap()).collect();
++        // The first of three frames fails. The batch is settled before the
++        // caller gets to roll back.
++        assert_eq!(
++            l.end(pending.remove(0), Outcome::GpuError),
++            Ok(Verdict::Rollback)
++        );
++        assert_eq!(
++            l.end(pending.remove(0), Outcome::Completed),
++            Ok(Verdict::Late)
++        );
++        assert_eq!(
++            l.end(pending.remove(0), Outcome::GpuError),
++            Ok(Verdict::Late)
++        );
++        // Commit 2 was not confirmed by its late success, and nothing draws
++        // on it any more.
++        assert_eq!(l.last_good(), Some(s1));
++        assert_eq!(
++            l.begin_frame(&s2, true).unwrap_err(),
++            Fault::RollbackPending { gen: 2 }
++        );
++        let s3 = Snap {
++            gen: 3,
++            vv: [3, 3, 1],
++            parts: s1.parts,
++        };
++        l.advance_with(&s3, How::Rollback, Vec::new()).unwrap();
++        assert_eq!(frame(&mut l, &s3, false, Outcome::Completed), Verdict::Done);
++        assert_eq!(l.report().gpu_errors, 2);
++    }
++
++    #[test]
++    fn c06_r4_07_a_refused_offer_before_the_first_snapshot_and_a_mask_without_rt() {
++        let mut l = Ledger::new(limits("VS"));
++        let f = l.feature("hiz").unwrap();
++        let rt = core(&mut l, RT, 1, 20);
++        let table1 = table(&mut l, sun_table(1, 1));
++        let (rt_id, table_id) = (rt.id(), table1.id());
++        // Nothing can be armed before the first snapshot. The core part that
++        // was offered by mistake stays; the candidate table is given up.
++        assert_eq!(
++            l.arm(f, Bind::NONE, vec![rt, table1]),
++            Err(Fault::NoSnapshot)
++        );
++        assert_eq!(ids(l.collect()), vec![table_id]);
++        let s1 = snap(1, 1, 1);
++        l.advance(&s1).unwrap();
++        let t = l.begin_frame(&s1, false).unwrap();
++        l.touch(&t, rt_id).unwrap();
++        l.cancel(t).unwrap();
++        // A first snapshot must be whole on its own terms.
++        let mut fresh = Ledger::new(limits("VS"));
++        let mut no_rt = s1;
++        no_rt.parts[RT as usize] = 0;
++        assert!(matches!(
++            fresh.advance(&no_rt),
++            Err(Fault::BadSnapshot("GlassMask without Rt"))
++        ));
++        no_rt.parts[5] = 0;
++        fresh.advance(&no_rt).unwrap();
++    }
+ }
+--- R4/C01/audit219.py
++++ R5/C01/audit219.py
+@@ -1,4 +1,4 @@
+-"""Duo219 R4 · C01 · 只读静态合并检查。
++"""Duo219 R5 · C01 · 只读静态合并检查（与 R4 相同，本轮无改动）。
+ 
+ 用法（不写入被检查的目录，不运行 cargo、GPU 或设备）：
+     python3 -I -B audit219.py <root> [--base <src218>] [--owners owners.json]
+--- R4/C01/patch.py
++++ R5/C01/patch.py
+@@ -1,4 +1,4 @@
+-"""Duo219 R4 · C01 · 可插拔补丁（最小：只新增一个文件）。静态主稿，本轮仍不接线。
++"""Duo219 R5 · C01 · 可插拔补丁（最小：只新增一个文件）。静态主稿，本轮仍不接线。
+ 
+ 222 诊断用的采集模块已锁定在 dry222a，本脚本不碰它；诊断目录只有离线工具，不需要补丁。
+ 
+--- R4/C01/api.md
++++ R5/C01/api.md
+@@ -1,49 +1,53 @@
+-# CORE / C01 R4 · 接口 v5.1（07:36 起草，07:44 按 C05 v5.0 与其 R4 源码对齐后冻结）
++# CORE / C01 R5 · 接口 v6（08:14 PST，已对 C05 R5 v6.0 与其源码联测）
+ 
+-母本 218 不变。前版、dry222a、work/app、各包都不动。两部分：**A 静态主稿** `budget219.rs`（仍未接线），**B 诊断** `diagnostic/`（222 的离线补充决策工具，不改已锁定的采集模块）。
++母本 218 不变。前版、dry222a、work/app、各包都不动。**A 诊断**（先交）和 **B 静态主稿**（仍未接线）。
+ 
+-对齐方式：C05 R4 源码（static/src/c05_world.rs）与本稿已经直接合编联测，5 项通过，见 report.md。下面写的顺序以联测跑通的为准。
++## A 222 诊断：`diagnostic/`
+ 
+-## A 静态主稿：相对 R3 v3.1 的改动
++入口、原有参数、`--self-test`、可调用函数都保留。R4 的调用方式不用改。
+ 
+-| 裁定 | C01 的改动 |
+-|---|---|
+-| C06-R3-01 压力下的顺序 | `forfeit_rollback(retired: &[(u8, u64)]) -> Retire`：**放弃回滚和移交退役清单合成一次调用**，内部先解除对旧快照的保护，再逐项退役，顺序写不反。返回 `Retire { retired, refused }` |
+-| 同上 | `retire_part` 也返回 `Retire`，被保护而没退掉的租约列在 `refused` 里，不再静默。另有 `retire_parts(&[(u8, u64)])` 处理整张清单 |
+-| 同上 | 放弃之后，该快照的第一张完成帧仍报一次 `Confirmed`（C05 用它 `confirm(gen)` 重新建立 LKG）；出错报 `Sticky`，因为已经没有回滚目标 |
+-| C06-R3-02 | `end` 只在完成票的提交号等于现役时才可能返回 `Rollback`。过期提交号的帧出错返回 `Verdict::Late`：计入 `gpu_errors`，不回滚，不关任何候选 |
+-| C06-R3-03 | **C01 不设单独的 drop 入口。** C05 的 `change_parts` 产生的快照和普通提交一样进试用，用 `How::Publish` 送入。被去掉的部件在新快照被一帧证明之前受保护（`retire_part` 返回 `refused`），证明之后才退役。部件只能以新版本回来，不能用旧版本号复活 |
+-| C06-R3-06 | `advance_with` 出错时只退役“不受保护、未挂在候选上、不是核心部件”的租约；`How::Rollback` 必须是新提交号，部件必须与保留快照逐项相同，且保留快照不能就是现役快照；`How::Publish` 的继承只认现役快照 |
+-| C06-R3-09 | `pressure` 按抬升后的实际级别执行；联合单测直接 `#[path]` 引用 C05 R4 源码和真实夹具，不内嵌副本 |
++| 文件 | 入口 | 相对 R4 |
++|---|---|---|
++| `compare222.py` | 命令行：`<base.log> <run.log> [--like L] [--base-images D] [--run-images D] [--tsv P]`，`--self-test <目录>`。函数：`load(text, label)`、`compare(base, run, like=None, base_images=None, run_images=None, blas_faces=None)`、`render(rep, tsv=None)` | 判据收紧，见下。新增可选参数 `--blas-faces N,N`、`--expect222 <C05 的 expect222.json> [--platform mobile\|desktop]`、`--chain <八份日志>`。新增函数 `tier_faces`、`chain` |
++| `frame222.py` | 命令行：`<dynamic219.json> <日志> [宽 高]`，`--self-test`。函数：`check(meta, log_text, size=None)`、`project(vp, origin, box)` | 齐次裁剪、有限值检查、封口与位姿核对，见下 |
+ 
+-`Verdict`：`Done | Confirmed | Rollback | Sticky | Late | JobFailed`。
++**默认完整。** 不加任何可选参数时，必查项缺一个结论就是 INCOMPLETE。退出码不变：PASS 0、FAIL 1、INCOMPLETE 2。输入坏掉时打印 `refused=` 并以 1 退出，不抛异常。
+ 
+-## A 固定调用顺序（给 C03，本轮不接线）
++`compare222.py` 新的必查项和判据（C06-R4-04 六处）：
+ 
+-```
+-发布      commit → advance_with(&snap, How::Publish, rearm) → begin_frame(&snap, probation)
+-帧结束    Confirmed → publisher.confirm(gen)，World::mark_published()
+-          Rollback  → publisher.fail(gen, Fail::Revert) → world.revert_to(rev)
+-                      → advance_with(&fallback 的镜像, How::Rollback, [])
+-          Late      → 什么都不做
+-退役      publisher.take_retired() → ledger.retire_parts(..)，检查 refused 为空 → ledger.collect()
+-压力      ① given_up = publisher.pressure(level)
+-          ② r = ledger.forfeit_rollback(&given_up 的 (part, gen))，检查 r.refused 为空
+-          ③ ledger.collect()
+-部件组    publisher.change_parts(drop, enable)（构建或试用期间 C05 拒绝）→ 与“发布”同一条路径
+-```
++1. 换材质：旧址楼**所在的每一页**的顶点颜色表、**所在的每一个 BLAS 类**的表面表都必须变。别的页或 `city/paint` 变了不算。
++2. 表面表与光追输入一行对一面（`material/lockstep`）。删楼后表面表行数随 BLAS 面数减少；异地重建后行集合守恒且顺序有变。几何改动后反射分块表 `shell_grid` 必须变（`mirror/shell_grid`）。平移与重建后顶点颜色行跨页归并守恒。
++3. 目的地以外的每个区域盒、以及区域外，面数**和**多重集摘要都必须不变。
++4. 几何改动必须带期望行，没有就是未观测。主画面、镜像、光栅投影者与期望**相等**。BLAS 的面数必须是某个合法档位的值：给 `--blas-faces` 或 `--expect222`，不给就是未观测。
++5. 入镜面数是必查项。该对着的区域盒内有面而入镜数为 0，判 FAIL，换材质、撤销、拒绝也一样。给了图片目录而缺图，判 FAIL。`--like` 要求同一个 build、同一组区域，`redo` 只能与 `move` 比。
++6. 缺通道、缺键、空值都走未观测，不再有未捕获的异常。
+ 
+-**与 C05 v5.0 文字的一处出入。** C05 api.md A 节第一条写的是“`publisher.pressure` → 逐个 `ledger.retire_part` → `ledger.forfeit_rollback`”。在 C01 这一侧，放弃之前旧快照仍受保护，先 `retire_part` 会全部进 `refused`。C05 源码 `pressure` 的注释写的是先放弃后退役，与我一致，联测也是这个顺序。为了不让接线的人写反，我把两步合成了上面的 ②。`publisher.pressure` 返回的项同时还留在 `take_retired()` 里，之后再交一次不会重复退役，也不会报错。
++**BLAS 档位与 C05 的分工（JC-R4-01）。** 我只保证数到的面数是 `expect222.json` 里某个合法档位的值（K06-340：843、1023、3245）。**具体该是哪一档，由 C05 R4proof 的 `check222.py` 按非空 BLAS 类集合和平台判定。** 两个工具都通过才算数。
+ 
+-## B 诊断：`diagnostic/`
++`--chain`（JC-R4-03 并行试）：八份日志依次与 base 比，再核 base、undo、reject 三者相同，move 与 redo 相同，五种内容两两不同，八次启动六个位姿相同。输出里写明这是八次冷启动整景重建之间的关系，**不是在线撤销、重做或回滚的证据**。
+ 
+-dry222a 锁定的采集模块（`dyn219_evidence.rs` c0e1cf78…）和 C03 R4dynB 胶水（6c20cf12…）不改。按 JC-R3-01 的裁定，修订只进离线检查器：
++`frame222.py`（C06-R4-05）：盒子在齐次裁剪空间按 Metal 六个面裁剪后再投影；`vp`、`origin`、`eye` 必须是有限数；日志必须单段且封口完好；元数据的 `mode`、`build` 与日志一致；每张图的 `vp` 加 `eye` 重算摘要必须等于该图凭据的 `pose`；缺入镜面数是未观测；盒子整个在画面里而入镜面数不等于盒内总数判 FAIL。
+ 
+-| 文件 | 用途 |
++## B 静态主稿：相对 R4 的改动
++
++| 裁定 | C01 的改动 |
+ |---|---|
+-| `compare222.py` | **222 的判定请用它，不要用 R4dyn 的 `compare219.py`。** 用法和输出格式相同。新增：几何通道跨页归并后再判；换材质时顶点颜色表与命中表面表分别必须变化；投影者和 BLAS 的期望面数按保留档位判（同号、非零、不超过全档期望） |
+-| `frame222.py` | JC-R3-02 并行试的离线部分：用 `dynamic219.json` 里每张图的 vp 把三个区域盒投到屏幕上，检查六张图是否各自对着该拍的地方、占画面多大，并与采集模块的入镜面数交叉核对 |
+-| `unsupported.md` | 不支持的条件，以及 222 上线前的硬阻断 |
+-| `samples/` | 样例日志与生成程序，`compare222.py --self-test samples` 不需要 Rust |
++| C06-R4-01 | **被放弃的提交只是“在用”，不是最后完好。** 只有保留快照被完成帧证明过（`kept_is_proven()`），试用帧出错才返回 `Rollback`，`How::Rollback` 才被接受。否则返回 `Sticky`，由 C05 走全代重建 |
++| C06-R4-03 | 一票一结。某提交的一帧返回 `Rollback` 之后，它的其余在途帧不论成功还是出错都返回 `Late`，不确认、不二次回滚。回滚快照送入之前，这一提交不再开帧（`Fault::RollbackPending`） |
++| C06-R4-07 | 被拒的 `arm` 或 `advance_with` 只退役“无人使用的候选表”，核心部件和常驻对象一律保留，首个快照之前也一样。任何快照有 GlassMask 就必须有 Rt |
++| C06-R4-02 | 联测原地引用 C05 R5 源码和 R5 目录下的真实夹具。压力顺序两边写成同一句，见下 |
+ 
+-与 C05 `decide222.py` 的分工：它读 `DYN219 ` 行，判修订本身和机位；我读 `PUB219 ` 行，判上传内容和每图凭据。两边都用相对 `base` 的变化量，不用绝对的 −3245。
++## B 固定调用顺序（与 C05 R5 v6.0 一致，已联测）
++
++```
++发布   commit → ledger.advance_with(&snap, How::Publish, rearm) → begin_frame(&snap, probation)
++帧结束 Confirmed → publisher.confirm(gen) → world.mark_published(rev)
++       Rollback  → publisher.fail(gen, Fail::Revert) → world.revert_to(rev)
++                   → ledger.advance_with(&fallback 的镜像, How::Rollback, [])
++       Sticky    → publisher.fail(gen, _) 返回 Err 且 needs_rebuild()：停帧，下一次 target 全代重建，确认后恢复
++       Late      → 什么都不做。同一批里先出错后完成的帧就是这个结果
++退役   items = publisher.take_retired() → ledger.retire_parts(&items)，refused 应为空 → ledger.collect()
++压力   publisher.pressure(level) → items = publisher.take_retired()
++       → ledger.forfeit_rollback(&items)，refused 应为空 → ledger.collect()
++       之后在该提交被一帧确认之前，C05 拒绝 target，C01 不把它当回滚目标
++```

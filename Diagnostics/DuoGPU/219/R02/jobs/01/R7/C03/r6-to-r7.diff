@@ -1,0 +1,334 @@
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/patch.py ./patch.py
+--- ../../R6/C03/patch.py	2026-12-20 09:27:51
++++ ./patch.py	2026-12-20 09:45:59
+@@ -1,6 +1,6 @@
+-"""C03 · Duo 219 R6 public wiring patch (full draft; independent of earlier rounds' files).
++"""C03 · Duo 219 R7 public wiring patch (full draft; independent of earlier rounds' files).
+ 
+-    apply(root, hooks="R6" | "R5" | "R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
++    apply(root, hooks="R7" | "R6" | "R5" | "R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
+     revert(root) -> list[str]
+ 
+ `root` is a clone of D/baseline/src218 strictly below D/work/. Composition
+@@ -19,7 +19,7 @@
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-ROUND = HERE.parent  # D/jobs/01/R6
++ROUND = HERE.parent  # D/jobs/01/R7
+ JOBS01 = HERE.parents[1]  # D/jobs/01
+ D = HERE.parents[3]  # .../R02
+ # N01-R2-05: every marker of a hook set, not one. A hook module may override
+@@ -109,11 +109,16 @@
+         ("graphics/src/apple/lab218.rs", "    pub selected: u64,\n}\n",
+          "    pub selected: u64,\n    /// J01-R5-01: sequence and build generation of the Programs instance used.\n"
+          "    pub seq: u64,\n    pub gen: u64,\n}\n"),
+-        ("graphics/src/apple/pipeline.rs", "    pub post: Pipe,\n}\n",
+-         "    pub post: Pipe,\n    /// J01-R5-01: 0 until a construction succeeds (see Programs::library).\n"
+-         "    pub seq219: u64,\n    pub gen219: u64,\n}\n"),
+-        ("graphics/src/apple/pipeline.rs", "            post: make(d, &post, \"vs\", \"fs\", false)?,\n        })\n",
+-         "            post: make(d, &post, \"vs\", \"fs\", false)?,\n            seq219: 0,\n            gen219: 0,\n        })\n"),
++        # N01-R6-01: between headlights and post, so G1 R5's exact anchors
++        # (struct head, `Ok(Self {` + air, and the `post: ...?,\n        })` tail)
++        # stay byte-identical.
++        ("graphics/src/apple/pipeline.rs", "    pub headlights: Pipe,\n    pub post: Pipe,\n}\n",
++         "    pub headlights: Pipe,\n    /// J01-R5-01: 0 until a construction succeeds (see Programs::library).\n"
++         "    pub seq219: u64,\n    pub gen219: u64,\n    pub post: Pipe,\n}\n"),
++        ("graphics/src/apple/pipeline.rs",
++         "            headlights: alpha(\"headlights_vs\", \"headlights_fs\")?,\n            post: make(d, &post, \"vs\", \"fs\", false)?,\n",
++         "            headlights: alpha(\"headlights_vs\", \"headlights_fs\")?,\n            seq219: 0,\n            gen219: 0,\n"
++         "            post: make(d, &post, \"vs\", \"fs\", false)?,\n"),
+         ("graphics/src/apple/scene.rs",
+          "        if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }\n",
+          "        if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }\n"
+@@ -157,11 +162,11 @@
+ 
+ 
+ def _hook_paths(hooks) -> dict[str, pathlib.Path]:
+-    if hooks in ("R6", "R5", "R4", "R3", "R2"):  # a named round, never a silent fallback to another
++    if hooks in ("R7", "R6", "R5", "R4", "R3", "R2"):  # a named round, never a silent fallback to another
+         return {w: JOBS01 / hooks / w / "patch.py" for w in ("I2", "I1")}
+     if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
+         return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
+-    raise RuntimeError('hooks must be "R6", "R5", "R4", "R3", "R2", {"I2": path, "I1": path} or None')
++    raise RuntimeError('hooks must be "R7", "R6", "R5", "R4", "R3", "R2", {"I2": path, "I1": path} or None')
+ 
+ 
+ def _marks(who: str, mod) -> dict[str, list[str]]:
+@@ -274,7 +279,7 @@
+     return files
+ 
+ 
+-def apply(root: pathlib.Path, hooks="R6") -> list[str]:
++def apply(root: pathlib.Path, hooks="R7") -> list[str]:
+     root = pathlib.Path(root).absolute()
+     _guard(root)
+     if not (root / "graphics/src/apple/lab218.rs").is_file():
+@@ -400,7 +405,7 @@
+     sys.dont_write_bytecode = True
+     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+     if cmd == "apply" and len(sys.argv) >= 3:
+-        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R5" if "--r5-hooks" in sys.argv else "R6"))))
++        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R6" if "--r6-hooks" in sys.argv else "R7"))))
+     elif cmd == "revert" and len(sys.argv) == 3:
+         print("\n".join(revert(pathlib.Path(sys.argv[2]))))
+     elif cmd == "fingerprint":
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/src/edits/11_lab_test.new ./src/edits/11_lab_test.new
+--- ../../R6/C03/src/edits/11_lab_test.new	2026-12-20 09:27:34
++++ ./src/edits/11_lab_test.new	2026-12-20 09:46:23
+@@ -32,6 +32,12 @@
+         close_part("V9", true);
+         assert!(close_verdict().1.contains("\"unexpected\":[\"V9\"]") && !close_verdict().0, "unexpected");
+         if let Ok(mut c) = CLOSE.lock() { c.parts.clear(); }
++        // N01-R6-03: after the close every registration/declaration is late and loud
++        trial_closed();
++        close_part("V1", false);
++        expect_part("V7");
++        { let c = CLOSE.lock().unwrap(); assert!(c.closed && c.late == vec!["V1"] && !c.expected.contains(&"V7"), "late recorded, declaration refused"); }
++        assert!(!close_verdict().0, "late part makes the verdict invalid");
+         // poisoned registry must never sign valid
+         let _ = std::panic::catch_unwind(|| { let _g = CLOSE.lock().unwrap(); panic!("poison"); });
+         let (v, line) = close_verdict();
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/src/lab218_tail.rs ./src/lab218_tail.rs
+--- ../../R6/C03/src/lab218_tail.rs	2026-12-20 09:27:34
++++ ./src/lab218_tail.rs	2026-12-20 09:46:34
+@@ -384,17 +384,19 @@
+ // plus those implied by the launch: VS/VO -> V1; --v3-proof/--v3-hiz -> V3.
+ type Artifact = (String, u64, u32);
+ struct Close {
++    closed: bool,
+     parts: Vec<(&'static str, bool, Vec<Artifact>)>,
+     expected: Vec<&'static str>,
+     late: Vec<&'static str>,
+ }
+-static CLOSE: std::sync::Mutex<Close> = std::sync::Mutex::new(Close { parts: Vec::new(), expected: Vec::new(), late: Vec::new() });
+-static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++// N01-R6-03: the closed flag, registrations, declarations and the snapshot
++// all live under this one lock, so no registration can slip between the
++// check and the close.
++static CLOSE: std::sync::Mutex<Close> = std::sync::Mutex::new(Close { closed: false, parts: Vec::new(), expected: Vec::new(), late: Vec::new() });
+ 
+ fn register(name: &'static str, ok: bool, files: Vec<Artifact>) {
+-    let late = CLOSED.load(std::sync::atomic::Ordering::Acquire);
+     match CLOSE.lock() {
+-        Ok(mut c) if late => {
++        Ok(mut c) if c.closed => {
+             c.late.push(name);
+             eprintln!("Duo219 stale close_part name={name} ok={ok} after close");
+         }
+@@ -416,10 +418,14 @@
+ /// A part declares that it must register before the close.
+ #[allow(dead_code)]
+ pub(super) fn expect_part(name: &'static str) {
+-    if let Ok(mut c) = CLOSE.lock() {
+-        if !c.expected.contains(&name) {
+-            c.expected.push(name);
++    match CLOSE.lock() {
++        Ok(c) if c.closed => eprintln!("Duo219 stale expect_part name={name} after close"),
++        Ok(mut c) => {
++            if !c.expected.contains(&name) {
++                c.expected.push(name);
++            }
+         }
++        Err(_) => eprintln!("Duo219 stale expect_part name={name} lock poisoned"),
+     }
+ }
+ fn implied_parts() -> Vec<&'static str> {
+@@ -433,17 +439,30 @@
+     v
+ }
+ pub(super) fn trial_closed() {
+-    if CLOSED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+-        return;
++    // Close and snapshot in one critical section; a poisoned lock still
++    // closes once (valid=false) and later calls print nothing.
++    let line = match CLOSE.lock() {
++        Ok(mut c) => (!std::mem::replace(&mut c.closed, true)).then(|| verdict_of(Some(&c)).1),
++        Err(_) => (!POISON_CLOSED.swap(true, std::sync::atomic::Ordering::AcqRel)).then(|| verdict_of(None).1),
++    };
++    if let Some(line) = line {
++        eprintln!("{line}");
+     }
+-    eprintln!("{}", close_verdict().1);
+ }
++static POISON_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ /// (valid, `Duo219 closed {...}` line) from the current registry; pure apart
+ /// from reading it, so the poisoned/missing/late rules are unit-testable.
+ fn close_verdict() -> (bool, String) {
+-    let (lock, parts, mut expected, late) = match CLOSE.lock() {
+-        Ok(c) => ("ok", c.parts.iter().map(|(n, ok, f)| (*n, *ok, f.clone())).collect::<Vec<_>>(), c.expected.clone(), c.late.clone()),
+-        Err(_) => ("poisoned", Vec::new(), Vec::new(), Vec::new()),
++    match CLOSE.lock() {
++        Ok(c) => verdict_of(Some(&c)),
++        Err(_) => verdict_of(None),
++    }
++}
++/// Verdict from a registry snapshot taken under the lock (None = poisoned).
++fn verdict_of(c: Option<&Close>) -> (bool, String) {
++    let (lock, parts, mut expected, late) = match c {
++        Some(c) => ("ok", c.parts.iter().map(|(n, ok, f)| (*n, *ok, f.clone())).collect::<Vec<_>>(), c.expected.clone(), c.late.clone()),
++        None => ("poisoned", Vec::new(), Vec::new(), Vec::new()),
+     };
+     for n in implied_parts() {
+         if !expected.contains(&n) {
+@@ -514,27 +533,63 @@
+ pub(super) fn next_programs_seq() -> u64 {
+     PROGRAMS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+ }
+-/// Scene::build start: a new generation for everything built from now on.
+-pub(super) fn build_begin() {
+-    BUILD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++thread_local! {
++    /// N01-R6-02: the generation taken at this thread's Scene::build entry.
++    static THIS_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
++/// Scene::build entry: an immutable generation for this build, kept on the
++/// building thread so an interleaved build cannot relabel it.
++pub(super) fn build_begin() -> u64 {
++    let g = BUILD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
++    THIS_GEN.with(|c| c.set(g));
++    g
++}
++/// Generation of the build running on this thread (0 outside a build).
+ pub(super) fn build_gen() -> u64 {
+-    BUILD_GEN.load(std::sync::atomic::Ordering::Acquire)
++    THIS_GEN.with(|c| c.get())
+ }
+ fn use_on() -> bool {
+     *USE_ON.get_or_init(|| std::env::args().collect::<Vec<_>>().windows(2).any(|w| w[0] == "--diag219" && w[1] == "use"))
+ }
+-/// Encode point, after Stats.library/seq/gen are set from the used instance.
++static LAST_ENCODED: std::sync::Mutex<(u64, u64, u8)> = std::sync::Mutex::new((0, 0, 255));
++fn use_line(kind: &str, s: &Stats, extra: &str) -> String {
++    format!("Duo219 {kind} {{\"gen\":{},\"seq\":{},\"library\":{},\"sha\":\"{}\"{extra}}}", s.gen, s.seq, s.library, lib_sha(s.library))
++}
++/// Encode point (N01-R6-02): an encode observation only, never a use. Does
++/// not touch the submitted-use de-duplication.
+ pub(super) fn note_use(s: &Stats) {
+     if !use_on() {
+         return;
+     }
++    if let Ok(mut last) = LAST_ENCODED.lock() {
++        let now = (s.gen, s.seq, s.library);
++        if *last != now {
++            *last = now;
++            eprintln!("{}", use_line("encoded", s, ""));
++        }
++    }
++}
++/// The submitting owner (I2), after cmd.commit(): a real use, de-duplicated
++/// on submitted (gen, seq, library) only.
++#[allow(dead_code)]
++pub(super) fn use_submitted(s: &Stats) {
++    if !use_on() {
++        return;
++    }
+     if let Ok(mut last) = LAST_USE.lock() {
+         let now = (s.gen, s.seq, s.library);
+         if *last != now {
+             *last = now;
+-            eprintln!("Duo219 use {{\"gen\":{},\"seq\":{},\"library\":{},\"sha\":\"{}\"}}", s.gen, s.seq, s.library, lib_sha(s.library));
++            eprintln!("{}", use_line("use", s, ""));
+         }
++    }
++}
++/// An attempt that never reached the GPU (no drawable, cancelled upload):
++/// logged on its own, never occupies the use slot.
++#[allow(dead_code)]
++pub(super) fn use_dropped(s: &Stats) {
++    if use_on() {
++        eprintln!("{}", use_line("attempt", s, ",\"submitted\":false"));
+     }
+ }
+ /// For the display queue owner (I2): the generation actually installed.
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/tests/compose_g1.py ./tests/compose_g1.py
+--- ../../R6/C03/tests/compose_g1.py	1969-12-31 16:00:00
++++ ./tests/compose_g1.py	2026-12-20 09:47:54
+@@ -0,0 +1,51 @@
++"""CPU-only: 218 -> I2/I1 (round R6) -> C03 (this or another round) -> G1 R5 host_sources (in memory),
++with and without V3 joint hook text check. Exit 1 if G1 refuses. Env: D (fake D), C03 (dir), TREE."""
++import os, pathlib, shutil, subprocess, sys, importlib.util
++sys.dont_write_bytecode = True
++C03 = pathlib.Path(os.environ["C03"]); FD = pathlib.Path(os.environ["D"]); REAL = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
++W = FD / "work" / os.environ.get("TREE", "g1")
++shutil.rmtree(W, ignore_errors=True); (W / "platform").mkdir(parents=True)
++subprocess.run(["rsync", "-a", "--exclude", "assets", str(REAL / "baseline/src218/graphics"), str(W)], check=True)
++subprocess.run(["rsync", "-a", str(REAL / "baseline/src218/platform/Apple"), str(W / "platform")], check=True)
++subprocess.run(["rsync", "-a", "--exclude", "target", str(REAL / "baseline/src218/crates"), str(W)], check=True)
++def load(p, name):
++    spec = importlib.util.spec_from_file_location(name, p); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
++    if hasattr(m, "D"): m.D = FD
++    return m
++sys.path.insert(0, str(C03)); patch = load(C03 / "patch.py", "c03"); patch.D = FD
++orig = patch._load
++patch._load = lambda p, n: (lambda m: (setattr(m, "D", FD), m)[1])(orig(p, n))
++J = REAL / "jobs/01/R6"
++load(J / "I2/patch.py", "i2").apply(W); load(J / "I1/patch.py", "i1").apply(W)
++# V1 R6 read-only plan, written into this private CPU clone (order I2 -> I1 -> V1 -> C03 -> G1)
++v1p = load(REAL / "jobs/05/R6/V1/patch.py", "v1plan")
++for rel in v1p.INPUTS:  # frozen 218 inputs V1 hashes (e.g. an asset) copied byte for byte
++    q = W / rel
++    if not q.exists():
++        q.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(REAL / "baseline/src218" / rel, q)
++for rel, text in v1p.plan(W).items():
++    q = W / rel; q.parent.mkdir(parents=True, exist_ok=True); q.write_text(text)
++print("V1 plan applied:", len(v1p.MODULES), "modules")
++patch.apply(W, "R6")
++A = W / "graphics/src/apple"
++g1 = load(REAL / "jobs/02/R5/G1/patch.py", "g1")
++names = sorted({e[0] for e in g1.host_edits()} | {"scene.rs", "trace.rs", "mod.rs", "trial.rs", "pipeline.rs", "render.rs", "lab218.rs"})
++files = {n: (A / n).read_text() for n in names if (A / n).exists()}
++ok = True
++for g3 in (False, True):
++    try:
++        out = g1.host_sources(files, g3=g3, gc3=g3)
++        p = out["pipeline.rs"]
++        outdir = W.parent / f"{W.name}-g1-{int(g3)}"; outdir.mkdir(exist_ok=True)
++        for n, body in out.items(): (outdir / n).write_text(body)
++        print(f"G1 host_sources g3={g3}: accepted; seq219 kept={p.count('seq219: 0,')==1}, post tail kept={p.count('post: make(d, &post')==1}")
++    except Exception as e:
++        ok = False
++        print(f"G1 host_sources g3={g3}: REFUSED {type(e).__name__}: {str(e)[:160]}")
++v3 = load(REAL / "jobs/05/R6/V3/patch.py", "v3"); v1 = load(REAL / "jobs/05/R6/V1/patch.py", "v1")
++for name, fn in (("V1.finish_hook (no V3)", lambda: v1.finish_hook(files["mod.rs"], files["trial.rs"])), ("V3.joint_hook", lambda: v3.joint_hook(files["mod.rs"], files["render.rs"]))):
++    try:
++        fn(); print(name, "accepted")
++    except Exception as e:
++        ok = False; print(name, "REFUSED", str(e)[:150])
++sys.exit(0 if ok else 1)
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/tests/lab_run.rs.in ./tests/lab_run.rs.in
+--- ../../R6/C03/tests/lab_run.rs.in	2026-12-20 09:28:08
++++ ./tests/lab_run.rs.in	2026-12-20 09:46:23
+@@ -42,13 +42,18 @@
+     println!("{}", summary());
+     println!("{}", meta_json());
+     if mode == "use" {
+-        build_begin();
++        let g = build_begin();
++        // another thread's build must not relabel this thread's generation
++        let other = std::thread::spawn(|| build_begin()).join().unwrap();
++        assert!(other > g && build_gen() == g, "thread-local generation");
+         let a = next_programs_seq(); let b = next_programs_seq();
+-        assert!(b > a && build_gen() == 1);
++        assert!(b > a);
+         let mut st = Stats { library: 2, seq: a, gen: build_gen() };
+-        note_use(&st); note_use(&st);          // one line
+-        st.seq = b; note_use(&st);             // switch -> second line
+-        installed(1);
++        note_use(&st); note_use(&st);          // one "encoded" observation
++        use_dropped(&st);                      // no drawable: attempt, not a use
++        use_submitted(&st); use_submitted(&st);// first real use once
++        st.seq = b; note_use(&st); use_submitted(&st); // switch
++        installed(g);
+     }
+     let seal1 = seal(); assert_eq!(seal1, seal()); assert_eq!(seal1.len(), 16);
+     println!("partial={:?} actual_for1={} actual_for2={} seal={seal1}", partial(), actual_for(1), actual_for(2));
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R6/C03/tests/run.sh ./tests/run.sh
+--- ../../R6/C03/tests/run.sh	2026-12-20 09:28:08
++++ ./tests/run.sh	2026-12-20 09:46:34
+@@ -10,4 +10,4 @@
+ for m in G VS A normal ctrl recover; do ./t_lab $m > $m.log 2>&1; grep MODE $m.log; grep '^{"schema":1,"requested"' $m.log | python3 -c 'import json,sys; [json.loads(l) for l in sys.stdin]; print("  json ok")'; python3 -B $H/seal_ref.py < $m.log | tail -1; done
+ OUT_DIR=$U/out $R --edition 2021 --test t_lab.rs -o t_lab_test && ./t_lab_test | tail -1
+ grep -h "Duo219 closed\|stale close_part" $U/G.log $U/VS.log $U/A.log
+-(cd $U && ./t_lab use --diag219 use 2>&1 | grep -E "Duo219 (use|installed)|MODE")
++(cd $U && ./t_lab use --diag219 use 2>&1 | grep -E "Duo219 (use|installed|encoded|attempt)|MODE")

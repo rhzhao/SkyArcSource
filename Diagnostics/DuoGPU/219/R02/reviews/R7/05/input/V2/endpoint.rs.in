@@ -1,0 +1,81 @@
+// CPU-only harness. Registry and completion blocks come from the assembled texts.
+// Stub successful flush, probe publication and fixed arm metadata, never encode.
+#![allow(dead_code)]
+fn arg(v:&str)->bool {std::env::args().any(|s|s==v)}
+mod lab218 {
+    pub(super) enum Arm { A, VS, VO }
+    pub(super) fn arm()->Arm {match requested() {"VS"=>Arm::VS,"VO"=>Arm::VO,_=>Arm::A}}
+    fn requested()->&'static str {if super::arg("VS"){"VS"}else if super::arg("VO"){"VO"}else{"A"}}
+    fn actual()->String {requested().into()}
+    fn seal()->String {"0123456789abcdef".into()}
+    fn json_escape(s:&str)->String {s.into()} // fixed ASCII fixture names only
+    pub(super) static V3_ARGS:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    /* REGISTRY */
+}
+mod geometry {pub mod v219 {pub fn finish()->bool{!crate::arg("bad1")}}}
+mod v3 {
+    pub fn launched()->bool{crate::arg("proof")}
+    pub fn requested()->bool{launched()}
+    pub fn abort(_why:&str){}
+}
+mod render {
+    pub struct Probe;
+    impl Probe {
+        fn publish(&mut self,v1_ok:bool)->Result<(),String>{
+            if v1_ok && !crate::arg("bad3"){Ok(())}else{Err("failed".into())}
+        }
+        fn fail(&mut self,_why:&str){}
+    }
+    pub struct Scene {pub v3_probe:Option<Probe>}
+    impl Scene {fn v3_close(&mut self,_why:&str){}}
+    pub struct Dummy {pub scene:Option<Scene>}
+    impl Dummy {
+        /* FINALIZE */
+    }
+}
+enum Action {Home}
+struct Trial;
+impl Trial {
+    fn finished(&self,_now:())->bool {eprintln!("Duo done rows=690 interrupted=false");true}
+}
+struct Client {gpu:render::Dummy,trial:Option<Trial>}
+impl Client {
+    fn action(&self,_a:Action){}
+    fn single(&mut self,t:&Trial,now:()){
+        /* SINGLE */
+    }
+    fn joint(&mut self,t:&Trial,now:()){
+        /* JOINT */
+    }
+}
+// Single-row V3 callback criterion. The numeric strings are synthetic.
+fn callback(i:usize, seen:&str, displayed:&str, show:&str, gpu_end:&str)->Result<(),String>{
+    let (submit,gpu,presented)=(0.,0.,0.);
+    let mut t=vec![String::new();22]; let mut f=vec![String::new();37]; let r=vec![String::new();16];
+    t[0]=(i+1).to_string(); t[14]="1".into(); t[20]=seen.into(); t[21]=displayed.into();
+    f[30]="2".into(); f[31]=gpu_end.into(); f[29]=show.into(); f[32]="4".into(); f[33]="0".into();
+    /* CALLBACK */
+    Ok(())
+}
+fn main(){
+    if arg("callbacks"){
+        assert!(callback(689,"1","1","4","3").is_ok());
+        assert!(callback(689,"1","0","0","3").is_ok());
+        assert_eq!(callback(689,"0","0","-1","3").unwrap_err(),"missing final presentation callback 690");
+        assert_eq!(callback(30,"0","0","-1","3").unwrap_err(),"missing presentation callback 31");
+        for (seen,displayed,show,end) in [("1","0","-1","3"),("1","1","4","NaN"),
+             ("1","1","4","2"),("1","1","1","3"),("1","0","4","3")] {
+            assert!(callback(689,seen,displayed,show,end).is_err());
+        }
+        return;
+    }
+    lab218::V3_ARGS.set(arg("proof")).unwrap();
+    let mut client=Client{trial:Some(Trial),gpu:render::Dummy{scene:Some(render::Scene{
+        v3_probe:if arg("missing"){None}else{Some(render::Probe)}
+    })}};
+    eprintln!("Duo start mode=nora-stages run=cpu6 legs=1");
+    if arg("other"){lab218::close_part("X",true);}
+    if arg("duplicate"){lab218::close_part("V1",true);}
+    if arg("joint"){client.joint(&Trial,());}else{client.single(&Trial,());}
+    if arg("late"){lab218::close_part("V1",true);}
+}

@@ -1,0 +1,282 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,8 +1,8 @@
+-//! R11 S2. Single opaque city-AS face over an expanded closed cell.
++//! R12 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+-use super::layout::{Coarse, Fault, Rect, State, View, V, PAGE_SIDE};
++use super::layout::{Coarse, Fault, Rect, State, View, V, COARSE_AXIS_MAX, PAGE_CELLS, PAGE_SIDE};
+ use super::light07::{self, Cert, FrameGen, LightKey, Route, SceneExtra, PAD};
+ // One preflight for separate and fused paths. It applies P1 STEP_MIN/MAX,
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+@@ -10,6 +10,9 @@
+ use std::cell::OnceCell;
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
++// Same positive lower limit as C02 shadow07. The fused entry calls
++// Lower::span directly, without going through either dusk rasterizer.
++const LOW_SUN_SIN: f32 = 0.0523;
+ /// Local split raster, or the local scan when both page options are on.
+ pub const LOCAL_DUSK: bool = false;
+ /// Select raster_dusk instead of both split passes. No change to the ABI.
+@@ -28,7 +31,7 @@
+ fn dusk_sun(sun: V) -> bool {
+     // Mirror C02 shadow07::LOW_SUN_SIN even without optional host modules.
+     light07::day_of(sun) == Some(false) && light07::guard_build(sun).is_ok()
+-        && sun[1] >= 0.0523_f32
++        && sun[1] >= LOW_SUN_SIN
+ }
+ 
+ /// M2 supplies the actual direction, independently of the table header.
+@@ -172,6 +175,11 @@
+     /// Call after supported(view), rect validation and ProjectedFace::project.
+     #[inline]
+     pub fn span(&self, view: &View, rect: Rect) -> Option<Rect> {
++        // S3 has already checked the basis. No low-sun lower witness,
++        // even in fused mode. Its independent upper pass still runs.
++        if !(view.s[1] >= LOW_SUN_SIN) {
++            return None;
++        }
+         self.inset(view, rect, [PAD / view.dx, PAD / view.dy])
+     }
+ 
+@@ -630,14 +638,17 @@
+ }
+ 
+ // Union of the expanded closed Y intervals across ALL eight columns.
+-fn possible_rows(span: Rect, py: u32) -> u8 {
++fn possible_rows(span: Rect, py: u32) -> Result<u8, Fault> {
+     let base = py * PAGE_SIDE;
+     let end = base + PAGE_SIDE;
+     let first = span.y0.max(base);
+     let last = span.y1.min(end);
+-    // span.pages() guarantees base <= first < last <= end. A full
+-    // width of eight requires the ninth bit for this half-open mask.
+-    ((1_u16 << (last - base)) - (1_u16 << (first - base))) as u8
++    // Never turn an inconsistent span into a geometric empty row.
++    // The exclusive endpoint at eight needs a ninth bit.
++    if first >= last {
++        return Err(Fault::Check);
++    }
++    Ok(((1_u16 << (last - base)) - (1_u16 << (first - base))) as u8)
+ }
+ 
+ fn page_rect(x: u32, y: u32) -> Rect {
+@@ -723,6 +734,11 @@
+             .ok_or(Fault::NonFinite)?;
+         let Some(span) = dusk_span(&p, rect, pad) else { continue };
+         let region = span.pages();
++        if region.x0 < grid.x0 || region.x1 > grid.x1
++            || region.y0 < grid.y0 || region.y1 > grid.y1
++        {
++            return Err(Fault::Grid);
++        }
+         charge_visits(count, region.w() as u64 * region.h() as u64)?;
+         let min = storage_lo(p.all_min());
+         let cap = storage_hi(light07::conservative_up(p.max[2] + PAD));
+@@ -733,7 +749,7 @@
+         let mut weight = 0_u32;
+         for y in region.y0..region.y1 {
+             let row = (y - grid.y0) as usize * grid.w();
+-            let possible = possible_rows(span, y);
++            let possible = possible_rows(span, y)?;
+             for x in region.x0..region.x1 {
+                 let k = row + (x - grid.x0) as usize;
+                 if let Some(m) = all_min.as_deref_mut() {
+@@ -1300,6 +1316,34 @@
+     }
+ }
+ 
++// P2's worker path bypasses S3::shape. Check half-open bounds before
++// Rect::w/h/pages, then check both slab lengths before borrowing scratch.
++// The compact page mask and external floor column must use the same n.
++fn dusk_shape(
++    view: &View, rect: Rect, vertices: usize, hi: usize, lo: usize, floor: Option<usize>,
++) -> Result<usize, Fault> {
++    if !dusk_sun(view.s) {
++        return Err(Fault::Sun);
++    }
++    if PAGE_SIDE != u8::BITS || PAGE_CELLS != u64::BITS as usize
++        || view.grid.iter().any(|&n| n == 0 || n > PAGE_SIDE * COARSE_AXIS_MAX || n % PAGE_SIDE != 0)
++        || !rect.aligned() || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
++        || rect.x1 > view.grid[0] || rect.y1 > view.grid[1] || !supported(view)
++    {
++        return Err(Fault::Grid);
++    }
++    let grid = rect.pages();
++    let n = grid.w().checked_mul(grid.h()).ok_or(Fault::Size)?;
++    if vertices == 0 || vertices % 3 != 0 || vertices / 3 > u32::MAX as usize
++        || n == 0 || n.checked_mul(PAGE_CELLS) != Some(hi)
++        || rect.w().checked_mul(rect.h()) != Some(hi) || hi != lo
++        || floor.is_some_and(|len| len != n)
++    {
++        return Err(Fault::Size);
++    }
++    Ok(n)
++}
++
+ /// Independent, nonempty, complete dusk strip. Called instead of BOTH
+ /// split rasterizers. P2 retains authority over the gather and the ticket.
+ pub fn raster_dusk(
+@@ -1319,23 +1363,8 @@
+     let result = (|| {
+         // The standalone strip has no independent frame direction. The
+         // owner must check dusk_ready(view, active) at the ticket boundary.
+-        if !dusk_sun(view.s) {
+-            return Err(Fault::Sun);
+-        }
+-        if PAGE_SIDE != u8::BITS || !supported(view) || !rect.aligned()
+-            || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
+-            || rect.x1 > view.grid[0] || rect.y1 > view.grid[1]
+-        {
+-            return Err(Fault::Grid);
+-        }
+-        let grid = rect.pages();
+-        let n = grid.w().checked_mul(grid.h()).ok_or(Fault::Size)?;
+-        if tris.is_empty() || tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize
+-            || rect.w().checked_mul(rect.h()) != Some(hi.len()) || hi.len() != lo.len()
+-            || all_min.as_ref().is_some_and(|m| m.len() != n)
+-        {
+-            return Err(Fault::Size);
+-        }
++        let n = dusk_shape(view, rect, tris.len(), hi.len(), lo.len(),
++                           all_min.as_ref().map(|m| m.len()))?;
+         let tight = TIGHT_DUSK && n <= MAX_WORDS * 64;
+         let mut inline = [DuskPage::EMPTY; INLINE_PAGES];
+         let pages = if n <= INLINE_PAGES {
+--- a/patch.py
++++ b/patch.py
+@@ -1,7 +1,6 @@
+-"""R11 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R12 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+-import os
+ from pathlib import Path
+ 
+ 
+@@ -19,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R11 S2.') or not body.startswith(b"//! R11 S2."):
+-        raise ValueError("S2 requires both R11 sources")
++    if not code.startswith(b'"""R12 S2.') or not body.startswith(b"//! R12 S2."):
++        raise ValueError("S2 requires both R12 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -31,49 +30,71 @@
+     return code, body, manifest
+ 
+ 
+-def _work(work, d):
+-    # Resolve only the destination base here. A relocated snapshot must
+-    # never redirect the payload lookup away from this module's directory.
++def _directory(path):
++    p = Path(path).absolute()
++    if ".." in p.parts or p.resolve(strict=True) != p or not p.is_dir():
++        raise ValueError(f"S2 refuses a redirected directory {p}")
++    return p
++
++
++def _clone(root, work, src, d):
++    script = Path(__file__).absolute()
++    source = _directory(script.parent.parent if src is None else src)
++    if source / "S2" / "patch.py" != script:
++        raise ValueError("S2 requires the common input root of this snapshot")
+     if d is None:
+-        env = os.environ.get("SKYARC_S07_D")
+-        d = Path(env) if env else next(
+-            (p for p in Path(__file__).absolute().parents
+-             if (p / "baseline/A1.sha256").is_file()), None)
++        d = next((p for p in script.parents if (p / "baseline/A1.sha256").is_file()), None)
+         if d is None:
+-            raise ValueError("S2 requires a destination base with a baseline anchor")
+-    base = Path(d).absolute() / "work"
+-    work = base if work is None else Path(work).absolute()
+-    anchor = base.parent / "baseline/A1.sha256"
+-    if ((work != base and base not in work.parents)
+-            or work.resolve(strict=True) != work or not work.is_dir()
+-            or anchor.resolve(strict=True) != anchor or not anchor.is_file()):
+-        raise ValueError("S2 requires the real D/work directory")
+-    return base, work
++            raise ValueError("S2 requires an explicit D or an ancestor with baseline/A1.sha256")
++    d = _directory(d)
++    if d not in source.parents or source.relative_to(d).parts[0].casefold() in {
++            "baseline", "packages", "work"}:
++        raise ValueError("S2 requires a same-D input tree separate from work and baselines")
++    anchor = _local(d / "baseline/A1.sha256")
++    if sha256(anchor).hexdigest() != "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513":
++        raise ValueError("S2 requires the frozen D manifest")
++    base = _directory(d / "work")
++    work = base if work is None else _directory(work)
++    root = _directory(root)
++    if (work != base and base not in work.parents) or work not in root.parents:
++        raise ValueError("S2 requires a private clone strictly below the selected work")
++    parts = tuple(p.casefold() for p in root.relative_to(base).parts)
++    if (parts[0] == "app" or "packages" in parts or root == source
++            or source in root.parents or root in source.parents):
++        raise ValueError("S2 refuses public or overlapping destinations")
++    return d, root
+ 
+ 
++def _anchors(d, root):
++    # M2 selects and pins the entire clean host before invoking any owner.
++    # Match its trace choice here, before M2 makes its host edits.
++    apple = _directory(root / "graphics/src/apple")
++    trace = sha256(_local(apple / "trace.rs")).hexdigest()
++    profiles = {
++        "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
++        "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": "packages/dev221c/proof/src",
++    }
++    if trace not in profiles:
++        raise ValueError("S2 requires the unmodified plain218 or dev221c trace")
++    # Compare to the two WGSL files of that one profile. No assumption
++    # that the complete dev source equals plain218 outside the sun sites.
++    reference = _directory(d / profiles[trace])
++    for rel in ("graphics/src/apple/lighting.wgsl", "graphics/shaders/sun.wgsl"):
++        expected = reference / rel
++        if (expected.resolve(strict=True) != expected or not expected.is_file()
++                or _local(root / rel) != expected.read_bytes()):
++            raise ValueError(f"S2 drift in {profiles[trace]} shadow anchor {rel}")
++    return apple
++
++
+ def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
+           strip_reuse: bool = False):
+     if strip_reuse and not page_dusk:
+         raise ValueError("S2 strip_reuse requires page_dusk")
+-    if src is not None and Path(src).absolute() / "S2" != Path(__file__).absolute().parent:
+-        raise ValueError("S2 must be loaded from the selected source snapshot")
+-    base, work = _work(work, d)
+-    root = Path(root).absolute()
+-    parts = tuple(p.casefold() for p in root.relative_to(base).parts)
+-    if work not in root.parents or not parts or parts[0] == "app" or "packages" in parts or ".." in parts:
+-        raise ValueError("S2 refuses public or escaped destinations")
+-    apple = root / "graphics/src/apple"
+-    if (root.resolve(strict=True) != root
+-            or apple.resolve(strict=True) != apple or not apple.is_dir()):
+-        raise ValueError("S2 requires a real clone below D/work")
++    d, root = _clone(root, work, src, d)
+     snapshot = _snapshot()
+     body = snapshot[1]
+-    for path, digest in (
+-        (apple / "lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-        (root / "graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+-    ):
+-        if path.resolve(strict=True) != path or sha256(path.read_bytes()).hexdigest() != digest:
+-            raise ValueError(f"S2 drift in 218 anchor {path}")
++    apple = _anchors(d, root)
+     target = apple / "solar219"
+     dest = target / "lower.rs"
+     if target.is_symlink() or dest.is_symlink() or dest.exists():
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-3379eb0815f056467b0b74900d660ab547a698229c7a46eb954b5890c0c7de24 patch.py
+-ff1fc536e0206859841ec7427cf652b11eede878814f5a88a04ff63b4ea84124 lower.rs
++2cf86d86d243cb07f0620b462794de11e69ed7db5f31a7c4c5544ba0f9552515 patch.py
++f47821cff427e8a9e29b24b610906485b44a576b848006b0711d637dea3826e3 lower.rs

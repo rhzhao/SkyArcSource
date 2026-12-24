@@ -1,0 +1,478 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R26 shares P1 proof gates and withdraws failed private strip transactions.
++//! R27 bounds private allocations and uses P1's readable depth domain at every proof.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -20,6 +20,76 @@
+ 
+ /// One horizontal run or the admitted corners of a single 2x2 tile.
+ pub const RUN_MAX: usize = 4;
++
++fn payload<T>(count: usize) -> Result<u64, Fault> {
++    let size = std::mem::size_of::<T>();
++    if size == 0 {
++        return Err(Fault::Size);
++    }
++    count.checked_mul(size).filter(|&n| n <= isize::MAX as usize)
++        .and_then(|n| u64::try_from(n).ok()).ok_or(Fault::Size)
++}
++
++/// Actual backing bytes of all returned (or still idle) worker vectors.
++/// A snapshot, not a high-water mark. Do not mix the CSR columns, the
++/// outer Vec descriptors, worker fixed costs or the writer into this sum.
++pub fn worker_payload_bytes(
++    planes: &[(Vec<f32>, Vec<f32>, Vec<f32>)], gather: &[Vec<V>],
++) -> Result<[u64; 2], Fault> {
++    let mut plane_bytes = 0u64;
++    let mut point_bytes = 0u64;
++    for (hi, lo, floor) in planes {
++        for col in [hi, lo, floor] {
++            plane_bytes = plane_bytes.checked_add(payload::<f32>(col.capacity())?)
++                .ok_or(Fault::Size)?;
++        }
++    }
++    for points in gather {
++        point_bytes = point_bytes.checked_add(payload::<V>(points.capacity())?)
++            .ok_or(Fault::Size)?;
++    }
++    Ok([plane_bytes, point_bytes])
++}
++
++/// For one exclusive, disposable column. The caller owns the per-column
++/// high-water across strips, including error exits, and must have reserved
++/// the sum of concurrently live columns. Never use on live data or a CSR.
++/// Count gathers from the same frozen source and reject a changed count.
++pub fn prepare_worker_column<T>(
++    column: &mut Vec<T>, need: usize, limit: u64, peak: &mut u64,
++) -> Result<(), Fault> {
++    let old = payload::<T>(column.capacity())?;
++    *peak = (*peak).max(old);
++    if *peak > limit || payload::<T>(need)? > limit {
++        return Err(Fault::Budget);
++    }
++    column.clear();
++    if need > column.capacity() {
++        // Drop before reserve. Unlike realloc there is no interval
++        // with both the previous and replacement allocations live.
++        *column = Vec::new();
++        column.try_reserve_exact(need).map_err(|_| Fault::Budget)?;
++        *peak = (*peak).max(payload::<T>(column.capacity())?);
++        if *peak > limit || column.capacity() < need {
++            return Err(Fault::Budget);
++        }
++    }
++    Ok(())
++}
++
++// The admitted bitmap has exactly claim_words(cap) words. It is never
++// resized after the first claim and the external export has its own bill.
++fn fresh_claims(cap: u32) -> Result<Vec<u64>, Fault> {
++    if cap > layout::SLOT_LIMIT {
++        return Err(Fault::Size);
++    }
++    let n = layout::claim_words(cap);
++    let mut held = Vec::new();
++    let mut peak = 0;
++    prepare_worker_column(&mut held, n, payload::<u64>(n)?, &mut peak)?;
++    held.resize(n, 0u64);
++    Ok(held)
++}
+ 
+ /// One serial writer, not one instance per raster worker. Logical payload
+ /// only: excludes Vec slack, compiler stack layout, S6 leases,
+@@ -168,13 +238,9 @@
+     // Full jobs can request a final growth beyond the number of cells.
+     // Local jobs explicitly cap each request at staged + remaining.
+     let written = if direct { 0 } else if full { cap.checked_mul(4).ok_or(Fault::Size)? } else { ids };
+-    // An initially empty job requests up to RUN_MAX on its first write.
+-    // Smaller FREE/list limits cannot increase within this job.
+-    let moving = if written <= 4 * RUN_MAX as u64 {
+-        0
+-    } else {
+-        written.checked_sub(4).ok_or(Fault::Size)?
+-    };
++    // The bound also covers a partially populated compatibility list.
++    // A growth is possible only while at least one more ID still fits.
++    let moving = written.saturating_sub(4);
+     Ok(WriterBudget {
+         claims: cap.div_ceil(64).checked_mul(8).ok_or(Fault::Size)?,
+         scratch: writer_scratch(page_cap, batched && full, full).ok_or(Fault::Size)?,
+@@ -253,6 +319,27 @@
+     let slots = written.capacity().checked_add(retired.capacity()).ok_or(Fault::Size)?;
+     let bytes = slots.checked_mul(std::mem::size_of::<u32>()).ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
++}
++
++// All-caster minima must include even a tiny contribution. A surviving
++// subnormal suppresses the near proof; it may never be rounded or skipped.
++fn reduction_depth(z: f32) -> bool {
++    layout::depth_read(z) || layout::subnormal(z.to_bits())
++}
++
++// Only these three shapes may supply a whole-cell result. Sentinels are
++// matched as words; ordinary depths use P1's reader rule, never a local
++// magnitude test. Unknown and partial entries cannot contribute a bound.
++fn proved_bounds(e: Coarse, lower: bool) -> bool {
++    match e.state() {
++        State::Unknown => false,
++        State::Empty => e.page == 0 && e.code() == 0
++            && [e.hi, e.lo].map(f32::to_bits) == EMPTY.map(f32::to_bits),
++        State::Upper => layout::depth_read(e.hi)
++            && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
++        State::Cover => lower && layout::depth_read(e.hi) && layout::depth_read(e.lo)
++            && e.lo <= e.hi && !zero_pair(e.hi, e.lo),
++    }
+ }
+ 
+ /// For a caller with a certified DIR and the actual receiver's projected
+@@ -261,15 +348,8 @@
+ pub fn coarse_route(entry: Coarse, z: f32, lower: bool) -> super::light07::Cert {
+     use super::light07::{classify_coarse, Cert};
+     if entry.page > layout::PAGE_MASK || (entry.page == 0) != (entry.code() == 0)
+-        || !layout::depth_read(z) || layout::subnormal(entry.hi.to_bits())
+-        || layout::subnormal(entry.lo.to_bits()) {
++        || !layout::depth_read(z) || !proved_bounds(entry, lower) {
+         return Cert::Ambig;
+-    }
+-    match entry.state() {
+-        State::Unknown => return Cert::Ambig,
+-        State::Empty if entry.page != 0 => return Cert::Ambig,
+-        State::Cover if !lower => return Cert::Ambig,
+-        _ => {}
+     }
+     classify_coarse(entry.seal & 3, entry.hi, entry.lo, z)
+ }
+@@ -698,7 +778,7 @@
+             let z = face.all_min();
+             // This is a reduction input, not a near certificate. Preserve
+             // the true minimum even when it would suppress the final proof.
+-            if !layout::depth(z) {
++            if !reduction_depth(z) {
+                 return Err(Fault::NonFinite);
+             }
+             let p = span.pages();
+@@ -782,8 +862,8 @@
+                 // Passing use_lower here could hide an unfinished witness.
+                 // S4 refuses subnormal depths even if P1 accepted the
+                 // magnitude. Never hide one behind a different extremum.
+-                if !layout::cell_good(h, witness, true) || (empty && !no_cover)
+-                    || layout::subnormal(h.to_bits()) || layout::subnormal(witness.to_bits()) {
++                if (!empty && !layout::depth_read(h)) || (!no_cover && !layout::depth_read(witness))
++                    || (empty && !no_cover) || !layout::cell_good(h, witness, true) {
+                     return Err(Fault::NonFinite);
+                 }
+                 // Validate the source pair before suppressing a lower bound.
+@@ -1073,7 +1153,7 @@
+         // Each destination is visited once by this writer. No-proof cases
+         // leave those zeros in place. Score eviction separately clears the
+         // victim, which can already have been written in another strip.
+-        if ci >= dir.cells() || e.page > self.cap || e.partial()
++        if ci >= dir.cells() || e.page > self.cap || !proved_bounds(e, self.lower)
+             || page.valid != u64::MAX || (e.page == 0) != (e.code() == 0)
+             || (solo && (!self.solo || e.page != 0 || !page.aux_solo_ok(self.mode)))
+         {
+@@ -1216,7 +1296,8 @@
+         for y in y0..(y0 + 4).min(self.ch) {
+             for x in x0..(x0 + 4).min(self.cw) {
+                 let e = dir.get((y * self.cw + x) as usize);
+-                if e.page > format.cap || (e.page == 0) != (e.code() == 0) {
++                if e.page > format.cap || (e.page == 0) != (e.code() == 0)
++                    || !proved_bounds(e, format.lower) {
+                     return None;
+                 }
+                 let sub = (y - y0) * 4 + (x - x0);
+@@ -1225,19 +1306,15 @@
+                     // An unproved neighbour cannot lend this tile an
+                     // empty row, a maximum or a complete cover.
+                     State::Unknown => return None,
+-                    State::Empty if e.page == 0 && [e.hi, e.lo] == EMPTY => continue,
+-                    State::Upper if e.partial() => return None,
+-                    State::Upper if layout::depth_read(e.hi)
+-                        && e.lo.to_bits() == f32::NEG_INFINITY.to_bits() => {}
+-                    State::Cover if format.lower && layout::depth_read(e.hi) && layout::depth_read(e.lo)
+-                        && e.lo <= e.hi && !zero_pair(e.hi, e.lo) => {
++                    State::Empty => continue,
++                    State::Upper => {}
++                    State::Cover => {
+                         // Only actual Cover members enter the two dark bounds.
+                         cover = Some(match cover {
+                             Some([lo, hi]) => [min(lo, e.lo), max(hi, e.hi)],
+                             None => [e.lo, e.hi],
+                         });
+                     }
+-                    _ => return None,
+                 }
+                 ceiling = Some(ceiling.map_or(e.hi, |prior| max(prior, e.hi)));
+             }
+@@ -1469,7 +1546,7 @@
+     check_mirror(&format, pool)?;
+     if !format.day || format.lower || format.rows || format.cap != 0 || format.near != 0
+         || format.aux != 0 || format.summary.is_some()
+-        || !dirty.pages.is_empty() || !dirty.retired.is_empty() || dirty.dropped != 0
++        || dirty.pages.capacity() != 0 || dirty.retired.capacity() != 0 || dirty.dropped != 0
+     {
+         return Err(Fault::Check);
+     }
+@@ -1491,12 +1568,7 @@
+             reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+-        let ok = match e.state() {
+-            State::Empty => [e.hi, e.lo].map(f32::to_bits) == EMPTY.map(f32::to_bits),
+-            State::Upper => layout::depth_read(e.hi) && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
+-            _ => false,
+-        };
+-        if !ok || e.code() != 0 || e.page != 0 {
++        if !proved_bounds(*e, false) || e.code() != 0 || e.page != 0 {
+             reject_strip(dir, p);
+             return Err(Fault::Check);
+         }
+@@ -1535,10 +1607,7 @@
+         }
+         let n = layout::claim_words(format.cap);
+         if n > FULL_WORDS {
+-            let mut words = Vec::new();
+-            words.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
+-            words.resize(n, 0);
+-            *self = Self::Large(words);
++            *self = Self::Large(fresh_claims(format.cap)?);
+         }
+         // Inline starts at zero and this private method has one caller,
+         // before the first reservation. No re-seed between strips.
+@@ -1571,25 +1640,30 @@
+     // legitimised merely by setting a bit. Format already checked extent.
+     fn fork(dir: &DirBuf, format: &Format) -> Result<Self, Fault> {
+         let cap = format.cap;
+-        let n = layout::claim_words(cap);
+-        let mut held = Vec::new();
+-        held.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
+-        held.resize(n, 0u64);
++        let mut held = fresh_claims(cap)?;
+         let end = dir.words[layout::H_DIR_WORDS] as usize;
+         let table = dir.words.get(HEAD_WORDS..end).ok_or(Fault::Size)?;
+         for entry in table.chunks_exact(layout::COARSE_WORDS) {
+             let slot = layout::entry_ref(entry, cap)?;
+-            if layout::subnormal(entry[0]) || layout::subnormal(entry[1]) {
+-                return Err(Fault::NonFinite);
+-            }
++            let e = Coarse {
++                hi: f32::from_bits(entry[0]), lo: f32::from_bits(entry[1]),
++                page: entry[2] & layout::PAGE_MASK, seal: entry[3],
++            };
+             let rows = entry[2] >> layout::ROWS_SHIFT;
+-            let partial = entry[3] & 3 == State::Upper as u32
+-                && entry[0] == f32::INFINITY.to_bits() && entry[1] == f32::NEG_INFINITY.to_bits();
++            let partial = e.partial();
++            // Withdrawn cells carry no proof. Preserve P1's separate
++            // partial-page representation; it cannot authorise rows.
++            if e.state() == State::Unknown {
++                if layout::subnormal(entry[0]) || layout::subnormal(entry[1]) {
++                    return Err(Fault::NonFinite);
++                }
++            } else if !partial && !proved_bounds(e, format.lower) {
++                return Err(Fault::Check);
++            }
+             if partial && slot.is_none() {
+                 return Err(Fault::Pool);
+             }
+-            if rows != 0 && (!format.rows || rows == 0xff || slot.is_none()
+-                || entry[3] & 3 != State::Upper as u32 || partial)
++            if rows != 0 && (!format.rows || rows == 0xff || !layout::rows_usable(e))
+             {
+                 return Err(Fault::Check);
+             }
+@@ -1619,8 +1693,9 @@
+     // and one-shot calls seed lazily for all batches within a strip.
+     fn ensure(&mut self, dir: &DirBuf) -> Result<&mut [u64], Fault> {
+         if matches!(self, Self::Fresh) {
+-            let mut held = Vec::new();
+-            layout::claimed_into(&dir.words, &mut held)?;
++            let cap = *dir.words.get(layout::H_PAGE_CAP).ok_or(Fault::Size)?;
++            let mut held = fresh_claims(cap)?;
++            layout::claimed_slice(&dir.words, &mut held)?;
+             *self = Self::Owned(held);
+         } else if let Self::Unseeded(bits) = self {
+             layout::claimed_slice(&dir.words, bits)?;
+@@ -1680,6 +1755,8 @@
+     // Whole local grants may contain fewer cells than one four-slot run.
+     // This bounds capacity requests only. S6 still authorises each write.
+     list_limit: usize,
++    // Original charged cells, not the diminishing remaining run count.
++    list_cap: usize,
+ }
+ 
+ impl<'a> Mirror<'a> {
+@@ -1687,7 +1764,45 @@
+         Self {
+             pool, grant: None, previous: None, weakest: None, clusters: false,
+             list_limit: layout::SLOT_LIMIT as usize,
++            list_cap: layout::SLOT_LIMIT as usize,
++        }
++    }
++
++    // Called before taking the first real slot. The job owns FREE
++    // exclusively. Its length only decreases; scoring reuses an ID.
++    // Bound the entire job without another pass over the source planes.
++    fn prepare_ids(&self, pages: &mut Vec<u32>, cells: usize) -> Result<(), Fault> {
++        let old = pages.capacity();
++        let used = pages.len();
++        let limit = self.list_limit.min(cells);
++        if used >= limit || limit > self.list_cap || old > self.list_cap {
++            return Err(Fault::Pool);
+         }
++        if used < old {
++            return Ok(());
++        }
++        let count = self.pool.free.len().min(limit - used);
++        let target = used.checked_add(count).ok_or(Fault::Size)?;
++        if count == 0 || target > self.list_cap {
++            return Err(Fault::Pool);
++        }
++        // The normal path starts with Dirty::default(). Even an imported
++        // shorter compatibility list must fit old + new during growth.
++        let bound = payload::<u32>(self.list_cap)?;
++        let prior = payload::<u32>(old)?;
++        let peak = bound.checked_add(bound.saturating_sub(4)).ok_or(Fault::Size)?;
++        let fits = |n| -> Result<bool, Fault> {
++            let bytes = payload::<u32>(n)?;
++            Ok(bytes <= bound && prior.checked_add(bytes).ok_or(Fault::Size)? <= peak)
++        };
++        if !fits(target)? {
++            return Err(Fault::Budget);
++        }
++        pages.try_reserve_exact(count).map_err(|_| Fault::Budget)?;
++        if !fits(pages.capacity())? || pages.capacity() < target {
++            return Err(Fault::Budget);
++        }
++        Ok(())
+     }
+ }
+ 
+@@ -1714,7 +1829,12 @@
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty) -> Result<(), Fault> {
+         self.settled()?;
+         check_mirror(format, self.pool)?;
+-        self.list_limit = self.list_limit.min(format.cap as usize);
++        self.list_cap = self.list_cap.min(format.cap as usize);
++        self.list_limit = self.list_limit.min(self.list_cap);
++        if dirty.pages.capacity() > self.list_cap
++            || (self.grant.is_some() && dirty.retired.capacity() != 0) {
++            return Err(Fault::Budget);
++        }
+         if dirty.pages.len() > self.list_limit {
+             return Err(Fault::Pool);
+         }
+@@ -1770,15 +1890,7 @@
+         // Make the cleanup record infallible BEFORE taking a free slot.
+         // A scored replacement reuses its existing list entry.
+         if !self.pool.free.is_empty() {
+-            let used = dirty.pages.len();
+-            if used >= self.list_limit {
+-                return Err(Fault::Pool);
+-            }
+-            if used == dirty.pages.capacity() {
+-                let grow = used.max(RUN_MAX).min(self.pool.free.len())
+-                    .min(self.list_limit - used);
+-                dirty.pages.try_reserve_exact(grow).map_err(|_| Fault::Budget)?;
+-            }
++            self.prepare_ids(&mut dirty.pages, dir.cells())?;
+         }
+         let slot = match take_slot(self.pool, self.previous, format.cap, dir, claims)? {
+             Some(slot) => {
+@@ -1808,6 +1920,11 @@
+ fn check_direct(format: &Format, dirty: &Dirty, words: usize) -> Result<(), Fault> {
+     if SCORE_CAP || !dirty.pages.is_empty() || !dirty.retired.is_empty() {
+         return Err(Fault::Check);
++    }
++    // S6 alone owns staged IDs. An empty but allocated second list
++    // would still be a live payload with no Direct reservation.
++    if dirty.pages.capacity() != 0 || dirty.retired.capacity() != 0 {
++        return Err(Fault::Budget);
+     }
+     if (format.cap as usize).checked_mul(PAGE_WORDS) != Some(words) {
+         return Err(Fault::Pool);
+@@ -2557,6 +2674,7 @@
+ struct ExactBinding {
+     ticket: Ticket,
+     direct: bool,
++    list_cap: usize,
+     pool_id: Option<super::dirty::DirectOwner>,
+     format: Format,
+     header: [u32; HEAD_WORDS],
+@@ -2613,6 +2731,7 @@
+         let binding = ExactBinding {
+             ticket,
+             direct,
++            list_cap: remaining_pages.min(format.cap as usize),
+             pool_id: None,
+             format,
+             header: dir.words[..HEAD_WORDS].try_into().map_err(|_| Fault::Size)?,
+@@ -2862,7 +2981,8 @@
+         return Err(Fault::Size);
+     };
+     let grant = exact.target.map(|t| t.plan.ticket());
+-    let mirror = Mirror { grant, list_limit, ..Mirror::new(pool) };
++    let list_cap = exact.binding.as_ref().map_or(0, |b| b.list_cap);
++    let mirror = Mirror { grant, list_limit, list_cap, ..Mirror::new(pool) };
+     exact.submit(local, source, rect, hi, lo, all_min, dir, mirror, policy, dirty)
+ }
+ 
+@@ -3004,7 +3124,7 @@
+         // failure marker, even beside two apparently empty planes. Check
+         // it here, before demand can drop the page or skip the near word.
+         // A tiny finite minimum is a valid reduction input, never a hint.
+-        if self.near(base).is_some_and(|v| v != f32::INFINITY && !layout::depth(v)) {
++        if self.near(base).is_some_and(|v| v != f32::INFINITY && !reduction_depth(v)) {
+             return Err(Fault::NonFinite);
+         }
+         let page = Page::reduce(self.lower, |dx, dy| {
+@@ -3306,6 +3426,11 @@
+         return Err(Fault::Pool);
+     }
+     let empty = Coarse { hi: EMPTY[0], lo: EMPTY[1], page: 0, seal: State::Empty as u32 };
++    // Only the canonical constant may bypass Format::store. The survey
++    // above never delivers a depth from a worker through this branch.
++    if !proved_bounds(empty, false) {
++        return Err(Fault::Check);
++    }
+     for y in p.y0..p.y1 {
+         for x in p.x0..p.x1 {
+             // Visit once per intersecting 2x2 tile, including odd edges.
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R26 pins the source payload before applying any selection."""
++"""R12 S3. R27 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "77cce115f06ec68f731ba1d9e2cb1d43bdd8e6f53548b62c961d28ef648f0393"
++INDEX_SHA256 = "69f67115c4214d445c8162a1f313d1fb435095587b8bdb50e6c11aef0cdea679"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R26 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R26 "):
+-        raise ValueError("S3 requires adjacent R26 sources")
++    if not step.startswith(b'"""R12 S3. R27 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R27 "):
++        raise ValueError("S3 requires adjacent R27 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R26 payload")
++        raise ValueError("S3 index.rs differs from the R27 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 

@@ -1,0 +1,246 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R22/P2/upload.rs	2026-12-20 08:23:16
++++ upload.rs	2026-12-20 08:35:30
+@@ -1,4 +1,13 @@
+-//! 07 / P2 · R22 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R23 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R23 (D/reviews/R22/07/development.md + R15 N07/J07/decision): the large
++//! binning leaves `begin` (Solar lock) and is built in `run`, only after
++//! re-proving ticket, frozen source tag and budget; one gather-free
++//! pre-plan `indexed_route` for budget and run, with S3 `borrow_for`
++//! re-checking the recipe; `release_revoked_live` keeps draining the
++//! retiring queue / cleanup when no live is left (S6 `drain_revoked`);
++//! slots beyond the real mapping are quarantined under their own revoked
++//! ticket (S6 `quarantine_private`), short mappings keep retrying.
+ //!
+ //! R22 (D/reviews/R21/07/development.md + R11–R14 N07/J07/decision):
+ //! partial second seal via S6 `finish_checked` (validated before SEALED);
+@@ -2487,6 +2496,10 @@
+     /// is None (arm A) and only a full build can follow.
+     pub fn release_revoked_live(&mut self, live_ticket: &dirty::Ticket) -> Result<PoolRelease, Refuse> {
+         let Some(l) = self.live else {
++            // R23 (S6 R22): no live left does not mean nothing in flight —
++            // keep driving the retiring queue and private cleanup on every
++            // call (the ordinary watermark walk; no invented serial).
++            self.reclaim();
+             return Ok(self.pool_release());
+         };
+         if self.ring[l].ticket != live_ticket.layout_ticket() {
+@@ -2610,6 +2623,20 @@
+         // Ok when nothing is pending. A false clear leaves it pending.
+         if l.cleanup_pending() {
+             let _ = l.retry_cleanup(|s| clear_page(&*gpu, cap, s));
++        }
++        // R23 (S6 R22): a page the physical mapping can NEVER reach (its
++        // slot lies beyond the bytes actually mapped) is permanently bad —
++        // quarantine it under its own revoked ticket (never back to FREE),
++        // then finish the cleanup. A merely short / temporarily missing
++        // mapping is NOT guessed permanent: it stays for the next retry.
++        let mapped = (gpu.len() / layout::PAGE_BYTES).min(cap as usize);
++        if let Some((t, slot)) = l.blocked_private() {
++            if slot as usize >= mapped {
++                let t = t.clone();
++                if l.quarantine_private(&t, slot).is_ok() {
++                    let _ = l.retry_cleanup(|s| clear_page(&*gpu, cap, s));
++                }
++            }
+         }
+         // Refused (ticket still authorised, watermark short) → keep, retry.
+         // R13 (S6 R12): `retire_after` with the ring's last submitted use;
+@@ -2950,12 +2977,15 @@
+     /// projection. The run-time BinTag / Indexed::borrow gate can still
+     /// refuse a job — then the job is rejected, never re-gathered.
+     pub fn gather_free_for(&self, plan: &Plan, spec: &PeakSpec, day: bool) -> bool {
+-        let common = !plan.fused && self.quad == Quad::Off && !self.day_eligible(plan);
+-        if day {
+-            common && self.flags == 3 && spec.authorised_cells.is_none()
+-        } else {
+-            common && lower::PAGE_DUSK && lower::STRIP_REUSE
+-        }
++        // R23: the same pre-plan `Job::run` uses (`indexed_route`).
++        indexed_route(
++            day,
++            self.flags,
++            spec.authorised_cells.is_none(),
++            plan.fused,
++            self.quad == Quad::Off,
++            self.day_eligible(plan),
++        )
+     }
+ 
+     /// R18: both directions of this configuration certainly take the S3
+@@ -2964,13 +2994,8 @@
+     /// Quad::Off). Only then is no gather copy ever made. Conservative:
+     /// any doubt (partial, flags 2, projection on) keeps the reservation.
+     fn indexed_certain(&self, plan: &Plan, spec: &PeakSpec) -> bool {
+-        spec.authorised_cells.is_none()
+-            && self.flags == 3
+-            && !plan.fused
+-            && self.quad == Quad::Off
+-            && !self.day_eligible(plan)
+-            && lower::PAGE_DUSK
+-            && lower::STRIP_REUSE
++        // R23: both directions by the same pre-plan as `Job::run`.
++        self.gather_free_for(plan, spec, true) && self.gather_free_for(plan, spec, false)
+     }
+ 
+     /// R14: revocable budget admission for M2 (call again on any change;
+@@ -3591,19 +3616,14 @@
+         if reuse && !strips.is_empty() && day_bytes.is_none() {
+             self.stats.bins_reused += 1;
+         }
+-        if !strips.is_empty() && !reuse && day_bytes.is_none() {
++        // R23: the (large) binning no longer runs here under the Solar lock.
++        // `begin` only freezes what it must be built from — the tag (view,
++        // band height, point stream address / length, snapshot) — and `run`
++        // builds it lock-free, and only after re-proving ticket, source and
++        // budget (`Job::run` → `bin_frozen`).
++        let need_bin = !strips.is_empty() && !reuse && day_bytes.is_none();
++        if need_bin {
+             scratch.bins = None;
+-            let built = bin(&mut scratch, view, tris, plan);
+-            if built.is_ok() {
+-                scratch.bins = Some(tag);
+-            }
+-            if let Err(f) = built {
+-                self.return_scratch(scratch);
+-                if f == Fault::Budget {
+-                    self.stats.budget_rejects += 1;
+-                }
+-                return Err(Outcome::Rejected(f));
+-            }
+         }
+         if !grant.live.live() {
+             self.return_scratch(scratch);
+@@ -3665,6 +3685,8 @@
+             both_bounds: self.flags == 3,
+             day_charge: upper::ProjectionCharge::default(),
+             full_seal: None,
++            bin_tag: tag,
++            need_bin,
+         })
+     }
+ 
+@@ -4289,6 +4311,10 @@
+     /// R18 (S3 R18): the full-table seal of this build (full builds only;
+     /// never staged, never carried across tickets). None until `run` seals.
+     full_seal: Option<index::FullSeal>,
++    /// R23: inputs the binning must be built from (frozen at `begin`) and
++    /// whether `run` still has to build it (lock-free).
++    bin_tag: BinTag,
++    need_bin: bool,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4753,7 +4779,31 @@
+                         Outcome::Cancelled
+                     });
+                 }
++            }
++        }
++        // R23: the binning frozen at `begin`, built HERE without the Solar
++        // lock — only with a live ticket, the very same point stream (the
++        // frozen tag: view, band height, address, length, snapshot) and
++        // within budget (`bin` refuses with Budget). Any failure rejects the
++        // job; nothing half-built is reused (the tag is set only on success).
++        if job.need_bin {
++            if !guard.live() {
++                return Err(Outcome::Cancelled);
+             }
++            let tag = job.bin_tag;
++            let same_source = same_view(&tag.view, view)
++                && tag.rows == plan.strip_rows
++                && tag.ptr == tris.as_ptr() as usize
++                && tag.len == tris.len()
++                && tag.snapshot == ticket.snapshot;
++            if !same_source {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++            // Keep the CSR capacity for reuse; only the tag is invalidated.
++            job.scratch.bins = None;
++            bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++            job.scratch.bins = Some(tag);
++            job.need_bin = false;
+         }
+         // R10 (S3 R10): one exact-commit state per partial job, begun over
+         // the very slices S6 authorised (borrowed from `job.strips`, not
+@@ -4775,23 +4825,20 @@
+         // dusk page path reads face ids straight from the binning (original
+         // order, full point stream) — no gathered vertex copies, no quad
+         // pass. Conditions exactly as S2 froze them; otherwise R15 path.
+-        let dusk_indexed = job.day.is_none()
+-            && !plan.fused
+-            && lower::PAGE_DUSK
+-            && lower::STRIP_REUSE
+-            && job.quad == Quad::Off
+-            && super::light07::day_of(view.s) == Some(false);
++        // R23: ONE pre-plan (`indexed_route`) shared with the budget side
++        // (`gather_free_for`) — the run-time facts (sun, projection actually
++        // absent / not fallen back) are the only extra inputs here.
++        let projection = job.day.is_some() || job.day_fell_back;
++        let flags = if job.both_bounds { 3 } else { 2 };
++        let quad_off = job.quad == Quad::Off;
++        let sun_day = super::light07::day_of(view.s);
++        let dusk_indexed = sun_day == Some(false)
++            && indexed_route(false, flags, job.full, plan.fused, quad_off, projection);
+         // R17 (S1/S3 R17 final): the ordinary full day build with BOTH
+-        // bounds (flags 3) from one face stream — full job, no projection,
+-        // no projection fallback, non-fused, Quad::Off, a day sun. flags 2
+-        // keeps the binning gather (or the separate dayproj) as before.
+-        let day_indexed = job.full
+-            && !job.day_fell_back
+-            && job.both_bounds
+-            && job.day.is_none()
+-            && !plan.fused
+-            && job.quad == Quad::Off
+-            && super::light07::day_of(view.s) == Some(true);
++        // bounds (flags 3) from one face stream. flags 2 keeps the binning
++        // gather (or the separate dayproj) as before.
++        let day_indexed = sun_day == Some(true)
++            && indexed_route(true, flags, job.full, plan.fused, quad_off, projection);
+         // One gate per job. P2 proves the binning is this very point stream
+         // (BinTag: view, band height, address, length, snapshot); S3
+         // `Indexed::borrow` then checks the whole CSR ONCE (S2
+@@ -4821,10 +4868,16 @@
+         let (band, start, list) = (&*band, &*start, &*list);
+         // S3 R17: borrow only the three immutable CSR columns; built before
+         // any scratch vector is taken, so a refusal loses nothing.
++        // R23 (S3 R22 `borrow_for`): S3 re-checks the same recipe facts
++        // (full, actual DIR flags, fused, Quad, projection) besides the one
++        // whole-table CSR check — the route is provable on both sides.
+         let source = if indexed {
+             Some(
+-                index::Indexed::borrow(ticket, view, tris, row_band, band, start, list)
+-                    .map_err(Outcome::Rejected)?,
++                index::Indexed::borrow_for(
++                    ticket, view, tris, row_band, band, start, list, job.full, flags,
++                    plan.fused, quad_off, projection,
++                )
++                .map_err(Outcome::Rejected)?,
+             )
+         } else {
+             None
+@@ -5135,8 +5188,21 @@
+     }
+ }
+ 
+-/// Band index lists (CSR) for the strip row bands. Conservative superset:
+-/// projected y range ± PAD ± one cell, x culled with the same margin.
++/// R23: the single, provable pre-plan for the gather-free S3 Indexed path,
++/// shared by the budget side (`Solar::gather_free_for`) and `Job::run`
++/// (which adds only the sun direction and the projection actually absent).
++/// S3 `Indexed::borrow_for` re-checks the same recipe. Day: both bounds
++/// (flags 3), full build. Dusk: PAGE_DUSK + STRIP_REUSE. Both: non-fused,
++/// Quad::Off, no projection (none started, none fallen back).
++fn indexed_route(day: bool, flags: u32, full: bool, fused: bool, quad_off: bool, projection: bool) -> bool {
++    let common = !fused && quad_off && !projection;
++    if day {
++        common && flags == 3 && full
++    } else {
++        common && lower::PAGE_DUSK && lower::STRIP_REUSE
++    }
++}
++
+ /// R22 (N07-R8-02 / R10-06 / R14-07): the projection already fell back
+ /// (its cache was dropped first). When the registered path carries the
+ /// dayproj bit, the actual path can no longer match — refuse NOW with the

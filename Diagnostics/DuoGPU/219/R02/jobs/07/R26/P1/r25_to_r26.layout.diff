@@ -1,0 +1,301 @@
+--- ../../../../reviews/R25/07/input/P1/layout.rs	2026-12-20 09:12:55
++++ layout.rs	2026-12-20 09:21:37
+@@ -1,5 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R25 (v25).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R26 (v26).
+ //!
++//! R26 on top of R25: no format, addressing, switch or existing signature
++//! change, and no new rule. The conditions the gate and the reference writer
++//! applied to optional metadata in R25 are now five public predicates, so a
++//! writer in another module can ask exactly what the gate will ask:
++//! `subnormal`, `depth_read` (a depth a reader takes, bit for bit S4
++//! `s4_depth07`), `rows_usable`, `near_usable`, `aux_usable`. The gate, the
++//! reference writer and `DirBuf::near` call them. `depth` stays the writer
++//! rule and still accepts a subnormal.
++//! R26 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R25 on top of R24: no format, addressing, switch or signature change, no
+ //! new function. The gate no longer lets through optional metadata that
+ //! every reader is bound to refuse. A subnormal value stays a legal depth of
+@@ -1225,8 +1235,8 @@
+         let v = near_decode(*self.words.get(base + ci)?)?;
+         // R25: a reader, like MSL `near219_abi` (`s219_depth` on both the
+         // bound and the proof): a subnormal on either side is no proof.
+-        let readable = !subnormal(e.hi.to_bits()) && !subnormal(v.to_bits());
+-        (e.seal & 3 >= 2 && !e.partial() && v <= e.hi && readable).then_some(v)
++        // R26: the shared predicate, the one the gate and writers apply.
++        near_usable(e, v).then_some(v)
+     }
+     fn set_near(&mut self, ci: usize, word: u32) {
+         let base = self.words[H_NEAR_BASE] as usize;
+@@ -1421,15 +1431,19 @@
+             // R20 (N07-R6-06): and only on a whole Upper entry that names its
+             // page, the rule S3 writes by and S4 and S6 read by. A page-less,
+             // partial or Cover entry with a mask is refused.
+-            let masked_ok = abi == MAGIC_ROWS
+-                && state == 2
+-                && !(e[0] == INF_BITS && e[1] == NEG_INF_BITS)
+-                && page != 0
+-                && code != 0
+-                && rows != 0xff
+-                // R25: every reader refuses a subnormal upper bound before
+-                // it looks at the mask, so a mask there can never be used.
+-                && !subnormal(e[0]);
++            // R26: the entry as a `Coarse`, for the shared predicates below.
++            let entry = Coarse {
++                hi: fl(e[0]),
++                lo: fl(e[1]),
++                page,
++                seal: e[3],
++            };
++            // R25: every reader refuses a subnormal upper bound before it
++            // looks at the mask, so a mask there can never be used.
++            // R26: `rows_usable` is that whole rule (Upper, a readable upper
++            // bound and so not partial, a page and its stamp), the function
++            // writers call too.
++            let masked_ok = abi == MAGIC_ROWS && rows != 0xff && rows_usable(entry);
+             if rows != 0 && !masked_ok {
+                 return Err(Fault::Check);
+             }
+@@ -1459,12 +1473,9 @@
+                     // R25: and neither the proof nor the bound it is held
+                     // against may be subnormal. No reader accepts either, so
+                     // such a word is a near proof nobody can use.
+-                    Some(v)
+-                        if state >= 2
+-                            && !partial
+-                            && v <= hi
+-                            && !subnormal(v.to_bits())
+-                            && !subnormal(e[0]) => {}
++                    // R26: `near_usable` is that rule, shared with writers
++                    // and with `DirBuf::near`.
++                    Some(v) if near_usable(entry, v) => {}
+                     _ => return Err(Fault::Check),
+                 }
+             }
+@@ -1478,19 +1489,13 @@
+                 // (`aux_sound`): depths, no zero pair, both values within the
+                 // coarse upper bound, the cover-entry rules. The gate is no
+                 // longer wider than the readers.
+-                let sane = if none {
+-                    true
+-                } else if state < 2 || partial || (page == 0 && !solo) {
+-                    false
+-                } else {
+-                    // R25: and no bound of the record, nor the entry's own
+-                    // upper bound, is subnormal: the readers call such a
+-                    // record bad, so its known-empty bits could never count.
+-                    aux_sound(mode, lower, e, a)
+-                        && !subnormal(a[0])
+-                        && !subnormal(a[1])
+-                        && !subnormal(e[0])
+-                };
++                // R25: and no bound of the record, nor the entry's own upper
++                // bound, is subnormal: the readers call such a record bad, so
++                // its known-empty bits could never count.
++                // R26: `aux_usable` is all of that in one function, the one
++                // writers call too (whole entry; a page, or page-less without
++                // a stamp under the solo modifier; `aux_sound`; no subnormal).
++                let sane = none || aux_usable(mode, lower, solo, entry, [a[0], a[1], a[2], a[3]]);
+                 if !sane {
+                     return Err(Fault::Check);
+                 }
+@@ -1928,8 +1933,9 @@
+             // near word) is written only when a reader can use it. A
+             // subnormal bound is a legal value of the entry itself, but every
+             // reader refuses it, so nothing is attached to such an entry.
+-            let usable = !subnormal(entry.hi.to_bits());
+-            if usable && entry.seal & 3 >= 2 && entry.page != 0 {
++            // R26: decided by the shared predicates `rows_usable`,
++            // `aux_usable` and `near_usable`, the ones the gate applies.
++            if rows_usable(entry) {
+                 // R7: through the checked setter, the same one S3 may use.
+                 let _ = set_rows_checked(dir, ci, empty_rows(valid, &ph), valid, &ph);
+             }
+@@ -1939,22 +1945,18 @@
+             // page (same rule as S3) or, under the page-less modifier, an entry
+             // that never asked for one. A page the budget refused leaves zeros.
+             // In both cases a0 is a depth.
++            // R19 / R25 / R26: the record is written only when `aux_usable`
++            // accepts it, which is what the gate will ask: a page or the solo
++            // case, the record rule of the readers (no zero pair, both values
++            // within the coarse bound, the cover-entry rules) and no
++            // subnormal bound. Anything else leaves four zero words and the
++            // page answers. Without a mask column (`mode == 0`) it is never
++            // accepted.
++            let record = [a0.to_bits(), a1.to_bits(), mask as u32, (mask >> 32) as u32];
+             let masked = complete
+                 && valid == u64::MAX
+-                && (entry.page != 0 || (solo && !missed))
+-                // R19: in either mode. The readers (S4, `aux_verdict`) refuse
+-                // a record whose two bounds are both zero, so none is written
+-                // and the page answers for such an entry.
+-                && !zero_pair(a0, a1)
+-                // R25: nor one with a subnormal bound, for the same reason.
+-                && usable
+-                && !subnormal(a0.to_bits())
+-                && !subnormal(a1.to_bits());
+-            let aux = if !masked || mode == 0 || (mode == AUX_COVER && mask == 0) {
+-                [0; AUX_WORDS]
+-            } else {
+-                [a0.to_bits(), a1.to_bits(), mask as u32, (mask >> 32) as u32]
+-            };
++                && aux_usable(mode, lower, solo && !missed, entry, record);
++            let aux = if masked { record } else { [0; AUX_WORDS] };
+             dir.set_aux(ci, aux);
+             // The all-caster minimum is kept for a whole entry that either has
+             // its page or never needed one. A page lost to the budget, a
+@@ -1963,8 +1965,8 @@
+                 Some(m) if complete && !missed => {
+                     let v = m[(py - pages.y0) as usize * pages.w() + (px - pages.x0) as usize];
+                     // The nearest caster cannot lie beyond the farthest one.
+-                    // R25: a subnormal proof is one no reader accepts.
+-                    if v <= entry.hi && usable && !subnormal(v.to_bits()) {
++                    // R25 / R26: and both must be values a reader accepts.
++                    if near_usable(entry, v) {
+                         near_encode(v)
+                     } else {
+                         0
+@@ -3818,9 +3820,59 @@
+ /// readers refuse it as a depth because fast-math may flush it to zero; the
+ /// reference reader does the same. Writers and the gate keep accepting it,
+ /// as C02 `zok` does.
+-fn subnormal(bits: u32) -> bool {
++pub fn subnormal(bits: u32) -> bool {
+     let m = bits & 0x7fff_ffff;
+     m != 0 && m < 0x0080_0000
++}
++/// R26: a depth a READER can use: zero of either sign, or a normal number
++/// with |x| < 65536. A subnormal, an infinity, NaN and anything outside the
++/// domain are not. Bit for bit S4 `s4_depth07` and MSL `s219_depth`. `depth`
++/// stays the WRITER rule (C02 `zok`), which also accepts a subnormal: that
++/// one says a value may be stored, this one says a reader will take it.
++pub fn depth_read(x: f32) -> bool {
++    let m = x.to_bits() & 0x7fff_ffff;
++    m == 0 || (m >= 0x0080_0000 && m < 0x4780_0000)
++}
++/// R26: may this entry carry a row mask. An Upper entry whose upper bound a
++/// reader can use (which also rules out a partial entry, whose bound is
++/// +inf), naming its page and carrying its stamp. The mask itself (not all
++/// eight rows, row ABI only) is judged by `set_rows` and by the gate. For
++/// writers and the gate alike; false means: write no mask, which is always
++/// legal and never an error.
++pub fn rows_usable(entry: Coarse) -> bool {
++    entry.seal & 3 == 2 && depth_read(entry.hi) && entry.page != 0 && entry.code() != 0
++}
++/// R26: may this entry carry `v` as its all-caster minimum. A built entry
++/// whose upper bound a reader can use (so not partial), a proof a reader can
++/// use, and the proof not above the bound. S5 reads by the same rule (neither
++/// value may flush to zero, `allMin <= ceiling`). False means: write no near
++/// word.
++pub fn near_usable(entry: Coarse, v: f32) -> bool {
++    entry.seal & 3 >= 2 && depth_read(entry.hi) && depth_read(v) && v <= entry.hi
++}
++/// R26: may this entry carry this mask-column record (a record of four zero
++/// words carries nothing and needs no check). A whole entry; beside its page,
++/// or page-less without a stamp when `solo` (the modifier of the header,
++/// and for a writer also "no page was asked for and refused"); the record
++/// rule of S4 `s4_summary07` (`aux_sound`); and no subnormal among a0, a1
++/// and the entry's upper bound. `mode` is the low two bits of the header aux
++/// mode, `lower` whether the table has a lower plane. False means: write
++/// four zero words.
++pub fn aux_usable(mode: u32, lower: bool, solo: bool, entry: Coarse, record: [u32; 4]) -> bool {
++    let whole = entry.seal & 3 >= 2 && !entry.partial();
++    let placed = entry.page != 0 || (solo && entry.code() == 0);
++    let e = [
++        entry.hi.to_bits(),
++        entry.lo.to_bits(),
++        entry.page,
++        entry.seal,
++    ];
++    whole
++        && placed
++        && aux_sound(mode, lower, &e, &record)
++        && !subnormal(record[0])
++        && !subnormal(record[1])
++        && !subnormal(e[0])
+ }
+ /// R22 (N07-R9-09): the mask kind a sun of this height carries, from the bits
+ /// of its y component: `AUX_EMPTY` by day (y above 0.5), `AUX_COVER` below.
+@@ -5001,7 +5053,7 @@
+     }
+ }
+ 
+-// R3 to R25: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R26: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -7633,6 +7685,72 @@
+     }
+ 
+     #[test]
++    fn r26_shared_predicates() {
++        let tiny = f32::from_bits(1);
++        assert!(subnormal(1) && subnormal(0x8000_0001));
++        assert!(!subnormal(0) && !subnormal(0x8000_0000) && !subnormal(0x0080_0000));
++        // The writer rule and the reader rule differ on subnormals only.
++        for x in [0.0f32, -0.0, 1.0, -65535.0, f32::MIN_POSITIVE] {
++            assert!(depth(x) && depth_read(x));
++        }
++        assert!(depth(tiny) && !depth_read(tiny));
++        for x in [65536.0f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, EMPTY[0]] {
++            assert!(!depth(x) && !depth_read(x));
++        }
++
++        // A whole Upper entry beside its page, with its stamp.
++        let upper = Coarse {
++            hi: 10.0,
++            lo: f32::NEG_INFINITY,
++            page: 3,
++            seal: 2 | 9 << 2,
++        };
++        let bare = Coarse {
++            page: 0,
++            seal: 2,
++            ..upper
++        };
++        let partial = Coarse {
++            hi: f32::INFINITY,
++            ..upper
++        };
++        let faint = Coarse { hi: tiny, ..upper };
++        let cover = Coarse {
++            lo: 5.0,
++            seal: 3 | 9 << 2,
++            ..upper
++        };
++        assert!(rows_usable(upper));
++        assert!(!rows_usable(bare) && !rows_usable(partial) && !rows_usable(faint));
++        assert!(!rows_usable(cover) && !rows_usable(Coarse { seal: 2, ..upper }));
++
++        assert!(near_usable(upper, 3.0) && near_usable(upper, -0.0) && near_usable(upper, 10.0));
++        assert!(near_usable(bare, 3.0) && near_usable(cover, 3.0));
++        assert!(!near_usable(upper, 10.5) && !near_usable(upper, tiny));
++        assert!(!near_usable(upper, f32::NAN) && !near_usable(faint, 0.0));
++        assert!(!near_usable(partial, 3.0) && !near_usable(Coarse { seal: 1, ..upper }, 3.0));
++
++        // A day record: least occupied upper bound 10, greatest lower bound 5.
++        let rec = [10.0f32.to_bits(), 5.0f32.to_bits(), 0x0f, 0];
++        assert!(aux_usable(AUX_EMPTY, true, false, upper, rec));
++        assert!(!aux_usable(AUX_EMPTY, true, false, bare, rec));
++        assert!(aux_usable(AUX_EMPTY, true, true, bare, rec));
++        // Page-less but still stamped is no solo entry.
++        assert!(!aux_usable(AUX_EMPTY, true, true, Coarse { page: 0, ..upper }, rec));
++        assert!(!aux_usable(AUX_EMPTY, true, false, partial, rec));
++        assert!(!aux_usable(AUX_EMPTY, true, false, faint, rec));
++        assert!(!aux_usable(AUX_EMPTY, true, false, upper, [1, rec[1], rec[2], 0]));
++        let above = [11.0f32.to_bits(), rec[1], rec[2], 0];
++        assert!(!aux_usable(AUX_EMPTY, true, false, upper, above));
++        assert!(!aux_usable(0, true, false, upper, rec));
++        // A dusk record on the cover entry must repeat its two bounds and cover all cells.
++        let dusk = [5.0f32.to_bits(), 10.0f32.to_bits(), !0, !0];
++        assert!(aux_usable(AUX_COVER, true, false, cover, dusk));
++        assert!(!aux_usable(AUX_COVER, true, false, cover, [dusk[0], dusk[1], !0, 1]));
++        assert!(!aux_usable(AUX_COVER, true, false, upper, [dusk[0], dusk[1], 0, 0]));
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

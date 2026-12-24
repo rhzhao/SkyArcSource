@@ -1,0 +1,131 @@
+--- before
++++ after
+@@ -12,4 +12,9 @@
+ //! There is no software intersection fallback: every failure is an `Err`.
+ 
++#[path = "sve219.rs"]
++mod g2;
++#[path = "g2_generation.rs"]
++mod g2_generation;
++
+ use super::ray::Rays;
+ use super::render::shared;
+@@ -101,4 +106,5 @@
+ 
+ pub(super) struct Trace {
++    g2_generation: u32,
+     rays: Rays,
+     terrain: Rays,
+@@ -185,4 +191,22 @@
+ 
+ impl Trace {
++    fn g2_bytes(&self) -> u32 {
++        let n = self.rays.triangles();
++        let original = n as u32 * 16;
++        let bytes = self.surfaces.length() as usize;
++        if self.g2_generation == 0 || bytes != 16 * (n + n.div_ceil(131072)) + 40 {
++            return original;
++        }
++        // SAFETY: header is aligned and within the checked Shared allocation.
++        // This Trace's material buffer is read-only after finish_fleet.
++        let header = unsafe {
++            std::slice::from_raw_parts(
++                self.surfaces.contents().cast::<u8>().add(bytes - 40).cast::<u32>(),
++                8,
++            )
++        };
++        g2::verified_size(bytes, header, n, self.g2_generation).unwrap_or(original)
++    }
++
+     /// Arc07 (or the only loaded type) when Arc49 is absent.
+     fn vehicle(&self, quad: bool, arc49: bool) -> &Vehicle {
+@@ -216,9 +240,8 @@
+     pub fn sizes_for(&self, block_count: usize, quad: bool, arc49: bool) -> [u32; 3] {
+         [
+-            block_count,
+-            self.rays.triangles(),
+-            self.vehicle(quad, arc49).rays.triangles() + 18,
++            block_count as u32 * 16,
++            self.g2_bytes(),
++            (self.vehicle(quad, arc49).rays.triangles() + 18) as u32 * 16,
+         ]
+-        .map(|n| n as u32 * 16)
+     }
+ }
+@@ -535,7 +558,27 @@
+                 .each_mut()
+                 .map(|v| std::mem::take(&mut v.points)),
++            &[],
+         )?;
++        let g2_generation = g2_generation::next("sve");
++        let marks = if g2_generation != 0 && points.length() == (total * 36) as u64 {
++            g2::build(
++                self.classes.iter().flat_map(|v| v.surfaces.iter()),
++                total,
++                g2_generation,
++            )
++        } else {
++            None
++        };
++        if g2_generation != 0 && marks.is_none() {
++            eprintln!("G2 fallback: no proof for generation {g2_generation}");
++        }
+         let rays = Rays::build_buffer(d, q, gate, points, total)?;
+-        let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
++        let surfaces = concatenate(
++            d,
++            total,
++            self.classes.map(|v| v.surfaces),
++            marks.as_deref().unwrap_or_default(),
++        )?;
++        drop(marks);
+         let terrain = if self.cap >= 7_500_000 {
+             Rays::survey(d, q, gate, survey, &self.indices)?
+@@ -558,4 +601,5 @@
+         let drone = Vehicle::new(d, q, gate, drone)?;
+         Ok(Trace {
++            g2_generation,
+             rays,
+             terrain,
+@@ -571,9 +615,24 @@
+     count: usize,
+     chunks: [Vec<T>; CLASSES],
++    tail: &[u32],
+ ) -> Result<Buffer, String> {
+     let bytes = count
+         .checked_mul(std::mem::size_of::<T>())
+         .ok_or("ray: allocation overflow")?;
+-    let out = shared(d, bytes as u64)?;
++    let extra: &[u8] = bytemuck::cast_slice(tail);
++    let (out, append) = if extra.is_empty() {
++        (shared(d, bytes as u64)?, false)
++    } else {
++        match bytes
++            .checked_add(extra.len())
++            .and_then(|n| shared(d, n as u64).ok())
++        {
++            Some(buffer) => (buffer, true),
++            None => {
++                eprintln!("G2 fallback: optional surface extension unavailable");
++                (shared(d, bytes as u64)?, false)
++            }
++        }
++    };
+     let mut offset = 0;
+     for chunk in chunks {
+@@ -592,4 +651,15 @@
+     }
+     assert_eq!(offset, bytes);
++    if append {
++        // SAFETY: append is set only for the checked extended allocation.
++        // No existing material byte is overwritten or moved.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                extra.as_ptr(),
++                out.contents().cast::<u8>().add(bytes),
++                extra.len(),
++            );
++        }
++    }
+     Ok(out)
+ }

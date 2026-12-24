@@ -1,0 +1,209 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R24 requires the frozen target through completion and pairs exports with P1 verification.
++//! R25 seals private exports structurally, then validates the actual map and DIR together.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -1457,10 +1457,10 @@
+     pool: &PoolBuf, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
+-    write_coarse_day(format, rect, entries, dir, pool, dirty)
++    write_coarse_day::<false>(format, rect, entries, dir, pool, dirty)
+ }
+ 
+-fn write_coarse_day(
++fn write_coarse_day<const SEEDED: bool>(
+     format: Format, rect: Rect, entries: &[Coarse], dir: &mut DirBuf,
+     pool: &PoolBuf, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+@@ -1471,7 +1471,11 @@
+     {
+         return Err(Fault::Check);
+     }
+-    bounds(rect, dir.fine_grid())?;
++    // Only the exclusive Writer has already checked the complete
++    // disjoint schedule and seeded every destination before its first row.
++    if !SEEDED {
++        bounds(rect, dir.fine_grid())?;
++    }
+     let p = rect.pages();
+     if p.w().checked_mul(p.h()) != Some(entries.len()) {
+         return Err(Fault::Size);
+@@ -1481,7 +1485,7 @@
+     let index = |i: usize| start + (i / p.w()) * cw + i % p.w();
+     // Validate the whole strip before exposing even a single empty state.
+     for (i, e) in entries.iter().enumerate() {
+-        if !vacant(&format, dir, index(i)) {
++        if !SEEDED && !vacant(&format, dir, index(i)) {
+             reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+@@ -2328,7 +2332,9 @@
+         {
+             return Err(Fault::Snapshot);
+         }
+-        write_coarse_day(self.format, rect, entries, self.dir, pool, dirty)?;
++        // enter matched the next original rect. No other route or writer
++        // can modify an unvisited row, even on the zero-page path.
++        write_coarse_day::<true>(self.format, rect, entries, self.dir, pool, dirty)?;
+         self.advance(dirty, 0)
+     }
+ 
+@@ -2359,11 +2365,17 @@
+         let flags = self.dir.words[layout::H_FLAGS];
+         let columns = self.format.columns();
+         let ticket = self.ticket;
++        let mut rejected = false;
+         let receipt = lower::raster_dusk_coarse_charged(
+             target.plan, req, actual, points, rows, flags, columns, strips, grant, peak,
+             |rect, hi, lo, floor| {
+-                // S2 propagates each rejection immediately. Keep the
+-                // writer closed between callbacks and through final checks.
++                // No retry after a partial callback, even if the producer
++                // attempts to continue. A dense empty band needs the same
++                // live source as a band with real coverage.
++                if rejected || !req.live() {
++                    rejected = true;
++                    return Err(Fault::Snapshot);
++                }
+                 self.stopped = false;
+                 let result = match &mut pool {
+                     DuskPool::Whole(p) => self.whole(ticket, rect, hi, lo, floor,
+@@ -2372,10 +2384,11 @@
+                         0, policy, dirty, &mut **l, target.runs, target.cluster, |_| None),
+                 };
+                 self.stopped = true;
++                rejected = result.is_err();
+                 result
+             },
+         )?;
+-        if self.next != strips.len() || !req.live() || !target.plan.ticket().live() {
++        if rejected || self.next != strips.len() || !req.live() || !target.plan.ticket().live() {
+             return Err(Fault::Snapshot);
+         }
+         if receipt.0.iter().any(|&n| n > MAX_VISITS.min(super::upload::DIRECTION_BUDGET)) {
+@@ -2470,9 +2483,20 @@
+             out.copy_from_slice(bits);
+         }
+         let words = (self.format.cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Size)?;
+-        let abi = self.dir.abi();
+-        let sun: V = std::array::from_fn(|i| f32::from_bits(self.dir.words[layout::H_SUN + i]));
+-        let used = self.dir.seal_validated(words, sun, self.ticket, abi, bits)?;
++        let used = if exported.is_some() {
++            // Exactly the structural part of P1 seal_validated. This DIR
++            // stays inaccessible in FullSeal. Only validate_into can move
++            // it out, after P1 verify_claims runs the entire value gate
++            // with the caller's frame and the job's actual exported bits.
++            // Keep BOTH slot reconciliations: the second input is mutable
++            // outside this receipt and may differ even at the same address.
++            self.dir.seal_claims(words, bits)?
++        } else {
++            // No exported bits, hence no verify_claims at end.
++            let abi = self.dir.abi();
++            let sun: V = std::array::from_fn(|i| f32::from_bits(self.dir.words[layout::H_SUN + i]));
++            self.dir.seal_validated(words, sun, self.ticket, abi, bits)?
++        };
+         if used as usize != self.staged {
+             return Err(Fault::Pool);
+         }
+@@ -2515,7 +2539,6 @@
+ struct ExactBinding {
+     ticket: Ticket,
+     direct: bool,
+-    grant: Option<super::dirty::Ticket>,
+     pool_id: Option<super::dirty::DirectOwner>,
+     format: Format,
+     header: [u32; HEAD_WORDS],
+@@ -2572,7 +2595,6 @@
+         let binding = ExactBinding {
+             ticket,
+             direct,
+-            grant: None,
+             pool_id: None,
+             format,
+             header: dir.words[..HEAD_WORDS].try_into().map_err(|_| Fault::Size)?,
+@@ -2635,17 +2657,21 @@
+     }
+ 
+     fn completed(&self) -> Option<&ExactBinding> {
++        // Target retains the original immutable Plan through finish_exact.
++        // A second Ticket clone in the Direct branch would name the same
++        // S6 state. Keep the independent physical owner witness instead.
++        let plan = self.target?.plan;
++        let binding = self.binding.as_ref()?;
+         if self.next != self.strips.len() || self.remaining_pages != 0 || self.empty.is_some()
+-            || !self.target.is_some_and(|t| t.plan.ticket().live())
++            || !plan.ticket().live() || plan.layout_ticket() != binding.ticket || plan.all()
+         {
+             return None;
+         }
+         // Zero capacity still has Some(empty bitmap) on a real run.
+         // Only Local::finish_exact can authorise a zero-run restamp.
+-        let binding = self.binding.as_ref()?;
+-        let direct_write = binding.direct && !self.strips.is_empty();
+-        if binding.pool_id.is_some() != direct_write || binding.grant.is_some() != direct_write
+-            || binding.grant.as_ref().is_some_and(|g| !g.live() || g.layout_ticket() != binding.ticket)
++        let wrote = !self.strips.is_empty();
++        if binding.pool_id.is_some() != (wrote && binding.direct)
++            || binding.mirror.is_some() != (wrote && !binding.direct)
+         {
+             return None;
+         }
+@@ -2826,13 +2852,12 @@
+ ) -> Result<(), Fault> {
+     // Even a run with no fine requests belongs to the same job and
+     // physical ledger. The numeric layout ticket alone is insufficient.
+-    let same = exact.binding.as_mut().is_some_and(|b| {
+-        b.direct && !plan.all() && b.ticket == plan.layout_ticket()
+-            && b.grant.get_or_insert_with(|| plan.ticket().clone()).same(plan.ticket())
+-            && b.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
+-    });
+-    if !same || ledger.staged_count() != exact.staged
+-        || !exact.target.is_some_and(|t| t.plan.ticket().same(plan.ticket()))
++    if !exact.target.is_some_and(|t| t.plan.ticket().same(plan.ticket()))
++        || !plan.ticket().live() || plan.all() || ledger.staged_count() != exact.staged
++        || !exact.binding.as_mut().is_some_and(|b| {
++            b.direct && b.ticket == plan.layout_ticket()
++                && b.pool_id.get_or_insert_with(|| ledger.owner()).matches(ledger)
++        })
+     {
+         exact.interrupt();
+         return Err(Fault::Snapshot);
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R24 pins the source payload before applying any selection."""
++"""R12 S3. R25 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "445457ea9a04c3c5b7a3b239974fd93bc2e4723a56f2ccafc13ee2ee42c20a8f"
++INDEX_SHA256 = "8bb214274c51d72c6396fcb3f79032233b46c7452170174f6f592d7c56fac0b1"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R24 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R24 "):
+-        raise ValueError("S3 requires adjacent R24 sources")
++    if not step.startswith(b'"""R12 S3. R25 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R25 "):
++        raise ValueError("S3 requires adjacent R25 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R24 payload")
++        raise ValueError("S3 index.rs differs from the R25 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 

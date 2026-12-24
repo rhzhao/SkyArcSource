@@ -1,0 +1,263 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R16. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R17. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1143,16 +1143,12 @@
+         let sun = key.inputs.projection.sun.map(f32::from_bits);
+         let day = self.dirs.day.map(f32::from_bits);
+         let dusk = self.dirs.dusk.map(f32::from_bits);
+-        // This opt-in protocol reserves zero for missing identity/version.
+-        // AsStamp describes a nonempty opaque stream, so it cannot be
+-        // certified by an empty caster inventory.
++        // prepare already excluded missing identities. A nonempty
++        // stamped opaque stream must also have a known caster.
+         if !self.complete || self.target != key || !self.floor.is_finite()
+             || key.inputs.resource.id == 0 || !inventory.complete
+             || !inventory.objects.iter().any(|o| o.caster)
+-            || inventory.objects.iter().any(|o|
+-                o.id == 0 || o.revision == 0 || o.mesh.id == 0 || o.mesh.version == 0
+-                    || o.material.id == 0 || o.material.version == 0
+-                    || (o.receiver && o.bounds.lo[1] < self.floor))
++            || inventory.objects.iter().any(|o| o.receiver && o.bounds.lo[1] < self.floor)
+             || admit07::blocks_dirs(day, dusk) != Some(self.dirs)
+             || light07::day_of(day) != Some(true) || light07::day_of(dusk) != Some(false)
+             || !shadow07::blocks_dir_ok(&self.dirs, sun, f32::from_bits(deps.sun_w))
+@@ -1168,8 +1164,7 @@
+     fn impact(
+         &self, base: &Scene, next: &Inventory, motion: &[Motion], left: &mut usize,
+     ) -> Result<super::admit07::Impact07, Reason> {
+-        use super::admit07::{Impact07, Region07};
+-        use super::shadow07::{blocks_dirty, town_shadow_bounds};
++        use super::admit07::{Edit07, Impact07, ImpactAcc07, Region07};
+         if self.base != Some(base.key) || self.log.base() != Some(base.key.snapshot)
+             || motion.iter().any(|p| p.id == 0)
+         {
+@@ -1200,31 +1195,70 @@
+         let bytes = regions.capacity().checked_mul(std::mem::size_of::<Region07>())
+             .ok_or(Reason::DirtyBudget)?;
+         *left = (*left).checked_sub(bytes).ok_or(Reason::DirtyBudget)?;
++        // Replay the ID-bearing source through C02's actual merger. Keep
++        // the publisher's region list as the sole retained result. Only a
++        // bounded scratch batch overlaps it, including Vec growth.
++        let pair = std::mem::size_of::<Edit07>() + std::mem::size_of::<Region07>();
++        let mut chunk = 32usize;
++        while chunk > 4 && (chunk > regions.len() || 2 * chunk * pair > *left) {
++            chunk /= 2;
++        }
++        if 2 * chunk * pair > *left {
++            return Err(Reason::DirtyBudget);
++        }
++        let mut expected = ImpactAcc07::new();
++        if !expected.bind_base(base.key.snapshot) {
++            return Err(Reason::MissingImpact);
++        }
++        expected.record_relight(base.key.inputs.projection.sun, self.target.inputs.projection.sun);
+         let mut at = 0usize;
+-        let mut consume = |b: Bounds| -> Result<(), Reason> {
+-            let a = [b.lo[0], b.lo[1], b.lo[2], b.hi[0], b.hi[1], b.hi[2]];
+-            let expected = Region07 {
+-                town: town_shadow_bounds(a, self.floor, sun).ok_or(Reason::MissingImpact)?,
+-                blocks_day: blocks_dirty(a, self.dirs.day.map(f32::from_bits)),
+-                blocks_dusk: blocks_dirty(a, self.dirs.dusk.map(f32::from_bits)),
++        let mut flush = |acc: &mut ImpactAcc07| -> Result<(), Reason> {
++            if acc.is_empty() {
++                return Ok(());
++            }
++            let Impact07::Regions(batch) = acc.take(self.floor, sun, &self.dirs) else {
++                return Err(Reason::MissingImpact);
+             };
+-            let offset = regions[at..].iter().position(|r| *r == expected)
+-                .ok_or(Reason::MissingImpact)?;
+-            regions.swap(at, at + offset);
+-            at += 1;
++            if batch.len() != acc.len() {
++                return Err(Reason::MissingImpact);
++            }
++            for item in batch {
++                let offset = regions[at..].iter().position(|r| *r == item)
++                    .ok_or(Reason::MissingImpact)?;
++                regions.swap(at, at + offset);
++                at += 1;
++            }
++            acc.clear();
++            if !acc.bind_base(base.key.snapshot) {
++                return Err(Reason::MissingImpact);
++            }
+             Ok(())
+         };
++        let bounds = |b: Bounds| [b.lo[0], b.lo[1], b.lo[2], b.hi[0], b.hi[1], b.hi[2]];
+         for (_, old, new, path) in edit_stream(&base.inventory.objects, &next.objects, motion) {
+             if old == new && path.is_empty() {
+                 continue;
+             }
+-            for o in [old, new].into_iter().flatten() {
+-                consume(o.bounds)?;
++            if expected.len() + 2 > chunk {
++                flush(&mut expected)?;
+             }
++            // C02 can elide identical boxes. The records here may still
++            // differ in material, visibility, mesh, or reference version.
++            // Split removal and insertion to preserve their multiplicity.
++            if let Some(o) = old {
++                expected.record(Some(bounds(o.bounds)), None, &[]);
++            }
++            if let Some(o) = new {
++                expected.record(None, Some(bounds(o.bounds)), &[]);
++            }
+             for p in path {
+-                consume(p.swept)?;
++                if expected.len() == chunk {
++                    flush(&mut expected)?;
++                }
++                expected.record(None, None, &[bounds(p.swept)]);
+             }
+         }
++        flush(&mut expected)?;
+         if at != regions.len() {
+             return Err(Reason::MissingImpact);
+         }
+@@ -1440,7 +1474,7 @@
+     /// No local list on a global fallback. Never interpret omitted logs
+     /// on a budgeted full build as proof that no receivers are affected.
+     pub fn local_receivers(&self) -> Option<&[u64]> {
+-        (!self.all()).then_some(self.receivers.as_slice())
++        (self.ticket.live() && !self.all()).then_some(self.receivers.as_slice())
+     }
+ 
+     pub fn authorised_cells(&self) -> Option<u64> {
+@@ -2154,9 +2188,13 @@
+             return Err(Error::InvalidInput);
+         }
+         let unordered = inventory.objects.windows(2).any(|w| w[0].id >= w[1].id);
+-        if budget.is_some() && (!inventory.complete || unordered
+-            || inventory.objects.iter().any(|o| o.id == 0))
+-        {
++        // Never let a legacy caller mark missing identities as a usable
++        // fork base. Complete maps still require consistent references.
++        inventory.complete = inventory.complete && !inventory.objects.is_empty()
++            && inventory.objects.iter().all(|o| o.id != 0 && o.revision != 0
++                && o.mesh.id != 0 && o.mesh.version != 0
++                && o.material.id != 0 && o.material.version != 0);
++        if budget.is_some() && (!inventory.complete || unordered) {
+             // An unusable ID map cannot survive as a future fork base.
+             // Only the separately stamped final AS can rebuild this scene.
+             inventory = Inventory::default();
+@@ -2195,7 +2233,9 @@
+                     && s.source.map(|v| v.triangles) != source.map(|v| v.triangles)) => {
+                 Some(Reason::InputsChanged)
+             }
+-            Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
++            Some(s) if !s.inventory.complete || !inventory.complete
++                || key.inputs.resource.id == 0 || key.inputs.resource.version == 0
++                || motion.iter().any(|p| p.id == 0) => Some(Reason::Incomplete),
+             Some(s) if budget.is_some() && (domain.is_none() || domain != s.domain
+                 || source.is_none()) => Some(Reason::MissingImpact),
+             _ if budget == Some(0) => Some(Reason::DirtyBudget),
+@@ -3146,6 +3186,69 @@
+     }
+ }
+ 
++/// Transfer the existing M2 charge when the frame owner closes registration.
++/// The owner moves this non-cloneable record WITH its old command queue and
++/// workers. No Drop refund: losing proof must never free somebody's budget.
++/// This is the whole admitted scene charge, including both directions and
++/// any shared scratch exactly once. No second per-lease debit or refund.
++#[must_use]
++#[derive(Debug)]
++pub struct SceneHold {
++    bytes: u64,
++    last: u64,
++    completed: u64,
++}
++
++impl SceneHold {
++    /// completed is the already consumed contiguous prefix from this Slot,
++    /// never the maximum observed status or a serial from another scene.
++    pub fn detach(charged: &mut u64, last: u64, completed: u64) -> Option<Self> {
++        if *charged == 0 || completed > last {
++            return None;
++        }
++        Some(Self { bytes: std::mem::take(charged), last, completed })
++    }
++
++    pub fn bytes(&self) -> u64 {
++        self.bytes
++    }
++
++    pub fn completed(&self) -> u64 {
++        self.completed
++    }
++
++    /// Only for a terminal command or one explicitly abandoned by the sole
++    /// submitter. The caller checks command identity and status before pop.
++    pub fn complete_next(&mut self, serial: u64) -> bool {
++        if self.bytes == 0 || serial > self.last || self.completed.checked_add(1) != Some(serial) {
++            return false;
++        }
++        self.completed = serial;
++        true
++    }
++
++    pub fn ready(&self) -> bool {
++        self.bytes != 0 && self.completed == self.last
++    }
++
++    /// While the old P2 owner exists it may consume this same prefix only.
++    /// All resource owners (including checked-out Jobs) must exit before
++    /// refund. Never forward old serials to a replacement. Underflow or
++    /// early release leaves both the charge and the counter untouched.
++    pub fn release(&mut self, live: &AtomicU64, resources_gone: bool) -> bool {
++        if !resources_gone || !self.ready() {
++            return false;
++        }
++        if live.fetch_update(Ordering::AcqRel, Ordering::Acquire,
++            |current| current.checked_sub(self.bytes)).is_err()
++        {
++            return false;
++        }
++        self.bytes = 0;
++        true
++    }
++}
++
+ /// One accounting window, including the temporary lease checked before a
+ /// flip. P2 owns the buffers, its container slack and workspace separately.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R16 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R17 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "6d029360474ccd98314796578749b9e152f808366d772b7c7a4d88a55cd1e80f"
++PAYLOAD = "8b0912ba3ee0d6a3a1fedb1d3ca1e1d74d3bb2f0692a473e0550f44ee4843a29"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R16 snapshot")
++        raise ValueError("S6 must be loaded from the selected R17 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R16.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R16 payload drift")
++    if not module.startswith(b"//! 07/S6 R17.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R17 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

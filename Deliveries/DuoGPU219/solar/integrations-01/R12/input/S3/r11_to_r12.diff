@@ -1,0 +1,447 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,6 +1,8 @@
+-//! R02 / 07 / R11 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
++//! Both frozen hosts initialise via Scope::All, regardless of the backend.
++//! Exact requires a future stable inventory and a separate S6 local grant.
+ use super::layout::{
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, State, Ticket, View,
+     AUX_COVER, AUX_EMPTY, AUX_SOLO, AUX_WORDS, COARSE_AXIS_MAX, EMPTY, FLAG_LOWER, FLAG_UPPER,
+@@ -250,10 +252,9 @@
+                 // build. Successful no-cover is the finite EMPTY marker.
+                 let empty = h.to_bits() == EMPTY[0].to_bits();
+                 let no_cover = witness.to_bits() == EMPTY[1].to_bits();
+-                if !(empty || zok(h))
+-                    || !(no_cover || (!empty && zok(witness) && witness <= h))
+-                    || zero_pair(h, witness)
+-                {
++                // Validate BOTH source planes even on an upper-only target.
++                // Passing use_lower here could hide an unfinished witness.
++                if !layout::cell_good(h, witness, true) || (empty && !no_cover) {
+                     return Err(Fault::NonFinite);
+                 }
+                 let l = if use_lower { witness } else { EMPTY[1] };
+@@ -429,7 +430,7 @@
+         let cap = w[H_PAGE_CAP];
+         // Capacity in this header is logical. Check backing separately,
+         // before any strip can clear a summary or acquire a slot.
+-        if cap >= 1 << 24 {
++        if cap > layout::SLOT_LIMIT || w[layout::H_PAGES_USED] > cap {
+             return Err(Fault::Pool);
+         }
+         // cw, ch <= 2048. All three columns fit in 32-bit word offsets.
+@@ -492,32 +493,6 @@
+         bits
+     }
+ 
+-    // One preflight for a checked, single-row run, before taking a slot.
+-    // Inspect the raw four-word records including the row byte that get()
+-    // would mask. Both tail columns are contiguous over this same interval.
+-    fn withdrawn_run(&self, dir: &DirBuf, p: Rect, cw: u32) -> bool {
+-        let first = (p.y0 * cw + p.x0) as usize;
+-        let end = first + p.w();
+-        let records = &dir.words[HEAD_WORDS + first * layout::COARSE_WORDS
+-            ..HEAD_WORDS + end * layout::COARSE_WORDS];
+-        let unknown = [UNKNOWN[0].to_bits(), UNKNOWN[1].to_bits(), 0, 0];
+-        if records.chunks_exact(layout::COARSE_WORDS).any(|e| e != &unknown[..]) {
+-            return false;
+-        }
+-        let clear = |a: usize, b: usize| dir.words[a..b].iter().all(|&v| v == 0);
+-        if self.near != 0 && !clear(self.near + first, self.near + end) {
+-            return false;
+-        }
+-        if self.aux != 0 && !clear(self.aux + first * AUX_WORDS, self.aux + end * AUX_WORDS) {
+-            return false;
+-        }
+-        // The last dirty run in a shared tile restores its summary.
+-        if let Some(grid) = self.summary {
+-            return clear(grid.offset(p.x0 / 4, p.y0 / 4), grid.offset(p.x1.div_ceil(4), p.y0 / 4));
+-        }
+-        true
+-    }
+-
+     fn clear_columns(&self, dir: &mut DirBuf, ci: usize) {
+         if self.near != 0 {
+             dir.words[self.near + ci] = 0;
+@@ -840,13 +815,31 @@
+     Ok(())
+ }
+ 
+-// An invalidated destination must have neither a page nor stale row bits.
+-// P1 get() intentionally masks the high byte under both ABIs.
+-fn vacant(dir: &DirBuf, ci: usize) -> bool {
++// Full builds may start on fresh zeroed storage or P2's pre-cleared DIR.
++// Neither representation certifies Empty. Local jobs require withdrawal.
++fn vacant(format: &Format, dir: &DirBuf, ci: usize) -> bool {
+     let base = HEAD_WORDS + layout::COARSE_WORDS * ci;
+-    dir.words[base + 2] == 0 && dir.words[base + 3] == 0
++    if dir.words[base] != 0 {
++        return layout::withdrawn(dir, ci);
++    }
++    let aux = format.aux + ci * AUX_WORDS;
++    dir.words[base..base + layout::COARSE_WORDS].iter().all(|&w| w == 0)
++        && (format.near == 0 || dir.words[format.near + ci] == 0)
++        && (format.aux == 0 || dir.words[aux..aux + AUX_WORDS].iter().all(|&w| w == 0))
+ }
+ 
++// Only for a bounds-checked destination on the unpublished fork. Forget
++// references, rows, stamps, columns and intersecting summaries, never
++// ownership. The mirror's dirty list or S6 ledger already owns cleanup.
++fn reject_strip(dir: &mut DirBuf, p: Rect) {
++    let cw = dir.coarse_grid()[0];
++    for y in p.y0..p.y1 {
++        for x in p.x0..p.x1 {
++            let _ = layout::retire_entry(dir, (y * cw + x) as usize);
++        }
++    }
++}
++
+ /// Optional S1 upper-only route. Accept ONLY a successful coarse_day
+ /// result (or a certified empty bin) from the same grant. P2 charges
+ /// its visits before entry. A failed fine build must never arrive here.
+@@ -872,7 +865,8 @@
+     let index = |i: usize| start + (i / p.w()) * cw + i % p.w();
+     // Validate the whole strip before exposing even a single empty state.
+     for (i, e) in entries.iter().enumerate() {
+-        if !vacant(dir, index(i)) {
++        if !vacant(&format, dir, index(i)) {
++            reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+         let ok = match e.state() {
+@@ -881,6 +875,7 @@
+             _ => false,
+         };
+         if !ok || e.code() != 0 || e.page != 0 {
++            reject_strip(dir, p);
+             return Err(Fault::Check);
+         }
+     }
+@@ -1185,17 +1180,29 @@
+     let cap = ledger.page_cap();
+     let words = (cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Pool)?;
+     let physical = sink.sink_words();
+-    if cap >= 1 << 24 || physical < words.max(4) || physical > u32::MAX as usize {
++    if physical < 4 || physical > u32::MAX as usize
++        || layout::slot_bound(&dir.words, physical)? != cap
++    {
+         return Err(Fault::Pool);
+     }
+     let result = index_strip_direct(
+         ticket, rect, hi, lo, all_min, dir, words, policy, dirty,
+         |ci, valid, ph, pl| ledger.write_to(plan, ci, valid, ph, pl, sink).map_err(ledger_fault),
+     );
++    finish_direct_strip(plan, dir, rect, result)
++}
++
++// Full Plan adapters only. A successful commit established the bounds.
++// An earlier error may have refused an arbitrary rectangle before entry.
++fn finish_direct_strip(
++    plan: &super::dirty::Plan, dir: &mut DirBuf, rect: Rect, result: Result<(), Fault>,
++) -> Result<(), Fault> {
++    result?;
+     if !plan.ticket().live() {
++        reject_strip(dir, rect.pages());
+         return Err(Fault::Snapshot);
+     }
+-    result
++    Ok(())
+ }
+ 
+ fn plan_ticket(plan: &super::dirty::Plan, dir: &DirBuf, rect: Rect) -> Result<Ticket, Fault> {
+@@ -1232,6 +1239,7 @@
+ enum Progress {
+     #[default]
+     Stopped,
++    Restamp,
+     Open,
+     Complete,
+ }
+@@ -1288,11 +1296,8 @@
+         if direct && SCORE_CAP {
+             return Err(Fault::Check);
+         }
+-        // The fork still has its resident's sealed usage count until
+-        // P2 seals the new header. Never infer occupancy from that count.
+-        if dir.words[layout::H_PAGES_USED] > format.cap {
+-            return Err(Fault::Pool);
+-        }
++        // Format checked the old header count against capacity. Only
++        // claimed() determines the actual post-withdrawal occupancy.
+         let grid = dir.fine_grid();
+         let mut previous: Option<Rect> = None;
+         let mut remaining_pages = 0usize;
+@@ -1323,7 +1328,7 @@
+         // For a nonempty list even a zero-capacity table must contain no
+         // surviving references. P1 scans once with a zero-length bitmap.
+         let (claims, progress) = if strips.is_empty() {
+-            (Claims::default(), Progress::Complete)
++            (Claims::default(), Progress::Restamp)
+         } else {
+             (Claims(Some(layout::claimed(&dir.words)?)), Progress::Open)
+         };
+@@ -1339,12 +1344,16 @@
+     }
+ 
+     fn completed(&self) -> Option<&ExactBinding> {
+-        if self.progress != Progress::Complete || self.next != self.strips.len()
+-            || self.remaining_pages != 0
+-        {
++        if self.next != self.strips.len() || self.remaining_pages != 0 {
+             return None;
+         }
+-        self.binding.as_ref()
++        // Zero capacity still has Some(empty bitmap) on a real run.
++        // Only Local::finish_exact can authorise a zero-run restamp.
++        match (self.progress, self.strips.is_empty(), self.claims.0.is_some()) {
++            (Progress::Restamp, true, false) | (Progress::Complete, false, true) =>
++                self.binding.as_ref(),
++            _ => None,
++        }
+     }
+ 
+     /// S6 passes the ORIGINAL run count, not the remaining count. S6
+@@ -1382,10 +1391,11 @@
+         // Split field borrows before borrowing Local exclusively. No
+         // reference into Local or into the directory crosses submit.
+         let claims = &mut self.claims;
++        let mut wrote = false;
+         // S6 checks the next authorised run before invoking this closure.
+         // Keep our gate inside it so a mismatch also fails the S6 job.
+         // S6 can still reject a cancelled ticket after the final write.
+-        local.submit(dir, rect, |dir| {
++        let result = local.submit(dir, rect, |dir| {
+             let gain = policy.min_gain.to_bits();
+             if !expected || !binding.same_fork(dir)
+                 || *binding.gain.get_or_insert(gain) != gain
+@@ -1408,23 +1418,40 @@
+             commit_prepared::<1, true>(
+                 binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims,
+             )?;
++            wrote = true;
+             if let LocalSource::Direct(plan) = source {
+                 if !plan.ticket().live() {
+                     return Err(Fault::Snapshot);
+                 }
+             }
+             Ok(())
+-        })?;
+-        self.remaining_pages = self.remaining_pages.checked_sub(rect.w() / PAGE_SIDE as usize)
+-            .ok_or(Fault::Check)?;
+-        self.next += 1;
++        });
++        if let Err(fault) = result {
++            // A post-write revocation may arrive after the DIR and SUPER
++            // were rebuilt. Never scrub a rectangle denied before entry.
++            if wrote {
++                reject_strip(dir, rect.pages());
++            }
++            return Err(fault);
++        }
++        if !wrote {
++            return Err(Fault::Snapshot);
++        }
++        let next = self.next + 1;
++        let left = self.remaining_pages.checked_sub(rect.w() / PAGE_SIDE as usize);
++        let (remaining, progress) = match (next == self.strips.len(), left) {
++            (true, Some(0)) => (0, Progress::Complete),
++            (false, Some(n)) if n > 0 => (n, Progress::Open),
++            _ => {
++                reject_strip(dir, rect.pages());
++                return Err(Fault::Check);
++            }
++        };
++        self.remaining_pages = remaining;
++        self.next = next;
+         self.staged = dirty.pages.len();
+         self.dropped = dirty.dropped;
+-        self.progress = match (self.next == self.strips.len(), self.remaining_pages == 0) {
+-            (true, true) => Progress::Complete,
+-            (false, false) => Progress::Open,
+-            _ => return Err(Fault::Check),
+-        };
++        self.progress = progress;
+         Ok(())
+     }
+ }
+@@ -1471,10 +1498,7 @@
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     // Even a pure Empty strip can lose its authority during construction.
+-    if !plan.ticket().live() {
+-        return Err(Fault::Snapshot);
+-    }
+-    result
++    finish_direct_strip(plan, dir, rect, result)
+ }
+ 
+ /// R8. The plan and slot ledger must belong to this one physical pool.
+@@ -1493,10 +1517,7 @@
+         plan, ledger, pool_words, clusters: true, exact: false, destination: &mut destination,
+     };
+     let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+-    if !plan.ticket().live() {
+-        return Err(Fault::Snapshot);
+-    }
+-    result
++    finish_direct_strip(plan, dir, rect, result)
+ }
+ 
+ /// P2 selects this entry only for a full Whole build. A score heap can
+@@ -1754,13 +1775,16 @@
+     let cw = dir.coarse_grid()[0];
+     // No partial writes if a destination still carries an old proof.
+     if EXACT {
+-        if !format.withdrawn_run(dir, p, cw) {
++        let run = layout::PageRun { cy: p.y0, x0: p.x0, x1: p.x1 };
++        if !layout::withdrawn_run(dir, run) {
++            reject_strip(dir, p);
+             return Err(Fault::Snapshot);
+         }
+     } else {
+         for y in p.y0..p.y1 {
+             for x in p.x0..p.x1 {
+-                if !vacant(dir, (y * cw + x) as usize) {
++                if !vacant(&format, dir, (y * cw + x) as usize) {
++                    reject_strip(dir, p);
+                     return Err(Fault::Snapshot);
+                 }
+             }
+@@ -1770,10 +1794,10 @@
+     // A strip can cut a 4x4 group on any edge. Withdraw its whole old
+     // summary before changing even the first member. Failed writes leave
+     // the group cleared, including old extrema from unaffected neighbours.
+-    if !EXACT {
+-        if let Some(grid) = format.summary {
+-            grid.clear(dir, p);
+-        }
++    // P1 also accepts a canonical reduction over unaffected neighbours.
++    // Keep even that record silent until this writer has finished.
++    if let Some(grid) = format.summary {
++        grid.clear(dir, p);
+     }
+     let mut write = || -> Result<(), Fault> {
+         // Raster workers may finish out of order. Only the job owner
+@@ -1826,13 +1850,7 @@
+         // Failed candidates must be discarded. Zero private entries without
+         // retiring any slot twice. P2 uses dirty.pages for a mirror or
+         // the owning S6 job's discard_checked for direct writes.
+-        for y in p.y0..p.y1 {
+-            for x in p.x0..p.x1 {
+-                let ci = (y * cw + x) as usize;
+-                dir.set(ci, Coarse::UNKNOWN);
+-                format.clear_columns(dir, ci);
+-            }
+-        }
++        reject_strip(dir, p);
+         return Err(fault);
+     }
+     if let Some(grid) = format.summary {
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R11 S3. M2 pins both regular files before loading this assembly step."""
++"""R12 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,15 +16,46 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R11 S3.') or not data.startswith(b"//! R02 / 07 / R11 / S3."):
+-        raise ValueError("S3 requires adjacent R11 sources")
++    if not step.startswith(b'"""R12 S3.') or not data.startswith(b"//! R02 / 07 / R12 / S3."):
++        raise ValueError("S3 requires adjacent R12 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 
+-def apply(root: Path, *, work=None, score_cap=False, src=None, d=None):
++def _frozen_host(apple: Path):
++    # R12 M2 BASELINES. Use trace as the selector for the entire row,
++    # never independent allowlists. No dependency on a live package.
++    names = ("scene.rs", "render.rs", "pipeline.rs", "mod.rs", "lab218.rs")
++    profiles = {
++        "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": (
++            "8a3f7a177bdb756bd42ed8cdd4945bd27b75303938ca0fc7313d3ce1910004cc",
++            "0b7255fa869ecfae01d9d0e8aa4b10f0c3a34d09b927949d0a5c24beb9c27479",
++            "59694974d7aad7d2cff0b59e8124dec45a40a9947a896ca172aedefd52bcbbc1",
++            "141b5213a7b386510e00de4c33deb4d40d07b2f7dd8657c53efd283e046d59ae",
++            "49da221aaeacbb80d668cb510f3a73e4f878075751b3cad76b4f4bec47fea572",
++        ),
++        "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": (
++            "24cb33e537ec0cff93c900d84b7c685992e0cb2e49dca90c3a2e5b6cf60e5016",
++            "6d2d5ac34bb9e507fb451c28d076edc583367db720f6f832ce41a933dffc9ba5",
++            "e4ebf2512cff8717156d74c5785602e2419a058f5f00b66d02c970ef180ccd8a",
++            "85caa3ac0db5fec4d1164ce9d5a651311896f93e23af6eac326cb08bf2ddbb2f",
++            "2e4160488e4396698e3d4ea601d55a82afcda3c728adcbfdaddfb1ace3632da8",
++        ),
++    }
++    digest = sha256(_read(apple / "trace.rs")).hexdigest()
++    if digest not in profiles or tuple(
++            sha256(_read(apple / name)).hexdigest() for name in names) != profiles[digest]:
++        raise ValueError("S3 requires an intact plain218 or dev221c host profile")
++    if sha256(_read(apple / "lighting.wgsl")).hexdigest() != (
++            "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"):
++        raise ValueError("S3 lighting source drift")
++
++
++def apply(root: Path, *, work=None, src=None, d=None, score_cap=False):
+     if type(score_cap) is not bool:
+         raise ValueError("S3 score_cap must be boolean")
+-    if src is not None and Path(src).absolute() / "S3" != Path(__file__).absolute().parent:
++    owner = Path(__file__).absolute().parent
++    src = owner.parent if src is None else Path(src).absolute()
++    if ".." in src.parts or src / "S3" != owner or src.resolve(strict=True) != src:
+         raise ValueError("S3 must be loaded from the selected source tree")
+     data, pinned = _sources()
+     switch = b"pub const SCORE_CAP: bool = false;"
+@@ -35,32 +66,31 @@
+     # M2 supplies D explicitly. Standalone assembly may use the enclosing
+     # snapshot, never a fixed installation or a previous round's sources.
+     if d is None:
+-        base = next((p for p in Path(__file__).absolute().parent.parents
+-                     if (p / "baseline/A1.sha256").is_file()), None)
++        base = next((p for p in src.parents if (p / "baseline/218.sha256").is_file()), None)
+     else:
+         base = Path(d).absolute()
+-    if (base is None or base.resolve(strict=True) != base
+-            or (base / "baseline").is_symlink() or not (base / "baseline/A1.sha256").is_file()):
++    if (base is None or ".." in base.parts or base.resolve(strict=True) != base
++            or base not in src.parents or src.relative_to(base).parts[0].casefold()
++            in {"work", "baseline", "packages"}):
+         raise ValueError("S3 requires the selected snapshot's baseline root")
++    manifest = base / "baseline/218.sha256"
++    if (manifest.resolve(strict=True) != manifest or not manifest.is_file()
++            or sha256(manifest.read_bytes()).hexdigest() !=
++            "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
++        raise ValueError("S3 requires the frozen R02 source manifest")
+     allowed = base / "work"
+     work = allowed if work is None else Path(work).absolute()
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+     if ((work != allowed and allowed not in work.parents)
+-            or work not in root.parents or ".." in root.parts or work.resolve(strict=True) != work
++            or work not in root.parents or ".." in root.parts or ".." in work.parts
++            or work.resolve(strict=True) != work or root == src or src in root.parents or root in src.parents
+             or not work.is_dir() or root.relative_to(allowed).parts[0].casefold() == "app"
+             or any(part.casefold() == "packages" for part in root.parts)
+             or root.resolve(strict=True) != root or apple.resolve(strict=True) != apple
+             or not apple.is_dir()):
+-        raise ValueError("S3 requires a private 218 clone beneath the selected work directory")
+-    for name, digest in (
+-        ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+-        ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-    ):
+-        anchor = apple / name
+-        if (not anchor.is_file() or anchor.is_symlink()
+-                or sha256(anchor.read_bytes()).hexdigest() != digest):
+-            raise ValueError(f"S3: frozen 218 anchor drift in {name}")
++        raise ValueError("S3 requires a private plain218 or dev221c clone beneath work")
++    _frozen_host(apple)
+     solar = apple / "solar219"
+     if solar.is_symlink() or solar.resolve(strict=False) != solar:
+         raise ValueError("S3 refuses a redirected solar219")

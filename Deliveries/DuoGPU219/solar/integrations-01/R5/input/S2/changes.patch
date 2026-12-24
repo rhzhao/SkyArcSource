@@ -1,0 +1,407 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,14 +1,16 @@
+-//! R4 S2. Default witness: one opaque city-AS face over an expanded cell.
++//! R5 S2. Default witness: one opaque city-AS face over an expanded cell.
+ //! Optional quad pass: exact common edge, coplanarity and certified coverage.
+ //! S3 must independently accumulate S1's upper bound for EVERY possible hit.
+ use super::dirty::Upload;
+-use super::layout::{Coarse, Fault, Rect, State, View, V};
++use super::layout::{Coarse, Fault, Rect, State, View, V, PAGE_SIDE};
+ use super::light07::{self, Cert, FrameGen, LightKey, Route, SceneExtra, PAD};
+ // One preflight for separate and fused paths. It applies P1 STEP_MIN/MAX,
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+ use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, Upper, MAX_VISITS};
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
++/// Split path only. Include changes in the owner's selection key.
++pub const LOCAL_DUSK: bool = false;
+ 
+ type Point = [f64; 3];
+ 
+@@ -255,11 +257,20 @@
+ /// even on incremental rebuild: deletion may reveal a different blocker.
+ /// None means the entire strip (including coarse entries) must be UNKNOWN.
+ pub fn lower(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64> {
++    lower_impl(view, tris, rect, lo, LOCAL_DUSK)
++}
++
++/// Explicit opt-in with the same input, failure and visit contract as lower.
++pub fn lower_local(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64> {
++    lower_impl(view, tris, rect, lo, true)
++}
++
++fn lower_impl(view: &View, tris: &[V], rect: Rect, lo: &mut [f32], local: bool) -> Option<u64> {
+     let visits = if tris.is_empty() || tris.len() % 3 != 0 {
+         None
+     } else {
+         let faces = tris.chunks_exact(3).map(|t| Some([t[0], t[1], t[2]]));
+-        raster(view, faces, rect, lo)
++        raster(view, faces, rect, lo, local)
+     };
+     finish(visits, lo)
+ }
+@@ -368,7 +379,7 @@
+             let k = 3 * id as usize;
+             Some(Some([self.points[k], self.points[k + 1], self.points[k + 2]]))
+         });
+-        raster(self.req.view(), faces, rect, lo)
++        raster(self.req.view(), faces, rect, lo, LOCAL_DUSK)
+     }
+ }
+ 
+@@ -386,6 +397,7 @@
+     faces: impl Iterator<Item = Option<[V; 3]>>,
+     rect: Rect,
+     lo: &mut [f32],
++    local: bool,
+ ) -> Option<u64> {
+     if !supported(view)
+         || rect.x0 >= rect.x1
+@@ -398,6 +410,9 @@
+     {
+         return None;
+     }
++    if local && dusk_sun(view.s) {
++        return local_pages(view, faces, rect, lo);
++    }
+     let stride = rect.w();
+     let rx = PAD / view.dx;
+     let ry = PAD / view.dy;
+@@ -432,6 +447,239 @@
+     Some(visits)
+ }
+ 
++// R5 split path. S1 has already visited the complete outer spans for hi
++// and (when requested) all_min. Nothing below can change those reductions.
++// Merge a bounded set of row-major page cursors instead of materialising a
++// second strip-wide face list. Never carry a cursor across strip builds.
++const BATCH: usize = 16;
++const DONE: (u32, u32) = (u32::MAX, u32::MAX);
++const CHECK_CELLS: u8 = 1 << 3; // the low three bits select unresolved edges
++
++struct LocalFace {
++    face: Cover,
++    span: Rect,
++    next: (u32, u32), // fine (y, x) of next page origin
++    cap: f32,         // upper bound on THIS face's possible lo, never S1 hi
++}
++
++impl LocalFace {
++    fn take_page(&mut self) -> Rect {
++        let (y, x) = self.next;
++        let r = self.span;
++        self.next = if x + PAGE_SIDE < r.x1 {
++            (y, x + PAGE_SIDE)
++        } else if y + PAGE_SIDE < r.y1 {
++            (y + PAGE_SIDE, r.x0 / PAGE_SIDE * PAGE_SIDE)
++        } else {
++            DONE
++        };
++        Rect {
++            x0: x.max(r.x0), y0: y.max(r.y0),
++            x1: (x + PAGE_SIDE).min(r.x1), y1: (y + PAGE_SIDE).min(r.y1),
++        }
++    }
++}
++
++fn local_pages(
++    view: &View, faces: impl Iterator<Item = Option<[V; 3]>>, rect: Rect, lo: &mut [f32],
++) -> Option<u64> {
++    let pad = [PAD / view.dx, PAD / view.dy];
++    let mut batch = Vec::new();
++    batch.try_reserve_exact(BATCH).ok()?;
++    let mut visits = 0_u64;
++    for tri in faces {
++        let witness = Lower::from_face(&ProjectedFace::project(view, tri?)?);
++        let Some(span) = witness.span(view, rect) else { continue };
++        visits = visits.checked_add(span.w() as u64 * span.h() as u64)?;
++        if visits > MAX_VISITS {
++            return None;
++        }
++        let face = witness.0?;
++        // S1 checks all three depths with PAD headroom. These finite
++        // endpoints bracket every successful Cover::bound, even for a
++        // skipped cell. The projected domain and slope guards bound all
++        // intermediate f64 products well below overflow.
++        let cap = light07::conservative_down(face.ceiling - PAD);
++        if !light07::zok(cap) || !light07::zok(light07::conservative_down(face.floor - PAD)) {
++            return None;
++        }
++        let page = span.snap();
++        batch.push(LocalFace { face, span, next: (page.y0, page.x0), cap });
++        if batch.len() == BATCH {
++            drain_pages(&mut batch, pad, rect, lo)?;
++            batch.clear();
++        }
++    }
++    drain_pages(&mut batch, pad, rect, lo)?;
++    Some(visits)
++}
++
++fn drain_pages(
++    batch: &mut [LocalFace], pad: [f64; 2], rect: Rect, lo: &mut [f32],
++) -> Option<()> {
++    // Sort small indices, not planes. A tie keeps the original face order.
++    let mut order: [usize; BATCH] = std::array::from_fn(|i| i);
++    let order = &mut order[..batch.len()];
++    order.sort_unstable_by(|&a, &b| {
++        batch[b].cap.total_cmp(&batch[a].cap).then(a.cmp(&b))
++    });
++    loop {
++        let page = batch.iter().map(|f| f.next).min().unwrap_or(DONE);
++        if page == DONE {
++            return Some(());
++        }
++        // Full pages first. Keep each partial span and only its unresolved
++        // edge bits. No second classification or repeated face setup.
++        let mut deferred = [None; BATCH];
++        let mut count = 0;
++        let mut floor = light07::EMPTY[1];
++        for &i in order.iter() {
++            let f = &mut batch[i];
++            if f.next != page {
++                continue;
++            }
++            let r = f.take_page();
++            if floor >= f.cap {
++                continue;
++            }
++            // A clipped span cannot fill the page. Delay even the first
++            // edge test until full-page witnesses have had their turn.
++            let mask = if r.aligned() {
++                let mask = f.face.unresolved(r, pad)?;
++                if mask == 0 {
++                    floor = f.write(r, mask, pad, rect, lo)?;
++                    continue;
++                }
++                Some(mask)
++            } else {
++                None
++            };
++            deferred[count] = Some((i, r, mask));
++            count += 1;
++        }
++        for &(i, r, saved) in deferred[..count].iter().flatten() {
++            let f = &batch[i];
++            if floor >= f.cap {
++                break; // remaining caps are no larger, only for this page
++            }
++            let mask = match saved {
++                Some(bits) => bits,
++                None => f.face.unresolved(r, pad)?,
++            };
++            f.write(r, mask, pad, rect, lo)?;
++        }
++    }
++}
++
++impl Cover {
++    // The min over the padded union equals the min at the worst padded
++    // corner cell. Preserve the original expression, including operation
++    // order. Test the scale fence before accepting an entire block.
++    fn unresolved(&self, r: Rect, [rx, ry]: [f64; 2]) -> Option<u8> {
++        let a = [f64::from(r.x0) - rx, f64::from(r.y0) - ry];
++        let b = [f64::from(r.x1) + rx, f64::from(r.y1) + ry];
++        if a[0] < -self.scale || a[1] < -self.scale
++            || b[0] > self.scale || b[1] > self.scale
++        {
++            // Possible last-bit disagreement with span's ceil/floor.
++            // Defer to the original per-cell scale and edge tests.
++            return Some(CHECK_CELLS);
++        }
++        let mut mask = 0;
++        for (i, edge) in self.edges.iter().enumerate() {
++            let d = edge.minimum(a, b);
++            if !d.is_finite() {
++                return None;
++            }
++            if d <= self.edge_guard {
++                mask |= 1 << i;
++            }
++        }
++        Some(mask)
++    }
++}
++
++// For one unresolved edge, visit rows from best to worst and columns
++// from worst to best. Rejected columns stay rejected on every later row.
++// The same signed corner and f64 operations as Plane::minimum are used
++// throughout. No addition by recurrence, epsilon stepping or edge divide.
++type Rows = [(u32, u32); PAGE_SIDE as usize];
++
++impl Plane {
++    fn trim(self, r: Rect, [rx, ry]: [f64; 2], guard: f64, rows: &mut Rows) {
++        let mut rejected = 0;
++        for j in 0..r.y1 - r.y0 {
++            let y = if self.y < 0.0 { r.y0 + j } else { r.y1 - 1 - j };
++            if j == 0 || self.y != 0.0 {
++                while rejected < r.x1 - r.x0 {
++                    // The very worst corner already failed in unresolved.
++                    let worst_y = self.y == 0.0 || j + 1 == r.y1 - r.y0;
++                    if rejected != 0 || !worst_y {
++                        let x = if self.x < 0.0 { r.x1 - 1 - rejected } else { r.x0 + rejected };
++                        let a = [f64::from(x) - rx, f64::from(y) - ry];
++                        let b = [f64::from(x + 1) + rx, f64::from(y + 1) + ry];
++                        if self.minimum(a, b) > guard {
++                            break;
++                        }
++                    }
++                    rejected += 1;
++                    if self.x == 0.0 {
++                        rejected = r.x1 - r.x0;
++                    }
++                }
++            }
++            let (left, right) = &mut rows[(y - r.y0) as usize];
++            if self.x < 0.0 {
++                *right = (*right).min(r.x1 - rejected);
++            } else {
++                *left = (*left).max(r.x0 + rejected);
++            }
++        }
++    }
++}
++
++impl LocalFace {
++    // Return a page-wide floor only usable by the caller for a complete
++    // page with mask == 0. Even a depth miss contributes the old cell
++    // value to that minimum, so a hole cannot authorise a page skip.
++    fn write(
++        &self, r: Rect, mask: u8, pad: [f64; 2], rect: Rect, lo: &mut [f32],
++    ) -> Option<f32> {
++        let mut rows = [(r.x0, r.x1); PAGE_SIDE as usize];
++        for (i, edge) in self.face.edges.iter().enumerate() {
++            if mask & (1 << i) != 0 {
++                edge.trim(r, pad, self.face.edge_guard, &mut rows);
++            }
++        }
++        let [rx, ry] = pad;
++        let mut floor = if mask == 0 && r.aligned() {
++            f32::INFINITY
++        } else {
++            light07::EMPTY[1]
++        };
++        for (y, (left, right)) in (r.y0..r.y1).zip(rows) {
++            let base = (y - rect.y0) as usize * rect.w();
++            for x in left..right {
++                let dst = &mut lo[base + (x - rect.x0) as usize];
++                if *dst < self.cap {
++                    let a = [f64::from(x) - rx, f64::from(y) - ry];
++                    let b = [f64::from(x + 1) + rx, f64::from(y + 1) + ry];
++                    if mask != CHECK_CELLS || self.face.inside(a, b) {
++                        if let Some(z) = self.face.bound(a, b) {
++                            if !light07::zok(z) {
++                                return None;
++                            }
++                            *dst = (*dst).max(z);
++                        }
++                    }
++                }
++                floor = floor.min(*dst);
++            }
++        }
++        Some(floor)
++    }
++}
++
+ // J07-R3-01. This optional pass is separate from both S3 rasterizers.
+ // No geometric adjacency, opacity or seam guarantee follows from two
+ // consecutive indices. The production stream must be the final opaque,
+@@ -489,12 +737,12 @@
+         lo.fill(light07::UNKNOWN[1]);
+         return Err(Fault::Check);
+     }
+-    if mode == QuadMode::Exact && !evidence.watertight_shared_edges {
++    if !evidence.watertight_shared_edges {
+         return Ok(());
+     }
+     let mut next = *visits;
+-    let worker = if mode == QuadMode::Guarded { quad_cover_guarded } else { quad_cover };
+-    let result = worker(req.view(), evidence.final_points, rect, hi, lo, &mut next);
++    let result = supplement(req.view(), evidence.final_points, rect, hi, lo,
++                            &mut next, mode == QuadMode::Guarded);
+     if !req.live() {
+         lo.fill(light07::UNKNOWN[1]);
+         return Err(Fault::Snapshot);
+@@ -504,24 +752,21 @@
+     Ok(())
+ }
+ 
+-/// Low-level worker for a host-attested watertight opaque Float3 AS ONLY.
+-/// A user preference or exact vertex equality alone is insufficient. Use
+-/// quad_cover_guarded if the hardware shared-edge contract is unavailable.
+-/// Both entries require immutable same-ticket geometry and finished hi/lo.
++/// Legacy P2 selection carries no AS attestation. Preserve the finished
++/// single-face strip and its charge. Only quad_cover_for_upload may add lo.
+ pub fn quad_cover(
+-    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
+-    visits: &mut [u64; 2],
++    _view: &View, _tris: &[V], _rect: Rect, _hi: &[f32], _lo: &mut [f32],
++    _visits: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    supplement(view, tris, rect, hi, lo, visits, false)
++    Ok(())
+ }
+ 
+-/// Same opaque, unculled AS contract, but no assumption about a shared-edge
+-/// hit. Every subcell crossing the seam needs an independent interior hit.
++/// A backup face does not waive the R5 attestation requirement either.
+ pub fn quad_cover_guarded(
+-    view: &View, tris: &[V], rect: Rect, hi: &[f32], lo: &mut [f32],
+-    visits: &mut [u64; 2],
++    _view: &View, _tris: &[V], _rect: Rect, _hi: &[f32], _lo: &mut [f32],
++    _visits: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    supplement(view, tris, rect, hi, lo, visits, true)
++    Ok(())
+ }
+ 
+ // Exact predicate on a subset of Float3. A rejected coordinate is never
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R4 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R5 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -18,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R4 S2.') or not body.startswith(b"//! R4 S2."):
+-        raise ValueError("S2 requires both R4 sources")
++    if not code.startswith(b'"""R5 S2.') or not body.startswith(b"//! R5 S2."):
++        raise ValueError("S2 requires both R5 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -30,7 +30,7 @@
+     return body
+ 
+ 
+-def apply(root: Path):
++def apply(root: Path, *, local_dusk: bool = False):
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+@@ -50,6 +50,11 @@
+         raise ValueError("S2 requires an unoccupied, local destination")
+     if _snapshot() != body:
+         raise ValueError("S2 changed during assembly")
++    marker = b"pub const LOCAL_DUSK: bool = false;"
++    if type(local_dusk) is not bool or body.count(marker) != 1:
++        raise ValueError("S2 requires a unique default-off local dusk selector")
++    if local_dusk:
++        body = body.replace(marker, b"pub const LOCAL_DUSK: bool = true;", 1)
+     target.mkdir(exist_ok=True)
+     if target.resolve(strict=True) != target or not target.is_dir():
+         raise ValueError("S2 refuses a redirected solar219 directory")
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-c737a9d0d93833c37af1e2c99827a3ab8b43d8f82afc9323db61c355371eb0e6 patch.py
+-d9395929716590891fa5c943e37687705a0d2eb3f6b2ec9975919207759a91fa lower.rs
++8444537354167abb958245ca4b245954ed8085ab7c3163e12e26771fb50ba4ee patch.py
++56433ae63b60f85cc528f76f666dbc4e9c3f06780628ce3b2ce56c2a23c90c7a lower.rs

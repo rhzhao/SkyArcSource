@@ -1,0 +1,842 @@
+--- a/map_patch.py
++++ b/map_patch.py
+@@ -152,8 +152,8 @@
+         tail='\n'+(HERE/'map_cut219.rs').read_text()
+         if undo:
+             source=P['sub'](source,tail,'')
+-        elif 'mod map_cut219' in source or '// I2-220 postcommit' not in source:
+-            raise ValueError('Requires an assembled R5 I2 render hook without map overlay')
++        elif 'mod map_cut219' in source or 'mod use_ticket219' in source or '// I2-220 postcommit' not in source:
++            raise ValueError('Requires an clean I2 render hook without map/use overlay')
+     for old,new in (reversed(EDITS[name]) if undo else EDITS[name]):
+         source=P['sub'](source,new if undo else old,old if undo else new)
+     return source+tail if name==RENDER and not undo else source
+--- a/duo-map-cut.py
++++ b/duo-map-cut.py
+@@ -35,7 +35,7 @@
+ def parse(text,run,final=True):
+     events=[]
+     errors=[]
+-    for flag in ('Duo219 stale','Metal submission error','A1 scene error:',
++    for flag in ('Duo219 stale','Duo219 unbound','Metal submission error','A1 scene error:',
+                  'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
+                  'Metal render target allocation failed'):
+         if flag in text:
+@@ -334,6 +334,8 @@
+         peak_resident_bytes=max((r['resident_bytes'] for r in samples),default=None),
+         read_ms=cost('read'),decode_ms=cost('decode'),source='MapNotes.json only. Embedded assets have no separate file I/O.',
+         log_sha256=hashlib.sha256(text.encode()).hexdigest())
++    if events and 'launch' in events[0]:
++        result['launch']=events[0]['launch']
+     result['console']=meta.get('console')
+     return result,{'first60.csv':maps,'flight.csv':flights,'stream.csv':streams,'load.csv':phases,
+                    'startup.csv':startup},lab
+@@ -438,6 +440,11 @@
+             and type(end['reserved']) is int and end['reserved']==len(lines)-1,'Wrong run or record order')
+     required=dict(schema=2,run=meta['run'],build=meta['build'],entry=meta['entry'],bytes=len(body),
+                   lines=len(lines),crc32=f'{zlib.crc32(body):08x}',stop=end['stop'],reserved=end['reserved'])
++    if any('launch' in e or any(k.startswith('cause_') for k in e) for e in events):
++        launch=events[0].get('launch')
++        require(isinstance(launch,str) and re.fullmatch('[0-9a-f]{32}',launch) and int(launch,16)>0
++                and all(e.get('launch')==launch for e in events),'Mixed or missing launch')
++        required.update(schema=3,launch=launch)
+     require(canonical(marker)==canonical(required),'Invalid map file commitment')
+     console=plain(dest/'launch.log')
+     require(terminal(console.decode(errors='replace'),meta['run'])==end['stop']
+@@ -682,6 +689,9 @@
+     other=offline(cold,entry='cold',**expected)
+     require(first['status']!='incomplete' and other['status']!='incomplete'
+             and first['run']!=other['run'],'Invalid or reused control')
++    if 'launch' in first or 'launch' in other:
++        require('launch' in first and 'launch' in other and first['launch']!=other['launch'],
++                'Reused launch or mixed map protocols')
+     require(re.fullmatch('[a-f0-9]{64}',first.get('unit_digest') or '') and
+             first['unit_digest']==other.get('unit_digest'),'Different or unbound unit')
+     require(all(first[k]==other[k] for k in ('build','period','quality','map_pose','notes_io')),
+--- a/map_replay.py
++++ b/map_replay.py
+@@ -477,7 +477,7 @@
+     console, wire = parse(launch,meta['run'],True)
+     if old is None:
+         wire = dict(status='not_collected')
+-    flags = [s for s in ('Duo219 stale','Metal submission error','A1 scene error:',
++    flags = [s for s in ('Duo219 stale','Duo219 unbound','Metal submission error','A1 scene error:',
+              'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error','Metal render target allocation failed')
+              if s.encode() in launch]
+     trace, origin = console, 'launch.log'
+@@ -493,10 +493,15 @@
+             export['independent'] = details
+             try:
+                 marker = record(data[COMMIT])
+-                require(marker==dict(schema=2 if modern else 1,run=meta['run'],build=meta['build'],entry=meta['entry'],
++                expected=dict(schema=2 if modern else 1,run=meta['run'],build=meta['build'],entry=meta['entry'],
+                         bytes=len(body),lines=len(file_rows),crc32=f'{zlib.crc32(body):08x}',
+                         stop=details['end']['stop'],reserved=details['end']['reserved'])
+-                        and all(uint(marker[k]) for k in ('schema','build','bytes','lines','reserved')),
++                if modern and any('launch' in r for r in file_rows):
++                    key=file_rows[0]['launch']
++                    require(type(key) is str and re.fullmatch('[0-9a-f]{32}',key) and int(key,16)>0
++                            and all(r['launch']==key for r in file_rows),'cross-launch archive')
++                    expected.update(schema=3,launch=key)
++                require(marker==expected and all(uint(marker[k]) for k in ('schema','build','bytes','lines','reserved')),
+                         'file commit mismatch')
+                 details['commit_verified'] = True
+                 trace, origin = file_rows, RAW
+--- a/ledger_guard.py
++++ b/ledger_guard.py
+@@ -7,7 +7,7 @@
+         raise TimeoutError("V219 terminal marker missing or late")
+     if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
+         raise ValueError("invalid fixed V219 request")
+-    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
++    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Duo219 unbound","Metal submission error",
+                          "Metal render target allocation failed","V3 INVALID","V1 invalid",
+                          "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
+                          "Duo capture allocation failed")):
+@@ -53,7 +53,7 @@
+     # Split only on LF. A trailing CR alone is never a completed record.
+     parts=raw.split(b'\n')
+     lines=[s.removesuffix(b'\r').decode(errors='replace') for s in parts[:-1]]
+-    markers=('Duo start','Duo done','V219 closed','Duo219 closed','Duo219 stale')
++    markers=('Duo start','Duo done','V219 closed','Duo219 closed','Duo219 stale','Duo219 unbound')
+     if any(any(m in line and not line.startswith(m) for m in markers) for line in lines):
+         raise RuntimeError('Embedded terminal marker')
+     # A split last line starts the short deadline but never authorizes copy.
+--- a/binding.py
++++ b/binding.py
+@@ -1,4 +1,4 @@
+-"""R7 read-only consistency check. Never launches, collects or signs a run."""
++"""R8 read-only consistency check. Never launches, collects or signs a run."""
+ import argparse
+ import hashlib
+ import json
+@@ -33,7 +33,7 @@
+ 
+ 
+ def a_close(raw,meta,lab,c03):
+-    require(raw.endswith(b'\n') and b'Duo219 stale' not in raw,'Partial or stale log')
++    require(raw.endswith(b'\n') and b'Duo219 stale' not in raw and b'Duo219 unbound' not in raw,'Partial, stale or unbound log')
+     lines=[r.removesuffix(b'\r').decode(errors='replace') for r in raw.split(b'\n')[:-1]]
+     def one(prefix):
+         match=[(i,x) for i,x in enumerate(lines) if x.startswith(prefix)]
+--- a/cause.py
++++ b/cause.py
+@@ -1,4 +1,4 @@
+-"""Offline first-map causal evidence experiment. No producer, no launch, no acceptance."""
++"""Offline first-map causal evidence experiment. Device schema 3 only. No launch or acceptance."""
+ import argparse
+ from decimal import Decimal
+ import json
+@@ -6,11 +6,6 @@
+ import sys
+ import map_replay as R
+ 
+-PREFIX=b'DuoCause219 '
+-PARENTS={'build':None,'installed':'build','encoded':'installed','committed':'encoded',
+-         'complete':'encoded','present':'encoded'}
+-KEYS={'schema','kind','run','gen','id','parent'}
+-FRAME_KEYS={'program','library','serial','epoch','drawable_id','settle_epoch','frame_seq'}
+ require=R.require
+ 
+ 
+@@ -19,7 +14,7 @@
+ 
+ 
+ def seconds(value):
+-    return type(value) in (Decimal,int) and Decimal(value).is_finite() and value>0
++    return type(value) in (Decimal,int) and Decimal(value).is_finite() and 0<value<2**64
+ 
+ 
+ def parse(line):
+@@ -34,73 +29,99 @@
+     return row
+ 
+ 
+-def chain(log):
+-    rows=[]
+-    parts=log.split(b'\n')
+-    for index,line in enumerate(parts):
+-        if b'DuoCause219' not in line:
+-            continue
+-        require(line.startswith(PREFIX) and index<len(parts)-1 and b'\r' not in line.removesuffix(b'\r'),
+-                'malformed or truncated cause line')
+-        rows.append(parse(line[len(PREFIX):]))
+-        require(len(rows)<=len(PARENTS),'duplicate or extra cause event')
+-    return rows
+-
+-
+-def match(nodes,run,seal,events):
+-    """Trace only explicit parents, never assign a parent by time or line order."""
+-    kinds={}
+-    ids=set()
+-    for row in nodes:
+-        kind=row['kind']
+-        require(kind in PARENTS and kind not in kinds and positive(row['id']) and row['id'] not in ids,
+-                'unknown, dropped, duplicate or branching event')
+-        extra=({'seal'} if kind=='build' else {'clock','installed_s'} if kind=='installed'
+-               else FRAME_KEYS | ({'callback_seq'} if kind in ('complete','present') else set()))
+-        require(set(row)==KEYS|extra and type(row['schema']) is int and row['schema']==1
+-                and row['run']==run and positive(row['gen']),'wrong event schema, run or generation')
+-        kinds[kind]=row
+-        ids.add(row['id'])
+-    require(kinds.keys()==PARENTS.keys(),'missing explicit parent evidence')
+-    root=kinds['build']
+-    require(root['seal']==seal and root['parent'] is None,'wrong build root')
+-    for k,parent in PARENTS.items():
+-        row=kinds[k]
+-        require(row['gen']==root['gen'],'different build generation')
+-        if parent:
+-            require(positive(row['parent']) and row['parent']==kinds[parent]['id'],'stale or crossed parent')
+-    def single(event):
+-        rows=[r for r in events if r['event']==event and r.get('map') is True and r['serial']==1]
+-        require(len(rows)==1,'missing or duplicate map-1 '+event)
++def match(events,meta,seal,marker):
++    """Validate the device's actual edges. Timing is never a join key."""
++    import re
++    run=meta['run']
++    entry=meta['entry']
++    head,end=events[0],events[-1]
++    launch=head['launch']
++    require(type(marker['schema']) is int and marker['schema']==3 and marker['launch']==launch and type(launch) is str
++            and re.fullmatch('[0-9a-f]{32}',launch) and int(launch,16)>0
++            and all(e['launch']==launch and e['run']==run for e in events),
++            'missing or crossed launch identity')
++    require(entry in ('cold','flight') and head['event']=='renderer' and head['build']==meta['build'] and head['entry']==entry
++            and end['event']=='end' and end['cause_bad'] is False and positive(end['build_count'])
++            and end['build_count']==1,'missing or overlapping build')
++    frames=[r for r in events if r['event']=='frame']
++    first=frames[0]
++    require(first['map'] is (entry=='cold') and first['serial']==1,'wrong first scene submission')
++    def one(kind):
++        rows=[r for r in events if r['event']==kind and
++              (kind=='ready' or r.get('map') is True and r['serial']==1)]
++        require(len(rows)==1,'missing or duplicate '+kind)
+         return rows[0]
+-    f,done,shown=map(single,('frame','complete','present'))
++    ready,f,d,p=map(one,('ready','frame','complete','present'))
++    anchors={'build':ready,'installed':ready,'first':first,'encoded':f,
++             'committed':f,'complete':d,'present':p}
++    for e in events:
++        expect={'cause_'+k for k,v in anchors.items() if e is v}
++        if e is end:
++            expect.add('cause_bad')
++        require({k for k in e if k.startswith('cause_')}==expect,'foreign or misplaced cause record')
++    nodes={k:e['cause_'+k] for k,e in anchors.items()}
++    numeric=('library','serial','epoch','drawable_id','settle_epoch')
++    for i,(kind,parent) in enumerate((('build',None),('installed',1),('encoded',2),
++                           ('committed',3),('complete',3),('present',3),('first',2)),1):
++        edge=nodes[kind]
++        extras=({'seal','roster','build','run','entry'} if i==1 else {'clock','installed_s'} if i==2
++                else set(numeric)|{'program','map'})
++        require(type(edge) is dict and set(edge)=={'id','parent','launch','gen'}|extras
++                and positive(edge['id']) and edge['id']==i and edge['launch']==launch
++                and positive(edge['gen']) and edge['gen']==end['build_count']
++                and edge['parent']==parent and (parent is None or positive(edge['parent'])),
++                'bad node identity or parent '+kind)
++    root,ins=nodes['build'],nodes['installed']
++    require(root['seal']==seal==ready['lab']['seal'] and root['build']==meta['build']
++            and positive(root['build']) and root['run']==run and root['entry']==entry,'bad build root')
++    roster=root['roster']
++    require(set(roster)=={'gen','instances'} and positive(roster['gen']) and roster['gen']==root['gen']
++            and type(roster['instances']) is list and roster['instances'],'no bound roster')
++    # Frozen 218 Scene::build calls Programs::library once per loaded program,
++    # in this order. Night (5) is a stand-alone Pipe, not a Programs instance.
++    order=[lib for lib in (0,1,4,2,3) if ready['lab']['libs'][R.LIBS[lib]]['loaded'] is True]
++    require(len(roster['instances'])==len(order) and order[:2]==[0,1],'incomplete construction list')
++    instances={}
++    for expected,item in enumerate(roster['instances'],1):
++        lib=item['library']
++        seq=item['seq']
++        require(set(item)=={'seq','library','sha'} and positive(seq) and seq not in instances
++                and seq==expected and R.uint(lib) and lib==order[expected-1],'wrong or duplicate program')
++        record=ready['lab']['libs'][R.LIBS[lib]]
++        require(record['id']==lib and record['loaded'] is True and record['origin']=='A'
++                and item['sha']==record['sha256']==R.BASE[lib],'wrong construction fingerprint')
++        instances[seq]=lib
++    for kind in ('first','encoded','committed','complete','present'):
++        edge=nodes[kind]
++        row=first if kind=='first' else f
++        require(positive(edge['program']) and instances.get(edge['program'])==row['library']
++                and edge['map'] is row['map'] and positive(edge['drawable_id']) and positive(edge['epoch'])
++                and all(R.uint(edge[k]) and R.uint(row[k]) and edge[k]==row[k] for k in numeric)
++                and (kind=='first' and first is not f or edge['program']==nodes['encoded']['program']),
++                'foreign instance, scene, slot or drawable '+kind)
+     require(not any(r['event']=='skip' and r.get('reason')=='drawable' and r['seq']<f['seq']
+                     for r in events),'unresolved earlier drawable loss')
+     require(f['library']==1 and f['rt'] is True and f['preview'] is False
+-            and f['fx'] is (f['quality']==1),'wrong map rendering path')
+-    ref={k:f[k] for k in ('library','serial','epoch','drawable_id','settle_epoch')}
+-    ref.update(frame_seq=f['seq'],program=kinds['encoded']['program'])
+-    require(positive(ref['program']),'unbound program')
+-    for kind in ('encoded','committed','complete','present'):
+-        row=kinds[kind]
+-        require(all(type(row[k]) is int and row[k]==v for k,v in ref.items()),'crossed frame, program or drawable')
+-    for key,cb in (('complete',done),('present',shown)):
+-        link=kinds[key]['callback_seq']
+-        require(type(link) is int and link==cb['seq'] and cb['epoch']==f['epoch'] and link>f['seq'],
+-                'unbound callback')
+-    require(shown['drawable_id']==f['drawable_id'] and shown['settle_epoch']==f['settle_epoch'],
+-            'presentation belongs to another drawable')
+-    require(type(done['status']) is int and done['status']==4 and seconds(shown['present_s']),
+-            'failed GPU or no actual display')
+-    # Only check clock order after causal identity. Never synthesize installed from ready.
+-    ins=kinds['installed']
+-    begin,end=done['gpu_start_s'],done['gpu_end_s']
++            and f['fx'] is (meta['quality']==1) and f['quality']==meta['quality']
++            and f['period']==meta['period'] and tuple(f[k] for k in ('w','h','out_w','out_h'))==
++            {1:(1536,1081,2853,2007),2:(2853,2007,2853,2007)}[meta['quality']],'wrong map rendering path')
++    require(all(positive(e['epoch']) and positive(e['serial']) for e in (d,p))
++            and positive(p['drawable_id']) and positive(p['settle_epoch'])
++            and d['epoch']==p['epoch']==f['epoch']==f['seq']+1 and min(d['seq'],p['seq'])>f['seq']
++            and d['seq']!=p['seq'] and p['drawable_id']==f['drawable_id']
++            and p['settle_epoch']==f['settle_epoch'] and positive(f['settle_epoch'])
++            and type(d['status']) is int and d['status']==4 and seconds(p['present_s']),
++            'failed GPU, no actual display or unbound callback')
++    begin,finish=d['gpu_start_s'],d['gpu_end_s']
+     require(ins['clock']=='ca_mach_seconds' and seconds(ins['installed_s']) and seconds(begin)
+-            and seconds(end) and ins['installed_s']<=f['submit_s']<=begin<end<=shown['present_s']
+-            and begin>ins['installed_s'],'unknown, zero or contradictory clock')
+-    return dict(gen=root['gen'],**ref,parents={k:[v['id'],v['parent']] for k,v in kinds.items()},
+-                installed_s=str(ins['installed_s']),gpu_start_s=str(begin),gpu_end_s=str(end),
+-                presented_s=str(shown['present_s']))
++            and seconds(finish) and ready['s']<=ins['installed_s']<=first['start_s']<=first['submit_s']
++            <=f['submit_s']<=begin<finish<=p['present_s'] and begin>ins['installed_s'],
++            'unknown or contradictory clock')
++    return dict(launch=launch,gen=root['gen'],program=nodes['encoded']['program'],
++                first_submission=nodes['first'],frame_seq=f['seq'],epoch=f['epoch'],
++                parents={k:[v['id'],v['parent']] for k,v in nodes.items()},
++                installed_s=str(ins['installed_s']),gpu_start_s=str(begin),gpu_end_s=str(finish),
++                presented_s=str(p['present_s']))
+ 
+ 
+ def allocation(events):
+@@ -129,6 +150,7 @@
+     require(report['receipt_sha256']==digest,'archive changed')
+     result=dict(run=meta['run'],receipt_sha256=digest,original_status=old['status'] if old else None,
+                 acceptance=False,flight_eligible=False,residency='unproven',first_map='unproven',
++                entry=meta['entry'],startup_display='unproven',first_submission=None,
+                 clock_order='unknown',allocation=[],trace=None)
+     if meta.get('protocol')!='map219-r5':
+         # Retain allocation observations even if the original presentation failed.
+@@ -146,10 +168,15 @@
+     events=[parse(line) for line in data[R.RAW].split(b'\n')[:-1]]
+     result['allocation']=allocation(events)
+     try:
+-        trace=match(chain(data['launch.log']),meta['run'],report['resource_seal'],events)
++        marker=R.record(data[R.COMMIT])
++        require(marker['schema']==3,'no device cause producer in this archive')
++        require(b'DuoCause219' not in data['launch.log'],'unexpected console cause stream')
++        trace=match(events,meta,report['resource_seal'],marker)
+     except R.ERRORS as exc:
+         return dict(result,reason=str(exc))
+-    return dict(result,first_map='chain_consistent_only',clock_order='consistent_only',trace=trace)
++    return dict(result,first_map='chain_consistent_only',clock_order='consistent_only',trace=trace,
++                startup_display='chain_consistent_only' if meta['entry']=='cold' else 'unproven',
++                first_submission=trace['first_submission'])
+ 
+ 
+ if __name__=='__main__':
+--- a/use_patch.py
++++ b/use_patch.py
+@@ -1,4 +1,4 @@
+-"""I2 R7 optional observation in an isolated C03 R7 diagnostic clone. No public writes."""
++"""I2 R8 optional observation in an isolated C03 R8 diagnostic clone. No public writes."""
+ from pathlib import Path
+ import runpy
+ 
+@@ -10,26 +10,35 @@
+ EDITS=(
+     ('    pending: Receiver<Scene>,','    pending: Receiver<(Scene, u64)>,'),
+     ('                            let _ = tx.send(scene);',
+-     '''                            // I2 R7: get the generation on this build's worker, never on the receiver.
++     '''                            // I2 R8: get the generation on this build's worker, never on the receiver.
+                             let build219 = super::lab218::build_gen();
+                             let _ = tx.send((scene, build219));'''),
+     ('                Ok(s) => {\n                    self.scene = Some(s);',
+      '                Ok((s, _build219)) => {\n                    self.scene = Some(s);'),
+     ('                        scene.display_queue(&self.q);',
+      '''                        scene.display_queue(&self.q);
+-                        super::lab218::installed(_build219);'''),
++                        if use_ticket219::active() { super::lab218::installed(_build219); }'''),
+     ('                scene.cancel_uploads(cmd);',
+-     '''                super::lab218::use_dropped(&scene.experiment218);
++     '''                if use_ticket219::active() { super::lab218::use_dropped(&scene.experiment218); }
+                 scene.cancel_uploads(cmd);'''),
++    ('        cmd.present_drawable(drawable);',
++     '''        let ticket219 = self.scene.as_ref().filter(|_| use_ticket219::active())
++            .map(|scene| use_ticket219::arm(cmd,drawable,scene.experiment218));
++        cmd.present_drawable(drawable);'''),
+     ('        // Track only committed work;',
+-     '''        if let Some(scene) = &self.scene {
+-            super::lab218::use_submitted(&scene.experiment218);
+-        }
++     '''        if let Some(ticket) = ticket219 { ticket.submitted(); }
+         // Track only committed work;'''),
+ )
++MODULE='\n'+(HERE/'use_ticket.rs').read_text()
+ 
+ 
+ def transform(render,undo=False):
++    if 'map_cut219::init();' in render:
++        raise ValueError('Separate use and map diagnostic builds required')
++    if undo:
++        if not render.endswith(MODULE):
++            raise ValueError('Damaged use receipt hooks')
++        render=render[:-len(MODULE)]
+     for old,new in (reversed(EDITS) if undo else EDITS):
+         render=P['sub'](render,new if undo else old,old if undo else new)
+     if not undo:
+@@ -40,12 +49,12 @@
+                  'super::lab218::use_dropped(&scene.experiment218);','scene.cancel_uploads(cmd);',
+                  'cmd.present_drawable(drawable);','// I2-219 submission',
+                  '// I2-220 postcommit','t.committed219();',
+-                 'super::lab218::use_submitted(&scene.experiment218);','// Track only committed work;')
++                 'ticket.submitted();','// Track only committed work;')
+         pos=[render.index(key) for key in anchors]
+         if (any(render.count(key)!=1 for key in anchors) or pos!=sorted(pos)
+                 or render[pos[-5]:pos[-4]].count('cmd.commit();')!=1):
+             raise ValueError('Observation does not bracket real installation and commit')
+-    return render
++    return render if undo else render+MODULE
+ 
+ 
+ def change(root,undo):
+@@ -61,9 +70,11 @@
+     if not undo:
+         lab=(root/LAB).read_text()
+         for marker in ('thread_local!', 'static THIS_GEN:', 'pub(super) fn build_gen()',
+-                       'pub(super) fn installed(', 'pub(super) fn use_dropped(', 'pub(super) fn use_submitted('):
++                       'pub(super) fn installed(', 'pub(super) fn use_dropped(', 'pub(super) fn use_submitted(',
++                       'pub(super) fn use_completed(', 'pub(super) fn use_presented(', 'pub(super) fn latest_started(',
++                       'pub(super) fn building_gen(', 'pub(super) fn constructed('):
+             if marker not in lab:
+-                raise ValueError('Requires C03 R7 worker generation and use hooks')
++                raise ValueError('Requires C03 R8 worker generation and use hooks')
+     before=path.read_bytes().decode()
+     after=transform(before,undo)
+     if transform(after,not undo)!=before:
+--- a/snapshot.py
++++ b/snapshot.py
+@@ -46,6 +46,9 @@
+             original=payload[name][1] if name in payload else (S/name).read_text() if (S/name).exists() else None
+             files[name]=original,tool['transform'](name,original)
+         emit(files,'opt-in','map.patch')
++        import cause_patch
++        render=files[patch.RENDER][1]
++        emit({patch.RENDER:(render,cause_patch.transform(render))},'cause/full','cause.patch')
+ 
+ 
+ if __name__=='__main__':
+--- /dev/null
++++ b/cause_slot.rs
+@@ -0,0 +1,117 @@
++    // I2 R8. Private map-load recorder only. All edges are created at source.
++    fn startup_id() -> String {
++        extern "C" { fn arc4random_buf(p: *mut std::ffi::c_void, n: usize); }
++        let mut id = [0u8; 16];
++        unsafe { arc4random_buf(id.as_mut_ptr().cast(), id.len()); }
++        format!("{:032x}", u128::from_be_bytes(id))
++    }
++
++    #[derive(Clone,Copy,Serialize)]
++    pub(super) struct Seed {
++        launch: &'static str,
++        gen: u64,
++        program: u64,
++        library: u8,
++        map: bool,
++        id: u8,
++        parent: u8,
++    }
++    #[derive(Clone,Copy,Serialize)]
++    pub(super) struct Edge {
++        #[serde(flatten)]
++        seed: Seed,
++        epoch: usize,
++        drawable_id: u64,
++        settle_epoch: u64,
++        serial: usize,
++    }
++    impl Edge {
++        fn child(mut self, id: u8) -> Self {
++            self.seed.parent = self.seed.id;
++            self.seed.id = id;
++            self
++        }
++    }
++    static BUILD: OnceLock<Value> = OnceLock::new();
++    static INSTALLED: OnceLock<Value> = OnceLock::new();
++    static ENCODED: OnceLock<Edge> = OnceLock::new();
++    static FIRST: OnceLock<Edge> = OnceLock::new();
++    static COMMIT: OnceLock<Edge> = OnceLock::new();
++    static GPU: OnceLock<Edge> = OnceLock::new();
++    static SHOW: OnceLock<Edge> = OnceLock::new();
++    static BAD: AtomicBool = AtomicBool::new(false);
++    static MAP_TRIED: AtomicBool = AtomicBool::new(false);
++    fn keep<T>(slot: &OnceLock<T>, value: T) {
++        if slot.set(value).is_err() {
++            BAD.store(true, Release);
++            invalid("duplicate cause");
++        }
++    }
++    pub(super) fn built() -> u64 {
++        let Some(r) = RUN.get() else { return 0 };
++        let g = lab218::build_gen(); // The worker that just dropped BuildScope.
++        if g != 1 || lab218::building_gen() != 0 || lab218::latest_started() != g {
++            BAD.store(true, Release);
++        }
++        let roster = serde_json::from_str::<Value>(&lab218::roster_json(g)).unwrap_or_default();
++        keep(&BUILD,json!({"launch":r.launch,"run":r.run,"entry":if r.flight {"flight"} else {"cold"},
++             "build":r.build,"id":1,"parent":null,"gen":g,"seal":lab218::seal(),"roster":roster}));
++        g
++    }
++    pub(super) fn installed(g: u64) {
++        let Some(r) = RUN.get() else { return };
++        if BUILD.get().and_then(|b|b["gen"].as_u64()) != Some(g) || g != 1 {
++            BAD.store(true, Release);
++        }
++        keep(&INSTALLED,json!({"launch":r.launch,"gen":g,"id":2,"parent":1,
++                              "clock":"ca_mach_seconds","installed_s":now()}));
++    }
++    pub(super) fn encoded(map: bool, gen: u64, program: u64, library: u8) -> Option<Seed> {
++        let r = RUN.get()?;
++        if map {
++            if FRAMES.load(Acquire) != 0 || MAP_TRIED.swap(true,AcqRel) { return None; }
++        } else if FIRST.get().is_some() { return None; }
++        if INSTALLED.get().and_then(|i|i["gen"].as_u64()) != Some(gen) || program == 0 {
++            BAD.store(true, Release);
++        }
++        Some(Seed{launch:&r.launch,gen,program,library,map,id:if map {3} else {7},parent:2})
++    }
++    fn bind(seed: Option<Seed>, map: bool, serial: usize, epoch: usize,
++            drawable_id: u64, settle_epoch: u64) -> Option<Edge> {
++        if serial != 1 { return None; }
++        let Some(seed) = seed.filter(|s|s.map == map) else {
++            BAD.store(true, Release);
++            return None;
++        };
++        let e = Edge{seed,epoch,drawable_id,settle_epoch,serial};
++        if map { keep(&ENCODED,e); }
++        Some(e)
++    }
++    fn committed(e: Edge, flight: bool) {
++        if e.seed.map { keep(&COMMIT,e.child(4)); }
++        if e.seed.map != flight {
++            let mut first = e;
++            first.seed.id = 7;
++            first.seed.parent = 2;
++            keep(&FIRST,first);
++        }
++    }
++    fn annotate(r: &Recorder,e: &Event,v: &mut Value) {
++        v["launch"] = r.launch.as_str().into();
++        match e {
++            Event::Ready => {
++                v["cause_build"] = json!(BUILD.get());
++                v["cause_installed"] = json!(INSTALLED.get());
++            }
++            Event::Frame(row) if row.serial == 1 => {
++                if row.map != r.flight { v["cause_first"] = json!(FIRST.get()); }
++                if row.map {
++                    v["cause_encoded"] = json!(ENCODED.get());
++                    v["cause_committed"] = json!(COMMIT.get());
++                }
++            }
++            Event::Complete{map:true,serial:1,..} => v["cause_complete"] = json!(GPU.get()),
++            Event::Present{map:true,serial:1,..} => v["cause_present"] = json!(SHOW.get()),
++            _ => {}
++        }
++    }
+--- /dev/null
++++ b/cause_patch.py
+@@ -0,0 +1,88 @@
++"""Separate R8 A map diagnostic, after map_patch only. Never a timing hook."""
++from pathlib import Path
++import use_patch as U
++HERE=U.HERE
++D=U.D
++P=U.P
++RENDER=U.RENDER
++LAB=U.LAB
++SLOT=(HERE/'cause_slot.rs').read_text()
++EDITS=(
++ U.EDITS[0],
++ (U.EDITS[1][0],'                            let _ = tx.send((scene, map_cut219::built()));'),
++ U.EDITS[2],
++ (U.EDITS[3][0],U.EDITS[3][0]+'\n                        map_cut219::installed(_build219);'),
++ ('        let mut map_encode_ms = 0.;','        let mut map_seed = None;\n        let mut map_encode_ms = 0.;'),
++ ('            if map_start.is_some() { map_encode_ms=before.elapsed().as_secs_f64()*1000.; }',
++  '''            if map_start.is_some() {
++                map_encode_ms=before.elapsed().as_secs_f64()*1000.;
++                let p = scene.experiment218;
++                map_seed = map_cut219::encoded(v.map,p.gen,p.seq,p.library);
++            }'''),
++ ('map_cut219::capture(start,self.scene.as_ref(),','map_cut219::capture(start,map_seed,self.scene.as_ref(),'),
++ ('    struct Recorder {',SLOT+'\n    struct Recorder {\n        launch: String,\n        build: u64,'),
++ ('        let recorder = Recorder {','        let build = bundle_build();\n        let recorder = Recorder {\n            launch: startup_id(), build,'),
++ ('            build: bundle_build(),','            build,'),
++ ('            v["s"] = (*s).into();','            annotate(r,e,&mut v);\n            v["s"] = (*s).into();'),
++ ('"event":"end","run":r.run,','"event":"end","run":r.run,"launch":r.launch,"build_count":lab218::latest_started(),"cause_bad":BAD.load(Acquire),'),
++ ('"schema":2,"run":r.run,"build":build,','"schema":3,"run":r.run,"build":build,"launch":r.launch,'),
++ ('        scene: Option<&Scene>,\n        cmd: &CommandBufferRef,','        seed: Option<Seed>,\n        scene: Option<&Scene>,\n        cmd: &CommandBufferRef,'),
++ ('        if map || serial == 60 {','        let edge = bind(seed,map,serial,epoch,drawable_id,settle_epoch);\n        if map || serial == 60 {'),
++ ('                event(Event::Present {','                if let Some(e) = edge { keep(&SHOW,e.child(6)); }\n                event(Event::Present {'),
++ ('                event(Event::Complete {','                if let Some(e) = edge { keep(&GPU,e.child(5)); }\n                event(Event::Complete {'),
++ ('    ) -> Option<Row> {','    ) -> Option<(Row, Option<Edge>)> {'),
++ ('        Some(Row {','        Some((Row {'),
++ ('            z: v.pose.p.z,\n        })','            z: v.pose.p.z,\n        },edge))'),
++ ('pub(super) fn stamp(row: &mut Option<Row>) {\n        if let Some(row) = row',
++  'pub(super) fn stamp(row: &mut Option<(Row, Option<Edge>)>) {\n        if let Some((row,_)) = row'),
++ ('pub(super) fn submitted(row: Option<Row>) {\n        if let Some(row) = row',
++  'pub(super) fn submitted(row: Option<(Row, Option<Edge>)>) {\n        if let Some((row,edge)) = row'),
++ ('            let slot = &rec.slots[row.epoch - 1];','            if let Some(e) = edge { committed(e,rec.flight); }\n            let slot = &rec.slots[row.epoch - 1];'),
++)
++
++
++def transform(render,undo=False):
++    if 'use_ticket219::' in render:
++        raise ValueError('Isolated map clone only')
++    for a,b in (reversed(EDITS) if undo else EDITS):
++        render=P['sub'](render,b if undo else a,a if undo else b)
++    if not undo:
++        keys=['map_cut219::init();','match Scene::build(','tx.send((scene, map_cut219::built()))',
++              'map_cut219::ready();','scene.display_queue(&self.q);','map_cut219::installed(_build219);',
++              'scene.encode(','map_cut219::encoded(v.map','self.layer.next_drawable() else',
++              'map_cut219::capture(start,map_seed','cmd.present_drawable(drawable);',
++              '// I2-219 submission','// I2-220 postcommit','map_cut219::submitted(map_row);']
++        p=[render.index(k) for k in keys]
++        if p!=sorted(p) or any(render.count(k)!=1 for k in keys) or render[p[-3]:p[-2]].count('cmd.commit();')!=1:
++            raise ValueError('Map causal boundary moved')
++    return render
++
++
++def change(root,undo):
++    root=Path(root).absolute()
++    work=D/'work'
++    if (work not in root.parents or root.resolve(strict=True)!=root
++            or root.relative_to(work).parts[0].casefold() in ('app','dry222a','mix-dry222a')):
++        raise ValueError('Expected private diagnostic clone')
++    path=root/RENDER
++    for p in (path,root/LAB):
++        if p.resolve(strict=True)!=p or not p.is_file() or p.stat().st_nlink!=1:
++            raise ValueError('Unsafe input')
++    if not undo:
++        lab=(root/LAB).read_text()
++        for name in ('latest_started','build_gen','building_gen','constructed','roster_json','seal'):
++            if 'pub(super) fn '+name+'(' not in lab:
++                raise ValueError('Missing R8 C03 '+name)
++    src=path.read_bytes().decode()
++    dst=transform(src,undo)
++    if transform(dst,not undo)!=src:
++        raise ValueError('Cause rollback mismatch')
++    P['atomic_write'](path,dst)
++
++
++def apply(root):
++    change(root,False)
++
++
++def revert(root):
++    change(root,True)
+--- /dev/null
++++ b/use_ticket.rs
+@@ -0,0 +1,63 @@
++// I2 R8: this module exists only in the isolated use build.
++mod use_ticket219 {
++    use super::super::lab218::{self, Stats};
++    use super::{CommandBufferRef, MetalDrawableRef, Object};
++    use block2::RcBlock;
++    use objc::{msg_send, sel, sel_impl};
++    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
++
++    static ACTIVE: OnceLock<bool> = OnceLock::new();
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    pub(super) fn active() -> bool {
++        *ACTIVE.get_or_init(|| {
++            let args = std::env::args().collect::<Vec<_>>();
++            args.iter().filter(|s| *s == "--diag219").count() == 1
++                && args.windows(2).any(|w| w[0] == "--diag219" && w[1] == "use")
++                && args.iter().filter(|s| s.starts_with("--")).all(|s|
++                    matches!(s.as_str(), "--diag219"|"--run"|"--map"|"--fly"|"--period"|"--quality"))
++        })
++    }
++    #[derive(Clone, Copy)]
++    pub(super) struct Ticket { epoch: u64, drawable: u64, stats: Stats }
++    impl Ticket {
++        fn row(self, phase: &str, value: f64, observed: u64) {
++            let value = if value.is_finite() { value } else { -1. };
++            eprintln!(r#"Duo219 ticket {{"epoch":{},"drawable_id":{},"observed":{},"gen":{},"seq":{},"library":{},"phase":"{}","value":{}}}"#,
++                      self.epoch,self.drawable,observed,self.stats.gen,self.stats.seq,self.stats.library,phase,value);
++        }
++        pub(super) fn submitted(self) {
++            self.row("submitted",1.,self.drawable);
++            lab218::use_submitted(&self.stats);
++        }
++        fn complete(self, status: isize) {
++            self.row("completed",status as f64,self.drawable);
++            lab218::use_completed(&self.stats,status == 4);
++        }
++        fn presented(self, id: u64, t: f64) {
++            self.row("presented",t,id);
++            lab218::use_presented(&self.stats,if id == self.drawable && id != 0 { t } else { 0. });
++        }
++    }
++    pub(super) fn arm(cmd: &CommandBufferRef, drawable: &MetalDrawableRef, stats: Stats) -> Ticket {
++        let ticket = Ticket { epoch:NEXT.fetch_add(1,Ordering::Relaxed),
++            drawable:unsafe { msg_send![drawable,drawableID] }, stats };
++        let shown = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let t: f64 = unsafe { msg_send![obj,presentedTime] };
++            let id: u64 = unsafe { msg_send![obj,drawableID] };
++            ticket.presented(id,t);
++        });
++        let done = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let status: isize = unsafe { msg_send![obj,status] };
++            ticket.complete(status);
++        });
++        unsafe {
++            let p: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
++            let c: *mut Object = std::ptr::from_ref(&*done).cast_mut().cast();
++            let _: () = msg_send![drawable,addPresentedHandler:p];
++            let _: () = msg_send![cmd,addCompletedHandler:c];
++        }
++        ticket
++    }
++}
+--- /dev/null
++++ b/use_receipt.py
+@@ -0,0 +1,133 @@
++"""Offline observations from a complete, already-drained diagnostic log. No acceptance."""
++import argparse
++import json
++from pathlib import Path
++import map_replay as R
++
++require=R.require
++
++
++def read_use(raw,exit_code):
++    require(type(exit_code) is int and exit_code==0 and raw.endswith(b'\n'),'missing EOF or failed exit')
++    tickets={}
++    owners={}
++    installs=[]
++    encoded=set()
++    completed=set()
++    displayed=set()
++    seen_times=set()
++    submissions={}
++    posted={}
++    failed=[]
++    zero=[]
++    closed=False
++    for line in raw.split(b'\n')[:-1]:
++        require(not any(x in line for x in (b'Duo219 stale',b'Duo219 unbound',b'Metal submission error',
++                b'A1 scene error:',b'Duo save error',b'Duo photo error',b'Metal render target allocation failed')),
++                'unbound, stale or runtime error')
++        if b'Duo219 ' not in line:
++            continue
++        require(line.startswith(b'Duo219 ') and b'\r' not in line.removesuffix(b'\r'),'damaged console line')
++        kind,_,body=line[7:].partition(b' ')
++        require(not closed,'observation after closure')
++        if kind==b'closed':
++            state=R.record(body)
++            require(set(state)==set('schema valid lock registered expected missing unexpected duplicate late parts requested actual seal'.split())
++                    and type(state.get('registered')) is int and state['registered']==0
++                    and state['requested']==state['actual']=='A' and state['expected']==state['parts']==[]
++                    and type(state.get('schema')) is int and state.get('valid') is True and state.get('schema')==2 and state.get('lock')=='ok'
++                    and all(state.get(k)==[] for k in ('missing','unexpected','duplicate','late')),
++                    'invalid close')
++            closed=True
++            continue
++        require(kind in (b'installed',b'encoded',b'submitted',b'use',b'presented',b'attempt',b'ticket'),
++                'unexpected diagnostic line')
++        r=R.record(body)
++        gen=r['gen']
++        require(R.uint(gen) and gen>0,'unbound generation')
++        if kind==b'installed':
++            require(set(r)=={'gen','latest_started'} and R.uint(r['latest_started'])
++                    and gen==r['latest_started'] and not installs,'stale or duplicate installation')
++            installs.append(gen)
++            continue
++        key=(gen,r['seq'],r['library'])
++        require(installs==[gen] and R.uint(key[1]) and key[1]>0 and R.uint(key[2])
++                and key[2] in R.BASE,'unbound program')
++        require(owners.setdefault(key[1],key)==key,'program crossed libraries')
++        if kind!=b'ticket':
++            require(r['sha']==R.BASE[key[2]],'wrong A library')
++            base={'gen','seq','library','sha'}
++            allowed={b'encoded':[set()],b'submitted':[set()],b'use':[{'gpu'}],
++                     b'presented':[{'presented_s'}],b'attempt':[{'submitted'},{'presented'},{'gpu'}]}
++            require(set(r)-base in allowed[kind] and (kind==b'encoded' or key in encoded),
++                    'unbound or malformed observation')
++            if kind==b'encoded':
++                encoded.add(key)
++            elif kind==b'submitted':
++                submissions[key]=submissions.get(key,0)+1
++                require(submissions[key]<=posted.get(key,0),'orphan submission summary')
++            elif kind==b'attempt':
++                if r.get('gpu')=='failed':
++                    failed.append(key)
++                elif type(r.get('presented')) is int and r['presented']==0:
++                    zero.append(key)
++                else:
++                    require(r.get('submitted') is False,'unknown attempt')
++            elif kind==b'use':
++                require(r.get('gpu')=='completed' and key not in completed,'duplicate or false GPU use')
++                completed.add(key)
++            elif kind==b'presented':
++                require(R.finite(r['presented_s']) and r['presented_s']>0,'nonpositive presentation')
++                require((key,r['presented_s']) in seen_times,'presentation time has no raw callback')
++                displayed.add(key)
++            continue
++        epoch,draw,phase,val=r['epoch'],r['drawable_id'],r['phase'],r['value']
++        require(set(r)=={'epoch','drawable_id','observed','phase','gen','seq','library','value'}
++                and key in encoded and R.uint(epoch) and epoch>0 and R.uint(draw) and draw>0
++                and R.uint(r['observed']) and draw==r['observed'] and R.finite(val)
++                and phase in ('submitted','completed','presented'),'invalid ticket')
++        t=tickets.setdefault(epoch,dict(key=key,drawable=draw,events={}))
++        require(t['key']==key and draw==t['drawable'] and phase not in t['events'],'crossed or duplicate receipt')
++        t['events'][phase]=val
++        if phase=='submitted':
++            posted[key]=posted.get(key,0)+1
++        if phase=='presented':
++            seen_times.add((key,val))
++    require(tickets and sorted(tickets)==list(range(1,len(tickets)+1)),'missing epoch')
++    succeeded=[]
++    actual_gpu=set()
++    actual_shown=set()
++    for e,t in sorted(tickets.items()):
++        v=t['events']
++        require(set(v)=={'submitted','completed','presented'} and v['submitted']==1
++                and type(v['completed']) is int and v['completed'] in (4,5) and v['presented']>=0,
++                'missing, late or invalid callback')
++        if v['completed']==4:
++            actual_gpu.add(t['key'])
++        if v['presented']>0:
++            actual_shown.add(t['key'])
++        if v['completed']==4 and v['presented']>0:
++            succeeded.append(e)
++    for reports,phase,value in ((failed,'completed',5),(zero,'presented',0)):
++        require(sorted(reports)==sorted(t['key'] for t in tickets.values() if t['events'][phase]==value),
++                'missing, forged or duplicate attempt')
++    require(actual_gpu==completed and actual_shown==displayed,'C03 summary and raw callbacks disagree')
++    return dict(acceptance=False,flight_eligible=False,observed_epochs=len(tickets),
++                failed_epochs=[e for e,t in sorted(tickets.items()) if t['events']['completed']==5],
++                zero_epochs=[e for e,t in sorted(tickets.items()) if t['events']['presented']==0],
++                successful_epochs=succeeded,first_displayed=succeeded[0] if succeeded else None,
++                closed_line=closed,termination='caller_supplied_exit_and_eof')
++
++
++if __name__=='__main__':
++    ap=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
++    ap.add_argument('--offline',type=Path,required=True)
++    ap.add_argument('--exit-code',type=int,required=True)
++    args=ap.parse_args()
++    try:
++        result=read_use(R.read(args.offline.absolute()),args.exit_code)
++        print(json.dumps(result))
++        if not result['successful_epochs'] or result['failed_epochs'] or result['zero_epochs']:
++            raise SystemExit(1)
++    except R.ERRORS as exc:
++        raise SystemExit('Unproven use: '+str(exc))

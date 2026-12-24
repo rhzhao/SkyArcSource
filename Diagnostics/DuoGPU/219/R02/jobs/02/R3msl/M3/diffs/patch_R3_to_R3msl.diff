@@ -1,0 +1,102 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R3/M3/patch.py	2026-12-20 03:33:55
++++ patch.py	2026-12-20 03:41:01
+@@ -1,6 +1,6 @@
+-"""Build 219 R02 · 02/M3 R3 · shared reflected-scene hit record (glass + water).
++"""Build 219 R02 · 02/M3 R3msl · shared reflected-scene hit record (glass + water).
+ 
+-Full standalone draft; R1/R2 are left untouched. The default MSL block is
++Full standalone draft (MSL public-rule adaptation of 02/R3); R1/R2/R3 untouched. The default MSL block is
+ byte-identical to R2 96e544bd (F5 R2 CPU O0/O2 zero-diff), markers included. Pure text transform over the
+ frozen 218 A1 hardware-RT libraries, no top-level side effects.
+ 
+@@ -43,7 +43,7 @@
+     "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",  # post
+ }
+ MODES = ("off", "split", "on", "sea")
+-API = "M3-R3"
++API = "M3-R3"  # unchanged public entry points; R3msl only tightens checks
+ CORE_REVISION = "R2-96e544bd"
+ # Locked public entry points (R3). selftest asserts these exact signatures.
+ PUBLIC = {
+@@ -62,6 +62,37 @@
+ # Hashes from D/baseline/A1/hardware.metal; identical in the other four after
+ # normalising scene_ray's two extinction lines (clear_dusk folds them to 0.0f).
+ _ATM_LINES = ("    float _e95 = ", "    float _e102 = ")
++# M4-R2-04 (adapted): each frozen library's own period specialisation.
++_PERIOD = {
++    "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877": "0.0f",  # clear_dusk folds atmosphere/climate/sun.w
++}
++_PERIOD_FIELDS = ("g.atmosphere.x", "g.climate.x", "g.sun.w")
++# "Into the package every library is frozen": the only accepted outputs of
++# transform(frozen input, mode). Anything else is refused, never warned.
++_PRODUCTION = {
++    "split": {
++        "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9": "bde6b59f261082a13f53438b7b6dd9783035157d9b35307e9b46e70844d302fa",
++        "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d": "ab98ce06824d5906f1326907c2e4565a55dba2805796d9ca254488c038932709",
++        "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877": "bd085f2a845c8950af764bd86941379e1edd6ba69b6d9e8c8bf80140004d3179",
++        "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896": "d64755a1e612a59a155ab5e02dc239f817fd8e56756002f8091f4f0e81cfc7d5",
++        "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6": "7f740cf9d303a05bd82b7516c344d437d52f35b8e9d66a0661a55a397647839b",
++    },
++    "on": {
++        "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9": "bc63e908e279e1a55c062be98a94e85db5740df05c3df7d84b397aa9456a51d1",
++        "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d": "f8625ec4bd8bfe77cfd8fd09d80327d4448ae993e62cba8606b277f25ade7add",
++        "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877": "ca64deacebf69b106cc2fde3b553306d9ed7bc881a35ec3489298fba8fcc31e6",
++        "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896": "a72d0d84de6d9834b40aa2292036150154b74c8c9135d4c0030e0e83ac5c78f8",
++        "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6": "6cfd932a02d06c8992a48e4c52d1182e9fa9a347f8f58d04b01ca5ff854fbdbd",
++    },
++    "sea": {
++        "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9": "4ce6adc25070620036241cc503e4601687258ad5b406e22e5de002a114febb5f",
++        "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d": "e35920016d7ffca5d16c95dcd3ad3300cb4460bdfefc0d89abe0e7430a26f623",
++        "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877": "65f0f3a8fae9c0b9b7a90579604c84ac17a221975b551b4e935dc9bc1a6bf432",
++        "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896": "227cbe107fee1705eb94616d0883bc385102c02234b8fbb702614a82078f08da",
++        "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6": "19d19242d1d4a799af98fb48ad27a134e809957664dbc0063d34876fe1c23dc8",
++    },
++}
++
+ _DEPS = {
+     "Bounce scene_ray": "6a96972a05996727f247f2efd1c1fa04149859b188082996d134b11c570828bd",
+     "CityHit city_query": "c04804fcfd2e0c8583cfd8154e11de09650c65904d2eb62d734ac4ec5639e66e",
+@@ -116,9 +147,26 @@
+     return "\n".join(out), atm.pop()
+ 
+ 
++def _code(text: str) -> str:
++    return "\n".join(l.split("//", 1)[0] for l in text.split("\n"))
++
++
++def _period_consistent(src: str, atm: str) -> None:
++    """scene_ray's extinction specialisation must match the rest of the period
++    chain the block shades with (terrainReturn, building_light). Rejects e.g. a
++    clear_dusk scene_ray pasted into hardware/night (M4-R2-04 counterexample A)."""
++    folded = atm == "0.0f"
++    for head in ("Bounce terrainReturn", "metal::float3 building_light"):
++        code = _code(function(src, head))
++        live = any(re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\w)", code) for f in _PERIOD_FIELDS)
++        if folded == live:
++            raise ValueError(f"M3: period chain mixed: scene_ray {atm} vs {head}")
++
++
+ def _anchors(src: str) -> str:
+     """Verify every function the block depends on. Returns the extinction expr."""
+     norm, atm = _normalise_scene_ray(function(src, "Bounce scene_ray"))
++    _period_consistent(src, atm)
+     for head, want in _DEPS.items():
+         text = norm if head == "Bounce scene_ray" else function(src, head)
+         if _h(text) != want:
+@@ -461,11 +509,16 @@
+         raise ValueError("M3: input is not one of the frozen 218 A1 RT libraries (drift or re-entry)")
+     if mode == "off":
+         return src
++    _, atm = _normalise_scene_ray(function(src, "Bounce scene_ray"))
++    if atm != _PERIOD.get(digest, "g.atmosphere.x"):
++        raise ValueError("M3: library period specialisation does not match its frozen identity")
+     out = inject(src)
+     if mode in ("on", "sea"):
+         out = _rewire(out, _WATER)
+     if mode == "sea":
+         out = _rewire(out, _SEA)
++    if _h(out) != _PRODUCTION[mode][digest]:
++        raise ValueError("M3: derived output is not the frozen production text")
+     return out
+ 
+ 

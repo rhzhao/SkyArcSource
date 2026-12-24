@@ -1,0 +1,190 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R2/M3/selftest.py	2026-12-20 02:51:58
++++ selftest.py	2026-12-20 03:38:42
+@@ -1,4 +1,4 @@
+-"""02/M3 R2 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R3 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -14,6 +14,7 @@
+ No GPU, no compiler. GPU fast-math contraction is NOT modelled.
+ """
+ import importlib.util
++import json
+ import math
+ import os
+ import random
+@@ -348,15 +349,39 @@
+         "water edit without allow": (on, (), ()),
+         "allowed reflectedHit drops lowest-ID tie rule (M4)": (on.replace("(distance == closest && candidate < index)", "(distance == closest && candidate > index)", 1), ("water_radiance", "reflectedHit"), ()),
+     }
++    cases["device T* const p (N02-R2-02)"] = (on + "\nvoid evil_const_ptr(device float* const p) { p[0] = 1.0f; }\n", ("water_radiance",), ("evil_const_ptr",))
++    bad_rh = on
++    for rule, repl in zip(C._COPLANAR, ("hit.distance", "hit.distance", "(distance < closest)", ";")):
++        bad_rh = bad_rh.replace(rule, repl, 1)
++    cases["allowed reflectedHit with all coplanar rules removed (N02-R2-01)"] = (bad_rh, ("water_radiance", "reflectedHit"), ())
++    expect = {
++        "allowed reflectedHit drops lowest-ID tie rule (M4)": "reflectedHit lost coplanar rule",
++        "allowed reflectedHit with all coplanar rules removed (N02-R2-01)": "reflectedHit lost coplanar rule",
++        "device T* const p (N02-R2-02)": "writable device",
++        "writable device hidden by later const (N02-R1-01)": "writable device",
++        "const device but writable other": "writable device",
++        "new binding": "[[...]]",
++    }
+     for label, (txt, allow, add) in cases.items():
+         if txt == on and allow:
+             print("FAIL negative fixture did not apply:", label)
+             ok = False
+             continue
+         errs, _ = C.check(s, txt, allow, add, True)
+-        if not errs:
+-            print("FAIL checker accepted:", label)
++        if not errs or (label in expect and not any(expect[label] in e for e in errs)):
++            print("FAIL checker accepted or wrong reason:", label, errs)
+             ok = False
++    names = [k for k, _ in C.items(s)]
++    if "reflectedHit" not in names or "__attribute__" in names:
++        print("FAIL _name() still mis-parses reflectedHit")
++        ok = False
++    G1 = load("g1r1", D / "jobs/02/R1/G1/patch.py")
++    errs, _ = C.check(s, G1.transform(s, "on"), ("reflectedHit", "city_query", "city_ray", "scene_ray", "water_radiance",
++                      "city_reflection", "facade_glass", "district_paving", "kovik_surface", "night_scene", "hills",
++                      "landscape", "#", ), ("GP219", "gp219_pack"), False)
++    if any("lost coplanar" in e for e in errs):
++        print("FAIL legit G1 GP219 counters flagged as coplanar loss", errs)
++        ok = False
+     errs, _ = C.check(s, on, ("water_radiance",), (), True)
+     ok &= not errs
+     f3 = P.inject(s, "f3_building_light").replace(P.END, P.END, 1)
+@@ -370,50 +395,93 @@
+ 
+ 
+ def diag_tests():
++    """Independent A plane (N02-R2-04): manifest-locked, retired parents refused."""
+     ok = True
++    G3dir = D / "jobs/02/R2/G3"
++    sys.path.insert(0, str(G3dir))
++    GI = load("gi_inplace", G3dir / "inplace.py")
++    G3 = load("g3r2", G3dir / "patch.py")
++    add = ("M3SceneHit", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray", "m3_air_test", "m3_flying",
++           "m3_land", "m3_a_observe")
+     s = (A1 / "hardware.metal").read_text()
+-    G3 = load("g3patch2", D / "jobs/02/R1/G3/patch.py")
+-    G1 = load("g1patch", D / "jobs/02/R1/G1/patch.py")
+-    # G arm (G3 on) + adapter, no G1.
+-    g = DG.inject(G3.transform(s, "on"))
+-    ok &= g.count("M3DiagPair m3_diag_glass_pair(") == 1 and "m3_diag_g_pick(" in g
+-    errs, _ = C.check(s, g, ("city_reflection",), ("g3_glass_ray", "G3Pick", "G3Frame", "g3_frame", "g3_air_test",
+-                                                    "g3_flying", "g3_air_shade", "M3DiagHit", "M3DiagPair",
+-                                                    "m3_diag_word", "m3_diag_record", "m3_diag_a_pick",
+-                                                    "m3_diag_g_pick", "m3_diag_glass_pair"), True)
+-    ok &= not errs or print("FAIL diag G arm check:", errs)
+-    for need in ("const uint cityKind = 3u", "g3_flying(", "case 5u:" if False else "default: return metal::float2(p.ad, p.gd);"):
+-        ok &= need in g
+-    # A arm with G1 GP219 (no G3): hook composes, glass call fills gp.m3.
+-    a = DG.hook_gp219(G1.transform(s, "on"), s)
+-    entry = P.function(a, "metal::float3 city_reflection")
+-    ok &= entry.index("gp.m3 = m3_diag_glass_pair(") < entry.index("Bounce _e41 = scene_ray(")
+-    ok &= "M3DiagPair m3; };" in a and "mode >= 219.5f && mode <= 224.5f" in a
+-    ok &= "reflectedHit(gpScratch, p_20," in a and "p.g = M3DiagHit {-1.0, -1.0, -1.0, -1.0};" in a
+-    ok &= raises(lambda: DG.hook_gp219(G1.transform(s, "on"), s.replace("0.11, nativeScene", "0.12, nativeScene")), "base drift")
+-    ok &= raises(lambda: DG.inject(g), "double diag")
+-    drift = G3.transform(s, "on").replace("const uint cityKind = 3u, terrainKind = 4u, missKind = 5u;", "const uint cityKind = 3u, terrainKind = 4u, missKind = 6u;")
+-    ok &= raises(lambda: DG.inject(drift), "G3 pick drift")
+-    # compare CLI on a 2x1 synthetic replay: pixel 0 equal, pixel 1 id differs.
+-    tmp = HERE / "tmp" / "diagcli"
+-    tmp.mkdir(parents=True, exist_ok=True)
+-    px = [  # (A, G) per sel for 2 pixels
+-        {1: (5.0, 5.0), 2: (70.0, 70.0), 3: (1234.0, 1234.0), 4: (4.0, 4.0), 5: (70.0, 70.0)},
+-        {1: (4.0, 8.0), 2: (70.0, 70.0), 3: (1234.0, 1234.0), 4: (4.0, 4.0), 5: (70.0, 70.0)},
+-    ]
+-    files = []
+-    for sel in range(1, 6):
+-        f = tmp / f"w{sel}.bin"
+-        f.write_bytes(b"".join(struct.pack("<ff", *p[sel]) for p in px))
+-        files.append(str(f))
+-    r = subprocess.run([sys.executable, "-B", str(HERE / "diag.py"), "compare", *files, "--size", "2x1"],
+-                       capture_output=True, text=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+-    ok &= r.returncode == 1 and "'id': 1" in r.stdout and "x=1 y=0 id" in r.stdout
++    for pay in ("M5-ID", "G3-MAT"):
++        gi = GI.diagnostic(s, "A", pay)
++        o = DG.m3_plane(gi, s, pay, G3dir / "gi.json")
++        errs, _ = C.check(gi, o, ("city_reflection",), add, False)
++        ok &= not errs
++        ok &= o.count("m3_a_observe(obs, _e41.d,") == 1 and DG.M3_MARK in o
++        obs = P.function(o, "void m3_a_observe")
++        # UB guard: no table read with an unproven aircraft / city ID.
++        ok &= "(p.id >= 0.0f) && (p.id < 16777216.0f)" in obs and "inRange ? material(" in obs
++        ok &= obs.index("bool ok =") < obs.index("vehiclePaint(")
++        fake = HERE / "tmp" / "fake_parent.json"
++        fake.write_text('{"A-E": {"1": "%s"}, "A-C": {"1": "%s"}}' % (sha256(gi.encode()).hexdigest(), sha256(gi.encode()).hexdigest()))
++        ok &= raises(lambda: DG.m3_plane(gi, s, pay, fake), "GI plane mixed into another parent")
++        g = G3.diagnostic(s, "A", pay)
++        ok &= raises(lambda: DG.m3_plane(g, s, pay, G3dir / "gi.json"), "old G with GI manifest")
++        ok &= raises(lambda: DG.m3_plane(o, s, pay, G3dir / "gi.json"), "double apply")
++    ok &= raises(lambda: DG.m3_plane(GI.diagnostic(s, "A", "M5-ID"), s, "G3-MAT", G3dir / "gi.json"), "payload mismatch")
++    # New parent GC3 (02/R3/G3): manifest-locked, committed via the parent's g3_commit.
++    N3 = D / "jobs/02/R3/G3"
++    if (N3 / "probe.py").exists() and (N3 / "gc3.json").exists():
++        sys.path.insert(0, str(N3))
++        PR = load("gc3probe", N3 / "probe.py")
++        man = json.loads((N3 / "gc3.json").read_text())
++        add3 = add[:-1] + ("m3_a_candidate",)
++        for idx, name in enumerate(P.NAMES, 1):
++            src = (A1 / name).read_text()
++            for pay, key in (("M5-ID", "A-E"), ("G3-MAT", "A-C")):
++                g = PR.diagnostic(src, "A", pay)
++                ok &= sha256(g.encode()).hexdigest() == man[key][str(idx)]
++                o = DG.m3_plane(g, src, pay, N3 / "gc3.json")
++                ok &= not C.check(g, o, ("city_reflection",), add3, False)[0]
++                cand = P.function(o, "G3Candidate m3_a_candidate")
++                ok &= "inRange ? material(" in cand and cand.index("bool ok =") < cand.index("vehiclePaint(")
++                ok &= P.function(o, "metal::float3 city_reflection").count("g3_commit(obs, m3_a_candidate(") == 1
++        gi = GI.diagnostic(s, "A", "M5-ID")
++        ok &= raises(lambda: DG.m3_plane(gi, s, "M5-ID", N3 / "gc3.json"), "GI plane under GC3 manifest")
++        print("diag GC3: 5 libs x 2 planes checked")
++    else:
++        print("diag GC3: parent probe not present (not checked)")
+     print("diag:", "PASS" if ok else "FAIL")
+     return bool(ok)
+ 
+ 
++def api_tests():
++    """Locked public entry points + R2 96e544bd inheritance + valid_fn hook."""
++    import inspect
++    ok = True
++    for name, sig in P.PUBLIC.items():
++        got = str(inspect.signature(getattr(P, name)))
++        if got != sig:
++            print("FAIL API drift", name, got)
++            ok = False
++    R2 = load("m3r2core", D / "jobs/02/R2/M3/patch.py")
++    ok &= sha256((D / "jobs/02/R2/M3/patch.py").read_bytes()).hexdigest().startswith("96e544bd")
++    for name in P.NAMES:
++        s = (A1 / name).read_text()
++        ok &= P.block(s) == R2.block(s)
++        for mode in P.MODES:
++            ok &= P.transform(s, mode) == R2.transform(s, mode)
++    s = (A1 / "hardware.metal").read_text()
++    helper = ("\ninline bool m3_test_valid(float id, device type_15 const& surfaceColors, "
++              "constant _mslBufferSizes& _buffer_sizes) { return !(material(id, surfaceColors, _buffer_sizes).w < 0.5); }\n")
++    t = s.replace("\nBounce scene_ray(\n", helper + "\nBounce scene_ray(\n", 1)
++    o = P.inject(t, valid_fn="m3_test_valid")
++    ok &= o.count("if (m3_test_valid(_e39.y, surfaceColors, _buffer_sizes) && (_e39.x < limit_6)) {") == 1
++    ok &= P.inject(o, valid_fn="m3_test_valid") == o
++    ok &= raises(lambda: P.inject(s, valid_fn="m3_test_valid"), "valid_fn missing")
++    ok &= raises(lambda: P.inject(o), "default block over valid_fn block")
++    ok &= raises(lambda: P.block(s, defer_air=True, valid_fn="m3_test_valid"), "valid_fn with defer_air")
++    errs, _ = C.check(s, o, (), ("m3_test_valid",), True, "m3_test_valid")
++    ok &= not errs or print("FAIL --m3-valid", errs)
++    errs, _ = C.check(s, o, (), ("m3_test_valid",), True)
++    ok &= bool(errs)
++    print("api:", "PASS" if ok else "FAIL")
++    return bool(ok)
++
++
+ if __name__ == "__main__":
+-    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests()]
++    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

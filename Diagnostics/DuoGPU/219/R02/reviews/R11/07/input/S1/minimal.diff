@@ -1,0 +1,233 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R10. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R11. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -484,7 +484,7 @@
+ const NO_LINK: u32 = u32::MAX;
+ // Source-level rollback inside the opt-in dayproj path. Neither the
+ // ordered local grant nor the floating point solver depends on this.
+-const DAY_NARROW: bool = true;
++const DAY_NARROW: bool = false;
+ 
+ fn day_storage<T>(n: usize, left: &mut usize) -> Result<Vec<T>, Fault> {
+     let bytes = std::mem::size_of::<T>();
+@@ -676,16 +676,24 @@
+ }
+ 
+ impl DayPlan {
+-    fn new(
++    // No AS access or allocation. An explicit empty local restamp is
++    // handled by P2/S3/S6, never by issuing an empty projection here.
++    fn shape(
+         view: &View,
+         strips: &[Rect],
+         local: bool,
+-        left: &mut usize,
+         live: &impl Fn() -> bool,
+-    ) -> Result<(Self, usize), Fault> {
++    ) -> Result<(usize, usize), Fault> {
+         if strips.is_empty() {
+             return Err(Fault::Size);
+         }
++        if !local {
++            let [w, h] = view.grid;
++            let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
++            if strips.len() != 1 || strips[0] != whole {
++                return Err(Fault::Grid);
++            }
++        }
+         let width = view.grid[0] / PAGE_SIDE;
+         let height = view.grid[1] / PAGE_SIDE;
+         let mut cells = 0usize;
+@@ -719,6 +727,18 @@
+             }
+             count += p.h();
+         }
++        Ok((cells, count))
++    }
++
++    fn new(
++        view: &View,
++        strips: &[Rect],
++        local: bool,
++        (cells, count): (usize, usize),
++        left: &mut usize,
++        live: &impl Fn() -> bool,
++    ) -> Result<Self, Fault> {
++        let height = view.grid[1] / PAGE_SIDE;
+         let mut offsets = day_storage(height as usize + 1, left)?;
+         let mut segments = day_storage(count, left)?;
+         for &rect in strips {
+@@ -754,7 +774,7 @@
+             return Err(Fault::Check);
+         }
+         offsets.push(cursor as u32);
+-        Ok((Self { offsets, segments, local }, cells))
++        Ok(Self { offsets, segments, local })
+     }
+ 
+     // Only the full-grid builder can supply a subrectangle of a segment.
+@@ -842,10 +862,18 @@
+         let Ok(mut runs) = day_storage::<DayRun>(links.len, &mut room) else {
+             return Ok(Self::Chain(links));
+         };
+-        let Ok(mut last) = day_storage::<(u32, u32)>(triangles.len, &mut room) else {
++        // Direct-mapped hint only. Bound the predecessor array to 8 KiB
++        // regardless of final AS length. No row stamps or epoch clearing.
++        const SLOTS: usize = 2048;
++        let entries = triangles.len.min(SLOTS);
++        let Ok(mut last) = day_storage::<u32>(entries, &mut room) else {
+             *left = room;
+             return Ok(Self::Chain(links));
+         };
++        if last.capacity() > SLOTS {
++            *left = room;
++            return Ok(Self::Chain(links));
++        }
+         let raw = size_of::<[Point; 3]>();
+         let delta = size_of::<DayGeometry>().saturating_sub(raw);
+         let base = links.len.saturating_mul(size_of::<DayRun>() + raw);
+@@ -858,7 +886,10 @@
+             return Ok(Self::Chain(links));
+         };
+         let mut admit = shared.limit != 0;
+-        last.resize(triangles.len, (NO_LINK, NO_LINK));
++        last.resize(entries, NO_LINK);
++        let mut row_y: Option<u32> = None;
++        let mut row_first = 0u32;
++        let mut previous_row = 0u32..0;
+         for s in &mut plan.segments {
+             if !live() {
+                 return Err(Fault::Snapshot);
+@@ -868,6 +899,18 @@
+                 continue;
+             }
+             let start = runs.len() as u32;
++            // Packed output is append-only in the validated S6 order.
++            // Thus all candidates in the preceding coarse row occupy one
++            // contiguous interval. A gap makes the interval empty.
++            if row_y != Some(s.y) {
++                previous_row = if row_y.is_some_and(|y| y + 1 == s.y) {
++                    row_first..start
++                } else {
++                    start..start
++                };
++                row_y = Some(s.y);
++                row_first = start;
++            }
+             let mut id = s.chain.head;
+             let mut previous_face = None;
+             for k in 0..s.chain.count {
+@@ -890,16 +933,18 @@
+                 if !tiles[s.index(x0)..s.index(x1)].iter().any(|t| t.hi > t.uniform_hi) {
+                     continue;
+                 }
+-                let prev = last.get_mut(link.face as usize).ok_or(Fault::Check)?;
++                let face = link.face as usize;
++                if face >= triangles.len {
++                    return Err(Fault::Check);
++                }
++                let slot = face % SLOTS;
++                let prev = last[slot];
+                 let mut geometry = NO_LINK;
+-                // Match by original occurrence, never by approximate depth,
+-                // a triangle hash, a buffer address or a neighbouring page.
+-                if prev.0 < start && s.y.abs_diff(prev.1) == 1 && spare >= delta {
+-                    let prior = runs.get_mut(prev.0 as usize).ok_or(Fault::Check)?;
+-                    if prior.face != link.face {
+-                        return Err(Fault::Check);
+-                    }
+-                    if prior.x0 <= link.x1 && link.x0 <= prior.x1 {
++                // A slot collision loses only a reuse opportunity. Check
++                // the full original occurrence before touching geometry.
++                if previous_row.contains(&prev) && spare >= delta {
++                    let prior = runs.get_mut(prev as usize).ok_or(Fault::Check)?;
++                    if prior.face == link.face && prior.x0 <= link.x1 && link.x0 <= prior.x1 {
+                         if prior.geometry != NO_LINK {
+                             geometry = prior.geometry;
+                             spare -= delta;
+@@ -921,7 +966,7 @@
+                 if runs.len() >= links.len {
+                     return Err(Fault::Check);
+                 }
+-                *prev = (runs.len() as u32, s.y);
++                last[slot] = runs.len() as u32;
+                 runs.push(DayRun { face: link.face, geometry, x0: link.x0, x1: link.x1 });
+             }
+             let end = runs.len() as u32;
+@@ -1018,7 +1063,8 @@
+         if !supported(view) || light07::day_of(view.s) != Some(true) {
+             return Err(Fault::Sun);
+         }
+-        if tris.is_empty() || tris.len() % 3 != 0 {
++        let shape = DayPlan::shape(view, strips, local, &live)?;
++        if tris.is_empty() || tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize {
+             return Err(Fault::Size);
+         }
+         // Bad input remains an error even if the first allocation would
+@@ -1034,7 +1080,8 @@
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+         let mut left = scratch_bytes;
+-        let (mut plan, n) = DayPlan::new(view, strips, local, &mut left, &live)?;
++        let n = shape.0;
++        let mut plan = DayPlan::new(view, strips, local, shape, &mut left, &live)?;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
+         let count = tris.len() / 3;
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""R10 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R11 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ import os
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "1ad281cd2be29e799c549f7da33270311f9aa67555ad199211a8a6a9df4f8845"
++PAYLOAD_SHA = "b9493d0383fc30a0959ea1b87df7507ac09ca03192f35715e099e5c6714a1abd"
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -22,10 +22,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R10 S1.') or not src.startswith(b"//! R02 07/S1 R10."):
+-        raise ValueError("S1 requires the R10 pair")
++    if not body.startswith(b'"""R11 S1.') or not src.startswith(b"//! R02 07/S1 R11."):
++        raise ValueError("S1 requires the R11 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R10 patch")
++        raise ValueError("S1 payload differs from this R11 patch")
+     return src, sha256(body).digest()
+ 
+ 
+@@ -47,7 +47,7 @@
+     return top, work
+ 
+ 
+-def apply(root: Path, *, work=None, src=None, d=None, narrow=True):
++def apply(root: Path, *, work=None, src=None, d=None, narrow=False):
+     top, work = _work_dir(work, d)
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+@@ -58,11 +58,11 @@
+     if parts[0] == "app" or "packages" in parts:
+         raise ValueError("S1 refuses public package destinations")
+     payload, before = _inputs(src)
+-    switch = b"const DAY_NARROW: bool = true;"
++    switch = b"const DAY_NARROW: bool = false;"
+     if type(narrow) is not bool or payload.count(switch) != 1:
+         raise ValueError("S1 requires an explicit boolean and one narrow switch")
+-    if not narrow:
+-        payload = payload.replace(switch, b"const DAY_NARROW: bool = false;")
++    if narrow:
++        payload = payload.replace(switch, b"const DAY_NARROW: bool = true;")
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+         ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

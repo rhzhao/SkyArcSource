@@ -1,0 +1,288 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R10 S2. Single opaque city-AS face over an expanded closed cell.
++//! R11 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -674,7 +674,9 @@
+ 
+ struct LocalScan<'a> {
+     active: &'a mut [u64],
+-    rows: Option<(u32, u32)>,
++    // Bit j denotes a nonempty active[j]. Both levels are strip-local.
++    live_words: [u64; MAX_WORDS / 64],
++    marked: usize,
+     hot: [Option<HotFace>; HOT_FACES],
+ }
+ 
+@@ -688,12 +690,11 @@
+         self.active[k / 64] & (1_u64 << (k % 64)) != 0
+     }
+ 
+-    fn mark(&mut self, k: usize, y: u32) {
+-        self.active[k / 64] |= 1_u64 << (k % 64);
+-        self.rows = Some(match self.rows {
+-            Some((first, end)) => (first.min(y), end.max(y + 1)),
+-            None => (y, y + 1),
+-        });
++    fn mark(&mut self, k: usize) {
++        let word = k / 64;
++        self.active[word] |= 1_u64 << (k % 64);
++        self.live_words[word / 64] |= 1_u64 << (word % 64);
++        self.marked += 1;
+     }
+ 
+     // Prefer a face promoted in many pages over a one-page sliver.
+@@ -758,7 +759,7 @@
+                             // The first finite hit outranks both EMPTY
+                             // identities. Initialise directly in final rank.
+                             *page = DuskPage { first: lead, possible, ..DuskPage::EMPTY };
+-                            scan.mark(k, y);
++                            scan.mark(k);
+                             weight += 2;
+                             continue;
+                         }
+@@ -908,20 +909,26 @@
+         if possible == u8::MAX {
+             return occupied(self, page);
+         }
+-        let mut y = page.y0;
+-        while y < page.y1 {
+-            let bits = possible >> (y - page.y0);
+-            let touched = bits & 1 != 0;
+-            let count = if touched { bits.trailing_ones() } else { bits.trailing_zeros() };
+-            let end = (y + count).min(page.y1);
+-            let band = Rect { y0: y, y1: end, ..page };
+-            if touched {
+-                occupied(self, band)?;
+-            } else {
+-                self.store(band, light07::EMPTY[0], light07::EMPTY[1]);
++        // Shift a widened mask so a run ending at bit seven is legal.
++        // Only nonempty runs enter the witness or upper-only resolver.
++        let mut bits = u32::from(possible);
++        let mut cursor = page.y0;
++        while bits != 0 {
++            let first = bits.trailing_zeros();
++            let end = first + (bits >> first).trailing_ones();
++            let y0 = page.y0 + first;
++            let y1 = page.y0 + end;
++            if cursor < y0 {
++                self.store(Rect { y0: cursor, y1: y0, ..page },
++                           light07::EMPTY[0], light07::EMPTY[1]);
+             }
+-            y = end;
++            occupied(self, Rect { y0, y1, ..page })?;
++            cursor = y1;
++            bits &= u32::MAX << end;
+         }
++        if cursor < page.y1 {
++            self.store(Rect { y0: cursor, ..page }, light07::EMPTY[0], light07::EMPTY[1]);
++        }
+         Ok(())
+     }
+ 
+@@ -938,7 +945,8 @@
+         let mut mask = [0_u64; WORDS];
+         let mut scan = LocalScan {
+             active: &mut mask[..words],
+-            rows: None,
++            live_words: [0; MAX_WORDS / 64],
++            marked: 0,
+             hot: std::array::from_fn(|_| None),
+         };
+         collect_pages(view, tris, self.rect, self.pad, pages, all_min,
+@@ -946,60 +954,92 @@
+         self.scan_active(view, tris, pages, &scan)
+     }
+ 
+-    // A zero bit proves absence only after collect_pages finished. Each
+-    // word can straddle several short rows: clip BOTH ends before reading
+-    // the set bits. Gaps are written directly, never read from old pages.
++    // Only after the complete upper reduction. Visit set bits in linear
++    // order, not all the rows between the first and last occupied pages.
++    // A word can span many rows. Recompute the row at each crossing, even
++    // within a word, and never read an unmarked page from the prior strip.
+     fn scan_active(
+         &mut self, view: &View, tris: &[V], pages: &[DuskPage], scan: &LocalScan<'_>,
+     ) -> Result<(), Fault> {
+         let grid = self.rect.pages();
+-        let Some((first, stop)) = scan.rows else {
+-            self.store(self.rect, light07::EMPTY[0], light07::EMPTY[1]);
++        if scan.marked == 0 {
++            if scan.live_words != [0; MAX_WORDS / 64] {
++                return Err(Fault::Check);
++            }
++            self.empty_rows(grid.y0, grid.y1);
+             return Ok(());
+-        };
+-        if first > grid.y0 {
+-            self.store(Rect { y1: first * PAGE_SIDE, ..self.rect },
+-                       light07::EMPTY[0], light07::EMPTY[1]);
+         }
+-        if stop < grid.y1 {
+-            self.store(Rect { y0: stop * PAGE_SIDE, ..self.rect },
+-                       light07::EMPTY[0], light07::EMPTY[1]);
+-        }
+         let mut slots = std::array::from_fn(|_| {
+             FaceSlot::new(view, tris, self.rect, self.pad, &scan.hot)
+         });
+-        for y in first..stop {
+-            let row = (y - grid.y0) as usize * grid.w();
+-            let end = row + grid.w();
+-            let mut k = row;
+-            let mut cursor = grid.x0;
+-            while k < end {
+-                let shift = k % 64;
+-                let count = (end - k).min(64 - shift);
+-                let mut bits = (scan.active[k / 64] >> shift) & (u64::MAX >> (64 - count));
++        let width = grid.w();
++        let mut row = 0;
++        let mut y = grid.y0;
++        let mut cursor = grid.x0;
++        let mut visited = 0;
++        for group in 0..scan.active.len().div_ceil(64) {
++            let mut words = scan.live_words[group];
++            while words != 0 {
++                let word = group * 64 + words.trailing_zeros() as usize;
++                words &= words - 1;
++                let mut bits = *scan.active.get(word).ok_or(Fault::Check)?;
++                if bits == 0 {
++                    return Err(Fault::Check);
++                }
+                 while bits != 0 {
+-                    let index = k + bits.trailing_zeros() as usize;
++                    let index = word * 64 + bits.trailing_zeros() as usize;
++                    bits &= bits - 1;
++                    let page = pages.get(index).ok_or(Fault::Check)?;
++                    if page.first.id == u32::MAX || page.possible == 0 {
++                        return Err(Fault::Check);
++                    }
++                    if index >= row + width {
++                        // Finish a partial row, then clear the entire gap
++                        // in two contiguous plane writes. On the first hit
++                        // the gap may include the very first row.
++                        if cursor != grid.x0 {
++                            if cursor < grid.x1 {
++                                self.empty_run(y, cursor, grid.x1);
++                            }
++                            y += 1;
++                        }
++                        let next = index / width;
++                        let target = grid.y0 + next as u32;
++                        self.empty_rows(y, target);
++                        y = target;
++                        row = next * width;
++                        cursor = grid.x0;
++                    }
+                     let x = grid.x0 + (index - row) as u32;
+                     if cursor < x {
+                         self.empty_run(y, cursor, x);
+-                    }
+-                    let page = &pages[index];
+-                    if page.first.id == u32::MAX {
+-                        return Err(Fault::Check);
+                     }
+                     self.page(&mut slots, page_rect(x, y), page)?;
+                     cursor = x + 1;
+-                    bits &= bits - 1;
++                    visited += 1;
+                 }
+-                k += count;
+             }
++        }
++        if visited != scan.marked {
++            return Err(Fault::Check);
++        }
++        if cursor != grid.x0 {
+             if cursor < grid.x1 {
+                 self.empty_run(y, cursor, grid.x1);
+             }
++            y += 1;
+         }
++        self.empty_rows(y, grid.y1);
+         Ok(())
+     }
+ 
++    fn empty_rows(&mut self, y0: u32, y1: u32) {
++        if y0 < y1 {
++            self.store(Rect { y0: y0 * PAGE_SIDE, y1: y1 * PAGE_SIDE, ..self.rect },
++                       light07::EMPTY[0], light07::EMPTY[1]);
++        }
++    }
++
+     fn empty_run(&mut self, y: u32, x0: u32, x1: u32) {
+         let r = Rect {
+             x0: x0 * PAGE_SIDE, x1: x1 * PAGE_SIDE,
+@@ -1096,7 +1136,18 @@
+             if lead.id == u32::MAX || lead.hi <= page.rest {
+                 break;
+             }
+-            let Some((cover, inner)) = slots[i].candidate()? else { continue };
++            let owner = &slots[i];
++            let other = &slots[1 - i];
++            // Bind both ranked ceilings to this gather before taking any
++            // cover from the cache. All runs and descendants share this
++            // single immutable witness, including after a rank swap.
++            if owner.id != lead.id || other.id != rival.id || owner.id == other.id
++                || owner.id as usize >= owner.tris.len() / 3
++                || (other.id != u32::MAX && other.id as usize >= other.tris.len() / 3)
++            {
++                return Err(Fault::Check);
++            }
++            let Some((cover, inner)) = owner.candidate()? else { continue };
+             // Intersect the strip-wide inset with this page BEFORE
+             // choosing the owner. A miss must still try the second face.
+             if r.x1 <= inner.x0 || r.y1 <= inner.y0 || r.x0 >= inner.x1 || r.y0 >= inner.y1 {
+@@ -1105,8 +1156,8 @@
+             let witness = Witness {
+                 inner: *inner,
+                 cover,
+-                owner: &slots[i],
+-                rival: &slots[1 - i],
++                owner,
++                rival: other,
+                 rest: page.rest,
+             };
+             return self.runs(r, page.possible, |dst, band| {
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R10 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R11 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ import os
+@@ -19,8 +19,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R10 S2.') or not body.startswith(b"//! R10 S2."):
+-        raise ValueError("S2 requires both R10 sources")
++    if not code.startswith(b'"""R11 S2.') or not body.startswith(b"//! R11 S2."):
++        raise ValueError("S2 requires both R11 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -36,10 +36,11 @@
+     # never redirect the payload lookup away from this module's directory.
+     if d is None:
+         env = os.environ.get("SKYARC_S07_D")
+-        default = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
+         d = Path(env) if env else next(
+             (p for p in Path(__file__).absolute().parents
+-             if (p / "baseline/A1.sha256").is_file()), default)
++             if (p / "baseline/A1.sha256").is_file()), None)
++        if d is None:
++            raise ValueError("S2 requires a destination base with a baseline anchor")
+     base = Path(d).absolute() / "work"
+     work = base if work is None else Path(work).absolute()
+     anchor = base.parent / "baseline/A1.sha256"
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-e5c3ff98a6d4587e6fad6e88c877acc9e870b3bcc80a7deefee0530540dea03e patch.py
+-30801e9400a42f9ac2663239c28d846dfb232da56aa3c4d47954d4e1277fe8ac lower.rs
++3379eb0815f056467b0b74900d660ab547a698229c7a46eb954b5890c0c7de24 patch.py
++ff1fc536e0206859841ec7427cf652b11eede878814f5a88a04ff63b4ea84124 lower.rs

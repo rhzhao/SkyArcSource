@@ -1,0 +1,266 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R6. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R7. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -60,6 +60,33 @@
+     bool lower;
+     bool complete;
++    bool readRows;
+ };
+ 
++// Only the control selects a representation. The host binds both buffers
++// from a single approved ticket. A missing or revoked binding is not a
++// representation, and DIR may not select the reader by itself.
++inline bool s4_binding07(device const uint* dir, metal::uint4 frame, uint version) {
++    const bool allowRows = false; // S4_ABI_ROWS
++    if (version != 0x07219001u && !(allowRows && version == 0x07219002u)) return false;
++    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;
++    return dir[20] == version;
++}
++
++// P1 e2, common to both read orders. A sealed S3 row is a property
++// of a complete, allocated Upper. Partial Upper is rejected below when
++// its depth words are available. Never treat missing validity as empty.
++inline bool s4_page07(uint encoded, uint code, uint state, uint cap, bool readRows,
++                      thread uint& page, thread uint& rows) {
++    page = encoded & 0x00ffffffu;
++    rows = encoded >> 24u;
++    if (page > cap || ((page == 0u) != (code == 0u))) return false;
++    if (rows == 0u) return true;
++    return readRows && rows != 0xffu && state == 2u && page != 0u;
++}
++
++inline bool s4_row_empty07(uint rows, uint k) {
++    return (rows & (1u << (k >> 3u))) != 0u;
++}
++
+ inline void s4_candidate07(thread S07NearCtx& ctx, S4Work07 q, float hi) {
+     if (!q.complete || q.nearBase == 0u || !s4_depth07(q.coarseHiBits) ||
+@@ -193,7 +220,7 @@
+     if (state == 0u) return 0;
+     const uint emptyBits = as_type<uint>(-100000.0f);
+-    const uint page = entry[2];
+     const uint code = seal >> 2u;
+-    if (page > cap || ((page == 0u) != (code == 0u))) return -1;
++    uint page, rows;
++    if (!s4_page07(entry[2], code, state, cap, q.readRows, page, rows)) return -1;
+     if (state == 1u) {
+         return page == 0u && entry[0] == emptyBits && entry[1] == emptyBits ? 1 : -1;
+@@ -206,4 +233,5 @@
+         if (entry[1] != 0xff800000u) return -1;
+         if (hi == 0x7f800000u) {
++            if (rows != 0u) return -1;
+             q.complete = false;
+         } else {
+@@ -221,4 +249,5 @@
+         if (cert != 0) return cert;
+     }
++    if (s4_row_empty07(rows, q.k)) return 1;
+     q.coarseHiBits = entry.x;
+     q.coarseLoBits = entry.y;
+@@ -239,11 +268,11 @@
+ 
+ // S4_SHARED_PROJECTION
+-// Assumes the host has validated the sealed CPU DIR including the
+-// projection basis and has acquired the same pair for all frame passes.
++// Called only after s4_binding07. The host has validated the sealed CPU
++// DIR including the projection basis and pinned the pair for all passes.
+ inline bool s4_decode07(device const uint* dir, metal::float3 ray,
+                         metal::uint4 frame, thread S4Head07& head) {
+     if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;
+     if (dir[16] != frame.x || dir[17] != frame.y ||
+-        dir[20] != 0x07219001u || dir[3] != as_type<uint>(32.0f) ||
++        dir[3] != as_type<uint>(32.0f) ||
+         dir[22] != 132u) return false;
+     const uint flags = dir[23];
+@@ -375,9 +404,11 @@
+ inline int s4_lookup07(device const uint* dir, device const uint* pool,
+                        metal::float3 o, metal::float3 ray, metal::uint4 frame,
+-                       thread Evidence& ctx) {
++                       thread Evidence& ctx, uint version) {
++    if (!s4_binding07(dir, frame, version)) return -1;
+     S4Head07 head = {};
+     S4Work07 q = {};
+     metal::uint2 coarse = metal::uint2(0u);
+     if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;
++    q.readRows = version == 0x07219002u;
+     const bool day = as_type<uint>(ray.y) > 0x3f000000u;
+     return s4_eval07(dir, pool, head, coarse, q, ctx, day);
+@@ -388,5 +419,5 @@
+                                thread S07NearMin& outMin) {
+     outMin = S07NearMin{};
+-    return s4_lookup07(dir, pool, o, ray, frame, outMin);
++    return s4_lookup07(dir, pool, o, ray, frame, outMin, 0x07219001u);
+ }
+ 
+@@ -402,5 +433,5 @@
+     ctx = S07NearCtx{};
+     ctx.ci = 0xffffffffu;
+-    return s4_lookup07(dir, pool, o, ray, frame, ctx);
++    return s4_lookup07(dir, pool, o, ray, frame, ctx, 0x07219001u);
+ }
+ 
+@@ -419,5 +450,5 @@
+                           metal::float3 o, metal::float3 ray, metal::uint4 frame) {
+     uint unused = 0u;
+-    return s4_lookup07(dir, pool, o, ray, frame, unused);
++    return s4_lookup07(dir, pool, o, ray, frame, unused, 0x07219001u);
+ }
+ 
+--- a/tiered07.metal
++++ b/tiered07.metal
+@@ -1,3 +1,3 @@
+-// R6 independent scalar evaluator. Assembled after s4_prepare07. There is
++// R7 independent scalar evaluator. Assembled after s4_prepare07. There is
+ // no cross-lane state. All offsets are words inside the two sealed buffers.
+ // A page reference is one-based in DIR and zero-based only inside POOL.
+@@ -116,16 +116,7 @@
+     if (q.state == 0u) return 0;
+     q.code = seal >> 2u;
+-    const bool readRows = false; // S4_ABI_ROWS
+     const uint encoded = dir[row + 2u];
+-    const uint page = readRows ? (encoded & 0x00ffffffu) : encoded;
+-    const uint rows = readRows ? (encoded >> 24u) : 0u;
+-    if (page > head.grid.y || ((page == 0u) != (q.code == 0u))) return -1;
+-    // EMPTY is a whole-block state. A solid Cover cannot also contain
+-    // an empty row. A full eight-row mask would have to be EMPTY.
+-    // Follow S3's narrower publication contract. Even if a different P1
+-    // writer supports independent row certificates without page storage,
+-    // never accept such masks here or on a partial block.
+-    if (rows == 0xffu || (rows != 0u && (q.state != 2u || page == 0u))) return -1;
+-    const bool emptyRow = (rows & (1u << (q.k >> 3u))) != 0u;
++    uint page, rows;
++    if (!s4_page07(encoded, q.code, q.state, head.grid.y, q.readRows, page, rows)) return -1;
+ 
+     const uint emptyBits = as_type<uint>(-100000.0f);
+@@ -142,5 +133,5 @@
+     // A failed proof can stop here only if no row, SOLO, NEAR or
+     // fine continuation could be used. Success still requires both words.
+-    if (page == 0u && !emptyRow && head.columns.z == 0u &&
++    if (page == 0u && head.columns.z == 0u &&
+         q.nearBase == 0u && s4_depth07(first)) {
+         const float bound = as_type<float>(first);
+@@ -168,5 +159,5 @@
+     // The high byte is never included in slot arithmetic. A clear bit
+     // is unknown; it cannot erase an independent AUX or fine proof.
+-    if (emptyRow) return 1;
++    if (s4_row_empty07(rows, q.k)) return 1;
+     q.coarseHiBits = h;
+     q.coarseLoBits = l;
+--- a/rows07.metal
++++ b/rows07.metal
+@@ -1,5 +1,5 @@
+-// R6 opt-in entry points for P1 COL_ROWS. The control comes from the
+-// bound lease, never from DIR itself. S4's legacy unversioned calls are
+-// deliberately inert in this variant, including the old S5 recheck path.
++// R7. M2 and S5 always pass the approved control version. Both
++// entry points use the same s4_binding07 gate for both layouts.
++// The unversioned compatibility functions only accept the base ABI.
+ inline int sun219_checked_abi(device const uint* dir, device const uint* pool,
+                               metal::float3 o, metal::float3 ray, metal::uint4 frame,
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R6 S4. Stage the selected fragment once. M2 owns aggregate and host."""
++"""R7 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -6,7 +6,7 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "6588be9d730381c74765a2b7c1fa42ea6f95a611425efebada1081da81bcacd4",
+-    "tiered07.metal": "307fa8533154628f4ad00ff028ac0dab2d5c9a589ea1bcb3803a355b6d6d5c5c",
+-    "rows07.metal": "994d6b627fc42e3c1fa9982e74e8db4db48284b1d25bd4429914a0dde5937bd2",
++    "lookup07.metal": "29539cf7c7e74cef723ac6406154798314572bf07a79d99ad12221a803d0f497",
++    "tiered07.metal": "f3a96202710d706c6d1416237e226413b4fa8875325aa718d258bd28f6499cd1",
++    "rows07.metal": "b97ddf715dbdf3443de7dd6e7afb8cbd9a28500df3fbb5095e684e5681855f58",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+ }
+@@ -89,18 +89,10 @@
+ 
+ 
+-def _rows(src):
+-    """The legacy ABI cannot opt in merely by changing a directory word."""
+-    src = _one(src, "dir[20] != 0x07219001u", "dir[20] != 0x07219002u")
+-    src = _one(src, "const bool readRows = false; // S4_ABI_ROWS",
+-               "const bool readRows = true; // S4_ABI_ROWS")
+-    src = _one(src, "thread Evidence& ctx) {\n    S4Head07 head = {};",
+-               "thread Evidence& ctx, uint version) {\n"
+-               "    if (version != 0x07219002u) return -1;\n"
+-               "    S4Head07 head = {};")
+-    # Keep the old signatures linkable, but never issue a query without
+-    # the control field. The stored header is checked by s4_decode07.
+-    for arg in ("outMin", "ctx", "unused"):
+-        call = f"s4_lookup07(dir, pool, o, ray, frame, {arg}"
+-        src = _one(src, call + ");", call + ", 0u);")
++def _entries(src, row_mask):
++    """Every build exports the same two versioned calls. The switch permits
++    COL_ROWS; it neither changes the control argument nor selects tiered."""
++    if row_mask:
++        src = _one(src, "const bool allowRows = false; // S4_ABI_ROWS",
++                   "const bool allowRows = true; // S4_ABI_ROWS")
+     return src.rstrip() + "\n\n" + _read("rows07.metal")
+ 
+@@ -142,7 +134,6 @@
+     if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask)):
+         raise ValueError("S4 requires boolean switches")
+-    tiered = tiered or row_mask
+-    if sum((tiered, coalesce, wave)) > 1:
+-        raise ValueError("S4 tiered, coalesce and wave are independent alternatives")
++    if sum((tiered or row_mask, coalesce, wave)) > 1:
++        raise ValueError("S4 SIMD drafts require the base scalar layout and exclude one another")
+     if type(fine_rounds) is not int or fine_rounds not in (2, 4):
+         raise ValueError("S4 fine_rounds must be 2 or 4")
+@@ -150,11 +141,11 @@
+     if tiered:
+         src = _tiered(src)
+-        if row_mask:
+-            src = _rows(src)
+     elif coalesce:
+         src = _coalesced(src, fine_rounds)
+     elif wave:
+         src = _wave(src)
+-    return _mono(src, coalesce, tiered) if mono_period else src
++    if mono_period:
++        src = _mono(src, coalesce, tiered)
++    return _entries(src, row_mask)
+ 
+ 
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R6 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R7 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "1b41e239f68c55cb788197e5111ede45896e60b592a510f871e2396533272c72":
++    if sha256(data).hexdigest() != "67bbd731d8122325aab75c924249792d248fef007a1d0cfbf104b517a0735343":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r6_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r7_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))
+@@ -53,4 +53,6 @@
+         ("sun219_checked", "dir, pool, o, ray, frame"),
+         ("sun219", None),
++        ("sun219_checked_abi", None),
++        ("sun219_residual_min_abi", None),
+     )
+     for name, args in calls:
+@@ -61,6 +63,8 @@
+         if args is not None:
+             src = _one(src, f"{name}({args})", f"{name}({args}, h)")
+-    for evidence in ("ctx", "outMin", "unused"):
+-        args = f"dir, pool, o, ray, frame, {evidence}"
++    for evidence, version in (("ctx", "0x07219001u"), ("outMin", "0x07219001u"),
++                              ("unused", "0x07219001u"), ("unused", "version"),
++                              ("outMin", "version")):
++        args = f"dir, pool, o, ray, frame, {evidence}, {version}"
+         src = _one(src, f"s4_lookup07({args})", f"s4_lookup07({args}, h)")
+     return src

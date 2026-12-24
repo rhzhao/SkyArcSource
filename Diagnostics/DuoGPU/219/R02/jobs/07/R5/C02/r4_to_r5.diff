@@ -1,0 +1,621 @@
+--- R4/C02/light07.rs	2026-12-20 04:05:38
++++ R5/C02/light07.rs	2026-12-20 04:16:05
+@@ -1,6 +1,10 @@
+-//! 07 C02 light semantics v4 (R02 R4). Pure, std only, no GPU. NOT compiled or run in R3/R4
++//! 07 C02 light semantics v5 (R02 R5). Pure, std only, no GPU. NOT compiled or run in R3-R5
+ //! (static rounds): every test below is written, none executed.
+-//! Shared boundary set for S1 S2 S3 S4 S5 S6 P1. Mirror of light07.metal v4.
++//! Shared boundary set for S1 S2 S3 S4 S5 S6 P1. Mirror of light07.metal v5.
++//! v5 (additive only): view-distance gate `view_ok_dist`, per-pass `PassKind`/`pass_ok`,
++//! low-cost shared day/dusk return `town_factor` (keeps the 966-1150 nearest band and the
++//! 2250-3250 view band on the original smoothstep), Reject::{PeriodMismatch, LowSun,
++//! SunChanging} for the pre-ticket check in admit07.rs.
+ //! v3 froze the R2 names/signatures (S1 S2 S3 S6 use them) and added:
+ //! depth_ok / hi_ok / lo_class (strict |x|<65536, bad lo -> AMBIG), scene-first routing
+ //! (blocks before table, N07-R2-07), route_scene (moving lights + per-pass coherence).
+@@ -89,6 +93,11 @@
+     ViewNotOrthonormal,
+     ZeroPair,
+     CoarseMeta,
++    // v5 additions (append-only)
++    PeriodMismatch,
++    LowSun,
++    SunChanging,
++    ViewDistance,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -598,6 +607,70 @@
+ /// Original town_sun return expression.
+ pub fn original_factor(hit_d: f32, dist: f32) -> f32 {
+     1.0 - (OCCLUSION * (1.0 - smoothstep(FADE_NEAR, LIMIT, hit_d))) * (1.0 - smoothstep(VIEW_FADE.0, VIEW_FADE.1, dist))
++}
++
++// ---------- v5: view-distance bound, passes, low-cost shared return ----------
++
++/// 3250.0f as bits. town_sun returns 1.0 before the site for dist > 3250.
++pub const VIEW_MAX_BITS: u32 = 0x454b_2000;
++
++/// v5 view-distance gate: +0 <= dist <= 3250 and finite, on bits only. Rejects -0,
++/// negatives, NaN and Inf (all take the original query; dist > 3250 never reaches the
++/// site because town_sun's own early-out runs first).
++#[inline]
++pub fn view_ok_dist(dist: f32) -> bool {
++    dist.to_bits() <= VIEW_MAX_BITS
++}
++
++/// Callers of town_sun. Every pass of one frame binds the same (snapshot, epoch)
++/// (`passes_coherent`); the dist argument differs per pass.
++#[repr(u32)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PassKind {
++    /// main view: dist = distance to the camera.
++    Main = 0,
++    /// planar mirror pass: dist = distance to the (mirrored) camera.
++    Mirror = 1,
++    /// reflection probe / sky-lit sample: A1 passes the literal 0.0.
++    Probe = 2,
++    /// off-screen receiver sampled by another pass (same rules as Main).
++    Offscreen = 3,
++}
++
++/// Per-pass dist condition. Probe: exactly +0 (the A1 literal); others: view_ok_dist.
++#[inline]
++pub fn pass_ok(kind: PassKind, dist: f32) -> bool {
++    match kind {
++        PassKind::Probe => dist.to_bits() == 0,
++        _ => view_ok_dist(dist),
++    }
++}
++
++/// v5 low-cost return shared by the day and dusk paths (independent switch, default off).
++/// Bit-identical to `original_factor(d, dist)` under the MSL smoothstep rule (exactly 0
++/// for x <= edge0, exactly 1 for x >= edge1) whenever the certificate preconditions
++/// hold (Lit/Dark only with view_ok_dist(dist)). Inside 966 < d < 1150 and
++/// 2250 < dist < 3250 it evaluates the original smoothstep with the original arguments.
++pub fn town_factor(c: Cert, d: f32, dist: f32) -> f32 {
++    if c == Cert::Lit {
++        return 1.0; // original with d = 1150: (0.94 * 0) * keep = +0 for finite keep
++    }
++    let keep = if dist <= VIEW_FADE.0 {
++        1.0
++    } else {
++        1.0 - smoothstep(VIEW_FADE.0, VIEW_FADE.1, dist)
++    };
++    if c == Cert::Dark {
++        return 1.0 - (OCCLUSION * 1.0) * keep; // original with any d <= 966
++    }
++    let near = if d <= FADE_NEAR {
++        1.0
++    } else if d >= LIMIT {
++        0.0
++    } else {
++        1.0 - smoothstep(FADE_NEAR, LIMIT, d)
++    };
++    1.0 - (OCCLUSION * near) * keep
+ }
+ 
+ /// CPU model of the original shadow city_query on a list of hit distances along the
+@@ -891,6 +964,39 @@
+         assert_eq!(lo_class(EMPTY[1]), LoClass::NoProof);
+         assert_eq!(lo_class(f32::NAN), LoClass::Bad);
+         assert!(depth_ok(65535.996) && !depth_ok(65536.0) && hi_ok(EMPTY[0]) && !hi_ok(-70000.0));
++    }
++
++    #[test]
++    fn v5_view_pass_town_factor() {
++        assert!(view_ok_dist(0.0) && view_ok_dist(3250.0) && view_ok_dist(2600.5));
++        assert!(!view_ok_dist(-0.0) && !view_ok_dist(-1.0) && !view_ok_dist(3250.0002));
++        assert!(!view_ok_dist(f32::NAN) && !view_ok_dist(f32::INFINITY));
++        assert_eq!(VIEW_MAX_BITS, 3250.0f32.to_bits());
++        assert!(pass_ok(PassKind::Probe, 0.0) && !pass_ok(PassKind::Probe, -0.0) && !pass_ok(PassKind::Probe, 1.0));
++        assert!(pass_ok(PassKind::Mirror, 100.0) && !pass_ok(PassKind::Main, f32::NAN));
++        // shared return equals the original expression on every band
++        let dists = [0.0, 1000.0, 2250.0, 2250.5, 2700.0, 3249.9, 3250.0];
++        for dist in dists {
++            assert_eq!(town_factor(Cert::Lit, LIMIT, dist).to_bits(), original_factor(LIMIT, dist).to_bits());
++            for d in [0.58, 500.0, FADE_NEAR] {
++                assert_eq!(
++                    town_factor(Cert::Dark, DARK_D, dist).to_bits(),
++                    original_factor(d, dist).to_bits(),
++                    "{d} {dist}"
++                );
++            }
++            for d in [0.58, 966.0, 966.1, 1000.0, 1149.99, 1150.0] {
++                for c in [Cert::Ambig, Cert::Outside, Cert::NearOnly] {
++                    assert_eq!(
++                        town_factor(c, d, dist).to_bits(),
++                        original_factor(d, dist).to_bits(),
++                        "{d} {dist}"
++                    );
++                }
++            }
++        }
++        // NaN dist only reaches the query branches; NaN propagates as in the original
++        assert!(town_factor(Cert::Ambig, 1000.0, f32::NAN).is_nan() && original_factor(1000.0, f32::NAN).is_nan());
+     }
+ 
+     #[test]
+--- R4/C02/light07.metal	2026-12-20 04:06:03
++++ R5/C02/light07.metal	2026-12-20 04:17:06
+@@ -1,4 +1,4 @@
+-// ---- 07 C02 light07 semantics v4 (mirror of light07.rs v4; keep in lock step) ----
++// ---- 07 C02 light07 semantics v5 (mirror of light07.rs v5; keep in lock step) ----
+ // NOT compiled in R3/R4 (static rounds). Certificates only choose the hit distance fed
+ // into the byte-identical original town_sun return expression.
+ // -1 outside, 0 ambiguous -> original city_query; 1 lit (d=1150); 2 dark (d=0.58);
+@@ -9,7 +9,7 @@
+ // fine-cell lo = -inf always falls back, coarse -inf only via state metadata
+ // (N07-R3-03); zero-pair poison (N07-R3-06); zero-weight gate helper (JM-R3-01).
+ #ifndef L07_SEMANTICS
+-#define L07_SEMANTICS 4
++#define L07_SEMANTICS 5
+ #define L07_LIT_MARGIN 0.49f
+ #define L07_DARK_NEAR 0.67f
+ #define L07_DARK_FAR 965.85f
+@@ -107,8 +107,25 @@
+ // JM-R3-01: `w * town_sun(..)` may skip town_sun only when w is exactly ±0; keep the
+ // multiply with 1.0 substituted so the sign of zero is preserved.
+ inline bool l07_zero_weight(float w) { return (as_type<uint>(w) & L07_ABS_MASK) == 0u; }
++// v5 view-distance gate: +0 <= dist <= 3250.0f and finite, unsigned compare on bits
++// (rejects -0, negatives, NaN, Inf). dist > 3250 never reaches the site (town_sun early-out).
++#define L07_VIEW_MAX_BITS 0x454b2000u
++inline bool l07_view_ok(float dist) { return as_type<uint>(dist) <= L07_VIEW_MAX_BITS; }
++// v5 low-cost return shared by the day and dusk paths (patch switch fast_ret, default off).
++// MSL smoothstep returns exactly 0.0 for x <= edge0 and 1.0 for x >= edge1, so the
++// short cuts equal the original; inside 966 < d < 1150 and 2250 < dist < 3250 the
++// original smoothstep with the original arguments runs. No derivative, no sampling,
++// only the town_sun return line changes; callers and every non-direct term are untouched.
++inline float l07_town_factor(int cert, float d, float dist) {
++    if (cert == 1) return 1.0;
++    const float keep = (dist <= 2250.0) ? 1.0 : (1.0 - metal::smoothstep(2250.0, 3250.0, dist));
++    if (cert == 2) return 1.0 - (0.94 * 1.0) * keep;
++    const float near = (d <= 0.84 * 1150.0) ? 1.0
++                     : ((d >= 1150.0) ? 0.0 : (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, d)));
++    return 1.0 - (0.94 * near) * keep;
++}
+ #ifndef L07_CERT
+ #define L07_CERT(o, s) (-1)
+ #endif
+ #endif
+-// ---- end light07 v4 ----
++// ---- end light07 v5 ----
+--- R4/C02/patch.py	2026-12-20 04:06:46
++++ R5/C02/patch.py	2026-12-20 04:17:46
+@@ -1,22 +1,26 @@
+-"""07 C02 light semantics v4 + shadow07 (R02 R4). No top-level side effects.
+-Standalone and relocatable: works unchanged from jobs/07/R4/C02, a frozen review
++"""07 C02 light semantics v5 + shadow07 + admit07 (R02 R5). No top-level side effects.
++Standalone and relocatable: works unchanged from jobs/07/R5/C02, a frozen review
+ input/C02, or a published copy, because it reads ONLY its own directory's payload files
+ and verifies each by sha256 first (never a previous round, never a sibling directory).
+-NOT executed in R3/R4 (static rounds).
++NOT executed in R3-R5 (static rounds).
+ 
+-transform(src, mode='on', near=True) -> str
++transform(src, mode='on', near=True, fast_ret=False) -> str
+   off   : returns src unchanged (identity, same object).
+-  split : inserts light07.metal v4 before town_sun and restructures the single native
++  split : inserts light07.metal v5 before town_sun and restructures the single native
+           shadow city_query site with cert fixed to -1 (pure interface; always original).
+   on    : same, cert = L07_CERT(o07, _e57.xyz). Default macro (-1) keeps it image-identical
+           until M2 defines L07_CERT (S4 sun219_checked on slots 8/9/10, binding.md).
+   near  : False drops the NEAR_ONLY branch (code 3 then takes the original query);
+           independent off switch for the S5 nearest-only path.
++  fast_ret : True replaces only the town_sun return line by the shared low-cost
++          l07_town_factor(c07, _e60.d, dist_5) (day and dusk share it). Default False keeps
++          the original return line byte-identical. Independent switch.
++The certificate gate now also requires l07_view_ok(dist_5) (v5 view-distance bound).
+ Applies to hardware/daylight/clear_dusk/nocturnal/night; apple/post returned unchanged.
+ No binding change. Anchor drift, payload mismatch or double application raises.
+ 
+-apply(root) : adds solar219/light07.rs, solar219/shadow07.rs and solar219/light07.metal
+-  as NEW files in a disposable clone anywhere under D/work. Refuses symlinked payloads,
++apply(root) : adds solar219/light07.rs, shadow07.rs, admit07.rs and light07.metal as NEW
++  files in a disposable clone anywhere under D/work. Refuses symlinked payloads,
+   symlinked or escaping targets. No wiring (M2 aggregates, C03 wires).
+ """
+ import hashlib
+@@ -27,10 +31,12 @@
+ 
+ # sha256 of the payload files that must sit next to this script (N07-R3-01).
+ PAYLOAD = {
+-    'light07.rs': 'dc794c0478a0b055b4ed959cbd681e64806017f7ea73e8a96abca7fe9bd59afa',
+-    'light07.metal': '65a5e992a3cca970436c99cb2643e48ed6cbe5d3daa9eb7b6769f4eeea7c2429',
++    'light07.rs': '139b7353b81faa10e0302784764d1716a7ca21351a54d2cfed7988819cf44b36',
++    'light07.metal': '4a4b665ec6528297abb09c2ef37a644cc99444776b3c58b780ead5439e21e9bd',
+     'shadow07.rs': 'd8d18026936e6a381a863e706ba7a12a1b96f0cf652b390bb70bc589e202e0f9',
++    'admit07.rs': 'ec36eb2ca96cdbc57169d103e28cb7b781743eddfa802db592a1bfedb0831462',
+ }
++FAST_RET = '    return l07_town_factor(c07, _e60.d, dist_5);\n'
+ 
+ SITE = ('    CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, '
+         'nativeScene, surfaceColors, _buffer_sizes);\n')
+@@ -68,10 +74,11 @@
+                '        metal::float2 h07 = nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene);\n'
+                '        _e60 = CityHit {h07.x, ' + MISS + ';\n') if near else ''
+     return ('    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n'
+-            '    // C02 v4: bit gates only. RT positive finite > 0.5; sun.w positive normal\n'
+-            '    // (no_direct_sun above, subnormal w excluded); sun.xz ±0/normal, sun.y positive normal.\n'
+-            '    int c07 = (l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz))'
+-            ' ? (' + cert + ') : -1;\n'
++            '    // C02 v5: bit gates only. RT positive finite > 0.5; sun.w positive normal\n'
++            '    // (no_direct_sun above, subnormal w excluded); sun.xz ±0/normal, sun.y positive normal;\n'
++            '    // view distance +0..3250 finite (dist > 3250 already returned above).\n'
++            '    int c07 = (l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz)'
++            ' && l07_view_ok(dist_5)) ? (' + cert + ') : -1;\n'
+             '    CityHit _e60;\n'
+             '    if (c07 == 1) {\n'
+             '        _e60 = CityHit {1150.0, ' + MISS + ';\n'
+@@ -83,7 +90,7 @@
+             '    }\n')
+ 
+ 
+-def transform(src, mode='on', near=True):
++def transform(src, mode='on', near=True, fast_ret=False):
+     if mode == 'off':
+         return src
+     if mode not in ('split', 'on'):
+@@ -103,7 +110,12 @@
+     header = payload('light07.metal')
+     s = _one(src, HEAD, header + HEAD)
+     s = _one(s, SITE, gate('-1' if mode == 'split' else 'L07_CERT(o07, _e57.xyz)', bool(near)))
+-    assert s.count(RET) == 1
++    if fast_ret:
++        # only the town_sun return line; c07 is declared above it in the same scope
++        s = _one(s, RET, FAST_RET)
++        assert s.count(RET) == 0 and s.count(FAST_RET) == 1
++    else:
++        assert s.count(RET) == 1
+     assert s.count('tracer.intersect(') == src.count('tracer.intersect(')
+     assert s.count('[[buffer(') == src.count('[[buffer(')
+     return s
+@@ -123,7 +135,7 @@
+     folder = a / 'solar219'
+     if folder.is_symlink():
+         raise RuntimeError('C02 solar219 must not be a symlink')
+-    data = {name: payload(name) for name in ('light07.rs', 'shadow07.rs', 'light07.metal')}
++    data = {name: payload(name) for name in ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')}
+     out = []
+     for name in data:
+         dst = folder / name
+--- R4/C02/selftest.py	2026-12-20 04:07:01
++++ R5/C02/selftest.py	2026-12-20 04:18:01
+@@ -1,4 +1,4 @@
+-"""C02 v4 minimal offline repro. Written only; NOT run in R3/R4 (static rounds).
++"""C02 v5 minimal offline repro. Written only; NOT run in R3-R5 (static rounds).
+ PYTHONDONTWRITEBYTECODE=1 python3 -I -B selftest.py <A1 dir> <out dir>"""
+ import sys
+ import importlib.util
+@@ -7,7 +7,7 @@
+ 
+ def main(a1, out):
+     here = Path(__file__).resolve().parent
+-    spec = importlib.util.spec_from_file_location('c02patch4', here / 'patch.py')
++    spec = importlib.util.spec_from_file_location('c02patch5', here / 'patch.py')
+     m = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(m)
+     for name in m.PAYLOAD:
+@@ -23,8 +23,10 @@
+             assert (t != s) == native, n
+             if native:
+                 assert t.count(m.RET) == 1 and t.count('c07 == 3') == 1
+-                assert 'l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz)' in t
+-                assert 'L07_SEMANTICS 4' in t and 'l07_classify_coarse' in t
++                assert 'l07_sun_ok(_e57.xyz) && l07_view_ok(dist_5)' in t
++                assert 'L07_SEMANTICS 5' in t and 'l07_town_factor' in t
++                f = m.transform(s, mode, fast_ret=True)
++                assert f.count(m.RET) == 0 and f.count(m.FAST_RET) == 1  # independent switch
+                 assert ('L07_CERT(o07' in t) == (mode == 'on')
+                 assert 'l07_cert_ss07' not in t
+                 # the only new intersector call is inside the existing nativeHit helper
+@@ -51,7 +53,7 @@
+         raise AssertionError('foreign payload accepted')
+     except RuntimeError:
+         pass
+-    print('C02 v4 selftest ok')
++    print('C02 v5 selftest ok')
+ 
+ 
+ if __name__ == '__main__':
+--- R4/C02/api.md	2026-12-20 04:03:31
++++ R5/C02/api.md	2026-12-20 04:15:21
+@@ -1,67 +1,69 @@
+-# 07 C02 光照语义 · api.md v4（R02 R4 共用接口，04:22 前同步）
++# 07 C02 · R5 api.md（04:25 前放出，按 reviews/R4/07/development.md 派单）
+ 
+-作者 C02。母本 218/A1 不变；R1/R2/R3/R3links 的 C02 稿保持原样。本目录是**可替代的独立全稿**：
+-`light07.rs`、`light07.metal`、`shadow07.rs`、`patch.py`、`selftest.py`。所有文件只读同目录，不读上一轮。
+-依据：reviews/R3/07/decision.md，以及 N07 R3（180f8a96…）、J07 R3（60cd1630…）原件。**全程静态**，没有编译、执行或测试。
+-分工：语义由 C02、P1、S6 确定，主接线归 P2 和 M2。
++作者 C02。父版是 `reviews/R4/07/input/C02`，与 jobs/07/R4/C02 逐字节相同，已用 cmp 核对。本目录是独立新实现，不是复审，N07/J07 排队未代签。
++**纯静态**：没有执行补丁、编译、测试或计时。默认 A：签名、方向、代、区间、容量任一不确定都回原查询。
++R4 冻结的名字与签名全部保留；本版只**新增**，新路径各自独立关闭。
+ 
+-## 0. 冻结承诺
++## 1. 单一发票前校验（host，S6 发票之前调用一次）
+ 
+-R3 与 R3links 的公开**名字和签名全部保留**（api v3 §0 与 R3links api §2–3）。v4 只追加新名字，并收紧四处既有函数的**判定**（签名不变），详见 §1：
+-`guard_build`、`sun_gate`、`day_of`、`classify`（`lo=-inf` 改为回退，`±0` 零对回退）。对合法输入、按 218 预设生成的数据，结论不变。
++```rust
++pub enum Period { Day = 0, Dusk = 1, Sunset = 2, Night = 3 }      // = 218 TimeOfDay 顺序
++pub struct Preflight<'a> {
++    pub sun: [f32; 3], pub sun_w: f32, pub period: u32,
++    pub stable_frames: u32,                      // 上传的 sun 三分量逐位不变已持续的帧数
++    pub view: Option<([f32; 3], [f32; 3], [f32; 3])>,   // 建表视图 (s,u,v)，s 必须与 sun 逐位相同
++    pub blocks: Option<&'a shadow07::BlocksDirs>,// 现役 blocks 的投影方向（有则必须一致）
++}
++pub struct Admit { pub key_sun: [u32; 3], pub day: bool, pub low_sun: bool }
++pub const MIN_STABLE: u32 = 2;   pub const LOW_SUN_SIN: f32 = 0.0523;   pub const ADMIT_MIN_SIN: f32 = 0.0523;
++pub fn preflight(p: &Preflight) -> Result<Admit, Reject>;
++```
++判定顺序固定，第一个失败即返回，**不发票**（本帧走 A）：
++1. `guard_build(sun)`：有穷 → 无次正规（±0 允许）→ `sun.y` 正规正 → `||s|²−1| ≤ 4e-6`（R4 精度契约）。
++2. `sun_gate(sun_w)`：正规正，否则 `NoDirectSun`。暮光与夜间（w=0）在此拒收。
++3. 时段：`period` 只能是 Day 或 Dusk（否则 `PeriodMismatch`）。Day 须 `day_of(sun)==Some(true)` 且 `sun_w > 0.5`；Dusk 须 `Some(false)` 且 `sun_w ≤ 0.5`。
++   07 表按 `ray.y > 0.5` 选剖面，blocks 按 `sun.w > 0.5` 选字段，两者必须一致，否则拒收（`PeriodMismatch`）。
++4. 低太阳：`sun.y < 0.0523`（约 3°）拒收（`LowSun`）。0.0523 ≤ y < 0.17 时 `low_sun=true`，表示接近已审阅的黄昏预设（y=0.1456），供 S1/S2 选各向异性格网。语义不变，town_sun 长影仍以 1150 m 封顶。
++5. 连续换光：`stable_frames < MIN_STABLE` 拒收（`SunChanging`）。正确性**不依赖**这一条，它只防止为每帧都在变的方向白建表；换光帧本身由逐位 Key 失配走 A。
++6. `view` 为 Some 时：`view_ok(s,u,v)`（4e-6），且 `s` 与 `sun` 逐位相同，否则 `ViewNotOrthonormal` / `KeyMismatch`。
++7. `blocks` 为 Some 时：`blocks_dir_ok(blocks, sun, sun_w)`，否则 `BlocksStale`。blocks 只按预设方向投影，非预设方向建表也会被早退漏影抵消。
+ 
+-v4 新增：
+-- Rust：`ORTHO_EPS`、`NORMAL_MIN_BITS`、`HALF_BITS`、`normal_pos`、`comp_ok`、`view_ok`、`zero_pair`、`classify_coarse`、`CoarseState`、`zero_weight_ok`，以及 `Reject::{SunSubnormal, SunBelowHorizon（已有）, ViewNotOrthonormal, ZeroPair, CoarseMeta}`（只在末尾追加）。
+-- MSL：`l07_normal_pos`、`l07_comp_ok`、`l07_zero_pair`、`l07_classify_coarse`、`l07_zero_weight`；`l07_day`、`l07_sun_ok`、`l07_classify` 收紧。
++通过后返回 `Admit`：`key_sun = bits(sun)`，`day = y>0.5`，`low_sun`。S6 用 `key_sun` 加自己的 snapshot/epoch 发票，C02 不发票。
+ 
+-## 1. v4 语义修订
++## 2. 逐帧条件（host 与 Metal 对照）
+ 
+-### 1.1 光向与强度位级门禁（N07-R3-02，C02 与 P1 统一）
+-- `normal_pos(x)` := `0x00800000 <= bits(x) < 0x7f800000`，即正、正规、有限。拒收 ±0、次正规、负数、Inf、NaN，与 M2、S2–S6 一致。
+-- `comp_ok(x)` := `bits(x) & 0x7fffffff == 0`（±0）或 `0x00800000 <= bits(x) & 0x7fffffff < 0x7f800000`（正规有限）。次正规分量一律拒收，因为在 FTZ 下会被刷成 0。
+-- `guard_build(s)`：三分量 `comp_ok`，`s.y` 为 `normal_pos`，单位长度误差 ≤ `DIR_UNIT_EPS`。次正规返回 `SunSubnormal`，地平线及以下返回 `SunBelowHorizon`。
+-- `sun_gate(w)` := `normal_pos(w)`（替代 v3 的 `fin && > 0`）。
+-- `day_of(s)`：`s` 非 `comp_ok` 或 `s.y` 非 `normal_pos` 时返回 **None**（地平线以下不再判为黄昏），否则 `Some(bits(s.y) > 0x3f000000)`，纯整数比较。
+-- MSL `l07_day(s)` 返回 -1/0/1，语义同上，全程整数。`l07_sun_ok(s)` = 三分量 `comp_ok` 且 `y` 为 `normal_pos`。`l07_rt_gate_bits` 不变（本身已要求正规且 >0.5）。
++| 条件 | host（Rust，帧首一次） | Metal（片元） | 失败 |
++|---|---|---|---|
++| 有穷 | `fin`；`depth_ok`（\|x\|<65536） | `l07_fin`、`l07_depth_ok` | 原查询 |
++| 正规与符号零 | `normal_pos`（sun.y、sun.w）；`comp_ok`（sun.x/z 可为 ±0）；`zero_pair` 判毒 | `l07_normal_pos`、`l07_comp_ok`、`l07_zero_pair` | 原查询 |
++| RT | `rt_gate`（optics>0.5 且有穷） | `l07_rt_gate_bits` | 原查询 |
++| 直射强度 | `sun_gate` | `l07_sun_w_on` | 原查询（town_sun 原早退照旧） |
++| 光向 | `LightKey`/`day_of` 逐位 | `l07_sun_ok`、`l07_day`、`l07_key_match` | 原查询 |
++| **视程界（新）** | `view_ok_dist(dist)`：`+0 ≤ dist ≤ 3250` 且有穷，按位判定 | `l07_view_ok(dist_5)` = `as_type<uint>(dist) <= 0x454b2000u`（3250.0f） | 原查询（dist>3250 由原式早退） |
++| 场景与表同代 | `route` / `route_scene` / `route_c05` | `l07_frame_ok(frame)` | HoldPrevious 或 Original |
++| 连续换光 | 新 bits ≠ 票 bits → `relight_scope`=Whole → 本帧 Original，旧表保活到最后一次在途使用 | `l07_key_match` 失配 → -1 | 原查询 |
++| 不同 pass | `pass_ok(kind, dist)` 加 `passes_coherent`：主图/镜像/画外接收面的 `dist` 为到相机的距离；反射探针 `dist` 必须是 `+0`；所有 pass 同 `(snapshot, epoch)` | 同一 `frame` uint4，`l07_view_ok` | 整帧 Original |
+ 
+-### 1.2 细格与粗格元数据分开（N07-R3-03；decision「细格无穷无条件回退，已知空只认独立元数据」）
+-**细格 / 通用 `classify(range, z)`**，与 P1 `classify`、S4 `s4_fine07` 逐条一致：
+-1. `z` 非深度 → AMBIG
+-2. `hi == EMPTY` 位：仅当 `lo == EMPTY` 位时判 LIT（已知空的哨兵对），否则 AMBIG
+-3. `hi` 非深度 → AMBIG；`zero_pair(hi, lo)`（两者都是 ±0）→ AMBIG
+-4. `lo == EMPTY` 位 → 只测 LIT
+-5. `lo` 为深度 → 须 `lo <= hi`，测 LIT 和 DARK
+-6. 其他情况，**包括 `lo == -inf`**、NaN、±Inf、超域 → AMBIG（`LoBad`）
++```rust
++pub enum PassKind { Main = 0, Mirror = 1, Probe = 2, Offscreen = 3 }
++pub fn view_ok_dist(dist: f32) -> bool;              // bits(dist) <= bits(3250.0)，排除 -0/负/NaN/Inf
++pub fn pass_ok(kind: PassKind, dist: f32) -> bool;   // Probe: dist 恰为 +0；其他: view_ok_dist
++```
++patch 门禁：`c07 = (l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz) && l07_view_ok(dist_5)) ? CERT : -1`。
++视程门是本版**新增**的收紧，只会让更多片元走原查询。
+ 
+-`LoClass::NoProof` 现在只对应 `EMPTY` 位。`-inf` 归入 `Bad`，不再视为"无覆盖"。
++## 3. 低成本日昏共享返回式（独立开关 `fast_ret`，默认关）
+ 
+-**粗格 `classify_coarse(state, hi, lo, z)`**：只有这里能用独立的 `state` 元数据解释 `-inf`。
++```metal
++inline float l07_town_factor(int cert, float d, float dist);   // 日、昏两路共用一份，不分时段复制
++```
++- cert 1（LIT）：返回 `1.0`（原式 d=1150，`smoothstep(966,1150,1150)=1`，`0.94*0*keep = +0`）。
++- 视距项 `keep`：`dist <= 2250` 时取 `1.0`（MSL 规范：x ≤ edge0 时 smoothstep 返回 0.0），否则用原式 `1.0 - smoothstep(2250.0, 3250.0, dist)`。
++- cert 2（DARK）：`1.0 - (0.94 * 1.0) * keep`，即原式 d ≤ 966 时的结果。
++- 其他（-1/0/3，d 来自原查询或 nativeHit）：最近距项 `near`：`d <= 0.84*1150` 取 1.0，`d >= 1150` 取 0.0（规范：x ≥ edge1 时 smoothstep 返回 1.0），否则 `1.0 - smoothstep(0.84 * 1150.0, 1150.0, d)`；结果为 `1.0 - (0.94 * near) * keep`。
++  **966–1150 最近距带和 2250–3250 视距带内都调用原 smoothstep 原参数**。
++- 只替换 town_sun 的 `return` 一行，非直射项（天光、反弹、树影、独立光源）与调用方完全不动；函数内没有导数运算，也不新增采样，不改变调用方导数所在的控制流位置。
++- 前提：视程门已保证 cert 1/2 只在 `dist` 有穷且 ∈[+0,3250] 时出现。NaN dist 走 -1 分支，`dist <= 2250` 为假，回到原 smoothstep，与原式一样传播 NaN。
++- Rust 参考：`town_factor(c: Cert, d: f32, dist: f32) -> f32` 与 `original_factor` 在规范层面逐位相同。
+ 
+-| state（P1 seal 低 2 位） | 要求 | 结果 |
+-|---|---|---|
+-| 0 Unknown | — | AMBIG |
+-| 1 Empty | `hi`、`lo` 都是 EMPTY 位 | LIT（已知空**只认**这条元数据）；否则 AMBIG（`CoarseMeta`） |
+-| 2 Upper | `hi` 为深度（非 EMPTY），`lo` 为 `-inf` 位 | 只测 LIT；`hi=+inf, lo=-inf` 的 partial 自然判 AMBIG |
+-| 3 Cover | `hi`、`lo` 都是深度，`lo <= hi`，非零对 | 测 LIT 和 DARK |
+-| 其他值 | — | AMBIG |
+-
+-### 1.3 正交与符号零统一（N07-R3-06，C02 定）
+-- **`ORTHO_EPS = 4e-6`**（等于 `DIR_UNIT_EPS`，也是 S1 PAD 误差预算所用的值）。`view_ok(s, u, v)` 在 f64 中检查 `||s|²−1|`、`||u|²−1|`、`||v|²−1|`、`|u·v|`、`|u·s|`、`|v·s|`，六项都须 ≤ 4e-6，分量都须 `comp_ok`。
+-  P1（原 1e-5）、S1（4e-6）、S6（原 1e-6）统一转调或照抄。两套预设的实算误差都 < 3e-7，不受影响。
+-- **符号零**：单个深度 `+0`、`-0` 合法，比较按 IEEE（`-0 == +0`）。**零对**（`hi`、`lo` 都是 ±0）视为零填毒值，判 AMBIG，与 S3、S4 一致。真实 S1/S2 输出满足 `hi ≥ lo + 0.10`，不会产生零对。
+-  光向分量允许 ±0（`comp_ok`），但 `s.y` 不允许。
+-
+-### 1.4 零权乘门（JM-R3-01，S4/S5/M2 的语义依据）
+-调用点 `w * town_sun(...)` 只有在 `zero_weight_ok(w)` := `bits(w) & 0x7fffffff == 0`（恰为 ±0，不含次正规）时，才可以跳过 town_sun（blocks、07 查表、RT）。
+-跳过时**保留乘法**，用 `1.0` 代替 town_sun 的值：`w * 1.0 == w`，包括符号位；`town_sun ∈ [0.06, 1]` 为有限正数，所以与 `w * town_sun` 逐位相等。不得直接写字面 0（会丢掉 `-0` 的符号）。
+-次正规 `w` 不跳过（FTZ 下行为不确定）。`part == 4.0` 这类死路径属于调用方的数据流证明，由 M1/M2 审计，C02 不背书。这个门须能独立关闭，默认关。
+-原 FP32 返回树不变（d 替换）。S4→S5 共享的原始查表结果只能来自**同一片元、同一 frame** 的已验头与粗项。
+-
+-## 2. 其余语义不变
+-- 路由：场景先于表（v3）；`route_scene`；`route_c05`（R3links）。
+-- NearOnly：完整 allMin，`allMin ≤ hi`，`allMin > z + 966.15`；`page == 0` 的完整粗格同样适用（摘要 × NEAR 交互归 S4）。
+-- 长影：通用阴影用 C05 规则（约 3° 以下为 WHOLE），town_sun 效果封顶 1150 m；blocks 只对建表所用方向成立（shadow07）。
+-- 着色器接入：`transform(src, off|split|on, near)`，返回式逐字节不变，`L07_CERT` 默认为 -1。
+-
+-## 3. 组装
+-`apply(root)`：root 须在 `D/work` 之下（任意深度）；只新增 `solar219/light07.rs`、`shadow07.rs`、`light07.metal`；拒绝符号链接与路径逃逸（目标文件或其父目录是符号链接、或解析后不在 root 内，均拒收）。只读本目录文件。
++`transform(src, mode, near=True, fast_ret=False)`：`fast_ret=True` 时把原 `return` 行换成 `return l07_town_factor(c07, _e60.d, dist_5);`，其余不变。
+--- /dev/null	2026-12-20 04:18:01
++++ R5/C02/admit07.rs	2026-12-20 04:16:46
+@@ -0,0 +1,169 @@
++//! 07 C02 · single pre-ticket check (R02 R5). Host-side pure function, called ONCE before
++//! S6 issues a ticket for a light direction. std + sibling `light07` + `shadow07` only.
++//! NOT compiled or run (static round); tests are written, not executed.
++//!
++//! Failing here means: no ticket, no table build, this frame and later ones use the
++//! original city_query (A) until a later call admits. Correctness never depends on an
++//! admit: frame-time gates (route / route_scene / route_c05, Metal bit gates) still apply.
++//! Independent switch: the host may skip admit07 entirely; S6 then keeps its own checks.
++#![allow(dead_code)]
++
++use super::light07::{self, Reject};
++use super::shadow07::{self, BlocksDirs};
++
++/// = 218 `TimeOfDay` order (period.rs).
++#[repr(u32)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Period {
++    Day = 0,
++    Dusk = 1,
++    Sunset = 2,
++    Night = 3,
++}
++impl Period {
++    pub fn from_u32(p: u32) -> Option<Period> {
++        match p {
++            0 => Some(Period::Day),
++            1 => Some(Period::Dusk),
++            2 => Some(Period::Sunset),
++            3 => Some(Period::Night),
++            _ => None,
++        }
++    }
++}
++
++/// Uploaded sun bits must have been identical for at least this many frames.
++pub const MIN_STABLE: u32 = 2;
++/// Below this sin(elevation) (~3 deg) no ticket is issued (same value as C05/shadow07).
++pub const ADMIT_MIN_SIN: f32 = shadow07::LOW_SUN_SIN;
++/// Up to this sin(elevation) the direction counts as "low sun" (reviewed dusk preset
++/// LOW_SUN has y = 0.1456): S1/S2 may pick their anisotropic grids. Semantics unchanged.
++pub const LOW_SUN_HI: f32 = 0.17;
++/// `g.sun.w` above this reads the blocks day field (town_sun), = shadow07::BLOCK_DAY_W.
++pub const DAY_W: f32 = shadow07::BLOCK_DAY_W;
++
++#[derive(Clone, Copy, Debug)]
++pub struct Preflight<'a> {
++    /// Exactly the vector that will be uploaded to g.sun.xyz.
++    pub sun: [f32; 3],
++    /// Exactly g.sun.w.
++    pub sun_w: f32,
++    /// 218 TimeOfDay as u32.
++    pub period: u32,
++    /// Consecutive frames the uploaded sun bits have not changed (this one included).
++    pub stable_frames: u32,
++    /// Table view (s, u, v) the builder will use; s must equal `sun` bit for bit.
++    pub view: Option<([f32; 3], [f32; 3], [f32; 3])>,
++    /// Directions the live blocks buffer was projected with.
++    pub blocks: Option<&'a BlocksDirs>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Admit {
++    /// bits for LightKey.sun (S6 adds snapshot/epoch).
++    pub key_sun: [u32; 3],
++    /// table profile: ray.y > 0.5 (equal to the blocks field by step 3).
++    pub day: bool,
++    pub low_sun: bool,
++}
++
++/// Fixed order; first failure returns. See api.md §1.
++pub fn preflight(p: &Preflight) -> Result<Admit, Reject> {
++    // 1. R4 precision contract on the direction
++    light07::guard_build(p.sun)?;
++    // 2. direct intensity
++    if !light07::sun_gate(p.sun_w) {
++        return Err(Reject::NoDirectSun);
++    }
++    // 3. period, table profile and blocks field agree
++    let day = light07::day_of(p.sun).ok_or(Reject::SunBelowHorizon)?;
++    let w_day = shadow07::blocks_field_day(p.sun_w).ok_or(Reject::NoDirectSun)?;
++    let want = match Period::from_u32(p.period) {
++        Some(Period::Day) => true,
++        Some(Period::Dusk) => false,
++        _ => return Err(Reject::PeriodMismatch),
++    };
++    if day != want || w_day != want {
++        return Err(Reject::PeriodMismatch);
++    }
++    // 4. low sun (sun.y already positive normal by step 1, so the compare is finite)
++    if p.sun[1] < ADMIT_MIN_SIN {
++        return Err(Reject::LowSun);
++    }
++    let low_sun = p.sun[1] < LOW_SUN_HI;
++    // 5. continuous light change: do not build for a direction that is still moving
++    if p.stable_frames < MIN_STABLE {
++        return Err(Reject::SunChanging);
++    }
++    // 6. builder view
++    if let Some((s, u, v)) = p.view {
++        light07::view_ok(s, u, v)?;
++        if s.map(f32::to_bits) != p.sun.map(f32::to_bits) {
++            return Err(Reject::KeyMismatch);
++        }
++    }
++    // 7. blocks projected for this direction (else the early-out leaks before 07)
++    if let Some(b) = p.blocks {
++        if !shadow07::blocks_dir_ok(b, p.sun, p.sun_w) {
++            return Err(Reject::BlocksStale);
++        }
++    }
++    Ok(Admit { key_sun: p.sun.map(f32::to_bits), day, low_sun })
++}
++
++#[cfg(test)]
++mod tests {
++    // Written for the next compile round; NOT executed in R5.
++    use super::*;
++
++    // DAY_SUN / LOW_SUN of period.rs normalised by hand (|s|^2 - 1 within 4e-6).
++    const DAY: [f32; 3] = [0.52874, 0.77213, 0.35249];
++    const DUSK: [f32; 3] = [-0.41345, 0.14561, -0.89881];
++
++    fn dirs() -> BlocksDirs {
++        BlocksDirs { day: DAY.map(f32::to_bits), dusk: DUSK.map(f32::to_bits) }
++    }
++    fn base(sun: [f32; 3], w: f32, period: u32) -> Preflight<'static> {
++        Preflight { sun, sun_w: w, period, stable_frames: 3, view: None, blocks: None }
++    }
++
++    #[test]
++    fn presets_admit() {
++        let a = preflight(&base(DAY, 1.0, 0)).unwrap();
++        assert!(a.day && !a.low_sun && a.key_sun == DAY.map(f32::to_bits));
++        let b = preflight(&base(DUSK, 0.24, 1)).unwrap();
++        assert!(!b.day && b.low_sun);
++        let d = dirs();
++        assert!(preflight(&Preflight { blocks: Some(&d), ..base(DUSK, 0.24, 1) }).is_ok());
++    }
++
++    #[test]
++    fn rejections_in_order() {
++        assert_eq!(preflight(&base([f32::NAN, 0.7, 0.7], 1.0, 0)), Err(Reject::SunNonFinite));
++        assert_eq!(preflight(&base(DAY, 0.0, 0)), Err(Reject::NoDirectSun)); // twilight / night
++        assert_eq!(preflight(&base(DAY, f32::from_bits(1), 0)), Err(Reject::NoDirectSun));
++        assert_eq!(preflight(&base(DAY, 1.0, 1)), Err(Reject::PeriodMismatch));
++        assert_eq!(preflight(&base(DAY, 0.24, 0)), Err(Reject::PeriodMismatch)); // field disagrees
++        assert_eq!(preflight(&base(DAY, 1.0, 3)), Err(Reject::PeriodMismatch));
++        assert_eq!(preflight(&base(DAY, 1.0, 9)), Err(Reject::PeriodMismatch));
++        // 2 deg sun: y = 0.0349, x = 0.99939
++        assert_eq!(preflight(&base([0.99939, 0.0349, 0.0], 0.24, 1)), Err(Reject::LowSun));
++        assert_eq!(
++            preflight(&Preflight { stable_frames: 1, ..base(DAY, 1.0, 0) }),
++            Err(Reject::SunChanging)
++        );
++        let bad_view = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
++        assert_eq!(
++            preflight(&Preflight { view: Some(bad_view), ..base(DAY, 1.0, 0) }),
++            Err(Reject::KeyMismatch)
++        );
++        let d = dirs();
++        // continuous relight to a non-preset direction: blocks would leak first
++        let moved = [0.6, 0.8, 0.0];
++        assert_eq!(
++            preflight(&Preflight { blocks: Some(&d), ..base(moved, 1.0, 0) }),
++            Err(Reject::BlocksStale)
++        );
++        assert!(preflight(&base(moved, 1.0, 0)).is_ok()); // no blocks given: S6 decides
++    }
++}

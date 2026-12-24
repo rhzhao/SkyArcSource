@@ -1,0 +1,54 @@
+--- R1-G/hardware.metal
++++ G/hardware.metal
+@@ -2317,7 +2317,7 @@
+     metal::float3 light;
+ };
+ 
+-G3Frame g3_frame(metal::float3 diff, metal::float3 r_1, uint id_2, bool lighting, constant Globals& g) {
++G3Frame g3_basis(metal::float3 diff, metal::float3 r_1, bool lighting, constant Globals& g) {
+     metal::float3 a_6, b_1;
+     metal::float3 l = metal::float3(0.0);
+     metal::float4 _e32 = g.body[0];
+@@ -2330,6 +2330,13 @@
+         metal::float4 _e57 = g.sun;
+         l = inv_2 * _e57.xyz;
+     }
++    return G3Frame {a_6, b_1, l};
++}
++
++G3Frame g3_part(G3Frame base, uint id_2, bool lighting, constant Globals& g) {
++    metal::float3 a_6 = base.origin;
++    metal::float3 b_1 = base.direction;
++    metal::float3 l = base.light;
+     uint _e61 = id_2;
+     uint _e64 = id_2;
+     if ((_e61 == 1u) || (_e64 == 2u)) {
+@@ -2408,8 +2415,9 @@
+         G3Pick _e28 = best_2;
+         return _e28;
+     }
++    G3Frame base = g3_basis(diff, r_1, false, g);
+     for (uint id_2 = 0u; id_2 < 3u; ++id_2) {
+-        G3Frame part = g3_frame(diff, r_1, id_2, false, g);
++        G3Frame part = g3_part(base, id_2, false, g);
+         best_2 = g3_air_test(id_2, part.origin, part.direction, best_2,
+                              g, vehicleColors, nativeVehicle, _buffer_sizes);
+         LOOP_IS_BOUNDED
+@@ -2491,7 +2499,7 @@
+         float limit_6 = metal::min(reach_5, best.d);
+         metal::float2 city = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
+         if (!(city.y < 0.0)) {
+-            float tag = surfaceColors[static_cast<uint>(city.y)].w;
++            float tag = material(city.y, surfaceColors, _buffer_sizes).w;
+             if (!(tag < 0.5) && (city.x < limit_6)) {
+                 best = G3Pick {city.x, city.y, cityKind};
+             }
+@@ -2514,7 +2522,7 @@
+         metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+         hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
+     } else if (best.kind < cityKind) {
+-        G3Frame part = g3_frame(p_20 - g.origin.xyz, r_3, best.kind, true, g);
++        G3Frame part = g3_part(g3_basis(p_20 - g.origin.xyz, r_3, true, g), best.kind, true, g);
+         hit_3 = g3_air_shade(best.kind, part.origin, part.direction, part.light,
+                              best.d, best.primId, g, vehicleColors, _buffer_sizes);
+     }

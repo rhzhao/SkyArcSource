@@ -1,0 +1,14 @@
+--- a/jf1/contact/patch.py
++++ b/jf1/contact/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -156,4 +156,4 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 contact " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R5 JF1-02 contact " if mode == "on" else "") + mode + "\n")

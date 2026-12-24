@@ -1,0 +1,321 @@
+--- R21/C02/api.md	2026-12-20 08:04:52
++++ R22/C02/api.md	2026-12-20 08:21:28
+@@ -1,37 +1,36 @@
+-# 07 C02 · R21 api.md（08:18 前同步，按 reviews/R20/07/development.md）
++# 07 C02 · R22 api.md（按 reviews/R21/07/development.md）
+ 
+-父本 `reviews/R20/07/input/C02`，与 jobs/07/R20b/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R20/R20b 稿不改；旧签名全部保留，只新增。
+-不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md（两项预设例外 `DirFreeComponent`/`GuardCell` 的边界不变）。
++父本 `reviews/R21/07/input/C02`，与 jobs/07/R21/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R21 稿不改；旧签名全部保留，只新增。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py。patch.py 只更新 admit07 哈希。
+ 
+-## 1. 核对 R20b 同轮调用
+-- M2 R20b：`frame_state_world` 在无 pair 与有 pair 时都先调用（m2.rs:786–850）；Consult 后调用 `Selector07::decide`（m2.rs:1187）；`admit07::BlocksDirs`（m2.rs:311、1641）由 R20b 的 `pub use` 解决。**签名全部吻合。**
+-- S6 R20b：`ImpactAcc07`、`blocks_dirs`（dirty.rs:1260、1281），签名吻合。
+-- **缺口（报 M2）**：M2 把 `world` 构造成四个字段都等于 `s.stamp.snapshot`，而 pair 戳来自 `scene_stamps(&p.frame)`（accel = `f.acceleration`，blocks = `f.blocks`）。若这两个计数不是同一个数，`pair != world` 会恒成立，表永远不用（安全但失效）。两者须用同一映射构造，即"同类型同来源"。
++## 1. 对照 R21 M2：世界戳映射、无表、init/publish 顺序
++| 位置（M2 R21 m2.rs） | 实况 | 结论 |
++|---|---|---|
++| 800–830 | world = 四字段都取 `s.stamp.snapshot`，经 S6 `freeze_scene` 冻结；未登记 → Unknown；登记但丢失或低于 floor → 整帧 NoCommit | 与 S6 `Frame::from_core`（dirty.rs:1364：`acceleration = blocks = key.snapshot`）同一映射，pair 戳 `scene_stamps(&p.frame)` 在 218 中数值相同。**一致** |
++| 832 | 无表也先调用 `frame_state_world` | 退 A 与停帧已分开 |
++| **538** | 初始化用 `init_decision(&scene_stamps(&p.frame))`，只看 pair 自身戳 | **缺口**（N07-R12-04/R13-08）：须对照外部世界 → 改用新增的 `init_world(world, &pair)` |
++| **1426–1427** | 发布前 `publish_gate(&built_for, &scene_stamps(&frame))`，`now` 来自新 pair 帧 | **缺口**：须以外部世界为准 → 改用新增的 `publish_world(world, &built_for, &now)` |
+ 
+-## 2. 快路查 blocks、两方向先于选路（N07-R10-03，admit07.rs）
+-- `Frozen07` 新增私有字段 `dirs: BlocksDirs`，在 `freeze` 时记下。
+-- `Selector07::select` 的快路（帧内只做整数比较）在 `frame_check_why` 之外，再要求 `fz.dirs == *blocks`（逐位相等）且 `shadow07::blocks_dir_ok(blocks, sun.dir(), sun.w())`。任一不符都放弃快路，重新冻结，由 `bind_why` 判为 `(Original, BlocksStale)`。日、昏各有各的 Selector 与冻结值，方向不交叉。
+-- 新增 `pub fn blocks_dirs_valid(b: &BlocksDirs) -> bool`：两方向都通过 `guard_build`，且 `day_of(day) == Some(true)`、`day_of(dusk) == Some(false)`。`Selector07::select` 在选路**之前**检查，不合法 → Original。`blocks_dirs_typed`/`blocks_dirs` 原签名不变。
+-
+-## 3. 前移真实世界门、消除重复核验但不跳过同源
++## 2. 新增（admit07.rs）
+ ```rust
+-pub struct WorldOk07 { /* 私有：stamps: SceneStamps07 */ }        // 只能由 frame_gate 得到
+-pub fn frame_gate(i: &FrameInput07) -> Result<WorldOk07, FrameState07>;    // = frame_state_world，Consult 时给出凭证
+-impl Selector07 {
+-    pub fn decide_world(&mut self, ok: WorldOk07, t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32,
+-                        blocks: &BlocksDirs, s: &Stamps07, passes: &[(PassKind, PassBind)]) -> Decision07;
+-}
++#[must_use] pub enum InitWorld07 { Activate, DropOriginal(Reject), NoCommit(Reject) }
++pub fn init_world(world: World07, pair: &SceneStamps07) -> InitWorld07;
++pub fn publish_world(world: World07, built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;
++impl ImpactAcc07 { pub fn record_material(&mut self, referrers: &[[f32; 6]], occlusion_changed: bool); }
+ ```
+-- `decide_world` 不再重复 `scene_consistent`（世界已由 `frame_gate` 判过），但**仍核同源**：凭证中的世界戳必须与 `Stamps07` 的四个场景字段逐一相等，否则 Original。其余步骤与 `decide` 相同。`decide`/`select` 保留。
++- `init_world`：world 未知 → DropOriginal（不激活，A）；world 混代 → NoCommit（不激活、不提交）；pair 自身混代或与 world 不同 → DropOriginal；否则 Activate。**退 A 与停帧是不同的变体。**
++- `publish_world`：world 未知 → KeepOld；world 混代 → NoCommit；R13 `publish_gate` 通过且 `now == world` 才 Publish，否则 KeepOld。
++- M2 调用点：m2.rs:538 改为 `init_world(world_at_build, &scene_stamps(&p.frame))`，其中 world_at_build 是本次 Scene::build 的 `World07::Known(SceneStamps07 { s, s, s, s })`；m2.rs:1427 改为 `publish_world(world_now, &b, &now)`，world_now 取本帧冻结世界。
+ 
+-## 4. 移动重建与换光的输入合流（S6）
+-```rust
+-impl ImpactAcc07 { pub fn merge(&mut self, other: &ImpactAcc07); }
+-```
+-- 编辑批次（`record`）与光键变化（`record_relight`）可以各自累积后合并成一次提交：base 不同或任一方已混代 → 混代（`take` 恒 Whole）；含换光 → Whole。合流后由 S6 统一判断局部或整建。218/221 只整建。
++## 3. 依赖补全：共享材质、移楼遮挡、换光
++| 变化 | 07 依赖 | C02 入口 |
++|---|---|---|
++| 共享材质只改颜色或反照率 | 无（城市太阳射线 `nativeAny` 不透明，不读材质） | `record_material(refs, false)` → 不记 |
++| 共享材质改变遮挡集合（玻璃化、镂空、移出 AS） | 所有引用者（含画外）的 07 表与 blocks tops 都变 | `record_material(refs, true)` → 每个引用者一盒 |
++| 移楼（含跨区） | 旧址、新址、运动段的阴影接收区与 blocks 脏格 | R17 `record(old, new, path)` |
++| 删楼后露出后楼 | 被删盒的接收区；后楼由完整点流重算 | `record(old, None, &[])` |
++| 换光 | 整表（Whole） | R17 `record_relight` |
++| 合流 | 混代或换光 → Whole | R21 `merge` |
+ 
+-## 5. 各入口同类型
+-blocks 一律用 `BlocksDirs`（即 `shadow07::BlocksDirs`，经 `admit07::BlocksDirs` 公开）；世界与场景一律用 `SceneStamps07`；光一律用 `UniformSun`/`CanonLight07`。
+-
+-## 6. patch.py 补强（N07-R9-08 / N07-R10-09 残项）
+-`apply` 对未解析的 `root` 绝对路径逐级检查：root 及其任一上级目录是软链接即拒绝（覆盖 `D/work/sym/clone` 这类中间软链），在任何写入之前完成。
++## 4. 原 A 的 768 风险：仍是唯一的独立备选，不改基准
++`blockguard07.py` 默认关闭。R22 回应 J07-R13：改为在**转换之前**用浮点商的位判合法（`all(as_type<uint2>(q07) < 0x44400000u)`），NaN、Inf、负数、≥ 768 都不会进入 `static_cast`；合法格与 A 逐位相同。全工程只此一份（N07-R13-09），不作为既有保护。
+--- R21/C02/admit07.rs	2026-12-20 08:06:32
++++ R22/C02/admit07.rs	2026-12-20 08:21:08
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -725,6 +725,55 @@
+     PublishGate07::Publish
+ }
+ 
++/// R22 (N07-R12-04 / N07-R13-08): initialisation judged against the EXTERNAL world, not
++/// only the pair's own (always self-consistent) stamps. Fall back to A and stop the frame
++/// are distinct results.
++#[must_use = "only Activate may put the pair into service; NoCommit also blocks the frame"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InitWorld07 {
++    /// The pair was built for exactly the current, consistent world.
++    Activate,
++    /// Do not activate; A (original library / flags 0) for this world, committable.
++    DropOriginal(Reject),
++    /// The world itself mixes generations: do not activate and do not commit.
++    NoCommit(Reject),
++}
++
++pub fn init_world(world: World07, pair: &SceneStamps07) -> InitWorld07 {
++    match world {
++        World07::Unknown => InitWorld07::DropOriginal(Reject::BindingUnchecked),
++        World07::Known(c) => {
++            if let Decision07::NoCommit(why) = scene_decision(&c) {
++                return InitWorld07::NoCommit(why);
++            }
++            if let Decision07::NoCommit(why) = scene_decision(pair) {
++                return InitWorld07::DropOriginal(why);
++            }
++            if *pair != c {
++                return InitWorld07::DropOriginal(Reject::GenMismatch);
++            }
++            InitWorld07::Activate
++        }
++    }
++}
++
++/// R22: publish gate anchored on the external world. The candidate must have been built
++/// for, and the re-activation frame must belong to, the current consistent world.
++pub fn publish_world(world: World07, built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07 {
++    let c = match world {
++        World07::Unknown => return PublishGate07::KeepOld(Reject::BindingUnchecked),
++        World07::Known(c) => c,
++    };
++    if let Decision07::NoCommit(why) = scene_decision(&c) {
++        return PublishGate07::NoCommit(why);
++    }
++    match publish_gate(built_for, now) {
++        PublishGate07::Publish if *now == c => PublishGate07::Publish,
++        PublishGate07::Publish => PublishGate07::KeepOld(Reject::GenMismatch),
++        other => other,
++    }
++}
++
+ /// Strict same-source check of the light direction: the admitted ticket key, the frozen
+ /// uniform, the DIR key recorded on the CPU by P2/S6 (never read back from the GPU) and
+ /// this frame's uniform carry identical xyz bits.
+@@ -1050,6 +1099,19 @@
+             self.edits.push(Edit07::Add { bounds });
+         }
+     }
++    /// R22: a shared material edit. The city sun ray (town_sun / nativeAny) is opaque and
++    /// never reads material values, so a colour / albedo change has NO 07 dependency.
++    /// Only when the edit changes which triangles occlude (enters / leaves the city AS:
++    /// glass, cut-out, removed) does every referrer change both the 07 table and the
++    /// blocks tops: one Add per referrer box (all referrers, on-screen or not).
++    pub fn record_material(&mut self, referrers: &[[f32; 6]], occlusion_changed: bool) {
++        if !occlusion_changed {
++            return;
++        }
++        for &bounds in referrers {
++            self.edits.push(Edit07::Add { bounds });
++        }
++    }
+     /// R17: a change of the light key inside the dependency domain (uploaded direction
+     /// bits). Different bits -> a Relight edit, so take() returns Whole.
+     pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]) {
+@@ -2107,5 +2169,42 @@
+         e2.record(Some(a), None, &[]);
+         e2.merge(&other_base);
+         assert_eq!(e2.take(0.0, sun, &d), Impact07::Whole(Reject::GenMismatch));
++    }
++
++    #[test]
++    fn r22_init_publish_world_and_material() {
++        let w5 = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let w6 = SceneStamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6 };
++        let torn = SceneStamps07 { blocks: 4, ..w5 };
++        // init against the external world: activate / fall back to A / stop the frame
++        assert_eq!(init_world(World07::Known(w5), &w5), InitWorld07::Activate);
++        assert_eq!(init_world(World07::Known(w6), &w5), InitWorld07::DropOriginal(Reject::GenMismatch));
++        assert_eq!(init_world(World07::Known(torn), &w5), InitWorld07::NoCommit(Reject::BlocksStale));
++        assert_eq!(init_world(World07::Known(w5), &torn), InitWorld07::DropOriginal(Reject::BlocksStale));
++        assert_eq!(init_world(World07::Unknown, &w5), InitWorld07::DropOriginal(Reject::BindingUnchecked));
++        // publish against the external world
++        assert_eq!(publish_world(World07::Known(w5), &w5, &w5), PublishGate07::Publish);
++        assert_eq!(publish_world(World07::Known(w6), &w5, &w5), PublishGate07::KeepOld(Reject::GenMismatch));
++        assert_eq!(publish_world(World07::Known(torn), &w5, &w5), PublishGate07::NoCommit(Reject::BlocksStale));
++        assert_eq!(publish_world(World07::Unknown, &w5, &w5), PublishGate07::KeepOld(Reject::BindingUnchecked));
++        assert_eq!(publish_world(World07::Known(w6), &w5, &w6), PublishGate07::KeepOld(Reject::GenMismatch));
++        // shared material: colour-only edits have no 07 dependency; occlusion edits mark
++        // every referrer
++        let up = [0.0f32, 1.0, 0.0];
++        let d = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let b = [5000.0, 0.0, 0.0, 5010.0, 30.0, 10.0];
++        let mut acc = ImpactAcc07::new();
++        acc.record_material(&[a, b], false);
++        assert!(acc.is_empty());
++        acc.record_material(&[a, b], true);
++        match acc.take(0.0, sun, &d) {
++            Impact07::Regions(r) => assert_eq!(r.len(), 2),
++            other => panic!("{other:?}"),
++        }
+     }
+ }
+--- R21/C02/patch.py	2026-12-20 08:06:32
++++ R22/C02/patch.py	2026-12-20 08:21:09
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R21). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R22). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -39,7 +39,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '237cd9cb5d5a35426b1e93ef5f85b1be4fcc0c9a1a991fd34e9af3a54859c362',
++    'admit07.rs': 'ecf2cc841882e4021253eb3b248da81e97d410dc9d279c8100451412405739e7',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+--- R21/C02/blockguard07.py	2026-12-20 08:04:25
++++ R22/C02/blockguard07.py	2026-12-20 08:20:10
+@@ -1,17 +1,22 @@
+-"""07 C02 R13 PROPOSAL (default OFF): town_sun street-header addressing guard.
+-No top-level side effects; pure text transform; reads and writes no file.
+-NOT executed (static round). See PROPOSAL-blocks768.md for the FP32 argument.
++"""07 C02 R13/R22 PROPOSAL (default OFF): town_sun street-header addressing guard.
++The ONE isolated candidate (N07-R13-09); never a baseline protection. No top-level side
++effects; pure text transform; reads and writes no file. NOT executed (static rounds).
++See PROPOSAL-blocks768.md for the FP32 argument.
+ 
++R22 (J07-R13): the legality test now runs on the float quotient BEFORE any float->uint
++conversion, so NaN / Inf / negative / >= 768.0 never reach static_cast (that cast is
++undefined for them). One integer compare on bits: all(as_type<uint2>(q07) < 768.0f bits).
++
+ block_guard(lib, enabled=False) -> str
+   enabled False: returns `lib` unchanged (the same object). A is untouched.
+   enabled True : inside town_sun only, exactly once each
+-    1. after the cell line: const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);
+-    2. the street-header read happens only when cellOk07 (no index 768 is ever formed
+-       into a load);
++    1. the cell line becomes: q07 = (p_24.xz + 24576) / 64 (same expression),
++       cellOk07 = all(bits(q07) < 0x44400000u), cell_1 = cellOk07 ? uint2(q07) : 0;
++    2. the street-header read happens only when cellOk07;
+     3. the height early-out requires cellOk07;
+     4. if the C02 domain gate is present, it becomes (cellOk07 && l07_site_open(...)),
+        so a position without a legal cell takes the ORIGINAL hardware city_query.
+-  Inserts the helper l07_block_cell_ok once before town_sun.
++  For a legal cell every value is bit-identical to A (same quotient, same cast).
+   Order (M2): after S5 and the zero-weight gate, before C02 check_site (S5 anchors the
+   original height early-out line). Anchor drift or double application raises.
+ """
+@@ -23,7 +28,13 @@
+ EARLY_HEIGHT = '    if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {\n'
+ GATE = 'l07_site_open(o07, _e57, g.optics.x, dist_5)'
+ 
+-OK_LINE = '    const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);\n'
++# 768.0f = 1.5 * 2^9 -> exponent 136 (0x88), mantissa 0x400000 -> bits 0x44400000.
++GUARDED_CELL = (
++    '    // C02 R22 block guard (proposal, default off): legal cell decided on the float\n'
++    '    // quotient before any conversion; NaN / Inf / negative / >= 768 never cast.\n'
++    '    const metal::float2 q07 = (p_24.xz + metal::float2(24576.0)) / metal::float2(64.0);\n'
++    '    const bool cellOk07 = metal::all(as_type<metal::uint2>(q07) < metal::uint2(0x44400000u));\n'
++    '    metal::uint2 cell_1 = cellOk07 ? static_cast<metal::uint2>(q07) : metal::uint2(0u);\n')
+ GUARDED_READ = ('    float _e30 = 0.0;\n'
+                 '    if (cellOk07) {\n'
+                 '        _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;\n'
+@@ -31,19 +42,7 @@
+ GUARDED_EARLY = '    if (cellOk07 && (p_24.y >= (static_cast<float>(packed_1) - 8.0))) {\n'
+ GUARDED_GATE = '(cellOk07 && ' + GATE + ')'
+ 
+-HELPER = (
+-    '// ---- C02 R13 block guard (proposal, default off) ----\n'
+-    '// A legal street-header cell: both xz components finite on bits (the original\n'
+-    '// |xz| < 24576 filter does not reject NaN) and both cell indices < 768. At\n'
+-    '// x or z = 24575.998046875 (largest f32 below 24576) the original expression\n'
+-    '// (p + 24576) / 64 rounds to exactly 768.0 (ties-to-even), i.e. one past the row.\n'
+-    'inline bool l07_block_cell_ok(metal::float2 xz, metal::uint2 cell) {\n'
+-    '    const metal::uint2 e = as_type<metal::uint2>(xz) & metal::uint2(0x7f800000u);\n'
+-    '    return metal::all(e != metal::uint2(0x7f800000u)) && metal::all(cell < metal::uint2(768u));\n'
+-    '}\n'
+-    '// ---- end C02 R13 block guard ----\n')
+ 
+-
+ def _body_span(lib):
+     if lib.count(HEAD) != 1:
+         raise RuntimeError('C02 block_guard: town_sun not found exactly once')
+@@ -59,7 +58,7 @@
+         return lib
+     if not isinstance(lib, str):
+         raise TypeError('C02 block_guard: lib must be str')
+-    if 'l07_block_cell_ok' in lib or 'cellOk07' in lib:
++    if 'cellOk07' in lib or 'q07' in lib or 'l07_block_cell_ok' in lib:
+         raise RuntimeError('C02 block_guard: already applied')
+     start, end = _body_span(lib)
+     body = lib[start:end]
+@@ -71,14 +70,13 @@
+     gates = body.count(GATE)
+     if gates > 1:
+         raise RuntimeError('C02 block_guard: more than one C02 domain gate')
+-    new = body.replace(CELL, CELL + OK_LINE, 1)
++    new = body.replace(CELL, GUARDED_CELL, 1)
+     new = new.replace(READ, GUARDED_READ, 1)
+     new = new.replace(EARLY_HEIGHT, GUARDED_EARLY, 1)
+     if gates == 1:
+         new = new.replace(GATE, GUARDED_GATE, 1)
+-    # post-conditions inside town_sun: one guarded read, no unguarded header read left,
+-    # one guarded early-out, the gate (if any) guarded exactly once
+-    if (new.count(GUARDED_READ) != 1 or READ in new or new.count(GUARDED_EARLY) != 1
+-            or EARLY_HEIGHT in new or new.count(GUARDED_GATE) != gates):
++    # post-conditions inside town_sun: the unguarded cast, read and early-out are gone
++    if (new.count(GUARDED_CELL) != 1 or CELL in new or new.count(GUARDED_READ) != 1 or READ in new
++            or new.count(GUARDED_EARLY) != 1 or EARLY_HEIGHT in new or new.count(GUARDED_GATE) != gates):
+         raise RuntimeError('C02 block_guard: post-condition failed')
+-    return lib[:start] + HELPER + new + lib[end:]
++    return lib[:start] + new + lib[end:]
+--- R21/C02/PROPOSAL-blocks768.md	2026-12-20 08:04:25
++++ R22/C02/PROPOSAL-blocks768.md	2026-12-20 08:20:26
+@@ -32,7 +32,8 @@
+ - 关闭 07 时这个问题照样存在，属于 A 的既有依赖。S4/S5 在 town_sun 后段的拒收**不能**保护前段这次读取。
+ 
+ ## 5. 补丁（blockguard07.py，默认关）
+-- `l07_block_cell_ok(xz, cell)`：xz 位级有限，且两个格号都 < 768。
++- （R22 修订，回应 J07-R13：原稿在 `static_cast<uint2>` 之后才判 NaN，而 NaN→uint 本身是未定义行为。）现在先算浮点商 `q07 = (p.xz + 24576) / 64`（与原式同一表达式），再用一次整数比较 `all(as_type<uint2>(q07) < 0x44400000u)`（0x44400000 = 768.0f）判合法，NaN、Inf、负数、≥ 768 都在转换**之前**被拦下。只有合法时才转换：`cell_1 = cellOk07 ? uint2(q07) : 0`。合法格的值与 A 逐位相同。
++- 原 R13 的辅助函数 `l07_block_cell_ok` 已删除。全工程只保留这一份候选（N07-R13-09），默认关，不作为既有保护。
+ - 只有 `cellOk07` 时才读街区头；高度早退要求 `cellOk07`；若有 C02 域门，改为 `(cellOk07 && l07_site_open(...))`，没有合法格就走**原硬件 city_query**。
+ - 开启后与 A 的差别：上述单值线上 A 原本会读邻格或记录区；补丁改为不早退、直接做原查询。NaN 坐标不再读取街区头。其他所有位置与 A 逐字节相同（代码路径与值都不变）。
+ - 不选择钳位到 767：钳位会把一个不属于该点的格当作证明，可能错误早退。

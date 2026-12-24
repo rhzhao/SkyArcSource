@@ -1,0 +1,396 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R25/P2/upload.rs	2026-12-20 09:04:21
++++ upload.rs	2026-12-20 09:22:14
+@@ -1,4 +1,12 @@
+-//! 07 / P2 · R25 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R26 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R26 (R25 N07-01/02/03/05/06, J07-02): CSR sampled with S1 `capture` as
++//! the FIRST statement of `run` (before every early return) and after every
++//! single-column growth / release inside `bin` (fill copy observed while it
++//! lives); the CSR actually held at projection start is the concurrent
++//! term; an armed S1 `FrozenDay` (`arm_frozen_day`) judges the day receipt
++//! (`BuildCharge.frozen / total_peak / complete`); S2 tiered dusk unit
++//! price in `peer_spec`; read-only frame preselection `preview`.
+ //!
+ //! R25 (D/reviews/R24/07/development.md): full second seal relies on S3
+ //! `validate_into` (P1 `verify_claims` inside) — P2's extra map scan is
+@@ -1067,6 +1075,13 @@
+     /// R25 (S2 `DuskScratch::tracked`): sum of every dusk worker's own
+     /// high-water, accumulated on drop (normal, cancelled, early, unwind).
+     pub dusk_peak: u64,
++    /// R26: judged by S1 `FrozenDay::finish` (admission-time frozen plan).
++    pub frozen: bool,
++    /// R26: day + dusk + workspace actual peak (checked; MAX on overflow).
++    pub total_peak: u64,
++    /// R26: full-item receipt — frozen, not over, dusk finite. M2 with a
++    /// budget accepts ONLY a complete receipt.
++    pub complete: bool,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -1490,6 +1505,8 @@
+     day_scratch: usize,
+     /// R14 optional low-memory switch (default off; no Paths bit).
+     low_memory: bool,
++    /// R26: S1 `FrozenDay` armed by M2 for the next build (moved into it).
++    frozen_day: Option<upper::FrozenDay>,
+     /// R15: post-build accounting of the last `end` (see `BuildCharge`).
+     last_charge: Option<BuildCharge>,
+     /// R7: serials completed out of order, above the contiguous watermark.
+@@ -1773,6 +1790,7 @@
+             day: false,
+             day_scratch: 0,
+             low_memory: false,
++            frozen_day: None,
+             last_charge: None,
+             done_ahead: std::collections::BTreeSet::new(),
+             order: PageOrder::Row,
+@@ -2093,6 +2111,57 @@
+         })
+     }
+ 
++    /// R26 (J07-R25-02): frame-time read-only preselection — the same pair
++    /// choice as `acquire`, no pin, no `last_use`, no `prev`, no watermark.
++    /// Unlike `inspect` (first-build precheck), a Direct lease that is
++    /// already pinned by earlier frames is fine here (only `lease_ok` and
++    /// `matches_abi`); the real `acquire(serial >= 1)` still pins and can
++    /// still refuse. M2 binds only after the final selection (flags != 0).
++    pub fn preview(&self, as_snapshot: u32) -> Option<Bound<'_, M, K>> {
++        if self.surrender {
++            return None;
++        }
++        let live = self.live?;
++        let (i, certified) = if as_snapshot == 0 {
++            (live, false)
++        } else if self.ring[live].ticket.snapshot == as_snapshot {
++            (live, true)
++        } else if let Some(p) = self
++            .prev
++            .filter(|&p| self.ring[p].ticket.snapshot == as_snapshot)
++        {
++            (p, true)
++        } else {
++            (live, false)
++        };
++        let r = &self.ring[i];
++        let dir_words = u32::try_from(r.mem.len() / 4).ok()?;
++        let pool_words = u32::try_from(self.gpu_pool.len() / 4).ok()?;
++        let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
++        let key = r.key?;
++        let abi = self.abi();
++        let frame = [r.ticket.snapshot, r.ticket.epoch, dir_words, pool_words];
++        let fits = layout::frame_fits_abi(&r.cpu.words, frame, abi);
++        let certified = certified
++            && fits
++            && match r.lease.as_ref() {
++                Some(lease) => r.lease_ok && lease.matches_abi(lease.key(), r.ticket, abi),
++                None => !self.direct,
++            };
++        Some(Bound {
++            dir: &r.mem,
++            pool: &*self.gpu_pool,
++            cpu: &r.cpu,
++            key,
++            ticket: r.ticket,
++            dir_words,
++            pool_words,
++            pool_logical_words,
++            abi,
++            certified,
++        })
++    }
++
+     /// R20: read-only view of the pair `acquire` would bind for this AS —
+     /// no pin, no use record, no `prev` change, no watermark. For M2's
+     /// build-time check (and `acquire(0)`). Certified only when the CPU
+@@ -3080,7 +3149,23 @@
+             None
+         };
+         let dusk_bytes_per_thread = if lower::PAGE_DUSK && !plan.fused {
+-            Some(lower::dusk_bytes_per_thread(base.grid, plan.strip_rows)?)
++            // R26 (S2 R26): the tiered unit price — indexed only when this
++            // recipe, met at dusk, certainly takes the Indexed path (the same
++            // pre-plan as run); it never licenses dropping the gather term.
++            let dusk_indexed = indexed_route(
++                false,
++                self.flags,
++                authorised_cells.is_none(),
++                plan.fused,
++                self.quad == Quad::Off,
++                self.day_eligible(plan),
++            );
++            Some(lower::dusk_tier_bytes_per_thread(
++                base.grid,
++                plan.strip_rows,
++                base.triangles,
++                dusk_indexed,
++            )?)
+         } else {
+             None
+         };
+@@ -3285,6 +3370,14 @@
+         ck_add(total, self.scratch.bytes())
+     }
+ 
++    /// R26 (N07-R25-03): M2 arms the admission-time S1 `freeze_day(...)`
++    /// result for the NEXT build; `begin` moves it into the job and `end`
++    /// judges the day receipt with `FrozenDay::finish`. Replacing an armed
++    /// plan drops the old one (it was never used).
++    pub fn arm_frozen_day(&mut self, frozen: upper::FrozenDay) {
++        self.frozen_day = Some(frozen);
++    }
++
+     /// R15: accounting of the last finished build (None before the first).
+     pub fn last_charge(&self) -> Option<BuildCharge> {
+         self.last_charge
+@@ -3724,6 +3817,8 @@
+             day_csr: upper::DayCsrCharge::default(),
+             proj_workers: 0,
+             dusk_peak: 0,
++            csr_during_projection: 0,
++            frozen_day: self.frozen_day.take(),
+         })
+     }
+ 
+@@ -3758,6 +3853,8 @@
+             day_csr,
+             proj_workers,
+             dusk_peak,
++            csr_during_projection,
++            frozen_day,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -3790,24 +3887,45 @@
+         // the projection was dropped) → concurrent CSR 0 when a projection
+         // was attempted; otherwise no projection term exists anyway.
+         drop(day);
+-        let attempted = day_charge.reserved != 0 || day_fell_back;
+-        let concurrent_csr = if attempted { 0 } else { day_csr.peak() };
++        // R26 (N07-R25-05): the CSR actually held when the projection began
++        // (measured, 0 only when proven released; 0 with no projection).
++        let concurrent_csr = csr_during_projection;
+         let dusk_over = dusk_peak == u64::MAX;
+         let scratch_actual = scratch.bytes();
+-        self.last_charge = Some(match day_charge.receipt(&day_csr, concurrent_csr, proj_workers, true) {
+-            Ok(r) => BuildCharge {
+-                projection_reserved: r.projection_reserved,
+-                projection_actual: r.projection_peak,
+-                scratch_actual,
+-                over: r.over || dusk_over,
+-                projection_held: r.projection_held,
+-                projection_transient: r.projection_transient,
+-                csr_peak: r.csr_peak,
+-                csr_held: r.csr_held,
+-                day_peak: r.peak,
+-                day_held: r.held,
+-                dusk_peak,
+-            },
++        // R26 (N07-R25-03): with an armed admission-time plan the receipt
++        // is S1 `FrozenDay::finish` (frozen bins / exclusive / workers /
++        // ticket checked); without one it is the plain receipt and the
++        // charge is marked not frozen (M2 with a budget must refuse it).
++        let frozen = frozen_day.is_some();
++        let receipt = match frozen_day {
++            Some(f) => f.finish(&day_charge, &day_csr, concurrent_csr, proj_workers, true),
++            None => day_charge.receipt(&day_csr, concurrent_csr, proj_workers, true),
++        };
++        self.last_charge = Some(match receipt {
++            Ok(r) => {
++                let over = r.over || dusk_over;
++                let total_peak = r
++                    .peak
++                    .checked_add(dusk_peak)
++                    .and_then(|v| v.checked_add(scratch_actual))
++                    .unwrap_or(u64::MAX);
++                BuildCharge {
++                    projection_reserved: r.projection_reserved,
++                    projection_actual: r.projection_peak,
++                    scratch_actual,
++                    over,
++                    projection_held: r.projection_held,
++                    projection_transient: r.projection_transient,
++                    csr_peak: r.csr_peak,
++                    csr_held: r.csr_held,
++                    day_peak: r.peak,
++                    day_held: r.held,
++                    dusk_peak,
++                    frozen,
++                    total_peak,
++                    complete: frozen && !over && total_peak != u64::MAX,
++                }
++            }
+             // An unreadable receipt is charged as over, never as fit.
+             Err(_) => BuildCharge {
+                 projection_reserved: day_charge.reserved,
+@@ -3816,6 +3934,8 @@
+                 over: true,
+                 csr_peak: day_csr.peak(),
+                 dusk_peak,
++                frozen,
++                total_peak: u64::MAX,
+                 ..BuildCharge::default()
+             },
+         });
+@@ -4388,6 +4508,12 @@
+     proj_workers: usize,
+     /// R25 (S2): sum of dusk worker high-waters; `u64::MAX` = overflow.
+     dusk_peak: u64,
++    /// R26: real CSR bytes held when the projection started (0 = proven
++    /// released).
++    csr_during_projection: u64,
++    /// R26 (S1 `freeze_day`): the admission-time frozen day plan, if M2
++    /// armed one; consumed at `end` by `FrozenDay::finish`.
++    frozen_day: Option<upper::FrozenDay>,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4744,6 +4870,10 @@
+         policy: &Policy,
+         guard: &dyn Guard,
+     ) -> Result<(), Outcome> {
++        // R26 (N07-R25-02): the FIRST statement samples the CSR — before any
++        // early return (sealed, empty, explicit-empty, Exact) — so every exit
++        // has an observed receipt (empty Vecs give a legal 0).
++        observe_csr(job);
+         // R18 (S3 R18): a job whose full table is already sealed never runs
+         // again (no second build under one seal).
+         if job.full_seal.is_some() {
+@@ -4798,8 +4928,6 @@
+             }
+             return local.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+         }
+-        // R25 (S1): first observation — the CSR as this job found it.
+-        observe_csr(job);
+         if job.explicit_empty {
+             return Err(Outcome::Rejected(Fault::Snapshot));
+         }
+@@ -4819,6 +4947,17 @@
+             // the R8 whole-direction build. Output is still per exact rect.
+             // R17 (S1 R16): the two builds as one recorded call; the charge
+             // (reserved / peak / retained / budget refusal) feeds BuildCharge.
++            // R26 (N07-R25-05): sample the CSR right before the projection
++            // starts and keep THAT real byte count as the concurrent CSR —
++            // 0 only because it was proven released, never by assumption.
++            observe_csr(job);
++            job.csr_during_projection = {
++                let s = &job.scratch;
++                (s.band.capacity() as u64)
++                    .saturating_add(s.start.capacity() as u64)
++                    .saturating_add(s.list.capacity() as u64)
++                    .saturating_mul(4)
++            };
+             let scope = if job.full { None } else { Some(job.strips.as_slice()) };
+             let built = upper::DayProjection::build_recorded(
+                 view,
+@@ -4847,7 +4986,7 @@
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     observe_csr(job);
+-                    let built = bin(&mut job.scratch, view, tris, plan);
++                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
+                     observe_csr(job);
+                     built.map_err(Outcome::Rejected)?;
+                 }
+@@ -4859,7 +4998,7 @@
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     observe_csr(job);
+-                    let built = bin(&mut job.scratch, view, tris, plan);
++                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
+                     observe_csr(job);
+                     built.map_err(Outcome::Rejected)?;
+                 }
+@@ -4893,7 +5032,7 @@
+             // Keep the CSR capacity for reuse; only the tag is invalidated.
+             job.scratch.bins = None;
+             // R25 (S1): observe after growth, also when binning failed.
+-            let built = bin(&mut job.scratch, view, tris, plan);
++            let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
+             observe_csr(job);
+             built.map_err(Outcome::Rejected)?;
+             job.scratch.bins = Some(tag);
+@@ -5373,9 +5512,9 @@
+ /// every growth and release in this job. A refusal is sticky inside S1
+ /// and makes the end-of-job receipt fail (charged as over, never as fit).
+ fn observe_csr<K>(job: &mut Job<K>) {
++    // R26: `capture` (storage observed), never `observe(.., 0)` alone.
+     let s = &job.scratch;
+-    let caps = [s.band.capacity(), s.start.capacity(), s.list.capacity()];
+-    let _ = job.day_csr.observe(caps, 0);
++    let _ = job.day_csr.capture(&s.band, &s.start, &s.list);
+ }
+ 
+ 
+@@ -5414,15 +5553,32 @@
+     }
+ }
+ 
+-fn bin(s: &mut Scratch, view: &View, tris: &[V], plan: &Plan) -> Result<(), Fault> {
++/// R26 (N07-R25-01, S1 `DayCsrCharge::capture`): one sample at entry and
++/// after EVERY single-column growth / release, and an `observe` with the
++/// live fill copy while it exists — never a single snapshot outside.
++fn csr_sample(csr: &mut upper::DayCsrCharge, s: &Scratch) -> Result<(), Fault> {
++    csr.capture(&s.band, &s.start, &s.list)
++}
++
++fn bin(
++    s: &mut Scratch,
++    view: &View,
++    tris: &[V],
++    plan: &Plan,
++    csr: &mut upper::DayCsrCharge,
++) -> Result<(), Fault> {
++    csr_sample(csr, s)?;
+     let n = tris.len() / 3;
+     let bands = view.grid[1].div_ceil(plan.strip_rows) as usize;
+     if bands >= u16::MAX as usize || n > u32::MAX as usize {
+         return Err(Fault::Size);
+     }
+     s.band.clear();
+-    s.band.try_reserve(n).map_err(|_| Fault::Budget)?;
++    let grown = s.band.try_reserve(n);
++    csr_sample(csr, s)?;
++    grown.map_err(|_| Fault::Budget)?;
+     s.band.resize(n, [1, 0]);
++    csr_sample(csr, s)?;
+     let threads = plan.threads.clamp(1, 64);
+     let chunk = n.div_ceil(threads).max(1);
+     let bad = AtomicBool::new(false);
+@@ -5452,6 +5608,7 @@
+     }
+     s.start.clear();
+     s.start.resize(bands + 1, 0);
++    csr_sample(csr, s)?;
+     for b in &s.band {
+         if b[0] <= b[1] {
+             for k in b[0]..=b[1] {
+@@ -5467,9 +5624,17 @@
+     }
+     let total = s.start[bands] as usize;
+     s.list.clear();
+-    s.list.try_reserve(total).map_err(|_| Fault::Budget)?;
++    let grown = s.list.try_reserve(total);
++    csr_sample(csr, s)?;
++    grown.map_err(|_| Fault::Budget)?;
+     s.list.resize(total, 0);
++    csr_sample(csr, s)?;
+     let mut fill: Vec<u32> = s.start[..bands].to_vec();
++    // The fill cursor copy coexists with the three columns.
++    csr.observe(
++        [s.band.capacity(), s.start.capacity(), s.list.capacity()],
++        fill.capacity(),
++    )?;
+     for (t, b) in s.band.iter().enumerate() {
+         if b[0] <= b[1] {
+             for k in b[0]..=b[1] {
+@@ -5479,6 +5644,9 @@
+             }
+         }
+     }
++    drop(fill);
++    // Fill released: back to the three columns only.
++    csr_sample(csr, s)?;
+     Ok(())
+ }
+ 

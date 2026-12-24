@@ -1,0 +1,139 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R18/P2/upload.rs	2026-12-20 07:28:08
++++ upload.rs	2026-12-20 07:37:51
+@@ -1,5 +1,12 @@
+-//! 07 / P2 · R18 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R19 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R19 (D/reviews/R18/07/development.md + R4 N07/J07/decision): no
++//! double reservation across a recipe switch (`low_memory(true)` frees the
++//! old workspace now; `workspace_bytes`); N07-R4-03 Quad without host
++//! evidence is refused (`try_quad_cover`, `quad_pass` never calls the bare
++//! S2 geometry); N07-R4-06 slim discard drops the stage's ring CPU copy;
++//! same-ticket proof (Direct plan == job ticket) before the full Writer.
++//!
+ //! R18 (D/reviews/R17/07/development.md): full builds commit through ONE
+ //! S3 R18 `Writer` (exclusive DIR + occupancy map held for the whole
+ //! build, no per-band table scan), sealed by `finish` → `FullSeal`, which
+@@ -1748,10 +1755,25 @@
+             && !plan.fused
+     }
+ 
++    /// R19 (N07-R4-03): a shared-edge cover needs host evidence (material,
++    /// watertightness, same generation, FLAG_LOWER) that P2 cannot attest
++    /// — S2 R18 `quad_cover_for_upload` refuses every non-Off mode. So a
++    /// non-Off request has NO effect: the switch stays Off (the actual path
++    /// reports Off; a key registered with quad bits gets PathMismatch).
+     pub fn quad_cover(&mut self, mode: Quad) {
+-        self.quad = mode;
++        let _ = self.try_quad_cover(mode);
+     }
+ 
++    /// R19: the same with the refusal visible: non-Off → `Err(Check)`.
++    pub fn try_quad_cover(&mut self, mode: Quad) -> Result<(), Fault> {
++        if mode != Quad::Off {
++            self.quad = Quad::Off;
++            return Err(Fault::Check);
++        }
++        self.quad = Quad::Off;
++        Ok(())
++    }
++
+     /// JC-R3-01 trial switch (P2 part): retired ring slots (not live, not
+     /// prev, not staged, last use completed) release their CPU DIR copy.
+     /// Live / prev / staged keep theirs for S6 `checked_binding` and forks.
+@@ -1765,9 +1787,41 @@
+     /// no binning unless `reuse_bins`). Same output, same Paths bits, no
+     /// new ticket; pair with `low_memory_plan` for a lower build peak.
+     pub fn low_memory(&mut self, on: bool) {
++        let switching_on = on && !self.low_memory;
+         self.low_memory = on;
++        // R19: no double reservation across a recipe switch — the old
++        // (normal) workspace capacity goes NOW, not at the next return, so
++        // the new low recipe is never admitted on top of it. A shared
++        // workspace lent to the other direction is left alone; it is
++        // released when it comes back (`return_scratch`).
++        if switching_on {
++            let keep_bins = self.reuse_bins;
++            match &self.shared {
++                Some(s) => {
++                    if let Ok(mut g) = s.lock() {
++                        if !g.lent {
++                            release_transient(&mut g.ws, keep_bins);
++                        }
++                    }
++                }
++                None => release_transient(&mut self.scratch, keep_bins),
++            }
++        }
+     }
+ 
++    /// R19: the workspace capacity this Solar can see right now (own, or
++    /// the shared one when not lent); None while the shared one is lent.
++    /// M2 checks it after a recipe switch before re-admitting.
++    pub fn workspace_bytes(&self) -> Option<u64> {
++        match &self.shared {
++            Some(s) => match s.lock() {
++                Ok(g) if !g.lent => Some(g.ws.bytes()),
++                _ => None,
++            },
++            None => Some(self.scratch.bytes()),
++        }
++    }
++
+     /// JC-R2-02 trial switch: reuse the previous strip binning when view,
+     /// strip height, point stream (address, length) and S6 snapshot are all
+     /// identical. Off (default) rebins on every build, as in R2.
+@@ -2104,6 +2158,19 @@
+     /// bindable. `retired` stays with the live DIR (never released here).
+     pub fn discard(&mut self) {
+         if let Some(st) = self.staged.take() {
++            // R19 (N07-R4-06): with slim on, a discarded candidate that had
++            // already been copied into an (unpinned) ring slot leaves no
++            // CPU DIR behind — that slot is not in `gens`, so `reclaim`
++            // would not drop it before the next rewrite.
++            if self.slim {
++                if let Some(i) = st.ring {
++                    if self.live != Some(i) && self.prev != Some(i) {
++                        if let Some(r) = self.ring.get_mut(i) {
++                            r.cpu.words = Vec::new();
++                        }
++                    }
++                }
++            }
+             for &s in &st.written {
+                 if self.slot_state.get(s as usize) == Some(&FREE) {
+                     self.release_slot(s);
+@@ -3941,11 +4008,17 @@
+     buf: &mut Planes,
+     v: &mut [u64; 2],
+ ) -> Result<(), Fault> {
+-    let (hi, lo) = (&buf.0, &mut buf.1);
++    // R19 (N07-R4-03): never the bare S2 geometry calls — without the host
++    // evidence gate a cover could be invented. Unreachable in practice
++    // (`try_quad_cover` keeps Off); kept as a refusal, not a pass.
++    let _ = (view, tris, rect, &buf.0, &v);
+     match mode {
+         Quad::Off => Ok(()),
+-        Quad::Exact => lower::quad_cover(view, tris, rect, hi, lo, v),
+-        Quad::Guarded => lower::quad_cover_guarded(view, tris, rect, hi, lo, v),
++        Quad::Exact | Quad::Guarded => {
++            // -inf = failed lower bound (falls back, never "no cover").
++            buf.1.fill(f32::NEG_INFINITY);
++            Err(Fault::Check)
++        }
+     }
+ }
+ 
+@@ -4466,6 +4539,12 @@
+         // plain `&mut dir` for the R10 Exact path. Created before gather /
+         // planes are taken, so a refusal loses no workspace. Workers never
+         // capture `writer` / `local_dir`; only the single committer does.
++        // R19: same-ticket proof before the Writer exists — the Direct
++        // plan whose ledger the Writer will write through must carry this
++        // job's ticket (Indexed / Writer / every band use the same one).
++        if job.plan.as_deref().is_some_and(|pl| pl.layout_ticket() != ticket) {
++            return Err(Outcome::Rejected(Fault::Snapshot));
++        }
+         let (mut writer, mut local_dir) = if job.full {
+             (
+                 Some(

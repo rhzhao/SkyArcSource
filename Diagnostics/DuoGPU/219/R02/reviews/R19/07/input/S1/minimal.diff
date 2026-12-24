@@ -1,0 +1,314 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R18. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R19. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -2123,8 +2123,18 @@
+ }
+ 
+ const DAY_BAND_GROUP: usize = 128;
++const DAY_SEGMENTED: bool = false;
++const DAY_CHUNK: usize = 1 << 16;
+ 
+-/// One shared allocation, independent of the number of band references.
++/// Same configuration gate for reservation, begin and run. P2 separately
++/// pins the final AS, light, grant and BinTag. A direction-independent
++/// reservation must also prove the dusk path cannot gather.
++pub fn day_indexed_ok(full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool) -> bool {
++    full && flags == (FLAG_UPPER | FLAG_LOWER) && !fused && quad_off && !projection
++}
++
++/// One job, independent of the number of worker threads. The optional
++/// segmented representation must fit inside the same byte ceiling.
+ /// Does not include the AS, plane pools, writer or retained scratch.
+ pub fn day_band_bound(grid: [u32; 2], triangles: usize, rows: u32) -> Result<u64, Fault> {
+     if rows == 0 || rows % PAGE_SIDE != 0
+@@ -2143,8 +2153,101 @@
+     Csr { start: &'a [u32], list: &'a [u32] },
+     // Prefix of group envelopes, then one inclusive interval per AS face.
+     Banded { table: Vec<[u16; 2]>, both: bool },
++    // Row-major (strip, AS chunk). No u16 sentinel: offset 65535 is real.
++    Segmented { start: Vec<u32>, offsets: Vec<u16>, chunks: usize },
+ }
+ 
++// Count and scatter use identical immutable input, padding and clipping.
++// Visit each (row, id) once per pass, with no worker-local copies.
++fn day_references(
++    grid: &BinGrid, tris: &[V], chunks: usize, live: &impl Fn() -> bool,
++    mut emit: impl FnMut(usize, u16) -> Result<(), Fault>,
++) -> Result<(), Fault> {
++    for (id, t) in tris.chunks_exact(3).enumerate() {
++        if id % DAY_BAND_GROUP == 0 && !live() {
++            return Err(Fault::Snapshot);
++        }
++        let [first, last] = grid.project([t[0], t[1], t[2]]).ok_or(Fault::NonFinite)?.bands();
++        let block = id / DAY_CHUNK;
++        let offset = u16::try_from(id % DAY_CHUNK).map_err(|_| Fault::Budget)?;
++        for row in first..=last {
++            let k = usize::from(row).checked_mul(chunks)
++                .and_then(|x| x.checked_add(block)).ok_or(Fault::Budget)?;
++            emit(k, offset)?;
++        }
++    }
++    if !live() {
++        return Err(Fault::Snapshot);
++    }
++    Ok(())
++}
++
++// No R18 range table is alive during this construction. Count into the
++// directory itself. Its right endpoints double as forward fill cursors.
++fn day_segments(
++    grid: &BinGrid, tris: &[V], limit: usize, live: &impl Fn() -> bool,
++) -> Result<DaySource<'static>, Fault> {
++    let faces = tris.len() / 3;
++    let chunks = faces.div_ceil(DAY_CHUNK);
++    let rows = grid.view.grid[1].div_ceil(grid.strip_rows) as usize;
++    let len = rows.checked_mul(chunks).and_then(|n| n.checked_add(1)).ok_or(Fault::Budget)?;
++    let mut budget = DayBudget { limit, peak: 0 };
++    let mut start = day_storage::<u32>(len, &mut budget)?;
++    start.resize(len, 0);
++    let max_refs = (budget.remaining() / std::mem::size_of::<u16>()).min(u32::MAX as usize);
++    let mut refs = 0usize;
++    day_references(grid, tris, chunks, live, |k, _| {
++        if refs >= max_refs {
++            return Err(Fault::Budget);
++        }
++        let count = start[1..].get_mut(k).ok_or(Fault::Check)?;
++        *count = count.checked_add(1).ok_or(Fault::Budget)?;
++        refs += 1;
++        Ok(())
++    })?;
++    let mut base = 0u32;
++    for count in &mut start[1..] {
++        let next = base.checked_add(*count).ok_or(Fault::Budget)?;
++        *count = base;
++        base = next;
++    }
++    if base as usize != refs {
++        return Err(Fault::Check);
++    }
++    if !live() {
++        return Err(Fault::Snapshot);
++    }
++    let mut offsets = day_storage::<u16>(refs, &mut budget)?;
++    offsets.resize(refs, 0);
++    day_references(grid, tris, chunks, live, |k, off| {
++        let cursor = start[1..].get_mut(k).ok_or(Fault::Check)?;
++        *offsets.get_mut(*cursor as usize).ok_or(Fault::Check)? = off;
++        *cursor = cursor.checked_add(1).ok_or(Fault::Budget)?;
++        Ok(())
++    })?;
++    // Seal all rows, including zero-length spans and the short final
++    // chunk. No external producer can supply an unchecked compressed list.
++    if start.last() != Some(&base) || start[0] != 0 {
++        return Err(Fault::Check);
++    }
++    for (k, pair) in start.windows(2).enumerate() {
++        if k % DAY_BAND_GROUP == 0 && !live() {
++            return Err(Fault::Snapshot);
++        }
++        let part = offsets.get(pair[0] as usize..pair[1] as usize).ok_or(Fault::Check)?;
++        let available = (faces - (k % chunks) * DAY_CHUNK).min(DAY_CHUNK);
++        if part.last().is_some_and(|&x| usize::from(x) >= available)
++            || part.windows(2).any(|p| p[0] >= p[1])
++        {
++            return Err(Fault::Check);
++        }
++    }
++    if !live() {
++        return Err(Fault::Snapshot);
++    }
++    Ok(DaySource::Segmented { start, offsets, chunks })
++}
++
+ /// One immutable job, shared by strip workers. P2 owns the full AS
+ /// grant, current direction, DIR flags and liveness through publication.
+ pub struct DayCsr<'a> {
+@@ -2156,6 +2259,26 @@
+ }
+ 
+ impl<'a> DayCsr<'a> {
++    /// P2 low-memory entry, after exclusive checkout and BinTag::same.
++    /// P2 retains ownership. Borrow the three vacated CSR buffers for
++    /// the source lifetime, so they cannot be refilled beside the table.
++    /// Gather headers may be reused by the workers, but no point storage.
++    #[allow(clippy::too_many_arguments, clippy::ptr_arg)]
++    pub fn build_exclusive(
++        ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
++        full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool,
++        band: &'a Vec<[u16; 2]>, start: &'a Vec<u32>, list: &'a Vec<u32>,
++        gather: &[Vec<V>], scratch_bytes: usize, live: impl Fn() -> bool,
++    ) -> Result<Self, Fault> {
++        if !day_indexed_ok(full, flags, fused, quad_off, projection)
++            || band.capacity() != 0 || start.capacity() != 0 || list.capacity() != 0
++            || gather.iter().any(|v| v.capacity() != 0)
++        {
++            return Err(Fault::Check);
++        }
++        Self::build_banded(ticket, view, tris, rows, flags, scratch_bytes, live)
++    }
++
+     /// Legacy upper-only borrow. P2 first validates the exact AS, including
+     /// every miss, then lends its complete CSR for one structural check.
+     pub fn borrow(
+@@ -2197,6 +2320,10 @@
+         if limit > scratch_bytes {
+             return Err(Fault::Budget);
+         }
++        if DAY_SEGMENTED && flags == (FLAG_UPPER | FLAG_LOWER) {
++            let source = day_segments(&grid, tris, limit, &live)?;
++            return Ok(Self { ticket, view, tris, rows, source });
++        }
+         let groups = count.div_ceil(DAY_BAND_GROUP);
+         let mut budget = DayBudget { limit, peak: 0 };
+         let mut table = day_storage::<[u16; 2]>(groups + count, &mut budget)?;
+@@ -2276,6 +2403,18 @@
+                 });
+                 day_faces(self.view, self.tris, ids, rect, hi, lo, all_min, *both)
+             }
++            DaySource::Segmented { start, offsets, chunks } => {
++                // The sealed directory is immutable. This complete row
++                // concatenates increasing chunks and increasing offsets.
++                let first = (rect.y0 / self.rows) as usize * *chunks;
++                let row = &start[first..=first + *chunks];
++                let ids = row.windows(2).enumerate().flat_map(|(block, p)| {
++                    let base = block * DAY_CHUNK;
++                    offsets[p[0] as usize..p[1] as usize].iter()
++                        .map(move |&off| base + usize::from(off))
++                });
++                day_faces(self.view, self.tris, ids, rect, hi, lo, all_min, true)
++            }
+         }
+     }
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,10 @@
+-"""R18 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R19 S1. M2 pins both files in the common source snapshot before assembly."""
++import os
++import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "7115eb5fec3b83471d3c0a57df177213aae105521b689bf15e311a25e52b46f6"
++PAYLOAD_SHA = "77154f599e3f4cb8e3ea00f490a2b5a3704b7a2481e6efe279369c1689310a9c"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -11,8 +13,9 @@
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+-    if (path.resolve(strict=True) != path or not path.is_file()
+-            or path.stat().st_nlink != 1):
++    meta = path.lstat()
++    if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
++            or path.resolve(strict=True) != path):
+         raise ValueError(f"S1 requires an unlinked local file: {path}")
+     return path.read_bytes()
+ 
+@@ -26,10 +29,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R18 S1.') or not src.startswith(b"//! R02 07/S1 R18."):
+-        raise ValueError("S1 requires the R18 pair")
++    if not body.startswith(b'"""R19 S1.') or not src.startswith(b"//! R02 07/S1 R19."):
++        raise ValueError("S1 requires the R19 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R18 patch")
++        raise ValueError("S1 payload differs from this R19 patch")
+     return src, sha256(body).digest()
+ 
+ 
+@@ -71,7 +74,10 @@
+             raise ValueError(f"S1: drift in {profile}/{rel}")
+ 
+ 
+-def apply(root: Path, *, work=None, src=None, d=None, narrow=False):
++def _prepare(root, work, src, d, narrow, segmented):
++    script = Path(__file__).absolute()
++    if script.is_symlink() or script.lstat().st_nlink != 1:
++        raise ValueError("S1 refuses a linked script")
+     src = Path(__file__).absolute().parent.parent if src is None else Path(src).absolute()
+     base, work = _work_dir(work, d, src)
+     root = Path(root).absolute()
+@@ -84,21 +90,61 @@
+     if root.resolve(strict=True) != root or apple.resolve(strict=True) != apple or not apple.is_dir():
+         raise ValueError("S1 refuses a redirected clone")
+     payload, before = _inputs(src)
+-    switch = b"const DAY_NARROW: bool = false;"
+-    if type(narrow) is not bool or payload.count(switch) != 1:
+-        raise ValueError("S1 requires an explicit boolean and one narrow switch")
+-    if narrow:
+-        payload = payload.replace(switch, b"const DAY_NARROW: bool = true;")
++    for enabled, name in ((narrow, "DAY_NARROW"), (segmented, "DAY_SEGMENTED")):
++        switch = f"const {name}: bool = false;".encode("ascii")
++        if type(enabled) is not bool or payload.count(switch) != 1:
++            raise ValueError(f"S1 requires an explicit boolean and one {name} switch")
++        if enabled:
++            payload = payload.replace(switch, switch.replace(b"false", b"true"))
+     _anchors(base, root)
+     target = apple / "solar219"
+     dest = target / "upper.rs"
+-    if target.is_symlink() or dest.is_symlink() or dest.exists():
+-        raise ValueError("S1 refuses a redirected or occupied target")
++    if target.is_symlink() or (target.exists() and not target.is_dir()):
++        raise ValueError("S1 refuses a redirected solar219 directory")
++    try:
++        meta = dest.lstat()
++    except FileNotFoundError:
++        pass
++    else:
++        if stat.S_ISLNK(meta.st_mode) or meta.st_nlink != 1:
++            raise ValueError("S1 refuses a linked destination")
++        raise ValueError("S1 requires a new destination")
+     if _inputs(src)[1] != before:
+         raise ValueError("S1 source snapshot changed during preflight")
+-    target.mkdir(exist_ok=True)
+-    if target.resolve(strict=True) != target or not target.is_dir():
+-        raise ValueError("S1 refuses a redirected solar219 directory")
+-    with dest.open("xb") as out:
+-        out.write(payload)
++    return dest, payload
++
++
++def preflight(root: Path, *, work=None, src=None, d=None, narrow=False, segmented=False):
++    """Read only, also usable by M2 before the first owner writes."""
++    dest, _ = _prepare(root, work, src, d, narrow, segmented)
+     return [dest]
++
++
++def apply(root: Path, *, work=None, src=None, d=None, narrow=False, segmented=False):
++    dest, payload = _prepare(root, work, src, d, narrow, segmented)
++    # Reopen every component without following any link. Only the final
++    # directory may be absent. Never truncate an existing directory entry.
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++    parent = os.open(dest.anchor, flags)
++    try:
++        for name in dest.parent.parts[1:-1]:
++            child = os.open(name, flags, dir_fd=parent)
++            os.close(parent)
++            parent = child
++        try:
++            os.mkdir(dest.parent.name, dir_fd=parent)
++        except FileExistsError:
++            pass
++        target = os.open(dest.parent.name, flags, dir_fd=parent)
++        try:
++            create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
++            fd = os.open(dest.name, create, 0o666, dir_fd=target)
++            with os.fdopen(fd, "wb") as out:
++                if os.fstat(out.fileno()).st_nlink != 1:
++                    raise ValueError("S1 refuses a multiply linked output")
++                out.write(payload)
++        finally:
++            os.close(target)
++    finally:
++        os.close(parent)
++    return [dest]

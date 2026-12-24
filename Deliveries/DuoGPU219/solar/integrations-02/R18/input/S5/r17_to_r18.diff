@@ -1,0 +1,201 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R17. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R18. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -67,7 +67,7 @@
+ def validate_options(*, enabled=False, outline_fence=False, s5_ctx=False,
+                      s5_prune=False, s5_compact=False, s5_min=False,
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+-                     zero_mul_guard=False, direct_residual=None) -> str:
++                     zero_mul_guard=False, direct_residual=None, defer_nearest=None) -> str:
+     """Resolve an S5 request without source I/O. M2 owns the zero-guard edit."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard)
+@@ -91,6 +91,10 @@
+         raise ValueError("S5: direct_residual must be None or a boolean")
+     if direct_residual and not ((live or s5_scope) and outline_fence and not s5_compact):
+         raise ValueError("S5: direct_residual requires live + outline without compact")
++    if defer_nearest is not None and type(defer_nearest) is not bool:
++        raise ValueError("S5: defer_nearest must be None or a boolean")
++    if defer_nearest and (branch != "near" or live or s5_scope or s5_compact):
++        raise ValueError("S5: defer_nearest requires near without live or compact")
+     return branch
+ 
+ 
+@@ -128,7 +132,7 @@
+     if lazy:
+         near = near.replace(reader, "__attribute__((noinline)) int s5_min_at07(")
+     if s5_compact:
+-        return full + near.replace(leaf, "__attribute__((noinline)) float s5_far_checked07(")
++        return full + near.replace(leaf, _FAR_RT)
+     return full + near + ("" if live else legacy)
+ 
+ 
+@@ -262,6 +266,7 @@
+ _DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene);\n"
+              "        if (_e60.d < 0.0f) {\n            " + _FULL_CALL + "\n        }")
+ _RT = "__attribute__((noinline)) float s5_distance("
++_FAR_RT = "__attribute__((noinline)) float s5_far_checked07("
+ _CERT = "__attribute__((noinline)) int m2_lookup07("
+ _C02_SITE = "l07_site_open(o07, _e57, g.optics.x, dist_5)"
+ _SITE_BLOCK = ("    const metal::float3 o07 = l07_origin(p_24);\n"
+@@ -414,6 +419,16 @@
+     code = _mask(src)
+     if _FULL_CALL not in code:
+         return with_branch(src, branch="full", outline_fence=True)
++    if "S5SunDistance07" in code and "s5Version07" in code:
++        # Legacy direct callers may still outline a plain near result in a
++        # second step. Do not accept an already outlined or compact site.
++        origin, route, _ = _SITE_BLOCK.split("\n", 2)
++        _one(code, _residual_site(origin, route, False, True) + _FADE)
++        _one(code, "const uint s5Version07 = k07.version;")
++        _one(code, "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, s5Version07")
++        _binding(code, True)
++        return _edit(src, code, ((_LOOKUP, _CERT),
++                                 ("inline float s5_far_checked07(", _FAR_RT)))
+     near = _DISTANCE in code
+     _variant(code, "near" if near else "full")
+     edits = [(_LOOKUP, _CERT)]
+@@ -439,7 +454,41 @@
+     raise ValueError("S5: unrecognized M2 ray path")
+ 
+ 
+-def _shared_guards(code, fragment, lazy):
++def _frame_checked(code, export):
++    """Only reuse S4's stronger frame gate if it dominates the actual read."""
++    # Match the complete binding and both possible prefixes. Unknown producers
++    # keep S5's standalone guard. Ignore comments and formatting only.
++    start = code.find("inline bool s4_binding07(")
++    if start < 0 or start >= export:
++        return False
++    reader = " ".join(code[start:export].split())
++    binding = ("inline bool s4_binding07(device const uint* dir, metal::uint4 frame, uint version) { "
++               "const bool allowRows = %s; "
++               "if (version != 0x07219001u && !(allowRows && version == 0x07219002u)) return false; "
++               "if (frame.x == 0u || frame.y == 0u || frame.z < 36u || frame.w < 4u) return false; "
++               "return dir[20] == version; }")
++    args = ("device const uint* dir, device const uint* pool, metal::float3 o, "
++            "metal::float3 ray, metal::uint4 frame, ")
++    entry = ("template<typename Evidence> inline int s4_lookup07(" + args +
++             "thread Evidence& ctx, uint version) { ")
++    gate = "if (!s4_binding07(dir, frame, version)) return -1;"
++    if reader.count(entry) != 1 or reader.count("inline bool s4_binding07(") != 1:
++        return False
++    prefix, body = reader.split(entry)
++    if not any(binding % flag in prefix for flag in ("false", "true")):
++        return False
++    if body.startswith(gate):
++        return True
++    shared = ("inline int s4_shared_read07(" + args +
++              "uint version, bool wantFloor, thread S4Fine07& f, thread float& hi) { " + gate)
++    selector = "inline uint s4_order_near07(thread S07NearMin&, uint base) { return base; }"
++    return (prefix.count(selector) == 1 and prefix.count(shared) == 1 and body.startswith(
++        "S4Fine07 f = {}; float hi = 0.0f; const bool wantFloor = s4_order_near07(ctx, 1u) != 0u; "
++        "const int verdict = s4_shared_read07(dir, pool, o, ray, frame, version, wantFloor, f, hi); "
++        "if (verdict != 5) return verdict; s4_export07(ctx, f, hi); return 0; }"))
++
++
++def _shared_guards(code, fragment, lazy, defer):
+     """Only specialize the anchored, version-gated M2 call, never bare msl()."""
+     # Both M2 forms already reject unknown versions. S4 still checks the
+     # actual DIR binding and the frame lengths before accessing a record.
+@@ -461,6 +510,9 @@
+                             "return s4_finish_min07(result, frame.z, outMin); }")
+         if not public < finish < export < _one(code, _LOOKUP):
+             raise ValueError("S5: S4 evidence checks must precede the lookup")
++        if defer and _frame_checked(code, export):
++            edits.append(("    if (frame.x == 0u || frame.y == 0u || "
++                          "frame.z < 32u || frame.w < 4u) return -1;\n", ""))
+         edits.extend((
+             ("S07NearMin evidence = {};", "S07NearMin evidence;"),
+             ("if (c != 0) return (c == 1 || c == 2) ? c : -1;", "if (c != 0) return c;"),
+@@ -496,7 +548,7 @@
+ 
+ 
+ def _residual_site(origin, route, fenced, near):
+-    """Outline the lookup and, for near only, the nearest query.
++    """Dispatch before creating any nearest-query arguments.
+ 
+     Consume the last use of c07 before RT. A failed nearest attempt leaves
+     its local scope before the single original call. No switch fallthrough.
+@@ -539,22 +591,22 @@
+     header = "struct S5SunDistance07 { float d; };\n"
+     if outline and branch == "near" and not compact:
+         fragment = _edit(fragment, _mask(fragment), [
+-            ("inline float s5_far_checked07(", "__attribute__((noinline)) float s5_far_checked07(")
++            ("inline float s5_far_checked07(", _FAR_RT)
+         ])
+-    if live and (compact or gate is not None):
++    if (live and compact) or gate is not None:
+         near = branch == "near"
+         fenced = compact and outline
+         edits = []
+         if fenced:
+             fragment, read = _fenced_lookup(fragment, read)
+         if gate is not None:
+-            # R17 live + outline: load the control version after the flags
++            # R17 live + outline and R18 deferred near: load after the flags
+             # gate, use it for both admission and the one selected S4 read.
+             version = "const uint s5Version07 = k07.version;\n    "
+             edits.append((gate, version + gate.replace("k07.version", "s5Version07")))
+             read = (read if near else _READ_ABI).replace("k07.version", "s5Version07")
+         edits.extend((
+-            (_LOOKUP, header + fragment + "\n" + _CERT),
++            (_LOOKUP, header + fragment + "\n" + (_CERT if live or outline else _LOOKUP)),
+             (_READ_ABI, read),
+             (original, _residual_site(origin, route, fenced, near)),
+         ))
+@@ -594,23 +646,23 @@
+ 
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+-                direct_residual=None) -> str:
++                direct_residual=None, defer_nearest=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+-                      direct_residual=direct_residual)
++                      direct_residual=direct_residual, defer_nearest=defer_nearest)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+                s5_ctx: bool = False, s5_prune: bool = False,
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+-               lazy: bool = False, direct_residual=None) -> str:
++               lazy: bool = False, direct_residual=None, defer_nearest=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+-                              direct_residual=direct_residual)
++                              direct_residual=direct_residual, defer_nearest=defer_nearest)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+@@ -625,14 +677,17 @@
+         # The independent, ungated split library was handled above.
+         return _edit(src, code, ((_CALL, "0"),))
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+-    fragment = _fragment_for(branch, s5_prune, s5_compact, live, lazy)
++    # R18: the unscoped near path used to call s5_distance even on -1/0.
++    # Generate only the nearest leaf and dispatch at the original site.
++    defer = branch == "near" and not live and not s5_compact and defer_nearest is not False
++    fragment = _fragment_for(branch, s5_prune, s5_compact, live or defer, lazy)
+     direct = live and outline_fence and not s5_compact and direct_residual is not False
+     gate = _version_gate(code) if branch == "near" or direct else None
+     if branch == "near":
+-        fragment = _shared_guards(code, fragment, lazy)
+-    if live or s5_compact:
++        fragment = _shared_guards(code, fragment, lazy, defer)
++    if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+-                       s5_compact, live, gate if direct else None)
++                       s5_compact, live, gate if direct or defer else None)
+     # Apply attributes at the original splice. Never rediscover a transformed
+     # call or rename M2's seven-argument function in the post callback.
+     if outline_fence and branch == "near":

@@ -1,0 +1,260 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R19. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R20. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -319,10 +319,13 @@
+ // A rejected page has no payload address. Slot zero is real.
+ inline uint s4_slot_address07(device const uint* pool, uint slot, uint cap,
+-                              uint code, uint ci, uint k) {
++                              uint code, uint ci, uint k, bool complete) {
+     if (!s4_slot07(slot, cap, code, k)) return 0u;
+     const uint base = slot * 132u;
+     if (pool[base] != code || pool[base + 1u] != ci) return 0u;
+-    const uint valid = pool[base + 2u + (k >> 5u)];
+-    if ((valid & (1u << (k & 31u))) == 0u) return 0u;
++    // P1 page_agrees: a whole page supports a whole-cell floor only
++    // with both halves valid. Partial metadata promises no such floor.
++    if (complete) {
++        if ((pool[base + 2u] & pool[base + 3u]) != 0xffffffffu) return 0u;
++    } else if ((pool[base + 2u + (k >> 5u)] & (1u << (k & 31u))) == 0u) return 0u;
+     return base + 4u + 2u * k;
+ }
+@@ -345,5 +348,5 @@
+     if (!q.complete || (claim != 1 && claim != 2)) return 0;
+     if (page == 0u) return solo && q.code == 0u ? claim : 0;
+-    const uint addr = s4_slot_address07(pool, page - 1u, q.pageCap, q.code, q.ci, q.k);
++    const uint addr = s4_slot_address07(pool, page - 1u, q.pageCap, q.code, q.ci, q.k, true);
+     if (addr == 0u) return 0;
+     return s4_claim_pair07(claim, pool[addr], pool[addr + 1u], q);
+@@ -509,5 +512,5 @@
+ 
+ inline uint s4_base_address07(device const uint* pool, S4Work07 q) {
+-    return s4_slot_address07(pool, q.slot, q.pageCap, q.code, q.ci, q.k);
++    return s4_slot_address07(pool, q.slot, q.pageCap, q.code, q.ci, q.k, q.complete);
+ }
+ 
+--- a/order07.metal
++++ b/order07.metal
+@@ -107,7 +107,7 @@
+ // Called only for a validated nonzero page. The page index, stamp,
+ // owner and validity word are dead before the first depth is requested.
+-inline uint s4_cell_address07(device const uint* pool, uint page, uint cap, uint code, uint ci, uint k) {
++inline uint s4_cell_address07(device const uint* pool, uint page, S4Work07 q) {
+     if (page == 0u) return 0u;
+-    return s4_slot_address07(pool, page - 1u, cap, code, ci, k);
++    return s4_slot_address07(pool, page - 1u, q.pageCap, q.code, q.ci, q.k, q.complete);
+ }
+ 
+@@ -203,5 +203,5 @@
+     float hi;
+     {
+-        const uint addr = s4_cell_address07(pool, page, q.pageCap, q.code, q.ci, q.k);
++        const uint addr = s4_cell_address07(pool, page, q);
+         if (addr == 0u) return 0;
+         const bool keep = q.nearBase != 0u;
+--- a/period07.metal
++++ b/period07.metal
+@@ -134,5 +134,5 @@
+ inline int s4_lean_page07(device const uint* dir, device const uint* pool,
+                           uint auxBase, uint page, S4Work07 q, bool day) {
+-    const uint addr = s4_cell_address07(pool, page, q.pageCap, q.code, q.ci, q.k);
++    const uint addr = s4_cell_address07(pool, page, q);
+     if (addr == 0u) return 0;
+     const uint empty = as_type<uint>(-100000.0f);
+--- a/shared07.metal
++++ b/shared07.metal
+@@ -51,5 +51,5 @@
+         }
+         if (page == 0u) return 0;
+-        addr = s4_cell_address07(pool, page, q.pageCap, q.code, q.ci, q.k);
++        addr = s4_cell_address07(pool, page, q);
+         if (addr == 0u) return 0;
+         f.span = s4_span07(q);
+--- a/rows07.metal
++++ b/rows07.metal
+@@ -16,2 +16,17 @@
+     return s4_finish_min07(result, frame.z, outMin);
+ }
++
++// JM-R6-01. One lookup on this invocation's immutable DIR/POOL. The tag
++// replaces the separate result and address at the S5 boundary. 3 means
++// invalid here, never permission for far-only RT. S5 alone may load NEAR.
++struct S07Hit07 { uint tagAddr; float ceiling, z; };
++
++inline S07Hit07 sun219_residual_tag_abi(device const uint* dir, device const uint* pool,
++                                        metal::float3 o, metal::float3 ray,
++                                        metal::uint4 frame, uint version) {
++    S07NearMin proof = {};
++    const int result = s4_lookup07(dir, pool, o, ray, frame, proof, version);
++    const int c = s4_finish_min07(result, frame.z, proof);
++    if (c != 0) return S07Hit07{c == 1 || c == 2 ? uint(c) : 3u, 0.0f, 0.0f};
++    return S07Hit07{proof.address, proof.ceiling, proof.z};
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R19 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R20 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -7,10 +7,10 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "a9cbaaf9ce08564aa15840def2ea5573407e291343812f07d495840dd38146d4",
++    "lookup07.metal": "9cb4a447b836f24e8cc1b6b7ed6d0a78fdb1a96295d581d8954af792c754e59b",
+     "tiered07.metal": "c7de636d3d3c6523d15b3648ee63383d81828954fe3aff5f2269c827b4456e13",
+-    "order07.metal": "44a109485081398f0f6eabfe0e6914465047a1ea3f413097c1f742f90adf1b71",
+-    "shared07.metal": "91798ab3845dc5bc004f8787e913e4211107d6e49ed8b4e40036516135e947a2",
+-    "period07.metal": "aa6163a913563c1872ad2a0169878544a807a1efc597474886d40c0efa54598f",
+-    "rows07.metal": "53b301d0c1c507ecb83c38bd2a0afc7639885ff0f93306ac76641c65ccde87f9",
++    "order07.metal": "475777cea4910df6dd5934da57952f8fff6f42ac915c170320195a860dd44039",
++    "shared07.metal": "1985595d4c3e55b92fba0dc941d5a476af6e1a841c60bc89dfc9773819000f22",
++    "period07.metal": "feea3a96eb7b358160c690737145b642ccd474dd7ff84b9df8e5712960b4c049",
++    "rows07.metal": "556308acf46d56fe31bc63baf31a6721a3af2572bc44e05a6d6f22a7e611ff3b",
+     "coalesce07.metal": "2d3d25d37fad9b86751df6142876330685fabf82b0bab70ce56d16f2d38a2c03",
+ }
+@@ -54,10 +54,10 @@
+ 
+ def _group_page(src):
+-    """Keep the old four-word reader and its collective boundaries in SIMD drafts."""
+-    return _one(src, """    if (pool[base] != code || pool[base + 1u] != ci) return 0u;
+-    const uint valid = pool[base + 2u + (k >> 5u)];""",
+-                """    const metal::uint4 page = s4_record07(pool, base);
+-    if (page.x != code || page.y != ci) return 0u;
+-    const uint valid = page[2u + (k >> 5u)];""")
++    """Group raw words only, preserving the scalar reader's validity gate."""
++    src = _one(src, "    if (pool[base] != code || pool[base + 1u] != ci) return 0u;",
++               """    const metal::uint4 page = s4_record07(pool, base);
++    if (page.x != code || page.y != ci) return 0u;""")
++    src = _one(src, "pool[base + 2u] & pool[base + 3u]", "page.z & page.w")
++    return _one(src, "pool[base + 2u + (k >> 5u)]", "page[2u + (k >> 5u)]")
+ 
+ 
+@@ -181,5 +181,5 @@
+                 "s4_write_min07", "s4_finish_min07", "s4_coarse_only07",
+                 "s4_lookup07", "sun219_checked", "sun219", "sun219_checked_abi",
+-                "sun219_residual_min_abi")
++                "sun219_residual_min_abi", "sun219_residual_tag_abi")
+     if (any(n not in first for n in required) or
+             ("s4_shared_read07" in first) != shared or ("s4_eval07" in first) == shared or
+@@ -195,5 +195,7 @@
+                    "inline void s4_coarse_only07(thread S07NearMin&, S4Work07, float) {}",
+                    "inline int sun219_checked_abi(" + args + ") {",
+-                   "inline int sun219_residual_min_abi(" + args + ", thread S07NearMin& outMin) {"):
++                   "inline int sun219_residual_min_abi(" + args + ", thread S07NearMin& outMin) {",
++                   "struct S07Hit07 { uint tagAddr; float ceiling, z; };",
++                   "inline S07Hit07 sun219_residual_tag_abi(" + args + ") {"):
+         pattern = re.escape(anchor).replace(r"\ ", r"\s+")
+         hits = list(re.finditer(pattern, code))
+@@ -205,5 +207,5 @@
+ 
+ def _entries(src, row_mask, shared, periods):
+-    """Every build exports the same two versioned calls. The switch permits
++    """Every build exports the same three versioned calls. The switch permits
+     COL_ROWS; it neither changes the control argument nor selects tiered."""
+     if row_mask:
+@@ -251,5 +253,5 @@
+                      row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
+                      lean_page=None) -> None:
+-    """None follows the selected mono periods. False disables both lean stages."""
++    """M2 R20 recipe 0x0710 auto, 0x0711 lean, 0x0712 normal. Keep None distinct."""
+     if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order,
+                                          shared, day_empty, dusk_range)):
+@@ -265,5 +267,5 @@
+     if lean_page is not None and type(lean_page) is not bool:
+         raise ValueError("S4 lean_page must be None or boolean")
+-    if lean_page and not (mono_period and (day_empty or dusk_range)):
++    if lean_page is True and not (mono_period and (day_empty or dusk_range)):
+         raise ValueError("S4 lean_page requires mono_period and a shared period")
+ 
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R19 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R20 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -11,9 +11,46 @@
+ 
+ 
++def _tiered_burst(source, coalesce, fine_rounds, mono_period):
++    """JM-R5-01: group only words within a proven POOL record.
++
++    Keep the uint pointer ABI. A multiple-of-four word offset alone does
++    not guarantee a uint4-aligned buffer address. No pointer retyping.
++    """
++    base = source._read("lookup07.metal")
++    begin, end = "// S4_BASE_READERS", "// S4_READ_END"
++    if base.count(begin) != 1 or base.count(end) != 1 or base.index(begin) >= base.index(end):
++        raise ValueError("S4 burst reader boundary drift")
++    reads = base[base.index(begin):base.index(end) + len(end)]
++    if coalesce:
++        reads = source._group_reads(reads, fine_rounds, False)
++    # _tiered drops base readers. Restore only the two raw-word hooks,
++    # before the common slot gate. No base evaluator or second lookup.
++    src = source._tiered(base, False)
++    src = _one(src, "// S4_SLOT\n", reads + "\n\n// S4_SLOT\n")
++    src = source._group_page(src)
++    src = _one(src, "    return s4_claim_pair07(claim, pool[addr], pool[addr + 1u], q);",
++               """    const metal::uint2 pair = s4_cell07(pool, addr, claim == 1);
++    return s4_claim_pair07(claim, pair.x, pair.y, q);""")
++    # Replace the two staggered scalar fetches, including the no-pair
++    # shortcut between them. The checked pair and final verdict stay local.
++    start = "    const uint first = pool[addr + (day ? 0u : 1u)];"
++    stop = "    const uint l = day ? second : first;"
++    if src.count(start) != 1 or src.count(stop) != 1 or src.index(start) >= src.index(stop):
++        raise ValueError("S4 burst fine pair boundary drift")
++    src = src[:src.index(start)] + """    const metal::uint2 pair = s4_cell07(pool, addr, day);
++    const uint h = pair.x;
++    const uint l = pair.y;""" + src[src.index(stop) + len(stop):]
++    if mono_period:
++        src = source._mono(src, coalesce, True, False)
++    return source._entries(src, False, False, False)
++
++
+ def experimental_msl(*, wave=False, constant_header=False, coalesce=False,
+-                     fine_rounds=2, mono_period=False):
++                     fine_rounds=2, mono_period=False, tiered_burst=False):
+     """Keep the 160-byte constant control isolated from the 32-byte M2 ABI."""
+     if type(constant_header) is not bool or (coalesce and constant_header):
+         raise ValueError("S4 constant header and coalescing are separate experiments")
++    if type(tiered_burst) is not bool or (tiered_burst and (wave or constant_header)):
++        raise ValueError("S4 tiered burst accepts only the scalar or coalesced base ABI")
+     here = Path(__file__).absolute()
+     path = here.with_name("patch.py")
+@@ -24,9 +61,13 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "dee99a57490291c19af53769bf88257afcfea7f30bd081517d974bb224d01850":
++    if sha256(data).hexdigest() != "2f57a66d3e6ff86be009627d4fd5b6643111bee0f5034788710674afeb8c25d5":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r19_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r20_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))
++    if tiered_burst:
++        source.validate_options(coalesce=coalesce, wave=wave, fine_rounds=fine_rounds,
++                                mono_period=mono_period)
++        return _tiered_burst(source, coalesce, fine_rounds, mono_period)
+     src = source.msl(coalesce=coalesce, wave=wave, fine_rounds=fine_rounds,
+                      mono_period=mono_period)
+@@ -56,7 +97,8 @@
+         ("sun219_checked_abi", None),
+         ("sun219_residual_min_abi", None),
++        ("sun219_residual_tag_abi", None),
+     )
+     for name, args in calls:
+-        ret = "bool" if name == "s4_decode07" else "int"
++        ret = {"s4_decode07": "bool", "sun219_residual_tag_abi": "S07Hit07"}.get(name, "int")
+         start = src.index(f"inline {ret} {name}(")
+         stop = src.index(") {", start)
+@@ -66,5 +108,5 @@
+     for evidence, version in (("ctx", "0x07219001u"), ("outMin", "0x07219001u"),
+                               ("unused", "0x07219001u"), ("unused", "version"),
+-                              ("outMin", "version")):
++                              ("outMin", "version"), ("proof", "version")):
+         args = f"dir, pool, o, ray, frame, {evidence}, {version}"
+         src = _one(src, f"s4_lookup07({args})", f"s4_lookup07({args}, h)")

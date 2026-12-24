@@ -1,0 +1,3430 @@
+//! 07 / P2 · R12 · solar219 staged build, S6-verified activation, reclaim.
+//!
+//! R12 (D/reviews/R11/07/development.md): one read-only report entry
+//! `Solar::health()` (live generation kept on every failure, prev pin,
+//! staged, ledger lent, quarantine / S6 cleanup_pending / abandoned,
+//! retiring leases, direct_blocked) plus `Stats` counters ring_busy,
+//! pool_rejects, late_revoked, verify_refused; `peak_two_generations` adds
+//! the partial S6 id list + exact slice list bound. Payload installer:
+//! patch.py `apply(root, *, work=None, src=None, d=None)`, no baked path.
+//!
+//! R11 (D/reviews/R10/07/development.md): no empty early success — a full
+//! build with no strips is rejected; a partial build may be empty only for
+//! an S6-issued explicitly empty closure (`Local::is_empty`). Empty or not,
+//! `run` begins ONE S3 `Exact` and hands it to the same-ticket S6 R11
+//! `Local::finish_exact` (first seal, EXACT_DONE); `end` then calls
+//! `Local::finish` (second seal, SEALED) before `seal_header`.
+//! Private-page clears return bool and go through S6 `discard_checked`; a
+//! failed clear (short mapping) keeps the plan quarantined and retried
+//! (`flush_direct`), and `begin_direct` refuses until it is clean.
+//!
+//! R10 (D/reviews/R9/07/development.md): partial builds call S6
+//! `prepare_local(plan, resident, dir, ids, direct)` once — exact slices
+//! and the single invalidation — and carry its `Local`; S3 R10
+//! `Exact::begin` + `index_strip[_direct]_exact(exact, local, …)` submit
+//! each slice (S3 alone registers); `exact.finish()` ends `run`, and
+//! `local.finish(&dir)` gates staging in `end`. Busy before prepare_local.
+//! Whole gets the plan via `Guard::local_plan` (`impl Guard for Plan`).
+//!
+//! R9 (D/reviews/R8/07/development.md): partial builds use S6 exact dirty
+//! slices (no widening; failure rejects) and S3 exact commits (Whole and
+//! Direct) with one `index::Exact` per job; S1 `build_for_strips` for
+//! partial day projections; S2 per-worker `DuskScratch`; `request_bits` /
+//! `Paths::from_bits` as the single M2 encoder; shared-scratch lend guard
+//! resets on drop; peak bound adds dusk scratch and gather.
+//!
+//! R8 (D/reviews/R7/07/development.md): optional 2×2 local page order
+//! (`page_order`, S3 `index_strip[_direct]_clusters`, full builds; then runs,
+//! then single pages); shared scratch lent exclusively (Busy instead of a
+//! second temporary copy); requested vs actual Paths recorded, a candidate
+//! whose actual path differs from the registered one is never staged
+//! (`PathMismatch`), Direct confirms via S6 `confirm_paths`; DayProjection
+//! falls back only on Budget (S1 R8); `peak_two_generations` for M2.
+//!
+//! R7 (D/reviews/R6/07/development.md): row-mask ABI carried end to end —
+//! ABI fixed by `columns & COL_ROWS`, private DIR checked `dir.abi() ==
+//! abi()`, `validate_abi` before staging, `frame_fits_abi` before
+//! certifying, `Bound.abi` for the control block, row-mask bits stripped
+//! (`PAGE_MASK`) wherever raw entry words are read. Optional S1
+//! DayProjection built in `Job::run` (outside the lock) with binning
+//! fallback; `Paths` / `bits()` selection key for M2 and S6;
+//! `complete_out_of_order` for non-contiguous completion.
+//!
+//! R6 (D/reviews/R5/07/development.md): Direct keeps `dirty.pages/retired`
+//! empty (S6 ledger is the only page account; violation rejects the
+//! direction); GPU page views are bounded by the LOGICAL capacity (no
+//! cross-slot writes); optional S3 contiguous fine-page runs
+//! (`contiguous_pages`, Whole full builds / Direct via S6 `reserve_run`);
+//! SlotLease.key cross-checked (mismatch → never certified); Direct → Whole
+//! constructor fallback; explicit `Capacity`; `acquire` mutates nothing
+//! before every fallible step; queued plan discards de-duplicated.
+//!
+//! R5 (D/reviews/R4/07/development.md): optional Direct backend
+//! (`Solar::new_direct`, Whole stays default) wires mirror-free page writes
+//! into the real chain. commit: S3 `index_strip_direct` → S6
+//! `SlotLedger::write` → one 132-word GPU POOL page of a FREE→STAGING slot
+//! (single committer thread; no bindable DIR names it). activate: gates,
+//! ring reservation and DIR upload first, then S6 `ledger.publish` as the
+//! last step (approval + infallible flip, lease kept with the ring slot).
+//! retire: `ledger.retire(lease, completed)` once the generation's last GPU
+//! use completed. Cancel / short allocation / any failure: the ledger
+//! clears and returns this job's STAGING pages; in-flight HELD pages and
+//! live / prev pairs are never written. Memory failure keeps arm A.
+//!
+//! R4 (D/reviews/R3/07/decision.md): `activate` separates a cancelled grant
+//! (Refused, discarded), an allocation failure (NoMemory, discarded) and a
+//! genuinely full ring (RingBusy, kept) — N07-R3-04; optional slim ring that
+//! drops CPU DIR copies of retired slots (JC-R3-01, default off); optional
+//! S2 shared-edge cover pass per strip (J07-R3-01, `Quad`, default Off). The
+//! patch script works from any frozen copy of this directory (N07-R3-01).
+//!
+//! Scope: only the town_sun city query table (P1 DIR + POOL). Casters are the
+//! final city AS point stream of the granted snapshot, off-camera included
+//! (cross-block buildings and off-screen receivers alike); moving lights,
+//! fire, lightning stay outside 07 and are evaluated independently (C02).
+//!
+//! R3 (D/reviews/R2/07/decision.md): the grant's cancellation handle lives
+//! in the stage and is checked before any ring slot or copy (N07-R2-03);
+//! `begin` discards an existing stage only after full validation and every
+//! allocation is length-checked (N07-R2-04); `Bound` reports logical POOL
+//! capacity and real buffer words separately, page_cap 0 legal (N07-R2-01);
+//! optional shared scratch across profiles (JC-R2-02, default off).
+//!
+//! R2 contract (D/reviews/R1/07/decision.md, N07-01/02/03/08/09, JC-02):
+//! * No private epoch. Every build carries the S6 grant: `layout_ticket()`
+//!   (snapshot, epoch, both non-zero), the opaque S6 `Key` and its live check.
+//! * A build only *stages*: private DIR, pages written into free POOL slots,
+//!   an unbound DIR ring slot. Nothing becomes bindable except through
+//!   `activate(ticket, verify)`, where `verify` is S6 `Tracker::publish`;
+//!   only `true` flips the live pair. `acquire` never publishes.
+//! * Retirement is O(dirty): rebuilt coarse entries are recorded in `retired`
+//!   and cleared to `Coarse::UNKNOWN` (page 0). A partial activation orphans
+//!   exactly `retired`; a full one orphans the previous live generation.
+//!   Failure or cancellation never releases `retired`.
+//! * Direction budget: S1/S2 visits summed over strips; either sum above
+//!   350,000,000 rejects the build (original query, arm A).
+//! * No GPU readback: each bindable generation keeps its own CPU DIR.
+//!
+//! Quality: banding only selects which triangles reach S1/S2 per strip. The
+//! selection is a conservative superset (PAD + one cell), S1/S2 merge with
+//! order-free `max`, strips commit in a fixed order: DIR/POOL bytes equal a
+//! serial full-input build for any thread count (R1 CPU proof; R2 unchanged
+//! in this path).
+//!
+//! Lifetime (P1 §6): a DIR is immutable once bindable. POOL slots are written
+//! only while FREE, so one GPU POOL serves every generation. A slot is
+//! released only after every generation naming it retired: not live, not the
+//! pinned previous-snapshot pair, and its last bound command buffer completed.
+use super::dirty;
+use super::index;
+use super::lower;
+use super::upper;
+use super::layout::{
+    self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, Ticket, View, EMPTY, PAGE_SIDE, V,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+/// C02 PAD in metres; binning adds one more whole cell on every side.
+const BIN_PAD: f64 = 0.05;
+/// C02 DOMAIN. Anything outside or non-finite rejects the whole build.
+const DOMAIN: f32 = 32768.0;
+/// DIR generations kept resident: live, pinned previous, staged, one spare.
+const RING_MAX: usize = 4;
+/// Per light direction, per face (S1 upper, S2 lower), as SS07.
+pub const DIRECTION_BUDGET: u64 = 350_000_000;
+
+/// Device memory. Metal: StorageModeShared buffer, `length()` / `contents()`.
+/// P2 only ever writes through `ptr`; it never reads GPU memory back.
+pub trait GpuMem: Send + Sync {
+    fn len(&self) -> usize;
+    fn ptr(&self) -> *mut u8;
+}
+
+/// Cooperative cancellation: S6 `upload.live()` / `!ticket.cancelled()`.
+pub trait Guard: Sync {
+    fn live(&self) -> bool;
+    /// R10 (S6 R10): the S6 plan behind this guard, when the guard IS the
+    /// plan. Whole partial builds need it for `dirty::prepare_local`.
+    fn local_plan(&self) -> Option<&dirty::Plan> {
+        None
+    }
+}
+impl<F: Fn() -> bool + Sync> Guard for F {
+    fn live(&self) -> bool {
+        self()
+    }
+}
+/// R10 (S6 R10): `let live: Live = plan.clone();` turns an `Arc<dirty::Plan>`
+/// into the grant's guard, so Whole grants carry the plan for local builds.
+impl Guard for dirty::Plan {
+    fn live(&self) -> bool {
+        self.ticket().live()
+    }
+    fn local_plan(&self) -> Option<&dirty::Plan> {
+        Some(self)
+    }
+}
+
+/// R10: the S6 key behind a generic resident key, if any (Whole is generic
+/// over K; S6 `prepare_local` needs the real resident `dirty::Key`).
+pub trait AsKey {
+    fn as_key(&self) -> Option<dirty::Key>;
+}
+impl AsKey for dirty::Key {
+    fn as_key(&self) -> Option<dirty::Key> {
+        Some(*self)
+    }
+}
+impl AsKey for Ticket {
+    fn as_key(&self) -> Option<dirty::Key> {
+        None
+    }
+}
+
+/// What to rebuild. `Coarse` takes S6 `upload.coarse()` linear coarse ids;
+/// an empty list is a validated restamp (no strip rebuilt).
+pub enum Scope<'a> {
+    All,
+    Coarse(&'a [u32]),
+}
+
+/// One S6 authorisation. P2 never invents any of these values.
+pub struct Grant<'a, K> {
+    /// S6 `plan.key()`; returned with the bound pair for `checked_binding`.
+    pub key: K,
+    /// S6 `plan.layout_ticket()`; written into DIR[16..18] and checked by S3.
+    pub ticket: Ticket,
+    /// The resident key S6 based `scope` on (`plan.upload(resident)`).
+    /// `Scope::Coarse` requires `base == Some(resident())`.
+    pub base: Option<K>,
+    pub scope: Scope<'a>,
+    /// Owned cancellation handle (N07-R2-03): kept by the staged candidate
+    /// so `activate` / `complete` can refuse a cancelled grant before any
+    /// ring slot is taken or any byte is copied.
+    pub live: Live,
+}
+
+/// Direct backend authorisation: the S6 plan itself (its ledger job owns
+/// the STAGING pages), plus the same base / scope / live as `Grant`.
+pub struct DirectGrant<'a> {
+    pub plan: Arc<dirty::Plan>,
+    pub base: Option<dirty::Key>,
+    pub scope: Scope<'a>,
+    pub live: Live,
+}
+
+/// S6 cancellation check that a staged candidate can hold, e.g.
+/// `Arc::new(move || req.live())` with `req: dirty::Upload` (Clone).
+pub type Live = Arc<dyn Guard + Send>;
+
+/// JC-R2-02 trial (independent, default off): one binning / plane
+/// workspace shared by the day and dusk profiles. Never changes table bytes.
+/// R8: lent exclusively — while one profile's job holds it, the other
+/// profile's `begin` returns `Busy` instead of allocating a second copy
+/// (no doubled temporary tables when day and dusk build together).
+#[derive(Default)]
+pub struct SharedScratch {
+    ws: Scratch,
+    lent: bool,
+}
+
+/// R9: guard of one exclusive lend of a shared workspace, carried by the
+/// Job. `end` disarms it before returning the workspace (so a late drop can
+/// never clear another profile's lend). If the Job is dropped without
+/// `end` (caller gave up, poisoned owner lock), the guard only clears the
+/// `lent` flag: the workspace contents are lost and re-grown next time,
+/// but the other profile is never left Busy forever.
+struct Lend(Option<Arc<Mutex<SharedScratch>>>);
+impl Lend {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for Lend {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            if let Ok(mut g) = s.lock() {
+                g.lent = false;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    /// Strip height in fine rows, multiple of 8.
+    pub strip_rows: u32,
+    pub threads: usize,
+    /// Rasterised strips allowed ahead of the committer (bounds scratch).
+    pub window: usize,
+    /// Fine row nearest the camera; its strips are built first (order only).
+    pub focus_row: Option<u32>,
+    /// JC-01 trial, independent switch. None: one x span per band (R1).
+    /// Some(g): runs of dirty coarse columns, merged across gaps <= g.
+    pub merge_gap: Option<u32>,
+    /// JC-01 trial, independent switch: S3 `raster_strip_fused*` (one
+    /// projection for both faces). Off: S3 `raster_strip*` (R1 path).
+    pub fused: bool,
+}
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            strip_rows: 64,
+            threads: 4,
+            window: 6,
+            focus_row: None,
+            merge_gap: None,
+            fused: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Private candidate ready for S6 (every strip committed; any raster
+    /// error rejects the whole direction, S3 R2).
+    /// R8: `requested` = Paths bits in force at `begin`; `actual` = the
+    /// path that really ran (equal here, otherwise `PathMismatch`).
+    Staged {
+        strips: usize,
+        pages: usize,
+        visits: [u64; 2],
+        requested: u32,
+        actual: u32,
+    },
+    /// Grant died. No bindable byte changed; new slots returned.
+    Cancelled,
+    /// Another job of this profile still owns the POOL mirror (or the
+    /// shared scratch, R8).
+    Busy,
+    Rejected(Fault),
+    /// R8: the path that actually ran (e.g. DayProjection fell back to
+    /// binning) differs from the registered one. The candidate was dropped
+    /// and never staged; M2 re-registers `actual` in the S6 key and rebuilds.
+    PathMismatch {
+        requested: u32,
+        actual: u32,
+    },
+}
+
+/// R8: physical page order inside the POOL (S3 / P1 2×2 local order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageOrder {
+    /// Original strip order (default, the reference).
+    #[default]
+    Row,
+    /// Adjacent ambiguous pages of a 2×2 coarse cluster in consecutive
+    /// slots, only for pages the original policy would allocate anyway.
+    Cluster2x2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Activate {
+    Live {
+        gen: u64,
+    },
+    /// Ticket mismatch (stage kept), or grant cancelled, base moved, stage
+    /// inconsistent, S6 verification failed (stage discarded, slots back).
+    Refused,
+    NotStaged,
+    /// Grant still live and the ring is genuinely full (RING_MAX, all slots
+    /// pinned or in flight). Stage kept; verify NOT called; retry later.
+    RingBusy,
+    /// A ring buffer allocation failed or came back short. Stage discarded,
+    /// slots returned, verify NOT called, live untouched (N07-R3-04).
+    NoMemory,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub uploaded_bytes: u64,
+    pub uploaded_pages: u64,
+    pub dir_bytes: u64,
+    pub released_slots: u64,
+    pub cancelled: u64,
+    pub discarded: u64,
+    pub budget_rejects: u64,
+    pub scratch_bytes: u64,
+    /// JC-R2-02: builds that reused the previous binning.
+    pub bins_reused: u64,
+    /// N07-R3-04: stages discarded because a ring buffer allocation failed.
+    pub no_memory: u64,
+    /// R6 Direct: S6 `free_count` at the last ledger flush (S6's own count).
+    pub direct_ledger_free: u64,
+    /// R6 Direct: published leases whose S6 key differed from the stage.
+    pub key_mismatch: u64,
+    /// R7 S1 DayProjection: builds that used it / fell back to binning.
+    pub projection_used: u64,
+    pub projection_fallbacks: u64,
+    /// R12: `Activate::RingBusy` returns (stage kept, live untouched).
+    pub ring_busy: u64,
+    /// R12: `Outcome::Rejected(Fault::Pool)` returns from `begin*`.
+    pub pool_rejects: u64,
+    /// R12: staged candidates found revoked at activation (late revoke):
+    /// discarded, never activated, live untouched.
+    pub late_revoked: u64,
+    /// R12: S6 verification refused (Whole `verify` / Direct
+    /// `publish_checked`): discarded, live untouched.
+    pub verify_refused: u64,
+}
+
+/// R12: read-only report for M2 / S6 (no state change). Every failure path
+/// of P2 leaves `live_generation` — the last complete table that `acquire`
+/// keeps serving — unchanged; M2 decides HoldPrevious / Whole / new pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub backend: Backend,
+    pub live_generation: Option<u64>,
+    pub live_ticket: Option<Ticket>,
+    /// The previous AS snapshot's generation is still pinned (hot switch).
+    pub prev_pinned: bool,
+    /// A verified, not yet activated candidate (kept across RingBusy).
+    pub staged: bool,
+    /// Direct: the S6 ledger is lent to a running job.
+    pub ledger_lent: bool,
+    /// Direct: plans whose private pages are not all cleared yet (incl.
+    /// the S6 ledger's own pending cleanup).
+    pub quarantined_plans: usize,
+    pub cleanup_pending: bool,
+    /// S6 `abandon_pool` ran: build a new pool + ledger and do a whole build.
+    pub abandoned: bool,
+    /// Direct: S6 leases waiting for the contiguous completion watermark.
+    pub retiring_leases: usize,
+    /// `begin_direct` would return `Rejected(Pool)` right now.
+    pub direct_blocked: bool,
+}
+
+/// R6: explicit CPU / GPU capacities of one profile (bytes unless noted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub backend: Backend,
+    /// Logical slots (0 = coarse only).
+    pub page_cap: u32,
+    /// Real GPU POOL (>= max(page_cap × 528, 16)).
+    pub gpu_pool_bytes: usize,
+    /// Whole: page_cap × 528 CPU mirror; Direct: 0.
+    pub cpu_pool_bytes: usize,
+    pub ring_gpu_bytes: usize,
+    pub ring_cpu_bytes: usize,
+    pub staged_cpu_bytes: usize,
+    /// Own scratch (0 when shared; the sharer accounts it once).
+    pub scratch_bytes: usize,
+    /// Direct: S6 `free_count` (None while a Job holds the ledger, or Whole).
+    pub ledger_free: Option<usize>,
+}
+
+/// R8: inputs of the two-generation peak bound (no GPU access).
+#[derive(Clone, Copy, Debug)]
+pub struct PeakInput {
+    /// Fine grid [W, H] of this profile.
+    pub grid: [u32; 2],
+    /// P1 tail-column words (near / aux / summary), 0 without columns.
+    pub columns_words: usize,
+    /// Final city AS triangles fed to the build.
+    pub triangles: usize,
+    /// Upper bound of strip bands one triangle can touch (>= 1).
+    pub bands_per_tri: usize,
+}
+
+/// R8: upper bound in bytes while two generations stay resident and one
+/// build runs (GPU / CPU resident, build-time transient).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peak {
+    pub gpu: u64,
+    pub cpu: u64,
+    pub transient: u64,
+    pub total: u64,
+}
+
+/// Outcome of moving a stage into a ring slot (N07-R3-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Up {
+    /// DIR + pages are in an unbound ring slot.
+    Ready,
+    /// Ring at RING_MAX, all slots pinned or in flight; retry next frame.
+    Busy,
+    /// Grant cancelled before any slot was taken.
+    Dead,
+    /// Allocator returned None or a short buffer.
+    NoMemory,
+    /// Stage inconsistent with slot bookkeeping or POOL range.
+    Invalid,
+    /// No stage.
+    Missing,
+}
+
+/// One immutable {DIR, POOL} pair for one frame. Lengths are the real
+/// buffer lengths (M2 `PairKey`), never fields read back from the table.
+pub struct Bound<'a, M, K> {
+    pub dir: &'a M,
+    pub pool: &'a M,
+    /// CPU copy of this DIR for S6 `checked_binding` (no GPU readback).
+    pub cpu: &'a DirBuf,
+    pub key: K,
+    pub ticket: Ticket,
+    /// Real DIR buffer words (may include an aligned tail).
+    pub dir_words: u32,
+    /// Real POOL buffer words (page_cap 0: placeholder of >= 4 words).
+    pub pool_words: u32,
+    /// Logical POOL capacity, page_cap × 132 (0 is legal: coarse only).
+    /// N07-R2-01: hosts check capacity <= real words, never words % 132.
+    pub pool_logical_words: u32,
+    /// R7: the configured DIR ABI (`layout::MAGIC` or `MAGIC_ROWS`); M2
+    /// writes it to k07.version, the shader requires it == DIR[20].
+    pub abi: u32,
+    /// False → bind with flags 0 (the frame's AS is another snapshot).
+    pub certified: bool,
+}
+impl<M, K> Bound<'_, M, K> {
+    /// S4 `sun219_checked` / M2Control07.frame. `acceleration` is the AS
+    /// snapshot actually bound this frame (S6 Frame), not the table's.
+    pub fn frame(&self, acceleration: u32) -> [u32; 4] {
+        [
+            acceleration,
+            self.ticket.epoch,
+            self.dir_words,
+            self.pool_words,
+        ]
+    }
+}
+
+struct Ring<M, K> {
+    mem: M,
+    /// CPU copy of exactly the bytes in `mem` (bindable generations only).
+    cpu: DirBuf,
+    key: Option<K>,
+    ticket: Ticket,
+    gen: u64,
+    last_use: u64,
+    /// Direct backend: the unique S6 lease of this published generation.
+    lease: Option<dirty::SlotLease>,
+    /// Direct: the lease S6 issued names this slot's key (R6 check).
+    lease_ok: bool,
+}
+
+struct Stage<K> {
+    dir: DirBuf,
+    /// New slots written by this build (all FREE until activation).
+    written: Vec<u32>,
+    /// Slots named by rebuilt entries of the base DIR (partial only).
+    retired: Vec<u32>,
+    full: bool,
+    view: View,
+    key: K,
+    ticket: Ticket,
+    base_gen: Option<u64>,
+    /// DIR ring slot already holding `dir` (unbound until activation).
+    ring: Option<usize>,
+    /// The grant's cancellation handle (N07-R2-03).
+    live: Live,
+    /// Direct backend: the S6 plan whose ledger job owns the STAGING pages.
+    plan: Option<Arc<dirty::Plan>>,
+    /// R8: Paths bits of the path that actually produced this candidate.
+    actual: u32,
+}
+
+#[derive(Default)]
+struct Scratch {
+    band: Vec<[u16; 2]>,
+    start: Vec<u32>,
+    list: Vec<u32>,
+    gather: Vec<Vec<V>>,
+    /// Reused (hi, lo, all_min) strip planes; same type as `Planes`.
+    planes: Vec<Planes>,
+    /// Inputs the current `band/start/list` were built from (JC-R2-02).
+    bins: Option<BinTag>,
+}
+
+/// Exact inputs of one binning: projection, band height, the read-only
+/// point stream (address, length) and the S6 snapshot that fixes its
+/// content. Any difference rebins.
+#[derive(Clone, Copy)]
+struct BinTag {
+    view: View,
+    rows: u32,
+    ptr: usize,
+    len: usize,
+    snapshot: u32,
+}
+impl BinTag {
+    fn same(&self, o: &BinTag) -> bool {
+        same_view(&self.view, &o.view)
+            && self.rows == o.rows
+            && self.ptr == o.ptr
+            && self.len == o.len
+            && self.snapshot == o.snapshot
+    }
+}
+
+impl Scratch {
+    fn bytes(&self) -> u64 {
+        let p: usize = self
+            .planes
+            .iter()
+            .map(|(a, b, c)| (a.capacity() + b.capacity() + c.capacity()) * 4)
+            .sum();
+        let g: usize = self.gather.iter().map(|v| v.capacity() * 12).sum();
+        (self.band.capacity() * 4 + self.start.capacity() * 4 + self.list.capacity() * 4 + p + g)
+            as u64
+    }
+}
+
+const FREE: u8 = 0;
+const HELD: u8 = 1;
+const ORPHAN: u8 = 2;
+
+/// One light-direction profile (day or dusk): DIR ring + one POOL. P2 is
+/// the only manager of this POOL (S6 `directory()` mode is not combined).
+pub struct Solar<M: GpuMem, K: Copy + PartialEq + Send + Sync + AsKey> {
+    alloc: Box<dyn Fn(usize) -> Option<M> + Send + Sync>,
+    page_cap: u32,
+    flags: u32,
+    /// P1 v2 tail columns (COL_NEAR / COL_AUX_*), fixed per profile; a
+    /// change is a new Solar (S6 forces a full rebuild via inputs).
+    columns: u32,
+    /// CPU POOL mirror; None while a `Job` owns it (releases are deferred).
+    pool: Option<PoolBuf>,
+    deferred: Vec<u32>,
+    /// Shared with a running Direct job (it writes STAGING pages only).
+    gpu_pool: Arc<M>,
+    /// Backend fixed at construction (never switched while alive).
+    direct: bool,
+    /// Direct backend: the single S6 page ledger of this POOL; None while a
+    /// Job holds it (discards and retires are then queued).
+    ledger: Option<dirty::SlotLedger>,
+    /// Direct: leases of retired generations awaiting `ledger.retire`.
+    retiring: Vec<dirty::SlotLease>,
+    /// Direct: stages discarded while the ledger was checked out.
+    dead_plans: Vec<Arc<dirty::Plan>>,
+    ring: Vec<Ring<M, K>>,
+    live: Option<usize>,
+    /// Newest generation of the previous AS snapshot, pinned until a frame
+    /// binds `live`, so a rebuild never strips the old AS of its table.
+    prev: Option<usize>,
+    live_view: Option<View>,
+    next_gen: u64,
+    slot_state: Vec<u8>,
+    orphans: VecDeque<(u64, u32)>,
+    gens: VecDeque<(u64, usize)>,
+    completed: u64,
+    retired_upto: u64,
+    staged: Option<Stage<K>>,
+    scratch: Scratch,
+    /// JC-R2-02 trial: when set, `scratch` stays empty and jobs borrow this.
+    shared: Option<Arc<Mutex<SharedScratch>>>,
+    /// JC-R2-02 trial: skip rebinning on identical inputs (default off).
+    reuse_bins: bool,
+    /// JC-R3-01 trial: retired ring slots drop their CPU DIR (default off).
+    slim: bool,
+    /// J07-R3-01 shared-edge full-cover pass (S2), default Off.
+    quad: Quad,
+    /// R6 S3 contiguous fine-page runs (default off).
+    runs: bool,
+    /// R7 S1 DayProjection request and its scratch budget (default off).
+    day: bool,
+    day_scratch: usize,
+    /// R7: serials completed out of order, above the contiguous watermark.
+    done_ahead: std::collections::BTreeSet<u64>,
+    /// R8: 2×2 local page order request (default Row).
+    order: PageOrder,
+    /// R8: Paths bits M2 registered in the S6 key (None = paths(plan)).
+    registered: Option<u32>,
+    pub stats: Stats,
+}
+
+/// J07-R3-01 (S2 `quad_cover*`), parallel trial, default Off. Choosing
+/// Exact or Guarded is the host's declaration that the granted point stream
+/// is the final opaque city AS at full precision with no culling or alpha
+/// test (and, for Exact, watertight shared-edge intersection). A user switch
+/// alone is not that evidence; M2 also records the mode in the S6 key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quad {
+    #[default]
+    Off,
+    Exact,
+    Guarded,
+}
+
+/// R7: the effective path combination of one profile, for M2's switches and
+/// the S6 algorithm key (`bits`). Any bit change requires a new S6 grant
+/// and a full rebuild. `paths()` reports what is actually in force after
+/// P2's own constraints (e.g. DayProjection off when not eligible).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub direct: bool,
+    pub rows: bool,
+    pub runs: bool,
+    pub day_projection: bool,
+    pub quad: Quad,
+    pub fused: bool,
+    pub merge_gap: bool,
+    pub share: bool,
+    pub reuse_bins: bool,
+    pub slim: bool,
+    /// R8: 2×2 local page order.
+    pub cluster: bool,
+}
+impl Paths {
+    /// Stable bit order (append-only across rounds).
+    pub fn bits(&self) -> u32 {
+        let q = match self.quad {
+            Quad::Off => 0u32,
+            Quad::Exact => 1,
+            Quad::Guarded => 2,
+        };
+        (self.direct as u32)
+            | (self.rows as u32) << 1
+            | (self.runs as u32) << 2
+            | (self.day_projection as u32) << 3
+            | q << 4
+            | (self.fused as u32) << 6
+            | (self.merge_gap as u32) << 7
+            | (self.share as u32) << 8
+            | (self.reuse_bins as u32) << 9
+            | (self.slim as u32) << 10
+            | (self.cluster as u32) << 11
+    }
+
+    /// R9: inverse of `bits`. None for undefined bits (12..) or quad == 3,
+    /// so a key carrying a path this P2 does not know is never accepted.
+    pub fn from_bits(bits: u32) -> Option<Paths> {
+        if bits >> 12 != 0 {
+            return None;
+        }
+        let quad = match (bits >> 4) & 3 {
+            0 => Quad::Off,
+            1 => Quad::Exact,
+            2 => Quad::Guarded,
+            _ => return None,
+        };
+        let b = |i: u32| bits >> i & 1 == 1;
+        Some(Paths {
+            direct: b(0),
+            rows: b(1),
+            runs: b(2),
+            day_projection: b(3),
+            quad,
+            fused: b(6),
+            merge_gap: b(7),
+            share: b(8),
+            reuse_bins: b(9),
+            slim: b(10),
+            cluster: b(11),
+        })
+    }
+}
+
+/// R9: the single request-bit encoder for M2 — the same bits for the
+/// intention ("requested") and, via `Solar::paths(plan)`, the selection.
+pub fn request_bits(req: &Paths) -> u32 {
+    req.bits()
+}
+
+/// POOL backend, fixed at construction. Whole is the default (R4 path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Whole,
+    Direct,
+}
+
+/// `n` consecutive pages starting at `first` as one writable `n × 132` word
+/// slice of the GPU POOL, or None. The only place a mutable view of GPU
+/// memory is created. R6 (no cross-slot writes): the run must lie inside the
+/// LOGICAL capacity (`first + n <= cap`), not merely inside the real buffer
+/// (which may be longer because of alignment), and inside the real buffer.
+/// Callers pass slots the S6 ledger has just handed to this job (FREE →
+/// STAGING) or that this job owns as STAGING: no bindable DIR (live, prev,
+/// in flight, old ticket) names them, and only the single committer thread
+/// writes, so the slice aliases nothing the GPU or another thread reads.
+fn page_run<'a, G: GpuMem + ?Sized>(gpu: &'a G, cap: u32, first: u32, n: u32) -> Option<&'a mut [u32]> {
+    if n == 0 || first.checked_add(n)? > cap {
+        return None;
+    }
+    let off = (first as usize).checked_mul(layout::PAGE_BYTES)?;
+    let len = (n as usize).checked_mul(layout::PAGE_BYTES)?;
+    let end = off.checked_add(len)?;
+    if end > gpu.len() {
+        return None;
+    }
+    // SAFETY: range checked against logical capacity and the real
+    // allocation; 4-byte aligned (Metal contents are page aligned,
+    // PAGE_BYTES is a multiple of 4); exclusivity per the contract above.
+    Some(unsafe {
+        std::slice::from_raw_parts_mut(
+            gpu.ptr().add(off) as *mut u32,
+            n as usize * layout::PAGE_WORDS,
+        )
+    })
+}
+
+/// Exactly one page (`slot < cap`), see `page_run`.
+fn page_slice<'a, G: GpuMem + ?Sized>(gpu: &'a G, cap: u32, slot: u32) -> Option<&'a mut [u32]> {
+    page_run(gpu, cap, slot, 1)
+}
+
+/// Clear the code word of a private (STAGING) page before it returns to
+/// FREE, as the S6 ledger requests on discard / failed publish.
+/// R11: `false` when the slot is out of range or the mapping is short —
+/// the page was NOT cleared and S6 keeps it private (`discard_checked`).
+/// Writing 0 again on a retry is idempotent.
+fn clear_page<G: GpuMem + ?Sized>(gpu: &G, cap: u32, slot: u32) -> bool {
+    match page_slice(gpu, cap, slot) {
+        Some(p) if !p.is_empty() => {
+            p[0] = 0;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// R11: one S6 `discard_checked` attempt for `plan`. `true` = nothing of
+/// this plan is private any more (all cleared, or `Stale`: not / no longer
+/// this ledger's job). `false` = a clear failed (short mapping →
+/// `Allocation`); S6 kept the uncleared suffix and the revoked job, so the
+/// caller must keep the plan quarantined and retry. Never reports a page
+/// as cleared that `clear_page` refused.
+fn discard_once<G: GpuMem + ?Sized>(
+    l: &mut dirty::SlotLedger,
+    plan: &dirty::Plan,
+    gpu: &G,
+    cap: u32,
+) -> bool {
+    match l.discard_checked(plan, |s| clear_page(gpu, cap, s)) {
+        Ok(()) | Err(dirty::Error::Stale) => true,
+        Err(_) => false,
+    }
+}
+
+fn same_view(a: &View, b: &View) -> bool {
+    let f = |x: f64| x.to_bits();
+    a.grid == b.grid
+        && f(a.dx) == f(b.dx)
+        && f(a.dy) == f(b.dy)
+        && a.u.map(f) == b.u.map(f)
+        && a.v.map(f) == b.v.map(f)
+        && a.d.map(f) == b.d.map(f)
+        && f(a.u0) == f(b.u0)
+        && f(a.v0) == f(b.v0)
+        && a.s.map(f32::to_bits) == b.s.map(f32::to_bits)
+}
+
+fn copy_words(dst: &mut DirBuf, src: &DirBuf) {
+    dst.words.clear();
+    dst.words.extend_from_slice(&src.words);
+}
+
+impl<M: GpuMem, K: Copy + PartialEq + Send + Sync + AsKey> Solar<M, K> {
+    /// `alloc(bytes)` returns shared device memory or None. Failure here
+    /// means "no table": the caller keeps the original RT path (arm A).
+    pub fn new(
+        alloc: Box<dyn Fn(usize) -> Option<M> + Send + Sync>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<Self, Fault> {
+        Self::make(alloc, page_cap, flags, columns, false)
+    }
+
+    pub fn backend(&self) -> Backend {
+        if self.direct {
+            Backend::Direct
+        } else {
+            Backend::Whole
+        }
+    }
+
+    /// Whole: CPU PoolBuf mirror + dirty-page copy (R4). Direct: no CPU POOL
+    /// at all; the S6 SlotLedger owns slot state and pages go straight to
+    /// the GPU POOL. Either way any allocation failure means "no table" (A).
+    fn make(
+        alloc: Box<dyn Fn(usize) -> Option<M> + Send + Sync>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+        direct: bool,
+    ) -> Result<Self, Fault> {
+        // P1 v2: flags 2 (upper only) or 3 (upper + lower), nothing else.
+        if flags != 2 && flags != 3 {
+            return Err(Fault::Size);
+        }
+        let (pool, ledger) = if direct {
+            let l = dirty::SlotLedger::new(page_cap).map_err(|_| Fault::Budget)?;
+            (None, Some(l))
+        } else {
+            (Some(PoolBuf::new(page_cap)?), None)
+        };
+        // page_cap 0 (coarse only) still binds a real, never-read buffer.
+        let need = (page_cap as usize)
+            .checked_mul(layout::PAGE_BYTES)
+            .ok_or(Fault::Budget)?
+            .max(16);
+        let gpu_pool = alloc(need).ok_or(Fault::Budget)?;
+        // N07-R2-04: an allocator returning less than asked is a failure.
+        if gpu_pool.len() < need || gpu_pool.len() / 4 > u32::MAX as usize {
+            return Err(Fault::Budget);
+        }
+        Ok(Self {
+            alloc,
+            page_cap,
+            flags,
+            columns,
+            pool,
+            deferred: Vec::new(),
+            gpu_pool: Arc::new(gpu_pool),
+            direct,
+            ledger,
+            retiring: Vec::new(),
+            dead_plans: Vec::new(),
+            ring: Vec::new(),
+            live: None,
+            prev: None,
+            live_view: None,
+            next_gen: 1,
+            slot_state: vec![FREE; page_cap as usize],
+            orphans: VecDeque::new(),
+            gens: VecDeque::new(),
+            completed: 0,
+            retired_upto: 0,
+            staged: None,
+            scratch: Scratch::default(),
+            shared: None,
+            reuse_bins: false,
+            slim: false,
+            quad: Quad::Off,
+            runs: false,
+            day: false,
+            day_scratch: 0,
+            done_ahead: std::collections::BTreeSet::new(),
+            order: PageOrder::Row,
+            registered: None,
+            stats: Stats::default(),
+        })
+    }
+
+    /// J07-R3-01 switch (see `Quad`). Takes effect for the next `begin`; a
+    /// mode change must come with a new S6 grant (full rebuild).
+    /// R6 switch: S3 contiguous runs of adjacent fine pages (2–4 per coarse
+    /// row). Whole: full builds only (`index_strip_runs`); Direct:
+    /// `index_strip_direct_runs` with S6 `reserve_run` (S3 falls back to
+    /// single pages for partial plans). Takes effect at the next `begin`; a
+    /// mode change must come with a new S6 grant (full rebuild).
+    pub fn contiguous_pages(&mut self, on: bool) {
+        self.runs = on;
+    }
+
+    /// R7 switch: S1 `DayProjection` replaces binning + gather + raster for
+    /// day, upper-only tables. Effective only when flags == 2, no COL_NEAR
+    /// (all_min None), `Quad::Off` and the plan is not fused; otherwise the
+    /// original binning runs. `scratch_bytes` caps S1's temporary tables;
+    /// exceeding it (or any build failure) falls back to binning for that
+    /// build. A change must come with a new S6 grant (full rebuild).
+    /// R8 switch: physical page order (S3 2×2 local order). Takes effect at
+    /// the next `begin`; part of `Paths::bits` → a change needs a new grant.
+    pub fn page_order(&mut self, order: PageOrder) {
+        self.order = order;
+    }
+
+    /// R8: the Paths bits M2 wrote into the S6 algorithm key for the next
+    /// grants. A build whose actual path differs is never staged
+    /// (`Outcome::PathMismatch`). None: compare against `paths(plan)`.
+    pub fn register_paths(&mut self, bits: Option<u32>) {
+        self.registered = bits;
+    }
+
+    pub fn day_projection(&mut self, on: bool, scratch_bytes: usize) {
+        self.day = on;
+        self.day_scratch = scratch_bytes;
+    }
+
+    /// R7: the combination actually in force for builds with `plan`.
+    pub fn paths(&self, plan: &Plan) -> Paths {
+        Paths {
+            direct: self.direct,
+            rows: self.columns & layout::COL_ROWS != 0,
+            runs: self.runs,
+            day_projection: self.day_eligible(plan),
+            quad: self.quad,
+            fused: plan.fused,
+            merge_gap: plan.merge_gap.is_some(),
+            share: self.shared.is_some(),
+            reuse_bins: self.reuse_bins,
+            slim: self.slim,
+            cluster: self.order == PageOrder::Cluster2x2,
+        }
+    }
+
+    fn day_eligible(&self, plan: &Plan) -> bool {
+        self.day
+            && self.flags == 2
+            && self.columns & layout::COL_NEAR == 0
+            && self.quad == Quad::Off
+            && !plan.fused
+    }
+
+    pub fn quad_cover(&mut self, mode: Quad) {
+        self.quad = mode;
+    }
+
+    /// JC-R3-01 trial switch (P2 part): retired ring slots (not live, not
+    /// prev, not staged, last use completed) release their CPU DIR copy.
+    /// Live / prev / staged keep theirs for S6 `checked_binding` and forks.
+    /// Off (default) keeps every copy, as in R3. GPU bytes never change.
+    pub fn slim_ring(&mut self, on: bool) {
+        self.slim = on;
+    }
+
+    /// JC-R2-02 trial switch: reuse the previous strip binning when view,
+    /// strip height, point stream (address, length) and S6 snapshot are all
+    /// identical. Off (default) rebins on every build, as in R2.
+    pub fn reuse_bins(&mut self, on: bool) {
+        self.reuse_bins = on;
+    }
+
+    /// JC-R2-02 trial switch: borrow binning / plane scratch from `s`
+    /// (shared with the other profile). Not calling it keeps R2 behaviour.
+    pub fn share_scratch(&mut self, s: Arc<Mutex<SharedScratch>>) {
+        self.scratch = Scratch::default();
+        self.shared = Some(s);
+    }
+
+    /// Own scratch, or the shared one lent exclusively (R8). None: the
+    /// shared workspace is already lent to the other profile (or its lock
+    /// is poisoned) — the caller reports `Busy` and allocates nothing.
+    fn borrow_scratch(&mut self) -> Option<Scratch> {
+        match &self.shared {
+            Some(s) => match s.lock() {
+                Ok(mut g) if !g.lent => {
+                    g.lent = true;
+                    Some(std::mem::take(&mut g.ws))
+                }
+                _ => None,
+            },
+            None => Some(std::mem::take(&mut self.scratch)),
+        }
+    }
+
+    /// Return scratch and end the exclusive lend (R8).
+    fn return_scratch(&mut self, mine: Scratch) {
+        self.stats.scratch_bytes = self.stats.scratch_bytes.max(mine.bytes());
+        match &self.shared {
+            Some(s) => {
+                if let Ok(mut g) = s.lock() {
+                    g.ws = mine;
+                    g.lent = false;
+                }
+            }
+            None => self.scratch = mine,
+        }
+    }
+
+    /// R7: DIR ABI fixed by configuration (`columns & COL_ROWS`), never read
+    /// back from a header. MAGIC_ROWS tables are rejected by plain
+    /// `validate`, so every P2 check uses `validate_abi(.., abi())`.
+    pub fn abi(&self) -> u32 {
+        if self.columns & layout::COL_ROWS != 0 {
+            layout::MAGIC_ROWS
+        } else {
+            layout::MAGIC
+        }
+    }
+
+    fn pool_words(&self) -> usize {
+        self.page_cap as usize * layout::PAGE_WORDS
+    }
+
+    /// S6 key of the activated generation, for `plan.upload(resident)`.
+    pub fn resident(&self) -> Option<K> {
+        self.live.and_then(|i| self.ring[i].key)
+    }
+
+    pub fn live_generation(&self) -> Option<u64> {
+        self.live.map(|i| self.ring[i].gen)
+    }
+
+    pub fn free_slots(&self) -> usize {
+        if self.direct {
+            return self.ledger.as_ref().map_or(0, |l| l.free_count());
+        }
+        self.pool.as_ref().map_or(0, |p| p.free.len())
+    }
+
+    /// The private candidate for S6 verification: (DIR, ticket, pool words).
+    pub fn staged(&self) -> Option<(&DirBuf, Ticket, usize)> {
+        self.staged
+            .as_ref()
+            .map(|s| (&s.dir, s.ticket, self.pool_words()))
+    }
+
+    // ---------------------------------------------------------------- frame
+
+    /// Frame boundary, once per frame; share the result with main, shadow,
+    /// mirror and reflection passes. `serial` = the frame's last command
+    /// buffer that reads the table; `as_snapshot` = AS bound in that frame.
+    ///
+    /// * certified: the live pair of this AS snapshot, or the pinned
+    ///   previous pair while the AS has not swapped yet.
+    /// * not certified: a real resident pair; bind it with flags 0.
+    /// * None: no activated table → arm A / original library.
+    pub fn acquire(&mut self, serial: u64, as_snapshot: u32) -> Option<Bound<'_, M, K>> {
+        let live = self.live?;
+        // R6: decide everything (and every fallible conversion) before any
+        // state changes, so an early `None` leaves no pin, no use record and
+        // no lost `prev`.
+        let (i, certified, swapped) = if as_snapshot == 0 {
+            (live, false, false)
+        } else if self.ring[live].ticket.snapshot == as_snapshot {
+            // The AS has swapped to the live snapshot: the old pair retires.
+            (live, true, true)
+        } else if let Some(p) = self
+            .prev
+            .filter(|&p| self.ring[p].ticket.snapshot == as_snapshot)
+        {
+            (p, true, false)
+        } else {
+            (live, false, false)
+        };
+        let dir_words = u32::try_from(self.ring[i].mem.len() / 4).ok()?;
+        let pool_words = u32::try_from(self.gpu_pool.len() / 4).ok()?;
+        let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
+        let key = self.ring[i].key?;
+        let direct = self.direct;
+        let abi = self.abi();
+        // R7: the CPU copy must be the table the shader will see, under the
+        // configured ABI, with the real bound lengths (P1 frame_fits). Pure
+        // CPU check, no readback; computed before any state changes.
+        let fits = {
+            let r = &self.ring[i];
+            let frame = [r.ticket.snapshot, r.ticket.epoch, dir_words, pool_words];
+            // P1 R7: the bare frame_fits rejects MAGIC_ROWS; the ABI form
+            // also requires DIR[20] == abi (configured, not read back).
+            layout::frame_fits_abi(&r.cpu.words, frame, abi)
+        };
+        if swapped {
+            self.prev = None;
+        }
+        let r = &mut self.ring[i];
+        r.last_use = r.last_use.max(serial);
+        // Direct: pin the S6 lease once for this frame, only if the lease S6
+        // issued names the same key (R6 SlotLease.key check). An old ticket
+        // that lost authorisation is still bound for in-flight safety but
+        // never certified (S6: no new pin after revocation).
+        let lease_ok = r.lease_ok;
+        let ticket = r.ticket;
+        // S6 R7: pin under the configured ABI. Serial 0 is M2's CPU-only
+        // first-build precheck: never pinned or encoded, only checked.
+        let certified = certified
+            && fits
+            && match r.lease.as_mut() {
+                Some(lease) if serial == 0 => {
+                    lease_ok
+                        && lease.last_use() == 0
+                        && lease.matches_abi(lease.key(), ticket, abi)
+                }
+                Some(lease) => lease_ok && lease.pin_abi(serial, abi).is_ok(),
+                None => !direct,
+            };
+        Some(Bound {
+            dir: &r.mem,
+            pool: &*self.gpu_pool,
+            cpu: &r.cpu,
+            key,
+            ticket: r.ticket,
+            dir_words,
+            pool_words,
+            pool_logical_words,
+            abi,
+            certified,
+        })
+    }
+
+    /// Completed handler of command buffer `serial` (any status). Requires
+    /// in-order completion on one queue, or pass the minimum watermark.
+    /// Also drops a staged candidate whose grant was cancelled, returning
+    /// its slots at once instead of holding them until the next build.
+    pub fn complete(&mut self, serial: u64) {
+        self.completed = self.completed.max(serial);
+        // Anything recorded out of order now contiguous with the watermark.
+        while self.done_ahead.remove(&(self.completed + 1)) {
+            self.completed += 1;
+        }
+        let watermark = self.completed;
+        self.done_ahead.retain(|&s| s > watermark);
+        if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
+            // R12: late revoke of a waiting candidate (e.g. kept across
+            // RingBusy); live untouched, Direct pages via checked discard.
+            self.stats.late_revoked += 1;
+            self.discard();
+        }
+        self.reclaim();
+    }
+
+    /// R7: one command buffer `serial` completed, in any order. The
+    /// watermark (used for ring retirement and S6 `retire`, which needs a
+    /// contiguous value) only advances over a gap-free run, so a later
+    /// buffer finishing first never frees memory an earlier one still reads.
+    /// Serials must be the full contiguous sequence of registered
+    /// submissions (S6: every registered serial is completed, including
+    /// abandoned frames), starting at 1.
+    pub fn complete_out_of_order(&mut self, serial: u64) {
+        if serial == 0 || serial <= self.completed {
+            return;
+        }
+        if serial == self.completed + 1 {
+            self.complete(serial);
+        } else {
+            self.done_ahead.insert(serial);
+        }
+    }
+
+    /// The only path to a bindable table. Frame thread, frame boundary.
+    /// `verify(dir, pool_words)` must be S6 `tracker.publish(..).is_ok()`;
+    /// it is called only once the staged DIR already sits in a ring slot,
+    /// so `true` always flips and `false` always discards.
+    pub fn activate(
+        &mut self,
+        ticket: Ticket,
+        verify: impl FnOnce(&DirBuf, usize) -> bool,
+    ) -> Activate {
+        if self.direct {
+            // Direct pages are owned by the S6 ledger: only `activate_direct`
+            // (ledger.publish) may approve them. Never mix the two paths.
+            return Activate::Refused;
+        }
+        let Some(st) = self.staged.as_ref() else {
+            return Activate::NotStaged;
+        };
+        if st.ticket != ticket {
+            // Caller's ticket is not this candidate's: refuse, keep the stage.
+            return Activate::Refused;
+        }
+        if !st.live.live() {
+            // N07-R2-03: cancelled grant → no ring slot, no copy, no verify.
+            self.stats.late_revoked += 1;
+            self.discard();
+            return Activate::Refused;
+        }
+        if st.base_gen != self.live_generation() {
+            // Partial bookkeeping was taken against another live DIR.
+            self.discard();
+            return Activate::Refused;
+        }
+        // N07-R3-04: only a genuinely full ring is RingBusy; a grant that died
+        // meanwhile, an allocation failure or inconsistent stage all discard
+        // (slots returned at once) and never call verify.
+        match self.stage_upload() {
+            Up::Ready => {}
+            Up::Busy => {
+                self.stats.ring_busy += 1;
+                return Activate::RingBusy;
+            }
+            Up::NoMemory => {
+                self.discard();
+                self.stats.no_memory += 1;
+                return Activate::NoMemory;
+            }
+            Up::Dead | Up::Invalid | Up::Missing => {
+                if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
+                    self.stats.late_revoked += 1;
+                }
+                self.discard();
+                return Activate::Refused;
+            }
+        }
+        let pool_words = self.pool_words();
+        let Some(st) = self.staged.take() else {
+            return Activate::NotStaged;
+        };
+        if !verify(&st.dir, pool_words) {
+            self.stats.verify_refused += 1;
+            self.staged = Some(st);
+            self.discard();
+            return Activate::Refused;
+        }
+        let Some(i) = st.ring else {
+            self.staged = Some(st);
+            self.discard();
+            return Activate::Refused;
+        };
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        let old = self.live;
+        let old_gen = old.map(|l| self.ring[l].gen);
+        if let Some(l) = old {
+            if self.ring[l].ticket.snapshot != st.ticket.snapshot {
+                self.prev = Some(l);
+            }
+        }
+        // Retire what the new DIR no longer names (COW: one slot per DIR).
+        if let (Some(l), Some(g0)) = (old, old_gen) {
+            if st.full {
+                let named: Vec<u32> = coarse_words(&self.ring[l].cpu)
+                    .chunks_exact(layout::COARSE_WORDS)
+                    // R7: MAGIC_ROWS keeps the row mask in the top 8 bits.
+                    .map(|e| e[2] & layout::PAGE_MASK)
+                    .filter(|&p| p != 0 && p <= self.page_cap)
+                    .map(|p| p - 1)
+                    .collect();
+                self.orphan(&named, g0);
+            } else {
+                self.orphan(&st.retired, g0);
+            }
+        }
+        for &s in &st.written {
+            if let Some(x) = self.slot_state.get_mut(s as usize) {
+                *x = HELD;
+            }
+        }
+        let r = &mut self.ring[i];
+        r.gen = gen;
+        r.last_use = 0;
+        r.key = Some(st.key);
+        r.ticket = st.ticket;
+        self.gens.push_back((gen, i));
+        self.live = Some(i);
+        self.live_view = Some(st.view);
+        self.reclaim();
+        Activate::Live { gen }
+    }
+
+    fn orphan(&mut self, slots: &[u32], held_by: u64) {
+        for &s in slots {
+            if self.slot_state.get(s as usize) == Some(&HELD) {
+                self.slot_state[s as usize] = ORPHAN;
+                self.orphans.push_back((held_by, s));
+            }
+        }
+    }
+
+    /// Drop the staged candidate: its new pages and ring slot were never
+    /// bindable. `retired` stays with the live DIR (never released here).
+    pub fn discard(&mut self) {
+        if let Some(st) = self.staged.take() {
+            for &s in &st.written {
+                if self.slot_state.get(s as usize) == Some(&FREE) {
+                    self.release_slot(s);
+                    self.stats.released_slots += 1;
+                }
+            }
+            if let Some(plan) = st.plan {
+                self.discard_plan(plan);
+            }
+            self.stats.discarded += 1;
+        }
+    }
+
+    /// Direct: return this plan's STAGING pages to the S6 ledger, clearing
+    /// each page's code word first. Never touches HELD (in-flight) pages.
+    /// Queued if a Job holds the ledger; flushed when it comes back.
+    /// R11: S6 `discard_checked`; returns `true` only when nothing of the
+    /// plan stays private. On a failed clear (or ledger lent out) the plan
+    /// stays quarantined in `dead_plans` — once (R6) — and is retried by
+    /// `flush_direct`; `begin_direct` refuses new Direct work meanwhile.
+    fn discard_plan(&mut self, plan: Arc<dirty::Plan>) -> bool {
+        let gpu = self.gpu_pool.clone();
+        let cap = self.page_cap;
+        let done = match self.ledger.as_mut() {
+            Some(l) => discard_once(l, &plan, &*gpu, cap),
+            None => false,
+        };
+        if done {
+            self.dead_plans.retain(|p| !Arc::ptr_eq(p, &plan));
+        } else if !self.dead_plans.iter().any(|p| Arc::ptr_eq(p, &plan)) {
+            self.dead_plans.push(plan);
+        }
+        done
+    }
+
+    /// R11: Direct plans whose private pages are not yet all cleared
+    /// (short mapping) or whose discard waits for the lent ledger. While
+    /// non-zero, `begin_direct` refuses (`Rejected(Pool)`); M2 keeps the
+    /// previous complete scene or builds on Whole.
+    pub fn quarantined_plans(&self) -> usize {
+        self.dead_plans.len()
+            + usize::from(self.ledger.as_ref().is_some_and(|l| l.cleanup_pending()))
+    }
+
+    /// R12: the single read-only report entry for M2 / S6 (see `Health`).
+    /// While the ledger is lent, `cleanup_pending` / `abandoned` reflect
+    /// the last state P2 can see (false) and `ledger_lent` is set.
+    pub fn health(&self) -> Health {
+        let pending = self.ledger.as_ref().is_some_and(|l| l.cleanup_pending());
+        let abandoned = self.ledger.as_ref().is_some_and(|l| l.abandoned());
+        let quarantined = self.quarantined_plans();
+        Health {
+            backend: self.backend(),
+            live_generation: self.live_generation(),
+            live_ticket: self.live.map(|i| self.ring[i].ticket),
+            prev_pinned: self.prev.is_some(),
+            staged: self.staged.is_some(),
+            ledger_lent: self.direct && self.ledger.is_none(),
+            quarantined_plans: quarantined,
+            cleanup_pending: pending,
+            abandoned,
+            retiring_leases: self.retiring.len(),
+            direct_blocked: self.direct && (quarantined > 0 || abandoned),
+        }
+    }
+
+    /// Direct: flush queued discards and retire leases whose generations
+    /// retired (S6 decides when shared pages actually return to FREE).
+    fn flush_direct(&mut self) {
+        let done = self.completed;
+        let gpu = self.gpu_pool.clone();
+        let cap = self.page_cap;
+        let Some(l) = self.ledger.as_mut() else {
+            return;
+        };
+        // R11: retry each quarantined plan; keep it while a clear fails.
+        // S6 resumes from the first uncleared page (its ticket is already
+        // revoked, so the second revoke is a no-op, not a refusal).
+        self.dead_plans.retain(|plan| !discard_once(l, plan, &*gpu, cap));
+        // S6 R11: a cleanup whose plan P2 no longer holds (e.g. S6's own
+        // discard inside a failed publish) is retried owner-side; idempotent
+        // Ok when nothing is pending. A false clear leaves it pending.
+        if l.cleanup_pending() {
+            let _ = l.retry_cleanup(|s| clear_page(&*gpu, cap, s));
+        }
+        // Refused (ticket still authorised, watermark short) → keep, retry.
+        self.retiring.retain_mut(|lease| l.retire(lease, done).is_err());
+        // R6: free / held counts come from S6, never from a P2 copy.
+        self.stats.direct_ledger_free = l.free_count() as u64;
+    }
+
+    /// Copy staged pages + DIR into a retired ring slot (unbound). Pages go
+    /// to FREE slots only, so no in-flight frame reads any written byte.
+    fn stage_upload(&mut self) -> Up {
+        let Some(mut st) = self.staged.take() else {
+            return Up::Missing;
+        };
+        // N07-R2-03 / N07-R3-04: the live check sits right before the slot is
+        // taken; a cancelled grant never takes a ring slot or copies.
+        let up = if st.ring.is_some() {
+            Up::Ready
+        } else if !st.live.live() {
+            Up::Dead
+        } else {
+            match self.upload_stage(&st) {
+                Ok(i) => {
+                    st.ring = Some(i);
+                    Up::Ready
+                }
+                Err(e) => e,
+            }
+        };
+        self.staged = Some(st);
+        up
+    }
+
+    fn upload_stage(&mut self, st: &Stage<K>) -> Result<usize, Up> {
+        if st
+            .written
+            .iter()
+            .any(|&s| self.slot_state.get(s as usize) != Some(&FREE))
+        {
+            return Err(Up::Invalid);
+        }
+        let bytes = st.dir.bytes();
+        let i = self.take_ring(bytes.len())?;
+        let mut moved = 0u64;
+        // Whole backend only: copy dirty pages from the CPU mirror. Direct
+        // pages are already in the GPU POOL (`written` is empty there).
+        if !st.written.is_empty() {
+            // POOL checked out only while a Job runs (no stage then).
+            let src = self.pool.as_ref().ok_or(Up::Busy)?.bytes();
+            let (gpu, gpu_len) = (self.gpu_pool.ptr(), self.gpu_pool.len());
+            for &s in &st.written {
+                let r = PoolBuf::page_bytes(s);
+                if r.end > src.len() || r.end > gpu_len {
+                    return Err(Up::Invalid);
+                }
+                // SAFETY: range checked; slot FREE, named by no bindable DIR.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(r.start),
+                        gpu.add(r.start),
+                        r.len(),
+                    )
+                };
+                moved += r.len() as u64;
+            }
+        }
+        let ring = &mut self.ring[i];
+        let cap = ring.mem.len();
+        if cap < bytes.len() {
+            return Err(Up::NoMemory);
+        }
+        // SAFETY: slot retired (not pinned, last use completed); cap checked.
+        // The aligned tail past the DIR is zeroed so no stale words remain.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.mem.ptr(), bytes.len());
+            std::ptr::write_bytes(ring.mem.ptr().add(bytes.len()), 0, cap - bytes.len());
+        }
+        copy_words(&mut ring.cpu, &st.dir);
+        ring.key = None;
+        self.stats.uploaded_pages += st.written.len() as u64;
+        self.stats.uploaded_bytes += moved + bytes.len() as u64;
+        self.stats.dir_bytes += bytes.len() as u64;
+        Ok(i)
+    }
+
+    // ------------------------------------------------------------ lifetime
+
+    fn pinned(&self, i: usize) -> bool {
+        self.live == Some(i)
+            || self.prev == Some(i)
+            || self.staged.as_ref().is_some_and(|s| s.ring == Some(i))
+    }
+
+    fn ring_free(&self, i: usize) -> bool {
+        !self.pinned(i) && self.ring[i].gen <= self.retired_upto
+    }
+
+    fn release_slot(&mut self, s: u32) {
+        if let Some(x) = self.slot_state.get_mut(s as usize) {
+            *x = FREE;
+        }
+        match &mut self.pool {
+            Some(p) => p.release(s),
+            None => self.deferred.push(s),
+        }
+    }
+
+    fn flush_deferred(&mut self) {
+        if let Some(p) = &mut self.pool {
+            for s in self.deferred.drain(..) {
+                p.release(s);
+            }
+        }
+        if self.direct {
+            self.flush_direct();
+        }
+    }
+
+    fn reclaim(&mut self) {
+        while let Some(&(g, i)) = self.gens.front() {
+            if self.ring[i].gen == g && (self.pinned(i) || self.ring[i].last_use > self.completed) {
+                break;
+            }
+            self.gens.pop_front();
+            self.retired_upto = g;
+            // JC-R3-01 slim ring (switch): a retired, unpinned slot never
+            // binds again before being rewritten, so its CPU DIR is dropped.
+            if self.slim && self.ring[i].gen == g && !self.pinned(i) {
+                self.ring[i].cpu.words = Vec::new();
+            }
+            // Direct: the generation's last GPU use completed; hand its lease
+            // to the S6 ledger (pages free once no newer lease shares them).
+            if self.ring[i].gen == g && !self.pinned(i) {
+                if let Some(lease) = self.ring[i].lease.take() {
+                    self.retiring.push(lease);
+                }
+            }
+        }
+        while let Some(&(g, s)) = self.orphans.front() {
+            if g > self.retired_upto {
+                break;
+            }
+            self.orphans.pop_front();
+            self.release_slot(s);
+            self.stats.released_slots += 1;
+        }
+        if self.direct {
+            self.flush_direct();
+        }
+    }
+
+    /// Err(Busy): every slot pinned or in flight and the ring is at RING_MAX.
+    /// Err(NoMemory): a new buffer was needed and the allocator failed or
+    /// returned less than asked (N07-R2-04 / N07-R3-04).
+    fn take_ring(&mut self, bytes: usize) -> Result<usize, Up> {
+        self.reclaim();
+        let free = (0..self.ring.len()).find(|&i| self.ring_free(i));
+        // N07-R2-04: aligned allocators may round up; reuse within 2x, and
+        // treat any buffer shorter than asked as an allocation failure.
+        let fits = |len: usize| len >= bytes && len <= bytes.saturating_mul(2);
+        match free {
+            Some(i) if fits(self.ring[i].mem.len()) => Ok(i),
+            Some(i) => {
+                // Retired, so no GPU user: safe to replace (grid changed).
+                let mem = (self.alloc)(bytes).ok_or(Up::NoMemory)?;
+                if mem.len() < bytes {
+                    return Err(Up::NoMemory);
+                }
+                self.ring[i].mem = mem;
+                Ok(i)
+            }
+            None if self.ring.len() < RING_MAX => {
+                let mem = (self.alloc)(bytes).ok_or(Up::NoMemory)?;
+                if mem.len() < bytes {
+                    return Err(Up::NoMemory);
+                }
+                self.ring.push(Ring {
+                    mem,
+                    cpu: DirBuf { words: Vec::new() },
+                    key: None,
+                    ticket: Ticket {
+                        snapshot: 0,
+                        epoch: 0,
+                    },
+                    gen: 0,
+                    last_use: 0,
+                    lease: None,
+                    lease_ok: false,
+                });
+                Ok(self.ring.len() - 1)
+            }
+            // Ring at RING_MAX and every slot pinned or still in flight.
+            None => Err(Up::Busy),
+        }
+    }
+
+    /// Release the last free ring slot(s) and spare scratch. Never touches
+    /// pinned, staged or in-flight memory; no reindexing.
+    pub fn trim(&mut self, keep: usize) {
+        self.reclaim();
+        while self.ring.len() > keep.max(1) {
+            let i = self.ring.len() - 1;
+            if !self.ring_free(i) || self.gens.iter().any(|g| g.1 == i) {
+                break;
+            }
+            self.ring.pop();
+        }
+        let shrink = |s: &mut Scratch| {
+            s.planes.truncate(1);
+            s.gather.truncate(1);
+        };
+        match &self.shared {
+            Some(s) => {
+                if let Ok(mut g) = s.lock() {
+                    if !g.lent {
+                        shrink(&mut g.ws);
+                    }
+                }
+            }
+            None => shrink(&mut self.scratch),
+        }
+    }
+
+    /// R8: worst-case bytes for this profile with two generations resident
+    /// (old pages held by in-flight frames + new pages) and one build.
+    /// GPU: RING_MAX DIR ring slots + the real POOL (pages of both
+    /// generations share it; their sum is capped by page_cap — beyond that
+    /// S6 / S3 drop pages, never overwrite in-flight ones).
+    /// CPU: RING_MAX CPU DIR copies (3 with slim) + staged DIR + [Whole:
+    /// CPU POOL mirror]. Transient: strip planes, max(binning, S1
+    /// DayProjection cap), S3 claimed bitmap. Saturating arithmetic.
+    pub fn peak_two_generations(&self, plan: &Plan, input: &PeakInput) -> Peak {
+        let [w, h] = input.grid;
+        let (w, h) = (w as u64, h as u64);
+        let dir_bytes = 128u64
+            .saturating_add((w / 8).saturating_mul(h / 8).saturating_mul(16))
+            .saturating_add((input.columns_words as u64).saturating_mul(4));
+        let cap = self.page_cap as u64;
+        let pool = cap.saturating_mul(layout::PAGE_BYTES as u64).max(16);
+        let ring = RING_MAX as u64;
+        let cpu_dirs = if self.slim { 3 } else { ring };
+        let gpu = ring.saturating_mul(dir_bytes).saturating_add(pool);
+        let cpu = cpu_dirs
+            .saturating_mul(dir_bytes)
+            .saturating_add(dir_bytes)
+            .saturating_add(if self.direct { 0 } else { pool });
+        let threads = plan.threads.clamp(1, 64) as u64;
+        let window = (plan.window as u64).max(threads);
+        let rows = plan.strip_rows as u64;
+        let mut planes = (threads + window).saturating_mul(w).saturating_mul(rows).saturating_mul(8);
+        if self.columns & layout::COL_NEAR != 0 {
+            planes = planes.saturating_add(
+                (threads + window).saturating_mul(w / 8).saturating_mul(rows / 8).saturating_mul(4),
+            );
+        }
+        let tris = input.triangles as u64;
+        let binning = tris
+            .saturating_mul(4)
+            .saturating_add(tris.saturating_mul(4).saturating_mul(input.bands_per_tri.max(1) as u64));
+        let projection = if self.day_eligible(plan) { self.day_scratch as u64 } else { 0 };
+        let claimed = cap.div_ceil(64).saturating_mul(8);
+        // R9 (S2 R9): each worker thread's private dusk page scratch (not
+        // shareable, not offset by gather / planes / bins), and the worst
+        // case gather (every triangle in one strip: 3 vertices × 12 B).
+        let dusk = if lower::PAGE_DUSK && !plan.fused {
+            threads.saturating_mul(lower::DUSK_PAGE_BUDGET as u64)
+        } else {
+            0
+        };
+        let gather = threads.saturating_mul(tris).saturating_mul(36);
+        // R12: a partial build's S6 Local id list (4 B per authorised coarse
+        // cell) and the exact slice list (16 B per Rect, ≤ one per cell).
+        // Upper bound over the whole grid; zero-cost for full builds in
+        // practice but kept in the bound (one formula for both paths).
+        let local = (w / 8).saturating_mul(h / 8).saturating_mul(4 + 16);
+        let transient = planes
+            .saturating_add(binning.max(projection))
+            .saturating_add(claimed)
+            .saturating_add(dusk)
+            .saturating_add(gather)
+            .saturating_add(local);
+        Peak {
+            gpu,
+            cpu,
+            transient,
+            total: gpu.saturating_add(cpu).saturating_add(transient),
+        }
+    }
+
+    /// R6: CPU / GPU capacities right now (no GPU readback).
+    pub fn capacity(&self) -> Capacity {
+        Capacity {
+            backend: self.backend(),
+            page_cap: self.page_cap,
+            gpu_pool_bytes: self.gpu_pool.len(),
+            cpu_pool_bytes: if self.direct {
+                0
+            } else {
+                self.page_cap as usize * layout::PAGE_BYTES
+            },
+            ring_gpu_bytes: self.ring.iter().map(|r| r.mem.len()).sum(),
+            ring_cpu_bytes: self.ring.iter().map(|r| r.cpu.words.capacity() * 4).sum(),
+            staged_cpu_bytes: self
+                .staged
+                .as_ref()
+                .map_or(0, |s| s.dir.words.capacity() * 4),
+            scratch_bytes: self.scratch.bytes() as usize,
+            ledger_free: if self.direct {
+                self.ledger.as_ref().map(|l| l.free_count())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Own resident bytes; a shared scratch is accounted once by its owner.
+    pub fn resident_bytes(&self) -> u64 {
+        let ring: usize = self
+            .ring
+            .iter()
+            .map(|r| r.mem.len() + r.cpu.words.capacity() * 4)
+            .sum();
+        let st = self
+            .staged
+            .as_ref()
+            .map_or(0, |s| s.dir.words.capacity() * 4);
+        // Whole keeps a CPU POOL mirror of the same size; Direct has none
+        // (its S6 ledger is ~16 B per slot, not counted here).
+        let mirror = if self.direct {
+            0
+        } else {
+            self.page_cap as usize * layout::PAGE_BYTES
+        };
+        (ring + self.gpu_pool.len() + mirror + st) as u64 + self.scratch.bytes()
+    }
+
+    /// CPU-only bookkeeping audit (no GPU readback): every page named by a
+    /// bindable or staged DIR is not FREE (staged: or written by it) and not
+    /// on the POOL free list.
+    pub fn audit(&self) -> Result<(), &'static str> {
+        if self.direct {
+            // Slot ownership lives in the S6 ledger (which validates named
+            // pages, owners, codes and refs at publish); P2 checks only that
+            // every bindable generation still carries its lease.
+            for i in [self.live, self.prev].into_iter().flatten() {
+                if self.ring[i].lease.is_none() {
+                    return Err("direct generation without its S6 lease");
+                }
+            }
+            return Ok(());
+        }
+        let free = |s: u32| self.pool.as_ref().is_some_and(|p| p.free.contains(&s));
+        let check = |d: &DirBuf, allow: &[u32]| -> Result<(), &'static str> {
+            for e in coarse_words(d).chunks_exact(layout::COARSE_WORDS) {
+                // R7: strip the MAGIC_ROWS row mask (top 8 bits) first.
+                let page = e[2] & layout::PAGE_MASK;
+                if page == 0 {
+                    continue;
+                }
+                if e[3] & 3 == 0 {
+                    return Err("UNKNOWN entry still names a page");
+                }
+                let s = page - 1;
+                if s >= self.page_cap || free(s) {
+                    return Err("DIR names a free slot");
+                }
+                if self.slot_state[s as usize] == FREE && !allow.contains(&s) {
+                    return Err("DIR names an unaccounted slot");
+                }
+            }
+            Ok(())
+        };
+        for i in [self.live, self.prev].into_iter().flatten() {
+            check(&self.ring[i].cpu, &[])?;
+        }
+        if let Some(st) = &self.staged {
+            check(&st.dir, &st.written)?;
+        }
+        Ok(())
+    }
+
+    // --------------------------------------------------------------- build
+
+    /// Single owner: begin + run + end (startup, tests).
+    pub fn build(
+        &mut self,
+        view: &View,
+        tris: &[V],
+        grant: &Grant<K>,
+        plan: &Plan,
+        policy: &Policy,
+    ) -> Outcome {
+        let mut job = match self.begin(view, tris, grant, plan) {
+            Ok(j) => j,
+            Err(o) => return o,
+        };
+        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
+        self.end(job, r, &*grant.live)
+    }
+
+    /// Shared owner: the frame thread keeps calling acquire/complete/activate
+    /// on the same Mutex; the lock is held only in `begin` and `end`.
+    pub fn build_shared(
+        cell: &Mutex<Self>,
+        view: &View,
+        tris: &[V],
+        grant: &Grant<K>,
+        plan: &Plan,
+        policy: &Policy,
+    ) -> Outcome {
+        let begun = match cell.lock() {
+            Ok(mut s) => s.begin(view, tris, grant, plan),
+            Err(_) => return Outcome::Rejected(Fault::Budget),
+        };
+        let mut job = match begun {
+            Ok(j) => j,
+            Err(o) => return o,
+        };
+        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
+        match cell.lock() {
+            Ok(mut s) => s.end(job, r, &*grant.live),
+            // Poisoned owner: the job (and its POOL mirror) is dropped; the
+            // table owner is unusable anyway and the caller falls back to A.
+            Err(_) => Outcome::Rejected(Fault::Budget),
+        }
+    }
+
+    /// Short critical section: validate the grant, fork/new the private DIR,
+    /// plan and clear strips (recording `retired`), bin, check out POOL.
+    pub fn begin(
+        &mut self,
+        view: &View,
+        tris: &[V],
+        grant: &Grant<K>,
+        plan: &Plan,
+    ) -> Result<Job<K>, Outcome> {
+        // R10: Whole partial builds get the S6 plan from the grant's guard
+        // (M2 passes `Arc<dirty::Plan>` as `live`); None → partial rejected.
+        let local_plan = grant.live.local_plan();
+        self.begin_inner(view, tris, grant, plan, local_plan)
+    }
+
+    fn begin_inner(
+        &mut self,
+        view: &View,
+        tris: &[V],
+        grant: &Grant<K>,
+        plan: &Plan,
+        local_plan: Option<&dirty::Plan>,
+    ) -> Result<Job<K>, Outcome> {
+        self.reclaim();
+        let held = if self.direct {
+            self.ledger.is_none()
+        } else {
+            self.pool.is_none()
+        };
+        if held {
+            // One job per profile: cancel the old grant and await its `end`.
+            return Err(Outcome::Busy);
+        }
+        let [w, h] = view.grid;
+        if plan.strip_rows == 0
+            || plan.strip_rows % PAGE_SIDE != 0
+            || w == 0
+            || h == 0
+            || w % PAGE_SIDE != 0
+            || h % PAGE_SIDE != 0
+        {
+            return Err(Outcome::Rejected(Fault::Grid));
+        }
+        if tris.is_empty() || tris.len() % 3 != 0 {
+            return Err(Outcome::Rejected(Fault::Size));
+        }
+        let t = grant.ticket;
+        if t.snapshot == 0 || t.epoch == 0 {
+            return Err(Outcome::Rejected(Fault::Snapshot));
+        }
+        if !grant.live.live() {
+            return Err(Outcome::Cancelled);
+        }
+        // R8: the path P2 would run must be the one registered in the S6
+        // key; a known mismatch costs no build and stages nothing.
+        let requested = self.paths(plan).bits();
+        let registered = self.registered.unwrap_or(requested);
+        if requested != registered {
+            return Err(Outcome::PathMismatch {
+                requested: registered,
+                actual: requested,
+            });
+        }
+        // N07-R2-04: the staged candidate is discarded only after every
+        // check below has passed (just before the POOL is checked out).
+        let (cw, ch) = (w / PAGE_SIDE, h / PAGE_SIDE);
+        let partial = matches!(grant.scope, Scope::Coarse(_));
+        let base_ok = self.live.is_some()
+            && grant.base.is_some()
+            && grant.base == self.resident()
+            && self.live_view.is_some_and(|v| same_view(&v, view));
+        if partial && !base_ok {
+            // S6 assumed a base this POOL does not hold: never guess.
+            return Err(Outcome::Rejected(Fault::Snapshot));
+        }
+        let dir = match (self.live, partial) {
+            (Some(l), true) => self.ring[l].cpu.fork(t.snapshot, t.epoch),
+            _ if self.columns == 0 => {
+                DirBuf::new(view, t.snapshot, t.epoch, self.page_cap, self.flags)
+            }
+            _ => DirBuf::with_columns(view, t, self.page_cap, self.flags, self.columns),
+        };
+        let mut dir = dir.map_err(Outcome::Rejected)?;
+        // R7 (S3 / P1): the private DIR's ABI must be exactly the configured
+        // one before any commit (a fork inherits the live header; a new DIR
+        // takes it from `columns`). Mismatch → never build on it.
+        if dir.abi() != self.abi() {
+            return Err(Outcome::Rejected(Fault::Magic));
+        }
+        // R10 (S6 R10): a partial build needs the S6 plan (Whole: from the
+        // grant's guard; Direct: grant.plan) and the real resident key; a
+        // numeric ticket cannot prove the closure. Checked before anything
+        // is borrowed or invalidated.
+        let local_in = match &grant.scope {
+            Scope::Coarse(ids) => {
+                let Some(pl) = local_plan else {
+                    return Err(Outcome::Rejected(Fault::Snapshot));
+                };
+                if pl.layout_ticket() != t {
+                    return Err(Outcome::Rejected(Fault::Snapshot));
+                }
+                let resident = self.resident().and_then(|k| k.as_key());
+                Some((pl, resident, *ids))
+            }
+            Scope::All => None,
+        };
+        // R8/R10: a shared workspace lent to the other profile → Busy, and
+        // BEFORE prepare_local (a started Local dropped later revokes the
+        // grant). Every early return below gives the workspace back.
+        let Some(mut scratch) = self.borrow_scratch() else {
+            return Err(Outcome::Busy);
+        };
+        // R10: partial builds take slicing AND invalidation from one S6 call
+        // (`prepare_local`: exact slices of the authorised closure + P1
+        // invalidate, once, on this private fork) and get the S6 `Local`
+        // that S3 submits through. No exact_dirty_strips, no clear_rect, no
+        // prioritise for partial builds: never invalidate twice, keep S6's
+        // order. Only full builds are reordered and cleared as before.
+        let (strips, mut retired, local) = match local_in {
+            Some((pl, resident, ids)) => {
+                match dirty::prepare_local(pl, resident, &mut dir, ids, self.direct) {
+                    Ok((lc, s, r)) => (s, r, Some(lc)),
+                    Err(e) => {
+                        self.return_scratch(scratch);
+                        return Err(match e {
+                            dirty::Error::Stale => Outcome::Cancelled,
+                            dirty::Error::InvalidInput => Outcome::Rejected(Fault::Grid),
+                            dirty::Error::Allocation => Outcome::Rejected(Fault::Budget),
+                            _ => Outcome::Rejected(Fault::Snapshot),
+                        });
+                    }
+                }
+            }
+            None => {
+                let all: Vec<Rect> = (0..h)
+                    .step_by(plan.strip_rows as usize)
+                    .map(|y| Rect {
+                        x0: 0,
+                        y0: y,
+                        x1: w,
+                        y1: (y + plan.strip_rows).min(h),
+                    })
+                    .collect();
+                let all = prioritise(all, plan.focus_row);
+                // Full build on a new DIR: P1 invalidate per strip (no-op on
+                // fresh entries, clears any tail columns), as before.
+                let mut gone = Vec::new();
+                for r in &all {
+                    clear_rect(&mut dir, *r, cw, ch, &mut gone);
+                }
+                (all, gone, None)
+            }
+        };
+        if self.direct && !retired.is_empty() {
+            // S6: Direct returns no retired slots (the ledger owns them).
+            // `local` is dropped here, which revokes the grant (S6 R10).
+            self.return_scratch(scratch);
+            self.stats.pool_rejects += 1;
+            return Err(Outcome::Rejected(Fault::Pool));
+        }
+        // R11 (R10/07 development: no empty early success). A full build
+        // with no strips proves nothing → reject. A partial build may be
+        // empty ONLY when S6 issued an explicitly empty closure (grant ids
+        // empty and prepare_local accepted it); any mismatch between the
+        // authorised ids and the returned slices is refused, not widened.
+        let ids_empty = matches!(&grant.scope, Scope::Coarse(ids) if ids.is_empty());
+        let explicit_empty = match (&local, strips.is_empty()) {
+            (None, true) => {
+                self.return_scratch(scratch);
+                return Err(Outcome::Rejected(Fault::Grid));
+            }
+            (None, false) => false,
+            (Some(_), empty) if empty == ids_empty => empty,
+            (Some(_), _) => {
+                // `local` dropped on return → S6 revokes the grant.
+                self.return_scratch(scratch);
+                return Err(Outcome::Rejected(Fault::Snapshot));
+            }
+        };
+        if self.direct {
+            // R6: Direct slot lifetimes belong to the S6 ledger (refcounted
+            // leases). P2 keeps no retired list there — no second ledger.
+            retired.clear();
+        }
+        let tag = BinTag {
+            view: *view,
+            rows: plan.strip_rows,
+            ptr: tris.as_ptr() as usize,
+            len: tris.len(),
+            snapshot: t.snapshot,
+        };
+        // R7: optional S1 DayProjection. Only the decision and its byte cap
+        // are frozen here; the projection itself is built in `Job::run`,
+        // outside the Solar lock (S1 R7; no frame-thread wait on it). Binning
+        // is skipped now and done in `run` only if that build fails.
+        let day_bytes = if !strips.is_empty() && self.day_eligible(plan) {
+            Some(self.day_scratch)
+        } else {
+            None
+        };
+        let reuse = self.reuse_bins && scratch.bins.as_ref().is_some_and(|b| b.same(&tag));
+        if reuse && !strips.is_empty() && day_bytes.is_none() {
+            self.stats.bins_reused += 1;
+        }
+        if !strips.is_empty() && !reuse && day_bytes.is_none() {
+            scratch.bins = None;
+            let built = bin(&mut scratch, view, tris, plan);
+            if built.is_ok() {
+                scratch.bins = Some(tag);
+            }
+            if let Err(f) = built {
+                self.return_scratch(scratch);
+                if f == Fault::Budget {
+                    self.stats.budget_rejects += 1;
+                }
+                return Err(Outcome::Rejected(f));
+            }
+        }
+        if !grant.live.live() {
+            self.return_scratch(scratch);
+            return Err(Outcome::Cancelled);
+        }
+        // A fully validated new grant supersedes any staged candidate (never
+        // bindable): its new slots return to the POOL before the checkout.
+        self.discard();
+        // Check out the backend's page owner: the CPU POOL mirror (Whole) or
+        // the S6 ledger (Direct). Releases / discards queue meanwhile.
+        let (pool, ledger) = if self.direct {
+            match self.ledger.take() {
+                Some(l) => (None, Some(l)),
+                None => {
+                    self.return_scratch(scratch);
+                    return Err(Outcome::Busy);
+                }
+            }
+        } else {
+            match self.pool.take() {
+                Some(p) => (Some(p), None),
+                None => {
+                    self.return_scratch(scratch);
+                    return Err(Outcome::Busy);
+                }
+            }
+        };
+        let pool_words = self.pool_words();
+        Ok(Job {
+            dir,
+            pool,
+            ledger,
+            plan: None,
+            gpu: None,
+            pool_words,
+            scratch,
+            strips,
+            ticket: t,
+            key: grant.key,
+            view: *view,
+            dirty: Dirty::default(),
+            retired,
+            visits: [0, 0],
+            day: None,
+            day_bytes,
+            day_fell_back: false,
+            min: self.columns & layout::COL_NEAR != 0,
+            full: !partial,
+            base_gen: self.live_generation(),
+            live: grant.live.clone(),
+            quad: self.quad,
+            runs: self.runs,
+            requested,
+            registered,
+            cluster: self.order == PageOrder::Cluster2x2,
+            lend: Lend(self.shared.clone()),
+            local,
+            explicit_empty,
+        })
+    }
+
+    /// Short critical section: check POOL + scratch back in, then stage (and
+    /// try the ring upload off the frame thread) or discard the candidate.
+    pub fn end(&mut self, job: Job<K>, r: Result<(), Outcome>, live: &dyn Guard) -> Outcome {
+        let Job {
+            mut dir,
+            pool,
+            ledger,
+            plan,
+            scratch,
+            strips,
+            ticket,
+            key,
+            view,
+            dirty,
+            retired,
+            visits,
+            full,
+            base_gen,
+            live: handle,
+            day,
+            day_fell_back,
+            requested,
+            registered,
+            mut lend,
+            local,
+            ..
+        } = job;
+        // R9: disarm before the workspace goes back (return_scratch clears
+        // `lent` itself); a later drop of `lend` is then a no-op.
+        lend.disarm();
+        // R8: the path that actually ran. Only the DayProjection → binning
+        // fallback changes a configuration bit (S3's single-page fallbacks
+        // inside runs / 2×2 do not: S6 keeps the configured bit).
+        let actual = if day_fell_back {
+            requested & !(1 << 3)
+        } else {
+            requested
+        };
+        // R7: S1 projection accounting; release its temporary tables now.
+        if day.is_some() {
+            self.stats.projection_used += 1;
+        }
+        if day_fell_back {
+            self.stats.projection_fallbacks += 1;
+        }
+        drop(day);
+        if let Some(p) = pool {
+            self.pool = Some(p);
+        }
+        if let Some(l) = ledger {
+            self.ledger = Some(l);
+        }
+        self.flush_deferred();
+        self.return_scratch(scratch);
+        self.reclaim();
+        let r = match r {
+            // Either the caller's guard or the grant's own handle (same S6
+            // request in practice) being dead cancels before staging.
+            Ok(()) if !live.live() || !handle.live() => Err(Outcome::Cancelled),
+            // Another activation happened meanwhile: `retired` is stale.
+            Ok(()) if base_gen != self.live_generation() => Err(Outcome::Cancelled),
+            // R8: never stage a table under a key that names another path.
+            Ok(()) if actual != registered => Err(Outcome::PathMismatch {
+                requested: registered,
+                actual,
+            }),
+            other => other,
+        };
+        // R10 (S6 R10): a partial candidate is publishable only after the S6
+        // Local seals it — the submitted slices equal this grant's
+        // authorised ids, base generation and liveness (empty set included).
+        // R11: the first seal (`Local::finish_exact`, which ran S3's
+        // `exact.finish` once → EXACT_DONE) already ran in `Job::run`;
+        // this is the second (EXACT_DONE → SEALED). Any
+        // failure joins the common cleanup below; a dropped Local revokes the
+        // grant. Full builds carry no Local.
+        let r = match (r, full) {
+            (Ok(()), false) => match local {
+                Some(lc) => lc.finish(&dir).map_err(Outcome::Rejected),
+                None => Err(Outcome::Rejected(Fault::Snapshot)),
+            },
+            (other, _) => {
+                drop(local);
+                other
+            }
+        };
+        let drop_new = |s: &mut Self| {
+            for &slot in &dirty.pages {
+                if s.slot_state.get(slot as usize) == Some(&FREE) {
+                    s.release_slot(slot);
+                    s.stats.released_slots += 1;
+                }
+            }
+        };
+        if let Err(o) = r {
+            drop_new(self);
+            // Direct: clear and return this job's STAGING pages (S6 ledger);
+            // HELD pages of live / prev / in-flight generations untouched.
+            if let Some(pl) = plan {
+                self.discard_plan(pl);
+            }
+            match o {
+                Outcome::Rejected(Fault::Budget) => self.stats.budget_rejects += 1,
+                Outcome::Cancelled => self.stats.cancelled += 1,
+                _ => {}
+            }
+            return o;
+        }
+        dir.seal_header();
+        if let Err(f) =
+            DirBuf::validate_abi(&dir.words, self.pool_words(), view.s, ticket, self.abi())
+        {
+            drop_new(self);
+            if let Some(pl) = plan {
+                self.discard_plan(pl);
+            }
+            return Outcome::Rejected(f);
+        }
+        let pages = dirty.pages.len();
+        self.staged = Some(Stage {
+            dir,
+            written: dirty.pages,
+            retired,
+            full,
+            view,
+            key,
+            ticket,
+            base_gen,
+            ring: None,
+            live: handle,
+            plan,
+            actual,
+        });
+        // Best effort now; `activate` retries before calling S6.
+        let _ = self.stage_upload();
+        Outcome::Staged {
+            strips: strips.len(),
+            pages,
+            visits,
+            requested,
+            actual,
+        }
+    }
+}
+
+/// Direct backend (R5, independent; Whole stays the default). Page slots
+/// are owned by the single S6 `SlotLedger`; P2 owns the GPU POOL, the DIR
+/// ring, the leases and the completion watermark.
+impl<M: GpuMem + 'static> Solar<M, dirty::Key> {
+    /// No CPU POOL mirror. Fails (→ caller keeps Whole or arm A) if the
+    /// ledger or the real GPU POOL (>= page_cap × 528 B, >= 16 B) can't be had.
+    pub fn new_direct(
+        alloc: Box<dyn Fn(usize) -> Option<M> + Send + Sync>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<Self, Fault> {
+        Self::make(alloc, page_cap, flags, columns, true)
+    }
+
+    /// R6: Direct first; on any construction failure fall back to Whole with
+    /// the same allocator (hence `Arc`). Both failing → Err (host keeps A).
+    /// The backend is then fixed for this Solar's life.
+    pub fn new_preferring_direct(
+        alloc: Arc<dyn Fn(usize) -> Option<M> + Send + Sync>,
+        page_cap: u32,
+        flags: u32,
+        columns: u32,
+    ) -> Result<Self, Fault> {
+        let a = alloc.clone();
+        match Self::make(Box::new(move |n: usize| a(n)), page_cap, flags, columns, true) {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                Self::make(Box::new(move |n: usize| alloc(n)), page_cap, flags, columns, false)
+            }
+        }
+    }
+
+    pub fn build_direct(
+        &mut self,
+        view: &View,
+        tris: &[V],
+        grant: &DirectGrant,
+        plan: &Plan,
+        policy: &Policy,
+    ) -> Outcome {
+        let mut job = match self.begin_direct(view, tris, grant, plan) {
+            Ok(j) => j,
+            Err(o) => return o,
+        };
+        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
+        self.end(job, r, &*grant.live)
+    }
+
+    /// The lock is held only in `begin_direct` and `end`; STAGING pages are
+    /// written by the job's committer thread without the lock (they are
+    /// named by no bindable DIR, see `page_slice`).
+    pub fn build_direct_shared(
+        cell: &Mutex<Self>,
+        view: &View,
+        tris: &[V],
+        grant: &DirectGrant,
+        plan: &Plan,
+        policy: &Policy,
+    ) -> Outcome {
+        let begun = match cell.lock() {
+            Ok(mut s) => s.begin_direct(view, tris, grant, plan),
+            Err(_) => return Outcome::Rejected(Fault::Budget),
+        };
+        let mut job = match begun {
+            Ok(j) => j,
+            Err(o) => return o,
+        };
+        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
+        match cell.lock() {
+            Ok(mut s) => s.end(job, r, &*grant.live),
+            Err(_) => Outcome::Rejected(Fault::Budget),
+        }
+    }
+
+    /// Common `begin` (validation, fork, strips, bins, discard of an older
+    /// stage, ledger checkout), then the S6 ledger job for this plan.
+    pub fn begin_direct(
+        &mut self,
+        view: &View,
+        tris: &[V],
+        grant: &DirectGrant,
+        plan: &Plan,
+    ) -> Result<Job<dirty::Key>, Outcome> {
+        if !self.direct {
+            self.stats.pool_rejects += 1;
+            return Err(Outcome::Rejected(Fault::Pool));
+        }
+        // R11: retry quarantined discards first. S6 accepts no new job on
+        // this pool until every private page of a discarded plan is
+        // cleared; P2 refuses up front instead of claiming it is clean.
+        // (Ledger lent to a running job → fall through: begin_inner says
+        // Busy, as before; the queue is retried when the ledger returns.)
+        // S6 R11: also refuse while the ledger itself still holds an
+        // uncleared private suffix, or after `abandon_pool` (M2 must build
+        // a new physical pool + ledger and do a whole build).
+        if self.ledger.is_some() {
+            let pending = |s: &Self| {
+                !s.dead_plans.is_empty()
+                    || s.ledger.as_ref().is_some_and(|l| l.cleanup_pending() || l.abandoned())
+            };
+            if pending(self) {
+                self.flush_direct();
+                if pending(self) {
+                    self.stats.pool_rejects += 1;
+                    return Err(Outcome::Rejected(Fault::Pool));
+                }
+            }
+        }
+        // S6 R7: the grant must have been issued for exactly this backend
+        // configuration (columns incl. COL_ROWS, Direct, runs) and ABI.
+        if !grant.plan.matches_backend(self.columns, true, self.runs)
+            || grant.plan.abi() != self.abi()
+        {
+            return Err(Outcome::Rejected(Fault::Snapshot));
+        }
+        // R10 (S6 R9): the live ticket, base generation and complete closure
+        // must match the exact ids of this grant (None = full build).
+        let ids = match &grant.scope {
+            Scope::All => None,
+            Scope::Coarse(ids) => Some(*ids),
+        };
+        if !grant.plan.matches_scope(grant.base, ids) {
+            return Err(Outcome::Rejected(Fault::Snapshot));
+        }
+        let scope = match &grant.scope {
+            Scope::All => Scope::All,
+            Scope::Coarse(ids) => Scope::Coarse(ids),
+        };
+        let g = Grant {
+            key: grant.plan.key(),
+            ticket: grant.plan.layout_ticket(),
+            base: grant.base,
+            scope,
+            live: grant.live.clone(),
+        };
+        // R10: Direct passes its own S6 plan for `prepare_local`.
+        let mut job = self.begin_inner(view, tris, &g, plan, Some(&*grant.plan))?;
+        let gpu: Arc<dyn GpuMem> = self.gpu_pool.clone();
+        job.gpu = Some(gpu);
+        job.plan = Some(grant.plan.clone());
+        let started = match job.ledger.as_mut() {
+            Some(l) => l.begin(&grant.plan).is_ok(),
+            None => false,
+        };
+        if !started {
+            // Stale grant or a ledger job still open: return everything.
+            let o = self.end(job, Err(Outcome::Cancelled), &*grant.live);
+            return Err(o);
+        }
+        Ok(job)
+    }
+
+    /// Direct activation, frame thread, frame boundary. Same gates as
+    /// `activate` (ticket, live, base generation; RingBusy / NoMemory split
+    /// before any approval), then the last step under the lock is S6
+    /// `ledger.publish` (it approves via the tracker itself — never call
+    /// `tracker.publish` separately). Ok → infallible flip, the unique lease
+    /// stays with the ring slot. Any failure: the ledger has cleared this
+    /// job's STAGING pages (or P2 discards them), P2 drops the stage and
+    /// aborts the S6 ticket; live / prev / in-flight pages never change.
+    pub fn activate_direct(&mut self, tracker: &mut dirty::Tracker, frame: &dirty::Frame) -> Activate {
+        if !self.direct {
+            return Activate::Refused;
+        }
+        let Some(st) = self.staged.as_ref() else {
+            return Activate::NotStaged;
+        };
+        let Some(plan) = st.plan.clone() else {
+            self.discard();
+            return Activate::Refused;
+        };
+        let fail = |s: &mut Self, t: &mut dirty::Tracker, oom: bool| {
+            s.discard();
+            let _ = t.abort(plan.ticket());
+            if oom {
+                s.stats.no_memory += 1;
+                Activate::NoMemory
+            } else {
+                Activate::Refused
+            }
+        };
+        if plan.layout_ticket() != st.ticket
+            || !st.live.live()
+            || st.base_gen != self.live_generation()
+        {
+            if !st.live.live() {
+                self.stats.late_revoked += 1;
+            }
+            return fail(self, tracker, false);
+        }
+        match self.stage_upload() {
+            Up::Ready => {}
+            Up::Busy => {
+                self.stats.ring_busy += 1;
+                return Activate::RingBusy;
+            }
+            Up::NoMemory => return fail(self, tracker, true),
+            Up::Dead | Up::Invalid | Up::Missing => {
+                if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
+                    self.stats.late_revoked += 1;
+                }
+                return fail(self, tracker, false);
+            }
+        }
+        if self.ledger.is_none() {
+            // Ledger checked out by a running job (cannot coexist with a
+            // stage in practice): keep the stage, retry next frame.
+            self.stats.ring_busy += 1;
+            return Activate::RingBusy;
+        }
+        // R8 (S6 begin_paths): confirm the actual path on the same plan
+        // before approval. InvalidInput = plan carries no path choice (R7
+        // begin_versioned); P2's own registered == actual check in `end`
+        // is then the authority. Any other error refuses activation.
+        let actual = self.staged.as_ref().map_or(0, |s| s.actual);
+        match plan.confirm_paths(actual) {
+            Ok(()) | Err(dirty::Error::InvalidInput) => {}
+            Err(_) => return fail(self, tracker, false),
+        }
+        let pool_words = self.pool_words();
+        let Some(st) = self.staged.take() else {
+            return Activate::NotStaged;
+        };
+        let Some(i) = st.ring else {
+            self.staged = Some(st);
+            return fail(self, tracker, false);
+        };
+        let gpu = self.gpu_pool.clone();
+        let cap = self.page_cap;
+        let published = match self.ledger.as_mut() {
+            // R11: checked clear — a short mapping is reported, not hidden.
+            Some(l) => l.publish_checked(tracker, &plan, frame, &st.dir, pool_words, |s| {
+                clear_page(&*gpu, cap, s)
+            }),
+            None => Err(dirty::Error::Stale),
+        };
+        let lease = match published {
+            Ok(lease) => lease,
+            Err(_) => {
+                // The ledger tried to discard this job's STAGING pages. The
+                // stage was taken above, so P2 recycles nothing itself. R11:
+                // if S6's internal discard stopped on a short mapping, the
+                // plan is still owned with an uncleared suffix — one more
+                // checked discard here either reports `Stale` (already
+                // clean → done) or quarantines the plan for retry.
+                let _ = tracker.abort(plan.ticket());
+                let _ = self.discard_plan(plan.clone());
+                self.stats.discarded += 1;
+                self.stats.verify_refused += 1;
+                return Activate::Refused;
+            }
+        };
+        // R6: cross-check the lease identity S6 issued against the stage.
+        // The flip itself must not fail after publish; a mismatch only makes
+        // `acquire` refuse certification for this generation.
+        // S6 R7: key, ticket and ABI of the issued lease must all match.
+        let lease_ok = lease.matches_abi(st.key, st.ticket, self.abi());
+        if !lease_ok {
+            self.stats.key_mismatch += 1;
+        }
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        if let Some(l) = self.live {
+            if self.ring[l].ticket.snapshot != st.ticket.snapshot {
+                self.prev = Some(l);
+            }
+        }
+        let r = &mut self.ring[i];
+        r.gen = gen;
+        r.last_use = 0;
+        r.key = Some(st.key);
+        r.ticket = st.ticket;
+        r.lease = Some(lease);
+        r.lease_ok = lease_ok;
+        self.gens.push_back((gen, i));
+        self.live = Some(i);
+        self.live_view = Some(st.view);
+        self.reclaim();
+        Activate::Live { gen }
+    }
+}
+
+/// Base coarse entries only: P1 v2 tail columns start at words[H_DIR_WORDS].
+fn coarse_words(d: &DirBuf) -> &[u32] {
+    let end = (d.words.get(layout::H_DIR_WORDS).copied().unwrap_or(0) as usize).min(d.words.len());
+    d.words.get(layout::HEAD_WORDS..end).unwrap_or(&[])
+}
+
+/// Rebuilt rect: P1 v2 `invalidate` (entry UNKNOWN, page detached, tail
+/// columns cleared, old slot reported once in `retired`). The explicit
+/// UNKNOWN write is idempotent under v2 and closes the v1.1 gap (N07-08).
+fn clear_rect(dir: &mut DirBuf, r: Rect, cw: u32, ch: u32, retired: &mut Vec<u32>) {
+    let before = retired.len();
+    let p = layout::invalidate(dir, r, retired);
+    for cy in p.y0..p.y1.min(ch) {
+        for cx in p.x0..p.x1.min(cw) {
+            let ci = (cy * cw + cx) as usize;
+            let e = dir.get(ci);
+            // P1 v2/R3 invalidate already wrote UNKNOWN (and cleared tail
+            // columns and intersecting summary tiles). Touch the entry only
+            // if it did not (older layout), so P1-maintained derived data is
+            // never rewritten behind P1's back.
+            if e.page == 0 && e.seal == 0 {
+                continue;
+            }
+            if e.page != 0 {
+                let s = e.page - 1;
+                if !retired[before..].contains(&s) {
+                    retired.push(s);
+                }
+            }
+            dir.set(ci, Coarse::UNKNOWN);
+        }
+    }
+}
+
+/// A private build between `begin` and `end`. Owns the POOL mirror and the
+/// scratch; nothing in it is bindable before S6-verified activation.
+pub struct Job<K> {
+    dir: DirBuf,
+    /// Whole backend: the CPU POOL mirror (checked out).
+    pool: Option<PoolBuf>,
+    /// Direct backend: the S6 ledger (checked out), its plan and the GPU
+    /// POOL the committer writes STAGING pages into.
+    ledger: Option<dirty::SlotLedger>,
+    plan: Option<Arc<dirty::Plan>>,
+    gpu: Option<Arc<dyn GpuMem>>,
+    /// Logical POOL words (page_cap × 132) for S3 / S6.
+    pool_words: usize,
+    scratch: Scratch,
+    strips: Vec<Rect>,
+    ticket: Ticket,
+    key: K,
+    view: View,
+    dirty: Dirty,
+    retired: Vec<u32>,
+    visits: [u64; 2],
+    /// allMin column present (S3 `*_with_min`, P1 COL_NEAR).
+    min: bool,
+    full: bool,
+    base_gen: Option<u64>,
+    /// The grant's cancellation handle, moved into the stage by `end`.
+    live: Live,
+    /// J07-R3-01 mode captured at `begin`.
+    quad: Quad,
+    /// R6 contiguous-runs switch captured at `begin`.
+    runs: bool,
+    /// R7: S1 DayProjection for this direction (replaces binning), built in
+    /// `run` from `day_bytes`, shared read-only by the raster workers,
+    /// dropped with the Job. `day_fell_back`: build failed, binning used.
+    day: Option<upper::DayProjection>,
+    day_bytes: Option<usize>,
+    day_fell_back: bool,
+    /// R8: Paths bits in force at `begin`, and the bits registered in the
+    /// S6 key; the actual path is `requested` minus any fallback.
+    requested: u32,
+    registered: u32,
+    /// R8: 2×2 local page order captured at `begin`.
+    cluster: bool,
+    /// R9: exclusive lend of the shared workspace (reset on drop).
+    lend: Lend,
+    /// R10 (S6 R10): the exact-slice authorisation of a partial build; S3
+    /// submits every slice through it, `end` seals it (None for full).
+    local: Option<dirty::Local>,
+    /// R11: S6 issued an explicitly empty closure (grant ids empty and
+    /// `prepare_local` accepted it). Only then may `run` succeed with zero
+    /// slices — after one S3 `Exact::begin(&[])` + `finish`.
+    explicit_empty: bool,
+}
+
+/// J07-R3-01: once per non-empty strip, after a successful raster and
+/// before the committer charges the budget. Uses the same binned FP32
+/// triangles as the raster (never stitched across strips). S2 only raises
+/// proven `lo` and adds its work to `v[1]`; any error rejects the direction.
+fn quad_pass(
+    mode: Quad,
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    buf: &mut Planes,
+    v: &mut [u64; 2],
+) -> Result<(), Fault> {
+    let (hi, lo) = (&buf.0, &mut buf.1);
+    match mode {
+        Quad::Off => Ok(()),
+        Quad::Exact => lower::quad_cover(view, tris, rect, hi, lo, v),
+        Quad::Guarded => lower::quad_cover_guarded(view, tris, rect, hi, lo, v),
+    }
+}
+
+/// (hi, lo, all_min). all_min is per coarse cell and used only with `min`.
+type Planes = (Vec<f32>, Vec<f32>, Vec<f32>);
+type Msg = (usize, Result<[u64; 2], Fault>, Planes);
+
+/// S3 R2 entry points (four fixed raster signatures), isolated here.
+fn raster(
+    view: &View,
+    tris: &[V],
+    rect: Rect,
+    buf: &mut Planes,
+    fused: bool,
+    min: bool,
+    dusk: &mut lower::DuskScratch,
+) -> Result<[u64; 2], Fault> {
+    let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+    // R9 (S2 R9): dusk tables reuse the worker's private page scratch
+    // (non-fused, S2 page path + strip reuse on). Same planes and failure
+    // contract as S3's raster; S3 still commits.
+    if !fused
+        && lower::PAGE_DUSK
+        && lower::STRIP_REUSE
+        && super::light07::day_of(view.s) == Some(false)
+    {
+        let all_min = if min { Some(am.as_mut_slice()) } else { None };
+        return lower::raster_dusk_with_scratch(view, tris, rect, hi, lo, all_min, dusk);
+    }
+    match (fused, min) {
+        (false, false) => index::raster_strip(view, tris, rect, hi, lo),
+        (true, false) => index::raster_strip_fused(view, tris, rect, hi, lo),
+        (false, true) => index::raster_strip_with_min(view, tris, rect, hi, lo, am),
+        (true, true) => index::raster_strip_fused_with_min(view, tris, rect, hi, lo, am),
+    }
+}
+
+/// Binning proved no caster can touch `rect`: the planes S3 would produce
+/// from an empty overlap (prefill EMPTY, all_min +inf = no caster), without
+/// handing S3 an empty triangle list.
+fn empty_planes(buf: &mut Planes, min: bool) -> Result<[u64; 2], Fault> {
+    buf.0.fill(EMPTY[0]);
+    buf.1.fill(EMPTY[1]);
+    if min {
+        buf.2.fill(f32::INFINITY);
+    }
+    Ok([0, 0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    ticket: Ticket,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    if min {
+        index::index_strip_with_min(
+            ticket, rect, &buf.0, &buf.1, &buf.2, dir, pool, policy, dirty,
+        )
+    } else {
+        index::index_strip(ticket, rect, &buf.0, &buf.1, dir, pool, policy, dirty)
+    }
+}
+
+/// Direct backend commit (S3 R5 `index_strip_direct`). S3 decides which
+/// coarse cells get a page; for each it calls back with (ci, valid, hi, lo).
+/// The S6 ledger picks a FREE slot (0-based), P2 maps exactly that slot to a
+/// 132-word GPU POOL slice, the ledger encodes the page (P1 `encode_page`:
+/// code cleared → body → code) and returns (slot + 1, code). `Ok(None)` =
+/// no FREE slot: S3 drops the page and keeps the coarse proof. Every ledger
+/// error (stale grant, allocation, short slice, encode failure) becomes a
+/// Fault that rejects the whole direction; the caller then discards the
+/// plan, which clears and returns every STAGING page of this job.
+#[allow(clippy::too_many_arguments)]
+fn commit_direct(
+    ticket: Ticket,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool_words: usize,
+    policy: &Policy,
+    dirty: &mut Dirty,
+    ledger: &mut dirty::SlotLedger,
+    plan: &dirty::Plan,
+    gpu: &dyn GpuMem,
+    runs: bool,
+    cluster: bool,
+) -> Result<(), Fault> {
+    let all_min = if min { Some(&buf.2[..]) } else { None };
+    // Logical capacity: no slot at or beyond it is ever mapped (R6).
+    let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
+    let r = if cluster {
+        // R8 S3 2×2 local order (full builds only; caller passes `cluster`
+        // only when `full`). S6 reserve_cluster inside S3; corners missing,
+        // odd last row/column and fragmentation fall back to single pages.
+        // Still exactly one 132-word page per destination call.
+        index::index_strip_direct_clusters(
+            plan,
+            rect,
+            &buf.0,
+            &buf.1,
+            all_min,
+            dir,
+            pool_words,
+            policy,
+            dirty,
+            ledger,
+            |slot| page_slice(gpu, cap, slot),
+        )
+    } else if runs {
+        // R6 S3 contiguous runs (2–4 adjacent full pages in one coarse row,
+        // S6 reserve_run); S3 itself falls back to single pages for partial
+        // plans or when S6 has no whole run. Still one 132-word page per
+        // destination call.
+        index::index_strip_direct_runs(
+            plan,
+            rect,
+            &buf.0,
+            &buf.1,
+            all_min,
+            dir,
+            pool_words,
+            policy,
+            dirty,
+            ledger,
+            |slot| page_slice(gpu, cap, slot),
+        )
+    } else {
+        index::index_strip_direct(
+            ticket,
+            rect,
+            &buf.0,
+            &buf.1,
+            all_min,
+            dir,
+            pool_words,
+            policy,
+            dirty,
+            |ci, valid, hi, lo| {
+                ledger
+                    .write(plan, ci, valid, hi, lo, |slot| page_slice(gpu, cap, slot))
+                    .map_err(|e| match e {
+                        dirty::Error::Allocation => Fault::Budget,
+                        _ => Fault::Snapshot,
+                    })
+            },
+        )
+    };
+    r?;
+    // R6: Direct pages are accounted only by the S6 ledger. Anything in the
+    // P1 page lists here would be a second ledger: reject the direction.
+    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
+        return Err(Fault::Pool);
+    }
+    Ok(())
+}
+
+/// Whole backend with S3 contiguous runs (full builds only, S3 R6).
+#[allow(clippy::too_many_arguments)]
+fn commit_runs(
+    ticket: Ticket,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    let all_min = if min { Some(&buf.2[..]) } else { None };
+    index::index_strip_runs(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
+}
+
+/// R9: Whole partial build, one S3 exact slice (single pages, authorised
+/// rect only, shared `Exact` state of this job).
+#[allow(clippy::too_many_arguments)]
+fn commit_exact(
+    exact: &mut index::Exact<'_>,
+    local: &mut dirty::Local,
+    ticket: Ticket,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    let all_min = if min { Some(&buf.2[..]) } else { None };
+    // R10 (S3 R10): S3 submits through `local` (the only registration).
+    index::index_strip_exact(
+        exact, local, ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty,
+    )
+}
+
+/// R9: Direct partial build, one S3 exact slice through the S6 ledger.
+/// Same capacity bound and empty-P1-list rule as `commit_direct`.
+#[allow(clippy::too_many_arguments)]
+fn commit_direct_exact(
+    exact: &mut index::Exact<'_>,
+    local: &mut dirty::Local,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool_words: usize,
+    policy: &Policy,
+    dirty: &mut Dirty,
+    ledger: &mut dirty::SlotLedger,
+    plan: &dirty::Plan,
+    gpu: &dyn GpuMem,
+) -> Result<(), Fault> {
+    let all_min = if min { Some(&buf.2[..]) } else { None };
+    let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
+    index::index_strip_direct_exact(
+        exact,
+        local,
+        plan,
+        rect,
+        &buf.0,
+        &buf.1,
+        all_min,
+        dir,
+        pool_words,
+        policy,
+        dirty,
+        ledger,
+        |slot| page_slice(gpu, cap, slot),
+    )?;
+    if !dirty.pages.is_empty() || !dirty.retired.is_empty() {
+        return Err(Fault::Pool);
+    }
+    Ok(())
+}
+
+/// R8: Whole backend with S3 2×2 local page order (full builds only).
+#[allow(clippy::too_many_arguments)]
+fn commit_clusters(
+    ticket: Ticket,
+    rect: Rect,
+    buf: &Planes,
+    min: bool,
+    dir: &mut DirBuf,
+    pool: &mut PoolBuf,
+    policy: &Policy,
+    dirty: &mut Dirty,
+) -> Result<(), Fault> {
+    let all_min = if min { Some(&buf.2[..]) } else { None };
+    index::index_strip_clusters(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
+}
+
+impl<K> Job<K> {
+    /// No lock held. Parallel raster per strip (worker-local planes), single
+    /// writer in fixed strip order, direction budget over all strips.
+    pub fn run(
+        job: &mut Job<K>,
+        tris: &[V],
+        plan: &Plan,
+        policy: &Policy,
+        guard: &dyn Guard,
+    ) -> Result<(), Outcome> {
+        let n = job.strips.len();
+        let ticket = job.ticket;
+        // R11: no empty early success (R10 returned Ok here for any empty
+        // list). Full: an empty list never certifies. Partial: only an
+        // S6-issued explicitly empty closure, and only after exactly one
+        // S3 seal over the empty slice set (`end` then seals S6's Local —
+        // same ticket, two seals). No S1 projection, raster or page write.
+        // S6/S3 R11: the single Exact is consumed by the same-ticket
+        // `Local::finish_exact` (S3 `matches_local` → `exact.finish()` →
+        // window EXACT_DONE); a direct `exact.finish()` would make the
+        // second seal (`Local::finish` in `end`) refuse.
+        if n == 0 {
+            if job.full {
+                return Err(Outcome::Rejected(Fault::Grid));
+            }
+            let direct = job.ledger.is_some();
+            let Some(local) = job.local.as_mut() else {
+                return Err(Outcome::Rejected(Fault::Snapshot));
+            };
+            // An empty Vec alone proves nothing: S6's original grant must
+            // be explicitly empty (`Local::is_empty`) and agree with ours.
+            if !job.explicit_empty
+                || !local.is_empty()
+                || local.ticket() != ticket
+                || local.direct() != direct
+            {
+                return Err(Outcome::Rejected(Fault::Snapshot));
+            }
+            if !guard.live() || !job.live.live() {
+                return Err(Outcome::Cancelled);
+            }
+            let mut exact = index::Exact::begin(ticket, &job.strips, &job.dir, direct)
+                .map_err(Outcome::Rejected)?;
+            if !guard.live() || !job.live.live() {
+                exact.interrupt();
+                return Err(Outcome::Cancelled);
+            }
+            return local.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+        }
+        if job.explicit_empty {
+            return Err(Outcome::Rejected(Fault::Snapshot));
+        }
+        let view = job.view;
+        let view = &view;
+        // R7: S1 DayProjection, built here without the Solar lock, once per
+        // job from the complete final AS stream; its cost is charged first.
+        // Any failure (budget, scratch cap, allocation, cancellation) falls
+        // back to the original binning for this build — never to "empty".
+        if let Some(bytes) = job.day_bytes.take() {
+            // R8 (S1 R8): only a budget / memory refusal may fall back to
+            // binning (and that fallback is reported as PathMismatch in
+            // `end`, never published under the dayproj key). Bad or empty
+            // input, wrong direction, revoked ticket: reject the candidate.
+            // R9 (S1 R9): a partial build projects only for the authorised
+            // exact slices (`job.strips`, non-empty here); a full build keeps
+            // the R8 whole-direction build. Output is still per exact rect.
+            let built = if job.full {
+                upper::DayProjection::build(view, tris, ticket, bytes, || guard.live())
+            } else {
+                upper::DayProjection::build_for_strips(
+                    view,
+                    tris,
+                    ticket,
+                    bytes,
+                    &job.strips,
+                    || guard.live(),
+                )
+            };
+            let over = |c: &[u64; 2]| c[0] > DIRECTION_BUDGET || c[1] > DIRECTION_BUDGET;
+            match built {
+                Ok((cache, cost)) if !over(&cost) => {
+                    job.visits = cost;
+                    job.day = Some(cache);
+                }
+                Ok(_) | Err(Fault::Budget) => {
+                    if !guard.live() {
+                        return Err(Outcome::Cancelled);
+                    }
+                    job.day_fell_back = true;
+                    job.scratch.bins = None;
+                    bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
+                }
+                Err(f) => {
+                    return Err(if guard.live() {
+                        Outcome::Rejected(f)
+                    } else {
+                        Outcome::Cancelled
+                    });
+                }
+            }
+        }
+        // R10 (S3 R10): one exact-commit state per partial job, begun over
+        // the very slices S6 authorised (borrowed from `job.strips`, not
+        // copied); a lazy placeholder for full builds (never used for local
+        // submit / seal). Begun before the scratch vectors are taken below,
+        // so a refusal here leaves them in `job` for `end` to return.
+        let mut exact = if job.full {
+            index::Exact::default()
+        } else {
+            match index::Exact::begin(ticket, &job.strips, &job.dir, job.ledger.is_some()) {
+                Ok(e) => e,
+                Err(f) => return Err(Outcome::Rejected(f)),
+            }
+        };
+        let threads = plan.threads.clamp(1, 64).min(n);
+        let window = plan.window.max(threads);
+        let row_band = plan.strip_rows;
+        let Scratch {
+            start,
+            list,
+            gather,
+            planes,
+            ..
+        } = &mut job.scratch;
+        let (start, list) = (&*start, &*list);
+        gather.resize_with(gather.len().max(threads), Vec::new);
+        let gathers = Mutex::new(std::mem::take(gather));
+        let plane_pool = Mutex::new(std::mem::take(planes));
+        let stop = AtomicBool::new(false);
+        let next = AtomicUsize::new(0);
+        let committed = Mutex::new(0usize);
+        let wake = Condvar::new();
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let strips = &job.strips;
+        let dir = &mut job.dir;
+        let pool = &mut job.pool;
+        let ledger = &mut job.ledger;
+        let dplan = job.plan.clone();
+        let gpu = job.gpu.clone();
+        let pool_words = job.pool_words;
+        let dirty = &mut job.dirty;
+        let (fused, min, quad) = (plan.fused, job.min, job.quad);
+        let (runs, full, cluster) = (job.runs, job.full, job.cluster);
+        let day = job.day.as_ref();
+        let visits = &mut job.visits;
+        // R10 (S6 R10): the Local the committer hands to S3 for each slice.
+        let local = &mut job.local;
+        let mut fatal: Option<Fault> = None;
+        let mut cancelled = false;
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                let tx = tx.clone();
+                let (stop, next, committed, wake, plane_pool, gathers) =
+                    (&stop, &next, &committed, &wake, &plane_pool, &gathers);
+                sc.spawn(move || {
+                    // R9 (S2): one private dusk page scratch per worker
+                    // thread, dropped when the thread exits.
+                    let mut dusk = lower::DuskScratch::default();
+                    let mut gather = gathers
+                        .lock()
+                        .map(|mut g| g.pop())
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    loop {
+                        if stop.load(Ordering::Acquire) || !guard.live() {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::AcqRel);
+                        if i >= strips.len() {
+                            break;
+                        }
+                        if let Ok(mut c) = committed.lock() {
+                            while i >= *c + window && !stop.load(Ordering::Acquire) {
+                                c = match wake.wait(c) {
+                                    Ok(c) => c,
+                                    Err(_) => return,
+                                };
+                            }
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let rect = strips[i];
+                        gather.clear();
+                        // R7: with the S1 DayProjection the bin lists were
+                        // not built for this job; never index them then.
+                        if day.is_none() {
+                            let band = (rect.y0 / row_band) as usize;
+                            let full = rect.x0 == 0 && rect.x1 == view.grid[0];
+                            for &t in &list[start[band] as usize..start[band + 1] as usize] {
+                                let p = &tris[3 * t as usize..3 * t as usize + 3];
+                                if full || touches_x(view, p, rect) {
+                                    gather.extend_from_slice(p);
+                                }
+                            }
+                        }
+                        let mut buf = plane_pool
+                            .lock()
+                            .map(|mut p| p.pop())
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let len = rect.w() * rect.h();
+                        buf.0.resize(len, 0.0);
+                        buf.1.resize(len, 0.0);
+                        let pages = rect.pages();
+                        buf.2
+                            .resize(if min { pages.w() * pages.h() } else { 0 }, f32::INFINITY);
+                        let r = if let Some(dp) = day {
+                            // Upper-only day planes from the shared read-only
+                            // projection; lo is finite EMPTY[1] (S1 R6). All
+                            // non-empty coarse blocks refined.
+                            dp.raster_strip(
+                                view,
+                                ticket,
+                                rect,
+                                &mut buf.0,
+                                &mut buf.1,
+                                |_, _| true,
+                                || guard.live(),
+                            )
+                        } else if gather.is_empty() {
+                            empty_planes(&mut buf, min)
+                        } else {
+                            match raster(view, &gather, rect, &mut buf, fused, min, &mut dusk) {
+                                Ok(mut v) => {
+                                    quad_pass(quad, view, &gather, rect, &mut buf, &mut v).map(|()| v)
+                                }
+                                Err(f) => Err(f),
+                            }
+                        };
+                        if tx.send((i, r, buf)).is_err() {
+                            break;
+                        }
+                    }
+                    if let Ok(mut g) = gathers.lock() {
+                        g.push(gather);
+                    }
+                });
+            }
+            drop(tx);
+            // Single writer in fixed strip order → deterministic DIR/POOL bytes.
+            let mut held: BTreeMap<usize, (Result<[u64; 2], Fault>, Planes)> = BTreeMap::new();
+            let mut k = 0usize;
+            while k < n {
+                if !guard.live() {
+                    cancelled = true;
+                    break;
+                }
+                let Some((r, buf)) = held.remove(&k) else {
+                    match rx.recv() {
+                        Ok((i, r, buf)) => {
+                            held.insert(i, (r, buf));
+                        }
+                        // All workers left: only on a dead grant or poison.
+                        Err(_) => cancelled = true,
+                    }
+                    if cancelled {
+                        break;
+                    }
+                    continue;
+                };
+                match r {
+                    Ok(v) => {
+                        // N07-09: one budget per direction and face.
+                        let up = visits[0].checked_add(v[0]);
+                        let lo = visits[1].checked_add(v[1]);
+                        match (up, lo) {
+                            (Some(a), Some(b))
+                                if a <= DIRECTION_BUDGET && b <= DIRECTION_BUDGET =>
+                            {
+                                *visits = [a, b];
+                                // Single writer: Whole commits into the CPU
+                                // mirror; Direct writes STAGING pages via the
+                                // S6 ledger straight into the GPU POOL.
+                                let done = match (
+                                    pool.as_mut(),
+                                    ledger.as_mut(),
+                                    dplan.as_deref(),
+                                    gpu.as_deref(),
+                                ) {
+                                    // R10 partial builds: S3 exact commits,
+                                    // each slice submitted by S3 through the
+                                    // S6 Local (registration + write in one
+                                    // place; P2 does not register again).
+                                    (Some(p), _, _, _) if !full => match local.as_mut() {
+                                        Some(lc) => commit_exact(
+                                            &mut exact, lc, ticket, strips[k], &buf, min, dir, p,
+                                            policy, dirty,
+                                        ),
+                                        None => Err(Fault::Snapshot),
+                                    },
+                                    (None, Some(l), Some(pl), Some(g)) if !full => {
+                                        match local.as_mut() {
+                                            Some(lc) => commit_direct_exact(
+                                                &mut exact, lc, strips[k], &buf, min, dir,
+                                                pool_words, policy, dirty, l, pl, g,
+                                            ),
+                                            None => Err(Fault::Snapshot),
+                                        }
+                                    }
+                                    // Full builds: 2×2 clusters (R8) → runs
+                                    // (R6) → single pages (S3 R8 order).
+                                    (Some(p), _, _, _) if cluster && full => commit_clusters(
+                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
+                                    ),
+                                    (Some(p), _, _, _) if runs && full => commit_runs(
+                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
+                                    ),
+                                    (Some(p), _, _, _) => {
+                                        commit(ticket, strips[k], &buf, min, dir, p, policy, dirty)
+                                    }
+                                    (None, Some(l), Some(pl), Some(g)) => commit_direct(
+                                        ticket, strips[k], &buf, min, dir, pool_words, policy,
+                                        dirty, l, pl, g, runs, cluster && full,
+                                    ),
+                                    _ => Err(Fault::Pool),
+                                };
+                                if let Err(f) = done {
+                                    fatal = Some(f);
+                                }
+                            }
+                            _ => fatal = Some(Fault::Budget),
+                        }
+                    }
+                    // S3 R2: any raster error (Budget above all) rejects
+                    // the whole direction candidate; never commit around it.
+                    Err(f) => fatal = Some(f),
+                }
+                if let Ok(mut p) = plane_pool.lock() {
+                    p.push(buf);
+                }
+                if fatal.is_some() {
+                    break;
+                }
+                k += 1;
+                if let Ok(mut c) = committed.lock() {
+                    *c = k;
+                }
+                wake.notify_all();
+            }
+            stop.store(true, Ordering::Release);
+            wake.notify_all();
+            if let Ok(mut p) = plane_pool.lock() {
+                for (_, (_, buf)) in std::mem::take(&mut held) {
+                    p.push(buf);
+                }
+            }
+        });
+        while let Ok((_, _, buf)) = rx.try_recv() {
+            if let Ok(mut p) = plane_pool.lock() {
+                p.push(buf);
+            }
+        }
+        *planes = plane_pool.into_inner().unwrap_or_default();
+        *gather = gathers.into_inner().unwrap_or_default();
+        match (cancelled || !guard.live(), fatal) {
+            (true, _) => Err(Outcome::Cancelled),
+            (false, Some(f)) => Err(Outcome::Rejected(f)),
+            // R10 (S3 R10): a partial job is complete only after S3's own
+            // seal (every slice committed once, in order); `end` then seals
+            // the S6 Local. Full builds' placeholder is never finished.
+            // R11 (S6/S3 R11): the one Exact goes to the same-ticket
+            // `Local::finish_exact`, which checks `matches_local` (original
+            // run count) and calls `exact.finish()` once; never directly.
+            // Failure arms above drop `exact` unfinished (S3: stopped).
+            (false, None) if !full => match local.as_mut() {
+                Some(lc) => lc.finish_exact(&*dir, exact).map_err(Outcome::Rejected),
+                None => Err(Outcome::Rejected(Fault::Snapshot)),
+            },
+            (false, None) => Ok(()),
+        }
+    }
+}
+
+/// Band index lists (CSR) for the strip row bands. Conservative superset:
+/// projected y range ± PAD ± one cell, x culled with the same margin.
+fn bin(s: &mut Scratch, view: &View, tris: &[V], plan: &Plan) -> Result<(), Fault> {
+    let n = tris.len() / 3;
+    let bands = view.grid[1].div_ceil(plan.strip_rows) as usize;
+    if bands >= u16::MAX as usize || n > u32::MAX as usize {
+        return Err(Fault::Size);
+    }
+    s.band.clear();
+    s.band.try_reserve(n).map_err(|_| Fault::Budget)?;
+    s.band.resize(n, [1, 0]);
+    let threads = plan.threads.clamp(1, 64);
+    let chunk = n.div_ceil(threads).max(1);
+    let bad = AtomicBool::new(false);
+    let rows = plan.strip_rows as f64;
+    std::thread::scope(|sc| {
+        for (c, out) in s.band.chunks_mut(chunk).enumerate() {
+            let bad = &bad;
+            sc.spawn(move || {
+                let base = c * chunk;
+                for (j, o) in out.iter_mut().enumerate() {
+                    let p = &tris[3 * (base + j)..3 * (base + j) + 3];
+                    if !p
+                        .iter()
+                        .flatten()
+                        .all(|x| x.is_finite() && x.abs() <= DOMAIN)
+                    {
+                        bad.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    *o = band_range(view, p, rows);
+                }
+            });
+        }
+    });
+    if bad.load(Ordering::Relaxed) {
+        return Err(Fault::NonFinite);
+    }
+    s.start.clear();
+    s.start.resize(bands + 1, 0);
+    for b in &s.band {
+        if b[0] <= b[1] {
+            for k in b[0]..=b[1] {
+                let c = &mut s.start[k as usize + 1];
+                *c = c.checked_add(1).ok_or(Fault::Budget)?;
+            }
+        }
+    }
+    for k in 0..bands {
+        s.start[k + 1] = s.start[k + 1]
+            .checked_add(s.start[k])
+            .ok_or(Fault::Budget)?;
+    }
+    let total = s.start[bands] as usize;
+    s.list.clear();
+    s.list.try_reserve(total).map_err(|_| Fault::Budget)?;
+    s.list.resize(total, 0);
+    let mut fill: Vec<u32> = s.start[..bands].to_vec();
+    for (t, b) in s.band.iter().enumerate() {
+        if b[0] <= b[1] {
+            for k in b[0]..=b[1] {
+                let f = &mut fill[k as usize];
+                s.list[*f as usize] = t as u32;
+                *f += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Band range [lo, hi] of one triangle, or [1, 0] when it misses the grid.
+fn band_range(view: &View, p: &[V], rows: f64) -> [u16; 2] {
+    let [w, h] = view.grid;
+    let rx = BIN_PAD / view.dx + 1.0;
+    let ry = BIN_PAD / view.dy + 1.0;
+    let q = [view.project(p[0]), view.project(p[1]), view.project(p[2])];
+    let (mut x0, mut x1, mut y0, mut y1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for a in q {
+        x0 = x0.min(a[0]);
+        x1 = x1.max(a[0]);
+        y0 = y0.min(a[1]);
+        y1 = y1.max(a[1]);
+    }
+    if !(x1 + rx >= 0.0 && x0 - rx < w as f64 && y1 + ry >= 0.0 && y0 - ry < h as f64) {
+        return [1, 0];
+    }
+    let r0 = (y0 - ry).floor().max(0.0);
+    let r1 = (y1 + ry).floor().min(h as f64 - 1.0);
+    [(r0 / rows) as u16, (r1 / rows) as u16]
+}
+
+/// Same margin as `band_range`, against the rect's x span.
+fn touches_x(view: &View, p: &[V], rect: Rect) -> bool {
+    let rx = BIN_PAD / view.dx + 1.0;
+    let xs = [
+        view.project(p[0])[0],
+        view.project(p[1])[0],
+        view.project(p[2])[0],
+    ];
+    let lo = xs[0].min(xs[1]).min(xs[2]);
+    let hi = xs[0].max(xs[1]).max(xs[2]);
+    hi + rx >= rect.x0 as f64 && lo - rx < rect.x1 as f64
+}
+
+/// S6 coarse ids → page-aligned rects per strip band. `gap` None: one x
+/// span per band (R1). Some(g): dirty column runs merged across gaps <= g
+/// (JC-01 trial). Either way each rect is a full recompute from the
+/// complete caster set, so clean cells inside it reproduce their values.
+/// R9: no longer used for writes (S6 exact slices replace it; widening
+/// would rewrite unauthorised pages). Kept for reference only.
+#[allow(dead_code)]
+fn dirty_strips(ids: &[u32], cw: u32, ch: u32, rows: u32, gap: Option<u32>) -> Option<Vec<Rect>> {
+    let per = rows / PAGE_SIDE;
+    if per == 0 {
+        return None;
+    }
+    let bands = ch.div_ceil(per) as usize;
+    let mut cols: Vec<Vec<u32>> = vec![Vec::new(); bands];
+    for &ci in ids {
+        if ci >= cw.checked_mul(ch)? {
+            return None;
+        }
+        cols[(ci / cw / per) as usize].push(ci % cw);
+    }
+    let mut out = Vec::new();
+    for (b, c) in cols.iter_mut().enumerate() {
+        if c.is_empty() {
+            continue;
+        }
+        c.sort_unstable();
+        c.dedup();
+        let y0 = b as u32 * rows;
+        let y1 = ((b as u32 + 1) * rows).min(ch * PAGE_SIDE);
+        let mut push = |a: u32, z: u32| {
+            out.push(Rect {
+                x0: a * PAGE_SIDE,
+                x1: z * PAGE_SIDE,
+                y0,
+                y1,
+            })
+        };
+        match gap {
+            None => push(c[0], c[c.len() - 1] + 1),
+            Some(g) => {
+                let (mut a, mut z) = (c[0], c[0] + 1);
+                for &x in &c[1..] {
+                    if x <= z.saturating_add(g) {
+                        z = x + 1;
+                    } else {
+                        push(a, z);
+                        a = x;
+                        z = x + 1;
+                    }
+                }
+                push(a, z);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Stable: nearest strip to the camera row first, ties by original order.
+fn prioritise(mut strips: Vec<Rect>, focus: Option<u32>) -> Vec<Rect> {
+    if let Some(f) = focus {
+        strips.sort_by_key(|r| ((r.y0 + r.y1) / 2).abs_diff(f));
+    }
+    strips
+}

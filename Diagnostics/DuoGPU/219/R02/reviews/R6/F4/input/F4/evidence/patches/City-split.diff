@@ -1,0 +1,8 @@
+--- A1/hardware.metal
++++ City-split/hardware.metal
+@@ -9978,3 +9978,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R6 City split

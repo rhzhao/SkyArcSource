@@ -1,0 +1,20 @@
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -121,7 +121,7 @@
+         raise TimeoutError("V219 terminal marker missing or late")
+     if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
+         raise ValueError("invalid fixed V219 request")
+-    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
++    if any(token in s for s in lines for token in ("Duo save error","Duo photo error","Duo219 stale","Duo219 unbound","Metal submission error",
+                          "Metal render target allocation failed","V3 INVALID","V1 invalid",
+                          "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
+                          "Duo capture allocation failed")):
+@@ -167,7 +167,7 @@
+     # Split only on LF. A trailing CR alone is never a completed record.
+     parts=raw.split(b'\n')
+     lines=[s.removesuffix(b'\r').decode(errors='replace') for s in parts[:-1]]
+-    markers=('Duo start','Duo done','V219 closed','Duo219 closed','Duo219 stale')
++    markers=('Duo start','Duo done','V219 closed','Duo219 closed','Duo219 stale','Duo219 unbound')
+     if any(any(m in line and not line.startswith(m) for m in markers) for line in lines):
+         raise RuntimeError('Embedded terminal marker')
+     # A split last line starts the short deadline but never authorizes copy.

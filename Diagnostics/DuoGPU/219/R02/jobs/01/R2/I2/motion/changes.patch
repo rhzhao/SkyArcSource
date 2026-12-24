@@ -1,0 +1,108 @@
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -40,7 +40,31 @@
+     sample218: (super::lab218::Stats, (u32,u64,bool)),
+     stamp: Arc<Mutex<Stamp>>,
+ }
++// I2 motion219: inclusive, zero-based, excluding the fixed lead.
++fn parse_motion219(args: &[String], mode: &str) -> Result<Option<(usize, usize)>, ()> {
++    let mut flags = args.iter().enumerate().filter(|(_, a)|
++        a.as_str() == "--motion219" || a.starts_with("--motion219="));
++    let Some((pos, key)) = flags.next() else { return Ok(None) };
++    if key != "--motion219" || flags.next().is_some() || mode != "nora-photos"
++        || args.iter().any(|a| a.starts_with("--gp219") || matches!(a.as_str(),
++            "--meter-recover" | "--v3-proof" | "--v3-hiz" | "--map-cut219"))
++        || args.windows(2).any(|p| p[0] == "--experiment219" &&
++            !matches!(p[1].as_str(), "A" | "VS" | "VO" | "V" | "G" | "GS" | "FS" | "F" | "F2"))
++    {
++        return Err(());
++    }
++    let (lo, hi) = args.get(pos + 1).ok_or(())?.split_once('-').ok_or(())?;
++    let index = |s: &str| -> Result<usize, ()> {
++        if !s.bytes().all(|b| b.is_ascii_digit()) { return Err(()) }
++        s.parse::<usize>().map_err(|_| ())
++    };
++    let (lo, hi) = (index(lo)?, index(hi)?);
++    if lo > hi || hi >= 630 || hi - lo >= 32 { return Err(()) }
++    Ok(Some((lo, hi)))
++}
++
+ pub(super) struct Trial {
++    motion219: Option<(usize, usize)>,
+     pub photos: bool,
+     nora: Option<u8>,
+     nora_throttle: f64,
+@@ -85,6 +109,10 @@
+                 .map(|p| p[1].as_str())
+         };
+         let mode = arg("--duo")?;
++        let Ok(motion219) = parse_motion219(args, mode) else {
++            eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
++            return None;
++        };
+         let airframe = mode == "airframe" && cfg!(feature = "arc49");
+         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+             let unique = |key: &str| {
+@@ -182,8 +210,15 @@
+             eprintln!("Duo directory: {e}");
+             return None;
+         }
++        if motion219.is_some() {
++            if let Err(e) = fs::create_dir(path.join("Motion")) {
++                eprintln!("Duo save error Motion directory: {e}");
++                return None;
++            }
++        }
+         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
+         Some(Self {
++            motion219,
+             photos,
+             airframe,
+             photo_weather,
+@@ -257,6 +292,11 @@
+     pub fn settle(&self) -> bool {
+         self.nora.is_none() && (self.photos || self.diagnostic)
+     }
++    fn motion_index219(&self, frame: usize) -> Option<usize> {
++        let (lo, hi) = self.motion219?;
++        let index = frame.checked_sub((nora::LEAD * 30.) as usize)?;
++        (lo..=hi).contains(&index).then_some(index)
++    }
+     fn capture(&self) -> bool {
+         self.photos && (self.nora.is_none() ||
+             nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
+@@ -405,7 +445,8 @@
+         if v.pose.arc49 != self.airframe {
+             self.interrupted = true;
+         }
+-        if self.capture() {
++        // Only the readback gate expands. capture() still defines shot and GP identity.
++        if self.capture() || (!self.interrupted && self.motion_index219(self.frames.len()).is_some()) {
+             let size = [base.width() as u32, base.height() as u32];
+             let Some(read) = texture(d, size, COLOR, true) else {
+                 eprintln!("Duo capture allocation failed");
+@@ -555,7 +596,12 @@
+         } else {
+             self.path.clone()
+         };
+-        let dest = if self.nora.is_some() {
++        // observe has appended the committed row. Reuse its one readback.
++        let motion = self.frames.len().checked_sub(1).and_then(|frame| self.motion_index219(frame));
++        let motion_path = |i: usize| dir.join("Motion").join(format!("frame-{i:04}.png"));
++        let dest = if let Some(i) = motion.filter(|i| !nora::PHOTOS.contains(i)) {
++            motion_path(i)
++        } else if self.nora.is_some() {
+             dir.join(format!("Nora-{:02}.png",self.id))
+         } else {
+             dir.join(format!("{:02}.png",self.id))
+@@ -571,6 +617,10 @@
+         let mut writer = png.write_header()?;
+         writer.write_image_data(&bytes)?;
+         writer.finish()?;
++        if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
++            // The numbered PNG is final. Copy encoded bytes, never the texture again.
++            fs::copy(&dest, motion_path(i))?;
++        }
+         if cold {
+             self.cold_photo = Some(
+                 self.frames

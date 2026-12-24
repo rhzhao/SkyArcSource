@@ -1,0 +1,464 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R2/P2/upload.rs	2026-12-20 02:53:05
++++ upload.rs	2026-12-20 03:12:49
+@@ -1,8 +1,17 @@
+-//! 07 / P2 · R2 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R3 · solar219 staged build, S6-verified activation, reclaim.
+ //!
+ //! Scope: only the town_sun city query table (P1 DIR + POOL). Casters are the
+-//! final city AS point stream of the granted snapshot, off-camera included.
++//! final city AS point stream of the granted snapshot, off-camera included
++//! (cross-block buildings and off-screen receivers alike); moving lights,
++//! fire, lightning stay outside 07 and are evaluated independently (C02).
+ //!
++//! R3 (D/reviews/R2/07/decision.md): the grant's cancellation handle lives
++//! in the stage and is checked before any ring slot or copy (N07-R2-03);
++//! `begin` discards an existing stage only after full validation and every
++//! allocation is length-checked (N07-R2-04); `Bound` reports logical POOL
++//! capacity and real buffer words separately, page_cap 0 legal (N07-R2-01);
++//! optional shared scratch across profiles (JC-R2-02, default off).
++//!
+ //! R2 contract (D/reviews/R1/07/decision.md, N07-01/02/03/08/09, JC-02):
+ //! * No private epoch. Every build carries the S6 grant: `layout_ticket()`
+ //!   (snapshot, epoch, both non-zero), the opaque S6 `Key` and its live check.
+@@ -34,7 +43,7 @@
+ };
+ use std::collections::{BTreeMap, VecDeque};
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+-use std::sync::{mpsc, Condvar, Mutex};
++use std::sync::{mpsc, Arc, Condvar, Mutex};
+ 
+ /// C02 PAD in metres; binning adds one more whole cell on every side.
+ const BIN_PAD: f64 = 0.05;
+@@ -79,9 +88,21 @@
+     /// `Scope::Coarse` requires `base == Some(resident())`.
+     pub base: Option<K>,
+     pub scope: Scope<'a>,
+-    pub live: &'a dyn Guard,
++    /// Owned cancellation handle (N07-R2-03): kept by the staged candidate
++    /// so `activate` / `complete` can refuse a cancelled grant before any
++    /// ring slot is taken or any byte is copied.
++    pub live: Live,
+ }
+ 
++/// S6 cancellation check that a staged candidate can hold, e.g.
++/// `Arc::new(move || req.live())` with `req: dirty::Upload` (Clone).
++pub type Live = Arc<dyn Guard + Send>;
++
++/// JC-R2-02 trial (independent, default off): one binning / plane
++/// workspace shared by the day and dusk profiles. Never changes table bytes.
++#[derive(Default)]
++pub struct SharedScratch(Scratch);
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct Plan {
+     /// Strip height in fine rows, multiple of 8.
+@@ -149,6 +170,8 @@
+     pub discarded: u64,
+     pub budget_rejects: u64,
+     pub scratch_bytes: u64,
++    /// JC-R2-02: builds that reused the previous binning.
++    pub bins_reused: u64,
+ }
+ 
+ /// One immutable {DIR, POOL} pair for one frame. Lengths are the real
+@@ -160,8 +183,13 @@
+     pub cpu: &'a DirBuf,
+     pub key: K,
+     pub ticket: Ticket,
++    /// Real DIR buffer words (may include an aligned tail).
+     pub dir_words: u32,
++    /// Real POOL buffer words (page_cap 0: placeholder of >= 4 words).
+     pub pool_words: u32,
++    /// Logical POOL capacity, page_cap × 132 (0 is legal: coarse only).
++    /// N07-R2-01: hosts check capacity <= real words, never words % 132.
++    pub pool_logical_words: u32,
+     /// False → bind with flags 0 (the frame's AS is another snapshot).
+     pub certified: bool,
+ }
+@@ -201,6 +229,8 @@
+     base_gen: Option<u64>,
+     /// DIR ring slot already holding `dir` (unbound until activation).
+     ring: Option<usize>,
++    /// The grant's cancellation handle (N07-R2-03).
++    live: Live,
+ }
+ 
+ #[derive(Default)]
+@@ -211,7 +241,31 @@
+     gather: Vec<Vec<V>>,
+     /// Reused (hi, lo, all_min) strip planes; same type as `Planes`.
+     planes: Vec<Planes>,
++    /// Inputs the current `band/start/list` were built from (JC-R2-02).
++    bins: Option<BinTag>,
++}
++
++/// Exact inputs of one binning: projection, band height, the read-only
++/// point stream (address, length) and the S6 snapshot that fixes its
++/// content. Any difference rebins.
++#[derive(Clone, Copy)]
++struct BinTag {
++    view: View,
++    rows: u32,
++    ptr: usize,
++    len: usize,
++    snapshot: u32,
++}
++impl BinTag {
++    fn same(&self, o: &BinTag) -> bool {
++        same_view(&self.view, &o.view)
++            && self.rows == o.rows
++            && self.ptr == o.ptr
++            && self.len == o.len
++            && self.snapshot == o.snapshot
++    }
+ }
++
+ impl Scratch {
+     fn bytes(&self) -> u64 {
+         let p: usize = self
+@@ -256,6 +310,10 @@
+     retired_upto: u64,
+     staged: Option<Stage<K>>,
+     scratch: Scratch,
++    /// JC-R2-02 trial: when set, `scratch` stays empty and jobs borrow this.
++    shared: Option<Arc<Mutex<SharedScratch>>>,
++    /// JC-R2-02 trial: skip rebinning on identical inputs (default off).
++    reuse_bins: bool,
+     pub stats: Stats,
+ }
+ 
+@@ -291,7 +349,13 @@
+             return Err(Fault::Size);
+         }
+         let pool = PoolBuf::new(page_cap)?;
+-        let gpu_pool = alloc(pool.bytes().len().max(16)).ok_or(Fault::Budget)?;
++        // page_cap 0 (coarse only) still binds a real, never-read buffer.
++        let need = pool.bytes().len().max(16);
++        let gpu_pool = alloc(need).ok_or(Fault::Budget)?;
++        // N07-R2-04: an allocator returning less than asked is a failure.
++        if gpu_pool.len() < need || gpu_pool.len() / 4 > u32::MAX as usize {
++            return Err(Fault::Budget);
++        }
+         Ok(Self {
+             alloc,
+             page_cap,
+@@ -312,10 +376,53 @@
+             retired_upto: 0,
+             staged: None,
+             scratch: Scratch::default(),
++            shared: None,
++            reuse_bins: false,
+             stats: Stats::default(),
+         })
+     }
+ 
++    /// JC-R2-02 trial switch: reuse the previous strip binning when view,
++    /// strip height, point stream (address, length) and S6 snapshot are all
++    /// identical. Off (default) rebins on every build, as in R2.
++    pub fn reuse_bins(&mut self, on: bool) {
++        self.reuse_bins = on;
++    }
++
++    /// JC-R2-02 trial switch: borrow binning / plane scratch from `s`
++    /// (shared with the other profile). Not calling it keeps R2 behaviour.
++    pub fn share_scratch(&mut self, s: Arc<Mutex<SharedScratch>>) {
++        self.scratch = Scratch::default();
++        self.shared = Some(s);
++    }
++
++    /// Own scratch, or the shared one (left empty while borrowed; a
++    /// concurrent borrower simply gets a fresh empty workspace — no wait).
++    fn borrow_scratch(&mut self) -> Scratch {
++        match &self.shared {
++            Some(s) => match s.lock() {
++                Ok(mut g) => std::mem::take(&mut g.0),
++                Err(_) => Scratch::default(),
++            },
++            None => std::mem::take(&mut self.scratch),
++        }
++    }
++
++    /// Return scratch; the shared slot keeps whichever workspace is larger.
++    fn return_scratch(&mut self, mine: Scratch) {
++        self.stats.scratch_bytes = self.stats.scratch_bytes.max(mine.bytes());
++        match &self.shared {
++            Some(s) => {
++                if let Ok(mut g) = s.lock() {
++                    if g.0.bytes() < mine.bytes() {
++                        g.0 = mine;
++                    }
++                }
++            }
++            None => self.scratch = mine,
++        }
++    }
++
+     fn pool_words(&self) -> usize {
+         self.page_cap as usize * layout::PAGE_WORDS
+     }
+@@ -368,6 +475,7 @@
+         };
+         let dir_words = u32::try_from(self.ring[i].mem.len() / 4).ok()?;
+         let pool_words = u32::try_from(self.gpu_pool.len() / 4).ok()?;
++        let pool_logical_words = u32::try_from(self.pool_words()).ok()?;
+         let r = &mut self.ring[i];
+         r.last_use = r.last_use.max(serial);
+         let key = r.key?;
+@@ -379,14 +487,20 @@
+             ticket: r.ticket,
+             dir_words,
+             pool_words,
++            pool_logical_words,
+             certified,
+         })
+     }
+ 
+     /// Completed handler of command buffer `serial` (any status). Requires
+     /// in-order completion on one queue, or pass the minimum watermark.
++    /// Also drops a staged candidate whose grant was cancelled, returning
++    /// its slots at once instead of holding them until the next build.
+     pub fn complete(&mut self, serial: u64) {
+         self.completed = self.completed.max(serial);
++        if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
++            self.discard();
++        }
+         self.reclaim();
+     }
+ 
+@@ -403,8 +517,14 @@
+             return Activate::NotStaged;
+         };
+         if st.ticket != ticket {
++            // Caller's ticket is not this candidate's: refuse, keep the stage.
+             return Activate::Refused;
+         }
++        if !st.live.live() {
++            // N07-R2-03: cancelled grant → no ring slot, no copy, no verify.
++            self.discard();
++            return Activate::Refused;
++        }
+         if st.base_gen != self.live_generation() {
+             // Partial bookkeeping was taken against another live DIR.
+             self.discard();
+@@ -495,7 +615,8 @@
+         let Some(mut st) = self.staged.take() else {
+             return false;
+         };
+-        if st.ring.is_none() {
++        // N07-R2-03: a cancelled grant never takes a ring slot or copies.
++        if st.ring.is_none() && st.live.live() {
+             st.ring = self.upload_stage(&st);
+         }
+         let done = st.ring.is_some();
+@@ -528,8 +649,16 @@
+             moved += r.len() as u64;
+         }
+         let ring = &mut self.ring[i];
+-        // SAFETY: slot retired (not pinned, last use completed), sized.
+-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.mem.ptr(), bytes.len()) };
++        let cap = ring.mem.len();
++        if cap < bytes.len() {
++            return None;
++        }
++        // SAFETY: slot retired (not pinned, last use completed); cap checked.
++        // The aligned tail past the DIR is zeroed so no stale words remain.
++        unsafe {
++            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.mem.ptr(), bytes.len());
++            std::ptr::write_bytes(ring.mem.ptr().add(bytes.len()), 0, cap - bytes.len());
++        }
+         copy_words(&mut ring.cpu, &st.dir);
+         ring.key = None;
+         self.stats.uploaded_pages += st.written.len() as u64;
+@@ -589,15 +718,25 @@
+     fn take_ring(&mut self, bytes: usize) -> Option<usize> {
+         self.reclaim();
+         let free = (0..self.ring.len()).find(|&i| self.ring_free(i));
++        // N07-R2-04: aligned allocators may round up; reuse within 2x, and
++        // treat any buffer shorter than asked as an allocation failure.
++        let fits = |len: usize| len >= bytes && len <= bytes.saturating_mul(2);
+         match free {
+-            Some(i) if self.ring[i].mem.len() == bytes => Some(i),
++            Some(i) if fits(self.ring[i].mem.len()) => Some(i),
+             Some(i) => {
+                 // Retired, so no GPU user: safe to replace (grid changed).
+-                self.ring[i].mem = (self.alloc)(bytes)?;
++                let mem = (self.alloc)(bytes)?;
++                if mem.len() < bytes {
++                    return None;
++                }
++                self.ring[i].mem = mem;
+                 Some(i)
+             }
+             None if self.ring.len() < RING_MAX => {
+                 let mem = (self.alloc)(bytes)?;
++                if mem.len() < bytes {
++                    return None;
++                }
+                 self.ring.push(Ring {
+                     mem,
+                     cpu: DirBuf { words: Vec::new() },
+@@ -626,10 +765,21 @@
+             }
+             self.ring.pop();
+         }
+-        self.scratch.planes.truncate(1);
+-        self.scratch.gather.truncate(1);
++        let shrink = |s: &mut Scratch| {
++            s.planes.truncate(1);
++            s.gather.truncate(1);
++        };
++        match &self.shared {
++            Some(s) => {
++                if let Ok(mut g) = s.lock() {
++                    shrink(&mut g.0);
++                }
++            }
++            None => shrink(&mut self.scratch),
++        }
+     }
+ 
++    /// Own resident bytes; a shared scratch is accounted once by its owner.
+     pub fn resident_bytes(&self) -> u64 {
+         let ring: usize = self
+             .ring
+@@ -691,8 +841,8 @@
+             Ok(j) => j,
+             Err(o) => return o,
+         };
+-        let r = Job::run(&mut job, tris, plan, policy, grant.live);
+-        self.end(job, r, grant.live)
++        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
++        self.end(job, r, &*grant.live)
+     }
+ 
+     /// Shared owner: the frame thread keeps calling acquire/complete/activate
+@@ -713,9 +863,9 @@
+             Ok(j) => j,
+             Err(o) => return o,
+         };
+-        let r = Job::run(&mut job, tris, plan, policy, grant.live);
++        let r = Job::run(&mut job, tris, plan, policy, &*grant.live);
+         match cell.lock() {
+-            Ok(mut s) => s.end(job, r, grant.live),
++            Ok(mut s) => s.end(job, r, &*grant.live),
+             // Poisoned owner: the job (and its POOL mirror) is dropped; the
+             // table owner is unusable anyway and the caller falls back to A.
+             Err(_) => Outcome::Rejected(Fault::Budget),
+@@ -756,8 +906,8 @@
+         if !grant.live.live() {
+             return Err(Outcome::Cancelled);
+         }
+-        // A valid new grant supersedes any staged candidate (not bindable).
+-        self.discard();
++        // N07-R2-04: the staged candidate is discarded only after every
++        // check below has passed (just before the POOL is checked out).
+         let (cw, ch) = (w / PAGE_SIDE, h / PAGE_SIDE);
+         let partial = matches!(grant.scope, Scope::Coarse(_));
+         let base_ok = self.live.is_some()
+@@ -796,18 +946,41 @@
+         for r in &strips {
+             clear_rect(&mut dir, *r, cw, ch, &mut retired);
+         }
+-        let mut scratch = std::mem::take(&mut self.scratch);
+-        if !strips.is_empty() {
+-            if let Err(f) = bin(&mut scratch, view, tris, plan) {
+-                self.scratch = scratch;
++        let mut scratch = self.borrow_scratch();
++        let tag = BinTag {
++            view: *view,
++            rows: plan.strip_rows,
++            ptr: tris.as_ptr() as usize,
++            len: tris.len(),
++            snapshot: t.snapshot,
++        };
++        let reuse = self.reuse_bins && scratch.bins.as_ref().is_some_and(|b| b.same(&tag));
++        if reuse && !strips.is_empty() {
++            self.stats.bins_reused += 1;
++        }
++        if !strips.is_empty() && !reuse {
++            scratch.bins = None;
++            let built = bin(&mut scratch, view, tris, plan);
++            if built.is_ok() {
++                scratch.bins = Some(tag);
++            }
++            if let Err(f) = built {
++                self.return_scratch(scratch);
+                 if f == Fault::Budget {
+                     self.stats.budget_rejects += 1;
+                 }
+                 return Err(Outcome::Rejected(f));
+             }
+         }
++        if !grant.live.live() {
++            self.return_scratch(scratch);
++            return Err(Outcome::Cancelled);
++        }
++        // A fully validated new grant supersedes any staged candidate (never
++        // bindable): its new slots return to the POOL before the checkout.
++        self.discard();
+         let Some(pool) = self.pool.take() else {
+-            self.scratch = scratch;
++            self.return_scratch(scratch);
+             return Err(Outcome::Busy);
+         };
+         Ok(Job {
+@@ -824,6 +997,7 @@
+             min: self.columns & layout::COL_NEAR != 0,
+             full: !partial,
+             base_gen: self.live_generation(),
++            live: grant.live.clone(),
+         })
+     }
+ 
+@@ -843,15 +1017,17 @@
+             visits,
+             full,
+             base_gen,
++            live: handle,
+             ..
+         } = job;
+         self.pool = Some(pool);
+         self.flush_deferred();
+-        self.scratch = scratch;
+-        self.stats.scratch_bytes = self.stats.scratch_bytes.max(self.scratch.bytes());
++        self.return_scratch(scratch);
+         self.reclaim();
+         let r = match r {
+-            Ok(()) if !live.live() => Err(Outcome::Cancelled),
++            // Either the caller's guard or the grant's own handle (same S6
++            // request in practice) being dead cancels before staging.
++            Ok(()) if !live.live() || !handle.live() => Err(Outcome::Cancelled),
+             // Another activation happened meanwhile: `retired` is stale.
+             Ok(()) if base_gen != self.live_generation() => Err(Outcome::Cancelled),
+             other => other,
+@@ -889,6 +1065,7 @@
+             ticket,
+             base_gen,
+             ring: None,
++            live: handle,
+         });
+         // Best effort now; `activate` retries before calling S6.
+         let _ = self.stage_upload();
+@@ -916,6 +1093,13 @@
+         for cx in p.x0..p.x1.min(cw) {
+             let ci = (cy * cw + cx) as usize;
+             let e = dir.get(ci);
++            // P1 v2/R3 invalidate already wrote UNKNOWN (and cleared tail
++            // columns and intersecting summary tiles). Touch the entry only
++            // if it did not (older layout), so P1-maintained derived data is
++            // never rewritten behind P1's back.
++            if e.page == 0 && e.seal == 0 {
++                continue;
++            }
+             if e.page != 0 {
+                 let s = e.page - 1;
+                 if !retired[before..].contains(&s) {
+@@ -944,6 +1128,8 @@
+     min: bool,
+     full: bool,
+     base_gen: Option<u64>,
++    /// The grant's cancellation handle, moved into the stage by `end`.
++    live: Live,
+ }
+ 
+ /// (hi, lo, all_min). all_min is per coarse cell and used only with `min`.

@@ -1,0 +1,562 @@
+--- tmp/parent/patch.py	2026-12-20 08:46:53
++++ patch.py	2026-12-20 08:57:17
+@@ -1,4 +1,4 @@
+-"""07/M2 R23 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R24 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -559,10 +559,24 @@
+     src = a1_sources()
+     v = {lib: transform(src[lib], mode_override or LIBS[lib], s4, rows, embed) for lib in S07_LIBS}
+     if post:
+-        v = {lib: post(t) for lib, t in v.items()}
++        # R24 (S5 R24): post is called per library with THAT library's frozen
++        # A1 text (a_lib=src[lib]), never the first library's for all three.
++        # A single-argument post (older callers) keeps working; S5 then checks
++        # the same-library A1 digest itself.
++        per_lib = 'a_lib' in inspect.signature(post).parameters
++        v = {lib: (post(t, a_lib=src[lib]) if per_lib else post(t)) for lib, t in v.items()}
+     if embed is not None and (mode_override or 'both') != 'split':
+-        for t in v.values():
+-            embed[2](t)  # C02 check_site: origin lifted once, direction = this frame uniform
++        for lib, t in v.items():
++            # R24 (C02 R23/R24): check_site gets the SAME library's A1 text, so a
++            # library that comes back 'A' (S5 split branch) is byte-checked
++            # against its own frozen A1 town_sun; 'site' = origin lifted once,
++            # direction = this frame uniform. Without a post nothing may turn
++            # a 'both'/'on' library back into A.
++            got = embed[2](t, a_lib=src[lib])
++            if got not in ('A', 'site'):
++                raise RuntimeError(f'C02 check_site({lib}) returned {got!r}')
++            if got == 'A' and not post:
++                raise RuntimeError(f'C02 check_site({lib}): A without any post-transform')
+     if (mode_override or 'both') in ('both', 'on', 'split'):
+         chain(v)
+     return v
+@@ -860,7 +874,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R23',
++        'job': '07/M2 R24',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+@@ -1369,6 +1383,17 @@
+     return dict(tiered=k['s4_tiered'], mono_period=k['mono_period'], coalesce=k['s4_coalesce'],
+                 wave=k['s4_wave'], row_mask=k['s4_row_mask'], order=k['s4_order'], shared=k['s4_shared'],
+                 day_empty=k['s4_day_empty'], dusk_range=k['s4_dusk_range'], lean_page=lean_page)
++
++
++def _head_keys(fn, prefix=''):
++    """R24 (S4/S5 R24): the two independent-head keys, strict False (M2 opens
++    no lazy_head / no_tail head; no recipe code is borrowed from 0710-0712),
++    passed only to an owner entry whose signature accepts them; an older
++    owner gets the unchanged R23 call. S4 takes them bare, S5 with 's4_'."""
++    if not callable(fn):
++        return {}
++    params = inspect.signature(fn).parameters
++    return {prefix + n: False for n in ('lazy_head', 'no_tail') if prefix + n in params}
+ 
+ 
+ def _dest(mod, who, r, work, src, problems):
+@@ -1493,9 +1518,24 @@
+             # R18: S4's own option validator with the RAW lean_page value (None =
+             # S4 auto: shared + mono_period + period bit), before any write.
+             try:
+-                mod.validate_options(**_s4_opts(k, s4_lean_page))
++                mod.validate_options(**_s4_opts(k, s4_lean_page), **_head_keys(mod.validate_options))
+             except (AttributeError, TypeError, ValueError) as e:
+                 problems.append(f'S4 invalid options: {e}')
++            # R24 (S4 R24 reader_manifest, optional): recipe bits must agree with
++            # M2's S6 key: header_code 0 (regular reader; M2 opens no lazy_head /
++            # no_tail head, never borrows 0710-0712) and lean_code == M2's
++            # S07_LEAN_PAGE code (None 0, True 1, False 2 -> recipe 0x0710+code).
++            rm = getattr(mod, 'reader_manifest', None)
++            if callable(rm):
++                try:
++                    man = rm(**_s4_opts(k, s4_lean_page), **_head_keys(rm))
++                    want = 0 if s4_lean_page is None else (1 if s4_lean_page else 2)
++                    if man.get('header_code') != 0:
++                        problems.append(f"S4 reader_manifest header_code {man.get('header_code')!r} != 0 (independent head not wired)")
++                    if man.get('lean_code') != want:
++                        problems.append(f"S4 reader_manifest lean_code {man.get('lean_code')!r} != M2 S07_LEAN_PAGE {want}")
++                except (TypeError, ValueError) as e:
++                    problems.append(f'S4 reader_manifest refused: {e}')
+             _dest(mod, 'S4', r, work, src, problems)  # R23: after the option conflicts
+         if who == 'S5':
+             # R17: S5's own option validator (shared with its generator), BEFORE
+@@ -1506,7 +1546,8 @@
+                     enabled=k['floor'], outline_fence=k['outline_fence'], s5_ctx=k['s5_ctx'],
+                     s5_prune=k['s5_prune'], s5_compact=k['s5_compact'],
+                     s5_branch=keys.get('s5_branch', 'off'), live=k['s5_live'],
+-                    lazy=k['s5_lazy'], zero_mul_guard=k['zero_mul_guard'])
++                    lazy=k['s5_lazy'], zero_mul_guard=k['zero_mul_guard'],
++                    **_head_keys(getattr(mod, 'validate_options', None), 's4_'))
+                 if resolved not in S5_BRANCHES:
+                     problems.append(f'S5 validate_options returned an unknown branch {resolved!r}')
+             except (AttributeError, TypeError, ValueError) as e:
+@@ -1606,7 +1647,7 @@
+                 wk = _owner_kw(mod.apply, w, src)
+                 if who == 'S4':
+                     # R18: every S4 key explicit and lean_page raw (same set as preflight).
+-                    mod.apply(r, **_s4_opts(keys, s4_lean_page), **wk)
++                    mod.apply(r, **_s4_opts(keys, s4_lean_page), **_head_keys(mod.apply), **wk)
+                 elif who == 'S2':
+                     rk = {'strip_reuse': True} if s2_strip_reuse else {}
+                     mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk, **wk)
+@@ -1633,13 +1674,22 @@
+         if use_s5 and (s5 is None or not hasattr(s5, 'with_floor')):
+             raise RuntimeError('S5 with_floor unavailable')
+ 
+-        def post(text):
++        def post(text, a_lib=None):
+             if use_s5:
+                 extra_kw = {'s5_branch': s5_branch} if s5_branch != 'off' else {}
+                 if s5_live:
+                     extra_kw['live'] = True
+                 if s5_lazy:
+                     extra_kw['lazy'] = True
++                # R24 (S5 R24): same-library A1 text and the two S4 header keys
++                # (strict False: M2 opens no independent head) only when S5's
++                # with_floor accepts them; otherwise the R23 call is unchanged.
++                fp = inspect.signature(s5.with_floor).parameters
++                if a_lib is not None and 'a_lib' in fp:
++                    extra_kw['a_lib'] = a_lib
++                for k4 in ('s4_lazy_head', 's4_no_tail'):
++                    if k4 in fp:
++                        extra_kw[k4] = False
+                 text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s5_prune=s5_prune,
+                                       s5_compact=s5_compact, **extra_kw)
+             if zero_mul_guard:
+--- tmp/parent/m2.rs	2026-12-20 08:46:53
++++ m2.rs	2026-12-20 08:57:17
+@@ -1,4 +1,4 @@
+-//! 07/M2 R13 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R24 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -337,6 +337,12 @@
+     drained: bool,
+     /// R23: the drain was refused for good (Disabled / Err): stays A.
+     drain_dead: bool,
++    /// R24 (P2 per-direction gather-free): Some(spec) only when admission
++    /// reserved this direction as gather-free (SplitOpts.dusk_indexed); every
++    /// later build (re-activation included) re-checks the ACTUAL route with
++    /// P2 `gather_free_for(schedule, spec, day)` before its ticket and refuses
++    /// when the route would gather. None = conservative admission (no check).
++    gather_spec: Option<upload::PeakSpec>,
+     /// R18: this pair's clone of the scene's SceneUse; LAST field, so it
+     /// drops after the Solar Arc and every other resource of the pair.
+     scene_use: Option<dirty::SceneUse>,
+@@ -542,9 +548,20 @@
+                 // stamps. Activate keeps it; DropOriginal = A for this world;
+                 // NoCommit = mixed world (frames then isolate via frame_state_world).
+                 Ok((mut p, reserve)) => {
+-                    let world = world_of(Some(&stamp));
+-                    match admit07::init_world(world, &scene_stamps(&p.frame)) {
+-                        admit07::InitWorld07::Activate => {
++                    // R24 (S6 R24 first build): the world also comes through S6
++                    // (actual AS registered, confirmed 0, no directions yet);
++                    // an Err never activates (dropped like NoCommit).
++                    let world = match world_of(Some(&stamp)) {
++                        admit07::World07::Known(c) => {
++                            dirty::freeze_scene(Some(c), 0, std::iter::empty::<&Tracker>()).map(|w| match w {
++                                Some(c) => admit07::World07::Known(c),
++                                None => admit07::World07::Unknown,
++                            })
++                        }
++                        unknown => Ok(unknown),
++                    };
++                    match world.map(|w| admit07::init_world(w, &scene_stamps(&p.frame))) {
++                        Ok(admit07::InitWorld07::Activate) => {
+                             eprintln!(
+                                 "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} low={:?}",
+                                 start.elapsed(),
+@@ -716,6 +733,16 @@
+             }
+             return;
+         };
++        // R24 (S6 R24): resume freezes the world first too; only Known(now)
++        // may start a rebuild. Err / Unknown: drain and hand back only.
++        match freeze_world(&s) {
++            Ok(admit07::World07::Known(_)) => {}
++            other => {
++                let _ = drain_revoked_pairs(&mut s);
++                eprintln!("SkyArc 07 re-activation not started: world {other:?} (drain only)");
++                return;
++            }
++        }
+         let withdrawn = WITHDRAWN.load(Ordering::Acquire);
+         // R20b (N07-R8-03): with a shared workspace the two directions rebuild
+         // one after the other (the lend is exclusive); a Busy is not a failure.
+@@ -760,6 +787,16 @@
+         let faults: Vec<u32> = {
+             let mut s = self.lock();
+             release(&mut s);
++            // R24: same rule as begin. The world is frozen first; poll never
++            // settles, publishes or reissues under ANY world (only begin's Known
++            // frame does), so Err / Unknown / Known all reduce to drain and
++            // hand back here. The freeze is still taken so a lost stamp or a
++            // floor breach is observed before draining (no stale Tracker
++            // borrow, nothing cached).
++            let world = freeze_world(&s);
++            if let Err(e) = &world {
++                eprintln!("SkyArc 07 poll: world not frozen ({e:?}); drain only");
++            }
+             let _ = drain_revoked_pairs(&mut s); // R23: keep draining on every poll
+             s.pairs.iter_mut().filter_map(|p| p.fault.take()).collect()
+         };
+@@ -781,49 +818,13 @@
+         // snapshot NoCommit) through `abandon`; the watermark is the contiguous
+         // prefix only.
+         release(s);
+-        // Frame boundary: a finished re-activation may become live here.
+-        let stamp = s.stamp; // R23: current external world for publish_world
+-        for p in &mut s.pairs {
+-            settle(p, world_of(stamp.as_ref()));
+-        }
+-        let _ = drain_revoked_pairs(s); // R23: keep draining revoked pairs every frame
+-        // R20b (N07-R8-03): under a shared workspace re-activations run one at a
+-        // time; when none is running, the next deferred direction starts here.
+-        if s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some()) {
+-            s.deferred = false;
+-            if let (Some(stamp), Some(source)) = (s.stamp, s.source.clone()) {
+-                let withdrawn = WITHDRAWN.load(Ordering::Acquire);
+-                let mut started = false;
+-                let mut more = false;
+-                for p in &mut s.pairs {
+-                    if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
+-                        continue;
+-                    }
+-                    if started {
+-                        more = true;
+-                        continue;
+-                    }
+-                    // R22: the revoked old live of this pool goes back first.
+-                    if !p.drained {
+-                        match release_old_live(p) {
+-                            Ok(()) => p.drained = true,
+-                            Err(retry) => {
+-                                more |= retry;
+-                                continue;
+-                            }
+-                        }
+-                    }
+-                    match start_rebuild(p, stamp, source.clone()) {
+-                        Ok(r) => {
+-                            p.rebuild = Some(r);
+-                            started = true;
+-                        }
+-                        Err(e) => eprintln!("SkyArc 07 deferred re-activation not started: {e}"),
+-                    }
+-                }
+-                s.deferred = more;
+-            }
+-        }
++        // R24 (C02/S6 R24, N07 R23 785–787 vs 839): the ONE S6-checked external
++        // world is frozen FIRST, before settle, drain-and-reissue, the deferred
++        // restart or any table choice (R23 settled first and froze later: a
++        // window where a candidate could publish under a lost stamp, below the
++        // withdrawal floor or into a mixed world). Same world for the whole
++        // lock section; never cached across frames.
++        let frozen = freeze_world(s);
+         // R20 (C02 frame_state_world): the WORLD is judged on EVERY command
+         // buffer before any pair is chosen — also with no pair at all. World =
+         // the actual AS this Slot registered (one Scene::build: publisher,
+@@ -834,23 +835,20 @@
+         // Ok(None) = untracked world with no table ⇒ Unknown (A); Err = tracked
+         // but stamp lost or below the floor ⇒ whole-frame NoCommit (never an
+         // invented stamp from an old table).
+-        let current = s.stamp.as_ref().map(|st| admit07::SceneStamps07 {
+-            publisher: st.snapshot,
+-            accel: st.snapshot,
+-            blocks: st.snapshot,
+-            lights: st.snapshot,
+-        });
+-        let frozen = dirty::freeze_scene(current, s.floor, s.pairs.iter().map(|p| &p.tracker));
+         s.serial += 1;
+         let serial = s.serial;
+         s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         let world = match frozen {
+-            Ok(Some(c)) => admit07::World07::Known(c),
+-            Ok(None) => admit07::World07::Unknown,
++            Ok(w) => w,
+             Err(e) => {
+                 if let Some(back) = s.inflight.back_mut() {
+                     back.2 = true;
+                 }
++                // R24: an error frame only drains and hands back (S6
++                // drain_revoked, Waiting retried later): no settle, no
++                // publish, no reissue, no deferred restart, no table choice.
++                // A finished candidate stays in `p.rebuild` for a Known frame.
++                let _ = drain_revoked_pairs(s);
+                 // Real buffers stay bound for variant libraries; the buffer is dropped.
+                 s.current = s.pairs.first().map(|p| Frame07 {
+                     dir: p.dir.clone(),
+@@ -863,6 +861,17 @@
+                 return;
+             }
+         };
++        // Frame boundary, under the frozen world only: a finished re-activation
++        // may become live (Known: publish_world(world, &built_for, &now);
++        // Unknown: KeepOld without ever passing candidate stamps as now), then
++        // drain, then the deferred serial restart (Known only).
++        for p in &mut s.pairs {
++            settle(p, world);
++        }
++        let _ = drain_revoked_pairs(s); // R23: keep draining revoked pairs every frame
++        // R20b (N07-R8-03): under a shared workspace re-activations run one at a
++        // time; when none is running, the next deferred direction starts here.
++        restart_deferred(s, world);
+         if s.pairs.is_empty() {
+             // No table: original library (no 07 slots declared). A mixed world
+             // still must not be committed (R19 returned early without asking).
+@@ -1213,6 +1222,74 @@
+     }
+ }
+ 
++/// R24 (S6 R24 freeze_host semantics; freeze_host itself NOT WIRED, S6 code
++/// not arrived): the ONE S6-checked external world of this lock section, taken
++/// FIRST (before settle, drain-and-reissue, deferred restart or table choice)
++/// by begin, poll and resume alike. One call to R23 `freeze_scene` with the
++/// registered AS stamp, the confirmed floor and every direction's tracker; no
++/// Tracker borrow survives the call. Ok(Known(now)) is the only world that may
++/// settle/publish, (re)start a rebuild or choose a table; Ok(Unknown) = A
++/// only; Err (stamp lost, below a confirmed floor, mixed generations) =
++/// whole-frame NoCommit: drain and hand back only, never publish or reissue.
++fn freeze_world(s: &Inner) -> Result<admit07::World07, dirty::Error> {
++    let current = s.stamp.as_ref().map(|st| admit07::SceneStamps07 {
++        publisher: st.snapshot,
++        accel: st.snapshot,
++        blocks: st.snapshot,
++        lights: st.snapshot,
++    });
++    match dirty::freeze_scene(current, s.floor, s.pairs.iter().map(|p| &p.tracker))? {
++        Some(c) => Ok(admit07::World07::Known(c)),
++        None => Ok(admit07::World07::Unknown),
++    }
++}
++
++/// R24: drain-and-reissue of deferred serial re-activations, only under a
++/// Known world (the caller passes the frozen world; Unknown / Err never
++/// restart a rebuild). Unchanged R20b/R22 body otherwise.
++fn restart_deferred(s: &mut Inner, world: admit07::World07) {
++    if !matches!(world, admit07::World07::Known(_)) {
++        return;
++    }
++    if !(s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some())) {
++        return;
++    }
++    s.deferred = false;
++    let (Some(stamp), Some(source)) = (s.stamp, s.source.clone()) else {
++        return;
++    };
++    let withdrawn = WITHDRAWN.load(Ordering::Acquire);
++    let mut started = false;
++    let mut more = false;
++    for p in &mut s.pairs {
++        if !p.revoked || p.drain_dead || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
++            continue;
++        }
++        if started {
++            more = true;
++            continue;
++        }
++        // R22: the revoked old live of this pool goes back first.
++        if !p.drained {
++            match release_old_live(p) {
++                Ok(()) => p.drained = true,
++                Err(retry) => {
++                    more |= retry;
++                    continue;
++                }
++            }
++        }
++        match start_rebuild(p, stamp, source.clone()) {
++            Ok(r) => {
++                p.rebuild = Some(r);
++                started = true;
++            }
++            Err(e) => eprintln!("SkyArc 07 deferred re-activation not started: {e}"),
++        }
++    }
++    s.deferred = more;
++}
++
+ /// R13: the four scene stamps of a pair's frame (218: one Scene snapshot;
+ /// beacons, car lights, fire, lightning come from uniforms / static geometry).
+ fn scene_stamps(f: &Frame) -> admit07::SceneStamps07 {
+@@ -1328,6 +1405,9 @@
+     // S6 R8: start and re-issue go through the same begin_paths with the same
+     // dependencies, the same PathChoice and the real stamp (new epoch, same
+     // ABI, backend and paths); activation again needs confirm_paths(actual).
++    // R24: the same actual-route re-check as the first build, before the
++    // ticket (a gather-free admission never re-issues onto a gathering route).
++    recheck_route(&lock_solar(&p.solar), &p.schedule, p.gather_spec.as_ref(), p.period)?;
+     let plan = Arc::new(
+         p.tracker
+             .begin_paths(p.request, p.view, Inventory::default(), &[], p.deps, Some(stamp), p.paths)
+@@ -1525,9 +1605,11 @@
+     // its in-flight pages untouched; the frame decision stays at frame start.
+     // R23 (C02 publish_world): `now` is the CURRENT external world, never the
+     // candidate's own stamps; built_for is what the rebuild started for.
++    // R24 (C02 R24 §2 ②): an Unknown world never reaches publish_world: the
++    // candidate's own stamps are never passed as `now`; KeepOld directly.
+     let gate = match (world, p.built_for) {
+         (admit07::World07::Known(now), Some(b)) => Some(admit07::publish_world(world, &b, &now)),
+-        (admit07::World07::Unknown, Some(b)) => Some(admit07::publish_world(world, &b, &b)),
++        (admit07::World07::Unknown, Some(_)) => Some(admit07::PublishGate07::KeepOld(light07::Reject::BindingUnchecked)),
+         (_, None) => None,
+     };
+     match gate {
+@@ -1630,6 +1712,10 @@
+     low_split: upload::PeakSplit,
+     /// P2 low_memory_plan + Solar::low_memory(true) were admitted.
+     low: bool,
++    /// R24: both splits were computed with SplitOpts.dusk_indexed = true
++    /// (this direction admitted as gather-free); try_pair / start_rebuild
++    /// must then confirm the actual route (`gather_free_for`) or refuse.
++    gather_free: bool,
+ }
+ impl Reserve {
+     fn held(&self) -> upload::PeakSplit {
+@@ -1717,14 +1803,64 @@
+     let normal = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
+     let low = upload::low_memory_plan(&normal);
+     let batched = a.runs || a.quad2;
++    // R24 (P2 per-direction gather-free admission): the route each direction
++    // will REALLY take is decided before any Solar, from the same pre-plan
++    // Job::run uses. Both schedules (normal, low) must agree, else the
++    // conservative (gathering) peak is reserved for both.
++    let day = period == DAY;
++    let ask = |plan: &upload::Plan| RouteAsk07 {
++        flags: shape.flags,
++        full: true, // 218: whole builds only (no authorised cells)
++        fused: plan.fused,
++        quad_off: true, // try_pair never sets a P2 Quad (quad2 is PageOrder only)
++        projection: a.dayproj_mib != 0,
++    };
++    let gather_free = !day && route_gather_free(&ask(&normal), day) && route_gather_free(&ask(&low), day);
+     let split = |plan: &upload::Plan, low_memory: bool| -> Result<upload::PeakSplit, String> {
+         let spec = attempt_spec(period, &view, a, cfg, triangles, plan)?;
+-        let opts = upload::SplitOpts { low_memory, batched, dusk_indexed: false };
++        let opts = upload::SplitOpts { low_memory, batched, dusk_indexed: gather_free };
+         upload::candidate_split(&shape, plan, &spec, &OVERHEADS, &opts).map_err(|e| format!("P2 candidate_split {e:?}"))
+     };
+-    Ok(Reserve { normal: split(&normal, false)?, low_split: split(&low, true)?, low: false })
++    Ok(Reserve { normal: split(&normal, false)?, low_split: split(&low, true)?, low: false, gather_free })
+ }
+ 
++/// R24: M2's copy of P2 R24 `RouteAsk` (same fields, same meaning as the
++/// R23 private `indexed_route` arguments).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct RouteAsk07 {
++    flags: u32,
++    full: bool,
++    fused: bool,
++    quad_off: bool,
++    projection: bool,
++}
++
++/// R24 (P2 R24 api §3, NOT WIRED): the Solar-free per-direction gather-free
++/// predicate. P2 R24 code has not arrived, so this stays `false` (conservative:
++/// the gathering peak is reserved, exactly the R23 admission). When P2's
++/// `gather_free_route` lands, the body becomes
++/// `upload::gather_free_route(&upload::RouteAsk { flags: a.flags, full: a.full,
++///  fused: a.fused, quad_off: a.quad_off, projection: a.projection }, day)`;
++/// the actual-route re-check in try_pair / start_rebuild is already wired
++/// against P2 R23 `Solar::gather_free_for` and refuses any mismatch.
++fn route_gather_free(a: &RouteAsk07, day: bool) -> bool {
++    let _ = (a, day);
++    false
++}
++
++/// R24: the actual-route re-check (P2 R23 `Solar::gather_free_for`, same
++/// pre-plan as Job::run). Admitted gather-free but the real route gathers ⇒
++/// refuse this rung BEFORE any ticket (the reservation would be too small).
++/// Admitted conservatively ⇒ always allowed (the reservation covers both).
++fn recheck_route(sol: &Solar<Mem, Key>, schedule: &upload::Plan, spec: Option<&upload::PeakSpec>, period: u32) -> Result<(), String> {
++    match spec {
++        Some(spec) if !sol.gather_free_for(schedule, spec, period == DAY) => {
++            Err("P2 gather_free_for: admitted gather-free, actual route gathers (rung refused)".into())
++        }
++        _ => Ok(()),
++    }
++}
++
+ fn direction(period: u32) -> upload::Direction {
+     if period == DAY { upload::Direction::Day } else { upload::Direction::Dusk }
+ }
+@@ -2005,6 +2141,14 @@
+         }
+         _ => schedule,
+     };
++    // R24 (P2 per-direction gather-free): admission reserved this direction
++    // as gather-free ⇒ the configured Solar must really take the Indexed
++    // route for the schedule actually used; checked before any S6 ticket.
++    let gather_spec = match reserve {
++        Some(r) if r.gather_free => Some(attempt_spec(period, &view, a, cfg, tris.len() / 3, &schedule)?),
++        _ => None,
++    };
++    recheck_route(&solar, &schedule, gather_spec.as_ref(), period)?;
+     // S6 R8 PathChoice: requested = this attempt (record only), selected = P2
+     // after its constraints; the key carries `selected`, never the request.
+     let selected = solar.paths(&schedule);
+@@ -2234,6 +2378,7 @@
+         gate: None,
+         drained: false,
+         drain_dead: false,
++        gather_spec,
+         scene_use: None, // set by Slot::build after the reservation is final
+     })
+ }
+--- tmp/parent/assembly.md	2026-12-20 08:46:53
++++ assembly.md	2026-12-20 08:57:17
+@@ -1,4 +1,4 @@
+-# 07 R23 · 唯一装配说明与保守基本配方（plain218 / dev221c）
++# 07 R24 · 唯一装配说明与保守基本配方（两基线：plain218 = src218 ／ c03r3 = dev221c）
+ 
+ 只用于研发副本；07 不进计时包、不进公共包；默认 A。本轮**未实际装配**，以下是装配合同与静态核对结果。
+ 
+@@ -23,6 +23,15 @@
+ 
+ `target(root)` 取 root 中 trace/scene/render/pipeline/mod/lab218 六个文件的 sha256，必须与 `BASELINES` 中 `plain218`（D/baseline/src218）或 `c03r3`（D/packages/dev221c/proof/src）**整行相等**；任何一处不同即拒，并列出与两行各自不同的文件。宿主锚点已在两份冻结源中逐个核对为恰好一次（见 report.md）。C03 交接层：c03r3 只把 pipeline.rs 的编辑换成 bridge_c03.py 的 `pipeline_c03`（锚点 `Self::library(d, true, …)` 与 `fn library(…)` 已对 dev221c 原文核对），其余宿主编辑两目标逐字相同。
+ 
++**两基线闭合表（R24）**：本文只有这两个名字，"dev221c"一律指 `c03r3` 这一行，不再有第三个目标。
++
++| `BASELINES` 键 | 冻结源（只读） | root 来源 | 入口 | pipeline.rs 编辑 | 其余五宿主文件编辑 | no-drawable 分支 |
++|---|---|---|---|---|---|---|
++| `plain218` | D/baseline/src218（母本 218，不改） | 其克隆 | `m2.assemble(..., target='auto')` | M2 原锚点 | 同一套锚点，各恰好一次 | 218 自己的分支 |
++| `c03r3` | D/packages/dev221c/proof/src（含 C03 R3，不触碰 C03） | 其克隆 | 同上，或 `bridge_c03.apply`（强制 `target='c03r3'`） | `bridge_c03.pipeline_c03` | 与 plain218 逐字相同 | dev221c 自己的分支（含 V3/trial 清理） |
++
++两行 `target='auto'` 都只认六个文件的整行指纹，不接受混拼。目标之外，十岗载荷、配方位（`0x0710+S07_LEAN_PAGE`）、绑定 8/9/10 与 ABI 两个目标完全相同，manifest 的 `target` 字段记下实际命中的那一行。
++
+ ## 3. 依赖树（装配顺序与编译依赖）
+ 
+ ```
+@@ -78,16 +87,17 @@
+ 
+ `Slot::release` 只对队首连续 `Done`（Completed / Error / 明确放弃）调用 P2 `Solar::complete(serial)`；有未提交洞即停，不释放任何可能仍被绑定的页。
+ 
+-## 8. 预检次序（R23，全部在任何岗位写入之前）
++## 8. 预检次序（R24，全部在任何岗位写入之前）
+ 
+-1. 冻结 D（`d=` 或祖先 `baseline/A1.sha256`）→ 2. `pins`：十岗载荷直接路径、非链接、`st_nlink == 1`、sha256 → 3. 目标：`work` 之下、非 `packages`/`app`/母本、无链接路径、六宿主文件整套指纹（`BASELINES`）且无硬链接 → 4. 键冲突 `_conflicts`（S4 互斥、S5 near 依赖、`s5_ctx` 恒拒、`floor+full` 拒）→ 5. 各岗 `apply` 必含 `work/src/d` → 6. S4：`validate_options`（十键，`lean_page` 原值）后 `preflight_destination`；S5：`validate_options` 后 `preflight_destination` → 7. C02 嵌入口 `site_block/m2_embed/check_site`。任一不过 ⇒ 零写入；写入后任何失败 ⇒ 六宿主文件逐字节回写、删除新建 `solar219/`。
++1. 冻结 D（`d=` 或祖先 `baseline/A1.sha256`）→ 2. `pins`：十岗载荷直接路径、非链接、`st_nlink == 1`、sha256 → 3. 目标：`work` 之下、非 `packages`/`app`/母本、无链接路径、六宿主文件整套指纹（`BASELINES`）且无硬链接 → 4. 键冲突 `_conflicts`（S4 互斥、S5 near 依赖、`s5_ctx` 恒拒、`floor+full` 拒）→ 5. 各岗 `apply` 必含 `work/src/d` → 6. S4：`validate_options`（十键，`lean_page` 原值；签名接受时另传 `lazy_head=False`、`no_tail=False`）→ 有 `reader_manifest` 时核对 `header_code==0`、`lean_code==S07_LEAN_PAGE` → `preflight_destination`；S5：`validate_options`（签名接受时另传 `s4_lazy_head=False`、`s4_no_tail=False`）后 `preflight_destination` → 7. C02 嵌入口 `site_block/m2_embed/check_site`。装配时 S5 post 逐库传 `a_lib=src[lib]`，C02 `check_site(t, a_lib=src[lib])` 也逐库调用，只接受 `'site'`，或 S5 后处理之后与同库 A1 逐字相同的 `'A'`。任一不过 ⇒ 零写入；写入后任何失败 ⇒ 六宿主文件逐字节回写、删除新建 `solar219/`。
+ 
+ ## 9. 预算与恢复（R16–R23 现状）
+ 
+-- `--solar07-budget-mib=<N>`（默认不带 = 无准入，无内置上限）：建前 P2 `candidate_split` + `admit_pair_pools`（日昏一份合计，旧场景经 `LIVE_BYTES` 计入）→ S6 `SceneHold::reserve` 预占后才分配；回退级在预占内重核；建后 `last_charge` 补计。免聚集：日间从不、黄昏仅在锁定配方后 P2 `gather_free` 为真时可去 gather 预留——本稿未接，**始终保留**。
++- `--solar07-budget-mib=<N>`（默认不带 = 无准入，无内置上限）：建前 P2 `candidate_split` + `admit_pair_pools`（日昏一份合计，旧场景经 `LIVE_BYTES` 计入）→ S6 `SceneHold::reserve` 预占后才分配；回退级在预占内重核；建后 `last_charge` 补计。免聚集（R24）：准入在 Solar 之前按方向求路线假设（黄昏：normal 与 low 两个计划都免聚集才把 `dusk_indexed` 置真）。无需 Solar 的 P2 入口 `gather_free_route` **未接**，所以假设恒为假，gather 预留**始终保留**。实际路径复核已接：假设免聚集时，首建与重建都在发票前调用 `Solar::gather_free_for`，实际要聚集就拒绝这一档。
++- 世界先行（R24）：begin/poll/resume 先取唯一经 S6 校验的世界（`freeze_world` → R23 `freeze_scene`；S6 `freeze_host` 未接）。Err：整帧 NoCommit，只排空与交回。Unknown：不发布（直接 KeepOld）、不重发。Known(now)：才 settle/`publish_world`、退避重启与选表。首建同样先经 `freeze_scene(Some(now), 0, ∅)` 再 `init_world`。
+ - 恢复：撤票对经 S6 `drain_revoked` 持续排空（每帧/每次 poll），仅 `Reissue` 后才可重发；共享工作区下两向串行。
+ - 旧版"lean_page=False 拒绝""单方向 peak_two_generations""quality 位放 lean"等表述均已作废。
+ 
+-## 10. 本轮无改文件
++## 10. 本轮无改文件（R24）
+ 
+-`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与父本逐字节相同。
++`m2_219.metal`、`m2core.rs`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与父本逐字节相同。

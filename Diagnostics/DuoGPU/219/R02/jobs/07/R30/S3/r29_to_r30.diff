@@ -1,0 +1,31 @@
+--- a/api.md
++++ b/api.md
+@@ -1,10 +1,21 @@
+-# 07 / S3 / R29　共享签名冻结
++# 07 / R30 / S3　最终共享签名
+ 
+-父本 reviews/R28/07/input/S3。保留 R28 所有调用、布局及装配参数，无新增必接接口。
++沿用 reviews/R29/07/input/S3 全部签名。无 S3 新字段、私票、布局、可选依赖或必接调用。P2 的 BuildCharge 原票及 S6 的收据门由两岗直接约定，S3 不构造或复制 BuildCharge。
+ 
+-- P2 使用 index::writer_peak_parts(page_cap, direct, batched, local_cells) → Result<(u64,u64),Fault>。分别为每向保留和一次写者工作额，另列 claimed 与全建 held_map。仅 Local::finish_checked 可用 writer_peak_checked_parts。不得再叠加 s3_staging_bytes。
+-- worker_payload_bytes(planes,gather) → Result<[u64;2],Fault> 仍按实容分开两列，不含 CSR、普通工人、页路和写者。prepare_worker_column(&mut Vec<T>, need, limit, &mut peak) 只收独占可弃列，先核、退旧、再申请，预测拒绝不计入实峰。它不代替 P2 的并发总预占。零聚集额度下有旧列必须在上个借期内先退。
+-- P2 使用 lower::dusk_metered(day, fused) 同义条件。普通工人另计 lower::dusk_plain_worker_base()，页路由 tracked 工人含固定额计峰。非复用页路也要 tracked。聚集可直接调 lower::raster_dusk_with_scratch，或用 index::raster_strip_with_worker。仅按面号直读另需 STRIP_REUSE。无工人的兼容入口不接计量页。
+-- M2/P2 同票一次装齐工作区限额，日向另核独立准入，黄昏另核本票页与分箱，借前拒缺。S3 不持外部限额、不替发票、不得据 S3 封口推定准入。Busy 续用原封口与账，失败撤本票，不猜共享丢位。
++| 现有入口 | 交给 P2、S6、M2 的约束 |
++|---|---|
++| Writer::bind_target(&mut self, plan: &dirty::Plan, source: Option<&Indexed>) | 使用实际原计划，Whole 和 Direct 均须绑定。空带照核权。 |
++| Writer::finish_into(self, held: &mut [u64]) → Result<FullSeal, Fault> | 交暂定占用图。P2 持有原分配并核容量，未结算前不可发布。 |
++| FullSeal::validate_into(self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: layout::Ticket, abi: u32, plan: &dirty::Plan, held: &mut [u64]) → Result<(), Fault> | 原图、原计划与此前持有的 S6 强票同源，P1 核实图。不能把 layout::Ticket、地址或封口成功当作预算收据。 |
++| writer_peak_parts(page_cap: u32, direct: bool, batched: bool, local_cells: Option<u64>) → Result<(u64,u64),Fault> | 每向保留额和一次写者工作额。另列 claimed、全建导出图、局部元数据；不叠加 s3_staging_bytes。均为报价，不计入只覆盖实测分项的总额。 |
++| worker_payload_bytes(planes,gather)、stage_list_bytes(written,retired) | 实容快照，分别返回两列字节和两张清单总字节。无 CSR、普通工人或黄昏页工人。不能凭末值推断峰值或已退款。 |
+ 
+-**同轮分项落点**　按 P2 的分列方案，普通工人固定额在 PeakItems.plain_workers 时，M2 传 held.items.plain_workers 给 S1 admitted_with_plain 的 ordinary，S2 页峰只收 tracked。若最终统一归到 items.dusk 才可传 0 并使用 S2 含普通工人的整项结算。两种口径只能选一个；S3 的 writer_peak_parts、worker_payload_bytes 都不含普通工人费。日向即使启用 PAGE_DUSK 也用 plain，不能仅以 PAGE_DUSK 开关认作已付。
++对实际 day_of(view.s) 使用 lower::dusk_metered(day,fused)。只有非融合黄昏页工人走 tracked，含非复用页。其余有派工时单列 plain_workers，包括打开 PAGE_DUSK 的白天。STRIP_REUSE 仅限制黄昏按号直读。方向未知不得取得折扣。零片未派工和有工人的空带分开核。实际逐项核费、原票、同一 Solar、配方和获批分项缺一退 A；RingBusy 只重核原暂存。
++
++S3 遇 Pool、短写、取消或坏图只撤当前候选。撤共享位限 S6 证明的实际丢位。两向预算恢复保持禁用，禁止用首建借期或旧占用图替代新点流批准。
++
++### 同轮字段落点
++
++按 P2 已发布签名，BuildCharge.ticket 取实际作业票，direct 取实际后端；还须 S6 核原计划、世界、路径和 Solar。claims_actual 只指 P2 全建导出 Vec 的 capacity × 8，局部按 0。该值与导出图单列的 held_map 比，不能抵内部 claimed，更不能由切片长度反推。unmeasured 的 1 是 S3 内部工作图和写者，2 是 S6 局部清单。两项均未生成实测凭据，不能清位或拿预留补实费。严格门缺证即回 A。
++
++同一 Solar 独占期间单次 arm_stage_budget → build → Staged 后 confirm_paths → check_stage_charge → activate。S1 给未批准的冻结结果，S6 只批准一次；无上述闭环时不启用预算候选。P2 对所有普通工人保守预留与 S2 分向报价不得相加，plain_actual 以真实普通工人数单核；有派工时不能把方向未知写成零。

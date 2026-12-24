@@ -1,0 +1,65 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2914,9 +2914,9 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+     metal::float3 _e165 = sky.sky;
+-    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = f2_composite(_e165, hit);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, eyeRay, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2910,9 +2910,9 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+     metal::float3 _e165 = sky.sky;
+-    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = f2_composite(_e165, hit);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, eyeRay, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2910,9 +2910,9 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+     metal::float3 _e165 = sky.sky;
+-    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = f2_composite(_e165, hit);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, eyeRay, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2911,9 +2911,9 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+     metal::float3 _e165 = sky.sky;
+-    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = f2_composite(_e165, hit);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, eyeRay, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/night.metal
++++ b/night.metal
+@@ -2911,9 +2911,9 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+     metal::float3 _e165 = sky.sky;
+-    F2Hit hit = f2_probe(p_41, n_11, ray_9, fp_5, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = f2_composite(_e165, hit);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, eyeRay, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }

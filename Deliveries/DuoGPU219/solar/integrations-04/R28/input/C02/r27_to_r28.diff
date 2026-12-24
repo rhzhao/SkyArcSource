@@ -1,0 +1,305 @@
+--- ../../R27/C02/admit07.rs	2026-12-20 09:34:57
++++ admit07.rs	2026-12-20 09:48:36
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok; R28: Fail07/RETRY_LIMIT, Backoff07::{on_rebuild_failed,exhausted,withdraw,withdrawn,apply_mask}, FaultSet07, Host07/admits_on).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1636,11 +1636,28 @@
+     last_frame: u64,
+     /// R27: this direction's pending recovery intent (kept while waiting).
+     intent: bool,
++    /// R28: consecutive failed rebuilds in `world`; exhausted / withdrawn gates.
++    fails: u32,
++    world: Option<SceneStamps07>,
++    exhausted: bool,
++    withdrawn: bool,
+ }
+ 
+ impl Backoff07 {
+     pub fn new() -> Backoff07 {
+-        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None, last_frame: 0, intent: false }
++        Backoff07 {
++            streak: 0,
++            wait: 0,
++            floor: 0,
++            last_started: 0,
++            inflight: None,
++            last_frame: 0,
++            intent: false,
++            fails: 0,
++            world: None,
++            exhausted: false,
++            withdrawn: false,
++        }
+     }
+     /// Call ONLY after S6 returned Ok for invalidate_before / cancel. A refused revoke
+     /// changes nothing. An in-flight build below the new floor is abandoned: its result
+@@ -1699,14 +1716,15 @@
+         if self.inflight != Some(ticket_epoch) {
+             return;
+         }
+-        self.inflight = None;
+         if published {
++            self.inflight = None;
+             self.streak = 0;
+             self.wait = 0;
++            self.fails = 0; // R28
++            self.exhausted = false;
+         } else {
+-            self.streak = self.streak.saturating_add(1);
+-            self.wait = backoff_frames(self.streak);
+-            self.intent = true; // R27: retry after the wait (M2 still checks withdrawal)
++            // R28 (N07-R27-01): a bare failure is a bounded Retry, never an endless loop.
++            self.on_rebuild_failed(ticket_epoch, Fail07::Retry);
+         }
+     }
+ }
+@@ -2030,8 +2048,10 @@
+         match c.wf.state {
+             Wf07::NoCommit(r) => return BackoffOut07::Refuse(Refuse07::NoCommit(r)),
+             Wf07::Unknown => return BackoffOut07::Refuse(Refuse07::Unknown),
+-            Wf07::Known(_) => {}
++            Wf07::Known(w) => self.see_world(w),
+         }
++        // R28: exhausted / withdrawn directions never request (A), whatever M2 passes.
++        let wants = wants && !self.exhausted && !self.withdrawn;
+         if !caps.rt {
+             return BackoffOut07::Refuse(Refuse07::NoRt);
+         }
+@@ -2202,7 +2222,10 @@
+     /// wait, consumed by `on_rebuild_started`, re-armed by a failed rebuild, cleared
+     /// by a cancel (`on_revoke_accepted` / `on_revoke_all`).
+     pub fn want(&mut self) {
+-        self.intent = true;
++        // R28: ignored while exhausted (same world, bounded retries spent) or withdrawn.
++        if !self.exhausted && !self.withdrawn {
++            self.intent = true;
++        }
+     }
+     pub fn wants(&self) -> bool {
+         self.intent
+@@ -2230,9 +2253,124 @@
+         LIB_PERIOD_DAY => Some(day),
+         LIB_PERIOD_DUSK => Some(!day),
+         _ => None,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R28: failure classes with bounded retry; permanent withdrawal; two-direction fault
++// merge before any ticket; host-aware budget admission
++
++/// Why a started rebuild did not publish (N07-R27-01).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fail07 {
++    /// World moved, Busy, ticket superseded: retry after the wait, at most RETRY_LIMIT
++    /// consecutive failures in the same world.
++    Retry,
++    /// Receipt / limit refused under the same configuration (e.g. a day rebuild without
++    /// its frozen charge, a dusk build without its ticket limit): never retried as is.
++    Refused,
++    /// A real fault of this ticket (bits for FaultSet07): never retried as is.
++    Fault(u32),
++}
++
++/// Consecutive failed rebuilds of one direction in one world before it stops (A).
++pub const RETRY_LIMIT: u32 = 3;
++
++impl Backoff07 {
++    fn see_world(&mut self, w: SceneStamps07) {
++        if self.world != Some(w) {
++            if self.world.is_some() {
++                // a different Known world is a natural rebuild boundary
++                self.fails = 0;
++                self.exhausted = false;
++            }
++            self.world = Some(w);
++        }
+     }
++    /// Ignored unless `ticket_epoch` is the build in flight (late / superseded tasks
++    /// can never re-arm anything). Always backs off further.
++    pub fn on_rebuild_failed(&mut self, ticket_epoch: u32, why: Fail07) {
++        if self.inflight != Some(ticket_epoch) {
++            return;
++        }
++        self.inflight = None;
++        self.streak = self.streak.saturating_add(1);
++        self.wait = backoff_frames(self.streak);
++        self.fails = self.fails.saturating_add(1);
++        let retry = matches!(why, Fail07::Retry) && self.fails < RETRY_LIMIT && !self.withdrawn;
++        if retry {
++            self.intent = true;
++        } else {
++            self.intent = false;
++            self.exhausted = true;
++        }
++    }
++    pub fn exhausted(&self) -> bool {
++        self.exhausted
++    }
++    /// Permanent for this Backoff (pair lifetime): no intent, no request, the build in
++    /// flight can never publish. A failure callback cannot undo it.
++    pub fn withdraw(&mut self) {
++        self.withdrawn = true;
++        self.intent = false;
++        self.inflight = None;
++    }
++    pub fn withdrawn(&self) -> bool {
++        self.withdrawn
++    }
++    /// J07-R27-02: withdraw this direction only if its attempt uses a merged fault bit.
++    pub fn apply_mask(&mut self, attempt_bits: u32, mask: u32) -> bool {
++        if attempt_bits & mask != 0 {
++            self.withdraw();
++            true
++        } else {
++            false
++        }
++    }
+ }
+ 
++/// Both directions' verified fault bits of one lock section, merged BEFORE any
++/// apply_mask / step / admit / publish of that frame (no same-frame resurrection).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct FaultSet07 {
++    bits: u32,
++}
++
++impl FaultSet07 {
++    pub fn new() -> FaultSet07 {
++        FaultSet07 { bits: 0 }
++    }
++    /// Only bits already verified against the ticket that produced them (S6 take_fault).
++    pub fn add(&mut self, bits: u32) {
++        self.bits |= bits;
++    }
++    pub fn mask(&self) -> u32 {
++        self.bits
++    }
++    pub fn is_empty(&self) -> bool {
++        self.bits == 0
++    }
++}
++
++/// The host the 07 candidate runs on.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Host07 {
++    Desktop,
++    /// iOS (iPhone Duo): no command line, environment usually absent; an unset budget
++    /// must not mean unlimited.
++    Ios,
++}
++
++impl BudgetArg07 {
++    /// `admits` with the host rule: on iOS only an explicit valid budget admits.
++    pub fn admits_on(&self, host: Host07, granted: bool) -> bool {
++        match (host, self) {
++            (Host07::Ios, BudgetArg07::Unset) => false,
++            _ => self.admits(granted),
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -3314,5 +3452,80 @@
+         assert_eq!(lib_period_ok(LIB_PERIOD_DAY, dusk), Some(false));
+         assert_eq!(lib_period_ok(LIB_PERIOD_DUSK, dusk), Some(true));
+         assert_eq!(lib_period_ok(3, day), None);
++    }
++
++    // R28 (written, not executed)
++    #[test]
++    fn r28_bounded_retry_withdraw_merge_host() {
++        let w5 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(5))));
++        let w6 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(6))));
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let mut b = Backoff07::new();
++        let mut serial = 0u64;
++        let mut next = |b: &mut Backoff07, wf: WorldFreeze07| {
++            serial += 1;
++            b.step_intent(&frame_cred(wf, serial), caps)
++        };
++        assert_eq!(next(&mut b, w5), BackoffOut07::Idle);
++        b.want();
++        let mut epoch = 0u32;
++        // bounded: RETRY_LIMIT bare failures in one world -> exhausted
++        for k in 1..=RETRY_LIMIT {
++            while next(&mut b, w5) != BackoffOut07::Request {}
++            epoch += 1;
++            assert!(b.on_rebuild_started(epoch));
++            b.on_rebuild_finished(epoch, false);
++            assert_eq!(b.exhausted(), k == RETRY_LIMIT);
++            assert_eq!(b.wants(), k < RETRY_LIMIT);
++        }
++        b.want(); // ignored while exhausted
++        assert!(!b.wants());
++        for _ in 0..80 {
++            assert_eq!(next(&mut b, w5), BackoffOut07::Idle);
++        }
++        assert_eq!(b.step(&frame_cred(w5, 1000), caps, true), BackoffOut07::Idle);
++        // a new world clears exhaustion; Refused stops at once
++        let _ = next(&mut b, w6);
++        assert!(!b.exhausted());
++        b.want();
++        while next(&mut b, w6) != BackoffOut07::Request {}
++        epoch += 1;
++        assert!(b.on_rebuild_started(epoch));
++        b.on_rebuild_failed(epoch, Fail07::Refused);
++        assert!(b.exhausted() && !b.wants());
++        // late callback of an older ticket changes nothing
++        b.on_rebuild_failed(epoch - 1, Fail07::Retry);
++        assert!(b.exhausted() && !b.wants());
++
++        // two-direction merge: day fault bit 0b10 withdraws only the user of that bit
++        let mut day = Backoff07::new();
++        let mut dusk = Backoff07::new();
++        day.want();
++        dusk.want();
++        let mut set = FaultSet07::new();
++        assert!(set.is_empty());
++        set.add(0b10);
++        assert_eq!(set.mask(), 0b10);
++        assert!(day.apply_mask(0b11, set.mask()));
++        assert!(!dusk.apply_mask(0b01, set.mask()));
++        assert!(day.withdrawn() && !day.wants());
++        day.want();
++        assert!(!day.wants());
++        assert_eq!(day.step(&frame_cred(w5, 1), caps, true), BackoffOut07::Idle);
++        assert_eq!(dusk.step_intent(&frame_cred(w5, 1), caps), BackoffOut07::Request);
++        // withdrawn while in flight: never published
++        assert!(dusk.on_rebuild_started(7));
++        dusk.withdraw();
++        let pin = PublishIn07 { built_for: Some(SceneStamps07::single(5)), ticket_epoch: 7, ticket_current: true, withdrawn: false };
++        assert_eq!(w5.publish(&dusk, &pin), Publish07::Drop(Reject::GenMismatch));
++        dusk.on_rebuild_failed(7, Fail07::Retry); // late: ignored
++        assert!(!dusk.wants());
++
++        // host rule
++        assert!(BudgetArg07::Unset.admits_on(Host07::Desktop, false));
++        assert!(!BudgetArg07::Unset.admits_on(Host07::Ios, true));
++        assert!(BudgetArg07::Valid(64 << 20).admits_on(Host07::Ios, true));
++        assert!(!BudgetArg07::Valid(64 << 20).admits_on(Host07::Ios, false));
++        assert!(!BudgetArg07::Invalid(BudgetBad07::Zero).admits_on(Host07::Desktop, true));
+     }
+ }
+--- ../../R27/C02/patch.py	2026-12-20 09:35:24
++++ patch.py	2026-12-20 09:48:55
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R27). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R28). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'a1b4b949b73f26cb69aadebdc882109a6a880ee8764e2f977c033b625f605ba0',
++    'admit07.rs': '6348ba842a90475bb93f20dbefc0c2264c8c98d951e9f067944fb742d3f40a8e',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

@@ -1,0 +1,115 @@
+--- R3-current/geometry.rs
++++ dev221c/geometry.rs
+@@ -365,11 +365,6 @@
+             || self.active.len() >= SLOTS
+             || self.bytes + size > self.limit
+         {
+-            if map_cut219::begin().is_some() {
+-                let reason=if size==0 {"empty"} else if self.active.contains_key(&id) {"resident"}
+-                    else if self.active.len()>=SLOTS {"slots"} else {"budget"};
+-                map_cut219::event(map_cut219::Event::Discard{tile:id,reason,charged_bytes:size});
+-            }
+             return;
+         }
+         let upload_start=map_cut219::begin();
+@@ -466,9 +461,6 @@
+                 Err(TryRecvError::Disconnected) => return self.stop(),
+             };
+             self.jobs.remove(&id);
+-            if !keep[id] && map_cut219::begin().is_some() {
+-                map_cut219::event(map_cut219::Event::Discard{tile:id,reason:"outside_plan",charged_bytes:cost(&m)});
+-            }
+             if keep[id] {
+                 self.upload(d, id, m);
+                 if !self.active.contains_key(&id) {
+--- R3-current/host.rs
++++ dev221c/host.rs
+@@ -317,7 +317,7 @@
+     use winit::dpi::LogicalSize;
+     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
+         return Window::default_attributes()
+-            .with_title("SkyArc 218 · Metal check")
++            .with_title("SkyArc 221 · Metal check")
+             .with_resizable(false)
+             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
+     }
+--- R3-current/inputs.rs
++++ dev221c/inputs.rs
+@@ -123,7 +123,7 @@
+     ) -> Result<Self, String> {
+         let mut gp219_textures = Vec::new();
+         // Observe the actual texel slice, including generated and optional inputs.
+-        let mut upload = |d:&DeviceRef,name:&str,dim:[u32;2],fmt:MTLPixelFormat,
++        let mut upload = |d:&DeviceRef,name:&'static str,dim:[u32;2],fmt:MTLPixelFormat,
+                           stride:usize,bytes:&[u8]| -> Result<Texture,String> {
+             let out=super::inputs::upload(d,name,dim,fmt,stride,bytes)?;
+             if super::gp219::active() {
+--- R3-current/render.rs
++++ dev221c/render.rs
+@@ -897,7 +897,6 @@
+         charged_bytes: u64,
+         streaming: bool,
+         camera: u8,
+-        vp: [f32; 16],
+         x: f32,
+         y: f32,
+         z: f32,
+@@ -951,11 +950,6 @@
+             w: u32,
+             h: u32,
+         },
+-        Discard {
+-            tile: usize,
+-            reason: &'static str,
+-            charged_bytes: u64,
+-        },
+         Request {
+             tile: usize,
+         },
+@@ -1124,15 +1118,18 @@
+         let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
+         let flight = count("--fly") == 1;
+         if count("--map") + count("--fly") != 1
+-            || !["--run", "--diag219", "--map-cut219"]
+-                .iter()
+-                .all(|k| count(k) == 1)
+-            || !["--period", "--quality"]
+-                .iter()
+-                .all(|k| count(k) == 0 || (count(k) == 1 && arg(k).is_some()))
++            || ![
++                "--run",
++                "--diag219",
++                "--map-cut219",
++                "--quality",
++                "--period",
++            ]
++            .iter()
++            .all(|k| count(k) == 1)
+             || arg("--diag219") != Some("load")
+-            || !matches!(arg("--period").unwrap_or("0"), "0" | "1")
+-            || !matches!(arg("--quality").unwrap_or("1"), "1" | "2")
++            || !matches!(arg("--period"), Some("0" | "1"))
++            || !matches!(arg("--quality"), Some("1" | "2"))
+             || args.iter().any(|a| {
+                 a.starts_with("--")
+                     && !matches!(
+@@ -1297,7 +1294,6 @@
+             charged_bytes,
+             streaming: scene.streaming(),
+             camera: v.camera,
+-            vp: v.vp.to_cols_array(),
+             x: v.pose.p.x,
+             y: v.pose.p.y,
+             z: v.pose.p.z,
+--- R3-current/trial.rs
++++ dev221c/trial.rs
+@@ -653,8 +653,7 @@
+         let mut writer = png.write_header()?;
+         writer.write_image_data(&bytes)?;
+         writer.finish()?;
+-        if self.motion219.is_some() { buffer219.flush()?; }
+-        drop(buffer219);
++        buffer219.flush()?;
+         if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
+             // The numbered PNG is final. Copy encoded bytes, never the texture again.
+             fs::copy(&dest, motion_path(i))?;

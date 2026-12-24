@@ -1,0 +1,294 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R12. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R13. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -2543,8 +2543,9 @@
+ 
+ // Optional P2 backend. Use INSTEAD OF PoolBuf on one fresh physical pool.
+ // There is no second publication counter and no CPU copy of page contents.
+-// code == 0: FREE. code != 0 and refs == 0: STAGING. refs > 0: read-only,
+-// even when only a retired, in-flight directory still holds the slot.
++// A reusable pool has FREE (code == 0), private STAGING (code != 0,
++// refs == last_epoch == 0), and immutable HELD (refs > 0) slots.
++// After abandonment even a released slot is permanently unavailable.
+ #[derive(Clone, Copy, Default, Debug)]
+ struct Slot {
+     code: u32,
+@@ -2556,12 +2557,21 @@
+     last_epoch: u32,
+ }
+ 
++/// One physical pool and one submission queue. Only the ledger records a
++/// prefix already consumed by a successful retirement. This lower bound
++/// detects stale serials; it cannot establish completion or close a gap.
++#[derive(Debug, Default)]
++struct PoolIdentity {
++    closed: AtomicBool,
++    retired_through: AtomicU64,
++}
++
+ #[derive(Debug)]
+ pub struct SlotLedger {
+-    // One physical pool. The flag prevents new pins after abandonment;
+-    // pointer equality still identifies the only ledger allowed to retire.
+-    identity: Arc<AtomicBool>,
++    identity: Arc<PoolIdentity>,
+     leases: usize,
++    // Distinct physical pages, not the sum of references across leases.
++    held_pages: usize,
+     slots: Vec<Slot>,
+     free: Vec<u32>,
+     staged: Vec<u32>,
+@@ -2587,7 +2597,7 @@
+         // surviving lease pin a new frame without its physical owner.
+         // Never clear, recycle, or synthesize completion here. Submitted
+         // buffers retain their own immutable resources independently.
+-        self.identity.store(true, Ordering::Release);
++        self.identity.closed.store(true, Ordering::Release);
+         if let Some(ticket) = &self.job {
+             let _ = ticket.revoke(Revoker::Ledger);
+         }
+@@ -2599,7 +2609,7 @@
+ #[must_use]
+ #[derive(Debug)]
+ pub struct SlotLease {
+-    identity: Arc<AtomicBool>,
++    identity: Arc<PoolIdentity>,
+     ticket: Ticket,
+     key: Key,
+     abi: u32,
+@@ -2642,7 +2652,7 @@
+     }
+ 
+     pub fn matches_abi(&self, key: Key, ticket: layout::Ticket, abi: u32) -> bool {
+-        !self.retired && !self.identity.load(Ordering::Acquire) && self.ticket.authorized()
++        !self.retired && !self.identity.closed.load(Ordering::Acquire) && self.ticket.authorized()
+             && layout::abi_agree(&[self.abi, self.header[layout::H_MAGIC], abi]) == Some(abi)
+             && key == self.key && key.snapshot != 0 && key.epoch != 0
+             && self.ticket.layout_ticket() == ticket
+@@ -2667,7 +2677,9 @@
+         serial: u64,
+         abi: u32,
+     ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+-        if !self.matches_abi(key, ticket, abi) || serial == 0 || serial <= self.last_use {
++        if !self.matches_abi(key, ticket, abi) || serial <= self.last_use
++            || serial <= self.identity.retired_through.load(Ordering::Acquire)
++        {
+             return Err(Error::Stale);
+         }
+         self.last_use = serial;
+@@ -2702,8 +2714,9 @@
+             slots[slot as usize].owner = i as u32;
+         }
+         Ok(Self {
+-            identity: Arc::new(AtomicBool::new(false)),
++            identity: Arc::new(PoolIdentity::default()),
+             leases: 0,
++            held_pages: 0,
+             slots,
+             free,
+             staged: reserved(cap as usize)?,
+@@ -2753,7 +2766,7 @@
+     }
+ 
+     pub fn abandoned(&self) -> bool {
+-        self.identity.load(Ordering::Acquire)
++        self.identity.closed.load(Ordering::Acquire)
+     }
+ 
+     /// Terminal transition under the frame owner after cancelling this
+@@ -2772,7 +2785,7 @@
+         // No mapping is required. The staged stack stays unreachable
+         // until the whole allocation dies, including partially emitted runs.
+         self.detach_revoked()?;
+-        self.identity.store(true, Ordering::Release);
++        self.identity.closed.store(true, Ordering::Release);
+         self.cleanup = None;
+         self.resident = None;
+         self.fork_epoch = None;
+@@ -2783,10 +2796,19 @@
+     /// Includes leases for a header with no fine pages. An uncleared
+     /// private page can die with its allocation, never on a free list.
+     pub fn drained(&self) -> bool {
+-        self.abandoned() && self.outstanding_leases() == 0 && self.job.is_none()
++        self.abandoned() && self.outstanding_leases() == 0 && self.held_pages == 0
++            && self.job.is_none() && self.resident.is_none() && self.fork_epoch.is_none()
+             && self.cleanup.is_none() && self.remaining == 0 && self.cluster.is_none()
+     }
+ 
++    /// Final check for an owner which has stopped issuing bindings.
++    /// Include even uncertified ring uses. Keep the physical allocations
++    /// until all outer command references have gone as well.
++    pub fn drained_after(&self, ring_last_use: u64, completed: u64) -> bool {
++        self.drained() && completed >= ring_last_use
++            && completed >= self.identity.retired_through.load(Ordering::Acquire)
++    }
++
+     fn sink_fits(&self, sink: &dyn layout::PageSink) -> bool {
+         let words = sink.sink_words();
+         words >= 4 && u32::try_from(words).is_ok()
+@@ -3297,7 +3319,7 @@
+         }
+         while let Some(&index) = self.staged.last() {
+             let slot = self.slots.get(index as usize).ok_or(Error::Mismatch)?;
+-            if slot.refs != 0 || slot.code == 0 {
++            if slot.refs != 0 || slot.last_epoch != 0 || slot.code == 0 {
+                 return Err(Error::Mismatch);
+             }
+             if !clear_code(index) {
+@@ -3316,22 +3338,25 @@
+             return Err(Error::Exhausted);
+         }
+         if self.failed || self.remaining != 0 || self.cluster.is_some()
++            || self.held_pages.checked_add(self.staged.len()).map_or(true, |n| n > self.slots.len())
+             || self.page_cap() != dir.words[layout::H_PAGE_CAP]
+         {
+             return Err(Error::Mismatch);
+         }
+-        let mut fresh = 0;
++        let mut fresh = 0usize;
++        let mut named = 0usize;
+         let held = plan.checked_pages(dir, |ci, index, code| {
+             let slot = self.slots[index];
++            named += 1;
+             if slot.owner & layout::PAGE_MASK != ci || code == 0
+-                || slot.code != code || slot.refs == u32::MAX
++                || slot.code != code || slot.refs == u32::MAX || slot.refs as usize > self.leases
+                 || (plan.abi() == layout::MAGIC_ROWS
+                     && dir.rows(ci as usize) & !((slot.owner >> 24) as u8) != 0)
+             {
+                 return Err(Error::Mismatch);
+             }
+             if slot.refs == 0 {
+-                if !plan.contains_page(ci) {
++                if slot.last_epoch != 0 || !plan.contains_page(ci) {
+                     return Err(Error::Mismatch);
+                 }
+                 fresh += 1;
+@@ -3346,7 +3371,7 @@
+         })?;
+         // P1 and checked_pages reject duplicates. A stray STAGING page cannot
+         // disappear silently on a partial upload or a changed slot budget.
+-        if fresh != self.staged.len() {
++        if fresh != self.staged.len() || named != dir.words[layout::H_PAGES_USED] as usize {
+             return Err(Error::Mismatch);
+         }
+         if !plan.all() {
+@@ -3449,13 +3474,16 @@
+                 // Limit subsequent forks to the bits actually published.
+                 // A dropped bit cannot reappear without a new physical page.
+                 // Only private CPU ownership metadata changes here.
+-                if lease.abi == layout::MAGIC_ROWS {
++                if slot.refs == 0 && lease.abi == layout::MAGIC_ROWS {
+                     let ci = slot.owner & layout::PAGE_MASK;
+                     slot.owner = ci | (u32::from(dir.rows(ci as usize)) << 24);
+                 }
+                 slot.refs += 1;
+                 slot.last_epoch = lease.key.epoch;
+             }
++            // validated_lease matched every fresh slot exactly once.
++            // An inherited page already contributed on its first publish.
++            self.held_pages += self.staged.len();
+             self.staged.clear();
+             self.job = None;
+             self.fork_epoch = None;
+@@ -3474,8 +3502,10 @@
+         result
+     }
+ 
+-    /// completed is a contiguous completion watermark, never the largest
+-    /// serial observed out of order. Keep the lease on any refusal.
++    /// Only the queue owner can certify a contiguous watermark. Unsent
++    /// blocks the prefix until explicitly discarded by that owner or
++    /// submitted and finished. A submitted buffer must reach a terminal
++    /// state. Later Done entries prove nothing about an earlier hole.
+     pub fn retire(&mut self, lease: &mut SlotLease, completed: u64) -> Result<(), Error> {
+         self.retire_after(lease, 0, completed)
+     }
+@@ -3497,16 +3527,35 @@
+         lease.last_use = lease.last_use.max(ring_last_use);
+         if self.remaining != 0 || lease.ticket.state.load(Ordering::Acquire) != REVOKED
+             || completed < lease.last_use
++            || completed < self.identity.retired_through.load(Ordering::Acquire)
+             || self.fork_epoch == Some(lease.key.epoch)
+         {
+             return Err(Error::Stale);
+         }
+         // No reference or lease count changes on a refused retirement.
+-        if self.leases == 0 || held_indices(&lease.held).any(|i| self.slots[i].refs == 0) {
++        let mut final_refs = 0usize;
++        let mut named = 0usize;
++        for i in held_indices(&lease.held) {
++            let slot = self.slots.get(i).ok_or(Error::Mismatch)?;
++            if slot.code == 0 || slot.refs == 0 || slot.refs as usize > self.leases
++                || slot.last_epoch < lease.key.epoch
++            {
++                return Err(Error::Mismatch);
++            }
++            named += 1;
++            if slot.refs == 1 {
++                final_refs += 1;
++            }
++        }
++        if self.leases == 0 || named != lease.header[layout::H_PAGES_USED] as usize
++            || named > self.held_pages || (self.leases == 1 && final_refs != self.held_pages)
++        {
+             return Err(Error::Mismatch);
+         }
+         let reuse = !self.abandoned();
+-        self.search.fill(0);
++        if reuse && final_refs != 0 {
++            self.search.fill(0);
++        }
+         for i in held_indices(&lease.held) {
+             let slot = &mut self.slots[i];
+             slot.refs -= 1;
+@@ -3517,8 +3566,10 @@
+         if self.resident.as_ref().is_some_and(|(_, t)| t.same(&lease.ticket)) {
+             self.resident = None;
+         }
++        self.held_pages -= final_refs;
+         self.leases -= 1;
+         lease.retired = true;
++        self.identity.retired_through.store(completed, Ordering::Release);
+         Ok(())
+     }
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R12 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R13 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "b471ea4967ea7203f93150b8f668e7ac4e66e31d51f3d6957a55cbb83d2cb5e8"
++PAYLOAD = "f1f2578b69f6e1c8dca4b302e42c08cb5e944d87278bfebf6bb1104002711318"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R12 snapshot")
++        raise ValueError("S6 must be loaded from the selected R13 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R12.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R12 payload drift")
++    if not module.startswith(b"//! 07/S6 R13.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R13 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

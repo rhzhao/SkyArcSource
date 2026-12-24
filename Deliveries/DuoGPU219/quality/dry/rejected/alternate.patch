@@ -1,0 +1,94 @@
+--- a/graphics/src/world/dyn219.rs
++++ b/graphics/src/world/dyn219.rs
+@@ -48,15 +48,15 @@
+ pub const ATTACH_R: f32 = 40.0;
+ pub const NOT_STRUCT: [u8; 10] = [24, 25, 26, 27, 28, 31, 46, 47, 51, 52];
+ /// Destinations clear of every district shell, structural face, lamp, tree
+-/// and light in all eight packets (dynamic/tools/sites.py, evidence/sites.log).
++/// and light in all eight packets (dry_search.rs and choice.csv).
+ /// Ground, water, slope and settlement shells are checked at run time.
+ /// Frozen destinations (xz offsets). Δy is the terrain step computed by
+-/// [`destination`] from the original survey (222). Keep frozen bits; prescan
++/// [`destination`] from the alternate contact terrain. Keep frozen bits; prescan
+ /// recomputes it and refuses on any bit difference (keep-old).
+-pub const NEAR: [f32; 2] = [60., 25.];
+-pub const FAR: [f32; 2] = [400., -300.];
+-pub const NEAR_DY_BITS: u32 = 0x0000_0000; // evidence/views.json
+-pub const FAR_DY_BITS: u32 = 0x0000_0000; // evidence/views.json
++pub const NEAR: [f32; 2] = [80., -72.];
++pub const FAR: [f32; 2] = [320., 384.];
++pub const NEAR_DY_BITS: u32 = 0x3fae7b80; // views.json
++pub const FAR_DY_BITS: u32 = 0x3f502a40; // views.json
+ pub fn near_offset() -> [f32; 3] {
+     [NEAR[0], f32::from_bits(NEAR_DY_BITS), NEAR[1]]
+ }
+@@ -313,62 +313,13 @@
+     [u32; 3],
+ );
+ pub const VIEWS: [Frozen; 6] = [
+-    // evidence/views.json (dynamic/tools/views.rs): d 70 m, elevation 15°,
+-    // terrain, 2.77 M real triangles and frustum checked; f32 words.
+-    (
+-        "DYN-01",
+-        "old",
+-        "front",
+-        [0x44e4_2dea, 0x4247_11c0, 0xc528_d2e5],
+-        0xc046_1748,
+-        0xbe86_0a92,
+-        [0x44e3_c982, 0x41fd_3334, 0xc524_9a39],
+-    ),
+-    (
+-        "DYN-02",
+-        "old",
+-        "back",
+-        [0x44e3_651a, 0x4247_11c0, 0xc520_618d],
+-        0x3d3e_24c0,
+-        0xbe86_0a92,
+-        [0x44e3_c982, 0x41fd_3334, 0xc524_9a39],
+-    ),
+-    (
+-        "DYN-03",
+-        "near",
+-        "front",
+-        [0x44eb_adea, 0x4247_11c0, 0xc527_42e5],
+-        0xc046_1748,
+-        0xbe86_0a92,
+-        [0x44eb_4982, 0x41fd_3334, 0xc523_0a39],
+-    ),
+-    (
+-        "DYN-04",
+-        "near",
+-        "back",
+-        [0x44ea_e51a, 0x4247_11c0, 0xc51e_d18d],
+-        0x3d3e_24c0,
+-        0xbe86_0a92,
+-        [0x44eb_4982, 0x41fd_3334, 0xc523_0a39],
+-    ),
+-    (
+-        "DYN-05",
+-        "far",
+-        "front",
+-        [0x450b_16f5, 0x4247_11c0, 0xc53b_92e5],
+-        0xc046_1748,
+-        0xbe86_0a92,
+-        [0x450a_e4c1, 0x41fd_3334, 0xc537_5a39],
+-    ),
+-    (
+-        "DYN-06",
+-        "far",
+-        "back",
+-        [0x450a_b28d, 0x4247_11c0, 0xc533_218d],
+-        0x3d3e_24c0,
+-        0xbe86_0a92,
+-        [0x450a_e4c1, 0x41fd_3334, 0xc537_5a39],
+-    ),
++    // Alternate fixture. DRY-01 through DRY-06. Do not mix with original records.
++    ("DYN-01", "old", "front", [0x44e42dea, 0x424711c0, 0xc528d2e5], 0xc0461748, 0xbe860a92, [0x44e3c982, 0x41fd3334, 0xc5249a39]),
++    ("DYN-02", "old", "back", [0x44e3651a, 0x424711c0, 0xc520618d], 0x3d3e24c0, 0xbe860a92, [0x44e3c982, 0x41fd3334, 0xc5249a39]),
++    ("DYN-03", "near", "front", [0x44ee2dea, 0x424c859c, 0xc52d52e5], 0xc0461748, 0xbe860a92, [0x44edc982, 0x42040d76, 0xc5291a39]),
++    ("DYN-04", "near", "back", [0x44ed651a, 0x424c859c, 0xc524e18d], 0x3d3e24c0, 0xbe860a92, [0x44edc982, 0x42040d76, 0xc5291a39]),
++    ("DYN-05", "far", "front", [0x450616f5, 0x424a5269, 0xc510d2e5], 0xc0461748, 0xbe860a92, [0x4505e4c1, 0x4201da43, 0xc50c9a39]),
++    ("DYN-06", "far", "back", [0x4505b28d, 0x424a5269, 0xc508618d], 0x3d3e24c0, 0xbe860a92, [0x4505e4c1, 0x4201da43, 0xc50c9a39]),
+ ];
+ pub fn frozen_views() -> Vec<View> {
+     VIEWS

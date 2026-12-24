@@ -1,0 +1,234 @@
+--- ../../../../reviews/R22/07/input/P1/layout.rs	2026-12-20 08:30:52
++++ layout.rs	2026-12-20 08:35:06
+@@ -1,5 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R22 (v22).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R23 (v23).
+ //!
++//! R23 on top of R22: no format, addressing or switch change, no existing
++//! signature changed. (A) The builder now applies the rule of the gate and
++//! of the readers: a mask column of the wrong kind for the view's sun is
++//! refused by `DirBuf::with_columns` / `with_abi`; `aux_column_for` tells a
++//! caller which kind a sun carries. (B) The CPU reference reader refuses a
++//! subnormal value as a depth, as MSL `s219_depth` and S4 do; writers and
++//! the gate still accept it, as C02 `zok` does. (C) `DirBuf::precheck_frame`
++//! is the read-only gate for a caller that holds only the frame and the ABI.
++//! R23 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R22 on top of R21: the gap R21 left open, and the R11 to R14 review items
+ //! of this station. No format, addressing, switch or public signature
+ //! change. The mask kind of the aux column must follow the sun of its own
+@@ -990,6 +1000,15 @@
+         if !flags_legal(flags) || !columns_legal(flags, columns) {
+             return Err(Fault::Check);
+         }
++        // R23: the builder applies the rule of the gate and of the readers.
++        // A mask column must be of the kind this view's sun carries: the
++        // empty mask by day (y above 0.5), the cover mask below. The wrong
++        // kind is refused here, before anything is allocated, instead of at
++        // the seal after a whole build.
++        let masks = COL_AUX_EMPTY | COL_AUX_COVER;
++        if columns & masks != 0 && Some(columns & masks) != aux_column_for(view.s) {
++            return Err(Fault::Check);
++        }
+         let [w, h] = view.grid;
+         let (cw, ch) = (w >> PAGE_SHIFT, h >> PAGE_SHIFT);
+         if page_cap >= 1 << 24 || cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX
+@@ -3677,11 +3696,15 @@
+         return Some(1);
+     }
+     let (s0, s1, s3) = (fl(t[0]), fl(t[1]), fl(t[3]));
+-    if depth(s0) && s0 < z + LIT_MARGIN {
++    // R23: a subnormal tile value is not a depth for a reader (MSL
++    // `s219_depth`, S4): it certifies nothing.
++    if depth(s0) && !subnormal(t[0]) && s0 < z + LIT_MARGIN {
+         return Some(1);
+     }
+     let cover = st == 3
+         && dir[H_FLAGS] & FLAG_LOWER != 0
++        && !subnormal(t[1])
++        && !subnormal(t[3])
+         && depth(s1)
+         && depth(s3)
+         && s1 <= s3
+@@ -3718,7 +3741,8 @@
+         return None;
+     }
+     // R21: the record rule is `aux_sound`, shared with the gate.
+-    if !aux_sound(mode, lower, e, a) {
++    // R23: and for a reader a subnormal bound makes the record a bad one.
++    if !aux_sound(mode, lower, e, a) || subnormal(a[0]) || subnormal(a[1]) {
+         return Some(0);
+     }
+     if mode == AUX_EMPTY {
+@@ -3731,6 +3755,22 @@
+     }
+     (bit && lower && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
+ }
++/// R23: the one mask column a table built for this sun may carry,
++/// `COL_AUX_EMPTY` by day and `COL_AUX_COVER` below, or None for a sun that
++/// fails the sun gate. For whoever chooses the columns of a direction: ask
++/// this instead of repeating the threshold. The builder, the gate and both
++/// reference readers use the same comparison (`aux_mode_for`).
++pub fn aux_column_for(sun: V) -> Option<u32> {
++    is_day(sun).map(|day| if day { COL_AUX_EMPTY } else { COL_AUX_COVER })
++}
++/// R23: a subnormal bit pattern, neither zero nor a normal number. The GPU
++/// readers refuse it as a depth because fast-math may flush it to zero; the
++/// reference reader does the same. Writers and the gate keep accepting it,
++/// as C02 `zok` does.
++fn subnormal(bits: u32) -> bool {
++    let m = bits & 0x7fff_ffff;
++    m != 0 && m < 0x0080_0000
++}
+ /// R22 (N07-R9-09): the mask kind a sun of this height carries, from the bits
+ /// of its y component: `AUX_EMPTY` by day (y above 0.5), `AUX_COVER` below.
+ /// The same comparison as `is_day` and as S4 (`sun.y > 0x3f000000`). The
+@@ -3886,6 +3926,10 @@
+         if !depth(hi) || (cover && !depth(lo)) {
+             return 0;
+         }
++        // R23: a subnormal bound is not a depth for a reader (S4 s4_depth07).
++        if subnormal(e[0]) || (cover && subnormal(e[1])) {
++            return 0;
++        }
+         let c = classify([hi, if cover { lo } else { EMPTY[1] }], z);
+         if c != 0 {
+             return c;
+@@ -3944,6 +3988,10 @@
+     // N07-R3-03: the stored lower bound goes to `classify` unchanged. -inf is a
+     // failed bound and falls back, it is never read as "no cover". Without a
+     // lower plane the word is not read at all.
++    // R23: a subnormal value in the cell is refused, as the GPU readers do.
++    if subnormal(hi) || (lower && subnormal(lo)) {
++        return 0;
++    }
+     let lo = if lower { fl(lo) } else { EMPTY[1] };
+     classify([fl(hi), lo], z)
+ }
+@@ -4818,9 +4866,38 @@
+         }
+         Ok(())
+     }
++    /// R23: `precheck` for a caller that holds only the frame and the ABI,
++    /// as P2 does where it certifies a ring entry under frame serial 0: the
++    /// ticket is the frame's (`frame[0]`, `frame[1]`) and the sun is the one
++    /// stored in this very table. So this proves the table is well formed
++    /// and consistent with itself and with the bound lengths; that its sun
++    /// is the sun of the current frame is NOT checked here and stays with
++    /// the frame gate. Read-only like `precheck`: `&self`, nothing sealed,
++    /// nothing consumed, nothing written. `Fault::Size` for a truncated
++    /// header.
++    pub fn precheck_frame(
++        &self,
++        pool: Option<&[u32]>,
++        frame: [u32; 4],
++        abi: u32,
++    ) -> Result<(), Fault> {
++        if self.words.len() < HEAD_WORDS {
++            return Err(Fault::Size);
++        }
++        let sun = [
++            fl(self.words[H_SUN]),
++            fl(self.words[H_SUN + 1]),
++            fl(self.words[H_SUN + 2]),
++        ];
++        let ticket = Ticket {
++            snapshot: frame[0],
++            epoch: frame[1],
++        };
++        self.precheck(pool, frame, sun, ticket, abi)
++    }
+ }
+ 
+-// R3 to R22: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R23: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -7257,24 +7334,74 @@
+         let q0 = |o: V| query(&solo.words, &spool.words, f0, o, SD);
+         assert_eq!((q0(at_dusk(1, 9, 0.0)), q0(at_dusk(5, 9, 0.0))), (0, 2));
+ 
+-        // The wrong kind for the sun: the builder still makes the table, the
+-        // gate refuses it and the reference reader refuses the whole table.
+-        let (wrong_day, wpool) = make(&vs, 8, COL_AUX_COVER, &usual);
+-        let wn = wpool.words.len();
+-        assert_eq!(DirBuf::validate(&wrong_day.words, wn, S, T), Err(Fault::Check));
+-        assert_eq!(ask(&wrong_day, &wpool, at(5, 9, 0.0)), -1);
+-        let (wrong_dusk, dpool) = make(&vd, 8, COL_AUX_EMPTY, &usual);
+-        let dn = dpool.words.len();
+-        assert_eq!(DirBuf::validate(&wrong_dusk.words, dn, SD, T), Err(Fault::Check));
+-        let fd = [7, 1, wrong_dusk.words.len() as u32, dn as u32];
+-        let refused = query(&wrong_dusk.words, &dpool.words, fd, at_dusk(5, 9, 0.0), SD);
+-        assert_eq!(refused, -1);
++        // The wrong kind for the sun. R23: the builder refuses it outright,
++        // and whoever chooses columns can ask for the right one.
++        let wrong_day = DirBuf::with_columns(&vs, T, 8, flags, COL_AUX_COVER);
++        assert_eq!(wrong_day.err(), Some(Fault::Check));
++        let wrong_dusk = DirBuf::with_columns(&vd, T, 8, flags, COL_AUX_EMPTY);
++        assert_eq!(wrong_dusk.err(), Some(Fault::Check));
++        assert_eq!(aux_column_for(S), Some(COL_AUX_EMPTY));
++        assert_eq!(aux_column_for(SD), Some(COL_AUX_COVER));
++        assert_eq!(aux_column_for([0.0, -0.28, 0.96]), None);
++        // A table whose mode word was changed afterwards: the gate refuses it
++        // and the reference reader refuses the whole table.
++        let mut forged = DirBuf {
++            words: dusk.words.clone(),
++        };
++        forged.words[H_AUX_MODE] = AUX_EMPTY;
++        forged.seal_header();
++        assert_eq!(DirBuf::validate(&forged.words, n, SD, T), Err(Fault::Check));
++        assert_eq!(probe(&forged), (-1, -1));
++        let (day, day_pool) = make(&vs, 8, COL_AUX_EMPTY, &usual);
++        let mut forged = DirBuf {
++            words: day.words.clone(),
++        };
++        forged.words[H_AUX_MODE] = AUX_COVER;
++        forged.seal_header();
++        let dn = day_pool.words.len();
++        assert_eq!(DirBuf::validate(&forged.words, dn, S, T), Err(Fault::Check));
++        assert_eq!(ask(&forged, &day_pool, at(5, 9, 0.0)), -1);
+         // Without the column the sun does not matter.
+         let (plain, ppool) = make(&vd, 8, 0, &usual);
+         assert_eq!(DirBuf::validate(&plain.words, ppool.words.len(), SD, T), Ok(()));
+     }
+ 
+     #[test]
++    fn r23_reader_subnormals_and_frame_precheck() {
++        let (hi, lo) = scene();
++        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        let n = pool.words.len();
++        let frame = [7, 1, dir.words.len() as u32, n as u32];
++        // The read-only gate from the frame and the ABI alone.
++        let before = dir.words.clone();
++        assert_eq!(dir.precheck_frame(Some(&pool.words), frame, MAGIC), Ok(()));
++        assert_eq!(dir.precheck_frame(None, frame, MAGIC), Ok(()));
++        assert_eq!(dir.words, before);
++        assert_eq!(dir.precheck_frame(None, frame, MAGIC_ROWS), Err(Fault::Magic));
++        let other_ticket = [8, 2, frame[2], frame[3]];
++        assert_eq!(dir.precheck_frame(None, other_ticket, MAGIC), Err(Fault::Snapshot));
++        let short_dir = [7, 1, frame[2] - 1, frame[3]];
++        assert_eq!(dir.precheck_frame(None, short_dir, MAGIC), Err(Fault::Size));
++        let cut = DirBuf {
++            words: dir.words[..8].to_vec(),
++        };
++        assert_eq!(cut.precheck_frame(None, frame, MAGIC), Err(Fault::Size));
++
++        // A subnormal value is a depth for writers and for the gate, not for
++        // a reader. Fine cell (5, 9) of entry 2 is cell 13 of its page.
++        assert!(cell_good(f32::from_bits(1), EMPTY[1], true));
++        let slot = (dir.get(2).page - 1) as usize;
++        let cell = slot * PAGE_WORDS + P_CELLS + 2 * 13;
++        let mut tiny = pool.words.clone();
++        tiny[cell] = 1;
++        tiny[cell + 1] = EMPTY[1].to_bits();
++        let q = |p: &[u32], x: u32| query(&dir.words, p, frame, at(x, 9, 0.0), S);
++        // The page as built: dark. With the subnormal upper bound an exact
++        // comparison would call the cell lit; the reader answers 0 instead.
++        assert_eq!((q(&pool.words, 5), q(&tiny, 5), q(&tiny, 6)), (2, 0, 2));
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

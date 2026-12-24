@@ -1,0 +1,229 @@
+--- ../../../../reviews/R15/07/input/P1/layout.rs	2026-12-20 06:57:24
++++ layout.rs	2026-12-20 07:01:21
+@@ -1,4 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R15 (v15).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R16 (v16).
++//!
++//! R16 on top of R15: additions only, no existing function body changed, no
++//! format, ABI, addressing, shader or switch change. `budget_items_aligned`
++//! is the R15 budget entry on the rounding P2 really uses (a u64 granule, 0
++//! or 1 for none, any multiple); `BudgetItems::rebound` and `excess_bytes`
++//! charge the buffers really obtained, over-allocation included;
++//! `budget_check` tells after the build whether a directory is the one that
++//! was budgeted (ABI, grid, columns, flags, capacity, length);
++//! `claimed_reusing` hands a slot bitmap back for reuse instead of
++//! allocating one per job. None of the budget functions can write anything.
++//! R16 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R15 on top of R14: no format, ABI, addressing, shader or switch change and
+ //! no signature changed. (A) One new entry, `budget_items` (`BudgetAsk` ->
+@@ -4292,7 +4303,125 @@
+     ])
+ }
+ 
+-// R3 to R15: written by hand, never formatted, compiled or run. Only the R1
++// ---- R16: the budget entry on P2's real arithmetic, and after the build -----
++//
++// Additions only. `budget_items` and `budget_bound` are exactly what they were
++// in R15. Nothing here takes a mutable directory, pool or sink: a refusal
++// cannot touch anything, published or private, and allocates nothing.
++
++/// P2's rounding: a granule of 0 or 1 means none, otherwise up to the next
++/// multiple (no power of two required). The result must still be a multiple
++/// of 4, because buffers are bound in u32 words: `Fault::Budget` otherwise.
++/// `Fault::Size` on overflow.
++fn round_multiple(bytes: u64, align: u64) -> Result<u64, Fault> {
++    let r = if align <= 1 {
++        bytes
++    } else {
++        bytes.div_ceil(align).checked_mul(align).ok_or(Fault::Size)?
++    };
++    if r % 4 != 0 {
++        return Err(Fault::Budget);
++    }
++    Ok(r)
++}
++/// `budget_items` with the granule P2 really uses (`Overheads::gpu_align`, a
++/// u64 where 0 or 1 mean no rounding and any multiple is allowed) instead of
++/// `ask.align`, which is ignored here. Every legality check and every logical
++/// item is that of `budget_items`; only the two bound sizes are rounded this
++/// way: the DIR from its logical bytes, the pool from `max(16, logical)`.
++pub fn budget_items_aligned(ask: &BudgetAsk, gpu_align: u64) -> Result<BudgetItems, Fault> {
++    // With a granule of 4 the strict entry rounds nothing: every logical size
++    // is a multiple of 4 already. The bound fields then hold the unrounded
++    // values, which are rounded once, here.
++    let mut items = budget_items(&BudgetAsk { align: 4, ..*ask })?;
++    items.dir_bound_bytes = round_multiple(items.dir_bound_bytes, gpu_align)?;
++    items.pool_bound_bytes = round_multiple(items.pool_bound_bytes, gpu_align)?;
++    Ok(items)
++}
++impl BudgetItems {
++    /// After allocating: the same items with the two bound sizes replaced by
++    /// the bytes really obtained, once they pass every check of
++    /// `budget_bound`. An allocator that hands out more than was asked is
++    /// accepted and charged in full. The logical items do not change.
++    pub fn rebound(
++        &self,
++        dir_bound_bytes: u64,
++        pool_bound_bytes: u64,
++    ) -> Result<BudgetItems, Fault> {
++        budget_bound(self, dir_bound_bytes, pool_bound_bytes)?;
++        Ok(BudgetItems {
++            dir_bound_bytes,
++            pool_bound_bytes,
++            ..*self
++        })
++    }
++    /// Bound minus logical bytes of DIR and pool together: what rounding, the
++    /// placeholder and any over-allocation cost. None when a bound size is
++    /// below its logical size or on overflow.
++    pub fn excess_bytes(&self) -> Option<u64> {
++        let dir = self.dir_bound_bytes.checked_sub(self.dir.total()?)?;
++        let pool = self.pool_bound_bytes.checked_sub(self.pool_bytes)?;
++        dir.checked_add(pool)
++    }
++}
++/// After building: is this directory the one the budget was computed for.
++/// Read-only, shape only, no substitute for `validate_abi`. Returns the
++/// unrounded items of `ask` on success.
++/// `Fault::Magic`: another ABI than asked. `Fault::Grid`: another grid.
++/// `Fault::Check`: a tail column present or absent against the ask, another
++/// aux mode, other flags. `Fault::Pool`: another capacity. `Fault::Size`: a
++/// truncated header or a length other than the logical DIR words. Any fault
++/// of `budget_items` for the ask itself comes first.
++pub fn budget_check(ask: &BudgetAsk, words: &[u32]) -> Result<BudgetItems, Fault> {
++    let items = budget_items_aligned(ask, 0)?;
++    if words.len() < HEAD_WORDS {
++        return Err(Fault::Size);
++    }
++    if words[H_MAGIC] != ask.abi {
++        return Err(Fault::Magic);
++    }
++    let coarse = [ask.grid[0] >> PAGE_SHIFT, ask.grid[1] >> PAGE_SHIFT];
++    if [words[H_CW], words[H_CH]] != coarse {
++        return Err(Fault::Grid);
++    }
++    // The aux mode word as the builder writes it for these request bits.
++    let mode = if ask.columns & COL_AUX_EMPTY != 0 {
++        AUX_EMPTY
++    } else if ask.columns & COL_AUX_COVER != 0 {
++        AUX_COVER
++    } else {
++        0
++    };
++    let solo = if mode != 0 && ask.columns & COL_AUX_SOLO != 0 {
++        AUX_SOLO
++    } else {
++        0
++    };
++    if dir_items_of(words)? != items.dir
++        || words[H_AUX_MODE] != (mode | solo)
++        || words[H_FLAGS] != ask.flags
++    {
++        return Err(Fault::Check);
++    }
++    if words[H_PAGE_CAP] != ask.page_cap {
++        return Err(Fault::Pool);
++    }
++    if words.len() != items.dir_words as usize {
++        return Err(Fault::Size);
++    }
++    Ok(items)
++}
++/// `claimed` that takes back an older bitmap and reuses its storage: the same
++/// bits and the same faults, and no allocation when the storage is large
++/// enough. Pass `Vec::new()` the first time. On an error the old bitmap is
++/// dropped with it. A by-value wrapper of `claimed_into`.
++pub fn claimed_reusing(words: &[u32], old: Vec<u64>) -> Result<Vec<u64>, Fault> {
++    let mut held = old;
++    claimed_into(words, &mut held)?;
++    Ok(held)
++}
++
++// R3 to R16: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6264,6 +6393,82 @@
+         assert_eq!(big.check(big_pool.words.len(), S, T, MAGIC), Ok(()));
+         let (usual, usual_pool, _) = build([16, 16], 16_384, &hi, &lo);
+         assert_eq!(usual.check(usual_pool.words.len(), S, T, MAGIC), Ok(()));
++    }
++
++    #[test]
++    fn r16_budget_on_real_arithmetic() {
++        let ask = BudgetAsk {
++            grid: [1024, 1024],
++            flags: FLAG_LOWER | FLAG_UPPER,
++            columns: 0,
++            abi: MAGIC,
++            page_cap: 16384,
++            align: 16384,
++            mirrored: true,
++        };
++        // No rounding: bound equals logical, as P2 computes with gpu_align 0 or 1.
++        for none in [0u64, 1] {
++            let it = budget_items_aligned(&ask, none).unwrap();
++            assert_eq!((it.dir_bound_bytes, it.pool_bound_bytes), (262_272, 8_650_752));
++            assert_eq!(it.excess_bytes(), Some(0));
++        }
++        // A power of two gives what the strict entry gives.
++        let strict = budget_items(&ask).unwrap();
++        assert_eq!(budget_items_aligned(&ask, 16384), Ok(strict));
++        // Any multiple of 4 is allowed, a granule that leaves a non-word size is not.
++        let odd = budget_items_aligned(&ask, 1000).unwrap();
++        assert_eq!((odd.dir_bound_bytes, odd.pool_bound_bytes), (263_000, 8_651_000));
++        assert_eq!(budget_items_aligned(&ask, 262_274).err(), Some(Fault::Budget));
++        // The legality checks are those of the strict entry.
++        let rows_on_base = BudgetAsk { columns: COL_ROWS, ..ask };
++        assert_eq!(budget_items_aligned(&rows_on_base, 0).err(), Some(Fault::Magic));
++        // Base and row ABI cost the same bytes.
++        let rows = BudgetAsk { columns: COL_ROWS, abi: MAGIC_ROWS, ..ask };
++        assert_eq!(budget_items_aligned(&rows, 0).unwrap().dir, strict.dir);
++        // A logically empty pool: zero logical, the placeholder bound, no mirror.
++        let empty = budget_items_aligned(&BudgetAsk { page_cap: 0, ..ask }, 0).unwrap();
++        assert_eq!((empty.pool_words, empty.pool_bytes, empty.pool_bound_bytes), (0, 0, 16));
++        assert_eq!((empty.mirror_bytes, empty.excess_bytes()), (0, Some(16)));
++
++        // Over-allocation is accepted and charged, truncation is refused.
++        let real = strict.rebound(294_912, 8_667_136).unwrap();
++        assert_eq!((real.dir_bound_bytes, real.pool_bound_bytes), (294_912, 8_667_136));
++        assert_eq!(real.gpu_bytes(), Some(8_962_048));
++        assert_eq!(real.excess_bytes(), Some(32_640 + 16_384));
++        assert_eq!(real.frame_words(), Some([73_728, 2_166_784]));
++        assert_eq!(real.dir, strict.dir);
++        assert_eq!(strict.rebound(262_268, 8_650_752).err(), Some(Fault::Size));
++        assert_eq!(strict.rebound(278_528, 8_650_748).err(), Some(Fault::Pool));
++
++        // After the build: the directory must be the one that was budgeted.
++        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let small = BudgetAsk {
++            grid: [16, 16],
++            columns: all,
++            page_cap: 8,
++            ..ask
++        };
++        let v = view([16, 16]);
++        let dir = DirBuf::with_columns(&v, T, 8, small.flags, all).unwrap();
++        let got = budget_check(&small, &dir.words).unwrap();
++        assert_eq!(got.dir_words as usize, dir.words.len());
++        let wrong = |a: BudgetAsk| budget_check(&a, &dir.words).err();
++        assert_eq!(wrong(BudgetAsk { abi: MAGIC_ROWS, ..small }), Some(Fault::Magic));
++        assert_eq!(wrong(BudgetAsk { grid: [16, 24], ..small }), Some(Fault::Grid));
++        assert_eq!(wrong(BudgetAsk { columns: COL_NEAR, ..small }), Some(Fault::Check));
++        let other_mode = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
++        assert_eq!(wrong(BudgetAsk { columns: other_mode, ..small }), Some(Fault::Check));
++        assert_eq!(wrong(BudgetAsk { page_cap: 9, ..small }), Some(Fault::Pool));
++        assert_eq!(budget_check(&small, &dir.words[..dir.words.len() - 1]).err(), Some(Fault::Size));
++        assert_eq!(budget_check(&small, &dir.words[..8]).err(), Some(Fault::Size));
++
++        // The reused bitmap equals a fresh one, twice over.
++        let (hi, lo) = scene();
++        let (built, _, _) = build([16, 16], 8, &hi, &lo);
++        let first = claimed_reusing(&built.words, Vec::new()).unwrap();
++        assert_eq!(first, claimed(&built.words).unwrap());
++        let second = claimed_reusing(&built.words, first).unwrap();
++        assert_eq!(second, claimed(&built.words).unwrap());
+     }
+ 
+     #[test]

@@ -1,0 +1,134 @@
+--- ../../../../reviews/R16/07/input/P1/layout.rs	2026-12-20 07:06:06
++++ layout.rs	2026-12-20 07:11:04
+@@ -1,4 +1,14 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R16 (v16).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R17 (v17).
++//!
++//! R17 on top of R16: no format, ABI, addressing, shader, switch or signature
++//! change, and no new abstraction. `claimed` no longer has an implementation
++//! of its own: it runs through `claimed_into`, so the reusable bitmap path is
++//! the one path, exercised by every existing caller, with the same bits,
++//! faults and allocation size. The bitmap helper reserves exactly, so a fresh
++//! bitmap has the capacity the peak charges. `validate_scratch_bytes` states
++//! the one allocation of `validate_abi` (above 16384 pages) that no budget
++//! item covered.
++//! R17 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R16 on top of R15: additions only, no existing function body changed, no
+ //! format, ABI, addressing, shader or switch change. `budget_items_aligned`
+@@ -1832,34 +1842,11 @@
+ /// Exclusive inside ONE directory. Whether an older directory still names a
+ /// slot is the retirement question, see `retirable`.
+ pub fn claimed(words: &[u32]) -> Result<Vec<u64>, Fault> {
+-    if words.len() < HEAD_WORDS {
+-        return Err(Fault::Size);
+-    }
+-    let cap = words[H_PAGE_CAP];
+-    let cells = (words[H_CW] as usize)
+-        .checked_mul(words[H_CH] as usize)
+-        .ok_or(Fault::Size)?;
+-    let end = cells
+-        .checked_mul(COARSE_WORDS)
+-        .and_then(|n| n.checked_add(HEAD_WORDS))
+-        .ok_or(Fault::Size)?;
+-    if end > words.len() {
+-        return Err(Fault::Size);
+-    }
+-    if cap >= 1 << 24 {
+-        return Err(Fault::Check);
+-    }
+-    let n = (cap as usize + 63) / 64;
+-    let mut held: Vec<u64> = Vec::new();
+-    held.try_reserve_exact(n).map_err(|_| Fault::Size)?;
+-    held.resize(n, 0);
+-    for e in words[HEAD_WORDS..end].chunks_exact(COARSE_WORDS) {
+-        let page = e[2] & PAGE_MASK;
+-        if page != 0 && !claim(&mut held, cap, page - 1) {
+-            return Err(Fault::Check);
+-        }
+-    }
+-    Ok(held)
++    // R17: one implementation. This is `claimed_into` on a fresh vector: the
++    // same checks in the same order, the same exact reservation of
++    // `claim_words(page_cap)` words, the same bits. A caller that wants to
++    // keep the storage calls `claimed_reusing` or `claimed_into` instead.
++    claimed_reusing(words, Vec::new())
+ }
+ /// Takes a slot for one entry. False when the slot is already held, lies
+ /// outside the capacity or outside the bitmap. The caller must treat false
+@@ -3986,7 +3973,9 @@
+ fn reset_bitmap(held: &mut Vec<u64>, cap: u32) -> Result<(), Fault> {
+     let n = claim_words(cap);
+     held.clear();
+-    held.try_reserve(n).map_err(|_| Fault::Size)?;
++    // R17: exact, so a freshly allocated bitmap has the capacity the peak
++    // charges for it, 8 * claim_words(cap) bytes, and not more.
++    held.try_reserve_exact(n).map_err(|_| Fault::Size)?;
+     held.resize(n, 0);
+     Ok(())
+ }
+@@ -4421,7 +4410,22 @@
+     Ok(held)
+ }
+ 
+-// R3 to R16: written by hand, never formatted, compiled or run. Only the R1
++// ---- R17: the allocation `validate_abi` makes that no budget item covers ----
++
++/// Heap bytes one call of `validate_abi` / `DirBuf::check` holds while it
++/// runs, for a directory of this capacity: zero up to `SEEN_STACK_PAGES`
++/// pages (the bitmap is on the stack, 2 KiB), `4 * ceil(page_cap / 32)`
++/// above. Freed when the call returns. Not part of `BudgetItems` and not the
++/// claim bitmap (`8 * claim_words(page_cap)`), which is a different one.
++pub fn validate_scratch_bytes(page_cap: u32) -> u64 {
++    if page_cap as usize <= SEEN_STACK_PAGES {
++        0
++    } else {
++        4 * ((page_cap as u64 + 31) / 32)
++    }
++}
++
++// R3 to R17: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6472,6 +6476,40 @@
+     }
+ 
+     #[test]
++    fn r17_one_bitmap_path() {
++        let (hi, lo) = scene();
++        let (dir, _, _) = build([16, 16], 8, &hi, &lo);
++        // `claimed` is `claimed_into` on a fresh vector: same bits, exact size.
++        let fresh = claimed(&dir.words).unwrap();
++        assert_eq!(fresh.len(), claim_words(8));
++        let mut held = vec![!0u64; 7];
++        claimed_into(&dir.words, &mut held).unwrap();
++        assert_eq!(held, fresh);
++        let paged = (0..dir.cells()).filter(|ci| dir.get(*ci).page != 0).count() as u32;
++        assert_eq!(fresh.iter().map(|w| w.count_ones()).sum::<u32>(), paged);
++        // The faults of the old implementation, in the old order.
++        assert_eq!(claimed(&dir.words[..8]).err(), Some(Fault::Size));
++        assert_eq!(claimed(&dir.words[..HEAD_WORDS + 3]).err(), Some(Fault::Size));
++        let mut twice = dir.words.clone();
++        let first = (0..dir.cells()).find(|ci| dir.get(*ci).page != 0).unwrap();
++        let other = (0..dir.cells()).find(|ci| *ci != first).unwrap();
++        twice[HEAD_WORDS + COARSE_WORDS * other + 2] = dir.get(first).page;
++        assert_eq!(claimed(&twice).err(), Some(Fault::Check));
++        let mut wild = dir.words.clone();
++        wild[H_PAGE_CAP] = 1 << 24;
++        assert_eq!(claimed(&wild).err(), Some(Fault::Check));
++        // Zero pages: an empty bitmap, nothing to allocate.
++        let (zero, _, _) = build([16, 16], 0, &hi, &lo);
++        assert_eq!(claimed(&zero.words), Ok(Vec::new()));
++
++        // The validation scratch: on the stack up to 16384 pages, heap above.
++        assert_eq!(validate_scratch_bytes(0), 0);
++        assert_eq!(validate_scratch_bytes(16_384), 0);
++        assert_eq!(validate_scratch_bytes(16_385), 4 * 513);
++        assert_eq!(validate_scratch_bytes(20_000), 2_500);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

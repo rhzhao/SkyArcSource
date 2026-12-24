@@ -1,0 +1,209 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F4 R5: independent experiments, each starting from frozen A1."""
++"""F4 R6: independent experiments, each starting from frozen A1."""
+ from pathlib import Path
+ from textwrap import dedent, indent
+ import importlib.util
+@@ -6,7 +6,7 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r5_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r6_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+@@ -179,69 +179,13 @@
+     raise ValueError(tag)
+ 
+ 
+-_PAYLOAD = """struct F4RockData {
+-    metal::float3 patina;
+-    float stone;
+-    float noise110;
+-    float noise82;
+-    float splits;
+-    float ledge;
+-};"""
+-
+-
+-def _pair(c, src, mode):
+-    # Only the two sites dominated by the same s_22.part < 0.5 branch.
+-    # The early distance exit, night and standalone ridge entries keep A1.
+-    rock = c._func(src, "crags")
+-    ridge = c._func(src, "ridge_color")
+-    hills = c._func(src, "hills")
+-    land = c._func(src, "landscape")
+-    if (rock.count("foot") != 2 or rock.count(" = noise(") != 6 or rock.count(" = noise3_(") != 4
+-            or "metal::float3 p_70 = s_21.local;" not in hills
+-            or "metal::float3 p_72 = (s_22.part == 3.5) ? (s_22.local + (_e5.xyz + _e9.xyz)) : s_22.local;" not in land):
+-        raise ValueError("lost same-hit crags input or independent footprint")
+-    finish = _line(c,rock,"return ((patina_1 * stone_2)")
+-    fine = _line(c,rock,"float fine =")
+-    near = c._edit(rock,"metal::float3 crags(\n",
+-                   "inline metal::float3 f4PairNear(\n    thread F4RockData& data,\n")
+-    near = c._edit(near,finish,
+-                   "    data = F4RockData {patina_1, stone_2, _e110, _e82, splits, ledge};\n"+finish)
+-    far = """inline metal::float3 f4PairFar(
+-    F4RockData data,
+-    float foot
+-) {
+-    metal::float3 patina_1 = data.patina;
+-    float stone_2 = data.stone;
+-    float _e110 = data.noise110;
+-    float _e82 = data.noise82;
+-    float splits = data.splits;
+-    float ledge = data.ledge;
+-""" + fine + "\n" + finish + "\n}"
+-    r = c._edit(ridge,"metal::float3 ridge_color(\n",
+-                "inline metal::float3 f4PairRidge(\n    F4RockData data,\n")
+-    if mode == "on":
+-        r = c._edit(r, "crags(p_54, scale_1, noise_tex, repeat_samp)", "f4PairFar(data, scale_1)")
+-    h = c._edit(hills,"metal::float4 hills(\n","inline metal::float4 f4PairHills(\n    F4RockData data,\n")
+-    h = c._edit(h,"_e59 = ridge_color(p_70,", "_e59 = f4PairRidge(data, p_70,")
+-    l = c._edit(land,"            metal::float3 _e1315 = crags(p_72, footprint_1, noise_tex, repeat_samp);",
+-                """            F4RockData f4Data = {};
+-            metal::float3 _e1315 = f4PairNear(f4Data, p_72, footprint_1, noise_tex, repeat_samp);""")
+-    l = c._edit(l,"_e1816 = hills(s_22,", "_e1816 = f4PairHills(f4Data, s_22,")
+-    if not (l.index("        if (s_22.part < 0.5) {\n            metal::float4 _e1030") <
+-            l.index("f4PairNear(") < l.index("if ((dist_16 > 2170.0)") < l.index("f4PairHills(")):
+-        raise ValueError("transition ordering drift")
+-    return c._edit(src, land, "\n\n".join((_PAYLOAD, near, far, r, h, l)))
+-
+-
+ def _generate(src, mode, tag):
+     c = _core()
+     if not c._active(src, mode):
+         return src
+-    if tag in ("Shore","Fine","Blend"):
+-        raise ValueError("retired R4 negative control: "+tag)
+-    if tag == "RockPair":
+-        src = _pair(c,src,mode)
+-    elif tag in ("Sand","City","Far","FarNight"):
++    if tag in ("Shore","Fine","Blend","RockPair"):
++        raise ValueError("retired negative control: "+tag)
++    if tag in ("Sand","City","Far","FarNight"):
+         if mode == "on":
+             src = _direct(c,src,tag)
+     else:
+@@ -261,7 +205,7 @@
+                 raise ValueError(tag)
+         land = c._edit(c._edit(old, branch, call), "    float exposed = 1.0;\n", "")
+         src = c._edit(src, old, body+"\n\n"+land)
+-    return src + f"\n// duo219 F4-R5 {tag} {mode}\n"
++    return src + f"\n// duo219 F4-R6 {tag} {mode}\n"
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+@@ -309,4 +253,4 @@
+ 
+ 
+ def apply(root: Path):
+-    return _core().publish(root,"F4-R5",{"F4":transform})
++    return _core().publish(root)
+--- a/core.py
++++ b/core.py
+@@ -1,7 +1,9 @@
+-"""Build 218 A1 -> R5 frozen source validation and atomic publication. No global edits."""
++"""Build 218 A1 -> R6 frozen source validation and atomic publication. No global edits."""
+ from hashlib import sha256
+ from pathlib import Path
+ import os
++import json
++import importlib.util
+ import tempfile
+ import shutil
+ import re
+@@ -113,20 +115,56 @@
+     return dest
+ 
+ 
+-def publish(root, name, trials):
++def _bench(root):
+     root = Path(root).resolve(strict=True)
+     if D/"work" not in root.parents or not (root/"Cargo.toml").is_file():
+         raise ValueError("F4 requires a clone under D/work")
+     bench = root/"graphics/src/apple/bench219"
+     if not bench.parent.is_dir() or bench.resolve() != bench:
+         raise ValueError("redirected or invalid bench219")
++    return bench
++
++
++# Pins the *entire* policy including empty pack list, mask proof, patch source,
++# both modes and exactly ten output hashes. Never accept a caller's trial map.
++STATUS = '414e6f079cdb08280834ac87b6f1d2eb7e2b647298828705dcc746dde14824e4'
++
++
++def _read(path, expected):
++    if path.resolve(strict=True) != path:
++        raise ValueError("redirected F4 input")
++    raw = path.read_bytes()
++    if sha256(raw).hexdigest() != expected:
++        raise ValueError("F4 evidence drift: " + str(path))
++    return raw
++
++
++def _prepare_f4():
++    proof = HERE/"evidence"
++    policy = json.loads(_read(proof/"status.json", STATUS))
++    _read(HERE/"mask_edges.log", policy["mask_proof_sha256"])
++    source = HERE/"patch.py"
++    code = _read(source, policy["sources"]["patch.py"])
++    spec = importlib.util.spec_from_file_location("f4_private_r6", source)
++    module = importlib.util.module_from_spec(spec)
++    # Execute the checked bytes, without loading a different module from sys.path.
++    exec(compile(code, str(source), "exec"), module.__dict__)
+     files = {}
+     for lib, expected in HASHES.items():
+-        raw = (D/"baseline/A1"/(lib+".metal")).read_bytes()
+-        if sha256(raw).hexdigest() != expected:
+-            raise ValueError("A1 drift: " + lib)
+-        for tag, transform in trials.items():
+-            for mode in ("split", "on"):
+-                files[f"{tag}-{mode}/{lib}.metal"] = transform(raw.decode(), mode).encode()
++        raw = _read(D/"baseline/A1"/(lib+".metal"), expected)
++        for mode in ("split", "on"):
++            name = f"F4-{mode}/{lib}.metal"
++            target = _read(proof/name, policy["private"][name])
++            if module.transform(raw.decode(), mode).encode() != target:
++                raise ValueError("F4 candidate mismatch: " + name)
++            files[name] = target
++    if files.keys() != policy["private"].keys():
++        raise ValueError("unexpected F4 candidate set")
++    return files
++
++
++def publish(root):
++    bench = _bench(root)
++    files = _prepare_f4()
+     bench.mkdir(exist_ok=True)
+-    return _stage(bench/name, files)
++    return _stage(bench/"F4-R6", files)
+--- a/glass_patch.py
++++ b/glass_patch.py
+@@ -4,7 +4,7 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r5_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r6_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+@@ -68,7 +68,7 @@
+     city = c._func(src, "city_reflection")
+     call = "scene_ray(o_3, ray_6, fp_2, dist_15, false,"
+     city_glass = c._edit(city, call, call.replace("scene_ray(", "f4GlassRay("))
+-    result = c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R5 glass {mode}\n"
++    result = c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R6 glass {mode}\n"
+     guard_order(result, material, glass_ray)
+     return result
+ 
+@@ -83,4 +83,4 @@
+ 
+ def apply(root: Path):
+     # Host fast-math address counterexample. Source transforms are for audit only.
+-    raise ValueError("R5 Glass and GlassVolatile quarantined: use A")
++    raise ValueError("R6 Glass and GlassVolatile quarantined: use A")

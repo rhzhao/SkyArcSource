@@ -1,0 +1,327 @@
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/check.py ./check.py
+--- ../../R7/C03/check.py	2026-12-20 09:27:51
++++ ./check.py	2026-12-20 10:06:11
+@@ -329,7 +329,8 @@
+         (lab, "SEAL_VERSION: u32 = 2", 1), (lab, "fn trial_closed()", 1), (lab, "fn hash_ms()", 1),
+         (lab, "fn close_part(", 1), (lab, "fn close_part_artifacts(", 1), (lab, "fn note_use(", 1), (lab, "pub seq: u64,", 1),
+         (pipe, "p.seq219 = super::lab218::next_programs_seq();", 1), (scene, "super::lab218::note_use(&self.experiment218);", 1),
+-        (scene, "super::lab218::build_begin();", 1), (lab, "\\\"unexpected\\\":[{}]", 1), (lab, "fn expect_part(", 1),
++        (scene, "let _build219 = super::lab218::build_begin();", 1), (lab, "fn use_completed(", 1),
++        (lab, "fn use_presented(", 1), (lab, "impl Drop for BuildScope", 1), (pipe, "super::lab218::constructed(lib, p.seq219)", 1), (lab, "\\\"unexpected\\\":[{}]", 1), (lab, "fn expect_part(", 1),
+         (lab, "fn settle_state(", 1), (lab, "\"lock\\\":\\\"{lock}", 1), (lab, "fn compile_error(", 1), (pipe, "lab::compile_error(lib, &e);", 1),
+         (scene, "super::lab218::log_rt(d, ray::support(d))", 1),
+         (scene, "super::lab218::freeze_resources([", 1),
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/patch.py ./patch.py
+--- ../../R7/C03/patch.py	2026-12-20 09:45:59
++++ ./patch.py	2026-12-20 10:06:11
+@@ -1,6 +1,6 @@
+-"""C03 · Duo 219 R7 public wiring patch (full draft; independent of earlier rounds' files).
++"""C03 · Duo 219 R8 public wiring patch (full draft; independent of earlier rounds' files).
+ 
+-    apply(root, hooks="R7" | "R6" | "R5" | "R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
++    apply(root, hooks="R8" | "R7" | "R6" | "R5" | "R4" | "R3" | "R2" | {"I2": path, "I1": path} | None) -> list[str]
+     revert(root) -> list[str]
+ 
+ `root` is a clone of D/baseline/src218 strictly below D/work/. Composition
+@@ -19,7 +19,7 @@
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-ROUND = HERE.parent  # D/jobs/01/R7
++ROUND = HERE.parent  # D/jobs/01/R8
+ JOBS01 = HERE.parents[1]  # D/jobs/01
+ D = HERE.parents[3]  # .../R02
+ # N01-R2-05: every marker of a hook set, not one. A hook module may override
+@@ -76,7 +76,7 @@
+             "graphics/src/apple/scene.rs",
+             "        let start = Instant::now();\n        let bake = Bake::Survey;\n",
+             "        let start = Instant::now();\n        super::lab218::mark(\"scene_build_start\", \"\");\n"
+-            "        super::lab218::digest_begin();\n        super::lab218::build_begin();\n"
++            "        super::lab218::digest_begin();\n        let _build219 = super::lab218::build_begin(); // C03 R8: scope of this build\n"
+             "        let bake = Bake::Survey;\n",
+         ),
+         # J01-R2-02 content seal: hash each CPU source mesh once, before it
+@@ -162,11 +162,11 @@
+ 
+ 
+ def _hook_paths(hooks) -> dict[str, pathlib.Path]:
+-    if hooks in ("R7", "R6", "R5", "R4", "R3", "R2"):  # a named round, never a silent fallback to another
++    if hooks in ("R8", "R7", "R6", "R5", "R4", "R3", "R2"):  # a named round, never a silent fallback to another
+         return {w: JOBS01 / hooks / w / "patch.py" for w in ("I2", "I1")}
+     if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
+         return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
+-    raise RuntimeError('hooks must be "R7", "R6", "R5", "R4", "R3", "R2", {"I2": path, "I1": path} or None')
++    raise RuntimeError('hooks must be "R8", "R7", "R6", "R5", "R4", "R3", "R2", {"I2": path, "I1": path} or None')
+ 
+ 
+ def _marks(who: str, mod) -> dict[str, list[str]]:
+@@ -279,7 +279,7 @@
+     return files
+ 
+ 
+-def apply(root: pathlib.Path, hooks="R7") -> list[str]:
++def apply(root: pathlib.Path, hooks="R8") -> list[str]:
+     root = pathlib.Path(root).absolute()
+     _guard(root)
+     if not (root / "graphics/src/apple/lab218.rs").is_file():
+@@ -405,7 +405,7 @@
+     sys.dont_write_bytecode = True
+     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+     if cmd == "apply" and len(sys.argv) >= 3:
+-        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R6" if "--r6-hooks" in sys.argv else "R7"))))
++        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else ("R7" if "--r7-hooks" in sys.argv else "R8"))))
+     elif cmd == "revert" and len(sys.argv) == 3:
+         print("\n".join(revert(pathlib.Path(sys.argv[2]))))
+     elif cmd == "fingerprint":
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/src/edits/20_pipe_libs.new ./src/edits/20_pipe_libs.new
+--- ../../R7/C03/src/edits/20_pipe_libs.new	2026-12-20 09:27:34
++++ ./src/edits/20_pipe_libs.new	2026-12-20 10:06:11
+@@ -46,7 +46,7 @@
+         // process-unique sequence number and the scene build generation.
+         let mut p = Self::picked(lib, a, |src| Self::compile(d, rt, src))?;
+         p.seq219 = super::lab218::next_programs_seq();
+-        p.gen219 = super::lab218::build_gen();
++        p.gen219 = super::lab218::constructed(lib, p.seq219);
+         Ok(p)
+     }
+ 
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/src/lab218_tail.rs ./src/lab218_tail.rs
+--- ../../R7/C03/src/lab218_tail.rs	2026-12-20 09:46:34
++++ ./src/lab218_tail.rs	2026-12-20 10:06:11
+@@ -534,20 +534,76 @@
+     PROGRAMS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+ }
+ thread_local! {
+-    /// N01-R6-02: the generation taken at this thread's Scene::build entry.
++    /// N01-R6-02: the generation taken at this thread's Scene::build entry,
++    /// 0 outside a build (N01-R7-03).
+     static THIS_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    /// Generation of the last build that finished on this thread.
++    static LAST_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
++/// Scope of one Scene::build. Dropping it (build returned or failed) clears
++/// the in-build generation and keeps it as this thread's last finished one.
++#[must_use]
++pub(super) struct BuildScope(u64);
++impl BuildScope {
++    #[allow(dead_code)]
++    pub(super) fn gen(&self) -> u64 {
++        self.0
++    }
++}
++impl Drop for BuildScope {
++    fn drop(&mut self) {
++        THIS_GEN.with(|c| c.set(0));
++        LAST_GEN.with(|c| c.set(self.0));
++    }
++}
+ /// Scene::build entry: an immutable generation for this build, kept on the
+-/// building thread so an interleaved build cannot relabel it.
+-pub(super) fn build_begin() -> u64 {
++/// building thread so an interleaved build cannot relabel it. Bind the
++/// returned scope for the whole build.
++pub(super) fn build_begin() -> BuildScope {
+     let g = BUILD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+     THIS_GEN.with(|c| c.set(g));
+-    g
++    BuildScope(g)
+ }
+-/// Generation of the build running on this thread (0 outside a build).
+-pub(super) fn build_gen() -> u64 {
++/// Strict: the build running on this thread, 0 outside any build. Used where
++/// an instance is constructed (N01-R7-03).
++pub(super) fn building_gen() -> u64 {
+     THIS_GEN.with(|c| c.get())
+ }
++/// Compatible with I2's worker hand-off (called right after Scene::build
++/// returns on the same thread): the running build, else the last one that
++/// finished on this thread.
++pub(super) fn build_gen() -> u64 {
++    match building_gen() {
++        0 => LAST_GEN.with(|c| c.get()),
++        g => g,
++    }
++}
++/// Latest generation started by any thread.
++pub(super) fn latest_started() -> u64 {
++    BUILD_GEN.load(std::sync::atomic::Ordering::Acquire)
++}
++/// J01-R7-01/02 (parallel trial): instances constructed per build, for the
++/// host's parent links. (gen, seq, library id, sha).
++static ROSTER: std::sync::Mutex<Vec<(u64, u64, u8, &'static str)>> = std::sync::Mutex::new(Vec::new());
++/// Programs::library after a successful construction. A construction outside
++/// any build is "unbound" and logged for the host to reject.
++pub(super) fn constructed(lib: Lib, seq: u64) -> u64 {
++    let g = building_gen();
++    if g == 0 {
++        if use_on() {
++            eprintln!("Duo219 unbound {{\"seq\":{seq},\"library\":{}}}", lib as u8);
++        }
++    } else if let Ok(mut r) = ROSTER.lock() {
++        r.push((g, seq, lib as u8, FROZEN[lib as usize].get().map_or("", |p| p.sha)));
++    }
++    g
++}
++#[allow(dead_code)]
++pub(super) fn roster_json(gen: u64) -> String {
++    let r = ROSTER.lock().map(|r| r.iter().filter(|e| e.0 == gen).map(|e|
++        format!("{{\"seq\":{},\"library\":{},\"sha\":\"{}\"}}", e.1, e.2, e.3)).collect::<Vec<_>>().join(",")).unwrap_or_default();
++    format!("{{\"gen\":{gen},\"instances\":[{r}]}}")
++}
+ fn use_on() -> bool {
+     *USE_ON.get_or_init(|| std::env::args().collect::<Vec<_>>().windows(2).any(|w| w[0] == "--diag219" && w[1] == "use"))
+ }
+@@ -569,21 +625,73 @@
+         }
+     }
+ }
+-/// The submitting owner (I2), after cmd.commit(): a real use, de-duplicated
+-/// on submitted (gen, seq, library) only.
++// N01-R7-01: three separate facts. Only a GPU-completed submission takes the
++// `use` slot and only a presentedTime > 0 takes the `presented` slot; errors,
++// zero presents and anything after the close never do.
++static USED: std::sync::Mutex<Vec<(u64, u64, u8)>> = std::sync::Mutex::new(Vec::new());
++static LAST_PRESENTED: std::sync::Mutex<(u64, u64, u8)> = std::sync::Mutex::new((0, 0, 255));
++fn closed_now() -> bool {
++    CLOSE.lock().map(|c| c.closed).unwrap_or(true)
++}
++/// After cmd.commit(): a submission observation, printed until that instance
++/// has a completed use (never de-duplicated against failures).
+ #[allow(dead_code)]
+ pub(super) fn use_submitted(s: &Stats) {
+     if !use_on() {
+         return;
+     }
+-    if let Ok(mut last) = LAST_USE.lock() {
+-        let now = (s.gen, s.seq, s.library);
+-        if *last != now {
+-            *last = now;
+-            eprintln!("{}", use_line("use", s, ""));
++    let key = (s.gen, s.seq, s.library);
++    if USED.lock().map(|u| !u.contains(&key)).unwrap_or(true) {
++        eprintln!("{}", use_line("submitted", s, ""));
++    }
++}
++/// Command-buffer completed handler (I2): `ok` is status == Completed.
++#[allow(dead_code)]
++pub(super) fn use_completed(s: &Stats, ok: bool) {
++    if !use_on() {
++        return;
++    }
++    if closed_now() {
++        eprintln!("Duo219 stale use gen={} seq={} library={} after close", s.gen, s.seq, s.library);
++        return;
++    }
++    if !ok {
++        eprintln!("{}", use_line("attempt", s, ",\"gpu\":\"failed\""));
++        return;
++    }
++    let key = (s.gen, s.seq, s.library);
++    if let Ok(mut used) = USED.lock() {
++        if !used.contains(&key) {
++            used.push(key);
++            if let Ok(mut last) = LAST_USE.lock() {
++                *last = key;
++            }
++            eprintln!("{}", use_line("use", s, ",\"gpu\":\"completed\""));
+         }
+     }
+ }
++/// Drawable presented handler (I2): presentedTime from Core Animation.
++#[allow(dead_code)]
++pub(super) fn use_presented(s: &Stats, presented_time: f64) {
++    if !use_on() {
++        return;
++    }
++    if closed_now() {
++        eprintln!("Duo219 stale presented gen={} seq={} library={} after close", s.gen, s.seq, s.library);
++        return;
++    }
++    if !(presented_time > 0.0 && presented_time.is_finite()) {
++        eprintln!("{}", use_line("attempt", s, ",\"presented\":0"));
++        return;
++    }
++    if let Ok(mut last) = LAST_PRESENTED.lock() {
++        let key = (s.gen, s.seq, s.library);
++        if *last != key {
++            *last = key;
++            eprintln!("{}", use_line("presented", s, &format!(",\"presented_s\":{presented_time}")));
++        }
++    }
++}
+ /// An attempt that never reached the GPU (no drawable, cancelled upload):
+ /// logged on its own, never occupies the use slot.
+ #[allow(dead_code)]
+@@ -596,6 +704,8 @@
+ #[allow(dead_code)]
+ pub(super) fn installed(gen: u64) {
+     if use_on() {
+-        eprintln!("Duo219 installed {{\"gen\":{gen},\"current\":{}}}", build_gen());
++        // N01-R7-02: the receiving thread has no build of its own; report the
++        // latest generation started by any thread.
++        eprintln!("Duo219 installed {{\"gen\":{gen},\"latest_started\":{}}}", latest_started());
+     }
+ }
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/tests/lab_run.rs.in ./tests/lab_run.rs.in
+--- ../../R7/C03/tests/lab_run.rs.in	2026-12-20 09:46:23
++++ ./tests/lab_run.rs.in	2026-12-20 10:06:44
+@@ -35,25 +35,40 @@
+     if mode == "ctrl" { assert!(hash_ms().is_some(), "diag measures hash_ms"); } else { assert!(hash_ms().is_none(), "no clock without diag"); }
+     // N05-R4-01: one close line, AND of registered parts
+     if mode == "G" { close_part("V1", true); close_part("V3", false); }
+-    trial_closed(); trial_closed();
++    if mode != "use" { trial_closed(); trial_closed(); }
+     if mode == "VS" { close_part("V1", true); } // late: must print a stale line, not change the verdict
+     freeze_resources([1,2,3,4,0]);
+     println!("actual={} requested={} raster={}", actual(), requested(), lib_origin(0));
+     println!("{}", summary());
+     println!("{}", meta_json());
+     if mode == "use" {
+-        let g = build_begin();
++        // outside any build: a construction is unbound
++        assert_eq!(constructed(Lib::Daylight, 99), 0);
++        let scope = build_begin();
++        let g = scope.gen();
+         // another thread's build must not relabel this thread's generation
+-        let other = std::thread::spawn(|| build_begin()).join().unwrap();
+-        assert!(other > g && build_gen() == g, "thread-local generation");
++        let other = std::thread::spawn(|| build_begin().gen()).join().unwrap();
++        assert!(other > g && build_gen() == g && building_gen() == g, "thread-local generation");
+         let a = next_programs_seq(); let b = next_programs_seq();
+-        assert!(b > a);
+-        let mut st = Stats { library: 2, seq: a, gen: build_gen() };
+-        note_use(&st); note_use(&st);          // one "encoded" observation
+-        use_dropped(&st);                      // no drawable: attempt, not a use
+-        use_submitted(&st); use_submitted(&st);// first real use once
+-        st.seq = b; note_use(&st); use_submitted(&st); // switch
++        assert_eq!(constructed(Lib::Daylight, a), g);
++        drop(scope);
++        assert!(building_gen() == 0 && build_gen() == g, "scope cleared, last finished kept for the hand-off");
++        assert!(roster_json(g).contains(&format!("\"seq\":{a}")));
++        let mut st = Stats { library: 2, seq: a, gen: g };
++        note_use(&st);                         // encoded observation
++        use_dropped(&st);                      // no drawable
++        use_submitted(&st);                    // submitted
++        use_completed(&st, false);             // GPU error: attempt, no slot
++        use_submitted(&st);                    // retry submitted
++        use_completed(&st, true);              // first real use
++        use_completed(&st, true);              // de-duplicated
++        use_submitted(&st);                    // suppressed after a completed use
++        use_presented(&st, 0.0);               // zero present: attempt
++        use_presented(&st, 12.5);              // presented
++        st.seq = b; use_submitted(&st);
+         installed(g);
++        trial_closed();
++        use_completed(&st, true);              // after close: stale, not a use
+     }
+     let seal1 = seal(); assert_eq!(seal1, seal()); assert_eq!(seal1.len(), 16);
+     println!("partial={:?} actual_for1={} actual_for2={} seal={seal1}", partial(), actual_for(1), actual_for(2));
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs --exclude r*-to-r*.diff ../../R7/C03/tests/run.sh ./tests/run.sh
+--- ../../R7/C03/tests/run.sh	2026-12-20 09:46:34
++++ ./tests/run.sh	2026-12-20 10:06:44
+@@ -10,4 +10,4 @@
+ for m in G VS A normal ctrl recover; do ./t_lab $m > $m.log 2>&1; grep MODE $m.log; grep '^{"schema":1,"requested"' $m.log | python3 -c 'import json,sys; [json.loads(l) for l in sys.stdin]; print("  json ok")'; python3 -B $H/seal_ref.py < $m.log | tail -1; done
+ OUT_DIR=$U/out $R --edition 2021 --test t_lab.rs -o t_lab_test && ./t_lab_test | tail -1
+ grep -h "Duo219 closed\|stale close_part" $U/G.log $U/VS.log $U/A.log
+-(cd $U && ./t_lab use --diag219 use 2>&1 | grep -E "Duo219 (use|installed|encoded|attempt)|MODE")
++(cd $U && ./t_lab use --diag219 use 2>&1 | grep -E "Duo219 (use|installed|encoded|attempt|submitted|presented|unbound|stale use|stale presented)|MODE")

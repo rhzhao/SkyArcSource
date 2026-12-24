@@ -1,0 +1,116 @@
+"""R14 S2. Install only the pinned lower.rs adjacent to this module."""
+
+from hashlib import sha256
+from pathlib import Path
+
+
+def _local(path: Path) -> bytes:
+    if (path.resolve(strict=True) != path or not path.is_file()
+            or path.stat().st_nlink != 1):
+        raise ValueError(f"S2 refuses redirected or linked source {path}")
+    return path.read_bytes()
+
+
+def _snapshot():
+    script = Path(__file__).absolute()
+    if script.name != "patch.py" or script.parent.name != "S2":
+        raise ValueError("S2 requires the local script and payload")
+    payload = script.with_name("lower.rs")
+    code = _local(script)
+    body = _local(payload)
+    if not code.startswith(b'"""R14 S2.') or not body.startswith(b"//! R14 S2."):
+        raise ValueError("S2 requires both R14 sources")
+    # M2 pins the manifest as well as both sources before loading the module.
+    # Do not search peer trees, even if one file is absent from this snapshot.
+    manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+    expected = [[sha256(code).hexdigest(), script.name],
+                [sha256(body).hexdigest(), payload.name]]
+    if [line.split() for line in manifest] != expected:
+        raise ValueError("S2 assembly source drift")
+    return code, body, manifest
+
+
+def _directory(path):
+    p = Path(path).absolute()
+    if ".." in p.parts or p.resolve(strict=True) != p or not p.is_dir():
+        raise ValueError(f"S2 refuses a redirected directory {p}")
+    return p
+
+
+def _clone(root, work, src, d):
+    script = Path(__file__).absolute()
+    source = _directory(script.parent.parent if src is None else src)
+    if source / "S2" / "patch.py" != script:
+        raise ValueError("S2 requires the common input root of this snapshot")
+    if d is None:
+        d = next((p for p in script.parents if (p / "baseline/A1.sha256").is_file()), None)
+        if d is None:
+            raise ValueError("S2 requires an explicit D or an ancestor with baseline/A1.sha256")
+    d = _directory(d)
+    if d not in source.parents or source.relative_to(d).parts[0].casefold() in {
+            "baseline", "packages", "work"}:
+        raise ValueError("S2 requires a same-D input tree separate from work and baselines")
+    anchor = _local(d / "baseline/A1.sha256")
+    if sha256(anchor).hexdigest() != "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513":
+        raise ValueError("S2 requires the frozen D manifest")
+    base = _directory(d / "work")
+    work = base if work is None else _directory(work)
+    root = _directory(root)
+    if (work != base and base not in work.parents) or work not in root.parents:
+        raise ValueError("S2 requires a private clone strictly below the selected work")
+    parts = tuple(p.casefold() for p in root.relative_to(base).parts)
+    if (parts[0] == "app" or "packages" in parts or root == source
+            or source in root.parents or root in source.parents):
+        raise ValueError("S2 refuses public or overlapping destinations")
+    return d, root
+
+
+def _anchors(d, root):
+    # M2 selects and pins the entire clean host before invoking any owner.
+    # Match its trace choice here, before M2 makes its host edits.
+    apple = _directory(root / "graphics/src/apple")
+    trace = sha256(_local(apple / "trace.rs")).hexdigest()
+    profiles = {
+        "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+        "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104": "packages/dev221c/proof/src",
+    }
+    if trace not in profiles:
+        raise ValueError("S2 requires the unmodified plain218 or dev221c trace")
+    # Compare to the two WGSL files of that one profile. No assumption
+    # that the complete dev source equals plain218 outside the sun sites.
+    reference = _directory(d / profiles[trace])
+    for rel in ("graphics/src/apple/lighting.wgsl", "graphics/shaders/sun.wgsl"):
+        expected = reference / rel
+        if (expected.resolve(strict=True) != expected or not expected.is_file()
+                or _local(root / rel) != expected.read_bytes()):
+            raise ValueError(f"S2 drift in {profiles[trace]} shadow anchor {rel}")
+    return apple
+
+
+def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
+          strip_reuse: bool = False):
+    if strip_reuse and not page_dusk:
+        raise ValueError("S2 strip_reuse requires page_dusk")
+    d, root = _clone(root, work, src, d)
+    snapshot = _snapshot()
+    body = snapshot[1]
+    apple = _anchors(d, root)
+    target = apple / "solar219"
+    dest = target / "lower.rs"
+    if target.is_symlink() or dest.is_symlink() or dest.exists():
+        raise ValueError("S2 requires an unoccupied, local destination")
+    if _snapshot() != snapshot:
+        raise ValueError("S2 changed during assembly")
+    for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk),
+                          (b"STRIP_REUSE", strip_reuse)):
+        marker = b"pub const " + name + b": bool = false;"
+        if type(enabled) is not bool or body.count(marker) != 1:
+            raise ValueError("S2 requires unique default-off dusk selectors")
+        if enabled:
+            body = body.replace(marker, marker.replace(b"false", b"true"), 1)
+    target.mkdir(exist_ok=True)
+    if target.resolve(strict=True) != target or not target.is_dir():
+        raise ValueError("S2 refuses a redirected solar219 directory")
+    with dest.open("xb") as out:
+        out.write(body)
+    return [dest]

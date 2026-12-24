@@ -1,0 +1,141 @@
+--- ../../../../reviews/R22/07/input/P1/patch.py	2026-12-20 08:30:52
++++ patch.py	2026-12-20 08:35:54
+@@ -1,4 +1,4 @@
+-"""07 P1 R22 integration proposal. Adds the layout module to a private clone only.
++"""07 P1 R23 integration proposal. Adds the layout module to a private clone only.
+ 
+ apply(root, *, work=None, src=None, d=None) creates
+ graphics/src/apple/solar219/{layout.rs, layout219.metal} and touches no
+@@ -22,7 +22,10 @@
+ Refused before the first write, so a refusal leaves the clone as it was:
+   - this script, d, work, root, src or a payload file reached through a link,
+   - a payload file that resolves outside the payload directory,
+-  - a payload fingerprint or header mismatch (R22 only, no older round),
++  - a payload fingerprint or header mismatch (R23 only, no older round),
++  - R23: a payload file with more than one hard link (checked before it is
++    read), any symbolic link among the components of d, work, root or src/P1
++    as given, and a forbidden target written in another letter case,
+   - a work directory or clone outside the rules above,
+   - a graphics/src/apple or target directory that leaves the clone by a link,
+   - an existing target file with different content,
+@@ -37,8 +40,9 @@
+ other station's file. It has never been compiled: a caller must not treat a
+ successful apply as a build result. Wiring (`mod solar219;`, bindings,
+ switches) belongs to M2 and C03.
+-No top-level side effects, no command line. NOT executed in R12 to R22.
+-R22 differs from R12 in the round name, both payload fingerprints and the
++No top-level side effects, no command line. NOT executed in R12 to R23.
++R23 differs from R12 in the round name, both payload fingerprints, the three
++link rules of R23 above and the
+ single-link rule for an existing target file.
+ """
+ import hashlib
+@@ -47,14 +51,14 @@
+ HERE = Path(__file__).resolve().parent
+ WHO = 'P1'
+ TARGET = 'graphics/src/apple/solar219'
+-HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R22'
++HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R23'
+ # What makes a directory the frozen D.
+ MARK = ('baseline', 'A1.sha256')
+ # Below D, never a place to write, whatever `work` says.
+ NEVER = ('work/app', 'packages', 'baseline', 'jobs', 'reviews')
+-# name -> SHA-256 of the R22 payload this script was written for.
++# name -> SHA-256 of the R23 payload this script was written for.
+ PAYLOAD = {
+-    'layout.rs': '4ce17bce748f0ef50351977bd58b5d9fc57945df5e06fffa8a495f8ca99eb2de',
++    'layout.rs': '51615d09318799f31367392f9a481e2e87e3b386c55f5d7cbf1b4c41d60c51c5',
+     'layout219.metal': '5c1404aa41d62d98130f429cfbb081900393d5f813ac9ad31bf9e2971e3c346d',
+ }
+ 
+@@ -64,10 +68,23 @@
+     return dict(PAYLOAD)
+ 
+ 
++def _no_link_above(p: Path, what: str) -> None:
++    """R23 (N07-R15-10): no component of the path as given is a symbolic link.
++
++    Checked on the path the caller handed over, before anything is resolved,
++    so a link in the middle of it is refused instead of followed.
++    """
++    q = p if p.is_absolute() else Path.cwd() / p
++    for a in (q, *q.parents):
++        if a.is_symlink():
++            raise RuntimeError(f'P1: {what} is reached through a link: {a}')
++
++
+ def _plain(path, what: str) -> Path:
+-    """A directory that exists and is not reached through a final link."""
++    """A directory that exists and is not reached through any link."""
+     p = Path(path)
+-    if p.is_symlink() or not p.is_dir():
++    _no_link_above(p, what)
++    if not p.is_dir():
+         raise RuntimeError(f'P1: {what} is not a plain directory: {p}')
+     return p.resolve(strict=True)
+ 
+@@ -76,6 +93,14 @@
+     return p == top or top in p.parents
+ 
+ 
++def _inside_ci(p: Path, top: Path) -> bool:
++    """R23: `_inside` ignoring letter case, for the places that must never be
++    written. The volume may be case-insensitive, where work/App is work/app."""
++    a = [x.casefold() for x in p.parts]
++    b = [x.casefold() for x in top.parts]
++    return a[:len(b)] == b
++
++
+ def _is_d(p: Path) -> bool:
+     folder = p / MARK[0]
+     mark = folder / MARK[1]
+@@ -102,7 +127,7 @@
+     w = home if work is None else _plain(work, 'work')
+     if not _inside(w, home):
+         raise RuntimeError(f'P1: work must be {home} or below it: {w}')
+-    if _inside(w, home / 'app'):
++    if _inside_ci(w, home / 'app'):
+         raise RuntimeError(f'P1: work must not be {home / "app"} or inside it: {w}')
+     return w
+ 
+@@ -113,7 +138,7 @@
+         raise RuntimeError(f'P1: only private clones strictly below {w} are patched: {r}')
+     for name in NEVER:
+         bad = base / name
+-        if _inside(r, bad):
++        if _inside_ci(r, bad):
+             raise RuntimeError(f'P1: {bad} is never a target: {r}')
+     return r
+ 
+@@ -124,8 +149,9 @@
+         return
+     s = Path(src)
+     p = s / WHO
+-    if s.is_symlink() or p.is_symlink() or not p.is_dir():
+-        raise RuntimeError(f'P1: src/{WHO} missing or linked: {p}')
++    _no_link_above(p, f'src/{WHO}')
++    if not p.is_dir():
++        raise RuntimeError(f'P1: src/{WHO} missing: {p}')
+     if p.resolve(strict=True) != HERE:
+         raise RuntimeError(f'P1: src/{WHO} is not the directory of this script: {p} vs {HERE}')
+ 
+@@ -136,6 +162,10 @@
+         raise RuntimeError(f'P1: payload missing or linked: {f}')
+     if f.resolve(strict=True).parent != HERE:
+         raise RuntimeError(f'P1: payload escapes the script directory: {f}')
++    # R23 (N07-R15-10): a payload file reached by more than one name is
++    # refused before it is read.
++    if f.stat().st_nlink != 1:
++        raise RuntimeError(f'P1: payload has more than one link: {f}')
+     data = f.read_bytes()
+     if hashlib.sha256(data).hexdigest() != PAYLOAD[name]:
+         raise RuntimeError(f'P1: payload fingerprint mismatch: {f}')
+@@ -162,7 +192,7 @@
+     for name in PAYLOAD:
+         data = _source(name)
+         if name == 'layout.rs' and not data.decode('utf-8').startswith(HEADER):
+-            raise RuntimeError('P1: layout.rs is not the R22 payload')
++            raise RuntimeError('P1: layout.rs is not the R23 payload')
+         dst = out / name
+         if dst.is_symlink():
+             raise RuntimeError(f'P1: refusing to write through a link: {dst}')

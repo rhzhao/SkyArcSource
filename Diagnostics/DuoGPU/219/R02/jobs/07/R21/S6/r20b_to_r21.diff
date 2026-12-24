@@ -1,0 +1,531 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R20b. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R21. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -185,6 +185,24 @@
+         self.state.load(Ordering::Acquire) == PUBLISHED && self.permitted()
+     }
+ 
++    /// Neither a blocked feature nor FINALIZING is a retirement receipt.
++    pub fn revoked(&self) -> bool {
++        self.state.load(Ordering::Acquire) == REVOKED
++    }
++
++    /// A necessary condition under the ring lock. P2 must also own the
++    /// writer, exclude pending forks and account for every other generation.
++    pub fn can_unpin(&self, stamp: layout::Ticket, last_use: u64, completed: u64) -> bool {
++        self.stamp == stamp && stamp.epoch != 0 && stamp.snapshot != 0
++            && self.revoked() && completed >= last_use
++    }
++
++    /// Only the producer's own candidate, never a published or finalizing
++    /// generation. Even a late error can safely be delivered more than once.
++    pub fn reject_build(&self) -> Result<(), Error> {
++        self.revoke(Revoker::Producer)
++    }
++
+     pub fn same(&self, other: &Ticket) -> bool {
+         Arc::ptr_eq(&self.state, &other.state)
+     }
+@@ -204,6 +222,27 @@
+             // A subsequent ledger withdrawal is still successful.
+             if state == REVOKED { Ok(()) } else { Err(Error::Stale) }
+         }, |_| Ok(()))
++    }
++}
++
++/// Owned by the accepted Job, then its Stage. Dropping a failed job,
++/// including while unwinding, cannot leave a sealed Whole ticket live.
++#[must_use]
++pub struct BuildGuard(Option<Ticket>);
++
++impl BuildGuard {
++    /// Transfer only when another owner has taken responsibility for the
++    /// same candidate. A busy ring retains the guard in its waiting stage.
++    pub fn handoff(mut self) {
++        self.0 = None;
++    }
++}
++
++impl Drop for BuildGuard {
++    fn drop(&mut self) {
++        if let Some(t) = self.0.take() {
++            let _ = t.reject_build();
++        }
+     }
+ }
+ 
+@@ -544,6 +583,7 @@
+     base: [u32; layout::HEAD_WORDS],
+     words: usize,
+     binding: OnceLock<(usize, bool)>,
++    used: OnceLock<u32>,
+     window: AtomicU64,
+ }
+ 
+@@ -561,6 +601,14 @@
+         let first = (span >> 32) as u32;
+         span < EXACT_DONE && first <= ci && ci < span as u32
+     }
++}
++
++/// Implemented by S3's non-cloneable Exact. S6 has no dependency on the
++/// index module. One successful non-empty traversal transfers the original
++/// claim map, including an empty Vec when the physical cap is zero.
++pub(super) trait ExactSeal {
++    fn seal(self, ticket: layout::Ticket, dir: &DirBuf, direct: bool, runs: usize)
++        -> Result<Option<Vec<u64>>, layout::Fault>;
+ }
+ 
+ /// P2 owns this across begin/run/end. It never borrows the request or
+@@ -571,6 +619,9 @@
+     gate: Arc<LocalGate>,
+     ids: Arc<Vec<u32>>,
+     header: [u32; layout::HEAD_WORDS],
++    sun: [u32; 3],
++    abi: u32,
++    claims: Option<Vec<u64>>,
+     direct: bool,
+     at: usize,
+     runs: usize,
+@@ -691,10 +742,10 @@
+ 
+     /// The run owner gives up its only Exact here. Exact borrows the
+     /// immutable strip list only; no reference escapes into the Job.
+-    pub fn finish_exact(
++    pub(super) fn finish_exact(
+         &mut self,
+         dir: &DirBuf,
+-        exact: super::index::Exact<'_>,
++        exact: impl ExactSeal,
+     ) -> Result<(), layout::Fault> {
+         use super::layout::Fault;
+         if self.failed {
+@@ -706,14 +757,20 @@
+             if self.remaining != 0 || self.at != self.ids.len()
+                 || self.is_empty() != (self.runs == 0)
+                 || self.gate.window.load(Ordering::Acquire) != 0
+-                || !exact.matches_local(self.ticket(), dir, self.direct, self.runs)
+             {
+                 return Err(Fault::Check);
+             }
+-            exact.finish()?;
++            let claims = exact.seal(self.ticket(), dir, self.direct, self.runs)?;
++            match &claims {
++                None if self.is_empty() => {}
++                Some(bits) if !self.is_empty()
++                    && bits.len() == layout::claim_words(self.header[layout::H_PAGE_CAP]) => {}
++                _ => return Err(Fault::Check),
++            }
+             self.check(dir)?;
+             self.gate.window.compare_exchange(0, EXACT_DONE, Ordering::AcqRel, Ordering::Acquire)
+                 .map_err(|_| Fault::Snapshot)?;
++            self.claims = claims;
+             Ok(())
+         })();
+         if result.is_ok() {
+@@ -724,19 +781,100 @@
+         result
+     }
+ 
+-    /// End consumes the same Local once, before seal_header. A missing
+-    /// run seal (even on an empty grant) fails closed via Drop.
+-    pub fn finish(mut self, dir: &DirBuf) -> Result<(), layout::Fault> {
+-        self.check(dir)?;
+-        if self.failed || self.at != self.ids.len() || self.remaining != 0 {
++    fn check_end(&self, dir: &DirBuf) -> Result<(), layout::Fault> {
++        if self.failed || self.at != self.ids.len() || self.remaining != 0
++            || self.gate.window.load(Ordering::Acquire) != EXACT_DONE
++            || !self.gate.bound(dir, self.direct) || dir.words.len() < layout::HEAD_WORDS
++            || self.ticket.state.load(Ordering::Acquire) != (if self.direct { STAGING } else { BUILDING })
++            || !self.ticket.permitted()
++            || (0..layout::HEAD_WORDS).any(|i| {
++                !matches!(i, layout::H_PAGES_USED | layout::H_CHECK) && dir.words[i] != self.header[i]
++            })
++        {
+             return Err(layout::Fault::Check);
+         }
++        Ok(())
++    }
++
++    fn seal(mut self, dir: &DirBuf, used: u32) -> Result<(), layout::Fault> {
++        self.check_end(dir)?;
++        self.gate.used.set(used).map_err(|_| layout::Fault::Snapshot)?;
+         self.gate.window.compare_exchange(EXACT_DONE, SEALED, Ordering::AcqRel, Ordering::Acquire)
+             .map_err(|_| layout::Fault::Snapshot)?;
+-        self.check(dir)?;
++        if !self.ticket.live() {
++            return Err(layout::Fault::Snapshot);
++        }
+         self.finished = true;
+         Ok(())
+     }
++
++    /// End owns the private fork and the only Local. A failure, including
++    /// after P1 has written the checksum, drops Local while still armed.
++    pub fn finish_checked(
++        mut self, dir: &mut DirBuf, pool_words: usize, sun: [f32; 3], abi: u32,
++    ) -> Result<(), layout::Fault> {
++        self.check(dir)?;
++        self.check_end(dir)?;
++        let cap = self.header[layout::H_PAGE_CAP] as usize;
++        if sun.map(f32::to_bits) != self.sun || abi != self.abi
++            || cap.checked_mul(layout::PAGE_WORDS) != Some(pool_words)
++        {
++            return Err(layout::Fault::Snapshot);
++        }
++        let ticket = self.ticket();
++        let used = match self.claims.take() {
++            Some(mut bits) => {
++                dir.seal_validated(pool_words, sun, ticket, abi, &mut bits)?
++            }
++            None if self.is_empty() => {
++                // No dirty cells, hence no S3 claims. The base may still
++                // name pages. Validate all of them, not an empty bitmap.
++                if !(layout::HEAD_WORDS..=dir.words.len())
++                    .contains(&(self.header[layout::H_DIR_WORDS] as usize))
++                {
++                    return Err(layout::Fault::Size);
++                }
++                dir.seal_header();
++                dir.check(pool_words, sun, ticket, abi)?;
++                dir.words[layout::H_PAGES_USED]
++            }
++            _ => return Err(layout::Fault::Check),
++        };
++        self.seal(dir, used)
++    }
++
++    /// Compatibility for P2's immutable fork. The header still carries
++    /// the original count until P2 seals it. Validate the body here, save
++    /// its exact occupancy, and require that count again at commit.
++    pub fn finish(mut self, dir: &DirBuf) -> Result<(), layout::Fault> {
++        self.check_end(dir)?;
++        let words = (self.header[layout::H_PAGE_CAP] as usize)
++            .checked_mul(layout::PAGE_WORDS).ok_or(layout::Fault::Size)?;
++        dir.check(words, self.sun.map(f32::from_bits), self.ticket(), self.abi)?;
++        let mut used = 0u32;
++        if let Some(mut bits) = self.claims.take() {
++            for (_, slot, _) in named_pages(dir) {
++                let bit = 1u64 << (slot % 64);
++                let word = bits.get_mut(slot / 64).ok_or(layout::Fault::Pool)?;
++                if *word & bit == 0 {
++                    return Err(layout::Fault::Check);
++                }
++                *word &= !bit;
++                used = used.checked_add(1).ok_or(layout::Fault::Size)?;
++            }
++            if bits.iter().any(|&v| v != 0) {
++                return Err(layout::Fault::Check);
++            }
++        } else if self.is_empty() {
++            used = u32::try_from(named_pages(dir).count()).map_err(|_| layout::Fault::Size)?;
++            if used != self.header[layout::H_PAGES_USED] {
++                return Err(layout::Fault::Check);
++            }
++        } else {
++            return Err(layout::Fault::Check);
++        }
++        self.seal(dir, used)
++    }
+ }
+ 
+ /// P2 passes an exclusively owned fork of the exact resident, never
+@@ -754,7 +892,8 @@
+     let gate = plan.local.as_ref().ok_or(Error::Mismatch)?;
+     let base = resident.ok_or(Error::Mismatch)?;
+     if !plan.matches_scope(resident, Some(ids))
+-        || plan.next.deps.is_some_and(|d| d.direct != direct)
++        || plan.next.deps.is_some_and(|d| d.direct != direct || d.runs)
++        || plan.paths().is_some_and(|p| p.selected & (PATH_RUNS | PATH_CLUSTER) != 0)
+         || gate.base[layout::H_SNAPSHOT] != base.snapshot
+         || gate.base[layout::H_EPOCH] != base.epoch
+         || dir.words.len() != gate.words || gate.words < layout::HEAD_WORDS
+@@ -800,6 +939,9 @@
+         gate: gate.clone(),
+         ids: plan.ids.clone(),
+         header,
++        sun: plan.key().inputs.projection.sun,
++        abi: plan.abi(),
++        claims: None,
+         direct,
+         at: 0,
+         runs: strips.len(),
+@@ -1422,6 +1564,15 @@
+     receivers: Vec<u64>,
+ }
+ 
++impl Drop for Plan {
++    fn drop(&mut self) {
++        // An Upload, a Guard callback or a Local may outlive the last
++        // Plan. None of them can publish without the original Plan.
++        // Never revoke an already activated directory here.
++        let _ = self.ticket.reject_build();
++    }
++}
++
+ fn footprint(v: &View, object: Option<&Object>) -> Result<Option<Footprint>, Error> {
+     let Some(o) = object.filter(|o| o.caster) else {
+         return Ok(None);
+@@ -1434,6 +1585,17 @@
+ }
+ 
+ impl Plan {
++    pub fn build_guard(&self) -> Result<BuildGuard, Error> {
++        if !self.ticket.live() {
++            return Err(Error::Stale);
++        }
++        Ok(BuildGuard(Some(self.ticket.clone())))
++    }
++
++    pub fn reject_build(&self) -> Result<(), Error> {
++        self.ticket.reject_build()
++    }
++
+     pub fn paths(&self) -> Option<PathChoice> {
+         self.next.paths
+     }
+@@ -1486,6 +1648,7 @@
+             None => self.all(),
+             Some(gate) => !self.all()
+                 && gate.window.load(Ordering::Acquire) == SEALED
++                && gate.used.get().is_some_and(|used| dir.words.get(layout::H_PAGES_USED) == Some(used))
+                 && gate.bound(dir, direct),
+         }
+     }
+@@ -1934,6 +2097,10 @@
+     withdrawal: Option<Withdrawal>,
+     disabled: bool,
+     published: Option<Arc<Scene>>,
++    // One Arc to the last physical publication, never to the DIR or POOL.
++    // Unlike owner/previous, this survives repeated cancellation until the
++    // ring actually flips. A detached worker cannot replace it.
++    resident_ticket: Option<Ticket>,
+     published_header: Option<[u32; layout::HEAD_WORDS]>,
+     published_words: usize,
+     minimum_snapshot: u32,
+@@ -2004,8 +2171,41 @@
+         self.fork_for = None;
+         Self::revoke(&mut self.owner);
+         Self::revoke(&mut self.previous);
++        if let Some(t) = &self.resident_ticket {
++            let _ = t.revoke(Revoker::Owner);
++        }
+     }
+ 
++    /// Evidence for Solar::release_revoked_live. This is independent
++    /// of the latest *request*. A new writer or a pending COW base must
++    /// not be invalidated just to fund another build. The ring owner must
++    /// still wait for the writer's exit and its own contiguous watermark.
++    pub fn revoked_live(&self) -> Option<&Ticket> {
++        if self.fork_for.is_some() || self.owner.is_some() || self.previous.is_some() {
++            return None;
++        }
++        self.resident_ticket.as_ref().filter(|t| t.revoked())
++    }
++
++    /// Single transaction under the Slot and Solar locks. The closure
++    /// must be the matching pool's release_revoked_live. Err is retryable:
++    /// keep the evidence and base unchanged. Only forget S6's CPU inventory
++    /// after P2 has removed the pins; P2 still owns all retiring leases.
++    pub fn release_revoked<T, E>(
++        &mut self, release: impl FnOnce(&Ticket) -> Result<T, E>,
++    ) -> Result<Option<T>, E> {
++        let Some(ticket) = self.revoked_live() else { return Ok(None) };
++        let released = release(ticket)?;
++        self.minimum_snapshot = self.scene_floor();
++        self.resident_ticket = None;
++        self.published = None;
++        self.published_header = None;
++        self.published_words = 0;
++        // Keep latest inputs, the floor and the sticky source. An ordinary
++        // resume can only build afresh; a withdrawn recipe stays disabled.
++        Ok(Some(released))
++    }
++
+     /// Register the host's actual dependency mask once, before issuance.
+     /// Never retrofit a monitor onto a tracker whose tickets have escaped.
+     /// The host serializes frame freeze and final activation with withdrawal.
+@@ -2378,13 +2578,11 @@
+         }
+         if let Some(choice) = paths {
+             let required = choice.withdrawal_mask();
+-            // A background retry can outlive the old Slot. Even a valid
+-            // initial recipe cannot be reissued from an unobserved owner:
+-            // cancellation and permanent withdrawal would be indistinguishable.
+-            // Keep synchronous first-build compatibility for existing hosts.
++            // R21 registers before the first request. A synchronous build
++            // can also lose a feature while a different Slot is settling.
+             let missing = match self.withdrawal {
+                 Some(watch) => watch.mask & required != required,
+-                None => self.latest.is_some() && required != 0,
++                None => required != 0,
+             };
+             if missing {
+                 return Err(Error::Mismatch);
+@@ -2483,7 +2681,10 @@
+             _ if budget == Some(0) => Some(Reason::DirtyBudget),
+             _ if budget.is_some() && motion.windows(2).any(|w| w[0].id > w[1].id) =>
+                 Some(Reason::MissingSweep),
+-            _ if budget.is_some() && paths.is_some_and(|p| p.selected & PATH_MERGE_GAP != 0) =>
++            // Local repair admits only exact one-page ownership. Select
++            // full scope here rather than issuing a doomed local grant.
++            _ if deps.is_some_and(|d| d.runs)
++                || paths.is_some_and(|p| p.selected & (PATH_MERGE_GAP | PATH_RUNS | PATH_CLUSTER) != 0) =>
+                 Some(Reason::InputsChanged),
+             _ => None,
+         };
+@@ -2550,6 +2751,7 @@
+                 base: self.published_header.ok_or(Error::Mismatch)?,
+                 words: self.published_words,
+                 binding: OnceLock::new(),
++                used: OnceLock::new(),
+                 window: AtomicU64::new(0),
+             }));
+         }
+@@ -2587,9 +2789,13 @@
+     ) -> Result<(), Error> {
+         // Whole has not flipped its ring yet. A just-withdrawn physical
+         // success is not permission to complete the host-side swap.
++        let old = self.resident_ticket.clone();
+         self.publish_with(plan, frame, dir, pool_words, || true)?;
+         if !plan.ticket.authorized() {
+             self.withdraw();
++            // P2 has not flipped. The old physical ticket is the one it
++            // still needs for release, not this rejected Whole candidate.
++            self.resident_ticket = old;
+             return Err(Error::Stale);
+         }
+         Ok(())
+@@ -2696,10 +2902,16 @@
+         // From here the physical flip is irrevocable. If another Slot
+         // disabled this recipe during the flip, keep its lease for normal
+         // retirement without ever granting a new frame a usable ticket.
++        if direct {
++            self.resident_ticket = Some(plan.ticket.clone());
++        }
+         if self.withdrawn() {
+             self.withdraw();
+         } else {
+             Self::revoke(&mut self.previous);
++            if !direct {
++                self.resident_ticket = Some(plan.ticket.clone());
++            }
+             self.published_header = Some(header);
+             self.published_words = dir.words.len();
+             self.published = Some(plan.next.clone());
+@@ -3881,6 +4093,18 @@
+ 
+     pub fn last_use(&self) -> u64 {
+         self.last_use
++    }
++
++    pub fn revoked(&self) -> bool {
++        self.ticket.revoked()
++    }
++
++    pub fn can_unpin(&self, ring_last_use: u64, completed: u64) -> bool {
++        !self.retired && !self.identity.lost.load(Ordering::Acquire)
++            && completed >= self.identity.retired_through.load(Ordering::Acquire)
++            && self.ticket.can_unpin(layout::Ticket {
++                snapshot: self.key.snapshot, epoch: self.key.epoch,
++            }, ring_last_use.max(self.last_use), completed)
+     }
+ 
+     pub fn abi(&self) -> u32 {
+@@ -4128,23 +4352,37 @@
+             && self.slots.len() <= words / layout::PAGE_WORDS
+     }
+ 
+-    pub fn begin(&mut self, plan: &Plan) -> Result<(), Error> {
++    /// Preflight before P2 gives up a candidate, borrows the workspace or
++    /// mutates the fork. A busy ledger does not cancel its current writer.
++    pub fn can_begin(&self, plan: &Plan) -> Result<(), Error> {
+         if self.identity.lost.load(Ordering::Acquire) || self.leases >= self.lease_limit {
+             return Err(Error::Exhausted);
+         }
+-        if self.abandoned() || self.cleanup_pending() || self.job.is_some() || !plan.ticket.live() {
++        if self.abandoned() || self.cleanup_pending() || self.job.is_some()
++            || self.failed || self.remaining != 0 || self.cluster.is_some() || !self.staged.is_empty()
++            || !plan.ticket.permitted() || plan.ticket.state.load(Ordering::Acquire) != BUILDING
++        {
+             return Err(Error::Stale);
+         }
+         if plan.next.deps.is_some_and(|d| !d.direct)
+             || (!plan.all() && (self.resident.is_none()
+                 || self.resident.as_ref().map(|(key, _)| *key) != plan.base_key()))
+-            || (!plan.all() && !plan.local.as_ref().is_some_and(|gate| {
+-                gate.binding.get().is_some_and(|&(_, direct)| direct)
+-                    && gate.window.load(Ordering::Acquire) == 0
+-            }))
++            || (!plan.all() && !plan.local.as_ref().is_some_and(|gate|
++                gate.binding.get().map_or(true, |&(_, direct)| direct)
++                    && gate.window.load(Ordering::Acquire) == 0))
+         {
+             return Err(Error::Mismatch);
+         }
++        Ok(())
++    }
++
++    pub fn begin(&mut self, plan: &Plan) -> Result<(), Error> {
++        self.can_begin(plan)?;
++        if !plan.all() && !plan.local.as_ref().is_some_and(|gate|
++            gate.binding.get().is_some_and(|&(_, direct)| direct))
++        {
++            return Err(Error::Mismatch);
++        }
+         // Even a second ledger with identical capacity and page stamps
+         // cannot open another staging job on the same ticket.
+         plan.ticket.state.compare_exchange(
+@@ -4880,10 +5118,7 @@
+             return Err(Error::Stale);
+         }
+         lease.last_use = lease.last_use.max(ring_last_use);
+-        if self.identity.lost.load(Ordering::Acquire) || self.remaining != 0
+-            || lease.ticket.state.load(Ordering::Acquire) != REVOKED
+-            || completed < lease.last_use
+-            || completed < self.identity.retired_through.load(Ordering::Acquire)
++        if !lease.can_unpin(ring_last_use, completed) || self.remaining != 0
+             || self.fork_epoch == Some(lease.key.epoch)
+         {
+             return Err(Error::Stale);
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R20b payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R21 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "c317a5649a45b0f93a7592f8d1179dca24794b0f1be6c2b4f4e5264e53124cef"
++PAYLOAD = "2d5d80c5c0442bf676029418d219529ccedb182315991fb5fb9c9fd7d4c53a62"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R20b snapshot")
++        raise ValueError("S6 must be loaded from the selected R21 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R20b.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R20b payload drift")
++    if not module.startswith(b"//! 07/S6 R21.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R21 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

@@ -1,0 +1,524 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R8. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R9. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -638,13 +638,130 @@
+     }
+ }
+ 
+-/// One private, complete daylight upper envelope, immutable after build.
+-/// The only public constructor consumes the entire final point stream.
++// A missing segment grants no information. Even an allocated segment has
++// no classification until every final AS primitive has been considered.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum DayClass {
++    Pending,
++    Empty,
++    Ceiling,
++    Boundary,
++}
++
++struct DaySegment {
++    y: u32,
++    x0: u32,
++    x1: u32,
++    first: u32,
++    chain: DayRow,
++    class: DayClass,
++}
++
++impl DaySegment {
++    #[inline]
++    fn index(&self, x: u32) -> usize {
++        (self.first + (x - self.x0)) as usize
++    }
++}
++
++// Sparse row directory, independent of P2's scheduling order. The two
++// ends of a gap never share a face chain, even for a very long caster.
++struct DayPlan {
++    offsets: Vec<u32>,
++    segments: Vec<DaySegment>,
++}
++
++impl DayPlan {
++    fn new(
++        view: &View,
++        strips: &[Rect],
++        left: &mut usize,
++        live: &impl Fn() -> bool,
++    ) -> Result<(Self, usize), Fault> {
++        if strips.is_empty() {
++            return Err(Fault::Size);
++        }
++        let width = view.grid[0] / PAGE_SIDE;
++        let height = view.grid[1] / PAGE_SIDE;
++        let mut cells = 0usize;
++        let mut count = 0usize;
++        for (i, &rect) in strips.iter().enumerate() {
++            if i % 256 == 0 && !live() {
++                return Err(Fault::Snapshot);
++            }
++            if !valid_rect(view, rect) {
++                return Err(Fault::Grid);
++            }
++            let p = rect.pages();
++            // Both axes <= 2048. Check the sum before allocating even
++            // when the supplied list contains duplicate rectangles.
++            cells += p.w() * p.h();
++            if cells > (width * height) as usize {
++                return Err(Fault::Grid);
++            }
++            count += p.h();
++        }
++        let mut offsets = day_storage(height as usize + 1, left)?;
++        let mut segments = day_storage(count, left)?;
++        for &rect in strips {
++            let p = rect.pages();
++            for y in p.y0..p.y1 {
++                segments.push(DaySegment {
++                    y, x0: p.x0, x1: p.x1, first: 0,
++                    chain: DayRow::EMPTY, class: DayClass::Pending,
++                });
++            }
++        }
++        // Only the directory is sorted. No caster or commit order changes.
++        segments.sort_unstable_by_key(|s| (s.y, s.x0));
++        let mut cursor = 0usize;
++        let mut first = 0u32;
++        for y in 0..height {
++            if !live() {
++                return Err(Fault::Snapshot);
++            }
++            offsets.push(cursor as u32);
++            let mut end = 0;
++            while cursor < segments.len() && segments[cursor].y == y {
++                let s = &mut segments[cursor];
++                if s.x0 < end {
++                    return Err(Fault::Grid);
++                }
++                s.first = first;
++                first += s.x1 - s.x0;
++                end = s.x1;
++                cursor += 1;
++            }
++        }
++        if cursor != count || first as usize != cells {
++            return Err(Fault::Check);
++        }
++        offsets.push(cursor as u32);
++        Ok((Self { offsets, segments }, cells))
++    }
++
++    // P2 supplies the original segment or a subset. Never stitch two
++    // independent grants into a larger read or treat a missing row as air.
++    fn segment(&self, y: u32, p: Rect) -> Result<&DaySegment, Fault> {
++        let start = self.offsets[y as usize] as usize;
++        let end = self.offsets[y as usize + 1] as usize;
++        let row = &self.segments[start..end];
++        let i = row.partition_point(|s| s.x1 <= p.x0);
++        let s = row.get(i).ok_or(Fault::Grid)?;
++        if s.y != y || p.x0 < s.x0 || p.x1 > s.x1 || s.class == DayClass::Pending {
++            return Err(Fault::Grid);
++        }
++        Ok(s)
++    }
++}
++
++/// One private daylight upper envelope, immutable after build. The full
++/// AS is mandatory even when the requested output is just one page.
+ pub struct DayProjection {
+     view: View,
+     ticket: Ticket,
+     tiles: Vec<DayTile>,
+-    rows: Vec<DayRow>,
++    plan: DayPlan,
+     triangles: DayCache<[Point; 3]>,
+     links: DayCache<DayLink>,
+     bytes: usize,
+@@ -665,6 +782,22 @@
+         scratch_bytes: usize,
+         live: impl Fn() -> bool,
+     ) -> Result<(Self, [u64; 2]), Fault> {
++        let [w, h] = view.grid;
++        let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
++        Self::build_for_strips(view, tris, ticket, scratch_bytes, &[whole], live)
++    }
++
++    /// One projection and one shared set of bins for the entire grant.
++    /// The caller owns the closure of invalidated pages, including the
++    /// previous caster footprint. Geometry is never reduced to that set.
++    pub fn build_for_strips(
++        view: &View,
++        tris: &[V],
++        ticket: Ticket,
++        scratch_bytes: usize,
++        strips: &[Rect],
++        live: impl Fn() -> bool,
++    ) -> Result<(Self, [u64; 2]), Fault> {
+         if !ticket.live() || !live() {
+             return Err(Fault::Snapshot);
+         }
+@@ -686,16 +819,13 @@
+         }
+         let [w, h] = view.grid;
+         let whole = Rect { x0: 0, y0: 0, x1: w, y1: h };
+-        let pages = whole.pages();
+-        let n = pages.w().checked_mul(pages.h()).ok_or(Fault::Size)?;
+         let mut left = scratch_bytes;
++        let (mut plan, n) = DayPlan::new(view, strips, &mut left, &live)?;
+         let mut tiles = day_storage(n, &mut left)?;
+         tiles.resize(n, DayTile::EMPTY);
+-        let mut rows = day_storage(pages.h(), &mut left)?;
+-        rows.resize(pages.h(), DayRow::EMPTY);
+         let count = tris.len() / 3;
+-        // One link read and at most one f64 triple of points per run for
+-        // a full-width partition. Fragmented dirty strips can revisit runs.
++        // Each retained run belongs to exactly one scheduled segment.
++        // Charge a link and one f64 triple of points for each such run.
+         let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+         let max_links = count.saturating_mul(n).min(MAX_VISITS as usize).min(scratch_bytes / fetch);
+         let mut triangles = DayCache::new(count.min(max_links), &mut left)?;
+@@ -712,83 +842,107 @@
+                 .ok_or(Fault::NonFinite)?;
+             let Some(span) = face.span(view, whole) else { continue };
+             let p = span.pages();
+-            // Each axis is bounded by COARSE_AXIS_MAX. Count even rejected
+-            // intersections, and keep the fine charges separate.
+-            visits += p.w() as u64 * p.h() as u64;
+-            if visits + fine > MAX_VISITS {
+-                return Err(Fault::Budget);
+-            }
+-            let upper = Upper::from_face(&face);
++            let mut solver = None;
+             let mut stored = None;
+-            for y in p.y0..p.y1 {
++            // Jump over unrequested rows, then lower-bound the first
++            // possible horizontal intersection in each nonempty row.
++            let mut cursor = plan.offsets[p.y0 as usize] as usize;
++            let stop = plan.offsets[p.y1 as usize] as usize;
++            while cursor < stop {
+                 if p.h() > 1 && !live() {
+                     return Err(Fault::Snapshot);
+                 }
+-                let base = y as usize * pages.w();
++                let y = plan.segments[cursor].y;
++                let end = plan.offsets[y as usize + 1] as usize;
++                let row = &mut plan.segments[cursor..end];
++                cursor = end;
++                let first = row.partition_point(|s| s.x1 <= p.x0);
+                 let y0 = y * PAGE_SIDE;
+                 let bottom = f64::from(y0) - ry;
+                 let top = f64::from(y0 + PAGE_SIDE) + ry;
+                 let ny = span.y1.min(y0 + PAGE_SIDE) - span.y0.max(y0);
+-                let row = &mut rows[y as usize];
+-                for x in p.x0..p.x1 {
+-                    let x0 = x * PAGE_SIDE;
+-                    let a = [f64::from(x0) - rx, bottom];
+-                    let b = [f64::from(x0 + PAGE_SIDE) + rx, top];
+-                    let Some(z) = upper.upper(a, b) else { continue };
+-                    if !light07::zok(z) {
+-                        return Err(Fault::NonFinite);
++                for s in &mut row[first..] {
++                    if s.x0 >= p.x1 {
++                        break;
+                     }
+-                    let tile = &mut tiles[base + x as usize];
+-                    if z <= tile.uniform_hi {
+-                        continue;
+-                    }
+-                    tile.hi = tile.hi.max(z);
+-                    if upper.constant_top(a, b) {
+-                        tile.uniform_hi = z;
+-                        continue;
+-                    }
+-                    // Precharge the worst case before the workers write any
+-                    // pages. A later flat roof may only reduce this demand.
+-                    let nx = span.x1.min(x0 + PAGE_SIDE) - span.x0.max(x0);
+-                    fine += u64::from(nx * ny);
+-                    if fine + visits > MAX_VISITS {
++                    let left_x = s.x0.max(p.x0);
++                    let right_x = s.x1.min(p.x1);
++                    // Include every rejected coarse intersection, but
++                    // never charge or materialize a hole between grants.
++                    visits += u64::from(right_x - left_x);
++                    if visits + fine > MAX_VISITS {
+                         return Err(Fault::Budget);
+                     }
+-                    tile.visits_or_skip += (nx * ny) as i32;
+-                    // Store a face only at its first unresolved intersection.
+-                    // Every allocation failure discards this entire build.
+-                    let id = match stored {
+-                        Some(id) => id,
+-                        None => {
+-                            let id = triangles.push(face.tri, &mut left)?;
+-                            stored = Some(id);
+-                            id
++                    let upper = solver.get_or_insert_with(|| Upper::from_face(&face));
++                    for x in left_x..right_x {
++                        let x0 = x * PAGE_SIDE;
++                        let a = [f64::from(x0) - rx, bottom];
++                        let b = [f64::from(x0 + PAGE_SIDE) + rx, top];
++                        let Some(z) = upper.upper(a, b) else { continue };
++                        if !light07::zok(z) {
++                            return Err(Fault::NonFinite);
+                         }
+-                    };
+-                    row.append(&mut links, id, x, &mut left)?;
++                        let tile = &mut tiles[s.index(x)];
++                        if z <= tile.uniform_hi {
++                            continue;
++                        }
++                        tile.hi = tile.hi.max(z);
++                        if upper.constant_top(a, b) {
++                            tile.uniform_hi = z;
++                            continue;
++                        }
++                        let nx = span.x1.min(x0 + PAGE_SIDE) - span.x0.max(x0);
++                        fine += u64::from(nx * ny);
++                        if fine + visits > MAX_VISITS {
++                            return Err(Fault::Budget);
++                        }
++                        tile.visits_or_skip += (nx * ny) as i32;
++                        // One copy across all fragments, in original AS order.
++                        let id = match stored {
++                            Some(id) => id,
++                            None => {
++                                let id = triangles.push(face.tri, &mut left)?;
++                                stored = Some(id);
++                                id
++                            }
++                        };
++                        s.chain.append(&mut links, id, x, &mut left)?;
++                    }
+                 }
+             }
+         }
+         // Publish no empty interval until the last caster has contributed.
+-        for row in tiles.chunks_exact_mut(pages.w()) {
++        for s in &mut plan.segments {
+             if !live() {
+                 return Err(Fault::Snapshot);
+             }
++            let mut class = DayClass::Empty;
+             let mut run = 0i32;
+-            for tile in row.iter_mut().rev() {
++            for tile in tiles[s.index(s.x0)..s.index(s.x1)].iter_mut().rev() {
+                 if tile.entry()?.state() == State::Empty {
+                     run += 1;
+                     tile.visits_or_skip = -run;
+                 } else {
+                     run = 0;
++                    if tile.hi > tile.uniform_hi {
++                        class = DayClass::Boundary;
++                    } else if class == DayClass::Empty {
++                        class = DayClass::Ceiling;
++                    }
+                 }
+             }
++            if (class == DayClass::Boundary && s.chain.count == 0)
++                || (class == DayClass::Empty && s.chain.count != 0)
++            {
++                return Err(Fault::Check);
++            }
++            s.class = class;
+         }
+         if !live() {
+             return Err(Fault::Snapshot);
+         }
+         Ok((Self {
+-            view: *view, ticket, tiles, rows, triangles, links, bytes: scratch_bytes - left,
++            view: *view, ticket, tiles, plan, triangles, links, bytes: scratch_bytes - left,
+         }, [visits, 0]))
+     }
+ 
+@@ -823,12 +977,11 @@
+             if out.len() != p.w() * p.h() {
+                 return Err(Fault::Size);
+             }
+-            let stride = (view.grid[0] / PAGE_SIDE) as usize;
+             for (y, row) in (p.y0..p.y1).zip(out.chunks_exact_mut(p.w())) {
+                 if !live() {
+                     return Err(Fault::Snapshot);
+                 }
+-                let at = y as usize * stride + p.x0 as usize;
++                let at = self.plan.segment(y, p)?.index(p.x0);
+                 for (dst, tile) in row.iter_mut().zip(&self.tiles[at..at + p.w()]) {
+                     *dst = tile.entry()?;
+                 }
+@@ -898,18 +1051,23 @@
+             lo.fill(light07::EMPTY[1]);
+             let stride = view.grid[0] / PAGE_SIDE;
+             let mut visits = 0u64;
+-            let mut active = [false; COARSE_AXIS_MAX as usize];
+             for y in p.y0..p.y1 {
+                 if !live() {
+                     return Err(Fault::Snapshot);
+                 }
++                let segment = self.plan.segment(y, p)?;
++                if segment.class == DayClass::Empty {
++                    continue;
++                }
+                 let y0 = y * PAGE_SIDE;
+                 let mut expected = 0u64;
+-                active[p.x0 as usize..p.x1 as usize].fill(false);
++                // One worker-local row, never a grid bitmap. In particular
++                // a one-page dirty strip does not clear 2048 byte flags.
++                let mut active = [0u64; (COARSE_AXIS_MAX as usize + 63) / 64];
+                 let mut x = p.x0;
+                 while x < p.x1 {
+                     let ci = y * stride + x;
+-                    let tile = self.tiles[ci as usize];
++                    let tile = self.tiles[segment.index(x)];
+                     if tile.visits_or_skip < 0 {
+                         x += tile.visits_or_skip.unsigned_abs().min(p.x1 - x);
+                         continue;
+@@ -917,7 +1075,7 @@
+                     let e = tile.entry()?;
+                     let detail = tile.hi > tile.uniform_hi && refine(ci, e);
+                     if detail {
+-                        active[x as usize] = true;
++                        active[(x / 64) as usize] |= 1u64 << (x % 64);
+                         expected += tile.visits_or_skip as u64;
+                     }
+                     // Declining refinement can only replicate a finite
+@@ -934,7 +1092,7 @@
+                 }
+                 if expected != 0 {
+                     let before = visits;
+-                    self.refine_row(y, rect, &active, hi, &mut visits, &live)?;
++                    self.refine_row(segment, rect, &active, hi, &mut visits, &live)?;
+                     if visits - before != expected {
+                         return Err(Fault::Check);
+                     }
+@@ -957,9 +1115,9 @@
+ 
+     fn refine_row(
+         &self,
+-        row_index: u32,
++        segment: &DaySegment,
+         rect: Rect,
+-        active: &[bool],
++        active: &[u64],
+         hi: &mut [f32],
+         visits: &mut u64,
+         live: &impl Fn() -> bool,
+@@ -968,8 +1126,12 @@
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+         let p = rect.pages();
+-        let row = self.rows[row_index as usize];
+-        let y0 = row_index * PAGE_SIDE;
++        if segment.class != DayClass::Boundary {
++            return Err(Fault::Check);
++        }
++        let row = segment.chain;
++        let y0 = segment.y * PAGE_SIDE;
++        let enabled = |x: u32| active[(x / 64) as usize] & (1u64 << (x % 64)) != 0;
+         let mut id = row.head;
+         let mut walked = 0u32;
+         while id != NO_LINK {
+@@ -980,7 +1142,7 @@
+             if (link.next != NO_LINK && link.next <= id)
+                 || (link.next == NO_LINK) != (id == row.tail)
+                 || walked >= row.count || link.x0 >= link.x1
+-                || u32::from(link.x1) > view.grid[0] / PAGE_SIDE
++                || u32::from(link.x0) < segment.x0 || u32::from(link.x1) > segment.x1
+             {
+                 return Err(Fault::Check);
+             }
+@@ -988,7 +1150,7 @@
+             walked += 1;
+             let mut x = p.x0.max(u32::from(link.x0));
+             let end = p.x1.min(u32::from(link.x1));
+-            while x < end && !active[x as usize] {
++            while x < end && !enabled(x) {
+                 x += 1;
+             }
+             if x >= end {
+@@ -1001,7 +1163,7 @@
+             let upper = Upper::from_face(&face);
+             while x < end {
+                 let first = x;
+-                while x < end && active[x as usize] {
++                while x < end && enabled(x) {
+                     x += 1;
+                 }
+                 let run = Rect {
+@@ -1027,7 +1189,7 @@
+                         }
+                     }
+                 }
+-                while x < end && !active[x as usize] {
++                while x < end && !enabled(x) {
+                     x += 1;
+                 }
+             }
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,9 @@
+-"""R8 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R9 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
++import os
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "3de9123af3f6cae6ec762f180c96030b2bc65f3498ae51d4db641e19e9198120"
++PAYLOAD_SHA = "e6a9a8652501da5932ee1236088690985a629a896094d67f787c884fbd90bda1"
+ 
+ 
+ def _local_file(path: Path) -> bytes:
+@@ -19,20 +20,43 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(script.with_name("upper.rs"))
+-    if not body.startswith(b'"""R8 S1.') or not src.startswith(b"//! R02 07/S1 R8."):
+-        raise ValueError("S1 requires the R8 pair")
++    if not body.startswith(b'"""R9 S1.') or not src.startswith(b"//! R02 07/S1 R9."):
++        raise ValueError("S1 requires the R9 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R8 patch")
++        raise ValueError("S1 payload differs from this R9 patch")
+     return src, sha256(body).digest()
+ 
+ 
+-def apply(root: Path):
+-    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++def _work_dir(work):
++    # M2 passes the destination parent explicitly for relocated snapshots.
++    # No destination or environment variable selects the source payload.
++    if work is None:
++        override = os.environ.get("SKYARC_S07_D")
++        if override:
++            work = Path(override) / "work"
++        else:
++            base = next((p for p in Path(__file__).absolute().parents
++                         if (p / "baseline/A1.sha256").is_file()),
++                        Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02"))
++            work = base / "work"
++    work = Path(work).absolute()
++    marker = work.parent / "baseline/A1.sha256"
++    if (work.name != "work" or not work.is_dir() or work.resolve(strict=True) != work
++            or not marker.is_file() or marker.resolve(strict=True) != marker):
++        raise ValueError("S1 requires a real D/work and baseline marker")
++    return work
++
++
++def apply(root: Path, *, work=None):
++    work = _work_dir(work)
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+     if (work not in root.parents or root.resolve(strict=True) != root
+             or apple.resolve(strict=True) != apple or not apple.is_dir()):
+-        raise ValueError("S1 requires a real 218 clone below R02/work")
++        raise ValueError("S1 requires a real 218 clone below D/work")
++    parts = [part.casefold() for part in root.relative_to(work).parts]
++    if parts[0] == "app" or "packages" in parts:
++        raise ValueError("S1 refuses public package destinations")
+     src, before = _inputs()
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),

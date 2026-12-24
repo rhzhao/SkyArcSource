@@ -1,0 +1,13 @@
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -1060,6 +1060,10 @@
+             };
+             if !t.advance(s, now) {
+                 if t.finished(now) {
++                    if matches!(lab218::arm(), lab218::Arm::VS | lab218::Arm::VO) {
++                        let valid = geometry::v219::finish();
++                        eprintln!("V219 closed valid={valid}");
++                    }
+                     self.trial = None;
+                     self.action(Action::Home);
+                 }

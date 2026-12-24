@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""A-only, read-only map diagnostic. Cold entry or same-process cut after live flight."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+import time
+import tempfile
+
+ROOT=Path(__file__).resolve().parent
+N=runpy.run_path(str(ROOT/'duo-nora.py'))
+require=N['require']
+PREFIX='DuoMap219 '
+STREAM={'stream','request','expand','upload','discard'}
+KNOWN=STREAM|{'frame','complete','present','renderer','ready','load','shell','texture','skip',
+              'invalid','notes','cut','end'}
+STOPS={'observed','idle','missing','overflow','timeout','invalid','unsettled'}
+ENTRIES={'cold':'cold-map','flight':'flight-map'}
+ERRORS=(OSError,KeyError,TypeError,ValueError,RuntimeError,OverflowError,IndexError,subprocess.SubprocessError)
+
+
+def finite(x):
+    return type(x) in (float,int) and math.isfinite(x)
+
+
+def parse(text,run,final=True):
+    events=[]
+    errors=[]
+    if any(k in text for k in ('Duo219 stale','Metal submission error','A1 scene error:',
+                                 'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
+                                 'Metal render target allocation failed')):
+        errors.append('Stale or failed submission')
+    # Physical LF only. A CR CR LF anomaly is retained as evidence, never
+    # expanded into a spurious missing event or accepted as a clean run.
+    def fields(items):
+        obj=dict(items)
+        require(len(obj)==len(items),'Duplicate event field')
+        return obj
+    def number(value):
+        n=float(value)
+        require(math.isfinite(n),'Nonfinite number')
+        return n
+    expected=0
+    parts=text.split('\n')
+    for i,line in enumerate(parts):
+        if not line.startswith(PREFIX):
+            if 'DuoMap219' in line and (final or i<len(parts)-1):
+                errors.append('Broken event prefix')
+            continue
+        if i==len(parts)-1:
+            if final:
+                errors.append('Truncated last event')
+            continue
+        if '\r' in line.removesuffix('\r'):
+            errors.append(f'Delimiter anomaly at physical line {i+1}')
+        try:
+            row=json.loads(line[len(PREFIX):],parse_constant=number,parse_float=number,object_pairs_hook=fields)
+            require(type(row) is dict and row['run']==run and row['event'] in KNOWN
+                    and finite(row['s']) and row['s']>0,'Foreign or malformed event')
+            seq=row['seq']
+            if type(seq) is not int or not 0<=seq<=4096:
+                errors.append('Invalid event sequence')
+            else:
+                if seq!=expected:
+                    errors.append(f'Event sequence gap or duplicate at {expected}, received {seq}')
+                expected=max(expected,seq+1)
+            if row['event']=='invalid':
+                errors.append('Device rejected: '+str(row.get('reason')))
+            if len(events)>4096:
+                errors.append('Event overflow')
+                break
+            events.append(row)
+        except ERRORS as err:
+            errors.append('Invalid line: '+str(err))
+    return events,errors
+
+
+def lab_check(ready,phases):
+    lab=ready['lab']
+    require(lab['schema']==1 and lab['requested']==lab['actual']=='A' and not lab['partial']
+            and re.fullmatch('[0-9a-f]{16}',lab['resources']) and lab['seal_version']==2
+            and all(k+'=true' in lab['rt'].split() for k in ('apple9','rt','rt_render','requested','active')),
+            'Map requires active hardware RT, seal v2 and arm A')
+    N['check_libraries'](lab,'A',1,True)
+    require(lab['post']=='799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9',
+            'Map post shader changed')
+    required={'init','scene_build_start','scene_build_end','rt_gate','lib_hardware','lib_apple','content_digest'}
+    require(required<={r['phase'] for r in phases} and all(finite(r['ms']) and r['ms']>=0
+            for r in phases),'Missing or invalid load phase')
+    for phase in phases:
+        match=re.search(r'(?:^| )compile_ms=(\d+(?:\.\d+)?)',phase['extra'])
+        phase['compile_ms']=float(match.group(1)) if match else None
+        if phase['phase']=='content_digest':
+            require('content='+lab['content'] in phase['extra'].split(),'Mixed mesh generation')
+    return lab
+
+
+def analyze(meta,text):
+    require(meta['schema']==2 and ENTRIES[meta['entry']]==meta['mode']
+            and re.fullmatch('map-[A-Za-z0-9-]{1,44}',meta['run'])
+            and type(meta['period']) is int and meta['period'] in (0,1)
+            and type(meta['quality']) is int and meta['quality'] in (1,2)
+            and type(meta['build']) is int and meta['build']>=220,'Wrong map identity')
+    events,errors=parse(text,meta['run'])
+    if meta.get('error'):
+        errors.append('Host error: '+str(meta['error']))
+    def rows(kind):
+        return [r for r in events if r['event']==kind]
+    def one(kind):
+        found=rows(kind)
+        require(len(found)==1,'Missing or duplicate '+kind)
+        return found[0]
+    def note(ok,reason):
+        if not ok:
+            errors.append(reason)
+    is_flight=meta['entry']=='flight'
+    phases=[]
+    lab={}
+    start=ready=cut=None
+    try:
+        launch=one('renderer')
+        start=launch['s']
+        note(launch['entry']==meta['entry'] and launch['build']==meta['build'] and launch['seq']==0,
+             'Wrong launch entry or build')
+        transition=one('cut')
+        cut=transition['s']
+        note(transition['flight_frames']==(60 if is_flight else 0) and cut>=start,'Wrong cut')
+        ready_record=one('ready')
+        ready=ready_record['s']
+        note(ready>=start and (ready<=cut if is_flight else cut<=ready),'Bad cut order')
+        lab=ready_record['lab']
+        detail=one('load')['detail']
+        phases=detail['phases']
+        require(detail['schema']==1 and detail['enabled'] is True,'Missing load trace')
+        lab_check(ready_record,phases)
+        end=one('end')
+        note(end is events[-1] and type(end['reserved']) is int and end['reserved']==end['seq']
+             and end['stop']==meta['stop'] and end['stop'] in ('idle','observed'),'Incomplete event export')
+    except ERRORS as err:
+        errors.append(str(err))
+    by_kind={k:{} for k in ('frame','present','complete')}
+    streams=[]
+    startup=[]
+    for row in events:
+        k=row['event']
+        try:
+            if 'start_s' in row:
+                require(finite(row['start_s']) and (start or 0)<=row['start_s']<=row['s'],'Invalid event interval')
+                row['cpu_event_ms']=(row['s']-row['start_s'])*1000
+            if k in by_kind:
+                key=(row['map'],row['serial'])
+                require(type(key[0]) is bool and type(key[1]) is int and 1<=key[1]<=60
+                        and key not in by_kind[k],'Duplicate or invalid frame/callback')
+                by_kind[k][key]=row
+            elif k in STREAM:
+                row['scope']='map' if cut is not None and row.get('start_s',row['s'])>=cut else 'pre_cut'
+                streams.append(row)
+            elif k not in ('ready','load'):
+                startup.append(row)
+        except ERRORS as err:
+            errors.append(str(err))
+    frames=by_kind['frame']
+    n=sum(k[0] for k in frames)
+    expected=([(False,i) for i in range(1,61)] if is_flight else [])+[(True,i) for i in range(1,n+1)]
+    note(n>0 and list(frames)==expected,'Missing or unordered map/flight submissions')
+    note((n==60 and meta['stop']=='observed') or (0<n<60 and meta['stop']=='idle'),'Wrong terminal count')
+    callbacks={key for key in frames if key[0] or key[1]==60}
+    for k in ('complete','present'):
+        note(set(by_kind[k])<=callbacks,'Unmatched '+k)
+    maps=[]
+    flights=[]
+    gaps=[]
+    zero=[]
+    bad=[]
+    prev=prev_submit=prev_gpu=0
+    for (is_map,i),original in frames.items():
+        row=dict(original)
+        (maps if is_map else flights).append(row)
+        try:
+            q,p=meta['quality'],meta['period']
+            lib=1 if is_map or q==2 else 2+p
+            require((row['quality'],row['period'])==(q,p) and row['rt'] is True and row['preview'] is False
+                    and row['library']==lib and (row['w'],row['h'],row['out_w'],row['out_h'])==N['SIZES'][q]
+                    and row['fx'] is (q==1) and row['camera']==0,'Quality, RT, library or view changed')
+            N['check_libraries'](lab,'A',lib,True)
+            sub=row['submit_s']
+            require(all(finite(row[k]) for k in ('x','y','z','encode_ms','drawable_ms','submit_s'))
+                    and ready<=row['start_s']<=sub<=row['s'] and sub>prev_submit
+                    and (row['start_s']>=cut if is_map else row['s']<=cut)
+                    and type(row['streaming']) is bool
+                    and all(type(row[k]) is int and row[k]>=0 for k in ('uploads','charged_bytes'))
+                    and row['allocated_bytes']>0 and min(row['encode_ms'],row['drawable_ms'])>=0,
+                    'Invalid submission or transition')
+            prev_submit=sub
+            require(len(row['vp'])==16 and all(finite(v) for v in row['vp']),'Invalid view matrix')
+            if is_map:
+                require(all(maps[0][k]==row[k] for k in ('x','y','z','vp')),'Unexpected map motion')
+        except ERRORS as err:
+            errors.append(f'Frame {is_map}/{i}: {err}')
+        if (is_map,i) not in callbacks:
+            continue
+        done=by_kind['complete'].get((is_map,i))
+        shown=by_kind['present'].get((is_map,i))
+        row.update(present_seen=shown is not None,complete_seen=done is not None,displayed=False)
+        key=('map' if is_map else 'flight')+'-'+str(i)
+        if not done or not shown:
+            gaps.append(key)
+        if done:
+            row.update({k:done.get(k) for k in ('gpu_start_s','gpu_end_s','status')})
+        if shown:
+            t=shown.get('present_s')
+            row.update(present_s=t,displayed=finite(t) and t>0)
+            if t==0:
+                zero.append(key)
+        try:
+            if done:
+                a,b=done['gpu_start_s'],done['gpu_end_s']
+                require(finite(a) and finite(b) and done['status']==4 and row['submit_s']<=a<b
+                        and prev_gpu<a,'Bad GPU completion')
+                prev_gpu=a
+            if shown:
+                require(finite(t) and t>prev and t>row['submit_s'] and (not done or t>=done['gpu_end_s']),
+                        'Zero or unordered presentation')
+                prev=t
+        except ERRORS as err:
+            bad.append(key)
+            errors.append(key+': '+str(err))
+    samples=[]
+    failures=[]
+    for row in streams:
+        try:
+            k=row['event']
+            if k=='stream':
+                missing=row['missing']
+                require(isinstance(missing,list) and len(set(missing))==len(missing)
+                        and all(type(i) is int and 0<=i<2304 for i in missing)
+                        and row['stopped'] is False and row['settle'] is False
+                        and all(type(row[a]) is int and row[a]>=0 for a in
+                                ('jobs','wanted','active','uploads','charged_bytes','resident_bytes'))
+                        and len(missing)<=row['wanted']<=168 and row['active']<=168
+                        and row['pending'] is bool(row['jobs'] or missing),'Malformed stream snapshot')
+                row['missing_count']=len(missing)
+                row['during_draw']=next((r['serial'] for r in maps
+                    if r['start_s']<=row['start_s']<=r['submit_s']),None)
+                if row['scope']=='map':
+                    samples.append(row)
+            else:
+                require(type(row['tile']) is int and 0<=row['tile']<2304,'Invalid tile')
+                if k=='discard':
+                    require(row['reason'] in ('outside_plan','empty','resident','slots','budget')
+                            and row['charged_bytes']>=0,'Unknown tile disposition')
+                if k in ('expand','upload'):
+                    require(row['charged_bytes']>=0 and 'cpu_event_ms' in row,'Invalid mesh interval')
+                if k=='upload' and row['ok'] is not True:
+                    failures.append(row['tile'])
+        except ERRORS as err:
+            errors.append(str(err))
+    settled=bool(samples) and not samples[-1]['pending']
+    note(settled and not failures,'Unsettled, failed or missing stream')
+    notes=rows('notes')
+    note([r.get('phase') for r in notes] in (['absent'],['read','decode'])
+         and all(r.get('ok') is True and 'cpu_event_ms' in r for r in notes),'Missing or failed notes I/O')
+    note(bool(rows('texture')) and all(r.get('bytes',0)>0 and 'cpu_event_ms' in r for r in rows('texture')),
+         'Missing texture uploads')
+    if gaps:
+        errors.append('Missing callbacks')
+    first=maps[0].get('present_s') if maps and maps[0].get('displayed') else None
+    last=flights[-1].get('present_s') if flights and flights[-1].get('displayed') else None
+    def elapsed(a,b):
+        return (b-a)*1000 if finite(a) and finite(b) else None
+    def cost(phase):
+        return next((r.get('cpu_event_ms') for r in notes if r.get('phase')==phase),None)
+    pose={k:maps[0].get(k) for k in ('x','y','z','camera','vp')} if maps else None
+    result=dict(run=meta['run'],build=meta['build'],event_count=len(events),
+        unit_digest=meta.get('unit_digest'),
+        end_records=rows('end'),invalid_records=rows('invalid'),period=meta['period'],quality=meta['quality'],
+        map_pose=pose,notes_io=[[r.get('phase'),r.get('bytes')] for r in notes],
+        skip_drawable=sum(r.get('reason')=='drawable' for r in rows('skip')),
+        skip_in_flight=sum(r.get('reason')=='in_flight' for r in rows('skip')),
+        discarded_tiles=sum(r['event']=='discard' and r['scope']=='map' for r in streams),
+        entry=meta['entry'],stop=meta['stop'],status='incomplete' if errors else 'complete' if n==60 else 'settled_short',
+        errors=errors,flight_eligible=False,flight_frames=len(flights),frames=n,missing_frames=60-n,
+        callback_gaps=gaps,bad_frames=bad,zero_present=zero,stream_settled=settled,upload_failures=failures,
+        renderer_to_ready_ms=elapsed(start,ready),renderer_to_first_present_ms=elapsed(start,first),
+        cut_to_first_present_ms=elapsed(cut,first),flight_to_map_present_ms=elapsed(last,first),
+        stream_advances=len(samples),uploads=sum(r['uploads'] for r in samples),
+        charged_bytes=sum(r['charged_bytes'] for r in samples),
+        peak_missing=max((len(r['missing']) for r in samples),default=None),
+        peak_resident_bytes=max((r['resident_bytes'] for r in samples),default=None),
+        read_ms=cost('read'),decode_ms=cost('decode'),source='MapNotes.json only. Embedded assets have no separate file I/O.',
+        log_sha256=hashlib.sha256(text.encode()).hexdigest())
+    return result,{'first60.csv':maps,'flight.csv':flights,'stream.csv':streams,'load.csv':phases,
+                   'startup.csv':startup},lab
+
+
+def encode(result,tables,lab):
+    files={}
+    for name,rows in tables.items():
+        fields=list(dict.fromkeys(k for row in rows for k in row))
+        buf=io.StringIO(newline='')
+        writer=csv.DictWriter(buf,fields,lineterminator='\n')
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k:json.dumps(v,allow_nan=False) if isinstance(v,(list,dict)) else v for k,v in row.items()})
+        files[name]=buf.getvalue().encode()
+    for name,value in [('libraries.json',lab),('metrics.json',result)]:
+        files[name]=json.dumps(value,indent=2,allow_nan=False).encode()
+    return files
+
+
+def save(dest,name,data):
+    # No fixed .part name, and never remove a different writer's temporary.
+    with tempfile.NamedTemporaryFile(dir=dest,prefix='.'+name+'.',suffix='.part',delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            tmp.replace(dest/name)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def write_results(dest,result,tables,lab):
+    _,files=replay(dest,json.loads((dest/'run.json').read_text()))
+    require(encode(result,tables,lab)=={k:v for k,v in files.items() if k!='events.jsonl'},
+            'Map export changed since analysis')
+    for name in sorted(files,key=lambda n:n=='metrics.json'):
+        save(dest,name,files[name])
+
+
+def launch_args(device,meta):
+    entry='--fly' if meta['entry']=='flight' else '--map'
+    return ['xcrun','devicectl','device','process','launch','--device',device,'--terminate-existing',
+            '--console','--timeout','210',N['BUNDLE'],'--',entry,'--map-cut219','--diag219','load',
+            '--period',str(meta['period']),'--quality',str(meta['quality']),'--run',meta['run']]
+
+
+def terminal(text,run):
+    if '"event":"end"' not in text:
+        return None
+    events,errors=parse(text,run,False)
+    ends=[e for e in events if e['event']=='end']
+    if not ends:
+        return None
+    end=ends[-1]
+    if len(ends)!=1 or end is not events[-1] or end.get('reserved')!=end['seq']:
+        return 'invalid'
+    stop=end.get('stop')
+    return stop if isinstance(stop,str) and stop in STOPS and (not errors or
+                stop in ('timeout','missing','invalid','overflow','unsettled')) else 'invalid'
+
+
+def record(device,meta,dest):
+    log=dest/'launch.log'
+    with log.open('xb') as f:
+        proc=subprocess.Popen(launch_args(device,meta),stdout=f,stderr=subprocess.STDOUT)
+        try:
+            overall=time.monotonic()+180
+            tail=None
+            while True:
+                now=time.monotonic()
+                text=log.read_bytes().decode(errors='replace')
+                stop=terminal(text,meta['run'])
+                if stop:
+                    return stop
+                if proc.poll() is not None:
+                    return terminal(log.read_bytes().decode(errors='replace'),meta['run']) or 'console-exit'
+                if tail is None and '"event":"invalid"' in text:
+                    if any(e['event']=='invalid' for e in parse(text,meta['run'],False)[0]):
+                        tail=now+5
+                if tail is not None and now>=tail:
+                    return 'end-timeout'
+                if now>=overall:
+                    return 'host-timeout'
+                time.sleep(.25)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=15)
+
+
+def replay(dest,meta):
+    require((dest/'launch.log').is_file() and not (dest/'launch.log').is_symlink(),'Missing or linked log')
+    text=(dest/'launch.log').read_bytes().decode(errors='replace')
+    try:
+        result,tables,lab=analyze(meta,text)
+        data=encode(result,tables,lab)
+    except ERRORS as exc:
+        result=dict(run=meta['run'],status='incomplete',flight_eligible=False,errors=[str(exc)],
+                    log_sha256=hashlib.sha256(text.encode()).hexdigest())
+        events,_=parse(text,meta['run'])
+        tables={'first60.csv':[],'flight.csv':[],'stream.csv':[],'load.csv':[],'startup.csv':[]}
+        for row in events:
+            k=row['event']
+            name=('first60.csv' if row.get('map') else 'flight.csv') if k=='frame' else (
+                'stream.csv' if k in STREAM else 'startup.csv')
+            tables[name].append(row)
+        data=encode(result,tables,{})
+    # Retain every parsed callback, including orphan, duplicate and late rows.
+    # launch.log remains the byte authority even for a broken last record.
+    events,_=parse(text,meta['run'])
+    data['events.jsonl']=b''.join((json.dumps(e,ensure_ascii=True,allow_nan=False)+'\n').encode()
+                                  for e in events)
+    return result,data
+
+
+def collect(helpers,device,udid,meta,dest):
+    def manifest():
+        save(dest,'run.json',json.dumps(meta,indent=2).encode())
+    try:
+        require(isinstance(udid,str) and udid,'Missing unit binding')
+        meta['unit_digest']=hashlib.sha256(('map219/'+udid).encode()).hexdigest()
+        manifest()
+        meta['stop']=record(device,meta,dest)
+        require(helpers['duo']()==(device,udid) and int(helpers['device_build'](device))==meta['build'],
+                'Device or Build changed')
+    except (*ERRORS,KeyboardInterrupt) as err:
+        meta.update(stop='invalid',error=str(err) or type(err).__name__)
+    finally:
+        if meta['stop']=='pending':
+            meta['stop']='invalid'
+        try:
+            manifest()
+        except OSError as exc:
+            if 'error' in meta:
+                raise OSError(str(meta['error'])+'; final manifest: '+str(exc)) from exc
+            raise
+    if not (dest/'launch.log').exists():
+        (dest/'launch.log').touch(exist_ok=False)
+    result,files=replay(dest,meta)
+    # Publish the summary last. If a table fails, continue retaining other
+    # evidence, close the manifest as invalid, and never publish a green result.
+    failures=[]
+    for name,content in files.items():
+        if name=='metrics.json':
+            continue
+        try:
+            save(dest,name,content)
+        except OSError as exc:
+            failures.append(name+': '+str(exc))
+    if failures:
+        meta.update(stop='invalid',error=' | '.join(([meta['error']] if 'error' in meta else [])+failures))
+        manifest()
+        result,files=replay(dest,meta)
+    try:
+        save(dest,'metrics.json',files['metrics.json'])
+    except OSError as exc:
+        meta.update(stop='invalid',error=str(meta.get('error',''))+' metrics.json: '+str(exc))
+        manifest()
+        raise
+    return result
+
+
+def offline(dest,**expected):
+    require(not dest.is_symlink() and (dest/'run.json').is_file() and not (dest/'run.json').is_symlink(),
+            'Missing or linked run.json')
+    meta=json.loads((dest/'run.json').read_text())
+    for k,v in expected.items():
+        require(v in (None,meta[k]),'Wrong '+k)
+    result,files=replay(dest,meta)
+    for name,data in files.items():
+        path=dest/name
+        require(path.is_file() and not path.is_symlink() and path.read_bytes()==data,
+                'Missing or altered map export '+name)
+    return result
+
+
+def pair(flight,cold,**expected):
+    require(flight!=cold,'Two different runs required')
+    first=offline(flight,entry='flight',**expected)
+    other=offline(cold,entry='cold',**expected)
+    require(first['status']!='incomplete' and other['status']!='incomplete'
+            and first['run']!=other['run'],'Invalid or reused control')
+    require(re.fullmatch('[a-f0-9]{64}',first.get('unit_digest') or '') and
+            first['unit_digest']==other.get('unit_digest'),'Different or unbound unit')
+    require(all(first[k]==other[k] for k in ('build','period','quality','map_pose','notes_io')),
+            'Different build, view, notes input size, period or quality')
+    require((flight/'libraries.json').read_bytes()==(cold/'libraries.json').read_bytes(),
+            'Different hardware, library or resource snapshot')
+    return dict(status='paired',flight_eligible=False,full60=first['frames']==other['frames']==60,
+                flight=first,cold=other)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    how=parser.add_mutually_exclusive_group(required=True)
+    how.add_argument('--offline',type=Path)
+    how.add_argument('--output',type=Path)
+    parser.add_argument('--build',type=int)
+    parser.add_argument('--control',type=Path,metavar='COLD_RUN')
+    parser.add_argument('--entry',choices=ENTRIES)
+    parser.add_argument('--period',type=int,choices=(0,1))
+    parser.add_argument('--quality',type=int,choices=(1,2))
+    opts=parser.parse_args()
+    if opts.control:
+        if not opts.offline or opts.entry=='cold':
+            parser.error('--control requires --offline FLIGHT_RUN')
+        result=pair(opts.offline,opts.control,build=opts.build,period=opts.period,quality=opts.quality)
+    elif opts.offline:
+        result=offline(opts.offline,entry=opts.entry,build=opts.build,period=opts.period,quality=opts.quality)
+    else:
+        helpers=N['device_helpers']()
+        device,udid=helpers['duo']()
+        build=int(helpers['device_build'](device) or 0)
+        require(build>=220 and opts.build in (None,build),'Wrong installed diagnostic Build')
+        entry=opts.entry or 'cold'
+        meta=dict(run='map-'+secrets.token_hex(8),schema=2,entry=entry,mode=ENTRIES[entry],quality=opts.quality or 1,
+                  period=1 if opts.period is None else opts.period,build=build,stop='pending')
+        dest=opts.output.resolve()/meta['run']
+        dest.mkdir(parents=True,exist_ok=False)
+        print(dest,flush=True)
+        result=collect(helpers,device,udid,meta,dest)
+    print(json.dumps(result,indent=2,allow_nan=False))
+    if result['status']=='incomplete':
+        sys.exit('Map diagnostic incomplete, raw events retained.')
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except ERRORS as err:
+        sys.exit('Invalid map diagnostic: '+str(err))

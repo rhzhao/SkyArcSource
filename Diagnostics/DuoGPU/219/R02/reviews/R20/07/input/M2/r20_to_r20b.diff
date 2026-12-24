@@ -1,0 +1,317 @@
+--- tmp/parent/patch.py	2026-12-20 07:53:10
++++ patch.py	2026-12-20 07:56:16
+@@ -1,4 +1,4 @@
+-"""07/M2 R20 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R20b aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -858,7 +858,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R20',
++        'job': '07/M2 R20b',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+--- tmp/parent/m2.rs	2026-12-20 07:53:10
++++ m2.rs	2026-12-20 07:56:16
+@@ -56,6 +56,9 @@
+ use super::dirty::{self, Frame, Inputs, Inventory, Key, Projection, Resource, Route, Tracker};
+ use super::layout::{self, Policy, View, FLAG_LOWER, FLAG_UPPER, V};
+ use super::admit07;
++// R20b (N07-R7-01): BlocksDirs is the ONE public type of C02 shadow07 (admit07
++// only imports it privately); no copy of its fields anywhere.
++use super::shadow07;
+ use super::light07;
+ use super::m2core::{self as core, Bound, Config, Control, Env, Lib, Run, Source};
+ use super::m2core::{CONTROL_SLOT, DAY, DIR_SLOT, DUSK, POOL_SLOT};
+@@ -311,7 +314,7 @@
+     /// R7: S6 versioned-ticket dependencies, reused for every re-issue.
+     deps: dirty::Dependencies,
+     /// R7: C02 blocks projection directions (218 presets), always Some.
+-    blocks: admit07::BlocksDirs,
++    blocks: shadow07::BlocksDirs,
+     /// R7: ladder step this pair was built with (withdrawal targets).
+     attempt: core::Attempt,
+     /// R8: feature bit to withdraw at the next `poll` (ABI fault or refused
+@@ -355,6 +358,8 @@
+     stamp: Option<dirty::AsStamp>,
+     /// R6: optional same-source point producer (none in 218).
+     source: Option<PointSource>,
++    /// R20b: a shared-workspace re-activation was deferred (serial chain).
++    deferred: bool,
+ }
+ 
+ /// One per `Trace`, i.e. per immutable city AS.
+@@ -406,6 +411,7 @@
+                     last: None,
+                     stamp,
+                     source: None,
++                    deferred: false,
+                 }),
+                 mask,
+                 hold: None,
+@@ -595,13 +601,29 @@
+         let mut s = self.lock();
+         let mut hit = false;
+         for p in &mut s.pairs {
+-            if core::uses(p.attempt, bit) && !p.revoked {
+-                p.revoked = true;
+-                p.tracker.cancel();
+-                p.memo = None;
+-                p.selector.revoke();
+-                hit = true;
++            // R20b (N07-R7-02): sticky for EVERY state — live, already revoked,
++            // or with a Running / Staged re-activation (that one is aborted
++            // here and can never be published; S6 cannot revive it).
++            if !core::uses(p.attempt, bit) {
++                continue;
+             }
++            match p.rebuild.take() {
++                Some(Rebuild::Running { plan, handle }) => {
++                    let _ = p.tracker.abort(plan.ticket());
++                    // The job stops at its next live check; its RebuildCarry keeps
++                    // the SceneUse until it really exits (refund waits for it).
++                    drop(handle);
++                }
++                Some(Rebuild::Staged { plan }) => {
++                    let _ = p.tracker.abort(plan.ticket());
++                }
++                None => {}
++            }
++            p.revoked = true;
++            p.tracker.cancel();
++            p.memo = None;
++            p.selector.revoke();
++            hit = true;
+         }
+         if hit {
+             release(&mut s);
+@@ -674,17 +696,30 @@
+             return;
+         };
+         let withdrawn = WITHDRAWN.load(Ordering::Acquire);
++        // R20b (N07-R8-03): with a shared workspace the two directions rebuild
++        // one after the other (the lend is exclusive); a Busy is not a failure.
++        let serial_only = config().share;
++        let mut running = s.pairs.iter().any(|p| p.rebuild.is_some());
++        let mut deferred = false;
+         for p in &mut s.pairs {
+             // A pair built with a withdrawn feature is not rebuilt with it (same
+             // Solar / ABI / backend); it waits for the next scene build.
+             if !p.revoked || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
+                 continue;
+             }
++            if serial_only && running {
++                deferred = true;
++                continue;
++            }
+             match start_rebuild(p, stamp, source.clone()) {
+-                Ok(r) => p.rebuild = Some(r),
++                Ok(r) => {
++                    p.rebuild = Some(r);
++                    running = true;
++                }
+                 Err(e) => eprintln!("SkyArc 07 re-activation not started: {e}"),
+             }
+         }
++        s.deferred = deferred;
+     }
+ 
+     /// Completion-side reclamation outside frame begin (every Renderer::poll).
+@@ -716,6 +751,33 @@
+         // Frame boundary: a finished re-activation may become live here.
+         for p in &mut s.pairs {
+             settle(p);
++        }
++        // R20b (N07-R8-03): under a shared workspace re-activations run one at a
++        // time; when none is running, the next deferred direction starts here.
++        if s.deferred && !s.pairs.iter().any(|p| p.rebuild.is_some()) {
++            s.deferred = false;
++            if let (Some(stamp), Some(source)) = (s.stamp, s.source.clone()) {
++                let withdrawn = WITHDRAWN.load(Ordering::Acquire);
++                let mut started = false;
++                let mut more = false;
++                for p in &mut s.pairs {
++                    if !p.revoked || p.rebuild.is_some() || core::uses(p.attempt, withdrawn) {
++                        continue;
++                    }
++                    if started {
++                        more = true;
++                        continue;
++                    }
++                    match start_rebuild(p, stamp, source.clone()) {
++                        Ok(r) => {
++                            p.rebuild = Some(r);
++                            started = true;
++                        }
++                        Err(e) => eprintln!("SkyArc 07 deferred re-activation not started: {e}"),
++                    }
++                }
++                s.deferred = more;
++            }
+         }
+         // R20 (C02 frame_state_world): the WORLD is judged on EVERY command
+         // buffer before any pair is chosen — also with no pair at all. World =
+@@ -763,6 +825,8 @@
+         let i = core::choose(s.pairs.iter().map(|p| p.sun), *sun).unwrap_or(0);
+         let p = &mut s.pairs[i];
+         let pair_stamps = scene_stamps(&p.frame);
++        // R20b (N07-R7-02): frame routing re-checks the sticky withdrawal too.
++        let barred = p.revoked || core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire));
+         // A publish_gate refusal returned by a re-activation this frame (once).
+         let rebuild = p.gate.take().map_or(admit07::Rebuild07::Idle, admit07::Rebuild07::Returned);
+         // Pre-check with the table assumed usable: world / rebuild / revoke /
+@@ -772,7 +836,7 @@
+             world,
+             pair: Some(pair_stamps),
+             rebuild,
+-            revoked: p.revoked,
++            revoked: barred,
+             encoded: false,
+             table_live: true,
+             table_current: true,
+@@ -780,7 +844,7 @@
+         });
+         let early = match pre {
+             admit07::FrameState07::NoCommit(_) => Some(Reason::NoCommit),
+-            admit07::FrameState07::Original(_) if p.revoked => Some(Reason::Revoked),
++            admit07::FrameState07::Original(_) if barred => Some(Reason::Revoked),
+             admit07::FrameState07::Original(_) => Some(Reason::OtherWorld),
+             _ => None,
+         };
+@@ -870,7 +934,7 @@
+                     world,
+                     pair: Some(pair_stamps),
+                     rebuild,
+-                    revoked: p.revoked,
++                    revoked: barred,
+                     encoded: false,
+                     table_live: binding.is_some(),
+                     table_current: b.certified && b.key == p.key,
+@@ -888,13 +952,13 @@
+                 let library = VARIANT_FAILED.load(Ordering::Acquire) != 0;
+                 let binding = if admit.is_some() || library { None } else { binding };
+                 let bound = Bound { sun: p.sun, period: p.period, binding, abi: if abi_good { p.abi } else { 0 } };
+-                let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
++                let control = core::control(cfg.mode, barred, &bound, *sun, optics);
+                 let reason = match (blocked, admit, binding, control.flags) {
+                     _ if no_commit => Reason::NoCommit,
+                     // R19 (N07-R4-02): a scene that must hold its previous frame is
+                     // reported as such, never hidden behind a revocation.
+                     (Some(Reason::Route(Route::HoldPreviousScene)), _, _, _) => Reason::Route(Route::HoldPreviousScene),
+-                    _ if p.revoked => Reason::Revoked,
++                    _ if barred => Reason::Revoked,
+                     (Some(r), _, _, _) => r,
+                     (None, Some(r), _, _) => Reason::Admit(r),
+                     _ if library => Reason::Library,
+@@ -1195,12 +1259,44 @@
+     }
+ }
+ 
++
++/// R20b (N07-R8-02): which withdrawable feature a P2 PathMismatch is about
++/// (P2 Paths bit order: 0 direct, 1 rows, 2 runs, 3 day_projection, 11 cluster).
++/// A feature the attempt did not request is never blamed; anything else falls
++/// back to the ladder order.
++fn mismatch_feature(requested: u32, actual: u32, a: core::Attempt) -> Option<u32> {
++    let lost = requested & !actual;
++    if lost & (1 << 3) != 0 && a.dayproj_mib != 0 {
++        Some(core::F_DAYPROJ)
++    } else if lost & (1 << 11) != 0 && a.quad2 {
++        Some(core::F_QUAD2)
++    } else if lost & (1 << 2) != 0 && a.runs {
++        Some(core::F_RUNS)
++    } else if lost & 1 != 0 && a.direct {
++        Some(core::F_DIRECT)
++    } else if lost & (1 << 1) != 0 && a.rows {
++        Some(core::F_ROWS)
++    } else {
++        core::next_withdraw(a)
++    }
++}
+ 
+ /// Frame boundary: activate a finished re-activation through S6 publish.
+ fn settle(p: &mut Pair) {
+     let Some(state) = p.rebuild.take() else {
+         return;
+     };
++    // R20b (N07-R7-02): re-check the sticky withdrawal right before any
++    // publication; a withdrawn recipe is aborted, never activated.
++    if core::uses(p.attempt, WITHDRAWN.load(Ordering::Acquire)) {
++        let plan = match &state {
++            Rebuild::Running { plan, .. } | Rebuild::Staged { plan } => plan.clone(),
++        };
++        let _ = p.tracker.abort(plan.ticket());
++        p.revoked = true;
++        eprintln!("SkyArc 07 re-activation dropped: its recipe was withdrawn");
++        return;
++    }
+     let plan = match state {
+         Rebuild::Running { plan, handle } => {
+             if !handle.is_finished() {
+@@ -1222,8 +1318,10 @@
+                     let _ = p.tracker.abort(plan.ticket());
+                     // P2 R8: PathMismatch is explicit (e.g. DayProjection fell
+                     // back to binning): drop the next ladder feature.
+-                    if matches!(other, Ok(Ok(Outcome::PathMismatch { .. }))) {
+-                        p.fault = core::next_withdraw(p.attempt);
++                    // R20b (N07-R8-02): withdraw the feature that ACTUALLY failed to
++                    // run (P2 Paths bits: requested vs actual), not the ladder head.
++                    if let Ok(Ok(Outcome::PathMismatch { requested, actual })) = &other {
++                        p.fault = mismatch_feature(*requested, *actual, p.attempt);
+                     }
+                     // R12: P2 Rejected(Pool) = the Direct pool is quarantined or still
+                     // cleaning (S6 cleanup_pending / abandoned). The pair stays revoked
+@@ -1641,7 +1739,7 @@
+     cfg: &Config,
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+     a: core::Attempt,
+-    blocks: admit07::BlocksDirs,
++    blocks: shadow07::BlocksDirs,
+     reserve: Option<Reserve>,
+ ) -> Result<Pair, String> {
+     let (view, quality) = period_view(period, sun, cfg)?;
+--- tmp/parent/bridge_c03.py	2026-12-20 07:46:34
++++ bridge_c03.py	2026-12-20 07:56:16
+@@ -1,15 +1,16 @@
+-"""07/M2 R7 independent bridge draft (kept separate from the trunk): install the 07 dev overlay on a clone that
++"""07/M2 R20b independent bridge draft (kept separate from the trunk): install the 07 dev overlay on a clone that
+ already carries C03 R3 (with its I2/I1 hooks). Static source, not executed in
+ this round. No top-level side effects. Conflicts and their resolution are in
+ c03_bridge.md.
+ 
+-Order (mandatory):
+-  1. C03 R3: jobs/01/R3/C03/patch.py apply(root, hooks="R3")  - I1/I2 verify
+-     render.rs against the 218 hash, so they must run before any 07 edit.
+-  2. 07 siblings C02 P1 S1 S2 S3 S4 S5 S6 P2 (their anchors are untouched by C03).
+-  3. this bridge: apply(root, **keys) == M2 patch.assemble(...) (R7: same keys incl.
+-     s4_row_mask / s5_branch, same preflight, refuses before writing) with the C03
+-     pipeline edit below instead of the plain 218 one.
++Order (R20b, N07-R7-07: one call, no separate sibling step):
++  1. The target is an untouched clone of D/packages/dev221c/proof/src (C03 R3
++     and its I1/I2 hooks already inside; M2 binds its six host files to that
++     frozen baseline and refuses anything else).
++  2. this bridge: apply(root, src=..., d=..., work=...) == M2 patch.assemble(...)
++     with the C03 pipeline edit below. assemble itself runs C02 P1 S1 S2 S3 S4
++     S5 S6 P2 then M2 on the same clean clone after one preflight; running the
++     siblings separately first would leave solar219/ non-empty and is refused.
+ 
+ Only pipeline.rs differs from the plain path: C03 R3 rewrote the library
+ selection lines to `Self::library(d, rt, Lib::X, include_str!(OUT_DIR/x))`
+@@ -98,7 +99,12 @@
+ 
+ 
+ def apply(root, **keys):
+-    """Step 3 of the order above. Refuses unless C03 R3 is fully present."""
++    """Step 2 of the order above. Refuses unless C03 R3 is fully present.
++    R20b (N07-R7-07): a linked bridge (or a linked patch.py next to it) is
++    refused BEFORE anything is resolved or loaded."""
++    here = Path(__file__)
++    if here.is_symlink() or (here.parent / 'patch.py').is_symlink():
++        raise RuntimeError('bridge_c03.py / patch.py must be real files of the frozen tree, not links')
+     if not c03_present(root):
+         raise RuntimeError('C03 R3 markers incomplete: use M2 patch.assemble (plain 218) instead')
+     m2 = _m2()

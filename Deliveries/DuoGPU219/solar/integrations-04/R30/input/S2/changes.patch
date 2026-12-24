@@ -1,0 +1,356 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R29 S2. Single opaque city-AS face over an expanded closed cell.
++//! R30 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -861,6 +861,19 @@
+         return Err(Fault::Check);
+     }
+     dusk_plain_worker_base().checked_mul(workers as u64).ok_or(Fault::Size)
++}
++
++/// Observed [plain, dusk] for ONE joined scope. The caller still checks
++/// the expected schedule, original job ticket and approved columns. A
++/// forecast, a missing count or an incomplete join is not a receipt.
++pub fn worker_observed(
++    day: bool, fused: bool, started: usize, exited: usize, tracked_peak: u64,
++) -> Result<[u64; 2], Fault> {
++    if started != exited {
++        return Err(Fault::Check);
++    }
++    let bytes = dusk_worker_charge(exited, day, fused, tracked_peak)?;
++    Ok(if dusk_metered(day, fused) { [0, bytes] } else { [bytes, 0] })
+ }
+ 
+ /// Pre-ticket trial only. Reprice the window, gather, shared workspace
+@@ -974,6 +987,29 @@
+     Ok(page.max(dusk_plain_worker_base()))
+ }
+ 
++/// Candidate only, before reserving a direction. Return replacement
++/// [plain_workers, dusk] columns, never an increment or a release.
++/// Zero workers requires a separately authorised empty dispatch.
++pub fn worker_quote(
++    grid: [u32; 2], rows: u32, triangles: usize,
++    day: bool, fused: bool, dusk_indexed: bool, workers: usize,
++) -> Result<[u64; 2], Fault> {
++    check_bands(grid, rows)?;
++    let page = dusk_metered(day, fused);
++    if workers > 64 || dusk_indexed && (!page || !STRIP_REUSE || workers == 0) {
++        return Err(Fault::Check);
++    }
++    if workers == 0 {
++        return Ok([0, 0]);
++    }
++    let unit = dusk_worker_unit(grid, rows, triangles, Some(day), fused, dusk_indexed)?;
++    let bytes = unit.checked_mul(workers as u64).ok_or(Fault::Size)?;
++    if bytes == u64::MAX {
++        return Err(Fault::Budget);
++    }
++    Ok(if page { [0, bytes] } else { [bytes, 0] })
++}
++
+ /// Inclusive unit for a tracked closure. A plain idle closure instead
+ /// reserves dusk_plain_worker_base() in its ordinary worker account.
+ pub fn dusk_unit_bytes(
+@@ -1124,14 +1160,13 @@
+     grid: [u32; 2],
+     rows: u32,
+     workers: usize,
+-    unit: u64,
+-    metered: bool,
+     indexed: bool,
+     bins: u64,
+-    worker_budget: u64,
++    worker_budget: [u64; 2],
+     workspace: [u64; 2],
+     loan: Option<DuskWorkspace>,
+-    joined: Option<u64>,
++    dispatched: bool,
++    joined: Option<[u64; 2]>,
+     admitted: bool,
+     attempted: bool,
+     scatter: Option<[u64; 2]>,
+@@ -1190,11 +1225,9 @@
+         && super::index::indexed_ok(Some(false), ask.full, flags, ask.fused, true, false);
+     let threads = schedule.threads.clamp(1, 64);
+     let workers = threads.min(strips);
+-    let metered = dusk_metered(false, schedule.fused);
+-    let unit = dusk_worker_unit(grid, rows, actual.triangles, Some(false), schedule.fused, indexed)?;
+-    let worker_budget = if metered {
+-        unit.checked_mul(workers as u64).ok_or(Fault::Size)?
+-    } else { 0 };
++    let worker_budget = worker_quote(
++        grid, rows, actual.triangles, false, schedule.fused, indexed, workers,
++    )?;
+     let bins = super::upper::day_csr_bound(grid, actual.triangles, rows)?;
+     let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
+     let fine = u64::from(grid[0]) * u64::from(rows);
+@@ -1208,7 +1241,7 @@
+     Ok(FrozenDusk {
+         ticket: plan.ticket().clone(), recipe: *schedule, flags,
+         vertices: points.len(), grid, rows, workers,
+-        unit, metered, indexed, bins, worker_budget, workspace: [planes, gather],
++        indexed, bins, worker_budget, workspace: [planes, gather], dispatched: false,
+         admitted: false, attempted: false, scatter: None, loan: None, joined: None,
+     })
+ }
+@@ -1226,10 +1259,8 @@
+             && actual.merge_gap == self.recipe.merge_gap && actual.fused == self.recipe.fused
+     }
+     pub fn csr_bound(&self) -> u64 { self.bins }
+-    pub fn worker_bound(&self) -> u64 { self.worker_budget }
+-    pub fn plain_bound(&self) -> u64 {
+-        if self.metered { 0 } else { self.workers as u64 * self.unit }
+-    }
++    pub fn worker_bound(&self) -> u64 { self.worker_budget[1] }
++    pub fn plain_bound(&self) -> u64 { self.worker_budget[0] }
+     pub fn matches_work_limits(&self, planes: u64, gather: u64) -> bool {
+         self.admitted && self.ticket.live() && self.workspace == [planes, gather]
+             && self.loan.as_ref().is_some_and(|ws| !ws.refused && !ws.closed
+@@ -1264,10 +1295,8 @@
+             || self.plain_bound() > ordinary
+             || ordinary.checked_add(items.dusk).is_none_or(|sum| sum > held.build)
+             || self.bins > items.bins || self.bins > held.exclusive
+-            || self.worker_budget > items.dusk || self.workspace[0] > items.planes
++            || self.worker_bound() > items.dusk || self.workspace[0] > items.planes
+             || self.workspace[1] > items.gather
+-            || self.metered && self.workers != 0
+-                && dusk_worker_limit(items.dusk, 0, self.unit, self.workers)? != self.workers
+         {
+             return Err(Fault::Budget);
+         }
+@@ -1292,14 +1321,50 @@
+         Ok(loan)
+     }
+ 
+-    /// The batch guard still writes its peak to Job on every error.
++    /// Bind once before the scope starts. An unbound diagnostic batch or
++    /// a late result from a different pool must never complete this job.
++    pub fn batch<'a>(&mut self, output: &'a mut u64) -> Result<DuskBatch<'a>, Fault> {
++        if !self.admitted || self.dispatched || self.workers == 0 || *output != 0
++            || self.scatter.is_none() || !self.ticket.live()
++            || !self.loan.as_ref().is_some_and(|ws| ws.opened && !ws.closed && !ws.refused
++                && ws.belongs_to(&self.ticket, self.workspace, self.indexed))
++        {
++            self.admitted = false;
++            return Err(Fault::Check);
++        }
++        self.dispatched = true;
++        let mut batch = DuskBatch::new(output);
++        batch.owner = Some(BatchGrant {
++            ticket: self.ticket.clone(),
++            recipe: self.recipe,
++            flags: self.flags,
++            workspace: self.workspace,
++            indexed: self.indexed,
++            workers: self.workers as u64,
++            // worker_quote is the exact product for this frozen dispatch.
++            page_unit: self.worker_bound() / self.workers as u64,
++        });
++        Ok(batch)
++    }
++
++    /// The batch guard still writes its page peak to Job on every error.
+     pub fn join_batch(&mut self, batch: DuskBatch<'_>) -> Result<(), Fault> {
+-        if !self.admitted || !self.metered || self.joined.is_some() {
++        if !self.admitted || !self.dispatched || !self.ticket.live() || self.joined.is_some()
++            || !batch.owner.as_ref().is_some_and(|owner|
++                self.matches_job(&owner.ticket, &owner.recipe, owner.flags)
++                    && owner.workspace == self.workspace && owner.indexed == self.indexed
++                    && owner.workers == self.workers as u64
++                    && owner.page_unit.checked_mul(owner.workers) == Some(self.worker_bound()))
++        {
+             self.admitted = false;
+             return Err(Fault::Check);
+         }
+         self.admitted = false;
+-        self.joined = Some(batch.finish(self.workers, self.worker_budget)?);
++        let actual = batch.observed(self.workers, false, self.recipe.fused)?;
++        if actual[0] != self.plain_bound() || actual[1] > self.worker_bound() {
++            return Err(Fault::Budget);
++        }
++        self.joined = Some(actual);
+         self.admitted = true;
+         Ok(())
+     }
+@@ -1331,8 +1396,8 @@
+         Ok(())
+     }
+ 
+-    /// workers counts joined closures, including unmetered ones. On the
+-    /// page route only a successful DuskBatch::finish proves their exits.
++    /// Both routes need an observed batch for every nonempty dispatch.
++    /// The scalar peak is P2's page column, never an ordinary allowance.
+     /// This returns the CSR portion alone. Add the worker and two workspace
+     /// peaks exactly once. P2 still owns BinTag, S3 seal and live pool.
+     pub fn finish(
+@@ -1340,15 +1405,14 @@
+         workers: usize, peak: u64,
+     ) -> Result<super::upper::DayReceipt, Fault> {
+         let mut r = charge.receipt(csr, 0, 0, true)?;
+-        let worker_charge = dusk_worker_charge(workers, false, self.recipe.fused, peak);
+         r.over |= !self.admitted || !self.ticket.live() || workers != self.workers
+             || !self.loan.as_ref().is_some_and(|ws| ws.closed && !ws.refused
+                 && ws.belongs_to(&self.ticket, self.workspace, self.indexed))
+-            || self.metered && workers != 0 && self.joined != Some(peak)
++            || workers != 0 && self.joined != Some([self.plain_bound(), peak])
++            || peak > self.worker_bound()
+             || *charge != super::upper::ProjectionCharge::default()
+-            || worker_charge.map_or(true, |v| v > self.worker_budget.max(self.plain_bound()))
+             || r.csr_peak > self.bins || if self.workers == 0 {
+-                self.attempted || self.scatter.is_some()
++                self.attempted || self.dispatched || self.scatter.is_some()
+             } else {
+                 self.scatter != Some([r.csr_peak, r.csr_held])
+             };
+@@ -1582,39 +1646,116 @@
+     }
+ }
+ 
++struct BatchGrant {
++    ticket: super::dirty::Ticket,
++    recipe: super::upload::Plan,
++    flags: u32,
++    workspace: [u64; 2],
++    indexed: bool,
++    workers: u64,
++    page_unit: u64,
++}
++
+ /// A single attempt, borrowed outside thread::scope. Its owning Job sees
+ /// the high-water even if an error skips the post-join success path. Only
+-/// finish, never the presence of an amount, can certify the worker count.
++/// a joined scope, never a byte total alone, certifies the worker count.
+ pub struct DuskBatch<'a> {
+     output: &'a mut u64,
++    owner: Option<BatchGrant>,
+     total: AtomicU64,
++    started: AtomicU64,
++    plain: AtomicU64,
+     exited: AtomicU64,
+ }
+ 
+ impl<'a> DuskBatch<'a> {
+     pub fn new(output: &'a mut u64) -> Self {
+-        Self { output, total: AtomicU64::new(0), exited: AtomicU64::new(0) }
++        Self {
++            output, owner: None, total: AtomicU64::new(0), started: AtomicU64::new(0),
++            plain: AtomicU64::new(0), exited: AtomicU64::new(0),
++        }
+     }
+ 
++    fn count(counter: &AtomicU64) {
++        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire,
++            |n| Some(n.saturating_add(1)));
++    }
++
++    // An extra closure or wrong worker class invalidates the batch even
++    // if a caller discards its error. No page is allocated on this path.
++    fn enter(&self, page: bool) -> Result<u64, Fault> {
++        let (limit, unit) = match &self.owner {
++            Some(owner) if owner.ticket.live() && page == (owner.page_unit != 0) =>
++                (owner.workers, owner.page_unit),
++            Some(_) => {
++                self.started.store(u64::MAX, Ordering::Release);
++                return Err(Fault::Check);
++            }
++            None => (64, u64::MAX),
++        };
++        let prior = self.started.fetch_update(Ordering::AcqRel, Ordering::Acquire,
++            |n| Some(n.saturating_add(1))).map_err(|_| Fault::Check)?;
++        if prior >= limit { Err(Fault::Check) } else { Ok(unit) }
++    }
++
+     pub fn worker(&self) -> DuskWorker<'_> {
+-        let mut worker = DuskScratch::tracked(&self.total);
++        // Legacy infallible signature. A zero unit denies raster access
++        // and makes Drop contribute the unusable receipt sentinel.
++        let unit = self.enter(true).unwrap_or(0);
++        let mut worker = DuskScratch::register(&self.total, unit);
+         worker.exited = Some(&self.exited);
+         worker
+     }
+ 
+     pub fn worker_with_limit(&self, unit: u64) -> Result<DuskWorker<'_>, Fault> {
++        let max = self.enter(true)?;
++        if unit > max {
++            return Err(Fault::Budget);
++        }
+         let mut worker = DuskScratch::tracked_with_limit(&self.total, unit)?;
+         worker.exited = Some(&self.exited);
+         Ok(worker)
+     }
+ 
++    /// Wrap one whole plain closure, including all its early returns.
++    /// This keeps the ordinary object the same size as P2's plain scratch.
++    /// A panic or unexpected page allocation leaves an unmatched start.
++    pub fn with_plain<T>(&self, run: impl FnOnce(&mut DuskScratch) -> T) -> Result<T, Fault> {
++        self.enter(false)?;
++        let mut scratch = DuskScratch::default();
++        Self::count(&self.plain);
++        let result = run(&mut scratch);
++        if scratch.unit != 0 || scratch.peak_bytes() != dusk_plain_worker_base() {
++            return Err(Fault::Check);
++        }
++        drop(scratch);
++        Self::count(&self.exited);
++        Ok(result)
++    }
++
++    fn observed(&self, expected: usize, day: bool, fused: bool) -> Result<[u64; 2], Fault> {
++        let started = self.started.load(Ordering::Acquire);
++        let exited = self.exited.load(Ordering::Acquire);
++        let plain = self.plain.load(Ordering::Acquire);
++        let expected_plain = if dusk_metered(day, fused) { 0 } else { started };
++        if expected > 64 || started != expected as u64 || plain != expected_plain
++            || exited != started || *self.output != 0
++        {
++            return Err(Fault::Check);
++        }
++        worker_observed(day, fused, started as usize, exited as usize,
++                        self.total.load(Ordering::Acquire))
++    }
++
+     /// The limit is the admitted job total, including idle workers.
+     /// An explicit zero-strip grant spawns no workers. The host still
+     /// checks the live plan, direction, source and other budget items.
+     pub fn finish(self, workers: usize, limit: u64) -> Result<u64, Fault> {
+         let exited = self.exited.load(Ordering::Acquire);
+         let peak = self.total.load(Ordering::Acquire);
+-        if exited != workers as u64 || *self.output != 0 {
++        if exited != workers as u64 || self.started.load(Ordering::Acquire) != exited
++            || self.plain.load(Ordering::Acquire) != 0 || *self.output != 0
++        {
+             return Err(Fault::Check);
+         }
+         dusk_worker_parts(workers, peak)?;
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R29 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R30 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R29 S2.') or not body.startswith(b"//! R29 S2."):
+-        raise ValueError("S2 requires both R29 sources")
++    if not code.startswith(b'"""R30 S2.') or not body.startswith(b"//! R30 S2."):
++        raise ValueError("S2 requires both R30 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-c9af931d67d1223b5e347d3275e637f3daa44d689563965bc408a037efdc02cc patch.py
+-6f4039c9de694f7aee91617818a039c33020eb570f4db7cc248d3bb4d1879c51 lower.rs
++cec7ef150ca6029629eacaa01014e957fe3befef88f159aa427ee67da13466dd patch.py
++be4111859ebeb4d1e71c37994adc3f91e49100ad0aeb392ae038d4add9b4c037 lower.rs

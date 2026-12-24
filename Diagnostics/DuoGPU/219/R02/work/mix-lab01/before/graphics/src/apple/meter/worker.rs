@@ -1,0 +1,723 @@
+//! A private queue, one command at a time. The foreground thread never owns
+//! a meter resource, apart from a retained in-flight command for suspension.
+use super::super::{ray, render};
+use super::{
+    plan::{plan, Job, Kind, Mode, Request, REFERENCE},
+    report::{heat, Report, Row},
+    verify::{self, Board, Check, Word},
+};
+use block2::RcBlock;
+use foreign_types::{ForeignType, ForeignTypeRef};
+use metal::*;
+use objc::{msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl};
+use serde_json::json;
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    ffi::c_void,
+    ops::Deref,
+    rc::Rc,
+    sync::{mpsc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Life {
+    stop: Option<&'static str>,
+    pending: Option<CommandBuffer>,
+    closed: bool,
+}
+#[derive(Default)]
+pub(super) struct Control(Mutex<Life>);
+
+struct Stamp {
+    start: f64,
+    end: f64,
+    submit_us: f64,
+    wall_ms: f64,
+    h0: isize,
+    h1: isize,
+}
+impl Control {
+    pub(super) fn cancel(&self, reason: &'static str) {
+        // Serialize with commit, including a BLAS build. No next command
+        // can slip in after cancellation. Wait only for scheduling on suspend.
+        let last = {
+            let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if life.closed {
+                return;
+            }
+            life.stop.get_or_insert(reason);
+            life.pending.clone()
+        };
+        if reason == "background" {
+            if let Some(cmd) = last {
+                cmd.wait_until_scheduled()
+            }
+        }
+    }
+    fn check(&self) -> Result<(), String> {
+        if self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop
+            .is_some()
+        {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn close(&self) -> Option<&'static str> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.stop
+    }
+    fn submit(
+        &self,
+        cmd: &CommandBufferRef,
+        report: &mut Report,
+        cancel: bool,
+    ) -> Result<Stamp, String> {
+        let (tx, rx) = mpsc::channel::<(f64, f64, isize, isize)>();
+        let callback = RcBlock::new(move |raw: *mut c_void| {
+            let c = raw.cast::<Object>();
+            let status: isize = unsafe { msg_send![c, status] };
+            let mut code = 0isize;
+            let (a, b) = if status == MTLCommandBufferStatus::Completed as isize {
+                unsafe { (msg_send![c, GPUStartTime], msg_send![c, GPUEndTime]) }
+            } else {
+                let err: *mut Object = unsafe { msg_send![c, error] };
+                if !err.is_null() {
+                    code = unsafe { msg_send![err, code] }
+                }
+                (0., 0.)
+            };
+            let _ = tx.send((a, b, status, code));
+        });
+        unsafe {
+            let ptr: *mut Object = std::ptr::from_ref(&*callback).cast_mut().cast();
+            let _: () = msg_send![cmd,addCompletedHandler:ptr];
+        }
+        let h0 = heat();
+        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if life.stop.is_some() || life.closed {
+            return Err("cancelled".into());
+        }
+        life.pending = Some(cmd.to_owned());
+        let start = Instant::now();
+        cmd.commit();
+        let submit_us = start.elapsed().as_secs_f64() * 1e6;
+        report.submitted += 1;
+        drop(life);
+        if cancel {
+            self.cancel("auto-cancel")
+        }
+        // Never inspect output until the completion handler has signalled.
+        // Even on a missing callback, retain all resources until GPU retirement.
+        let receipt = rx.recv_timeout(Duration::from_secs(30));
+        if receipt.is_err() {
+            cmd.wait_until_completed()
+        }
+        let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+        let h1 = heat();
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+        let (start, end, status, code) =
+            receipt.map_err(|_| "missing Metal completion callback")?;
+        report.completed += 1;
+        if status != MTLCommandBufferStatus::Completed as isize {
+            return Err(format!(
+                "Metal status={status} code={code} command={}",
+                report.submitted
+            ));
+        }
+        Ok(Stamp {
+            start,
+            end,
+            submit_us,
+            wall_ms,
+            h0,
+            h1,
+        })
+    }
+}
+
+// Count actual Rust-owned objects, not observed driver cache deltas. Scope
+// covers every queue, shader library, pipeline, buffer, texture and BLAS.
+#[derive(Default)]
+struct Ledger {
+    created: Cell<u64>,
+    live: Cell<u64>,
+    peak: Cell<u64>,
+}
+struct Owned<T> {
+    value: Option<T>,
+    ledger: Rc<Ledger>,
+}
+impl Ledger {
+    fn keep<T>(self: &Rc<Self>, value: T) -> Owned<T> {
+        self.created.set(self.created.get() + 1);
+        self.live.set(self.live.get() + 1);
+        self.peak.set(self.peak.get().max(self.live.get()));
+        Owned {
+            value: Some(value),
+            ledger: self.clone(),
+        }
+    }
+}
+impl<T> Deref for Owned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("owned while in scope")
+    }
+}
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        drop(self.value.take());
+        self.ledger.live.set(self.ledger.live.get() - 1);
+    }
+}
+
+fn command(q: &CommandQueueRef) -> Result<&CommandBufferRef, String> {
+    unsafe {
+        let raw: *mut Object = msg_send![q, commandBuffer];
+        if raw.is_null() {
+            return Err("no command buffer".into());
+        }
+        Ok(CommandBufferRef::from_ptr(raw.cast()))
+    }
+}
+fn queue(d: &DeviceRef) -> Result<CommandQueue, String> {
+    unsafe {
+        let raw: *mut Object = msg_send![d, newCommandQueue];
+        if raw.is_null() {
+            return Err("no meter command queue".into());
+        }
+        Ok(CommandQueue::from_ptr(raw.cast()))
+    }
+}
+fn milliseconds(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+struct Gpu<'a> {
+    d: &'a DeviceRef,
+    gate: &'a Control,
+    ledger: &'a Rc<Ledger>,
+    q: Owned<CommandQueue>,
+    pipes: HashMap<&'static str, Owned<ComputePipelineState>>,
+    original: Option<Owned<AccelerationStructure>>,
+    layers: Option<(Owned<AccelerationStructure>, Board)>,
+}
+impl Gpu<'_> {
+    fn build(&self, board: &Board, r: &mut Report) -> Result<Owned<AccelerationStructure>, String> {
+        self.gate.check()?;
+        let d = self.d;
+        let vertices = self
+            .ledger
+            .keep(render::buffer(d, bytemuck::cast_slice(&board.points)).ok_or("BLAS vertices")?);
+        let tri = AccelerationStructureTriangleGeometryDescriptor::descriptor();
+        tri.set_vertex_buffer(Some(&vertices));
+        tri.set_vertex_buffer_offset(0);
+        tri.set_vertex_stride(12);
+        tri.set_triangle_count((board.points.len() / 3) as u64);
+        tri.set_opaque(true);
+        // Packed float3 is the descriptor default; ray::support already
+        // excludes devices below Apple9 and non-native ray tracing.
+        let geometry: AccelerationStructureGeometryDescriptor = tri.into();
+        let desc = PrimitiveAccelerationStructureDescriptor::descriptor();
+        desc.set_geometry_descriptors(Array::from_slice(&[&*geometry]));
+        let sizes = d.acceleration_structure_sizes_with_descriptor(&desc);
+        let size = sizes.acceleration_structure_size;
+        if size == 0 {
+            return Err("zero BLAS size".into());
+        }
+        let blas = self.ledger.keep(unsafe {
+            let raw: *mut Object = msg_send![d,newAccelerationStructureWithSize:size];
+            if raw.is_null() {
+                return Err("BLAS allocation".into());
+            }
+            AccelerationStructure::from_ptr(raw.cast())
+        });
+        let bytes = sizes.build_scratch_buffer_size.max(1);
+        let scratch=self.ledger.keep(unsafe{
+            let raw:*mut Object=msg_send![d,newBufferWithLength:bytes options:MTLResourceOptions::StorageModePrivate.bits()];
+            if raw.is_null(){return Err("BLAS scratch".into())}
+            Buffer::from_ptr(raw.cast())
+        });
+        r.peak_bytes = r.peak_bytes.max(d.current_allocated_size());
+        let cb = command(&self.q)?;
+        let enc = cb.new_acceleration_structure_command_encoder();
+        enc.build_acceleration_structure(&blas, &desc, &scratch, 0);
+        enc.end_encoding();
+        self.gate.submit(cb, r, false)?;
+        Ok(blas)
+    }
+    fn compile(&mut self, jobs: &[Job], rt: bool) -> Result<(), String> {
+        self.gate.check()?;
+        let src = format!(
+            "#define METER_RT {}\n{}",
+            u8::from(rt),
+            include_str!("meter.metal")
+        );
+        let lib = self.ledger.keep(
+            self.d
+                .new_library_with_source(&src, &CompileOptions::new())?,
+        );
+        for &job in jobs {
+            self.gate.check()?;
+            if job.kernel.is_empty() || self.pipes.contains_key(job.kernel) {
+                continue;
+            }
+            let f = lib.get_function(job.kernel, None)?;
+            let p = self.d.new_compute_pipeline_state_with_function(&f)?;
+            self.pipes.insert(job.kernel, self.ledger.keep(p));
+        }
+        Ok(())
+    }
+    fn encode(&self, cb: &CommandBufferRef, b: &Buffers) -> Result<(), String> {
+        let job = b.job;
+        if job.kind == Kind::Empty {
+            return Ok(());
+        }
+        let p = self.pipes.get(job.kernel).ok_or("missing pipeline")?;
+        let e = cb.new_compute_command_encoder();
+        e.set_compute_pipeline_state(p);
+        if let Some(dst) = &b.dst {
+            e.set_buffer(0, Some(dst), 0)
+        }
+        if let Some(src) = &b.src {
+            e.set_buffer(1, Some(src), 0)
+        }
+        if let Some(tex) = &b.tex {
+            e.set_texture(0, Some(tex))
+        }
+        if matches!(job.kind, Kind::Alu | Kind::Scattered | Kind::Texrand) {
+            let n = if job.kind == Kind::Alu {
+                job.loops()
+            } else {
+                job.n as u32
+            };
+            e.set_bytes(3, 4, (&n as *const u32).cast());
+        }
+        match job.kind {
+            Kind::Trace(..) => e.set_acceleration_structure(
+                2,
+                Some(self.original.as_ref().ok_or("missing checkerboard")?),
+            ),
+            Kind::Layers(_) => e.set_acceleration_structure(
+                2,
+                Some(&self.layers.as_ref().ok_or("missing O01 board")?.0),
+            ),
+            _ => {}
+        }
+        let width = 128u64
+            .min(job.n as u64)
+            .min(p.max_total_threads_per_threadgroup());
+        e.dispatch_threads(MTLSize::new(job.n as u64, 1, 1), MTLSize::new(width, 1, 1));
+        e.end_encoding();
+        Ok(())
+    }
+    fn prepare(&self, job: Job) -> Result<Buffers, String> {
+        self.gate.check()?;
+        let mut b = Buffers {
+            job,
+            dst: None,
+            src: None,
+            tex: None,
+            alu: Vec::new(),
+            rays: Vec::new(),
+            last: None,
+        };
+        if job.words() != 0 {
+            b.dst = Some(
+                self.ledger
+                    .keep(render::shared(self.d, (job.words() * 16) as u64)?),
+            );
+        }
+        self.gate.check()?;
+        match job.kind {
+            Kind::Alu | Kind::Contiguous | Kind::Scattered => {
+                let src = self
+                    .ledger
+                    .keep(render::shared(self.d, (job.n * 16) as u64)?);
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(src.contents().cast::<Word>(), job.n) };
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = verify::source(i)
+                }
+                b.src = Some(src);
+                if job.kind == Kind::Alu {
+                    b.alu
+                        .try_reserve_exact(job.n)
+                        .map_err(|_| "CPU ALU reference allocation")?;
+                    for i in 0..job.n {
+                        if i % 4096 == 0 {
+                            self.gate.check()?
+                        }
+                        b.alu.push(verify::alu(i))
+                    }
+                }
+            }
+            Kind::Texlin | Kind::Texrand => {
+                let td = TextureDescriptor::new();
+                td.set_width(1024);
+                td.set_height((job.n / 1024) as u64);
+                td.set_pixel_format(MTLPixelFormat::RGBA32Uint);
+                td.set_usage(MTLTextureUsage::ShaderRead);
+                td.set_storage_mode(MTLStorageMode::Shared);
+                let tex = self
+                    .ledger
+                    .keep(render::allocate_texture(self.d, &td).ok_or("texture allocation")?);
+                let mut block = vec![[0u32; 4]; 1 << 16];
+                for i in (0..job.n).step_by(block.len()) {
+                    self.gate.check()?;
+                    for (k, v) in block.iter_mut().enumerate() {
+                        *v = verify::source(i + k)
+                    }
+                    tex.replace_region(
+                        MTLRegion::new_2d(0, (i / 1024) as u64, 1024, 64),
+                        0,
+                        block.as_ptr().cast(),
+                        16384,
+                    )
+                }
+                b.tex = Some(tex);
+            }
+            Kind::Layers(spread) => {
+                b.rays = verify::rays(spread);
+                b.src = Some(
+                    self.ledger.keep(
+                        render::buffer(self.d, bytemuck::cast_slice(&b.rays))
+                            .ok_or("O01 ray buffer")?,
+                    ),
+                )
+            }
+            _ => {}
+        }
+        Ok(b)
+    }
+}
+
+struct Buffers {
+    job: Job,
+    dst: Option<Owned<Buffer>>,
+    src: Option<Owned<Buffer>>,
+    tex: Option<Owned<Texture>>,
+    alu: Vec<Word>,
+    rays: Vec<[f32; 4]>,
+    last: Option<String>,
+}
+impl Buffers {
+    fn poison(&mut self) {
+        // The previous callback retired the only possible user of this buffer.
+        if let Some(dst) = &self.dst {
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(dst.contents().cast::<Word>(), self.job.words())
+            };
+            verify::poison(self.job, out);
+        }
+    }
+    fn inspect(&mut self, grid: Option<&Board>, inject: bool) -> Check {
+        let out = match &self.dst {
+            None => &[][..],
+            Some(dst) => unsafe {
+                std::slice::from_raw_parts(dst.contents().cast::<Word>(), self.job.words())
+            },
+        };
+        let mut check = verify::verify(
+            self.job,
+            out,
+            &self.alu,
+            grid.map(|b| (self.rays.as_slice(), b)),
+            inject,
+        );
+        if !check.gated_sig.is_empty() {
+            if self.last.as_ref().is_some_and(|s| *s != check.gated_sig) {
+                check.bad(0, "deterministic digest changed")
+            }
+            self.last = Some(check.gated_sig.clone());
+        }
+        check
+    }
+    fn inputs(&self) -> Result<(), String> {
+        // Recreate the seed independently, including for the 64 MiB working set.
+        if let Some(src) = &self.src {
+            if !self.rays.is_empty() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(src.contents().cast::<u8>(), self.rays.len() * 16)
+                };
+                if bytes != bytemuck::cast_slice::<[f32; 4], u8>(&self.rays) {
+                    return Err("ray input mutated".into());
+                }
+            } else {
+                let data = unsafe {
+                    std::slice::from_raw_parts(src.contents().cast::<Word>(), self.job.n)
+                };
+                if data
+                    .iter()
+                    .enumerate()
+                    .any(|(i, v)| *v != verify::source(i))
+                {
+                    return Err("buffer input mutated".into());
+                }
+            }
+        }
+        if let Some(t) = &self.tex {
+            let mut chunk = vec![[0u32; 4]; 1 << 16];
+            for i in (0..self.job.n).step_by(chunk.len()) {
+                t.get_bytes(
+                    chunk.as_mut_ptr().cast(),
+                    16384,
+                    MTLRegion::new_2d(0, (i / 1024) as u64, 1024, 64),
+                    0,
+                );
+                if chunk
+                    .iter()
+                    .enumerate()
+                    .any(|(j, v)| *v != verify::source(i + j))
+                {
+                    return Err("texture input mutated".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Gpu<'_> {
+    fn sample(
+        &self,
+        b: &mut Buffers,
+        row: &mut Row,
+        r: &mut Report,
+        role: &str,
+        ordinal: usize,
+    ) -> Result<Option<f64>, String> {
+        self.gate.check()?;
+        b.poison();
+        let job = b.job;
+        let cb = command(&self.q)?;
+        self.encode(cb, b)?;
+        let control = matches!(role, "before" | "after");
+        let first = job.label == "writes" && role == "sample" && ordinal == 0;
+        let cancel = first && r.mode == Mode::Cancel;
+        let stamp = self.gate.submit(cb, r, cancel)?;
+        let start = stamp.start;
+        let end = stamp.end;
+        let ms = (start.is_finite()
+            && end.is_finite()
+            && start > 0.
+            && end >= start
+            && (end > start || job.words() == 0))
+            .then_some((end - start) * 1e3);
+        let allocated = self.d.current_allocated_size();
+        row.peak_bytes = row.peak_bytes.max(allocated);
+        r.peak_bytes = r.peak_bytes.max(allocated);
+        row.drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
+        if self.gate.check().is_err() {
+            r.samples.push(
+                json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
+                "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
+                "start":start,"end":end,"thermal0":stamp.h0,"thermal1":stamp.h1}),
+            );
+            return Err("cancelled".into());
+        }
+        let inject = first && r.mode == Mode::Fail;
+        let check = b.inspect(self.layers.as_ref().map(|pair| &pair.1), inject);
+        r.injected |= inject;
+        if !control {
+            row.hits = check.hits;
+            if role != "warmup" {
+                row.checks += 1;
+            }
+        }
+        row.errors += check.errors;
+        let valid = role == "sample" && ms.is_some() && check.errors == 0;
+        let mut data = json!({
+            "block":row.test,"block_n":row.n,"test":job.label,"n":job.n,"loops":job.loops(),
+            "role":role,"ordinal":ordinal,"valid":valid,"injected":inject,
+            "thermal0":stamp.h0,"thermal1":stamp.h1,"allocated":allocated,
+            "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,"wall_ms":stamp.wall_ms,
+            "sig256":check.sig,"repeat_sig":check.gated_sig,"hits":check.hits,"misses":check.misses,
+            "errors":check.errors,"first_error":check.first,"max_abs":check.max_abs,
+        });
+        if matches!(job.kind, Kind::Layers(_)) {
+            data["fixtures"] = json!(check.cells.iter().enumerate().map(|(i,c)|json!({
+                "name":verify::NAMES[i],"rays":c.rays,"query_hits":c.hits,"query_misses":c.misses,
+                "closest_high":c.high,"errors":c.errors
+            })).collect::<Vec<_>>());
+        }
+        r.samples.push(data);
+        if check.errors != 0 {
+            let why = if inject { "injected" } else { "verification" };
+            return Err(format!(
+                "{why} {} {} errors={} {:?}",
+                job.label, job.n, check.errors, check.first
+            ));
+        }
+        // Some drivers do not timestamp a genuinely empty command. Keep it
+        // explicitly missing rather than synthesising a zero GPU duration.
+        if ms.is_none() && job.measured() {
+            row.missed_timestamps += 1;
+            if job.kind != Kind::Empty {
+                return Err(format!("invalid GPU timestamps {}", job.label));
+            }
+        }
+        Ok(ms)
+    }
+    fn block(&self, job: Job, reference: &mut Buffers, r: &mut Report) -> Result<(), String> {
+        let mut row = Row::new(job);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut times = Vec::new();
+        let outcome = (|| -> Result<(), String> {
+            let mut b = self.prepare(job)?;
+            row.peak_bytes = self.d.current_allocated_size();
+            r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
+            let start = Instant::now();
+            let warm = autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0));
+            r.warmup_ms += milliseconds(start);
+            warm?;
+            for (role, pair) in [("before", &mut before), ("after", &mut after)] {
+                for i in 0..3 {
+                    if let Some(ms) =
+                        autoreleasepool(|| self.sample(reference, &mut row, r, role, i))?
+                    {
+                        pair.push(ms)
+                    }
+                }
+                if role == "before" {
+                    for i in 0..job.repeats(r.mode) {
+                        let role = if job.measured() { "sample" } else { "check" };
+                        if let Some(ms) =
+                            autoreleasepool(|| self.sample(&mut b, &mut row, r, role, i))?
+                        {
+                            if job.measured() {
+                                times.push(ms)
+                            }
+                        }
+                    }
+                }
+            }
+            self.gate.check()?;
+            b.inputs()?;
+            if job.measured() && job.kind != Kind::Empty && times.len() != job.repeats(r.mode) {
+                return Err("missing timed samples".into());
+            }
+            Ok(())
+        })();
+        row.summarize(&times, &before, &after);
+        if let Err(e) = &outcome {
+            if e != "cancelled" {
+                row.errors = row.errors.max(1)
+            }
+        }
+        r.errors += row.errors;
+        eprintln!("Duo meter block run={} test={} n={} valid={} median_ms={:?} p95_ms={:?} hits={} errors={} drift={}",
+            r.run,row.test,row.n,row.valid,row.gpu_median_ms,row.gpu_p95_ms,row.hits,row.errors,row.drift);
+        r.tests.push(row);
+        outcome
+    }
+}
+
+fn execute(
+    d: &DeviceRef,
+    gate: &Control,
+    ledger: &Rc<Ledger>,
+    r: &mut Report,
+) -> Result<(), String> {
+    gate.check()?;
+    let full = r.mode == Mode::Full;
+    let jobs = plan(full, r.rt);
+    let mut gpu = Gpu {
+        d,
+        gate,
+        ledger,
+        q: ledger.keep(queue(d)?),
+        pipes: HashMap::new(),
+        original: None,
+        layers: None,
+    };
+    let start = Instant::now();
+    let compiled = autoreleasepool(|| gpu.compile(&jobs, r.rt));
+    r.compile_ms = milliseconds(start);
+    compiled?;
+    let start = Instant::now();
+    if r.rt {
+        gpu.original = Some(autoreleasepool(|| gpu.build(&verify::board(false), r))?);
+        if full {
+            let board = verify::board(true);
+            let accel = autoreleasepool(|| gpu.build(&board, r))?;
+            gpu.layers = Some((accel, board));
+        }
+    }
+    let mut reference = gpu.prepare(REFERENCE)?;
+    r.setup_ms = milliseconds(start);
+    // Warm the independent writes reference before the first bracket.
+    let mut initial = Row::new(REFERENCE);
+    let warm = Instant::now();
+    let outcome =
+        autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0));
+    r.warmup_ms += milliseconds(warm);
+    outcome?;
+    for job in jobs {
+        gate.check()?;
+        autoreleasepool(|| gpu.block(job, &mut reference, r))?;
+    }
+    if !r.rt {
+        return Err(format!("RT OFF: {}", r.rt_reason));
+    }
+    if matches!(r.mode, Mode::Fail | Mode::Cancel) {
+        return Err("negative control did not trigger".into());
+    }
+    Ok(())
+}
+
+pub(super) fn run(req: &Request, gate: &Control, rt_enabled: bool) -> Report {
+    autoreleasepool(|| {
+        let mut r = Report::new(req);
+        let ledger = Rc::new(Ledger::default());
+        let result = if let Some(d) = Device::system_default() {
+            r.gpu = d.name().to_owned();
+            r.initial_bytes = d.current_allocated_size();
+            r.peak_bytes = r.initial_bytes;
+            r.rt_reason = if rt_enabled {
+                ray::support(&d).err().unwrap_or_default()
+            } else {
+                "RT disabled or power-saving quality".into()
+            };
+            r.rt = r.rt_reason.is_empty();
+            r.library_sha256 = super::SHAS[usize::from(r.rt)];
+            eprintln!(
+                "Duo meter start run={} mode={} build={} gpu={:?} rt={} msl={} bytes={}",
+                r.run,
+                r.mode.name(),
+                r.build,
+                r.gpu,
+                r.rt,
+                r.library_sha256,
+                r.initial_bytes
+            );
+            let result = autoreleasepool(|| execute(&d, gate, &ledger, &mut r));
+            // No queue, resource, pipeline, autoreleased command or retained
+            // in-flight command is owned by the worker after this point.
+            r.retired_bytes = d.current_allocated_size();
+            result
+        } else {
+            Err("no Metal device".into())
+        };
+        r.created = ledger.created.get();
+        r.live = ledger.live.get();
+        r.peak_objects = ledger.peak.get();
+        let stop = gate.close();
+        r.finish(result, stop);
+        eprintln!("Duo meter retired run={} created={} live={} submitted={} completed={} initial_bytes={} peak_bytes={} retired_bytes={}",
+            r.run,r.created,r.live,r.submitted,r.completed,r.initial_bytes,r.peak_bytes,r.retired_bytes);
+        if req.automatic {
+            r.export()
+        }
+        r
+    })
+}

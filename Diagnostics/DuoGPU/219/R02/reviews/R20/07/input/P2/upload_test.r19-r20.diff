@@ -1,0 +1,10 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R19/P2/upload_test.rs	2026-12-20 07:38:05
++++ upload_test.rs	2026-12-20 07:52:41
+@@ -6,6 +6,7 @@
+ //! R10: n07_08 now asserts the R10 refusal (Whole partial without an S6
+ //! Plan guard → Rejected(Snapshot), no slot moved); other tests unchanged.
+ //! No positive local test: it needs a live S6 Plan/Local (static round).
++//! R20: unchanged (inspect / gather_free are read-only; no fixture added).
+ //! R19: unchanged (Quad refusal / slim discard / recipe switch need no
+ //! new fixture; none added in this static round).
+ //! R18: unchanged (Writer / FullSeal need live S3 state; tests use the

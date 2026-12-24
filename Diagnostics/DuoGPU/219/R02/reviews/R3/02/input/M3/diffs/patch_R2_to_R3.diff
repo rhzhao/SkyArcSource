@@ -1,0 +1,113 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R2/M3/patch.py	2026-12-20 02:49:24
++++ patch.py	2026-12-20 03:33:55
+@@ -1,6 +1,7 @@
+-"""Build 219 R02 · 02/M3 R2 · shared reflected-scene hit record (glass + water).
++"""Build 219 R02 · 02/M3 R3 · shared reflected-scene hit record (glass + water).
+ 
+-Full standalone draft; R1 is left untouched. Pure text transform over the
++Full standalone draft; R1/R2 are left untouched. The default MSL block is
++byte-identical to R2 96e544bd (F5 R2 CPU O0/O2 zero-diff), markers included. Pure text transform over the
+ frozen 218 A1 hardware-RT libraries, no top-level side effects.
+ 
+   transform(src, mode='on') -> str
+@@ -11,7 +12,12 @@
+   inject(src, building_light_fn='building_light') -> str
+       composition helper (G3/F3/F5/diag). Anchors only the functions the block
+       calls. Same block already present -> unchanged; drift -> ValueError.
+-  block(src, building_light_fn='building_light') -> str
++  block(src, building_light_fn='building_light', defer_air=False, valid_fn=None) -> str
++      valid_fn (N02-R2-05, opt-in): name of a caller-supplied MSL function
++      `bool NAME(float id, device type_15 const& surfaceColors,
++      constant _mslBufferSizes& _buffer_sizes)` defined BEFORE the block, that
++      must equal `!(material(id).w < 0.5)` for the same snapshot. Replaces only
++      the validity read in m3_scene_hit; default None = original text.
+   apply(root)   validates root, never writes a bench219 arm (M3 owns none).
+ 
+ R2 record: {d, id, kind} only across reliefHit. kind 0 sky, 1..3 aircraft part
+@@ -20,6 +26,7 @@
+ only if it is the final winner, by code derived verbatim from the library's own
+ flying / air_intersection. Glass (city_reflection) is never rewired: G3 owns it.
+ """
++import re
+ from hashlib import sha256
+ from pathlib import Path
+ from textwrap import dedent, indent
+@@ -36,6 +43,18 @@
+     "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",  # post
+ }
+ MODES = ("off", "split", "on", "sea")
++API = "M3-R3"
++CORE_REVISION = "R2-96e544bd"
++# Locked public entry points (R3). selftest asserts these exact signatures.
++PUBLIC = {
++    "transform": "(src: str, mode: str = 'on') -> str",
++    "inject": "(src: str, building_light_fn: str = 'building_light', valid_fn: str = None) -> str",
++    "block": "(src: str, building_light_fn: str = 'building_light', defer_air: bool = False, valid_fn: str = None) -> str",
++    "apply": "(root: pathlib.Path)",
++    "function": "(src: str, head: str) -> str",
++}
++MSL_PUBLIC = ("struct M3SceneHit", "m3_scene_hit(<scene_ray params>)",
++              "m3_scene_shade(<scene_ray params>, M3SceneHit h)", "m3_scene_ray(<scene_ray params>)")
+ NAMES = ("hardware.metal", "daylight.metal", "clear_dusk.metal", "nocturnal.metal", "night.metal")
+ BEGIN = "// ==== M3 R2 shared reflected-scene hit record · begin ===="
+ END = "// ==== M3 R2 shared reflected-scene hit record · end ===="
+@@ -176,9 +195,15 @@
+     )
+ 
+ 
+-def block(src: str, building_light_fn: str = "building_light", defer_air: bool = False) -> str:
++_VALID_FROM = ("            metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);\n"
++               "            if (!(_e44.w < 0.5) && (_e39.x < limit_6)) {\n")
++
++
++def block(src: str, building_light_fn: str = "building_light", defer_air: bool = False, valid_fn: str = None) -> str:
+     if not building_light_fn.isidentifier():
+         raise ValueError("M3: building_light_fn must be an identifier")
++    if valid_fn is not None and (not valid_fn.isidentifier() or defer_air):
++        raise ValueError("M3: valid_fn must be an identifier and needs the default core")
+     atm = _anchors(src)
+     sig = signature(function(src, "Bounce scene_ray"))
+     params = sig[len("Bounce scene_ray("): -len(") {")]
+@@ -191,7 +216,13 @@
+     body = (tpl.replace("@AIR@", _air(src) if defer_air else "").replace("@SHADE_PARAMS@", shade)
+             .replace("@PARAMS@", params).replace("@ARGS@", args).replace("@ATM@", atm)
+             .replace("@BUILDING_LIGHT@", building_light_fn))
++    if valid_fn is not None:
++        if body.count(_VALID_FROM) != 1:
++            raise ValueError("M3: validity anchor drifted")
++        body = body.replace(_VALID_FROM, "            if (" + valid_fn + "(_e39.y, surfaceColors, _buffer_sizes) && (_e39.x < limit_6)) {\n")
+     head = BEGIN if not defer_air else BEGIN + " (defer_air, experimental, blocked by F5 O2)"
++    if valid_fn is not None:
++        head = BEGIN + " (valid_fn=" + valid_fn + ")"
+     return head + "\n" + body + END + "\n"
+ 
+ 
+@@ -386,18 +417,25 @@
+     return src[:a] + src[b:]
+ 
+ 
+-def inject(src: str, building_light_fn: str = "building_light") -> str:
++def _has_valid_fn(src: str, valid_fn: str) -> bool:
++    head = src[: src.index("\nBounce scene_ray(\n")]
++    return len(re.findall(r"\n(?:inline\s+)?bool\s+" + re.escape(valid_fn) + r"\s*\(", head)) == 1
++
++
++def inject(src: str, building_light_fn: str = "building_light", valid_fn: str = None) -> str:
+     """Insert the block once after scene_ray. Idempotent for the same block."""
++    if valid_fn is not None and not _has_valid_fn(src, valid_fn):
++        raise ValueError("M3: valid_fn must be defined before scene_ray")
+     if BEGIN in src or END in src:
+         base = _strip_block(src)
+-        want = block(base, building_light_fn)
++        want = block(base, building_light_fn, valid_fn=valid_fn)
+         have = src[src.index(BEGIN): src.index(END) + len(END) + 1]
+         if have != want:
+             raise ValueError("M3: a different M3 block is already present")
+         return src
+     if "M3SceneHit" in src or "m3_scene_" in src:
+         raise ValueError("M3: stray M3 symbols without a block")
+-    want = block(src, building_light_fn)
++    want = block(src, building_light_fn, valid_fn=valid_fn)
+     fn = function(src, "Bounce scene_ray")
+     at = src.index(fn) + len(fn)
+     if not src[at:].startswith("\n"):

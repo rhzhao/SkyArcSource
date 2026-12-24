@@ -1,0 +1,15 @@
+    const metal::float2 xz = metal::float3(s.local).xz;
+    const metal::float2 side = metal::sign(xz);
+    const metal::float2 q = xz - side * metal::float2(1.88, 1.52);
+    const float radius = metal::length(q);
+    const float edge = metal::max(0.006, metal::fwidth(radius));
+    const float disk = metal::smoothstep(0.08, 0.12, radius)
+        * (1.0 - metal::smoothstep(1.21 - edge, 1.21 + edge, radius));
+    const float phase = side.x * side.y * (g.eye.w * 28.0 + 0.48) + side.x * 0.71 + side.y * 0.32;
+    const float blade = metal::abs(rotate(q, -phase - 0.12 * radius * radius).y);
+    const float sweep = 1.0 - metal::smoothstep(0.06, 0.078 + 0.32 * radius, blade);
+    const float stripe = metal::smoothstep(1.09, 1.115, radius) * (1.0 - metal::smoothstep(1.15, 1.18, radius));
+    const metal::float3 color = metal::mix(metal::float3(0.018, 0.024, 0.031), metal::float3(0.87, 0.34, 0.027), stripe);
+    const float alpha = disk * (0.058 + 0.34 * sweep + 0.11 * (1.0 - metal::smoothstep(0.12, 0.38, radius)));
+    const metal::float4 mapped = tonemap(color * (at_night(g) ? 0.04 : 0.52 + 0.45 * g.sun.w));
+    return @OUT@ { metal::float4(mapped.xyz, alpha) };

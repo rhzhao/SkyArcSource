@@ -1,0 +1,204 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R16. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R17. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -2122,7 +2122,7 @@
+     result
+ }
+ 
+-/// Optional borrow of P2's *ordinary* CSR, after any projection has been
++/// Legacy upper-only borrow of P2's CSR, after any projection has been
+ /// dropped. P2 owns the live ticket and the complete band_range pass over
+ /// this exact AS, including validation of faces marked as misses. No Vec
+ /// or cache is owned here. Run the structural check once per job.
+@@ -2159,6 +2159,11 @@
+     ) -> Result<[u64; 2], Fault> {
+         let band = if ticket != self.ticket {
+             Err(Fault::Snapshot)
++        } else if rect.x0 != 0 || rect.x1 != self.view.grid[0]
++            || rect.y0 % self.rows != 0
++            || rect.y1 != rect.y0.saturating_add(self.rows).min(self.view.grid[1])
++        {
++            Err(Fault::Grid)
+         } else {
+             super::lower::dusk_band(self.view.grid, self.rows, rect, self.start, self.list)
+         };
+@@ -2170,7 +2175,7 @@
+             }
+         };
+         if !ids.is_empty() {
+-            return raster_day_indexed(self.view, self.tris, ids, rect, hi, lo, all_min);
++            return day_faces::<false>(self.view, self.tris, ids, rect, hi, lo, all_min);
+         }
+         let pages = rect.pages();
+         if hi.len() != rect.w() * rect.h() || lo.len() != hi.len()
+@@ -2196,35 +2201,45 @@
+     }
+ }
+ 
+-/// Upper-only, non-fused, Quad::Off. Requires the *entire* nonempty band
+-/// from a checked CSR (see DayCsr). Sparse ids do not imply a missing face,
+-/// and a raw slice by itself cannot prove completeness or band ownership.
++/// Ordinary full daylight build (both bounds), non-fused, Quad::Off.
++/// P2 owns the input tag. S3 Indexed checks the entire CSR once, then
++/// lends the original nonempty band. A sparse slice alone cannot prove
++/// completeness. Keep both visit counts even when all_min is disabled.
+ pub fn raster_day_indexed(
+     view: &View, tris: &[V], ids: &[u32], rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
++) -> Result<[u64; 2], Fault> {
++    day_faces::<true>(view, tris, ids, rect, hi, lo, all_min)
++}
++
++fn day_faces<const COVER: bool>(
++    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+     hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>,
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+         if light07::day_of(view.s) != Some(true) {
+             return Err(Fault::Sun);
+         }
++        if rect.x0 != 0 || rect.x1 != view.grid[0] {
++            return Err(Fault::Grid);
++        }
+         if tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize
+             || ids.is_empty() || ids.len() > tris.len() / 3 || lo.len() != hi.len()
+         {
+             return Err(Fault::Size);
+         }
+-        let mut previous = None;
++        // Both Indexed and the legacy DayCsr have already checked strict
++        // order and membership for the entire immutable list. Consume it
++        // forward without a second order pass or a vertex gather. A bad
++        // access still rejects the strip rather than omitting a caster.
+         let faces = ids.iter().map(|&id| {
+-            if previous.is_some_and(|last| last >= id) {
+-                return Err(Fault::Check);
+-            }
+-            previous = Some(id);
+             let i = (id as usize).checked_mul(3).ok_or(Fault::Size)?;
+             tris.get(i..i.checked_add(3).ok_or(Fault::Size)?).ok_or(Fault::Check)
+         });
+         hi.fill(light07::EMPTY[0]);
+         lo.fill(light07::EMPTY[1]);
+-        let visits = raster(view, faces, rect, hi, all_min.as_deref_mut())?;
+-        Ok([visits, 0])
++        let cover = if COVER { Some(&mut *lo) } else { None };
++        raster(view, faces, rect, hi, all_min.as_deref_mut(), cover)
+     })();
+     if result.is_err() {
+         reject_day(hi, lo, all_min);
+@@ -2257,10 +2272,13 @@
+     hi: &mut [f32],
+     mut floor: Option<&mut [f32]>,
+ ) -> Option<u64> {
+-    let result = if tris.is_empty() || tris.len() % 3 != 0 {
++    let result = if tris.is_empty() || tris.len() % 3 != 0
++        || !hi.iter().all(|&z| z == light07::EMPTY[0])
++    {
+         None
+     } else {
+-        raster(view, tris.chunks_exact(3).map(Ok), rect, hi, floor.as_deref_mut()).ok()
++        raster(view, tris.chunks_exact(3).map(Ok), rect, hi, floor.as_deref_mut(), None)
++            .ok().map(|v| v[0])
+     };
+     if result.is_none() {
+         hi.fill(light07::UNKNOWN[0]);
+@@ -2278,16 +2296,14 @@
+     rect: Rect,
+     hi: &mut [f32],
+     mut floor: Option<&mut [f32]>,
+-) -> Result<u64, Fault> {
++    mut cover: Option<&mut [f32]>,
++) -> Result<[u64; 2], Fault> {
+     if !supported(view) || !valid_rect(view, rect) {
+         return Err(Fault::Grid);
+     }
+     if hi.len() != rect.w().checked_mul(rect.h()).ok_or(Fault::Size)? {
+         return Err(Fault::Size);
+     }
+-    if !hi.iter().all(|&z| z == light07::EMPTY[0]) {
+-        return Err(Fault::Check);
+-    }
+     let pages = rect.pages();
+     if let Some(m) = floor.as_deref_mut() {
+         if m.len() != pages.w().checked_mul(pages.h()).ok_or(Fault::Size)? {
+@@ -2298,6 +2314,7 @@
+     let rx = light07::PAD / view.dx;
+     let ry = light07::PAD / view.dy;
+     let mut visits = 0u64;
++    let mut lower_visits = 0u64;
+     for points in faces {
+         let t = points?;
+         let face = ProjectedFace::project(view, [t[0], t[1], t[2]]).ok_or(Fault::NonFinite)?;
+@@ -2341,8 +2358,38 @@
+                 }
+             }
+         }
++        // S2's independent inset and strict edge test need the original
++        // padded cell, never the AABB clipped by Upper. The face is still
++        // on the stack, so the lower pass needs no second AS read.
++        let Some(dst) = cover.as_deref_mut() else { continue };
++        let witness = super::lower::Lower::from_face(&face);
++        let Some(inner) = witness.span(view, rect) else { continue };
++        if inner.x0 < span.x0 || inner.x1 > span.x1 || inner.y0 < span.y0 || inner.y1 > span.y1 {
++            return Err(Fault::Check);
++        }
++        let area = (inner.w() as u64).checked_mul(inner.h() as u64).ok_or(Fault::Size)?;
++        lower_visits = lower_visits.checked_add(area).ok_or(Fault::Size)?;
++        if lower_visits > MAX_VISITS {
++            return Err(Fault::Budget);
++        }
++        for y in inner.y0..inner.y1 {
++            let base = (y - rect.y0) as usize * rect.w();
++            let bottom = f64::from(y) - ry;
++            let top = f64::from(y + 1) + ry;
++            for x in inner.x0..inner.x1 {
++                let a = [f64::from(x) - rx, bottom];
++                let b = [f64::from(x + 1) + rx, top];
++                if let Some(z) = witness.lower(a, b) {
++                    let k = base + (x - rect.x0) as usize;
++                    if !light07::zok(z) || hi[k] == light07::EMPTY[0] || z > hi[k] {
++                        return Err(Fault::Check);
++                    }
++                    dst[k] = dst[k].max(z);
++                }
++            }
++        }
+     }
+-    Ok(visits)
++    Ok([visits, lower_visits])
+ }
+ 
+ /// Day CPU counterpart of S4's fast path. S6 must first approve a single
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R16 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R17 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "ee03cef1507d606253dcfdbaed573b896f332b2f221d4334c4b5dad11c879e91"
++PAYLOAD_SHA = "2febe5f1dcffead62541b87c0931108264c7b5b2e9869efa38f04a794b41c305"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -26,10 +26,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R16 S1.') or not src.startswith(b"//! R02 07/S1 R16."):
+-        raise ValueError("S1 requires the R16 pair")
++    if not body.startswith(b'"""R17 S1.') or not src.startswith(b"//! R02 07/S1 R17."):
++        raise ValueError("S1 requires the R17 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R16 patch")
++        raise ValueError("S1 payload differs from this R17 patch")
+     return src, sha256(body).digest()
+ 
+ 

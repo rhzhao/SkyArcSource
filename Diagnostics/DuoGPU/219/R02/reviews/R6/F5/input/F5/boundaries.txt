@@ -1,0 +1,5 @@
+M3 96e544bd2934b63b813849a297841d0a60de433424aec8d008f09b744bfcbf05
+PASS guards: 51 negative inputs x 3 modes, wrong M1/M3 pins rejected, balanced masks, always_inline, SSA renumber.
+PASS material 5 RT libraries + 2 pass-through, off/split/on, reverse order, untouched RT/sea/night, M3 injection both orders, duplicate rejection.
+PASS height 5 RT libraries + 2 pass-through, off/split/on, reverse order, untouched RT/sea/night, M3 injection both orders, duplicate rejection.
+PASS prefetch 5 RT libraries + 2 pass-through, off/split/on, reverse order, untouched RT/sea/night, M3 injection both orders, duplicate rejection.

@@ -1,0 +1,243 @@
+    const metal::float3 p = s.local;
+    const float x = metal::abs(p.x), z = p.z, tag = s.paint.w;
+    const metal::float3 v = metal::normalize(g.eye.xyz - s.p);
+    const metal::float3 dx = metal::dfdx(s.p), dy = metal::dfdy(s.p);
+    const metal::float3 face = metal::length(s.n) > 0.1
+        ? metal::normalize(s.n) : metal::normalize(metal::cross(dx, dy));
+    const metal::float3 n = metal::dot(face, v) > 0.0 ? face : -face;
+    const bool noSun = no_direct_sun(g);
+    bool _e38 = at_night(g);
+    const bool night = _e38;
+    const metal::float3 l = g.sun.xyz;
+    const float nl = (noSun && !night) ? 0.0 : sat(metal::dot(n, l));
+    float sunMask = 1.0, vis = 0.0;
+    if (!noSun) {
+        sunMask = fuselage_sun(s.p, n, nl, g, shadow_tex, shadow_sampler);
+        vis = sunMask * (1.0 - 0.96 * g.atmosphere.z)
+            * sun_visibility(g.origin.xyz + s.p, g, noise_tex, repeat_samp);
+        if (g.optics.x > 0.5) {
+            vis *= town_sun(s.p + g.origin.xyz, 0.0, g, nativeScene, surfaceColors, blocks, _buffer_sizes);
+        } else {
+            vis *= district_shadow(s.p, g, shadow_sampler, district_depth);
+        }
+    }
+    const metal::float3 r = metal::reflect(-v, n);
+    const float nv = sat(metal::dot(n, v));
+    if (s.part >= 20.0) {
+        if (tag > 2.5) return tonemap(s.paint.xyz * 1.6);
+        const metal::float3 base = s.paint.xyz * s.paint.xyz;
+        const float hemi = 0.32 + 0.2 * n.y;
+        const float fresnel = metal::pow(1.0 - nv, 4.0);
+        if (night) {
+            return tonemap(base * metal::float3(0.022, 0.034, 0.065) * hemi
+                + metal::float3(0.01, 0.019, 0.032) * fresnel);
+        }
+        const bool trim = tag > 0.5;
+        const metal::float3 key = metal::mix(metal::float3(1.1, 0.61, 0.32), metal::float3(1.19, 1.11, 1.0), g.sun.w);
+        const float spec = metal::pow(sat(metal::dot(r, l)), trim ? 95.0 : 28.0) * vis;
+        metal::float3 drone = base * (late_fill(g) * metal::float3(0.76, 0.88, 1.0) * hemi + key * nl * vis)
+            + key * spec * (trim ? 0.5 : 0.11);
+        drone += metal::float3(0.53, 0.72, 0.94) * sat(r.y + 0.2) * (fresnel * 0.14 + (tag > 1.5 ? 0.071 : 0.008));
+        return tonemap(drone);
+    }
+
+    const bool glass = s.part == 2.0;
+    const bool alloy = metal::abs(tag - 2.0) < 0.35;
+    const bool enamel = tag < 1.5;
+    const bool aft = s.part == 9.0 || s.part == 14.0;
+
+    metal::float3 c;
+    c = metal::pow(metal::max(s.paint.xyz, metal::float3(0.001)), metal::float3(1.78));
+
+    const bool fin = p.y > 0.84 && x > 1.6;
+    const bool wing = p.y < 0.44 && x > 2.15;
+    const float u = x - 1.33;
+    const float port = fin ? p.y : x + p.y * 0.36;
+    const metal::float2 uv = wing
+        ? metal::float2((u + 0.17 * z) * 1.046, (4.52 - u * 0.17 - z) * 1.03)
+        : metal::float2(port * 1.56, z * 0.761 - 0.17 * port);
+    const metal::float2 aa = metal::max(metal::float2(0.001), metal::fwidth(uv));
+    const float detail = 1.0 - metal::smoothstep(0.042, 0.178, metal::max(aa.x, aa.y));
+    const float grain = noise(metal::floor(uv) * 0.41, noise_tex, repeat_samp);
+    const float variation = noise(metal::float2(uv.x * 96.0, uv.y * 13.0), noise_tex, repeat_samp);
+    float chrome = 0.0;
+    if (s.part == 0.0 && tag < 2.5) {
+        const bool bright = c.x > 0.25 && c.z > 0.2;
+        if (bright && wing) {
+            const float stripe = z - 1.62 - (x - 4.0) * 0.635;
+            if (metal::abs(stripe) < 0.47) c = metal::float3(0.012, 0.041, 0.085);
+            if (metal::abs(stripe - 0.065) < 0.085 || metal::abs(stripe - 0.68) < 0.048 || x > 7.63)
+                c = metal::float3(0.973, 0.236, 0.015);
+            if (metal::abs(stripe + 0.527) < 0.016 || metal::abs(x - 7.449) < 0.027) chrome = 0.72;
+        }
+        if (fin) {
+            const float stripe = p.y + 0.206 * z;
+            if (stripe > 2.48) c = metal::float3(0.012, 0.032, 0.069);
+            if (metal::abs(stripe - 3.74) < 0.163 || p.y > 3.13) c = metal::float3(1.0, 0.28, 0.018);
+            if (metal::abs(stripe - 3.48) < 0.044) c = metal::float3(0.92, 0.89, 0.84);
+            const float hinge = metal::abs(z - 4.59 - 0.317 * p.y);
+            c *= 1.0 - 0.68 * (1.0 - metal::smoothstep(0.006, 0.012 + aa.y, hinge)) * detail;
+        }
+        if (bright && !wing && !fin) {
+            c *= metal::float3(0.845, 0.923, 0.972);
+            const float copper = 1.0 - metal::smoothstep(0.026, 0.032 + aa.y, metal::abs(x - 0.812 + 0.073 * z));
+            const float arc = metal::smoothstep(2.32, 3.25, z) * (1.0 - metal::smoothstep(5.3, 6.09, z));
+            c = metal::mix(c, metal::float3(0.836, 0.231, 0.055), copper * arc);
+        }
+        c = metal::mix(c, metal::float3(0.31, 0.36, 0.408), chrome);
+        // band() is pure arithmetic. No implicit derivatives in this branch.
+        const float seam = metal::max(band(uv.x, 0.0027, aa.x), band(uv.y, 0.0033, aa.y));
+        const float bevel = metal::max(band(uv.x - 0.005, 0.0025, aa.x), band(uv.y - 0.006, 0.0035, aa.y));
+        const float rivets = band(uv.x - 0.024, 0.007, aa.x) * band(uv.y * 10.0, 0.064, aa.y * 10.0);
+        c *= 1.0 + 0.105 * (grain - 0.5) + (0.156 * bevel - 0.474 * seam - 0.504 * rivets) * detail;
+    }
+    const bool silver = alloy && s.part == 1.0 && z < 6.51;
+    if (silver) c *= metal::mix(metal::float3(0.893, 0.957, 1.08), metal::float3(1.047, 0.98, 0.919), grain);
+    const float polish = sat((alloy ? 0.865 : (enamel ? 0.33 : 0.0)) + chrome);
+    const float satin = silver ? 0.309 - 0.081 * sat(c.y) : 0.362;
+    const float rough = (glass ? 0.143 : (metal::abs(tag - 7.0) < 0.35 ? 0.812
+        : (alloy ? satin : 0.31) + 0.094 * (grain - 0.5) + 0.092 * (variation - 0.5) * detail));
+
+    const metal::float3 sky = skyBase(r, g, noise_tex, repeat_samp, twilight_map);
+    metal::float3 env = metal::mix(metal::float3(0.032, 0.081, 0.103), sky, metal::smoothstep(-0.22, 0.103, r.y));
+    const metal::float2 drift = marine_drift(g) * 0.00038;
+    const float cloudA = noise(r.xz * 4.12 - drift, noise_tex, repeat_samp);
+    const float cloudB = noise(r.xz * 11.4 - drift * 2.76, noise_tex, repeat_samp);
+    const float distant = 0.39 * cloudA + 0.14 * cloudB;
+    env += metal::float3(metal::smoothstep(0.21, 0.464, distant) * sat(r.y * 12.0) * 0.39);
+    env += metal::float3(0.43, 0.482, 0.53) * metal::exp(-metal::abs(r.y - 0.044) * 18.0);
+    const float evening = (1.0 - metal::smoothstep(0.16, 0.58, l.y)) * (1.0 - 0.74 * sat(g.climate.x));
+    const float reach = sat(n.y * 0.57 + 0.5);
+    const float occluded = (1.0 - sunMask) * metal::smoothstep(0.018, 0.161, nl);
+    const metal::float3 fill = late_fill(g) * (0.087 + 0.246 * reach) * metal::float3(0.76, 0.88, 1.0)
+        * (1.0 - 0.31 * evening) * (1.0 - 0.29 * occluded);
+    const metal::float3 solar = sunColor(g);
+    const metal::float3 key = solar * nl * vis * (1.04 + 1.12 * evening);
+    const float lobe = sat(metal::dot(r, l));
+    const float blocked = 1.0 - vis;
+    env = metal::max(metal::float3(0.0), env - solar * blocked *
+        (0.454 * metal::pow(lobe, 23.0) + 0.81 * metal::pow(lobe, 162.0) + 1.02 * metal::pow(lobe, 920.0)));
+    env *= (1.0 - 0.38 * occluded) * (1.0 - 0.27 * evening);
+    metal::float3 color;
+    if (glass) {
+        const metal::float3 tint = metal::mix(metal::float3(0.009, 0.026, 0.045),
+            metal::float3(0.126, 0.086, 0.044), metal::pow(1.0 - nv, 1.6));
+        color = tint + env * (0.13 + 0.26 * metal::pow(1.0 - nv, 2.0))
+            + metal::float3(0.95, 0.56, 0.22) * vis * metal::pow(lobe, 356.0);
+    } else {
+        const metal::float3 f0 = metal::mix(metal::float3(0.044), c, polish);
+        const metal::float3 fs = f0 + (metal::float3(1.0) - f0) * metal::pow(1.0 - nv, 5.0);
+        color = c * (fill + key) * (1.0 - polish * 0.69);
+        color += env * fs * (0.94 - 0.36 * rough);
+        color += metal::min(brdf(n, v, l, rough, f0), metal::float3(3.8)) * solar * nl * vis * 1.71;
+        if (enamel || alloy) {
+            const float coat = 0.048 + 0.332 * metal::pow(1.0 - nv, 3.0);
+            const float glint = metal::pow(lobe, 249.0);
+            color += coat * (env * 0.78 + solar * vis * glint * 4.1);
+        }
+    }
+    if (aft && enamel) {
+        const float fold = metal::abs(x - 0.925);
+        const float joint = z + 0.722 * fold - 0.278 * metal::smoothstep(0.398, 0.493, fold);
+        color *= 1.0 - 0.42 * metal::smoothstep(5.85, 6.34, joint);
+        const float mark = 1.0 - metal::smoothstep(0.001, 0.008 + aa.x, metal::abs(joint - 6.177));
+        const metal::float2 pin = metal::float2(joint - 6.137, metal::fract(fold * 8.45 + 0.28) * 0.119 - 0.06);
+        const float fastener = 1.0 - metal::smoothstep(0.005, 0.015 + aa.x, metal::length(pin));
+        color *= 1.0 - (0.24 * mark + 0.32 * fastener) * detail * metal::smoothstep(0.17, 0.28, x);
+        color *= 1.0 - 0.27 * metal::max(band(z * 0.938, 0.0038, aa.y),
+            band((x - 0.16 * z) * 1.13, 0.003, aa.x)) * detail;
+    }
+    if (aft && alloy) {
+        const float mask = 1.0 - metal::smoothstep(0.006, 0.037, aa.x + aa.y);
+        const float fine = noise(metal::float2(x * 81.0, z * 8.0), noise_tex, repeat_samp);
+        const float coarse = noise(metal::float2(x * 33.0, z * 19.0), noise_tex, repeat_samp);
+        const float brush = 1.0 + mask * (0.37 * (fine - 0.5) + 0.134 * (coarse - 0.5));
+        const float broad = 0.16 + 0.37 * reach + 0.23 * sat(r.y) + 0.11 * metal::pow(1.0 - nv, 2.0);
+        const float skyBand = metal::pow(sat(1.0 - metal::abs(r.y - 0.15)), 8.0);
+        const float brushed = (0.027 + 0.21 * skyBand) * (0.18 + 0.82 * reach);
+        const float folded = metal::abs(x - 0.925);
+        const float seam = 1.0 - 0.24 * (1.0 - metal::smoothstep(0.017, 0.093, folded));
+        const float wear = 0.83 + 0.17 * noise(metal::float2(x * 5.0, z * 11.0), noise_tex, repeat_samp);
+        const float soot = 1.0 - 0.31 * metal::smoothstep(6.21, 7.09, z);
+        const metal::float3 skyLight = metal::mix(metal::float3(0.79, 0.84, 0.94), metal::float3(1.0, 0.97, 0.89), reach);
+        const metal::float3 satinMetal = c * brush * soot * wear * (broad * skyLight + key * 0.38);
+        color = satinMetal + (brushed * skyLight + metal::min(metal::float3(0.42), color) * 0.16)
+            * metal::smoothstep(0.03, 0.19, c.y);
+        color *= seam;
+        if (s.part == 9.0) {
+            const float border = metal::abs(z + 0.46 * folded - 7.161);
+            const float worn = 1.0 - metal::smoothstep(0.01, 0.13, border);
+            const metal::float3 darken = metal::mix(metal::float3(0.75, 0.69, 0.63),
+                metal::float3(1.0), metal::smoothstep(0.08, 0.28, border));
+            color = color * darken + metal::float3(0.105 * worn * sat(nl + 0.18) * metal::smoothstep(0.052, 0.14, c.y));
+        }
+        if (p.y < 0.0) color *= 0.49;
+        if (s.part == 14.0 && x < 0.23) {
+            const float groove = 1.0 - metal::smoothstep(0.004, 0.016 + aa.x, metal::abs(x - 0.059));
+            color *= 1.0 - 0.49 * groove * detail;
+        }
+    }
+    if (night) {
+        const float coat = 0.024 + 0.033 * polish + 0.084 * metal::pow(1.0 - nv, 3.0);
+        const metal::float3 reflected = night_air_reflection(s.p + g.origin.xyz, n, r,
+            metal::min(0.94, rough + 0.27), g, noise_tex, repeat_samp, height_tex, twilight_map,
+            nativeScene, surfaceColors, blocks, _buffer_sizes);
+        const float horizonBand = metal::exp(-metal::abs(r.y - 0.14) * 22.0) * polish * reach;
+        const float skyKey = sat(metal::dot(n, metal::normalize(metal::float3(-0.68, 0.76, 0.14))));
+        const float diffuse = 0.042 + 0.33 * metal::pow(reach, 4.0) + 0.67 * metal::pow(skyKey, 3.0);
+        const metal::float3 finish = metal::mix(c, metal::float3(metal::dot(c, metal::float3(0.21, 0.72, 0.07))), 0.38);
+        color = finish * metal::float3(0.021, 0.026, 0.034) * diffuse
+            + coat * reflected / (metal::float3(1.0) + 5.0 * reflected)
+            + metal::float3(0.025, 0.028, 0.034) * horizonBand;
+        if (x > 3.8 && s.occlusion.x < 0.5) {
+            const metal::float3 tip = metal::float3(x - 7.956, p.y + 0.105, z - 1.94);
+            const metal::float3 nav = p.x > 0.0 ? metal::float3(0.002, 1.0, 0.19) : metal::float3(1.0, 0.007, 0.002);
+            const metal::float3 strip = metal::float3(metal::max(0.0, metal::abs(x - 5.805) - 1.355),
+                p.y - 0.08 + 0.051 * (x - 4.5), z - 1.7);
+            color += nav * 0.115 * metal::exp(-metal::dot(tip, tip) * 5.0)
+                + metal::float3(0.001, 0.012, 0.014) * metal::exp(-metal::dot(strip, strip) * 12.0);
+        }
+        if (z > 5.8 && x < 2.4) {
+            const metal::float3 hot = metal::float3(x - 0.925, p.y, z - 7.09);
+            color += metal::float3(0.055, 0.012, 0.002) * metal::exp(-metal::dot(hot, hot) * 1.63) * g.power.z;
+        }
+        if (metal::abs(tag - 10.0) < 0.2) color = s.paint.xyz * 0.21;
+        if (metal::abs(tag - 11.0) < 0.2) color = s.paint.xyz * 2.3;
+        if (metal::abs(tag - 4.0) < 0.2) color = 3.7 * c;
+    }
+    if ((!night && metal::abs(tag - 4.0) < 0.2) || metal::abs(tag - 6.0) < 0.2) {
+        color += c * (2.0 + 3.0 * metal::pow(metal::max(0.0, metal::sin(g.eye.w * 6.28)), 20.0));
+    }
+    if (s.part == 9.0 && (tag == 9.0 || tag == 12.0)) {
+        const float heat = g.power.z;
+        const metal::float2 q = metal::float2(x - 0.925, p.y);
+        const float bar = metal::abs(q.y + 0.019 * metal::sin(q.x * 6.0 + g.eye.w * 4.0));
+        const float lateral = metal::abs(q.x);
+        const float hot = (1.0 - metal::smoothstep(0.02, 0.26, bar)) * (1.0 - 0.56 * metal::smoothstep(0.32, 0.65, lateral));
+        const float shimmer = noise(q * metal::float2(17.0, 4.0) + g.eye.w * metal::float2(0.7, 8.0), noise_tex, repeat_samp);
+        const bool inner = tag == 9.0;
+        const metal::float3 ramp = metal::mix(metal::float3(1.0, 0.05, 0.008), metal::float3(1.0, 0.42, 0.081), hot);
+        const float fade = 1.0 - 0.9 * metal::smoothstep(0.49, 0.706, lateral);
+        const float gain = (inner ? 0.036 + 2.16 * hot * hot : 0.01 + 0.058 * hot) * (0.56 + 0.65 * shimmer);
+        const float glint = 1.0 - metal::smoothstep(0.13, 0.225, bar);
+        const metal::float3 reflected = c * (fill + key * 0.07 + metal::float3(0.09)) * (inner ? 0.28 : 0.47 + glint * 0.85);
+        color = (night ? color * 0.14 : reflected) + ramp * heat * gain * fade;
+        if (!inner) {
+            const float ember = metal::smoothstep(0.1, 0.32, bar) * (0.69 + 0.31 * shimmer);
+            const float line = 1.0 - metal::smoothstep(0.19, 0.46, lateral);
+            const float depth = z + 0.17 * lateral + 0.032 * (shimmer - 0.5);
+            const float recess = 1.0 - metal::smoothstep(0.49, 0.73, lateral);
+            const float rail = 1.0 - metal::smoothstep(0.18, 0.23, bar);
+            const float hotEdge = 1.0 - metal::smoothstep(6.51, 6.96, depth);
+            const float core = metal::exp(-sq((depth - 6.65) * 10.1)) * recess;
+            const metal::float3 coreColor = metal::mix(metal::float3(0.74, 0.026, 0.005), metal::float3(1.0, 0.243, 0.014), core);
+            color += heat * coreColor * ember * (hotEdge * 0.33 + core * (night ? 0.62 : 1.63)) * (0.76 + line * 0.5);
+            color += heat * rail * hotEdge * metal::float3(0.51, 0.097, 0.008) * (0.54 + shimmer) * fade;
+        }
+    }
+    if (metal::max(g.aero.x, metal::max(g.pulse.x, g.pulse.y)) > 0.007) {
+        const MistPixel mist = mist_volume(-v, metal::length(g.eye.xyz - s.p), s.clip.xy, g, noise_tex, repeat_samp);
+        color = metal::mix(color, mist.color.xyz, mist.color.w);
+    }
+@DISCARD@
+    return tonemap(color);

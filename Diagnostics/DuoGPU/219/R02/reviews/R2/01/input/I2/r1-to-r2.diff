@@ -1,0 +1,548 @@
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -89,9 +89,9 @@
+         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+             let unique = |key: &str| {
+                 let n = args.iter().filter(|v| v.as_str() == key).count();
+-                n == 0 || (n == 1 && arg(key).is_some())
++                n == 0 || (n == 1 && arg(key).is_some_and(|v| !v.starts_with("--")))
+             };
+-            if !["--duo", "--quality", "--only-period", "--run"].iter().all(|k| unique(k))
++            if !["--duo", "--quality", "--only-period", "--run", "--experiment219"].iter().all(|k| unique(k))
+                 || !matches!(arg("--quality").unwrap_or("1"), "1" | "2")
+                 || !matches!(arg("--only-period").unwrap_or("1"), "0" | "1")
+                 || args.iter().any(|a| matches!(a.as_str(),
+@@ -299,7 +299,7 @@
+         } else {
+             self.advance_survey(s, now)
+         };
+-        if ready && (self.nora.is_some() || self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)) {
++        if ready && self.nora.is_none() && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
+             unsafe {
+                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+                 let low:objc::runtime::BOOL=msg_send![info, isLowPowerModeEnabled];
+@@ -443,8 +443,12 @@
+             }
+         });
+         let gpu = stamp.clone();
++        let live = self.probe219.as_ref().map(|p| Arc::clone(&p.live));
+         let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
+             let obj = raw.cast::<Object>();
++            if let Some(counter) = &live {
++                counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             let times = unsafe {
+                 (
+                     msg_send![obj, GPUStartTime],
+@@ -579,6 +583,9 @@
+         Ok(())
+     }
+     pub fn finished(&mut self, now: Instant) -> bool {
++        if self.end.is_none() {
++            if let Some(probe) = &mut self.probe219 { probe.finish_power(); }
++        }
+         if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
+             return false;
+         }
+@@ -594,6 +601,8 @@
+         true
+     }
+     fn flush(&self) -> io::Result<()> {
++        // Snapshot each row once. No lock survives the collection.
++        let stamps: Vec<Stamp> = self.frames.iter().map(|r| *r.stamp.lock().unwrap()).collect();
+         if self.nora.is_some() {
+             if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("Nora telemetry mismatch")); }
+             let mut out = io::BufWriter::new(fs::File::create(self.path.join("nora.csv"))?);
+@@ -602,8 +611,8 @@
+                 return Err(io::Error::other("Nora submission count mismatch"));
+             }
+             writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen")?;
+-            for ((line,sub),frame) in self.telemetry.iter().zip(&probe.submissions).zip(&self.frames) {
+-                let seen=frame.stamp.lock().unwrap().present.is_some();
++            for ((line,sub),stamp) in self.telemetry.iter().zip(&probe.submissions).zip(&stamps) {
++                let seen=stamp.present.is_some();
+                 writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{}",sub.time,sub.in_flight,
+                     sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8)?;
+             }
+@@ -613,6 +622,7 @@
+             self.write_rows(
+                 self.path.join("warmup/flight.csv"),
+                 std::slice::from_ref(row),
++                &[*row.stamp.lock().unwrap()],
+             )?;
+         }
+         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
+@@ -630,22 +640,34 @@
+                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+         }
+         ext.flush()?;
+-        self.write_rows(self.path.join("flight.csv"), &self.frames)?;
++        self.write_rows(self.path.join("flight.csv"), &self.frames, &stamps)?;
+         if let Some(probe)=&self.probe219 {
+-            probe.save(&self.path)?;
++            probe.save(&self.path, self.interrupted)?;
+         }
+         Ok(())
+     }
+-    fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
++    fn write_rows(&self, file: PathBuf, rows: &[Row], stamps: &[Stamp]) -> io::Result<()> {
+         let mut out = io::BufWriter::new(fs::File::create(file)?);
+         writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
+-        for r in rows {
+-            let s = *r.stamp.lock().unwrap();
++        for (i,(r,s)) in rows.iter().zip(stamps).enumerate() {
++            let adjusted;
++            let prefix = if let Some(probe) = &self.probe219 {
++                // Prefix contains the 218 survey fields. Nora samples come
++                // from this row's post-commit observation.
++                let sub = &probe.submissions[i];
++                let mut fields: Vec<_> = r.prefix.split(',').collect();
++                let heat = sub.thermal.to_string();
++                let low = sub.low_power.to_string();
++                fields[17] = &heat;
++                fields[18] = &low;
++                adjusted = fields.join(",");
++                adjusted.as_str()
++            } else { r.prefix.as_str() };
+             let (a, b, code) = s.gpu.unwrap_or_default();
+             writeln!(
+                 out,
+                 "{},{:.8},{a:.8},{b:.8},{code},{},{},{},{}",
+-                r.prefix,
++                prefix,
+                 s.present.unwrap_or(-1.),
+                 self.interrupted as u8,
+                 self.mist_test as u8,
+@@ -668,6 +690,8 @@
+     time: f64,
+     in_flight: usize,
+     battery: isize,
++    thermal: isize,
++    low_power: i8,
+     footprint: u64,
+     peak: u64,
+     age_ms: f64,
+@@ -697,6 +721,9 @@
+     #[cfg(target_os = "ios")]
+     restore: bool,
+     vm: (u64, u64),
++    power: (isize, isize, i8),
++    live: Arc<std::sync::atomic::AtomicUsize>,
++    pending: Option<(f64, usize)>,
+     checked: Option<Instant>,
+     submissions: Vec<Submission219>,
+ }
+@@ -774,50 +801,114 @@
+             #[cfg(target_os = "ios")]
+             restore,
+             vm: (0, 0),
++            power: (0, -1, -1),
++            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
++            pending: None,
+             checked: None,
+             submissions: Vec::with_capacity(3000),
+         }
+     }
+ 
+-    fn submit(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
++    // Main thread only, after commit or at the end of a run.
++    fn read_power() -> (isize, isize, i8) {
++        #[cfg(target_os = "ios")]
++        unsafe {
++            let device: *mut Object = msg_send![class!(UIDevice), currentDevice];
++            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
++            let low: objc::runtime::BOOL = msg_send![info, isLowPowerModeEnabled];
++            (
++                msg_send![device, batteryState],
++                msg_send![info, thermalState],
++                (low != objc::runtime::NO) as i8,
++            )
++        }
++        #[cfg(not(target_os = "ios"))]
++        {
++            (0, -1, -1)
++        }
++    }
++
++    fn committed(&mut self) {
++        let Some((time, in_flight)) = self.pending.take() else {
++            return;
++        };
+         let now = Instant::now();
+         if self
+             .checked
+             .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(500))
+         {
+             self.vm = memory219();
++            self.power = Self::read_power();
+             self.checked = Some(now);
+         }
+-        #[cfg(target_os = "ios")]
+-        let battery: isize = unsafe {
+-            let device: *mut Object = msg_send![class!(UIDevice), currentDevice];
+-            msg_send![device, batteryState]
+-        };
+-        #[cfg(not(target_os = "ios"))]
+-        let battery: isize = 0;
+-        let live = pending
+-            .iter()
+-            .filter(|c| {
+-                !matches!(
+-                    c.status(),
+-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+-                )
+-            })
+-            .count();
++        let (battery, thermal, low_power) = self.power;
+         self.submissions.push(Submission219 {
+-            in_flight: live + 1,
++            time,
++            in_flight,
+             battery,
++            thermal,
++            low_power,
+             footprint: self.vm.0,
+             peak: self.vm.1,
+             age_ms: now.duration_since(self.checked.unwrap()).as_secs_f64() * 1000.,
+-            time: unsafe { CACurrentMediaTime() },
+         });
+     }
+ 
+-    fn save(&self, path: &std::path::Path) -> io::Result<()> {
++    fn finish_power(&mut self) {
++        let (battery, thermal, low_power) = Self::read_power();
++        self.meta["end_battery_state"] = battery.into();
++        self.meta["end_thermal"] = thermal.into();
++        self.meta["end_low_power"] = low_power.into();
++    }
++
++    // Recovery evidence is read only after flight. Keep malformed or absent
++    // records out of success paths without dropping the interrupted CSVs.
++    fn handoff(&self, path: &std::path::Path) -> Option<serde_json::Value> {
++        let label = self.meta["run"].as_str()?.strip_suffix("-nora")?;
++        let dir = path.parent()?.join(label);
++        let load = |name: &str| -> Option<serde_json::Value> {
++            serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()
++        };
++        let checks = load("checks.json")?;
++        let device = load("device.json")?;
++        if !["run", "build", "mode", "status", "library_sha256"]
++            .iter()
++            .all(|k| checks[*k] == device[*k])
++        {
++            return None;
++        }
++        let mut handoff = serde_json::json!({
++            "live": checks["resources"]["live"],
++            "app_libraries": device["app_libraries"],
++        });
++        for k in [
++            "run",
++            "build",
++            "mode",
++            "status",
++            "reason",
++            "errors",
++            "injected",
++            "submitted",
++            "completed",
++            "retired",
++            "seal_before",
++            "seal_after",
++            "recovery_safe",
++        ] {
++            handoff[k] = checks[k].clone();
++        }
++        Some(handoff)
++    }
++
++    fn save(&self, path: &std::path::Path, interrupted: bool) -> io::Result<()> {
+         let mut meta = self.meta.clone();
+         meta["lab"] =
+             serde_json::from_str(&super::lab218::meta_json()).map_err(io::Error::other)?;
++        meta["interrupted"] = interrupted.into();
++        if meta["recovery"] == true {
++            meta["meter_handoff"] = self.handoff(path).unwrap_or_default();
++        }
+         meta["rows"] = self.submissions.len().into();
+         let (current, peak) = memory219();
+         meta["end_footprint_bytes"] = current.into();
+@@ -838,19 +929,38 @@
+         let mut sums = serde_json::Map::new();
+         for name in files {
+             let mut crc = flate2::Crc::new();
+-            crc.update(&fs::read(path.join(&name))?);
++            match fs::read(path.join(&name)) {
++                Ok(bytes) => crc.update(&bytes),
++                Err(e) if interrupted && e.kind() == io::ErrorKind::NotFound => continue,
++                Err(e) => return Err(e),
++            }
+             sums.insert(name, format!("{:08x}", crc.sum()).into());
+         }
+         meta["files_crc32"] = sums.into();
+         let bytes = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
+-        fs::File::create_new(path.join("nora219.json"))?.write_all(&bytes)
++        let tmp = path.join("nora219.json.part");
++        fs::File::create_new(&tmp)?.write_all(&bytes)?;
++        fs::rename(tmp, path.join("nora219.json"))
+     }
+ }
+ 
+ impl Trial {
+-    pub(super) fn submitting(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
++    pub(super) fn submitting(&mut self, _pending: &std::collections::VecDeque<CommandBuffer>) {
+         if let Some(probe) = &mut self.probe219 {
+-            probe.submit(pending);
+-        }
+-    }
+-}
++            // An allocation failure exits observe before creating a row or handler.
++            if self.frames.len() == probe.submissions.len() + 1 && probe.pending.is_none() {
++                let live = probe
++                    .live
++                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++                    + 1;
++                probe.pending = Some((unsafe { CACurrentMediaTime() }, live));
++            }
++        }
++    }
++
++    pub(super) fn committed219(&mut self) {
++        if let Some(probe) = &mut self.probe219 {
++            probe.committed();
++        }
++    }
++}
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -144,7 +144,9 @@
+                 if opts.mode.startswith("nora") and any(
+                         re.fullmatch(r"Duo done rows=[0-9]+ interrupted=true", s) for s in lines):
+                     break
+-                if any(s.startswith(('Duo done', 'Duo save error', 'Duo photo error')) for s in lines):
++                stop = ('Duo done', 'Duo save error') if opts.mode.startswith("nora") else (
++                    'Duo done', 'Duo save error', 'Duo photo error')
++                if any(s.startswith(stop) for s in lines):
+                     raise RuntimeError(f'Invalid capture. See {log}')
+                 if proc.poll() is not None:
+                     raise RuntimeError(f'Console exited before completion. See {log}')
+--- a/platform/Apple/duo-nora.py
++++ b/platform/Apple/duo-nora.py
+@@ -87,12 +87,16 @@
+ SIZES = {1:(1536,1081,2853,2007), 2:(2853,2007,2853,2007)}
+ BUNDLE = 'org.skyarc.flightlab'
+ # Official 218 A1 generated Metal sources. V arms use the same shaders.
++LIBS = ('apple','hardware','daylight','clear_dusk','nocturnal','night')
+ BASE = {
++    0:'37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
++    4:'89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896',
++    5:'231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6',
+     1:'20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9',
+     2:'390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d',
+     3:'ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877',
+ }
+-WINDOWS = {'port':618, 'dome':860, 'lake':1430, 'east':1630, 'crest':1780}
++WINDOWS = {'port':618, 'dome':860, 'lake':1430, 'east':1630, 'crest':1780, 'exit':1960}
+ # t, p, v, a, roll, pitch, pan. Independent check of the 218 Hermite route.
+ KNOTS = [
+     (-2, (-825,534,-2490), (149,-18,-23), (3,-1,0), 0,14,0),
+@@ -229,6 +233,61 @@
+                 planar_frames=sum(int(r['planar']) for r in rows))
+ 
+ 
++def generation(lab):
++    # C03 seal, exact field order including unloaded placeholders.
++    fields=[lab['requested'],lab['actual']]
++    for key in LIBS:
++        fields.extend(lab['libs'][key][k] for k in ('origin','sha256','note'))
++    fields.append(lab['resources'])
++    h=0xcbf29ce484222325
++    for v in fields:
++        for b in v.encode()+bytes([255]):
++            h=((h^b)*0x100000001b3)&0xffffffffffffffff
++    return f'{h:016x}'
++
++
++def check_libraries(lab,arm,library,modern):
++    origin='A' if arm in ('A','VS','VO','V') else arm
++    require(set(lab['libs'])==set(LIBS),'Incomplete library record')
++    missing=[]
++    for i,key in enumerate(LIBS):
++        item=lab['libs'][key]
++        src,sha,note=(item[k] for k in ('origin','sha256','note'))
++        require(item['id']==i and type(item['loaded']) is bool,'Bad library id or flag')
++        if not item['loaded']:
++            require(i not in (0,library) and (src,sha,note)==('-','',''),'Bad unloaded library')
++            continue
++        require(re.fullmatch('[a-f0-9]{64}',sha),'Invalid SHA')
++        if note:
++            require(i not in (0,library) and note=='missing' and origin!='A' and
++                    src=='A' and sha==BASE[i], 'Disallowed library fallback')
++            missing.append(key)
++        else:
++            require(src==('A' if i==0 else origin),'Mixed library origin')
++            if src=='A':
++                require(sha==BASE[i],'A shader differs from frozen 218')
++            elif i==library:
++                require(sha!=BASE[i], 'Candidate is an unchanged A shader')
++    require(lab['actual']==arm+('*' if missing else ''),'Arm summary inconsistent')
++    if modern or missing:
++        require(lab['partial']==('missing' if missing else '') and lab['seal']==generation(lab),
++                'Unverified partial selection or stale library record')
++    return origin,lab['libs'][LIBS[library]]['sha256']
++
++
++def check_handoff(meta,app):
++    h=app['meter_handoff']
++    require(meta['arm']=='A' and meta['mode']=='nora' and h['run']+'-nora'==app['run']
++            and h['build']==app['build'] and h['app_libraries']==app['lab']
++            and h['seal_before']==h['seal_after']==app['lab']['seal']
++            and h['retired'] is True and h['recovery_safe'] is True and h['live']==0
++            and 0<h['submitted']==h['completed'],'Unsafe or stale meter handoff')
++    require((h['mode'] in ('quick','full') and h['status']=='passed' and h['errors']==0)
++            or (h['mode']=='cancel' and h['status']=='cancelled' and h['reason']=='auto-cancel')
++            or (h['mode']=='fail' and h['status']=='failed' and h['injected'] is True and h['errors']==1),
++            'Unexpected recovery outcome')
++
++
+ def check_identity(meta, app):
+     mode,p,q,arm = (meta[k] for k in ('mode','period','quality','arm'))
+     require(mode in MODES and type(p) is int and p in (0,1) and type(q) is int and q in SIZES and
+@@ -243,25 +302,26 @@
+             and all(app[k]==meta[k] for k in ('run','mode','quality','period')), 'App/run mismatch')
+     require(0 < app['end_footprint_bytes'] <= app['process_peak_bytes'], 'Invalid process footprint')
+     lab = app['lab']
+-    require(lab['schema']==1 and lab['actual']==arm==lab['requested'] and
++    require(lab['schema']==1 and arm==lab['requested'] and
+             re.fullmatch('[0-9a-f]{16}',lab['resources']), 'Arm fallback or missing resource stamp')
+     caps = lab['rt']
+     require(all(k+'=true' in caps.split() for k in ('apple9','rt','rt_render','requested','active'))
+             and 'name="'+app['gpu']+'"' in caps, 'Hardware render RT not confirmed')
+     library = 1 if q==2 else 2+p
+-    selected = lab['libs'][('','hardware','daylight','clear_dusk')[library]]
+-    origin = 'A' if arm in ('A','VS','VO','V') else arm
+-    sha = selected['sha256']
+-    require(selected['id']==library and selected['loaded'] is True and selected['origin']==origin
+-            and selected['note']=='' and re.fullmatch('[0-9a-f]{64}',sha), 'Wrong compiled library')
+-    if origin=='A':
+-        require(sha==BASE[library], 'A shader differs from frozen 218')
++    modern=meta['build']>=220
++    origin,sha=check_libraries(lab,arm,library,modern)
++    if modern:
++        require(app['interrupted'] is False and app['end_battery_state'] in range(4)
++                and app['end_thermal'] in range(4) and app['end_low_power']==0,
++                'Interrupted run or missing end reading')
++        if app['recovery']:
++            check_handoff(meta,app)
+     require(lab['post']=='799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9'
+             and lab['libs']['apple']['sha256']=='37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
+             'Base raster or post changed')
+     for k,v in [('library_sha256',sha),('resources',lab['resources'])]:
+         require(meta.get(k) in (None,v), f'Unexpected {k}')
+-    return dict(arm=arm, requested=arm, actual=arm, library=str(library), library_origin=origin,
++    return dict(arm=arm, requested=arm, actual=lab['actual'], library=str(library), library_origin=origin,
+                 library_sha256=sha, resources=lab['resources'])
+ 
+ 
+@@ -356,6 +416,9 @@
+     require(rows and float(rows[0]['t'])<=.2, 'Missing entry')
+     battery = sorted({int(r['battery_state']) for r in flight})
+     heat = sorted({int(r['thermal']) for r in flight})
++    if meta['build']>=220:
++        battery=sorted(set(battery+[app['end_battery_state']]))
++        heat=sorted(set(heat+[app['end_thermal']]))
+     result = dict(build=meta['build'], run=meta['run'], mode=mode, period=p, quality=q,
+                   size=SIZES[q], libs=[int(frozen['library'])], rows=len(flight),
+                   device=app['model'], os=app['os'], gpu=app['gpu'], rt_caps=app['lab']['rt'],
+@@ -375,9 +438,20 @@
+         result['transition'] = summarize([r for r in rows if SHOTS[2]/30<=float(r['t'])<=SHOTS[3]/30])
+         result['segments'] = {key:segment([r for r in rows if lo<=float(r['t'])<hi])
+                               for key,lo,hi in [('entry',0,.2),('upto500ms',.2,.5),('steady',.5,21),
+-                                                ('old_town',7.37,9.6),('full',0,21)]}
++                                                ('old_town',7.37,9.6),('port_to_dome',6.18,9.6),
++                                                ('exit',19.6,20.6),('full',0,21)]}
+         result['segments']['first60'] = segment(rows[:60])
+         result['windows'] = {k:window(rows,t) for k,t in WINDOWS.items()}
++        for name,lo,hi in [('old_town',7.37,9.6),('port_to_dome',6.18,9.6),('exit',19.6,20.6)]:
++            part=[r for r in rows if lo<=float(r['t'])<hi]
++            result['segments'][name]['display']=summarize(part) if len(part)>=3 else None
++        town=result['segments']['old_town']['display']
++        worst=result['all']['worst_second']
++        require(town and worst, 'Insufficient city or one-second coverage')
++        city=[Decimal(r['present_s']) for r in rows if 7.37<=float(r['t'])<9.6]
++        rate=Decimal(len(city)-1)/(city[-1]-city[0])
++        result['targets']={k:dict(value=float(v),target=t,delta=float(v-t),missed_runs=int(v<t))
++            for k,v,t in [('old_town_fps',rate,45),('worst_second_frames',worst['frames'],30)]}
+         issues = []
+         if len(heat)!=1: issues.append('thermal change')
+         if len(battery)!=1 or 0 in battery: issues.append('unknown or changed power')
+--- a/platform/Apple/duo-meter-export.py
++++ b/platform/Apple/duo-meter-export.py
+@@ -52,8 +52,19 @@
+                     'checkTraceCoherent','checkTraceSpread','repeatWrites'))
+     require(plan==seen,'Incomplete meter workload plan')
+     times={k:[] for k in plan}
++    roles={k:[] for k in plan}
+     for sample in checks['samples']:
+         require(not sample.get('cancelled') and sample['errors']==0,'Bad passing sample')
++        key=(sample['block'],sample['block_n'])
++        role=sample['role']
++        require(key in plan and role in ('reference_warmup','warmup','before','after','sample','check'),
++                'Unknown sample block or role')
++        if role in ('before','after','reference_warmup'):
++            require((sample['test'],sample['n'])==('writes',base),'Bad reference probe')
++        else:
++            require((sample['test'],sample['n'])==key,'Mixed workload block')
++        if role!='reference_warmup':
++            roles[key].append((role,sample['ordinal']))
+         if sample['valid']:
+             key=(sample['block'],sample['block_n'])
+             require(sample['role']=='sample' and (sample['test'],sample['n'])==key
+@@ -67,6 +78,11 @@
+         count=16 if label=='repeatWrites' else 8 if full else 4
+         if label.startswith('checkTrace'):
+             count=0
++            require(row['checks']==2, 'Missing non-timed trace checks')
++        sequence=[('warmup',0)]+[('before',i) for i in range(3)]
++        sequence+=([('sample',i) for i in range(count)] if count else [('check',0),('check',1)])
++        sequence+=[('after',i) for i in range(3)]
++        require(roles[label,row['n']]==sequence,'Wrong boundary or sample count/order')
+         require(len(ms)==row['valid'] and (len(ms)==count or (label=='empty' and len(ms)<count)),
+                 'Unexpected sample count')
+         if ms:
+@@ -135,12 +151,21 @@
+         require(checks['errors']>0, 'Failed run has no recorded error')
+     complete=(checks['completed']==checks['submitted'] and checks['submitted']>0
+               and checks['resources']['live']==0)
++    if int(checks['build'])>=220:
++        require(isinstance(checks['drift_incomplete'],bool) and isinstance(checks['drift_reasons'],list),
++                'Missing drift evidence')
++        complete=(complete and checks['retired'] is True and checks['recovery_safe'] is True
++                  and checks['seal_before']==checks['seal_after']==device['app_libraries']['seal']
++                  and bool(re.fullmatch('[a-f0-9]{16}',checks['seal_before'])))
++        if status=='passed':
++            require(not checks['drift_incomplete'],'Incomplete passing drift block')
+     expected=complete and (status=='passed' or
+               (checks['mode']=='cancel' and status=='cancelled' and checks['reason']=='auto-cancel') or
+               (checks['mode']=='fail' and status=='failed' and checks['injected'] is True
+                and checks['errors']==1 and checks['reason'].startswith('injected')))
+     return dict(run=checks['run'],build=checks['build'],mode=checks['mode'],status=status,
+-                expected=expected,valid=valid,errors=checks['errors'],drift=checks['drift'],
++                expected=expected,drift_incomplete=checks.get('drift_incomplete'),
++                drift_reasons=checks.get('drift_reasons'),valid=valid,errors=checks['errors'],drift=checks['drift'],
+                 submitted=checks['submitted'],completed=checks['completed'],reason=checks['reason'],
+                 sha256={k:hashlib.sha256((dest/k).read_bytes()).hexdigest() for k in FILES})
+ 
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -604,6 +604,10 @@
+             t.submitting(&self.submitted);
+         }
+         cmd.commit();
++        // I2-220 postcommit
++        if let Some(t) = trial.as_mut() {
++            t.committed219();
++        }
+         // Track only committed work; a frame dropped for lack of a drawable
+         // never reaches the GPU and must not pin the HUD texture.
+         self.ui.used_by(cmd);

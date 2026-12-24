@@ -1,0 +1,55 @@
+--- ../../../../reviews/R24/07/input/P1/patch.py	2026-12-20 08:59:54
++++ patch.py	2026-12-20 09:04:00
+@@ -1,4 +1,4 @@
+-"""07 P1 R24 integration proposal. Adds the layout module to a private clone only.
++"""07 P1 R25 integration proposal. Adds the layout module to a private clone only.
+ 
+ apply(root, *, work=None, src=None, d=None) creates
+ graphics/src/apple/solar219/{layout.rs, layout219.metal} and touches no
+@@ -22,7 +22,7 @@
+ Refused before the first write, so a refusal leaves the clone as it was:
+   - this script, d, work, root, src or a payload file reached through a link,
+   - a payload file that resolves outside the payload directory,
+-  - a payload fingerprint or header mismatch (R24 only, no older round),
++  - a payload fingerprint or header mismatch (R25 only, no older round),
+   - R23: a payload file with more than one hard link (checked before it is
+     read), any symbolic link among the components of d, work, root or src/P1
+     as given, and a forbidden target written in another letter case,
+@@ -40,8 +40,8 @@
+ other station's file. It has never been compiled: a caller must not treat a
+ successful apply as a build result. Wiring (`mod solar219;`, bindings,
+ switches) belongs to M2 and C03.
+-No top-level side effects, no command line. NOT executed in R12 to R24.
+-R24 differs from R12 in the round name, both payload fingerprints, the three
++No top-level side effects, no command line. NOT executed in R12 to R25.
++R25 differs from R12 in the round name, both payload fingerprints, the three
+ link rules of R23 above and the
+ single-link rule for an existing target file.
+ """
+@@ -51,14 +51,14 @@
+ HERE = Path(__file__).resolve().parent
+ WHO = 'P1'
+ TARGET = 'graphics/src/apple/solar219'
+-HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R24'
++HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R25'
+ # What makes a directory the frozen D.
+ MARK = ('baseline', 'A1.sha256')
+ # Below D, never a place to write, whatever `work` says.
+ NEVER = ('work/app', 'packages', 'baseline', 'jobs', 'reviews')
+-# name -> SHA-256 of the R24 payload this script was written for.
++# name -> SHA-256 of the R25 payload this script was written for.
+ PAYLOAD = {
+-    'layout.rs': '1798c4e97799b623212c688f8a589556d3a9db9a73b5733524d13b03f26f1960',
++    'layout.rs': '8da42f610b4df1f4e72a24ef57e4b4cf6559fd4e08239e1803477b0ec97bc527',
+     'layout219.metal': '5c1404aa41d62d98130f429cfbb081900393d5f813ac9ad31bf9e2971e3c346d',
+ }
+ 
+@@ -192,7 +192,7 @@
+     for name in PAYLOAD:
+         data = _source(name)
+         if name == 'layout.rs' and not data.decode('utf-8').startswith(HEADER):
+-            raise RuntimeError('P1: layout.rs is not the R24 payload')
++            raise RuntimeError('P1: layout.rs is not the R25 payload')
+         dst = out / name
+         if dst.is_symlink():
+             raise RuntimeError(f'P1: refusing to write through a link: {dst}')

@@ -1,0 +1,405 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R3. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R4. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+@@ -114,6 +114,9 @@
+         if let Some(notice) = meter_notice {
+             if self.ui.pending.is_none() && self.scene.is_some() && session.is_none() && !v.map {
+                 notice.attach(drawable, out);
++            } else {
++                // A submitted drawable with a pending HUD is not a menu receipt.
++                notice.unsubmitted();
+             }
+         }
+         cmd.present_drawable(drawable);'''),
+@@ -130,7 +133,7 @@
+         'self.meter.as_ref().and_then(|p| p.notice.as_ref())'],
+     str(APPLE/'host.rs'): ['// I1 meter memory','c.meter_stop("memory")'],
+     str(APPLE/'render.rs'): ['fn meter_streaming(', 'meter_notice: Option<&super::meter::Notice>',
+-        'notice.attach(drawable, out);'],
++        'notice.attach(drawable, out);', 'notice.unsubmitted();'],
+ }
+ 
+ def sha(data):
+--- a/meter.rs
++++ b/meter.rs
+@@ -89,7 +89,7 @@
+             }
+         }
+     }
+-    fn unsubmitted(&self) {
++    pub(super) fn unsubmitted(&self) {
+         let v = self.state.load(Ordering::Acquire);
+         if v & 3 == 0 {
+             let _ = self
+@@ -326,7 +326,13 @@
+                 task.gate.cancel(reason);
+             }
+             if let Some(notice) = m.notice.as_ref() {
+-                notice.invalidate();
++                match reason {
++                    "background" => notice.invalidate(),
++                    // Preserve an attached handler. Pressure must not issue
++                    // a fresh frame or invalidate a valid pending receipt.
++                    "memory" => notice.unsubmitted(),
++                    _ => {}
++                }
+             }
+         }
+     }
+--- a/meter/plan.rs
++++ b/meter/plan.rs
+@@ -288,6 +288,20 @@
+     }
+ }
+ 
++// This is a receipt timeout, never a timeout on the GPU itself. A process
++// suspension may consume the first window while the handler is still queued.
++// Retry once on that boundary only. Disconnection can never deliver a receipt.
++pub fn receive_completion<T>(
++    mut receive: impl FnMut(std::time::Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError>,
++    backgrounded: impl FnOnce() -> bool,
++) -> (Result<T, std::sync::mpsc::RecvTimeoutError>, bool) {
++    use std::{sync::mpsc::RecvTimeoutError::Timeout, time::Duration};
++    match receive(Duration::from_millis(250)) {
++        Err(Timeout) if backgrounded() => (receive(Duration::from_millis(750)), true),
++        receipt => (receipt, false),
++    }
++}
++
+ // MTLCommandBuffer.h: NotPermitted = 7. Internal = 1 is a real fault,
+ // even during backgrounding. Never relabel device loss or an unrelated error.
+ pub fn background_abort(backgrounded: bool, code: isize) -> bool {
+--- a/meter/report.rs
++++ b/meter/report.rs
+@@ -27,6 +27,8 @@
+     pub drift_class: &'static str,
+     pub gpu_duty: Option<f64>,
+     pub max_gap_ms: Option<f64>,
++    pub pre_warmup_gap_ms: Option<f64>,
++    pub bracket_max_gap_ms: Option<f64>,
+     pub post_warmup_cpu_ms: Option<f64>,
+     pub settle_trigger_ms: Option<f64>,
+     pub pstate_unsettled: bool,
+@@ -59,6 +61,8 @@
+             drift_class: "incomplete",
+             gpu_duty: None,
+             max_gap_ms: None,
++            pre_warmup_gap_ms: None,
++            bracket_max_gap_ms: None,
+             post_warmup_cpu_ms: None,
+             settle_trigger_ms: None,
+             pstate_unsettled: false,
+@@ -109,6 +113,29 @@
+             .iter()
+             .filter_map(|s| s["gpu_gap_ms"].as_f64())
+             .reduce(f64::max);
++        self.pre_warmup_gap_ms = group
++            .first()
++            .filter(|s| s["role"] == "warmup")
++            .and_then(|s| s["gpu_gap_ms"].as_f64());
++        // Only gaps whose two endpoints lie inside the control bracket count.
++        // Exclude preparation, warmup, settle probes and the gap into before[0].
++        self.bracket_max_gap_ms = (|| {
++            if self.drift_incomplete {
++                return None;
++            }
++            let first = group
++                .iter()
++                .position(|s| s["role"] == "before" && s["ordinal"] == 0)?;
++            let last = group
++                .iter()
++                .rposition(|s| s["role"] == "after" && s["ordinal"] == 2)?;
++            if first >= last {
++                return None;
++            }
++            group[first + 1..=last]
++                .iter()
++                .try_fold(0.0_f64, |max, s| Some(max.max(s["gpu_gap_ms"].as_f64()?)))
++        })();
+         // Never bridge missing/overlapping stamps, or infer a duty cycle
+         // from endpoints when a command in between was not observed.
+         self.gpu_duty = (|| {
+@@ -141,7 +168,7 @@
+             self.control_drift,
+             self.control_before_ms,
+             self.control_after_ms,
+-            self.max_gap_ms,
++            self.bracket_max_gap_ms,
+             if self.missed_timestamps == 0 {
+                 &times
+             } else {
+@@ -184,6 +211,7 @@
+     pub dvfs_guard: bool,
+     pub backgrounded: bool,
+     pub missing_callback: Option<(isize, isize, u64)>,
++    pub receipt_grace_commands: Vec<u64>,
+     pub recovery_requested: bool,
+     last_stamp: Option<(u64, f64)>,
+     pub tests: Vec<Row>,
+@@ -197,10 +225,29 @@
+     pub saved: bool,
+     pub export_error: String,
+ }
++// During early cancellation the loader may still be publishing its six
++// library picks, resources and content. Sample a stable interval only. Each
++// of those slots is write-once. Never wait for an incomplete scene to load.
++fn observed_libraries() -> (Value, String) {
++    let mut before = super::super::lab218::seal();
++    for _ in 0..10 {
++        let observed: Value =
++            serde_json::from_str(&super::super::lab218::meta_json()).unwrap_or(Value::Null);
++        let after = super::super::lab218::seal();
++        if before == after && observed["seal"] == before {
++            return (observed, before);
++        }
++        before = after;
++    }
++    // A malformed or continuously changing provider cannot certify a run.
++    (Value::Null, String::new())
++}
++
+ impl Report {
+     pub fn new(req: &Request) -> Self {
+         let (build, os, model) = platform::identity();
+         let thermal0 = heat();
++        let (app_libraries, seal_before) = observed_libraries();
+         Self {
+             run: req.run.clone(),
+             mode: req.mode,
+@@ -213,9 +260,8 @@
+             rt: false,
+             rt_reason: String::new(),
+             library_sha256: super::SHAS[0],
+-            app_libraries: serde_json::from_str(&super::super::lab218::meta_json())
+-                .unwrap_or(Value::Null),
+-            seal_before: super::super::lab218::seal(),
++            app_libraries,
++            seal_before,
+             seal_after: String::new(),
+             metadata_stable: false,
+             metal_error: None,
+@@ -235,6 +281,7 @@
+             dvfs_guard: req.dvfs_guard,
+             backgrounded: false,
+             missing_callback: None,
++            receipt_grace_commands: Vec::new(),
+             recovery_requested: req.recovery.is_some(),
+             last_stamp: None,
+             tests: vec![],
+@@ -316,7 +363,9 @@
+         reasons
+     }
+     pub fn content_bound(&self) -> bool {
+-        self.app_libraries["seal_version"] == 2
++        self.submitted > 0
++            && !self.retirement_unknown
++            && self.app_libraries["seal_version"] == 2
+             && self.app_libraries["content"].as_str().is_some_and(|s| {
+                 s.len() == 16
+                     && s.bytes()
+@@ -360,7 +409,9 @@
+         for row in &mut self.tests {
+             row.diagnose(self.thermal0, &self.samples, &self.settle_samples);
+         }
+-        self.metadata_stable = (!self.recovery_requested || self.content_bound())
++        self.metadata_stable = self.submitted > 0
++            && !self.retirement_unknown
++            && (!self.recovery_requested || self.content_bound())
+             && !self.seal_before.is_empty()
+             && self.seal_before == self.seal_after
+             && self.app_libraries["seal"] == self.seal_before
+@@ -527,6 +578,12 @@
+         checks["valid"] = json!(self.valid());
+         checks["drift"] = json!(self.drift());
+         checks["drift_version"] = json!(3);
++        checks["gap_version"] = json!(2);
++        // A caught panic may have lost the ledger. Never certify it as a
++        // known zero-submission run, even though this fallback report starts at 0.
++        checks["pre_submit"] = json!(self.submitted == 0 && !self.retirement_unknown);
++        checks["retirement_unknown"] = json!(self.retirement_unknown);
++        checks["receipt_grace_commands"] = json!(self.receipt_grace_commands);
+         checks["dvfs_guard"] = json!(self.dvfs_guard);
+         checks["settle_samples"] = json!(self.settle_samples);
+         checks["backgrounded"] = json!(self.backgrounded);
+--- a/meter/worker.rs
++++ b/meter/worker.rs
+@@ -18,7 +18,7 @@
+     ops::Deref,
+     rc::Rc,
+     sync::{mpsc, Condvar, Mutex},
+-    time::{Duration, Instant},
++    time::Instant,
+ };
+ 
+ #[derive(Default)]
+@@ -144,7 +144,11 @@
+         // The worker always waits for hardware retirement before releasing
+         // attachments. A missing handler cannot add a 30 s wait on exit.
+         cmd.wait_until_completed();
+-        let receipt = rx.recv_timeout(Duration::from_millis(250));
++        let (receipt, grace) =
++            super::plan::receive_completion(|limit| rx.recv_timeout(limit), || self.backgrounded());
++        if grace {
++            report.receipt_grace_commands.push(report.submitted);
++        }
+         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+         let h1 = heat();
+         self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+@@ -817,6 +821,7 @@
+                 Err(format!("RT OFF: {}", r.rt_reason))
+             }
+         } else {
++            r.gpu = "unavailable".into();
+             Err("no Metal device".into())
+         };
+         r.created = ledger.created.get();
+--- a/slope.py
++++ b/slope.py
+@@ -134,6 +134,69 @@
+         require(not probes or (len(probes) == 4 and row["pstate_unsettled"] is True), "short guard")
+ 
+ 
++def bracket_gap(group, incomplete):
++    if incomplete:
++        return None
++    start = next((i for i, v in enumerate(group) if (v["role"], v["ordinal"]) == ("before", 0)), None)
++    end = next((i for i, v in enumerate(group) if (v["role"], v["ordinal"]) == ("after", 2)), None)
++    if start is None or end is None or start >= end:
++        return None
++    inside = [v["_gap"] for v in group[start + 1:end + 1]]
++    return max(inside) if all(finite(x) for x in inside) else None
++
++
++def check_completion(c, items):
++    require(type(c["submitted"]) is int and type(c["completed"]) is int
++            and 0 <= c["completed"] <= c["submitted"]
++            and isinstance(c["pre_submit"], bool) and isinstance(c["retirement_unknown"], bool)
++            and c["pre_submit"] == (c["submitted"] == 0 and not c["retirement_unknown"]),
++            "wrong pre-submit state")
++    if c["submitted"] == 0 or c["retirement_unknown"]:
++        require(c["status"] in ("cancelled", "failed") and not items and not c["tests"]
++                and c["completed"] == c["valid"] == 0 and c["content_bound"] is False
++                and c["metadata_stable"] is False and c["recovery_safe"] is False,
++                "uncertified zero-submit run")
++        if c["retirement_unknown"]:
++            require(c["submitted"] == 0 and c["retired"] is False and c["status"] == "failed",
++                    "lost ledger certified")
++    grace = c["receipt_grace_commands"]
++    require(isinstance(grace, list) and (not grace or (c["backgrounded"] is True
++            and len(grace) == 1 and type(grace[0]) is int and 0 < grace[0] == c["submitted"]
++            and c["recovery_safe"] is False)), "invalid suspension grace")
++    if c["missing_callback"] is not None:
++        require(c["status"] == "failed" and c["retired"] is False
++                and c["recovery_safe"] is False and c["submitted"] == c["completed"] + 1
++                and c["missing_callback"]["command"] == c["submitted"], "lost receipt certified")
++
++
++def check_isolated(c):
++    require(c.get("gap_version") == 2 and c.get("lean_host") is True
++            and c["mode"] in ("quick", "full") and c["dvfs_guard"] is False
++            and c["recovery_requested"] is False and type(c["deferred_verified"]) is bool,
++            "invalid isolated mode")
++    if not c["deferred_verified"]:
++        require(c["status"] != "passed" and c["valid"] == 0 and c["recovery_safe"] is False
++                and all(not t["valid"] for t in c["tests"] + c["samples"]), "uncertified samples")
++        return
++    audit = c["fixture_audit"]
++    full = c["mode"] == "full"
++    src = 1 << 22 if full else N
++    sizes = [1 << 16, N, 1 << 22] if full else [N]
++    words = src + sum(sizes)
++    count = 9 if full else 5
++    require(finite(c["deferred_verify_ms"]) and audit["schema"] == 1
++            and audit["source_count"] == 1 and audit["source_words"] == src
++            and audit["texture_words"] == sizes and audit["readers"] == (13 if full else 5)
++            and audit["planned_input_bytes"] == words * 16 and audit["input_words_checked"] == words
++            and audit["sealed_at"] == c["submitted"] == c["completed"] > 0
++            and audit["alu_words_checked"] == N and audit["alu_outputs"] == count
++            and audit["first_error"] is None and audit["errors"] == 0
++            and finite(audit["max_abs"]) and audit["max_abs"] <= 1e-5, "unverified isolated input")
++    alu = [s for s in c["samples"] if s["test"] == "alu"]
++    require(len(alu) == count and all(s.get("oracle_checked") is True
++            and s["max_abs"] == audit["max_abs"] for s in alu), "missing deferred ALU receipt")
++
++
+ def signature(hot, skipped, drift, before, after, gap, points, missing):
+     if hot:
+         return "thermal_tier"
+@@ -167,6 +230,34 @@
+                     "uncertified snapshot")
+     modern = c.get("drift_version") == 3
+     items = timeline(c, ok)
++    split = c.get("gap_version") == 2
++    require("gap_version" not in c or (modern and split), "unknown gap version")
++    require(not modern or split or not any(k in c for k in
++            ("pre_submit", "receipt_grace_commands", "retirement_unknown")), "missing gap version")
++    require(split or not any("bracket_max_gap_ms" in row for row in c["tests"]) or not modern,
++            "mixed gap policy")
++    out["gap_scope"] = "bracket"
++    out["source_gap_policy"] = "bracket" if split else "legacy block"
++    out["lean_host"] = c.get("lean_host",False)
++    if any(k in c for k in ("lean_host","deferred_verified","deferred_verify_ms","fixture_audit")):
++        check_isolated(c)
++        out["deferred_verified"] = c["deferred_verified"]
++        out["fixture_audit"] = c["fixture_audit"]
++        out["use"] = "isolated experiment only"
++    out["frequency"] = "unknown"
++    if split:
++        check_completion(c, items)
++        out["pre_submit"] = c["pre_submit"]
++        out["receipt_grace_commands"] = c["receipt_grace_commands"]
++    if split and not c["submitted"]:
++        lab, receipt = d["app_libraries"], c["recovery_seal"]
++        require(receipt["seal_version"] == lab["seal_version"] == 2
++                and receipt["content"] == lab["content"]
++                and (lab["content"] == "" or re.fullmatch(r"[0-9a-f]{16}", lab["content"]))
++                and receipt["seal"] == [c["seal_before"], c["seal_after"]]
++                and c["seal_before"] == lab["seal"]
++                and all(receipt[k] == c[k] for k in ("submitted","completed","retired","metadata_stable"))
++                and receipt["live"] == c["resources"]["live"], "inconsistent zero-submit evidence")
+     if modern and c["submitted"]:
+         lab, receipt = d["app_libraries"], c["recovery_seal"]
+         bound = bool(re.fullmatch(r"[0-9a-f]{16}", lab["content"]))
+@@ -238,9 +329,19 @@
+                 require(duty <= 1.0000001, "overlapping work")
+                 duty = min(duty, 1.)
+         points = [(s["ordinal"], s["gpu_ms"]) for s in group if s["valid"]]
+-        cls = signature(run_thermal or thermal, skipped, drift, a, b, gap, points, row["missed_timestamps"])
++        pre_gap = group[0]["_gap"] if group and group[0]["role"] == "warmup" else None
++        inner_gap = bracket_gap(group, incomplete)
++        cls = signature(run_thermal or thermal, skipped, drift, a, b,
++                        inner_gap, points, row["missed_timestamps"])
++        previous = signature(run_thermal or thermal, skipped, drift, a, b,
++                             gap, points, row["missed_timestamps"])
++        if split and ok:
++            require(same_time(row["pre_warmup_gap_ms"], pre_gap)
++                    and same_time(row["bracket_max_gap_ms"], inner_gap), "wrong bracket timing")
+         block = dict(test=test, n=n, before_ms=a, after_ms=b, thermal=thermal,
+                      run_thermal_drift=run_thermal, drift_class=cls, gpu_duty=duty, max_gap_ms=gap,
++                     pre_warmup_gap_ms=pre_gap, bracket_max_gap_ms=inner_gap,
++                     legacy_gap_class=previous if not split else None,
+                      settle_count=sum(s["role"] == "dvfs_settle" for s in group),
+                      pstate_unsettled=row.get("pstate_unsettled"), writes_drift=drift,
+                      incomplete=incomplete, recorded_drift=row["drift"])
+@@ -251,7 +352,7 @@
+         if modern:
+             require(not skipped and not row["drift_incomplete"]
+                     and row["thermal_drift"] is thermal and row["control_drift"] is drift
+-                    and row["run_thermal_drift"] == run_thermal and row["drift_class"] == cls
++                    and row["run_thermal_drift"] == run_thermal and row["drift_class"] == (cls if split else previous)
+                     and same_time(row["gpu_duty"], duty) and same_time(row["max_gap_ms"], gap),
+                     "drift diagnostics mismatch")
+         validate_guard(row, group, modern, out["dvfs_guard"])
+@@ -328,6 +429,7 @@
+     print(json.dumps(dict(schema=1, runs=runs, scope=[
+         "Each run stands alone. No FPS correction or ranking.",
+         "Idle-step and ramp names describe signatures only. No clock counter or causal attribution.",
++        "R4 classification uses adjacent pairs wholly inside before[0]..after[2]. Legacy diagnostics are also checked against their original scope.",
+         "Ordinal slopes are median pairwise differences within one measured block.",
+         "Working-set slopes include dispatch size and equal-sized writeback.",
+         "Contrasts include setup arithmetic. Pure ALU, RT per-ray slopes and overlap are unidentifiable."

@@ -1,0 +1,168 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R3msl/M3/diag.py	2026-12-20 03:40:28
++++ diag.py	2026-12-20 07:35:26
+@@ -1,5 +1,14 @@
+-"""02/M3 R3 · independent A-reference glass plane for G1 / M5 (diagnostic only).
++"""02/M3 R4 · independent A-reference glass plane for G1 / M5 (diagnostic only).
+ 
++R4 (N02-R3-04): the parent's g3_commit call is REPLACED, not followed by a
++reset, so the parent's duplicate-emission rule (obs.kind != 0 -> 7) still
++fires. Aircraft are no longer re-picked (m3_flying drifted 1 ULP under O2 in
++F5's fixture): part / primitive / paint come from the parent's own A
++observation and are accepted only if M3 independently agrees an aircraft won
++at the bit-identical distance; this one field group is therefore NOT
++independent and is labelled so. Retired parents (old G, GI) are refused with
++no research exception (decision: no old-G entry).
++
+ R2's own 220..224 replay hook and its extraction of the retired g3_glass_ray
+ are removed (N02-R2-04): the only 220 diagnostic path is G1's four planes
+ (A-E, G-E, A-C, G-C). This module adds an optional cross-check plane in the
+@@ -14,7 +23,7 @@
+         manifest:      the parent's plane manifest JSON path (gc3.json). The
+                        input SHA must be listed under A-E / A-C; SHAs of the
+                        retired parents (R2 g3.json old G, gi.json GI) are
+-                       always refused, so old GI cannot mix with GC3.
++                       always refused, as are those manifests themselves.
+     Result: the same library, except that city_reflection's observation is
+     overwritten by M3's independent A record after the real A call. Colour,
+     bindings, entry points, replay mode (g.direction.w == 219) and encoding
+@@ -24,11 +33,10 @@
+ word1 = FP32 distance (E) or material tag (C). kind 0 no ray, 1 empty,
+ 2/3/4 aircraft part 0/1/2, 5 city, 6 terrain, 7 rejected. C tag: city /
+ aircraft = table float4.w; terrain = 1 shore, 2 slope, 3 urban blend.
+-A record: M3 core m3_scene_hit (A's own flying() untouched). Aircraft part /
+-primitive are re-picked; any re-pick whose distance is not bit-equal to A's,
+-or any primitive outside [0, 2^24), becomes kind 7 and NO table is read with
+-it (N02-R2-04 UB guard). Every record is cross-checked against the real A
+-Bounce.d of the same call (kind 7 on mismatch).
++A record: M3 core m3_scene_hit (A's own flying() untouched). City tag
++(material(id).w, only for ids in [0, 2^24)) and terrain tag are independent;
++aircraft fields are the parent's (see R4 note). g3_commit (the parent's)
++cross-checks every record against the real A Bounce.d of the same call.
+ """
+ import sys
+ from pathlib import Path
+@@ -40,8 +48,8 @@
+ PAYLOADS = {"M5-ID": "0xe0000000u", "G3-MAT": "0xc0000000u"}
+ G3_MARK = "// duo219 GP219 G3 A glass only"
+ M3_MARK = "// duo219 GP219 M3 A glass only"
+-DBEGIN = "// ==== M3 R3 independent A glass record · begin ===="
+-DEND = "// ==== M3 R3 independent A glass record · end ===="
++DBEGIN = "// ==== M3 R4 independent A glass record · begin ===="
++DEND = "// ==== M3 R4 independent A glass record · end ===="
+ _CALL = "    Bounce _e41 = "
+ _RETIRED = ("jobs/02/R2/G3/g3.json", "jobs/02/R2/G3/gi.json", "jobs/02/R2/G1/g3.json", "jobs/02/R2/G1/gi.json")
+ _TERRAIN = ("    metal::float3 h_4 = p_19 + (hi * r_2);",
+@@ -64,37 +72,6 @@
+             + _TERRAIN[3] + "\n        land = 3.0f;\n    }\n    return land;\n}\n\n")
+ 
+ 
+-def _observe(params: str) -> str:
+-    a = M3._ARGS
+-    return (
+-        "void m3_a_observe(\n    thread G3Observation& obs,\n    float realD," + params + ") {\n"
+-        "    obs = G3Observation {};\n"
+-        "    M3SceneHit h = m3_scene_hit(" + a + ");\n"
+-        "    if (h.kind == 6u) {\n        return;  // optics off: no glass ray\n    }\n"
+-        "    obs.kind = 1u;\n"
+-        "    if (h.kind == 5u) {\n"
+-        "        g3_observe(obs, 6u, h.id, h.d, m3_land(p_20, r_3, h.d, height_tex));\n"
+-        "    } else if (h.kind == 4u) {\n"
+-        "        bool inRange = (h.id >= 0.0f) && (h.id < 16777216.0f);\n"
+-        "        float tag = inRange ? material(h.id, surfaceColors, _buffer_sizes).w : -1.0f;\n"
+-        "        g3_observe(obs, 5u, h.id, h.d, tag);\n"
+-        "    } else if (h.kind == 1u) {\n"
+-        "        M3SceneHit p = m3_flying(p_20, r_3, M3SceneHit {12600.0, -1.0, 0u, 0.0, metal::float3(0.0)}, g, vehicleColors, nativeVehicle, _buffer_sizes);\n"
+-        "        bool ok = (p.kind >= 1u) && (p.kind <= 3u) && (p.d == h.d) && (p.id >= 0.0f) && (p.id < 16777216.0f);\n"
+-        "        if (ok) {\n"
+-        "            g3_observe(obs, 1u + p.kind, p.id, h.d, vehiclePaint(p.id, vehicleColors, _buffer_sizes).w);\n"
+-        "        } else {\n"
+-        "            obs.kind = 7u;  // never index a table with an unproven ID\n"
+-        "        }\n"
+-        "    }\n"
+-        "    if ((obs.kind >= 2u && obs.kind <= 6u && obs.distance != realD) ||\n"
+-        "        (obs.kind == 1u && realD != 12600.0f)) {\n"
+-        "        obs.kind = 7u;\n"
+-        "    }\n"
+-        "}\n"
+-    )
+-
+-
+ def _shas(path, key):
+     import json
+     data = json.loads(Path(path).read_text())
+@@ -105,7 +82,7 @@
+     """GC3 style: build a G3Candidate and let the parent's own g3_commit check it."""
+     a = M3._ARGS
+     return (
+-        "G3Candidate m3_a_candidate(" + params + ") {\n"
++        "G3Candidate m3_a_candidate(\n    thread const G3Candidate& parent," + params + ") {\n"
+         "    M3SceneHit h = m3_scene_hit(" + a + ");\n"
+         "    G3Candidate w = {1u, 0.0f, 0.0f, 0.0f};\n"
+         "    if (h.kind == 5u) {\n"
+@@ -114,11 +91,12 @@
+         "        bool inRange = (h.id >= 0.0f) && (h.id < 16777216.0f);\n"
+         "        w = G3Candidate {5u, h.id, h.d, inRange ? material(h.id, surfaceColors, _buffer_sizes).w : -1.0f};\n"
+         "    } else if (h.kind == 1u) {\n"
+-        "        M3SceneHit p = m3_flying(p_20, r_3, M3SceneHit {12600.0, -1.0, 0u, 0.0, metal::float3(0.0)}, g, vehicleColors, nativeVehicle, _buffer_sizes);\n"
+-        "        bool ok = (p.kind >= 1u) && (p.kind <= 3u) && (p.d == h.d) && (p.id >= 0.0f) && (p.id < 16777216.0f);\n"
+-        "        // Never index a table with an unproven ID: kind 7 is rejected by g3_commit.\n"
+-        "        w = ok ? G3Candidate {1u + p.kind, p.id, h.d, vehiclePaint(p.id, vehicleColors, _buffer_sizes).w}\n"
+-        "               : G3Candidate {7u, -1.0f, h.d, -1.0f};\n"
++        "        // Aircraft fields are borrowed from the parent's A observation (not\n"
++        "        // independent); M3 independently confirms the winner and distance bits.\n"
++        "        // No table is read here, so no unproven ID can index one.\n"
++        "        bool ok = (parent.kind >= 2u) && (parent.kind <= 4u) &&\n"
++        "                  (as_type<uint>(parent.distance) == as_type<uint>(h.d));\n"
++        "        w = ok ? parent : G3Candidate {7u, -1.0f, h.d, -1.0f};\n"
+         "    }\n"
+         "    return w;\n"
+         "}\n"
+@@ -139,15 +117,17 @@
+     digest = M3._h(src)
+     root = Path(os.environ.get("D", "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02"))
+     for old in _RETIRED:
+-        same = (root / old).exists() and \
+-            (root / old).read_bytes() == Path(manifest).read_bytes()
+-        if (root / old).exists() and not same and digest in _shas(root / old, key):
++        if not (root / old).exists():
++            continue
++        if (root / old).read_bytes() == Path(manifest).read_bytes():
++            raise ValueError(f"diag: {old} is a retired parent's manifest (no old-G entry)")
++        if digest in _shas(root / old, key):
+             raise ValueError(f"diag: input is a retired parent's plane ({old}); do not mix with the new parent")
+     if digest not in _shas(manifest, key):
+         raise ValueError(f"diag: input SHA not listed under {key} in {manifest}")
+     gc3 = "inline void g3_commit(" in src and "struct G3Candidate {" in src
+-    if "struct G3Observation {" not in src or not (gc3 or "inline void g3_observe(" in src):
+-        raise ValueError("diag: not a G3 A-arm GP219 diagnostic library")
++    if "struct G3Observation {" not in src or not gc3:
++        raise ValueError("diag: not a GC3-style A-arm GP219 diagnostic library (g3_commit/G3Candidate)")
+     if src.count("uint word = " + PAYLOADS[payload] + " | (obs.kind << 24u) | obs.prim;") != 1:
+         raise ValueError("diag: payload does not match the G3 library")
+     if M3_MARK in src or DBEGIN in src:
+@@ -174,19 +154,12 @@
+             "vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes")
+     sig = M3.signature(M3.function(base, "Bounce scene_ray"))
+     params = sig[len("Bounce scene_ray("): -len(") {")]
+-    if gc3:
+-        if entry.count(_COMMIT) != 1:
+-            raise ValueError("diag: GC3 commit drifted")
+-        hook = ("    obs = G3Observation {};  // M3 independent A record replaces the parent's\n"
+-                "    g3_commit(obs, m3_a_candidate(" + args + "), _e41.d);")
+-        new_entry = entry.replace(_COMMIT, _COMMIT + "\n" + hook, 1)
+-        tail = _candidate(params)
+-    else:  # retired parents (old G, GI): research only, own manifest required
+-        line = [l for l in entry.split("\n") if l.startswith(_CALL)][0]
+-        hook = "    m3_a_observe(obs, _e41.d, " + args + ");"
+-        new_entry = entry.replace(line, line + "\n" + hook, 1)
+-        tail = _observe(params)
+-    funcs = (DBEGIN + "\n" + M3._air(base, shade=False) + "\n" + _land(base) + tail + DEND + "\n\n")
++    if entry.count(_COMMIT) != 1:
++        raise ValueError("diag: GC3 commit drifted")
++    # Replace the single commit: duplicate emission keeps tripping obs.kind != 0.
++    hook = "    g3_commit(obs, m3_a_candidate(winner, " + args + "), _e41.d);  // M3 independent A record"
++    new_entry = entry.replace(_COMMIT, hook, 1)
++    funcs = (DBEGIN + "\n" + _land(base) + _candidate(params) + DEND + "\n\n")
+     at = out.index(entry)
+     out = out[:at] + funcs + new_entry + out[at + len(entry):]
+     for mark in (G3_MARK, "// duo219 GP219 GC3 A glass only"):

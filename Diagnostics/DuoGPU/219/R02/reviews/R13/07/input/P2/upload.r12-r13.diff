@@ -1,0 +1,319 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R12/P2/upload.rs	2026-12-20 06:20:08
++++ upload.rs	2026-12-20 06:28:36
+@@ -1,4 +1,14 @@
+-//! 07 / P2 · R12 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R13 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R13 (D/reviews/R12/07/development.md): Direct leases retire through
++//! S6 R12 `retire_after(lease, ring_last_use, contiguous watermark)`;
++//! `health()` no longer lets a lent ledger look idle (`ledger_known`,
++//! `pool_idle`); a whole-pool surrender protocol for M2 (default off):
++//! `stop_borrowing` → `abandon_direct_pool(tracker)` → `release_pins` →
++//! `pool_release().can_destroy`, refusing (and keeping every pin) unless
++//! borrowing stopped, no writer holds the ledger, S6 abandoned the pool
++//! and the contiguous watermark covers the pinned uses. Rebuild (new pool,
++//! whole build) and destroy (S6 `drained`, ring quiet) are reported apart.
+ //!
+ //! R12 (D/reviews/R11/07/development.md): one read-only report entry
+ //! `Solar::health()` (live generation kept on every failure, prev pin,
+@@ -394,8 +404,49 @@
+     pub retiring_leases: usize,
+     /// `begin_direct` would return `Rejected(Pool)` right now.
+     pub direct_blocked: bool,
++    /// R13: false while a Direct ledger is lent — `cleanup_pending` and
++    /// `abandoned` are then unknown, not "false".
++    pub ledger_known: bool,
++    /// R13: definitely idle (Direct, ledger in hand, no candidate, no
++    /// quarantine, no pending cleanup, not abandoned, not surrendering).
++    pub pool_idle: bool,
++    /// R13: whole-pool surrender protocol (see `PoolRelease`).
++    pub surrendering: bool,
++    pub can_rebuild: bool,
++    pub can_destroy: bool,
++    /// R13: releasing live / prev pins needs `completed >= pinned_until`.
++    pub pinned_until: u64,
++    /// R13: P2's contiguous completion watermark.
++    pub completed: u64,
+ }
+ 
++/// R13: refusal of a surrender step. Nothing was released; everything
++/// stays pinned / owned as before.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Refuse {
++    /// Whole backend: use the ordinary `trim`; no S6 ledger involved.
++    NotDirect,
++    /// `stop_borrowing` has not run.
++    NotStopped,
++    /// A Job (writer) holds the ledger: cancel it and `end` it first.
++    LedgerLent,
++    /// The contiguous watermark does not cover the pinned entries yet.
++    InFlight { need: u64, completed: u64 },
++    /// S6 refused (e.g. `abandon_pool` → Stale, or not abandoned yet).
++    Ledger(dirty::Error),
++}
++
++/// R13: rebuild vs destroy, kept apart (see `Solar::pool_release`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PoolRelease {
++    pub can_rebuild: bool,
++    pub can_destroy: bool,
++    pub outstanding_leases: usize,
++    pub retiring_leases: usize,
++    pub need: u64,
++    pub completed: u64,
++}
++
+ /// R6: explicit CPU / GPU capacities of one profile (bytes unless noted).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Capacity {
+@@ -595,9 +646,14 @@
+     /// Job holds it (discards and retires are then queued).
+     ledger: Option<dirty::SlotLedger>,
+     /// Direct: leases of retired generations awaiting `ledger.retire`.
+-    retiring: Vec<dirty::SlotLease>,
++    /// R13: with the ring entry's last submitted use (S6 R12 `retire_after`
++    /// floor; the physical binding can outlive its last certified sample).
++    retiring: Vec<(dirty::SlotLease, u64)>,
+     /// Direct: stages discarded while the ledger was checked out.
+     dead_plans: Vec<Arc<dirty::Plan>>,
++    /// R13: `stop_borrowing` ran (irreversible): no begin, no acquire, no
++    /// staging on this pool; only the whole-pool surrender protocol.
++    surrender: bool,
+     ring: Vec<Ring<M, K>>,
+     live: Option<usize>,
+     /// Newest generation of the previous AS snapshot, pinned until a frame
+@@ -877,6 +933,7 @@
+             ledger,
+             retiring: Vec::new(),
+             dead_plans: Vec::new(),
++            surrender: false,
+             ring: Vec::new(),
+             live: None,
+             prev: None,
+@@ -1068,6 +1125,11 @@
+     /// * not certified: a real resident pair; bind it with flags 0.
+     /// * None: no activated table → arm A / original library.
+     pub fn acquire(&mut self, serial: u64, as_snapshot: u32) -> Option<Bound<'_, M, K>> {
++        // R13: a surrendering pool takes no new frame use (its pins must be
++        // able to drain): arm A, never a flags-0 bind of this pool.
++        if self.surrender {
++            return None;
++        }
+         let live = self.live?;
+         // R6: decide everything (and every fallible conversion) before any
+         // state changes, so an early `None` leaves no pin, no use record and
+@@ -1348,7 +1410,11 @@
+     /// R12: the single read-only report entry for M2 / S6 (see `Health`).
+     /// While the ledger is lent, `cleanup_pending` / `abandoned` reflect
+     /// the last state P2 can see (false) and `ledger_lent` is set.
++    /// R13: while the ledger is lent, `ledger_known` is false — then
++    /// `cleanup_pending` / `abandoned` say nothing and `pool_idle` is false
++    /// (S6 R12: never infer an idle pool from the other booleans).
+     pub fn health(&self) -> Health {
++        let release = self.pool_release();
+         let pending = self.ledger.as_ref().is_some_and(|l| l.cleanup_pending());
+         let abandoned = self.ledger.as_ref().is_some_and(|l| l.abandoned());
+         let quarantined = self.quarantined_plans();
+@@ -1363,8 +1429,143 @@
+             cleanup_pending: pending,
+             abandoned,
+             retiring_leases: self.retiring.len(),
+-            direct_blocked: self.direct && (quarantined > 0 || abandoned),
++            direct_blocked: self.direct && (self.surrender || quarantined > 0 || abandoned),
++            ledger_known: !(self.direct && self.ledger.is_none()),
++            pool_idle: self.direct
++                && self.ledger.is_some()
++                && !self.surrender
++                && self.staged.is_none()
++                && quarantined == 0
++                && !pending
++                && !abandoned,
++            surrendering: self.surrender,
++            can_rebuild: release.can_rebuild,
++            can_destroy: release.can_destroy,
++            pinned_until: release.need,
++            completed: self.completed,
++        }
++    }
++
++    /// R13: largest last submitted use of the pinned live / prev entries.
++    fn pinned_until(&self) -> u64 {
++        [self.live, self.prev]
++            .into_iter()
++            .flatten()
++            .map(|i| self.ring[i].last_use)
++            .max()
++            .unwrap_or(0)
++    }
++
++    /// R13: read-only state of the whole-pool surrender protocol.
++    /// `can_rebuild`: this Direct pool will never be written again (borrow
++    /// stopped + S6 `abandoned`), so M2 may build a NEW pool / ledger /
++    /// Solar with a new resource version and a whole build — this Solar
++    /// must stay alive. `can_destroy`: additionally no pin, no candidate,
++    /// no lease left (S6 `drained`), every ring entry's last use within the
++    /// contiguous watermark; the host still waits for its own command
++    /// references before freeing the buffers.
++    pub fn pool_release(&self) -> PoolRelease {
++        let abandoned = self.ledger.as_ref().is_some_and(|l| l.abandoned());
++        let can_rebuild = self.direct && self.surrender && abandoned;
++        let quiet = self.ring.iter().all(|r| r.last_use <= self.completed);
++        let can_destroy = can_rebuild
++            && self.live.is_none()
++            && self.prev.is_none()
++            && self.staged.is_none()
++            && self.retiring.is_empty()
++            && quiet
++            && self.ledger.as_ref().is_some_and(|l| l.drained());
++        PoolRelease {
++            can_rebuild,
++            can_destroy,
++            outstanding_leases: self.ledger.as_ref().map_or(0, |l| l.outstanding_leases()),
++            retiring_leases: self.retiring.len(),
++            need: self.pinned_until(),
++            completed: self.completed,
++        }
++    }
++
++    /// R13 step 1 (Direct, irreversible): stop borrowing this pool. From
++    /// now on `begin*` → `Rejected(Pool)`, `acquire` → None (arm A, never
++    /// a flags-0 bind of an empty table), `end` never stages. The waiting
++    /// candidate is dropped by its own ticket (checked discard). A running
++    /// Job keeps the ledger until M2 cancels it and calls `end`. Whole: no-op.
++    pub fn stop_borrowing(&mut self) {
++        if !self.direct {
++            return;
++        }
++        self.surrender = true;
++        if self.staged.is_some() {
++            self.discard();
++        }
++    }
++
++    /// R13 step 2: with the ledger back (no writer), revoke this pool's
++    /// tracker authority (`tracker.cancel()`) and make S6 abandon the pool
++    /// (taking over revoked writers / uncleared private pages, which die
++    /// with the allocation). Refusal changes no ring, lease or pool state.
++    /// Idempotent once abandoned.
++    pub fn abandon_direct_pool(&mut self, tracker: &mut dirty::Tracker) -> Result<PoolRelease, Refuse> {
++        if !self.direct {
++            return Err(Refuse::NotDirect);
++        }
++        if !self.surrender {
++            return Err(Refuse::NotStopped);
++        }
++        if self.ledger.is_none() {
++            return Err(Refuse::LedgerLent);
++        }
++        if self.staged.is_some() {
++            self.discard();
++        }
++        if !self.ledger.as_ref().is_some_and(|l| l.abandoned()) {
++            tracker.cancel();
++            match self.ledger.as_mut().map(|l| l.abandon_pool()) {
++                Some(Ok(())) => {}
++                Some(Err(e)) => return Err(Refuse::Ledger(e)),
++                None => return Err(Refuse::LedgerLent),
++            }
++        }
++        // Queued plans now report Stale (nothing of theirs is clearable on
++        // an abandoned pool) and leave the queue; leases keep retiring.
++        self.flush_direct();
++        Ok(self.pool_release())
++    }
++
++    /// R13 step 3: release the live / prev pins of an abandoned pool — only
++    /// when borrowing stopped, the ledger is back (no writer), S6 reports
++    /// `abandoned`, and the contiguous watermark covers every pinned
++    /// entry's last submitted use. Otherwise refuse and keep both pinned.
++    /// On success their leases move to the retiring queue (with their last
++    /// use as floor) through the ordinary `reclaim`; `acquire` stays None.
++    pub fn release_pins(&mut self) -> Result<PoolRelease, Refuse> {
++        if !self.direct {
++            return Err(Refuse::NotDirect);
++        }
++        if !self.surrender {
++            return Err(Refuse::NotStopped);
++        }
++        let Some(l) = self.ledger.as_ref() else {
++            return Err(Refuse::LedgerLent);
++        };
++        if !l.abandoned() {
++            return Err(Refuse::Ledger(dirty::Error::Stale));
++        }
++        let need = self.pinned_until();
++        if self.completed < need {
++            return Err(Refuse::InFlight {
++                need,
++                completed: self.completed,
++            });
++        }
++        if self.staged.is_some() {
++            self.discard();
+         }
++        self.live = None;
++        self.prev = None;
++        self.live_view = None;
++        self.reclaim();
++        Ok(self.pool_release())
+     }
+ 
+     /// Direct: flush queued discards and retire leases whose generations
+@@ -1387,7 +1588,10 @@
+             let _ = l.retry_cleanup(|s| clear_page(&*gpu, cap, s));
+         }
+         // Refused (ticket still authorised, watermark short) → keep, retry.
+-        self.retiring.retain_mut(|lease| l.retire(lease, done).is_err());
++        // R13 (S6 R12): `retire_after` with the ring's last submitted use;
++        // `done` is P2's contiguous watermark, never an out-of-order max.
++        self.retiring
++            .retain_mut(|(lease, last)| l.retire_after(lease, *last, done).is_err());
+         // R6: free / held counts come from S6, never from a P2 copy.
+         self.stats.direct_ledger_free = l.free_count() as u64;
+     }
+@@ -1518,7 +1722,8 @@
+             // to the S6 ledger (pages free once no newer lease shares them).
+             if self.ring[i].gen == g && !self.pinned(i) {
+                 if let Some(lease) = self.ring[i].lease.take() {
+-                    self.retiring.push(lease);
++                    let last = self.ring[i].last_use;
++                    self.retiring.push((lease, last));
+                 }
+             }
+         }
+@@ -1834,6 +2039,11 @@
+         plan: &Plan,
+         local_plan: Option<&dirty::Plan>,
+     ) -> Result<Job<K>, Outcome> {
++        // R13: surrendering pool (both entry points).
++        if self.surrender {
++            self.stats.pool_rejects += 1;
++            return Err(Outcome::Rejected(Fault::Pool));
++        }
+         self.reclaim();
+         let held = if self.direct {
+             self.ledger.is_none()
+@@ -2165,6 +2375,13 @@
+         // this is the second (EXACT_DONE → SEALED). Any
+         // failure joins the common cleanup below; a dropped Local revokes the
+         // grant. Full builds carry no Local.
++        // R13: a pool that stopped borrowing never stages: fail before the
++        // second seal, so the Local is dropped (revoked), not sealed.
++        let r = if self.surrender && r.is_ok() {
++            Err(Outcome::Rejected(Fault::Pool))
++        } else {
++            r
++        };
+         let r = match (r, full) {
+             (Ok(()), false) => match local {
+                 Some(lc) => lc.finish(&dir).map_err(Outcome::Rejected),
+@@ -2318,7 +2535,8 @@
+         grant: &DirectGrant,
+         plan: &Plan,
+     ) -> Result<Job<dirty::Key>, Outcome> {
+-        if !self.direct {
++        // R13: a pool in the surrender protocol never takes a new writer.
++        if !self.direct || self.surrender {
+             self.stats.pool_rejects += 1;
+             return Err(Outcome::Rejected(Fault::Pool));
+         }

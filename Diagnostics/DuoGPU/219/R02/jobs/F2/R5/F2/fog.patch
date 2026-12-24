@@ -1,0 +1,164 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -5472,15 +5472,15 @@
+                                         metal::float4 _e2350 = tonemap(_e2349);
+                                         return _e2350;
+                                     }
++                                    metal::float3 f2Rgb = {};
++                                    bool f2Ready = false;
+                                     if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+                                         metal::float3 _e2359 = n_27;
+                                         metal::float3 _e2360 = c_23;
+                                         float _e2361 = vis_3;
+                                         metal::float3 _e2365 = facade_glass(p_72, _e2359, _e2360, light_5 * _e2361, footprint_1, material_1 == 37.0, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-                                        metal::float3 f2Tower = _e2365;
+-                                        metal::float3 f2Haze = fog(f2Tower, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                        metal::float4 f2Mapped = tonemap(f2Haze);
+-                                        return f2Mapped;
++                                        f2Rgb = _e2365;
++                                        f2Ready = true;
+                                     } else {
+                                         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+                                             metal::float3 _e2387 = c_23;
+@@ -5557,11 +5557,14 @@
+                                         }
+                                         if (((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) {
+                                             metal::float3 _e2569 = c_23;
+-                                            metal::float3 f2Side = _e2569;
+-                                            metal::float3 f2Haze = fog(f2Side, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                            metal::float4 f2Mapped = tonemap(f2Haze);
+-                                            return f2Mapped;
++                                            f2Rgb = _e2569;
++                                            f2Ready = true;
+                                         }
++                                    }
++                                    if (f2Ready) {
++                                        metal::float3 f2Haze = fog(f2Rgb, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++                                        metal::float4 f2Mapped = tonemap(f2Haze);
++                                        return f2Mapped;
+                                     }
+                                 } else {
+                                     float _e2577 = n_27.y;
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -5468,15 +5468,15 @@
+                                         metal::float4 _e2350 = tonemap(_e2349);
+                                         return _e2350;
+                                     }
++                                    metal::float3 f2Rgb = {};
++                                    bool f2Ready = false;
+                                     if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+                                         metal::float3 _e2359 = n_27;
+                                         metal::float3 _e2360 = c_23;
+                                         float _e2361 = vis_3;
+                                         metal::float3 _e2365 = facade_glass(p_72, _e2359, _e2360, light_5 * _e2361, footprint_1, material_1 == 37.0, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-                                        metal::float3 f2Tower = _e2365;
+-                                        metal::float3 f2Haze = fog(f2Tower, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                        metal::float4 f2Mapped = tonemap(f2Haze);
+-                                        return f2Mapped;
++                                        f2Rgb = _e2365;
++                                        f2Ready = true;
+                                     } else {
+                                         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+                                             metal::float3 _e2387 = c_23;
+@@ -5553,11 +5553,14 @@
+                                         }
+                                         if (((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) {
+                                             metal::float3 _e2569 = c_23;
+-                                            metal::float3 f2Side = _e2569;
+-                                            metal::float3 f2Haze = fog(f2Side, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                            metal::float4 f2Mapped = tonemap(f2Haze);
+-                                            return f2Mapped;
++                                            f2Rgb = _e2569;
++                                            f2Ready = true;
+                                         }
++                                    }
++                                    if (f2Ready) {
++                                        metal::float3 f2Haze = fog(f2Rgb, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++                                        metal::float4 f2Mapped = tonemap(f2Haze);
++                                        return f2Mapped;
+                                     }
+                                 } else {
+                                     float _e2577 = n_27.y;
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -5468,15 +5468,15 @@
+                                         metal::float4 _e2350 = tonemap(_e2349);
+                                         return _e2350;
+                                     }
++                                    metal::float3 f2Rgb = {};
++                                    bool f2Ready = false;
+                                     if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+                                         metal::float3 _e2359 = n_27;
+                                         metal::float3 _e2360 = c_23;
+                                         float _e2361 = vis_3;
+                                         metal::float3 _e2365 = facade_glass(p_72, _e2359, _e2360, light_5 * _e2361, footprint_1, material_1 == 37.0, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-                                        metal::float3 f2Tower = _e2365;
+-                                        metal::float3 f2Haze = fog(f2Tower, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                        metal::float4 f2Mapped = tonemap(f2Haze);
+-                                        return f2Mapped;
++                                        f2Rgb = _e2365;
++                                        f2Ready = true;
+                                     } else {
+                                         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+                                             metal::float3 _e2387 = c_23;
+@@ -5553,11 +5553,14 @@
+                                         }
+                                         if (((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) {
+                                             metal::float3 _e2569 = c_23;
+-                                            metal::float3 f2Side = _e2569;
+-                                            metal::float3 f2Haze = fog(f2Side, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                            metal::float4 f2Mapped = tonemap(f2Haze);
+-                                            return f2Mapped;
++                                            f2Rgb = _e2569;
++                                            f2Ready = true;
+                                         }
++                                    }
++                                    if (f2Ready) {
++                                        metal::float3 f2Haze = fog(f2Rgb, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++                                        metal::float4 f2Mapped = tonemap(f2Haze);
++                                        return f2Mapped;
+                                     }
+                                 } else {
+                                     float _e2577 = n_27.y;
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -5469,15 +5469,15 @@
+                                         metal::float4 _e2350 = tonemap(_e2349);
+                                         return _e2350;
+                                     }
++                                    metal::float3 f2Rgb = {};
++                                    bool f2Ready = false;
+                                     if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {
+                                         metal::float3 _e2359 = n_27;
+                                         metal::float3 _e2360 = c_23;
+                                         float _e2361 = vis_3;
+                                         metal::float3 _e2365 = facade_glass(p_72, _e2359, _e2360, light_5 * _e2361, footprint_1, material_1 == 37.0, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-                                        metal::float3 f2Tower = _e2365;
+-                                        metal::float3 f2Haze = fog(f2Tower, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                        metal::float4 f2Mapped = tonemap(f2Haze);
+-                                        return f2Mapped;
++                                        f2Rgb = _e2365;
++                                        f2Ready = true;
+                                     } else {
+                                         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+                                             metal::float3 _e2387 = c_23;
+@@ -5554,11 +5554,14 @@
+                                         }
+                                         if (((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) {
+                                             metal::float3 _e2569 = c_23;
+-                                            metal::float3 f2Side = _e2569;
+-                                            metal::float3 f2Haze = fog(f2Side, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-                                            metal::float4 f2Mapped = tonemap(f2Haze);
+-                                            return f2Mapped;
++                                            f2Rgb = _e2569;
++                                            f2Ready = true;
+                                         }
++                                    }
++                                    if (f2Ready) {
++                                        metal::float3 f2Haze = fog(f2Rgb, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++                                        metal::float4 f2Mapped = tonemap(f2Haze);
++                                        return f2Mapped;
+                                     }
+                                 } else {
+                                     float _e2577 = n_27.y;

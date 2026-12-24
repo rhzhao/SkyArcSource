@@ -1,0 +1,1840 @@
+--- a/api.md
++++ b/api.md
+@@ -1,25 +1,26 @@
+-# M5 R7 离线接口
++# M5 R8 离线接口
+ 
+-Python 3.9+、NumPy、Pillow。在本目录运行。只读 D 下 baseline、reviews/R4 至 R6、packages/{lab01,dev220a,dev221c}/proof，以及 handoff.py 指定的 M1 R7 同轮交件。未调用其他岗位的检查器、旧判分工具或任何运行程序。脚本的输出文件须为新文件。
++Python 3.9+、NumPy、Pillow。在本目录或本岗私有还原目录运行。只读 D 下的 baseline、reviews/R4 至 R7 以及 packages/{lab01,dev220a,dev221c}/proof。M1 R8 所需原件随本稿保留。不要将 tmp、报告或补丁混入应用。无设备、无运行探针。以下只跑 CPU 夹具和已冻结资料的静态核对。
+ 
+ ```sh
++set -eu
+ export TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
+ mkdir -p "$TMPDIR"
+ shasum -a 256 -c manifest.sha256
++python3 -B r8_controls.py
+ sh run_checks.sh
+ X=$(mktemp -d "$TMPDIR/recheck.XXXXXX")
+-for pair in field_review:fields crossread:crossread evidence_scope:scope build_index:builds handoff:handoff
++for pair in field_review:fields crossread:crossread evidence_scope:scope build_index:builds handoff:handoff batch:batch commute:commute
+ do
+     module=${pair%:*}
+     file=${pair#*:}.json
+-    python3 -B "$module.py" "$X/$file" || exit 1
+-    cmp "$X/$file" "evidence/$file" || exit 1
++    python3 -B "$module.py" "$X/$file"
++    cmp "$X/$file" "evidence/$file"
+ done
+ ```
+ 
+-- 单跑本轮负控用 `python3 -B r7_controls.py`。stage 的合成文件无耗时数据。libtable.py 为 M1 原件。selection.expected 接受时段、画质、天气、夜库加载状态，返回允许库集合与说明。空集合须保留缺证。library_for 给要求单值的调用者，无法确定时中止。未知画质仅能预测硬件库，不构成可比画质。只有 1 和 2 有正式图像规格。stage 只能证明表内一致，GPv1 无城镇佐证时不放行混合夜间。诊断四平面仍只支持原晴天口径。
+-- field_review.py 从冻结清单按文档枚举，不载入 grade.py。crossread.py 按文件名另枚举，以轮次、相对路径、原字节 SHA 对齐。与 R6 M1 作者保存的旧结果只做同版一致性比对，未运行旧版分级。公共判级唯一入口仍是 grade_pin.py。proof.py 只处理输入来源和用途。
+-- build_index.py 的历史索引从受限清单路径取件，核 valid.json、embedded.json、五槽目录与诊断源文字节。lookup 的键恰为 build、package、manifest、arm、purpose、plane、receipt_sha256、five_slots。缺件返回 MISSING，多义返回 AMBIGUOUS，矛盾拒绝。单一匹配仅得 ARCHIVE_TEXT_ONLY。索引不证明设备运行或真实封包前的先后顺序。
+-- text_index.py 在相同工具、A1、补丁、模式、夜策略、选项、目录、五槽下给文本键。命中也不能继承包归属。handoff.py 只读锁定的 M1 R7 清单和报告。跨轮替换会拒收。M1 数据变更需另行审查，不以候选自报为信任根。
+-- evidence/scope.json 的 diagnostics 按构建与时段分开。0 白天、1 黄昏，其他键拒绝。frames 每一行的 profile 是 profiles 的零基下标，对应 archived_proved 和 archived_missing。conflicts 单列。这是历史报告索引，不读取原帧或重判。evidence/R5 留存旧分层、掩蔽反例和零掩码原件。
+-- 顶层全量稿包含原诊断源码和不接线的 patch.py。差异补丁相对冻结 R6 M5 的顶层 py、sh、json、csv、in、api.md 及 sync 下的 md。私有空目录中复制这些父本文件，执行 patch -p1 -F 0，再带入本稿 evidence/peer 作为比较数据。报告、原件、产物和校验清单另附。退出零只表示脚本完成。
++- patch 还原以 D/reviews/R7/MSL/input/M5 顶层 .py、.in、.sh、.csv、.json、api.md 和 sync/*.md 为父本。在本岗空目录复制该集合并执行 `patch -s -p1 -F 0 < /绝对路径/r7-to-r8.patch`。带入 R8 的 evidence/peer 和 evidence/R5，生成结果对照本稿 evidence 下七个 JSON。完整稿从本目录直接运行。只有完整稿使用本目录清单。历史脚本不在本轮运行清单中。
++- 固定照片收件走 prepare.fixed_record 或 gi220.py 的 --shots，四个输入顺序为 A-E、G-E、A-C、G-C，变体 GI 对应 220，GC3 对应 221。照片应用回执使用 data/photos219.json，Nora 用 data/nora219.json。每个身份、CSV 顺序、CRC、运行设置、设备、库和摘要均须吻合。GP 数据另核原命令、小端字、材质、距离和命中。缺件不补写，照片缺应用回执不能进正式收件。四平面单列每个 app 缺项。拒收原因可见 report.json，确定性差异返回 1，缺证或待审返回 2。源码检查完成的 0 无放行含义。
++- 选库口径见 [同步说明](sync/r8.md)。正式输入要求完整能见度。GP 四平面限原晴天系列，另核 Globals[176]。实际飞行记录的能见度还未验证，手工补元数据不能充当旧包实收。CPU 负控使用 3×2 输入、6×4 输出和模拟飞行表。
++- batch.py 对齐 R5 分层索引、R7 与 R8 M1 收件列表，保留失败批次、失配、图号和缺证。handoff.py 只读 R7 冻结原件。evidence_scope.py 的 diagnostics 每帧以 profile 下标关联 archived_proved、archived_missing、R8_unverified，conflicts 单列。未重新读取实拍图片。
++- commute.py 是可单独停用的标准库检查。对 8 个 F1 系列的 off、split、on 分列，字节差分保留重复行和换行。仅按 A1 特化位置平移补丁，触及特化行、差分不同、位置不符或缺入口时保留人工复查。输出 first_different_block 与 first_change.offset 从 0 开始，行号从 1 开始。未导入或执行 F1、M1 的转换器。无编译或画质推断。
+--- a/audit.py
++++ b/audit.py
+@@ -10,7 +10,7 @@
+ MOTION = "id period scene city t x y z speed mach bank yaw pitch quality rt fx w h out_w out_h weather".split()
+ POSE = "cx cy cz agl gear shot aircraft throttle planar".split()
+ RUN_FIELDS = ["launch.run","launch.library_summary","export_hashes","device.app","device.pin","build","quality","rt","fx","resolution","period",
+-              "weather","flight.status","low_power","interrupted","flight.pose","route.arm","route.serial",
++              "weather","visibility","flight.status","low_power","interrupted","flight.pose","route.arm","route.serial",
+               "route.resources","route.library","route.library_sha256","route.planar","trajectory_equal"]
+ CAPTURE_FIELDS = ["GP219v1","payload_crc32","same_command_receipt","command.seal","actual_selection",
+                   "town_sha256","inputs_sha256_equal","globals","camera","world","land","city","active",
+@@ -78,7 +78,8 @@
+         check(crc[name]==f"{zlib.crc32((d/name).read_bytes()):08x}","stale Nora CRC "+name)
+ 
+ 
+-def ordered_tables(tables,q,p,arm,origin,lib,h,res,shots,weather,stage=False):
++def ordered_tables(tables,q,p,arm,origin,lib,h,res,shots,weather,stage=False,*,visibility=None,full=None):
++    import selection
+     flight,route,trace=tables
+     count=690 if trace else len(shots)
+     check(len(flight)==len(route)==count and (not trace or len(trace)==690),"partial export")
+@@ -87,6 +88,12 @@
+     out=[]
+     for i,(f,r) in enumerate(zip(flight,route),1):
+         why=f"row {i}"
++        climates=[f,r]+([trace[i-1]] if trace else [])
++        if selection.visibility(*climates,csv=True) not in (None,visibility):
++            raise ValueError(why+" visibility conflict")
++        for observation in climates[1:]:
++            check(observation.get("weather",str(weather))==str(weather),why+" route or Nora weather conflict")
++        selection.observe(r["library"],p,q,weather,full,visibility,why)
+         check(r["hidden_sea"]=="0" and f["streaming"] in ("0","1") and
+               all(int(v)>=0 for v in (r["uploads"],r["charged"],f["skips"])),why+" invalid stream/sea state")
+         check(r["serial"]==str(i) and r["requested"]==r["actual"]==r["arm"]==arm and
+@@ -141,7 +148,7 @@
+         diff={k:[r[k] for r in rows] for k in ("streaming","uploads","charged","skips")
+               if len({r[k] for r in rows})!=1}
+         out.append(dict(serial=i,pose_sha256=rows[0]["pose_sha256"],dispatch_differences=diff,
+-                        proved=RUN_FIELDS+(["nora.pose","nora.shot","nora.aircraft"] if runs[0]["app"] else []),
++                        proved=RUN_FIELDS+(["nora.pose","nora.shot","nora.aircraft"] if runs[0]["nora"] else []),
+                         missing=MISSING+CAPTURE_FIELDS+["shadow","mirror","foliage","output_rgba","inputs.sources","C03.content","receipt.epoch","receipt.cb_epoch","installed_objects","encoded_bindings","producer_bindings","fine_water_draws","glass_coverage","positive_glass_hit"],
+                         status="TELEMETRY_ONLY"))
+     return out
+--- /dev/null
++++ b/batch.py
+@@ -0,0 +1,209 @@
++"""Offline ledger of already produced records. No raw captures, timing tables, or scorer runs."""
++from collections import Counter
++from pathlib import Path
++import argparse
++
++import build_index
++from frozen_inputs import D,parse,sha
++import field_review
++import grade_pin
++import handoff
++import proof
++import selection
++from verify import check,save,unique
++
++HERE=Path(__file__).resolve().parent
++PINS="886ddb364732679a47b563b424fcafb9f1c8e7ff691647cd27ac1128009c871e"
++DIR=HERE/"evidence/peer/r8"
++BATCH="regrade-094346"
++OLD="evidence/"+handoff.BATCH+"/"
++NEW="evidence/"+BATCH+"/"
++FAILED="evidence/failed-run/regrade-094244-脚本变量冲突/status.txt"
++
++
++def snapshot():
++    pins=build_index.read(HERE/"evidence/peer/r8.sha256",PINS)
++    items=unique((k,h) for h,k in (s.split("  ",1) for s in pins.decode().splitlines()))
++    peer=HERE/"evidence/peer"
++    source=build_index.read(peer/"m1-r8-source.sha256",
++        "f35dbf2d5b9dc362ba4f1464f67c976da4fb09c79271fcf24d66aefaddbd41bb")
++    evidence=build_index.read(peer/"m1-r8-evidence.sha256",
++        "20c05ec2988305f9205db7d4aa0624e46085400a8c03b54bf35ac64120e7f992")
++    enrolled=unique((n,h) for blob in (source,evidence) for h,n in
++                    (s.split("  ",1) for s in blob.decode().splitlines()))
++    check(len(items)==48 and items.items()<=enrolled.items(),"input not in peer final")
++    local={"libtable2.py":HERE/"libtable2.py","grade.py":HERE/"grade.py",
++           "evidence/libtable2.json":HERE/"evidence/peer/libtable2.json"}
++    data={k:build_index.read(local.get(k,DIR/k),h) for k,h in items.items()}
++    check(data["grade.py"]==grade_pin.verified(grade_pin.LOCAL) and
++          sha(data["libtable2.py"])==selection.PIN and
++          data["evidence/libtable2.json"]==(HERE/"evidence/peer/libtable2.json").read_bytes(),
++          "shared table or grader drift")
++    return data
++
++
++def task_steps(log,receipts):
++    expected={"planes220","planes221","intake-220","intake-221"}
++    expected.update(action+"-"+k for k in receipts for action in ("回读","收据"))
++    rows=unique((name,(state,rc)) for state,name,rc in
++                (s.split() for s in log.decode().splitlines()))
++    check(set(rows)==expected and len(rows)==44,"wrong step inventory")
++    for name,(state,rc) in rows.items():
++        check(state=="正常" and rc=="rc=0","unexpected task status "+name)
++    return len(rows)
++
++
++def checks(data):
++    # The 20 pairs are pinned to one successful check batch. Their paths are data only.
++    results=[]
++    expected=set()
++    for b in (220,221):
++        package=build_index.package(b)
++        for role,tag in [*(("adm",arm) for arm in ("F","FS","F2","G","GS")),
++                         ("diag","GP"),*(("plane",p) for p in build_index.PLANES)]:
++            key=role+str(b)+"-"+tag
++            expected.add(key)
++            raw=data[NEW+key+".json"]
++            first=data[NEW+"read-"+key+".json"]
++            row=parse(raw)
++            plane=role=="plane"
++            slots=package["planes" if plane else "arms"][tag]
++            path=(Path("tmp")/BATCH/("planes"+str(b))/tag if plane else
++                  D/"packages"/package["package"]/"proof/src/graphics/src/apple/bench219"/tag)
++            check(row["cand_dir"]==str(path) and row["package"] is (role=="adm") and
++                  row["tool_build"]=="R8" and field_review.assess(first)=="无效","check context "+key)
++            view=proof.classify(row,slots,role=="adm",tag,first)
++            check(not view["external_seal_verified"] and field_review.assess(raw)==view["static_grade"],
++                  "static disagreement "+key)
++            results.append(dict(receipt=key+".json",build=b,package=package["package"],manifest=package["manifest"],
++                                purpose=role,arm="GP" if plane else tag,plane=tag if plane else None,
++                                directory=str(path),five_slots=slots,check_sha256=sha(raw),
++                                source_sha256=sha(first),grade=view["static_grade"]))
++    check({p.name for p in (DIR/NEW).glob("*.json")}==
++          {prefix+k+".json" for k in expected for prefix in ("read-","")},"unexpected batch inventory")
++    n=task_steps(data[NEW+"status.txt"],expected)
++    failed=data[FAILED].splitlines()
++    abnormal=sum(r.startswith("异常".encode()) for r in failed)
++    check(abnormal>0 and b"regrade exit=1" in data["evidence/failed-run/regrade-094244.out"],
++          "old failed batch dropped")
++    return dict(attempts=2,complete=1,failed=1,
++                previous=dict(name="regrade-094244",status="FAILED",sha256=sha(data[FAILED]),
++                              retained_steps=len(failed),abnormal_steps=abnormal,consumed=False),
++                checked=dict(name=BATCH,steps=n,status="RECORDS_ONLY",sha256=sha(data[NEW+"status.txt"]),
++                             totals=Counter(x["grade"] for x in results),records=results))
++
++
++def files(row):
++    return unique((x["file"],x) for x in row["frames"])
++
++
++def reconcile(b,prior,old,new):
++    a=unique((r["run"],r) for r in prior["inventory"])
++    x=unique((r["run"],r) for r in old["runs"])
++    y=unique((r["run"],r) for r in new["runs"])
++    check(set(a)==set(x)==set(y) and len(a)=={220:38,221:148}[b],"lost historical run")
++    rows=[]
++    failures={}
++    for group in prior["groups"].values():
++        for shot,item in group["shots"].items():
++            for c in item["comparisons"]:
++                if c["status"]=="ROLLBACK_A":
++                    failures.setdefault(c["run"],[]).append(dict(shot=shot,**c["delta"]))
++    for name,rec in a.items():
++        left,right=x[name],y[name]
++        check(left["build"]==right["build"]==b and all(rec[k]==left[k]==right[k]
++              for k in ("arm","period","quality","mode")) and
++              all(left[k]==right[k] for k in ("dir","weather","plane")) and
++              right["dir"]==str(D/f"frames/b{b}/images"/rec["label"]),"changed identity "+name)
++        before,after=files(left),files(right)
++        check(list(before)==list(after),"missing or reordered frame "+name)
++        # Retain both old outcomes even if one evaluator didn't see the failure.
++        failed=any("失败" in s or s in ("拒收","INVALID","ROLLBACK_A")
++                   for s in (left["grade"],right["grade"],rec["grade"]))
++        rollback=failures.pop(rec["label"],[])
++        rule=right["fields"].get("选库规则",{})
++        missing=["visibility_in_intake","runtime_binding","external_consumption"]
++        if rec["mode"]=="photos":
++            missing.extend(["app_weather","app_visibility","app_crc_or_attestation"])
++        if rec["grade"]=="INCOMPLETE":
++            missing.extend(rec["missing"])
++        dusk=right["quality"]==right["period"]==1 and right["weather"]==0
++        if dusk:
++            missing.append("clear_dusk_rule")
++        check("visibility" not in left and "visibility" not in right,
++              "new visibility evidence needs separate review")
++        rows.append(dict(run=name,label=rec["label"],period=rec["period"],quality=rec["quality"],
++                         mode=rec["mode"],arm=rec["arm"],plane=right["plane"],frame_files=len(before),
++                         R5=rec["grade"],R7=left["grade"],R8_peer=right["grade"],
++                         R8_peer_rule=rule,disputed_selection=dusk and rule.get("state")=="已证",
++                         missing=missing,retained_failure=failed or bool(rollback),color_failures=rollback,
++                         M5="ROLLBACK_A" if rollback else "RETAIN_FAILURE" if failed else "INCOMPLETE"))
++    check(not failures,"unaccounted archived color failure")
++    colors=[c for row in rows for c in row["color_failures"]]
++    check(len(colors)==(7 if b==221 else 0),"changed color failure count")
++    return dict(build=b,planned=len(a),retained=len(rows),color_rollbacks=len(colors),
++                affected_pixels=sum(c["pixels"] for c in colors),peak=max((c["peak"] for c in colors),default=0),
++                status=Counter(r["M5"] for r in rows),
++                frame_files=sum(r["frame_files"] for r in rows),peer_selection_conflicts=sum(
++                    r["disputed_selection"] for r in rows),fixed=sum(r["mode"]=="photos" for r in rows),
++                R7_grades=Counter(r["R7"] for r in rows),R8_peer_grades=Counter(r["R8_peer"] for r in rows),
++                archived_pair_failures=new["archives"],eligible_for_comparison=0,rows=rows)
++
++
++def link(rows,checks,source):
++    indexed=unique(((x["build"],x["arm"],x["plane"]),x) for x in checks)
++    counts=Counter()
++    originals=unique((r["run"],r) for r in source["runs"])
++    for row in rows["rows"]:
++        peer=originals[row["run"]]
++        field=peer["fields"]["M1 静审"]
++        label=field["text"]
++        if field["state"]!="已证":
++            origin="NO_CHECK"
++        elif row["arm"] in ("A","VS","VO","V"):
++            check(label=="A 原文，无需检查","wrong baseline claim")
++            origin="BASELINE_TEXT"
++        else:
++            record=indexed[(rows["build"],row["arm"],row["plane"])]
++            check(label.startswith(str([record["receipt"]])+"：") and
++                  ("最低为"+record["grade"]) in label,"wrong static receipt")
++            row["check_sha256"]=record["check_sha256"]
++            origin="CHECK_TEXT_ONLY"
++        row["static_reference"]=origin
++        counts[origin]+=1
++    rows["static_references"]=counts
++
++
++def report():
++    data=snapshot()
++    attempts=checks(data)
++    pins=handoff.manifest()
++    result=[]
++    for b in (220,221):
++        key=f"intake-{b}/intake.json"
++        old=build_index.read(handoff.M1/OLD/key,pins[OLD+key])
++        new=data[NEW+key]
++        name=f"evidence/R5/strata/{b}.json"
++        r7=build_index.read(handoff.M1.parent.parent/"input.sha256",
++                            "61e0b56a012762a3f0c53407fa66684b1e9dd36dfe4cf96504124edf31710ae0")
++        pins7=unique((n,h) for h,n in (s.split("  ",1) for s in r7.decode().splitlines()))
++        raw=build_index.read(HERE/name,pins7["M5/"+name])
++        row=reconcile(b,parse(raw),parse(old),parse(new))
++        link(row,attempts["checked"]["records"],parse(new))
++        row.update(R5_sha256=sha(raw),R7_sha256=sha(old),R8_sha256=sha(new))
++        check(row["frame_files"]=={220:670,221:2287}[b] and
++              row["status"]["RETAIN_FAILURE"]=={220:0,221:8}[b],"failure or frame count drift")
++        result.append(row)
++    return dict(inputs=PINS,attempts=attempts,by_build=result,raw_capture_replayed=False,
++                independently_verified_visibility=False,package_approved=False,release_approved=False,
++                external_seals_verified=0)
++
++
++if __name__=="__main__":
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("out",type=Path)
++    args=p.parse_args()
++    obj=report()
++    save(args.out,obj)
++    for row in obj["by_build"]:
++        print(row["build"],row["retained"],row["frame_files"],row["status"],row["peer_selection_conflicts"])
+--- /dev/null
++++ b/commute.py
+@@ -0,0 +1,172 @@
++"""JM-R7-02 text experiment. Python standard library only. Never imports or executes a candidate."""
++import argparse
++from collections import Counter
++import csv
++from difflib import SequenceMatcher
++from functools import lru_cache
++from hashlib import sha256
++import json
++from pathlib import Path
++
++D=Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
++A1="03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513"
++F1="1e8a3cf9519290909d8979f5a62c510ba5c2a1ff54f20d80b7914b117ba691ad"
++R7="61e0b56a012762a3f0c53407fa66684b1e9dd36dfe4cf96504124edf31710ae0"
++SLOTS=("hardware","daylight","clear_dusk","nocturnal","night")
++
++
++def require(ok,why):
++    if not ok:
++        raise ValueError(why)
++
++
++def sha(data):
++    return sha256(data).hexdigest()
++
++
++def original(path,pin):
++    require(path.is_file() and path.resolve()==path,"missing or linked input "+str(path))
++    data=path.read_bytes()
++    require(sha(data)==pin,"changed input "+str(path))
++    return data
++
++
++def manifest(path,pin):
++    rows=original(path,pin).decode().splitlines()
++    keys={n:h for h,n in (line.split("  ",1) for line in rows)}
++    require(len(keys)==len(rows),"duplicate member")
++    return keys
++
++
++def unique(items):
++    require(len(dict(items))==len(items),"duplicate key")
++    return dict(items)
++
++
++def edits(before,after):
++    # Keep line endings, order and duplicates. Never strip whitespace, constants or calls.
++    return [(i,j,tuple(after[k:l])) for op,i,j,k,l in
++            SequenceMatcher(None,before,after,autojunk=True).get_opcodes() if op!="equal"]
++
++
++def delta(lines,ops):
++    return [(tuple(lines[i:j]),added) for i,j,added in ops]
++
++
++def delta_hash(blocks):
++    h=sha256()
++    for block in blocks:
++        for side in block:
++            h.update(len(side).to_bytes(8,"big"))
++            for line in side:
++                h.update(len(line).to_bytes(8,"big"))
++                h.update(line)
++    return h.hexdigest()
++
++
++def project(base,special,changes):
++    # Only offsets from A1 hardware -> A1 slot are allowed. Ambiguous boundaries go to review.
++    result=[]
++    cursor=0
++    for i,j,new in changes:
++        if any(not (j<a or b<i) for a,b,_ in special):
++            return None
++        shift=sum(len(repl)-(b-a) for a,b,repl in special if b<i)
++        result.extend(base[cursor:i+shift])
++        result.extend(new)
++        cursor=j+shift
++    result.extend(base[cursor:])
++    return b"".join(result)
++
++
++def compare(hw,base,candidate,other):
++    hw,base,after,slot=[x.splitlines(keepends=True) for x in (hw,base,candidate,other)]
++    h=edits(hw,after)
++    s=edits(base,slot)
++    a,b=delta(hw,h),delta(base,s)
++    spec=edits(hw,base)
++    projected=project(base,spec,h)
++    mismatch=next((i for i in range(max(len(a),len(b))) if a[i:i+1]!=b[i:i+1]),None)
++    sample=None
++    if mismatch is not None and mismatch<min(len(a),len(b)):
++        for side,kind in enumerate(("removed","added")):
++            left,right=a[mismatch][side],b[mismatch][side]
++            if left==right:
++                continue
++            i=next(i for i in range(max(len(left),len(right))) if left[i:i+1]!=right[i:i+1])
++            sample=dict(kind=kind,offset=i,
++                        hardware=b"".join(left[i:i+1]).decode(),
++                        slot=b"".join(right[i:i+1]).decode())
++            break
++    same=projected==other
++    status=("SPECIALIZATION_OVERLAP" if projected is None else
++            "TEXT_ONLY" if same and a==b and h else "REVIEW_DIFFERENCE")
++    return dict(status=status,hardware_blocks=len(a),slot_blocks=len(b),hardware_delta=delta_hash(a),
++                slot_delta=delta_hash(b),first_different_block=mismatch,first_change=sample,
++                hardware_line=h[mismatch][0]+1 if mismatch is not None and mismatch<len(h) else None,
++                slot_line=s[mismatch][0]+1 if mismatch is not None and mismatch<len(s) else None,
++                A1_specializations=len(spec),A1_delta=delta_hash(delta(hw,spec)),
++                projected_sha256=sha(projected) if projected is not None else None,
++                exact_reconstruction=same,context_free_equal=a==b)
++
++
++def trial():
++    root=D/"reviews/R4/F1"
++    pins=manifest(root/"input.sha256",F1)
++    peer=D/"reviews/R7/MSL"
++    peer_pins=manifest(peer/"input.sha256",R7)
++    a1=manifest(D/"baseline/A1.sha256",A1)
++    require(set(a1)=={k+".metal" for k in (*SLOTS,"apple","post")},"A1 shape")
++    originals={Path(n).stem:original(D/"baseline/A1"/n,h) for n,h in a1.items()}
++    @lru_cache(maxsize=80)
++    def pair(name,hardware,slot):
++        return compare(originals["hardware"],originals[name],hardware,slot)
++    def read(key):
++        return original(root/"input"/key,pins[key])
++    rows=[]
++    gates=csv.DictReader(read("F1/evidence/m1/gates.csv").decode().splitlines())
++    for g in gates:
++        kind,mode=g["family"],g["mode"]
++        folder={"F":"F1","page":"F1/page"}.get(kind,"F1/jf1/"+kind)
++        patch="F1/page_patch.py" if kind=="page" else folder+"/patch.py"
++        raw={k:read(f"{folder}/{mode}/{k}.metal") for k in SLOTS}
++        slots={k:sha(x) for k,x in raw.items()}
++        rec=dict(family=kind,mode=mode,slots=slots,R4_failures=int(g["failures"]),R4_reason=g["reasons"],
++                 patch=sha(read(patch)),peer=None,external_seal=False)
++        if mode=="off":
++            require(all(x==originals[k] for k,x in raw.items()),"changed off")
++            rec["status"]="UNCHANGED_OFF"
++        else:
++            if kind!="page":
++                name="main" if kind=="F" else kind
++                key=f"M1/evidence/f1-entry-r7/{name}-{mode}.json"
++                data=original(peer/"input"/key,peer_pins[key])
++                other=json.loads(data,object_pairs_hook=unique)
++                require(other["mode"]==mode and other["out_sha256"]==slots and
++                        other["patch_sha256"]==rec["patch"] and other["tool"]=="entrycheck R7" and
++                        other["night_a1"] is False and type(other["verdict"]) is bool,"wrong peer")
++                rec["peer"]=dict(file=key,sha256=sha(data),verdict=other["verdict"])
++            rec["relations"]={k:pair(k,raw["hardware"],raw[k]) for k in SLOTS[1:]}
++            exact=all(x["status"]=="TEXT_ONLY" for x in rec["relations"].values())
++            rec["status"]="TEXT_ONLY" if exact else "PER_SLOT_REVIEW"
++            rec["disagreement"]=None if not rec["peer"] else rec["peer"]["verdict"]!=exact
++            rec["combined"]="TEXT_ONLY" if (exact and rec["peer"] and rec["peer"]["verdict"]
++                                              and not rec["R4_failures"]) else "PER_SLOT_REVIEW"
++        rows.append(rec)
++    require(len(rows)==len({(r["family"],r["mode"]) for r in rows})==24 and
++            sum(r["R4_failures"] for r in rows)==13,"missing prior gate")
++    return dict(A1=A1,F1=F1,R7=R7,rows=rows,planned=len(rows),totals=Counter(r["status"] for r in rows),
++                per_slot=Counter(x["status"] for r in rows for x in r.get("relations",{}).values()),
++                disagreements=[(r["family"],r["mode"]) for r in rows if r.get("disagreement")],
++                combined=Counter(r["combined"] for r in rows if "combined" in r),
++                release_approved=False,package_approved=False,external_seals_verified=0)
++
++
++if __name__=="__main__":
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("out",type=Path)
++    result=trial()
++    with parser.parse_args().out.open("x") as out:
++        json.dump(result,out,ensure_ascii=False,indent=2)
++        out.write("\n")
++    print(result["totals"],result["per_slot"],result["combined"],result["disagreements"])
+--- a/evidence_scope.py
++++ b/evidence_scope.py
+@@ -97,13 +97,17 @@
+                   and {"independent_package_identity","committed_snapshot","primary_draw_hit",
+                        "production_equivalence","all_lights_versions"} <= set(missing),
+                   "unexpected archived frame claim")
+-            profile = dict(archived_proved=proved, archived_missing=missing)
++            profile = dict(archived_proved=proved, archived_missing=missing,
++                           R8_unverified=["visibility","actual_PSO_binding","external_consumption"],
++                           R8_use="ARCHIVE_ONLY")
+             if profile not in profiles:
+                 profiles.append(profile)
+             frame = {k:row[k] for k in ("serial","shot","status","conflicts") if k in row}
+             frames.append(dict(frame, profile=profiles.index(profile)))
+         check(len(frames)==690 and Counter(x["status"] for x in frames)==d["states"],"timeline changed")
+-        diagnostics[key] = dict(path=path, frames=frames, frozen_summary=d)
++        check(sum("shot" in x for x in frames)==34,"capture denominator drift")
++        diagnostics[key] = dict(path=path, frames=frames, frozen_summary=d,planned=34,
++                                uncompared=34-d["compared"],whole_group_approved=False)
+     rows = list(csv.DictReader(a.raw(root+"colors.csv").decode().splitlines()))
+     check(len(rows)==400 and len({(r["build"],r["run"],r["shot"]) for r in rows})==400, "Nora keys")
+     by_arm={}
+--- a/field_review.py
++++ b/field_review.py
+@@ -68,7 +68,7 @@
+                 return hashlib.sha256((A1/(k+".metal")).read_bytes()).hexdigest()==slots[k]
+             if not matches("night"):
+                 return "无效"
+-            mixed=not matches("hardware")
++            mixed=True  # No whole-chain admission with a per-slot override, even on unchanged hardware.
+         if not r["package"]:
+             return "诊断"
+         if r["mode"]=="split" or mixed or source["kind"]=="readback":
+--- a/gi220.py
++++ b/gi220.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ """Build 220 GI / 221 GC3. Four G1 replay directories in A-E G-E A-C G-C order. G is the candidate arm."""
+ import argparse
++from collections import Counter
+ import json
+ import math
+ from pathlib import Path
+@@ -50,12 +51,17 @@
+         seen.add(inode)
+         hashes[key]=digest(p)
+     extra=["flight.csv","route218.csv"]+(["nora219.json","nora.csv"] if nora else [])
++    tag=d/("nora219.json" if nora else "photos219.json")
++    check(not tag.is_symlink() and (not tag.exists() or tag.is_file()),"invalid app receipt")
++    if not nora and tag.exists():
++        extra.append(tag.name)
+     for key in extra:
+         check(not (d/key).is_symlink(),f"aliased metadata {key}")
+         hashes[key]=digest(d/key)
+     tables=[rows(d/name,count) for name in ("flight.csv","route218.csv")]
+     tables.append(rows(d/"nora.csv") if nora else [])
+-    app=read_json(d/"nora219.json") if nora else None
++    app=read_json(tag) if tag.is_file() else None
++    check(not tag.exists() or type(app) is dict,"invalid app receipt")
+     launch=d.parent/"run.json"
+     meta=read_json(launch)
+     mode="nora-photos" if nora else "photos"
+@@ -92,19 +98,28 @@
+           and rec["hashes"]["launch.log"]==digest(log)
+           and all(rec["hashes"]["data/"+k]==h for k,h in hashes.items()),"stale complete.json")
+     export_hashes(d,rec,known={"data/"+k:h for k,h in hashes.items()})
+-    if app:
+-        check_app(d,meta,app)
+-    check_logged_rt(log,app["lab"] if app else None)
++    from selection import climate,loaded
++    vis=check_app(d,meta,app) if app is not None else climate(meta,None)
++    identity["visibility"]=vis
++    identity["rt_log"]=check_logged_rt(log,app["lab"] if app else None)
+     dev=audit.devices(d.parent,meta,rec)
+     identity["device"]=dev
+-    if nora:
+-        check(dev["product"]==app["model"] and dev["os"]==app["os"],"Nora device mismatch")
++    if app is not None:
++        check(dev["product"]==app["model"] and dev["os"]==app["os"],"app device mismatch")
+     x=tables[1][0]
++    # A fixed capture may lack the app sidecar. Its per-command lab is checked
++    # by validate(). Never turn it into an app receipt or a Nora flag.
++    lab=app["lab"] if app is not None else read_json(d/(shots[0]+".gp219.json"))["lab"]
++    if not nora and app is not None:
++        check(wire.summary(lab)==summaries[0] and lab["resources"]==x["resources"] and
++              lab["post"]==wire.POST and lab["table"]=="on","photo lab/log conflict")
+     trajectory=audit.ordered_tables(tables,meta["quality"],meta["period"],"GP","GP",int(x["library"]),
+-                                    meta["plane_sha"],x["resources"],shots,meta["weather"])
++                                    meta["plane_sha"],x["resources"],shots,meta["weather"],
++                                    visibility=vis,full=loaded(lab))
+     export={k:digest(d.parent/k) for k in ("run.json","before.json","after.json","launch.log","complete.json")}
+     return dict(summary=summaries[0],path_sha256=audit.g1_path(tables),dir=str(d),plane=plane,run=meta["run"],files=hashes,identity=identity,
+-                trajectory=trajectory,export=export,sealed_export=True,tables=tables,app=app,
++                trajectory=trajectory,export=export,sealed_export=True,tables=tables,app=app,nora=nora,
++                app_receipt=tag.name if app is not None else None,
+                 plane_sha=meta.get("plane_sha"),requested_sha=meta.get("library_sha256"),
+                 requested_resources=meta.get("resources"))
+ 
+@@ -112,7 +127,7 @@
+ def read_frame(r,shot,table):
+     path=Path(r["dir"])/(shot+".gp219")
+     a,h,crc=wire.words(path,r["plane"],table)
+-    check(h["run"]==r["run"] and bool(h["nora"])==(r["app"] is not None),"wrong capture group")
++    check(h["run"]==r["run"] and bool(h["nora"])==r["nora"],"wrong capture group")
+     meta=wire.validate(path,h,table,r["tables"],r["app"],r["summary"])
+     from launch import check_logged_rt
+     check_logged_rt(Path(r["dir"]).parent/"launch.log",read_json(path.with_suffix(".gp219.json"))["lab"])
+@@ -128,6 +143,7 @@
+     check(r["plane_sha"] in (None,meta["library_sha256"]) and
+           r["requested_sha"] in (None,meta["library_sha256"]) and
+           r["requested_resources"] in (None,meta["resources"]),"wrong requested library or resources")
++    check(ident["visibility"]==meta["visibility"],"Globals visibility conflict")
+     check(ident["quality"]==meta["quality"] and ident["period"] in (None,meta["period"]) and
+           ident["weather"]==int(pose["weather"]),"launch vs capture mismatch")
+     check(r["trajectory"][i]["resources"]==meta["resources"],"wrong trajectory resources")
+@@ -264,6 +280,10 @@
+     check(len({r["sealed_export"] for r in runs})==1,"mixed export receipts")
+     result=dict(variant=variant,build=wire.BUILDS[variant],source=wire.SOURCES[variant],timeline=audit.timeline(runs),registry=table,runs=runs,frames={},
+                 fields=FIELDS,kinds=KINDS[:7],review=[],reject=[],invalid=[],release_approved=False,package_approved=False)
++    if not runs[0]["nora"]:
++        for r in runs:
++            if r["app_receipt"] is None:
++                result["review"].append(r["plane"]+" missing photos219.json, app CRC and end state")
+     if m1_dir is not None:
+         from proof import planes
+         try:
+@@ -336,10 +356,23 @@
+     result["status"]="ROLLBACK_A" if result["reject"] else ("INVALID" if result["invalid"] else "REVIEW_REQUIRED")
+     result["evidence_grade"]="INCOMPLETE" if result["invalid"] else "DIAGNOSTIC_ONLY"
+     for f in result["timeline"]:
++        if not all(r["app_receipt"] for r in runs):
++            f["evidence_grade"]="INCOMPLETE"
++            if f.get("shot"):
++                result["frames"][f["shot"]]["evidence_grade"]="INCOMPLETE"
++        for r in runs:
++            (f["proved"] if r["app_receipt"] else f["missing"]).append(
++                r["plane"]+".app_identity_crc_end_state")
+         (f["proved"] if result.get("static_receipts") else f["missing"]).append("M1.five_slot_receipts")
+         if f.get("shot"):
+             result["frames"][f["shot"]]["proved"]=f["proved"]
+             result["frames"][f["shot"]]["missing"]=f["missing"]
++    result["coverage"]=dict(planned=len(shots)+(len(EAST) if east else 0),
++                            retained=len(result["frames"]),
++                            statuses=dict(Counter(r["status"] for r in result["frames"].values())),
++                            app_receipts=sum(bool(r["app_receipt"]) for r in runs),expected_app_receipts=4)
++    if result["coverage"]["app_receipts"]!=4:
++        result["evidence_grade"]="INCOMPLETE"
+     audit.ledger(out/"frames.csv",result)
+     return result,code
+ 
+@@ -381,7 +414,11 @@
+             report,code=verify_gi(a.runs,a.out,a.shots or NORA,table,a.east,a.xy,a.primitive,a.winner,
+                                   read_json(a.published) if a.published else None,a.pair_dir,a.allow_empty_night,a.m1_dir)
+     except Exception as e:
+-        report=dict(status="INVALID",variant=a.variant,error=f"{type(e).__name__}: {e}",
++        from selection import Missing
++        report=dict(status="INCOMPLETE" if isinstance(e,Missing) else "INVALID",variant=a.variant,
++                    attempted_planes=[dict(plane=k,root=str(v)) for k,v in zip(PLANES,a.runs)],
++                    expected_shots=[] if a.prove_only else (a.shots or NORA)+(EAST if a.east else []),
++                    error=f"{type(e).__name__}: {e}",
+                     evidence_grade="INCOMPLETE",missing=["complete_inventory_or_validated_inputs"],
+                     package_approved=False,release_approved=False)
+         code=2
+--- a/gi_negative.py
++++ b/gi_negative.py
+@@ -40,7 +40,7 @@
+     shot_ids=NORA if east else ["21"]
+     family=wire.variant_of(table)
+     build=wire.BUILDS[family]
+-    meta=dict(build=build,weather=0,recovery=False,ids=[v[-2:] for v in shot_ids],mode="nora-photos" if east else "photos",run=run,quality=1,period=1,
++    meta=dict(build=build,weather=0,visibility=0,recovery=False,ids=[v[-2:] for v in shot_ids],mode="nora-photos" if east else "photos",run=run,quality=1,period=1,
+               arm="GP",model="Arc07",plane=plane,
+               plane_sha="0"*64 if change=="launch" and plane=="G-C" else lib,args=["--experiment219","GP","--gp219-plane",plane]+(["--gp219-east-window"] if east else []),lock="a"*64)
+     meta["args"].extend(["--quality","1","--run",run,"--duo",meta["mode"],"--only-period","1"])
+@@ -88,7 +88,7 @@
+         t=f"{tick/30:.5f}" if east else "3.60000"
+         shot=tick in wire.SHOTS if east else True
+         flight.append(dict(city=1,skips=0,id=f"{sid:02}",period=1,t=t,x=0,y=0,z=0,yaw=0,pitch=0,bank=0,speed=0,mach=0,
+-                   quality=1,rt=1,fx=1,status=4,scene="fixture",weather=0,w=w,h=h,out_w=ow,out_h=oh,
++                   quality=1,rt=1,fx=1,status=4,scene="fixture",weather=0,visibility=0,w=w,h=h,out_w=ow,out_h=oh,
+                    interrupted=0,full_mirror=0,mist_test=0,streaming=0,low_power=0))
+         route.append(dict(hidden_sea=0,serial=i,requested="GP",actual="GP",arm="GP",library_origin="GP",resources=res,
+                           library=3,library_sha256=lib,planar=1,uploads=0,charged=0))
+@@ -208,7 +208,7 @@
+                 print("ROLLBACK",case,row["fields"],row["bbox_xyxy"])
+     source=family[2]
+     rec=dict(run="test",arm="G",requested="G",library_sha256=source["GI"]["3"],
+-             common=dict(build=220,quality=1,device="fixture",os="test",scene="test",rt=1,fx=1,weather=0,
++             common=dict(build=220,quality=1,device="fixture",os="test",scene="test",rt=1,fx=1,weather=0,visibility=0,
+                          input=list(wire.SIZES[1]),output=list(wire.SIZES[2]),period=1,
+                          aircraft="Arc07",replay="fixed",resources="0"*16),
+              frames={"21":dict(frame=1,serial=1,resources="0"*16,library=3,library_sha256=source["GI"]["3"],
+--- a/gi_protocol.py
++++ b/gi_protocol.py
+@@ -210,22 +210,33 @@
+           (3201544180,1041570300,3211139148,0))
+ 
+ 
++def observed_visibility(bits):
++    from selection import METRES
++    allowed=[struct.unpack("<I",struct.pack("<f",x))[0] for x in METRES]
++    check(bits[176] in allowed,"invalid Globals visibility")
++    return allowed.index(bits[176])
++
++
+ def select(state,lab,row):
+     p,q=state["period"],state["quality"]
+     bits=state["globals"]
+     check(type(p) is int and p in range(4) and type(q) is int and q in (1,2)
+           and row["weather"]=="0" and numbers(bits,192),"unsupported selection")
+-    check(tuple(bits[88:92])==SUN_BITS[p] and bits[168]==bits[176]==bits[87]==0 and
++    check(tuple(bits[88:92])==SUN_BITS[p] and bits[168]==bits[87]==0 and
+           bits[183]==(0x41b80000 if p==2 else 0) and bits[177]==(0x3f800000 if p==2 else 0) and
+           bits[172]==bits[173]==0x3f800000,"sun, climate, atmosphere, optics or canopy drift")
+     day=q==1 and p<2
+-    clear=day and p==1
++    vis=observed_visibility(bits)
++    clear=day and p==1 and vis==0
+     night=q==1 and p==3
+     from selection import library_for, loaded
+     full=loaded(lab)
++    if night:
++        check(full is not None and lab["libs"].get("night",{}).get("loaded") is (not full),
++              "night PSO missing or both loaded")
+     mixed=night and not full
+     expected=[day,clear,night and full,mixed]
+-    lib=library_for(p,q,int(row["weather"]),full)
++    lib=library_for(p,q,int(row["weather"]),full,vis)
+     town=5 if mixed else lib
+     check(type(state["selection"]) is list and all(type(v) is bool for v in state["selection"]) and
+           state["selection"]==expected and state["library"]==lib and state["town"]==town,
+@@ -345,6 +356,8 @@
+         check(meta["variant"]!="GC3" or lab.get("seal_version")==2,"221 requires C03 v2")
+     check(int(arm['serial']) == serial and all(arm[k] == 'GP' for k in ('requested','actual','arm','library_origin'))
+           and all(arm[k] == meta[k] for k in ('library','library_sha256','resources')), 'stale route, arm or resource')
++    if app is not None:
++        check(fingerprint(app["lab"])==fingerprint(receipt["lab"]),"app and command lab mismatch")
+     if meta['nora']:
+         check(period in (0,1) and row['weather']=='0','Nora period/weather')
+         check(len(trace) == len(flight) == 690 and 1 <= shot <= 5, 'incomplete Nora run')
+@@ -387,7 +400,7 @@
+         validate_sources(state)
+     else:
+         check("sources" not in state,"unrecognized 220 producer evidence")
+-    return dict(meta, scene_snapshot_id=state.get("scene_snapshot_id"), recorded_epoch=epoch(receipt,state), content=receipt["lab"].get("content"),limits=[sum(v[0] for v in state["trace"]["city"]),state["trace"]["terrain"][0],state["trace"].get("vehicle_triangles")],
++    return dict(meta, visibility=observed_visibility(state["globals"]), scene_snapshot_id=state.get("scene_snapshot_id"), recorded_epoch=epoch(receipt,state), content=receipt["lab"].get("content"),limits=[sum(v[0] for v in state["trace"]["city"]),state["trace"]["terrain"][0],state["trace"].get("vehicle_triangles")],
+                 installed_serial=state.get("sources",{}).get("installed",{}).get("serial"),
+                 fallback_note=receipt["lab"]["libs"]["nocturnal"]["note"],
+                 sources_sha256=fingerprint(state["sources"]) if "sources" in state else None,
+--- a/gp.py
++++ b/gp.py
+@@ -60,7 +60,8 @@
+     c = record["common"] if record else {}
+     frame = record["frames"][shot] if record else {}
+     require("weather" in c, p, "missing weather")
+-    expected = library_for(period,q,c["weather"],c.get("nocturnal_loaded"),route=frame.get("selection"))
++    require(type(c.get("visibility")) is int and c["visibility"] in range(4), p, "missing or invalid visibility")
++    expected = library_for(period,q,c["weather"],c.get("nocturnal_loaded"),c.get("visibility"),route=frame.get("selection"))
+     require(lib == expected, p, "wrong specialization")
+     require(not (period==3 and q==1 and lib==1), p, "GPv1 does not prove fallback town binding")
+     if not nora:
+--- a/grade_pin.py
++++ b/grade_pin.py
+@@ -30,7 +30,10 @@
+ 
+ def receipt_grade(record):
+     verified(LOCAL)
+-    return _shared.receipt_grade(record)
++    level,reasons=_shared.receipt_grade(record)
++    if level=="准入" and record["night_policy"]!="chain":
++        return "受限准入",["M5 requires chain for full admission"]
++    return level,reasons
+ 
+ 
+ def lowest(grades):
+--- a/handoff.py
++++ b/handoff.py
+@@ -12,7 +12,7 @@
+ from frozen_inputs import D, parse, sha
+ from verify import check, save, unique
+ 
+-M1=D/"jobs/MSL/R7/M1"
++M1=D/"reviews/R7/MSL/input/M1"
+ BATCH="regrade-092620"
+ 
+ 
+@@ -34,21 +34,21 @@
+ 
+ def readout():
+     pins=manifest()
+-    check(all(pins[n]==v for n,v in {**text_index.TOOLS,"libtable.py":selection.PIN}.items()),
++    check(all(pins[n]==v for n,v in {**text_index.TOOLS,"libtable.py":selection.LEGACY_PIN}.items()),
+           "M1 source manifest drift")
+     for n,data in text_index.incoming().items():
+         check(sha(data)==pins["evidence/f1-entry-r7/"+n],"entry record manifest drift")
+     text_index.check_peer(M1)
+-    selection.load(M1/"libtable.py")
++    legacy=selection.load(M1/"libtable.py")
+     check(grade_pin.verified(M1/"grade.py")==grade_pin.verified(grade_pin.LOCAL),"grade mismatch")
+     matrix=build_index.read(M1/"evidence/libtable.json",pins["evidence/libtable.json"])
+     check(matrix==(Path(__file__).resolve().parent/"evidence/peer/libtable.json").read_bytes()
+           and sha(matrix)=="adc994290f693d293199c4d6b87dd265738e4ebc78d630ef9afbe1ed69930d0a",
+           "peer table mismatch")
+     tab=parse(matrix)
+-    check(tab==selection.table.rows() and len(tab)==96,"peer table content")
++    check(tab==legacy.rows() and len(tab)==96,"peer table content")
+     for row in tab:
+-        allowed,why=selection.expected(*(row[k] for k in ("period","quality","weather","nocturnal_loaded")))
++        allowed,why=legacy.expected(*(row[k] for k in ("period","quality","weather","nocturnal_loaded")))
+         check(sorted(allowed)==row["libraries"] and why==row["why"], "M5 table divergence")
+     seals={}
+     outcomes=[]
+@@ -72,6 +72,9 @@
+             r=parse(raw)
+             check(r["tool_build"]=="R7" and r["package"] is (role=="adm") and
+                   field_review.assess(first)=="无效","wrong check role")
++            directory=(Path("tmp")/BATCH/("planes"+str(b))/tag if role=="plane" else
++                       D/"packages"/external["package"]/"proof/src/graphics/src/apple/bench219"/tag)
++            check(r["cand_dir"]==str(directory),"wrong source path for build, arm or plane")
+             view=proof.classify(r,slots,role=="adm",tag,first)
+             check(view["static_grade"]==field_review.assess(raw) and not view["external_seal_verified"],
+                   "unexpected static outcome")
+@@ -80,7 +83,7 @@
+                                  arm="GP" if role=="plane" else tag,plane=tag if role=="plane" else None))
+     check(set(seals)=={p.name for p in path.glob("*.json")},"wrong handoff inventory")
+     text_index.check_peer(M1)
+-    return dict(batch=BATCH, peer_manifests=PEER_PINS,tools=text_index.TOOLS,selection=selection.PIN,table_rows=len(tab),
++    return dict(batch=BATCH, peer_manifests=PEER_PINS,tools=text_index.TOOLS,selection=selection.LEGACY_PIN,table_rows=len(tab),
+                 entries_checked=14, first_pass_count=20, hashes=seals,records=outcomes,
+                 totals=dict(Counter(row["grade"] for row in outcomes)),external_seals_verified=0,
+                 historical_replacement=False,release_approved=False,package_approved=False)
+--- a/impact.csv
++++ b/impact.csv
+@@ -1,10 +1,20 @@
+ id,affected,handling,reuse,evidence,owner,unverified
+-M4-R6-01+07,receipt sources,deny historical promotion and timestamps,exact immutable source only,evidence/r7.log,M1 M5 C05,external consumption seal
++M4-R6-01+07,receipt sources,deny historical promotion and timestamps,exact immutable source only,evidence/selftest.log,M1 M5 C05,external consumption seal
+ M4-R6-02,180 documents,separate field review and origin labels,R5 legacy 78 plus M1 only 102,evidence/fields.json,M5,rule completeness
+-M4-R6-03,stage GP and flight,require weather and cross-row agreement,within exact weather period and quality,evidence/r7.log,M5 I2,real nonclear flights
++M4-R6-03,stage GP and flight,require weather and cross-row agreement,within exact weather period and quality,evidence/selftest.log,M5 I2,real nonclear flights
+ M4-R6-04,night main and town,bind load state and separate expected from comparable,explicit compatible state only,evidence/handoff.json,M1 M5 C03,night switch and PSO source
+ M4-R6-05,diagnostic report mapping,explicit four keys only,exact report digest,evidence/scope.json,M5,raw capture replay
+-M4-R6-06,tool loader,verify bytes before use,frozen final only,evidence/m1-manifest.log,M1 M5,execution environment
++M4-R6-06,tool loader,verify bytes before use,frozen final only,evidence/m1-r7-manifest.log,M1 M5,execution environment
+ JM-R6-01,package sources,check build arm use plane and five slots,no inherited authority,evidence/builds.json,M5 C05 lead,pre-build registration
+ JM-R6-02,F1 sources,quarantine drift and separate text index,complete static input key only,evidence/scope.json,M1 M5 F1,page entries and vertex guard
+ JM-R6-03,main town mirror shadow foliage AS hit geometry materials lights,defer runtime tracing,unchanged committed dependencies only,sync/command-binding.md,C03 C05 I2 M5,resource lifetime and command execution
++M4-R7-01,receipt provenance,no self-signing or single-sided admission,frozen grade plus stricter chain guard,evidence/r8.log,M5 M1 C05 lead,package external registration and consumption
++M4-R7-02,check source membership,match full package arm purpose plane path and five files,exact archive key only,evidence/batch.json,M5 M1,pre-build identity
++M4-R7-03,output paths,read-only check and exclusive evidence creation,never use partial outputs,evidence/m1-r8-pins.sha256,M1,author did not inject writer failures
++M4-R7-04,A1 apple post and five slots,read seven pinned originals,exact baseline only,evidence/a1.log,M5 M1,execution bytes
++M4-R7-05,fixed and four planes,seal app CRC device climate and commands,no app substitution,evidence/r8.log,M5 I2,actual photo receipt and full cross-run state
++M4-R7-06,weather and night,0-2 only plus exclusive full or town,explicit app and launch data,evidence/selftest.log,M5 M1 C03,night PSO binding
++M4-R7-07,attempts runs and frames,retain missing failed rollback and disputed outcomes,identity and inventory only,evidence/batch.json,M5 M1,process and publication behavior
++JM-R7-01,visibility and route,match row observations to actual reports,no inference from slot alone,evidence/batch.json,M5 M1 I2 C03,real fog and device telemetry
++JM-R7-02,F1 eight families,compare raw deltas and anchored replay,static exact text only,evidence/commute.json,M5 F1,compiled meaning and night safety
++JM-R7-03,night town and PSO caches,defer actual binding,only current complete scene with valid geometry materials lights and views,sync/command-binding.md,C03 C05 lead,publication and command provenance
+--- a/launch.py
++++ b/launch.py
+@@ -59,12 +59,7 @@
+           meta.get("library_sha256") in (None,entry["library_sha256"]) and
+           meta.get("resources") in (None,entry["resources"]) and re.fullmatch("[a-f0-9]{16}",entry["resources"]),
+           "wrong launch arm, library or resources")
+-    if lab is None:
+-        # Older fixed photos lack a lab object. Require a canonical, non-fallback log.
+-        check(int(meta["build"])<221,"missing fixed 221 C03 v2 receipt")
+-        libs={k:dict(origin=origin,sha256=expected[str(i)],note="") for i,k in enumerate(ALL_LIBS) if i}
+-        libs["night"]=dict(origin="-",sha256="",note="")
+-        return summary(dict(requested=arm,actual=arm,libs=libs,resources=entry["resources"]))
++    check(type(lab) is dict,"missing app lab, archive only")
+     check(lab["requested"]==lab["actual"]==arm and lab["resources"]==entry["resources"] and
+           lab["post"]==POST and lab["table"]=="on" and set(lab["libs"])==set(ALL_LIBS),
+           "unexpected launch identity or fallback")
+@@ -119,8 +114,9 @@
+ 
+ 
+ def check_app(d,meta,app):
++    from selection import climate
+     dev=read_json(d.parent/"before.json")
+-    check(type(app["schema"]) is int and app["schema"]==1 and type(app["lab"]["schema"]) is int and
++    check(type(app) is dict and type(app.get("lab")) is dict and type(app["schema"]) is int and app["schema"]==1 and type(app["lab"]["schema"]) is int and
+           app["lab"]["schema"]==1 and type(app["quality"]) is int and type(app["period"]) is int and
+           all(app[k]==meta[k] for k in ("run","mode","period","quality")) and
+           str(app["build"])==str(meta["build"]) and app["recovery"] is False and
+@@ -129,6 +125,14 @@
+           and app["model"]==dev["product"] and app["os"]==dev["os"]
+           and bool(app["model"]) and bool(app["os"]),"app or device identity mismatch")
+     check_rt(app["lab"]["rt"],app["gpu"])
++    check(app["lab"]["actual"]==app["lab"]["requested"]==meta["arm"],"wrong app arm")
++    if int(meta["build"])>=220:
++        check(app["lab"]["partial"]=="" and app["lab"]["seal"]==seal(app["lab"]),"bad app seal")
++    if meta["mode"]=="photos":
++        check("rows" not in app or (type(app["rows"]) is int and app["rows"]==len(meta["ids"])),
++              "wrong app row count")
++        for k in ("ids","arm","plane","plane_sha","library_sha256","resources","lock","args"):
++            check(k not in app or app[k]==meta.get(k),"app mismatch "+k)
+     expected={"flight.csv","route218.csv"}
+     if meta["mode"]=="photos":
+         expected.update(k+".png" for k in meta["ids"])
+@@ -139,9 +143,10 @@
+         else:
+             expected.update("Nora-"+k+".png" for k in meta["ids"])
+     files=app["files_crc32"]
+-    check(set(files)==expected,"wrong app CRC inventory")
++    check(type(files) is dict and set(files)==expected,"wrong app CRC inventory")
+     for k in expected:
+         check(files[k]==f"{zlib.crc32((d/k).read_bytes()):08x}","wrong app CRC "+k)
++    return climate(meta,app)
+ 
+ 
+ def check_logged_rt(path,lab=None):
+@@ -161,12 +166,15 @@
+     check(receipt["hashes"].get("launch.log")==digest(path),"unsealed launch log")
+     if meta["mode"]=="photos":
+         tag=d/"photos219.json"
+-        if tag.exists() or int(meta["build"])>=221:
+-            check(tag.is_file() and not tag.is_symlink() and
+-                  receipt["hashes"].get("data/photos219.json")==digest(tag),"missing sealed photos219.json")
+-            app=read_json(tag)
+-            check_app(d,meta,app)
+-            lab=app["lab"]
++        if not tag.is_file():
++            from selection import Missing
++            raise Missing("missing sealed photos219.json")
++        check(not tag.is_symlink() and receipt["hashes"].get("data/photos219.json")==digest(tag),
++              "unsealed photos219.json")
++        app=read_json(tag)
++        check_app(d,meta,app)
++        check(lab is None or lab==app["lab"],"changed photo lab")
++        lab=app["lab"]
+     check(launch_summary(path)==library_summary(meta,route,lab),"launch log and frozen libraries disagree")
+     check_logged_rt(path,lab)
+     return lab.get("content") if lab else None
+--- /dev/null
++++ b/libtable2.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""libtable2 · 飞行选库公共表第二版（取代 libtable.py，旧表保留不动）。纯标准库，无依赖，可整份复制。
++
++依据冻结母本 src218/graphics/src/apple/scene.rs：use_daylight 28-38、use_clear_dusk 40-42、use_night_town 87-103；
++选择完成后按实际选中的管线对象写 library 的位置在 1109-1113（rt 1、daylight 2、clear_dusk 3、其余 0），iOS 夜间 nocturnal 写 4。
++编号 5（night）只用于 night_town 单个 PSO，不会写进 route 的 library 列。
++
++expected(period, quality, weather, nocturnal_loaded, visibility) -> (允许的 library 编号集合, 说明)
++    period 0-3，quality 任意整数（不是 1 一律 hardware），weather 只认 0、1、2，visibility 为整数或 None。
++    晴黄昏走 clear_dusk 的条件是 weather == 0 且 visibility == 0；visibility 为 None 时返回空集合。
++    任何入参类型或取值不在范围内都返回空集合，不抛异常，不推定。
++
++judge(observed, period, quality, weather, nocturnal_loaded, visibility) -> (结论, 说明)
++    以 route 里记录的 library（母本代码按实际选中对象写入，候选改不到）为观测值，自报值只作一致性核对：
++    '一致'      观测值与自报值推出的预期相符；或黄昏均衡档观测到 3 且自报天气为 0（此时观测本身说明晴且无雾）
++    '自报矛盾'  观测值在 {2,3,4} 里而与自报预期不同
++    '真实回退'  预期 {2,3,4} 而观测到 0 或 1：特化库没有被选中。这一趟不得计入候选或 A 对照
++    '缺证'      凭现有输入无法判定
++"""
++import json
++import sys
++
++
++def expected(period, quality, weather, nocturnal_loaded, visibility=None):
++    if not all(type(x) is int for x in (period, quality, weather)) or nocturnal_loaded not in (True, False, None):
++        return set(), '入参类型不对，无法判定'
++    if visibility is not None and type(visibility) is not int:
++        return set(), 'visibility 类型不对，无法判定'
++    if period not in (0, 1, 2, 3):
++        return set(), '未知时段'
++    if weather not in (0, 1, 2):
++        return set(), '未定义的天气 %d，不推定' % weather
++    if quality != 1:
++        return {1}, '非均衡档走 hardware'
++    if period == 0:
++        return {2}, '均衡白天走 daylight'
++    if period == 1:
++        if weather != 0:
++            return {2}, '均衡非晴黄昏走 daylight'
++        if visibility is None:
++            return set(), '晴黄昏还要看 visibility，记录里没有'
++        return ({3}, '均衡晴且无雾的黄昏走 clear_dusk') if visibility == 0 else ({2}, '均衡晴而有雾的黄昏走 daylight')
++    if period == 2:
++        return {1}, '暮光走 hardware'
++    if nocturnal_loaded is True:
++        return {4}, '均衡夜间且 nocturnal 已加载'
++    if nocturnal_loaded is False:
++        return {1}, '均衡夜间但 nocturnal 未加载，主库记 1（城镇 PSO 另用 night，须另核其加载）'
++    return set(), '夜间需要 nocturnal 的加载状态才能判定'
++
++
++def judge(observed, period, quality, weather, nocturnal_loaded, visibility=None):
++    if type(observed) is not int:
++        return '缺证', '没有观测到的 library'
++    want, why = expected(period, quality, weather, nocturnal_loaded, visibility)
++    if not want:
++        if period == 1 and quality == 1 and weather == 0 and visibility is None and type(period) is int:
++            if observed == 3:
++                return '一致', '观测到 3：按 scene.rs:40-42 这本身说明晴且无雾，与自报天气 0 相符'
++            if observed == 2:
++                return '缺证', '观测到 2 而自报晴：可能是有雾（正常），也可能是 clear_dusk 没选上，记录里没有 visibility，不可判'
++            if observed in (0, 1):
++                return '真实回退', '自报晴黄昏均衡档却观测到 %d，特化库没有被选中' % observed
++        return '缺证', why
++    if observed in want:
++        return '一致', '%s，观测 %d' % (why, observed)
++    if observed in (0, 1) and want <= {2, 3, 4}:
++        return '真实回退', '%s，却观测到 %d：特化库没有被选中' % (why, observed)
++    return '自报矛盾', '%s，却观测到 %d' % (why, observed)
++
++
++def rows():
++    out = []
++    for p in (0, 1, 2, 3):
++        for q in (0, 1, 2, 3):
++            for w in (0, 1, 2, 3):
++                for n in (True, False, None):
++                    for v in (None, 0, 1):
++                        libs, why = expected(p, q, w, n, v)
++                        out.append({'period': p, 'quality': q, 'weather': w, 'nocturnal_loaded': n, 'visibility': v, 'libraries': sorted(libs), 'why': why})
++    return out
++
++
++if __name__ == '__main__':
++    json.dump(rows(), sys.stdout, ensure_ascii=False, indent=1)
++    print()
+--- a/negative.py
++++ b/negative.py
+@@ -42,7 +42,7 @@
+             a=np.zeros((2,3,2),"<u4")
+             a[...,0]=0xe0000000
+             p.write_bytes(hdr.encode()+test.wire(a))
+-            rec=dict(common=dict(weather=0,nocturnal_loaded=True,quality=1,period=period,input=[3,2],
++            rec=dict(common=dict(weather=0,visibility=0,nocturnal_loaded=True,quality=1,period=period,input=[3,2],
+                           resources="1"*16),frames={str(sid):dict(library=lib,serial=1,camera=dict(t=0))},
+                      arm="GP",run="CPU",library_sha256=test.HASHES[str(lib)]["M5-ID"])
+             refuse("absent weather",lambda:gp.load_gp(p,str(sid),None))
+--- a/period_lock.py
++++ b/period_lock.py
+@@ -37,8 +37,11 @@
+           "unsupported period, quality, weather or fallback")
+     mixed=stamp["mixed"]
+     check(not mixed or (p==3 and q==1),"illegal mixed night")
+-    main=library_for(p,q,stamp["weather"],stamp.get("nocturnal_loaded"))
++    check(type(stamp.get("visibility")) is int and stamp["visibility"] in range(4),"missing visibility")
++    main=library_for(p,q,stamp["weather"],stamp.get("nocturnal_loaded"),stamp["visibility"])
+     check(mixed==(p==3 and q==1 and main==1),"night fallback disagrees with loaded state")
++    if p==3 and q==1:
++        check(stamp.get("night_loaded") is mixed,"missing or contradictory town load")
+     town=5 if mixed else main
+     slots=expected["slots"]
+     first,second=(slots[LIBS[k-1]] for k in (main,town))
+@@ -69,10 +72,10 @@
+     h=digest(stamp_path)
+     stamp=read_json(stamp_path)
+     observed=observe(plan,stamp)
+-    fields=("run","serial","period","quality","weather","mixed","actual","reason","revoked_mask",
++    fields=("run","serial","period","quality","weather","visibility","mixed","actual","reason","revoked_mask",
+             "library","town","library_sha256","town_sha256","epoch_id","scene_snapshot_id","cb_epoch","effects")
+     if stamp["period"]==3 and stamp["quality"]==1:
+-        fields+=("nocturnal_loaded",)
++        fields+=("nocturnal_loaded","night_loaded")
+     check(type(stamp["serial"]) is int and stamp["serial"]>0 and isinstance(stamp["run"],str)
+           and stamp["run"].strip(),"missing observed run or serial")
+     witness=read_json(witness_path)
+--- a/prepare.py
++++ b/prepare.py
+@@ -41,25 +41,33 @@
+ 
+ def fixed_record(d, files):
+     from gp import library_for, SIZES
+-    from selection import loaded
++    from selection import loaded,Missing
+     meta = read_json(d.parent/"run.json")
+     check(meta.get("recovery",False) is False,"recovery run")
+-    if int(meta["build"])>=220:
+-        check((d/"photos219.json").is_file(),"missing sealed photos219.json, archive only")
++    check(not (d/"photos219.json").is_symlink(),"linked photo receipt")
++    if not (d/"photos219.json").is_file():
++        raise Missing("missing sealed photos219.json, archive only")
+     period, q, arm = meta["period"], meta["quality"], meta["arm"]
+     shots = meta["ids"]
+     check(meta["mode"]=="photos" and meta["model"]=="Arc07" and
+           shots and len(set(shots))==len(shots) and set(k[:-4] for k in files if k.endswith(".png"))==set(shots),
+           f"invalid fixed set {d}")
+-    app = read_json(d/"photos219.json") if (d/"photos219.json").is_file() else {}
++    check({p.name for p in d.iterdir() if p.name.lower().endswith(".png")}=={s+".png" for s in shots},
++          "unexpected fixed PNG inventory")
++    from launch import check_app
++    # Retain the original sidecar bytes across the two launch checks.
++    sidecar=digest(d/"photos219.json")
++    app=read_json(d/"photos219.json")
++    vis=check_app(d,meta,app)
+     full = loaded(app.get("lab"))
+-    lib = library_for(period,q,meta["weather"],full)
++    lib = library_for(period,q,meta["weather"],full,vis)
+     origin = "A" if arm in ("A","VS","VO","V") else arm
+     flight, route = (rows(d/name,len(shots)) for name in ("flight.csv","route218.csv"))
+-    device=carrier(d,files,meta,route[0])
+     from audit import ordered_tables
+     ordered_tables((flight,route,[]),q,period,arm,origin,lib,route[0]["library_sha256"],
+-                   route[0]["resources"],shots,meta["weather"])
++                   route[0]["resources"],shots,meta["weather"],visibility=vis,full=full)
++    device=carrier(d,{**files,"photos219.json":sidecar},meta,route[0],app["lab"])
++    check(digest(d/"photos219.json")==sidecar,"changed photo receipt")
+     frames = {}
+     for i,(shot,f,x) in enumerate(zip(shots,flight,route),1):
+         check(f["id"]==shot and 1<=int(shot)<=56 and (int(shot)-1)//14==period and
+@@ -75,7 +83,7 @@
+         cam = {k:f[k] for k in ("t","scene","city","x","y","z","yaw","pitch","bank","speed","mach")}
+         frames[shot] = dict(frame=i, serial=i, library=lib, library_sha256=x["library_sha256"],
+                             resources=x["resources"],camera=dict(cam,planar=x["planar"]))
+-    common = dict(build=str(meta["build"]),quality=q,scene="fixed",weather=meta["weather"],rt=1,
++    common = dict(build=str(meta["build"]),quality=q,scene="fixed",visibility=vis,weather=meta["weather"],rt=1,
+                   fx=int(q==1),aircraft=meta["model"],replay="219-photos",
+                   resources=route[0]["resources"],input=list(SIZES[q]),output=list(SIZES[2]),
+                   period=period,**device)
+@@ -107,8 +115,9 @@
+           and app["mode"] == "nora-photos" and str(meta["build"]) == app["build"]
+           and all(meta[k] == app[k] for k in ("mode","run","period","quality")),
+           f"wrong Nora metadata {d}")
+-    from selection import library_for, loaded
+-    lib = library_for(p,q,meta["weather"],loaded(lab))
++    from selection import library_for, loaded, climate
++    vis=climate(meta,app)
++    lib = library_for(p,q,meta["weather"],loaded(lab),vis)
+     origin = "A" if arm in ("A","VS","VO","V") else arm
+     entry = lab["libs"][("","hardware","daylight","clear_dusk")[lib]]
+     check(entry["id"]==lib and entry["loaded"] and entry["origin"] == origin and not entry["note"],
+@@ -118,7 +127,7 @@
+     out = list(SIZES[2])
+     flight, trace, route = [rows(d/f) for f in ("flight.csv","nora.csv","route218.csv")]
+     frames = {}
+-    whole=ordered_tables((flight,route,trace),q,p,arm,origin,lib,entry["sha256"],lab["resources"],NORA,meta["weather"])
++    whole=ordered_tables((flight,route,trace),q,p,arm,origin,lib,entry["sha256"],lab["resources"],NORA,meta["weather"],visibility=vis,full=loaded(lab))
+     selected = 0
+     for i, (f,t,x) in enumerate(zip(flight,trace,route)):
+         tick = i-60
+@@ -151,7 +160,7 @@
+     # Build number and aggregate resource count don't identify a committed scene.
+     # Require independent publication evidence before treating this as same-generation.
+     common = dict(build=app["build"], device=app["model"], os=app["os"], quality=q,
+-                  scene="Nora", weather=meta["weather"], rt=1, fx=int(q==1), aircraft="Arc07",
++                  scene="Nora", visibility=vis, weather=meta["weather"], rt=1, fx=int(q==1), aircraft="Arc07",
+                   replay="Nora219-30Hz", resources=lab["resources"], input=size,
+                   output=out, period=p, gpu=app["gpu"], post=lab["post"],
+                   apple=lab["libs"]["apple"]["sha256"])
+--- a/proof.py
++++ b/proof.py
+@@ -45,10 +45,10 @@
+     original = parse(source)
+     # This is a first pass without a freeze, not another admissible receipt.
+     first = dict(r, frozen_from=None, frozen=None, package=False)
+-    if r.get("tool_build")=="R7":
++    if r.get("tool_build") in ("R7","R8"):
+         # The original digest above still binds at. Two check invocations have different clocks.
+         check(type(first.pop("at",None)) is str and type(original) is dict
+-              and type(original.pop("at",None)) is str, "malformed R7 metadata")
++              and type(original.pop("at",None)) is str, "malformed check metadata")
+     check(json.dumps(original, sort_keys=True) == json.dumps(first, sort_keys=True),
+           "readback is not the same first-pass check")
+     return "first_pass_bytes"
+--- a/r3_controls.py
++++ b/r3_controls.py
+@@ -135,6 +135,11 @@
+     fallback["seal"]=wire.seal(fallback)
+     wire.check_lab(dict(receipt,lab=fallback,seal=fallback["seal"]),receipt,1,5,table)
+     check(wire.select(night,fallback,dict(weather="0"))==(1,5),"mixed fallback gate")
++    for full,extra in ((True,True),(False,False),(False,None)):
++        bad=deepcopy(fallback)
++        bad["libs"]["nocturnal"]["loaded"]=full
++        bad["libs"]["night"]["loaded"]=extra
++        blocked("night load "+str((full,extra)),lambda:wire.select(night,bad,dict(weather="0")))
+     print("OK all period/q combinations and recorded mixed town")
+     g=struct.unpack("<192f",struct.pack("<192I",*s["globals"]))
+     m=deepcopy(s)
+@@ -154,7 +159,7 @@
+                         (0,"weather","2"),(2,"cx","NaN"),(1,"resources","wrong")):
+         bad=deepcopy(tables)
+         bad[j][548][key]=value
+-        blocked("549 "+key,lambda:audit.ordered_tables(bad,1,1,"GP","GP",3,table["A-E"]["3"],"1"*16,NORA,0))
++        blocked("549 "+key,lambda:audit.ordered_tables(bad,1,1,"GP","GP",3,table["A-E"]["3"],"1"*16,NORA,0,visibility=0,full=True))
+     log=runs[0]/"launch.log"
+     original=log.read_text()
+     log.write_text(original.replace("night=-:-","night=GP:"+"a"*64))
+@@ -168,9 +173,9 @@
+     (runs[0]/"after.json").write_text(json.dumps(a))
+     mock.seal(runs[0])
+     blocked("bundle",lambda:run("wrong_app"))
+-    blocked("eligible False",lambda:gp.library_for(1,1,0,route=dict(mixed_night=False,map=False,preview=False,
++    blocked("eligible False",lambda:gp.library_for(1,1,0,visibility=0,route=dict(mixed_night=False,map=False,preview=False,
+             eligible=False,library=1,reason="specialization_unavailable")))
+-    bad=dict(common=dict(build=219,device="test",os="cpu",quality=1,scene="x",weather=0,rt=1,fx=1,
++    bad=dict(common=dict(build=219,device="test",os="cpu",quality=1,scene="x",weather=0,visibility=0,rt=1,fx=1,
+              aircraft="Arc07",replay="fixed",resources="1"*16,input=[3,2],output=[6,4],period=0),
+              arm="A",requested="A",run="x",library_sha256="0"*64,frames={"21":dict(frame=1,camera={"x":"NaN"})})
+     blocked("absent library",lambda:validate_record(bad,["21"],"color","A"))
+--- a/r4_controls.py
++++ b/r4_controls.py
+@@ -166,7 +166,7 @@
+         h=row["sha256"]
+         bind=dict(scene_snapshot_id="snap",epoch_id=3,owner=owner,library_sha256=h,town_sha256=h)
+         effects=dict.fromkeys(__import__("verify").EFFECTS,bind)
+-        stamp=dict(policy=cfg,period=p,quality=1,weather=0,mixed=False,library=2+p,town=2+p,
++        stamp=dict(policy=cfg,period=p,quality=1,weather=0,visibility=0,mixed=False,library=2+p,town=2+p,
+                    actual=owner,requested="GC3",reason=row["reason"],revoked_mask=0,cb_epoch=3,effects=effects,**bind)
+         print("OK policy",p,period_lock.observe(cfg,stamp))
+         for k,v in (("actual","A" if p else "GC3"),("reason","FaultA"),("cb_epoch",2),("revoked_mask",1),
+--- a/r5_controls.py
++++ b/r5_controls.py
+@@ -145,7 +145,7 @@
+         row=cfg["slots"][grade.LIBS[slot-1]]
+         h=row["sha256"]
+         binding=dict(scene_snapshot_id="frame",epoch_id=2,owner=row["owner"],library_sha256=h,town_sha256=h)
+-        stamp=dict(policy=cfg,period=1,quality=1,weather=weather,mixed=False,library=slot,town=slot,
++        stamp=dict(policy=cfg,period=1,quality=1,weather=weather,visibility=0,mixed=False,library=slot,town=slot,
+                    actual=row["owner"],requested="GC3",reason=row["reason"],revoked_mask=0,cb_epoch=2,
+                    effects=dict.fromkeys(EFFECTS,binding),**binding)
+         check(period_lock.observe(cfg,stamp)==("CANDIDATE_ONLY" if weather==0 else "POLICY_A_ONLY"),
+--- a/r7_controls.py
++++ b/r7_controls.py
+@@ -32,13 +32,13 @@
+                     if quality==1:
+                         target=(2,3 if weather==0 else 2,1,
+                                 None if loaded is None else 4 if loaded else 1)[period]
+-                    choices,_=selection.expected(period,quality,weather,loaded)
++                    choices,_=selection.expected(period,quality,weather,loaded,0)
+                     check(choices==({target} if target else set()),"unexpected route")
+                     if target:
+-                        check(selection.library_for(period,quality,weather,loaded)==target,"bad library")
++                        check(selection.library_for(period,quality,weather,loaded,0)==target,"bad library")
+                     else:
+                         blocked("unknown nocturnal","missing selection evidence",
+-                                lambda:selection.library_for(period,quality,weather,loaded))
++                                lambda:selection.library_for(period,quality,weather,loaded,0))
+                     count+=1
+     check(selection.loaded({"libs":{"nocturnal":"x"}}) is None,"malformed row was trusted")
+     for args in ((1,True,0,None),(1,1,None,None),(1,1,3,None),(9,1,0,None),(3,1,0,1)):
+@@ -52,23 +52,26 @@
+         bind=dict(scene_snapshot_id="night",epoch_id=2,owner="GI",
+                   library_sha256=cfg["slots"][grade.LIBS[main-1]]["sha256"],
+                   town_sha256=cfg["slots"][grade.LIBS[town-1]]["sha256"])
+-        stamp=dict(policy=cfg,period=3,quality=1,weather=0,mixed=not full,library=main,town=town,
+-                   nocturnal_loaded=full,actual="GI",requested="GI",reason="Normal",revoked_mask=0,
++        stamp=dict(policy=cfg,period=3,quality=1,weather=0,visibility=0,mixed=not full,library=main,town=town,
++                   nocturnal_loaded=full,night_loaded=not full,actual="GI",requested="GI",reason="Normal",revoked_mask=0,
+                    cb_epoch=2,effects=dict.fromkeys(period_lock.EFFECTS,bind),**bind)
+         check(period_lock.observe(cfg,stamp)=="CANDIDATE_ONLY","night policy mismatch")
+         blocked("false night claim","night fallback disagrees",lambda:period_lock.observe(
+             cfg,dict(stamp,nocturnal_loaded=not full)))
+         blocked("absent night load","missing selection evidence",lambda:period_lock.observe(
+             cfg,dict(stamp,nocturnal_loaded=None)))
++        for wrong in (None,full):
++            blocked("town load "+str(wrong),"contradictory town load",lambda:period_lock.observe(
++                cfg,dict(stamp,night_loaded=wrong)))
+         print("OK expected main/town",main,town)
+ 
+ 
+-def stage_case(root,w,lib,wrong_row=False):
++def stage_case(root,w,lib,wrong_row=False,visibility=0):
+     # All files are created here. No captured runs or performance measurements.
+     d=root/"data"
+     d.mkdir(parents=True)
+     meta=dict(ids=[s[-2:] for s in NORA],run="fixture",mode="nora-stages",quality=1,period=1,
+-              arm="A",build=220,weather=w,model="Arc07",recovery=False,lock="1"*64,
++              arm="A",build=220,weather=w,visibility=visibility,model="Arc07",recovery=False,lock="1"*64,
+               args=["--quality","1","--run","fixture","--duo","nora-stages","--only-period","1"])
+     if w is None:
+         del meta["weather"]
+@@ -193,6 +196,10 @@
+         result=stage_case(tmp/f"ok-{w}",w,lib)
+         check(result["library"]==lib and result["grade"]=="STAGE_TELEMETRY_ONLY","stage upgraded")
+         print("OK sealed stage, period=1 quality=1 weather",w,"library",lib)
++    for vis in (1,2,3):
++        ok=stage_case(tmp/f"fog-{vis}",0,2,visibility=vis)
++        check(ok["library"]==2,"wrong visible fog stage")
++        print("OK 690 stage rows, weather=0 visibility",vis,"library",ok["library"])
+     blocked("nonclear stage lib 3","route drift",lambda:stage_case(tmp/"wrong",1,3))
+     blocked("missing stage weather","stage mode or weather",lambda:stage_case(tmp/"missing",None,3))
+     blocked("row weather mismatch","row 217 settings drift",lambda:stage_case(tmp/"row",1,2,True))
+--- /dev/null
++++ b/r8_controls.py
+@@ -0,0 +1,240 @@
++"""M5 offline receipt controls. Each mutation gets a new outer hash inventory."""
++from copy import deepcopy
++import csv
++import json
++from pathlib import Path
++import struct
++from tempfile import mkdtemp
++from unittest.mock import patch
++import zlib
++
++import batch
++import commute
++import field_review
++import gi220
++import gi_negative as fixture
++import gi_protocol as wire
++import grade_pin
++import prepare
++import selection
++import stratify
++from r4_controls import toy_receipt
++from r6_controls import blocked
++from verify import check,read_json,digest
++
++HERE=Path(__file__).resolve().parent
++
++
++def matrix():
++    path=HERE/"evidence/peer/libtable2.json"
++    rows=read_json(path)
++    check(digest(path)=="e11f64657c9b848f27673174ab9ebc95427c94d424290c164ba8bdb3baa4554d"
++          and rows==selection.table.rows() and len(rows)==576,"M1 table mismatch")
++    for row in rows:
++        keys=("period","quality","weather","nocturnal_loaded","visibility")
++        allowed,why=selection.expected(*(row[k] for k in keys))
++        check(sorted(allowed)==row["libraries"] and why==row["why"],"table disagreement")
++    for v,m in enumerate(selection.METRES):
++        check(selection.visibility(dict(visibility=v,visibility_m=m))==v,"visibility units")
++        for w in range(3):
++            slot=3 if not (v or w) else 2
++            check(selection.observe(str(slot),1,1,w,None,v,"test")==slot,"wrong dusk")
++        check(selection.observe("2",0,1,0,None,v,"day")==2,"day inferred climate")
++    for value in (True,0.0,"0",4,-1):
++        blocked("invalid visibility "+repr(value),"invalid visibility",lambda:selection.visibility({"visibility":value}))
++    for observed in ("0","1"):
++        blocked("fallback "+observed,"真实回退",lambda:selection.observe(observed,1,1,0,None,1,"dusk"))
++    for observed in ("2","3"):
++        blocked("missing visibility "+observed,"missing visibility",lambda:selection.observe(observed,1,1,0,None,None,"dusk"))
++    for w,v in ((1,0),(0,1),(0,2),(0,3)):
++        blocked("wrong clear dusk "+str((w,v)),"自报矛盾",lambda:selection.observe("3",1,1,w,None,v,"dusk"))
++    blocked("unknown weather","missing selection evidence",lambda:selection.observe("2",1,1,3,None,1,"dusk"))
++    print("OK M1 expected 576 rows. judge(3,1,1,0,True,None)",selection.table.judge(3,1,1,0,True,None),
++          "M5 missing visibility, no promotion")
++
++
++def app_for(d):
++    crc={k:f"{zlib.crc32((d/k).read_bytes()):08x}" for k in ("flight.csv","route218.csv","21.png")}
++    lab=read_json(d/"21.gp219.json")["lab"]
++    return dict(read_json(d.parent/"run.json"),lab=lab,schema=1,interrupted=False,selectors=1,
++                end_low_power=0,model="CPU",os="fixture",gpu="CPU",files_crc32=crc,rows=1)
++
++
++def put(d,app):
++    (d/"photos219.json").write_text(json.dumps(app))
++    fixture.seal(d.parent)
++
++
++def fixed(root,variant):
++    table=wire.family(variant=variant)[0]
++    for plane in wire.PLANES:
++        fixture.make(root,plane,table)
++    paths=[root/p for p in wire.PLANES]
++    d=paths[0]/"data"
++    files={"21.png":digest(d/"21.png")}
++    def regular():
++        return prepare.fixed_record(d,files)
++    def direct():
++        return gi220.run(d,"A-E",["21"],False,set(),variant)
++    def compare(name):
++        out=root/name
++        out.mkdir()
++        return gi220.verify_gi(paths,out,["21"],table)[0]
++    blocked("absent fixed","missing sealed photos219.json",regular)
++    history=stratify.historical_fixed(d,read_json(d.parent/"run.json"))
++    check(history["grade"]=="INCOMPLETE" and "photos219.json" in history["missing"],"app fabricated")
++    for base in paths[1:]:
++        put(base/"data",app_for(base/"data"))
++    old=compare("legacy")
++    check(old["coverage"]["app_receipts"]==3 and old["evidence_grade"]=="INCOMPLETE" and
++          "A-E.app_identity_crc_end_state" in old["frames"]["21"]["missing"],"missing app lost")
++    good=app_for(d)
++    put(d,good)
++    check(regular()["common"]["visibility"]==0 and direct()["nora"] is False,"fixed mistaken for Nora")
++    result=compare("current")
++    frame=result["frames"]["21"]
++    check(result["status"]=="REVIEW_REQUIRED" and result["coverage"]["app_receipts"]==4 and
++          not any(k.startswith("nora.") for k in frame["proved"]) and
++          all(p+".app_identity_crc_end_state" in frame["proved"] for p in wire.PLANES),
++          "fixed app crossover")
++    check(not frame["headers"]["A-E"]["nora"],"photo mislabeled as Nora")
++    print("OK",variant,"fixed four planes, absent app stays missing, complete receipt stays diagnostic")
++    for label,mut,reason in (
++            ("weather",dict(weather=1),"app weather conflict"),
++            ("weather bool",dict(weather=False),"app weather conflict"),
++            ("visibility",dict(visibility=1),"visibility conflict"),
++            ("visibility meters",dict(visibility_m=3500),"visibility conflict"),
++            ("interrupted",dict(interrupted=True),"device identity"),
++            ("device",dict(model="other"),"device identity"),
++            ("wrong plane",dict(plane="G-E"),"app mismatch"),
++            ("wrong rows",dict(rows=2),"row count"),
++            ("CRC",dict(files_crc32=dict(good["files_crc32"],**{"21.png":"00000000"})),"wrong app CRC"),
++            ("CRC subset",dict(files_crc32={"21.png":"00000000"}),"CRC inventory")):
++        put(d,dict(good,**mut))
++        for fn in (regular,direct):
++            blocked(fn.__name__+" "+label,reason,fn)
++    for key in ("weather","visibility"):
++        put(d,{k:v for k,v in good.items() if k!=key})
++        for fn in (regular,direct):
++            blocked(fn.__name__+" absent "+key,"missing app "+key,fn)
++    other=deepcopy(good)
++    other["lab"]["resources"]="2"*16
++    other["lab"]["seal"]=wire.seal(other["lab"])
++    put(d,other)
++    blocked("photo launch conflict","photo lab/log",direct)
++    put(d,dict(good,lab=dict(good["lab"],extra="not on command")))
++    changed=compare("different-lab")
++    check(changed["status"]=="INVALID" and "app and command lab mismatch" in changed["invalid"][0],
++          "app receipt differed from command")
++    put(d,good)
++    route=d/"route218.csv"
++    original_route=route.read_bytes()
++    for lib in ("0","1"):
++        row=next(csv.DictReader(original_route.decode().splitlines()))
++        row["library"]=lib
++        with route.open("w") as out:
++            writer=csv.DictWriter(out,fieldnames=row)
++            writer.writeheader()
++            writer.writerow(row)
++        put(d,app_for(d))
++        for fn in (regular,direct):
++            blocked(fn.__name__+" observed "+lib,"真实回退",fn)
++    route.write_bytes(original_route)
++    put(d,good)
++    p=d/"flight.csv"
++    original=p.read_bytes()
++    for field,value,reason in (("visibility",1,"visibility conflict"),("weather",2,"settings drift")):
++        row=next(csv.DictReader(original.decode().splitlines()))
++        row[field]=value
++        with p.open("w") as out:
++            writer=csv.DictWriter(out,fieldnames=row)
++            writer.writeheader()
++            writer.writerow(row)
++        put(d,app_for(d))
++        for fn in (regular,direct):
++            blocked(fn.__name__+" row "+field,reason,fn)
++        p.write_bytes(original)
++    put(d,good)
++    # Retain the failed run when no Nora group survived.
++    put(d,dict(good,interrupted=True))
++    data=stratify.collect(root.parent,wire.BUILDS[variant])
++    check(len(data["inventory"])==4 and data["status"]=="INVALID" and not data["groups"]
++          and data["totals"]=={"INVALID":1,"GP_SEPARATE":3},
++          "empty denominator disappeared")
++    orphan=root/"lost"/"data"
++    orphan.mkdir(parents=True)
++    ledger=stratify.collect(root.parent,wire.BUILDS[variant])
++    check(ledger["planned"]==5 and ledger["totals"]["INVALID"]==2,"missing run not counted")
++    print("BLOCK orphan retained, original invalid retained",ledger["totals"])
++    state=read_json(d/"21.gp219.json")["inputs"]
++    for v in (1,2,3):
++        fog=deepcopy(state)
++        fog["globals"][176]=struct.unpack("<I",struct.pack("<f",selection.METRES[v]))[0]
++        fog.update(selection=[True,False,False,False],library=2,town=2)
++        check(wire.select(fog,good["lab"],dict(weather="0"))==(2,2),"wrong GP fog selection")
++    print("OK retained GP-only inventory and GP atmosphere mapping",variant)
++
++
++def static():
++    slots=dict(zip(grade_pin.LIBS,["a"*64]*5))
++    slots.update(night=grade_pin.A1_NIGHT,hardware=grade_pin.A1_HARDWARE)
++    r=dict(toy_receipt(slots),night_policy="a1",
++           frozen_from=dict(kind="apply",tool="apply219 R5",sha256="c"*64))
++    check(grade_pin.load(grade_pin.LOCAL).receipt_grade(r)[0]=="准入" and
++          grade_pin.receipt_grade(r)[0]==field_review.assess(json.dumps(r))=="受限准入",
++          "night override elevated")
++    print("BLOCK A1 hardware plus A1 night override, frozen grade unchanged")
++    hw=b"base\nx\ny\nz\nx\ny\nz\n"
++    day=hw.replace(b"base",b"special")
++    cand=hw.replace(b"y",b"patch",1)
++    correct=day.replace(b"y",b"patch",1)
++    wrong=day[:-4]+b"patch\nz\n"
++    check(commute.compare(hw,day,cand,correct)["status"]=="TEXT_ONLY","offset mismatch")
++    mismatch=commute.compare(hw,day,cand,wrong)
++    check(mismatch["context_free_equal"] and not mismatch["exact_reconstruction"] and
++          mismatch["status"]=="REVIEW_DIFFERENCE","same hunk in wrong function")
++    check(commute.compare(hw,day,b"new"+hw,day)["status"]=="SPECIALIZATION_OVERLAP","overlap")
++    print("BLOCK equal delta at wrong location, overlap cannot promote")
++
++
++def attempts():
++    data=batch.snapshot()
++    records=batch.checks(data)["checked"]["records"]
++    first=json.loads(data[batch.NEW+"intake-220/intake.json"])
++    f=next(r for r in first["runs"] if r["arm"]=="F")
++    link=dict(build=220,rows=[dict(run=f["run"],arm="F",plane=None)])
++    batch.link(link,records,first)
++    f["fields"]["M1 静审"]["text"]=f["fields"]["M1 静审"]["text"].replace("adm220","adm221")
++    blocked("cross-run check name","wrong static receipt",lambda:batch.link(link,records,first))
++    steps=data[batch.NEW+"status.txt"].splitlines()
++    receipts={x.decode().split()[1][3:] for x in steps if b"-" in x and x.decode().split()[1].startswith("回读-")}
++    check(batch.task_steps(b"\n".join(steps),receipts)==44,"bad step fixture")
++    blocked("missing child","step inventory",lambda:batch.task_steps(b"\n".join(steps[:-1]),receipts))
++    blocked("child failed","task status",lambda:batch.task_steps(
++        b"\n".join(steps).replace(b"rc=0",b"rc=1",1),receipts))
++    blocked("duplicate child","duplicate",lambda:batch.task_steps(b"\n".join(steps+[steps[0]]),receipts))
++    key=batch.NEW+"adm221-FS.json"
++    blocked("same FS from another build","context",lambda:batch.checks(
++        dict(data,**{key:data[batch.NEW+"adm220-FS.json"]})))
++    blocked("first pass as receipt","context",lambda:batch.checks(
++        dict(data,**{key:data[batch.NEW+"read-adm221-FS.json"]})))
++    changed=json.loads(data[key])
++    changed["cand_sha256"]["night"]="e"*64
++    blocked("inactive slot drift","M1 grade",lambda:batch.checks(dict(data,**{key:json.dumps(changed).encode()})))
++
++
++def main():
++    tmp=HERE/"tmp"
++    tmp.mkdir(exist_ok=True)
++    root=Path(mkdtemp(dir=tmp,prefix="r8-"))
++    matrix()
++    static()
++    attempts()
++    with patch.dict(wire.SIZES,{1:(3,2),2:(6,4)}):
++        for variant in ("GI","GC3"):
++            fixed(root/variant/"test",variant)
++    print("OK R8 controls")
++
++
++if __name__=="__main__":
++    main()
+--- a/run_checks.sh
++++ b/run_checks.sh
+@@ -18,3 +18,5 @@
+ python3 -B r6_controls.py
+ 
+ python3 -B r7_controls.py
++
++python3 -B r8_controls.py
+--- a/selection.py
++++ b/selection.py
+@@ -3,19 +3,22 @@
+ from pathlib import Path
+ from types import ModuleType
+ 
+-PIN="b3627508d70486357cf721e62d70124dfa0284bc837cf12a5fe64a9d657e1fe0"
++LEGACY_PIN="b3627508d70486357cf721e62d70124dfa0284bc837cf12a5fe64a9d657e1fe0"
+ 
++
++PIN="7f514bbebf0b6d6c10f184c4241a44d7f8aa07a0dbd497da45d723d32c93e802"
+ 
+ def load(path):
+     raw=path.read_bytes()
+-    if path.is_symlink() or sha256(raw).hexdigest()!=PIN:
++    pins={"libtable.py":LEGACY_PIN,"libtable2.py":PIN}
++    if path.is_symlink() or sha256(raw).hexdigest()!=pins.get(path.name):
+         raise ValueError("M1 selection table mismatch")
+     module=ModuleType("m1_libtable")
+     exec(raw,module.__dict__)
+     return module
+ 
+ 
+-table=load(Path(__file__).resolve().with_name("libtable.py"))
++table=load(Path(__file__).resolve().with_name("libtable2.py"))
+ 
+ 
+ def loaded(lab):
+@@ -27,21 +30,79 @@
+     return value
+ 
+ 
+-def expected(period,quality,weather,nocturnal_loaded):
++class Missing(ValueError):
++    """Insufficient observation. Never fill it in from a default or a library ID."""
++
++
++METRES=(0,16000,8000,3500)
++
++
++def visibility(*records,csv=False):
++    seen=set()
++    for record in records:
++        if record is None:
++            continue
++        for name,domain in (("visibility",range(4)),("visibility_m",METRES)):
++            if name not in record:
++                continue
++            v=record[name]
++            if csv and type(v) is str and v in tuple(map(str,domain)):
++                v=int(v)
++            if type(v) is not int or v not in domain:
++                raise ValueError("invalid "+name)
++            seen.add(domain.index(v))
++    if len(seen)>1:
++        raise ValueError("visibility conflict")
++    return next(iter(seen),None)
++
++
++def climate(meta,app):
++    w=meta.get("weather")
++    if type(w) is not int or w not in range(3):
++        raise ValueError("invalid weather")
++    if app is not None:
++        if type(app) is not dict:
++            raise ValueError("invalid app")
++        if "weather" in app and (type(app["weather"]) is not int or app["weather"]!=w):
++            raise ValueError("app weather conflict")
++    vis=visibility(meta,app)
++    if meta["mode"]=="photos" and app is not None:
++        if "weather" not in app:
++            raise Missing("missing app weather")
++        if visibility(app) is None:
++            raise Missing("missing app visibility")
++    if vis is None:
++        raise Missing("missing visibility")
++    return vis
++
++
++def expected(period,quality,weather,nocturnal_loaded,visibility=None):
+     if nocturnal_loaded is not None and type(nocturnal_loaded) is not bool:
+         return set(), "invalid nocturnal loaded flag"
+-    if type(weather) is not int or weather not in (0,1,2):
+-        return set(), "missing or invalid weather"
+-    return table.expected(period,quality,weather,nocturnal_loaded)
++    if visibility is not None and (type(visibility) is not int or visibility not in range(4)):
++        return set(), "invalid visibility"
++    return table.expected(period,quality,weather,nocturnal_loaded,visibility)
+ 
+ 
+-def library_for(period,quality,weather,nocturnal_loaded=None,*,route=None):
+-    choices,why=expected(period,quality,weather,nocturnal_loaded)
++def library_for(period,quality,weather,nocturnal_loaded=None,visibility=None,*,route=None):
++    choices,why=expected(period,quality,weather,nocturnal_loaded,visibility)
+     if len(choices)!=1:
+-        raise ValueError("missing selection evidence: "+why)
++        raise Missing("missing selection evidence: "+why)
+     if route is not None:
+         if (type(route) is not dict or route.get("mixed_night") is not False
+                 or route.get("map") is not False or route.get("preview") is not False
+                 or route.get("eligible",True) is not True):
+             raise ValueError("unsupported mixed, preview or ineligible route")
+     return next(iter(choices))
++
++
++def observe(value,period,quality,weather,full,vis,where):
++    if type(value) is not str or value not in ("0","1","2","3","4"):
++        raise ValueError(where+" invalid route.library")
++    if vis is None:
++        raise Missing(where+" missing visibility")
++    want=library_for(period,quality,weather,full,vis)
++    status,why=table.judge(int(value),period,quality,weather,full,vis)
++    if status!="一致" or int(value)!=want:
++        raise ValueError(f"{where} route drift: {status} observed={value} expected={want} {why}")
++    return int(value)
+--- a/selftest.py
++++ b/selftest.py
+@@ -115,7 +115,7 @@
+                 a[1,2,3] += 1
+             np.save(d/(shot+".hit.npy"),a)
+         common = dict(build=219, package="1"*64, device="CPU-fixture",os="synthetic",
+-                      quality=1,scene="synthetic",weather=0,rt=1,fx=1,aircraft="Arc07",
++                      quality=1,scene="synthetic",weather=0,visibility=0,rt=1,fx=1,aircraft="Arc07",
+                       replay="cpu-test",resources="1"*16,input=[3,2],output=[6,4],period=1)
+         frame = dict(frame=504,camera="fixed",snapshot="rev7",published=dict.fromkeys(v.EFFECTS,"rev7"))
+         if "gp" not in mode:
+@@ -224,7 +224,7 @@
+         for name in v.EAST:
+             sidecar(name,int(name[-4:])-61,4)
+         common = dict(build=219,package="1"*64,device="CPU",os="fixture",quality=1,scene="Nora",
+-            weather=0,rt=1,fx=1,aircraft="Arc07",replay="fixture",resources="1"*16,input=[3,2],output=[6,4],period=1)
++            weather=0,visibility=0,rt=1,fx=1,aircraft="Arc07",replay="fixture",resources="1"*16,input=[3,2],output=[6,4],period=1)
+         record = dict(run=label,arm="GP",requested="GP",library_sha256=sha,common=common,
+             frames=frames,files={str(p.relative_to(d)):v.digest(p) for p in d.rglob("*") if p.is_file()})
+         plan[label[0]].append(dict(dir=label,record=record))
+--- a/stratify.py
++++ b/stratify.py
+@@ -8,7 +8,7 @@
+ import audit
+ from gi_protocol import fingerprint
+ from gp import SIZES, library_for
+-from selection import loaded
++from selection import loaded, Missing
+ from launch import arguments, check_app, check_logged_rt, export_hashes
+ from prepare import carrier, fixed_record, nora_record, rows
+ from strata import compare, differences, key
+@@ -20,20 +20,21 @@
+     check(meta.get("mode")=="nora-stages" and type(meta.get("weather")) is int,"stage mode or weather")
+     check(fingerprint(meta)==fingerprint(read_json(d.parent/"run.json")),"stage metadata differs from export")
+     audit.nora_status(meta,app)
+-    check_app(d,meta,app)
++    vis=check_app(d,meta,app)
+     check(meta["ids"]==[s[-2:] for s in NORA] and not any(d.rglob("*.png")),
+           "ambiguous stage inventory")
+     tables=[rows(d/k) for k in ("flight.csv","route218.csv","nora.csv")]
+     first=tables[1][0]
+     files={k:digest(d/k) for k in ("stages.csv","nora219.json","nora.csv")}
+-    carrier(d,files,meta,first,app["lab"])
+     arm=meta["arm"]
+     origin="A" if arm in ("A","VS","VO","V") else arm
+     q,p=meta["quality"],meta["period"]
+-    lib=library_for(p,q,meta["weather"],loaded(app["lab"]))
++    full=loaded(app["lab"])
++    lib=library_for(p,q,meta["weather"],full,vis)
+     audit.ordered_tables(tables,q,p,arm,origin,lib,first["library_sha256"],
+-                         first["resources"],NORA,meta["weather"],stage=True)
+-    return dict(grade="STAGE_TELEMETRY_ONLY",weather=meta["weather"],library=lib,frames="NOT_APPLICABLE",rows=690,
++                         first["resources"],NORA,meta["weather"],stage=True,visibility=vis,full=full)
++    carrier(d,files,meta,first,app["lab"])
++    return dict(grade="STAGE_TELEMETRY_ONLY",visibility=vis,weather=meta["weather"],library=lib,frames="NOT_APPLICABLE",rows=690,
+                 proved=["sealed_files","app_crc","observed_route","cross_table_identity","no_shots"],
+                 missing=["independent_selection_rule","color","hits","publication"])
+ 
+@@ -50,31 +51,26 @@
+     check(shots and len(shots)==len(set(shots)) and set(p.stem for p in d.glob("*.png"))==set(shots),
+           "fixed image inventory mismatch")
+     flight,route=[rows(d/k,len(shots)) for k in ("flight.csv","route218.csv")]
+-    q,p,arm=meta["quality"],meta["period"],meta["arm"]
+-    h=route[0]["library_sha256"]
+-    origin="A" if arm in ("A","VS","VO","V") else arm
+-    app=read_json(d/"photos219.json") if (d/"photos219.json").is_file() else {}
+-    if (p,q)==(3,1) and loaded(app.get("lab")) is None:
+-        return dict(grade="INCOMPLETE",missing=["lab.libs.nocturnal.loaded"],shots=shots)
+-    audit.ordered_tables((flight,route,[]),q,p,arm,origin,library_for(p,q,meta["weather"],loaded(app.get("lab"))),
+-                         h,route[0]["resources"],shots,meta["weather"])
+-    log=root/"launch.log"
+-    check_logged_rt(log)
+-    # Route, launch, post, apple and all loaded libraries are independently matched.
+-    # Do not construct a fictional app receipt or copy a neighboring Nora receipt.
+-    from launch import library_set
+-    from gi_protocol import LIBS,summary
+-    _,expected=library_set(meta)
+-    libs={name:dict(sha256=expected[str(i)],origin=origin,note="") for i,name in enumerate(LIBS,1)}
+-    libs["night"]=dict(origin="-",sha256="",note="")
+-    check(h==expected[route[0]["library"]] and audit.launch_summary(log)==summary(dict(
+-          requested=arm,actual=arm,libs=libs,resources=route[0]["resources"])),"wrong fixed launch")
++    from selection import visibility
++    vis=visibility(meta)
++    for f,r in zip(flight,route):
++        check(type(meta.get("weather")) is int and meta["weather"] in range(3)
++              and f["weather"]==str(meta["weather"]),"historical weather conflict")
++        actual=visibility(f,r,csv=True)
++        check(actual is None or vis is None or actual==vis,"historical visibility conflict")
++    q,p=meta["quality"],meta["period"]
+     if (d/"photos219.json").exists():
+-        fixed_record(d,{s+".png":digest(d/(s+".png")) for s in shots})
+-    return dict(grade="FIXED_RECORD_ONLY",shots=shots,
+-                proved=["device","route","pose_rows","sealed_png_inventory","launch_rt"],
+-                missing=["app_crc_or_independent_attestation","publication","hits","same_state_color"]
+-                  +([] if (d/"photos219.json").exists() else ["photos219.json","app_end_state","app_gpu"]))
++        rec=fixed_record(d,{s+".png":digest(d/(s+".png")) for s in shots})
++        return dict(grade="FIXED_RECORD_ONLY",shots=shots,visibility=rec["common"]["visibility"],
++                    proved=["device","route","pose_rows","sealed_png_inventory","launch_rt","app_crc"],
++                    missing=["publication","hits","same_state_color","independent_attestation"])
++    check_logged_rt(root/"launch.log")
++    missing=["photos219.json","app_end_state","app_gpu","app_crc","app_weather","app_visibility",
++             "publication","hits","same_state_color","selection"]
++    if (p,q)==(3,1):
++        missing.append("lab.libs.nocturnal.loaded")
++    return dict(grade="INCOMPLETE",shots=shots,proved=["device","sealed_png_inventory","launch_rt"],
++                missing=missing)
+ 
+ 
+ def inspect(root,build,records,ledger,seen):
+@@ -92,7 +88,18 @@
+         return
+     item["complete_sha256"]=digest(root/"complete.json")
+     if m["arm"]=="GP":
+-        item.update(grade="GP_SEPARATE",scope="GI" if build==220 else "GC3")
++        variant="GI" if build==220 else "GC3"
++        item.update(grade="GP_SEPARATE",scope=variant)
++        if m["mode"]=="photos":
++            import gi220
++            from gi_protocol import family
++            check(m["plane"] in gi220.PLANES,"unknown GP plane")
++            if not (d/"photos219.json").is_file():
++                item.update(grade="INCOMPLETE",missing=["photos219.json","app_crc","app_end_state"])
++            run=gi220.run(d,m["plane"],m["ids"],False,set(),variant)
++            table=family(variant=variant)[0]
++            for shot in m["ids"]:
++                gi220.read_frame(run,shot,table)
+     elif m["mode"]=="nora-stages":
+         item.update(stage(d,m))
+     elif m["mode"]=="photos":
+@@ -147,16 +154,31 @@
+     groups=defaultdict(list)
+     ledger=[]
+     seen=set()
+-    for path in sorted(root.glob("*/*/run.json")):
++    roots={p.parent for p in root.glob("*/*/run.json")}
++    roots.update(p.parent for p in root.glob("*/*/complete.json"))
++    roots.update(p.parent for p in root.glob("*/*/data") if p.is_dir())
++    for folder in sorted(roots):
++        path=folder/"run.json"
+         count=len(ledger)
+         try:
+             inspect(path.parent,build,groups,ledger,seen)
++        except Missing as exc:
++            ledger[-1].update(grade="INCOMPLETE",missing=ledger[-1].get("missing",[])+[str(exc)])
+         except (ValueError,TypeError,IndexError,KeyError,OSError) as exc:
+             if len(ledger)==count:
+                 ledger.append(dict(label=str(path.relative_to(root))))
+             ledger[-1].update(grade="INVALID",reason=str(exc))
+-    check(ledger and groups,"no usable Nora groups")
+-    computed={k:group(v) for k,v in groups.items()}
++    check(ledger,"empty inventory")
++    computed={}
++    errors={}
++    for k,items in groups.items():
++        try:
++            computed[k]=group(items)
++        except (ValueError,TypeError,IndexError,KeyError,OSError) as exc:
++            errors[k]=str(exc)
++            for item in ledger:
++                if item.get("group")==k:
++                    item.update(grade="INVALID",reason=str(exc))
+     outcomes=defaultdict(Counter)
+     for info in computed.values():
+         arms=dict(zip(info["labels"],info["arms"]))
+@@ -164,11 +186,12 @@
+             for x in shot["comparisons"]:
+                 outcomes[arms[x["run"]]][x["status"]]+=1
+     status="ROLLBACK_A" if any(v["ROLLBACK_A"] for v in outcomes.values()) else (
+-        "INVALID" if any(r["grade"]=="INVALID" for r in ledger) else "REVIEW_REQUIRED")
++        "INVALID" if any(r["grade"]=="INVALID" for r in ledger) else
++        "INCOMPLETE" if not groups or any(r["grade"]=="INCOMPLETE" for r in ledger) else "REVIEW_REQUIRED")
+     return dict(build=build,root=str(root),status=status,package_approved=False,release_approved=False,
+                 missing=["physical_page_ids","published_snapshot","hits","independent_package"],
+                 totals=dict(Counter(r["grade"] for r in ledger)),outcomes=dict(outcomes),
+-                inventory=ledger,groups=computed)
++                inventory=ledger,groups=computed,group_errors=errors,planned=len(roots))
+ 
+ 
+ def main():
+--- /dev/null
++++ b/sync/r8.md
+@@ -0,0 +1,9 @@
++# R8 M5 收件 · 取代 R7 同步说明
++
++M1 第七节已读。grade.py 1168d5df… 与 libtable2.py 7f514bbe… 逐字接入，libtable.py b3627508… 仅核 R7 的 96 行旧表。新表 576 行 expected 一致，天气只认整数 0–2。M5 收件另守以下边界。
++
++- 路由观测取 route.library。visibility 为 0–3 的整数枚举，visibility_m 为 0、16000、8000、3500 米，两者均有则必须相符。缺失不凭库号补值。每个实际记录判为可比前必须有能见度。固定照片应用回执本身须含天气和能见度。库号 0、1 代替预期 2、3，记回退并停止该次对照。4 与 5 的加载须互斥，城镇不从主库号推断。
++- M1 的 judge(3,1,1,0,True,None) 给一致，M5 依据本轮裁定给缺证。M1 R8 两份 intake 的晴黄昏选库字段分别有 18、38 条标为已证且无能见度。争议逐条记在 evidence/batch.json 的 disputed_selection。原始库号与其余证据不删除。
++- 固定照片与 Nora 分开判读。四平面有 photos219.json 就逐平面核应用身份、文件清单、CRC、设备、日志、天气、能见度和每个命令的 lab。缺应用回执时每帧列出具体缺件平面。仅凭 GP 命令不能补全应用结束状态。
++- 每张 check 对应构建、包与清单、臂、用途、平面、原件 SHA 及有序五槽。应用消费回填仍缺。最高同版资料。既有文本分级不能授权运行。night_policy=a1 即使 hardware 也是 A1，M5 在公共分级之后也只给受限或更低。
++- 同轮 M1 取件清单是 evidence/peer/r8.sha256。48 项均见 M1 两份终稿清单。一次失败和一次完整收件分列。R7 两入口记录只作旧文本对照，差分试验另外保留分歧。
+--- a/sync/receipt-fields.md
++++ b/sync/receipt-fields.md
+@@ -52,3 +52,6 @@
+ ## 六、R7 M5 收件口径
+ 
+ 原字段保留。静态等级不等于消费归属。四种对外类别为外部封签已核、同版资料、诊断观测、不可达。历史包无先行登记和封包方消费记录，不能升级。R7 check 的 tool_build 为 R7，两次 at 可不同，仍须按首读完整字节核 frozen_from.sha256。其余同步结果见 m5-confirm.md。
++
++## 七、R8 限制
++以 [R8 收件说明](r8.md) 为准。历史最高同版资料，缺能见度不判。A1 夜库回退不能获得整组准入。不得从单槽、相同源文或自产摘要推断消费。
+--- a/verify.py
++++ b/verify.py
+@@ -118,6 +118,7 @@
+         from gi_protocol import family
+         production_sha=family(variant=production)[2]
+         check(r["arm"]==("A" if role=="A" else "G"),"expected A vs G in selected production family")
++    check(type(common.get("visibility")) is int and common["visibility"] in range(4),"missing or invalid visibility")
+     signature = dict(common)
+     if reg:
+         prefix = "baseline" if role=="A" else "candidate"
+@@ -136,7 +137,7 @@
+         check(isinstance(cam,dict) and
+               all(math.isfinite(float(cam[k])) for k in ("x","y","z","yaw","pitch","bank","t")),
+               s+" invalid pose")
+-        lib = library_for(common["period"],common["quality"],common["weather"],common.get("nocturnal_loaded"),route=f.get("selection"))
++        lib = library_for(common["period"],common["quality"],common["weather"],common.get("nocturnal_loaded"),common.get("visibility"),route=f.get("selection"))
+         check(not (common["period"]==3 and common["quality"]==1 and lib==1),
+               "formal comparison lacks town fallback evidence")
+         check(f["library"]==lib and f["library_sha256"]==r["library_sha256"] and
+@@ -412,7 +413,7 @@
+                           np.array_equal((v >> 27) & 1, a[...,0] & 1),
+                           s+" contradictory M5-ID and full evidence")
+         if plan.get("production"):
+-            item["proved"]=["launch.library_summary","launch.args","export_hashes","device_pin","build","quality","weather","camera","serial",
++            item["proved"]=["launch.library_summary","launch.args","export_hashes","device_pin","build","quality","weather","visibility","camera","serial",
+                             "period","route_library_sha256","route_resources","independent_run_ids",
+                             "same_code_A_five","output_rgba","observed_floor"]
+             if plan["series"]=="nora":

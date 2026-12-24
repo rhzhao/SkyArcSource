@@ -1,0 +1,668 @@
+--- /dev/null
++++ b/core.py
+@@ -0,0 +1,104 @@
++"""Build 218 A1 -> R2 frozen source validation and atomic publication. No global edits."""
++from hashlib import sha256
++from pathlib import Path
++import os
++import tempfile
++import re
++
++D = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
++HERE = Path(__file__).resolve().parent
++HASHES = {
++    "hardware": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++    "daylight": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++    "clear_dusk": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++    "nocturnal": "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
++    "night": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++}
++UNTOUCHED = (
++    "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
++    "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
++)
++
++
++def _active(src, mode):
++    if mode == "off":
++        return False
++    if mode not in ("split", "on"):
++        raise ValueError("F4 mode must be off, split or on")
++    digest = sha256(src.encode()).hexdigest()
++    if digest in UNTOUCHED:
++        return False
++    if digest not in HASHES.values():
++        raise ValueError("F4 requires unmodified Build 218 A1 (drift or double patch)")
++    return True
++
++
++def _edit(src, old, new, count=1):
++    if not old or src.count(old) != count:
++        raise ValueError(f"F4 anchor drift: {old[:70]!r}")
++    return src.replace(old, new)
++
++
++def _func(src, name):
++    head = re.findall(r"^(?:inline |fragment )?[\w:]+ " + re.escape(name) + r"\(\n", src, re.M)
++    if len(head) != 1:
++        raise ValueError("F4 function drift: " + name)
++    start = src.index(head[0])
++    return src[start:src.index("\n}", start) + 2]
++
++
++def _part(src, begin, end):
++    if src.count(begin) != 1:
++        raise ValueError("F4 block drift: " + begin)
++    i = src.index(begin)
++    return src[i:src.index(end, i)]
++
++
++def _msl(name):
++    return (HERE / (name + ".metal")).read_text(encoding="utf-8").rstrip()
++
++
++def _stage(dest, files):
++    """Publish all related sets as one directory. Staging is never selected."""
++    if dest.exists() or dest.is_symlink():
++        raise FileExistsError(dest)
++    stage = Path(tempfile.mkdtemp(prefix=".f4-unpublished-", dir=dest.parent))
++    hashes = []
++    for name, data in sorted(files.items()):
++        path = stage/name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        with path.open("xb") as stream:
++            stream.write(data)
++            stream.flush()
++            os.fsync(stream.fileno())
++        digest = sha256(data).hexdigest()
++        if sha256(path.read_bytes()).hexdigest() != digest:
++            raise OSError("F4 readback mismatch: " + name)
++        hashes.append(f"{digest}  {name}\n")
++    with (stage/"SHA256SUMS").open("x") as stream:
++        stream.writelines(hashes)
++        stream.flush()
++        os.fsync(stream.fileno())
++    if dest.exists() or dest.is_symlink():
++        raise FileExistsError(dest)
++    stage.rename(dest)  # same parent / volume, single publication point
++    return dest
++
++
++def publish(root, name, trials):
++    root = Path(root).resolve(strict=True)
++    if D/"work" not in root.parents or not (root/"Cargo.toml").is_file():
++        raise ValueError("F4 requires a clone under D/work")
++    bench = root/"graphics/src/apple/bench219"
++    if not bench.parent.is_dir() or bench.resolve() != bench:
++        raise ValueError("redirected or invalid bench219")
++    files = {}
++    for lib, expected in HASHES.items():
++        raw = (D/"baseline/A1"/(lib+".metal")).read_bytes()
++        if sha256(raw).hexdigest() != expected:
++            raise ValueError("A1 drift: " + lib)
++        for tag, transform in trials.items():
++            for mode in ("split", "on"):
++                files[f"{tag}-{mode}/{lib}.metal"] = transform(raw.decode(), mode).encode()
++    bench.mkdir(exist_ok=True)
++    return _stage(bench/name, files)
+--- a/patch.py
++++ b/patch.py
+@@ -1,116 +1,15 @@
+-"""Build 218 A1 -> independent F4 or G3 height reuse trials. No global edits."""
+-from hashlib import sha256
++"""F4 R2: separate zero-weight sampling and fBm schedule trials."""
+ from pathlib import Path
+ from textwrap import dedent, indent
++import importlib.util
+ import re
+ 
+-D = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
+-HERE = Path(__file__).resolve().parent
+-HASHES = {
+-    "hardware": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+-    "daylight": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+-    "clear_dusk": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
+-    "nocturnal": "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+-    "night": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+-}
+-UNTOUCHED = (
+-    "37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd",
+-    "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+-)
+ 
+-
+-def _active(src, mode):
+-    if mode == "off":
+-        return False
+-    if mode not in ("split", "on"):
+-        raise ValueError("F4 mode must be off, split or on")
+-    digest = sha256(src.encode()).hexdigest()
+-    if digest in UNTOUCHED:
+-        return False
+-    if digest not in HASHES.values():
+-        raise ValueError("F4 requires unmodified Build 218 A1 (drift or double patch)")
+-    return True
+-
+-
+-def _edit(src, old, new, count=1):
+-    if not old or src.count(old) != count:
+-        raise ValueError(f"F4 anchor drift: {old[:70]!r}")
+-    return src.replace(old, new)
+-
+-
+-def _func(src, name):
+-    head = re.findall(r"^(?:inline |fragment )?[\w:]+ " + re.escape(name) + r"\(\n", src, re.M)
+-    if len(head) != 1:
+-        raise ValueError("F4 function drift: " + name)
+-    start = src.index(head[0])
+-    return src[start:src.index("\n}", start) + 2]
+-
+-
+-def _part(src, begin, end):
+-    if src.count(begin) != 1:
+-        raise ValueError("F4 block drift: " + begin)
+-    i = src.index(begin)
+-    return src[i:src.index(end, i)]
+-
+-
+-def _msl(name):
+-    return (HERE / (name + ".metal")).read_text(encoding="utf-8").rstrip()
+-
+-
+-def _reflection(src, mode):
+-    original = _func(src, "terrainReturn")
+-    if mode == "split":
+-        material = "inline " + _edit(original, "Bounce terrainReturn(", "Bounce f4TerrainMaterial(")
+-    else:
+-        climate = re.findall(r"float _e206 = (g\.climate\.x|0\.0f);", original)
+-        if len(climate) != 1:
+-            raise ValueError("unknown climate specialization")
+-        material = _edit(_msl("reflection"), "g.climate.x", climate[0])
+-    wrapper = original.split(") {\n")[0] + """) {
+-    return f4TerrainMaterial(p_19, r_2, hi, water, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+-}"""
+-    return _edit(src, original, material + "\n\n" + wrapper)
+-
+-
+-def _ridges(src, mode):
+-    old = _func(src, "hills")
+-    if mode == "on":
+-        group = _part(src, "metal::float3 crags(\n", "metal::float3 moon_water(\n")
+-        src = _edit(src, group, _msl("ridges") + "\n\n")
+-        night = re.findall(r"bool _e31 = (at_night\(g?\));", old)
+-        if len(night) != 1:
+-            raise ValueError("unknown night specialization")
+-        hills = _edit(_msl("hills"), "at_night(g)", night[0])
+-    else:
+-        # Keep both derivative sites in their baseline control flow for split.
+-        core = _edit(old, "metal::float4 hills(", "inline metal::float4 f4HillsOriginal(")
+-        hills = core + "\n\n" + old.split(") {\n")[0] + """) {
+-    return f4HillsOriginal(s_21, g, noise_tex, repeat_samp, twilight_map, sky_volume,
+-                           nativeScene, surfaceColors, blocks, _buffer_sizes);
+-}"""
+-    return _edit(src, old, hills)
+-
+-
+-# All material decisions and mirror clip tests consume the same primitive's
+-# local coordinates. Compute the footprint before clip and divergent paths.
+-def _footprints(src):
+-    for entry, surface, callee, arg in (
+-        ("ridge_fs", "s_5", "hills", "s_5"),
+-        ("mirror_ridge_fs", "s_6", "hills", "s_6"),
+-        ("mirror_land_fs", "s_7", "landscape", "s_7"),
+-        ("land_fs", "s_8", "landscape", "s_8"),
+-        ("facade_fs", "s_16", "landscape", "_e4"),
+-        ("facade_clip_fs", "s_17", "landscape", "_e13"),
+-        ("terrain_fs", "s_18", "landscape", "_e4"),
+-    ):
+-        original = _func(src, entry)
+-        line = next(x for x in original.splitlines() if x.startswith("    const Surface " + surface + " = "))
+-        updated = _edit(original, line, line + f"""
+-    metal::float3 f4Width = metal::fwidth({surface}.local);
+-    float f4Footprint = metal::max(0.01, metal::length(f4Width));""")
+-        updated = _edit(updated, f"{callee}({arg}, g,", f"{callee}({arg}, f4Footprint, g,")
+-        src = _edit(src, original, updated)
+-    return src
++def _core():
++    spec = importlib.util.spec_from_file_location("f4_r2_core", Path(__file__).with_name("core.py"))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
+ 
+ 
+ _SPLIT = """inline void f4Slopes(
+@@ -123,92 +22,165 @@
+ """
+ 
+ 
+-def _land(src, mode):
+-    old = _func(src, "landscape")
+-    land = _edit(old, "    float exposed = 1.0;\n", "")
+-    branch = _part(land, "            float _e1088 = fbm(", "\n            if ((dist_16 > 2170.0)")
++def _guard(c, src, ident, predicate, default="0.0"):
++    """Gate a pure RHS only. Preserve original expression and every consumer."""
++    lines = [s for s in src.splitlines() if re.match(r"\s*(?:float|metal::float3) " + ident + r" = ", s)]
++    if len(lines) != 1:
++        raise ValueError("F4 read site drift: " + ident)
++    line = lines[0]
++    lhs, rhs = line[:-1].split(" = ", 1)
++    if not rhs.startswith(("fbm(", "noise(", "noise3_(", "crags(")):
++        raise ValueError("F4 unexpected read: " + ident)
++    return c._edit(src, line, f"{lhs} = ({predicate}) ? {rhs} : {default};")
++
++
++def _slope_reads(c, body, extended):
++    # All masks are computed in fp32 using the original expression. Keep the
++    # underlying mix/product even when the sampled operand contributes zero.
++    body = _guard(c, body, "_e1254", "grove != 0.0")
++    if extended:
++        body = _guard(c, body, "_e1204", "rock_3 != 0.0")
++        for ident in ("_e1289", "_e1293"):
++            body = _guard(c, body, ident, "grove != 0.0")
++    factor = "(0.84 * rock_3) * (1.0 - metal::smoothstep(890.0, 1270.0, (p_72.y - (400.0 * rock_3)) + ((_e1088 - 0.5) * 262.0)))"
++    body = c._edit(body, factor, "f4OutcropWeight")
++    # Fold the attenuation before crags so the raw striation is no longer live.
++    attenuation = "(1.0 - ((0.19 * metal::smoothstep(0.42, 0.76, _e1173)) * rock_3))"
++    body = c._edit(body, attenuation, "f4Attenuation")
++    start = "    metal::float3 _e1315 = crags("
++    body = c._edit(body, start, f"""    float f4Attenuation = {attenuation};
++    float f4OutcropWeight = {factor};
++""" + start)
++    body = _guard(c, body, "_e1315", "f4OutcropWeight != 0.0", "metal::float3(0.0)")
++
++    if not extended:
++        # Row detail has only one consumer. Keep both shared street inputs
++        # unconditionally in the conservative path.
++        return _guard(c, body, "_e1612",
++                      "flats != 0.0 && (1.0 - metal::smoothstep(0.6, 2.2, footprint_1)) != 0.0")
++
++    # The street material can still consume wear and turf grain on a slope
++    # with zero flats. Resolve both consumers before deciding to omit a read.
++    first = "    metal::float2 _e1605 = rotate("
++    street = c._part(body, "    metal::float3 _e1685 = street_contact(", "\n")
++    lot = c._part(body, "    float _e1692 = n_27.y;", "\n    metal::float3 _e1699")
++    body = c._edit(c._edit(body, street+"\n", ""), lot+"\n", "")
++    body = c._edit(body, first, street+"\n"+lot+"\n"+first)
++    for variable, name, lo, hi in (("_e1612","f4Rows","0.6","2.2"),("_e1624","f4Grain","0.18","0.8")):
++        fade = f"(1.0 - metal::smoothstep({lo}, {hi}, footprint_1))"
++        body = c._edit(body, fade, name)
++        body = c._edit(body, first, f"    float {name} = {fade};\n" + first)
++    body = _guard(c, body, "_e1612", "flats != 0.0 && f4Rows != 0.0")
++    body = _guard(c, body, "_e1619", "flats != 0.0 || ((_e1685.z * lotMask) * 0.93) != 0.0")
++    body = _guard(c, body, "_e1624", "(flats != 0.0 && f4Grain != 0.0) || (_e1685.y > 0.0 && (_e1685.y * lotMask) != 0.0)")
++    return body
++
++
++def _rocks(c, src, extended):
++    orig = c._func(src, "crags")
++    # Collapse the split term while warp is still hot. Leave the original
++    # grouping of the final scalar and the patina/stone/fine product intact.
++    splits = c._part(orig, "    float _e164 = noise(", "\n    metal::float3 patina_1")
++    term = "(0.72 + (0.33 * metal::smoothstep(0.012, 0.095, splits)))"
++    body = c._edit(c._edit(orig, splits+"\n", ""), term, "f4SplitTerm")
++    fade = "(1.0 - metal::smoothstep(0.7, 6.0, foot))"
++    body = c._edit(body, fade, "f4FineWeight")
++    start = "    float _e82 = noise3_("
++    body = c._edit(body, start, splits+f"""
++    float f4SplitTerm = {term};
++    float f4FineWeight = {fade};
++""" + start)
++    if extended:
++        for ident in ("_e82", "_e110"):
++            body = _guard(c, body, ident, "f4FineWeight != 0.0")
++    src = c._edit(src, orig, body)
++    orig = c._func(src, "ridge_color")
++    # Never assume mix(x, y, 1) rounds exactly to y under a + (b - a) * t.
++    body = _guard(c, orig, "_e86", "rock_2 != 0.0", "metal::float3(0.0)")
++    return c._edit(src, orig, body)
++
++
++def _transition(c, src, mode):
++    # Only the 2170..5180 m blend call, never ridge_fs or the 5180 m fast path.
++    # Keep fwidth at its inherited point before the additional zero test.
++    orig = c._func(src, "hills")
++    helper = c._edit(orig, "metal::float4 hills(\n", "inline metal::float4 f4BlendHills(\n    float f4Distance,\n")
++    if mode == "on":
++        before = "    if (_e31) {"
++        helper = c._edit(helper, before, """    if (!_e31 && metal::smoothstep(3290.0, 5180.0, f4Distance) == 0.0) {
++        return metal::float4(0.0);
++    }
++""" + before)
++    src = c._edit(src, orig, orig+"\n\n"+helper)
++    return c._edit(src, "_e1816 = hills(s_22,", "_e1816 = f4BlendHills(dist_16, s_22,")
++
++
++def _schedule(c, body, kind, mode):
++    # Use the exact six A1 coordinate subexpressions. Neither the global fbm
++    # nor the common shadow/noise chain in landscape is modified.
++    defs = re.findall(r"^    float (_e\d+) = fbm\((.+), noise_tex, repeat_samp\);$", body, re.M)
++    if [i for i, _ in defs] != ["_e1088", "_e1102", "_e1173", "_e1186", "_e1204", "_e1283"]:
++        raise ValueError("F4 octave sites drifted")
++    if mode == "split":
++        return "", body
++    for idx in range(0, len(defs), 2):
++        (a, u), (b, v) = defs[idx:idx+2]
++        pair = f"f4Pair{idx//2}"
++        first = f"float {a} = fbm({u}, noise_tex, repeat_samp);"
++        second = f"float {b} = fbm({v}, noise_tex, repeat_samp);"
++        body = c._edit(body, first, f"metal::float2 {pair} = f4Octaves({u}, {v}, noise_tex, repeat_samp);\n    float {a} = {pair}.x;")
++        body = c._edit(body, second, f"float {b} = {pair}.y;")
++    helper = c._msl("pair")
++    if kind == "serial":
++        helper = c._msl("octaves")+"\n\n"+helper.split(") {\n")[0]+""") {
++    float a = f4Single(u, tex, smp);
++    float b = f4Single(v, tex, smp);
++    return metal::float2(a, b);
++}"""
++    return helper+"\n\n", body
++
++
++def _generate(src, mode, kind):
++    c = _core()
++    if not c._active(src, mode):
++        return src
++    if kind in ("zero", "extended"):
++        if kind == "extended":
++            src = _transition(c, src, mode)
++        if mode == "on":
++            src = _rocks(c, src, kind == "extended")
++    old = c._func(src, "landscape")
++    branch = c._part(old, "            float _e1088 = fbm(", "\n            if ((dist_16 > 2170.0)")
+     call = ("            f4Slopes(s_22, p_72, n_27, c_23, footprint_1, dist_16, vis_3, g, "
+             "noise_tex, repeat_samp, blocks, _buffer_sizes);")
+-    if mode == "split":
+-        slopes = _SPLIT + indent(dedent(branch), "    ") + "\n}"
++    body = _SPLIT + indent(dedent(branch), "    ") + "\n}"
++    helper = ""
++    if kind in ("zero", "extended"):
++        if mode == "on":
++            body = _slope_reads(c, body, kind == "extended")
+     else:
+-        # In the handwritten path each entry evaluates the footprint before
+-        # divergence. The original runway, blend, and common tail stay in place.
+-        land = _edit(land, "    Surface s_22,\n", "    Surface s_22,\n    float footprint_1,\n")
+-        land = _edit(land, """    metal::float3 _e54 = metal::fwidth(s_22.local);
+-    float footprint_1 = metal::max(0.01, metal::length(_e54));
+-""", "")
+-        land = _edit(land, "hills(s_22, g,", "hills(s_22, footprint_1, g,", 2)
+-        slopes = _msl("slopes")
+-    land = _edit(land, branch, call)
+-    return _edit(src, old, slopes + "\n\n" + land)
++        helper, body = _schedule(c, body, kind, mode)
++    land = c._edit(c._edit(old, branch, call), "    float exposed = 1.0;\n", "")
++    src = c._edit(src, old, helper+body+"\n\n"+land)
++    return src + f"\n// duo219 F4-R2 {kind} {mode}\n"
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+-    if not _active(src, mode):
+-        return src
+-    src = _reflection(src, mode)
+-    src = _land(_ridges(src, mode), mode)
+-    if mode == "on":
+-        src = _footprints(src)
+-    return src + f"\n// duo219 F4 {mode}\n"
++    return _generate(src, mode, "zero")
+ 
+ 
+-def transform_serial(src: str) -> str:
+-    """Extra control, all handwritten code except the dual-chain fBm loop."""
+-    if not _active(src, "on"):
+-        return src
+-    src = transform(src)
+-    pair = _func(src, "f4Octaves")
+-    serial = pair.split(") {\n")[0] + """) {
+-    float a = fbm(u, tex, smp);
+-    float b = fbm(v, tex, smp);
+-    return metal::float2(a, b);
+-}"""
+-    return _edit(_edit(src, pair, serial), "// duo219 F4 on", "// duo219 F4 serial")
++def transform_extended(src: str, mode="on") -> str:
++    """CPU fast-math differences. For offline research only."""
++    return _generate(src, mode, "extended")
+ 
+ 
+-def transform_glass(src: str, mode="on") -> str:
+-    """G3 single-variable control on A. Never stack with G, GS or F4."""
+-    if not _active(src, mode):
+-        return src
+-    ray = _func(src, "scene_ray")
+-    glass_ray = _edit(ray, "Bounce scene_ray(", "Bounce f4GlassRay(")
+-    glass_ray = _edit(glass_ray, " = terrainReturn(", " = f4GlassReturn(")
+-    material = _edit(_func(src, "terrainReturn"), "Bounce terrainReturn(", "Bounce f4GlassReturn(")
+-    if mode == "on":
+-        bed = _part(material, "    float _e7 = bed(h_4.xz,", "    metal::float3 n_30 = ")
+-        material = _edit(material, bed, """    F4BedCross heights = f4GlassBed(h_4.xz, height_tex);
+-    float _e7 = heights.h;
+-    float dx = heights.dx;
+-    float dz = heights.dz;
+-""")
+-        material = _msl("glass") + "\n\n" + material
+-    city = _func(src, "city_reflection")
+-    call = "scene_ray(o_3, ray_6, fp_2, dist_15, false,"
+-    city_glass = _edit(city, call, call.replace("scene_ray(", "f4GlassRay("))
+-    return _edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-glass {mode}\n"
++def transform_pair(src: str, mode="on") -> str:
++    return _generate(src, mode, "pair")
++
++
++def transform_serial(src: str, mode="on") -> str:
++    return _generate(src, mode, "serial")
+ 
+ 
+ def apply(root: Path):
+-    """Optional staging for the integrator. No selector edits, never overwrite."""
+-    root = Path(root).resolve(strict=True)
+-    if (D / "work") not in root.parents or not (root / "Cargo.toml").is_file():
+-        raise ValueError("expected a clone under D/work")
+-    dest = root / "graphics/src/apple/bench219"
+-    if not dest.parent.is_dir() or dest.resolve() != dest:
+-        raise ValueError("invalid clone or redirected bench219")
+-    products = {}
+-    for arm, mode in (("F4S", "split"), ("F4", "on")):
+-        if (dest / arm).exists() or (dest / arm).is_symlink():
+-            raise FileExistsError(dest / arm)
+-        for lib, expected in HASHES.items():
+-            name = lib + ".metal"
+-            data = (D / "baseline/A1" / name).read_bytes()
+-            if sha256(data).hexdigest() != expected:
+-                raise ValueError("A1 drift: " + name)
+-            products[dest / arm / name] = transform(data.decode(), mode)
+-    for path, text in products.items():
+-        path.parent.mkdir(parents=True, exist_ok=True)
+-        with path.open("x", encoding="utf-8") as out:
+-            out.write(text)
++    return _core().publish(root, "F4-R2", {"F4": transform})
+--- /dev/null
++++ b/octaves.metal
+@@ -0,0 +1,22 @@
++// Scalar schedule. Explicit dependency chain, 5 samples, 4 advances.
++inline float f4Single(
++    metal::float2 u, metal::texture2d<float, metal::access::sample> tex, metal::sampler smp
++) {
++    const metal::float2x2 turn = metal::float2x2(metal::float2(1.58, 1.29), metal::float2(-1.29, 1.58));
++    float a = 0.0;
++    float weight = 0.53;
++    a = a + (weight * noise(u, tex, smp));
++    u = (turn * u) + metal::float2(1.43);
++    weight = weight * 0.5;
++    a = a + (weight * noise(u, tex, smp));
++    u = (turn * u) + metal::float2(1.43);
++    weight = weight * 0.5;
++    a = a + (weight * noise(u, tex, smp));
++    u = (turn * u) + metal::float2(1.43);
++    weight = weight * 0.5;
++    a = a + (weight * noise(u, tex, smp));
++    u = (turn * u) + metal::float2(1.43);
++    weight = weight * 0.5;
++    a = a + (weight * noise(u, tex, smp));
++    return a;
++}
+--- /dev/null
++++ b/pair.metal
+@@ -0,0 +1,19 @@
++inline metal::float2 f4Octaves(
++    metal::float2 u, metal::float2 v,
++    metal::texture2d<float, metal::access::sample> tex, metal::sampler smp
++) {
++    const metal::float2x2 turn = metal::float2x2(metal::float2(1.58, 1.29), metal::float2(-1.29, 1.58));
++    float a = 0.0, b = 0.0, weight = 0.53;
++    for (int octave = 0; octave < 5; ++octave) {
++        float na = noise(u, tex, smp);
++        float nb = noise(v, tex, smp);
++        a = a + (weight * na);
++        b = b + (weight * nb);
++        if (octave < 4) {
++            u = (turn * u) + metal::float2(1.43);
++            v = (turn * v) + metal::float2(1.43);
++            weight = weight * 0.5;
++        }
++    }
++    return metal::float2(a, b);
++}
+--- a/glass.metal
++++ b/glass.metal
+@@ -1,4 +1,4 @@
+-// G3 side experiment. The four differences must share actual integer texel
++// Standalone F4 glass research path. The four differences must share actual integer texel
+ // addresses with the center cell. Never infer a neighbor's fraction from it.
+ struct F4BedCross {
+     float h;
+@@ -18,44 +18,53 @@
+         : ((a + ((b - a) * d.x)) + ((c - a) * d.y));
+ }
+ 
++inline float f4Neighbor(
++    metal::float2 uv, metal::texture2d<float, metal::access::sample> height,
++    int side, float a, float b, float c, float e
++) {
++    metal::int2 m = static_cast<metal::int2>(uv);
++    // Each axis admits reuse only after both actual neighbor cells agree.
++    float v00 = (side == 1) ? b : (side == 3) ? c : height.read(metal::uint2(m), 0).x;
++    float v10 = (side == 2) ? a : (side == 3) ? e : height.read(metal::uint2(m + metal::int2(1,0)), 0).x;
++    float v01 = (side == 1) ? e : (side == 4) ? a : height.read(metal::uint2(m + metal::int2(0,1)), 0).x;
++    float v11 = (side == 2) ? c : (side == 4) ? b : height.read(metal::uint2(m + metal::int2(1)), 0).x;
++    return f4BedTriangle(uv, v00, v10, v01, v11);
++}
++
+ inline F4BedCross f4GlassBed(metal::float2 xz, metal::texture2d<float, metal::access::sample> height) {
++    // Identical square R32Float binding contract to A1 bed(). Sharing is
++    // guarded separately. Never publish an invalid or incomplete grid.
+     const metal::float2 step = metal::float2(16.0, 0.0);
+-    float edge = static_cast<float>(metal::uint2(height.get_width(0), height.get_height(0)).x - 1u);
+-    metal::float2 center = f4BedUV(xz, edge);
+-    metal::float2 xp = f4BedUV(xz + step, edge);
+-    metal::float2 xm = f4BedUV(xz - step, edge);
+-    metal::float2 zp = f4BedUV(xz + step.yx, edge);
+-    metal::float2 zm = f4BedUV(xz - step.yx, edge);
+-    metal::int2 m = static_cast<metal::int2>(center);
+     const metal::int2 x = metal::int2(1, 0);
+     const metal::int2 z = metal::int2(0, 1);
+-    if (metal::all(static_cast<metal::int2>(xp) == (m + x)) &&
+-        metal::all(static_cast<metal::int2>(xm) == (m - x)) &&
+-        metal::all(static_cast<metal::int2>(zp) == (m + z)) &&
+-        metal::all(static_cast<metal::int2>(zm) == (m - z))) {
+-        // a b    Center reads belong to this invocation only. Outside
+-        // c e    pairs are the two unshared corners of each neighbor.
+-        float a = height.read(metal::uint2(m), 0).x;
+-        float b = height.read(metal::uint2(m + x), 0).x;
+-        float c = height.read(metal::uint2(m + z), 0).x;
+-        float e = height.read(metal::uint2(m + x + z), 0).x;
+-        float right0 = height.read(metal::uint2(m + x + x), 0).x;
+-        float right1 = height.read(metal::uint2(m + x + x + z), 0).x;
+-        float left0 = height.read(metal::uint2(m - x), 0).x;
+-        float left1 = height.read(metal::uint2(m - x + z), 0).x;
+-        float h = f4BedTriangle(center, a, b, c, e);
+-        float dx = f4BedTriangle(xp, b, right0, e, right1) - f4BedTriangle(xm, left0, a, left1, c);
+-        float top0 = height.read(metal::uint2(m + z + z), 0).x;
+-        float top1 = height.read(metal::uint2(m + z + z + x), 0).x;
+-        float bottom0 = height.read(metal::uint2(m - z), 0).x;
+-        float bottom1 = height.read(metal::uint2(m - z + x), 0).x;
+-        float dz = f4BedTriangle(zp, c, e, top0, top1) - f4BedTriangle(zm, bottom0, bottom1, a, b);
+-        return F4BedCross {h, dx, dz};
++    metal::uint2 size = metal::uint2(height.get_width(0), height.get_height(0));
++    float edge = static_cast<float>(size.x - 1u);
++    bool share = size.x == size.y && size.x >= 3u;
++    metal::float2 center = f4BedUV(xz, edge);
++    metal::int2 m = static_cast<metal::int2>(center);
++    float a = height.read(metal::uint2(m), 0).x;
++    float b = height.read(metal::uint2(m + x), 0).x;
++    float c = height.read(metal::uint2(m + z), 0).x;
++    float e = height.read(metal::uint2(m + x + z), 0).x;
++    float h = f4BedTriangle(center, a, b, c, e);
++    float dx, dz;
++    {
++        metal::float2 xp = f4BedUV(xz + step, edge);
++        metal::float2 xm = f4BedUV(xz - step, edge);
++        bool adjacent = share && metal::all(static_cast<metal::int2>(xp) == (m + x)) &&
++                                metal::all(static_cast<metal::int2>(xm) == (m - x));
++        float positive = f4Neighbor(xp, height, adjacent ? 1 : 0, a, b, c, e);
++        float negative = f4Neighbor(xm, height, adjacent ? 2 : 0, a, b, c, e);
++        dx = positive - negative;
+     }
+-    float h = bed(xz, height);
+-    float right = bed(xz + step, height);
+-    float left = bed(xz - step, height);
+-    float top = bed(xz + step.yx, height);
+-    float bottom = bed(xz - step.yx, height);
+-    return F4BedCross {h, right - left, top - bottom};
++    {
++        metal::float2 zp = f4BedUV(xz + step.yx, edge);
++        metal::float2 zm = f4BedUV(xz - step.yx, edge);
++        bool adjacent = share && metal::all(static_cast<metal::int2>(zp) == (m + z)) &&
++                                metal::all(static_cast<metal::int2>(zm) == (m - z));
++        float positive = f4Neighbor(zp, height, adjacent ? 3 : 0, a, b, c, e);
++        float negative = f4Neighbor(zm, height, adjacent ? 4 : 0, a, b, c, e);
++        dz = positive - negative;
++    }
++    return F4BedCross {h, dx, dz};
+ }
+--- /dev/null
++++ b/glass_patch.py
+@@ -0,0 +1,46 @@
++"""Standalone glass control. No use of the terrain patch or G3."""
++import importlib.util
++from pathlib import Path
++
++
++def _core():
++    spec = importlib.util.spec_from_file_location("f4_r2_core", Path(__file__).with_name("core.py"))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def glass_block(src: str, mode="on") -> str:
++    """Material only. G3 installs this in its glass terrain winner, never in water."""
++    c = _core()
++    if not c._active(src, mode):
++        return ""
++    material = c._edit(c._func(src, "terrainReturn"), "Bounce terrainReturn(", "Bounce f4GlassReturn(")
++    if mode == "on":
++        bed = c._part(material, "    float _e7 = bed(h_4.xz,", "    metal::float3 n_30 = ")
++        material = c._edit(material, bed, """    F4BedCross heights = f4GlassBed(h_4.xz, height_tex);
++    float _e7 = heights.h;
++    float dx = heights.dx;
++    float dz = heights.dz;
++""")
++        material = c._msl("glass") + "\n\n" + material
++    return material
++
++
++def transform(src: str, mode="on") -> str:
++    """Only the frozen glass caller. No edits to water, G3 or the F4 materials."""
++    c = _core()
++    if not c._active(src, mode):
++        return src
++    ray = c._func(src, "scene_ray")
++    glass_ray = c._edit(ray, "Bounce scene_ray(", "Bounce f4GlassRay(")
++    glass_ray = c._edit(glass_ray, " = terrainReturn(", " = f4GlassReturn(")
++    material = glass_block(src, mode)
++    city = c._func(src, "city_reflection")
++    call = "scene_ray(o_3, ray_6, fp_2, dist_15, false,"
++    city_glass = c._edit(city, call, call.replace("scene_ray(", "f4GlassRay("))
++    return c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R2 glass {mode}\n"
++
++
++def apply(root: Path):
++    return _core().publish(root, "F4-Glass-R2", {"Glass": transform})

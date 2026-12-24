@@ -1,0 +1,95 @@
+--- a/arms/UC/hardware.metal
++++ b/arms/CO/hardware.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-UC
++// duo219 F1 SupportF-CO
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -10664,7 +10664,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 
+--- a/arms/UC/daylight.metal
++++ b/arms/CO/daylight.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-UC
++// duo219 F1 SupportF-CO
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -10660,7 +10660,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 
+--- a/arms/UC/clear_dusk.metal
++++ b/arms/CO/clear_dusk.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-UC
++// duo219 F1 SupportF-CO
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -10660,7 +10660,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 
+--- a/arms/UC/nocturnal.metal
++++ b/arms/CO/nocturnal.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-UC
++// duo219 F1 SupportF-CO
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -10661,7 +10661,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 
+--- a/arms/UC/night.metal
++++ b/arms/CO/night.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 SupportF-UC
++// duo219 F1 SupportF-CO
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -10661,7 +10661,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 

@@ -1,0 +1,111 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R3msl/M3/check_msl.py	2026-12-20 03:41:26
++++ check_msl.py	2026-12-20 07:34:41
+@@ -1,4 +1,4 @@
+-"""02/M3 R3msl static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
++"""02/M3 R4 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
+ 
+ python3 -B check_msl.py ORIG NEW [--allow name,name] [--add name,name] [--m3]
+ 
+@@ -97,6 +97,38 @@
+     return "#" + sha256(text.strip().encode()).hexdigest()[:12]
+ 
+ 
++_RH_ORDER = ("intersector<triangle_data> opaque;", "opaque.intersect(r, nativeScene)",
++             "hit.distance - 0.002f", "hit.distance + 0.002f",
++             "params.force_opacity(forced_opacity::non_opaque);", "query.reset(r, nativeScene, params);",
++             "while (query.next())",
++             "(distance < closest || (distance == closest && candidate < index))",
++             "closest = distance;", "index = candidate;",
++             "return metal::float2(closest, float(index));")
++
++
++def _rh_structure(text: str):
++    """N02-R3-02 defence in depth, on comment-stripped code: ordered skeleton,
++    exactly two returns (miss + final), no commit / goto / extra early exit."""
++    code = _code(text)
++    errs, at = [], 0
++    for rule in _RH_ORDER:
++        i = code.find(rule, at)
++        if i < 0:
++            errs.append(f"reflectedHit skeleton missing or out of order: {rule!r}")
++            break
++        at = i + len(rule)
++    rets = re.findall(r"\breturn\b", code)
++    if len(rets) != 2:
++        errs.append(f"reflectedHit has {len(rets)} returns (expected 2: miss and final)")
++    miss = "if (hit.type == intersection_type::none) return metal::float2(rayBound_3, -1.0f);"
++    if miss not in code:
++        errs.append("reflectedHit miss early-return changed")
++    for banned in ("commit_triangle_intersection", "goto ", "break;", "continue;"):
++        if banned in code:
++            errs.append(f"reflectedHit contains {banned.strip()!r}")
++    return errs
++
++
+ def _code(text: str) -> str:
+     return "\n".join(_strip(l) for l in text.split("\n"))
+ 
+@@ -166,7 +198,12 @@
+     """
+     code = "\n".join(_strip(l) for l in text.split("\n"))
+     bad = []
+-    for piece in re.split(r"[,;(){}]", code):
++    # N02-R3-03: casts can launder a const device pointer into a writable one.
++    for m in re.finditer(r"\b(const_cast|reinterpret_cast)\s*<[^<>]*\bdevice\b[^<>]*>", code):
++        bad.append(" ".join(m.group(0).split())[:60])
++    # Also split on = < > ? : so `const auto w = ...<device T*>` cannot lend its
++    # const to the device type.
++    for piece in re.split(r"[,;(){}=<>?:]", code):
+         for m in re.finditer(r"\bdevice\b", piece):
+             after = piece[m.start():]
+             stop = re.search(r"[*&]", after)
+@@ -218,6 +255,16 @@
+             for rule in _COPLANAR:
+                 if rule in tc and rule not in uc:
+                     errs.append(f"reflectedHit lost coplanar rule {rule!r}")
++        if t != u and k in allow:
++            # N02-R3-03: allowed rewrites may not add writable device access.
++            new_bad = list(_writable_device(u))
++            for x in _writable_device(t):
++                if x in new_bad:
++                    new_bad.remove(x)
++            if new_bad:
++                errs.append(f"allowed item {k} adds writable device reference(s): {new_bad}")
++        if k == "reflectedHit" and t != u:
++            errs += _rh_structure(u)
+         if k in _RT and t != u and k in allow:
+             # M4-R2-03 (adapted): an allowed hardware wrapper is accepted only if
+             # removing diagnostic-only lines restores the original verbatim.
+@@ -241,6 +288,15 @@
+         if lod:
+             errs.append(f"new item {k} samples with implicit LOD: {lod}")
+     info = {}
++    if m3_valid is not None:
++        # N02-R3-06: the hook must be declared (--add) and defined before scene_ray.
++        here0 = Path(__file__).resolve().parent
++        sys.path.insert(0, str(here0))
++        import patch as _p
++        if m3_valid not in add:
++            errs.append(f"--m3-valid {m3_valid} is not listed in --add")
++        if not _p._has_valid_fn(new, m3_valid):
++            errs.append(f"--m3-valid {m3_valid} is not defined exactly once before scene_ray")
+     if m3:
+         here = Path(__file__).resolve().parent
+         sys.path.insert(0, str(here))
+@@ -256,6 +312,16 @@
+                     want = cand
+             if want is None:
+                 errs.append("M3 block differs from patch.block(ORIG)")
++            # N02-R3-06: definition order. Block after scene_ray, before its
++            # first possible caller water_radiance.
++            sr = new.find("\nBounce scene_ray(\n")
++            wr = new.find("\nmetal::float3 water_radiance(\n")
++            b0 = new.index(patch.BEGIN)
++            if not (0 <= sr < b0 and (wr < 0 or b0 < wr)):
++                errs.append("M3 block not between scene_ray and water_radiance")
++            calls = [m.start() for m in re.finditer(r"\bm3_scene_(ray|hit|shade)\(", new)]
++            if calls and min(calls) < b0:
++                errs.append("M3 function used before the block defines it")
+             info["m3_block_sha256"] = sha256(have.encode()).hexdigest()
+     return errs, info
+ 

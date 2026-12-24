@@ -1,0 +1,1294 @@
+--- a/chain.py
++++ b/chain.py
+@@ -15,13 +15,13 @@
+     spec.loader.exec_module(module)
+     return module
+ 
+-def before(folder, c03_path=HOST/'C03', *, with_g1=True):
++def before(folder, c03_path=HOST/'C03', *, with_g1=True, host=HOST, g1_path=G1):
+     # R5 apply does not call apply_hooks: only C03 does that.
+-    i2,i1,c03=load(HOST/'I2'),load(HOST/'I1'),load(c03_path)
++    i2,i1,c03=load(host/'I2'),load(host/'I1'),load(c03_path)
+     assert i2.RENDER not in i2.FILES and 'render.rs' not in i1.FILES
+     src={n:(A/n).read_text() for n in ('mod.rs','render.rs','geometry.rs','scene.rs','pipeline.rs','trial.rs','host.rs','inputs.rs','notes.rs','lab218.rs','ui.rs')}
+     src['trial.rs']=i2.transform(i2.TRIAL,src['trial.rs'])
+-    assert src['trial.rs']==(HOST/'I2/full'/patch.APPLE/'trial.rs').read_text()
++    assert src['trial.rs']==(host/'I2/full'/patch.APPLE/'trial.rs').read_text()
+     src['ui.rs']=i1.transform('ui.rs',src['ui.rs'])
+     v1=load(folder/'V1')
+     plan=v1.plan(B)
+@@ -38,30 +38,17 @@
+             src[Path(name).name]+=tail
+     if not with_g1:
+         return src
+-    g1=load(G1)
++    g1=load(g1_path)
+     for n,_,_ in g1.host_edits()+g1.installed_edits():
+         if n not in src:
+             src[n]=(A/n).read_text()
+-    if with_g1=='compat':
+-        # Private instance of G1 only. Extend both halves of its one literal
+-        # closing-anchor edit. Keep all C03 fields, no alternate shader or arm.
+-        post='            post: make(d, &post, "vs", "fs", false)?,\n'
+-        fields='            seq219: 0,\n            gen219: 0,\n'
+-        edits=list(g1.host_edits())
+-        hits=[i for i,(n,a,b) in enumerate(edits) if n=='pipeline.rs' and a==post+'        })']
+-        if len(hits)!=1 or src['pipeline.rs'].count(post+fields+'        })')!=1:
+-            raise ValueError('unrecognized public initializer')
+-        i=hits[0]
+-        name,old,new=edits[i]
+-        edits[i]=(name,patch._one(old,post,post+fields),patch._one(new,post,post+fields))
+-        g1.host_edits=lambda:edits
+     return g1.host_sources(src,g3=True,gc3=True)
+ 
+-def finish(src):
++def finish(src,host=HOST):
+     src=src.copy()
+-    motion=runpy.run_path(str(HOST/'I2/motion_patch.py'))['transform']
++    motion=runpy.run_path(str(host/'I2/motion_patch.py'))['transform']
+     src['trial.rs']=motion(src['trial.rs'])
+-    mapping=runpy.run_path(str(HOST/'I2/map_patch.py'))
++    mapping=runpy.run_path(str(host/'I2/map_patch.py'))
+     for rel in mapping['FILES']:
+         if Path(rel).parent==patch.APPLE:
+             n=Path(rel).name
+--- a/pins.py
++++ b/pins.py
+@@ -1,15 +1,16 @@
+-"""Immutable 05/01 R5 reviews + explicitly taken R6 finalizers. No auto-refresh."""
++"""Immutable R6 reviews + explicitly taken R7 fixtures. No auto-refresh."""
+ from hashlib import sha256
+ from pathlib import Path
+ from patch import BASE as D, HERE
+ J=HERE.resolve()
+ PEERS=J/'cohort'
+-SELF='jobs/05/R6/V2/'
+-OLD=D/'reviews/R5/05/input'
++SELF='jobs/05/R7/V2/'
++OLD=D/'reviews/R6/05/input'
+ HOST=D/'reviews/R5/01/input'
+-COMPAT='9e01550729fddfb27a8ebf06735dca71507af87aa6d56892a646756e63ce42c1'
+-REVIEW='defb809031e7832f1e4559ad3f335eab33d46ddbe4a922da95f61ba87f503443'
+-COHORT='6b5a9e65640698a81df7f0f49ee653e4bef8369413e79b3b13bc920fb9a5bbb3'
++HOST6=D/'reviews/R6/01/input'
++COMPAT='d30bf7de3afeb47c014ab8dc6863e1809383b9eecb3df24873451bb65881e65e'
++REVIEW='d05084efdce075448d09119af41cf23f66a25a920ea445ba72a0c4aac0d7cda9'
++COHORT='21ca5eb83ecd5ee2d8e93820445edb356aa29cbb1e05c94830cbb6ee9d7eb219'
+ 
+ def digest(p):
+     if not p.is_file() or p.resolve(strict=True)!=p:
+@@ -35,13 +36,33 @@
+         raise ValueError('review or cohort digest drift')
+     check(D,read(J/'review-inputs.sha256'))
+     if digest(J/'compat.sha256')!=COMPAT:
+-        raise ValueError('C03 R6 static reference drift')
++        raise ValueError('companion drift')
+     compat=read(J/'compat.sha256')
+     check(J,compat)
+     a,b,c=read(OLD.parent/'input.sha256'),read(HOST.parent/'input.sha256'),read(J/'cohort.sha256')
+-    if (len(a),len(b),len(c))!=(179,154,15):
++    if (len(a),len(b),len(c))!=(228,154,17):
+         raise ValueError('incomplete snapshot')
+-    for base,group in [(OLD,a),(HOST,b),(PEERS,c)]:
++    d=read(HOST6.parent/'input.sha256')
++    if len(d)!=176:
++        raise ValueError('incomplete R6 host')
++    for n,h in c.items():
++        if n!='V3/full-vb.sha256' and a[n]!=h:
++            raise ValueError('not frozen R6 '+n)
++    for n,h in read(J/'cohort/V3/full-vb.sha256').items():
++        if a['V3/full/VB/graphics/src/apple/'+n]!=h:
++            raise ValueError('drifted VB output')
++    for n,h in read(J/'source-take.sha256').items():
++        if n.startswith('jobs/05/R7/'):
++            key='receivers/'+n[11:]
++        elif n.startswith('jobs/01/R7/'):
++            key='compat7/'+n[11:]
++        elif n.startswith('reviews/R6/01/input/'):
++            key='compat/'+n.split('/input/')[1]
++            if d[key[7:]]!=h: raise ValueError('not frozen C03')
++        else:
++            key='cohort/'+n.split('/input/')[1]
++        if digest(J/key)!=h: raise ValueError('take mismatch '+key)
++    for base,group in [(OLD,a),(HOST,b),(PEERS,c),(HOST6,d)]:
+         check(base,group)
+     for group in [('C04/src/c04b219.rs','V1/c04b219.rs','V1/full/graphics/src/apple/c04b219.rs'),
+                   ('C04/src/c04mirror219.rs','V1/mirror/c04mirror219.rs')]:
+@@ -66,13 +87,16 @@
+     entries.update({SELF+'cohort/'+n:h for n,h in c.items()})
+     entries.update({SELF+n:h for n,h in {**interfaces,**compat}.items()})
+     entries.update({k:h for k,h in read(OLD/'V2/partners.sha256').items() if k.startswith('jobs/02/R3/G1/')})
++    entries.update({str((HOST6/n).relative_to(D)):h for n,h in d.items() if
++          n.startswith(('I2/','C03/src/')) or n in ('I1/patch.py','C03/patch.py')})
++    entries.update({k:h for k,h in read(J/'review-inputs.sha256').items() if k.startswith('jobs/02/R5/G1/')})
+     return entries
+ 
+ def verify():
+     entries=expected()
+     if read(J/'partners.sha256')!=entries:
+-        raise ValueError('partner list differs from pinned R5/R6 cohort')
++        raise ValueError('partner list differs from pinned R6/R7 cohort')
+     check(D,{k:h for k,h in entries.items() if not k.startswith(SELF)})
+     check(J,{k[len(SELF):]:h for k,h in entries.items() if k.startswith(SELF)})
+-    print('R5 05 179, R5 01 154, R6 cohort 15 and partners',len(entries),'verified')
++    print('R6 05 228, R6 01 176, R5 01 154, R6 cohort 17 and partners',len(entries),'verified')
+     return entries
+--- a/check.py
++++ b/check.py
+@@ -192,39 +192,18 @@
+         print('delta matches script exactly',delta.name)
+     final=chain.finish({**src,**combined,**additions})
+     print('R5 I2/I1, R6 V1.plan, R5 C03 delayed hooks and registry, original G1 GC3, R6 V2/V3, motion, map')
+-    endpoint.exercise(endpoint.fixture(out,RUST,original,final,v3),'R5')
++    endpoint.exercise(endpoint.fixture(out,RUST,original,final,v3),'R5',out)
+     compat=J/'compat/C03'
+     try:
+-        chain.before(PEERS,compat)
++        chain.before(PEERS,compat,host=pins.HOST6)
+     except ValueError as e:
+         assert 'GP219 anchor count 0' in str(e) and 'post: make(' in str(e),e
+         print('R6 C03 + optional R3 G1 rejected as expected:',e)
+     else:
+         raise AssertionError('unexpected G1 protocol change')
+-    bare=chain.before(PEERS,compat,with_g1=False)
+-    bare.update(adapter(bare))
+-    v3.prepare(bare.__getitem__,True)
+-    print('R6 C03 standalone no G1: V2 and V3 prepare OK')
+-    alt=chain.before(PEERS,compat,with_g1='compat')
+-    assert alt['pipeline.rs'].count('            seq219: 0,\n            gen219: 0,')==1
+-    assert 'gp219: None' in alt['pipeline.rs']
+-    with_v2={**alt,**adapter(alt)}
+-    added,changed=v3.prepare(with_v2.__getitem__,True)
+-    alt_final=chain.finish({**with_v2,**added,**changed})
+-    for name,tokens in [('scene.rs',['self.experiment218.seq = pipes.seq219;',
+-                         'self.experiment218.gen = pipes.gen219;', 'super::lab218::note_use(&self.experiment218);']),
+-                         ('pipeline.rs',['p.seq219 = super::lab218::next_programs_seq();',
+-                         'p.gen219 = super::lab218::build_gen();'])]:
+-        for token in tokens:
+-            assert alt_final[name].count(token)==alt[name].count(token)==1,token
+-    compat_out=out/'compat'
+-    compat_out.mkdir()
+-    print('R6 C03 + private G1 compatibility branch, original seq and generation references preserved')
+-    endpoint.exercise(endpoint.fixture(compat_out,RUST,alt,alt_final,v3),'R6')
+-    for name in ('mod.rs','lab218.rs','pipeline.rs','scene.rs','render.rs','geometry.rs'):
+-        (compat_out/name).write_text(alt_final[name])
+-        subprocess.run([RUST/'rustfmt','--edition','2021','--config','skip_children=true',
+-                        '--emit','stdout',compat_out/name],check=True,stdout=subprocess.DEVNULL)
++    bare=chain.before(PEERS,compat,with_g1=False,host=pins.HOST6)
++    import matrix
++    matrix.exercise(out,RUST,v3,adapter,original,bare)
+     for name,data in final.items():
+         if not name.endswith('.rs'):
+             continue
+@@ -268,7 +247,7 @@
+             print(line.split('; finished in ')[0])
+         result.check_returncode()
+     assert inputs == pins.verify()
+-    print('PASS R6 CPU/static only. No renderer run, VB-P or execution evidence.')
++    print('PASS R7 CPU/static only. No renderer run, VB-P or execution evidence.')
+ 
+ if __name__ == '__main__':
+     verify()
+--- a/pin_test.py
++++ b/pin_test.py
+@@ -27,6 +27,8 @@
+         cases['absent '+label]=''.join(row for row in raw.splitlines(True) if not row.endswith('/'+label+'\n'))
+     cases['duplicate']=raw+raw.splitlines(True)[0]
+     cases['mixed C04']=raw.replace('C04/src/c04b219.rs','V1/c04b219.rs')
++    cases['wrong G1']=raw.replace('jobs/02/R5/G1/patch.py','jobs/02/R4/G1/patch.py')
++    cases['wrong I2']=raw.replace('reviews/R6/01/input/I2/ledger_guard.py','reviews/R4/01/input/I2/ledger_guard.py')
+     with patch.object(pins,'J',out),patch.object(pins,'PEERS',out/'cohort'):
+         manifest=out/'partners.sha256'
+         manifest.write_text(raw)
+@@ -40,15 +42,23 @@
+                 print('rejected',label)
+             else: raise AssertionError(label)
+         manifest.write_text(raw)
+-        with (out/'compat/C03/src/lab218_tail.rs').open('ab') as f:
+-            f.write(b'//drift')
+-        try: pins.verify()
+-        except ValueError as err:
+-            assert 'changed compat/C03/src/lab218_tail.rs' in str(err)
+-            print('rejected changed R6 registry')
+-        else: raise AssertionError('changed R6 registry accepted')
++        drift=['compat/C03/src/lab218_tail.rs','compat7/C03/src/lab218_tail.rs',
++               'receivers/V1/collector.py','receivers/V3/host_hooks.py','compat7/I2/use_patch.py',
++               'receivers/V3/c03-r7/collector.patch','compat7/I2/ledger_guard.py','receivers/V3/v3.rs',
++               'source-take.sha256']
++        for n in drift:
++            f=out/n
++            raw=f.read_bytes()
++            replacement=out/'cohort'/Path(n).relative_to('receivers') if n.startswith('receivers/') else None
++            f.write_bytes(replacement.read_bytes() if replacement and replacement.is_file() else raw+b'//drift')
++            try: pins.verify()
++            except ValueError as err:
++                assert 'changed '+n in str(err)
++                print('rejected stale or changed',n)
++            else: raise AssertionError(n)
++            finally: f.write_bytes(raw)
+     pins.verify()
+-    print('PASS',len(cases)+1,'negative pins')
++    print('PASS',len(cases)+len(drift),'negative pins')
+ 
+ if __name__=='__main__':
+     run()
+--- a/collector_profile.py
++++ b/collector_profile.py
+@@ -1,37 +1,69 @@
+-"""Assemble exactly one offline fixed VS/VO collector for a known C03 revision.
+-Schema 2 alone cannot distinguish R5 and R6. No log, transport or device access.
+-"""
+-def assemble(flight, profile, owner, after_flush):
+-    if profile not in ('R5','R6') or owner not in ('I2','V1','V3'):
+-        raise ValueError('unrecognized collector profile')
+-    revision=int(profile[1])
+-    if owner in ('V1','V3'):
+-        text=after_flush(flight,c03=revision)
+-        if text.count(f'if ledger: opts.v3_c03_revision={revision}')!=1:
+-            raise ValueError('collector did not bind C03 revision')
+-        return text
+-    return bind_i2(after_flush(flight),profile)
++"""Offline fixed VO/VS source, one explicitly pinned receiver. No host launch."""
++import ast
++import runpy
++import pins
+ 
++OWNERS={'V1':'V1/collector.py','V3':'V3/host_hooks.py'}
+ 
+-def bind_i2(text, profile):
+-    """Allow only the selected exact shape, including empty R6 unexpected."""
+-    if profile not in ('R5','R6') or '# V2 pinned close profile' in text:
+-        raise ValueError('unsupported or duplicate close profile')
+-    if text.count('def ledger_receipt(')!=1 or text.count('state=ledger_json(line[')!=1:
+-        raise ValueError('expected one two-terminal collector')
+-    keys='schema valid lock registered expected missing duplicate late parts requested actual seal'
+-    strict=f"set(state)!=set('{keys}'.split())"
+-    if text.count('    if type(state) is not dict or '+strict+':\n')!=1:
+-        raise ValueError('unrecognized registration validator')
+-    if profile=='R6':
+-        predicate="("+strict.replace("missing duplicate","missing unexpected duplicate")+" or state['unexpected']!=[])"
+-        text=text.replace(strict,predicate,1)
+-    anchor='    ledger_artifacts(state,opts)\n    return state['
+-    if text.count(anchor)!=1:
+-        raise ValueError('unrecognized artifact gate')
+-    text=text.replace(anchor,'''    # V2 pinned close profile '''+profile+'''
+-    if state['expected']!=expected or [p['name'] for p in state['parts']]!=expected:
+-        raise RuntimeError('registration order mismatch')
+-'''+anchor)
+-    compile(text,'offline-collector','exec')
+-    return text
++def wiring(owner, *, c03, merge=False):
++    if owner not in OWNERS or type(c03) is not int or c03 not in (5,6) or type(merge) is not bool:
++        raise ValueError('require one R7 owner and explicit integer C03 protocol')
++    # Verify before importing either owner. The old originals are fault fixtures only.
++    pins.verify()
++    home=pins.J/'receivers'
++    v3=runpy.run_path(str(home/OWNERS['V3']))
++    i2=pins.HOST6/'I2'
++    nora,flight=v3['forward']((i2/'duo-nora.py').read_text(),
++        (i2/'full/platform/Apple/duo-flight.py').read_text(),merge=merge)
++    receiver=runpy.run_path(str(home/OWNERS[owner]))
++    text=receiver['after_flush'](flight,c03=c03)
++    inspect_record(text,c03)
++    return nora,flight,text
++
++def inspect_record(text,c03):
++    tree=ast.parse(text)
++    items=[f for f in tree.body if isinstance(f,ast.FunctionDef)]
++    for name in ('record','ledger_receipt','ledger_files','ledger_state'):
++        if sum(f.name==name for f in items)!=1:
++            raise ValueError('missing or layered '+name)
++    record=next(f for f in items if f.name=='record')
++    blocks=[n for n in ast.walk(record) if isinstance(n,ast.Try) and n.finalbody]
++    if len(blocks)!=1: raise ValueError('expected one cleanup')
++    body=ast.get_source_segment(text,record)
++    tail=ast.get_source_segment(text,blocks[0].finalbody[-1])
++    if tail.count('console_status=proc.wait(timeout=15)')!=1:
++        raise ValueError('wait result not retained')
++    pos=-1
++    for mark in (f'if ledger: opts.v3_c03_revision={c03}','ledger_receipt(snapshot',
++                 "'device', 'copy', 'from'",'ledger_receipt(tail','ledger_state(tail)',
++                 'console_status=proc.poll()','console_status=proc.wait(timeout=15)',
++                 'final=log.read_bytes()','type(console_status) is not int or console_status!=0',
++                 'ledger_receipt(final,','ledger_state(final)','return console_status'):
++        if body.count(mark)!=1 or body.index(mark)<=pos:
++            raise ValueError('invalid cleanup order '+mark)
++        pos=body.index(mark)
++
++def bound_inventory(raw,data,opts,run,*,c03,status):
++    """Additional offline V-B file binding. Never certifies file semantics or elapsed time."""
++    if (type(status) is not int or status!=0 or type(c03) is not int or c03 not in (5,6)
++            or type(getattr(opts,'v3_c03_revision',None)) is not int or opts.v3_c03_revision!=c03
++            or opts.mode!='nora-stages' or opts.arm!='VO' or opts.v3_proof is not True
++            or opts.v3_hiz is not True or getattr(opts,'v3_merge',False) is not False
++            or type(opts.quality) is not int or opts.quality!=1
++            or type(opts.period) is not int or opts.period not in (0,1)):
++        raise ValueError('require successful fixed Standard V-B and matching revision')
++    root=pins.J
++    if pins.digest(root/'compat.sha256')!=pins.COMPAT:
++        raise ValueError('untrusted receiver list')
++    manifest=pins.read(root/'compat.sha256')
++    names=('receivers/V1/collector.py','compat7/I2/ledger_guard.py')
++    pins.check(root,{name:manifest[name] for name in names})
++    for name in names:
++        guard=runpy.run_path(str(root/name))
++        seal,_=guard['ledger_receipt'](raw,opts,run,0,exited=True)
++        if seal is None: raise ValueError('unfinished public close')
++        state=guard['ledger_state'](raw)
++        if not state['parts'] or not all(p['artifacts'] for p in state['parts']):
++            raise ValueError('no per-file binding')
++        guard['ledger_files'](data,opts,run,seal,state)
++    return seal
+--- a/endpoint.py
++++ b/endpoint.py
+@@ -1,13 +1,12 @@
+-"""Extract the actual R6 finalizers and C03 close registry into a CPU double.
++"""Extract the pinned finalizers and C03 close registry into a CPU double.
+ No host client is executed. Only pure guards see synthetic input numbers."""
+-import ast
++import record_test
+ import json
+-import runpy
+ import subprocess
+ from types import SimpleNamespace
+ import chain
+ import collector_profile
+-from pins import J, PEERS, OLD
++from pins import J, PEERS
+ 
+ def one(src,token):
+     if src.count(token)!=1:
+@@ -21,8 +20,8 @@
+     assert result.endswith('}') and one(result,'lab218::trial_closed();')<one(result,'self.action(Action::Home);')
+     return result
+ 
+-def fixture(out, rust, before, final, v3):
+-    v1=chain.load(PEERS/'V1')
++def fixture(out, rust, before, final, v3, peers=PEERS):
++    v1=chain.load(peers/'V1')
+     for trial in [before['trial.rs'],final['trial.rs']]:
+         assert v1.check_grace(trial)==v3.check_grace(trial)==800
+         for invalid in [trial.replace('from_millis(800)','from_millis(799)'),
+@@ -62,39 +61,7 @@
+     print('V3 callback predicate: displayed and delivered-zero positives, 7 bad records rejected')
+     return run
+ 
+-def collectors(profile):
+-    i2=chain.load(chain.HOST/'I2')
+-    nora,flight=[i2.transform(n,(chain.B/n).read_text()) for n in [i2.NORA,i2.FLIGHT]]
+-    via=runpy.run_path(str(PEERS/'V3/host_hooks.py'))
+-    nora,flight=via['forward'](nora,flight)
+-    assert '--v3-hiz' in flight and '--v3-proof' in nora
+-    transforms=[runpy.run_path(str(chain.HOST/'I2/ledger_patch.py'))['after_flush'],
+-                runpy.run_path(str(PEERS/'V1/collector.py'))['after_flush'],via['after_flush']]
+-    for label,cook in zip(['I2','V1','V3'],transforms):
+-        cooked=cook(flight)
+-        strict=collector_profile.assemble(flight,profile,label,cook)
+-        if label=='I2':
+-            try: collector_profile.bind_i2(strict,profile)
+-            except ValueError: pass
+-            else: raise AssertionError('allowed duplicate profile')
+-        # Never execute the host application. Extract pure receipt functions.
+-        module=ast.parse(strict)
+-        allow={'barrier','_v_prefix','_v219_only','ledger_json','_i2_check','_i2_receipt',
+-               'ledger_receipt','ledger_state','ledger_variant','ledger_artifacts'}
+-        module.body=[f for f in module.body if isinstance(f,ast.FunctionDef) and f.name in allow]
+-        scope={}
+-        exec(compile(module,'offline-'+label,'exec'),scope)
+-        for again in transforms:
+-            try: again(strict)
+-            except (RuntimeError,ValueError): continue
+-            raise AssertionError('collector layered twice')
+-        native=ast.parse(cooked)
+-        native.body=[f for f in native.body if isinstance(f,ast.FunctionDef) and f.name in allow]
+-        base={}
+-        exec(compile(native,'offline-original-'+label,'exec'),base)
+-        yield label,scope['ledger_receipt'],base['ledger_receipt']
+-
+-def exercise(run,profile):
++def exercise(run,profile,folder):
+     wanted='0123456789abcdef'
+     good=run('joint','VO','proof')
+     print(profile,'CPU joint output',good.decode().rstrip())
+@@ -105,22 +72,18 @@
+     assert [p['name'] for p in state['parts']]==['V1','V3']
+     def mutate(**changes):
+         return prefix+private+b'Duo219 closed '+json.dumps({**state,**changes}).encode()+b'\n'
+-    old=runpy.run_path(str(OLD/'V3/host_hooks.py'))
+-    assert old['barrier']((prefix+private).decode().splitlines(),'nora-stages','cpu6',1)[0]
+-    print('R5 prefix-only false acceptance reproduced')
+     assert b'V219 closed' not in run('joint','A')
+     assert ('unexpected' in state)==(profile=='R6')
+-    for label,guard,base in collectors(profile):
++    rev=int(profile[1])
++    for invalid in [None,True,5.,'6',7]:
++        record_test.reject(collector_profile.wiring,'V3',c03=invalid)
++    record_test.reject(collector_profile.wiring,'I2',c03=rev)
++    for label in collector_profile.OWNERS:
++        _,flight,text=collector_profile.wiring(label,c03=rev)
++        env=record_test.scope(text)
++        guard=env['ledger_receipt']
++        record_test.exercise(folder,good,rev,label,flight,text,env)
+         opts=SimpleNamespace(arm='VO',mode='nora-stages',v3_proof=True,v3_hiz=True,v3_c03_revision=int(profile[1]))
+-        if profile=='R6' and label=='I2':
+-            try: base(good,opts,'cpu6',14,15)
+-            except ValueError as e:
+-                assert 'Wrong public close fields' in str(e)
+-                print('R5 I2 strict original rejected R6 unexpected field, profile required')
+-            else: raise AssertionError('R5 shape changed')
+-        else:
+-            assert base(good,opts,'cpu6',14,15)[0]==wanted
+-            assert base(prefix+private,opts,'cpu6',13,15)==(None,15)
+         for arm in ['VS','VO']:
+             for args in [(arm,),('joint',arm)]:
+                 plain=SimpleNamespace(arm=arm,mode=opts.mode,v3_c03_revision=int(profile[1]))
+--- /dev/null
++++ b/record_test.py
+@@ -0,0 +1,223 @@
++"""Run the entire selected record AST, with an inert transport and synthetic inputs."""
++import ast
++import difflib
++import io
++import json
++import runpy
++import zlib
++from types import SimpleNamespace as NS
++import pins
++from collector_profile import bound_inventory
++from collector_profile import OWNERS, inspect_record, wiring
++
++RUN='cpu6'
++SEAL='0123456789abcdef'
++STALE=b'Duo219 stale close_part V1 after close\n'
++
++def scope(text):
++    tree=ast.parse(text)
++    names={'record','_i2_check','_i2_receipt','_i2_files','_v219_only','_v_prefix','barrier'}
++    tree.body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and
++               (n.name.startswith('ledger_') or n.name in names)]
++    env={}
++    exec(compile(tree,'inert-collector','exec'),env)
++    return env
++
++def opts(rev,variant='VB'):
++    return NS(mode='nora-stages',arm='VO',v3_proof=True,v3_hiz=variant=='VB',
++              v3_merge=variant=='VM',v3_c03_revision=rev,period=1,quality=1,shot=None,
++              full_mirror=False,mist_test=None,photo_weather=None)
++
++def reject(f,*a,**kw):
++    try: f(*a,**kw)
++    except (ValueError,RuntimeError,TimeoutError,TypeError): return
++    raise AssertionError('unexpected acceptance '+str(f))
++
++def files(data,variant):
++    data.mkdir()
++    crc={}
++    for name,header,row in [('flight','quality,period,status,present_s','1,1,4,0'),
++                             ('nora','serial,present_seen,displayed','{},1,0'),
++                             ('route218','serial','{}')]:
++        body=(header+'\n'+''.join(row.format(i)+'\n' for i in range(1,691))).encode()
++        (data/(name+'.csv')).write_bytes(body)
++        crc[name+'.csv']=f'{zlib.crc32(body):08x}'
++    header='serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid\n'
++    (data/'v1.frames.csv').write_text(header+''.join(str(i)+',VO,'+'0,'*8+('0'*16+',')*4+'1\n' for i in range(1,691)))
++    meta=dict(schema=1,quality=1,period=1,run=RUN,mode='nora-stages',rows=690,build='221',
++              recovery=False,interrupted=False,files_crc32=crc,
++              lab=dict(schema=1,seal_version=2,seal=SEAL,requested='VO',actual='VO',
++                       partial='',build_scope='legacy',build_manifest='1'*64))
++    (data/'nora219.json').write_text(json.dumps(meta))
++    (data/'v3.seal').write_text(f'{variant},690,{RUN}\n')
++    # Transport inventory only. Placeholder CSVs are not a V3 proof.
++    for name in ['stages','v3.controls','v3.frames','v3.pages','v3.rows','v3.groups']+{
++                 'VO':[],'VM':['v3.merge'],'VB':['v3.vb']}[variant]:
++        (data/(name+'.csv')).write_bytes(b'fixture\n')
++    return meta
++
++def invoke(env,good,data,rev,*,poll=None,wait=0,initial=None,after=None,first=None,
++           during=None,final=None,accept=False,copies=1,old=False,variant='VB',late_file=None):
++    reads=iter([good if v is None else v for v in (first,during,final)])
++    statuses=iter([initial,after,poll])
++    events=[]
++    class Transport:
++        def __truediv__(self,key):
++            assert key in ('data','launch.log')
++            return data if key=='data' else self
++        def open(self,mode):
++            assert mode=='xb'
++            return io.BytesIO()
++        def read_bytes(self):
++            events.append('read')
++            return next(reads)
++        def poll(self):
++            events.append('poll')
++            return next(statuses)
++        def terminate(self): events.append('detach')
++        def wait(self,timeout):
++            assert timeout==15
++            events.append('wait')
++            if late_file: late_file.write_bytes(b'changed')
++            if wait=='timeout': raise TimeoutError('synthetic timeout')
++            return wait
++        def copy(self,args,check):
++            assert args[2:5]==['device','copy','from'] and check
++            events.append('copy')
++    t=Transport()
++    def no_sleep(*args): raise AssertionError('unexpected incomplete receipt')
++    env.update(BUNDLE='fixture',subprocess=NS(Popen=lambda *a,**kw:t,STDOUT=None,run=t.copy),
++               time=NS(monotonic=lambda:1,sleep=no_sleep))
++    try:
++        result=env['record']('stub',t,RUN,opts(rev,variant))
++    except (ValueError,RuntimeError,TimeoutError):
++        if accept: raise
++    else:
++        assert accept, (poll,wait,events)
++        assert old or (type(result) is int and result==0)
++        assert events==['poll','read','copy','poll','read','poll']+(['detach','wait'] if poll is None else [])+['read'],events
++    assert events.count('copy')==copies,events
++    if copies and first is None and during is None and after is None:
++        assert events.count('wait')==int(poll is None),events
++
++def listed(good,data):
++    # Counterfactual: never use this as a substitute for an actual device registration.
++    prefix,body=good.split(b'Duo219 closed ')
++    state=json.loads(body)
++    for part in state['parts']:
++        assert not part['artifacts']
++        for file in sorted(data.glob(part['name'].lower()+'.*')):
++            blob=file.read_bytes()
++            part['artifacts'].append(dict(file=file.name,bytes=len(blob),crc32=f'{zlib.crc32(blob):08x}'))
++    return prefix+b'Duo219 closed '+json.dumps(state).encode()+b'\n'
++
++def exercise(folder,good,rev,owner,flight,text,env):
++    data=folder/(owner+'-VB')
++    meta=files(data,'VB')
++    state=env['ledger_state'](good)
++    verify=env['ledger_files']
++    def check(): verify(data,opts(rev),RUN,SEAL,state)
++    check()
++    for value in [None,True,2.0,1,3,'2','absent']:
++        lab=meta['lab'].copy()
++        if value=='absent': del lab['seal_version']
++        else: lab['seal_version']=value
++        (data/'nora219.json').write_text(json.dumps(dict(meta,lab=lab)))
++        reject(check)
++    (data/'nora219.json').write_text(json.dumps(meta))
++    for file in list(data.iterdir()):
++        alt=file.with_name('omitted-'+file.name)
++        file.rename(alt.parent.parent/alt.name)
++        reject(check)
++        (alt.parent.parent/alt.name).rename(file)
++    for variant in ('VO','VM','VB'):
++        dest=folder/(owner+'-'+variant) if variant!='VB' else data
++        if dest!=data: files(dest,variant)
++        for asked in ('VO','VM','VB'):
++            args=(dest,opts(rev,asked),RUN,SEAL,state)
++            if asked==variant: verify(*args)
++            else: reject(verify,*args)
++    for key in ['v3.merge.csv','unrelated.csv']:
++        extra=data/key
++        extra.write_bytes(b'extra\n')
++        reject(check)
++        extra.unlink()
++    source=data/'v3.seal'
++    for fault in [b'VB,690,other\n',b'VM,690,cpu6\n',b'VB,689,cpu6\n']:
++        source.write_bytes(fault)
++        reject(check)
++    source.write_bytes(b'VB,690,cpu6\n')
++    for wrong in [None,True,6.0,11-rev]:
++        reject(verify,data,opts(wrong),RUN,SEAL,state)
++        reject(env['ledger_receipt'],good,opts(wrong),RUN,1)
++    reject(verify,data,opts(rev),RUN,'a'*16,state)
++    for name in OWNERS.values():
++        hook=runpy.run_path(str(pins.J/'receivers'/name))['after_flush']
++        reject(hook,flight)
++        reject(hook,text,c03=rev)
++        for bad in [None,False,5.0,'6',7]: reject(hook,flight,c03=bad)
++    reject(inspect_record,text.replace('console_status=proc.wait','proc.wait'),rev)
++    reject(inspect_record,text,11-rev)
++    def run(**kw): invoke(env,good,data,rev,**kw)
++    run(poll=0,accept=True)
++    run(initial=0,after=0,poll=0,accept=True)
++    run(wait=0,accept=True)
++    for bad in (1,-15,False,0.0):
++        run(initial=bad,copies=0)
++        run(after=bad)
++        run(poll=bad)
++        run(wait=bad)
++    for bad in (None,'timeout'): run(wait=bad)
++    run(first=good+STALE,copies=0)
++    for bad in [good+STALE,good+b'V219 closed valid=true\n',good[:-1],b'replaced\n'+good]:
++        run(during=bad)
++        run(final=bad)
++    run(late_file=source)
++    source.write_bytes(b'VB,690,cpu6\n')
++    check()
++    print(owner,rev,'full record: poll/live wait/early-exit 0 accepted, 28 failures rejected; 13 absent files, 6 wrong variants, 7 bad seal versions rejected')
++    if owner=='V3':
++        # Compare the generated patch against the actual handoff, not a guessed revision.
++        nora=runpy.run_path(str(pins.J/'receivers/V3/host_hooks.py'))['forward']
++        root=pins.HOST6/'I2/full/platform/Apple'
++        before={n:(root/n).read_text() for n in ('duo-flight.py','duo-nora.py')}
++        after={'duo-nora.py':nora(before['duo-nora.py'],before['duo-flight.py'])[0],'duo-flight.py':text}
++        diff=[]
++        for name in sorted(after):
++            rel='platform/Apple/'+name
++            diff.extend(difflib.unified_diff(before[name].splitlines(True),after[name].splitlines(True),
++                                            fromfile='a/'+rel,tofile='b/'+rel))
++        package=pins.J/'receivers/V3'/('c03-r7' if rev==6 else '')/'collector.patch'
++        assert ''.join(diff).encode()==package.read_bytes()
++        print('V3 delivered collector patch exact, protocol',rev)
++    if owner=='V3':
++        bound=listed(good,data)
++        def strong(raw,code=0,options=None):
++            return bound_inventory(raw,data,options or opts(rev),RUN,c03=rev,status=code)
++        reject(strong,good)
++        assert strong(bound)==SEAL
++        for code in [False,None,-15,1,0.0]: reject(strong,bound,code)
++        for key,bad in [('period',0),('quality',2),('v3_c03_revision',11-rev)]:
++            wrong=opts(rev)
++            setattr(wrong,key,bad)
++            reject(strong,bound,0,wrong)
++        for file in sorted(data.glob('v[13].*')):
++            raw=file.read_bytes()
++            file.write_bytes(b'X'+raw[1:])
++            reject(strong,bound)
++            file.write_bytes(raw)
++        assert strong(bound)==SEAL
++        print('V2 file binding: actual empty registration blocked; synthetic complete CRC inventory passed; 8 same-length corruptions blocked')
++    if owner=='V3' and rev==6:
++        i2=runpy.run_path(str(pins.J/'compat7/I2/ledger_patch.py'))['after_flush'](flight,c03=rev)
++        reject(inspect_record,i2,rev)
++        invoke(scope(i2),good,data,rev)
++        invoke(scope(i2),bound,data,rev,wait=0,old=True,accept=True)
++        for status in (1,-15,None,False):
++            invoke(scope(i2),bound,data,rev,wait=status)
++        print('R7 I2 raw wait gate rejects errors. No explicit final file recheck in this take: not selected.')
++        legacy=runpy.run_path(str(pins.PEERS/'V3/host_hooks.py'))['after_flush'](flight,c03=rev)
++        reject(inspect_record,legacy,rev)
++        for status in (1,-15):
++            invoke(scope(legacy),good,data,rev,wait=status,accept=True,old=True)
++        print('R6 V3 defect reproduced in isolation: wait 1 and -15 accepted. R7 blocks both.')
+--- /dev/null
++++ b/g5.py
+@@ -0,0 +1,36 @@
++"""V2-only optional offline overlay for one exact C03 R7 + G1 R5 GC3 scene."""
++from hashlib import sha256
++import patch
++
++SCENE='c9324ac68d2c6e9055cdb4a5c19bddf6817adcff7e2e565a0dc82a82410eafb1'
++TELEMETRY="""        if let Some(gp)=gp219_pass {
++            gp.fine(serde_json::json!(fine.iter().map(|(tile,m)|
++                (tile.id,m.gp219_input,m.gp219_packed,m.cut)).collect::<Vec<_>>()), self.grid.length());
++        }
++"""
++
++def plan(src):
++    scene=src['scene.rs']
++    if sha256(scene.encode()).hexdigest()!=SCENE:
++        raise ValueError('unrecognized R7 G1 R5 scene')
++    # Verify main terrain exactly. Build observer depth replay from 218 independently.
++    plain=(patch.BASE/'baseline/src218'/patch.APPLE/'scene.rs').read_text()
++    block=patch._terrain(plain)
++    land='        e.set_render_pipeline_state(&pipes.land);\n'
++    if patch._terrain(scene)!=patch._one(block,land,land+TELEMETRY):
++        raise ValueError('terrain or fine list drift')
++    edits=patch._adapter(src['mod.rs'],src['geometry.rs'],plain,src['pipeline.rs'],
++                         src['render.rs'],src['v219.rs'])
++    key='impl Scene {\n'
++    head,tail=plain.split(key)
++    view=edits['scene.rs']
++    if not view.startswith(head+key) or not view.endswith(tail):
++        raise ValueError('unexpected observer shape')
++    observer=view[len(head+key):-len(tail)]
++    if not observer or 'gp219' in observer or 'gp.fine(' in observer:
++        raise ValueError('probe leaked into depth replay')
++    result=patch._one(scene,key,key+observer)
++    if patch._one(result,observer,'')!=scene or patch._terrain(result).count(TELEMETRY)!=1:
++        raise ValueError('G1 main path modified')
++    edits['scene.rs']=result
++    return edits
+--- /dev/null
++++ b/matrix.py
+@@ -0,0 +1,144 @@
++"""Byte-level replay of Apple source overlays only. Never invoke shared apply."""
++import difflib
++from pathlib import Path
++import runpy
++import subprocess
++import chain
++import g5
++import pins
++from hashlib import sha256
++import endpoint
++import patch
++from pins import D, HOST6, J, PEERS
++
++def replay(folder,rust,final):
++    folder.mkdir()
++    before={}
++    delta=[]
++    for n,body in sorted(final.items()):
++        assert Path(n).name==n
++        ref=chain.A/n
++        if ref.is_file():
++            before[n]=ref.read_text()
++            (folder/n).write_text(before[n])
++        assert body.endswith('\n'),n
++        delta.extend(difflib.unified_diff(before.get(n,'').splitlines(True),body.splitlines(True),
++                     fromfile='a/'+n if n in before else '/dev/null',tofile='b/'+n))
++    data=''.join(delta).encode()
++    def apply(reverse):
++        subprocess.run(['/usr/bin/patch','-p1','-F','0','-f',*(['-R','-E'] if reverse else [])],
++                       cwd=folder,input=data,check=True,stdout=subprocess.DEVNULL)
++        expected=before if reverse else final
++        assert {f.name:f.read_bytes() for f in folder.iterdir()}=={n:s.encode() for n,s in expected.items()}
++    apply(False)
++    subprocess.run([rust/'rustfmt','--edition','2021','--config','skip_children=true','--emit','stdout',
++                    *(folder/n for n in final if n.endswith('.rs'))],check=True,stdout=subprocess.DEVNULL)
++    apply(True)
++
++def exercise(out,rust,v3,adapter,original,bare):
++    gp5=D/'jobs/02/R5/G1'
++    merge=runpy.run_path(str(PEERS/'V3/merge_probe.py'))['prepare']
++    try: chain.before(PEERS,J/'compat/C03',host=HOST6,g1_path=gp5)
++    except ValueError as e:
++        assert 'GP219 anchor count 0' in str(e) and 'post: make(' in str(e),e
++        print('R6 C03 + G1 R5 failed at original post anchor as expected')
++    else: raise AssertionError('drifted G1 R5')
++    h7=J/'compat7'
++    source=h7/'C03'
++    fingerprint=chain.load(source).fingerprint()
++    assert fingerprint=='7e7a3dd5279f8cb8b3ff4afd2c96e25d9424dd780bce40096898c601e4c935b3'
++    print('C03 R7 original fingerprint',fingerprint)
++    r7=J/'receivers'
++    v37=chain.load(r7/'V3')
++    merge7=runpy.run_path(str(r7/'V3/merge_probe.py'))['prepare']
++    for n in ('V1/c04b219.rs','V1/v219.rs','V3/indirect.rs','V3/v3_core.rs'):
++        assert (r7/n).read_bytes()==(PEERS/n).read_bytes()
++    use=runpy.run_path(str(h7/'I2/use_patch.py'))['transform']
++    for key,base,host in [('C5-G3',original,chain.HOST),('C6-off',bare,HOST6),
++        ('C7-off',chain.before(r7,source,host=h7,with_g1=False),h7),
++        ('C7-G3',chain.before(r7,source,host=h7),h7),
++        ('C7-G5',chain.before(r7,source,host=h7,g1_path=gp5),h7)]:
++        writer,merger=(v37,merge7) if key.startswith('C7') else (v3,merge)
++        for mode in ('VA','VM','VB'):
++            src=base.copy()
++            if mode=='VB':
++                if key=='C7-G5':
++                    try: adapter(src)
++                    except ValueError as err: assert 'main terrain differs from 218' in str(err)
++                    else: raise AssertionError('changed legacy gate')
++                    for before,after in [('gp.fine(', 'gp.drift('),('0..m.cut','1..m.cut')]:
++                        try: g5.plan({**src,'scene.rs':src['scene.rs'].replace(before,after)})
++                        except ValueError: pass
++                        else: raise AssertionError('unknown scene')
++                    src.update(g5.plan(src))
++                    print(key,'R6 adapter rejected; exact optional V2 overlay only, G1 intact')
++                else:
++                    src.update(adapter(src))
++                src.update({n:(J/n).read_text() for n in patch.SOURCES})
++                if key.startswith('C7'):
++                    delta=J/('minimal-c7-off.patch' if 'off' in key else 'minimal-c7-gp.patch')
++                    patch_check(out/(key+'-delta'),base,src,delta)
++            if key=='C7-G3':
++                assert pins.read(J/('receivers/V3/c03-r7/before-'+mode+'.sha256'))=={
++                    n:sha256(value.encode()).hexdigest() for n,value in src.items()}
++            extra,edits=merger(src.__getitem__) if mode=='VM' else writer.prepare(src.__getitem__,mode=='VB')
++            final=chain.finish({**src,**extra,**edits},host)
++            if key=='C7-G3' and mode=='VB':
++                patch_check(out/'C7-V3-delta',src,{**src,**extra,**edits},J/'receivers/V3/c03-r7/minimal-vb.patch')
++                print('V3 R7 preimages and actual VB delta agree byte-for-byte')
++            if key.startswith('C7'):
++                assert 'meta["lab"]["seal_version"].as_u64() != Some(2)' in extra['v3.rs']
++            if mode=='VB':
++                assert 'full_instance,proposal_executed' in extra['v3_vb.rs']
++                assert '.v3_indirect(e, s.first..s.first + s.count, &full, i, offset)' in extra['v3_vb.rs']
++                assert extra['v3_vb.rs'].count('.v3_indirect(')==1
++                assert final['scene.rs'].count('self.hiz_observe219(')==1
++                if key=='C7-G5':
++                    terrain=patch._terrain(final['scene.rs'])
++                    assert terrain==patch._terrain(base['scene.rs']) and terrain.count(g5.TELEMETRY)==1
++                    assert final['scene.rs'].count(g5.TELEMETRY)==base['scene.rs'].count(g5.TELEMETRY)==2
++            term=endpoint.block(final['mod.rs'])
++            assert endpoint.one(term,'geometry::v219::finish();')<endpoint.one(term,'lab218::close_part("V1", v1_ok);')<endpoint.one(term,'self.gpu.finalize_v3(v1_ok);')<endpoint.one(term,'lab218::trial_closed();')
++            assert final['mod.rs'].count('lab218::trial_closed();')==1
++            assert final['render.rs'].count('lab218::close_part("V3", valid);')==1
++            assert final['pipeline.rs'].count('gp219: None,')==int('off' not in key)
++            assert ('v3_merge.rs' in final)==(mode=='VM')
++            assert ('v3_vb.rs' in final)==('hiz219.rs' in final)==(mode=='VB')
++            assert 'EDGE_ENABLED: bool = false' in final['v219.rs']
++            if not key.startswith('C5'):
++                for name,marks in [('pipeline.rs',['seq219: 0,','gen219: 0,',
++                       'p.seq219 = super::lab218::next_programs_seq();','p.gen219 = super::lab218::build_gen();']),
++                    ('scene.rs',['self.experiment218.seq = pipes.seq219;', 'self.experiment218.gen = pipes.gen219;',
++                                 'super::lab218::note_use(&self.experiment218);'])]:
++                    for mark in marks:
++                        assert final[name].count(mark)==base[name].count(mark)==1,mark
++            if key.startswith('C7'):
++                assert 'use_line("encoded", s, "")' in final['lab218.rs']
++                assert 'lab218::use_submitted(' not in final['render.rs']
++                observed=use(final['render.rs'])
++                assert use(observed,True)==final['render.rs']
++                assert observed.index('t.committed219();')<observed.index('lab218::use_submitted(')
++                assert observed.count('lab218::use_submitted(')==1
++                assert observed.count('lab218::use_dropped(')==1
++                assert observed.count('lab218::installed(')==1
++                probe=out/(key+'-'+mode+'-use.rs')
++                probe.write_text(observed)
++                subprocess.run([rust/'rustfmt','--edition','2021','--config','skip_children=true','--emit','stdout',
++                                probe],check=True,stdout=subprocess.DEVNULL)
++                print(key,mode,'optional I2 R7 install/drop/commit overlay parsed, inverse exact')
++            replay(out/(key+'-'+mode),rust,final)
++            print(key,mode,'Apple overlays forward + reverse exact, parsed, one endpoint; encoded only')
++        if key in ('C6-off','C7-G5'):
++            folder=out/(key+'-registry')
++            folder.mkdir()
++            endpoint.exercise(endpoint.fixture(folder,rust,base,final,writer,r7 if key.startswith('C7') else PEERS),'R6',folder)
++
++def patch_check(folder,base,expected,delta):
++    apple=folder/patch.APPLE
++    apple.mkdir(parents=True)
++    for name,body in base.items(): (apple/name).write_text(body)
++    for reverse in (False,True):
++        subprocess.run(['/usr/bin/patch','-p1','-F','0','-f',*(['-R','-E'] if reverse else []),'-i',delta],
++                       cwd=folder,check=True,stdout=subprocess.DEVNULL)
++        assert {p.name:p.read_bytes() for p in apple.iterdir()}=={
++               n:v.encode() for n,v in (base if reverse else expected).items()}
+--- a/cpu_test.rs
++++ b/cpu_test.rs
+@@ -613,3 +613,20 @@
+         }
+     }
+ }
++
++#[test]
++fn positive_w_does_not_prove_reverse_z_near_clearance() {
++    let l = Layout::new([256, 256]).unwrap();
++    let mut vp = VP;
++    vp[10] = 0.;
++    vp[11] = -1.;
++    vp[14] = 0.55;
++    vp[15] = 0.;
++    let project = |z| l.project(&vp, &[0.; 4], query([-0.05, -0.05, -1., 0.05, 0.05, z]));
++    // All W positive. Crossing, touching, and one ULP inside still fail strict clearance.
++    for z in [-0.4, -0.55, -f32::from_bits(0.55f32.to_bits() + 1)] {
++        let q = project(z);
++        assert_eq!((q[6], q[7]), (0, 3));
++    }
++    assert_ne!(project(-0.85)[6], 0);
++}
+--- a/replay.py
++++ b/replay.py
+@@ -9,11 +9,13 @@
+ from pins import J,OLD
+ 
+ SAME=('patch.py','hiz219.rs','hiz219.metal','hiz_math.rs','interface.sha256','ref_core.rs',
+-      'ref_indirect.rs','cpu_test.rs','soft219.rs','batches219.rs','batch_test.rs','side219.rs',
+-      'block_test.rs','blocks219.rs','rollback_test.py','costs.py','costs.csv')
+-CHANGES=('chain.py','pins.py','check.py','pin_test.py','binding219.rs','binding_test.rs',
+-         'companion.rs','companion_test.rs','collector_profile.py','endpoint.py','endpoint.rs.in',
+-         'partners.sha256','review-inputs.sha256','compat.sha256','cohort.sha256','minimal.patch')
++      'ref_indirect.rs','soft219.rs','batches219.rs','batch_test.rs','side219.rs','archive-v1.csv',
++      'block_test.rs','blocks219.rs','rollback_test.py','costs.py','costs.csv','minimal.patch',
++      'binding219.rs','binding_test.rs','companion.rs','companion_test.rs','endpoint.rs.in')
++CHANGES=('chain.py','pins.py','check.py','pin_test.py','collector_profile.py','endpoint.py',
++         'record_test.py','g5.py','matrix.py','cpu_test.rs','replay.py','api.md','impact.csv',
++         'partners.sha256','review-inputs.sha256','compat.sha256','cohort.sha256')
++GENERATED=('minimal-c7-gp.patch','minimal-c7-off.patch')
+ # Versioned dependencies are copied by exact hash, not duplicated inside the patch.
+ def delta():
+     result=[]
+@@ -23,6 +25,21 @@
+         result.extend(difflib.unified_diff(old.splitlines(True),(J/n).read_text().splitlines(True),
+                       fromfile='a/'+n if old else '/dev/null',tofile='b/'+n))
+     return ''.join(result).encode()
++
++def _variants():
++    import chain, g5, patch
++    for name,gp in zip(GENERATED,(True,False)):
++        host=J/'compat7'
++        src=chain.before(J/'receivers',host/'C03',host=host,with_g1=gp,g1_path=pins.D/'jobs/02/R5/G1')
++        edits=g5.plan(src) if gp else patch._adapter(*(src[n+'.rs'] for n in
++                      ('mod','geometry','scene','pipeline','render','v219')))
++        diff=[]
++        for n,body in {**edits,**{n:(J/n).read_text() for n in patch.SOURCES}}.items():
++            rel=str(patch.APPLE/n)
++            diff.extend(difflib.unified_diff(src.get(n,'').splitlines(True),body.splitlines(True),
++                        fromfile='a/'+rel if n in src else '/dev/null',tofile='b/'+rel))
++        with (J/name).open('xb') as file:
++            file.write(''.join(diff).encode())
+ 
+ def replay():
+     if not __debug__ or not sys.dont_write_bytecode:
+@@ -38,18 +55,19 @@
+         if parent.is_file():
+             (out/name).write_bytes(parent.read_bytes())
+     patch=delta()
+-    assert (J/'from-r5.patch').read_bytes()==patch
++    assert (J/'from-r6.patch').read_bytes()==patch
+     subprocess.run(['/usr/bin/patch','-p1','-F','0','-f'],input=patch,cwd=out,check=True)
+     refs=[*pins.read(J/'compat.sha256'),*('cohort/'+n for n in pins.read(J/'cohort.sha256'))]
+     for name in refs:
+         dest=out/name
+         dest.parent.mkdir(parents=True,exist_ok=True)
+         dest.write_bytes((J/name).read_bytes())
+-    names=set(SAME+CHANGES)|set(refs)
++    subprocess.run([sys.executable,'-B','-c','import replay; replay.pins.verify(); replay._variants()'],cwd=out,check=True)
++    names=set(SAME+CHANGES+GENERATED)|set(refs)
+     assert names=={str(f.relative_to(out)) for f in out.rglob('*') if f.is_file()}
+     for name in names:
+         assert (J/name).read_bytes()==(out/name).read_bytes(),name
+     subprocess.run([sys.executable,'-B','-c','import pins; pins.verify()'],cwd=out,check=True)
+-    print('PASS R5 to R6 offline, byte-exact',len(names),'files, changes',len(CHANGES),'at',out)
++    print('PASS R6 to R7 offline, byte-exact',len(names),'files, changes',len(CHANGES),'at',out)
+ if __name__=='__main__':
+     replay()
+--- a/api.md
++++ b/api.md
+@@ -1,17 +1,12 @@
+-# 05 / R6 / V2 · 仅离线
++# 05 R7 V2 离线接口
+ 
+-V 封存，默认 A。V2 以 reviews/R5/05/input/V2 为父，interface.sha256 四件保持不变，沿用 _adapter(mod,geom,scene,pipeline,render,v1) 及 Query、Observation。无新键、无正式接线或入包。只核 R5/01 冻结 I2、I1、C03 与 R6 兼容接口，V1/V3 各自登记，收集器只装一种。VB 非空段必须逐项匹配伴随绑定，空选只认完整 VA 正控与原选择凭据、无 VB 载荷。提案只读回，绝不发出。J05-R5-02 暂缓，原始顶点字节不变。
++Standard，默认 A，V、G 封存。只在本岗独立副本做 CPU 和静态检查，禁止进包。父本 reviews/R6/05/input/V2。interface.sha256 四件及 _adapter(mod,geom,scene,pipeline,render,v1) 不变，VB-I 只交 full 表。观察提案永不提交。空帧仍要求 VA 三控、同帧同代原绘及零 VB 载荷。
+ 
+ ## 复现
+ 
+-在本目录用 `python3 -Bu check.py`、`python3 -Bu pin_test.py`、`python3 -Bu replay.py`。依赖同卷 D 的 218、A1、两组 R5 审查快照、G1 R3 和既有 Rust 工具链。所有新文件仅落本目录 tmp。独立伴随检查可在本目录运行 `TMPDIR="$PWD/tmp" rustc --edition 2021 --test binding_test.rs -o tmp/bind` 和 `tmp/bind --test-threads=1`。不调用主机采集、设备或工作树安装入口。
++在本目录依次执行 `python3 -Bu check.py`、`python3 -Bu pin_test.py`、`python3 -Bu replay.py`。最后一项给出本目录 tmp 下重建目录，可在其中再执行 `python3 -Bu check.py`。仅依赖同卷 218、A1、R5/01 与 R6/01、05 冻结输入、两份审查及裁定、G1 R3/R5 原件、既有 Python 与 Rust 工具链。临时文件设 TMPDIR 为本目录 tmp。无需运行任何共享 apply、采集或构建命令。
+ 
+-## 来源与顺序
+-
+-- review-inputs.sha256 固定 R5/05 和 R5/01、两份意见和裁定。partners.sha256 相对 D。cohort/ 保存独立复现所需的 V1/V3 R6 取件，compat/ 保存 C03 R6 兼容分支的输入。source-take.sha256 是取件当时的原路径比对，之后的同岗新文件不自动替换本稿。复现以本目录 cohort.sha256、compat.sha256 固定的内容为准。
+-- chain.before 以 R5 I2、I1 私件开始，再 R6 V1.plan、C03 负责的延迟挂钩和完整登记器，原 G1 GC3。主链的 minimal.patch 针对此时的八件 V2 文本，后接 cohort/V3/minimal-vb.patch，最后 motion 及 map 文本。只做源级对照，默认 A 省略 V2。R6 C03 分支另用内存变换，不套主链行号。该分支可去掉 G1 或在本地用 with_g1='compat' 保留 seq219 和 gen219 两个初始化字段，原 G1 不兼容。
+-- 单端由 V1.finish_hook(mod,trial) 登记。联合只走 V3.prepare，不能叠用前者。V3.host_hooks.forward 透传后用 collector_profile.assemble(flight,profile,owner,after_flush)，profile 显式 R5 或 R6，owner 在 I2、V1、V3 中三选一并传对应函数。V1/V3 走原生 c03=5 或 6。I2 冻结收集器只在生成文本中加版本门禁。R6 强制 unexpected 为空数组，R5 只收原字段。两版都按唯一 done、V219、Duo219 的顺序核对。空 artifacts 不能证明文件摘要完整。
+-
+-## 伴随记录
+-
+-companion::inspect 的 Selection 取自主图原遍历，Receipt 需完成时独立的同帧快照、绘制和槽位记录、VA 控制数据。非空再要求 Plan 与 Capture，包括映射身份、精确投影、原页和页 3 独立宽度。R6Used 必须由使用点和安装点提供一致凭据，不能从参数或旧日志填充。程序代号与世界代号分开。所有身份令牌均为合成夹具的非零唯一值，不能从地址复用推断。Sequence::push 只接收已完成的固定 VO 记录。错误后整序列不可继续。controls_complete 仅回答是否满足 690 帧顺序和两路港铁正控，不能放行整趟或任何省略。
++- `review-inputs.sha256`、`source-take.sha256` 和 `partners.sha256` 相对 D。取件为当时字节，复现使用私有副本。cohort 为 R6 V1/V3 原件，compat 为 R6 C03，compat7 为 R7 C03 和 I1/I2 所需子集，receivers 为 R7 V1/V3 子集。C03 只取 Apple 源码变换与登记器，未代行公共写口。新取件须重审。旧版收件器只用于反例。
++- `matrix.py` 给出离线装配顺序。R7 使用 chain.before(receivers,compat7/C03,host=compat7,...)，依次 I2、I1、V1.plan、C03 负责的延迟挂钩及公共变换，然后原 G1 可选。VA 与 VM 不加 V2。VB 取 _adapter 或下述 g5.plan，附 patch.SOURCES，再用 R7 V3.prepare，最后 motion、map。I2.use_patch.transform 为末尾可选观测。不开此层只能谈编码，打开也不能证明实际显示。
++- `minimal.patch` 保留 R6 历史装配的 C03 R5 + G1 R3 对照。R7 不装 G1 用 `minimal-c7-off.patch`。原 G1 R3 或 R5 GC3 用 `minimal-c7-gp.patch`，两者增量相同。G1 R5 的 VB 需显式取 `g5.plan(src)`，它只接受指定场景，保留主绘统计，另从 218 生成观察段。旧 _adapter 对 G1 R5 仍会拒绝。仅 G1 R3 组合核过 V3 交件最小补丁，R5 组合由实际 prepare 重生。禁止互换其他组件的补丁。回退按逆序撤销或弃用本岗副本。
++- `collector_profile.wiring(owner,*,c03,merge=False)` 只返回离线文本。先 V3 转发，再单选 V1 或 V3 的 R7 收件器。c03 必填整数，5 无 unexpected，6 必须空数组，C03 R7 沿用 6。收件文本基于 V3 锁定的 I2 R6。V2 额外用 `bound_inventory(raw,data,opts,run,*,c03,status)` 检查 Standard VO VB 逐文件绑定，要求完整登记并核 R7 I2 和 V1 守卫。该接口只查已存证据，不能反证进程身份、时限或文件语义。空 artifacts 拒绝，仍须独立 I2/V1/V3 全验。
+--- a/impact.csv
++++ b/impact.csv
+@@ -8,5 +8,8 @@
+ 间接表和反向Z行,所有批及在途命令,本命令独占表和控制字且错代或取消整次无效,双零错槽和跨批及空指针模型,实际编码回收及同步和零计数,V2及V3
+ 停绘后台和尾签,照片地图预览及提交末帧,不额外提交或唤醒且缺任一尾证整趟拒收,静态装配顺序与缺命令反例,无drawable和恢复及回调落盘,V1及V3及I2及C03
+ VA空选和主图原批,基页与所有22个紧凑页,全23页同帧重建原绘并查完成命令与同库同代及VA三控且无VB数据,companion_test.rs全空与混合两组690帧合成序列,真实空帧和基页上传身份及跨帧回收,V2及V3及V1
+-管线实例和构建代,同帧实际库及诊断程序,仅完整同一实例和已安装代可用且不按请求推断或从旧协议补造,序号与构建代私有锚点检查及Programs合成反例,实际installed回调和逐帧程序凭据,C03及I2及V2
+-收集器与两端登记,每趟固定VS或VO的主机取件,按装配锁定C03协议且登记顺序与请求一致并共用截止窗口,endpoint.py提取两版真实登记器与终结块及三份收件函数,真实进程退出及文件能力和上屏回调分布,V1及V3及C03及I2
++管线实例和构建代,同帧实际库及诊断程序,仅完整同一实例和已安装代可用且不按请求推断或从旧协议补造,R7原件顺序和可选I2提交层逆变换及Programs反例,实际installed回调和逐帧程序凭据,C03及I2及V2
++收集器与两端登记,每趟固定VS或VO的主机取件,按装配锁定C03协议且登记顺序与请求一致并共用截止窗口,endpoint.py提取三轮登记器及record_test.py全流程替身,真实进程退出及文件能力和上屏回调分布,V1及V3及C03及I2
++独立收件文件绑定,同趟固定Standard VO和VB逐项文件,退出整数零和同版本同印记及完整登记的长度与CRC全部吻合才可继续,两版强绑定夹具和八件等长篡改反例,真实登记仍空且需完整语义核验,V1及V3及I2及V2
++G1 R5地形观察,主图与独立深度重放,只认钉住的场景且主图统计和原序一字不动,g5.py和matrix.py正反回放,可选接线及逐样本实际覆盖,G1及V2及V3
++近裁面,主视图每帧每盒,齐次W下界须严格高于Z上界否则保留,跨面相切一ULP和远侧正控,斜轴整批及镜像独立覆盖,C04及V2
+--- a/partners.sha256
++++ b/partners.sha256
+@@ -1,3 +1,80 @@
++41969639be7c44a736f227f18d391316f3520efc493e30eb02455439eb552479  jobs/02/R3/G1/gp219.rs
++d9c8c8a97064e4fb00e4030588d623eea4690c07e7b77882b21e61a9a6b24b9b  jobs/02/R3/G1/patch.py
++e3d47000ade83977c293183139cdfbe3295eec4b8aec6042bdd2f616f5dfe7da  jobs/02/R5/G1/gp219.rs
++f5d09782b0931b17934f29f9dc1e28c3c9c663dca4606a3866e982ca2d30d6f8  jobs/02/R5/G1/patch.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R7/V2/cohort/V1/c04b219.rs
++ea0c10853fa73f7eb77084eb7678d43fbb7bc361ed4562a5b3190f65b9fd0e2d  jobs/05/R7/V2/cohort/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R7/V2/cohort/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R7/V2/cohort/V1/v219.rs
++ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  jobs/05/R7/V2/cohort/V3/full-vb.sha256
++3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  jobs/05/R7/V2/cohort/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R7/V2/cohort/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R7/V2/cohort/V3/indirect.rs
++23a06bb1865b0a0947f9e3451d009a7b186b90c503fe8e54e4ccf17e2245505a  jobs/05/R7/V2/cohort/V3/merge_probe.py
++2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  jobs/05/R7/V2/cohort/V3/minimal-vb.patch
++7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  jobs/05/R7/V2/cohort/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R7/V2/cohort/V3/tail_io.rs
++cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  jobs/05/R7/V2/cohort/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R7/V2/cohort/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R7/V2/cohort/V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R7/V2/cohort/V3/v3_merge.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R7/V2/cohort/V3/v3_vb.rs
++7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  jobs/05/R7/V2/compat/C03/patch.py
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R7/V2/compat/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R7/V2/compat/C03/src/edits/10_lab_head.old
++66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  jobs/05/R7/V2/compat/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R7/V2/compat/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R7/V2/compat/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R7/V2/compat/C03/src/edits/20_pipe_libs.old
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  jobs/05/R7/V2/compat/C03/src/lab218_tail.rs
++52da5d60d7376d2b4cc58e1b21a5900e9aad5b895502b6135dede0cfd02cc5d1  jobs/05/R7/V2/compat7/C03/api.md
++bc8ce6c72fdbba71ecb0d8a289dbe8817a10da3208d53defba389c014e8e1bd3  jobs/05/R7/V2/compat7/C03/patch.py
++4bbfe2a8db0f7e5251d431f3f6e8a00b891129f14dc8a67388e18f94c31edc42  jobs/05/R7/V2/compat7/C03/report.md
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R7/V2/compat7/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R7/V2/compat7/C03/src/edits/10_lab_head.old
++9269fb5eda981062c94095d91b99febb5ce19d34fef159f8e0bb259a429a1353  jobs/05/R7/V2/compat7/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R7/V2/compat7/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R7/V2/compat7/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R7/V2/compat7/C03/src/edits/20_pipe_libs.old
++155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  jobs/05/R7/V2/compat7/C03/src/lab218_head.rs
++038d37cef3ea93e9e7aed5eace41c4ab194a73b7fcbb75c84b6a934337835c7c  jobs/05/R7/V2/compat7/C03/src/lab218_tail.rs
++c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  jobs/05/R7/V2/compat7/C03/src/lab219_build.rs
++8c0d3c7405facfcef01393ab8e3ebb686079421cd92f9fe768d25f36fbea22cd  jobs/05/R7/V2/compat7/I1/patch.py
++fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  jobs/05/R7/V2/compat7/I2/full/graphics/src/apple/trial.rs
++61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb  jobs/05/R7/V2/compat7/I2/ledger_guard.py
++dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85  jobs/05/R7/V2/compat7/I2/ledger_patch.py
++a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  jobs/05/R7/V2/compat7/I2/map_cut219.rs
++5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  jobs/05/R7/V2/compat7/I2/map_patch.py
++efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  jobs/05/R7/V2/compat7/I2/motion_patch.py
++0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  jobs/05/R7/V2/compat7/I2/patch.py
++0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  jobs/05/R7/V2/compat7/I2/probe.rs
++d451e1847d9bc89ea283c8f31be91e1394d8c0af2b06624a0135581ac6f4f5db  jobs/05/R7/V2/compat7/I2/use_patch.py
++e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R7/V2/hiz219.metal
++f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R7/V2/hiz219.rs
++d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R7/V2/hiz_math.rs
++a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R7/V2/patch.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R7/V2/receivers/V1/c04b219.rs
++22ae5c46f0857ac3765ff2e42de5ccf5c351be2f2ae7c8454b0707b1f7ad4d94  jobs/05/R7/V2/receivers/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R7/V2/receivers/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R7/V2/receivers/V1/v219.rs
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VA.sha256
++b00b5f40237e0298e53fabb8e17f0c2a0bcf34788f3b545904671bf2cb526c5b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VB.sha256
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VM.sha256
++75c17166213bd8d2832ded523d3c8d465ab907bbe57f8701d54fe4b16f3011a4  jobs/05/R7/V2/receivers/V3/c03-r7/collector.patch
++b1490c1887b648e2030e0f31177f257381560df2e3708d69d31ae168f1b4b6a4  jobs/05/R7/V2/receivers/V3/c03-r7/minimal-vb.patch
++bd884455cfabdead7983dce05cea3dc17377c58305f02780c63514344750f49e  jobs/05/R7/V2/receivers/V3/collector.patch
++eaf4af248b8d6e0322c30e064e76fec5b6c97b4d1618e8f277b8a5449d342527  jobs/05/R7/V2/receivers/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R7/V2/receivers/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R7/V2/receivers/V3/indirect.rs
++1e74345aa5e0709f1f77ffa2c8988b003d2c3cb17c7f7a8fbb2611576f56160f  jobs/05/R7/V2/receivers/V3/merge_probe.py
++fae10e5be1d71dd6b108961cf097a3fa7188834a79a77824b7e0121a31527aa2  jobs/05/R7/V2/receivers/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R7/V2/receivers/V3/tail_io.rs
++2f79c7a02a285c5dcd5e88fd7284414afb5d00fb4f6c5f61cef8ceec423afd42  jobs/05/R7/V2/receivers/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R7/V2/receivers/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R7/V2/receivers/V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R7/V2/receivers/V3/v3_merge.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R7/V2/receivers/V3/v3_vb.rs
++d5f6da8634fabf4c8f4df3bddf197c76c0e1671758f2b7f82ffb8b9cd1317d24  jobs/05/R7/V2/source-take.sha256
+ 7eb6f0b7fd1345921cd10e80a169dbb8ab25e97c3ea8ff25af1295eee2172f29  reviews/R5/01/input/C03/patch.py
+ 4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  reviews/R5/01/input/C03/src/edits/10_lab_head.new
+ bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  reviews/R5/01/input/C03/src/edits/10_lab_head.old
+@@ -18,37 +95,97 @@
+ efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  reviews/R5/01/input/I2/motion_patch.py
+ 0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  reviews/R5/01/input/I2/patch.py
+ 0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  reviews/R5/01/input/I2/probe.rs
+-39db50954b44655c60c1f146405da7a972c9d2a36b4b8d6b86384ea40f82aa97  reviews/R5/05/input/V3/host_hooks.py
+-b7c25bf52fe6aaf8be2b1f90bc68a4f2e586040a0baf156f02f202bd79025c8e  reviews/R5/05/input/V3/patch.py
+-b7d27641b39bb07ea223b1ca13d5bb44daca0cc1548b1a778aedc5948d52c3f2  reviews/R5/05/input/V1/patch.py
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  reviews/R5/05/input/C04/src/c04b219.rs
+-72e61491238ab3acd59368c9e55ecaa2ddc03099471205827bfdf9f18998b8c4  reviews/R5/05/input/C04/src/c04mirror219.rs
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R6/V2/cohort/V1/c04b219.rs
+-46c7b4bf34011825bcad2ca0d6fee9b959c957f92b0d8571f2367fd9783f2288  jobs/05/R6/V2/cohort/V1/collector.py
+-9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R6/V2/cohort/V1/patch.py
+-8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R6/V2/cohort/V1/v219.rs
+-ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  jobs/05/R6/V2/cohort/V3/full-vb.sha256
+-3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  jobs/05/R6/V2/cohort/V3/host_hooks.py
+-bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R6/V2/cohort/V3/indirect.metal
+-0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R6/V2/cohort/V3/indirect.rs
+-2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  jobs/05/R6/V2/cohort/V3/minimal-vb.patch
+-7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  jobs/05/R6/V2/cohort/V3/patch.py
+-9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R6/V2/cohort/V3/tail_io.rs
+-cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  jobs/05/R6/V2/cohort/V3/v3.rs
+-67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R6/V2/cohort/V3/v3_close.rs
+-0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R6/V2/cohort/V3/v3_core.rs
+-828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R6/V2/cohort/V3/v3_vb.rs
+-a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R6/V2/patch.py
+-f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R6/V2/hiz219.rs
+-d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R6/V2/hiz_math.rs
+-e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R6/V2/hiz219.metal
+-7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  jobs/05/R6/V2/compat/C03/patch.py
+-02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  jobs/05/R6/V2/compat/C03/src/lab218_tail.rs
+-4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R6/V2/compat/C03/src/edits/10_lab_head.new
+-bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R6/V2/compat/C03/src/edits/10_lab_head.old
+-66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  jobs/05/R6/V2/compat/C03/src/edits/11_lab_test.new
+-03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R6/V2/compat/C03/src/edits/11_lab_test.old
+-121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R6/V2/compat/C03/src/edits/20_pipe_libs.new
+-2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R6/V2/compat/C03/src/edits/20_pipe_libs.old
+-d9c8c8a97064e4fb00e4030588d623eea4690c07e7b77882b21e61a9a6b24b9b  jobs/02/R3/G1/patch.py
+-41969639be7c44a736f227f18d391316f3520efc493e30eb02455439eb552479  jobs/02/R3/G1/gp219.rs
++7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  reviews/R6/01/input/C03/patch.py
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  reviews/R6/01/input/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  reviews/R6/01/input/C03/src/edits/10_lab_head.old
++66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  reviews/R6/01/input/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  reviews/R6/01/input/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  reviews/R6/01/input/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  reviews/R6/01/input/C03/src/edits/20_pipe_libs.old
++155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  reviews/R6/01/input/C03/src/lab218_head.rs
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  reviews/R6/01/input/C03/src/lab218_tail.rs
++c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  reviews/R6/01/input/C03/src/lab219_build.rs
++5f9560d3532c08a021ac6b31b60df484b8bda5d0615e0c2aeb6caa74f1b76c17  reviews/R6/01/input/I1/patch.py
++b2a3c6400178027360a627619fb2b480206a8399af7713995ecb1105091ae977  reviews/R6/01/input/I2/api.md
++9c17ad7117db5c48e77513e6653a7bce32f3102d031be521065e5dd338d8011a  reviews/R6/01/input/I2/binding.py
++df8c0928916c64065e664231c06b7d41c3a734a32e8f01ea1e6a52ad8db3c448  reviews/R6/01/input/I2/changes.patch
++1b3d5e0f6d9608caca81516802dc97aff26ed15533132c7fe517852efd97cf84  reviews/R6/01/input/I2/close_cpu.py
++75b23544abbaaeca1fadc81dec49a82c0e904b19beef67fc41738c7f9774cc50  reviews/R6/01/input/I2/compose_test.py
++78414642e86dffc235aebe945b569642acdb4b4b24cac00168ecee7cf262ceb8  reviews/R6/01/input/I2/cpu_checks.sh
++3ebc4a591f0cb1bb331920ecf3dbcd0cb3092ddb160a1721e22637c600f6d4c3  reviews/R6/01/input/I2/duo-map-cut.py
++9fb3c11d0d589862e51e3575d806e296de20734891d72e446f363048ef7f29b6  reviews/R6/01/input/I2/duo-meter-export.py
++08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1  reviews/R6/01/input/I2/duo-nora.py
++bbc0a707d5fe388d3c9b71a47c6dd90ad6c2d115e4eb93120fbfc1b5958f3dad  reviews/R6/01/input/I2/entry_diag.py
++a3b905299d26e557a694f47d6bc5d3fa23bf4eea51ad58346b5082f48b92b1dd  reviews/R6/01/input/I2/evidence/compose_test.log
++22125919d9b7b8a60284a08f68c6f9bf29893d2d26baac21fa4b0939bbed3761  reviews/R6/01/input/I2/evidence/evidence_build.log
++ec53f73e218efc827ec09c889b4a7db947d2a8f252ffdbf5ff1be5e12d0f451e  reviews/R6/01/input/I2/evidence/inputs.sha256
++97fb6a85f402d752d6650d6e7e60faad03fbc96a3256ec44d38ebb3114f1ab8b  reviews/R6/01/input/I2/evidence/ledger_test.log
++2995d950ed76d91625f7f583466bde1df96cd3f65824250ab00a09031c1e8179  reviews/R6/01/input/I2/evidence/map_cpu.log
++f8a51591d5585e46a45897e30c46b22aeacdba2c41a2ea8e87148efc919e5a8f  reviews/R6/01/input/I2/evidence/map_test.log
++3293b1f43a76fedc095a798d0ea39e885f089f384d883f0cdd2d9e791d9c11c1  reviews/R6/01/input/I2/evidence/r5_test.log
++cfc2d5be1d5c6c56513d215e8eaa54803cb846ac90bdef98c43b39aa22d62f64  reviews/R6/01/input/I2/evidence/tail_test.log
++a7cdea096e0fe966f7cf87907df5ffab54587a98d26f3ac00bf9c0f112024e52  reviews/R6/01/input/I2/evidence/tails/balB1.json
++2279ac591dc5c68792f12b94cd88dc03dc991147285f9fbef49e871a4f6d8215  reviews/R6/01/input/I2/evidence/tails/balD1.json
++33f5bbef194ae340bd58e31303ed4b70566df37f5afcb87679b8bcba80f81576  reviews/R6/01/input/I2/evidence/tails/cmpMap1.json
++8da0de1ab30ab452b0cfb07f0263cd324431a237ec0436b3e7c9003bc7160418  reviews/R6/01/input/I2/evidence/tails/cmpMap2.json
++3fa5408afa9f5e1ab7b24cb90910b7f23b02b08a3c5290fc49f8eda8d2c58f76  reviews/R6/01/input/I2/evidence/tails/cmpMap3.json
++58ac9624d30c356e54cd351b34bf1e31dc7cd11dec586c6fb5bffc0eb1011647  reviews/R6/01/input/I2/evidence/tails/cmpMap4.json
++dfc6bd79fa65d173717b8c6a1ac1bee2db909aaefb0a69e22f4a405922dccc5f  reviews/R6/01/input/I2/evidence/tails/cmpMap5.json
++35fddf2ebeab868eb80007eadf4974fb82a401265480d11a0dc4c4933784414c  reviews/R6/01/input/I2/evidence/tails/cmpMap6.json
++8825c990a54a0baee9581bfde2c1cebeda7476377b21beb0722b6155a43717e2  reviews/R6/01/input/I2/evidence/tails/cmpMap7.json
++ddfb16b0780913b851ec6364c9eb3a62c513d3fba46ebfa9da27fc8abb393232  reviews/R6/01/input/I2/evidence/tails/cmpMap8.json
++81073326b74790102dbca5a01df6927452503ed3816252caaa37f49b96032b10  reviews/R6/01/input/I2/evidence/tails/natB1.json
++6c50383ab61a93e068d0f83f3ec635345c4ddb9bfce1e65955cd7d14ebfaa9a2  reviews/R6/01/input/I2/evidence/tails/natD1.json
++295a7a57028896600882af4f40b3ba986ab33ded464ac185c661786feb230021  reviews/R6/01/input/I2/evidence/transfer_test.log
++62e0fe9c485446d0636e1bfbabfe17afd5d5e7826df38092aee98ca6e35f328c  reviews/R6/01/input/I2/evidence_build.py
++2f27821542c005cce0014e67ac84d9827d5a848ecb4199b0b27120af93c8016c  reviews/R6/01/input/I2/full/graphics/src/apple/render.rs
++839a09f55e9a00cda46158e625908d022d5d803f7495ce7620b86f6e5ca4677b  reviews/R6/01/input/I2/full/graphics/src/apple/route/nora.rs
++fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  reviews/R6/01/input/I2/full/graphics/src/apple/trial.rs
++a938993ad1c4d6d0d3cf09ab92943bd0306d1102d978e12d03de498aff053af5  reviews/R6/01/input/I2/full/platform/Apple/duo-flight.py
++9fb3c11d0d589862e51e3575d806e296de20734891d72e446f363048ef7f29b6  reviews/R6/01/input/I2/full/platform/Apple/duo-meter-export.py
++08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1  reviews/R6/01/input/I2/full/platform/Apple/duo-nora.py
++3b00561c9ae0a5443824b52c94c900c2f4ece22b013b2b23356114c0f03937b6  reviews/R6/01/input/I2/hooks.md
++b264023ffc51a51aac96e8be65d0b05056732b75e161b123bd43ca1f565fcba0  reviews/R6/01/input/I2/impact.csv
++482488e289c27bfd4c35712d2a157319d409efaf56118c6219fed2850b64d549  reviews/R6/01/input/I2/ledger-r5-to-r6.diff
++76c7aacc3f73fb612283004550442678ef6237a119b069a450f0ed4697d22e1c  reviews/R6/01/input/I2/ledger.patch
++28f602472da427af1fa04cedc54d527361b09dc7d4fa7bdd2733a381e1cd2dfe  reviews/R6/01/input/I2/ledger/full/platform/Apple/duo-flight.py
++bc32da24b4a1f8667980f7bf7e5289315582814d0b142d9dd7dd136a23af860c  reviews/R6/01/input/I2/ledger_guard.py
++56db602a39486e098e1b507d3e0ba94effd89df24e7eec3ba5410aef6902d3da  reviews/R6/01/input/I2/ledger_patch.py
++3d1907d84b04bb103d61373a87055d47de7b4005e8fff3304ceb8c5b953bf9bd  reviews/R6/01/input/I2/ledger_test.py
++fa325924eaae6e36ea9b9580bd9fb35125bd4c90219a6c0def02e6b64db6e976  reviews/R6/01/input/I2/map-r5-to-r6.diff
++8dfbc27ee9c199f82779fbc192e4be29226c994a7e5ccd3acbfee1b70e056b15  reviews/R6/01/input/I2/map.patch
++43551fb051b018e0c3a9583085e7bd87c40dff8602d25ee9589efa3fdd4e3e11  reviews/R6/01/input/I2/map_cpu.py
++a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  reviews/R6/01/input/I2/map_cut219.rs
++5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  reviews/R6/01/input/I2/map_patch.py
++5d207a60eaefc08ba0314916e7d49d59939e2a9ff6bf93a88e40a49deea05e09  reviews/R6/01/input/I2/map_replay.py
++f9462b234c5de6c6ecaaba5421693b154488ba9bd59c293e394a88eef4d795a5  reviews/R6/01/input/I2/map_test.py
++6411bbab05d8e9e4054e9cd880dc6c71450f7900fd7a63f34c5f8bda68830847  reviews/R6/01/input/I2/motion/api.md
++45e4a3ca003d91e8267ab435979855e5cd298f858887e9735318ef2d85cabcaa  reviews/R6/01/input/I2/motion/changes.patch
++eb381a92b7e7a7934abfa24d62c39c9b0206e3334542ec66c581a6c7745eed98  reviews/R6/01/input/I2/motion/check.py
++40e010e21f9c6798c66f3694a39b60fc171c8f868ab9ff38e9e5a2f7f6f253f9  reviews/R6/01/input/I2/motion/cpu.rs
++63579c2f04323e6f718647a2811b470c318bdfac0692911d4fb120f34a013656  reviews/R6/01/input/I2/motion/full/graphics/src/apple/trial.rs
++6ee5b8d823f898804482deb8a73c719029bd5c8672560fdafd87822e79adb80d  reviews/R6/01/input/I2/motion/selftest.py
++efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  reviews/R6/01/input/I2/motion_patch.py
++889d6cd706917db2712b6f328e2cf1a9f7b09221fb67ca93cdc36291452596d5  reviews/R6/01/input/I2/opt-in/graphics/src/apple/geometry.rs
++b5092b07e4aa8e0b9b2ae11eee892ab6fc49b85110c9b1dddf1130c149b62042  reviews/R6/01/input/I2/opt-in/graphics/src/apple/host.rs
++fb591064a91ba7e570ce7592930150a88fd504726a7a62fce49bc9056b1e3d9e  reviews/R6/01/input/I2/opt-in/graphics/src/apple/inputs.rs
++67b807c650ea62fec9d91ea8f8fb7d1bdd741e6140fb5bf4f25e0103c13bb27b  reviews/R6/01/input/I2/opt-in/graphics/src/apple/notes.rs
++2d7e462830b505bb7bbd801699c59da2d3092a90c388a847c63dbf468b94fe02  reviews/R6/01/input/I2/opt-in/graphics/src/apple/render.rs
++3ebc4a591f0cb1bb331920ecf3dbcd0cb3092ddb160a1721e22637c600f6d4c3  reviews/R6/01/input/I2/opt-in/platform/Apple/duo-map-cut.py
++5b9ee54ba7bfaf4d6c4a829cd912126367b0ed284b49b9f1db3feaf08acb9d1b  reviews/R6/01/input/I2/originals/J01.md
++2097812f30d0b99ce9e6714a8537afa58282ed4f138db892f84bf53154604cd3  reviews/R6/01/input/I2/originals/N01.md
++0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  reviews/R6/01/input/I2/patch.py
++0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  reviews/R6/01/input/I2/probe.rs
++b6d4efc896519b373bd9e9a6799033404a093af5e5ae668883dd062eac40868f  reviews/R6/01/input/I2/r5-to-r6.diff
++43a808a8c42dd03b842337f19029edbdabd99a9565fde19d98956167f65ce01a  reviews/R6/01/input/I2/r5_test.py
++211c904ff695e121c268fd72cb1a0792576e1eeb9a99103b06931fde00a5816f  reviews/R6/01/input/I2/report.md
++504aebaeea7b800b63f0a7b10df873174975698550e53318c085645d4f09de9e  reviews/R6/01/input/I2/selftest.py
++07c52cb203be0c51e7e8cd2774ff64a9c26e9ff885c8ab541e721ff9d06c255d  reviews/R6/01/input/I2/snapshot.py
++b4a3e00e89f9446484b01b8187f77bb78b9589d97d0d9f28365cdc4f263e853e  reviews/R6/01/input/I2/tail_diag.py
++29e4c8fd212afb89c2696ecc0f3cdd732cf3b784adf767ac650157057e307c52  reviews/R6/01/input/I2/tail_test.py
++43eb4b729b5cc1aa67d7f1002432af6f525261355ab6445281a039e16fd4e7a3  reviews/R6/01/input/I2/transfer_test.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  reviews/R6/05/input/C04/src/c04b219.rs
++72e61491238ab3acd59368c9e55ecaa2ddc03099471205827bfdf9f18998b8c4  reviews/R6/05/input/C04/src/c04mirror219.rs
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  reviews/R6/05/input/V1/patch.py
++3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  reviews/R6/05/input/V3/host_hooks.py
++7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  reviews/R6/05/input/V3/patch.py
+--- a/review-inputs.sha256
++++ b/review-inputs.sha256
+@@ -1,7 +1,10 @@
+-d1e6e6fcb925478a5c393b23baf7bd1b43b8e5062de295a59ad2ad576b268dff  jobs/05/R5/N05/report.md
+-26393c624de87d7795e4cfad50f4d44828269c6ee74f98c138ef000cf776e4f0  jobs/05/R5/J05/report.md
+-c0a3cb9ddfce2aa13625fe55ba2db627fff36fb510462067daba7a86525344a8  reviews/R5/05/input.sha256
+-cc9f8832ced61ef042c48545464426b8a4b948c9a41f839666a392c0e8fc603f  reviews/R5/05/decision.md
++d52e09771697648252444c4b02a5549e6b154dc1194bb252eb254e1a069a2781  jobs/05/R6/N05/report.md
++d6b81b24d8953860fa9f5cda45522af7eef335f93e48d06c02f7106f62624e5e  jobs/05/R6/J05/report.md
++8e86d1adfe08ca2ab07c2a8d0acf221b1f13c958b87efe999eea2063e099f6d9  reviews/R6/05/input.sha256
++c11e4f7ff0850b82d4222a289a93d9f67a85edb2abc851c34bdf7b4e94a2b670  reviews/R6/05/decision.md
++5eb2db86ee81a1792c4cb51431890b406015343be950442f219af772052f770a  reviews/R6/01/input.sha256
+ 6e204c3a309c5292fed3a6daa3f993ddda326edd81e981184f1376497808388b  reviews/R5/01/input.sha256
+ 82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  baseline/218.sha256
+ 03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513  baseline/A1.sha256
++f5d09782b0931b17934f29f9dc1e28c3c9c663dca4606a3866e982ca2d30d6f8  jobs/02/R5/G1/patch.py
++e3d47000ade83977c293183139cdfbe3295eec4b8aec6042bdd2f616f5dfe7da  jobs/02/R5/G1/gp219.rs
+--- a/compat.sha256
++++ b/compat.sha256
+@@ -1,8 +1,52 @@
+ 7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  compat/C03/patch.py
+-02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  compat/C03/src/lab218_tail.rs
+ 4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  compat/C03/src/edits/10_lab_head.new
+ bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  compat/C03/src/edits/10_lab_head.old
+ 66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  compat/C03/src/edits/11_lab_test.new
+ 03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  compat/C03/src/edits/11_lab_test.old
+ 121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  compat/C03/src/edits/20_pipe_libs.new
+ 2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  compat/C03/src/edits/20_pipe_libs.old
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  compat/C03/src/lab218_tail.rs
++52da5d60d7376d2b4cc58e1b21a5900e9aad5b895502b6135dede0cfd02cc5d1  compat7/C03/api.md
++bc8ce6c72fdbba71ecb0d8a289dbe8817a10da3208d53defba389c014e8e1bd3  compat7/C03/patch.py
++4bbfe2a8db0f7e5251d431f3f6e8a00b891129f14dc8a67388e18f94c31edc42  compat7/C03/report.md
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  compat7/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  compat7/C03/src/edits/10_lab_head.old
++9269fb5eda981062c94095d91b99febb5ce19d34fef159f8e0bb259a429a1353  compat7/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  compat7/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  compat7/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  compat7/C03/src/edits/20_pipe_libs.old
++155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  compat7/C03/src/lab218_head.rs
++038d37cef3ea93e9e7aed5eace41c4ab194a73b7fcbb75c84b6a934337835c7c  compat7/C03/src/lab218_tail.rs
++c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  compat7/C03/src/lab219_build.rs
++8c0d3c7405facfcef01393ab8e3ebb686079421cd92f9fe768d25f36fbea22cd  compat7/I1/patch.py
++fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  compat7/I2/full/graphics/src/apple/trial.rs
++61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb  compat7/I2/ledger_guard.py
++dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85  compat7/I2/ledger_patch.py
++a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  compat7/I2/map_cut219.rs
++5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  compat7/I2/map_patch.py
++efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  compat7/I2/motion_patch.py
++0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  compat7/I2/patch.py
++0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  compat7/I2/probe.rs
++d451e1847d9bc89ea283c8f31be91e1394d8c0af2b06624a0135581ac6f4f5db  compat7/I2/use_patch.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  receivers/V1/c04b219.rs
++22ae5c46f0857ac3765ff2e42de5ccf5c351be2f2ae7c8454b0707b1f7ad4d94  receivers/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  receivers/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  receivers/V1/v219.rs
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  receivers/V3/c03-r7/before-VA.sha256
++b00b5f40237e0298e53fabb8e17f0c2a0bcf34788f3b545904671bf2cb526c5b  receivers/V3/c03-r7/before-VB.sha256
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  receivers/V3/c03-r7/before-VM.sha256
++75c17166213bd8d2832ded523d3c8d465ab907bbe57f8701d54fe4b16f3011a4  receivers/V3/c03-r7/collector.patch
++b1490c1887b648e2030e0f31177f257381560df2e3708d69d31ae168f1b4b6a4  receivers/V3/c03-r7/minimal-vb.patch
++bd884455cfabdead7983dce05cea3dc17377c58305f02780c63514344750f49e  receivers/V3/collector.patch
++eaf4af248b8d6e0322c30e064e76fec5b6c97b4d1618e8f277b8a5449d342527  receivers/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  receivers/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  receivers/V3/indirect.rs
++1e74345aa5e0709f1f77ffa2c8988b003d2c3cb17c7f7a8fbb2611576f56160f  receivers/V3/merge_probe.py
++fae10e5be1d71dd6b108961cf097a3fa7188834a79a77824b7e0121a31527aa2  receivers/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  receivers/V3/tail_io.rs
++2f79c7a02a285c5dcd5e88fd7284414afb5d00fb4f6c5f61cef8ceec423afd42  receivers/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  receivers/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  receivers/V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  receivers/V3/v3_merge.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  receivers/V3/v3_vb.rs
++d5f6da8634fabf4c8f4df3bddf197c76c0e1671758f2b7f82ffb8b9cd1317d24  source-take.sha256
+--- a/cohort.sha256
++++ b/cohort.sha256
+@@ -1,15 +1,17 @@
+ 4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  V1/c04b219.rs
+-46c7b4bf34011825bcad2ca0d6fee9b959c957f92b0d8571f2367fd9783f2288  V1/collector.py
++ea0c10853fa73f7eb77084eb7678d43fbb7bc361ed4562a5b3190f65b9fd0e2d  V1/collector.py
+ 9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  V1/patch.py
+ 8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  V1/v219.rs
+ ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  V3/full-vb.sha256
+ 3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  V3/host_hooks.py
+ bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  V3/indirect.metal
+ 0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  V3/indirect.rs
++23a06bb1865b0a0947f9e3451d009a7b186b90c503fe8e54e4ccf17e2245505a  V3/merge_probe.py
+ 2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  V3/minimal-vb.patch
+ 7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  V3/patch.py
+ 9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  V3/tail_io.rs
+ cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  V3/v3.rs
+ 67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  V3/v3_close.rs
+ 0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  V3/v3_merge.rs
+ 828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  V3/v3_vb.rs

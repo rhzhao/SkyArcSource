@@ -1,0 +1,543 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R21. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R22. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1436,6 +1436,18 @@
+         &self, base: &Scene, next: &Inventory, motion: &[Motion], left: &mut usize,
+     ) -> Result<super::admit07::Impact07, Reason> {
+         use super::admit07::{Edit07, Impact07, ImpactAcc07, Region07};
++        // Never project a previously moved building into just the new
++        // light basis. The merged edit/relight transaction must invalidate
++        // both blocks fields and every receiver before a local write.
++        if base.domain.map_or(true, |d| d.dirs != self.dirs)
++            || base.key.inputs.light != self.target.inputs.light
++            || super::shadow07::relight_scope(
++                base.key.inputs.projection.sun.map(f32::from_bits),
++                self.target.inputs.projection.sun.map(f32::from_bits),
++            ) != super::shadow07::Relit::Same
++        {
++            return Err(Reason::InputsChanged);
++        }
+         if self.base != Some(base.key) || self.log.base() != Some(base.key.snapshot)
+             || motion.iter().any(|p| p.id == 0)
+         {
+@@ -1481,7 +1493,6 @@
+         if !expected.bind_base(base.key.snapshot) {
+             return Err(Reason::MissingImpact);
+         }
+-        expected.record_relight(base.key.inputs.projection.sun, self.target.inputs.projection.sun);
+         let mut at = 0usize;
+         let mut flush = |acc: &mut ImpactAcc07| -> Result<(), Reason> {
+             if acc.is_empty() {
+@@ -1513,6 +1524,16 @@
+             if expected.len() + 2 > chunk {
+                 flush(&mut expected)?;
+             }
++            // C02 records a material-only occlusion edit once per reference.
++            // A moving reference still needs both endpoints and every sweep.
++            if let (Some(a), Some(b)) = (old, new) {
++                if path.is_empty() && a.material != b.material && a.bounds == b.bounds
++                    && a.mesh == b.mesh && a.transform == b.transform && a.region == b.region
++                {
++                    expected.record_material(&[bounds(a.bounds)], true);
++                    continue;
++                }
++            }
+             // C02 can elide identical boxes. The records here may still
+             // differ in material, visibility, mesh, or reference version.
+             // Split removal and insertion to preserve their multiplicity.
+@@ -2087,9 +2108,68 @@
+         self.receivers.sort_unstable();
+         self.receivers.dedup();
+         Ok(())
++    }
++}
++
++/// Optional per-direction admission pacing. Only the publisher's frame
++/// sequence is sampled. This object cannot bind a table, issue a ticket,
++/// revoke a predecessor or advance a submission queue.
++#[derive(Default)]
++pub struct LightRequests {
++    last: u64,
++    candidate: Option<(u32, super::admit07::CanonLight07)>,
++    streak: u16,
++    shift: u8,
++}
++
++impl LightRequests {
++    /// Call after world freeze and before pricing. A false result skips
++    /// just this request. The normal per-pass routing checks still apply.
++    pub fn may_request(
++        &mut self, frame: u64, snapshot: u32, uniform: super::admit07::UniformSun,
++    ) -> bool {
++        if frame == 0 || frame <= self.last {
++            return false;
++        }
++        let consecutive = self.last.checked_add(1) == Some(frame);
++        self.last = frame;
++        let Ok(light) = super::admit07::canon(uniform) else {
++            self.candidate = None;
++            self.streak = 0;
++            return false;
++        };
++        if snapshot == 0 {
++            self.candidate = None;
++            self.streak = 0;
++            return false;
++        }
++        let key = (snapshot, light);
++        if !consecutive || self.candidate != Some(key) {
++            self.shift = match self.candidate {
++                Some((old, _)) if consecutive && old == snapshot => (self.shift + 1).min(5),
++                _ => 0,
++            };
++            self.candidate = Some(key);
++            self.streak = 1;
++        } else {
++            self.streak = self.streak.saturating_add(1);
++            if self.streak >= 120 {
++                self.shift = 0;
++            }
++        }
++        self.streak >= (1u16 << self.shift)
+     }
+ }
+ 
++/// Same-pool recovery is separate from permission to destroy a whole pool.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[must_use]
++pub enum Drain {
++    Waiting,
++    Reissue,
++    Disabled,
++}
++
+ /// Single owner, including during the final completion/encoding handoff.
+ /// Keep the prior immutable scene alive on the renderer until its GPU fence.
+ #[derive(Default)]
+@@ -2101,6 +2181,10 @@
+     // Unlike owner/previous, this survives repeated cancellation until the
+     // ring actually flips. A detached worker cannot replace it.
+     resident_ticket: Option<Ticket>,
++    // Set while an explicit same-pool handoff is unresolved. Neither a
++    // repeated cancel nor a late producer callback opens admission again.
++    draining: bool,
++    unpinned: bool,
+     published_header: Option<[u32; layout::HEAD_WORDS]>,
+     published_words: usize,
+     minimum_snapshot: u32,
+@@ -2194,8 +2278,16 @@
+     pub fn release_revoked<T, E>(
+         &mut self, release: impl FnOnce(&Ticket) -> Result<T, E>,
+     ) -> Result<Option<T>, E> {
++        if self.draining {
++            return Ok(None); // only the complete R22 transaction can finish it
++        }
+         let Some(ticket) = self.revoked_live() else { return Ok(None) };
+         let released = release(ticket)?;
++        self.forget_resident();
++        Ok(Some(released))
++    }
++
++    fn forget_resident(&mut self) {
+         self.minimum_snapshot = self.scene_floor();
+         self.resident_ticket = None;
+         self.published = None;
+@@ -2203,9 +2295,100 @@
+         self.published_words = 0;
+         // Keep latest inputs, the floor and the sticky source. An ordinary
+         // resume can only build afresh; a withdrawn recipe stays disabled.
+-        Ok(Some(released))
+     }
+ 
++    /// R22. Hold Slot then the corresponding Solar, never wait on a job
++    /// under either lock. The host joins the old writer and returns every
++    /// scratch loan before passing true. A missing live is NOT a receipt
++    /// for earlier ring uses, unpublished work or retiring Direct leases.
++    pub fn drain_revoked<M: super::upload::GpuMem>(
++        &mut self, solar: &mut super::upload::Solar<M, Key>, writers_exited: bool,
++    ) -> Result<Drain, super::upload::Refuse> {
++        use super::upload::{Backend, Refuse};
++        if self.withdrawn() {
++            self.withdraw();
++        }
++        // An obsolete completion must not discard a successor or its fork.
++        if self.owner.is_some() || self.previous.is_some() || self.fork_for.is_some()
++            || self.resident_ticket.as_ref().is_some_and(|t| !t.revoked())
++        {
++            return Err(Refuse::Ledger(Error::Stale));
++        }
++        self.draining = true;
++        if !writers_exited {
++            return Ok(Drain::Waiting);
++        }
++        let before = solar.health();
++        if before.ledger_lent || !before.ledger_known {
++            return Ok(Drain::Waiting);
++        }
++        if before.abandoned || before.surrendering {
++            return Err(Refuse::Ledger(Error::Stale));
++        }
++        if let Some(stamp) = before.live_ticket {
++            if self.unpinned || self.revoked_live().map(Ticket::layout_ticket) != Some(stamp) {
++                return Err(Refuse::Ledger(Error::Mismatch));
++            }
++        } else if before.live_generation.is_some() || before.prev_pinned
++            || (self.resident_ticket.is_some() && !self.unpinned)
++        {
++            return Err(Refuse::Ledger(Error::Mismatch));
++        }
++        // A revoked private stage may survive joining the writer. Match
++        // the last globally issued epoch, never just the scene number.
++        if let Some((_, stamp, _)) = solar.staged() {
++            if !self.latest.is_some_and(|k| k.snapshot == stamp.snapshot
++                && k.epoch == stamp.epoch && stamp.epoch != 0)
++            {
++                return Err(Refuse::Ledger(Error::Mismatch));
++            }
++            solar.discard();
++        }
++        // Check need BEFORE P2 examines prev. A short watermark is a
++        // retry, not a permanent stale-ticket failure. No invented serial.
++        let pending = solar.pool_release();
++        if pending.completed < pending.need {
++            return Ok(Drain::Waiting);
++        }
++        if before.live_ticket.is_some() {
++            let t = self.revoked_live().ok_or(Refuse::Ledger(Error::Mismatch))?;
++            match solar.release_revoked_live(t) {
++                Ok(_) => self.unpinned = true,
++                Err(Refuse::InFlight { .. } | Refuse::LedgerLent) => return Ok(Drain::Waiting),
++                Err(e) => return Err(e),
++            }
++        } else if before.cleanup_pending || before.quarantined_plans != 0
++            || pending.retiring_leases != 0
++        {
++            // Drive P2's private cleanup without trimming another Pair's
++            // shared workspace. Replay only its own already consumed prefix.
++            // Before the first completion the owner must recover the
++            // mapping or surrender this pool. Never issue complete(0).
++            if pending.completed == 0 || pending.completed == u64::MAX {
++                return Err(Refuse::Ledger(Error::Allocation));
++            }
++            solar.complete(pending.completed);
++        }
++        let h = solar.health();
++        let r = solar.pool_release();
++        if h.surrendering || h.abandoned || r.can_rebuild || r.can_destroy {
++            return Err(Refuse::Ledger(Error::Stale));
++        }
++        if h.live_generation.is_some() || h.live_ticket.is_some() || h.prev_pinned
++            || h.staged || h.ledger_lent || !h.ledger_known || h.cleanup_pending
++            || h.quarantined_plans != 0 || h.direct_blocked
++            || (h.backend == Backend::Direct && !h.pool_idle)
++            || h.retiring_leases != 0 || r.retiring_leases != 0 || r.outstanding_leases != 0
++            || r.completed != h.completed || r.completed < r.need
++        {
++            return Ok(Drain::Waiting);
++        }
++        self.forget_resident();
++        self.unpinned = false;
++        self.draining = false;
++        Ok(if self.withdrawn() { Drain::Disabled } else { Drain::Reissue })
++    }
++
+     /// Register the host's actual dependency mask once, before issuance.
+     /// Never retrofit a monitor onto a tracker whose tickets have escaped.
+     /// The host serializes frame freeze and final activation with withdrawal.
+@@ -2293,14 +2476,15 @@
+             // only; never use this as a receipt for pages or worker exit.
+             return Ok(());
+         }
+-        if state == PUBLISHED || !self.owner.as_ref().is_some_and(|t| t.same(ticket)) {
++        if !matches!(state, BUILDING | STAGING | REVOKED)
++            || !self.owner.as_ref().is_some_and(|t| t.same(ticket))
++        {
+             return Err(Error::Stale);
+         }
+-        if self.withdrawn() {
+-            self.withdraw();
+-        } else {
+-            Self::revoke(&mut self.owner);
+-        }
++        // Abort is always ticket-scoped. Permanent withdrawal is a separate
++        // owner action. The global monitor already denies all new bindings.
++        ticket.reject_build()?;
++        self.owner = None;
+         Ok(())
+     }
+ 
+@@ -2576,6 +2760,9 @@
+             self.withdraw();
+             return Err(Error::Stale);
+         }
++        if self.draining {
++            return Err(Error::Stale);
++        }
+         if let Some(choice) = paths {
+             let required = choice.withdrawal_mask();
+             // R21 registers before the first request. A synchronous build
+@@ -2665,6 +2852,12 @@
+             {
+                 Some(Reason::Interrupted)
+             }
++            // The global change wins over a simultaneously valid local
++            // motion proof. This also covers the *other* blocks direction
++            // changing while the current uniform remains bit-identical.
++            Some(s) if budget.is_some() && s.domain.zip(domain)
++                .is_some_and(|(old, new)| old.dirs != new.dirs) =>
++                Some(Reason::InputsChanged),
+             Some(s) if s.key.inputs != key.inputs || s.columns != columns
+                 || s.paths.map(|p| p.selected) != paths.map(|p| p.selected)
+                 || s.deps.zip(deps).map_or(s.deps != deps, |(old, new)| !new.same_policy(old))
+@@ -3617,6 +3810,8 @@
+ // There is no second publication counter and no CPU copy of page contents.
+ // A reusable pool has FREE (code == 0), private STAGING (code != 0,
+ // refs == last_epoch == 0), and immutable HELD (refs > 0) slots.
++// A tombstone (code == CODE_LIMIT, refs == 0) is outside all legal codes,
++// free runs, staging, and leases. Only destroying its allocation removes it.
+ // After abandonment even a released slot is permanently unavailable.
+ #[derive(Clone, Copy, Default, Debug)]
+ struct Slot {
+@@ -3820,11 +4015,16 @@
+         }
+         self.completed = serial;
+         true
++    }
++
++    /// Host side of this reservation only. No queue or other generation
++    /// is released when a borrowed workspace guard happens to exit.
++    pub fn holders_exited(&self) -> bool {
++        self.owners.load(Ordering::Acquire) == SCENE_EXITED
+     }
+ 
+     pub fn ready(&self) -> bool {
+-        self.bytes != 0 && self.last == Some(self.completed)
+-            && self.owners.load(Ordering::Acquire) == SCENE_EXITED
++        self.bytes != 0 && self.last == Some(self.completed) && self.holders_exited()
+     }
+ 
+     /// GPU retirement and last host/job exit are independent receipts.
+@@ -3972,6 +4172,7 @@
+     pub staged_pages: u64,
+     pub reserved_pages: u64,
+     pub free_pages: u64,
++    pub quarantined_pages: u64,
+     pub ledger_heap: u64,
+     pub lease_heap: u64,
+     pub heap_bytes: u64,
+@@ -3991,6 +4192,7 @@
+             staged_pages: self.staged_pages.checked_add(other.staged_pages)?,
+             reserved_pages: self.reserved_pages.checked_add(other.reserved_pages)?,
+             free_pages: self.free_pages.checked_add(other.free_pages)?,
++            quarantined_pages: self.quarantined_pages.checked_add(other.quarantined_pages)?,
+             ledger_heap: self.ledger_heap.checked_add(other.ledger_heap)?,
+             lease_heap: self.lease_heap.checked_add(other.lease_heap)?,
+             heap_bytes: self.heap_bytes.checked_add(other.heap_bytes)?,
+@@ -4015,6 +4217,10 @@
+     staged: Vec<u32>,
+     job: Option<Ticket>,
+     cleanup: Option<Ticket>,
++    // Unvisited prefix, followed by private pages whose clear failed.
++    // No spare bitmap or GPU ABI change.
++    clear_left: usize,
++    quarantined: usize,
+     // The immediate physical base, even when it names zero fine pages.
+     // A fresh ledger or a retired base cannot service a local plan.
+     resident: Option<(Key, Ticket)>,
+@@ -4192,7 +4398,7 @@
+         let closed = self.abandoned();
+         let available = self.free.len().checked_sub(self.remaining)?;
+         let accounted = self.held_pages.checked_add(self.staged.len())?
+-            .checked_add(self.free.len())?;
++            .checked_add(self.free.len())?.checked_add(self.quarantined)?;
+         // A closed pool never requeues a page when its final reader leaves.
+         let min_maps = payload::<u64>(self.slots.len().div_ceil(64).checked_mul(self.leases)?)?;
+         if accounted > self.slots.len() || (!closed && accounted != self.slots.len())
+@@ -4213,6 +4419,7 @@
+             staged_pages: u64::try_from(self.staged.len()).ok()?,
+             reserved_pages: u64::try_from(self.remaining).ok()?,
+             free_pages: if closed { 0 } else { u64::try_from(available).ok()? },
++            quarantined_pages: u64::try_from(self.quarantined).ok()?,
+             ledger_heap,
+             lease_heap: self.lease_heap,
+             heap_bytes,
+@@ -4258,6 +4465,8 @@
+             staged,
+             job: None,
+             cleanup: None,
++            clear_left: 0,
++            quarantined: 0,
+             resident: None,
+             fork_epoch: None,
+             failed: false,
+@@ -4323,6 +4532,7 @@
+         self.detach_revoked()?;
+         self.identity.closed.store(true, Ordering::Release);
+         self.cleanup = None;
++        self.clear_left = 0;
+         self.resident = None;
+         self.fork_epoch = None;
+         self.failed = true;
+@@ -4867,6 +5077,7 @@
+             return Err(Error::Mismatch);
+         }
+         self.cleanup = self.job.take();
++        self.clear_left = self.staged.len();
+         self.failed = true;
+         self.fork_epoch = None;
+         if let Some(group) = self.cluster.filter(|r| r.count == self.remaining) {
+@@ -4880,32 +5091,93 @@
+     }
+ 
+     /// Owner-only alternative when the plan has already been released.
+-    /// A false return leaves the failed page at the top of the private
+-    /// stack. No later retry revisits a successfully returned slot.
++    /// Clear all healthy private pages even across a short mapping.
++    /// No later retry revisits a successfully returned slot.
+     pub fn retry_cleanup(
+         &mut self,
+-        mut clear_code: impl FnMut(u32) -> bool,
++        clear_code: impl FnMut(u32) -> bool,
+     ) -> Result<(), Error> {
++        self.retry_cleanup_chunk(usize::MAX, clear_code).map(|_| ())
++    }
++
++    /// A caller may yield between chunks. Ok(false) keeps this entire
++    /// writer closed to admission. Never use a different ticket to resume.
++    pub fn retry_cleanup_chunk(
++        &mut self,
++        mut remaining: usize,
++        mut clear_code: impl FnMut(u32) -> bool,
++    ) -> Result<bool, Error> {
++        if remaining == 0 {
++            return Err(Error::InvalidInput);
++        }
+         if self.abandoned() {
+             return Err(Error::Stale);
+         }
+         self.detach_revoked()?;
+         if self.cleanup.is_none() {
+-            return Ok(());
++            return Ok(true);
+         }
+-        while let Some(&index) = self.staged.last() {
++        if self.clear_left == 0 {
++            self.clear_left = self.staged.len();
++        }
++        while self.clear_left != 0 {
++            if remaining == 0 {
++                return Ok(false);
++            }
++            let at = self.clear_left - 1;
++            let index = *self.staged.get(at).ok_or(Error::Mismatch)?;
+             let slot = self.slots.get(index as usize).ok_or(Error::Mismatch)?;
+-            if slot.refs != 0 || slot.last_epoch != 0 || slot.code == 0 {
++            if slot.refs != 0 || slot.last_epoch != 0 || slot.code == 0
++                || slot.code >= layout::CODE_LIMIT
++            {
+                 return Err(Error::Mismatch);
+             }
+-            if !clear_code(index) {
+-                return Err(Error::Allocation);
++            if clear_code(index) {
++                // A moved tail entry already failed in this pass. It
++                // remains in the suffix and is not called a second time.
++                self.staged.swap_remove(at);
++                self.return_slot(index);
+             }
+-            self.return_slot(index);
+-            let _ = self.staged.pop();
++            self.clear_left = at;
++            remaining -= 1;
+         }
++        if !self.staged.is_empty() {
++            return Err(Error::Allocation);
++        }
+         self.cleanup = None;
+         self.failed = false;
++        Ok(true)
++    }
++
++    /// A short mapping by itself is retryable. Only the physical owner
++    /// may classify the exact failed private page as unusable for life.
++    pub fn blocked_private(&self) -> Option<(&Ticket, u32)> {
++        if self.clear_left != 0 {
++            return None;
++        }
++        Some((self.cleanup.as_ref()?, *self.staged.last()?))
++    }
++
++    pub fn quarantine_private(&mut self, ticket: &Ticket, index: u32) -> Result<(), Error> {
++        if self.abandoned() || self.identity.lost.load(Ordering::Acquire)
++            || self.job.is_some() || self.remaining != 0 || self.cluster.is_some()
++            || !ticket.revoked() || !self.cleanup.as_ref().is_some_and(|t| t.same(ticket))
++            || self.clear_left != 0 || self.staged.last() != Some(&index)
++            || self.quarantined >= self.slots.len()
++        {
++            return Err(Error::Stale);
++        }
++        let slot = self.slots.get_mut(index as usize).ok_or(Error::Mismatch)?;
++        if slot.refs != 0 || slot.last_epoch != 0 || slot.code == 0
++            || slot.code >= layout::CODE_LIMIT
++        {
++            return Err(Error::Mismatch);
++        }
++        slot.code = layout::CODE_LIMIT;
++        self.quarantined += 1;
++        let _ = self.staged.pop();
++        // Keep the cleanup ticket until the owner's next retry acknowledges
++        // the final chunk, even when this was the last private page.
+         Ok(())
+     }
+ 
+@@ -4925,7 +5197,8 @@
+             let slot = self.slots[index];
+             named += 1;
+             if slot.owner & layout::PAGE_MASK != ci || code == 0
+-                || slot.code != code || slot.refs == u32::MAX || slot.refs as usize > self.leases
++                || slot.code >= layout::CODE_LIMIT || slot.code != code
++                || slot.refs == u32::MAX || slot.refs as usize > self.leases
+                 || (plan.abi() == layout::MAGIC_ROWS
+                     && dir.rows(ci as usize) & !((slot.owner >> 24) as u8) != 0)
+             {
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R21 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R22 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "2d5d80c5c0442bf676029418d219529ccedb182315991fb5fb9c9fd7d4c53a62"
++PAYLOAD = "4b1f15a121ed3f540b78614e8102ce86c63150a2103df13bd6f051e78075b0e8"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R21 snapshot")
++        raise ValueError("S6 must be loaded from the selected R22 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R21.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R21 payload drift")
++    if not module.startswith(b"//! 07/S6 R22.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R22 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

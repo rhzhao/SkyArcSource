@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$PWD/tmp"
+mkdir -p "$TMPDIR"
+python3 -B negative.py
+python3 -B selftest.py
+python3 -B nora_check.py
+python3 -B gi_negative.py

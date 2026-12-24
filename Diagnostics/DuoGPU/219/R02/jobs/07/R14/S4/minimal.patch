@@ -1,0 +1,62 @@
+--- a/period07.metal
++++ b/period07.metal
+@@ -1,3 +1,3 @@
+-// R11. The shared reader already consumed SUPER. Both period branches
++// R14. The shared reader already consumed SUPER. Both period branches
+ // enter with a checked projection and the same raw record contract.
+ // Upper and explicit Empty have no covering witness. Read the upper
+@@ -89,8 +89,21 @@
+     if (!s4_page07(e[2], q.code, q.state, head.grid.y, rowsABI, page, rows)) return -1;
+     if (verdict != 4) return verdict;
++
++    // Only an ordered, finite Cover with a tagged page reaches here.
++    // Every valid cell has lo <= cell.lo <= cell.hi <= coarse.hi.
++    // A span wholly in the near bias gap cannot prove either verdict.
++    // Return unresolved, never a visibility or a floor certificate.
++    const float lo = as_type<float>(q.coarseLoBits);
++    if (lo >= q.z + 0.49f && as_type<float>(q.coarseHiBits) <= q.z + 0.67f) return 0;
++
++    // For Cover, shared export caps allMin at coarse.lo (not cell.hi).
++    // An empty admissible interval needs neither an address nor a load.
++    // Dusk already defers on the far side before fetching the upper.
++    if (q.nearBase != 0u && lo <= q.z + 966.15f) q.nearBase = 0u;
++    if (day && q.nearBase == 0u && lo >= q.z + 965.85f) return 0;
+     q.complete = true;
+     // For a full Cover the dusk AUX mask is all ones and its min/max
+-    // repeat this very pair (or the record is disabled). Skip only AUX,
+-    // never the checked fine continuation or its three-word export.
++    // repeat this very pair (or the record is disabled). Remaining
++    // candidates still require the checked fine continuation.
+     if (!day) head.columns.x = 0u;
+     return 4;
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R13 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R14 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -10,5 +10,5 @@
+     "order07.metal": "92de1caaa1e4c6e31e91a707049c0c55454287ba8227a74384b4fc537dfec7d1",
+     "shared07.metal": "3655d45e8dcf8505232db5c7d644453dc571c87d79257ba6ec3f6b03715b6188",
+-    "period07.metal": "1ace293e4aa35d40e21d2f8322cb6e850f7ae8f93857dbb06d7528a253694fa5",
++    "period07.metal": "641ab410e18ec838a3518ccbef3cbc05e60d9b738c7c83b047ecf7bb55880dee",
+     "rows07.metal": "9793617b43ce604abaff99c8d62868e4a31504191919c1eeeec9b5ed59bf37ad",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R13 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R14 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "3ffbaafb2f333f68355e2b301e2b31442723ef00239def790b77120600aa7a9d":
++    if sha256(data).hexdigest() != "08705c7a76beec66cb8f6b964dcc52644708ee90643b1d67caf652a62da8ed40":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r13_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r14_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

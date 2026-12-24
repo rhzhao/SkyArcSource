@@ -1,0 +1,86 @@
+--- R20/C02/api.md	2026-12-20 07:50:55
++++ R20b/C02/api.md	2026-12-20 07:52:47
+@@ -1,35 +1,16 @@
+-# 07 C02 · R20 api.md（按 reviews/R19/07/development.md）
++# 07 C02 · R20b api.md（R7 P0 优先；父版 = jobs/07/R20/C02）
+ 
+-父本 `reviews/R19/07/input/C02`，与 jobs/07/R19/C02 逐字节相同（cmp 已核）。只手写和静读，未编译。R19 稿不改，旧接口全部保留，日昏原始算式（A 返回式、`l07_direct_a`、`l07_direct_fast`）一字不动。
+-不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md、patch.py 的逻辑（只更新 admit07 哈希）。
++父版是 R20 新稿（jobs/07/R20/C02），未覆盖 R20。只手写和静读，未编译。
+ 
+-## 1. 全帧唯一优先级（admit07.rs 新增；交 M2，取代 R19 `frame_state` 的可选世界参数）
++## 唯一接口变化：公开 BlocksDirs（N07-R7-01，P0）
+ ```rust
+-pub enum World07 { Known(SceneStamps07), Unknown }        // 必填，无默认值，不能省略
+-pub struct FrameInput07 {
+-    pub drawable: bool, pub world: World07, pub pair: Option<SceneStamps07>, pub rebuild: Rebuild07,
+-    pub revoked: bool, pub encoded: bool, pub table_live: bool, pub table_current: bool, pub dir_ok: bool,
+-}
+-pub fn frame_state_world(i: &FrameInput07) -> FrameState07;   // Abandon | NoCommit | Original | Consult
++// admit07.rs 第 15–18 行
++use super::shadow07;
++pub use super::shadow07::BlocksDirs;   // admit07::BlocksDirs 就是 shadow07::BlocksDirs，同一类型，不复制结构
+ ```
+-- **每帧第一步就调用**，在挑选 pair、判断方向之前。没有 pair、两个方向都没有、甚至没有任何 07 资源时也照样调用：`pair = None`。
+-- **无世界戳不可误入**：`world` 是必填枚举，没有 `Option` 与默认值。`World07::Unknown` 的效果固定为：世界无法验证 → **只回原（A，可提交），永不 Consult**，不管有没有 pair。R17/R18 那条"只凭 pair 自身帧戳就放行"的兼容分支在本入口中**被删除**。误传 Unknown 只会少用表，不会错用表。
+-- 判序：① `!drawable` → Abandon；② `rebuild == Returned(NoCommit)` → NoCommit；③ `world = Known(c)` 且 c 不一致 → NoCommit（无 pair 时同样适用：世界不齐就不提交）；④ `revoked && !encoded` → Original；⑤ `world = Unknown` → Original；⑥ `pair = None` → Original（无表 A，同代，可提交）；⑦ `pair != c` → Original（别的世界的表）；⑧ `!table_live || !table_current` → Original；⑨ `!dir_ok` → Original；⑩ → Consult（`Selector07::decide`）。
+-- M2 世界戳来源：218 中取 Slot 上的 Scene::build 快照（R19 api §1）；Slot 尚未建成或宿主确实不知道时传 `World07::Unknown`。
+-- R19 `frame_state(&FrameIn07)` 保留以便兼容，文档标注"改用 `frame_state_world`"。
++- 原因：R19/R20 第 15 行为私有 `use super::shadow07::{self, BlocksDirs};`，M2（m2.rs 中 `admit07::BlocksDirs` 的各处字段与构造）与 S6 通过 `admit07::` 路径引用，联编必报 E0603。
++- 已核：同轮及近三轮 M2/S6/P2/S1/S2/S3 源码中所有 `admit07::X` 引用，只有 `BlocksDirs` 是私有导入；其余名字（`Ticketed`、`SceneStamps07`、`Decision07`、`Selector07`、`CanonLight07`、`BudgetGrant07`、`ImpactAcc07`、`Impact07`、`Region07`、`FrameScene07`、`FrameState07`、`FrameInput07`、`Prebuild07`、`PublishGate07`、`Stamps07`、`UniformSun`、`BlocksDayDir`、`BlocksDuskDir`、`MIN_STABLE`、`ADMIT_MIN_SIN` 及各函数）都在 admit07 中以 `pub` 定义。
++- 其余 R20 接口（`World07`、`FrameInput07`、`frame_state_world` 等）不变；不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。patch.py 只更新 admit07 哈希。
+ 
+-## 2. 旧轮逐项回应（只列 C02 相关）
+-| 来源条目 | 状态 | 新版位置与证据 / 缺口 |
+-|---|---|---|
+-| R5 N07-R5-03（撤销拒绝不得先关表、混代拒提交） | 已解决（C02 侧） | admit07 `frame_state`（R19）与 `frame_state_world`（R20）：世界先于撤销；`revoked` 只认 S6 已接受的撤销。缺口：M2 仍需按此改 `invalidate_before` |
+-| R5 N07-R5-05（C02 自身软链接、硬链接口径） | 已解决 | patch.py `_self_check`（R19，第 28 行起，载荷读取与 apply 前均调用）、`st_nlink != 1` 拒绝（第 142 行）、可写路径各级拒软链接（第 309 行） |
+-| R5 J07-R5-03（detail_sun 联证） | 否决 | 不实现；detail_sun 与 town_sun 原点区间不同，不混用 |
+-| R5 JM-R5-01（fast_ret 接缝） | 并行试 | C02 已提供 `l07_direct_fast` 与 `m2_embed()['fast_ret_line']`（R6/R7 起）。**缺口：M2 尚未接入**，默认关 |
+-| R6 N07-R6-03（先判世界再撤，无表不跳过世界检查） | 已解决（C02 侧） | R18 `frame_scene`、R19 `frame_state`、R20 `frame_state_world`（`pair=None` 也先判世界）。缺口：M2 仍需在 `pairs.is_empty()` 提前返回之前调用 |
+-| R6 N07-R6-05（M2 传 blocks None） | 已解决 | C02 R7 起 None → `BlocksUnknown`（admit07 `preflight` 第 7 步、`bind_why`）；M2 R9 起传 `blocks_dirs_typed`（M2 m2.rs 中 `blocks_dirs_typed` 调用处） |
+-| R6 N07-R6-07（C02 自身软链接） | 已解决 | 同 R5-05 |
+-| R6 N07-R6-08（三分量位门、日昏强度） | 已解决（C02 侧） | light07 `comp_ok`/`normal_pos`/`day_of`/`sun_gate`（R4）；admit07 `canon`（R16，要求 `day_of == (w > 0.5)`）。缺口：M2 `m2core::period_of` 是否改转调，待 M2 |
+-| R6 JM-R6-01（`l07_gate` 单次内联） | 并行试 | C02 R9 起 `site_block`/`l07_site_open` 是唯一域门，M2 R9 起已嵌入。**缺口：M2/S4 的 `m2_lookup07` 仍重复检查 optics、sun.w、ray.y** |
+-| R6 J07-R6-03（按视角降画质） | 暂缓 | 不涉及；C02 从不按视角调整 |
+-| CORE R3 JC-R3-02（投影范围与可视证据离线检查） | 并行试 | C02 可提供 `town_shadow_bounds`/`blocks_dirty`（shadow07）作为影区核对的离线依据；不接 GPU 探针 |
+-| CORE R3 JC-R3-01 / 03、C06-R3-01..09 | C01/C05 | 无 C02 动作（C06 R3 报告未点名 C02） |
++## R20 api 的全部内容照旧有效
++见 jobs/07/R20/C02/api.md（世界必填的全帧优先级、旧轮逐项回应）。
+--- R20/C02/admit07.rs	2026-12-20 07:51:34
++++ R20b/C02/admit07.rs	2026-12-20 07:52:33
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -12,7 +12,10 @@
+ #![allow(dead_code)]
+ 
+ use super::light07::{self, PassBind, PassKind, Reject, Route};
+-use super::shadow07::{self, BlocksDirs};
++use super::shadow07;
++// R20b (N07-R7-01, P0): re-export the ONE BlocksDirs type so `admit07::BlocksDirs`
++// (used by M2 and S6) names shadow07::BlocksDirs itself; no duplicated struct.
++pub use super::shadow07::BlocksDirs;
+ 
+ /// = 218 `TimeOfDay` order (period.rs).
+ #[repr(u32)]
+--- R20/C02/patch.py	2026-12-20 07:51:34
++++ R20b/C02/patch.py	2026-12-20 07:52:35
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R20). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R20b). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -39,7 +39,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '1d91b2253f719fd887db1db8131af45f031a03d07befd1d866e22b9fec283e69',
++    'admit07.rs': '55dc70616d5bd0835d840eaa33ffa66e5cded04beafc887b2aaa2e51b5745a38',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

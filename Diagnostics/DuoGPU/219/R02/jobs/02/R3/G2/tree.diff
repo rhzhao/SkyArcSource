@@ -1,0 +1,182 @@
+--- R2/G2/gb219.rs
++++ R3/G2/gb219.rs
+@@ -138,9 +138,64 @@
+ }
+ 
++// Preorder: a subtree covering k consecutive leaves occupies 2*k-1
++// consecutive nodes. The split exactly mirrors partition(), including the
++// partial last leaf. No heap wrap at non-power-of-two sizes.
++#[derive(Clone, Copy)]
++struct Span {
++    index: usize,
++    start: usize,
++    count: usize,
++}
++
++impl Span {
++    fn root(count: usize) -> Self {
++        Self {
++            index: 0,
++            start: 0,
++            count,
++        }
++    }
++    fn children(self) -> Option<[Self; 2]> {
++        if self.count == 1 {
++            return None;
++        }
++        let left = self.count / 2;
++        Some([
++            Self {
++                index: self.index + 1,
++                start: self.start,
++                count: left,
++            },
++            Self {
++                index: self.index + 2 * left,
++                start: self.start + left,
++                count: self.count - left,
++            },
++        ])
++    }
++}
++
++fn fill(points: &[Point], order: &[u32], nodes: &mut [Bounds], span: Span) -> Option<Bounds> {
++    let bounds = if let Some([l, r]) = span.children() {
++        fill(points, order, nodes, l)?.merge(fill(points, order, nodes, r)?)
++    } else {
++        let start = span.start * LEAF;
++        order[start..(start + LEAF).min(order.len())]
++            .iter()
++            .map(|&id| {
++                let i = id as usize * 3;
++                Bounds::from_points(&points[i..i + 3])
++            })
++            .reduce(Bounds::merge)?
++    };
++    nodes[span.index] = bounds;
++    Some(bounds)
++}
++
+ struct Tree<'a> {
+     points: &'a [Point],
+     order: Vec<u32>,
+     nodes: Vec<Bounds>,
+-    leaves: usize,
++    root: Span,
+ }
+ 
+@@ -148,8 +203,9 @@
+     fn new(points: &'a [Point]) -> Option<Self> {
+         let leaves = points.len().div_ceil(3 * LEAF);
++        let root = Span::root(leaves);
+         let mut nodes = Vec::new();
+-        nodes.try_reserve_exact(leaves * 2).ok()?;
++        nodes.try_reserve_exact(leaves * 2 - 1).ok()?;
+         nodes.resize(
+-            leaves,
++            leaves * 2 - 1,
+             Bounds {
+                 lo: [0.; 3],
+@@ -161,22 +217,10 @@
+         order.extend(0..(points.len() / 3) as u32);
+         partition(points, &mut order);
+-        for leaf in order.chunks(LEAF) {
+-            nodes.push(
+-                leaf.iter()
+-                    .map(|&id| {
+-                        let i = id as usize * 3;
+-                        Bounds::from_points(&points[i..i + 3])
+-                    })
+-                    .reduce(Bounds::merge)?,
+-            );
+-        }
+-        for i in (1..leaves).rev() {
+-            nodes[i] = nodes[2 * i].merge(nodes[2 * i + 1]);
+-        }
++        fill(points, &order, &mut nodes, root)?;
+         Some(Self {
+             points,
+             order,
+             nodes,
+-            leaves,
++            root,
+         })
+     }
+@@ -186,6 +230,5 @@
+         let bounds = Bounds::from_points(face);
+         let mut inset = None;
+-        let mut stack = [0usize; 32]; // <= 2^24 primitives
+-        stack[0] = 1;
++        let mut stack = [self.root; 32]; // <= 2^24 primitives
+         let mut top = 1;
+         let mut remaining = limit;
+@@ -196,15 +239,15 @@
+             remaining -= 1;
+             top -= 1;
+-            let i = stack[top];
+-            if bounds.separate(self.nodes[i]) {
++            let span = stack[top];
++            if bounds.separate(self.nodes[span.index]) {
+                 continue;
+             }
+-            if i < self.leaves {
+-                stack[top] = 2 * i;
+-                stack[top + 1] = 2 * i + 1;
++            if let Some([left, right]) = span.children() {
++                stack[top] = right;
++                stack[top + 1] = left;
+                 top += 2;
+                 continue;
+             }
+-            let start = (i - self.leaves) * LEAF;
++            let start = span.start * LEAF;
+             let end = (start + LEAF).min(self.points.len() / 3);
+             for &raw in &self.order[start..end] {
+@@ -285,2 +328,46 @@
+     Some(tail)
+ }
++
++#[cfg(g2_fixture)]
++pub(super) mod tests {
++    use super::*;
++    // Independently walk preorder with two running cursors. Assert each
++    // subtree is exactly the next contiguous slice, including both extremes.
++    fn visit(s: Span, vertex: &mut usize, leaf: &mut usize, depth: usize) {
++        assert!(depth < 32);
++        assert_eq!((s.index, s.start), (*vertex, *leaf));
++        *vertex += 1;
++        if let Some([l, r]) = s.children() {
++            assert_eq!((l.count, r.count), (s.count / 2, s.count.div_ceil(2)));
++            visit(l, vertex, leaf, depth + 1);
++            visit(r, vertex, leaf, depth + 1);
++        } else {
++            *leaf += 1;
++        }
++        assert_eq!(*vertex, s.index + 2 * s.count - 1);
++        assert_eq!(*leaf, s.start + s.count);
++    }
++
++    pub(crate) fn exact_ranges() {
++        for n in [1usize, 31, 32, 33, 2057, 5781, 5800000, 1 << 24] {
++            let k = n.div_ceil(LEAF);
++            let root = Span::root(k);
++            let (mut v, mut l) = (0, 0);
++            visit(root, &mut v, &mut l, 0);
++            assert_eq!((v, l), (2 * k - 1, k));
++            if n == 5800000 {
++                let [a, b] = root.children().unwrap();
++                assert_eq!(
++                    (a.start, a.count, b.start, b.count),
++                    (0, 90625, 90625, 90625)
++                );
++            }
++        }
++    }
++
++    pub(crate) fn budget_forces_unknown() {
++        let points = vec![[1., 0., 1.]; 33 * 3];
++        let t = Tree::new(&points).unwrap();
++        assert_eq!(t.classify(0, 1), 0);
++    }
++}

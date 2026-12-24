@@ -1,0 +1,794 @@
+--- R1/M1/msl219.py	2026-12-20 02:17:53
++++ R2/M1/msl219.py	2026-12-20 02:49:05
+@@ -32,7 +32,7 @@
+ 
+ 
+ # ---------------------------------------------------------------- 词法与切分
+-_TRIVIA = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
++_TRIVIA = re.compile(r'//(?:[^\n\\]|\\.)*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+ _DIRECTIVE = re.compile(r'^[ \t]*#[^\n]*(?:\\\n[^\n]*)*', re.M)
+ _NONNL = re.compile(r'[^\n]')
+ 
+@@ -91,12 +91,13 @@
+     raise Drift('括号不配对')
+ 
+ 
+-def _split_top(text, sep=','):
++def _split_top(text, sep=',', angle=True):
+     out, depth, last = [], 0, 0
++    opens, closes = ('(<[{', ')>]}') if angle else ('([{', ')]}')
+     for i, c in enumerate(text):
+-        if c in '(<[{':
++        if c in opens:
+             depth += 1
+-        elif c in ')>]}':
++        elif c in closes:
+             depth -= 1
+         elif c == sep and depth == 0:
+             out.append(text[last:i])
+@@ -106,7 +107,8 @@
+ 
+ 
+ _ATTR = re.compile(r'\[\[.*?\]\]', re.S)
+-_NOTFN = re.compile(r'\s*(struct|union|enum|namespace|typedef|using|template)\b')
++_NOTFN = re.compile(r'\s*(struct|union|enum|typedef|using)\b')
++_BANNED = re.compile(r'\s*(template|namespace|extern|class|operator)\b')
+ _STAGE = re.compile(r'\b(vertex|fragment|kernel)\b')
+ 
+ 
+@@ -195,15 +197,22 @@
+                 if depth == 0:
+                     head = m[start:open_]
+                     hs = head.rstrip()
++                    if _BANNED.match(head):
++                        raise Drift('不支持的顶层构造（template/namespace/extern/class），拒绝解析 @%d' % start)
+                     if hs.endswith(')') and not _NOTFN.match(head) and '=' not in head[:_match_back(m, start + len(hs) - 1) - start]:
+                         self._emit(Fn, start, p + 1, open_)
+                         start = p + 1
+             elif depth == 0:
+                 head = m[start:p + 1]
+                 sm = re.match(r'\s*struct\s+(\w+)\s*\{', head)
++                if _BANNED.match(head):
++                    raise Drift('不支持的顶层构造（template/namespace/extern/class），拒绝解析 @%d' % start)
+                 if sm:
+                     self._emit(Struct, start, p + 1, sm.group(1))
+                 else:
++                    b = head.find('{')
++                    if b >= 0 and ('=' not in head[:b] or '(' in head[:b]):
++                        raise Drift('顶层声明含未识别的花括号体，拒绝解析 @%d' % start)
+                     self._emit(Item, start, p + 1)
+                 start = p + 1
+         if depth != 0:
+@@ -217,8 +226,17 @@
+                 if it.name in self.fns:
+                     raise Drift('函数重名（不支持重载）：' + it.name)
+                 self.fns[it.name] = it
+-        self.structs = {it.name: it for it in self.items if it.kind == 'struct'}
++        self.structs = {}
++        for it in self.items:
++            if it.kind == 'struct':
++                if it.name in self.structs:
++                    raise Drift('结构体重名：' + it.name)
++                self.structs[it.name] = it
+ 
++    def decls(self):
++        """全部非函数、非结构体的顶层声明（typedef、using、常量），归一化文本。"""
++        return [norm(it.code) for it in self.items if it.kind == 'decl' and norm(it.code) != ';']
++
+     def _emit(self, cls, lead, end, *extra):
+         code = self.m[lead:end]
+         start = lead + len(code) - len(code.lstrip())
+@@ -352,13 +370,55 @@
+     raise Drift('输入不是冻结 A1 五库原文（sha256 %s…）' % h[:12])
+ 
+ 
++PERIOD_FNS = ('no_direct_sun', 'at_night', 'period_has')
++FROZEN_UNIFORMS = (('g.sun.w', '0.24f'), ('g.climate.x', '0.0f'), ('g.atmosphere.x', '0.0f'))
++CHAIN = (('daylight', 'hardware'), ('nocturnal', 'hardware'), ('clear_dusk', 'daylight'))
++
++
++def _set_bool_body(msl, name, body, expect=None):
++    marker = '\nbool %s(\n' % name
++    if msl.count(marker) != 1:
++        raise Drift('%s 定义命中 %d 次' % (name, msl.count(marker)))
++    i = msl.index(marker)
++    start = msl.index(') {\n', i) + 4
++    end = msl.index('\n}\n', start)
++    old = msl[start:end]
++    if '{' in old or '}' in old or 'return ' not in old or (expect is not None and old != expect):
++        raise Drift('%s 的函数体不是可特化的原形' % name)
++    return msl[:start] + body + msl[end:]
++
++
++def specialize(src, lib):
++    """镜像 src218/graphics/native_shaders.rs 的时段特化，供单母本补丁链使用。
++
++    hardware 文本 → daylight 或 nocturnal；daylight 文本 → clear_dusk。
++    night 由 WGSL 另行编译，不在链内。输入不是对应上游库时抛 Drift。
++    """
++    if lib == 'clear_dusk':
++        for field, value in FROZEN_UNIFORMS:
++            src = src.replace(field, value)
++        return src
++    if lib not in ('daylight', 'nocturnal'):
++        raise Drift('%s 不在单母本特化链内' % lib)
++    night = lib == 'nocturnal'
++    if not night:
++        src = _set_bool_body(src, 'no_direct_sun', '    return false;', '    float _e3 = g.sun.w;\n    return _e3 <= 0.0;')
++    for name in ('at_night', 'period_has'):
++        src = _set_bool_body(src, name, '    return true;' if night and name == 'at_night' else '    return false;')
++    return src
++
++
++def _uniform_count(text, field):
++    return len(re.findall(r'(?<![\w.])%s(?!\w)' % re.escape(field), strip_comments(text)))
++
++
+ def split_clone(ed, fn, caller, suffix='_duo219', expect=None):
+     """纯接口对照：fn 原文克隆一份，caller 改调克隆。算法和数值路径不变。"""
+     ed.clone(fn, fn + suffix)
+     return ed.redirect(caller, fn, fn + suffix, expect)
+ 
+ 
+-def make_transform(tag, split, on, selfcheck=True, allow_ray_kernel=()):
++def make_transform(tag, split, on, selfcheck=True, allow_ray_kernel=(), waive=()):
+     """生成符合 CONTRACT 的 transform(src, mode='on') -> str。
+ 
+     split/on 是 callable(Editor, lib) -> None。off 返回原文对象本身；
+@@ -377,7 +437,7 @@
+         if out.count(MARK) != 1:
+             raise Drift('标记数量异常')
+         if selfcheck:
+-            bad = [f for f in check(src, out, mode, lib, allow_ray_kernel) if f['level'] == 'FAIL']
++            bad = [f for f in check(src, out, mode, lib, allow_ray_kernel, waive) if f['level'] == 'FAIL']
+             if bad:
+                 raise Drift('%s/%s/%s 合规检查未过：%s' % (tag, mode, lib, bad[0]['msg']))
+         return out
+@@ -390,11 +450,24 @@
+ _FLAGS = {0: '直通', BLK: '条件块', EXPR: '短路/三目', EXIT: '早退后'}
+ _CF = ('if', 'for', 'while', 'switch')
+ _OPS = re.compile(
+-    r'\b(dfdx|dfdy|fwidth)\s*\('
+-    r'|(\w+)\s*\.\s*(sample_compare|sample|read|gather_compare|gather)\s*\('
++    r'\b(dfdx|dfdy|fwidth|quad_shuffle\w*|quad_broadcast\w*|simd_shuffle\w*|simd_broadcast\w*)\s*\('
++    r'|(\w+)\s*\.\s*(sample_compare|sample|read|gather_compare|gather|calculate_clamped_lod|calculate_unclamped_lod)\s*\('
+     r'|(\w+)\s*\.\s*(intersect|reset|next)\s*\('
+     r'|\b(discard_fragment)\s*\(')
+ _EXITS = re.compile(r'\b(return|discard_fragment)\b')
++_LEVEL = re.compile(r'(metal\s*::\s*)?level\s*\(')
++_GRAD = re.compile(r'(metal\s*::\s*)?gradient\w*\s*\(')
++
++
++def _lod(args):
++    """显式 LOD 只认采样器和坐标之后、作为独立实参出现的 level(…) 或 gradient*(…)。"""
++    for a in _split_top(args, angle=False)[2:]:
++        a = a.strip()
++        if _LEVEL.match(a):
++            return 'level'
++        if _GRAD.match(a):
++            return 'gradient'
++    return 'implicit'
+ 
+ 
+ def flag_text(fl):
+@@ -417,18 +490,24 @@
+             pos.append(p)
+             dep.append(sum(stack))
+         self._pos, self._dep = pos, dep
+-        e = _EXITS.search(t)
+-        self._exit = (t.find(';', e.start()) + 1 or len(t)) if e else len(t) + 1
++        # 早退点：任何 discard_fragment（之后仍继续执行），或位于条件内的 return。
++        # 直通位置的 return 之后是不可达代码，不算。
++        self._exit = len(t) + 1
++        for e in _EXITS.finditer(t):
++            if e.group(1) == 'discard_fragment' or self._local(e.start()):
++                self._exit = t.find(';', e.start()) + 1 or len(t)
++                break
+         self.ops, self.calls = [], []
+         for m in _OPS.finditer(t):
+             if m.group(1):
+                 key = ('deriv', m.group(1))
+             elif m.group(3):
+                 close = _match_fwd(t, m.end() - 1)
+-                args = t[m.end():close]
+-                lod = 'level' if re.search(r'\blevel\s*\(', args) else 'gradient' if re.search(r'\bgradient\w*\s*\(', args) else 'implicit'
++                lod = _lod(t[m.end():close])
+                 if m.group(3) in ('read', 'gather', 'gather_compare'):
+                     lod = 'explicit'
++                elif m.group(3).startswith('calculate_'):
++                    lod = 'implicit'
+                 kind = '%s.%s~%s' % (m.group(2), m.group(3), lod)
+                 key = ('deriv' if lod == 'implicit' else 'tex', kind)
+             elif m.group(5):
+@@ -450,16 +529,20 @@
+         tail = w[-80:]
+         return bool(re.search(r'\b(else|do)$', tail) or re.search(r'\b(case\b[^;{}]*|default\s*):$', tail))
+ 
+-    def flags(self, p):
++    def _local(self, p):
+         i = bisect.bisect_right(self._pos, p) - 1
+         fl = BLK if i >= 0 and self._dep[i] > 0 else 0
+         t = self.t
+         s = max(t.rfind(';', 0, p), t.rfind('{', 0, p), t.rfind('}', 0, p)) + 1
+         seg = t[s:p]
+-        if re.match(r'\s*(if|else|for|while)\b', seg):
++        if re.match(r'\s*(if|else|for|while|do)\b', seg):
+             fl |= BLK
+         if re.search(r'\?|&&|\|\|', seg):
+             fl |= EXPR
++        return fl
++
++    def flags(self, p):
++        fl = self._local(p)
+         if p >= self._exit:
+             fl |= EXIT
+         return fl
+@@ -511,34 +594,63 @@
+ 
+ 
+ # ---------------------------------------------------------------- 合规检查
+-_C03 = (  # 镜像 C03 api.md §3 的 build.rs 静态规则，按原文字节计数
+-    ('opaque.intersect(', 1), ('intersection_query<triangle_data>', 1),
++_C03 = (  # 镜像 src218 pipeline.rs:279-291 与 C03 api.md §3，原文和去注释正文都须满足
++    ('tracer.intersect(', 5), ('opaque.intersect(', 1), ('intersection_query<triangle_data>', 1),
+     ('accept_any_intersection(true)', 2), ('commit_triangle_intersection(', 0),
+     ('flight_hit(', 0), ('relief_hit(', 0))
+-_C03_HAS = ('forced_opacity::non_opaque', 'primitive_acceleration_structure nativeScene',
++_C03_HAS = ('forced_opacity::non_opaque', 'distance == closest && candidate < index',
++            'primitive_acceleration_structure nativeScene',
+             'primitive_acceleration_structure nativeRelief', 'primitive_acceleration_structure nativeVehicle')
++_EQDIST = (  # 共面复查与等距规则。豁免求交核文本时仍强制，且不可豁免
++    (r'r\.min_distance = metal::max\(\w+, hit\.distance - 0\.002f\);', '复查下界 hit.distance - 0.002f'),
++    (r'r\.max_distance = metal::min\(r\.max_distance, hit\.distance \+ 0\.002f\);', '复查上界 hit.distance + 0.002f'),
++    (r'if \(distance < closest \|\| \(distance == closest && candidate < index\)\)', '等距取低 ID 的比较'),
++    (r'while \(query\.next\(\)\)', '候选遍历 while (query.next())'),
++    (r'params\.force_opacity\(forced_opacity::non_opaque\);', '强制非不透明'),
++)
+ BLIND = (
+     '未编译：不调用 metal 编译器，语法、类型、内联与优化结果均未验，由主线程编译实测。',
+     '浮点：只比结构，不比算式。运算重排、常量折叠、fast-math 与精度限定变化查不出，须逐像素对照。',
+     '导数：按语法位置判定条件块、短路、三目和早退。select/step 掩码、循环携带值、宏内代码造成的非一致控制流查不出；helper 像素在 discard 后的导数有效性无法证明。',
+     '求交：只数静态调用路径。逐像素发射集合（如 mask > 0.025）、命中图元和距离需 M5 命中与像素定位。互斥分支的克隆会抬高静态路径数。',
+-    '绑定：只核 MSL 侧属性和结构体文本。Rust 侧管线描述、缓冲实际长度、资源同代与快照一致性不在范围内。',
++    '绑定：只核 MSL 侧属性、结构体和全局声明文本。Rust 侧管线描述、缓冲实际长度、资源同代与快照一致性不在范围内。',
++    '时段：只核三个谓词函数、三项冻结 uniform 的引用数和特化链等式。运行时实际选了哪个库要看 route 记录的 library 与 lib_sha。',
+     '寄存器、溢出、占用率：无工具，缺测。',
+-    '宏与预处理：#define 只作文本比较，不展开。无花括号的 for(;;) 单语句体、goto、重载、lambda 不支持。',
+-    'C03 的 build.rs 规则按 api.md 文字镜像，未见其源码；原文计数与去注释计数不一致时本工具另报。',
++    '宏与预处理：#define 只作文本比较，不展开。template、namespace、extern、class、重载、lambda 一律拒绝解析。无花括号的 for(;;) 单语句体、goto 不支持。',
+ )
+ 
+ 
++def _only_adds(old, new, allowed, text=lambda x: x):
++    """old 是 new 的保序子序列，且多出来的每一项都带已登记的绑定属性。"""
++    if not allowed:
++        return False
++    i = 0
++    for item in new:
++        if i < len(old) and item == old[i]:
++            i += 1
++        elif not any('[[%s]]' % a in text(item) for a in allowed):
++            return False
++    return i == len(old)
++
++
+ def _delta(a, b):
+     keys = sorted(set(a) | set(b))
+     return [(k, a.get(k, 0), b.get(k, 0)) for k in keys if a.get(k, 0) != b.get(k, 0)]
+ 
+ 
+-def check(base, cand, mode='on', lib='?', allow_ray_kernel=()):
+-    """比较候选与同名 A 原文，返回发现列表。level 为 FAIL/WARN/INFO。"""
++def check(base, cand, mode='on', lib='?', allow_ray_kernel=(), waive=(), allow_bind=()):
++    """比较候选与同名 A 原文，返回发现列表。level 为 FAIL/WARN/INFO。
++
++    waive 是显式豁免，元素为 '类别' 或 '类别:位置'，只对标了可豁免的 FAIL 生效，
++    降为 WARN 并在文字里注明。绑定、入口签名、全局声明、时段谓词、同距规则不可豁免。
++    allow_bind 登记允许新增的绑定属性（如 'buffer(8)'），只放行“原有声明原样保序、
++    仅追加已登记属性”的情况，供 07/M2 的可选绑定在研发副本里使用。
++    """
+     out = []
+ 
+-    def add(level, cat, where, msg):
++    def add(level, cat, where, msg, waivable=False):
++        if level == 'FAIL' and waivable and (cat in waive or '%s:%s' % (cat, where) in waive):
++            level, msg = 'WARN', '【已豁免】' + msg
+         out.append({'level': level, 'cat': cat, 'lib': lib, 'where': where, 'msg': msg})
+ 
+     if mode == 'off':
+@@ -559,7 +671,10 @@
+         elif n not in ea:
+             add('FAIL', '签名', n, '新增入口')
+         elif ea[n].signature() != eb[n].signature():
+-            add('FAIL', '签名', n, '入口签名变化')
++            if ea[n].ret == eb[n].ret and _only_adds(ea[n].params(), eb[n].params(), allow_bind):
++                add('WARN', '签名', n, '【已登记】入口只追加了已登记绑定的形参')
++            else:
++                add('FAIL', '签名', n, '入口签名变化')
+     changed, added, removed = [], [], []
+     for n in sorted(set(ua.fns) | set(ub.fns)):
+         if n not in ub.fns:
+@@ -576,12 +691,15 @@
+     if mode == 'split' and removed:
+         add('FAIL', '签名', ','.join(removed), 'split 不应删除函数')
+     add('INFO', '形状', lib, json.dumps({'changed': changed, 'added': added, 'removed': removed}, ensure_ascii=False))
+-    # --- 绑定
++    # --- 绑定、结构体、全局声明
+     if A.bindings() != B.bindings():
+         da = Counter(A.bindings())
+         db = Counter(B.bindings())
+-        diff = list((da - db).items())[:3] + list((db - da).items())[:3]
+-        add('FAIL', '绑定', lib, '带 [[…]] 的声明有增删改或换序：%s' % (diff or '仅顺序变化'))
++        if _only_adds(A.bindings(), B.bindings(), allow_bind, lambda x: x[1]):
++            add('WARN', '绑定', lib, '【已登记】原有绑定原样保序，新增 %d 条 %s' % (sum((db - da).values()), sorted({x[1] for x in db - da})[:4]))
++        else:
++            diff = list((da - db).items())[:3] + list((db - da).items())[:3]
++            add('FAIL', '绑定', lib, '带 [[…]] 的声明有增删改或换序：%s' % (diff or '仅顺序变化'))
+     for n, s in ua.structs.items():
+         if n not in ub.structs:
+             add('FAIL', '绑定', 'struct ' + n, '结构体被删除')
+@@ -589,6 +707,11 @@
+             add('FAIL', '绑定', 'struct ' + n, '结构体布局文本变化')
+     for n in sorted(set(ub.structs) - set(ua.structs)):
+         add('INFO', '绑定', 'struct ' + n, '新增结构体（不含绑定属性才可接受）')
++    dca, dcb = Counter(ua.decls()), Counter(ub.decls())
++    for d in (dca - dcb):
++        add('FAIL', '全局', d[:60], 'A 的顶层声明被改或删除（typedef 决定缓冲步长，常量决定时段语义）')
++    for d in (dcb - dca):
++        add('WARN', '全局', d[:60], '新增顶层声明，作者须说明用途')
+     if ua.directives() != ub.directives():
+         add('FAIL', '绑定', lib, '预处理行（include/define）变化')
+     la = re.findall(r'^// language:[^\n]*', base, re.M)
+@@ -597,29 +720,51 @@
+     marks = cand.count(MARK)
+     if marks != 1:
+         add('FAIL' if marks > 1 else 'INFO', '标记', lib, 'duo219 标记 %d 处（作者自带防重断言时可为 0，多于 1 处视为叠加）' % marks)
++    # --- 时段谓词与冻结 uniform
++    for n in PERIOD_FNS:
++        if n not in ua.fns:
++            continue
++        if n not in ub.fns:
++            add('FAIL', '时段', n, '时段谓词被删除')
++        elif norm(ua.fns[n].code) != norm(ub.fns[n].code):
++            add('FAIL', '时段', n, '时段谓词必须与本库 A 原文一致')
++    for field, value in FROZEN_UNIFORMS:
++        x, y = _uniform_count(base, field), _uniform_count(cand, field)
++        if lib == 'clear_dusk' and y > 0:
++            add('FAIL', '时段', field, 'clear_dusk 出现 %d 处动态读取，A 为 %d（应折为 %s）' % (y, x, value), True)
++        elif lib != 'clear_dusk' and y < x:
++            add('FAIL', '时段', field, '引用 %d → %d，疑似混入 clear_dusk 特化片段或删掉了读取' % (x, y), True)
+     # --- 求交核
+     ka, kb = A.ray_kernels(), B.ray_kernels()
+     for n in sorted(ka | kb):
+         if n in allow_ray_kernel:
+-            add('WARN', '求交', n, '求交核改动经显式豁免，须附命中对照')
++            add('WARN', '求交', n, '求交核改动经显式豁免，须附命中对照；同距规则仍强制')
+         elif n not in kb:
+             add('FAIL', '求交', n, '求交核被删除或不再求交')
+         elif n not in ka:
+             add('FAIL', '求交', n, '新增直接求交的函数（共用命中代码归 M3）')
+         elif norm(ua.fns[n].code) != norm(ub.fns[n].code):
+             add('FAIL', '求交', n, '求交核函数文本变化（区间、偏置、±0.002 复查、等距 ID 排序须原样）')
++    opq = [n for n, f in ub.fns.items() if 'opaque.intersect(' in f.code]
++    if len(opq) != 1:
++        add('FAIL', '同距', lib, '含 opaque.intersect( 的函数有 %d 个，应恰好 1 个' % len(opq))
++    else:
++        code = norm(ub.fns[opq[0]].code)
++        for rx, what in _EQDIST:
++            if len(re.findall(rx, code)) != 1:
++                add('FAIL', '同距', opq[0], '缺少或重复：' + what)
++        if re.search(r'candidate\s*>=?\s*index|index\s*<=?\s*candidate', code):
++            add('FAIL', '同距', opq[0], '出现反向的 ID 比较')
++    bare = strip_comments(cand)
+     for needle, want in _C03:
+-        raw, code = cand.count(needle), strip_comments(cand).count(needle)
++        raw, code = cand.count(needle), bare.count(needle)
+         if raw != want:
+-            add('FAIL', '求交', lib, 'C03 规则：%s 出现 %d 次，应为 %d' % (needle, raw, want))
+-        if raw != code:
+-            add('WARN', '求交', lib, '%s 原文 %d 次、去注释 %d 次，C03 按原文计数会被注释影响' % (needle, raw, code))
++            add('FAIL', '求交', lib, 'pipeline 规则：%s 原文出现 %d 次，应为 %d' % (needle, raw, want))
++        if code != want:
++            add('FAIL', '求交', lib, 'pipeline 规则：%s 去注释后 %d 次，应为 %d' % (needle, code, want))
+     for needle in _C03_HAS:
+-        if needle not in strip_comments(cand):
+-            add('FAIL', '求交', lib, 'C03 规则：缺少 ' + needle)
+-    na, nb = base.count('tracer.intersect('), cand.count('tracer.intersect(')
+-    if na != nb:
+-        add('FAIL', '求交', lib, 'C03 规则：tracer.intersect( %d 次，A 为 %d' % (nb, na))
++        if needle not in bare:
++            add('FAIL', '求交', lib, 'pipeline 规则：正文缺少 ' + needle)
+     # --- 逐入口的导数、求交、采样、discard 静态路径
+     names = {'deriv': '导数', 'ray': '求交', 'tex': '采样', 'discard': '丢弃'}
+     for n in sorted(set(ea) & set(eb)):
+@@ -632,56 +777,81 @@
+             if da == db:
+                 continue
+             ta, tb = sum(da.values()), sum(db.values())
+-            ca = sum(c for fl, c in da.items() if fl & (BLK | EXPR))
+-            cb = sum(c for fl, c in db.items() if fl & (BLK | EXPR))
++            ca, cb = ta - da.get(0, 0), tb - db.get(0, 0)      # 非直通：条件块、短路三目、早退后
+             show = lambda d: '{%s}' % ', '.join('%s×%d' % (flag_text(fl), c) for fl, c in sorted(d.items()))
+-            msg = '%s 静态路径 %d → %d，条件内 %d → %d，分布 %s → %s' % (kind, ta, tb, ca, cb, show(da), show(db))
+-            level = 'WARN'
+-            if mode == 'split' and tb < ta:
+-                level, msg = 'FAIL', msg + '。split 不应减少路径'
++            msg = '%s 静态路径 %d → %d，非直通 %d → %d，分布 %s → %s' % (kind, ta, tb, ca, cb, show(da), show(db))
++            if cat == 'deriv':
++                # 独立判定，不受路径增减分支遮蔽；split 与 on 同一口径
++                if cb > ca or db.get(0, 0) < da.get(0, 0):
++                    add('FAIL', '导数', n, msg + '。导数不得新增到条件、短路或早退之后，也不得减少直通求值；'
++                        '互斥克隆须在分派前求导按值下传，或由作者显式申请豁免', True)
++                else:
++                    add('WARN', '导数', n, msg)
++            elif mode == 'split' and tb < ta:
++                add('FAIL', names[cat], n, msg + '。split 不应减少路径', True)
+             elif mode == 'split' and tb > ta:
+-                msg += '。split 路径增多，通常是互斥分支被克隆，作者须写明互斥条件'
+-            elif cat == 'deriv' and cb > ca and (mode == 'split' or ca == 0):
+-                level, msg = 'FAIL', msg + '。导数进入新的条件控制流'
+-            add(level, names[cat], n, msg)
++                add('WARN', names[cat], n, msg + '。split 路径增多，通常是互斥分支被克隆，作者须写明互斥条件')
++            else:
++                add('WARN', names[cat], n, msg)
+     return out
+ 
+ 
+-def check_texts(bases, cands, mode='on', allow_ray_kernel=()):
+-    """内存版整组检查。bases/cands 为 {库名: 文本}，缺的库不传。"""
++def check_texts(bases, cands, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=()):
++    """内存版整组检查。bases/cands 为 {库名: 文本}。缺库默认 FAIL。"""
+     out, shapes = [], {}
+ 
+-    def add(level, cat, lib, msg):
++    def add(level, cat, lib, msg, waivable=False):
++        if level == 'FAIL' and waivable and (cat in waive or '%s:%s' % (cat, lib) in waive):
++            level, msg = 'WARN', '【已豁免】' + msg
+         out.append({'level': level, 'cat': cat, 'lib': lib, 'where': lib, 'msg': msg})
+ 
++    if not any(l in cands for l in LIBS):
++        add('FAIL', '原文', '*', '候选里没有任何库')
+     for lib in LIBS:
+         base, cand = bases.get(lib), cands.get(lib)
+         if base is None or sha256(base) != A1_SHA[lib]:
+             add('FAIL', '原文', lib, 'A1 原文缺失或指纹与 A1.sha256 不符')
+             continue
+         if cand is None:
+-            add('WARN', '原文', lib, '候选缺此库，C03 将回 A（actual 带 *）')
++            if lib in allow_missing:
++                add('WARN', '原文', lib, '【已豁免】候选缺此库，该库运行时回 A，结论不覆盖它')
++            else:
++                add('FAIL', '原文', lib, '候选缺此库。确需单时段特化时用 --allow-missing 显式登记')
+             continue
+         if not cand.strip():
+             add('FAIL', '原文', lib, '候选为空')
+             continue
+-        res = check(base, cand, mode, lib, allow_ray_kernel)
++        res = check(base, cand, mode, lib, allow_ray_kernel, waive, allow_bind)
+         out += res
+         for f in res:
+             if f['cat'] == '形状':
+                 shapes[lib] = f['msg']
+     if len(set(shapes.values())) > 1:
+-        add('WARN', '形状', '*', '五库改动的函数集合不一致，逐库说明原因：' + json.dumps(shapes, ensure_ascii=False))
++        add('FAIL', '形状', '*', '各库改动的函数集合不一致：' + json.dumps(shapes, ensure_ascii=False), True)
++    if mode != 'off':
++        for lib, up in CHAIN:        # 单母本链：候选各库之间仍须满足 A 的特化等式
++            if lib in cands and up in cands:
++                try:
++                    same = specialize(cands[up], lib) == cands[lib]
++                    why = '特化(%s) 不等于 %s' % (up, lib)
++                except Drift as e:
++                    same, why = False, str(e)
++                if same:
++                    add('INFO', '链', lib, '等于 特化(%s)，逐字节' % up)
++                else:
++                    add('FAIL', '链', lib, why + '。五库不再是同一份母本的时段特化', True)
+     for lib in FROZEN:
+         if lib in cands and sha256(cands[lib]) != A1_SHA[lib]:
+             add('FAIL', '原文', lib, 'apple/post 不得改动')
+     return out
+ 
+ 
+-def check_set(a1_dir, cand_dir, mode='on', allow_ray_kernel=()):
+-    """五库整组检查，另查时段库改动形状是否一致、apple/post 是否未动。"""
++def check_set(a1_dir, cand_dir, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=()):
++    """五库整组检查：逐库合规、时段链、改动形状、apple/post 未动、目录无杂项。"""
+     a1_dir, cand_dir = Path(a1_dir), Path(cand_dir)
+     bases, cands, pre = {}, {}, []
++    if not cand_dir.is_dir():
++        return [{'level': 'FAIL', 'cat': '原文', 'lib': '*', 'where': '*', 'msg': '候选目录不存在'}]
+     for lib in LIBS + FROZEN:
+         bp, cp = a1_dir / (lib + '.metal'), cand_dir / (lib + '.metal')
+         if bp.is_file():
+@@ -692,7 +862,9 @@
+             except UnicodeDecodeError:
+                 cands[lib] = ''
+                 pre.append({'level': 'FAIL', 'cat': '原文', 'lib': lib, 'where': lib, 'msg': '候选不是 UTF-8'})
+-    return pre + check_texts(bases, cands, mode, allow_ray_kernel)
++    for extra in sorted(x.name for x in cand_dir.glob('*.metal') if x.stem not in LIBS + FROZEN):
++        pre.append({'level': 'FAIL', 'cat': '原文', 'lib': extra, 'where': extra, 'msg': '目录里有不认识的 .metal'})
++    return pre + check_texts(bases, cands, mode, allow_ray_kernel, waive, allow_missing, allow_bind)
+ 
+ 
+ def render(findings, title=''):
+@@ -791,7 +963,7 @@
+ def main(argv):
+     if len(argv) < 2:
+         print('用法: msl219.py selftest A1目录 | roundtrip 文件… | inventory 文件 [函数…] | '
+-              'check A1目录 候选目录 [split|on|off] [--json 路径] [--allow-ray-kernel 名字]…')
++              'check A1目录 候选目录 [split|on|off] [--json 路径] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性]… | specialize A1目录 | derive 某臂hardware.metal 空输出目录')
+         return 2
+     cmd, args = argv[1], argv[2:]
+     if cmd == 'selftest':
+@@ -807,22 +979,46 @@
+         print(inventory(read(args[0]), args[1:] or None))
+         return 0
+     if cmd == 'check':
+-        allow, js, rest, i = [], None, [], 0
++        opts = {'--allow-ray-kernel': [], '--waive': [], '--allow-missing': [], '--allow-bind': [], '--json': []}
++        rest, i = [], 0
+         while i < len(args):
+-            if args[i] == '--json':
+-                js, i = args[i + 1], i + 2
+-            elif args[i] == '--allow-ray-kernel':
+-                allow.append(args[i + 1])
++            if args[i] in opts:
++                opts[args[i]].append(args[i + 1])
+                 i += 2
+             else:
+                 rest.append(args[i])
+                 i += 1
++        if len(rest) < 2 or (len(rest) > 2 and rest[2] not in ('split', 'on', 'off')):
++            return 2
+         mode = rest[2] if len(rest) > 2 else 'on'
+-        fs = check_set(rest[0], rest[1], mode, tuple(allow))
++        fs = check_set(rest[0], rest[1], mode, tuple(opts['--allow-ray-kernel']), tuple(opts['--waive']), tuple(opts['--allow-missing']), tuple(opts['--allow-bind']))
+         print(render(fs, 'msl219 check · 模式 %s · %s' % (mode, rest[1])))
+-        if js:
+-            Path(js).write_text(json.dumps({'mode': mode, 'findings': fs, 'blind': BLIND}, ensure_ascii=False, indent=1), encoding='utf-8')
++        for js in opts['--json']:
++            Path(js).write_text(json.dumps({'mode': mode, 'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'], 'allow_bind': opts['--allow-bind'],
++                                            'allow_ray_kernel': opts['--allow-ray-kernel'], 'findings': fs, 'blind': BLIND},
++                                           ensure_ascii=False, indent=1), encoding='utf-8')
+         return 1 if any(f['level'] == 'FAIL' for f in fs) else 0
++    if cmd == 'specialize':          # msl219.py specialize A1目录：验证单母本特化链逐字节复现 A1
++        ok = True
++        for lib, up in CHAIN:
++            same = specialize(read(Path(args[0]) / (up + '.metal')), lib) == read(Path(args[0]) / (lib + '.metal'))
++            ok &= same
++            print('%s == 特化(%s): %s' % (lib, up, same))
++        return 0 if ok else 1
++    if cmd == 'derive':              # msl219.py derive <某臂 hardware.metal> <空输出目录>：单母本派生三库
++        out = Path(args[1])
++        if out.exists() and (not out.is_dir() or any(out.iterdir())):
++            print('输出目录已存在且非空，拒绝写入。')
++            return 1
++        hw = read(args[0])
++        day = specialize(hw, 'daylight')
++        libs = {'daylight': day, 'nocturnal': specialize(hw, 'nocturnal'), 'clear_dusk': specialize(day, 'clear_dusk')}
++        out.mkdir(parents=True, exist_ok=True)
++        for lib, text in libs.items():
++            with open(out / (lib + '.metal'), 'w', encoding='utf-8', newline='') as f:
++                f.write(text)
++            print('%s  %s.metal' % (sha256(text), lib))
++        return 0
+     return 2
+ 
+ 
+--- R1/M1/apply219.py	2026-12-20 02:15:52
++++ R2/M1/apply219.py	2026-12-20 02:47:58
+@@ -1,10 +1,11 @@
+ #!/usr/bin/env python3
+-"""apply219 · 主线程用：对冻结 A1 五库调用某位作者的 transform，先验后写。
++"""apply219 v2 · 主线程用：对冻结 A1 五库调用某位作者的 transform，先验后写。
+ 
+-    python3 -B apply219.py <作者 patch.py> <split|on> <A1 目录> <输出目录> [--json 报告] [--allow-ray-kernel 名字]…
++    python3 -B apply219.py <作者 patch.py> <split|on> <A1 目录> <输出目录>
++        [--json 报告] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性]…
+ 
+-全部在内存里完成后才落盘。任何 FAIL 都不写文件，退出码 1。输出目录里已有同名
+-文件时拒绝覆盖。不碰 apple.metal 和 post.metal。导入无副作用。
++全部在内存里完成后才落盘。任何 FAIL 都不写文件，退出码 1。输出目录必须不存在
++或为空。不碰 apple.metal 和 post.metal。导入无副作用。
+ """
+ import importlib.util
+ import json
+@@ -25,16 +26,24 @@
+     return mod.transform
+ 
+ 
+-def build(transform, a1_dir, mode, allow=()):
+-    """返回 (输出 {库: 文本}, 发现列表)。契约性质逐库验证。"""
+-    bases, outs, pre = {}, {}, []
++def _rejects(call):
++    """True 表示被拒（抛任何异常）。"""
++    try:
++        call()
++    except Exception:
++        return True
++    return False
+ 
+-    def add(lib, msg):
+-        pre.append({'level': 'FAIL', 'cat': '契约', 'lib': lib, 'where': lib, 'msg': msg})
+ 
+-    order = list(msl219.LIBS)
+-    for lib in order:
+-        bases[lib] = msl219.read(Path(a1_dir) / (lib + '.metal'))
++def contract(transform, bases, frozen, mode):
++    """CONTRACT 的 transform 契约负控。返回 (输出 {库: 文本}, FAIL 列表)。"""
++    outs, pre = {}, []
++
++    def add(lib, msg, level='FAIL'):
++        pre.append({'level': level, 'cat': '契约', 'lib': lib, 'where': lib, 'msg': msg})
++
++    other_mode = 'split' if mode == 'on' else 'on'
++    order = [l for l in msl219.LIBS if l in bases]
+     for lib in order + order[::-1]:            # 正序再倒序，查跨调用状态和文件名依赖
+         src = bases[lib]
+         try:
+@@ -53,20 +62,51 @@
+             add(lib, '%s 模式输出等于原文，没有变量可测' % mode)
+             continue
+         try:
+-            again = transform(out, mode)
+-            add(lib, '对已改写文本再次应用未被拒绝' + ('' if again != out else '（原样返回也不符合防重断言）'))
++            on = out if mode == 'on' else transform(src, 'on')
++            if transform(src) != on:
++                add(lib, '省略 mode 的结果不等于 mode="on"')
++        except Exception as e:
++            add(lib, '默认参数调用失败 %s: %s' % (type(e).__name__, e))
++        try:
++            other = transform(src, other_mode)
+         except Exception:
++            other = None
++        if not _rejects(lambda: transform(src, 'invalid')):
++            add(lib, '非法 mode 未被拒绝')
++        if not _rejects(lambda: transform(out, mode)):
++            add(lib, '对已改写文本再次应用未被拒绝')
++        if not _rejects(lambda: transform(out, other_mode)):
++            add(lib, '%s 输出上叠加 %s 未被拒绝' % (mode, other_mode))
++        if other is not None and other != src and not _rejects(lambda: transform(other, mode)):
++            add(lib, '%s 输出上叠加 %s 未被拒绝' % (other_mode, mode))
++        for name, bad in (('末尾多一个换行', src + '\n'),
++                          ('一处标识符被改名', src.replace('rayBound_3', 'rayBound_x'))):
++            if bad != src and not _rejects(lambda: transform(bad, mode)):
++                # CONTRACT 只要求锚点漂移拒绝。不验整库指纹的补丁只能经本脚本喂 A1 原文
++                add(lib, '漂移输入（%s）未被拒绝：补丁不验输入指纹，只能经 apply219 使用' % name, 'WARN')
++    for lib, text in frozen.items():           # apple/post 不动：拒绝或原样返回都算，改写才算违约
++        try:
++            if transform(text, mode) != text:
++                add(lib, '喂入 %s.metal 被改写' % lib)
++        except Exception:
+             pass
+-    return bases, outs, pre + msl219.check_texts(bases, outs, mode, tuple(allow))
++    return outs, pre
+ 
+ 
++def build(transform, a1_dir, mode, allow=(), waive=(), allow_missing=(), allow_bind=()):
++    """返回 (A1 文本, 输出 {库: 文本}, 发现列表)。"""
++    bases = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.LIBS}
++    frozen = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.FROZEN}
++    outs, pre = contract(transform, bases, frozen, mode)
++    return bases, outs, pre + msl219.check_texts(bases, outs, mode, tuple(allow), tuple(waive), tuple(allow_missing), tuple(allow_bind))
++
++
+ def main(argv):
+-    allow, js, rest, i = [], None, [], 1
++    opts = {'--allow-ray-kernel': [], '--waive': [], '--allow-missing': [], '--allow-bind': [], '--json': []}
++    rest, i = [], 1
+     while i < len(argv):
+-        if argv[i] == '--json':
+-            js, i = argv[i + 1], i + 2
+-        elif argv[i] == '--allow-ray-kernel':
+-            allow.append(argv[i + 1])
++        if argv[i] in opts:
++            opts[argv[i]].append(argv[i + 1])
+             i += 2
+         else:
+             rest.append(argv[i])
+@@ -76,23 +116,23 @@
+         return 2
+     patch, mode, a1, outdir = rest
+     outdir = Path(outdir)
+-    bases, outs, fs = build(load(patch), a1, mode, allow)
++    if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
++        print('输出目录 %s 已存在且非空，拒绝写入。' % outdir)
++        return 1
++    bases, outs, fs = build(load(patch), a1, mode, opts['--allow-ray-kernel'], opts['--waive'], opts['--allow-missing'], opts['--allow-bind'])
+     failed = any(f['level'] == 'FAIL' for f in fs)
+-    lines = ['%s  %s.metal  (A %s)' % (msl219.sha256(outs[l]), l, msl219.A1_SHA[l][:12]) for l in msl219.LIBS if l in outs]
+-    print(msl219.render(fs, 'apply219 · %s · 模式 %s' % (patch, mode)))
+-    print('\n'.join(lines))
+-    if js:
++    print(msl219.render(fs, 'apply219 v2 · %s · 模式 %s' % (patch, mode)))
++    print('\n'.join('%s  %s.metal  (A %s)' % (msl219.sha256(outs[l]), l, msl219.A1_SHA[l][:12]) for l in msl219.LIBS if l in outs))
++    for js in opts['--json']:
+         Path(js).write_text(json.dumps({'patch': str(patch), 'patch_sha256': msl219.sha256(msl219.read(patch)), 'mode': mode,
++                                        'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'],
++                                        'allow_ray_kernel': opts['--allow-ray-kernel'],
+                                         'out_sha256': {l: msl219.sha256(t) for l, t in outs.items()},
+                                         'findings': fs, 'blind': msl219.BLIND, 'written': not failed},
+                                        ensure_ascii=False, indent=1), encoding='utf-8')
+     if failed:
+         print('有 FAIL，未写任何文件。该方案保持 A。')
+         return 1
+-    clash = [l for l in outs if (outdir / (l + '.metal')).exists()]
+-    if clash:
+-        print('输出目录已有 %s，拒绝覆盖。' % clash)
+-        return 1
+     outdir.mkdir(parents=True, exist_ok=True)
+     for l, t in outs.items():
+         with open(outdir / (l + '.metal'), 'w', encoding='utf-8', newline='') as f:
+--- R1/M1/scan_candidates.py	2026-12-20 02:16:42
++++ R2/M1/scan_candidates.py	2026-12-20 02:46:52
+@@ -1,8 +1,10 @@
+ #!/usr/bin/env python3
+-"""只读扫描：把某位作者当前 patch.py 的五库输出在内存里过一遍合规检查，不落盘、不改候选。
++"""只读扫描：把某位作者当前 patch.py 的五库输出在内存里过契约负控和合规检查，不落盘、不改候选。
+ 
+-    python3 -B scan_candidates.py <A1 目录> <证据目录> 名字=patch.py路径:模式[,模式]…
++    python3 -B scan_candidates.py <A1 目录> <证据目录> 名字=patch.py路径:模式[,模式][@选项=值+值;选项=值]…
++    选项：allow-ray-kernel、waive、allow-missing、allow-bind；kw-s4-file=路径 把该文件文本作为 s4= 传给 transform（07/M2）
+ """
++import functools
+ import json
+ import sys
+ import time
+@@ -17,26 +19,33 @@
+ def main(argv):
+     a1, ev = argv[1], Path(argv[2])
+     for spec in argv[3:]:
++        spec, _, optstr = spec.partition('@')
++        opts = {k: tuple(v.split('+')) for k, _, v in (o.partition('=') for o in optstr.split(';') if o)}
+         name, rest = spec.split('=', 1)
+         path, modes = rest.rsplit(':', 1)
+         psha = msl219.sha256(msl219.read(path))
+         for mode in modes.split(','):
+             t0 = time.time()
+             try:
+-                bases, outs, fs = apply219.build(apply219.load(path), a1, mode)
++                tf = apply219.load(path)
++                if 'kw-s4-file' in opts:
++                    tf = functools.partial(tf, s4=msl219.read(opts['kw-s4-file'][0]))
++                bases, outs, fs = apply219.build(tf, a1, mode, opts.get('allow-ray-kernel', ()),
++                                                 opts.get('waive', ()), opts.get('allow-missing', ()), opts.get('allow-bind', ()))
+                 err = None
+             except Exception as e:
+                 outs, fs, err = {}, [], '%s: %s' % (type(e).__name__, e)
+-            head = 'scan · %s · %s · patch sha256 %s · 模式 %s · %s · %.1fs' % (
+-                name, path, psha, mode, time.strftime('%Y-%m-%d %H:%M:%S %Z'), time.time() - t0)
++            head = 'scan v2 · %s · %s · patch sha256 %s · 模式 %s · 选项 %s · %s · %.1fs' % (
++                name, path, psha, mode, opts or '无', time.strftime('%Y-%m-%d %H:%M:%S %Z'), time.time() - t0)
+             text = msl219.render(fs, head) if err is None else head + '\n加载或运行失败：' + err
+             text += '\n' + '\n'.join('%s  %s.metal' % (msl219.sha256(t), l) for l, t in outs.items())
+             (ev / ('cand-%s-%s.log' % (name, mode))).write_text(text + '\n', encoding='utf-8')
+             (ev / ('cand-%s-%s.json' % (name, mode))).write_text(json.dumps(
+-                {'name': name, 'patch': path, 'patch_sha256': psha, 'mode': mode, 'error': err, 'findings': fs},
++                {'name': name, 'patch': path, 'patch_sha256': psha, 'mode': mode, 'options': opts, 'error': err,
++                 'out_sha256': {l: msl219.sha256(t) for l, t in outs.items()}, 'findings': fs},
+                 ensure_ascii=False, indent=1), encoding='utf-8')
+             c = [sum(f['level'] == k for f in fs) for k in ('FAIL', 'WARN')]
+-            print(name, mode, 'FAIL %d WARN %d' % tuple(c), err or '')
++            print(name, mode, 'FAIL %d WARN %d' % tuple(c), err or '', flush=True)
+ 
+ 
+ if __name__ == '__main__':
+--- R1/M1/run_checks.sh	2026-12-20 02:19:19
++++ R2/M1/run_checks.sh	2026-12-20 02:47:58
+@@ -1,12 +1,14 @@
+ #!/bin/bash
+-# 重跑 M1 自测与两个最小复现。只写本目录的 evidence/ 和 tmp/。
++# 重跑 M1 R2 的自测、负控、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
+ set -uo pipefail
+ cd "$(dirname "$0")"
+ M="$PWD"
+ A="${1:-/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/A1}"
+ export TMPDIR="$M/tmp" PYTHONDONTWRITEBYTECODE=1
+ run="tmp/run-$(date +%Y%m%d-%H%M%S)"
++python3 -B negctl.py "$A" > evidence/negctl.log 2>&1; echo "negctl exit=$? (应为 0) $(tail -1 evidence/negctl.log)"
+ python3 -B msl219.py selftest "$A" > evidence/selftest.log 2>&1; echo "selftest exit=$? (应为 0)"
++python3 -B msl219.py specialize "$A" > evidence/specialize.log 2>&1; echo "specialize exit=$? (应为 0，三条链逐字节复现 A1)"
+ python3 -B apply219.py template_patch.py split "$A" "$run/split" --json evidence/demo-split.json > evidence/demo-split.log 2>&1; echo "demo-split exit=$? (应为 0，写出五库)"
+ python3 -B apply219.py repro/bad_patch.py on "$A" "$run/bad" --json evidence/demo-bad.json > evidence/demo-bad.log 2>&1; echo "demo-bad exit=$? (应为 1，不写文件)"
+ test ! -e "$run/bad" && echo "bad 未落盘"

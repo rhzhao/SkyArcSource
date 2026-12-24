@@ -1,0 +1,1665 @@
+--- a/pins.py
++++ b/pins.py
+@@ -1,15 +1,18 @@
+-"""Immutable R6 reviews + explicitly taken R7 fixtures. No auto-refresh."""
++"""R8 using frozen R7 parents and historical controls. No auto-refresh."""
+ from hashlib import sha256
+ from pathlib import Path
+ from patch import BASE as D, HERE
+ J=HERE.resolve()
+ PEERS=J/'cohort'
+-SELF='jobs/05/R7/V2/'
++TAKE='705547d0595390a8920c41febf973a94f7502a8514f5fe3efc76a24d9dc4f839'
++SELF='jobs/05/R8/V2/'
++PARENT=D/'reviews/R7/05/input'
++OPS=D/'reviews/R7/01/input'
+ OLD=D/'reviews/R6/05/input'
+ HOST=D/'reviews/R5/01/input'
+ HOST6=D/'reviews/R6/01/input'
+ COMPAT='d30bf7de3afeb47c014ab8dc6863e1809383b9eecb3df24873451bb65881e65e'
+-REVIEW='d05084efdce075448d09119af41cf23f66a25a920ea445ba72a0c4aac0d7cda9'
++REVIEW='6ac3f3f65bf128422ad381eab3ec70d9f2d1a8a9bbdc544e410b207229e34f27'
+ COHORT='21ca5eb83ecd5ee2d8e93820445edb356aa29cbb1e05c94830cbb6ee9d7eb219'
+ 
+ def digest(p):
+@@ -39,6 +42,17 @@
+         raise ValueError('companion drift')
+     compat=read(J/'compat.sha256')
+     check(J,compat)
++    r7=read(PARENT.parent/'input.sha256')
++    h7=read(OPS.parent/'input.sha256')
++    if len(r7)!=333 or len(h7)!=191:
++        raise ValueError('R7 snapshot count')
++    check(PARENT,r7)
++    check(OPS,h7)
++    for n,h in compat.items():
++        if n.startswith('receivers/') and r7[n[10:]]!=h:
++            raise ValueError('wrong R7 owner '+n)
++        if n.startswith('compat7/') and h7[n[8:]]!=h:
++            raise ValueError('wrong R7 OPS '+n)
+     a,b,c=read(OLD.parent/'input.sha256'),read(HOST.parent/'input.sha256'),read(J/'cohort.sha256')
+     if (len(a),len(b),len(c))!=(228,154,17):
+         raise ValueError('incomplete snapshot')
+@@ -90,6 +104,22 @@
+     entries.update({str((HOST6/n).relative_to(D)):h for n,h in d.items() if
+           n.startswith(('I2/','C03/src/')) or n in ('I1/patch.py','C03/patch.py')})
+     entries.update({k:h for k,h in read(J/'review-inputs.sha256').items() if k.startswith('jobs/02/R5/G1/')})
++    entries.update({str((PARENT/n).relative_to(D)):r7[n] for n in
++                    ['V1/full/graphics/src/apple/geometry.rs','V1/full/graphics/src/apple/scene.rs',
++                     'V2/files.sha256','V1/evidence/windows.csv','V3/host_hooks.py','V1/collector.py']})
++    entries.update({str((OPS/n).relative_to(D)):h7[n] for n in
++                    ['C03/patch.py','I2/ledger_guard.py','I2/ledger_patch.py','I2/use_patch.py']})
++    if digest(J/'take8.sha256')!=TAKE:
++        raise ValueError('changed R8 intake')
++    entries[SELF+'take8.sha256']=TAKE
++    owners=read(J/'take8.sha256')
++    if set(owners)!={'jobs/05/R8/V1/collector.py','jobs/05/R8/V3/host_hooks.py',
++                     'jobs/05/R8/V3/collector.patch','jobs/05/R8/V3/c03-r7/collector.patch'}:
++        raise ValueError('wrong R8 collector set')
++    for name,h in owners.items():
++        key='owners8/'+name[11:]
++        if digest(J/key)!=h: raise ValueError('changed '+key)
++        entries[SELF+key]=h
+     return entries
+ 
+ def verify():
+@@ -98,5 +128,5 @@
+         raise ValueError('partner list differs from pinned R6/R7 cohort')
+     check(D,{k:h for k,h in entries.items() if not k.startswith(SELF)})
+     check(J,{k[len(SELF):]:h for k,h in entries.items() if k.startswith(SELF)})
+-    print('R6 05 228, R6 01 176, R5 01 154, R6 cohort 17 and partners',len(entries),'verified')
++    print('R7 05 333, R7 01 191, R6 05 228, R6 01 176, R5 01 154, R6 cohort 17 and partners',len(entries),'verified')
+     return entries
+--- a/check.py
++++ b/check.py
+@@ -239,7 +239,8 @@
+     assert core.index('audit::controls(&words, records.len())?')<core.index('state.finish(cmd,serial,')
+     assert 'c.set_buffer(1, Some(&proposed), 0)' in v3vb
+     print('R6 VB-I call uses full only. Proposed is compute output. No VB-P.')
+-    for test in [J/'cpu_test.rs',J/'block_test.rs',J/'batch_test.rs',J/'binding_test.rs']:
++    import page_fixture
++    for test in [page_fixture.build(out),J/'cpu_test.rs',J/'block_test.rs',J/'batch_test.rs',J/'binding_test.rs']:
+         binary = out/test.stem
+         subprocess.run([RUST/'rustc','--edition=2021','--test',test,'-o',binary],cwd=out,check=True)
+         result = subprocess.run([binary,'--test-threads=1'],cwd=out,stdout=subprocess.PIPE,text=True)
+@@ -247,7 +248,7 @@
+             print(line.split('; finished in ')[0])
+         result.check_returncode()
+     assert inputs == pins.verify()
+-    print('PASS R7 CPU/static only. No renderer run, VB-P or execution evidence.')
++    print('PASS R8 CPU/static only. No renderer run, VB-P or execution evidence.')
+ 
+ if __name__ == '__main__':
+     verify()
+--- a/pin_test.py
++++ b/pin_test.py
+@@ -45,11 +45,14 @@
+         drift=['compat/C03/src/lab218_tail.rs','compat7/C03/src/lab218_tail.rs',
+                'receivers/V1/collector.py','receivers/V3/host_hooks.py','compat7/I2/use_patch.py',
+                'receivers/V3/c03-r7/collector.patch','compat7/I2/ledger_guard.py','receivers/V3/v3.rs',
+-               'source-take.sha256']
++               'source-take.sha256','owners8/V1/collector.py','owners8/V3/host_hooks.py',
++               'owners8/V3/collector.patch','owners8/V3/c03-r7/collector.patch']
+         for n in drift:
+             f=out/n
+             raw=f.read_bytes()
+             replacement=out/'cohort'/Path(n).relative_to('receivers') if n.startswith('receivers/') else None
++            if n.startswith('owners8/'):
++                replacement=out/'receivers'/Path(n).relative_to('owners8')
+             f.write_bytes(replacement.read_bytes() if replacement and replacement.is_file() else raw+b'//drift')
+             try: pins.verify()
+             except ValueError as err:
+--- a/collector_profile.py
++++ b/collector_profile.py
+@@ -1,11 +1,12 @@
+-"""Offline fixed VO/VS source, one explicitly pinned receiver. No host launch."""
++"""Frozen R7 transport text for regression only. R8 offline gate is bound_inventory."""
+ import ast
+ import runpy
+ import pins
++from offline_close import require_closed
+ 
+ OWNERS={'V1':'V1/collector.py','V3':'V3/host_hooks.py'}
+ 
+-def wiring(owner, *, c03, merge=False):
++def historical_wiring(owner, *, c03, merge=False):
+     if owner not in OWNERS or type(c03) is not int or c03 not in (5,6) or type(merge) is not bool:
+         raise ValueError('require one R7 owner and explicit integer C03 protocol')
+     # Verify before importing either owner. The old originals are fault fixtures only.
+@@ -18,6 +19,24 @@
+     receiver=runpy.run_path(str(home/OWNERS[owner]))
+     text=receiver['after_flush'](flight,c03=c03)
+     inspect_record(text,c03)
++    return nora,flight,text
++
++def wiring(owner, *, c03, merge=False):
++    """Frozen R8 owners, one at a time. No installation or launch."""
++    if owner not in OWNERS or type(c03) is not int or c03 not in (5,6) or type(merge) is not bool:
++        raise ValueError('R8 requires owner and integer protocol')
++    pins.verify()
++    home=pins.J/'owners8'
++    v3=runpy.run_path(str(home/OWNERS['V3']))
++    i2=pins.OPS/'I2'
++    nora,flight=v3['forward']((i2/'duo-nora.py').read_text(),
++        (i2/'full/platform/Apple/duo-flight.py').read_text(),merge=merge)
++    receiver=runpy.run_path(str(home/OWNERS[owner]))
++    text=receiver['after_flush'](flight,c03=c03)
++    if (text.count('def ledger_close_console(')!=1 or text.count('def ledger_receipt(')!=1
++          or text.count(f'if ledger: opts.v3_c03_revision={c03}')!=1
++          or text.count("ledger_files(output/'data'")!=2 or "cause!='observed'" not in text):
++        raise ValueError('missing R8 exit and file gates')
+     return nora,flight,text
+ 
+ def inspect_record(text,c03):
+@@ -43,27 +62,35 @@
+             raise ValueError('invalid cleanup order '+mark)
+         pos=body.index(mark)
+ 
+-def bound_inventory(raw,data,opts,run,*,c03,status):
++def bound_inventory(raw,data,opts,run,*,c03,exit,prior):
+     """Additional offline V-B file binding. Never certifies file semantics or elapsed time."""
+-    if (type(status) is not int or status!=0 or type(c03) is not int or c03 not in (5,6)
++    if (type(c03) is not int or c03 not in (5,6)
+             or type(getattr(opts,'v3_c03_revision',None)) is not int or opts.v3_c03_revision!=c03
+             or opts.mode!='nora-stages' or opts.arm!='VO' or opts.v3_proof is not True
+             or opts.v3_hiz is not True or getattr(opts,'v3_merge',False) is not False
+             or type(opts.quality) is not int or opts.quality!=1
+             or type(opts.period) is not int or opts.period not in (0,1)):
+         raise ValueError('require successful fixed Standard V-B and matching revision')
++    require_closed(exit,prior,raw,data,run,c03,opts.period)
+     root=pins.J
+     if pins.digest(root/'compat.sha256')!=pins.COMPAT:
+         raise ValueError('untrusted receiver list')
+     manifest=pins.read(root/'compat.sha256')
+-    names=('receivers/V1/collector.py','compat7/I2/ledger_guard.py')
++    if pins.digest(root/'take8.sha256')!=pins.TAKE:
++        raise ValueError('untrusted R8 source list')
++    manifest.update({'owners8/'+key[11:]:h for key,h in pins.read(root/'take8.sha256').items()})
++    names=('owners8/V1/collector.py','compat7/I2/ledger_guard.py')
+     pins.check(root,{name:manifest[name] for name in names})
+     for name in names:
+         guard=runpy.run_path(str(root/name))
+         seal,_=guard['ledger_receipt'](raw,opts,run,0,exited=True)
+-        if seal is None: raise ValueError('unfinished public close')
++        first,_=guard['ledger_receipt'](prior.log,opts,run,0,exited=False)
++        if seal is None or seal!=first: raise ValueError('missing dual close before cleanup')
+         state=guard['ledger_state'](raw)
++        if guard['ledger_state'](prior.log)!=state:
++            raise ValueError('registration changed during cleanup')
+         if not state['parts'] or not all(p['artifacts'] for p in state['parts']):
+             raise ValueError('no per-file binding')
+         guard['ledger_files'](data,opts,run,seal,state)
++    require_closed(exit,prior,raw,data,run,c03,opts.period)
+     return seal
+--- a/endpoint.py
++++ b/endpoint.py
+@@ -79,7 +79,7 @@
+         record_test.reject(collector_profile.wiring,'V3',c03=invalid)
+     record_test.reject(collector_profile.wiring,'I2',c03=rev)
+     for label in collector_profile.OWNERS:
+-        _,flight,text=collector_profile.wiring(label,c03=rev)
++        _,flight,text=collector_profile.historical_wiring(label,c03=rev)
+         env=record_test.scope(text)
+         guard=env['ledger_receipt']
+         record_test.exercise(folder,good,rev,label,flight,text,env)
+--- a/record_test.py
++++ b/record_test.py
+@@ -7,7 +7,8 @@
+ import zlib
+ from types import SimpleNamespace as NS
+ import pins
+-from collector_profile import bound_inventory
++import child_test
++import file_test
+ from collector_profile import OWNERS, inspect_record, wiring
+ 
+ RUN='cpu6'
+@@ -33,10 +34,10 @@
+     except (ValueError,RuntimeError,TimeoutError,TypeError): return
+     raise AssertionError('unexpected acceptance '+str(f))
+ 
+-def files(data,variant):
++def files(data,variant,period=1):
+     data.mkdir()
+     crc={}
+-    for name,header,row in [('flight','quality,period,status,present_s','1,1,4,0'),
++    for name,header,row in [('flight','quality,period,status,present_s',f'1,{period},4,0'),
+                              ('nora','serial,present_seen,displayed','{},1,0'),
+                              ('route218','serial','{}')]:
+         body=(header+'\n'+''.join(row.format(i)+'\n' for i in range(1,691))).encode()
+@@ -44,7 +45,7 @@
+         crc[name+'.csv']=f'{zlib.crc32(body):08x}'
+     header='serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid\n'
+     (data/'v1.frames.csv').write_text(header+''.join(str(i)+',VO,'+'0,'*8+('0'*16+',')*4+'1\n' for i in range(1,691)))
+-    meta=dict(schema=1,quality=1,period=1,run=RUN,mode='nora-stages',rows=690,build='221',
++    meta=dict(schema=1,quality=1,period=period,run=RUN,mode='nora-stages',rows=690,build='221',
+               recovery=False,interrupted=False,files_crc32=crc,
+               lab=dict(schema=1,seal_version=2,seal=SEAL,requested='VO',actual='VO',
+                        partial='',build_scope='legacy',build_manifest='1'*64))
+@@ -73,6 +74,8 @@
+             return next(reads)
+         def poll(self):
+             events.append('poll')
++            if poll==0 and late_file and events.count('poll')==3:
++                late_file.write_bytes(b'changed after inventory')
+             return next(statuses)
+         def terminate(self): events.append('detach')
+         def wait(self,timeout):
+@@ -161,7 +164,7 @@
+     def run(**kw): invoke(env,good,data,rev,**kw)
+     run(poll=0,accept=True)
+     run(initial=0,after=0,poll=0,accept=True)
+-    run(wait=0,accept=True)
++    run(wait=0,accept=True)  # Historical R7 simulation, not evidence of natural exit.
+     for bad in (1,-15,False,0.0):
+         run(initial=bad,copies=0)
+         run(after=bad)
+@@ -175,7 +178,7 @@
+     run(late_file=source)
+     source.write_bytes(b'VB,690,cpu6\n')
+     check()
+-    print(owner,rev,'full record: poll/live wait/early-exit 0 accepted, 28 failures rejected; 13 absent files, 6 wrong variants, 7 bad seal versions rejected')
++    print(owner,rev,'R7 historical record: simulated wait=0 nonrepresentative, two poll=0 cases, 28 failures rejected; 13 absent files, 6 wrong variants, 7 bad seal versions rejected')
+     if owner=='V3':
+         # Compare the generated patch against the actual handoff, not a guessed revision.
+         nora=runpy.run_path(str(pins.J/'receivers/V3/host_hooks.py'))['forward']
+@@ -190,24 +193,59 @@
+         package=pins.J/'receivers/V3'/('c03-r7' if rev==6 else '')/'collector.patch'
+         assert ''.join(diff).encode()==package.read_bytes()
+         print('V3 delivered collector patch exact, protocol',rev)
+-    if owner=='V3':
+-        bound=listed(good,data)
+-        def strong(raw,code=0,options=None):
+-            return bound_inventory(raw,data,options or opts(rev),RUN,c03=rev,status=code)
+-        reject(strong,good)
+-        assert strong(bound)==SEAL
+-        for code in [False,None,-15,1,0.0]: reject(strong,bound,code)
+-        for key,bad in [('period',0),('quality',2),('v3_c03_revision',11-rev)]:
+-            wrong=opts(rev)
+-            setattr(wrong,key,bad)
+-            reject(strong,bound,0,wrong)
+-        for file in sorted(data.glob('v[13].*')):
+-            raw=file.read_bytes()
+-            file.write_bytes(b'X'+raw[1:])
+-            reject(strong,bound)
+-            file.write_bytes(raw)
+-        assert strong(bound)==SEAL
+-        print('V2 file binding: actual empty registration blocked; synthetic complete CRC inventory passed; 8 same-length corruptions blocked')
++    bound=file_test.exercise(good,listed,data,rev,opts,RUN,SEAL,reject)
++    if folder.name=='C7-G5-registry':
++        child_test.exercise(owner,env,bound,data,opts(rev),RUN,r8=False)
++    if folder.name!='C6-off-registry':
++        nora,plain,current=wiring(owner,c03=rev)
++        if owner=='V3':
++            patch8=pins.J/'owners8/V3'/('c03-r7' if rev==6 else '')/'collector.patch'
++            expected=[]
++            for name,value in [('duo-flight.py',current),('duo-nora.py',nora)]:
++                rel='platform/Apple/'+name
++                original=(pins.OPS/'I2/full'/rel).read_text()
++                expected.extend(difflib.unified_diff(original.splitlines(True),value.splitlines(True),
++                                                    fromfile='a/'+rel,tofile='b/'+rel))
++            assert ''.join(expected).encode()==patch8.read_bytes()
++            print('R8 V3 delivered collector patch exact, protocol',rev)
++        now=scope(current)
++        verify8=now['ledger_files']
++        reject(verify8,data,opts(rev),RUN,SEAL,state)
++        verify8(data,opts(rev),RUN,SEAL,now['ledger_state'](bound))
++        invoke(now,good,data,rev,poll=0)
++        invoke(now,bound,data,rev,poll=0,accept=True)
++        invoke(now,bound,data,rev,wait=0)
++        invoke(now,bound,data,rev,final=bound+STALE,poll=0)
++        for path in [data/'stages.csv',data/'v3.rows.csv']:
++            original=path.read_bytes()
++            invoke(now,bound,data,rev,poll=0,late_file=path)
++            path.write_bytes(original)
++        day=folder/(owner+'-VB-day')
++        files(day,'VB',period=0)
++        file_test.daylight(day,listed(good,day),opts,rev,RUN,SEAL,reject)
++        events=[]
++        class Unreaped:
++            def poll(self): return None
++            def terminate(self): events.append('stop')
++            def kill(self): events.append('kill')
++            def wait(self,timeout):
++                events.append('wait')
++                raise TimeoutError('unreaped fixture')
++        assert now['ledger_close_console'](Unreaped())==('cleanup_unreaped',None)
++        assert events==['stop','wait','kill','wait']
++        print(owner,rev,'R8 late V3 and I2 file changes rejected, unreaped timeout refused, day/dusk isolated')
++        for bad in [False,0.0,1,-15]:
++            invoke(now,bound,data,rev,initial=bad,copies=0)
++            invoke(now,bound,data,rev,after=bad)
++            invoke(now,bound,data,rev,poll=bad)
++        for bad in (None,False,0.0,1,-15):
++            invoke(now,bound,data,rev,wait=bad)
++        for name in OWNERS.values():
++            cook=runpy.run_path(str(pins.J/'owners8'/name))['after_flush']
++            reject(cook,current,c03=rev)
++            reject(cook,plain)
++        print('R8',owner,rev,'empty actual registration, local wait=0, stale close and stacked collectors rejected')
++        child_test.exercise(owner,now,bound,data,opts(rev),RUN,r8=True)
+     if owner=='V3' and rev==6:
+         i2=runpy.run_path(str(pins.J/'compat7/I2/ledger_patch.py'))['after_flush'](flight,c03=rev)
+         reject(inspect_record,i2,rev)
+--- a/replay.py
++++ b/replay.py
+@@ -6,21 +6,22 @@
+ import sys
+ import tempfile
+ import pins
+-from pins import J,OLD
++from pins import J,PARENT
+ 
+ SAME=('patch.py','hiz219.rs','hiz219.metal','hiz_math.rs','interface.sha256','ref_core.rs',
+       'ref_indirect.rs','soft219.rs','batches219.rs','batch_test.rs','side219.rs','archive-v1.csv',
+       'block_test.rs','blocks219.rs','rollback_test.py','costs.py','costs.csv','minimal.patch',
+-      'binding219.rs','binding_test.rs','companion.rs','companion_test.rs','endpoint.rs.in')
+-CHANGES=('chain.py','pins.py','check.py','pin_test.py','collector_profile.py','endpoint.py',
+-         'record_test.py','g5.py','matrix.py','cpu_test.rs','replay.py','api.md','impact.csv',
+-         'partners.sha256','review-inputs.sha256','compat.sha256','cohort.sha256')
++      'binding219.rs','binding_test.rs','companion.rs','companion_test.rs','endpoint.rs.in',
++      'chain.py','g5.py','matrix.py','cpu_test.rs','compat.sha256','cohort.sha256')
++CHANGES=('pins.py','check.py','pin_test.py','collector_profile.py','endpoint.py','record_test.py',
++         'replay.py','api.md','impact.csv','partners.sha256','review-inputs.sha256','take8.sha256',
++         'child_test.py','offline_close.py','file_test.py','page_fixture.py','page_model.rs','page_test.rs.in')
+ GENERATED=('minimal-c7-gp.patch','minimal-c7-off.patch')
+ # Versioned dependencies are copied by exact hash, not duplicated inside the patch.
+ def delta():
+     result=[]
+     for n in CHANGES:
+-        src=OLD/'V2'/n
++        src=PARENT/'V2'/n
+         old=src.read_text() if src.is_file() else ''
+         result.extend(difflib.unified_diff(old.splitlines(True),(J/n).read_text().splitlines(True),
+                       fromfile='a/'+n if old else '/dev/null',tofile='b/'+n))
+@@ -51,23 +52,25 @@
+     os.environ['TMPDIR']=str(tmp)
+     out=Path(tempfile.mkdtemp(prefix='replay-',dir=tmp))
+     for name in SAME+CHANGES:
+-        parent=OLD/'V2'/name
++        parent=PARENT/'V2'/name
+         if parent.is_file():
+             (out/name).write_bytes(parent.read_bytes())
+     patch=delta()
+-    assert (J/'from-r6.patch').read_bytes()==patch
++    assert (J/'from-r7.patch').read_bytes()==patch
+     subprocess.run(['/usr/bin/patch','-p1','-F','0','-f'],input=patch,cwd=out,check=True)
+     refs=[*pins.read(J/'compat.sha256'),*('cohort/'+n for n in pins.read(J/'cohort.sha256'))]
++    refs.extend('owners8/'+n[11:] for n in pins.read(J/'take8.sha256'))
+     for name in refs:
+         dest=out/name
+         dest.parent.mkdir(parents=True,exist_ok=True)
+-        dest.write_bytes((J/name).read_bytes())
++        src=J/name if name.startswith('owners8/') else PARENT/'V2'/name
++        dest.write_bytes(src.read_bytes())
+     subprocess.run([sys.executable,'-B','-c','import replay; replay.pins.verify(); replay._variants()'],cwd=out,check=True)
+     names=set(SAME+CHANGES+GENERATED)|set(refs)
+     assert names=={str(f.relative_to(out)) for f in out.rglob('*') if f.is_file()}
+     for name in names:
+         assert (J/name).read_bytes()==(out/name).read_bytes(),name
+     subprocess.run([sys.executable,'-B','-c','import pins; pins.verify()'],cwd=out,check=True)
+-    print('PASS R6 to R7 offline, byte-exact',len(names),'files, changes',len(CHANGES),'at',out)
++    print('PASS R7 to R8 offline, byte-exact',len(names),'files, changes',len(CHANGES),'at',out)
+ if __name__=='__main__':
+     replay()
+--- a/api.md
++++ b/api.md
+@@ -1,12 +1,11 @@
+-# 05 R7 V2 离线接口
++# 05 R8 V2 · 离线收尾
++Standard，默认 A，V/G 封存，禁止进包。R7 四件接口和 g5 保持原字节。新增离线退出证据和逐文件绑定检查，不以退出码或合成清单放行。J05-R7-01 为独立 CPU 模型，无接线，比较每次原绘生效状态、次序及合成样本。
+ 
+-Standard，默认 A，V、G 封存。只在本岗独立副本做 CPU 和静态检查，禁止进包。父本 reviews/R6/05/input/V2。interface.sha256 四件及 _adapter(mod,geom,scene,pipeline,render,v1) 不变，VB-I 只交 full 表。观察提案永不提交。空帧仍要求 VA 三控、同帧同代原绘及零 VB 载荷。
++## 独立复现
+ 
+-## 复现
++在此目录设置 `export TMPDIR="$PWD/tmp"`、`mkdir -p "$TMPDIR"`，用现有 Python 和 Rust 工具链依次执行 `python3 -Bu check.py`、`python3 -Bu pin_test.py`、`python3 -Bu replay.py`。到 replay.log 所示的私有重建目录再执行 `python3 -Bu check.py`。只运行离线 Python 子进程、单文件 CPU 夹具与源码解析，禁止调用实际控制台和工程安装入口。check.py 自建独立目录，失败即停止，无自动更新伙伴版本。
+ 
+-在本目录依次执行 `python3 -Bu check.py`、`python3 -Bu pin_test.py`、`python3 -Bu replay.py`。最后一项给出本目录 tmp 下重建目录，可在其中再执行 `python3 -Bu check.py`。仅依赖同卷 218、A1、R5/01 与 R6/01、05 冻结输入、两份审查及裁定、G1 R3/R5 原件、既有 Python 与 Rust 工具链。临时文件设 TMPDIR 为本目录 tmp。无需运行任何共享 apply、采集或构建命令。
+-
+-- `review-inputs.sha256`、`source-take.sha256` 和 `partners.sha256` 相对 D。取件为当时字节，复现使用私有副本。cohort 为 R6 V1/V3 原件，compat 为 R6 C03，compat7 为 R7 C03 和 I1/I2 所需子集，receivers 为 R7 V1/V3 子集。C03 只取 Apple 源码变换与登记器，未代行公共写口。新取件须重审。旧版收件器只用于反例。
+-- `matrix.py` 给出离线装配顺序。R7 使用 chain.before(receivers,compat7/C03,host=compat7,...)，依次 I2、I1、V1.plan、C03 负责的延迟挂钩及公共变换，然后原 G1 可选。VA 与 VM 不加 V2。VB 取 _adapter 或下述 g5.plan，附 patch.SOURCES，再用 R7 V3.prepare，最后 motion、map。I2.use_patch.transform 为末尾可选观测。不开此层只能谈编码，打开也不能证明实际显示。
+-- `minimal.patch` 保留 R6 历史装配的 C03 R5 + G1 R3 对照。R7 不装 G1 用 `minimal-c7-off.patch`。原 G1 R3 或 R5 GC3 用 `minimal-c7-gp.patch`，两者增量相同。G1 R5 的 VB 需显式取 `g5.plan(src)`，它只接受指定场景，保留主绘统计，另从 218 生成观察段。旧 _adapter 对 G1 R5 仍会拒绝。仅 G1 R3 组合核过 V3 交件最小补丁，R5 组合由实际 prepare 重生。禁止互换其他组件的补丁。回退按逆序撤销或弃用本岗副本。
+-- `collector_profile.wiring(owner,*,c03,merge=False)` 只返回离线文本。先 V3 转发，再单选 V1 或 V3 的 R7 收件器。c03 必填整数，5 无 unexpected，6 必须空数组，C03 R7 沿用 6。收件文本基于 V3 锁定的 I2 R6。V2 额外用 `bound_inventory(raw,data,opts,run,*,c03,status)` 检查 Standard VO VB 逐文件绑定，要求完整登记并核 R7 I2 和 V1 守卫。该接口只查已存证据，不能反证进程身份、时限或文件语义。空 artifacts 拒绝，仍须独立 I2/V1/V3 全验。
++- from-r7.patch 是相对 reviews/R7/05/input/V2 的源码差分。旧依赖从冻结原件取，新 V1/V3 收件器及两份补丁取 owners8 并核 take8.sha256。复现需同卷 218、A1、R5/01、R6/01 与 05、R7/01 与 05、G1 R3/R5、原审查和裁定。review-inputs.sha256、partners.sha256 与取件清单均相对 D。files.sha256 相对本目录。
++- 渲染接点沿用 R7。chain.before 只做内存装配。I2、I1、V1.plan、C03 公共接点、可选 G1。VB 在 V3.prepare 前才装 V2，之后 motion、map 和可选 use。minimal.patch 为旧 C03 R5 对照。C03 R7 对照依是否有 G1 分别重建 minimal-c7-gp.patch、minimal-c7-off.patch。G1 R5 的 VB 仅显式 g5.plan 可用，普通 _adapter 继续拒绝。三份均为离线复现件。停用即弃用私有副本或逆序撤回。
++- collector_profile.wiring(owner,*,c03,merge=False) 只返回 R8 文本。V3.forward 后在 V1、V3 中单选。整数 5 表示无 unexpected，6 表示必有空数组，C03 R7 用 6。historical_wiring 和 receivers 仅保留 R7 反例，cohort 更早。bound_inventory(raw,data,opts,run,*,c03,exit,prior) 额外核验 Standard 固定 VO 的 VB 文件。prior 是清理前已取件时的 offline_close.snapshot，exit 是 ExitEvidence，raw 为关后完整日志。严禁凭退出码、缺清单或补造登记通过。仅向离线语义检查提供候选，不能核证真实时限或进程身份。
++- page_fixture.build(out) 提取 218 四个原函数，仅注入 CPU 记录器。page_model.delayed(input,Selection{main,mirror}) 按页独立建模。先验证原输入，不合规不返回部分结果。effective 和 compare 核原序及每绘状态，history 只用合成样本。无运行时开关、GPU 入口或缓存。
+--- a/impact.csv
++++ b/impact.csv
+@@ -10,6 +10,9 @@
+ VA空选和主图原批,基页与所有22个紧凑页,全23页同帧重建原绘并查完成命令与同库同代及VA三控且无VB数据,companion_test.rs全空与混合两组690帧合成序列,真实空帧和基页上传身份及跨帧回收,V2及V3及V1
+ 管线实例和构建代,同帧实际库及诊断程序,仅完整同一实例和已安装代可用且不按请求推断或从旧协议补造,R7原件顺序和可选I2提交层逆变换及Programs反例,实际installed回调和逐帧程序凭据,C03及I2及V2
+ 收集器与两端登记,每趟固定VS或VO的主机取件,按装配锁定C03协议且登记顺序与请求一致并共用截止窗口,endpoint.py提取三轮登记器及record_test.py全流程替身,真实进程退出及文件能力和上屏回调分布,V1及V3及C03及I2
+-独立收件文件绑定,同趟固定Standard VO和VB逐项文件,退出整数零和同版本同印记及完整登记的长度与CRC全部吻合才可继续,两版强绑定夹具和八件等长篡改反例,真实登记仍空且需完整语义核验,V1及V3及I2及V2
++独立收件文件绑定,同趟固定Standard VO和VB逐项文件,无本端清理且已观察退出为整数零并同版同印记及完整登记长度和CRC全部吻合才可继续,两版空缺登记和八件等长篡改及十三件关后变化与日昏互斥反例,真实登记仍空且需完整语义核验,V1及V3及I2及V2
+ G1 R5地形观察,主图与独立深度重放,只认钉住的场景且主图统计和原序一字不动,g5.py和matrix.py正反回放,可选接线及逐样本实际覆盖,G1及V2及V3
+ 近裁面,主视图每帧每盒,齐次W下界须严格高于Z上界否则保留,跨面相切一ULP和远侧正控,斜轴整批及镜像独立覆盖,C04及V2
++退出与本端清理,每趟固定VO的最终收件,仅同一趟清理前后两份证据并要求退出来源与整数状态且逐文件复核,真实离线子进程含捕获终止后返回零及超时强杀回收,设备侧I2断开和实际回收协议,V1及V3及I2及V2
++逐页延后绑定,城市当前主图和独立镜像遍历,仅同帧同代同页同encoder同管线独占槽0且原偏移不变可省重绑,母本四个函数原文与CPU命令记录及空页干湿覆盖反例,真实GPU状态与跨视图像素,V2及V1及C04及V3
++逐样本模拟,每次原绘的四个合成样本,只在同目标内按GreaterEqual保留等深后写与未覆盖样本,先比生效状态再比全部输入及深度命中和颜色历史,真实覆盖深度材质混合及镜像飞行器,V2及V3
+--- a/partners.sha256
++++ b/partners.sha256
+@@ -2,79 +2,84 @@
+ d9c8c8a97064e4fb00e4030588d623eea4690c07e7b77882b21e61a9a6b24b9b  jobs/02/R3/G1/patch.py
+ e3d47000ade83977c293183139cdfbe3295eec4b8aec6042bdd2f616f5dfe7da  jobs/02/R5/G1/gp219.rs
+ f5d09782b0931b17934f29f9dc1e28c3c9c663dca4606a3866e982ca2d30d6f8  jobs/02/R5/G1/patch.py
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R7/V2/cohort/V1/c04b219.rs
+-ea0c10853fa73f7eb77084eb7678d43fbb7bc361ed4562a5b3190f65b9fd0e2d  jobs/05/R7/V2/cohort/V1/collector.py
+-9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R7/V2/cohort/V1/patch.py
+-8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R7/V2/cohort/V1/v219.rs
+-ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  jobs/05/R7/V2/cohort/V3/full-vb.sha256
+-3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  jobs/05/R7/V2/cohort/V3/host_hooks.py
+-bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R7/V2/cohort/V3/indirect.metal
+-0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R7/V2/cohort/V3/indirect.rs
+-23a06bb1865b0a0947f9e3451d009a7b186b90c503fe8e54e4ccf17e2245505a  jobs/05/R7/V2/cohort/V3/merge_probe.py
+-2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  jobs/05/R7/V2/cohort/V3/minimal-vb.patch
+-7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  jobs/05/R7/V2/cohort/V3/patch.py
+-9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R7/V2/cohort/V3/tail_io.rs
+-cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  jobs/05/R7/V2/cohort/V3/v3.rs
+-67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R7/V2/cohort/V3/v3_close.rs
+-0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R7/V2/cohort/V3/v3_core.rs
+-e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R7/V2/cohort/V3/v3_merge.rs
+-828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R7/V2/cohort/V3/v3_vb.rs
+-7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  jobs/05/R7/V2/compat/C03/patch.py
+-4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R7/V2/compat/C03/src/edits/10_lab_head.new
+-bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R7/V2/compat/C03/src/edits/10_lab_head.old
+-66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  jobs/05/R7/V2/compat/C03/src/edits/11_lab_test.new
+-03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R7/V2/compat/C03/src/edits/11_lab_test.old
+-121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R7/V2/compat/C03/src/edits/20_pipe_libs.new
+-2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R7/V2/compat/C03/src/edits/20_pipe_libs.old
+-02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  jobs/05/R7/V2/compat/C03/src/lab218_tail.rs
+-52da5d60d7376d2b4cc58e1b21a5900e9aad5b895502b6135dede0cfd02cc5d1  jobs/05/R7/V2/compat7/C03/api.md
+-bc8ce6c72fdbba71ecb0d8a289dbe8817a10da3208d53defba389c014e8e1bd3  jobs/05/R7/V2/compat7/C03/patch.py
+-4bbfe2a8db0f7e5251d431f3f6e8a00b891129f14dc8a67388e18f94c31edc42  jobs/05/R7/V2/compat7/C03/report.md
+-4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R7/V2/compat7/C03/src/edits/10_lab_head.new
+-bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R7/V2/compat7/C03/src/edits/10_lab_head.old
+-9269fb5eda981062c94095d91b99febb5ce19d34fef159f8e0bb259a429a1353  jobs/05/R7/V2/compat7/C03/src/edits/11_lab_test.new
+-03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R7/V2/compat7/C03/src/edits/11_lab_test.old
+-121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R7/V2/compat7/C03/src/edits/20_pipe_libs.new
+-2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R7/V2/compat7/C03/src/edits/20_pipe_libs.old
+-155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  jobs/05/R7/V2/compat7/C03/src/lab218_head.rs
+-038d37cef3ea93e9e7aed5eace41c4ab194a73b7fcbb75c84b6a934337835c7c  jobs/05/R7/V2/compat7/C03/src/lab218_tail.rs
+-c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  jobs/05/R7/V2/compat7/C03/src/lab219_build.rs
+-8c0d3c7405facfcef01393ab8e3ebb686079421cd92f9fe768d25f36fbea22cd  jobs/05/R7/V2/compat7/I1/patch.py
+-fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  jobs/05/R7/V2/compat7/I2/full/graphics/src/apple/trial.rs
+-61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb  jobs/05/R7/V2/compat7/I2/ledger_guard.py
+-dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85  jobs/05/R7/V2/compat7/I2/ledger_patch.py
+-a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  jobs/05/R7/V2/compat7/I2/map_cut219.rs
+-5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  jobs/05/R7/V2/compat7/I2/map_patch.py
+-efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  jobs/05/R7/V2/compat7/I2/motion_patch.py
+-0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  jobs/05/R7/V2/compat7/I2/patch.py
+-0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  jobs/05/R7/V2/compat7/I2/probe.rs
+-d451e1847d9bc89ea283c8f31be91e1394d8c0af2b06624a0135581ac6f4f5db  jobs/05/R7/V2/compat7/I2/use_patch.py
+-e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R7/V2/hiz219.metal
+-f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R7/V2/hiz219.rs
+-d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R7/V2/hiz_math.rs
+-a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R7/V2/patch.py
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R7/V2/receivers/V1/c04b219.rs
+-22ae5c46f0857ac3765ff2e42de5ccf5c351be2f2ae7c8454b0707b1f7ad4d94  jobs/05/R7/V2/receivers/V1/collector.py
+-9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R7/V2/receivers/V1/patch.py
+-8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R7/V2/receivers/V1/v219.rs
+-66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VA.sha256
+-b00b5f40237e0298e53fabb8e17f0c2a0bcf34788f3b545904671bf2cb526c5b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VB.sha256
+-66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R7/V2/receivers/V3/c03-r7/before-VM.sha256
+-75c17166213bd8d2832ded523d3c8d465ab907bbe57f8701d54fe4b16f3011a4  jobs/05/R7/V2/receivers/V3/c03-r7/collector.patch
+-b1490c1887b648e2030e0f31177f257381560df2e3708d69d31ae168f1b4b6a4  jobs/05/R7/V2/receivers/V3/c03-r7/minimal-vb.patch
+-bd884455cfabdead7983dce05cea3dc17377c58305f02780c63514344750f49e  jobs/05/R7/V2/receivers/V3/collector.patch
+-eaf4af248b8d6e0322c30e064e76fec5b6c97b4d1618e8f277b8a5449d342527  jobs/05/R7/V2/receivers/V3/host_hooks.py
+-bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R7/V2/receivers/V3/indirect.metal
+-0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R7/V2/receivers/V3/indirect.rs
+-1e74345aa5e0709f1f77ffa2c8988b003d2c3cb17c7f7a8fbb2611576f56160f  jobs/05/R7/V2/receivers/V3/merge_probe.py
+-fae10e5be1d71dd6b108961cf097a3fa7188834a79a77824b7e0121a31527aa2  jobs/05/R7/V2/receivers/V3/patch.py
+-9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R7/V2/receivers/V3/tail_io.rs
+-2f79c7a02a285c5dcd5e88fd7284414afb5d00fb4f6c5f61cef8ceec423afd42  jobs/05/R7/V2/receivers/V3/v3.rs
+-67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R7/V2/receivers/V3/v3_close.rs
+-0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R7/V2/receivers/V3/v3_core.rs
+-e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R7/V2/receivers/V3/v3_merge.rs
+-828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R7/V2/receivers/V3/v3_vb.rs
+-d5f6da8634fabf4c8f4df3bddf197c76c0e1671758f2b7f82ffb8b9cd1317d24  jobs/05/R7/V2/source-take.sha256
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R8/V2/cohort/V1/c04b219.rs
++ea0c10853fa73f7eb77084eb7678d43fbb7bc361ed4562a5b3190f65b9fd0e2d  jobs/05/R8/V2/cohort/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R8/V2/cohort/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R8/V2/cohort/V1/v219.rs
++ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  jobs/05/R8/V2/cohort/V3/full-vb.sha256
++3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  jobs/05/R8/V2/cohort/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R8/V2/cohort/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R8/V2/cohort/V3/indirect.rs
++23a06bb1865b0a0947f9e3451d009a7b186b90c503fe8e54e4ccf17e2245505a  jobs/05/R8/V2/cohort/V3/merge_probe.py
++2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  jobs/05/R8/V2/cohort/V3/minimal-vb.patch
++7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  jobs/05/R8/V2/cohort/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R8/V2/cohort/V3/tail_io.rs
++cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  jobs/05/R8/V2/cohort/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R8/V2/cohort/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R8/V2/cohort/V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R8/V2/cohort/V3/v3_merge.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R8/V2/cohort/V3/v3_vb.rs
++7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  jobs/05/R8/V2/compat/C03/patch.py
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R8/V2/compat/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R8/V2/compat/C03/src/edits/10_lab_head.old
++66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  jobs/05/R8/V2/compat/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R8/V2/compat/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R8/V2/compat/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R8/V2/compat/C03/src/edits/20_pipe_libs.old
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  jobs/05/R8/V2/compat/C03/src/lab218_tail.rs
++52da5d60d7376d2b4cc58e1b21a5900e9aad5b895502b6135dede0cfd02cc5d1  jobs/05/R8/V2/compat7/C03/api.md
++bc8ce6c72fdbba71ecb0d8a289dbe8817a10da3208d53defba389c014e8e1bd3  jobs/05/R8/V2/compat7/C03/patch.py
++4bbfe2a8db0f7e5251d431f3f6e8a00b891129f14dc8a67388e18f94c31edc42  jobs/05/R8/V2/compat7/C03/report.md
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R8/V2/compat7/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R8/V2/compat7/C03/src/edits/10_lab_head.old
++9269fb5eda981062c94095d91b99febb5ce19d34fef159f8e0bb259a429a1353  jobs/05/R8/V2/compat7/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R8/V2/compat7/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R8/V2/compat7/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R8/V2/compat7/C03/src/edits/20_pipe_libs.old
++155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  jobs/05/R8/V2/compat7/C03/src/lab218_head.rs
++038d37cef3ea93e9e7aed5eace41c4ab194a73b7fcbb75c84b6a934337835c7c  jobs/05/R8/V2/compat7/C03/src/lab218_tail.rs
++c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  jobs/05/R8/V2/compat7/C03/src/lab219_build.rs
++8c0d3c7405facfcef01393ab8e3ebb686079421cd92f9fe768d25f36fbea22cd  jobs/05/R8/V2/compat7/I1/patch.py
++fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  jobs/05/R8/V2/compat7/I2/full/graphics/src/apple/trial.rs
++61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb  jobs/05/R8/V2/compat7/I2/ledger_guard.py
++dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85  jobs/05/R8/V2/compat7/I2/ledger_patch.py
++a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  jobs/05/R8/V2/compat7/I2/map_cut219.rs
++5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  jobs/05/R8/V2/compat7/I2/map_patch.py
++efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  jobs/05/R8/V2/compat7/I2/motion_patch.py
++0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  jobs/05/R8/V2/compat7/I2/patch.py
++0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  jobs/05/R8/V2/compat7/I2/probe.rs
++d451e1847d9bc89ea283c8f31be91e1394d8c0af2b06624a0135581ac6f4f5db  jobs/05/R8/V2/compat7/I2/use_patch.py
++e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R8/V2/hiz219.metal
++f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R8/V2/hiz219.rs
++d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R8/V2/hiz_math.rs
++04dedb370b8773ca8968a3db36914d98b27fbe4d492b40f1769d0a2aab825b55  jobs/05/R8/V2/owners8/V1/collector.py
++da7c5c198a755738e39b06a06c838ea2b08543e49c2a6ee3893a4432c4238e88  jobs/05/R8/V2/owners8/V3/c03-r7/collector.patch
++e9113cd7e6aa408442320422e2d2cce98ff4ef7bc6d5bd4fdab4c2b3c83a72a2  jobs/05/R8/V2/owners8/V3/collector.patch
++81017a5909910ff7029e720cd7cfa4c3f745b7838c42e6e2a9b78c3fae3cedaf  jobs/05/R8/V2/owners8/V3/host_hooks.py
++a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R8/V2/patch.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R8/V2/receivers/V1/c04b219.rs
++22ae5c46f0857ac3765ff2e42de5ccf5c351be2f2ae7c8454b0707b1f7ad4d94  jobs/05/R8/V2/receivers/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R8/V2/receivers/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R8/V2/receivers/V1/v219.rs
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R8/V2/receivers/V3/c03-r7/before-VA.sha256
++b00b5f40237e0298e53fabb8e17f0c2a0bcf34788f3b545904671bf2cb526c5b  jobs/05/R8/V2/receivers/V3/c03-r7/before-VB.sha256
++66041846c1037e8bf7038b996f0cf97b68d95892a78d3d32af5a606b68a4721b  jobs/05/R8/V2/receivers/V3/c03-r7/before-VM.sha256
++75c17166213bd8d2832ded523d3c8d465ab907bbe57f8701d54fe4b16f3011a4  jobs/05/R8/V2/receivers/V3/c03-r7/collector.patch
++b1490c1887b648e2030e0f31177f257381560df2e3708d69d31ae168f1b4b6a4  jobs/05/R8/V2/receivers/V3/c03-r7/minimal-vb.patch
++bd884455cfabdead7983dce05cea3dc17377c58305f02780c63514344750f49e  jobs/05/R8/V2/receivers/V3/collector.patch
++eaf4af248b8d6e0322c30e064e76fec5b6c97b4d1618e8f277b8a5449d342527  jobs/05/R8/V2/receivers/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R8/V2/receivers/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R8/V2/receivers/V3/indirect.rs
++1e74345aa5e0709f1f77ffa2c8988b003d2c3cb17c7f7a8fbb2611576f56160f  jobs/05/R8/V2/receivers/V3/merge_probe.py
++fae10e5be1d71dd6b108961cf097a3fa7188834a79a77824b7e0121a31527aa2  jobs/05/R8/V2/receivers/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R8/V2/receivers/V3/tail_io.rs
++2f79c7a02a285c5dcd5e88fd7284414afb5d00fb4f6c5f61cef8ceec423afd42  jobs/05/R8/V2/receivers/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R8/V2/receivers/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R8/V2/receivers/V3/v3_core.rs
++e92c4d2097d469bd4317c9d86bba50e5ff8b3972199fd81f940584acf9ff6439  jobs/05/R8/V2/receivers/V3/v3_merge.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R8/V2/receivers/V3/v3_vb.rs
++d5f6da8634fabf4c8f4df3bddf197c76c0e1671758f2b7f82ffb8b9cd1317d24  jobs/05/R8/V2/source-take.sha256
++705547d0595390a8920c41febf973a94f7502a8514f5fe3efc76a24d9dc4f839  jobs/05/R8/V2/take8.sha256
+ 7eb6f0b7fd1345921cd10e80a169dbb8ab25e97c3ea8ff25af1295eee2172f29  reviews/R5/01/input/C03/patch.py
+ 4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  reviews/R5/01/input/C03/src/edits/10_lab_head.new
+ bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  reviews/R5/01/input/C03/src/edits/10_lab_head.old
+@@ -189,3 +194,13 @@
+ 9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  reviews/R6/05/input/V1/patch.py
+ 3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  reviews/R6/05/input/V3/host_hooks.py
+ 7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  reviews/R6/05/input/V3/patch.py
++bc8ce6c72fdbba71ecb0d8a289dbe8817a10da3208d53defba389c014e8e1bd3  reviews/R7/01/input/C03/patch.py
++61415ffc36e986280a7180299d22e18eb74c9d447eb3b25ad399f2fa05ecc5cb  reviews/R7/01/input/I2/ledger_guard.py
++dd6b8373fde622cfd6e704c3e8cae2a54458b1c013d024e4233852545ec1fa85  reviews/R7/01/input/I2/ledger_patch.py
++d451e1847d9bc89ea283c8f31be91e1394d8c0af2b06624a0135581ac6f4f5db  reviews/R7/01/input/I2/use_patch.py
++22ae5c46f0857ac3765ff2e42de5ccf5c351be2f2ae7c8454b0707b1f7ad4d94  reviews/R7/05/input/V1/collector.py
++f9cb856c6533e81b8d5c7b9f108093e969ee7a51cd7e4a9ff60e1491381c8954  reviews/R7/05/input/V1/evidence/windows.csv
++9cb71a904a9b4227a26356e37c77d9bb0245331eb17581e07edcd3a89dc34acc  reviews/R7/05/input/V1/full/graphics/src/apple/geometry.rs
++3dd5d838fcff0dd606aacfd309f579813f09e06279fd2af1bd0cf5b263aa56e9  reviews/R7/05/input/V1/full/graphics/src/apple/scene.rs
++87a881b2518a6ac3a9ba7f94f8c0907d1b802afea1740147c848c65b48d36cf6  reviews/R7/05/input/V2/files.sha256
++eaf4af248b8d6e0322c30e064e76fec5b6c97b4d1618e8f277b8a5449d342527  reviews/R7/05/input/V3/host_hooks.py
+--- a/review-inputs.sha256
++++ b/review-inputs.sha256
+@@ -8,3 +8,8 @@
+ 03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513  baseline/A1.sha256
+ f5d09782b0931b17934f29f9dc1e28c3c9c663dca4606a3866e982ca2d30d6f8  jobs/02/R5/G1/patch.py
+ e3d47000ade83977c293183139cdfbe3295eec4b8aec6042bdd2f616f5dfe7da  jobs/02/R5/G1/gp219.rs
++662e024b061bfaefb5f64a05ba400741463f5c8b9dc3115816a636da72aad23a  jobs/05/R7/N05/report.md
++101288637b45999d89b8c05f565045aacf31fd5d173b9d85ca538081df6f9153  jobs/05/R7/J05/report.md
++7c39dab2dd40318a5a6efb3eed3275e1a8b821877c8cfff99ca5246fc5dd8d7c  reviews/R7/05/input.sha256
++5090d5eae74c982ffd9af38e752827b4bf2bfcea9e7f8093d62dc044be569a93  reviews/R7/05/decision.md
++490b72ef823f48d3e88a99efa169c4a238df6c3b7cca0395c9b3f1577f04cc20  reviews/R7/01/input.sha256
+--- /dev/null
++++ b/take8.sha256
+@@ -0,0 +1,4 @@
++04dedb370b8773ca8968a3db36914d98b27fbe4d492b40f1769d0a2aab825b55  jobs/05/R8/V1/collector.py
++81017a5909910ff7029e720cd7cfa4c3f745b7838c42e6e2a9b78c3fae3cedaf  jobs/05/R8/V3/host_hooks.py
++e9113cd7e6aa408442320422e2d2cce98ff4ef7bc6d5bd4fdab4c2b3c83a72a2  jobs/05/R8/V3/collector.patch
++da7c5c198a755738e39b06a06c838ea2b08543e49c2a6ee3893a4432c4238e88  jobs/05/R8/V3/c03-r7/collector.patch
+--- /dev/null
++++ b/child_test.py
+@@ -0,0 +1,109 @@
++"""Only our short-lived Python children. The console, copy and device are pure doubles."""
++import io
++import signal
++import subprocess
++import sys
++from types import SimpleNamespace as NS
++from offline_close import ExitEvidence, snapshot
++from collector_profile import bound_inventory
++
++# Child handshakes before tests use a signal. No elapsed-time assertion.
++CHILD="""import os,signal,sys
++mode=sys.argv[1]
++if mode=='ignore': signal.signal(signal.SIGTERM,signal.SIG_IGN)
++elif mode=='handled': signal.signal(signal.SIGTERM,lambda *_: os._exit(0))
++else: signal.signal(signal.SIGTERM,signal.SIG_DFL)
++os.write(1,b'R')
++cmd=os.read(0,1)
++if cmd==b'E': os.kill(os.getpid(),signal.SIGTERM)
++os._exit(1 if cmd==b'F' else 0)
++"""
++
++def exercise(owner,env,raw,data,opts,run,*,r8):
++    rev=opts.v3_c03_revision
++    cases={'natural':(0,'observed-zero'),'failed':(1,'error-exit'),
++           'signal':(-signal.SIGTERM,'external-or-unattributed-signal'),
++           'stop':(-signal.SIGTERM,'local-cleanup'),'handled':(0,'local-cleanup'),
++           'ignore':(-signal.SIGKILL,'timeout-or-kill')}
++    for mode,(code,reason) in cases.items():
++        with subprocess.Popen([sys.executable,'-I','-S','-B','-c',CHILD,mode],
++                              stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:
++            class Transport:
++                pulls=polls=0
++                local_stop=timeout=killed=False
++                waited=prior=last=None
++                def __truediv__(self,key):
++                    assert key in ('data','launch.log')
++                    return data if key=='data' else self
++                def open(self,mode):
++                    assert mode=='xb'
++                    return io.BytesIO()
++                def read_bytes(self): return raw
++                def copy(self,args,check):
++                    assert args[2:5]==['device','copy','from'] and check
++                    self.pulls+=1
++                def poll(self):
++                    self.polls+=1
++                    if self.polls==3:
++                        self.prior=snapshot(raw,data,run,rev,opts.period)
++                        if mode in ('natural','failed','signal'):
++                            child.stdin.write({'natural':b'Z','failed':b'F','signal':b'E'}[mode])
++                            child.stdin.flush()
++                            child.wait()
++                        self.last=child.poll()
++                        return self.last
++                    assert child.poll() is None
++                    return None
++                def terminate(self):
++                    self.local_stop=True
++                    child.terminate()
++                def kill(self):
++                    assert self.timeout and self.local_stop and not self.killed
++                    self.killed=True
++                    child.kill()
++                def wait(self,timeout):
++                    assert timeout==15
++                    try:
++                        # Force the real TimeoutExpired path without waiting for a deadline.
++                        self.waited=child.wait(timeout=0) if mode=='ignore' and not self.killed else child.wait()
++                        return self.waited
++                    except subprocess.TimeoutExpired:
++                        self.timeout=True
++                        raise
++            t=Transport()
++            env.update(BUNDLE='inert',subprocess=NS(Popen=lambda *a,**kw:t,STDOUT=None,run=t.copy),
++                       time=NS(monotonic=lambda:1))
++            # Do not let a previous result on the options object satisfy this test.
++            setattr(opts,owner.lower()+'_console_exit',None)
++            accepted=False
++            try:
++                assert child.stdout.read(1)==b'R'
++                status=env['record']('stub',t,run,opts)
++                assert type(status) is int and status==0
++                accepted=True
++            except subprocess.TimeoutExpired:
++                assert not r8 and mode=='ignore' and t.timeout
++            except RuntimeError as err:
++                assert 'Invalid final console state' in str(err) or 'Unproven console exit' in str(err),err
++            finally:
++                # R7 does not reap an unresponsive child. Only this private harness owns it.
++                if child.poll() is None:
++                    t.killed=True
++                    child.kill()
++                child.wait()
++            assert child.returncode==code and t.pulls==1 and t.polls==3
++            assert accepted==(mode=='natural' or (not r8 and mode=='handled'))
++            if r8:
++                cause='cleanup_kill' if t.timeout else 'cleanup_terminate' if t.local_stop else 'observed'
++                assert getattr(opts,owner.lower()+'_console_exit')==(cause,code)
++                if mode=='ignore': assert t.waited==-signal.SIGKILL
++            assert t.killed==t.timeout==(mode=='ignore')
++            proof=ExitEvidence(t.last,t.local_stop,t.waited,t.timeout,t.killed,child.returncode)
++            assert proof.reason()==reason
++            try:
++                bound_inventory(raw,data,opts,run,c03=rev,exit=proof,prior=t.prior)
++            except ValueError as err:
++                assert mode!='natural' and 'observed zero' in str(err),err
++            else: assert mode=='natural'
++            print('R8' if r8 else 'R7',owner,'offline child',mode,'exit',child.returncode,'local stop',t.local_stop,
++                  'kill actor',('owner' if r8 else 'harness') if t.killed else 'none','owner returned zero',accepted,'gate',reason)
+--- /dev/null
++++ b/offline_close.py
+@@ -0,0 +1,82 @@
++"""Offline observations for the V-B file gate. Never sends a signal or launches a process."""
++from dataclasses import dataclass
++from hashlib import sha256
++import os
++import stat
++
++FILES=frozenset(('flight.csv','nora.csv','route218.csv','v1.frames.csv','nora219.json','stages.csv',
++                 'v3.frames.csv','v3.pages.csv','v3.controls.csv','v3.rows.csv','v3.groups.csv',
++                 'v3.vb.csv','v3.seal'))
++
++@dataclass(frozen=True)
++class ExitEvidence:
++    # Observations at cleanup, after the tail and file checks. No inference from a signal.
++    poll: object
++    local_stop: bool
++    waited: object
++    timeout: bool
++    killed: bool
++    returncode: object
++
++    def reason(self):
++        if any(type(x) is not bool for x in (self.local_stop,self.timeout,self.killed)):
++            return 'invalid'
++        if self.timeout or self.killed:
++            return 'timeout-or-kill'
++        if self.local_stop:
++            return 'local-cleanup'
++        if self.waited is not None or type(self.poll) is not int or type(self.returncode) is not int:
++            return 'unknown'
++        if self.poll!=self.returncode:
++            return 'conflict'
++        if self.poll<0:
++            return 'external-or-unattributed-signal'
++        return 'observed-zero' if self.poll==0 else 'error-exit'
++
++@dataclass(frozen=True)
++class Snapshot:
++    run: str
++    rev: int
++    period: int
++    root: tuple
++    log: bytes
++    files: tuple
++
++def identity(st):
++    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink)
++
++def snapshot(raw,data,run,rev,period):
++    if (type(raw) is not bytes or not raw or len(raw)>4194304 or not raw.endswith(b'\n')
++        or type(run) is not str or not run or type(rev) is not int or rev not in (5,6)
++        or type(period) is not int or period not in (0,1)):
++        raise ValueError('missing snapshot identity')
++    if data.resolve(strict=True)!=data or not data.is_dir():
++        raise ValueError('not an isolated data directory')
++    root=identity(data.lstat())
++    if {p.name for p in data.iterdir()}!=FILES: raise ValueError('wrong VB file set')
++    rows=[]
++    for name in sorted(FILES):
++        p=data/name
++        st=p.lstat()
++        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size<=0:
++            raise ValueError('not a unique nonempty regular file')
++        h=sha256()
++        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
++            before=identity(st)
++            if identity(os.fstat(f.fileno()))!=before: raise ValueError('file replaced before read')
++            for chunk in iter(lambda:f.read(262144),b''): h.update(chunk)
++            if identity(os.fstat(f.fileno()))!=before or identity(p.lstat())!=before:
++                raise ValueError('unstable file')
++        rows.append((name,before,h.digest()))
++    if identity(data.lstat())!=root:
++        raise ValueError('unstable data directory')
++    return Snapshot(run,rev,period,root,raw,tuple(rows))
++
++def require_closed(exit,prior,raw,data,run,rev,period):
++    if type(exit) is not ExitEvidence or exit.reason()!='observed-zero':
++        raise ValueError('no independently observed observed zero exit')
++    if type(prior) is not Snapshot or type(raw) is not bytes or type(prior.log) is not bytes or not raw.startswith(prior.log):
++        raise ValueError('missing pre-close snapshot or replaced console')
++    now=snapshot(raw,data,run,rev,period)
++    if Snapshot(run,rev,period,now.root,prior.log,now.files)!=prior:
++        raise ValueError('different run, directory, revision or file bytes after close')
+--- /dev/null
++++ b/file_test.py
+@@ -0,0 +1,77 @@
++"""Only synthetic registrations. No reconstruction of missing artifacts for actual runs."""
++import json
++from dataclasses import replace
++from offline_close import ExitEvidence,snapshot
++from collector_profile import bound_inventory
++
++def exercise(good,listed,data,rev,opts,run,seal,reject):
++    ok=ExitEvidence(0,False,None,False,False,0)
++    bound=listed(good,data)
++    def prior(raw): return snapshot(raw,data,run,rev,1)
++    def verify(raw,proof=ok,options=None,before=None):
++        return bound_inventory(raw,data,options or opts(rev),run,c03=rev,exit=proof,
++                               prior=prior(raw) if before is None else before)
++    assert verify(bound)==seal
++    reject(verify,good)
++    prefix,body=bound.split(b'Duo219 closed ')
++    def mutate(change):
++        state=json.loads(body)
++        change(state['parts'])
++        reject(verify,prefix+b'Duo219 closed '+json.dumps(state).encode()+b'\n')
++    mutate(lambda parts:parts.clear())
++    mutate(lambda parts:parts[0]['artifacts'].clear())
++    mutate(lambda parts:parts[1]['artifacts'].clear())
++    mutate(lambda parts:parts[1]['artifacts'].pop())
++    mutate(lambda parts:parts[1]['artifacts'].__setitem__(0,parts[1]['artifacts'][1]))
++    mutate(lambda parts:parts[1]['artifacts'].__setitem__(0,parts[0]['artifacts'][0]))
++    mutate(lambda parts:parts[1]['artifacts'][0].update(bytes=True))
++    mutate(lambda parts:parts[1]['artifacts'][0].update(crc32='wrong'))
++    for code in [0,None,False,0.0,1,-15]:
++        reject(verify,bound,code)
++    for kwargs in [dict(poll=None,waited=0),dict(poll=False),dict(returncode=0.0),
++                   dict(local_stop=True),dict(local_stop=0),dict(timeout=True),dict(killed=True),
++                   dict(returncode=-15),dict(poll=-15,returncode=-15)]:
++        reject(verify,bound,replace(ok,**kwargs))
++    for key,bad in [('period',0),('quality',2),('v3_c03_revision',11-rev)]:
++        wrong=opts(rev)
++        setattr(wrong,key,bad)
++        reject(verify,bound,ok,wrong)
++    for file in sorted(data.glob('v[13].*')):
++        raw=file.read_bytes()
++        file.write_bytes(b'X'+raw[1:])
++        reject(verify,bound)
++        file.write_bytes(raw)
++    # Prove stability of all 13 items even when the changed file is not in V1/V3 CRCs.
++    for file in sorted(data.iterdir()):
++        before=prior(bound)
++        blob=file.read_bytes()
++        file.write_bytes(b'X'+blob[1:])
++        reject(verify,bound,ok,None,before)
++        file.write_bytes(blob)
++    path=data/'stages.csv'
++    before=prior(bound)
++    alt=data.parent/'new-stages'
++    alt.write_bytes(path.read_bytes())
++    alt.replace(path)
++    reject(verify,bound,ok,None,before)
++    before=prior(bound)
++    reject(verify,bound,ok,None,replace(before,run='other'))
++    reject(verify,bound,ok,None,replace(before,rev=11-rev))
++    reject(verify,bound,ok,None,replace(before,log=b'other\n'))
++    reject(verify,bound+b'Duo219 stale close_part V1 after close\n',ok,None,before)
++    reject(verify,bound,ok,None,replace(before,log=prefix))
++    reject(verify,bound,ok,None,replace(before,log=bound.split(b'V219 closed')[0]))
++    assert verify(bound,ok,None,before)==seal
++    assert verify(bound+b'normal trailing line\n',ok,None,before)==seal
++    print('VB offline binding: empty actual, 8 malformed manifests, 15 exit faults, 8 CRC changes, 13 late changes, replacement and stale logs rejected')
++    return bound
++
++def daylight(data,raw,opts,rev,run,seal,reject):
++    before=snapshot(raw,data,run,rev,0)
++    ok=ExitEvidence(0,False,None,False,False,0)
++    option=opts(rev)
++    option.period=0
++    assert bound_inventory(raw,data,option,run,c03=rev,exit=ok,prior=before)==seal
++    option.period=1
++    reject(bound_inventory,raw,data,option,run,c03=rev,exit=ok,prior=before)
++    reject(bound_inventory,raw,data,option,run,c03=rev,exit=ok,prior=replace(before,period=1))
+--- /dev/null
++++ b/page_fixture.py
+@@ -0,0 +1,33 @@
++"""Extract four unchanged functions from the pinned 218 Apple source."""
++from pathlib import Path
++import pins
++
++def build(out):
++    baseline=pins.D/'baseline/src218'
++    hashes=pins.read(pins.D/'baseline/218.sha256')
++    def read(rel):
++        file=baseline/rel
++        assert pins.digest(file)==hashes[rel]
++        return file.read_text()
++    geo=read('graphics/src/apple/geometry.rs')
++    scene=read('graphics/src/apple/scene.rs')
++    survey=read('graphics/src/world/survey.rs')
++    def span(src,start,end):
++        assert src.count(start)==1
++        i=src.index(start)
++        return src[i:src.index(end,i)]
++    draw=span(geo,'    pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {','    pub(super) fn has_trees(')
++    runs=span(scene,"fn subset<'a>(",'fn triangle(e: &Encoder')
++    mirror=span(survey,'pub(crate) fn mirror_runs(', '#[cfg(test)]')
++    full=pins.PARENT/'V1/full/graphics/src/apple'
++    assert draw in (full/'geometry.rs').read_text() and runs in (full/'scene.rs').read_text()
++    text=(pins.J/'page_test.rs.in').read_text()
++    for token,body in [('DRAW',draw),('RUNS',runs),('MIRROR',mirror)]:
++        mark='/* '+token+' */'
++        assert text.count(mark)==1
++        text=text.replace(mark,body)
++    (out/'page_model.rs').write_bytes((pins.J/'page_model.rs').read_bytes())
++    path=out/'page_test.rs'
++    path.write_text(text)
++    print('218 real draw, subset, reflected_runs and mirror_runs with a CPU command recorder')
++    return path
+--- /dev/null
++++ b/page_model.rs
+@@ -0,0 +1,286 @@
++// Isolated CPU trace model. No production encoder, renderer or device dependency.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Pass {
++    Main,
++    Mirror,
++    Other,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Page {
++    pub epoch: u64,
++    pub frame: u64,
++    pub pass: Pass,
++    pub encoder: u64,
++    pub page: u32,
++    pub generation: u64,
++    pub vertex: u64,
++    pub index: u64,
++    pub width: u8,
++    pub count: u32,
++    pub layout: u64,
++    pub exclusive: bool,
++    pub planar_encoded: bool,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Binding {
++    pub id: u64,
++    pub generation: u64,
++    pub offset: u64,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Index {
++    pub id: u64,
++    pub width: u8,
++    pub offset: u64,
++    pub count: u64,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Foreign {
++    Cover,
++    Aircraft,
++    Unknown,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Op {
++    Begin(Page),
++    Pipe(u32),
++    Bind(Binding),
++    Draw(Index),
++    Clobber(Foreign),
++    End,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Selection {
++    pub main: bool,
++    pub mirror: bool,
++}
++type Result<T> = std::result::Result<T, &'static str>;
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Effective {
++    pub page: Page,
++    pub pipe: u32,
++    pub binding: Binding,
++    pub index: Index,
++}
++
++fn valid(p: Page) -> bool {
++    [
++        p.epoch,
++        p.frame,
++        p.encoder,
++        p.generation,
++        p.vertex,
++        p.index,
++        p.layout,
++    ]
++    .iter()
++    .all(|&x| x != 0)
++        && matches!(p.width, 2 | 4)
++        && p.vertex != p.index
++        && (p.pass != Pass::Mirror || p.planar_encoded)
++}
++
++// Only accepts the original A trace: each nonempty draw has its own adjacent bind.
++// Construct everything privately. A validation failure returns no partial trace.
++pub fn delayed(input: &[Op], select: Selection) -> Result<Vec<Op>> {
++    let mut out = Vec::with_capacity(input.len());
++    let (mut page, mut pipe, mut bound, mut pending) = (None, None, None, None);
++    let mut stamp = None;
++    let mut published = std::collections::BTreeMap::new();
++    let mut audited = false;
++    for &op in input {
++        if pending.is_some() && !matches!(op, Op::Draw(_)) {
++            return Err("unpaired original bind");
++        }
++        match op {
++            Op::Begin(p) => {
++                if !valid(p) || page.is_some() {
++                    return Err("page");
++                }
++                if *stamp.get_or_insert((p.epoch, p.frame)) != (p.epoch, p.frame) {
++                    return Err("mixed frame");
++                }
++                if p.pass != Pass::Other {
++                    let identity = (p.generation, p.vertex, p.index, p.width, p.count, p.layout);
++                    if *published.entry(p.page).or_insert(identity) != identity {
++                        return Err("same page changed within committed frame");
++                    }
++                }
++                page = Some(p);
++                bound = None;
++                pipe = None;
++                audited = p.exclusive
++                    && match p.pass {
++                        Pass::Main => select.main,
++                        Pass::Mirror => select.mirror,
++                        Pass::Other => false,
++                    };
++            }
++            Op::Pipe(id) => {
++                if page.is_none() || id == 0 {
++                    return Err("pipeline");
++                }
++                // Even a dry/wet/dry switch with equal strides is a binding boundary.
++                pipe = Some(id);
++                bound = None;
++            }
++            Op::Clobber(kind) => {
++                if page.is_none() {
++                    return Err("outside page");
++                }
++                bound = None;
++                pipe = None;
++                if kind == Foreign::Unknown {
++                    audited = false
++                }
++            }
++            Op::Bind(v) => {
++                let p = page.ok_or("binding outside page")?;
++                if v.generation != p.generation
++                    || v.id != p.vertex
++                    || v.offset != 0
++                    || pipe.is_none()
++                {
++                    return Err("binding drift");
++                }
++                pending = Some(v);
++                continue;
++            }
++            Op::Draw(i) => {
++                let p = page.ok_or("draw outside page")?;
++                let v = pending.take().ok_or("missing original bind")?;
++                if i.id != p.index
++                    || i.width != p.width
++                    || i.count == 0
++                    || i.count % 3 != 0
++                    || i.offset % u64::from(i.width) != 0
++                    || (i.offset / u64::from(i.width))
++                        .checked_add(i.count)
++                        .is_none_or(|end| end > u64::from(p.count))
++                {
++                    return Err("index drift");
++                }
++                if !audited || bound != Some(v) {
++                    out.push(Op::Bind(v))
++                }
++                bound = Some(v);
++            }
++            Op::End => {
++                page.take().ok_or("unmatched page end")?;
++                bound = None;
++                pipe = None;
++            }
++        }
++        out.push(op);
++    }
++    if page.is_some() || pending.is_some() || stamp.is_none() {
++        return Err("incomplete page list");
++    }
++    Ok(out)
++}
++
++// Independent interpreter of the state that reaches each draw. It never infers a
++// binding from the current page. A slot-0 write destroys the last known binding.
++pub fn effective(ops: &[Op]) -> Result<Vec<Effective>> {
++    let (mut page, mut pipe, mut slot) = (None, None, None);
++    let mut rows = Vec::new();
++    for (at, &op) in ops.iter().enumerate() {
++        if matches!(op, Op::Bind(_)) && !matches!(ops.get(at + 1), Some(Op::Draw(_))) {
++            return Err("spurious bind");
++        }
++        match op {
++            Op::Begin(p) => {
++                if page.replace(p).is_some() {
++                    return Err("nested");
++                };
++                slot = None;
++                pipe = None;
++            }
++            Op::End => {
++                page.take().ok_or("end")?;
++                slot = None;
++                pipe = None;
++            }
++            Op::Clobber(_) => {
++                slot = None;
++                pipe = None;
++            }
++            Op::Pipe(id) => {
++                pipe = Some(id);
++                slot = None;
++            }
++            Op::Bind(binding) => slot = Some(binding),
++            Op::Draw(index) => rows.push(Effective {
++                page: page.ok_or("no page")?,
++                pipe: pipe.ok_or("no pipeline")?,
++                binding: slot.ok_or("lost slot 0")?,
++                index,
++            }),
++        }
++    }
++    if page.is_some() {
++        return Err("unterminated");
++    }
++    Ok(rows)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Sample {
++    pub z_bits: u32,
++    pub hit: u64,
++    pub rgba: [u32; 4],
++}
++pub type Fragments = [Option<Sample>; 4];
++pub type History = Vec<Fragments>;
++
++// Explicit per-sample synthetic fragments are supplied externally. Compare the
++// entire history, including losing hits and equal-Z later writers. No raster claim.
++pub fn history(rows: &[Effective], input: &[Fragments]) -> Result<History> {
++    if rows.len() != input.len() {
++        return Err("incomplete samples");
++    }
++    let mut target: Fragments = [None; 4];
++    let mut out = Vec::new();
++    let mut previous = None;
++    for (row, frag) in rows.iter().zip(input) {
++        // Synthetic targets are distinct at each pass/encoder boundary.
++        let current = (row.page.frame, row.page.pass, row.page.encoder);
++        if previous != Some(current) {
++            target = [None; 4];
++            previous = Some(current)
++        }
++        if row.index.count == 0 {
++            return Err("empty draw");
++        }
++        for (dest, s) in target.iter_mut().zip(frag) {
++            if let Some(x) = s {
++                let z = f32::from_bits(x.z_bits);
++                if !(0.0..=1.0).contains(&z) || x.hit == 0 {
++                    return Err("invalid witness");
++                }
++                if z >= dest.map_or(0., |old| f32::from_bits(old.z_bits)) {
++                    *dest = Some(*x)
++                }
++            }
++        }
++        out.push(target);
++    }
++    Ok(out)
++}
++
++pub fn compare(original: &[Op], candidate: &[Op], a: &[Fragments], b: &[Fragments]) -> Result<()> {
++    let lhs = effective(original)?;
++    let rhs = effective(candidate)?;
++    if !original
++        .iter()
++        .filter(|op| !matches!(op, Op::Bind(_)))
++        .eq(candidate.iter().filter(|op| !matches!(op, Op::Bind(_))))
++        || lhs != rhs
++    {
++        return Err("different draw order, index or effective state");
++    }
++    if history(&lhs, a)? != history(&rhs, b)? || a != b {
++        return Err("sample drift");
++    }
++    Ok(())
++}
+--- /dev/null
++++ b/page_test.rs.in
+@@ -0,0 +1,428 @@
++mod page_model;
++use page_model::*;
++use std::{cell::RefCell, ops::Range};
++struct Tile {
++    far: Range<u32>,
++    visible: bool,
++}
++#[derive(Clone, Copy)]
++enum MTLIndexType {
++    UInt16,
++    UInt32,
++}
++enum MTLPrimitiveType {
++    Triangle,
++}
++struct Geometry {
++    v: Binding,
++    i: u64,
++    index_type: MTLIndexType,
++}
++type RenderPipelineStateRef = u32;
++type RenderCommandEncoderRef = Encoder;
++
++#[derive(Default)]
++struct Encoder(RefCell<Vec<Op>>);
++impl Encoder {
++    fn emit(&self, o: Op) {
++        self.0.borrow_mut().push(o)
++    }
++    fn set_render_pipeline_state(&self, id: &u32) {
++        self.emit(Op::Pipe(*id))
++    }
++    fn set_vertex_buffer(&self, slot: u64, v: Option<&Binding>, offset: u64) {
++        assert_eq!(slot, 0);
++        self.emit(Op::Bind(Binding {
++            offset,
++            ..*v.unwrap()
++        }));
++    }
++    fn draw_indexed_primitives(
++        &self,
++        _: MTLPrimitiveType,
++        count: u64,
++        ty: MTLIndexType,
++        i: &u64,
++        offset: u64,
++    ) {
++        let width = if matches!(ty, MTLIndexType::UInt16) {
++            2
++        } else {
++            4
++        };
++        self.emit(Op::Draw(Index {
++            id: *i,
++            width,
++            count,
++            offset,
++        }));
++    }
++}
++impl Geometry {
++    /* DRAW */
++}
++mod world {
++    pub mod survey {
++        use super::super::{Range, Tile};
++        /* MIRROR */
++    }
++}
++/* RUNS */
++
++const MAIN: Selection = Selection {
++    main: true,
++    mirror: false,
++};
++const BOTH: Selection = Selection {
++    main: true,
++    mirror: true,
++};
++const MIRROR: Selection = Selection {
++    main: false,
++    mirror: true,
++};
++fn page(id: u32, pass: Pass) -> Page {
++    Page {
++        epoch: 4,
++        frame: 69,
++        pass,
++        encoder: if pass == Pass::Mirror { 12 } else { 11 },
++        page: id,
++        generation: 90 + u64::from(id),
++        vertex: 100 + u64::from(id),
++        index: 500 + u64::from(id),
++        width: if id == 3 { 2 } else { 4 },
++        count: 90,
++        layout: 24,
++        exclusive: true,
++        planar_encoded: pass == Pass::Mirror,
++    }
++}
++fn record(p: Page, vis: u32, dry: u32) -> Vec<Op> {
++    let g = Geometry {
++        v: Binding {
++            id: p.vertex,
++            generation: p.generation,
++            offset: 0,
++        },
++        i: p.index,
++        index_type: if p.width == 2 {
++            MTLIndexType::UInt16
++        } else {
++            MTLIndexType::UInt32
++        },
++    };
++    let e = Encoder::default();
++    let tiles: Vec<_> = (0..6)
++        .map(|n| Tile {
++            far: (3 + n * 3)..(6 + n * 3),
++            visible: vis & (1 << n) != 0,
++        })
++        .collect();
++    let flags: Vec<_> = (0..6).map(|n| dry & (1 << n) != 0).collect();
++    e.emit(Op::Begin(p));
++    if p.pass == Pass::Mirror {
++        reflected_runs(&g, &e, &tiles, &flags, &21, &22, |t| t.visible);
++    } else {
++        e.set_render_pipeline_state(if p.page == 0 { &10 } else { &11 });
++        subset(&g, &e, &tiles, |t| t.visible);
++    }
++    e.emit(Op::End);
++    e.0.into_inner()
++}
++fn binds(trace: &[Op]) -> usize {
++    trace.iter().filter(|x| matches!(x, Op::Bind(_))).count()
++}
++fn samples(rows: usize) -> Vec<Fragments> {
++    (0..rows)
++        .map(|i| {
++            let hit = 1 + i as u64;
++            let s = Sample {
++                z_bits: 0.5f32.to_bits(),
++                hit,
++                rgba: [i as u32, 1, 2, 0x3f800000],
++            };
++            [
++                Some(s),
++                None,
++                Some(Sample {
++                    z_bits: if i == 0 { 0.9f32 } else { 0.2f32 }.to_bits(),
++                    ..s
++                }),
++                if i % 2 == 0 { Some(s) } else { None },
++            ]
++        })
++        .collect()
++}
++fn validate(a: &[Op], sel: Selection) -> Vec<Op> {
++    let b = delayed(a, sel).unwrap();
++    let f = samples(effective(a).unwrap().len());
++    compare(a, &b, &f, &f).unwrap();
++    b
++}
++#[test]
++fn empty_pages_never_bind_and_missing_pass_is_not_positive() {
++    for pass in [Pass::Main, Pass::Mirror] {
++        let p = page(3, pass);
++        let a = record(p, 0, 0);
++        assert_eq!(binds(&validate(&a, BOTH)), 0);
++        assert!(effective(&a).unwrap().is_empty());
++    }
++    let mut extra = record(page(3, Pass::Main), 0, 0);
++    extra.insert(
++        2,
++        Op::Bind(Binding {
++            id: 103,
++            generation: 93,
++            offset: 0,
++        }),
++    );
++    assert!(effective(&extra).is_err());
++    assert!(delayed(&[], MAIN).is_err());
++    let mut p = page(3, Pass::Mirror);
++    p.planar_encoded = false;
++    assert!(delayed(&record(p, 7, 5), MIRROR).is_err());
++}
++#[test]
++fn main_odd_u16_gaps_and_first_nonempty_only() {
++    let a = record(page(3, Pass::Main), 0b10101, 0);
++    let b = validate(&a, MAIN);
++    assert_eq!((binds(&a), binds(&b)), (3, 1));
++    let rows = effective(&b).unwrap();
++    assert_eq!(
++        rows.iter()
++            .map(|r| (r.index.offset, r.index.count, r.index.width))
++            .collect::<Vec<_>>(),
++        [(6, 3, 2), (18, 3, 2), (30, 3, 2)]
++    );
++    assert_eq!(validate(&a, MIRROR), a);
++    let town = record(page(0, Pass::Main), 0b11011, 0);
++    assert_eq!(
++        effective(&validate(&town, MAIN)).unwrap()[0].index,
++        Index {
++            id: 500,
++            width: 4,
++            offset: 12,
++            count: 6
++        }
++    );
++}
++#[test]
++fn real_mirror_runs_preserve_dry_wet_dry_and_pipeline_rebinds() {
++    let a = record(page(3, Pass::Mirror), 7, 5);
++    let b = validate(&a, MIRROR);
++    assert_eq!(binds(&b), 3);
++    assert_eq!(
++        effective(&b)
++            .unwrap()
++            .iter()
++            .map(|r| r.pipe)
++            .collect::<Vec<_>>(),
++        [21, 22, 21]
++    );
++    let mut lost = b.clone();
++    lost.remove(5);
++    assert!(effective(&lost).is_err() || compare(&a, &lost, &samples(3), &samples(3)).is_err());
++    let gap = record(page(3, Pass::Mirror), 21, 21);
++    assert_eq!(binds(&validate(&gap, MIRROR)), 1);
++    assert_eq!(validate(&gap, MAIN), gap);
++}
++#[test]
++fn visibility_and_dry_masks_exhaustive_two_widths() {
++    for id in [3, 4] {
++        for vis in 0..64 {
++            let a = record(page(id, Pass::Main), vis, 0);
++            assert_eq!(binds(&validate(&a, MAIN)), usize::from(vis != 0));
++            for dry in 0..64 {
++                let a = record(page(id, Pass::Mirror), vis, dry);
++                let b = validate(&a, MIRROR);
++                assert_eq!(
++                    binds(&b),
++                    a.iter().filter(|x| matches!(x, Op::Pipe(_))).count()
++                );
++            }
++        }
++    }
++}
++#[test]
++fn cross_page_encoder_generation_frame_and_pass() {
++    let p = page(3, Pass::Main);
++    for other in [
++        page(4, Pass::Main),
++        Page { encoder: 99, ..p },
++        page(3, Pass::Mirror),
++        p,
++    ] {
++        let a = [record(p, 21, 0), record(other, 21, 21)].concat();
++        let mut b = validate(&a, BOTH);
++        assert_eq!(binds(&b), 2);
++        let n = b.iter().rposition(|x| matches!(x, Op::Bind(_))).unwrap();
++        b.remove(n);
++        assert!(effective(&b).is_err());
++    }
++    for stale in [
++        Page { frame: 70, ..p },
++        Page { epoch: 3, ..p },
++        Page {
++            generation: 98,
++            ..p
++        },
++        Page { index: 620, ..p },
++        Page { vertex: 101, ..p },
++        Page { layout: 12, ..p },
++    ] {
++        assert!(delayed(&[record(p, 21, 0), record(stale, 21, 0)].concat(), MAIN).is_err());
++    }
++    for other in [
++        Page {
++            exclusive: false,
++            ..p
++        },
++        page(3, Pass::Other),
++    ] {
++        let a = record(other, 21, 0);
++        assert_eq!(validate(&a, BOTH), a);
++    }
++}
++#[test]
++fn cover_aircraft_and_unreviewed_writes_invalidate_slot_zero() {
++    for kind in [Foreign::Cover, Foreign::Aircraft, Foreign::Unknown] {
++        let mut a = record(page(3, Pass::Main), 21, 0);
++        a.splice(4..4, [Op::Clobber(kind), Op::Pipe(11)]);
++        let mut b = validate(&a, MAIN);
++        assert_eq!(binds(&b), if kind == Foreign::Unknown { 3 } else { 2 });
++        assert!(matches!(b.remove(6), Op::Bind(_)));
++        assert!(effective(&b).is_err());
++    }
++}
++#[test]
++fn every_effective_field_and_order_matters() {
++    let a = record(page(3, Pass::Main), 21, 0);
++    let b = validate(&a, MAIN);
++    let f = samples(3);
++    let bad = |v: &[Op]| assert!(compare(&a, v, &f, &f).is_err());
++    for field in 0..10 {
++        let mut x = b.clone();
++        match field {
++            0 => {
++                if let Op::Bind(v) = &mut x[2] {
++                    v.id += 1
++                }
++            }
++            1 => {
++                if let Op::Bind(v) = &mut x[2] {
++                    v.generation += 1
++                }
++            }
++            2 => {
++                if let Op::Bind(v) = &mut x[2] {
++                    v.offset = 24
++                }
++            }
++            3 => {
++                if let Op::Draw(i) = &mut x[3] {
++                    i.id += 1
++                }
++            }
++            4 => {
++                if let Op::Draw(i) = &mut x[3] {
++                    i.width = 4
++                }
++            }
++            5 => {
++                if let Op::Draw(i) = &mut x[3] {
++                    i.offset = 0
++                }
++            }
++            6 => {
++                if let Op::Draw(i) = &mut x[3] {
++                    i.count = 6
++                }
++            }
++            7 => x[1] = Op::Pipe(42),
++            8 => x.swap(3, 4),
++            _ => {
++                x.remove(4);
++            }
++        }
++        bad(&x);
++    }
++}
++#[test]
++fn invalid_or_incomplete_trace_cannot_publish_a_prefix() {
++    let p = page(3, Pass::Main);
++    let a = record(p, 21, 0);
++    for n in 0..a.len() {
++        assert!(delayed(&a[..n], MAIN).is_err())
++    }
++    for bad in [
++        Page { layout: 0, ..p },
++        Page { generation: 0, ..p },
++        Page { count: 14, ..p },
++        Page { encoder: 0, ..p },
++    ] {
++        assert!(delayed(&record(bad, 21, 0), MAIN).is_err());
++    }
++    let mut drift = a.clone();
++    if let Op::Bind(v) = &mut drift[4] {
++        v.offset = 24
++    }
++    assert!(delayed(&drift, MAIN).is_err());
++    drift = a.clone();
++    if let Op::Draw(i) = &mut drift[3] {
++        i.width = 0
++    }
++    assert!(delayed(&drift, MAIN).is_err());
++}
++#[test]
++fn holes_equal_z_later_wins_and_deeper_fragment_loses() {
++    let a = record(page(3, Pass::Main), 21, 0);
++    let b = validate(&a, MAIN);
++    let f = samples(3);
++    let h = history(&effective(&b).unwrap(), &f).unwrap();
++    assert_eq!(
++        h[2].map(|x| x.map(|s| s.hit)),
++        [Some(3), None, Some(1), Some(3)]
++    );
++    for field in 0..5 {
++        let mut g = f.clone();
++        let s = g[1][0].as_mut().unwrap();
++        match field {
++            0 => s.z_bits += 1,
++            1 => s.hit = 44,
++            2 => s.rgba[3] = 0,
++            3 => g[1][1] = g[1][0],
++            _ => g[1][2].as_mut().unwrap().rgba[1] = 19,
++        }
++        assert!(compare(&a, &b, &f, &g).is_err());
++    }
++    assert!(compare(&a, &b, &f, &f[1..]).is_err());
++}
++
++#[test]
++fn independent_and_combined_modes_do_not_reuse_a_main_plan_for_the_mirror() {
++    let main = record(page(3, Pass::Main), 21, 0);
++    let mirror = record(page(3, Pass::Mirror), 0b101010, 0b101010);
++    let a = [main, mirror].concat();
++    assert_eq!(binds(&a), 6);
++    assert_eq!(binds(&validate(&a, MAIN)), 4);
++    assert_eq!(binds(&validate(&a, MIRROR)), 4);
++    let b = validate(&a, BOTH);
++    assert_eq!(binds(&b), 2);
++    let rows = effective(&b).unwrap();
++    assert_eq!(rows[3].index.offset, 12);
++    let target = history(&rows, &samples(rows.len())).unwrap();
++    assert_eq!(target[2][2].unwrap().hit, 1);
++    assert_eq!(target[3][2].unwrap().hit, 4);
++    assert!(target[3][3].is_none());
++    assert_eq!(
++        validate(
++            &a,
++            Selection {
++                main: false,
++                mirror: false
++            }
++        ),
++        a
++    );
++}

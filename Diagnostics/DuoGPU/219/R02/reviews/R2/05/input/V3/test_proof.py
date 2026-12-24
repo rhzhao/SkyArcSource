@@ -1,0 +1,136 @@
+"""Synthetic ledger tests. No rendered sample or measured evidence."""
+import unittest
+from verify import COUNT, GROUP, FROZEN, scan
+
+
+class Audit(unittest.TestCase):
+    def setUp(self):
+        self.route=[]
+        self.rows=[]
+        self.groups=[]
+        self.vb=[]
+        self.pages=[]
+        self.flight=[]
+        self.frames=[]
+        self.v1=[]
+        for s in range(1,COUNT+1):
+            self.route.append(dict(serial=s,library=3,arm='VO',batches=3,candidates=1,tris=4,candidate_tris=1))
+            self.frames.append([s,23,1,1,'1'*16,'2'*16,'3'*16])
+            self.v1.append([s,'VO',23,22,1,1,3,1,4,1,'1'*16,'2'*16,'3'*16,'3'*16,'1'])
+            self.flight.append(dict(w=1536,h=1081,period=1,quality=1))
+            for page,(tiles,indices) in enumerate(FROZEN,1):
+                self.pages.append([s,page,page+99,tiles,indices,4,2 if page==3 else 4,int(page==2),int(page==2)])
+            self.groups.append([s,1,1536,1081,3,0,0,3,1,2])
+            self.rows.extend([[s,0,2,6,0,12,0,3,4,0,101],[s,1,2,6,0,12,3,3,0,5,101],[s,2,2,6,0,12,6,6,0,8,101]])
+            stamp=[1,s,2*s,2*s+1]
+            self.vb.extend([
+                stamp+[0,0,0,2,0,0,0,0,3,1,0,0,0,0,0,1,2,1,2],
+                stamp+[1,1,1,1,1,.25,.5,.5/32768,0,1,3,0,0,0,0,1,2,1,2],
+                stamp+[2,1,0,6,1,.5,.5,.5/32768,6,1,6,0,0,3,3,1,2,1,2],
+            ])
+
+    def check(self, vb=True):
+        return scan(self.route,iter(self.rows),iter(self.groups),iter(self.vb) if vb else None,1,1,self.flight,iter(self.pages),iter(self.frames),iter(self.v1))
+
+    def test_complete(self):
+        self.assertEqual(self.check(False)['va_port'],30)
+        self.assertEqual(self.check()['vb_port'],30)
+
+    def empty_tail(self,start):
+        self.rows=self.rows[:3*(start-1)]
+        self.vb=self.vb[:3*(start-1)]
+        for i in range(start-1,COUNT):
+            self.route[i].update(batches=0,candidates=0,tris=0,candidate_tris=0)
+            self.groups[i][7]=0
+            self.v1[i][6:10]=[0,0,0,0]
+            self.pages[i*len(FROZEN)+1][-2:]=[0,0]
+
+    def test_empty_tail_must_have_pages_selection_draw_ledger_and_controls(self):
+        self.empty_tail(652)
+        self.assertEqual(self.check()['independent_empty_frames'],list(range(652,691)))
+        last=(COUNT-1)*len(FROZEN)+1
+        self.pages[last][-2:]=[1,1]
+        with self.assertRaisesRegex(ValueError,'unexplained empty'): self.check()
+        self.pages[last][-2:]=[0,0]
+        self.groups[-1][-1]=0
+        with self.assertRaises(ValueError): self.check()
+        self.groups[-1][-1]=2
+        self.pages.pop()
+        with self.assertRaises(ValueError): self.check()
+
+    def test_all_empty_is_not_proof(self):
+        self.empty_tail(1)
+        with self.assertRaisesRegex(ValueError,'insufficient V-A'): self.check(False)
+
+    def test_split_batch_and_truncated_tail(self):
+        n=GROUP+1
+        self.route[-1].update(batches=n,candidates=0,tris=n,candidate_tris=0)
+        self.v1[-1][6:10]=[n,0,n,0]
+        self.rows[-3:]=[[COUNT,i,2,1,0,n*3,i*3,3,0,3,101] for i in range(n)]
+        self.groups[-1][7]=GROUP
+        self.groups.append([COUNT,1,1536,1081,3,1,GROUP,1,1,2])
+        self.check(False)
+        self.groups[-1][-1]=0
+        with self.assertRaises(ValueError): self.check(False)
+
+    def test_no_missing_or_extra_tail(self):
+        for records in (self.route,self.flight,self.rows,self.groups,self.vb,self.pages,self.frames,self.v1):
+            with self.subTest(last=records[-1]):
+                last=records.pop()
+                with self.assertRaises(ValueError): self.check()
+                records.extend([last,last])
+                with self.assertRaises(ValueError): self.check()
+                records.pop()
+
+    def test_corrupt(self):
+        for row,col,val in [
+                (self.v1[-1],13,'e'*16),(self.v1[2],10,'4'*16),(self.v1[4],14,'0'),
+                (self.frames[7],5,'3'*16),(self.frames[12],6,'f'*16),
+                (self.pages[0],2,0),(self.pages[0],2,101),(self.pages[2],6,4),
+                (self.pages[-1],2,2**32+121),(self.pages[-1],3,17),(self.pages[1],7,2),
+                (self.pages[1],8,0),(self.rows[1],10,111),(self.flight[-1],'w',1280),
+                (self.rows[0],9,1),(self.rows[1],6,0),(self.rows[2],1,1),
+                (self.groups[1],8,0),(self.groups[1],9,1),(self.groups[1],4,2),
+                (self.vb[3],2,2),(self.vb[0],0,0),(self.vb[1],5,0),
+                (self.vb[1],10,.25),(self.vb[1],10,0),(self.vb[1],12,3),
+                (self.vb[1],14,2),(self.vb[1],17,1),(self.vb[1],22,0),
+                (self.vb[2],18,4),(self.vb[2],9,float('nan'))]:
+            with self.subTest(row=row,col=col,val=val):
+                original=row[col]
+                row[col]=val
+                with self.assertRaises(ValueError): self.check()
+                row[col]=original
+
+    def test_actual_route_metadata(self):
+        for f,g,r in zip(self.flight,self.groups,self.route):
+            f.update(w=1700,h=900)
+            r['library']=1
+            g[2:5]=[1700,900,1]
+        self.assertEqual(self.check()['compact_a_draws'],COUNT)
+        self.groups[-1][4]=3
+        with self.assertRaises(ValueError):self.check(False)
+
+    def test_no_interior_skip_across_parent_boundary(self):
+        r=self.rows[:3]
+        r[0][8]=0
+        r[1][8:10]=[1,0]
+        r[0][5]=r[1][5]=6
+        r[2][3:5]=[7,6]
+        self.pages[1][7]=self.v1[0][4]=self.frames[0][2]=2
+        with self.assertRaisesRegex(ValueError,'interior skip'): self.check(False)
+        r[2][4:7]=[9,15,9]
+        self.pages[1][8]=self.v1[0][5]=self.frames[0][3]=2
+        self.check(False)
+
+    def test_no_vacuous_approval(self):
+        for row in self.vb[1::3]:
+            row[5:13]=[0,0,2,0,0,0,0,3]
+        with self.assertRaisesRegex(ValueError,'insufficient V-B'): self.check()
+        for row in self.rows[0::3]: row[8]=0
+        for r in self.route: r.update(candidates=0,candidate_tris=0)
+        for row in self.v1:row[7]=row[9]=0
+        with self.assertRaisesRegex(ValueError,'insufficient V-A'): self.check(False)
+
+
+if __name__=='__main__':
+    unittest.main(verbosity=2)

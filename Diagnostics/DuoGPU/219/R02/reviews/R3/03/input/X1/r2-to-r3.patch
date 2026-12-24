@@ -1,0 +1,865 @@
+--- a/api.md
++++ b/api.md
+@@ -1,13 +1,13 @@
+-# 03 / X1 · R2 v2 · 预研接口
++# 03 / X1 · R3 v3 · 预研接口
+ 
+-独立阅读 [report.md](report.md)。下列均为设计接口。无包入口、无 arm、无生产补丁。218 A 和现有空间超分保持原样。任何不满足项都不能把残缺输入送给任一 scaler。
++仅供[预研报告](report.md)与 CPU 反例复算。没有接包、注册选项、调用设备或更改 218 A。
+ 
+-- `snapshot(frame, committedScene, view, drawList, AS[], hitTable, surfaces, transforms, lights, effects, quality, dims, shadowCacheEpoch[], blocksEpoch, planarMirrorEpoch, streamResidencyEpoch, historyEpoch) -> Lease | HoldPrevious`。冻结几何、实例、资源依赖表及各自版本，不可原位改写，持有至最后 GPU 使用者完成或报错。
+-- `group32(lease, activeMask, helperMask, eligible, originalRay, mode, cap) -> OriginalLaneHit | Direct | Reject`。全组一致执行，原序、恒等、稳定压紧或八分体。15 层双调交换，按相同开关逆行 15 层，位级恢复。资格上界超限在任何机体查询前整组直查。错代拒绝。仅 [model.py](model.py) 为离线规格。
+-- `visibility(lease, frozenDrawList) -> Owner16 + Z`。仅作分离队列对照。反向 Z 按原顺序覆盖，quad 导数先算，完整 alpha test。用有效像素、draw、instance、primitive、site、ordinal 判唯一归属。
+-- `reserve(owner, materialPredicate, capacity) -> Direct | Reservation`，`emit(reservation) -> PrefixOnly | ExactRay`，`trace(lease, U/B/C) -> BySlot`，`resume(lease, owner, exactPrefix, result) -> OriginalComposition | Reject`。原路径仅执行一次机体查询链。缺少位级续算状态的站点预先排除。
+-- `guides(lease, lastCommittedRealFrame, anchor, jitter) -> Inputs | ResetWithValidInputs | Reject`。稳定世界 ID 与瞬时 owner 分离。有限有效几何即使失遮挡也保留 prev−now 位移，历史权重另控。无前帧几何才置零并拒历史。相机切换或锚点重置清历史。
+-- `prepareHistory -> encodeBeforeCommit -> advanceOnlyAfterCommit -> retireAfterLastUse`。初始化跳过历史。drawable 缺失取消预留。不把未提交帧当成上一帧。错误或依赖断链使历史失效。
+-- `reconstruct(validatedLinearScene, guides) -> LinearOutput -> toneMapAndPost -> BGRA8Unorm_sRGB -> observe/Composite`。必须先过独立线性化对照，失败恢复完整 A。绝不从显示成品反推辐射。
++1. `validateLease(frame, committedScene, view, drawList, AS[], hitTable, surfaces, transforms, effects, lights, shadowCacheEpoch[], blocksEpoch, planarMirrorEpoch, streamResidencyEpoch, historyEpoch, dimensions, quality) -> Pinned | Reject`。各阶段先核不可变头，再读写数据或选直查。Arc 元数据、绑定和旧 Surface 保留至最后引用完成。无有效快照只能保留上一整帧，禁止用错代资源回退。
++2. `group32(Pinned, predicates, helper, active, library, cap, reserve, o,d,limit) -> OriginalLaneResult | Direct | Invalid | Reject`。仅非夜间，任何交换前一致归约。预留超容且仍合法才允许 A，实际超界、非有限输入不提交。见 [model.py](model.py)。
++3. `visibility -> reserve -> emit -> trace -> replay` 为原分离队列对照。反向 Z 最终深度 Load、只读 Equal 和唯一 owner 同时成立才准着色。所有导数在新增控制流前完成。水体不占 32 B 续算槽，夜间不拆。
++4. `emitSlimDepthAndRayMap -> scanActiveTiles16 -> pullTraceWholeSceneRay -> shadeDepthEqualWithBounceMap` 为 [pull.py](pull.py) 独立候选。每步重新核代，位图拉取，原像素唯一回写。短期身份与稳定历史 ID 分离。缺项、错槽、迟到均拒绝。
++5. `guides(Pinned, prevSubmitted, vp_unjittered, vp_jittered, inv_jittered, anchor) -> Valid | ResetWithValidInputs | Reject`。反向近裁、半精度范围、云覆盖、掩码分类按 §3–4。尺寸变更重建 scaler，缺输入禁用。
++6. `snapshotReadOnly -> acquireDrawable -> stageSceneAndHistory -> encode -> commit -> publishPredecessor -> retire`。3 份在途目标、4 槽深度与稳定 ID、M 份拉取暂存分别计账。所有等待都有已提交生产者。取消不推进事件、前驱或相位。失败后继作废。见 [badframes.py](badframes.py)。
++7. `reconstruct(validLinearInputs) -> LinearOutput -> toneMapAndPost -> BGRA8Unorm_sRGB -> observe/Composite`。必须先过内部尺寸和输出尺寸两个线性化对照。旧空间 scaler 只走完整原路径。
+ 
+-接口名和实验名不构成运行时授权。X1 负责预研，主线程收件。C03 仅在未来批准后接线。
++X1 负责接口及复算，主线程收件。运行时实现和设备验收均未授权。
+--- a/report.md
++++ b/report.md
+@@ -1,5 +1,5 @@
+-# 03 / X1 · R2 v2 · 射线调度、运动矢量和 MetalFX 降噪超分
+-
+-**结论**　建议维持 218 原片元硬件求交与现有显示路径。先证明同代命中、原像素回写和整帧收益，再单独判断降噪。若可见问题来自错误遮挡、共面取错楼、时段错配或陈旧倒影，先修确定性错误。没有随机噪声证据，不能预设降噪有益。当前只交[接口草案](api.md)、离线置换模型、静态核查和后续试验规格。无接线、无新开关、无版本消耗、无设备或 GPU 操作，性能、画质和支持性均缺测。文档不改变任何对象、区域、资产或缓存，无重烘焙项。
++# 03 / X1 · R3 v3 · 射线调度、运动矢量和 MetalFX 降噪超分
++
++**结论**　建议维持 218 原片元硬件求交与现有显示路径。先证明同代命中、原像素回写和整帧收益，再单独判断降噪。若可见问题来自错误遮挡、共面取错楼、时段错配或陈旧倒影，先修确定性错误。没有随机噪声证据，不能预设降噪有益。当前只交[接口草案](api.md)、离线置换、拉取、坏帧及成本模型、静态核查和后续试验规格。无接线、无新开关、无版本消耗、无设备或 GPU 操作，性能、画质和支持性均缺测。文档不改变任何对象、区域、资产或缓存，无重烘焙项。
+ 
+ ## 1　母本与瓶颈
+@@ -13,43 +13,53 @@
+ ```
+ 
+-另依清单逐项校验 13 份 Apple 源文件、10 份共用 WGSL 和 A1 七份 MSL，均匹配。源码定位只代表冻结输入。
++另依清单逐项校验 13 份 Apple 源文件、11 份共用 WGSL 和 A1 七份 MSL，均匹配。源码定位只代表冻结输入。
+ 
+ - [旧验证表](../../../../../../../../Deliveries/Metal217/Data/03-verification.csv) 的 A、A′、B、C 各有 245,717,489 条有效射线，49,856,895 次窄查，未报距离位差、漏写、重复或溢出。[旧独立复核](../../../../../../../Metal217/jobs/O03/report.md) §2–5 指出 A 是捕获后 compute 回放，A′ 同时改了压紧、执行形状和存储。捕获没支付完整的片元导出和回填成本，零射线帧也不能证明覆盖。不能据此宣称分组提速或外推至 218。
+ - 可能受益的是玻璃、湖面、海面同一硬件查询的遍历相干性。主要风险是额外光栅、寄存器与带宽、窄查分歧、同步及局部桶过小。查 SIMD 活跃率、每块有效数、用途直方图、方向分布和实际重排比例。只含一个用途的块不承诺用途收益。
+-- `lighting.wgsl:50–67,175–193`、`A1/clear_dusk.metal:1661–1699,1716–1757,1893–1948` 显示机体先收紧城市上界，城市着色后地形仍可胜出。阴影走 any 和外侧渐隐带最近命中。反射走最近命中加 ±0.002 m 非不透明候选复查，同距取小 primitive ID。首试只移动后者的执行次序。直接调用 city_ray 的其他路径、阴影、机体、地形、礁石保持原样。`trace.rs:200–207` 绑定城市、地形、当前机型和关联表。当前城市用 primitive AS，未来若引入 TLAS 须另加实例与映射版本。
+-
+-
+-复核 R1 输入清单 `42fe991bc4889eae94a978701ecea0fe58db929fb3d6a17642cc8ae6d6f604a8` 下四项均匹配，核对两份原件与裁定所列 SHA-256 一致。证据索引见 [inputs.sha256](inputs.sha256)。范围只涉及预研文件。下列“改”表示改了规格，四项 P0 的运行时验收仍阻断接入。
+-
+-### 逐条回复与处置
+-
+-| 原意见 | X1 处理 | 证据与剩余条件 |
+-|---|---|---|
+-| N03-01 · P0 | 本轮改，新增 S0_linear，主图、平面镜、透明和远景共同迁移 | §3。确认色调映射位于片元，未证明线性化同画质 |
+-| N03-02 · P0 | 本轮改，固定 draw 序列，导数先于分支，复现丢弃和反向等深后绘胜出 | §2。需夹具证明唯一写者及有效覆盖 |
+-| N03-03 · P0 | 本轮改，双精度原点差、稳定锚点、分离几何位移与历史拒绝 | §4。动态状态、边缘及镜像抖动未验 |
+-| N03-04 · P0 | 本轮改，同步建实例，获取 drawable 后编码，commit 后才推进历史 | §3–4。修正建议中的调用顺序，已提交的命令缓冲不能再编码。旧空间守卫保持原状 |
+-| N03-05 | 本轮改，11 个逻辑站点、一次前缀、绑定与位级结果契约 | §2、5。无法保留原运算顺序的站点直查 |
+-| N03-06 | 本轮改，先预留再求交，非有限键全序和整组回退 | §2、离线模型。未测真实稀疏率 |
+-| N03-07 | 本轮改，限制附件数，分离身份、透明和遮罩，定义特殊材质 | §3、5。格式和总位宽待验 |
+-| N03-08 | 本轮改，补四类版本、稳定 ID、不可变资源代际与回收 | §7。需 C01/C05 核查跨模块寿命 |
+-| N03-09 | 本轮改，补窗口、整数时戳、曝光、成本和内存停试线，修正 fx.rs 行号 | §3、5–6。无实测可用内存上限 |
+-| J03-01 | 暂缓 Tile/Imageblock | 片上格式、对齐、RT 可用性和资源寿命未证。不能按零 DRAM 或代数展开后逐位等价计收益 |
+-| J03-02 | 并行试，仅在本目录交可复现的 SIMD 规格 | §2.1、[原始输出](evidence.txt)。用完整逆网络替代缺少 next_src 的基数伪码。无编译或 GPU 结论 |
+-| J03-03 | 暂缓窄查环池和 winnerTag 修补 | 旧窄查比例不等于改写率。缺同代窄区 ID、取色与独立命中证据。不可将瞬态标签当稳定历史 ID，不扣堆别名收益 |
+-
+-## 2　两条独立的射线方案
+-
+-### 2.1　J03-02 最小替换位置和可复现路径
+-
+-只在未来单独克隆的 A1 五份 RT 源里考虑主图单采样不透明、单次调用的反射站点。冻结入口是 `clear_dusk/daylight:1735`、`hardware:1739`、`nocturnal/night:1736` 的 reflectedHit 调用。先限定一个站点，按原站点上游收敛范围准备输入，不能直接在已经发散的 city_query 内插入 shuffle。保留原 any、其他 city_ray、镜像、非目标片元和未选中库。缺少合法汇合点整站保持原样。每次只重排同一视图、同一 AS 和同一查询种类。每条 ray 在所属 lane 保留前缀，归还的只是该查询原始结果。
+-
+-**预检**　在未分歧的合法位置先完成所有 quad 导数和原纹理梯度。只在已证全 32 lane 均活跃、无 helper、无提前退出、无副作用、可完整汇合且支持所需交换时采用。helper 或不完整掩码时整个组保留 A，不能仅把这些 lane 排到尾部后继续跨 lane 读。资格用原守卫的保守上界，容量 cap 取 0…32。人数超 cap、站点不适用时在 flying 前整组直查。若只能得到过宽上界，允许保守退回。准入后按原条件每 lane 仅跑一次 flying。原本不发射的 lane 仍参加网络，输入已定义占位值，绝不发射。若此时才发现非法 ray 或上界不成立，使用已存前缀执行原余段并标无效样本，禁止重跑前缀或交付坏帧。错代直接拒绝，不能回用旧 AS。
++- `lighting.wgsl:50–67,175–193`、`A1/clear_dusk.metal:1661–1699,1716–1757,1893–1948` 显示机体先收紧城市上界，城市着色后地形仍可胜出。阴影走 any 和外侧渐隐带最近命中。反射走最近命中加 ±0.002 m 非不透明候选复查，同距取小 primitive ID。SIMD 和分离队列只移动后者的执行次序。独立拉取模型另将整个 scene_ray 作为一个工作单元。直接调用 city_ray 的其他路径、阴影、机体、地形、礁石保持原样。`trace.rs:200–207` 绑定城市、地形、当前机型和关联表。当前城市用 primitive AS，未来若引入 TLAS 须另加实例与映射版本。
++
++
++复核 R2 清单 `000c4eaa47c705552332729c3343453a0f7116749fea594965a562f6f6a7b8f0` 下 10 项、裁定列出的两份评审原件和原作者 R2 校验表。见 [inputs.sha256](inputs.sha256)。所有下述“改”仅适用于预研接口及标量模型。四项 P0 的运行时验收仍阻断接入。
++
++### R2 逐项答复
++
++| 原意见 | 处理与证据 | 尚未解决 |
++|---|---|---|
++| N03-R2-01 · P0 | 本轮改 §2.1。错代先拒，统一掩码和发射后上界复核。起点、方向、限距及失效回退分开。剔除夜库 | helper 密度、汇合点、非法 ray 捕获待验 |
++| N03-R2-02 · P0 | 本轮改 §2.2。加载最终深度，Equal 加唯一身份。补机身、旋翼、座舱与 hills 导数。32 B 只适用经核准的建筑 | 无实际 Early-Z 与导数等价证据 |
++| N03-R2-03 · P0 | 本轮改 §4.1。双矩阵、裁剪保守余量、半精度检查、锚点和云。坏帧含近面等号、正 w 越界、失遮挡 | 切锚闪烁、标定及抖动相位待验 |
++| N03-R2-04 · P0 | 本轮改 §3。双遮罩有明确槽，保留夜灯与雾的原次序。八种显示域效果和两步 AA 对照分列 | 线性化不保证同图，未过则停止 |
++| N03-R2-05 | 本轮改 §3、§4.2。仅在 drawable 成功后试写场景，固定尺寸实例，取消不前移 | 状态隔离与重建延迟未实测 |
++| N03-R2-06 | 本轮改 §7。不可变流送元数据、Surface 退休、镜像显式禁采样及重新证明 | C01/C05 后续复核资源代际 |
++| N03-R2-07 | 本轮改 §2.1、§5。列跨 lane 交换分量、分类成本、四槽环和水体扩展。未假定逆索引免费 | 指令与驻留均未测 |
++| J03-R2-01 | 并行试 §2.3。独立 CPU 归属与拉取模型。保留 16 B 结果，默认另付 8 B 瞬时标签防止等深误消费 | 仅核对应关系，未证 GPU 实际绑定、质量或收益 |
++| J03-R2-02 | 暂缓。宏区分桶缺资源上限和散写证据，不交该实现，仅在 §5 给写放大敏感性 | 不能借原捕获估算占用率 |
++| J03-R2-03 | 本轮改 §3–5。双 pass 分摊、深度只算一次、事件和池寿命明确。用坏帧模型检查阻塞、丢帧和迟到 | 真实跨帧停顿、物理带宽、内部历史未知 |
++
++R1 追踪沿用上述编号映射。01/07 归 R2-04，02/05 归 R2-02，03 归 R2-03，04 归 R2-05，06 归 R2-01，08 归 R2-06，09 归 R2-07。R1 创意 02 继续离线核算，01 Tile、03 窄查环池仍暂缓。没有重启旧实验。
++
++## 2　射线归属与回退
++
++所有方式在读取资源、第一次求交、写回、消费和发布前，先对照期望的不可变 Lease 头和绑定代，错代整帧 reject。禁止在旧 AS 上执行 A。只有本代资源完整、路径可用且未污染时，才可按原条件 Direct。若发现坏数据、未证覆盖或部分写入，废弃候选，重新取得完整可靠快照后从头执行 A，否则保持上一完整帧。禁止复用候选部分颜色或在同一已提交命令上补救。
++
++### 2.1　SIMD 原位对照
++
++主图单样本非夜间，候选仅 A1/clear_dusk、daylight:1735 和 hardware:1739 中 scene_ray 反射调用链。nocturnal/night 虽有同名函数，但 scene.wgsl:613,1063–1076 夜间提前返回，排除夜库及直查 9–11。只能在所有 lane 合法汇合、数据定义完整、无副作用的已核站点进行。不能把网络直接塞进发散分支。材料边缘、helper 多或全退组统计单列。
+ 
+ ```text
+-if not completeUniformGroup or helperPresent or reserveCount > cap: original A
+-prepare original predicates, flying and city bounds once, reconverge
+-if badLease: reject
+-if any invalid active ray: return original remainder with saved prefixes
++if leaseHeaderMismatch: reject before any payload access, even off or helper
++if unsupported stage/site/width or no legal convergence: guarded original A
++allActive = simd_active_threads_mask() == 0xffffffff
++anyHelper = simd_any(isHelper)
++upper = popcount(simd_ballot(eligibleUpperBound))
++if off or !allActive or anyHelper or cap outside [0,32] or upper > cap:
++    guarded original A only for valid inputs, no shuffle
++prepare predicates and flying once, reconverge
++if stale: reject
++anyInvalid = simd_any(valid && (!finite3(o) || !finite3(d) || !finite(limit)))
++actual = popcount(simd_ballot(valid))
++if anyInvalid: invalid_ray, reject frame
++if actual > upper or actual > cap: invalid_bound, reject frame
++t = 0
+ # keys compare lexicographically. i is lane 0..31
+ D = (bucket, i)  # identity: all 0. U: valid 0. C: valid octant 0..7. U/C idle 9
+@@ -72,8 +82,7 @@
+ ```
+ 
+-八分体为 `(dx<0)+2*(dy<0)+4*(dz<0)`，±0 同桶。非有限方向诊断桶 8，检查起点和限距同样拒绝非法值。排序只比较整数。每层同一对两端保留相同交换位，反序重复交换即为逆置换，无须猜测逆索引。结果两分量按位交换。15 层正向加 15 层逆向，另有载荷 gather、资格检查、寄存器保活及可能溢出。无显式设备队列和新增 pass 不代表零内存流量。组内射线集合没变，若硬件按整个组执行，重排可能完全不提高相干性，也不能跨组填空。
+-
+-离线在本目录执行 `python3 -I -B model.py`。模型用不可解释的位串代替求交，独立稳定排序作参照，断言全排列、逆置换、对应命中、调用数和错代拒收。夹具原序 [1,4,8,17,31] 且方向序 [4,31,1,8,17]。覆盖 0…32 条、全同键、混合键、±0、非有限、缺 lane、helper、容量恰好及不足。1056 组输入 × 3 模式通过。只验证标量模型，未模拟硬件执行掩码和射线命中。未来用 off、identity、U、C 单独衡量网络、压紧和方向排序，报告 off−C、identity−C、U−C。核查编译器未消除恒等网络。实际有效组比例、重排率、寄存器溢出和像素必须分别留证。
+-
++所有继续、拒绝和退出均为全组一致判定。越过准入门槛的路径禁止局部 return。检查在每次读取射线和执行 AS 前分别进行，飞行器前缀输入也要有效。模型以已构造的射线记录替代前缀，合法旁路仍检查数值。活动谓词来自原守卫，空 lane 用已定义占位，不发射。非有限方向保留诊断桶 8，±0 同桶。身份键以 lane 打破平局，升降方向按 k、j 位算。15 层交换位反序还原，模型另以独立稳定排序和双射核对。
++
++以紧排单字键估算，正向 15 次、射线载荷 7 个标量、float2 逆向 30 次，共 52 次标量交换。另传 valid 则 53 次，另有谓词、归约和寄存器溢出风险。可先逆行单字索引 15 次形成 inv_lane 再两次 gather，归还成本 17 次。只有证明可低成本直接取得逆映射才能说归还仅 2 次。保留可检验的逆网络作基准。off、identity、U、C 分别量网络、压紧、方向变化，稀疏组不能跨组补空。真实编译与收益未验。
+ ### 2.2　原序队列、用途分组和方向排序对照
+ 
+@@ -90,20 +99,27 @@
+ 所有站点在 owner、tileMode、资格和早退分支之前保持 quad 一致求 `district_normal(dpdy,dpdx)`、`fwidth(s.local)` 及隐式 LOD 所需梯度，见 district.wgsl:3–10、scene.wgsl:608–611。不能证明导数与原始控制流等价就保持 A。有效像素从实际覆盖、有效矩形、单样本和非 helper 判定。左上栅格坐标减整数 viewport 原点，再检查 x/y 和 64 位乘加 p=yW+x。非整格或多视图单独分配，无法表达时直查。owner 16 B 为 draw、instance、primitive 各 u32 及 site 4 位、ordinal 8 位、用途 4 位、旗标 16 位。仅支持唯一调用，不能证明或编码溢出则事先标不可委托。p 隐含坐标，Lease 固定 view、frame 和 sample。树叶空隙、等深两面、遮住半个 quad、奇数边界、合批变化作为必测反例。
+ 
++**完整导数范围**　除 district.wgsl:3–10、scene.wgsl:608–611 外，还须保留 air.wgsl:145,189,411 的机件法线叉积、UV 和旋翼半径，deck.wgsl:189,243 的 p 和 brush，scene.wgsl:155 的 hills 足迹。全部隐式 LOD、ddx/ddy、fwidth 在任何新增 owner、资格、深度拒绝、tileMode 或早退分支前保持原 quad 一致性。显式迁移梯度也需同图，不可证明则整个站点不拆。
++
+ ```text
+-S = pinCompleteLeaseOrHoldPrevious()
+-owner, Z = visibility(frozenDraws, reverseZ, originalDiscard, cheapEligibilityUpperBound)
+-preflight per 8x8: count surviving eligible owners, reserve all or DIRECT before any flying
+-emit same draws, all gradients first, valid && depthEqual && exactOwner && reserved only:
+-    store single prefix, original gates, exact bits(o,d,bias,limit) or prefixOnly
++validateLeaseOrReject()
++if night or headlights or unsupported coverage: complete validated A
++owner,Z_vis = visibility(original ordered draws with discard, GreaterEqual, Store)
++preflight per 8x8: reserve all surviving eligible owners or DIRECT before flying
++emit same draws, gradients first, valid && depthEqual && exactOwner && reserved only
+ order writes -> trace on same S -> order writes
+-replay same draws with original depth and blending:
+-    nonowner or DIRECT: original inline path
+-    matched: consume saved prefix and ray, resume from original predicate and result
+-    missing, duplicate, stale or unprovable: invalidate batch, never present mixed output
+-```
++replay: Load Z_vis, Equal without depth writes for opaque
++    evaluate original gradients and cutouts before new selection
++    nonwinner, including Equal loser: no RT, no writes
++    winning DIRECT: original inline path once
++    winning delegated: consume exact prefix and result once
++    invalid batch: reject before publication
++restore original alpha depth state and draw transparent layers once in order
++```
++
++硬件是否提前剔除不作为正确性证明。即使晚测也必须靠精确 owner 阻止非胜者进入 RT。若不能保障逐样本归属与原副作用，禁用全帧拆分。保留所有可见面原光线预算，另列被遮挡调用变化。可见调用或任何命中不一致即退出。
+ 
+ 廉价资格在可见性附件中与胜者共同写入，只取不依赖机体和太阳求交的条件。复杂条件用保守上界，记录纯墙误退率。容量预留以受检前缀和按块整段预留，失败整块原序直查。禁止截断、先执行机体再回头直查或使用未写槽。各块 U 为有效槽行优先，B 按用途，C 按用途再八分体，均以原局部序号打破平局。64 lane 全部过屏障。非有限桶 8，空槽主键 0xffffffff 且带独立序号，禁止浮点比较或跳过网络步骤。非法输入阻止交付。每槽唯一写回，重放按像素和 owner 查回，顺序不靠签名推断。
+ 
+-**一次前缀与命中语义**　发射只做产生射线必需的纯计算和一次原机体链，不重复 town_sun、detail_sun、crown_sun。导数、波浪斜率和发射门限的结果须按原 FP32 表达式保存，禁止代数展开、额外 fast-math 重排或更改 FMA 收缩。先与原版逐位比较。32 B ray 为两组 float4，32 B 续算为紧排 5 个 FP32 的 Bounce(d,rgb,weight)、fp、dist 和标志。若海面波浪等还需要额外状态，须按站点另增载荷并计费，首版不够即该站点事先直查。重放读该 ray 和 Bounce，不重算波浪、flying 或发射守卫。严格复现 mask>.025、dist<3900、water、r.y、abs(p.z) 与 reach 的原分支，未进入城市的已执行前缀只续算一次。
++**一次前缀与命中语义**　发射只做产生射线必需的纯计算和一次原机体链，不重复 town_sun、detail_sun、crown_sun。导数和发射门限的结果须按原 FP32 表达式保存，禁止代数展开、额外 fast-math 重排或更改 FMA 收缩。先与原版逐位比较。32 B ray 为两组 float4，32 B 续算为紧排 5 个 FP32 的 Bounce(d,rgb,weight)、fp、dist 和标志。仅覆盖经核对的建筑 2、3、5、6、7。水体 1、4、8 在此路线固定直查，河流的 ripple、湖泊的 foam 与 braid、海面的 slopeRT、mirrorTint、reflection 等无法装进 32 B。若未来恢复先为每站点列全 FP32 续算状态和额外字节，不能承诺免重算。建筑重放使用保存的 ray、Bounce 和原守卫，不重复 flying。严格复现 mask>.025、dist<3900、water、r.y、abs(p.z) 与 reach 的原分支，未进入城市的已执行前缀只续算一次。
+ 
+ 结果 16 B 为 `distanceBits:u32, primitive:u32, status:u32, slot:u32`。未写、prefixOnly、miss、hit、error 分开。miss ID=0xffffffff，保留原 limit，恢复原 float(ID) 与 −1 语义。slot 是受检局部池索引。完整帧号、资源代和池代各 u64 存不可变批头，绑定独占槽区，核对三者及 owner，禁止低位截断。禁止未退休复用，回绕前排空并更换命名空间。保留 `reflected_hit.metal:9–31` 的 max(limit,bias+.001f)、±.002 m 窄查和同距取小 ID。机体偏置 .035，城市 .11。limit=.08 时即使命中 .1105，仍由 b.d<limit 拒绝。材质 tint.w<.5 转 miss，不跳过原窄查。按原顺序保留 building_light、reliefHit、terrainReturn、水面阈值、衰减及混合。
+@@ -111,5 +127,16 @@
+ `ray.rs:112–115` 仅有片元绑定。未来 compute 需独立 bindCompute(encoder,index,lease.cityAS)，显式用 setAccelerationStructure:atBufferIndex: 及对应表、批头和槽，核实资源驻留、布局、设备与计算求交能力。机体和地形继续原片元绑定。tracked 私有资源串行编码，跨队列显式事件。仅有线程组屏障不足。验证期用隔离离屏目标，检查通过前不提交显示。GPU 完成回调不能撤销已提交 present。
+ 
+-资格数=预留数+整块退回数。预留数=prefixOnly+有效查询数，查询数=唯一写回数=唯一消费数。另核非胜者直查、实际 AS 和窄查总数。性能 PSO 在非计时趟用哨兵和独立原片元计数，注入丢写、重复、越界、换槽、旧代及 cap=1。核每块键序、双射、B≠U、C≠B 实际发生数。零射线或全回退不能证明分组有效。
++资格数=预留数+整块退回数。预留数=prefixOnly+有效查询数，查询数=唯一写回数=唯一消费数。另核非胜者零求交、胜者直查、实际 AS 和窄查总数。性能 PSO 在非计时趟用哨兵和独立原片元计数，注入丢写、重复、越界、换槽、旧代及 cap=1。核每块键序、双射、B≠U、C≠B 实际发生数。零射线或全回退不能证明分组有效。
++
++### 2.3　独立拉取模型 J03-R2-01
++
++不与上述网络或稠密队列组合。候选限定非夜间单采样，先建筑，再单列建筑加湖泊。海面和河流保持原片元直查。直查站点只在胜者着色时执行。按 `clear_dusk.metal:1976–1977,2329–2330,8183–8192`，三处调用方只读 rgb 与 weight。内部仍用完整距离判胜，若新增调用者读取 d 则拒绝 16 B 接口。不得对瀑布、窗格、泡沫、雾、余晖与镜像作仿射化简。
++
++1. **P1**。冻结与 §2.2 相同的逐 draw 顺序、反向深度、导数和 discard。硬件颜色写与深度测试联动。胜者写入两组 float4 (o,fp)、(d,dist) 及 1 B 标志，位 0 有效、1 水体、2–4 为 site−1、5–7 为八分体。仅编码 1–8。非发射胜者清标志，背景清零，绝不读未定义载荷。P1 不调用 flying。保留精确 owner64，即经范围检查的单帧唯一 draw-instance 序号与 primitive 各 u32，零作空，无法单射则 A。与跨帧 stableID 无关。仅靠 Equal 不能避免共面败者读取另一片元的结果，因此不采用无标签版本作为安全默认。
++2. **P2a**。扫描 16×16 标志。每个非空块发布一个 u32 坐标，间接参数初始化 (0,1,1)。列表容量为 N=ceil(W/16)ceil(H/16)。每块至多一次计数 RMW。边块无效 lane 保持参与。无条目明确跳过或安全零工作。检查容量、计数和范围，验证模式另核丢失与重复。诊断成本另计。拉取无全局逐射线队列，仍有块列表。
++3. **P2b**。消费前完成控制缓冲屏障。各块 8 个 SIMD 各自 ballot，先存 8 个计数，全组屏障后算独占前缀，再按块内行序写 256 B localXY，再次全组屏障后按 32 个槽一步处理，末组允许不足 32。每组另计计数和扫描暂存。组内屏障不能替代编码器同步。完整 scene_ray 需要 compute 绑定同代 nativeVehicle、nativeScene、nativeRelief、对应命中表、材质、光源、常量、纹理与 sampler。保留原 FP32 算法、限距、窄查、拒绝和透射。只向原 p 写 16 B BounceMap，写者唯一。
++4. **P3**。最终深度 Load、Equal、只读，重新按原序绘制。先导数、原裁剪，再检查深度、owner、站点及实际发射谓词。仅匹配委托才读 p，严格复用原后段。其余胜者直查。错位或未写整帧判废。原状态继续透明，无拆分透明 Store/Load。湖面会重复部分波纹前缀，按实际纹理与算术指令另计，不能把旧捕获比例套为当前覆盖。多一遍顶点、过绘、光栅、压紧和占用率均需测。
++
++**对照及坏帧**　off → depth_split_only → emit_mrt_noop 或 emit_rog_noop → pull_facade → pull_facade_lake。名称只作设计标签。形态 1a 用完整 MRT Store。1b 条件写只作成本假设，ROG 不自动保证与深度及 discard 一致。无原语顺序和早晚测试证明不得启用。见 [pull.py](pull.py)，独立参照倒序选择最大深度、等深后绘者胜。CPU 令块倒序消费，逐像素比对四字身份令牌、覆盖、调用集合、空块和末块。令牌不表示着色或 FP32 逐位实测。错代在 emit、scan、pull、shade、publish 各入口检查，强制坏参数、漏块、重复块、旧结果、丢失及交换写回。旧内容不得被消费。模型只证明抽象协议。
+ 
+ ## 3　原生缺口、线性化和 SDK 门槛
+@@ -117,5 +144,15 @@
+ **218 原路径**　`scene.rs:218–285,1192–1379`、`pipeline.rs:5–7,89–113`、`render.rs:479–602`、`fx.rs:1–26,59–108,126–189`。t.image、t.mirror、t.color 都是 BGRA8Unorm_sRGB。主深度 Depth32Float 清 0，反向 Z，原带颜色 pass 在结束时 DontCare。实际色调映射见 common.wgsl:63–66,512、scene.wgsl:827,1067,1194–1207、air.wgsl:365–420、grove.wgsl:134。t.mirror 采样经 sRGB 解码仍是已 tone-map 结果。`post.metal:27–76` 只做边缘 AA、饱和度和暗角。之后按原档走现有空间超分和 HUD。当前缺线性 HDR 成对主镜像、可持久主深度、完整引导、稳定历史和安全提交链。
+ 
+-**S0_linear 前置门槛**　保留 S0 的相机、直查、采样和实际尺寸。将主图和镜像同时从辐射源生成未限幅线性 RGBA16Float，保留镜像几何/天空 alpha 和原反射遮挡。湖海、远景 hills、余晖、透明层、机舱、树、凝结云和光效同步在线性域混合，保持原曝光系数、先后次序及预乘约定。禁止逆推显示颜色。先独立核对内部尺寸下只改变混合空间的差异，再用无时域的固定线性重采样到输出、后置原 tonemap 曲线、原 AA/grade、写 BGRA8Unorm_sRGB 的 S0_linear 检查完整调色和后处理移位。记录重采样核变化，不能把整臂差归给单个因素。S0_linear 不把 HDR 喂给原感知空间 scaler。非线性运算与混合通常不可交换，确定性新增差即不满足同画质，阻断 T 对照。禁止以降噪掩盖线性化偏差。
++**两步前置门槛**。S0_linear_I 仅把主图和 t.mirror 同步改为场景线性 RGBA16Float，镜像 alpha 语义不变，在线性域处理雾、远景 hills、天空、反射及混合，再在 I 写回原 tone-map 后的 sRGB，仍按 I 跑 post.metal 和原空间路径。先与 S0 查线性化色差。S0_linear_O 独立关闭时域，固定重采样到 O，再做 tone-map 和 post。单列重采样与后处理移位。再加相同 O 输入、仅核步长固定 1/I 与改 1/O 的空对照。post.metal:27–76 的 d=1/textureSize 在均衡档输出步长约为原来的 1/1.857，不能把 AA 差异归因于降噪。这两步都不把 HDR 交给原空间 scaler。新增确定性差异立即停止 T。
++
++| 218 显示域效果 | 线性化前必须独立处理的边界 |
++|---|---|
++| spray.wgsl:132–174 的 plume_fs、spray_fs | 尾焰已做 1−exp(−x) 且 One/One 加法，不可再压一次。浪花原透明色和 alpha 须重标定 |
++| spray.wgsl:199–231 的 crest_fs、obstruction_fs | 浪峰、航标核心与光晕不经 tonemap，需从源亮度标定，不反推限幅结果 |
++| traffic.wgsl:63–76 的 headlights_fs | 保留 sea 后 grove 前的只读深度混合及遮罩，禁止挪到后置 overlay |
++| deck.wgsl:287–360 的 glass_fs、windscreen_fs | 保留 One/OneMinusSourceAlpha 预乘约定，独立标定玻璃与风挡 |
++| vapour.wgsl:161–172 的 eddy_fs | 非夜间直接写显示刻度，夜间另有 tonemap，分时段核对 |
++
++另保留 mist_fs 自定义 frag_depth、discard 和原位置，air_fs:358 内联 mist_volume 标记 reactive。未找到等价映射即保留 A。夜间仍走 A，禁止把上述八项当作已实现的线性材质。
+ 
+ **未来 T 路径**　同代可见面 → 直查或分组原位返回 → 原顺序线性着色 → 完整引导 → 降噪超分 → 输出尺寸 tone-map、AA/grade → sRGB base → trial.observe/save_photo 和 Composite，清晰 HUD 独立合成。新旧 scaler 不串接。失败后只能重新走完整 A，禁止残缺输入进入原空间超分。帧生成关闭。
+@@ -129,10 +166,14 @@
+ | reactiveMask、denoiseStrengthMask | I 各 R8Unorm | 前者 1 拒历史，后者 1 跳过降噪。天空和纯发光候选哨兵为法线 (0,1,0)、漫反射 (1,1,1)、镜面 0、粗糙度 1，强度遮罩 1。灯、尾焰、亮窗、云变化另置 reactive=1。混合发光保留底材引导，不能有效分离则拒历史并豁免降噪 |
+ | stableID、prevID、prevDepth | I 各 RG32Uint、RG32Uint、Depth32Float | 引擎核查用，非 scaler 输入。两帧稳定对象或地块 ID 加依赖表版本，重用前查可见性 |
+-| 可选镜面距离、透明 overlay | I R32Float、RGBA16Float | 最终有效次命中至主表面的米制距离，含偏置修正。miss 或混合路径语义不清就关该可选项。透明单独 pass 按原深度 Load，只合成一次，不能表达穿插次序则不用 overlay |
++| 可选镜面距离、透明 overlay | I R32Float、RGBA16Float | 最终有效次命中至主表面的米制距离，含偏置修正。miss 或混合路径语义不清就关该可选项。两项默认关闭。交叠灯、内联雾或自定义深度禁止进入后置 overlay |
+ | exposure、output | 1×1 R16Float、O RGBA16Float | 禁自动曝光，preExposure=1，GPU 先写 exposureTexture=1 并同步。仅适用无额外预乘的候选。输出供后置处理读 |
+ 
+-I 为有效内部尺寸，O 为输出。主 pass 最多 8 个颜色附件，依次 color、motion、normal、diffuse、specular、roughness、stableID、可选 hitDistance，深度独立。stableID 通过深度联动 MRT 由最后不透明胜者写入，透明禁写身份。两种遮罩用独立导出或覆写受控的后续 pass，保存材质分类来源，额外中间量另计。overlay 独立。检查实际每像素总位宽、usage 和可写格式。超限需拆分并复验可见性，仍不支持则停试。不能将 8 个槽位视为格式组合已受支持。
++**明确分类来源**。I 为内部有效尺寸，O 为输出。单 pass 参考的颜色槽 0…7 依次为 color、motion、normal、diffuse、specular、roughness、stableID、RG8Unorm 双遮罩，另有深度。默认禁 hitDistance 和 transparencyOverlay。双通道存 reactive 和 denoiseStrength，背景显式初始化。按原覆盖和深度由不透明胜者覆写，透明影响按通道取 max，仅有效像素参与。保留先灯后树，后绘不透明树覆盖灯的标志，树叶空隙保留。稳定 ID 不被透明覆盖。不可改变原混色次序。若不同附件混合不支持，退出。独立分离两张 R8 纹理时支付 2P 额外驻留、2P 读及 2P 写。不能在第九个槽隐藏分类来源。
++
++拉取与时域共存时 P1 储存 flags、owner64、stableID、motion，MRT 另加 rayA/B，共 6 个颜色附件，ROG 假设下 4 个。另有唯一反向深度。P3 用 color、normal、diffuse、specular、roughness、RG8 共 6 个，可选距离须重验格式与语义后才开。P1 需补实际运动计算，不能伪造引导。每阶段按真实像素位宽、可混合格式和使用标志重新校核。无法支持就不接入。
+ 
+ **接口核对**　参照 [Apple 接口](https://developer.apple.com/documentation/metalfx/mtlfxtemporaldenoisedscaler)、[WWDC25 211](https://developer.apple.com/videos/play/wwdc2025/211/) 与本机 iPhoneOS 27.3 SDK 的 MTLFXTemporalDenoisedScaler.h:27–177,211–253,260–460,475–486。描述器和基础协议最低版本标注不同，方案保守限定 iOS 26+。Rust 动态加载并核类、selector、supportsDevice:、supportedInputContentMinScaleForDevice: 和 MaxScale、实际输出/输入宽高比 1.8574219 与 1.8566142 及 1×。分别按接口定义检查两轴、读回实例尺寸及范围，不能用单轴或近似等比代替。requiresSynchronousInitialization=YES 后用 newTemporalDenoisedScalerWithDevice: 创建，初始化成本单列。普通 MTLCommandBuffer 与 Metal 4 分开。核对所有格式、可选输入开关、每项最低 usage 并集及矩阵 ABI。reactiveMaskTextureUsage 在 iOS 27+，更早探测 reactiveTextureUsage。新输出用 private、outputTextureUsage | ShaderRead，允许必需的 ShaderWrite，不能照搬 fx.rs:178 的空间专用拒绝条件。编码后清空所有 retain 纹理属性及 fence，Lease 另行持有 GPU 所需资源。无可用硬件 RT 时明确 RT OFF 并退出 RT 组，保留用户关 RT。设备、真实兼容性均未验。
++
++降噪实例只有只读 inputWidth、inputHeight 和内容缩放范围（SDK:439–450）。没有原空间 scaler 的 setInputContentWidth: 或 setInputContentHeight:。输入、输出、有效区域或格式变化即重建实例、清历史并延迟退役旧实例。
+ 
+ ## 4　真实运动、反向深度与历史提交
+@@ -151,4 +192,5 @@
+     nc, pc = VPnow * (curLocal,1), VPprev * (prevLocal,1)
+ pixel(c) = (c.xy/c.w * (0.5,-0.5) + 0.5) * (W,H)
++reactive = 0
+ if absentGeometry or invalidProjection(nc,pc): mv = 0, reactive = 1
+ else:
+@@ -157,4 +199,7 @@
+     if footprintOutside or mismatchedIDOrDependency or incompatiblePreviousDepth:
+         reactive = 1                           # keep mv
++if !finite2(mv) or any(abs(mv)>65504): mv=0, reactive=1
++else if !finite2(half2(mv)): mv=0, reactive=1
++if skyCoverage: reactive=max(reactive,1-layer.a,cirrus_weight)
+ ```
+ 
+@@ -173,31 +218,62 @@
+ 以上对应均为未来接口，缺少关键状态不能用整幅假零运动替代。
+ 
++- **精确投影判据**。当前和前帧分别检验。有限几何任一分量非有限、w≤1e−6、z<0 或 z>w 即无效。反向 Z 的 z=w 是有效近面，w>0 不能单独证明有效。天空方向另检全有限且 w>1e−6。保留可表示的离屏真实 mv 并拒历史。写 RG16Float 前先查 FP32 两分量有限且绝对值≤65504，再查 half2 转换有限。失败用零向量、reactive=1 并登记精度失效。若不可接受则独立改用 RG32Float 加 4P 和 8P 读写或退出，绝不写 Inf。天空仅对无限远底色用旋转，云层另取 reactive=max(已有值,1−layer.a,cirrus_weight)，有限云无法可靠追踪时提升到 1。参照 common.wgsl:485–512。
++- **锚点**。建议阈值为相对固定锚点各轴最大绝对偏移 4096 m，属于待标定试验参数。21 s 固定航线先由同源轨迹包围盒中心选锚，含预滚逐帧核验范围和投影误差。超界则本趟不作同画质确认。长飞在超过阈值前帧边界切到新锚，重建矩阵及历史，记录每次 reset 与闪烁。若量化误差先超参考或频繁闪烁则退出，不能把切换剔出帧尾统计。
++- **双矩阵**。vp_unjittered 供海面 warp（scene.wgsl:1143）、树卡 FOV（grove.wgsl:64）、粒子及航标（spray.wgsl:14,222）、detail、planes、proof218 和 cover.mask。视锥向外扩、遮挡证明区向内缩，至少一输入像素且覆盖最大抖动、滤波足迹和附件换算偏差，无法证明则全画。vp_jittered、inv_jittered 专供光栅与对齐采样，包含 t.cloud、镜像、aerial_clouds、半尺寸 t.shock 和 air.wgsl:358。mist_crop 按实际抖动投影保守外扩、按实际奇数附件尺寸向外取整。不得对同一 UV 再次叠加相位。
++
+ ### 4.2　提交状态机
+ 
+ - **初始化**。`scene.rs:858–910` 的 first_city 初始化与稳定化 encode_snapshot 禁止读写时域历史、推进相位或调用时域 scaler。正式首帧 reset。每个视图、臂、尺寸、历史世代独占有序实例。上一帧指同实例上一次真实编码且成功提交的前驱，不是仿真 tick、任一环槽或最后上屏帧。
+-- **准备**。连续 3 帧在途时，历史读槽与本次写槽分别持有至最后使用。按有序依赖串行访问，槽仍在用则分配受限新槽或安全等待。先生成试写目标和候选矩阵，不改历史指针。不能沿用单 Surface 的原位历史写入。first_city 之外的测量外探针也要隔离。
+-- **获得 drawable 后、提交前**。沿用 render.rs:534–603 的取消上传和阴影失效逻辑。next_drawable() 缺失时不编码时域、不换槽、不推进矩阵或相位。成功才校核 Lease、绑定纹理、矩阵、曝光、motion、jitter 和 shouldResetHistory，encodeToCommandBuffer → 后处理 → Composite/observe → present_drawable → commit。已调用 scaler 但最终弃交必须废弃该实例。
+-- **提交后**。在同一串行提交锁内发布可回滚的写槽、前驱号、V/P/origin/姿态和相位。所有依赖前驱的帧共享失败链。Completed 才能确认，Error 将后继全部标为无效样本、隔离旧实例并重建历史。验证期若不能在上屏前保证正确，采用离屏核查后另行显示，未通过不准进入正式路径。不能承诺撤销已提交的帧。
++- **只读准备**。218 的 render.rs:534–575 先执行 scene.encode 再获取 drawable。scene.rs:854,941,1068,1101,1272 会改变 stream.active、effects、cell、leaves 和 poses，取消上传不能逆转这些变化。未来 T 必须先确认有效快照和可用槽，获取 drawable 前只读试算。失败不得推进上述状态、历史、事件号和抖动。外部仿真或流送若已独立跳变，按影响区拒历史，无法界定则全局 reset。
++- **成功获取后**。分配与旧代隔离的写槽和暂存状态，冻结 advance 后的流送清单，重新校核所有版本。完成场景、引导和 scaler 编码，再后处理、Composite/observe、present、commit。弃交则撤销预留、取消上传并作废试写键。已触及时域实例则退役实例并清历史，不把试写发布。旧场景保留。
++- **提交后**。同一串行提交锁内发布前驱号、相位、矩阵和场景写代。完成回调按提交序核销，乱序到达先缓冲。失败使依赖的后继失效，旧代迟到不得覆盖新头部。故障仅能阻断后续发布，不能撤回已发出的 present。验证阶段先隔离离屏结果，证明安全再进入显示路径。旧 Surface 与元数据最后一次引用退休后方能释放。
+ - **失效**。切镜、跳播、模式/尺寸/档位/时段改变、锚点变化、后台、断链、闪电和未知影响范围均全局 reset。局部失效须有完整接收者覆盖。重建 Surface 或销毁前排空或将旧资源挂到退休队列，最后使用者达到 Completed/Error 才回收。地图保持预览和静止补帧停绘，不为历史持续唤醒。
+ 
+-## 5　修订后的成本与退出线
+-
+-P 为内部像素，Q 为输出像素，M 按 scene.rs:230–233 逐轴向上取整的 mirror_size 像素，R 为排队查询数。例用 R=P/4、45 真实帧/s。MiB 按 2²⁰ B，GB/s 按 10⁹ B。下表按计划附件和镜像增量复算，含部分既有资源，不代表实际新增峰值。SIMD 无显式稠密槽，不能把稠密对照的容量作为它的实测节约。
+-
+-| 模型项 | 公式 | 1536×1081 → 2853×2007 | 2853×2007 原生 |
+-|---|---|---:|---:|
+-| 镜像从 4 到 8 B 增量 | 4M | 768×541，1.58 MiB | 1427×1004，5.47 MiB |
+-| 稠密槽及可见性深度 | 96P + 4P | 158.35 MiB | 546.07 MiB |
+-| 时域输入、历史、线性输出、sRGB 成品及镜像增量 | 56P + 12Q + 4M + 2 | 155.79 MiB | 376.79 MiB |
+-| 上两行同时存活 | 156P + 12Q + 4M + 2 | 314.14 MiB | 922.86 MiB |
+-| 三份全独立压力情形 | 上行 × 3 | 942.42 MiB | 2768.59 MiB |
+-| 镜像增量读写，已含在时域行 | 8M × 45 | 0.15 GB/s | 0.52 GB/s |
+-| 稠密槽与深度逻辑读写 | (80P + 192R) × 45 | 9.56 GB/s | 32.98 GB/s |
+-| 时域目标逻辑读写 | (92P + 24Q + 8M) × 45 | 13.21 GB/s | 30.41 GB/s |
+-| 两路反照率换 16F 增量 | 8P 容量，16P × 45 流量 | 12.67 MiB，1.20 GB/s | 43.69 MiB，4.12 GB/s |
+-
+-稠密 P 项为 owner 写及预检、emit、replay 三读共 64P，另计 visibility 深度写、emit 读、重放深度读写的 16P。R 项为 ray 写、trace 读、resume 再读共 96R，续算写读 64R，结果写读 32R。仅前缀槽、重绘覆盖、清空、预留表、额外站点载荷和顶点工作另计。紧凑池若容量 C、每块 16 B 元数据、稠密逆索引 4P，则先估 (16+4+4)P + 80C + 16 ceil(W/8)ceil(H/8)，再加扫描暂存及续算扩展，未证寿命不能扣别名。
+-
+-时域 56P 为七输入 34P、双遮罩 2P、两张身份和上一深度 20P。流量按输入及遮罩生产消费 72P、身份写读与历史深度读 20P、输出与成品各写读一次。可选距离加 4P、透明层加 8P，分别加 8P、16P 字节/帧，再计深度 Load、掩码分类中间量及额外 pass。三份压力例未计内部历史、对齐、缓存压缩、原场景、跨代重建及流送。旧案约 1.6 GB 仅属旧运行背景，不能当作当前可用预算。
++## 5　同步、存储与写回分解
++
++### 5.1　执行依赖
++
++| 对照 | 几何与同步 | 附加费用及退出 |
++|---|---|---|
++| A、group32 | 一遍主光栅。group32 需一致归约、交换、求交后汇合 | 不假定零寄存器溢出或有效组占比 |
++| 稠密 | 三遍光栅，visibility → 预检 → emit → trace → replay。预检独立 compute 时有四处编码器边界 | 额外顶点、深度、排序、同步全计。水体默认不入队 |
++| 拉取 MRT | 两遍光栅。P1 → compute 2a/2b → P3，两处边界。2a 与 2b 之间列表和间接参数写后读屏障，组内分两次屏障 | 32P 全幅写回，非 32R。若间接参数需分编码器或显式 fence，另计切换与等待 |
++| 拉取 ROG 假设 | 同上，另有同像素有序写竞争 | 32αR 写回，α 为覆盖倍率。若最终 R=0 仍有过绘，直接按实际写数 E 计 32E。同步不成立退回 MRT 或 A |
++
++使用 tracked 资源和有序依赖，跨队列须显式事件。P1 生产的深度、标志、身份与射线在消费者读取前可见。P2b 写完 BounceMap 后 P3 才可读。M=1/2/3 份拉取暂存按已提交序号轮转，帧 n 的 P3 最后读完发该槽的单调事件，n+M 的 P1 覆写前必须等到该值。每槽独立事件或严格有序生产，防止较大值提前越过未完成的槽。不能预发对弃交任务的等待。生产者失败时隔离整个依赖链，禁止伪造成功信号。若无法保证已排等待可取消，保守采用完成回调确认后再提交依赖工作，不让 GPU 等待未知生产者。M-1、M-2 潜在停顿须另测。M-3 仍需帧内和历史同步。事件只准复用已结束的暂存内容，不能提前释放场景与历史。无跨帧别名抵扣。
++
++### 5.2　容量
++
++P=内部像素，Q=2853×2007，Mᵣ 为 mirror_size 像素。N 为 16×16 块数，均衡 6528，原生 22554。L=4N+12 B 为块表和三项间接参数，分别 26124、90228 B。声明的预算只包括下列资源，未计对齐、原场景、AS、内部历史、控制验证、重建、驱动和散写放大。
++
++- 拉取暂存 B=57P+L，其中两张 ray 32P、flags P、BounceMap 16P、瞬态 owner64 8P。独立拉取另用 4P 深度。原提案 53P+L 未含等深身份防护，仅作算术参照。
++- H=12P 为一帧主深度和 stableID。三帧并行，前驱加三写至少四槽，跨帧引用未退休则等待。与拉取共享深度，禁止再加一份 4P。F=34P+12Q+4Mᵣ 为每帧非历史目标。七输入去深度 30P、紧凑分类 2P、分离双遮罩 2P、输出 8Q、sRGB 成品 4Q 和镜像增量 4Mᵣ。只读常量曝光另计 2 B。反照率升级另加每份 8P，可选距离 4P、独立透明 8P，默认关闭后两项。
++- 三帧池总额为 3F+4H+mB+2，其中 m 为暂存槽数。若有额外历史读者或同时保留旧 Surface，仍需另加。区别于简单三倍复制。
++
++| 资源模型 | 均衡 MiB | 原生 MiB |
++|---|---:|---:|
++| 稠密 100P 含 Z | 158.35 | 546.07 |
++| 提案未含身份 53P+L | 83.95 | 289.50 |
++| 拉取含身份与 Z | 96.62 | 333.19 |
++| B / F / 4H | 90.28 / 120.95 / 76.01 | 311.35 / 256.66 / 262.11 |
++| 单帧时域 F+2H+2 | 158.96 | 387.72 |
++| 单帧共存 B+F+2H+2 | 249.24 | 699.06 |
++| M-3 / M-2 / M-1 | 709.72 / 619.43 / 529.15 | 1966.13 / 1654.78 / 1343.43 |
++
++### 5.3　逻辑流量
++
++例取 R=P/4 为平均值，45 真实帧/s，Aₜ=N 个活跃块，Fₜ=P 个落在活跃块内的像素。C=24+16Aₜ B/帧含参数初始化与读取、每块计数器 RMW 8 B、块表写读 8 B。flags 生成、扫描、着色各 P，拉取重读 Fₜ。深度 Store+Load 8P，owner 写读 16P，读射线 32R，BounceMap 写读 32R。因此共同成本 K=27P+Fₜ+64R+C。按有效像素单读计，过绘读取、原子争用、纹理、屏障和额外几何另列。仅有资格、无最终射线时条件写不能自动归零。
++
++| 每帧字节模型 × 45 | 均衡 GB/s | 原生 GB/s |
++|---|---:|---:|
++| 稠密 80P+192R | 9.564 | 32.982 |
++| 原提案 43P+64R，未计身份、P3 标志与控制 | 4.408 | 15.202 |
++| MRT K+32P | 5.683 | 19.599 |
++| ROG K+32αR，α=1 / 1.5 | 3.890 / 4.189 | 13.415 / 14.446 |
++| 单独时域 96P+24Q+8Mᵣ+4 | 13.507 | 31.436 |
++| 其中紧凑分类写读额外 4P | 0.299 | 1.031 |
++| 假设 BounceMap 散写放大 2 / 4 倍的增量 | 0.299 / 0.897 | 1.031 / 3.092 |
++
++时域 P 项含七输入和分离遮罩写读 72P、当前身份写与历史身份和深度读 20P、紧凑分类写读 4P。合并拉取和时域时减去共享深度同一次写的 4P，保留 P3 Load 和时域消费者各自读取。稠密对照的 80P 为 owner 一写三读 64P、深度 16P。192R 为 ray 一写两读 96R、续算 64R、结果 32R。未来若三水体各扩 Δᵢ 字节且分区容量为 Cᵢ，另加 ΣΔᵢCᵢ 驻留与 2ΣΔᵢRᵢ 字节/帧，未核定前一律直查。物理 DRAM 无法据此推断。
+ 
+ **硬停止**　先核准每档进程安全驻留上限和预留量。若上限未知，或同包 A 实际驻留 + 去重后的候选额外峰值 + 在途重叠 + 新旧代重建 + scaler 内部历史 + 安全余量 ≥ 核准上限，则禁止进入该档飞行。原生先单独核紧凑池与峰值。无法界定内部历史或退役上界、持续增长、分配失败或内存压力均退出，不靠降分辨率过关。所有数值来自 [离线模型](model.py)，无 DRAM、GPU 或机型成绩。
+@@ -206,5 +282,5 @@
+ 
+ 1. 复现同包全关 A。先单独考察 §2.1 SIMD，再在预算许可时独立考察 §2.2。A 为原片元直查，依次加入拆分同格不压紧、同核压紧、U 原序进出队、B 按用途、C 按用途加方向。U/B/C 统一工作组、载荷、有效集及同步。A−U 看总路径差，U−B 看用途，B−C 看方向。若 U 独自获益只报布局收益。计入可见性、导出、压紧、溢出、排序、两阶段求交、散回、透明、同步、编码、峰值与实显，禁止加总通道推整帧。
+-2. S0_linear 先过同画质门槛，再做 2×2。S0 为直查＋现有空间，S1 为选定分组＋现有空间，T0 为直查＋降噪超分，T1 为同一分组＋降噪超分。分组净省各为 S0−S1、T0−T1，交互量为后者减前者。T0−S0、T1−S1 各自包含所有引导生成、深度存储、历史、重投影、曝光和后处理变化。固定同一着色及输出尺寸、曝光、采样、材质、LOD、天气、灯光和射线预算。T0/T1 同相位同历史预热。原生档空间关闭，1× 不支持时只验原生直查与分组，T 记不适用。降低采样仅留下一轮画质取舍。插帧不参与。
++2. S0_linear_I 与 S0_linear_O 先过同画质门槛，再做 2×2。S0 为直查＋现有空间，S1 为选定分组＋现有空间，T0 为直查＋降噪超分，T1 为同一分组＋降噪超分。分组净省各为 S0−S1、T0−T1，交互量为后者减前者。T0−S0、T1−S1 各自包含所有引导生成、深度存储、历史、重投影、曝光和后处理变化。固定同一着色及输出尺寸、曝光、采样、材质、LOD、天气、灯光和射线预算。T0/T1 同相位同历史预热。原生档空间关闭，1× 不支持时只验原生直查与分组，T 记不适用。降低采样仅留下一轮画质取舍。插帧不参与。
+ 3. 对齐冻结 hypotheses.md:6。P1 黄昏东岸 [16.30,17.30) 为主窗，P0 白天独立判定。港铁 [6.18,7.18)、穹顶 [8.60,9.60)、旧城 [7.37,9.60)、港铁至穹顶 [6.18,9.60)、湖心 [14.30,15.30)、越顶 [17.80,18.80)、离场 [19.6,20.6) 同报。诺拉 Arc07，57% 油门、收轮、晴、西海至东岸，固定原日照、硬件 RT、120 Hz 基准、同供电。2 s 预滚单列。正式 21 s，分切入 [0,.2)、[.2,.5)、稳定 [.5,21)、全程 [0,21) 和首 60 帧。真实上屏、固定 30 Hz 的 60+630 姿态、独立抓图分开。计时关闭探针和染色。逐趟锁定机型、签名回读、实际臂、库、轨迹及尺寸。用 1e-8 s 整数时间戳，从显示回调间隔求均速与 P95/P99，跨编号逐帧找完整 (tᵢ,tᵢ+100000000] 最慢秒，保留明细。各档各时段报城区 45 FPS、最慢完整一秒 30 帧的原值、差距和未达趟数，另记热级、驻留、峰值、上传、CPU 编码、输入延迟和整帧 GPU。
+ 4. 每档每时段拟确认对比先做新同码 8 趟，再做新对照 8 趟，各含 ABBA、BAAB。按轨迹时间将一秒窗分为十个连续 100 ms 箱，取各箱整帧 GPU 中位数，再等权取中位数。缺箱记录并退出该窗计分。每组 Δ 为两趟基线均值减两趟候选均值。两序均须 Δ > max(0.50 ms, 3% 同窗基线, 同条件同码组差最大绝对值)。热级、供电、配置或回调不全单列。分组需相对 U 证明重排价值且整路径优于直查。帧尾变差、持续增内存、延迟恶化、局部快而整帧慢或未过线均不启用。换包重做同码。上屏和最慢秒各自须超过对应同码波动，无实显改善只报余量。
+@@ -232,5 +308,21 @@
+ 按同版本全量重算、动态帧、缓存切回、稳定帧逐对象核销。范围不明扩大分区或全效果失效。无可靠动态替代时整组延后，不让新主图配旧光追。错误或能力不足时停止候选、丢弃未提交队列及受污染历史，恢复同包 A 和原空间设置，保留用户关 RT、省电及地图行为。
+ 
+-**交接**　X1 负责规格与答复。C01/C05 后续复核资源代际与生命周期，C03 仅在另行批准后接线，主线程负责复审、授权、测量与发布。当前仅静态核对、CPU 置换模型和算术复算。GPU 着色器、系统支持、真实格式、内存、运动、画面、稳定性、动态夹具及性能全部待验。无需回退生产改动。
+-
+-**独立交付**　R2 同目录的 api.md、report.md、model.py、evidence.txt 和 inputs.sha256 即完整预研稿，无须运行补丁。r1-to-r2.patch 是从核准 R1 X1 到这五份文件的统一差异，只供隔离的文档副本复现，禁止应用于 R1 原件、源码树或签名包。模型无外部依赖。SHA256SUMS 记录本版指纹。
++**元数据与目标的寿命**　geometry.rs:312–317 的 self.active.retain 可能移走 CPU 侧记录。Lease 必须持有不可变 Arc，逐块保留稳定 ID、子面映射、LOD、驻留与流送代号以及对应缓冲。当前帧完成后若仍有历史读者，继续持有至最后读者 Completed/Error。仅保留 Metal 缓冲无法恢复对应关系。render.rs:498 的 Surface 清空点改为未来的退役边界。换尺寸时旧 Surface、scaler、事件、在途读写槽和元数据一同退役，等待全部已提交引用结束。新 Surface 从独立实例 reset 开始，退休代不准重新成为现行代。无空间重叠则先排空。
++
++**镜像的负证明**　scene.rs:1114–1122 的 proof218.hidden 和 cover.mask 必须对当前 committedScene 重证。依赖包括遮挡者和接收者旧新扫过区、镜面与波形、视图与相机、抖动及保守余量、矩形、档位、驻留和时刻。任一变化不得沿用旧结论。planar_encoded=false 仅限原权重为零、无相关水面或本代证明采样不可达。绑定前令 GPU 侧 u.atmosphere[3]=0.0，另传 valid=false，核查 scene.wgsl:1070,1152 两个采样点均不可读旧 t.mirror。权重为正且证明不足时，本帧恢复完整镜像并复核版本，来不及即拒绝整组发布。坏帧模型中的 rebuild 返回零仅为重建前禁读哨值，不能以零权重提交降质帧。
++
++## 8　复算与交接
++
++在当前目录依次执行下列命令。三个脚本只使用 Python 标准库，标准输出依次拼接对应 [evidence.txt](evidence.txt)。模型使用断言，须保留断言检查。
++
++```sh
++python3 -I -B model.py
++python3 -I -B pull.py
++python3 -I -B badframes.py
++```
++
++[坏帧模型](badframes.py) 对 M=1、2、3 分别注入槽满、错代、无 drawable、乱序回调、前驱失败、编码后弃交与换尺寸迟到。乱序通知先返回 defer，调用者暂存后按序重送。检查拒绝时头部及槽不变，失败后所有依赖后继作废，最后引用结束才释放。另覆盖近面等号、越界、非有限输入、半精度上限、离屏和失遮挡、云与镜像决策。只验证标量分支、归属与容量算术。真实回调、SDK、资源同步、舍入、渲染与设备压力均不在模型内。
++
++**责任和边界**　X1 交付预研接口、答复及 CPU 模型。C01/C05 后续复核代际与寿命。C03 仅在另批后接线。主线程负责收件、独立复审、设备授权及最终裁定。Standard 同画质动态同代仍以同包 A 为参照。未触碰 218、源码、运行包或 07，未验证机型支持、画质、稳定性、实际带宽、驻留和性能，不计收益。
++
++**独立组装**　同目录 api.md、report.md、model.py、pull.py、badframes.py、evidence.txt、inputs.sha256 构成独立全稿。输入清单仅供追溯，运行模型不读取外部材料。[最小补丁](r2-to-r3.patch) 只表达相对 R2 X1 的上述七项差异。仅对这五份既有文件的隔离副本以 patch -p1 重放，新增两个脚本。严禁写回前版、源码树或签名包。SHA256SUMS 单列本版交付件指纹。
+--- a/model.py
++++ b/model.py
+@@ -1,3 +1,3 @@
+-"""X1 R2 offline specification. No Metal calls, file I/O, timing or RT emulation."""
++"""X1 R3 offline specification. No Metal calls, file I/O, timing or RT emulation."""
+ from math import isfinite
+ from random import Random
+@@ -36,14 +36,30 @@
+     return values
+ 
+-def run(dirs, mode, cap=32, helper=0, active=(1 << W)-1, width=32, same=True):
+-    # None is a participating lane without a ray. Stub result is an opaque bit tuple.
++def run(dirs, mode, cap=32, helper=0, active=(1 << W)-1, width=32, same=True,
++        origins=None, limits=None, reserve=None, library='daylight', night=False):
++    # Inputs represent predicate and predicate-guarded ray records, not AS reads.
++    if not same:
++        return 'reject', [], None
++    if len(dirs) != W or mode not in ('off','identity','U','C'):
++        return 'invalid_input', [], None
+     ids = [i for i, d in enumerate(dirs) if d is not None]
++    upper = len(ids) if reserve is None else reserve
++    bypass = (mode == 'off' or night or library not in ('hardware','daylight','clear_dusk')
++              or width != W or active != (1 << W)-1 or helper != 0
++              or not 0 <= cap <= W or upper > cap)
++    if not 0 <= upper <= W:
++        return 'invalid_input', [], None
++    origins = [(0.,0.,0.)]*W if origins is None else origins
++    limits = [1100.]*W if limits is None else limits
++    if len(origins) != W or len(limits) != W:
++        return 'invalid_input', [], None
++    if any(len(dirs[i]) != 3 or len(origins[i]) != 3 or
++           not all(map(isfinite, (*dirs[i], *origins[i], limits[i]))) for i in ids):
++        return 'invalid_ray', [], None
++    if not bypass and (len(ids) > upper or len(ids) > cap):
++        return 'invalid_bound', [], None
+     token = [(0x80000000+i, 0xffffffff if i%3 == 0 else 31-i) for i in range(W)]
+     ref = [token[i] if i in ids else None for i in range(W)]
+-    if not same:
+-        return 'reject', [], None
+-    if (mode == 'off' or width != W or active != (1 << W)-1 or helper
+-            or not 0 <= cap <= W or len(ids) > cap
+-            or any(bucket(dirs[i]) == 8 for i in ids)):
++    if bypass:
+         return 'direct', ids, ref
+     assert mode in ('identity', 'U', 'C')
+@@ -76,9 +92,19 @@
+                    dict(width=16),dict(width=64),dict(cap=33)):
+         assert run(fixture,'C',**kwargs) == run(fixture,'off')
++    for opt in (dict(night=True),dict(library='nocturnal'),dict(library='night'),
++                dict(cap=1,helper=1),dict(mode='off')):
++        assert run(None,same=False,**dict({'mode':'C'}, **opt)) == ('reject',[],None)
++        assert run(fixture,**dict({'mode':'C'}, **opt)) == run(fixture,'off')
++    assert run(fixture,'C',cap=4,reserve=4)[0]=='invalid_bound'
++    assert run(fixture,'C',cap=5,reserve=4)[0]=='invalid_bound'
++    assert run(fixture,'C',cap=5,reserve=6)[0]=='direct'
+     for x in [float('nan'),float('inf'),-float('inf')]:
+         bad = fixture[:]
+         bad[1] = (1.,1.,x)
+-        assert run(bad,'C') == run(bad,'off')
+-    assert run(fixture,'C',same=False)[0] == 'reject'
++        args = [dict(dirs=bad),dict(origins=[(0.,x,0.)]*32),dict(limits=[x]*32)]
++        for arg in args:
++            for extra in ({},dict(helper=1),dict(cap=1)):
++                assert run(**dict({'dirs':fixture,'mode':'C'},**arg,**extra)) == ('invalid_ray',[],None)
++    print('PASS reject before payload even on bypass, inactive library, underbound, 27 invalid-ray cases')
+     for n in range(33):
+         for trial in range(32):
+@@ -97,20 +123,41 @@
+     print('No GPU, shader, image or timing evidence.')
+ 
+-def budget(w,h):
+-    P, Q = w*h, 2853*2007
++# Storage and logical bytes. Traffic examples use full coverage of scan tiles,
++# a fractional mean number of rays for the odd native extent, and 45 frames/s.
++def ledger(w,h):
++    P,Q = w*h,2853*2007
+     L = max(w,h,3072)
+     mw,mh = [(v*1536+L-1)//L for v in (w,h)]
+     M = mw*mh
++    tiles = ((w+15)//16)*((h+15)//16)
++    table = 4*tiles+12
+     R = P/4
+-    fx = 56*P+12*Q+4*M+2
+-    dense = 96*P+4*P
+-    print('I',w,h,'mirror',mw,mh,'scale',round(2853/w,7),round(2007/h,7))
+-    print('MiB mirror+, dense+Z, FX, sum, triple, dark+:',
+-          *(round(n/2**20,2) for n in (4*M,dense,fx,dense+fx,3*(dense+fx),8*P)))
+-    print('GB/s mirror+, dense, FX, dark+:',
+-          *(round(n*45/1e9,2) for n in (8*M,80*P+192*R,92*P+24*Q+8*M,16*P)))
++    F,A = P,tiles  # pixels in active tiles, number of active tiles
++    control = 24+16*A  # args init/read, count RMW and coordinate store/load
++    owner = 8*P
++    pool = 49*P+owner+table
++    hist = 12*P        # depth and stableID, shared across adjacent frames
++    fx = 34*P+12*Q+4*M # non-history guides, packed masks, outputs, mirror delta
++    common = 11*P+F+2*owner+64*R+control
++    print('INPUT',w,h,'M',mw,mh,'tiles',tiles,'metadata B',table,'control B/frame',control)
++    sizes = dict(dense=100*P,raw_pull=53*P+table,tagged_pull=pool+4*P,
++                 scratch=pool,ring4=4*hist,nonhist=fx,fx_one=fx+2*hist+2,
++                 pull_fx_one=pool+fx+2*hist+2,
++                 masks_extra=2*P,albedo_extra=8*P,motion_extra=4*P)
++    sizes.update({'M'+str(n): n*pool+3*fx+4*hist+2 for n in (3,2,1)})
++    rates = dict(dense=80*P+192*R,raw_mrt=43*P+64*R,
++                 mrt=common+32*P,rog1=common+32*R,rog15=common+48*R,
++                 fx=96*P+24*Q+8*M+4,mask_extra=4*P,
++                 scatter2_extra=16*R,scatter4_extra=48*R)
++    assert sizes['M3']-sizes['M2']==sizes['M2']-sizes['M1']==pool
++    assert sizes['pull_fx_one']==(57+34+24)*P+12*Q+4*M+table+2
++    assert rates['mrt']-rates['rog1']==32*(P-R)
++    for k,v in sizes.items():
++        print(f'  {k}: {v} B = {v/2**20:.2f} MiB')
++    for k,v in rates.items():
++        print(f'  {k}: {v:.0f} B/frame = {v*45/1e9:.3f} GB/s')
+ 
+ if __name__ == '__main__':
+     cases()
+-    budget(1536,1081)
+-    budget(2853,2007)
++    ledger(1536,1081)
++    ledger(2853,2007)
+--- /dev/null
++++ b/pull.py
+@@ -0,0 +1,145 @@
++"""R3 CPU-only pull model. The token stands for all four result words, not rendering."""
++from typing import NamedTuple
++from math import isfinite
++from random import Random
++
++class Fault(ValueError):
++    pass
++
++def need(cond, reason):
++    if not cond:
++        raise Fault(reason)
++
++class Fragment(NamedTuple):
++    p: int
++    z: float
++    owner: int
++    site: int
++    discard: bool = False
++    octant: int = 0
++
++def token(f):
++    return (f.owner >> 32, f.owner & 0xffffffff, f.p, (f.site << 8) | f.octant)
++
++def reference(draws):
++    # Independent reference: reverse original order breaks Equal ties.
++    ref = {}
++    for f in reversed(draws):
++        if not f.discard and (f.p not in ref or f.z > ref[f.p].z):
++            ref[f.p] = f
++    return {p:token(f) for p,f in ref.items()}
++
++def run(w,h,draws,lake=False,fault='',log=None):
++    log = [] if log is None else log
++    def enter(stage):
++        need(fault != 'stale_'+stage, 'lease')
++        log.append(stage)
++    enter('emit')
++    need(0<w<=65535 and 0<h<=65535,'dimensions')
++    nx,ny=(w+15)//16,(h+15)//16
++    targets={2,3,5,6,7}
++    if lake:
++        targets.add(4)
++    winners,flags,payload={},{},{}
++    seen=set()
++    for f in draws:
++        need(0<=f.p<w*h and 0<=f.z<=1 and isfinite(f.z),'raster')
++        need(0<f.owner<2**64 and (f.p,f.owner) not in seen,'owner')
++        seen.add((f.p,f.owner))
++        if f.discard or (f.p in winners and f.z<winners[f.p].z):
++            continue
++        winners[f.p]=f
++        flags[f.p]=0
++        if f.site in targets:
++            need(1<=f.site<=8 and 0<=f.octant<8,'encoding')
++            flags[f.p]=1 | ((f.site in (1,4,8))<<1) | ((f.site-1)<<2) | (f.octant<<5)
++            payload[f.p]=f
++    enter('scan')
++    def rows(tile):
++        tx,ty=tile%nx,tile//nx
++        for y in range(ty*16,min(ty*16+16,h)):
++            for x in range(tx*16,min(tx*16+16,w)):
++                yield y*w+x
++    active=[t for t in range(nx*ny) if any(flags.get(p,0) for p in rows(t))]
++    if fault=='dup_tile': active.append(active[0])
++    if fault=='lost_tile': active.pop()
++    if fault=='bad_args': active.append(nx*ny)
++    need(len(active)<=nx*ny and len(set(active))==len(active)
++         and all(0<=t<nx*ny for t in active),'indirect')
++    enter('pull')
++    bounce={}
++    for t in reversed(active):   # no assumption about tile publication order
++        groups=[[] for _ in range(8)]
++        for p in rows(t):
++            if flags.get(p,0):
++                lane=((p//w)%16)*16+(p%w)%16
++                groups[lane//32].append(p)
++        compact=[p for part in groups for p in part]
++        need(0<len(compact)<=256,'compact')
++        for base in range(0,len(compact),32):
++            for p in compact[base:base+32]:
++                f=payload[p]
++                flag=flags[p]
++                need(flag&1 and 1+((flag>>2)&7)==f.site and flag>>5==f.octant
++                     and bool(flag&2)==(f.site==4) and f==winners[p],'payload')
++                need(p not in bounce,'duplicate')
++                bounce[p]=token(f)
++    if fault=='swap':
++        a,b=list(bounce)[:2]
++        bounce[a],bounce[b]=bounce[b],bounce[a]
++    if fault=='lost': bounce.pop(next(iter(bounce)))
++    if fault=='old': bounce[w*h]=(-1,)*4
++    enter('shade')
++    used=set()
++    result={}
++    for f in draws:
++        if f.discard or winners[f.p].z!=f.z or winners[f.p].owner!=f.owner:
++            continue
++        p=f.p
++        need(p not in result,'double shade')
++        if f.site in targets:
++            need(p in bounce and bounce[p]==token(f),'writeback')
++            used.add(p)
++            result[p]=bounce[p]
++        else:
++            need(not flags[p],'stale flag')
++            result[p]=token(f)
++    need(used==set(bounce),'unconsumed')
++    enter('publish')
++    need(result==reference(draws),'color token')
++    return result,used,len(active)
++
++def cases():
++    # Equal glass vs glass, later tree, cutout, and an equal-depth non-ray winner.
++    draws=[Fragment(0,.2,1,2),Fragment(0,.2,2,5),Fragment(1,.1,3,2),
++           Fragment(1,.5,4,0),Fragment(2,.1,5,6),Fragment(2,.9,6,0,True),
++           Fragment(3,.3,7,5),Fragment(3,.3,8,0),Fragment(322,1.,9,4,False,7)]
++    assert run(17,19,draws)[1]=={0,2}
++    assert run(17,19,draws,True)[1:]==({0,2,322},2)
++    assert run(1,1,[])[1:]==(set(),0)
++    full=[Fragment(i,.5,2**32+i,2,False,i%8) for i in range(256)]
++    assert len(run(16,16,full)[1])==256
++    rng=Random(218)
++    for _ in range(64):
++        w,h=rng.randint(1,35),rng.randint(1,31)
++        layers=[Fragment(rng.randrange(w*h),rng.choice([.1,.4,.4,.7,1.]),i+1,
++                         rng.randrange(12),rng.random()<.18,rng.randrange(8))
++                for i in range(3*w*h)]
++        for lake in (False,True):
++            run(w,h,layers,lake)
++    for bad in ('stale_emit','stale_scan','stale_pull','stale_shade','stale_publish',
++                'dup_tile','lost_tile','bad_args','lost','swap','old'):
++        log=[]
++        try:
++            run(17,19,draws,True,bad,log)
++        except Fault as e:
++            if bad.startswith('stale_'):
++                assert str(e)=='lease' and bad[6:] not in log
++            print('rejected',bad,str(e))
++        else:
++            raise AssertionError(bad)
++    print('PASS pull: 128 layered fixtures plus equal, cutout, empty, 256, partial tiles; 11 faults')
++    print('Tokens validate ownership, not RT or pixel colors.')
++
++if __name__=='__main__':
++    cases()
+--- /dev/null
++++ b/badframes.py
+@@ -0,0 +1,134 @@
++"""Standalone scalar safety cases. No device, threading, scheduling or clocks."""
++from math import isfinite
++from struct import pack, unpack
++
++def motion(n,p,sky=False,occluded=False,layer=1.,cirrus=0.,dim=(1024,1024)):
++    def valid(c):
++        return (all(map(isfinite,c)) and c[3]>1e-6 and
++                (sky or 0 <= c[2] <= c[3]))
++    if not valid(n) or not valid(p):
++        return (0.,0.),1.
++    def pix(c):
++        x,y,z,w=c
++        return ((x/w*.5+.5)*dim[0],(.5-y/w*.5)*dim[1])
++    a,b=pix(n),pix(p)
++    v=tuple(u-t for u,t in zip(b,a))
++    if not all(isfinite(x) and abs(x)<=65504 for x in v):
++        return (0.,0.),1.
++    half=unpack('<ee',pack('<ee',*v))
++    if not all(map(isfinite,half)):
++        return (0.,0.),1.
++    outside=not all(0<=x<limit for x,limit in zip(b,dim))
++    return half,max(float(outside or occluded),1.-layer,cirrus)
++
++class Chain:
++    """Single view. Monotonic serial, 3 live jobs, 4 versioned history slots."""
++    def __init__(self,m):
++        self.m=m
++        self.frames={}
++        self.pool=[None]*m
++        self.head=0
++        self.gen=1
++        self.serial=0
++        self.phase=0
++        self.retired=set()
++        self.reset=True
++
++    def submit(self,valid=True,drawable=True,encoded_abort=False):
++        if not valid:
++            return 'reject'
++        if not drawable:
++            return 'cancel'
++        n=self.serial+1
++        i=(n-1)%self.m
++        if len(self.frames)>=3 or self.pool[i] is not None:
++            return 'wait'
++        if any(n%4 in rec[:2] for rec in self.frames.values()):
++            return 'wait'
++        if encoded_abort:
++            self.invalidate()
++            return 'abort'
++        prev=None if self.reset else self.head%4
++        self.frames[n]=(prev,n%4,self.gen,i)
++        self.pool[i]=n
++        self.head=self.serial=n
++        self.phase+=1
++        self.reset=False
++        return 'commit'
++
++    def consumed(self,n):
++        # Completion of the last scratch read, not retirement of scene/metadata.
++        i=self.frames[n][3]
++        assert self.pool[i]==n
++        self.pool[i]=None
++
++    def invalidate(self):
++        if any(rec[2]==self.gen for rec in self.frames.values()):
++            self.retired.add(self.gen)
++        self.gen+=1
++        self.head=self.phase=0
++        self.reset=True
++
++    def finish(self,n,error=False):
++        if n != min(self.frames):
++            return 'defer'  # caller buffers and redelivers in submission order
++        _,_,g,i=self.frames[n]
++        if self.pool[i]==n:
++            self.consumed(n)
++        del self.frames[n]
++        if error and g==self.gen:
++            self.invalidate()
++        if not any(rec[2]==g for rec in self.frames.values()):
++            self.retired.discard(g)
++        return 'discard' if g!=self.gen or error else 'complete'
++
++def mirror(encoded,proof,weight):
++    if encoded:
++        return 'sample',weight
++    if weight>0 and not proof:
++        return 'rebuild',0.
++    return 'skip',0.
++
++def cases():
++    c=(0.,0.,.15,1.)
++    for p in ((0.,0.,.15,.149),(0.,0.,-.01,1.),(0.,0.,0.,0.),
++              (float('nan'),0.,.15,1.),(140.,0.,.15,1.)):
++        assert motion(c,p)==((0.,0.),1.)
++    assert motion(c,(.15,0.,.15,.15))[0]==(512.,0.)
++    assert motion(c,(2.,0.,.15,1.))==((1024.,0.),1.)
++    assert motion(c,(.5,0.,.15,1.),occluded=True)==((256.,0.),1.)
++    assert motion(c,c,sky=True,layer=.75,cirrus=.5)[1]==.5
++    assert motion(c,c,sky=True,layer=.1,cirrus=.2)[1]==.9
++    assert motion(c,(65504/512,0.,.15,1.))[0][0]==65504.
++    assert mirror(False,False,.9)==('rebuild',0.)
++    assert mirror(False,True,.9)==('skip',0.)
++    print('PASS reverse-Z, invalid w, near equality, NaN, half overflow, offscreen, disocclusion, cloud and mirror')
++    for m in (1,2,3):
++        s=Chain(m)
++        assert s.submit()=='commit'
++        s.finish(1)
++        for n in (2,3,4):
++            if n-1>m:
++                assert s.submit()=='wait'
++                s.consumed(n-m)
++            assert s.submit()=='commit'
++        # slots read/written by three queued jobs cover four distinct slots
++        assert {x for rec in s.frames.values() for x in rec[:2]}==set(range(4))
++        snapshot=repr(vars(s))
++        assert s.submit(False,False)=='reject' and s.submit(drawable=False)=='cancel'
++        assert s.submit()=='wait' and repr(vars(s))==snapshot
++        assert s.finish(4)=='defer' and repr(vars(s))==snapshot
++        assert s.finish(2,True)=='discard' and s.reset and s.retired=={1}
++        assert s.finish(3)=='discard' and s.retired=={1}
++        assert s.finish(4)=='discard' and not s.retired
++        assert s.submit()=='commit' and s.frames[5][0] is None
++        s.consumed(5)
++        assert s.submit(encoded_abort=True)=='abort' and s.reset
++        assert s.finish(5)=='discard' and not s.retired
++        assert s.submit()=='commit'
++        s.invalidate()  # size/anchor change
++        assert s.retired and s.finish(6)=='discard' and not s.retired
++        print('PASS M-%d: no overwrite, cancellation, stale, deferred completion, error descendants, late completion, abort, resize'%m)
++
++if __name__=='__main__':
++    cases()
+--- a/evidence.txt
++++ b/evidence.txt
+@@ -1,9 +1,69 @@
+ fixture U, C: [1, 4, 8, 17, 31] [4, 31, 1, 8, 17]
++PASS reject before payload even on bypass, inactive library, underbound, 27 invalid-ray cases
+ PASS 1056 masks/key sets x 3 modes, inverse, exact/under capacity, fallback, stale rejection
+ No GPU, shader, image or timing evidence.
+-I 1536 1081 mirror 768 541 scale 1.8574219 1.8566142
+-MiB mirror+, dense+Z, FX, sum, triple, dark+: 1.58 158.35 155.79 314.14 942.42 12.67
+-GB/s mirror+, dense, FX, dark+: 0.15 9.56 13.21 1.2
+-I 2853 2007 mirror 1427 1004 scale 1.0 1.0
+-MiB mirror+, dense+Z, FX, sum, triple, dark+: 5.47 546.07 376.79 922.86 2768.59 43.69
+-GB/s mirror+, dense, FX, dark+: 0.52 32.98 30.41 4.12
++INPUT 1536 1081 M 768 541 tiles 6528 metadata B 26124 control B/frame 104472
++  dense: 166041600 B = 158.35 MiB
++  raw_pull: 88028172 B = 83.95 MiB
++  tagged_pull: 101311500 B = 96.62 MiB
++  scratch: 94669836 B = 90.28 MiB
++  ring4: 79699968 B = 76.01 MiB
++  nonhist: 126827748 B = 120.95 MiB
++  fx_one: 166677734 B = 158.96 MiB
++  pull_fx_one: 261347570 B = 249.24 MiB
++  masks_extra: 3320832 B = 3.17 MiB
++  albedo_extra: 13283328 B = 12.67 MiB
++  motion_extra: 6641664 B = 6.33 MiB
++  M3: 744192722 B = 709.72 MiB
++  M2: 649522886 B = 619.43 MiB
++  M1: 554853050 B = 529.15 MiB
++  dense: 212533248 B/frame = 9.564 GB/s
++  raw_mrt: 97964544 B/frame = 4.408 GB/s
++  mrt: 126296088 B/frame = 5.683 GB/s
++  rog1: 86446104 B/frame = 3.890 GB/s
++  rog15: 93087768 B/frame = 4.189 GB/s
++  fx: 300147148 B/frame = 13.507 GB/s
++  mask_extra: 6641664 B/frame = 0.299 GB/s
++  scatter2_extra: 6641664 B/frame = 0.299 GB/s
++  scatter4_extra: 19924992 B/frame = 0.897 GB/s
++INPUT 2853 2007 M 1427 1004 tiles 22554 metadata B 90228 control B/frame 360888
++  dense: 572597100 B = 546.07 MiB
++  raw_pull: 303566691 B = 289.50 MiB
++  tagged_pull: 349374459 B = 333.19 MiB
++  scratch: 326470575 B = 311.35 MiB
++  ring4: 274846608 B = 262.11 MiB
++  nonhist: 269125498 B = 256.66 MiB
++  fx_one: 406548804 B = 387.72 MiB
++  pull_fx_one: 733019379 B = 699.06 MiB
++  masks_extra: 11451942 B = 10.92 MiB
++  albedo_extra: 45807768 B = 43.69 MiB
++  motion_extra: 22903884 B = 21.84 MiB
++  M3: 2061634829 B = 1966.13 MiB
++  M2: 1735164254 B = 1654.78 MiB
++  M1: 1408693679 B = 1343.43 MiB
++  dense: 732924288 B/frame = 32.982 GB/s
++  raw_mrt: 337832289 B/frame = 15.202 GB/s
++  mrt: 435534684 B/frame = 19.599 GB/s
++  rog1: 298111380 B/frame = 13.415 GB/s
++  rog15: 321015264 B/frame = 14.446 GB/s
++  fx: 698578188 B/frame = 31.436 GB/s
++  mask_extra: 22903884 B/frame = 1.031 GB/s
++  scatter2_extra: 22903884 B/frame = 1.031 GB/s
++  scatter4_extra: 68711652 B/frame = 3.092 GB/s
++rejected stale_emit lease
++rejected stale_scan lease
++rejected stale_pull lease
++rejected stale_shade lease
++rejected stale_publish lease
++rejected dup_tile indirect
++rejected lost_tile writeback
++rejected bad_args indirect
++rejected lost writeback
++rejected swap writeback
++rejected old unconsumed
++PASS pull: 128 layered fixtures plus equal, cutout, empty, 256, partial tiles; 11 faults
++Tokens validate ownership, not RT or pixel colors.
++PASS reverse-Z, invalid w, near equality, NaN, half overflow, offscreen, disocclusion, cloud and mirror
++PASS M-1: no overwrite, cancellation, stale, deferred completion, error descendants, late completion, abort, resize
++PASS M-2: no overwrite, cancellation, stale, deferred completion, error descendants, late completion, abort, resize
++PASS M-3: no overwrite, cancellation, stale, deferred completion, error descendants, late completion, abort, resize
+--- a/inputs.sha256
++++ b/inputs.sha256
+@@ -1,9 +1,13 @@
+-1408b4547bf974f3348fb56f6896134ce615b119fb06dd478df98657f4e0b99f  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R1/N03/report.md
+-6943ce56dc48ba68d72601e887ca8a5a01aed387a268a4776a60e545ca39a378  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R1/J03/report.md
+-4a49293fd6c601329b789bd46df8cbb38c9a00f552e841e50916a4c140db1a74  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R1/X1/report.md
+-3e6e9a4196b206d5b53f597f042e468ea4a6c94ee13f5a91689d32e8d51bd330  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R1/X1/api.md
+-80f178124d5d2a23bf038045f8834f45f7ce1b26a66534cfa266f8e3493165e3  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R1/03/decision.md
+-42fe991bc4889eae94a978701ecea0fe58db929fb3d6a17642cc8ae6d6f604a8  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R1/03/input.sha256
+-b23822b053290c414aafd3813e0f0dd9851ec040f0bd8cf4d66ad081e9a2b587  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R1/03/input/hypotheses.md
++235f700389a472b160e88aa8d19c2c3a4778da19a6dd22753fae86f68fa87104  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/N03/report.md
++63290b2526431b4f9cfd0ecffe2b784862f3e8dacc8f1a7c23c2c7816c2d4919  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/J03/report.md
++6389ad8a7552ceb43cf18ce60f72315e618ae4dd9666c873bf8f88cf493bc492  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/SHA256SUMS
++aa4f706161f2e6a00e6f7d65ceb6e4a6386da306db8764b60796d4f5d19667bc  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/api.md
++609146c23e7da59e34f2217f4a72bdce8407118f952e7f76b31ad5e9ab6b4ffe  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/report.md
++cdb65073004a7d7bc944c61bc39f49c32b7801b8fdea86e72f61d07daa0086f2  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/model.py
++7676e03c56de10ad43bd5a16d973e366a272c77763e5502e2fa791eb84519bde  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/evidence.txt
++1aeaa4a0a33d914fd37ebeb5490b5198f344e59d7699537aca13479887e5edac  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R2/X1/inputs.sha256
++7fcdbf2327c4db67853e7bbc7ce9131ad4fbdd537e3d7da85526c77fb1f62011  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R2/03/decision.md
++000c4eaa47c705552332729c3343453a0f7116749fea594965a562f6f6a7b8f0  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R2/03/input.sha256
++b23822b053290c414aafd3813e0f0dd9851ec040f0bd8cf4d66ad081e9a2b587  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R2/03/input/hypotheses.md
+ a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc  /Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md
+ 82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/218.sha256

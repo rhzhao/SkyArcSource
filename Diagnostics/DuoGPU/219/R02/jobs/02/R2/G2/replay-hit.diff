@@ -1,0 +1,43 @@
+--- before
++++ after
+@@ -1,9 +1,10 @@
+ 
+-__attribute__((noinline)) metal::float2 reflectedHit(
++__attribute__((noinline)) metal::float2 gb219ReflectedHit(
+     metal::float3 rayStart_3,
+     metal::float3 rayVector_3,
+     float rayBound_3,
+     float rayBias_3,
+-    metal::raytracing::primitive_acceleration_structure nativeScene
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& gbSurface, metal::uint4 gbSizes, thread metal::uint4& gbAudit
+ ) {    // A closest opaque hit may choose either face of a coplanar pair.
+     // Keep hardware traversal, but order its triangle candidates by distance
+@@ -16,8 +17,14 @@
+     r.max_distance = metal::max(rayBound_3, rayBias_3 + 0.001f);
+     intersector<triangle_data> opaque;
++    gbAudit = metal::uint4(0xffffffffu, 0u, 0xffffffffu, 0u);
+     auto hit = opaque.intersect(r, nativeScene);
+     if (hit.type == intersection_type::none) return metal::float2(rayBound_3, -1.0f);
+     r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);
+     r.max_distance = metal::min(r.max_distance, hit.distance + 0.002f);
++    gbAudit.x = hit.primitive_id;
++    gbAudit.y = as_type<uint>(hit.distance);
++    gbAudit.w = gb219Proposal(gbSurface, gbSizes, hit.primitive_id, hit.distance,
++                               hit.triangle_barycentric_coord, r.origin, r.direction,
++                               r.min_distance, r.max_distance);
+     intersection_params params;
+     params.assume_geometry_type(geometry_type::triangle);
+@@ -31,4 +38,5 @@
+         float distance = query.get_candidate_triangle_distance();
+         uint candidate = query.get_candidate_primitive_id();
++        if (candidate != hit.primitive_id) gbAudit.z = metal::min(gbAudit.z, candidate);
+         if (distance < closest || (distance == closest && candidate < index)) {
+             closest = distance;
+@@ -36,4 +44,6 @@
+         }
+     }
++    if (index != gbAudit.x) gbAudit.w |= 8u;
++    if (as_type<uint>(closest) != gbAudit.y) gbAudit.w |= 16u;
+     return metal::float2(closest, float(index));
+ }

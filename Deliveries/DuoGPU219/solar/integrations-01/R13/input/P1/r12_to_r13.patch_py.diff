@@ -1,0 +1,54 @@
+--- ../../../../reviews/R12/07/input/P1/patch.py	2026-12-20 06:24:00
++++ patch.py	2026-12-20 06:31:23
+@@ -1,4 +1,4 @@
+-"""07 P1 R12 integration proposal. Adds the layout module to a private clone only.
++"""07 P1 R13 integration proposal. Adds the layout module to a private clone only.
+ 
+ apply(root, *, work=None, src=None, d=None) creates
+ graphics/src/apple/solar219/{layout.rs, layout219.metal} and touches no
+@@ -22,7 +22,7 @@
+ Refused before the first write, so a refusal leaves the clone as it was:
+   - this script, d, work, root, src or a payload file reached through a link,
+   - a payload file that resolves outside the payload directory,
+-  - a payload fingerprint or header mismatch (R12 only, no older round),
++  - a payload fingerprint or header mismatch (R13 only, no older round),
+   - a work directory or clone outside the rules above,
+   - a graphics/src/apple or target directory that leaves the clone by a link,
+   - an existing target file with different content,
+@@ -35,7 +35,8 @@
+ other station's file. It has never been compiled: a caller must not treat a
+ successful apply as a build result. Wiring (`mod solar219;`, bindings,
+ switches) belongs to M2 and C03.
+-No top-level side effects, no command line. NOT executed in R12.
++No top-level side effects, no command line. NOT executed in R12 or R13.
++R13 differs from R12 only in the round name and the layout.rs fingerprint.
+ """
+ import hashlib
+ from pathlib import Path
+@@ -43,14 +44,14 @@
+ HERE = Path(__file__).resolve().parent
+ WHO = 'P1'
+ TARGET = 'graphics/src/apple/solar219'
+-HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R12'
++HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R13'
+ # What makes a directory the frozen D.
+ MARK = ('baseline', 'A1.sha256')
+ # Below D, never a place to write, whatever `work` says.
+ NEVER = ('work/app', 'packages', 'baseline', 'jobs', 'reviews')
+-# name -> SHA-256 of the R12 payload this script was written for.
++# name -> SHA-256 of the R13 payload this script was written for.
+ PAYLOAD = {
+-    'layout.rs': 'a204bc25f5fcc8970c8a8d13a94c5b2f5457a8ab327e46df8e77d3faa5eb6b58',
++    'layout.rs': 'dca124693ae9c6c76a7063aeaee66886509514748f72f9d2e32e08c35a6682fb',
+     'layout219.metal': '8e3005eeccebf5a64dfb12bfd0ef96ec56fe7068325cda9245a7f0541e76c0f1',
+ }
+ 
+@@ -158,7 +159,7 @@
+     for name in PAYLOAD:
+         data = _source(name)
+         if name == 'layout.rs' and not data.decode('utf-8').startswith(HEADER):
+-            raise RuntimeError('P1: layout.rs is not the R12 payload')
++            raise RuntimeError('P1: layout.rs is not the R13 payload')
+         dst = out / name
+         if dst.is_symlink():
+             raise RuntimeError(f'P1: refusing to write through a link: {dst}')

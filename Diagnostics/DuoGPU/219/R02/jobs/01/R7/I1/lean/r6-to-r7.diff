@@ -1,0 +1,103 @@
+--- a/lean_patch.py
++++ b/lean_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional R6 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
++"""Optional R7 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
+ from pathlib import Path
+ import os
+ import runpy
+@@ -62,7 +62,7 @@
+         before, after = after, before
+     for name, data in before.items():
+         if (apple/name).read_bytes() != data:
+-            raise ValueError('R6 I1 source mismatch or duplicate operation: '+name)
++            raise ValueError('R7 I1 source mismatch or duplicate operation: '+name)
+     publish({apple/name:(before[name],after[name]) for name in CHANGED})
+ 
+ 
+--- a/lean/runtime.sha256
++++ b/lean/runtime.sha256
+@@ -1,4 +1,4 @@
+-9231786d0311e2d0fd5cdf3e5799a46b85bac1dea0fb7523a50d703d6bdd3f0a  full/graphics/src/apple/meter.rs
++36914d0793a362b41f1fa27eac8fbd278c5daa7f3a2c47becce13d347f683c34  full/graphics/src/apple/meter.rs
+ 0d6e706e98e476b7f223d9dc4b6f71f2138c47820534e1230d949adcbb14f21f  full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  full/graphics/src/apple/meter/platform.rs
+ 3443ad40090c1901d3de6241d036893c35b723e0d243081f8f1fccff90d534e5  full/graphics/src/apple/meter/verify.rs
+@@ -7,7 +7,7 @@
+ c303b6cdc828f2c5c2ed8b91610f93381aa77c5490200916bad176eae4a9252f  full/graphics/src/apple/meter/panel.rs
+ cec2f9e30f0c87b2e3c5048bd558495bf3e80498b4ff85c6c191e3c9cf05f802  full/graphics/src/apple/meter/meter.metal
+ 63ef3f770aac3400c8fe77e17687f3a3cf6591fa8fc819ceae16a131fffbb509  full/graphics/src/apple/meter/sha.in
+-4a78aaea5901a7a97a95a6ebf32a68e72185a89a68025c0e76386fc8ef26e977  lean/full/graphics/src/apple/meter.rs
++9681b2f0813c7be6f1ee6962ad78b59bfb491c580c2ea47fb818e8fc1f3484cb  lean/full/graphics/src/apple/meter.rs
+ 37167cadde8563f02546ef3798bdc4a30b373db697201073c197dd22c4527a84  lean/full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  lean/full/graphics/src/apple/meter/platform.rs
+ 37df440e8483920770737a8bba350826a1133dc1df5417a654070f318bbba01d  lean/full/graphics/src/apple/meter/verify.rs
+--- a/lean/full/graphics/src/apple/meter.rs
++++ b/lean/full/graphics/src/apple/meter.rs
+@@ -52,12 +52,14 @@
+ pub(super) struct Notice {
+     state: Arc<AtomicU64>,
+     retry_ticks: std::cell::Cell<u8>,
++    // Main-thread only. Set exclusively for an otherwise idle screenshot draw.
++    forced_redraw: std::cell::Cell<bool>,
+ }
+ impl Notice {
+     // Low two bits: 0 ready to request, 1 attached, 2 confirmed, 3 backoff.
+     // Bits 2..3 count failed attempts. Higher bits identify the foreground
+     // generation. One CAS consumes an attempt and invalidates its callback.
+-    // MAX closes the page to every retry, including natural redraws.
++    // MAX ends receipt attempts. The client can still redraw normally.
+     const LIMIT: u64 = 3;
+     fn failed(state: &AtomicU64, value: u64) {
+         let attempts = ((value >> 2) & 3) + 1;
+@@ -119,12 +121,14 @@
+         }
+     }
+     pub(super) fn unsubmitted(&self) {
++        self.forced_redraw.set(false);
+         let v = self.state.load(Ordering::Acquire);
+         if v & 3 == 0 {
+             Self::failed(&self.state, v);
+         }
+     }
+     fn begin(&self) -> Option<u64> {
++        self.forced_redraw.set(false);
+         let v = self.state.load(Ordering::Acquire);
+         // Backoff only limits *requests*. A naturally drawn, eligible HUD
+         // can carry the receipt immediately, but under a fresh epoch.
+@@ -369,11 +373,9 @@
+                     // Preserve an attached handler. Pressure must not issue
+                     // a fresh frame or invalidate a valid pending receipt.
+                     "memory" if self.gpu.ready() => {
+-                        // A failed drawable acquisition leaves redraw pending.
+-                        // Account for it before pressure can defer the retry.
+-                        if self.redraw && !self.dirty {
+-                            notice.unsubmitted();
+-                        } else {
++                        // Leave a failed forced draw to the next tick. Deferring
++                        // it here could hide the failure or charge it twice.
++                        if !(notice.forced_redraw.get() && self.redraw) {
+                             notice.defer();
+                         }
+                     }
+@@ -485,13 +487,16 @@
+         };
+         let Some(t) = m.task.as_mut() else {
+             if let Some(notice) = m.notice.as_ref().filter(|_| self.gpu.ready()) {
+-                if self.redraw && !self.dirty {
+-                    // The previous draw did not submit. Do not turn a lost
+-                    // drawable into a forced series of 3D home frames.
++                // Only reclaim our own failed request. A resize, foreground
++                // refresh or stream pump owns its retry until draw succeeds.
++                if notice.forced_redraw.replace(false) && self.redraw {
+                     notice.unsubmitted();
+                     self.redraw = false;
+                 }
+-                if notice.request() {
++                // A natural frame can carry the receipt without changing
++                // ownership of its redraw flag, even during backoff.
++                if !self.dirty && !self.redraw && notice.request() {
++                    notice.forced_redraw.set(true);
+                     self.redraw = true;
+                 }
+             }

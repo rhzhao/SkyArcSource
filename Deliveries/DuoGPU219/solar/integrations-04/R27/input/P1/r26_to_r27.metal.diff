@@ -1,0 +1,38 @@
+--- ../../../../reviews/R26/07/input/P1/layout219.metal	2026-12-20 09:28:16
++++ layout219.metal	2026-12-20 09:34:43
+@@ -1,4 +1,6 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v22 (R22), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v27 (R27), MSL side.
++// R27 (J07-R26-01): no format or rule change. The reader depth rule moved
++// into the guarded fragment P1_DEPTH_READ07; s219_depth calls it.
+ // R22: no format change. The mask kind must follow the table's sun (day 1,
+ // dusk 2) or the table answers -1; `s219_depth` refuses subnormals as S4 does.
+ // R20 (N07-R6-06): no format change. `rows219` accepts a row mask only on a
+@@ -59,10 +61,24 @@
+ // Zero of either sign, or a NORMAL number with |x| < 65536. R22 (N07-R13-05):
+ // a subnormal is refused, as in S4 s4_depth07: under fast-math it may flush
+ // to zero and move a comparison across a threshold.
+-inline bool s219_depth(uint bits) {
+-    const uint m = bits & 0x7fffffffu;
+-    return m == 0u || (m >= 0x00800000u && m < 0x47800000u);
++// R27 (J07-R26-01): the reader depth rule has one source. The fragment below
++// is self-contained, delimited by the two marker lines and guarded, so that
++// S4 and S5 can take it as it is and call p1_depth_read07 instead of keeping
++// their own copies. The three numbers are those of layout.rs DEPTH_ABS_MASK,
++// DEPTH_NORMAL_MIN and DEPTH_LIMIT.
++// P1_DEPTH_READ07 BEGIN
++#ifndef P1_DEPTH_READ07
++#define P1_DEPTH_READ07 1
++static constant uint P1_DEPTH_ABS_MASK07 = 0x7fffffffu;
++static constant uint P1_DEPTH_NORMAL_MIN07 = 0x00800000u;
++static constant uint P1_DEPTH_LIMIT07 = 0x47800000u;
++inline bool p1_depth_read07(uint bits) {
++    const uint m = bits & P1_DEPTH_ABS_MASK07;
++    return m == 0u || (m >= P1_DEPTH_NORMAL_MIN07 && m < P1_DEPTH_LIMIT07);
+ }
++#endif
++// P1_DEPTH_READ07 END
++inline bool s219_depth(uint bits) { return p1_depth_read07(bits); }
+ inline bool s219_finite(uint bits) { return (bits & 0x7fffffffu) < 0x7f800000u; }
+ // Both words are zero of either sign: zero fill, never a proof.
+ inline bool s219_zero_pair(uint a, uint b) { return ((a | b) & 0x7fffffffu) == 0u; }

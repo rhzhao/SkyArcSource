@@ -1,0 +1,12 @@
+--- a/trial.py
++++ b/trial.py
+@@ -29,6 +29,7 @@
+     if mode == 'split':
+         return split
+     result = edit(base, split)
+-    if result == split or result.count('// duo219 F6 split\n') != 1:
++    tag = base.marker(src, 'split')
++    if result == split or result.count(tag) != 1:
+         raise ValueError('missing trial anchor')
+-    return result.replace('// duo219 F6 split\n', '// duo219 F6 '+section+' on\n')
++    return result.replace(tag, base.marker(src, section+' on'), 1)

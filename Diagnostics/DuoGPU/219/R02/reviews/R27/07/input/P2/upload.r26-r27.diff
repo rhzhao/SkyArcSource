@@ -1,0 +1,394 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R26/P2/upload.rs	2026-12-20 09:22:14
++++ upload.rs	2026-12-20 09:36:51
+@@ -1,4 +1,11 @@
+-//! 07 / P2 · R26 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R27 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R27 (R26 N07-01/02/05/06 + R16 replies): metered dusk workers only on
++//! the dusk page path; armed FrozenDay / dusk limits consumed at `begin`
++//! (same S6 ticket only, dropped on any refusal) and a per-direction
++//! `complete`; CSR account from the borrow, fallible start / fill growth
++//! with an immediate stop over the approved bound; plane / gather actuals
++//! and a total peak without double-counted CSR.
+ //!
+ //! R26 (R25 N07-01/02/03/05/06, J07-02): CSR sampled with S1 `capture` as
+ //! the FIRST statement of `run` (before every early return) and after every
+@@ -749,7 +756,8 @@
+     let band_rows = (h).div_ceil(plan.strip_rows as u64);
+     let bins = ck_add(
+         ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?,
+-        ck_mul(ck_add(band_rows, 1)?, 4)?,
++        // R27 (N07-R26-05): + the live fill cursor copy (4 B per band).
++        ck_add(ck_mul(ck_add(band_rows, 1)?, 4)?, ck_mul(band_rows, 4)?)?,
+     )?;
+     let projection = spec.projection_bytes.unwrap_or(0);
+     let dusk = if lower::PAGE_DUSK && !plan.fused {
+@@ -1082,6 +1090,12 @@
+     /// R26: full-item receipt — frozen, not over, dusk finite. M2 with a
+     /// budget accepts ONLY a complete receipt.
+     pub complete: bool,
++    /// R27 (N07-R26-06): real plane / gather capacities at return (they
++    /// only grow during a run, so these are the job high-waters).
++    pub planes_actual: u64,
++    pub gather_actual: u64,
++    /// R27 (N07-R26-02): which direction this receipt is for.
++    pub direction_day: Option<bool>,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -1428,6 +1442,19 @@
+ }
+ 
+ impl Scratch {
++    /// R27 (N07-R26-06): strip planes alone (real capacities, bytes).
++    fn planes_bytes(&self) -> u64 {
++        self.planes
++            .iter()
++            .map(|(a, b, c)| (a.capacity() + b.capacity() + c.capacity()) as u64 * 4)
++            .sum()
++    }
++
++    /// R27 (N07-R26-06): gathered vertex copies alone (real capacities).
++    fn gather_bytes(&self) -> u64 {
++        self.gather.iter().map(|v| v.capacity() as u64 * 12).sum()
++    }
++
+     fn bytes(&self) -> u64 {
+         let p: usize = self
+             .planes
+@@ -1507,6 +1534,8 @@
+     low_memory: bool,
+     /// R26: S1 `FrozenDay` armed by M2 for the next build (moved into it).
+     frozen_day: Option<upper::FrozenDay>,
++    /// R27: same-ticket dusk limits armed by M2 for the next build.
++    dusk_limit: Option<(dirty::Ticket, u64, u64)>,
+     /// R15: post-build accounting of the last `end` (see `BuildCharge`).
+     last_charge: Option<BuildCharge>,
+     /// R7: serials completed out of order, above the contiguous watermark.
+@@ -1791,6 +1820,7 @@
+             day_scratch: 0,
+             low_memory: false,
+             frozen_day: None,
++            dusk_limit: None,
+             last_charge: None,
+             done_ahead: std::collections::BTreeSet::new(),
+             order: PageOrder::Row,
+@@ -3378,6 +3408,13 @@
+         self.frozen_day = Some(frozen);
+     }
+ 
++    /// R27 (N07-R26-02): M2 arms, for the NEXT build of THIS S6 ticket, the
++    /// dusk direction's approved limits — dusk worker peak and CSR bytes.
++    /// Consumed (and ticket-checked) at `begin`; dropped on any refusal.
++    pub fn arm_dusk_limit(&mut self, ticket: &dirty::Ticket, dusk: u64, csr: u64) {
++        self.dusk_limit = Some((ticket.clone(), dusk, csr));
++    }
++
+     /// R15: accounting of the last finished build (None before the first).
+     pub fn last_charge(&self) -> Option<BuildCharge> {
+         self.last_charge
+@@ -3544,6 +3581,23 @@
+         plan: &Plan,
+         local_plan: Option<&dirty::Plan>,
+     ) -> Result<Job<K>, Outcome> {
++        // R27 (N07-R26-02): consume the armed admission plans FIRST — any
++        // early return below (Busy included) drops them, so a plan can never
++        // be left for the next ticket — and accept them only for THIS
++        // ticket's own S6 plan.
++        let armed_day = self.frozen_day.take();
++        let armed_dusk = self.dusk_limit.take();
++        if armed_day.is_some() || armed_dusk.is_some() {
++            let Some(pl) = local_plan else {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            };
++            if armed_day.as_ref().is_some_and(|f| !f.matches_ticket(pl.ticket()))
++                || armed_dusk.as_ref().is_some_and(|(t, _, _)| !t.same(pl.ticket()))
++            {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++        }
++        let armed_dusk = armed_dusk.map(|(_, d, c)| (d, c));
+         // R13: surrendering pool (both entry points).
+         if self.surrender {
+             self.stats.pool_rejects += 1;
+@@ -3644,6 +3698,11 @@
+         let Some(mut scratch) = self.borrow_scratch() else {
+             return Err(Outcome::Busy);
+         };
++        // R27 (N07-R26-05): the CSR account starts at the BORROW — before
++        // any release or early return — and travels with the job (a Direct
++        // job refused before `run` still ends with an observed account).
++        let mut begin_csr = upper::DayCsrCharge::default();
++        let _ = begin_csr.capture(&scratch.band, &scratch.start, &scratch.list);
+         // R10: partial builds take slicing AND invalidation from one S6 call
+         // (`prepare_local`: exact slices of the authorised closure + P1
+         // invalidate, once, on this private fork) and get the S6 `Local`
+@@ -3737,6 +3796,8 @@
+         // next binning rebuilds it; `run`'s fallback bins from scratch).
+         if day_bytes.is_some() {
+             release_bins(&mut scratch);
++            // R27: sample the release (proves the columns went back).
++            let _ = begin_csr.capture(&scratch.band, &scratch.start, &scratch.list);
+         }
+         let reuse = self.reuse_bins && scratch.bins.as_ref().is_some_and(|b| b.same(&tag));
+         if reuse && !strips.is_empty() && day_bytes.is_none() {
+@@ -3814,11 +3875,12 @@
+             bin_tag: tag,
+             need_bin,
+             claims: Vec::new(),
+-            day_csr: upper::DayCsrCharge::default(),
++            day_csr: begin_csr,
+             proj_workers: 0,
+             dusk_peak: 0,
+             csr_during_projection: 0,
+-            frozen_day: self.frozen_day.take(),
++            frozen_day: armed_day,
++            dusk_limit: armed_dusk,
+         })
+     }
+ 
+@@ -3855,6 +3917,7 @@
+             dusk_peak,
+             csr_during_projection,
+             frozen_day,
++            dusk_limit,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -3892,6 +3955,9 @@
+         let concurrent_csr = csr_during_projection;
+         let dusk_over = dusk_peak == u64::MAX;
+         let scratch_actual = scratch.bytes();
++        let planes_actual = scratch.planes_bytes();
++        let gather_actual = scratch.gather_bytes();
++        let direction_day = super::light07::day_of(view.s);
+         // R26 (N07-R25-03): with an armed admission-time plan the receipt
+         // is S1 `FrozenDay::finish` (frozen bins / exclusive / workers /
+         // ticket checked); without one it is the plain receipt and the
+@@ -3907,7 +3973,8 @@
+                 let total_peak = r
+                     .peak
+                     .checked_add(dusk_peak)
+-                    .and_then(|v| v.checked_add(scratch_actual))
++                    .and_then(|v| v.checked_add(planes_actual))
++                    .and_then(|v| v.checked_add(gather_actual))
+                     .unwrap_or(u64::MAX);
+                 BuildCharge {
+                     projection_reserved: r.projection_reserved,
+@@ -3923,7 +3990,19 @@
+                     dusk_peak,
+                     frozen,
+                     total_peak,
+-                    complete: frozen && !over && total_peak != u64::MAX,
++                    // R27 (N07-R26-02): per direction — day needs the frozen
++                    // plan; dusk needs its same-ticket limits met. Neither
++                    // armed / direction unknown → never complete.
++                    complete: !over
++                        && total_peak != u64::MAX
++                        && match direction_day {
++                            Some(true) => frozen,
++                            Some(false) => dusk_limit.is_some_and(|(d, c)| dusk_peak <= d && r.csr_peak <= c),
++                            None => false,
++                        },
++                    planes_actual,
++                    gather_actual,
++                    direction_day,
+                 }
+             }
+             // An unreadable receipt is charged as over, never as fit.
+@@ -3936,6 +4015,9 @@
+                 dusk_peak,
+                 frozen,
+                 total_peak: u64::MAX,
++                planes_actual,
++                gather_actual,
++                direction_day,
+                 ..BuildCharge::default()
+             },
+         });
+@@ -4514,6 +4596,9 @@
+     /// R26 (S1 `freeze_day`): the admission-time frozen day plan, if M2
+     /// armed one; consumed at `end` by `FrozenDay::finish`.
+     frozen_day: Option<upper::FrozenDay>,
++    /// R27 (N07-R26-02): same-ticket dusk limits armed by M2 (dusk worker
++    /// peak, CSR) — the dusk direction's completion criterion.
++    dusk_limit: Option<(u64, u64)>,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4986,7 +5071,7 @@
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     observe_csr(job);
+-                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
++                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr, csr_limit_of(job.frozen_day.as_ref(), job.dusk_limit));
+                     observe_csr(job);
+                     built.map_err(Outcome::Rejected)?;
+                 }
+@@ -4998,7 +5083,7 @@
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+                     observe_csr(job);
+-                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
++                    let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr, csr_limit_of(job.frozen_day.as_ref(), job.dusk_limit));
+                     observe_csr(job);
+                     built.map_err(Outcome::Rejected)?;
+                 }
+@@ -5032,7 +5117,7 @@
+             // Keep the CSR capacity for reuse; only the tag is invalidated.
+             job.scratch.bins = None;
+             // R25 (S1): observe after growth, also when binning failed.
+-            let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr);
++            let built = bin(&mut job.scratch, view, tris, plan, &mut job.day_csr, csr_limit_of(job.frozen_day.as_ref(), job.dusk_limit));
+             observe_csr(job);
+             built.map_err(Outcome::Rejected)?;
+             job.scratch.bins = Some(tag);
+@@ -5198,6 +5283,12 @@
+         // R25 (S2 R24): one shared high-water counter per job.
+         let dusk_total_cell = AtomicU64::new(0);
+         let dusk_total = &dusk_total_cell;
++        // R27 (N07-R26-01): the same condition under which `raster` / S3
++        // Indexed really use the dusk page scratch (and S2 prices it).
++        let dusk_page = !plan.fused
++            && lower::PAGE_DUSK
++            && lower::STRIP_REUSE
++            && super::light07::day_of(view.s) == Some(false);
+         std::thread::scope(|sc| {
+             for _ in 0..threads {
+                 let tx = tx.clone();
+@@ -5208,7 +5299,18 @@
+                     // thread, dropped when the thread exits.
+                     // R25 (S2 R24): tracked worker — its high-water is added
+                     // to the job total on drop, on every exit path.
+-                    let mut dusk = lower::DuskScratch::tracked(dusk_total);
++                    // R27 (N07-R26-01): only a worker that really takes the
++                    // dusk page path is metered (S2 tier price covers its
++                    // fixed share); others use a plain, unmetered scratch.
++                    let mut metered;
++                    let mut plain;
++                    let dusk: &mut lower::DuskScratch = if dusk_page {
++                        metered = lower::DuskScratch::tracked(dusk_total);
++                        &mut *metered
++                    } else {
++                        plain = lower::DuskScratch::default();
++                        &mut plain
++                    };
+                     let mut gather = gathers
+                         .lock()
+                         .map(|mut g| g.pop())
+@@ -5280,11 +5382,11 @@
+                             // no gather, no quad pass. Err refuses the job.
+                             let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+                             let floor = if min { Some(am.as_mut_slice()) } else { None };
+-                            src.raster_strip(ticket, rect, hi, lo, floor, &mut dusk)
++                            src.raster_strip(ticket, rect, hi, lo, floor, &mut *dusk)
+                         } else if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {
+-                            match raster(view, &gather, rect, &mut buf, fused, min, &mut dusk) {
++                            match raster(view, &gather, rect, &mut buf, fused, min, &mut *dusk) {
+                                 Ok(mut v) => {
+                                     quad_pass(quad, view, &gather, rect, &mut buf, &mut v).map(|()| v)
+                                 }
+@@ -5551,13 +5653,25 @@
+     if !keep_bins {
+         release_bins(s);
+     }
++}
++
++/// R27 (N07-R26-05): the approved CSR bound of this job — the day's frozen
++/// `csr_bound`, else the dusk limit armed for this ticket; None = no budget.
++fn csr_limit_of(frozen: Option<&upper::FrozenDay>, dusk: Option<(u64, u64)>) -> Option<u64> {
++    frozen.map(|f| f.csr_bound()).or(dusk.map(|(_, c)| c))
+ }
+ 
+ /// R26 (N07-R25-01, S1 `DayCsrCharge::capture`): one sample at entry and
+ /// after EVERY single-column growth / release, and an `observe` with the
+ /// live fill copy while it exists — never a single snapshot outside.
+-fn csr_sample(csr: &mut upper::DayCsrCharge, s: &Scratch) -> Result<(), Fault> {
+-    csr.capture(&s.band, &s.start, &s.list)
++fn csr_sample(csr: &mut upper::DayCsrCharge, s: &Scratch, limit: Option<u64>) -> Result<(), Fault> {
++    csr.capture(&s.band, &s.start, &s.list)?;
++    // R27 (N07-R26-05): over the approved CSR bound → stop NOW, before
++    // any further scatter or dispatch (the high-water stays recorded).
++    if limit.is_some_and(|l| csr.peak() > l) {
++        return Err(Fault::Budget);
++    }
++    Ok(())
+ }
+ 
+ fn bin(
+@@ -5566,8 +5680,9 @@
+     tris: &[V],
+     plan: &Plan,
+     csr: &mut upper::DayCsrCharge,
++    limit: Option<u64>,
+ ) -> Result<(), Fault> {
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     let n = tris.len() / 3;
+     let bands = view.grid[1].div_ceil(plan.strip_rows) as usize;
+     if bands >= u16::MAX as usize || n > u32::MAX as usize {
+@@ -5575,10 +5690,10 @@
+     }
+     s.band.clear();
+     let grown = s.band.try_reserve(n);
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     grown.map_err(|_| Fault::Budget)?;
+     s.band.resize(n, [1, 0]);
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     let threads = plan.threads.clamp(1, 64);
+     let chunk = n.div_ceil(threads).max(1);
+     let bad = AtomicBool::new(false);
+@@ -5607,8 +5722,12 @@
+         return Err(Fault::NonFinite);
+     }
+     s.start.clear();
++    // R27 (N07-R26-05): fallible growth, sampled before it is used.
++    let grown = s.start.try_reserve(bands + 1);
++    csr_sample(csr, s, limit)?;
++    grown.map_err(|_| Fault::Budget)?;
+     s.start.resize(bands + 1, 0);
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     for b in &s.band {
+         if b[0] <= b[1] {
+             for k in b[0]..=b[1] {
+@@ -5625,16 +5744,23 @@
+     let total = s.start[bands] as usize;
+     s.list.clear();
+     let grown = s.list.try_reserve(total);
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     grown.map_err(|_| Fault::Budget)?;
+     s.list.resize(total, 0);
+-    csr_sample(csr, s)?;
+-    let mut fill: Vec<u32> = s.start[..bands].to_vec();
++    csr_sample(csr, s, limit)?;
++    // R27 (N07-R26-05): the fill cursor copy is a fallible, sampled
++    // allocation (4 B per band), refused over the approved bound.
++    let mut fill: Vec<u32> = Vec::new();
++    fill.try_reserve_exact(bands).map_err(|_| Fault::Budget)?;
++    fill.extend_from_slice(&s.start[..bands]);
+     // The fill cursor copy coexists with the three columns.
+     csr.observe(
+         [s.band.capacity(), s.start.capacity(), s.list.capacity()],
+         fill.capacity(),
+     )?;
++    if limit.is_some_and(|l| csr.peak() > l) {
++        return Err(Fault::Budget);
++    }
+     for (t, b) in s.band.iter().enumerate() {
+         if b[0] <= b[1] {
+             for k in b[0]..=b[1] {
+@@ -5646,7 +5772,7 @@
+     }
+     drop(fill);
+     // Fill released: back to the three columns only.
+-    csr_sample(csr, s)?;
++    csr_sample(csr, s, limit)?;
+     Ok(())
+ }
+ 

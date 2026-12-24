@@ -1,0 +1,382 @@
+--- ../../../../reviews/R8/07/input/P1/layout.rs	2026-12-20 05:12:59
++++ layout.rs	2026-12-20 05:20:07
+@@ -1,4 +1,14 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R8 (v8).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R9 (v9).
++//!
++//! R9 on top of R8: one shared iteration interface over the exact dirty
++//! pages of a local rebuild. `dirty_runs` walks the ascending list of dirty
++//! coarse indices as runs inside a coarse row (rasterise and commit exactly
++//! those pages), `dirty_clusters` as 2x2 clusters with member masks (place
++//! the rebuilt pages, odd edges and partly dirty clusters fall back to single
++//! pages), and `invalidate_ids` withdraws certificate, page reference, row
++//! mask, near, aux and summary tile for exactly those pages. No allocation,
++//! no dense bitmap, no ABI, format, addressing or shader change.
++//! R9 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R8 on top of R7: nothing but a set of pure helpers for an optional 2x2
+ //! local page order (`cluster_*`, `Placement`). They compute which of a run
+@@ -2102,8 +2112,249 @@
+         }
+     }
+     Some(count as u32)
++}
++
++// ---- R9: exact dirty-page shards, one shared iteration interface -----------
++//
++// Input everywhere: the global coarse indices of the dirty pages, strictly
++// ascending (ci = cy * CW + cx), the list S6 hands out. Two views walk that
++// list without allocating and without any dense bitmap: runs inside one
++// coarse row, for rasterising and committing exactly the dirty pages, and
++// 2x2 clusters, for deciding where rebuilt pages may sit. `invalidate_ids`
++// withdraws, for exactly those pages, the coarse certificate, the page
++// reference with its stamp, the row mask, near, aux and the summary tile.
++// No ABI, format, addressing or shader change.
++
++/// The list must be strictly ascending (so free of duplicates) and every
++/// index must lie inside a legal coarse grid. `Fault::Grid` for the grid,
++/// `Fault::Check` for the list. On an error the caller rebuilds everything.
++pub fn dirty_check(ids: &[u32], cw: u32, ch: u32) -> Result<(), Fault> {
++    if cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX {
++        return Err(Fault::Grid);
++    }
++    let cells = cw * ch;
++    let mut last: Option<u32> = None;
++    for id in ids {
++        if *id >= cells || last.is_some_and(|p| p >= *id) {
++            return Err(Fault::Check);
++        }
++        last = Some(*id);
++    }
++    Ok(())
++}
++
++/// A maximal run of dirty pages inside one coarse row: cells [x0, x1) of row cy.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct PageRun {
++    pub cy: u32,
++    pub x0: u32,
++    pub x1: u32,
++}
++impl PageRun {
++    pub fn len(self) -> u32 {
++        self.x1 - self.x0
++    }
++    /// The run as a rectangle of coarse cells, one row high.
++    pub fn pages(self) -> Rect {
++        Rect {
++            x0: self.x0,
++            y0: self.cy,
++            x1: self.x1,
++            y1: self.cy + 1,
++        }
++    }
++    /// The run as a page-aligned rectangle of fine cells: eight rows high and
++    /// exactly the dirty pages wide. Planes for it hold 64 * len cells, an
++    /// all-caster minimum plane holds len values. Committing this rectangle
++    /// writes these coarse entries and no neighbour.
++    pub fn fine(self) -> Rect {
++        Rect {
++            x0: self.x0 << PAGE_SHIFT,
++            y0: self.cy << PAGE_SHIFT,
++            x1: self.x1 << PAGE_SHIFT,
++            y1: (self.cy + 1) << PAGE_SHIFT,
++        }
++    }
++    /// Coarse index of the first cell of the run.
++    pub fn first_ci(self, cw: u32) -> u32 {
++        self.cy * cw + self.x0
++    }
++}
++
++/// Iterator over the runs of a checked dirty list. Borrows the list, holds
++/// two integers, allocates nothing.
++pub struct DirtyRuns<'a> {
++    ids: &'a [u32],
++    cw: u32,
++    at: usize,
++}
++/// View one: maximal runs of consecutive dirty pages, never across a row end.
++/// The same partition as S6 `exact_dirty_strips`, without the vector.
++pub fn dirty_runs(ids: &[u32], cw: u32, ch: u32) -> Result<DirtyRuns<'_>, Fault> {
++    dirty_check(ids, cw, ch)?;
++    Ok(DirtyRuns { ids, cw, at: 0 })
+ }
++impl<'a> Iterator for DirtyRuns<'a> {
++    type Item = PageRun;
++    fn next(&mut self) -> Option<PageRun> {
++        let first = *self.ids.get(self.at)?;
++        let (cy, x0) = (first / self.cw, first % self.cw);
++        // Extend while the next index is the next cell of the same row.
++        let mut n = 1u32;
++        loop {
++            let Some(next) = self.ids.get(self.at + n as usize) else {
++                break;
++            };
++            if *next != first + n || x0 + n >= self.cw {
++                break;
++            }
++            n += 1;
++        }
++        self.at += n as usize;
++        Some(PageRun { cy, x0, x1: x0 + n })
++    }
++}
+ 
++/// One 2x2 cluster that holds at least one dirty page. Member bits as in R8:
++/// bit 0 upper left, 1 upper right, 2 lower left, 3 lower right.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct DirtyCluster {
++    pub kx: u32,
++    pub ky: u32,
++    /// Members named by the dirty list.
++    pub dirty: u8,
++    /// Members inside the grid: fewer than four on an odd last row or column.
++    pub exist: u8,
++}
++impl DirtyCluster {
++    /// Coarse coordinates of the upper left member.
++    pub fn anchor(self) -> (u32, u32) {
++        (self.kx * 2, self.ky * 2)
++    }
++    /// All four members exist and all four are dirty.
++    pub fn whole(self) -> bool {
++        self.exist == 0x0f && self.dirty == 0x0f
++    }
++    /// Where the rebuilt pages of this cluster may go. `want`: members that
++    /// need a page after the rebuild. `Run(n)` only when the cluster has all
++    /// four members, every wanted member is rewritten now and there are at
++    /// least two. An odd-edge cluster, or a cluster with a wanted member that
++    /// is not dirty (its page must not move), is `Single`: one slot for each
++    /// member of `want & dirty`. Nothing to write is `Keep`.
++    pub fn placement(self, want: u8) -> Placement {
++        let want = want & self.exist & 0x0f;
++        if want & self.dirty == 0 {
++            return Placement::Keep;
++        }
++        if self.exist != 0x0f {
++            return Placement::Single;
++        }
++        cluster_placement(want, self.dirty, true)
++    }
++}
++
++/// Iterator over the dirty clusters of a checked dirty list, cluster rows
++/// first, cluster columns ascending. Borrows the list, holds a few integers,
++/// allocates nothing: the two rows of a cluster row are located in the list
++/// by two binary searches, then merged with two cursors.
++pub struct DirtyClusters<'a> {
++    ids: &'a [u32],
++    cw: u32,
++    ch: u32,
++    i: usize,
++    i_end: usize,
++    j: usize,
++    j_end: usize,
++    ky: u32,
++}
++/// View two: every 2x2 cluster with a dirty member, for slot placement only.
++/// Rasterise and commit by `dirty_runs`, which never touches a clean page.
++pub fn dirty_clusters(ids: &[u32], cw: u32, ch: u32) -> Result<DirtyClusters<'_>, Fault> {
++    dirty_check(ids, cw, ch)?;
++    Ok(DirtyClusters {
++        ids,
++        cw,
++        ch,
++        i: 0,
++        i_end: 0,
++        j: 0,
++        j_end: 0,
++        ky: 0,
++    })
++}
++impl<'a> Iterator for DirtyClusters<'a> {
++    type Item = DirtyCluster;
++    fn next(&mut self) -> Option<DirtyCluster> {
++        let (ids, cw) = (self.ids, self.cw);
++        if self.i >= self.i_end && self.j >= self.j_end {
++            // Open the next cluster row: it starts where the last one ended.
++            let start = self.j_end;
++            let first = *ids.get(start)?;
++            self.ky = first / cw / 2;
++            let lower = (2 * u64::from(self.ky) + 1) * u64::from(cw);
++            let after = lower + u64::from(cw);
++            let rest = &ids[start..];
++            let n_upper = rest.partition_point(|id| u64::from(*id) < lower);
++            let n_both = rest.partition_point(|id| u64::from(*id) < after);
++            self.i = start;
++            self.i_end = start + n_upper;
++            self.j = self.i_end;
++            self.j_end = start + n_both;
++        }
++        let up = self.i < self.i_end;
++        let down = self.j < self.j_end;
++        let kx = if up && down {
++            (ids[self.i] % cw / 2).min(ids[self.j] % cw / 2)
++        } else if up {
++            ids[self.i] % cw / 2
++        } else if down {
++            ids[self.j] % cw / 2
++        } else {
++            return None;
++        };
++        let mut dirty = 0u8;
++        while self.i < self.i_end && ids[self.i] % cw / 2 == kx {
++            dirty |= 1 << (ids[self.i] % cw & 1);
++            self.i += 1;
++        }
++        while self.j < self.j_end && ids[self.j] % cw / 2 == kx {
++            dirty |= 4 << (ids[self.j] % cw & 1);
++            self.j += 1;
++        }
++        let right = 2 * kx + 1 < cw;
++        let below = 2 * self.ky + 1 < self.ch;
++        let exist = 1 | (right as u8) << 1 | (below as u8) << 2 | ((right && below) as u8) << 3;
++        Some(DirtyCluster {
++            kx,
++            ky: self.ky,
++            dirty,
++            exist,
++        })
++    }
++}
++
++/// Exact invalidation by the same list, on a PRIVATE directory. For each
++/// listed page and for no other: the coarse certificate (the entry becomes
++/// `Coarse::UNKNOWN`), the page reference and its stamp (the slot goes to
++/// `retired`, once), the row mask, the near word, the aux entry, and the 4x4
++/// summary tile above it (cleared as a whole; its clean neighbours keep their
++/// own entries and get their tile back when a commit rebuilds it).
++/// Returns the number of slots added to `retired`. Nothing is written when
++/// the list fails `dirty_check`. Order of a local rebuild: this first, then
++/// rasterise and commit run by run, then `seal_header` and `check`.
++pub fn invalidate_ids(dir: &mut DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> Result<u32, Fault> {
++    let [cw, ch] = dir.coarse_grid();
++    dirty_check(ids, cw, ch)?;
++    let mut slots = 0u32;
++    for id in ids {
++        if let Some(slot) = retire_entry(dir, *id as usize) {
++            retired.push(slot);
++            slots += 1;
++        }
++    }
++    Ok(slots)
++}
++
+ /// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+ /// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+ /// checked before the comparisons, so the result does not rely on how NaN or
+@@ -2505,7 +2756,7 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 to R8: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R9: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -3873,6 +4124,104 @@
+         assert_eq!(cluster_assign(p3, &wanted[..8], 0, 64, &mut keep), None);
+         assert_eq!(cluster_assign(odd, &wanted, 0, 64, &mut keep), None);
+         assert_eq!(keep, [7u32; 9]);
++    }
++
++    #[test]
++    fn dirty_shards() {
++        // 5 x 3 coarse grid. Dirty: row 0 cells 1, 2, 4; row 1 cells 0, 4; row 2 cell 3.
++        let ids = [1u32, 2, 4, 5, 9, 13];
++        assert_eq!(dirty_check(&ids, 5, 3), Ok(()));
++        assert_eq!(dirty_check(&[2, 2], 5, 3), Err(Fault::Check));
++        assert_eq!(dirty_check(&[3, 1], 5, 3), Err(Fault::Check));
++        assert_eq!(dirty_check(&[15], 5, 3), Err(Fault::Check));
++        assert_eq!(dirty_check(&[0], 0, 3), Err(Fault::Grid));
++        assert_eq!(dirty_check(&[], 5, 3), Ok(()));
++        // Runs never cross a row end: 4 ends row 0 and 5 starts row 1.
++        let runs: Vec<PageRun> = dirty_runs(&ids, 5, 3).unwrap().collect();
++        let r = |cy, x0, x1| PageRun { cy, x0, x1 };
++        assert_eq!(runs, vec![r(0, 1, 3), r(0, 4, 5), r(1, 0, 1), r(1, 4, 5), r(2, 3, 4)]);
++        assert_eq!(runs[0].len(), 2);
++        let fine = Rect {
++            x0: 8,
++            y0: 0,
++            x1: 24,
++            y1: 8,
++        };
++        assert_eq!(runs[0].fine(), fine);
++        assert_eq!(runs[0].fine().pages(), runs[0].pages());
++        assert_eq!((runs[3].first_ci(5), runs[4].first_ci(5)), (9, 13));
++        assert!(runs.iter().all(|x| x.fine().aligned()));
++        assert_eq!(dirty_runs(&[], 5, 3).unwrap().count(), 0);
++        assert!(dirty_runs(&[3, 1], 5, 3).is_err());
++        // Clusters: member masks, odd last column and odd last row.
++        let cl: Vec<DirtyCluster> = dirty_clusters(&ids, 5, 3).unwrap().collect();
++        let c = |kx, ky, dirty, exist| DirtyCluster { kx, ky, dirty, exist };
++        let expect = vec![
++            c(0, 0, 0b0110, 0b1111),
++            c(1, 0, 0b0001, 0b1111),
++            c(2, 0, 0b0101, 0b0101),
++            c(1, 1, 0b0010, 0b0011),
++        ];
++        assert_eq!(cl, expect);
++        assert_eq!(cl[2].anchor(), (4, 0));
++        // A partly dirty cluster and an odd-edge cluster place single pages.
++        assert_eq!(cl[0].placement(0b1111), Placement::Single); // clean members keep their slots
++        assert_eq!(cl[0].placement(0b0110), Placement::Run(2)); // only the rebuilt members need pages
++        assert_eq!(cl[0].placement(0b1001), Placement::Keep);
++        assert_eq!(cl[2].placement(0b0101), Placement::Single); // odd last column
++        assert_eq!(cl[3].placement(0b0011), Placement::Single); // odd last row
++        assert!(!cl[0].whole());
++        let full: Vec<DirtyCluster> = dirty_clusters(&[0, 1, 5, 6], 5, 3).unwrap().collect();
++        assert_eq!(full, vec![c(0, 0, 0b1111, 0b1111)]);
++        assert!(full[0].whole());
++        assert_eq!(full[0].placement(0b1011), Placement::Run(3)); // one page missing
++        assert_eq!(full[0].placement(0b0100), Placement::Single);
++        assert_eq!(dirty_clusters(&[], 5, 3).unwrap().count(), 0);
++
++        // Exact invalidation on a real directory: 2 x 2 coarse cells, row ABI,
++        // near and summary columns. Only the listed page loses anything.
++        let (hi, lo) = scene();
++        let v = view([16, 16]);
++        let mut dir = DirBuf::with_abi(&v, T, 8, 3, COL_NEAR | COL_SUPER, MAGIC_ROWS).unwrap();
++        let mut pool = PoolBuf::new(8).unwrap();
++        let mut dirty = Dirty::default();
++        let min = [f32::INFINITY, 4.0, -1.0, 1.5];
++        let whole = v.whole();
++        commit_strip_with_min(T, whole, &hi, &lo, Some(&min), &mut dir, &mut pool, &Policy::default(), &mut dirty).unwrap();
++        dir.seal_header();
++        let slot = dir.get(2).page - 1;
++        let neighbour = dir.get(1);
++        let mut next = dir.fork(8, 2).unwrap();
++        let mut retired = Vec::new();
++        assert_eq!(invalidate_ids(&mut next, &[2], &mut retired), Ok(1));
++        assert_eq!(retired, vec![slot]);
++        assert_eq!((next.get(2), next.rows(2), next.near(2)), (Coarse::UNKNOWN, 0, None));
++        assert_eq!((next.get(1), next.near(1)), (neighbour, Some(4.0)));
++        let base = next.words[H_SUPER_BASE] as usize;
++        assert_eq!(next.words[base..base + SUPER_WORDS], [0; SUPER_WORDS]);
++        next.seal_header();
++        let t2 = Ticket { snapshot: 8, epoch: 2 };
++        assert_eq!(next.check(pool.words.len(), S, t2, MAGIC_ROWS), Ok(()));
++        // A bad list writes nothing.
++        let words = next.words.clone();
++        assert_eq!(invalidate_ids(&mut next, &[3, 1], &mut retired), Err(Fault::Check));
++        assert_eq!(invalidate_ids(&mut next, &[4], &mut retired), Err(Fault::Check));
++        assert_eq!((next.words == words, retired.len()), (true, 1));
++        // Rebuild exactly that page through its run: nothing else is rewritten.
++        let run = dirty_runs(&[2], 2, 2).unwrap().next().unwrap();
++        let page = Rect {
++            x0: 0,
++            y0: 8,
++            x1: 8,
++            y1: 16,
++        };
++        assert_eq!(run.fine(), page);
++        let (h2, l2) = (vec![EMPTY[0]; 64], vec![EMPTY[1]; 64]);
++        let mut d2 = Dirty::default();
++        commit_strip(t2, run.fine(), &h2, &l2, &mut next, &mut pool, &Policy::default(), &mut d2).unwrap();
++        next.seal_header();
++        assert_eq!((next.get(2).state(), next.get(1)), (State::Empty, neighbour));
++        assert_eq!(next.check(pool.words.len(), S, t2, MAGIC_ROWS), Ok(()));
+     }
+ 
+     #[test]

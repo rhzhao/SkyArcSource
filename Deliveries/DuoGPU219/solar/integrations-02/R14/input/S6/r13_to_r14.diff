@@ -1,0 +1,655 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R13. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R14. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -53,8 +53,9 @@
+ #[derive(Clone, Copy, Debug)]
+ pub struct Motion {
+     pub id: u64,
+-    /// Conservative world envelope for the entire edit, including rotation,
+-    /// deformation or curved motion. May include a subsequently removed object.
++    /// Conservative world envelope including rotation and deformation.
++    /// One per edit on legacy paths. Budgeted paths also accept a sequence
++    /// covering the whole trajectory, including transient or deleted objects.
+     pub swept: Bounds,
+ }
+ 
+@@ -75,6 +76,8 @@
+     Incomplete,
+     UnexplainedCityChange,
+     MissingSweep,
++    DirtyBudget,
++    MergeFailed,
+ }
+ 
+ /// Old/new object records stay in the plan's two inventories, including
+@@ -87,6 +90,7 @@
+     pub affects_columns: bool,
+     pub old: Option<Footprint>,
+     pub new: Option<Footprint>,
++    /// Broad audit envelope. Only Plan::dirty authorizes individual cells.
+     pub affected: Option<Rect>,
+ }
+ 
+@@ -196,8 +200,24 @@
+ 
+ /// Reject a partial refresh of a shared dependency. Mesh and material IDs
+ /// live in separate namespaces. The scratch list is released before raster.
+-fn check_references(inventory: &Inventory) -> Result<(), Error> {
++fn check_references(inventory: &mut Inventory, budget: Option<usize>) -> Result<(), Error> {
+     if !inventory.complete {
++        return Ok(());
++    }
++    if budget.is_some() {
++        // Only this private, not-yet-issued inventory may be reordered.
++        // IDs were checked unique and sorted before entry.
++        for material in [false, true] {
++            let resource = |o: &Object| if material { o.material } else { o.mesh };
++            inventory.objects.sort_unstable_by_key(|o| resource(o).id);
++            if inventory.objects.windows(2).any(|pair| {
++                let (a, b) = (resource(&pair[0]), resource(&pair[1]));
++                a.id == b.id && a.version != b.version
++            }) {
++                return Err(Error::Mismatch);
++            }
++        }
++        inventory.objects.sort_unstable_by_key(|o| o.id);
+         return Ok(());
+     }
+     let mut refs = reserved(inventory.objects.len())?;
+@@ -220,6 +240,18 @@
+     Ok(())
+ }
+ 
++// Charge the requested payload before allocating, then retain the actual
++// Vec capacity. No grow-and-copy step is allowed in the bounded planner.
++fn budget_vec<T>(count: usize, left: &mut usize) -> Result<Vec<T>, Error> {
++    let bytes = |n: usize| n.checked_mul(std::mem::size_of::<T>()).ok_or(Error::Allocation);
++    if bytes(count)? > *left {
++        return Err(Error::Allocation);
++    }
++    let v = reserved::<T>(count)?;
++    *left = (*left).checked_sub(bytes(v.capacity())?).ok_or(Error::Allocation)?;
++    Ok(v)
++}
++
+ /// Exact shader coefficients, never reconstructed from a period name.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Projection {
+@@ -343,6 +375,120 @@
+         }
+     }
+     layout::dirty_check(&ids, cw, ch).map_err(|_| Error::InvalidInput)?;
++    Ok(ids)
++}
++
++// Old and new inventories are unique by ID. The bounded entry also
++// accepts adjacent time-ordered segments for the same object's path.
++fn edit_stream<'a>(
++    old: &'a [Object], new: &'a [Object], motion: &'a [Motion],
++) -> impl Iterator<Item = (u64, Option<&'a Object>, Option<&'a Object>, &'a [Motion])> {
++    let (mut a, mut b, mut m) = (0usize, 0usize, 0usize);
++    std::iter::from_fn(move || {
++        if a == old.len() && b == new.len() && m == motion.len() {
++            return None;
++        }
++        let id = old.get(a).map_or(u64::MAX, |o| o.id)
++            .min(new.get(b).map_or(u64::MAX, |o| o.id))
++            .min(motion.get(m).map_or(u64::MAX, |p| p.id));
++        let before = old.get(a).filter(|o| o.id == id);
++        let after = new.get(b).filter(|o| o.id == id);
++        a += usize::from(before.is_some());
++        b += usize::from(after.is_some());
++        let start = m;
++        while motion.get(m).is_some_and(|p| p.id == id) {
++            m += 1;
++        }
++        Some((id, before, after, &motion[start..m]))
++    })
++}
++
++// Minimal union at P1 page granularity, given the conservative input
++// boxes. Do not project a rectangle spanning unrelated edits or bends.
++// Count first, then emit once in row-major order. One fixed row of bits.
++fn bounded_closure(
++    changes: &[Impact], motion: &[Motion], view: &View, left: &mut usize,
++) -> Result<Vec<u32>, Error> {
++    let [cw, ch] = view.grid.map(|n| n / PAGE_SIDE);
++    if cw == 0 || ch == 0 || cw > layout::COARSE_AXIS_MAX || ch > layout::COARSE_AXIS_MAX {
++        return Err(Error::InvalidInput);
++    }
++    let mut scratch = *left;
++    let mut sweeps = budget_vec::<Rect>(motion.len(), &mut scratch)?;
++    for p in motion {
++        if let Some(r) = rect(view, p.swept, false)? {
++            sweeps.push(r.pages());
++        }
++    }
++    let boxes = || changes.iter().flat_map(|c| {
++        [c.old.as_ref(), c.new.as_ref()].into_iter().flatten().map(|p| p.rect.pages())
++    }).chain(sweeps.iter().copied());
++    let (mut first, mut last) = (ch, 0);
++    for r in boxes() {
++        if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > cw || r.y1 > ch {
++            return Err(Error::InvalidInput);
++        }
++        first = first.min(r.y0);
++        last = last.max(r.y1);
++    }
++    let walk = |mut emit: Option<&mut Vec<u32>>| -> Result<usize, Error> {
++        let mut count = 0usize;
++        let mut row = [0u64; (layout::COARSE_AXIS_MAX as usize + 63) / 64];
++        let words = &mut row[..(cw as usize).div_ceil(64)];
++        let mut y = first;
++        while y < last {
++            words.fill(0);
++            let mut next = last;
++            for r in boxes() {
++                if r.y0 > y {
++                    next = next.min(r.y0);
++                    continue;
++                }
++                if y >= r.y1 {
++                    continue;
++                }
++                next = y + 1;
++                let lo = (r.x0 / 64) as usize;
++                let hi = ((r.x1 - 1) / 64) as usize;
++                let start = u64::MAX << (r.x0 % 64);
++                let end = u64::MAX >> (63 - (r.x1 - 1) % 64);
++                if lo == hi {
++                    words[lo] |= start & end;
++                } else {
++                    words[lo] |= start;
++                    words[lo + 1..hi].fill(u64::MAX);
++                    words[hi] |= end;
++                }
++            }
++            for (i, &bits) in words.iter().enumerate() {
++                count = count.checked_add(bits.count_ones() as usize).ok_or(Error::Allocation)?;
++                if count > scratch / std::mem::size_of::<u32>() {
++                    return Err(Error::Allocation);
++                }
++                if let Some(ids) = emit.as_deref_mut() {
++                    if count > ids.capacity() {
++                        return Err(Error::Mismatch);
++                    }
++                    let mut mask = bits;
++                    while mask != 0 {
++                        ids.push(y * cw + i as u32 * 64 + mask.trailing_zeros());
++                        mask &= mask - 1;
++                    }
++                }
++            }
++            y = next;
++        }
++        Ok(count)
++    };
++    let count = walk(None)?;
++    let mut available = scratch;
++    let mut ids = budget_vec::<u32>(count, &mut available)?;
++    if walk(Some(&mut ids))? != count || ids.len() != count {
++        return Err(Error::Mismatch);
++    }
++    layout::dirty_check(&ids, cw, ch).map_err(|_| Error::Mismatch)?;
++    // Sweeps die before the receiver vector is reserved.
++    *left -= scratch - available;
+     Ok(ids)
+ }
+ 
+@@ -604,9 +750,17 @@
+     plan.check_columns(column_flags(dir)?)?;
+     let cursor = layout::DirtyCursor::for_dir(&plan.ids, dir).map_err(|_| Error::InvalidInput)?;
+     let mut preview = cursor.restart();
+-    let mut strips = Vec::new();
++    // Count runs before allocation. A geometrically grown Vec can exceed
++    // even the one-Rect-per-authorised-cell bound used for admission.
++    let mut runs = 0usize;
+     while let Some(run) = preview.peek() {
+-        strips.try_reserve(1).map_err(|_| Error::Allocation)?;
++        runs += 1;
++        preview.advance(run).map_err(|_| Error::Mismatch)?;
++    }
++    preview.finish().map_err(|_| Error::Mismatch)?;
++    let mut strips = reserved(runs)?;
++    let mut preview = cursor.restart();
++    while let Some(run) = preview.peek() {
+         strips.push(run.fine());
+         preview.advance(run).map_err(|_| Error::Mismatch)?;
+     }
+@@ -982,6 +1136,7 @@
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+     reason: Option<Reason>,
++    global_only: bool,
+     // Sorted closure shared with Upload. Full builds use an implicit range.
+     ids: Arc<Vec<u32>>,
+     changes: Vec<Impact>,
+@@ -1158,6 +1313,8 @@
+     pub fn new_objects(&self) -> &[Object] {
+         &self.next.inventory.objects
+     }
++    /// Audit details only. On global scope the inventories and source
++    /// edit log remain authoritative, even if no detail list is retained.
+     pub fn changes(&self) -> &[Impact] {
+         &self.changes
+     }
+@@ -1165,9 +1322,23 @@
+         &self.receivers
+     }
+ 
++    /// No local list on a global fallback. Never interpret omitted logs
++    /// on a budgeted full build as proof that no receivers are affected.
++    pub fn local_receivers(&self) -> Option<&[u64]> {
++        (!self.all()).then_some(self.receivers.as_slice())
++    }
++
++    pub fn authorised_cells(&self) -> Option<u64> {
++        (self.ticket.live() && !self.all()).then_some(self.ids.len() as u64)
++    }
++
+     /// Resolve edits lazily, including otherwise unchanged casters on a
+     /// global relight. No second city-size array of footprints is needed.
+     pub fn edit_footprint(&self, id: u64) -> Result<Option<EditFootprint>, Error> {
++        if self.global_only {
++            // No retained sweep: an endpoint alone cannot prove a bound.
++            return Err(Error::Mismatch);
++        }
+         let old = self.old();
+         let new = self.new_objects();
+         let a = old.binary_search_by_key(&id, |o| o.id).ok().map(|i| &old[i]);
+@@ -1289,29 +1460,40 @@
+         })
+     }
+ 
+-    fn collect(&mut self, motion: &[Motion], width: u32) -> Result<(), Error> {
++    fn visit_receivers(&self, mut visit: impl FnMut(u64)) -> Result<(), Error> {
++        for (id, prior, current, _) in edit_stream(self.old(), self.new_objects(), &[]) {
++            for o in [prior, current].into_iter().flatten().filter(|o| o.receiver) {
++                if self.changes.binary_search_by_key(&id, |c| c.id).is_ok()
++                    || self.touches_edit(o.bounds, true)?
++                {
++                    visit(id);
++                    break;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn collect(&mut self, motion: &[Motion], width: u32, mut budget: Option<usize>) -> Result<(), Error> {
+         let v = &self.next.view;
+         let baseline = self.base.as_deref();
+         let old_view = baseline.map_or(v, |s| &s.view);
+         let old = baseline.map_or(&[][..], |s| s.inventory.objects.as_slice());
+         let new = &self.next.inventory.objects;
+-        let (mut a, mut b, mut m) = (0, 0, 0);
++        if let Some(left) = budget.as_mut() {
++            if self.reason.is_some() {
++                return Ok(());
++            }
++            let count = edit_stream(old, new, motion)
++                .filter(|(_, a, b, path)| a != b || !path.is_empty()).count();
++            self.changes = budget_vec(count, left)?;
++        }
+         let mut caster_edit = false;
+         let mut receiver_edit = false;
+         // Three-way merge. A transient object can exist only in the edit
+         // log, before, between or after the two sorted endpoint streams.
+-        while a < old.len() || b < new.len() || m < motion.len() {
+-            let id = old
+-                .get(a)
+-                .map_or(u64::MAX, |o| o.id)
+-                .min(new.get(b).map_or(u64::MAX, |o| o.id))
+-                .min(motion.get(m).map_or(u64::MAX, |p| p.id));
+-            let before = old.get(a).filter(|o| o.id == id);
+-            let after = new.get(b).filter(|o| o.id == id);
+-            a += usize::from(before.is_some());
+-            b += usize::from(after.is_some());
+-            let path = motion.get(m).filter(|p| p.id == id);
+-            m += usize::from(path.is_some());
++        for (id, before, after, segments) in edit_stream(old, new, motion) {
++            let path = segments.first();
+             if before == after && path.is_none() {
+                 continue;
+             }
+@@ -1330,7 +1512,21 @@
+                 (Some(o), None) | (None, Some(o)) => o.bounds,
+                 (None, None) => path.ok_or(Error::InvalidInput)?.swept,
+             };
+-            if let Some(p) = path {
++            if budget.is_some() && !segments.is_empty() {
++                let covers = |a: Bounds, b: Bounds| {
++                    (0..3).all(|i| a.lo[i] <= b.lo[i] && b.hi[i] <= a.hi[i])
++                };
++                if before.is_some_and(|o| !covers(segments[0].swept, o.bounds))
++                    || after.is_some_and(|o| !covers(segments[segments.len() - 1].swept, o.bounds))
++                    || segments.windows(2).any(|p| {
++                        (0..3).any(|i| p[0].swept.hi[i] < p[1].swept.lo[i]
++                            || p[1].swept.hi[i] < p[0].swept.lo[i])
++                    })
++                {
++                    self.reason.get_or_insert(Reason::MissingSweep);
++                }
++            }
++            for p in segments {
+                 swept = swept.union(p.swept);
+             }
+             // No endpoints means unknown casting policy during the motion.
+@@ -1364,7 +1560,11 @@
+             for r in [old_in_target, current.as_ref().map(|p| p.rect)].into_iter().flatten() {
+                 affected = Some(affected.map_or(r, |all| all.union(r)));
+             }
+-            self.changes.try_reserve(1).map_err(|_| Error::Allocation)?;
++            if budget.is_none() {
++                self.changes.try_reserve(1).map_err(|_| Error::Allocation)?;
++            } else if self.changes.len() == self.changes.capacity() {
++                return Err(Error::Allocation);
++            }
+             self.changes.push(Impact {
+                 id,
+                 swept,
+@@ -1384,6 +1584,26 @@
+                 self.reason.get_or_insert(Reason::InputsChanged);
+             }
+         }
++        if let Some(mut left) = budget {
++            if self.reason.is_some() {
++                return Ok(());
++            }
++            let ids = match bounded_closure(&self.changes, motion, v, &mut left) {
++                Ok(ids) => ids,
++                Err(Error::Allocation) => return Err(Error::Allocation),
++                Err(_) => {
++                    self.reason = Some(Reason::MergeFailed);
++                    return Ok(());
++                }
++            };
++            self.ids = Arc::new(ids);
++            let mut count = 0usize;
++            self.visit_receivers(|_| count += 1)?;
++            let mut receivers = budget_vec(count, &mut left)?;
++            self.visit_receivers(|id| receivers.push(id))?;
++            self.receivers = receivers;
++            return Ok(());
++        }
+         if self.reason.is_none() {
+             self.ids = Arc::new(closure(&self.changes, width, v.grid[1] / PAGE_SIDE)?);
+         }
+@@ -1535,7 +1755,7 @@
+         inventory: Inventory,
+         motion: &[Motion],
+     ) -> Result<Plan, Error> {
+-        self.prepare(key, view, inventory, motion, None, None, None, None)
++        self.prepare(key, view, inventory, motion, None, None, None, None, None)
+     }
+ 
+     /// Pin an explicit P1 column mode before superseding another job.
+@@ -1550,7 +1770,7 @@
+         if !columns_match(view.s, columns) {
+             return Err(Error::InvalidInput);
+         }
+-        self.prepare(key, view, inventory, motion, Some(columns), None, None, None)
++        self.prepare(key, view, inventory, motion, Some(columns), None, None, None, None)
+     }
+ 
+     /// Optional R5 admission for the current 218 period and light uniform.
+@@ -1588,7 +1808,7 @@
+         columns: u32,
+         source: AsStamp,
+     ) -> Result<Plan, Error> {
+-        self.prepare(key, view, inventory, motion, Some(columns), None, Some(source), None)
++        self.prepare(key, view, inventory, motion, Some(columns), None, Some(source), None, None)
+     }
+ 
+     /// Initial build and recovery share this entry. On a committed edit
+@@ -1605,7 +1825,7 @@
+         if !deps.valid(key, &view) {
+             return Err(Error::InvalidInput);
+         }
+-        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, None)
++        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, None, None)
+     }
+ 
+     pub fn begin_paths(
+@@ -1621,9 +1841,62 @@
+         if !deps.valid(key, &view) || !paths.permits(key, deps) {
+             return Err(Error::Mismatch);
+         }
+-        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, Some(paths))
++        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, Some(paths), None)
++    }
++
++    /// Future stable-ID publisher only. Group every edit of a snapshot by
++    /// ID, in motion order. Each swept segment must enclose its full path.
++    /// Zero forces global scope (also use for a C02 Whole decision).
++    /// The limit covers variable planner scratch and retained dirty lists,
++    /// excluding the caller's inventory and subsequent upload workspaces.
++    pub fn begin_paths_budgeted(
++        &mut self,
++        key: Key,
++        view: View,
++        inventory: Inventory,
++        motion: &[Motion],
++        deps: Dependencies,
++        source: Option<AsStamp>,
++        paths: PathChoice,
++        dirty_bytes: usize,
++    ) -> Result<Plan, Error> {
++        if !deps.valid(key, &view) || !paths.permits(key, deps) {
++            return Err(Error::Mismatch);
++        }
++        let limit = if source.is_some() { dirty_bytes } else { 0 };
++        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps),
++            source, Some(paths), Some(limit))
+     }
+ 
++    /// For a confirmed commit only, once per direction. C02's receiver
++    /// and block regions stay with their owners; they cannot clip the
++    /// caster columns. Never let a Whole veto become an empty local job.
++    pub fn begin_edit_batch(
++        &mut self,
++        key: Key,
++        view: View,
++        inventory: Inventory,
++        motion: &[Motion],
++        deps: Dependencies,
++        source: Option<AsStamp>,
++        paths: PathChoice,
++        dirty_bytes: usize,
++        impact: &super::admit07::Impact07,
++    ) -> Result<Plan, Error> {
++        use super::admit07::Impact07;
++        self.invalidate_before(key.snapshot)?;
++        let edited = !motion.is_empty() || self.published.as_ref().is_some_and(|s| {
++            s.inventory.objects != inventory.objects
++        });
++        let force_full = match impact {
++            Impact07::Whole(_) => true,
++            Impact07::Regions(regions) => regions.is_empty() || !edited,
++            Impact07::Nothing => edited,
++        };
++        let limit = if force_full { 0 } else { dirty_bytes };
++        self.begin_paths_budgeted(key, view, inventory, motion, deps, source, paths, limit)
++    }
++
+     /// Same committed snapshot only. A pending replacement, even one for
+     /// the same geometry, disallows this shortcut. This never bypasses
+     /// actual uniforms, passes, authorization or DIR/POOL binding checks.
+@@ -1642,12 +1915,13 @@
+         &mut self,
+         key: Key,
+         view: View,
+-        inventory: Inventory,
++        mut inventory: Inventory,
+         motion: &[Motion],
+         columns: Option<u32>,
+         deps: Option<Dependencies>,
+         source: Option<AsStamp>,
+         paths: Option<PathChoice>,
++        budget: Option<usize>,
+     ) -> Result<Plan, Error> {
+         if source.is_some_and(|s| !s.matches(key)) {
+             return Err(Error::Mismatch);
+@@ -1680,11 +1954,11 @@
+             || inventory.objects.iter().any(|o| !o.bounds.valid())
+             || inventory.objects.windows(2).any(|w| w[0].id >= w[1].id)
+             || motion.iter().any(|p| !p.swept.valid())
+-            || motion.windows(2).any(|w| w[0].id >= w[1].id)
++            || (budget.is_none() && motion.windows(2).any(|w| w[0].id >= w[1].id))
+         {
+             return Err(Error::InvalidInput);
+         }
+-        check_references(&inventory)?;
++        check_references(&mut inventory, budget)?;
+         let [width, height] = view.grid.map(|n| n / PAGE_SIDE);
+         let count = width.checked_mul(height).ok_or(Error::InvalidInput)?;
+         // A v1 DIR is addressed in u32 words. Full builds allocate no IDs.
+@@ -1716,6 +1990,11 @@
+                 Some(Reason::InputsChanged)
+             }
+             Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
++            _ if budget == Some(0) => Some(Reason::DirtyBudget),
++            _ if budget.is_some() && motion.windows(2).any(|w| w[0].id > w[1].id) =>
++                Some(Reason::MissingSweep),
++            _ if budget.is_some() && paths.is_some_and(|p| p.selected & PATH_MERGE_GAP != 0) =>
++                Some(Reason::InputsChanged),
+             _ => None,
+         };
+         let mut plan = Plan {
+@@ -1736,12 +2015,30 @@
+                 paths,
+             }),
+             reason,
++            global_only: false,
+             ids: Arc::new(Vec::new()),
+             changes: Vec::new(),
+             world_sweep: None,
+             receivers: Vec::new(),
+         };
+-        plan.collect(motion, width)?;
++        // Resolve any scope change while private, before issuing the epoch
++        // or touching the resident. Never widen an existing local grant.
++        match plan.collect(motion, width, budget) {
++            Ok(()) => {}
++            Err(Error::Allocation) if budget.is_some() => {
++                plan.reason = Some(Reason::DirtyBudget);
++            }
++            Err(e) => return Err(e),
++        }
++        if budget.is_some() && plan.all() {
++            // A global scope carries no partial evidence, including when
++            // the receiver pass ran out of budget after building the IDs.
++            plan.global_only = true;
++            plan.ids = Arc::new(Vec::new());
++            plan.changes = Vec::new();
++            plan.world_sweep = None;
++            plan.receivers = Vec::new();
++        }
+         if !plan.all() {
+             plan.local = Some(Arc::new(LocalGate {
+                 base: self.published_header.ok_or(Error::Mismatch)?,
+@@ -2564,8 +2861,43 @@
+ struct PoolIdentity {
+     closed: AtomicBool,
+     retired_through: AtomicU64,
++}
++
++fn payload<T>(count: usize) -> Option<u64> {
++    u64::try_from(count.checked_mul(std::mem::size_of::<T>())?).ok()
++}
++
++// One shared allocation per physical pool. Model the strong and weak
++// counts plus payload and padding. Allocator headers are outside the model.
++fn ledger_storage(slots: usize, free: usize, staged: usize) -> Option<u64> {
++    use std::alloc::Layout;
++    let (identity, _) = Layout::new::<[usize; 2]>().extend(Layout::new::<PoolIdentity>()).ok()?;
++    u64::try_from(identity.pad_to_align().size()).ok()?
++        .checked_add(payload::<Slot>(slots)?)?
++        .checked_add(payload::<u32>(free)?)?
++        .checked_add(payload::<u32>(staged)?)
+ }
+ 
++/// Requested heap payload for one Direct pool and n simultaneously live
++/// held bitmaps (including a candidate during publish). Do not count the
++/// same lease twice when moving it out of a ring. Zero capacity is legal.
++pub fn direct_heap_bytes(page_cap: u32, leases: usize) -> Option<u64> {
++    if page_cap >= 1 << 24 {
++        return None;
++    }
++    let n = page_cap as usize;
++    let words = n.div_ceil(64).checked_mul(leases)?;
++    ledger_storage(n, n, n)?.checked_add(payload::<u64>(words)?)
++}
++
++/// Standalone model. If P2 counts enclosing structs already, use the
++/// heap-only function instead. Ticket state is shared with the plan.
++pub fn direct_bytes(page_cap: u32, leases: usize) -> Option<u64> {
++    direct_heap_bytes(page_cap, leases)?
++        .checked_add(payload::<SlotLedger>(1)?)?
++        .checked_add(payload::<SlotLease>(leases)?)
++}
++
+ #[derive(Debug)]
+ pub struct SlotLedger {
+     identity: Arc<PoolIdentity>,
+@@ -2621,6 +2953,10 @@
+ }
+ 
+ impl SlotLease {
++    pub fn heap_bytes(&self) -> Option<u64> {
++        payload::<u64>(self.held.capacity())
++    }
++
+     /// Fully written groups and pages, excluding row runs, singles and
+     /// inherited pages. A configured policy is not evidence of a hit.
+     pub fn cluster_usage(&self) -> (u32, u32) {
+@@ -2702,6 +3038,10 @@
+ }
+ 
+ impl SlotLedger {
++    pub fn heap_bytes(&self) -> Option<u64> {
++        ledger_storage(self.slots.capacity(), self.free.capacity(), self.staged.capacity())
++    }
++
+     pub fn new(cap: u32) -> Result<Self, Error> {
+         if cap >= 1 << 24 {
+             return Err(Error::InvalidInput);
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R13 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R14 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "f1f2578b69f6e1c8dca4b302e42c08cb5e944d87278bfebf6bb1104002711318"
++PAYLOAD = "f44863ee0c2fefa872bf3246a58b4f7411a4b5e587adba38eacd7eaa8f22f698"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R13 snapshot")
++        raise ValueError("S6 must be loaded from the selected R14 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R13.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R13 payload drift")
++    if not module.startswith(b"//! 07/S6 R14.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R14 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

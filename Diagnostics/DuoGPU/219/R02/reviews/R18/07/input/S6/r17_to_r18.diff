@@ -1,0 +1,208 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R17. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R18. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -3186,33 +3186,113 @@
+     }
+ }
+ 
+-/// Transfer the existing M2 charge when the frame owner closes registration.
+-/// The owner moves this non-cloneable record WITH its old command queue and
+-/// workers. No Drop refund: losing proof must never free somebody's budget.
+-/// This is the whole admitted scene charge, including both directions and
+-/// any shared scratch exactly once. No second per-lease debit or refund.
++// Only the root owner may return unallocated construction headroom. First
++// handoff permanently closes that window, even if its job finishes early.
++const SCENE_BUILD: u8 = 0;
++const SCENE_FIXED: u8 = 1;
++const SCENE_EXITED: u8 = 2;
++
++#[derive(Debug)]
++struct LastSceneUse {
++    state: Arc<AtomicU8>,
++}
++
++impl Drop for LastSceneUse {
++    fn drop(&mut self) {
++        // Only the final strong owner reaches this destructor. All covered
++        // resources must precede its guard in field destruction order.
++        self.state.store(SCENE_EXITED, Ordering::Release);
++    }
++}
++
++/// Keep one guard after the Slot's resources and one in each escaping job.
++/// Clones are bound to this reservation; the refund owner has no constructor
++/// for a replacement guard and cannot assert completion with a boolean.
++#[must_use]
++#[derive(Debug)]
++pub struct SceneUse(Arc<LastSceneUse>);
++
++impl Clone for SceneUse {
++    fn clone(&self) -> Self {
++        self.0.state.store(SCENE_FIXED, Ordering::Release);
++        Self(Arc::clone(&self.0))
++    }
++}
++
++/// Single debit for a scene's admitted peak. Transfer this same object
++/// with its command queue. Dropping evidence never credits the counter.
+ #[must_use]
+ #[derive(Debug)]
+ pub struct SceneHold {
++    live: &'static AtomicU64,
++    owners: Arc<AtomicU8>,
+     bytes: u64,
+-    last: u64,
++    last: Option<u64>,
+     completed: u64,
+ }
+ 
+ impl SceneHold {
+-    /// completed is the already consumed contiguous prefix from this Slot,
+-    /// never the maximum observed status or a serial from another scene.
+-    pub fn detach(charged: &mut u64, last: u64, completed: u64) -> Option<Self> {
+-        if *charged == 0 || completed > last {
++    /// P2 priced retained_old = observed. bytes is the incremental peak
++    /// only (including temporary stream and shared scratch exactly once).
++    /// If another build won admission, reprice before allocating anything.
++    pub fn reserve(
++        live: &'static AtomicU64, observed: u64, bytes: u64, limit: u64,
++    ) -> Option<(Self, SceneUse)> {
++        let next = observed.checked_add(bytes)?;
++        if bytes == 0 || next > limit {
+             return None;
+         }
+-        Some(Self { bytes: std::mem::take(charged), last, completed })
++        live.compare_exchange(observed, next, Ordering::AcqRel, Ordering::Acquire).ok()?;
++        let owners = Arc::new(AtomicU8::new(SCENE_BUILD));
++        let root = SceneUse(Arc::new(LastSceneUse { state: Arc::clone(&owners) }));
++        Some((Self { live, owners, bytes, last: None, completed: 0 }, root))
+     }
+ 
+     pub fn bytes(&self) -> u64 {
+         self.bytes
+     }
+ 
++    // A corrupt aggregate cannot be repaired by refunding a fraction of
++    // this scene from another scene's balance. Require the full old debit.
++    fn reduce(&mut self, keep: u64) -> bool {
++        let old = self.bytes;
++        if keep >= old {
++            return false;
++        }
++        if self.live.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
++            current.checked_sub(old)?.checked_add(keep)
++        }).is_err() {
++            return false;
++        }
++        self.bytes = keep;
++        true
++    }
++
++    /// Once at the end of synchronous construction, BEFORE registration
++    /// or cloning a guard. Only already freed scratch / unused headroom
++    /// may be returned. Zero requires seal and full retirement instead.
++    pub fn shrink_to(&mut self, bytes: u64) -> bool {
++        if self.last.is_some() || bytes == 0 || bytes > self.bytes
++            || self.owners.compare_exchange(SCENE_BUILD, SCENE_FIXED,
++                Ordering::AcqRel, Ordering::Acquire).is_err()
++        {
++            return false;
++        }
++        bytes == self.bytes || self.reduce(bytes)
++    }
++
++    /// Registration is closed. The consumed prefix belongs to this Slot,
++    /// never a maximum status or another scene's serial. A failed build
++    /// which never registered a command seals with (0, 0).
++    pub fn seal(&mut self, last: u64, completed: u64) -> bool {
++        if self.last.is_some() || completed > last {
++            return false;
++        }
++        self.last = Some(last);
++        self.completed = completed;
++        true
++    }
++
+     pub fn completed(&self) -> u64 {
+         self.completed
+     }
+@@ -3220,7 +3300,8 @@
+     /// Only for a terminal command or one explicitly abandoned by the sole
+     /// submitter. The caller checks command identity and status before pop.
+     pub fn complete_next(&mut self, serial: u64) -> bool {
+-        if self.bytes == 0 || serial > self.last || self.completed.checked_add(1) != Some(serial) {
++        let Some(last) = self.last else { return false };
++        if self.bytes == 0 || serial > last || self.completed.checked_add(1) != Some(serial) {
+             return false;
+         }
+         self.completed = serial;
+@@ -3228,24 +3309,14 @@
+     }
+ 
+     pub fn ready(&self) -> bool {
+-        self.bytes != 0 && self.completed == self.last
++        self.bytes != 0 && self.last == Some(self.completed)
++            && self.owners.load(Ordering::Acquire) == SCENE_EXITED
+     }
+ 
+-    /// While the old P2 owner exists it may consume this same prefix only.
+-    /// All resource owners (including checked-out Jobs) must exit before
+-    /// refund. Never forward old serials to a replacement. Underflow or
+-    /// early release leaves both the charge and the counter untouched.
+-    pub fn release(&mut self, live: &AtomicU64, resources_gone: bool) -> bool {
+-        if !resources_gone || !self.ready() {
+-            return false;
+-        }
+-        if live.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+-            |current| current.checked_sub(self.bytes)).is_err()
+-        {
+-            return false;
+-        }
+-        self.bytes = 0;
+-        true
++    /// GPU retirement and last host/job exit are independent receipts.
++    /// Only the original debit and counter can be used. Failure keeps it.
++    pub fn release(&mut self) -> bool {
++        self.ready() && self.reduce(0)
+     }
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R17 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R18 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "8b0912ba3ee0d6a3a1fedb1d3ca1e1d74d3bb2f0692a473e0550f44ee4843a29"
++PAYLOAD = "be369382d4fb2a47522e326021c40e72570d28ca5312c9a0085a5be81cab4364"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R17 snapshot")
++        raise ValueError("S6 must be loaded from the selected R18 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R17.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R17 payload drift")
++    if not module.startswith(b"//! 07/S6 R18.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R18 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

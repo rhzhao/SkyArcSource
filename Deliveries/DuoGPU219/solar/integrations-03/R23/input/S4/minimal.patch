@@ -1,0 +1,334 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R22. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R23. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -10,4 +10,6 @@
+ 
+ inline bool s4_zero_pair07(uint a, uint b) {
++    // Both signs count as zero for a geometric pair. In contrast a
++    // disabled AUX record must be four literal zero words.
+     return ((a | b) & 0x7fffffffu) == 0u;
+ }
+@@ -335,7 +337,13 @@
+     const uint first = a[0];
+     const uint second = a[1];
++    // The other half cannot rescue an invalid pair. Preserve a possibly
++    // disabled record until its other half has actually been observed.
++    if (s4_zero_pair07(first, second)) {
++        if ((first | second | mask) != 0u) return 0;
++        return a[3u - side] == 0u ? 4 : 0;
++    }
+     // Both halves are significant on Cover. Upper needs the other
+     // half only for a disabled record or a possibly empty dusk mask.
+-    const bool both = cover || (mask == 0u && (!day || (first | second) == 0u));
++    const bool both = cover || (!day && mask == 0u);
+     const uint other = both ? a[3u - side] : 0u;
+     const uint low = side == 0u ? mask : other;
+@@ -487,10 +495,12 @@
+     // No raw header bit selects a different period or changes the projection.
+     const uint expected = sun.y > 0x3f000000u ? 1u : 2u;
+-    const uint nearBase = dir[26], auxBase = dir[27], used = dir[28], rawMode = dir[29];
++    // S4_TAIL_BEGIN
++    const uint used = dir[28];
++    if (used != 0u && (used <= logical || used > frame.z)) return false;
++    const uint nearBase = dir[26], auxBase = dir[27], rawMode = dir[29];
+     const uint superBase = dir[30];
+     if (used == 0u) {
+         if ((nearBase | auxBase | rawMode | superBase) != 0u) return false;
+     } else {
+-        if (used <= logical || used > frame.z) return false;
+         uint end = logical;
+         if (nearBase != 0u) {
+@@ -509,4 +519,5 @@
+         if (end != used) return false;
+     }
++    // S4_TAIL_END
+     const metal::uint4 ub(dir[4], dir[5], dir[6], dir[7]);
+     const metal::uint4 vb(dir[8], dir[9], dir[10], dir[11]);
+--- a/shared07.metal
++++ b/shared07.metal
+@@ -34,4 +34,5 @@
+         if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;
+         day = head.columns.w == 1u;
++        // S4_SUPER_BEGIN
+         if (head.columns.y != 0u) {
+             const int tile = s4_order_super07(dir, head.columns.y, coarse, head.grid.x,
+@@ -39,4 +40,5 @@
+             if (tile != 4) return tile;
+         }
++        // S4_SUPER_END
+ 
+         // S4_PERIOD_BEGIN
+@@ -48,8 +50,10 @@
+ 
+         // S4_PERIOD_END
++        // S4_AUX_BEGIN
+         if (s4_aux_open07(head.columns.x, page, head.columns.z != 0u, q.complete)) {
+             const int aux = s4_order_aux07(dir + head.columns.x + 4u * q.ci, q, day);
+             if (aux != 4) return s4_confirm07(pool, page, head.columns.z != 0u, q, aux);
+         }
++        // S4_AUX_END
+         if (page == 0u) return 0;
+         addr = s4_cell_address07(pool, page, q);
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R22 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R23 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -7,8 +7,8 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "26dea3a88b7f1986d0a85b305ca4512d4ad9d0d671e47075e109f4536273369d",
++    "lookup07.metal": "ab8c8c9be0d09f8c5e2df6747c769790eb1977c48c8616640ee9def755ca5518",
+     "tiered07.metal": "5e1d7a54028668b87b9f2ccb2191d26ffb95109d10a0538191e9dffa3533d3a2",
+     "order07.metal": "8a4aca42c0af57834cdc24a434f4d01ded130e900d2f5f1b038584a439051a1d",
+-    "shared07.metal": "351137cf02c1b3f6d71bd6be7feca7fcf0c9e8a4971b67d482b7124b40adffe3",
++    "shared07.metal": "083b3b8396ef64c11d732609ae33bb13a18bd4fdef0b2151d7756abd4b7b791f",
+     "period07.metal": "217c4f80fedd46db4e88b9d3732ec6bdaea3b58677ff9634ecfbc849dc5fc510",
+     "rows07.metal": "556308acf46d56fe31bc63baf31a6721a3af2572bc44e05a6d6f22a7e611ff3b",
+@@ -19,9 +19,10 @@
+ def _read(name):
+     script = Path(__file__).absolute()
+-    if (script.parent.name != "S4" or script.is_symlink() or script.resolve(strict=True) != script or
+-            not script.is_file() or script.stat().st_nlink != 1 or name not in _DIGESTS):
++    if (script.parent.name != "S4" or name not in _DIGESTS or
++            any(p.is_symlink() for p in reversed(script.parents)) or script.is_symlink() or
++            not script.is_file() or script.lstat().st_nlink != 1 or script.resolve(strict=True) != script):
+         raise ValueError("S4 requires one local snapshot")
+     path = script.with_name(name)
+-    if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++    if path.is_symlink() or not path.is_file() or path.lstat().st_nlink != 1 or path.resolve(strict=True) != path:
+         raise ValueError(f"S4 refuses linked or nonregular sources: {name}")
+     data = path.read_bytes()
+@@ -141,4 +142,59 @@
+ 
+ 
++def _section(src, name, indent):
++    begin = indent + "// S4_" + name + "_BEGIN\n"
++    end = indent + "// S4_" + name + "_END\n"
++    if src.count(begin) != 1 or src.count(end) != 1 or src.index(begin) >= src.index(end):
++        raise ValueError(f"S4 header section drift: {name}")
++    return src[src.index(begin):src.index(end) + len(end)]
++
++
++def _shared_head(src, lazy_head, no_tail):
++    """Only the shared reader has a single SUPER and AUX continuation."""
++    tail = _section(src, "TAIL", "    ")
++    if no_tail:
++        # Compile out the call sites. Do not infer the absence of a column
++        # from a zero tail length alone. An incompatible binding returns -1.
++        for name in ("SUPER", "AUX"):
++            src = _one(src, _section(src, name, "        "), "")
++        src = _one(src, "    q.nearBase = head.grid.w;", "    q.nearBase = 0u;")
++        src = _one(src, "        f.nearWord = q.complete && q.nearBase >= 36u ? q.nearBase + q.ci : 0u;",
++                   "        f.nearWord = 0u;")
++        reduced = """    if (dir[28] != 0u) return false;
++    if ((dir[26] | dir[27] | dir[29] | dir[30]) != 0u) return false;
++    const uint nearBase = 0u, auxBase = 0u, superBase = 0u, rawMode = 0u;
++"""
++        src = _one(src, tail, reduced)
++        tail = reduced
++    if not lazy_head:
++        return src
++    # Move exactly the same predicate, including the raw mode and all
++    # empty-tail checks. No second DIR read for count, logical, cw or ch.
++    src = _one(src, tail, "")
++    commit = """    head.grid = metal::uint4(cw, cap, flags, nearBase);
++    head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected);
++    return true;
++}"""
++    partial = """    // Until s4_tail07 succeeds these are local shape values, not addresses.
++    head.grid = metal::uint4(cw, cap, flags, ch);
++    head.columns = metal::uint4(logical, count, 0u, expected);
++    return true;
++}
++
++inline bool s4_tail07(device const uint* dir, metal::uint4 frame, thread S4Head07& head) {
++    const uint cw = head.grid.x, cap = head.grid.y, flags = head.grid.z;
++    const uint expected = head.columns.w;
++"""
++    if not no_tail:
++        partial += """    const uint ch = head.grid.w;
++    const uint logical = head.columns.x, count = head.columns.y;
++"""
++    src = _one(src, commit, partial + tail + commit)
++    checked = "    if (!s4_depth07(as_type<uint>(z))) return -1;\n    return 4;"
++    return _one(src, checked, """    if (!s4_depth07(as_type<uint>(z))) return -1;
++    if (!s4_tail07(dir, frame, head)) return -1;
++    return 4;""")
++
++
+ def _linked(fragment, shared, periods):
+     """Fail closed at the S4 splice, before writing any owner output.
+@@ -188,4 +244,10 @@
+         if len(re.findall(rf"\b{name}\s*\(", code)) != 2:
+             raise ValueError(f"S4 expected a single checked query path through {name}")
++    if "s4_tail07" in first:
++        project = code[first["s4_project07"]:first["s4_prepare07"]].partition("\n}")[0]
++        exit_gate = "if (!s4_tail07(dir, frame, head)) return -1; return 4;"
++        if (not shared or project.count("return 4;") != 1 or
++                not " ".join(project.split()).endswith(exit_gate)):
++            raise ValueError("S4 deferred header must dominate projection success")
+     records = re.findall(r"^struct\s+(\w+)\s*\{", code, re.M)
+     if len(records) != len(set(records)):
+@@ -254,9 +316,13 @@
+ def validate_options(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+                      row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
+-                     lean_page=None) -> None:
++                     lean_page=None, lazy_head=False, no_tail=False) -> None:
+     """M2 R20 recipe 0x0710 auto, 0x0711 lean, 0x0712 normal. Keep None distinct."""
+     if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order,
+-                                         shared, day_empty, dusk_range)):
++                                         shared, day_empty, dusk_range, lazy_head, no_tail)):
+         raise ValueError("S4 requires boolean switches")
++    if (lazy_head or no_tail) and not shared:
++        raise ValueError("S4 header alternatives require shared=True")
++    if no_tail and lean_page is True:
++        raise ValueError("S4 explicit fine-first AUX requires a tail-capable reader")
+     if (day_empty or dusk_range) and not shared:
+         raise ValueError("S4 day_empty and dusk_range require explicit shared=True")
+@@ -282,12 +348,15 @@
+ def msl(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+         row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
+-        lean_page=None) -> str:
++        lean_page=None, lazy_head=False, no_tail=False) -> str:
+     validate_options(tiered=tiered, mono_period=mono_period, coalesce=coalesce, wave=wave,
+                      fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
+-                     day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page)
++                     day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page,
++                     lazy_head=lazy_head, no_tail=no_tail)
+     src = _read("lookup07.metal")
+     if shared:
+-        lean = mono_period and (day_empty or dusk_range) and lean_page is not False
++        lean = not no_tail and mono_period and (day_empty or dusk_range) and lean_page is not False
+         src = _shared(src, mono_period, day_empty, dusk_range, lean)
++        if lazy_head or no_tail:
++            src = _shared_head(src, lazy_head, no_tail)
+     elif tiered or order:
+         src = _tiered(src, order)
+@@ -307,5 +376,6 @@
+ def _directory(value):
+     path = Path(value).absolute()
+-    if path.is_symlink() or path.resolve(strict=True) != path or not path.is_dir():
++    if (any(p.is_symlink() for p in reversed(path.parents)) or path.is_symlink() or
++            path.resolve(strict=True) != path or not path.is_dir()):
+         raise ValueError("S4 requires a direct directory")
+     return path
+@@ -313,5 +383,6 @@
+ 
+ def _digest(path):
+-    if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
++    if (any(p.is_symlink() for p in reversed(path.parents)) or path.is_symlink() or
++            not path.is_file() or path.lstat().st_nlink != 1 or path.resolve(strict=True) != path):
+         raise ValueError(f"S4 requires a regular unlinked file: {path}")
+     return sha256(path.read_bytes()).hexdigest()
+@@ -336,5 +407,6 @@
+     for rel in ("graphics/native_shaders.rs", "graphics/shaders/city_rays.wgsl",
+                 "graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
+-                "graphics/src/apple/intersection.metal", "graphics/src/apple/reflected_hit.metal"):
++                "graphics/src/apple/intersection.metal", "graphics/src/apple/reflected_hit.metal",
++                "graphics/src/apple/ray.rs"):
+         if _digest(root / rel) != _digest(frozen / rel):
+             raise ValueError(f"S4 mixed or changed shader input: {rel}")
+@@ -351,4 +423,7 @@
+         raise ValueError("S4 detached snapshot requires d")
+     d = _directory(d)
++    if d not in snapshot.parents or snapshot.relative_to(d).parts[0].casefold() in {
++            "work", "baseline", "packages"}:
++        raise ValueError("S4 requires its own source tree within this diagnostics root")
+     if (_digest(d / "baseline/A1.sha256") !=
+             "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513" or
+@@ -363,5 +438,5 @@
+     # M2 can narrow work to a subdirectory. Never narrow the exclusions.
+     parts = tuple(part.casefold() for part in root.relative_to(base).parts)
+-    if parts[0] == "app" or "packages" in parts:
++    if "app" in parts or "packages" in parts:
+         raise ValueError("S4 refuses public targets")
+     if root == snapshot or root in snapshot.parents or snapshot in root.parents:
+@@ -377,22 +452,26 @@
+         _read(name)
+     folder = _directory(root / "graphics/src/apple") / "solar219"
+-    if folder.is_symlink():
+-        raise ValueError("S4 refuses linked solar219")
+-    if folder.exists():
+-        _directory(folder)
+     dst = folder / "sun219.metal"
+-    if dst.is_symlink() or dst.exists():
+-        raise ValueError("S4 requires an absent sun219.metal, including link targets")
+-    return dst
++    try:
++        folder.lstat()
++    except FileNotFoundError:
++        return dst
++    _directory(folder)
++    try:
++        dst.lstat()
++    except FileNotFoundError:
++        return dst
++    raise ValueError("S4 requires an absent sun219.metal, including link targets")
+ 
+ 
+ def apply(root: Path, *, work=None, src=None, d=None, tiered=False, mono_period=False,
+           coalesce=False, wave=False, fine_rounds=2, row_mask=False, order=False, shared=False,
+-          day_empty=False, dusk_range=False, lean_page=None):
++          day_empty=False, dusk_range=False, lean_page=None, lazy_head=False, no_tail=False):
+     """Add source only to the designated research clone, before S5 and M2."""
+-    dst = preflight_destination(root, work=work, src=src, d=d)
+     fragment = msl(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+                    wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
+-                   day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page)
++                   day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page,
++                   lazy_head=lazy_head, no_tail=no_tail)
++    dst = preflight_destination(root, work=work, src=src, d=d)
+     # Pin each directory, opening even the last component without following
+     # links. Never truncate an existing file or follow a new alias.
+@@ -422,8 +501,11 @@
+ 
+ def transform(src: str, mode="on", *, tiered=False, mono_period=False, row_mask=False, order=False,
+-              shared=False, day_empty=False, dusk_range=False, lean_page=None) -> str:
++              shared=False, day_empty=False, dusk_range=False, lean_page=None,
++              lazy_head=False, no_tail=False) -> str:
+     """Source-only embedding. For actual variants pass msl() to M2 instead."""
+     if mode == "off":
+         return src
++    if mode == "split" and (lazy_head or no_tail):
++        raise ValueError("S4 split has no shared header reader")
+     if mode not in ("split", "on"):
+         raise ValueError(mode)
+@@ -450,5 +532,5 @@
+     fragment = msl(tiered=tiered, mono_period=mono_period, row_mask=row_mask, order=order,
+                    shared=shared, day_empty=day_empty, dusk_range=dusk_range,
+-                   lean_page=lean_page) if mode == "on" else """
++                   lean_page=lean_page, lazy_head=lazy_head, no_tail=no_tail) if mode == "on" else """
+ inline int sun219_checked(device const uint*, device const uint*, metal::float3,
+                           metal::float3, metal::uint4) {
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R22 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R23 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -56,12 +56,13 @@
+     path = here.with_name("patch.py")
+     for file in (here, path):
+-        if (file.parent.name != "S4" or file.is_symlink() or file.resolve(strict=True) != file or
+-                not file.is_file() or file.stat().st_nlink != 1):
++        if (file.parent.name != "S4" or any(p.is_symlink() for p in reversed(file.parents)) or
++                file.is_symlink() or not file.is_file() or file.lstat().st_nlink != 1 or
++                file.resolve(strict=True) != file):
+             raise ValueError("S4 refuses a redirected script")
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "5174351310f0722077f78762202235a56c44c371c09a6b72c7449565e62d63ec":
++    if sha256(data).hexdigest() != "3c0926ee2371199a7a5d2a363aaa272ce498fb05a69aa905050de32e264b5416":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r22_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r23_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

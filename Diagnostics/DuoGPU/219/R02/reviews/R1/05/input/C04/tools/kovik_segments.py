@@ -1,0 +1,263 @@
+"""C04 · offline building-boundary census on the real 218 district packets.
+
+Reads the eight KOVIK005 packets exactly as world::kovik::districts() embeds
+them (read-only, from the frozen src218), replays append_city() paging
+(flush at >= 1_000_000 vertices) and Mesh::cluster() binning
+(key = (detail tag, floor(x/448), floor(z/448)) of each triangle's first
+vertex, sorted, stable within a bin). Then, per parent scenery tile, it
+compares three cuttings that all keep the original triangle order:
+
+  v1     V1 v219.rs hint: footprint xz-separated by > 1 m and >= 384 tris.
+  exact  C04 contiguous building runs: a face joins the current run iff one
+         of its corner positions is bit-identical to a corner already in the
+         run (shared wall/roof corners). No minimum. Class (wet, ribbon) is
+         the OR over the building's faces.
+  c04    compact_cut(exact, 384, 64 m, 4096): whole buildings appended while
+         the segment is < 384 tris, or while it stays within 64 m (x and z)
+         and <= 4096 tris; never across a wet/dry or ribbon change.
+  c04s   compact_cut(exact, 192, 40 m, 2048), a finer alternative.
+
+It also reports lake/sea-shore (any vertex y <= 1.0, i.e. not static_dry)
+and road-ribbon (k 24..27) faces per tile, and per atlas zone.
+No writes outside --out. Usage:
+  python3 -I -B kovik_segments.py SRC218 OUT.json
+"""
+import json, math, struct, sys, zlib
+from collections import defaultdict
+
+LAYERS = [("atlas150", "01"), ("atlas150", "02"), ("atlas152", "03"), ("atlas152", "04"),
+          ("atlas150", "05"), ("atlas152", "06"), ("atlas150", "07"), ("atlas154", "08")]
+FLUSH = 1_000_000
+CELL = 448.0
+MIN_GROUP = 384 * 3   # v219.rs
+INNER_GAP = 1024 * 3  # v219.rs
+SEA_DRY = 1.0         # world::survey::static_dry
+
+
+def faces_of(blob):
+    raw = zlib.decompress(blob)
+    assert raw[:8] == b"KOVIK005"
+    faces, nv, ni = struct.unpack_from("<3I", raw, 8)
+    pos = 20
+    out = []
+    for _ in range(faces):
+        n, detail, k, r, g, b = raw[pos:pos + 6]
+        pos += 6
+        pts = struct.unpack_from("<%df" % (3 * n), raw, pos)
+        pos += 12 * n
+        ribbon = 24 <= k <= 27
+        if ribbon:
+            pos += 12
+        out.append((n, detail, k, [tuple(pts[3 * j:3 * j + 3]) for j in range(n)]))
+    return out, (faces, nv, ni)
+
+
+def pages_of(faces):
+    page, verts = [], 0
+    for f in faces:
+        if verts >= FLUSH:
+            yield page
+            page, verts = [], 0
+        page.append(f)
+        verts += f[0]
+    if page:
+        yield page
+
+
+def bins_of(page):
+    bins = defaultdict(list)
+    for f in page:
+        x, _, z = f[3][0]
+        key = (f[1], math.floor(x / CELL), math.floor(z / CELL))
+        bins[key].append(f)
+    return sorted(bins.items())
+
+
+def box(points):
+    xs, ys, zs = zip(*points)
+    return [min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)]
+
+
+def ext(a, b):
+    return [min(a[0], b[0]), min(a[1], b[1]), min(a[2], b[2]),
+            max(a[3], b[3]), max(a[4], b[4]), max(a[5], b[5])]
+
+
+def tris(f):
+    return f[0] - 2
+
+
+def v1_cut(faces):
+    segs, first_t, at, group, foot = [], 0, 0, None, None
+    for f in faces:
+        b = box(f[3])
+        if group is None:
+            group, foot = b, b
+        else:
+            sep = any(foot[j] > b[j + 3] + 1. or b[j] > foot[j + 3] + 1. for j in (0, 2))
+            if sep:
+                if (at - first_t) * 3 >= MIN_GROUP:
+                    segs.append((first_t, at, group))
+                    first_t, group = at, b
+                foot = b
+            else:
+                foot = ext(foot, b)
+            group = ext(group, b)
+        at += tris(f)
+    segs.append((first_t, at, group))
+    return segs
+
+
+def kind(f):
+    wet = any(p[1] <= SEA_DRY for p in f[3])
+    return (wet, 24 <= f[2] <= 27)
+
+
+def exact_cut(faces):
+    segs, corners, first_t, at, group, k0 = [], set(), 0, 0, None, None
+    for f in faces:
+        b = box(f[3])
+        keys = [struct.pack("<3f", *p) for p in f[3]]
+        k = kind(f)
+        if group is not None and any(c in corners for c in keys):
+            group = ext(group, b)
+            corners.update(keys)
+            k0 = (k0[0] or k[0], k0[1] or k[1])
+        else:
+            if group is not None:
+                segs.append((first_t, at, group, k0))
+            first_t, group, corners, k0 = at, b, set(keys), k
+        at += tris(f)
+    segs.append((first_t, at, group, k0))
+    return segs
+
+
+def merge_small(segs, min_tris):
+    out = []
+    for s in segs:
+        if out and out[-1][3] == s[3] and out[-1][1] - out[-1][0] < min_tris:
+            a = out.pop()
+            out.append((a[0], s[1], ext(a[2], s[2]), a[3]))
+        else:
+            out.append(s)
+    # A small tail joins its predecessor when compatible.
+    if len(out) > 1 and out[-1][1] - out[-1][0] < min_tris and out[-2][3] == out[-1][3]:
+        b, a = out.pop(), out.pop()
+        out.append((a[0], b[1], ext(a[2], b[2]), a[3]))
+    return out
+
+
+def compact_cut(segs, min_tris, max_ext, max_tris):
+    """C04 rule (same as c04b219.rs): never split an exact building run; append the
+    next building while the segment is below min_tris, or while the union stays
+    within max_ext metres in x and z and below max_tris. Never mix wet/ribbon class."""
+    out = []
+    for s in segs:
+        if out and out[-1][3] == s[3]:
+            a = out[-1]
+            u = ext(a[2], s[2])
+            n = s[1] - a[0]
+            small = a[1] - a[0] < min_tris
+            fits = max(u[3] - u[0], u[5] - u[2]) <= max_ext and n <= max_tris
+            if small or fits:
+                out[-1] = (a[0], s[1], u, a[3])
+                continue
+        out.append(s)
+    # Same as c04b219.rs: a tiny compatible tail joins its predecessor.
+    if len(out) > 1 and out[-1][1] - out[-1][0] < min_tris and out[-2][3] == out[-1][3]:
+        b, a = out.pop(), out.pop()
+        out.append((a[0], b[1], ext(a[2], b[2]), a[3]))
+    return out
+
+
+def load_zones(src):
+    try:
+        return open(src + "/graphics/assets/atlas152/zones.bin", "rb").read()
+    except OSError:
+        return None
+
+
+def zone(zones, x, z):
+    if zones is None:
+        return -1
+    i, j = int((x + 512.) // 4), int((z + 5632.) // 4)
+    if 0 <= i < 1280 and 0 <= j < 1280:
+        return zones[j * 1280 + i]
+    return 0
+
+
+def pct(v, q):
+    if not v:
+        return 0
+    v = sorted(v)
+    return v[min(len(v) - 1, int(q * len(v)))]
+
+
+def main():
+    src, out = sys.argv[1], sys.argv[2]
+    min_tris = 384
+    zones = load_zones(src)
+    report = {"min_tris": min_tris, "pages": [], "zones": {}}
+    zstat = defaultdict(lambda: defaultdict(int))
+    for dirname, n in LAYERS:
+        blob = open(f"{src}/graphics/assets/{dirname}/{n}.z", "rb").read()
+        faces, header = faces_of(blob)
+        assert (len(faces), sum(f[0] for f in faces), sum(3 * tris(f) for f in faces)) == header
+        for p, page in enumerate(pages_of(faces)):
+            row = defaultdict(int)
+            row.update(district=n, page=p)
+            sizes = {"v1": [], "exact": [], "c04": [], "c04s": []}
+            extw = {"v1": 0., "exact": 0., "c04": 0., "c04s": 0.}
+            for key, bf in bins_of(page):
+                row["tiles"] += 1
+                t = sum(tris(f) for f in bf)
+                row["tris"] += t
+                cuts = {"v1": v1_cut(bf), "exact": exact_cut(bf)}
+                cuts["c04"] = compact_cut(cuts["exact"], 384, 64., 4096)
+                cuts["c04s"] = compact_cut(cuts["exact"], 192, 40., 2048)
+                for name, segs in cuts.items():
+                    row[name] += len(segs)
+                    sizes[name] += [s[1] - s[0] for s in segs]
+                    extw[name] += sum((s[1] - s[0]) * math.hypot(s[2][3] - s[2][0], s[2][5] - s[2][2]) for s in segs)
+                for s in cuts["c04"]:
+                    if s[3][0]:
+                        row["c04_wet_segs"] += 1
+                    if s[3][1]:
+                        row["c04_ribbon_segs"] += 1
+                    cx, cz = (s[2][0] + s[2][3]) / 2, (s[2][2] + s[2][5]) / 2
+                    zb = zone(zones, cx, cz)
+                    zs = zstat[str(zb)]
+                    zs["segs"] += 1
+                    zs["tris"] += s[1] - s[0]
+                    zs["wet"] += int(s[3][0])
+                    zs["ribbon"] += int(s[3][1])
+                    zs["max_xz_m"] = max(zs["max_xz_m"], int(max(s[2][3] - s[2][0], s[2][5] - s[2][2])))
+                for f in bf:
+                    w, r = kind(f)
+                    row["wet_faces"] += int(w)
+                    row["ribbon_faces"] += int(r)
+            for name in extw:
+                row[name + "_diag_m_trimean"] = round(extw[name] / max(1, row["tris"]), 1)
+            for name, v in sizes.items():
+                row[name + "_tris_p50"] = pct(v, .5)
+                row[name + "_tris_p10"] = pct(v, .1)
+                row[name + "_tris_p90"] = pct(v, .9)
+            report["pages"].append(dict(row))
+            print(json.dumps(dict(row)), flush=True)
+    report["zones"] = {k: dict(v) for k, v in zstat.items()}
+    tot = defaultdict(int)
+    for r in report["pages"]:
+        for k in ("tiles", "tris", "v1", "exact", "c04", "c04s", "wet_faces", "ribbon_faces", "c04_wet_segs", "c04_ribbon_segs"):
+            tot[k] += r.get(k, 0)
+        for k in ("v1", "exact", "c04", "c04s"):
+            tot[k + "_diag_x_tris"] += r[k + "_diag_m_trimean"] * r["tris"]
+    for k in ("v1", "exact", "c04", "c04s"):
+        tot[k + "_diag_m_trimean"] = round(tot.pop(k + "_diag_x_tris") / max(1, tot["tris"]), 1)
+    report["total"] = dict(tot)
+    with open(out, "x") as fh:
+        json.dump(report, fh, indent=1)
+    print("TOTAL", json.dumps(dict(tot)))
+
+
+if __name__ == "__main__":
+    main()

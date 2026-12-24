@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-20T09:08:43.610-08:00",
+  "scope": "Nominal coordinates only, not observed pixels",
+  "inputs": {
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dry222a/proof/src/graphics/assets/atlas152/06.z": "4330ae19099b2827cf46577b6de808f6793a6c3e02531fb628192cfbaef204a3",
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dry222a/proof/src/graphics/src/world/dyn219.rs": "8daa8e52fdceebf617df5447696fa720546f4a1cd3300212367ce0e680512f4a",
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dry222a/proof/src/graphics/src/apple/dyn219.rs": "6c20cf128bfbad1837980b6997b469a72f216695f9e84b421284f5e3b766e0f5",
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dry222a/proof/src/graphics/src/world/lighting/period.rs": "6e06265c23ff43dbdcdf638acdd90409bebfdd24a13aaa1b14aeaee7af3bb53b",
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R4dyn/C05/evidence/views.json": "9c4a88729fee9573ad06d47160301573e2dc8c021e4cad097c8b614ba79feb2e"
+  },
+  "reader": "131c27dd17c2f2eb4f2517f4764f939e3cf2d21b71a37f2108f1aecffe3ff46e",
+  "table": "f7a6014aaf2f9c239882e364dca40759df6d064f09f02157c377dd11725c559c"
+}

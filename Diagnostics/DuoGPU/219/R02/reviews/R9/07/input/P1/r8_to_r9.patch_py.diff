@@ -1,0 +1,120 @@
+--- ../../../../reviews/R8/07/input/P1/patch.py	2026-12-20 05:12:59
++++ patch.py	2026-12-20 05:20:57
+@@ -1,33 +1,36 @@
+-"""07 P1 R8 integration proposal. Adds the layout module to a research clone only.
++"""07 P1 R9 integration proposal. Adds the layout module to a research clone only.
+ 
+-apply(root) creates graphics/src/apple/solar219/{layout.rs,layout219.metal} and
+-touches no existing file. The R8 payload is the R7 layout plus pure helpers for
+-an optional 2x2 local page order; layout219.metal is byte-identical to R7.
+-Nothing is switched on by this script: row order, the base ABI and the
+-whole-pool path remain the defaults.
++apply(root, *, work=None) creates graphics/src/apple/solar219/{layout.rs,
++layout219.metal} and touches no existing file. The R9 payload is the R8 layout
++plus the shared dirty-page iteration helpers; layout219.metal is byte-identical
++to R7 and R8. Nothing is switched on by this script.
+ 
+-Where it may run from: any directory named P1 that holds this script and its
+-two payload files side by side. A frozen review input (.../input/P1), a
+-published copy and a per-round job directory (.../R8/P1) all qualify. The name
+-of the parent directory is not inspected, and nothing is read from any other
+-round or any other directory.
++Sources (R9 rule): only the two payload files beside this script, in a
++directory named P1. A frozen copy of the same round (.../input/P1), a
++published copy and the job directory (.../R9/P1) all qualify. The name of the
++parent directory is not inspected. Nothing is read from any other round or
++any other directory, and no older version is mixed in: the payload must match
++the SHA-256 recorded below and layout.rs must carry the R9 header.
+ 
+-What it refuses, before the first write, so a refusal leaves the clone as it was:
++Target (R9 rule): a clone below the work directory. `work` defaults to
++D/work. When given, it must be a directory below D that is not, is not inside
++and does not contain baseline, jobs, reviews, device, frames, images or
++rollback. The baseline, the packages, earlier drafts and any timing tree are
++never a target.
++
++Refused before the first write, so a refusal leaves the clone as it was:
+   - this script or a payload file reached through a symbolic link,
+   - a payload file that resolves outside this directory,
+-  - a payload whose SHA-256 differs from the value recorded below, or a
+-    layout.rs whose first line is not the R8 header,
+-  - a clone that is not below D/work, at any depth,
++  - a payload fingerprint or header mismatch,
++  - a work directory or clone outside the rules above,
+   - a graphics/src/apple or target directory that leaves the clone through a link,
+   - an existing target file with different content.
+ The script cannot certify itself. Its own fingerprint is recorded by the
+-caller (M2 steps()) together with the payload fingerprints.
++caller (M2) together with the payload fingerprints.
+ 
+-The payload has no dependency on any other station's file: layout.rs uses the
+-standard library only, so this step can run first or alone.
+-
++The payload has no dependency on any other station's file.
+ Wiring (`mod solar219;`, bindings, switches) belongs to M2 and C03.
+-No top-level side effects. NOT executed in R8.
++No top-level side effects. NOT executed in R9.
+ """
+ import hashlib
+ from pathlib import Path
+@@ -36,10 +39,11 @@
+ HERE = Path(__file__).resolve().parent
+ WHO = 'P1'
+ TARGET = 'graphics/src/apple/solar219'
+-HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R8'
+-# name -> SHA-256 of the R8 payload this script was written for.
++HEADER = '//! SkyArc 219 · 07 · P1 · sun-space index layout, R9'
++FORBIDDEN = ('baseline', 'jobs', 'reviews', 'device', 'frames', 'images', 'rollback')
++# name -> SHA-256 of the R9 payload this script was written for.
+ PAYLOAD = {
+-    'layout.rs': '07a70bf5cb74e5b741e7a231687c70fac226f844f1fd2a71c862a76633470a1d',
++    'layout.rs': 'abcf1ac9f3719c599230839034b510e9cf9ca5db2e00c0ad18d2044b74404da9',
+     'layout219.metal': '8e3005eeccebf5a64dfb12bfd0ef96ec56fe7068325cda9245a7f0541e76c0f1',
+ }
+ 
+@@ -49,6 +53,18 @@
+     return dict(PAYLOAD)
+ 
+ 
++def _work(work) -> Path:
++    base = D.resolve()
++    w = (D / 'work').resolve() if work is None else Path(work).resolve(strict=True)
++    if w == base or base not in w.parents:
++        raise RuntimeError(f'P1: work directory must lie below {base}: {w}')
++    for name in FORBIDDEN:
++        bad = base / name
++        if w == bad or bad in w.parents or w in bad.parents:
++            raise RuntimeError(f'P1: work directory touches {bad}: {w}')
++    return w
++
++
+ def _source(name: str) -> bytes:
+     src = HERE / name
+     if src.is_symlink() or not src.is_file():
+@@ -61,13 +77,13 @@
+     return data
+ 
+ 
+-def apply(root: Path) -> list:
++def apply(root: Path, *, work=None) -> list:
+     if Path(__file__).is_symlink() or HERE.name != WHO:
+         raise RuntimeError(f'P1: patch.py must sit, unlinked, in a directory named {WHO}: {HERE}')
++    w = _work(work)
+     r = Path(root).resolve(strict=True)
+-    work = (D / 'work').resolve()
+-    if work not in r.parents:
+-        raise RuntimeError(f'P1: only clones below {work} are patched: {r}')
++    if w not in r.parents:
++        raise RuntimeError(f'P1: only clones below {w} are patched: {r}')
+     apple = r / 'graphics/src/apple'
+     # The clone's own tree, not a link that leaves it.
+     if apple.resolve(strict=True) != apple:
+@@ -81,7 +97,7 @@
+     for name in PAYLOAD:
+         data = _source(name)
+         if name == 'layout.rs' and not data.decode('utf-8').startswith(HEADER):
+-            raise RuntimeError('P1: layout.rs is not the R8 payload')
++            raise RuntimeError('P1: layout.rs is not the R9 payload')
+         dst = out / name
+         if dst.is_symlink():
+             raise RuntimeError(f'P1: refusing to write through a link: {dst}')

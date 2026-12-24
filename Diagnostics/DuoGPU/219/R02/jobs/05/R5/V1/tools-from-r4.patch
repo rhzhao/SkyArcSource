@@ -1,0 +1,987 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R4 V-A, ordered after I2/I1 and before C03. No filesystem effects on import."""
++"""R5 offline diagnostics only, ordered after I2/I1 and before C03. No filesystem effects on import."""
+ from __future__ import annotations
+ 
+ import hashlib
+@@ -289,6 +289,20 @@
+ 
+ def render_hook(src: str) -> str:
+     """Move this command's summary out of Scene. No drawable means no receipt."""
++    # Upload accounting is tentative until the drawable exists. Only
++    # receipted VS/VO attempts touch this rollback slot.
++    before = "        let s = self.surface.as_ref().unwrap();"
++    src = _once(src, before, before + "\n        let mut traffic219 = None;")
++    start = "                let (n, bytes) = scene.uploaded();"
++    src = _once(src, start, """                if scene.receipt219.is_some() {
++                    traffic219 = Some(t.nora_stats);
++                }
++""" + start)
++    lost = "        let Some(drawable) = self.layer.next_drawable() else {"
++    src = _once(src, lost, lost + """
++            if let (Some(previous), Some(t)) = (traffic219, trial.as_mut()) {
++                t.nora_stats = previous;
++            }""")
+     anchor = "        let fx =\n            s.fx.as_ref()"
+     src = _once(src, anchor, """        // V1-219: ownership ends with this command, including early returns.
+         let receipt219 = self.scene.as_mut().and_then(|scene| {
+@@ -317,7 +331,19 @@
+             }
+         }
+ """ + post)
+-    return src
++    return _target_interrupt(src)
++
++
++def _target_interrupt(src: str) -> str:
++    """Interrupt VS and unprobed VO too. V3 additionally owns probe abort."""
++    anchor = '                eprintln!("Metal render target allocation failed {input:?}");'
++    if "abort_v3(" in src or "V1 target failure" in src:
++        raise ValueError("V1: duplicate or joint target hook")
++    return _once(src, anchor, anchor + """
++                // V1 target failure in fixed diagnostics.
++                if matches!(super::lab218::arm(), super::lab218::Arm::VS | super::lab218::Arm::VO) {
++                    if let Some(t) = trial.as_mut() { t.interrupt(); }
++                }""")
+ 
+ 
+ def finish_hook(src: str) -> str:
+@@ -348,36 +374,25 @@
+         src = Path(__file__).resolve().with_name(mod.name)
+         if src.is_symlink() or not src.is_file():
+             raise ValueError(f"V1: bad module {mod}")
+-        result[mod] = src.read_text()
++        data = src.read_bytes()
++        if mod == CUTTER and hashlib.sha256(data).hexdigest() != (
++                "4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07"):
++            raise ValueError("V1: C04 frozen R4/R5 source mismatch")
++        result[mod] = data.decode("utf-8")
+     return {**result, GEOM: geom, SCENE: scene, RENDER: render_hook((root / RENDER).read_text())}
+ 
+ 
++def apply_edge_candidate(root: Path, *, vs_passed=False, vo_passed=False) -> list[str]:
++    raise ValueError("V1: archived, no edge variant in R5")
++
++
+ def apply(root: Path) -> list[str]:
+-    """Main R4 package. A bare V request never enables omission."""
+-    return _install(root, use_edges=False)
+-
+-
+-def apply_edge_candidate(root: Path, *, vs_passed=False, vo_passed=False) -> list[str]:
+-    """Separate later experiment only. Both judgments belong to the collector."""
+-    if vs_passed is not True or vo_passed is not True:
+-        raise ValueError("V1: require new VS and VO acceptance before assembling V")
+-    return _install(root, use_edges=True)
+-
+-
+-def _edges(core: str) -> str:
+-    return _once(core, "pub(crate) const EDGE_ENABLED: bool = false;",
+-                 "pub(crate) const EDGE_ENABLED: bool = true;")
+-
+-
+-def _install(root: Path, *, use_edges: bool) -> list[str]:
+-    """Only the collector calls this on its own frozen clone under D/work."""
++    """Only an isolated offline copy inside this delivery's tmp is writable."""
+     root = Path(root).absolute()
+-    work = D / "work"
++    work = Path(__file__).resolve().parent / "tmp"
+     if work not in root.parents or root.resolve(strict=True) != root or ".." in root.parts:
+-        raise ValueError("V1: destination must be a clone below D/work/")
++        raise ValueError("V1: expected a disposable local offline copy")
+     files = plan(root)
+-    if use_edges:
+-        files[CORE] = _edges(files[CORE])
+     # Prepare every file before publication, then swap on the same volume.
+     # Hard-link new modules exclusively. Roll back synchronous failures.
+     for rel in files:
+--- a/v219.rs
++++ b/v219.rs
+@@ -39,20 +39,9 @@
+ pub(crate) use c04b219::shore;
+ 
+ pub(crate) const EDGE_ENABLED: bool = false;
+-// R4 is authorized for a later photo-only edge experiment. This guard
+-// runs at scene creation, not per draw. Live flight has no opt-in here.
+-pub(crate) fn edge_photo(args: impl IntoIterator<Item = String>) -> bool {
+-    let mut it = args.into_iter();
+-    let mut seen = false;
+-    while let Some(a) = it.next() {
+-        if a == "--duo" {
+-            if seen || !matches!(it.next().as_deref(), Some("nora-photos" | "photos")) {
+-                return false;
+-            }
+-            seen = true;
+-        }
+-    }
+-    seen
++// Sealed. Neither a photo argument nor a collector option enables V.
++pub(crate) fn edge_photo(_args: impl IntoIterator<Item = String>) -> bool {
++    false
+ }
+ const WORLD: f32 = 32768.;
+ type Box3 = [f32; 6];
+@@ -738,11 +727,12 @@
+ struct Log {
+     dir: PathBuf,
+     mode: String,
++    arm: String,
+     staged: Vec<Receipt>,
+ }
+ impl Log {
+     fn stage(&mut self, row: Receipt) -> Result<(), &'static str> {
+-        if self.staged.len() >= FRAMES {
++        if self.staged.len() >= FRAMES || row.arm() != self.arm {
+             return Err("extra submission");
+         }
+         if let Some(first) = self.staged.first() {
+@@ -754,15 +744,109 @@
+         Ok(())
+     }
+ 
+-    // The three CSVs are unquoted, fixed-schema outputs of 221c Trial::flush.
+-    // CRC and final marker bind them to the same submission snapshot.
++    fn publish(self) -> io::Result<()> {
++        use std::io::Write;
++        if self.staged.len() != FRAMES {
++            return Err(io::Error::other("V1 incomplete trial"));
++        }
++        let mut body = Vec::new();
++        writeln!(&mut body, "{HEADER}")?;
++        for (i, row) in self.staged.iter().enumerate() {
++            row.write_row(i + 1, &mut body)?;
++        }
++        let snapshot = Snapshot {
++            dir: &self.dir,
++            mode: &self.mode,
++            arm: &self.arm,
++        };
++        snapshot.joined(&body)?;
++        publish_new(&self.dir, |file| file.write_all(&body))?;
++        // A publication failure never grants permission to pull the directory.
++        if snapshot.read("v1.frames.csv")? != body {
++            return Err(io::Error::other("V1 publication changed"));
++        }
++        snapshot.joined(&body)
++    }
++}
++
++use std::os::unix::fs::MetadataExt;
++use std::path::{Component, Path};
++const MAX_FILE: u64 = 4 * 1024 * 1024;
++
++fn directory(dir: &Path) -> io::Result<()> {
++    if !dir.is_absolute() || dir.components().any(|x| x == Component::ParentDir) {
++        return Err(io::Error::other("V1 unsafe path"));
++    }
++    for p in dir.ancestors() {
++        if !p.symlink_metadata()?.is_dir() {
++            return Err(io::Error::other("V1 linked directory"));
++        }
++    }
++    Ok(())
++}
++
++fn same_file(path: &Path, opened: &std::fs::Metadata) -> io::Result<()> {
++    let current = path.symlink_metadata()?;
++    if !current.is_file() || current.dev() != opened.dev() || current.ino() != opened.ino() {
++        return Err(io::Error::other("V1 evidence replaced"));
++    }
++    Ok(())
++}
++
++fn publish_new(
++    dir: &Path,
++    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
++) -> io::Result<()> {
++    use std::io::Write;
++    directory(dir)?;
++    let tmp = dir.join("v1.frames.csv.part");
++    let dst = dir.join("v1.frames.csv");
++    // A pre-existing file, directory or symlink is never ours to remove.
++    let mut file = std::fs::File::create_new(&tmp)?;
++    let result = (|| {
++        write(&mut file)?;
++        file.flush()?;
++        file.sync_all()?;
++        directory(dir)?;
++        same_file(&tmp, &file.metadata()?)?;
++        std::fs::hard_link(&tmp, &dst)?;
++        same_file(&dst, &file.metadata()?)
++    })();
++    // Catch every ordinary write/flush/sync/link failure and fail closed on
++    // cleanup errors. Keep the handle live while checking ownership.
++    directory(dir)?;
++    same_file(&tmp, &file.metadata()?)?;
++    std::fs::remove_file(tmp)?;
++    result
++}
++
++struct Snapshot<'a> {
++    dir: &'a Path,
++    mode: &'a str,
++    arm: &'a str,
++}
++impl Snapshot<'_> {
+     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
++        use std::io::Read;
++        directory(self.dir)?;
+         let path = self.dir.join(name);
+         let meta = path.symlink_metadata()?;
+-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
++        if !meta.is_file() || meta.len() > MAX_FILE {
+             return Err(io::Error::other("V1 bad evidence file"));
+         }
+-        std::fs::read(path)
++        let file = std::fs::File::open(&path)?;
++        let opened = file.metadata()?;
++        same_file(&path, &opened)?;
++        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
++            return Err(io::Error::other("V1 stale file"));
++        }
++        let mut bytes = Vec::new();
++        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
++        same_file(&path, &opened)?;
++        if bytes.len() as u64 != meta.len() {
++            return Err(io::Error::other("V1 file changed size"));
++        }
++        Ok(bytes)
+     }
+     fn csv(&self, meta: &serde_json::Value, name: &str, header: &str) -> io::Result<String> {
+         let bytes = self.read(name)?;
+@@ -778,20 +862,33 @@
+         }
+         Ok(text)
+     }
+-    fn joined(&self) -> io::Result<()> {
+-        if self.staged.len() != FRAMES
+-            || self.dir.is_symlink()
+-            || self.dir.parent().is_none_or(|p| p.is_symlink())
++    fn joined(&self, body: &[u8]) -> io::Result<()> {
++        for name in ["nora219.json.part", "v1.frames.csv.part", "v3.invalid"] {
++            match self.dir.join(name).symlink_metadata() {
++                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
++                _ => return Err(io::Error::other("V1 pending or invalid")),
++            }
++        }
++        let arm = self.arm;
++        let ledger = std::str::from_utf8(body).map_err(io::Error::other)?;
++        let mut lines = ledger.lines();
++        if !matches!(self.mode, "nora-stages" | "nora-photos")
++            || !matches!(arm, "VS" | "VO")
++            || !self.dir.file_name().and_then(|v| v.to_str()).is_some_and(valid_label)
++            || body.len() as u64 > MAX_FILE
++            || !ledger.ends_with('\n')
++            || lines.next() != Some(HEADER)
++            || lines.clone().count() != FRAMES
+         {
+-            return Err(io::Error::other("V1 incomplete trial"));
++            return Err(io::Error::other("V1 invalid final ledger"));
+         }
+         let meta: serde_json::Value =
+             serde_json::from_slice(&self.read("nora219.json")?).map_err(io::Error::other)?;
+-        let arm = self.staged[0].arm();
+         if meta["run"].as_str() != self.dir.file_name().and_then(|v| v.to_str())
+             || meta["mode"] != self.mode
+             || meta["rows"] != FRAMES
+             || meta["interrupted"] != false
++            || meta["lab"]["partial"] != ""
+             || meta["lab"]["actual"] != arm
+             || meta["lab"]["requested"] != arm
+         {
+@@ -805,26 +902,62 @@
+             .skip(1)
+             .zip(flight.lines().skip(1))
+             .zip(nora.lines().skip(1));
++        let mut generation = None;
+         let (mut submit, mut start, mut present) = (0.0, 0.0, 0.0);
+         for (i, ((route, flight), nora)) in rows.enumerate() {
+             let bad = || io::Error::other(format!("V1 I2 mismatch at {}", i + 1));
+             let r: Vec<_> = route.split(',').collect();
+             let f: Vec<_> = flight.split(',').collect();
+             let n: Vec<_> = nora.split(',').collect();
+-            let c = self.staged[i].counts;
+-            if r.len() != 16
+-                || f.len() != 37
+-                || n.len() != 22
+-                || r[0] != (i + 1).to_string()
+-                || n[0] != r[0]
++            let v: Vec<_> = lines.next().ok_or_else(bad)?.split(',').collect();
++            if r.len() != 16 || f.len() != 37 || n.len() != 22 || v.len() != 15 {
++                return Err(bad());
++            }
++            let count = |s: &str| {
++                s.parse::<u64>()
++                    .ok()
++                    .filter(|x| x.to_string() == s)
++                    .ok_or_else(bad)
++            };
++            let (parents, draws) = (count(v[4])?, count(v[5])?);
++            let (total, proposed, tris, removed) =
++                (count(v[6])?, count(v[7])?, count(v[8])?, count(v[9])?);
++            if v[0] != (i + 1).to_string()
++                || v[1] != arm
++                || v[2] != "23"
++                || v[3] != "22"
++                || v[14] != "1"
++                || v[10..14].iter().any(|h| {
++                    h.len() != 16
++                        || !h
++                            .bytes()
++                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++                })
++                || v[12] != v[13]
++                || *generation.get_or_insert(v[10]) != v[10]
++                || draws > parents
++                || (parents == 0) != (draws == 0)
++                || (total > 0 && draws == 0)
++                || proposed > total
++                || total > tris
++                || proposed > removed
++                || removed > tris
++                || total > u64::from(u32::MAX)
++                || proposed >= u64::from(u32::MAX)
++                || (total == 0) != (tris == 0)
++                || (proposed == 0) != (removed == 0)
++                || arm == "VS" && proposed != 0
++                || r[0] != v[0]
++                || n[0] != v[0]
+                 || r[1] != arm
+                 || r[11] != arm
+                 || r[12] != arm
+                 || r[15] != "A"
+-                || r[7] != c.batches.to_string()
+-                || r[8] != c.rejected.to_string()
+-                || r[9] != c.selected.to_string()
+-                || r[10] != c.triangles.to_string()
++                || count(r[3])? > u64::from(u32::MAX)
++                || count(r[4]).is_err()
++                || !matches!(r[5], "0" | "1")
++                || r[6] != "0"
++                || r[7..11] != v[6..10]
+                 || n[1] != f[0]
+                 || n[2] != f[4]
+                 || n[3] != r[3]
+@@ -848,6 +981,9 @@
+                 number(f[31])?,
+                 number(f[29])?,
+             );
++            if (number(n[2])? - (i as f64 - 60.) / 30.).abs() > 0.00001 {
++                return Err(bad());
++            }
+             // Fixed capture is not a display benchmark. An explicit zero is
+             // a delivered callback with no displayed frame. -1 means absent.
+             if !(sent > submit && a >= sent && a > start && b > a && p >= 0.)
+@@ -863,38 +999,32 @@
+         }
+         Ok(())
+     }
+-    fn publish(self) -> io::Result<()> {
+-        use std::io::Write;
+-        self.joined()?;
+-        let tmp = self.dir.join("v1.frames.csv.part");
+-        let dst = self.dir.join("v1.frames.csv");
+-        let mut out = io::BufWriter::new(std::fs::File::create_new(&tmp)?);
+-        writeln!(out, "{HEADER}")?;
+-        for (i, row) in self.staged.iter().enumerate() {
+-            row.write_row(i + 1, &mut out)?;
+-        }
+-        out.flush()?;
+-        out.get_ref().sync_all()?;
+-        drop(out);
+-        // Unique Trial directory. Never replace a previous or foreign receipt.
+-        std::fs::hard_link(&tmp, &dst)?;
+-        let _ = std::fs::remove_file(tmp);
+-        Ok(())
+-    }
+-}
+-
+-// Called exactly once by the trial owner after finished() flushes I2 and
+-// before V3 can publish its seal. No submission or wait is added to a frame.
++}
++
++// Optional V3 recheck after V1 publication. Both phases use exactly the same
++// bounded reader, final row validation and per-file CRCs. I2 owns the rest
++// of the image/stage set and the end-to-end package validation.
++#[allow(dead_code)]
++pub(crate) fn verify_final219(dir: &Path, mode: &str, arm: &str) -> Result<(), String> {
++    let snapshot = Snapshot { dir, mode, arm };
++    let read = || {
++        directory(dir)?;
++        snapshot.joined(&snapshot.read("v1.frames.csv")?)
++    };
++    read().map_err(|e| e.to_string())
++}
++
++// Close even an empty trial exactly once. A success cannot be manufactured
++// by never observing a submission, or by submitting after a failed close.
+ pub(crate) fn finish() -> bool {
+-    let Some(state) = LOG.get() else {
++    let state = LOG.get_or_init(|| {
+         let args: Vec<_> = std::env::args().collect();
+-        return !(args
+-            .windows(2)
+-            .any(|a| a[0] == "--duo" && matches!(a[1].as_str(), "nora-photos" | "nora-stages"))
+-            && args
+-                .windows(2)
+-                .any(|a| a[0] == "--experiment219" && matches!(a[1].as_str(), "VS" | "VO")));
+-    };
++        Mutex::new(match run_label(&args) {
++            Ok(None) => Ok(None),
++            Ok(Some(_)) => Err("V1 zero submissions".into()),
++            Err(e) => Err(e.to_string()),
++        })
++    });
+     let Ok(mut lock) = state.lock() else {
+         return false;
+     };
+@@ -909,6 +1039,10 @@
+             false
+         }
+     }
++}
++
++fn valid_label(s: &str) -> bool {
++    (1..=48).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+ }
+ 
+ fn run_label(args: &[String]) -> std::io::Result<Option<&str>> {
+@@ -933,19 +1067,30 @@
+             .map(Some)
+             .ok_or_else(bad)
+     };
+-    if !matches!(unique("--duo")?, Some("nora-photos" | "nora-stages")) {
++    let duo = unique("--duo")?;
++    let arm = unique("--experiment219")?;
++    let label = unique("--run")?;
++    if label.is_some_and(|s| !valid_label(s)) || arm == Some("")
++        || duo == Some("")
++    {
++        return Err(bad());
++    }
++    if args.iter().any(|s| {
++        s.starts_with("--duo=") || s.starts_with("--run=") || s.starts_with("--experiment219=")
++    }) {
++        return Err(bad());
++    }
++    if !matches!(arm, Some("VS" | "VO")) {
+         return Ok(None);
++    }
++    match duo.ok_or_else(bad)? {
++        "nora-photos" | "nora-stages" => (),
++        "nora" | "timing" | "city" | "photos" | "stages" | "shock" => return Ok(None),
++        _ => return Err(bad()),
+     }
+     // I2 generates a private unique label if omitted. Never guess it
+     // from the directory list or reuse the old 218 fallback directory.
+-    let label = unique("--run")?
+-        .filter(|s| {
+-            !s.is_empty()
+-                && s.len() <= 48
+-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+-        })
+-        .ok_or_else(bad)?;
+-    Ok(Some(label))
++    label.map(Some).ok_or_else(bad)
+ }
+ fn open_log() -> std::io::Result<Option<Log>> {
+     use std::io::{Error, ErrorKind};
+@@ -957,13 +1102,21 @@
+     let home = std::env::var_os("HOME").ok_or_else(bad)?;
+     let root = std::path::PathBuf::from(home).join("Documents/SkyTrials");
+     let dir = root.join(run);
+-    if root.is_symlink() || dir.is_symlink() || !dir.is_dir() {
+-        return Err(bad());
+-    }
++    directory(&dir)?;
++    let arm = args
++        .windows(2)
++        .find(|a| a[0] == "--experiment219")
++        .ok_or_else(bad)?[1]
++        .clone();
+     let mode = args.windows(2).find(|a| a[0] == "--duo").ok_or_else(bad)?[1].clone();
+     let mut staged = Vec::new();
+     staged.try_reserve_exact(FRAMES).map_err(io::Error::other)?;
+-    Ok(Some(Log { dir, mode, staged }))
++    Ok(Some(Log {
++        dir,
++        mode,
++        arm,
++        staged,
++    }))
+ }
+ 
+ // Work in homogeneous clip space, directly from the actual bound uniforms.
+--- a/frames.py
++++ b/frames.py
+@@ -2,7 +2,7 @@
+ from __future__ import annotations
+ 
+ import argparse
+-import csv
++import zlib
+ import hashlib
+ import json
+ import os
+@@ -14,6 +14,14 @@
+ HEADER="serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid"
+ STATS=("batches","candidates","tris","candidate_tris")
+ HERE=Path(__file__).resolve().parent
++
++
++LIMIT=4*1024*1024
++I2_SHA='f81ba750c7e517772c2874348963ab57232bdafc346926764ee2da2c5b833399'
++barrier=runpy.run_path(str(HERE/'collector.py'))['barrier']
++SCHEMAS=dict(re.findall(r'self.csv\(&meta,"(\w+.csv)","([^"]+)"\)',(HERE/'v219.rs').read_text()))
++if set(SCHEMAS)!={'nora.csv','route218.csv','flight.csv'}:
++    raise ValueError('V1 join schema drift')
+ 
+ 
+ def require(condition, reason):
+@@ -32,14 +40,14 @@
+     return runpy.run_path(str(matching_tool(path or os.getenv("V1_V3"),HERE.parent/"V3","verify.py")))
+ 
+ 
+-def rows(path,header=None):
+-    with path.open(newline='') as f:
+-        stream=csv.DictReader(f,strict=True)
+-        if header:
+-            require(stream.fieldnames==header.split(','),"V1 frame schema mismatch")
+-        data=list(stream)
+-    require(len(data)==690 and all(None not in r and None not in r.values() for r in data), "incomplete 690-frame ledger")
+-    return data
++def rows(raw,header):
++    # These ledgers are unquoted and LF-delimited on the producer.
++    lines=raw.decode('utf-8').splitlines()
++    require(len(lines)==691 and lines[0]==header and b'"' not in raw,'ledger schema or length mismatch')
++    fields=header.split(',')
++    data=[line.split(',') for line in lines[1:]]
++    require(all(len(r)==len(fields) for r in data),'wrong row width')
++    return [dict(zip(fields,r)) for r in data]
+ 
+ 
+ def check(table,route,arm):
+@@ -48,16 +56,16 @@
+     port=slots=proposed=0
+     for i,(r,s) in enumerate(zip(table,route),1):
+         where=f" at frame {i}"
+-        require(r['arm']==s['arm']==arm and int(r['serial'])==int(s['serial'])==i, "order"+where)
++        require(r['arm']==s['arm']==arm and r['serial']==s['serial']==str(i), "order"+where)
+         require((r['pages'],r['compact'],r['valid'])==("23","22","1"),"missing page or invalid frame"+where)
+         require(all(re.fullmatch('[0-9a-f]{16}',r[k]) for k in ('uploads','parent_hash','a_hash','merged_hash')),
+                 "malformed digest"+where)
+         require(r['uploads']==upload and r['a_hash']==r['merged_hash'],"stale page or draw mismatch"+where)
+-        require(all(int(s[k])==int(r[k]) for k in STATS),"route statistics"+where)
++        require(all(s[k]==r[k] for k in STATS) and all(counter(r[k]) for k in (*STATS,"parents","draws")),"route statistics"+where)
+         n,cut,tri,gone=[int(r[k]) for k in STATS]
+         parents,draws=int(r['parents']),int(r['draws'])
+         require(0<=draws<=parents and bool(parents)==bool(draws) and (n==0 or draws>0),"empty parent"+where)
+-        require(0<=cut<=n<=tri and cut<=gone<=tri and bool(n)==bool(tri) and bool(cut)==bool(gone),
++        require(n<2**32 and cut<2**32-1 and 0<=cut<=n<=tri and cut<=gone<=tri and bool(n)==bool(tri) and bool(cut)==bool(gone),
+                 "inconsistent slots"+where)
+         require(arm!="VS" or cut==gone==0,"VS must draw in full"+where)
+         slots+=n
+@@ -68,47 +76,102 @@
+     return dict(arm=arm,frames=len(table),slots=slots,proposals=proposed,empty_frames=sum(r['batches']=='0' for r in table))
+ 
+ 
+-def callbacks(flight,nora):
+-    require(len(flight)==len(nora)>0,'unpaired callbacks')
+-    previous=0.
+-    for serial,(f,t) in enumerate(zip(flight,nora),1):
+-        show,start,end=map(float,(f['present_s'],f['gpu_start_s'],f['gpu_end_s']))
+-        require(t['serial']==str(serial) and t['present_seen']=='1'
+-                and all(map(math.isfinite,(show,start,end))) and 0<start<end
++def callbacks(flight,nora,route,arm):
++    require(len(flight)==len(nora)==len(route)==690,'unpaired callbacks')
++    previous=sent=gpu=0.
++    for serial,(f,t,x) in enumerate(zip(flight,nora,route),1):
++        time,submit,show,start,end=map(float,(t['t'],t['submit_s'],f['present_s'],f['gpu_start_s'],f['gpu_end_s']))
++        require(t['serial']==x['serial']==str(serial) and t['id']==f['id'] and t['t']==f['t']
++                and abs(time-(serial-61)/30)<=.00001 and t['present_seen']=='1'
++                and all(map(math.isfinite,(time,submit,show,start,end)))
++                and sent<submit<=start<end and gpu<start
+                 and f['interrupted']=='0' and f['status']=='4'
+                 and ((show==0 and t['displayed']=='0') or (show>=end and show>previous and t['displayed']=='1')),
+                 'incomplete callback '+str(serial))
++        require(x['arm']==x['requested']==x['actual']==arm and x['library_origin']=='A'
++                and (x['uploads'],x['charged'],x['planar'])==(t['uploads'],t['charged_bytes'],t['planar'])
++                and x['hidden_sea']=='0' and x['planar'] in ('0','1')
++                and all(counter(x[k]) for k in ('uploads','charged')) and int(x['uploads'])<2**32, 'stale telemetry '+str(serial))
++        sent,gpu=submit,start
+         if show>0: previous=show
+ 
+ 
++def counter(s):
++    return re.fullmatch('0|[1-9][0-9]{0,19}',s) is not None and int(s)<2**64
++
++
++def small(path):
++    require(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=LIMIT,
++            'missing, linked or oversized '+path.name)
++    with path.open('rb') as f:
++        raw=f.read(LIMIT+1)
++    require(0<len(raw)<=LIMIT and (path.suffix!='.csv' or raw.endswith(b'\n')),'incomplete '+path.name)
++    return raw
++
++
++def preflight(run):
++    """Only a prerequisite. I2 and (for VO stages) V3 still own full validation."""
++    run=Path(run).absolute()
++    data=run/'data'
++    require(run.resolve(strict=True)==run and data.is_dir() and not data.is_symlink(),'linked directory')
++    for folder in (run,data):
++        require(not any(p.is_symlink() or p.name.endswith('.part') or p.name=='v3.invalid'
++                        for p in folder.iterdir()),'invalid, linked or partial receipt')
++    index=json.loads(small(run/'complete.json'))
++    def signed(name):
++        raw=small(run/name)
++        require(hashlib.sha256(raw).hexdigest()==index['hashes'].get(name),'receipt mismatch '+name)
++        return raw
++    meta=json.loads(signed('run.json'))
++    arm,mode,label=meta['arm'],meta['mode'],meta['run']
++    require(meta['build']>=221 and not meta.get('recovery') and index['run']==label and
++            mode in ('nora-stages','nora-photos') and arm in ('VS','VO'),"need fresh VS/VO fixed replay")
++    console=signed('launch.log').decode('utf-8')
++    require(console.endswith('\n') and barrier(console,mode,label,0.,exited=True)[0],'no terminal receipt')
++    app=json.loads(signed('data/nora219.json'))
++    lab=app['lab']
++    require((app['run'],app['mode'],app['rows'])==(label,mode,690) and app['interrupted'] is False
++            and lab['partial']=='' and lab['actual']==lab['requested']==arm,'partial or mixed route')
++    if arm=='VO' and mode=='nora-stages':
++        require(signed('data/v3.seal')==f'VO,690,{label}\n'.encode(),'wrong VO proof seal')
++    else:
++        require(not any(data.glob('v3.*')),'unexpected proof on unprobed capture')
++    table=rows(signed('data/v1.frames.csv'),HEADER)
++    ledgers={}
++    for name,header in SCHEMAS.items():
++        raw=signed('data/'+name)
++        require(app['files_crc32'][name]==f'{zlib.crc32(raw):08x}','I2 CRC mismatch '+name)
++        ledgers[name]=rows(raw,header)
++    route=ledgers['route218.csv']
++    callbacks(ledgers['flight.csv'],ledgers['nora.csv'],route,arm)
++    return check(table,route,arm),table,meta
++
++
+ def verify(run, i2=None, v3=None):
+-    run=Path(run)
+-    meta=json.loads((run/'run.json').read_text())
++    result=preflight(run)
++    meta=result[2]
+     arm,mode=meta['arm'],meta['mode']
+-    require(mode in ('nora-stages','nora-photos') and arm in ('VS','VO'),"require VS/VO fixed replay")
++    supplied=i2 or os.getenv('V3_I2')
++    require(supplied,'supply matching frozen I2 via --i2')
++    path=matching_tool(supplied,None,'duo-nora.py')
++    require(hashlib.sha256(path.read_bytes()).hexdigest()==I2_SHA,'wrong frozen I2 validator')
+     if arm=='VO' and mode=='nora-stages':
+-        load_v3(v3)['verify'](run,i2=i2)
++        peer=load_v3(v3)
++        require(peer['I2_SHA']==I2_SHA,'wrong V3 contract')
++        peer['verify'](Path(run),i2=path)
+     else:
+-        path=matching_tool(i2 or os.getenv('V3_I2'), HERE.parents[3]/'packages/dev221c/proof/src/platform/Apple','duo-nora.py')
+-        runpy.run_path(str(path))['validate'](run,mode=mode,arm=arm)
+-    callbacks(rows(run/'data/flight.csv'),rows(run/'data/nora.csv'))
+-    require(not (run/'complete.json').is_symlink(),'linked receipt')
+-    receipt=json.loads((run/'complete.json').read_text())
+-    require(receipt['run']==meta['run'],"wrong receipt")
+-    for name in ("v1.frames.csv","route218.csv","flight.csv","nora.csv","nora219.json"):
+-        path=run/'data'/name
+-        require(path.is_file() and not path.is_symlink() and
+-                hashlib.sha256(path.read_bytes()).hexdigest()==receipt['hashes']['data/'+name],
+-                "missing or modified "+name)
+-    table=rows(run/'data/v1.frames.csv',HEADER)
+-    return check(table,rows(run/'data/route218.csv'),arm),table,meta
++        runpy.run_path(str(path))['validate'](Path(run),mode=mode,arm=arm)
++    return result
+ 
+ 
+ def compare(first,second):
+     _,a,ma=first
+     _,b,mb=second
+     require({ma['arm'],mb['arm']}=={'VS','VO'},"need VS and VO")
+-    require(all(ma[k]==mb[k] for k in ('build','quality','period','model','library_sha256','resources','weather','lock')),"different A controls")
++    require(all(ma[k]==mb[k] for k in ('build','quality','period','model','library_sha256','resources','weather','content')),"different A controls")
++    require(all((k in ma)==(k in mb) and ma.get(k)==mb.get(k) for k in ('lock','ids','motion219')),
++            'different capture controls')
++    require(len(a)==len(b)==690,'different frame counts')
+     # Generation numbers identify individual uploads; they need not be equal across processes.
+     keys=('serial','pages','compact','parents','draws','batches','tris','parent_hash','a_hash','merged_hash')
+     for x,y in zip(a,b):
+--- /dev/null
++++ b/collector.py
+@@ -0,0 +1,75 @@
++"""I2 handoff. No runner, file IO, device or clock. after_flush returns text only."""
++import inspect
++import textwrap
++
++
++def barrier(text, mode, run, now, expires=None, exited=False):
++    """Inspect a cumulative console snapshot. Return (may_copy, deadline).
++    The host supplies monotonic values. No incomplete line counts as a marker.
++    """
++    import math
++    import re
++    if not re.fullmatch('[A-Za-z0-9-]{1,48}', run) or mode not in ('nora-stages','nora-photos'):
++        raise ValueError('invalid V219 fixed run identity')
++    if not math.isfinite(now) or (expires is not None and
++            not (math.isfinite(expires) and expires-5.0 <= now < expires)):
++        raise TimeoutError('V219 final marker absent, clock regressed or late')
++    starts = done = closed = 0
++    for line in text.rpartition('\n')[0].splitlines():
++        if line.startswith(('Duo save error','Duo photo error','Duo219 stale',
++                            'Metal submission error','Metal render target allocation failed',
++                            'V1 invalid','V1 staging rejected','V1 receipt unavailable',
++                            'V1 plan rejected','V3 INVALID','Duo capture allocation failed')):
++            raise RuntimeError('V219 rejected or interrupted trial')
++        if line.startswith('Duo start'):
++            if starts or not re.fullmatch(fr'Duo start mode={mode} run={run} legs=[1-9][0-9]*',line):
++                raise RuntimeError('V219 wrong or duplicate start')
++            starts = 1
++        elif line.startswith('Duo done'):
++            if not starts or done or line!='Duo done rows=690 interrupted=false':
++                raise RuntimeError('V219 invalid completion')
++            done = 1
++        elif line.startswith('V219 closed'):
++            if not done or closed or line!='V219 closed valid=true':
++                raise RuntimeError('V219 invalid ledger close')
++            closed = 1
++    if expires is not None and not done:
++        raise RuntimeError('V219 truncated console')
++    if closed:
++        return True,expires
++    if exited:
++        raise RuntimeError('V219 console exited without ledger close')
++    return False,now+5.0 if done and expires is None else expires
++
++
++def after_flush(flight):
++    """I2 may use this *or* V3's hook, once. Non-ledger captures are unchanged."""
++    def one(s,a,b):
++        if s.count(a)!=1:
++            raise ValueError('I2 collector anchor missing or ambiguous')
++        return s.replace(a,b)
++    if 'V219 closed' in flight or 'def barrier(' in flight:
++        raise ValueError('another final ledger barrier is installed')
++    deadline='            deadline = time.monotonic() + 700'
++    read="                lines = log.read_text(errors='replace').splitlines()"
++    done=r"""                if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
++                    break"""
++    if not (flight.index(deadline)<flight.index(read)<flight.index(done)<
++            flight.index('# Keep the console attached')<flight.index("device', 'copy', 'from",flight.index(done))):
++        raise ValueError('I2 collector order changed')
++    setup=textwrap.indent(inspect.getsource(barrier),' '*12)+"""
++            expires219 = None
++            fixed219 = (opts.mode in ('nora-stages','nora-photos')
++                        and getattr(opts,'arm','') in ('VS','VO'))
++"""
++    flight=one(flight,deadline,setup+deadline)
++    flight=one(flight,read,"""                console219 = log.read_text(errors='replace')
++                lines = console219.splitlines()""")
++    return one(flight,done,"""                if fixed219:
++                    ready219, expires219 = barrier(console219,opts.mode,run,time.monotonic(),
++                                                  expires219,proc.poll() is not None)
++                    if ready219:
++                        break
++                    time.sleep(1)
++                    continue
++"""+done)
+--- a/mirror/mirror_parent.rs
++++ b/mirror/mirror_parent.rs
+@@ -32,7 +32,7 @@
+     // Full is the default. Observe records proposals without omitting a draw.
+     Full,
+     Observe,
+-    WholeRuns,
++    WholeRuns, // retired, rejected by visit
+ }
+ impl Default for Key {
+     fn default() -> Self {
+@@ -129,6 +129,9 @@
+         let m = Mat4::from_cols_array(&c.rev);
+         let w = m.row(3).truncate();
+         if e.serial == 0
++            || !c04::valid_view(&c.rev, &c.origin)
++            || !m.determinant().is_finite()
++            || m.determinant().abs() < 1e-8
+             || [e.scene, e.light, e.material, e.terrain, e.water].contains(&0)
+             || c.cover_inputs != [e.terrain, e.water]
+             || !c.mask_enabled
+@@ -185,7 +188,7 @@
+         // A discontinuous waterline or an underwater-only claim is never
+         // sufficient. Prove the *entire* box, including clipped fragments.
+         let b = p.full;
+-        if p.tight != Some(b) {
++        if !c04::valid_box(&b) || p.tight != Some(b) {
+             return None;
+         }
+         let mut lo = [f64::INFINITY; 2];
+@@ -267,8 +270,8 @@
+ }
+ 
+ // A single synchronous visitor. On Err no calls have been emitted and the
+-// caller must use the original reflected_runs. Repeat pipeline transitions
+-// for *all* slots; only suppress the draw when submit is false.
++// caller must use the original reflected_runs. R5 never omits a draw.
++// Key::WholeRuns is kept only to reject outdated callers explicitly.
+ pub fn visit(
+     page: &Page,
+     current: Upload,
+@@ -280,6 +283,7 @@
+     mut emit: impl FnMut(Draw),
+ ) -> Result<(), &'static str> {
+     if view.epoch != now
++        || key == Key::WholeRuns
+         || current != page.upload
+         || flags.len() != tiles.len()
+         || !page.boxes.matches(tiles, current.generation)
+@@ -334,7 +338,7 @@
+             ix,
+             parents,
+             proposal,
+-            submit: key != Key::WholeRuns || !proposal,
++            submit: true,
+             covered: if proposal { covered } else { 0 },
+         });
+     });
+--- a/mirror/c04mirror219.rs
++++ b/mirror/c04mirror219.rs
+@@ -1,4 +1,4 @@
+-//! 219 · C04 R4 · J05-R3-01 C04 share, independent source, NOT in 221.
++//! 219 · C04 R5 · J05-R3-01 C04 share, independent source, NOT in 221.
+ //! Mirror-view tight boxes per parent and real-input validity for a later
+ //! V1 whole-parent cull inside `reflected_runs`. Pure CPU, no state across
+ //! frames, nothing borrowed from the main view. It only proves that a whole
+@@ -130,12 +130,46 @@
+     })
+ }
+ 
++/// Accept only a well-formed mirror view-projection: finite, inside the
++/// bounded domain, infinite reverse Z (row 2 has no xyz terms and a positive
++/// near constant), unit w row, non-degenerate x/y rows. Same gate as the
++/// main-view `View::new` in v219.rs; the mirror reflection keeps these
++/// properties (it only touches the y column and translation). R5, N05-R4-04.
++pub(crate) fn valid_view(rev_vp: &[f32; 16], origin: &[f32; 4]) -> bool {
++    if !rev_vp.iter().all(|x| x.is_finite() && x.abs() <= 65536.)
++        || !origin[..3]
++            .iter()
++            .all(|x| x.is_finite() && x.abs() <= WORLD)
++        || [rev_vp[2], rev_vp[6], rev_vp[10]] != [0.; 3]
++        || !(0.01..=16.).contains(&rev_vp[14])
++    {
++        return false;
++    }
++    let norm = |row: usize| {
++        (0..3)
++            .map(|j| f64::from(rev_vp[j * 4 + row]).powi(2))
++            .sum::<f64>()
++    };
++    (0.99..=1.01).contains(&norm(3))
++        && [0, 1]
++            .into_iter()
++            .all(|r| (0.001..=4096.).contains(&norm(r)))
++}
++
++/// A box is usable only when finite, ordered and inside the static world.
++pub(crate) fn valid_box(b: &Box3) -> bool {
++    b.iter().all(|x| x.is_finite() && x.abs() <= WORLD) && (0..3).all(|j| b[j] <= b[j + 3])
++}
++
+ /// Conservative outside test of a box against the four side planes of a
+ /// mirror view-projection (`rev.vp`, column-major, world-minus-origin
+ /// frame as in scene.rs). f64 with an explicit error allowance; never
+ /// rejects on near/far. Returns the plane index 1..=4 or 0 (keep).
++/// R5: the error magnitude starts from the *unsigned* constant terms
++/// |vp15| + |vp(12+axis)| (R4 used |c| after cancellation, N05-R4-04),
++/// and any invalid view or box keeps the parent.
+ pub(crate) fn outside(rev_vp: &[f32; 16], origin: &[f32; 4], b: &Box3) -> u8 {
+-    if !rev_vp.iter().all(|x| x.is_finite()) || !origin.iter().all(|x| x.is_finite()) {
++    if !valid_view(rev_vp, origin) || !valid_box(b) {
+         return 0;
+     }
+     for (k, (axis, sign)) in [(0usize, 1.0f64), (0, -1.), (1, 1.), (1, -1.)]
+@@ -144,7 +178,7 @@
+     {
+         let mut n = [0f64; 3];
+         let mut c = f64::from(rev_vp[15]) + sign * f64::from(rev_vp[12 + axis]);
+-        let mut mag = c.abs();
++        let mut mag = f64::from(rev_vp[15]).abs() + f64::from(rev_vp[12 + axis]).abs();
+         for j in 0..3 {
+             let a = f64::from(rev_vp[4 * j + 3]);
+             let s = f64::from(rev_vp[4 * j + axis]);
+@@ -251,29 +285,63 @@
+ 
+     #[test]
+     fn side_planes_are_conservative() {
+-        // Orthographic-like clip: x and y in [-w, w] with w = 1 (vp = I).
++        // Perspective-like clip with w = -z: boxes at z = -1 have w = 1, so
++        // x/w and y/w must lie in [-1, 1].
+         let id = Mat4Cols::identity();
+         let o = [0., 0., 0., 1.];
+-        assert_eq!(outside(&id, &o, &[-0.5, -0.5, 0., 0.5, 0.5, 1.]), 0);
+-        assert_eq!(outside(&id, &o, &[3., -0.5, 0., 4., 0.5, 1.]), 2);
+-        assert_eq!(outside(&id, &o, &[-4., -0.5, 0., -3., 0.5, 1.]), 1);
++        assert_eq!(outside(&id, &o, &[-0.5, -0.5, -1., 0.5, 0.5, -1.]), 0);
++        assert_eq!(outside(&id, &o, &[3., -0.5, -1., 4., 0.5, -1.]), 2);
++        assert_eq!(outside(&id, &o, &[-4., -0.5, -1., -3., 0.5, -1.]), 1);
++        assert_eq!(outside(&id, &o, &[-0.5, 3., -1., 0.5, 4., -1.]), 4);
+         // Touching within the allowance is kept.
+-        assert_eq!(outside(&id, &o, &[1.5, 0., 0., 2., 0., 0.]), 0);
++        assert_eq!(outside(&id, &o, &[1.5, 0., -1., 2., 0., -1.]), 0);
+         // Non-finite matrices never reject.
+         let mut bad = id;
+         bad[0] = f32::NAN;
+-        assert_eq!(outside(&bad, &o, &[3., 0., 0., 4., 0., 0.]), 0);
++        assert_eq!(outside(&bad, &o, &[3., 0., -1., 4., 0., -1.]), 0);
+     }
+ 
+     struct Mat4Cols;
+     impl Mat4Cols {
++        /// x_clip = x, y_clip = y, w = -z (unit w row), row 2 = near 0.55
++        /// with no xyz terms, as an infinite reverse-Z projection has.
+         fn identity() -> [f32; 16] {
+             let mut m = [0.; 16];
+             m[0] = 1.;
+             m[5] = 1.;
+-            m[10] = 1.;
+-            m[15] = 1.;
++            m[11] = -1.;
++            m[14] = 0.55;
+             m
+         }
+     }
+-}
++
++    #[test]
++    fn cancellation_and_invalid_inputs_keep() {
++        let o = [0., 0., 0., 1.];
++        // Equal constants cancel in c for the right plane: R5 still counts
++        // both |vp15| and |vp12| in the allowance.
++        let mut m = Mat4Cols::identity();
++        m[12] = 30000.;
++        m[15] = 30000.;
++        assert!(valid_view(&m, &o));
++        // Right plane value w - x_clip = -z - x; box 0.5 beyond is kept by
++        // the allowance (>= 1 clip unit), 3 beyond is rejected.
++        assert_eq!(outside(&m, &o, &[1.5, 0., -1., 1.5, 0., -1.]), 0);
++        assert_eq!(outside(&m, &o, &[4., 0., -1., 4., 0., -1.]), 2);
++        // Invalid boxes and views never reject.
++        let id = Mat4Cols::identity();
++        assert_eq!(outside(&id, &o, &[4., 0., -1., 3., 0., -1.]), 0); // lo > hi
++        assert_eq!(outside(&id, &o, &[3., 0., -1., 40000., 0., -1.]), 0); // beyond WORLD
++        assert_eq!(outside(&id, &o, &[3., f32::NAN, -1., 4., 0., -1.]), 0);
++        let mut deg = id;
++        deg[0] = 0.;
++        assert!(!valid_view(&deg, &o));
++        let mut zrow = id;
++        zrow[10] = 1.;
++        assert!(!valid_view(&zrow, &o));
++        let mut noz = id;
++        noz[14] = 0.;
++        assert!(!valid_view(&noz, &o));
++        assert!(valid_view(&id, &o));
++    }
++}

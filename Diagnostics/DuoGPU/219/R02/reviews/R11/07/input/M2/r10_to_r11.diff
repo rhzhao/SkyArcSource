@@ -1,0 +1,455 @@
+--- tmp/parent/patch.py	2026-12-20 05:49:01
++++ patch.py	2026-12-20 06:09:42
+@@ -1,4 +1,4 @@
+-"""07/M2 R10 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R11 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -80,24 +80,24 @@
+ import re
+ 
+ HERE = Path(__file__).resolve().parent
+-_D_DEFAULT = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+ 
+ 
+ def _find_d():
+-    """R7 relocatable: D = SKYARC_S07_D if set, else the nearest ancestor of this
+-    snapshot holding baseline/A1.sha256 (jobs/07/R7/M2 or reviews/R7/07/input/M2
+-    both resolve to the same D), else the historical default. Read only."""
++    """D = SKYARC_S07_D if set, else the nearest ancestor of this snapshot
++    holding baseline/A1.sha256 (any copy of the frozen tree inside a D finds
++    it). R11: no hard-coded fallback path; None when nothing is found, and
++    preflight then refuses. Read only, never raises at import."""
+     env = os.environ.get('SKYARC_S07_D')
+     if env:
+         p = Path(env)
+         if p.is_symlink() or not (p / 'baseline/A1.sha256').is_file():
+-            raise RuntimeError('SKYARC_S07_D must be a real D with baseline/A1.sha256')
++            return None
+         return p.resolve()
+     for p in HERE.parents:
+         b = p / 'baseline'
+         if not b.is_symlink() and (b / 'A1.sha256').is_file():
+             return p
+-    return _D_DEFAULT
++    return None
+ 
+ 
+ D = _find_d()
+@@ -164,12 +164,14 @@
+ HOOK_MARKERS = {
+     'graphics/src/apple/trace.rs': ['// 07/M2: DIR/POOL pair built from this AS input', 'fn s07_begin(',
+                                     'fn bind_s07(', 'fn s07_abandon(', 'fn s07_poll(', 'fn s07_cancel(',
+-                                    'fn s07_invalidate_before(', 'fn s07_resume(', 'fn s07_mask('],
++                                    'fn s07_invalidate_before(', 'fn s07_resume(', 'fn s07_mask(',
++                                    'fn s07_committable('],
+     'graphics/src/apple/scene.rs': ['accel.s07_begin(&u.sun, u.optics[0], time as u32, cmd);', 'accel.bind_s07(e);',
+                                     'pub fn s07_abandon(', 'pub fn s07_poll(', 'pub fn s07_cancel(',
+-                                    'pub fn s07_resume(', 'super::solar219::LoaderMask::set('],
++                                    'pub fn s07_resume(', 'super::solar219::LoaderMask::set(', 'pub fn s07_committable('],
+     'graphics/src/apple/render.rs': ['scene.s07_abandon(cmd);', 'scene.s07_cancel("background");',
+-                                     'scene.s07_cancel("gpu error");', 'scene.s07_resume();'],
++                                     'scene.s07_cancel("gpu error");', 'scene.s07_resume();',
++                                     'scene.s07_committable(cmd)'],
+     'graphics/src/apple/pipeline.rs': ['fn compile_s07(', 'super::solar219::pick(super::solar219::Lib::Hardware'],
+     'graphics/src/apple/mod.rs': ['mod solar219;', 'solar219::init(&args'],
+ }
+@@ -338,7 +340,12 @@
+     header = c02.m2_embed()['header']
+     site = c02.site_block(LOOKUP).rstrip('\n')
+     check_embed(header, site)
+-    return header, site
++    # R11: C02 static same-source check on the fully assembled library (after
++    # M2, S5 and the zero guard); required, no silent skip.
++    check = getattr(c02, 'check_site', None)
++    if not callable(check):
++        raise RuntimeError('C02 R11 check_site unavailable')
++    return header, site, check
+ 
+ 
+ def check_embed(header, site):
+@@ -534,6 +541,9 @@
+     v = {lib: transform(src[lib], mode_override or LIBS[lib], s4, rows, embed) for lib in S07_LIBS}
+     if post:
+         v = {lib: post(t) for lib, t in v.items()}
++    if embed is not None and (mode_override or 'both') != 'split':
++        for t in v.values():
++            embed[2](t)  # C02 check_site: origin lifted once, direction = this frame uniform
+     if (mode_override or 'both') in ('both', 'on', 'split'):
+         chain(v)
+     return v
+@@ -633,15 +643,17 @@
+         raise RuntimeError('already applied: 07 arms or manifest present')
+     files = {}
+     t = (a / 'trace.rs').read_text()
+-    t = rust_one(t, 'pub(super) struct Trace {\n    rays: Rays,',
++    # R11: single-line anchors (field order is free in Rust), so the same edit
++    # holds on plain 218 and on dev221c, where C03/I2 add fields of their own.
++    t = rust_one(t, 'pub(super) struct Trace {\n',
+             'pub(super) struct Trace {\n    // 07/M2: DIR/POOL pair built from this AS input, same generation.\n'
+-            '    s07: super::solar219::Slot,\n    rays: Rays,')
++            '    s07: super::solar219::Slot,\n')
+     t = rust_one(t, '        let rays = Rays::build_buffer(d, q, gate, points, total)?;',
+             '        // 07/M2: same immutable points and primitive order as the city AS, read\n'
+             '        // before any GPU user. Any failure leaves no pair and the original RT.\n'
+             '        let s07 = super::solar219::Slot::build(d, &points, total);\n'
+             '        let rays = Rays::build_buffer(d, q, gate, points, total)?;')
+-    t = rust_one(t, '        Ok(Trace {\n            rays,', '        Ok(Trace {\n            s07,\n            rays,')
++    t = rust_one(t, '        Ok(Trace {\n', '        Ok(Trace {\n            s07,\n')
+     t = rust_one(t, '    pub fn triangles(&self) -> usize {',
+             '    /// 07/M2: freeze this command buffer\'s selection once, before any pass.\n'
+             '    pub(super) fn s07_begin(&self, sun: &[f32; 4], optics: f32, period: u32, cmd: &metal::CommandBufferRef) {\n'
+@@ -652,6 +664,9 @@
+             '    /// 07/M2: the command buffer will never be committed (no drawable).\n'
+             '    pub(super) fn s07_abandon(&self, cmd: &metal::CommandBufferRef) {\n'
+             '        self.s07.abandon(cmd);\n    }\n'
++            '    /// 07/M2 R11: false = C02 NoCommit for this command buffer.\n'
++            '    pub(super) fn s07_committable(&self, cmd: &metal::CommandBufferRef) -> bool {\n'
++            '        self.s07.committable(cmd)\n    }\n'
+             '    /// 07/M2: retire finished frames (every Renderer::poll, also while idle).\n'
+             '    pub(super) fn s07_poll(&self) {\n        self.s07.poll();\n    }\n'
+             '    /// 07/M2: background, map switch, device / resource / GPU error (S6 cancel).\n'
+@@ -687,6 +702,11 @@
+             '            accel.s07_abandon(cmd);\n'
+             '        }\n'
+             '    }\n'
++            '    /// 07/M2 R11: false = do not commit or present this command buffer (C02\n'
++            '    /// NoCommit: world / AS / blocks / lights generations disagree).\n'
++            '    pub fn s07_committable(&self, cmd: &CommandBufferRef) -> bool {\n'
++            '        self.rt.as_ref().map_or(true, |(_, accel)| accel.s07_committable(cmd))\n'
++            '    }\n'
+             '    /// 07/M2: completion-side reclamation, called from every Renderer::poll.\n'
+             '    pub fn s07_poll(&self) {\n'
+             '        if let Some((_, accel)) = self.rt.as_ref() {\n'
+@@ -718,9 +738,23 @@
+             '        let raster = Programs::new(d, false)?;\n')
+     files[a / 'scene.rs'] = s
+     rr = (a / 'render.rs').read_text()
+-    rr = rust_one(rr, '                scene.cancel_uploads(cmd);\n                scene.invalidate_shadows();\n',
+-             '                scene.cancel_uploads(cmd);\n                scene.s07_abandon(cmd);\n'
+-             '                scene.invalidate_shadows();\n')
++    # R11: whole-frame isolation. Before a drawable is taken, a command buffer
++    # decided NoCommit is dropped exactly like the existing no-drawable path
++    # (uploads cancelled, shadows invalidated, nothing committed or presented),
++    # so the previous complete frame stays on screen. The no-drawable branch
++    # itself is no longer edited (its body differs on dev221c); Slot::begin
++    # marks any older never-committed buffer abandoned.
++    rr = rust_one(rr, '        let acquire = std::time::Instant::now();\n',
++             '        // 07/M2 R11: C02 NoCommit (generations disagree): drop this frame whole.\n'
++             '        if self.scene.as_ref().is_some_and(|scene| !scene.s07_committable(cmd)) {\n'
++             '            if let Some(scene) = &mut self.scene {\n'
++             '                scene.cancel_uploads(cmd);\n'
++             '                scene.s07_abandon(cmd);\n'
++             '                scene.invalidate_shadows();\n'
++             '            }\n'
++             '            return false;\n'
++             '        }\n'
++             '        let acquire = std::time::Instant::now();\n')
+     # N07-R3-04: background revokes and retires after the drain.
+     rr = rust_one(rr, '        if !active {\n            self.drain();\n        }\n',
+              '        if !active {\n            self.drain();\n'
+@@ -783,7 +817,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R9',
++        'job': '07/M2 R11',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+@@ -816,6 +850,10 @@
+         (a / arm).mkdir(parents=True)
+     for p, v in {**files, **msl}.items():
+         p.write_text(v)
++    # R11: the compile inputs actually present in solar219 after every owner and
++    # M2 wrote (Rust modules + Metal payloads), for the frozen-round audit.
++    manifest['compile_deps'] = {str(q.relative_to(a)): _sha(q) for q in sorted((a / 'solar219').iterdir())
++                                if q.is_file() and not q.is_symlink() and q.suffix in ('.rs', '.metal')}
+     mf = a / MANIFEST
+     mf.write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
+     return sorted(str(p.relative_to(Path(root).resolve())) for p in [*files, *msl, mf])
+@@ -1177,6 +1215,8 @@
+     assembly needs, C02 without its embed point, symlinks or path escapes.
+     Empty list = go. Loading an owner script executes only its top level
+     (definitions; the frozen contract is no top-level side effects)."""
++    if D is None:
++        return ['no D found: set SKYARC_S07_D or keep the frozen tree inside a D with baseline/A1.sha256']
+     problems = []
+     try:
+         k = _keys(**keys)
+--- tmp/parent/m2.rs	2026-12-20 05:49:01
++++ m2.rs	2026-12-20 06:08:04
+@@ -1,4 +1,4 @@
+-//! 07/M2 R10 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R11 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -163,7 +163,11 @@
+         Source::Split => split,
+     }
+ }
++/// R11: any 07 variant compile failure means the original library may be in
++/// use; from then on no frame claims the table (flags 0, logged as A).
++static VARIANT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ pub(crate) fn compile_failed(lib: Lib, e: &str) {
++    VARIANT_FAILED.store(true, Ordering::Release);
+     eprintln!("SkyArc 07 {lib:?} variant failed, original hardware RT kept: {e}");
+ }
+ 
+@@ -199,6 +203,10 @@
+     Revoked,
+     /// R7: P2 Bound.abi differs from the pair ABI or is not assembled.
+     Abi,
++    /// R11: C02 NoCommit: the command buffer is neither committed nor presented.
++    NoCommit,
++    /// R11: a 07 variant failed to compile; the original library may be bound.
++    Library,
+ }
+ 
+ /// The frozen per-command-buffer selection; every pass binds this one value.
+@@ -297,8 +305,10 @@
+ 
+ struct Inner {
+     pairs: Vec<Pair>,
+-    /// Registered command buffers, oldest first; None = abandoned (no drawable).
+-    inflight: VecDeque<(u64, Option<CommandBuffer>)>,
++    /// Registered command buffers, oldest first: (serial, buffer, no_commit).
++    /// None = abandoned (never committed). R11: no_commit = C02 NoCommit for
++    /// this command buffer; the host must neither commit nor present it.
++    inflight: VecDeque<(u64, Option<CommandBuffer>, bool)>,
+     serial: u64,
+     current: Option<Frame07>,
+     /// Last logged (reason, stamp): transitions only, never per frame.
+@@ -525,6 +535,17 @@
+     pub(crate) fn begin(&self, sun: &[f32; 4], optics: f32, period: u32, cmd: &CommandBufferRef) {
+         let mut guard = self.lock();
+         let s = &mut *guard;
++        // R11: 218 commits the presented command buffer inside the same render
++        // call, and snapshot / settle buffers are committed and waited before
++        // the next encode. An older entry still NotEnqueued at a new begin was
++        // therefore dropped (no drawable, NoCommit): mark it abandoned so the
++        // in-order watermark advances on every target layout without relying on
++        // a host anchor inside the no-drawable branch.
++        for entry in s.inflight.iter_mut() {
++            if entry.1.as_ref().is_some_and(|c| c.status() == MTLCommandBufferStatus::NotEnqueued) {
++                entry.1 = None;
++            }
++        }
+         release(s);
+         // Frame boundary: a finished re-activation may become live here.
+         for p in &mut s.pairs {
+@@ -536,13 +557,42 @@
+         }
+         s.serial += 1;
+         let serial = s.serial;
+-        s.inflight.push_back((serial, Some(cmd.to_owned())));
++        s.inflight.push_back((serial, Some(cmd.to_owned()), false));
+         let cfg = config();
+         let Some(i) = core::choose(s.pairs.iter().map(|p| p.sun), *sun) else {
+             s.current = None;
+             return;
+         };
+         let p = &mut s.pairs[i];
++        // R11 C02: whole-frame scene consistency on EVERY command buffer, before
++        // any binding decision (also when no table would be bound). In 218 all
++        // four stamps are the one Scene snapshot, so this is NoCommit only if a
++        // future producer mixes generations; then the frame is isolated, never
++        // "flags 0" over mixed data.
++        let scene = admit07::scene_decision(&admit07::SceneStamps07 {
++            publisher: p.frame.key.snapshot,
++            accel: p.frame.acceleration,
++            blocks: p.frame.blocks,
++            lights: p.frame.key.snapshot,
++        });
++        if !scene.committable() {
++            let frame = Frame07 {
++                dir: p.dir.clone(),
++                pool: p.pool.clone(),
++                control: Control { version: core::ABI_BASE, ..Control::default() },
++                reason: Reason::NoCommit,
++                stamp: [p.key.snapshot, p.key.epoch],
++            };
++            if let Some(e) = s.inflight.back_mut() {
++                e.2 = true;
++            }
++            if s.last != Some((frame.reason, frame.stamp)) {
++                eprintln!("SkyArc 07 frame no-commit (previous frame kept) reason=scene snapshot={}", frame.stamp[0]);
++                s.last = Some((frame.reason, frame.stamp));
++            }
++            s.current = Some(frame);
++            return;
++        }
+         let solar = p.solar.clone();
+         let mut sol = lock_solar(&solar);
+         let frame = match sol.acquire(serial, p.frame.acceleration) {
+@@ -592,25 +642,31 @@
+                     p.memo = Some((b.ticket, b.dir_words, b.pool_words, r));
+                     r
+                 };
+-                // R9 publication (mandatory, no switch): C02 frozen effective
+-                // light (freeze on activation / uniform change, integer
+-                // frame_check every frame; main + mirror passes on this one
+-                // ticket) AND this frame's ABI (abi_good above) AND S6
+-                // route_light. All three bind_rays of this command buffer
+-                // bind this one Frame07. Anything else: flags 0 (A).
+-                let admit = if binding.is_some() {
+-                    let r = admit_frame(p, b.ticket, sun, optics, period);
+-                    (r != light07::Route::Table).then_some(r)
+-                } else {
+-                    None
++                // R9/R11 publication (mandatory, no switch): C02 consistent-frame
++                // decision (frozen effective light; main + mirror passes on this
++                // one ticket) AND this frame's ABI (abi_good above) AND S6
++                // route_light. All three bind_rays of this command buffer bind
++                // this one Frame07. Table ⇒ flags may be set; Original ⇒ flags 0
++                // (A); NoCommit ⇒ the whole command buffer is not committed.
++                let decision = if binding.is_some() {
++                    admit_frame(p, b.ticket, sun, optics, period)
++                } else {
++                    admit07::Decision07::Original
+                 };
+-                let binding = if admit.is_some() { None } else { binding };
++                let no_commit = !decision.committable();
++                let admit = (binding.is_some() && !decision.flags_allowed()).then(|| decision.route());
++                // R11: once any 07 variant failed to compile the original
++                // library may be bound; never claim the table.
++                let library = VARIANT_FAILED.load(Ordering::Acquire);
++                let binding = if admit.is_some() || library { None } else { binding };
+                 let bound = Bound { sun: p.sun, period: p.period, binding, abi: if abi_good { p.abi } else { 0 } };
+                 let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
+                 let reason = match (blocked, admit, binding, control.flags) {
++                    _ if no_commit => Reason::NoCommit,
+                     _ if p.revoked => Reason::Revoked,
+                     (Some(r), _, _, _) => r,
+                     (None, Some(r), _, _) => Reason::Admit(r),
++                    _ if library => Reason::Library,
+                     (None, None, None, _) => Reason::Refused,
+                     (None, None, Some(_), 0) => Reason::Gate,
+                     _ => Reason::Table,
+@@ -632,10 +688,24 @@
+             },
+         };
+         drop(sol);
++        if frame.reason == Reason::NoCommit {
++            if let Some(e) = s.inflight.back_mut() {
++                e.2 = true;
++            }
++        }
+         let now = (frame.reason, frame.stamp);
+         if s.last != Some(now) {
+-            // Transition log only (not per frame, not on the timing path).
+-            eprintln!("SkyArc 07 frame route {:?} snapshot={} epoch={}", now.0, now.1[0], now.1[1]);
++            // Transition log only (not per frame, not on the timing path). It
++            // states what the shader really does: "table" only with flags set.
++            let what = match frame.reason {
++                Reason::Table if frame.control.flags != 0 => "table",
++                Reason::NoCommit => "no-commit (previous frame kept)",
++                _ => "A (original hardware RT)",
++            };
++            eprintln!(
++                "SkyArc 07 frame {what} reason={:?} flags={} version={:#x} snapshot={} epoch={}",
++                now.0, frame.control.flags, frame.control.version, now.1[0], now.1[1]
++            );
+             s.last = Some(now);
+         }
+         s.current = Some(frame);
+@@ -660,6 +730,18 @@
+             }
+         }
+         release(s);
++    }
++
++    /// R11 (C02 Decision07): false = this command buffer was decided NoCommit
++    /// (world / AS / blocks / lights generations disagree); the host must not
++    /// commit or present it and keeps the previous complete frame on screen.
++    /// A command buffer 07 never saw is committable.
++    pub(crate) fn committable(&self, cmd: &CommandBufferRef) -> bool {
++        let s = self.lock();
++        let target: *const CommandBufferRef = cmd;
++        !s.inflight
++            .iter()
++            .any(|e| e.2 && e.1.as_ref().is_some_and(|c| std::ptr::eq(&**c as *const CommandBufferRef, target)))
+     }
+ }
+ 
+@@ -697,20 +779,16 @@
+     }
+ }
+ 
+-/// C02 R10 consistent-frame selector (mandatory since R9), called once per
++/// C02 R11 consistent-frame decision (mandatory since R9), called once per
+ /// command buffer; the result is frozen for all three passes. `Selector07`
+-/// owns the frozen light ticket and the refusal cache (key AND route, so a
+-/// HoldPrevious is never turned into Original on the next frame):
+-/// scene consistency → integer frame check of the frozen ticket → re-freeze
+-/// only on (re)activation or a uniform change.
+-/// Routes: Table ⇒ flags may be set; Original ⇒ flags 0 (A, current world);
+-/// HoldPrevious ⇒ flags 0 as well. In 218 every stamp below is the one Scene
+-/// snapshot, so HoldPrevious (world / AS / blocks / lights disagree) cannot
+-/// arise from M2's own inputs; holding the previous whole frame is a host
+-/// (218) matter, M2 never reuses a previous table for it.
++/// owns the frozen light ticket and the refusal cache (key AND route).
++/// `Selector07::decide` -> Decision07: Table (flags may be set), Original
++/// (flags 0, A over the current world), NoCommit (world / AS / blocks /
++/// lights generations disagree: the whole command buffer is isolated, the
++/// host keeps the previous complete frame; never "flags 0" over mixed data).
+ /// Passes: survey / flight and aircraft sunlight are main-view passes, the
+ /// planar reflection is the mirror pass; all three bind this one Frame07.
+-fn admit_frame(p: &mut Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32, period: u32) -> light07::Route {
++fn admit_frame(p: &mut Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32, period: u32) -> admit07::Decision07 {
+     let pass = light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch };
+     let stamps = admit07::Stamps07 {
+         publisher: p.frame.key.snapshot,
+@@ -732,7 +810,7 @@
+         (light07::PassKind::Main, pass),
+     ];
+     let uniform = admit07::UniformSun::from_uniform(*sun);
+-    p.selector.select(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
++    p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
+ }
+ 
+ /// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
+@@ -867,7 +945,7 @@
+     let runs: Vec<Run> = s
+         .inflight
+         .iter()
+-        .map(|(_, c)| match c.as_ref().map(|c| c.status()) {
++        .map(|(_, c, _)| match c.as_ref().map(|c| c.status()) {
+             None | Some(MTLCommandBufferStatus::Completed) | Some(MTLCommandBufferStatus::Error) => Run::Done,
+             Some(MTLCommandBufferStatus::NotEnqueued) => Run::Unsent,
+             Some(_) => Run::Busy,
+--- tmp/parent/assembly.md	2026-12-20 05:49:01
++++ assembly.md	2026-12-20 06:10:22
+@@ -1,4 +1,4 @@
+-# 07 R10 · 最小装配说明（plain218 / dev221c 独立副本）
++# 07 R11 · 最小装配说明（plain218 / dev221c 独立副本）
+ 
+ 只适用于研发副本，07 绝不进公共包，默认 A。本说明不执行任何东西（R10 禁止运行）；以下是装配时的调用约定。
+ 
+@@ -6,11 +6,11 @@
+ 
+ | 参数 | 含义 | 取值 |
+ |---|---|---|
+-| `src` | 同轮冻结源树根，恰含 `C02 P1 P2 S1 S2 S3 S4 S5 S6 M2`，且 `src/M2` 就是被加载的这份 `patch.py` 所在目录 | `D/jobs/07/R10` 或冻结副本 `D/reviews/R10/07/input`（目录名不作信任依据，只认结构与 sha256） |
++| `src` | 同轮冻结源树根，恰含 `C02 P1 P2 S1 S2 S3 S4 S5 S6 M2`，且 `src/M2` 就是被加载的这份 `patch.py` 所在目录 | 本轮冻结树（如 `D/jobs/07/R11` 或 `D/reviews/R11/07/input`）；不按轮次名查找，目录名不作信任依据，只认结构与 sha256 |
+ | `work` | 研发副本的父目录（工作区参数），M2 不创建也不复制任何工作树 | 默认 `D/work`；可显式给 `D/work` 之下的目录 |
+ | `root` | 一份已存在的独立克隆，位于 `work` 之下 | plain218：218 源的克隆；dev221c：`D/packages/dev221c/proof/src` 的克隆（包本身只读，不在包内装配） |
+ 
+-`D` = 快照向上第一个含 `baseline/A1.sha256` 的目录（或环境变量 `SKYARC_S07_D`）。拒绝：`packages` 内、`D/work/app`、符号链接、路径越界、目标已带 07 标记或 `solar219/` 非空。
++`D` = 快照向上第一个含 `baseline/A1.sha256` 的目录（或环境变量 `SKYARC_S07_D`）；R11 起没有任何硬编码回退，找不到即 preflight 拒。拒绝：`packages` 内、`D/work/app`、符号链接、路径越界、目标已带 07 标记或 `solar219/` 非空。
+ 
+ ## 1. plain218
+ 
+@@ -43,3 +43,10 @@
+ ## 4. 撤回
+ 
+ 重新克隆 `root`；或运行时不带 `--solar07`。manifest（`graphics/src/apple/solar219/s07_manifest.json`）列出全部写入与源清单。
++
++## 5. R11 宿主行为（两种副本相同）
++
++- 宿主锚点只用单行：`pub(super) struct Trace {`、`        Ok(Trace {`、`        let acquire = std::time::Instant::now();` 及 R10 起的其余锚点；不改 no-drawable 分支体。
++- 整帧隔离：C02 判 NoCommit 的 command buffer 在取 drawable 前按 no-drawable 路径丢弃，屏上保留上一完整帧；Original 才是 flags 0 的 A 帧。
++- 日志只在状态变化时一行，写 `table` 仅当 flags≠0；变体编译失败后只写 A。
++- 源清单 `sources`、编译依赖 `compile_deps` 记入 `solar219/s07_manifest.json`。

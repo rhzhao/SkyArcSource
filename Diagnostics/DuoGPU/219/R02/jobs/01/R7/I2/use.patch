@@ -1,0 +1,54 @@
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -314,7 +314,7 @@
+     surface: Option<Surface>,
+     ui: Hud,
+     scene: Option<Scene>,
+-    pending: Receiver<Scene>,
++    pending: Receiver<(Scene, u64)>,
+     gate: Gate,
+     pub failed: bool,
+     pub disable_rt: bool,
+@@ -347,7 +347,9 @@
+                 objc::rc::autoreleasepool(|| {
+                     match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
+                         Ok(scene) => {
+-                            let _ = tx.send(scene);
++                            // I2 R7: get the generation on this build's worker, never on the receiver.
++                            let build219 = super::lab218::build_gen();
++                            let _ = tx.send((scene, build219));
+                         }
+                         Err(e) => eprintln!("A1 scene error: {e}"),
+                     }
+@@ -424,11 +426,12 @@
+         changed |= self.ui.retry(&self.d);
+         if self.scene.is_none() && !self.failed {
+             match self.pending.try_recv() {
+-                Ok(s) => {
++                Ok((s, _build219)) => {
+                     self.scene = Some(s);
+                     #[cfg(target_os = "ios")]
+                     if let Some(scene) = &mut self.scene {
+                         scene.display_queue(&self.q);
++                        super::lab218::installed(_build219);
+                     }
+                     changed = true
+                 }
+@@ -564,6 +567,7 @@
+         let acquire = std::time::Instant::now();
+         let Some(drawable) = self.layer.next_drawable() else {
+             if let Some(scene) = &mut self.scene {
++                super::lab218::use_dropped(&scene.experiment218);
+                 scene.cancel_uploads(cmd);
+                 scene.invalidate_shadows();
+             }
+@@ -607,6 +611,9 @@
+         // I2-220 postcommit
+         if let Some(t) = trial.as_mut() {
+             t.committed219();
++        }
++        if let Some(scene) = &self.scene {
++            super::lab218::use_submitted(&scene.experiment218);
+         }
+         // Track only committed work; a frame dropped for lack of a drawable
+         // never reaches the GPU and must not pin the HUD texture.

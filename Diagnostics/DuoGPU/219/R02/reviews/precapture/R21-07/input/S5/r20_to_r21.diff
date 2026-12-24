@@ -1,0 +1,269 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R20. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R21. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -30,7 +30,13 @@
+          "(1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));\n")
+ 
+ 
+-PAYLOADS = ("residual07.metal", "enumerate07.metal")
++# The two unchanged files in the R20 intake. In particular, losing a ray
++# check from the residual source must not silently widen a shared site.
++_PAYLOAD_DIGESTS = {
++    "residual07.metal": "4ca6c73dcf885ead6e48546c3984fee29053c344b8a316503e3fb80d28bf95cc",
++    "enumerate07.metal": "90c5b966386f408df67d526873d443f9bf71bf984930cc17f49b0529f13a363c",
++}
++PAYLOADS = tuple(_PAYLOAD_DIGESTS)
+ 
+ 
+ def _source(name: str) -> Path:
+@@ -38,10 +44,10 @@
+     if here.name != "patch.py" or here.parent.name != "S5" or name not in ("patch.py", *PAYLOADS):
+         raise ValueError("S5: invalid source location")
+     src = here.with_name(name)
+-    if (here.is_symlink() or src.is_symlink() or any(p.is_symlink() for p in here.parents) or
+-            here.resolve(strict=True) != here or src.resolve(strict=True) != src or
++    if (any(p.is_symlink() for p in reversed(here.parents)) or here.is_symlink() or src.is_symlink() or
+             not here.is_file() or not src.is_file() or
+-            here.stat().st_nlink != 1 or src.stat().st_nlink != 1):
++            here.lstat().st_nlink != 1 or src.lstat().st_nlink != 1 or
++            here.resolve(strict=True) != here or src.resolve(strict=True) != src):
+         raise ValueError("S5: unexpected link in snapshot")
+     return src
+ 
+@@ -53,7 +59,10 @@
+ 
+ 
+ def _fragment(name: str) -> str:
+-    text = _source(name).read_text(encoding="utf-8")
++    data = _source(name).read_bytes()
++    if sha256(data).hexdigest() != _PAYLOAD_DIGESTS[name]:
++        raise ValueError(f"S5: unrecognized payload: {name}")
++    text = data.decode("utf-8")
+     if not text.startswith("// 07/S5 R16."):
+         raise ValueError("S5: mixed payload revisions")
+     # M2's clear pass counts literal occurrences, including comments.
+@@ -73,10 +82,12 @@
+                      s5_prune=False, s5_compact=False, s5_min=False,
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+                      zero_mul_guard=False, direct_residual=None, defer_nearest=None,
+-                     narrow_proof=None, packed_s5_res=None) -> str:
+-    """Resolve an S5 request without source I/O. M2 owns the zero-guard edit."""
++                     narrow_proof=None, packed_s5_res=None, site_proof=None) -> str:
++    """Resolve the same request before M2 stages any owner, including all-off."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard)
++    if zero_mul_guard:
++        raise ValueError("S5: R21 preserves every caller's original multiply and query")
+     # S4 exposes checked and three-word readers with an explicit version.
+     # The old context reader hardcodes the base version, even in a row build.
+     if s5_ctx:
+@@ -87,8 +98,8 @@
+             raise ValueError("S5: floor/s5_min conflicts with full or split")
+         branch = "near"
+     isolate = live or s5_scope or outline_fence
+-    if branch == "split" and (isolate or zero_mul_guard):
+-        raise ValueError("S5: pure split cannot isolate or apply the zero guard")
++    if branch == "split" and isolate:
++        raise ValueError("S5: pure split cannot isolate")
+     if branch == "off" and isolate:
+         branch = "full"
+     if (s5_prune or lazy or s5_compact) and branch != "near":
+@@ -109,6 +120,10 @@
+         raise ValueError("S5: packed_s5_res must be None or a boolean")
+     if packed_s5_res and not (s5_compact and lazy):
+         raise ValueError("S5: packed_s5_res needs compact + lazy on near")
++    if site_proof is not None and type(site_proof) is not bool:
++        raise ValueError("S5: site_proof must be None or a boolean")
++    if site_proof and (not (s5_compact and lazy) or packed_s5_res is False or narrow_proof is False):
++        raise ValueError("S5: site_proof requires tagged compact + lazy near and the site gate")
+     return branch
+ 
+ 
+@@ -173,15 +188,15 @@
+ 
+ def _directory(path):
+     path = Path(path).absolute()
+-    if (path.is_symlink() or any(p.is_symlink() for p in path.parents) or
++    if (any(p.is_symlink() for p in reversed(path.parents)) or path.is_symlink() or
+             path.resolve(strict=True) != path or not path.is_dir()):
+         raise ValueError("S5: expected a direct directory")
+     return path
+ 
+ 
+ def _digest(path):
+-    if (path.is_symlink() or any(p.is_symlink() for p in path.parents) or
+-            path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1):
++    if (any(p.is_symlink() for p in reversed(path.parents)) or path.is_symlink() or
++            not path.is_file() or path.lstat().st_nlink != 1 or path.resolve(strict=True) != path):
+         raise ValueError(f"S5: expected an unlinked file: {path}")
+     return sha256(path.read_bytes()).hexdigest()
+ 
+@@ -262,7 +277,8 @@
+     root, d = _clone(root, work, src, d)
+     _destination(root)
+     for name in PAYLOADS:
+-        _source(name)
++        if _digest(_source(name)) != _PAYLOAD_DIGESTS[name]:
++            raise ValueError(f"S5: unrecognized payload: {name}")
+     _baseline(root, d)
+ 
+ 
+@@ -544,7 +560,7 @@
+         "if (verdict != 5) return verdict; s4_export07(ctx, f, hi); return 0; }"))
+ 
+ 
+-def _shared_guards(code, fragment, lazy, defer):
++def _shared_guards(code, fragment, lazy, reuse_frame):
+     """Only specialize the anchored, version-gated M2 call, never bare msl()."""
+     # Both M2 forms already reject unknown versions. S4 still checks the
+     # actual DIR binding and the frame lengths before accessing a record.
+@@ -566,7 +582,7 @@
+                             "return s4_finish_min07(result, frame.z, outMin); }")
+         if not public < finish < export < _one(code, _LOOKUP):
+             raise ValueError("S5: S4 evidence checks must precede the lookup")
+-        if defer and _frame_checked(code, export):
++        if reuse_frame and _frame_checked(code, export):
+             edits.append(("    if (frame.x == 0u || frame.y == 0u || "
+                           "frame.z < 32u || frame.w < 4u) return -1;\n", ""))
+         edits.extend((
+@@ -595,6 +611,14 @@
+     digest = "6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23"
+     if all(sha256(text).hexdigest() != digest for text in (header + b"\n", header)):
+         raise ValueError("S5: unknown C02 domain contract")
++    # A second caller, even with whitespace before '(', could bypass the
++    # ternary which authorizes the narrow reader. No host flag substitutes
++    # for this invocation's origin, power, optics and view-distance gate.
++    if (len(re.findall(r"\bm2_lookup07\s*\(", code)) != 2 or
++            len(re.findall(r"\bl07_site_open\s*\(", code)) != 2 or
++            re.search(r"(?m)^\s*#\s*(?:define|undef)\s+(?:L07_SEMANTICS|l07_site_open|m2_lookup07)\b",
++                      code[:start] + code[end:])):
++        raise ValueError("S5: the C02 site must be the sole lookup caller")
+     # _variant requires the exact _e57 = g.sun and gated seven-argument call.
+     # _shared_guards has already pinned the public S4 result and its exporter.
+     _one(code, "inline int s4_finish_min07(")
+@@ -623,7 +647,7 @@
+     return True
+ 
+ 
+-def _tagged_lookup(fragment, narrow, args):
++def _tagged_lookup(fragment, narrow, args, share_site):
+     """Replace the sole residual producer. Never turn invalid tag 3 into proof 3."""
+     old = ("        S07NearMin evidence;\n"
+            "        const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);\n"
+@@ -637,6 +661,13 @@
+     # The identity/field and both finite depth checks precede the cut.
+     # Run the remaining ray guard before forming the sole device address.
+     cut = "        if (ceiling <= cut) return 0;\n"
++    if share_site:
++        # M2 already computed day for flags. Consume the one field match
++        # before the S4 call, including its lit and dark early returns.
++        # A disagreement never authorizes a lookup, even on a stale host.
++        field = "        if (!sameField) return 0;\n"
++        old += field
++        new = field + new
+     edits = [(old, new), (cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n")]
+     read = _READ_LAZY
+     if not narrow:
+@@ -646,7 +677,7 @@
+     return _edit(fragment, _mask(fragment), edits), read
+ 
+ 
+-def _fenced_lookup(fragment, read, narrow, tagged):
++def _fenced_lookup(fragment, read, narrow, tagged, share_site):
+     """Only after _variant and _shared_guards pin the seven unchanged arguments."""
+     if read not in (_READ_MIN_ABI, _READ_LAZY):
+         raise ValueError("S5: expected one residual reader")
+@@ -680,7 +711,7 @@
+         args = "o, ray, sunw, optics"
+     fragment = _edit(fragment, _mask(fragment), edits)
+     if tagged:
+-        return _tagged_lookup(fragment, narrow, args)
++        return _tagged_lookup(fragment, narrow, args, share_site)
+     # Neither the S4 record nor the allMin address crosses this call.
+     tail = ("const int proof07 = " + read[len("return "):] + "\n"
+             "    if (proof07 != 3) return proof07;\n"
+@@ -719,7 +750,7 @@
+ 
+ 
+ def _scoped(src, code, original, branch, fragment, outline, read, compact, live, gate,
+-            narrow_proof, packed_s5_res):
++            narrow_proof, tagged, share_site):
+     """Consume the return value of the lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+@@ -735,16 +766,15 @@
+         fragment = _edit(fragment, _mask(fragment), [
+             ("inline float s5_far_checked07(", _FAR_RT)
+         ])
+-    tagged = compact and read == _READ_LAZY and _tag_reader(code, packed_s5_res)
+     if tagged or (live and compact) or gate is not None:
+         near = branch == "near"
+         fenced = tagged or (live and compact and outline)
+         edits = []
+         if fenced:
+-            narrow = live and outline and read == _READ_LAZY and narrow_proof is not False
++            narrow = share_site or (live and outline and read == _READ_LAZY and narrow_proof is not False)
+             if narrow:
+                 _pin_narrow_site(src, code)
+-            fragment, read = _fenced_lookup(fragment, read, narrow, tagged)
++            fragment, read = _fenced_lookup(fragment, read, narrow, tagged, share_site)
+         if gate is not None:
+             # R17 live + outline and R18 deferred near: load after the flags
+             # gate, use it for both admission and the one selected S4 read.
+@@ -793,12 +823,12 @@
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,
+-                packed_s5_res=None) -> str:
++                packed_s5_res=None, site_proof=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+                       direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                      narrow_proof=narrow_proof, packed_s5_res=packed_s5_res)
++                      narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+@@ -806,13 +836,13 @@
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False, direct_residual=None, defer_nearest=None,
+-               narrow_proof=None, packed_s5_res=None) -> str:
++               narrow_proof=None, packed_s5_res=None, site_proof=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+                               direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                              narrow_proof=narrow_proof, packed_s5_res=packed_s5_res)
++                              narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+@@ -833,12 +863,17 @@
+     fragment = _fragment_for(branch, s5_prune, s5_compact, live or defer, lazy)
+     direct = live and outline_fence and not s5_compact and direct_residual is not False
+     gate = _version_gate(code) if branch == "near" or direct else None
++    # Resolve the reader exactly once. Only this complete three-word chain
++    # can share the C02 site without the legacy live + outline restriction.
++    # Retain the ray checks (including dot) before the sole allMin load.
++    tagged = s5_compact and lazy and _tag_reader(code, True if site_proof else packed_s5_res)
++    share_site = tagged and site_proof is not False and narrow_proof is not False
+     if branch == "near":
+-        fragment = _shared_guards(code, fragment, lazy, defer)
++        fragment = _shared_guards(code, fragment, lazy, defer or share_site)
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+-                       s5_compact, live, gate if direct or defer else None,
+-                       narrow_proof, packed_s5_res)
++                       s5_compact, live, gate if direct or defer or share_site else None,
++                       narrow_proof, tagged, share_site)
+     # Apply attributes at the original splice. Never rediscover a transformed
+     # call or rename M2's seven-argument function in the post callback.
+     if outline_fence and branch == "near":

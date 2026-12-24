@@ -1,0 +1,445 @@
+{
+ "note": "每份日志都与 base.log 比对。日志由 demo.rs 驱动 dry222a 锁定的采集模块生成，玩具城市，不是真机数据。blas_faces 是这座玩具城里目标楼在 BLAS 输入中应有的面数。 R6：没有图片目录的用例，这里写的是 log_only 结论；完整结论一律不是 PASS。",
+ "blas_faces": [
+  2
+ ],
+ "cases": {
+  "remove.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "channel/blas"
+    ],
+    [
+     "VERIFIED",
+     "material/lockstep"
+    ],
+    [
+     "VERIFIED",
+     "mirror/shell_grid"
+    ],
+    [
+     "VERIFIED",
+     "expect/blas/old"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "move.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "expect/shadow/near"
+    ],
+    [
+     "VERIFIED",
+     "channel/material 顶点颜色行归并后守恒"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "rebuild.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "expect/main/far"
+    ],
+    [
+     "VERIFIED",
+     "material/surfaces"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "VERIFIED",
+     "paint/vertex"
+    ],
+    [
+     "VERIFIED",
+     "paint/surfaces"
+    ],
+    [
+     "VERIFIED",
+     "frustum/old_front"
+    ],
+    [
+     "UNOBSERVED",
+     "paint/rows"
+    ],
+    [
+     "VERIFIED",
+     "mirror/shell_grid"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "undo.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "channel/material"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "redo.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "like"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ],
+   "like": "move.log"
+  },
+  "reject.log": {
+   "verdict": "PASS",
+   "must": [
+    [
+     "VERIFIED",
+     "channel/shadow"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "claimed-only.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "只有自报号"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint-stale-vertex.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "paint/vertex"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint-other-page-only.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "paint/vertex"
+    ],
+    [
+     "VERIFIED",
+     "paint/surfaces"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint-stale-surfaces.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "paint/surfaces"
+    ],
+    [
+     "VERIFIED",
+     "paint/vertex"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint-other-class-only.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "paint/surfaces"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "remove-stale-surfaces.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "material/lockstep"
+    ],
+    [
+     "FAIL",
+     "material/surfaces"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "remove-stale-shell.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "mirror/shell_grid"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "near-corrupt.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "区域 near"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "blas-stale.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "channel/blas"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "blas-residue.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "expect/blas/old"
+    ],
+    [
+     "VERIFIED",
+     "channel/main"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "leak.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "归并后区域外的面变了"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "wrong-count.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "expect/main/old"
+    ],
+    [
+     "FAIL",
+     "expect/shadow/old"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "pose-drift.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "pose/move_front"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "paint-camera-away.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "frustum/old_front 相机没有对着"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "redo-differs.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "like"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ],
+   "like": "move.log"
+  },
+  "undo-residue.log": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "必须逐位相同"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "like-self": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "like --like 那份日志的 edit 是 redo"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ],
+   "log": "redo.log",
+   "like": "redo.log"
+  },
+  "missing-png": {
+   "verdict": "FAIL",
+   "must": [
+    [
+     "FAIL",
+     "file/old_front run 给了图片目录，但没有 DYN-01.png"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ],
+   "log": "remove.log",
+   "images": true
+  },
+  "no-expect.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "expect 日志里没有"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "no-frustum.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "frustum/old_front"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "no-mirror.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "channel/mirror"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "missing-shot.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "shot/rebuild_back"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "lights-unknown.log": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "state/light/cars/old_front"
+    ]
+   ],
+   "blas_faces": [
+    2
+   ]
+  },
+  "no-blas-faces": {
+   "verdict": "INCOMPLETE",
+   "must": [
+    [
+     "UNOBSERVED",
+     "expect/blas/old"
+    ],
+    [
+     "VERIFIED",
+     "channel/blas"
+    ]
+   ],
+   "blas_faces": null,
+   "log": "remove.log"
+  }
+ }
+}

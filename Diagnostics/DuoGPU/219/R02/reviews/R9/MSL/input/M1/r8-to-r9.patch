@@ -1,0 +1,538 @@
+diff -ruN a/api.md b/api.md
+--- a/api.md	2026-12-20 10:06:11
++++ b/api.md	2026-12-20 10:00:33
+@@ -1,54 +1,38 @@
+-# MSL / M1 R8 · 静态合规检查、进包口径、收据分级与收件验证 v8
++# MSL / M1 R9 · 静态合规检查、进包口径、收据分级与收件验证 v9
+ 
+-父本是冻结的 `D/reviews/R7/MSL/input/M1`。母本 D/baseline/A1（A1.sha256 03bae897…）。全量稿，可独立使用。全部离线 Python，纯标准库，不写项目树，不出包。未编译、未上 GPU。相对父本的改动见 `r7-to-r8.patch`，还原日志 `evidence/patch-proof.log`。逐条处理见 [report.md](report.md)。
++父本是冻结的 `D/reviews/R8/MSL/input/M1`。母本 D/baseline/A1（A1.sha256 03bae897…）。全量稿，可独立使用。全部离线 Python，纯标准库，不写项目树，不出包，不改旧资料、包或图像。未编译、未上 GPU。相对父本的改动见 `r8-to-r9.patch`，还原日志 `evidence/patch-proof.log`。逐条处理见 [report.md](report.md)。
+ 
+ ## 公共实现
+ 
+-| 文件 | 指纹 | 状态 |
+-|---|---|---|
+-| `grade.py` | `1168d5df74fb7b4b1ecd28d2d138b591966a2de5e89c16950fc872ce0fb58146` | 冻结终稿，未动 |
+-| `libtable.py` | `b3627508d70486357cf721e62d70124dfa0284bc837cf12a5fe64a9d657e1fe0` | R7 的旧表，保留不动 |
+-| `libtable2.py` | 见 `manifest.sha256` | 本轮新表，多一个 visibility 入参和 `judge()` |
++| 文件 | 状态 |
++|---|---|
++| `grade.py` | 冻结终稿 `1168d5df…`，未动 |
++| `libtable.py`、`libtable2.py` | 旧表，保留不动，不再使用 |
++| `libtable3.py` | 本轮新表，指纹见 `manifest.sha256` 和 `sync/receipt-fields.md` 第八节 |
+ 
+-## 证据类别只剩三种
++## 本轮三处变化
+ 
+-同版资料、诊断观测、不可达。没有更高的类别。
++**1. 缺能见度保留未知。** `libtable3.judge()`：晴黄昏均衡档没有能见度记录时，观测到 2 或 3 都是缺证。观测到 3 只说明当时选了 clear_dusk，不能反过来当能见度的记录。只有记录里有 `visibility` 才判一致或自报矛盾。`intake.py` 从 flight.csv 的 `visibility` 列读（0 至 3、全程恒定），没有就是未记录。现有 220、221 的运行记录里没有这一列。选库规则字段的文字里分开写：有观测、可独立预测、相符。
+ 
+-`receipt_guard.classify(收据, apply_file, seal_shas)` 的返回里另有 `digest_match`：收据（check、准入级）、整份成功的 apply 产出报告、五库指纹与调用方给的指纹集合全部对得上时为真。它只是一个比对事实，不改变类别。原因是调用方给的集合可以由同一份 apply 和 check 自己生成，本工具分不清。要有更高的类别，得先由 C05 和主线程定义包外的清单：唯一任务、构建、包、臂、用途、平面、两份原件摘要、有序五槽、消费回填。
++**2. 夜库回退不借票。** 换库臂的运行跑的是 A1 的 night 时，“库来源”要记已证，必须有 check 收据，检查的就是本臂（或本平面）的源目录，五槽全等，声明 `night_policy=a1`。别的臂的收据、诊断库的收据、apply 生产记录、跨包同文，都不行，记缺证。
+ 
+-命令行 `receipt_guard.py <收据> [产出报告] [指纹清单]` 的退出码：3 表示有效但未封签，1 表示不可达，没有 0。两端 JSON 都严读，有重复键即报错。
++**3. 拒收、故障、缺件分开。**
+ 
+-## 选库判读（`libtable2.py`）
+-
+-`expected(period, quality, weather, nocturnal_loaded, visibility)` 给预期，`judge(observed, …)` 以 route 记录的 library 为观测值下结论：
+-
+-| 结论 | 含义 | 收件里的状态 |
++| 情况 | `intake.py` 退出码 | `regrade.sh` 里算 |
+ |---|---|---|
+-| 一致 | 观测与预期相符；或均衡黄昏自报晴、观测到 3（这本身说明晴且无雾） | 已证 |
+-| 自报矛盾 | 观测在 2、3、4 之中而与自报预期不同 | 违例 |
+-| 真实回退 | 预期特化库而观测到 0 或 1 | 违例，这一趟不得计入候选或 A 对照 |
+-| 缺证 | 不可判：晴黄昏观测到 2 而没有 visibility；天气不在 0、1、2；夜间不知道 nocturnal 是否加载 | 缺证 |
++| 没有读到矛盾 | 0 | 正常 |
++| 读到矛盾，有运行被拒收 | 10 | 正常（这是预期内的结果） |
++| 程序自身出错、用法错误 | 2 | 异常 |
++| 输出 JSON 截断、运行数与目录对不上 | — | `verify_intake.py` 返回 1，异常 |
+ 
+-现有运行记录里没有 visibility 字段。
++`regrade.sh` 末行报“子任务正常 N / 实际执行 M”，两个数都从 `status.txt` 数出来，不写死。任一异常或缺预期文件即非零退出，不更新 `tmp/last-regrade`。
+ 
+-## 两个进包入口的变化
++另：启动行里同一个库槽出现多次记违例；没有出现的槽在文字里列出。
+ 
+-- 处理前先核 A1 七库原字节：五库加 apple、post，任一缺失或被换即 FAIL。
+-- 报告路径预检：不得已存在、不得是符号链接、不得落在输出目录或被检目录里、不得与补丁、A1 文件、冻结文件或其他报告同路径。
+-- `apply219.py` 先写 `<输出目录>.staging`，五库写完并回读一致后整体改名为输出目录，然后才写 `written: true` 的报告。中途失败则删掉暂存目录，报告记 `written: false`，输出目录不出现。
++## 其余
+ 
+-## 收件验证的变化
++证据类别仍只有同版资料、诊断观测、不可达。检查规则、进包口径、报告路径保护、A1 七库核对、night 两种策略与父本相同。
+ 
+-- M1 静审：收据必须是 check 收据，`cand_dir` 就是本运行源文所在目录，五槽指纹与该目录全部相同。只对上一个槽、跨包同文、apply 生产记录，都记缺证。
+-- 库源文：指纹必须对到与本运行的臂或平面同名的目录、同名的库槽。只在别的臂或别的槽里有同指纹文本，记缺证。
+-- 文件指纹：根目录的 launch.log、run.json、before.json、after.json 必须文件在、封签条目也在。
+-- 启动日志：均衡夜间时，nocturnal 与 night 同时加载记违例；主库为 1 而 night 没有加载记录记缺证。
+-- 选库规则：用 `libtable2.judge`。
+-
+-## 回读复算（`regrade.sh`）
+-
+-逐个子任务记退出码到 `status.txt`。检查类只接受 0，收件类接受 0 或 1。任一异常或少一份预期文件，脚本非零退出，不更新 `tmp/last-regrade`，现场保留。
+-
+ ## 工具盲区
+ 
+-未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。补丁模块由 `apply219.load` 导入后，报告里的补丁指纹是另读一次算的，不能证明执行的就是那份字节。分级规则只有一份实现。
++未编译；浮点重排和 fast-math；语法之外的非一致控制流；逐像素发射集合与命中结果；Rust 侧管线和资源同代；寄存器、溢出、占用率；宏不展开。语句级时段检查可被拆句加改名绕过。nora-stages 模式的选库路径没有核。能见度的米值与枚举的对应没有实现。夜间加载记录与主库号不能证明城镇实际用的库。补丁模块的执行字节与报告指纹不是同一次读取。分级规则和选库表都只有本岗这一份实现。
+diff -ruN a/intake.py b/intake.py
+--- a/intake.py	2026-12-20 10:06:11
++++ b/intake.py	2026-12-20 10:00:11
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""intake · M1 R8 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
++"""intake · M1 R9 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
+ 
+     python3 -B intake.py --out <目录> --baseline-src <src218> --a1 <A1 目录>
+         --images <运行批次目录>…            每个目录下的 <批次>/<运行>/run.json，或直接是运行目录
+@@ -22,7 +22,7 @@
+     诊断取证                                记录齐全，库是诊断臂或收据为诊断级。不得作为准入依据
+     静态与记录齐备·受限                     记录齐全，收据为受限准入（回读自冻、split 对照、night 混源之一）
+     静态与记录齐备（未验画质/命中/同代）    记录齐全，收据为准入级。不是发布批准
+-退出码：有拒收 1，否则 0。0 只表示没有读到矛盾，不表示证据齐全。
++退出码：0 没有读到矛盾（不表示证据齐全）；10 有拒收；2 程序运行失败或用法错误。
+ """
+ import csv
+ import hashlib
+@@ -35,7 +35,7 @@
+ sys.dont_write_bytecode = True
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ import gradelock  # noqa: E402
+-import libtable2  # noqa: E402
++import libtable3  # noqa: E402
+ import receipt_guard  # noqa: E402
+ 
+ grade = gradelock.load()        # 只认冻结终稿，指纹不符即拒绝运行
+@@ -60,7 +60,7 @@
+ 
+ def expected_library(period, quality, weather, nocturnal_loaded):
+     """公共选库表，见 libtable.py。"""
+-    return libtable2.expected(period, quality, weather, nocturnal_loaded, None)
++    return libtable3.expected(period, quality, weather, nocturnal_loaded, None)
+ 
+ 
+ def sha_file(path):
+@@ -134,7 +134,10 @@
+         elif meta.get('mode') not in ('nora-photos', 'photos', 'nora', 'route', 'timed', 'flight'):
+             run.put('选库规则', '缺证', '模式 %s 是否属于飞行选库路径未核对' % meta.get('mode'))
+         else:
+-            verdict, why = libtable2.judge(lid, period, quality, weather, noct, ctx.get('visibility', {}).get(str(run.path)))
++            vis = read_visibility(run.path / 'data' / 'flight.csv')
++            verdict, why = libtable3.judge(lid, period, quality, weather, noct, vis)
++            fx = libtable3.facts(lid, period, quality, weather, noct, vis)
++            why += '；有观测 %s，可独立预测 %s，相符 %s，能见度 %s' % (fx['有观测'], fx['可独立预测'], fx['相符'], '未记录' if vis is None else vis)
+             # 以 route 记录的实际选库为观测值，自报的时段、画质、天气只作一致性核对
+             run.put('选库规则', {'一致': '已证', '缺证': '缺证'}.get(verdict, '违例'), '%s：时段 %s 画质 %s 天气 %s，%s' % (verdict, period, quality, weather, why))
+         # 库来源：换库的臂不得静默回 A，不换库的臂必须是 A 原文
+@@ -144,9 +147,18 @@
+             run.put('库来源', '已证' if ok else '违例', '不换库的臂，origin=%s，指纹%s A1 %s' % (origin, '等于' if sha == a1 else '不等于', LIB_ID.get(lid)))
+         elif origin == arm and sha != a1:
+             run.put('库来源', '已证', 'origin=%s 且指纹不是 A1 原文' % origin)
+-        elif lid == 5 and sha == a1 and any(r.get('night_policy') == 'a1' for r in ctx['receipts'].get(('night', sha), [])):
+-            run.put('库来源', '已证', 'night 逐库原文回退：收据声明 night_policy=a1，实跑的 night 是 A1 原文')
+-            run.limits.append('本次运行跑的是回退到 A1 的 night')
++        elif lid == 5 and sha == a1:
++            # 夜库 A1 原文回退：与静审同一套绑定。必须是 check 收据、检查的就是本臂（或本平面）的源目录、五槽全等、声明 a1
++            want_dir = meta.get('plane') or arm
++            dirs = [c[2] for c in known.get(sha, []) if c[0] == want_dir and c[1] == 'night']
++            bound = [r for r in ctx['receipts'].get(('night', sha), []) for d in dirs
++                     if str(r.get('tool', '')).startswith('msl219') and not receipt_guard.entry_mixing(r) and r.get('night_policy') == 'a1'
++                     and r.get('cand_dir') and Path(r['cand_dir']).resolve() == Path(d) and r.get('cand_sha256') == ctx['slots'].get(d)]
++            if bound:
++                run.put('库来源', '已证', 'night 逐库原文回退：有对本臂源目录五槽的 a1 收据，实跑的 night 是 A1 原文')
++                run.limits.append('本次运行跑的是回退到 A1 的 night')
++            else:
++                run.put('库来源', '缺证', '夜库是 A1 原文，但没有对本臂源目录五槽的 a1 check 收据。别的臂、诊断库、apply 记录或跨包的收据不能借来说明这是声明过的回退')
+         else:
+             run.put('库来源', '违例', '换库的臂却 origin=%s，指纹%s A1 原文（静默回 A）' % (origin, '等于' if sha == a1 else '不等于'))
+         # 库源文与 M1 静审
+@@ -214,7 +226,9 @@
+         kv = dict(re.findall(r'\b(apple|post|res)=(\S+)', line))
+         head = re.match(r'Duo\d+ requested=(\S+) actual=(\S+)', line)     # rt=[…] 里还有一个 requested=，只认行首这一对
+         kv['requested'], kv['actual'] = head.groups() if head else (None, None)
+-        loaded = dict((n, (o, s)) for n, o, s in re.findall(r'\b(hardware|daylight|clear_dusk|nocturnal|night)=([^:\s]+):(\S+)', line))
++        slots_seen = re.findall(r'\b(hardware|daylight|clear_dusk|nocturnal|night)=([^:\s]+):(\S+)', line)
++        loaded = dict((n, (o, s)) for n, o, s in slots_seen)
++        slot_count = Counter(n for n, _, _ in slots_seen)
+         name, bad = LIB_ID.get(lid), []
+         if kv.get('requested') != arm or kv.get('actual') != arm:
+             bad.append('requested=%s actual=%s，臂是 %s' % (kv.get('requested'), kv.get('actual'), arm))
+@@ -224,6 +238,10 @@
+             bad.append('apple 或 post 不是 A1 原文')
+         if kv.get('res') != res:
+             bad.append('res=%s 与 route 的 resources=%s 不同' % (kv.get('res'), res))
++        dup = sorted(n for n, k in slot_count.items() if k > 1)
++        gone = sorted(set(msl219.LIBS) - set(slot_count))
++        if dup:
++            bad.append('启动行里这些槽出现多次：%s' % dup)
+         want = 'A' if arm in HOST_ARMS else arm
+         off = sorted(n for n, (o, s) in loaded.items() if s != '-' and o != want)
+         if off:
+@@ -243,7 +261,7 @@
+         elif town_missing:
+             run.put('启动日志', '缺证', '夜间主库记 1（nocturnal 未加载），但城镇用的 night 库没有加载记录，夜间路径不完整')
+         else:
+-            run.put('启动日志', '已证', '唯一启动行；requested、actual、所选库指纹、apple、post、res、各库来源与 route 一致；night=%s:%s' % loaded.get('night', ('?', '?')))
++            run.put('启动日志', '已证', '唯一启动行；requested、actual、所选库指纹、apple、post、res、各库来源与 route 一致；night=%s:%s%s' % (loaded.get('night', ('?', '?')) + ('；启动行里没有出现的槽：%s' % gone if gone else '',)))
+     # ---- 飞行状态
+     flight = run.path / 'data' / 'flight.csv'
+     if not flight.is_file():
+@@ -364,6 +382,20 @@
+     ctx['slots'].setdefault(d, {})[f.stem] = sha
+ 
+ 
++def read_visibility(flight_csv):
++    """只从记录里读能见度枚举（0-3）。没有这一列、取值不恒定或越界，一律返回 None。绝不由库号反推。"""
++    try:
++        with open(flight_csv, newline='') as fh:
++            rows = list(csv.DictReader(fh))
++    except OSError:
++        return None
++    vals = {r.get('visibility') for r in rows}
++    if len(vals) != 1:
++        return None
++    v = vals.pop()
++    return int(v) if isinstance(v, str) and v in ('0', '1', '2', '3') else None
++
++
+ def evidence_class(run_grade):
+     """运行等级 → 对外的证据类别。收件验证不读外部封签，所以这里最高是同版资料。"""
+     if run_grade in ('拒收', '缺证'):
+@@ -451,7 +483,7 @@
+                     if r.grade == '诊断取证':
+                         r.grade = '诊断取证·M5 配对失败'
+     names = ['选臂', '单一库', '跨表序号', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
+-    md = ['# 收件验证 · M1 R8', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
++    md = ['# 收件验证 · M1 R9', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
+           '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 证据等级 | 证据类别 |', '|---|---|---|---|---|' + '---|' * (len(names) + 2)]
+     for r in runs:
+         h = r.head
+@@ -488,11 +520,18 @@
+     c = Counter(r.grade for r in runs)
+     md += ['', '共 %d 个运行：%s。' % (len(runs), '，'.join('%s %d' % kv for kv in sorted(c.items())))]
+     (out / 'intake.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
+-    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R8', 'grade_py': gradelock.FINAL, 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
++    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R9', 'grade_py': gradelock.FINAL, 'archives': arch_out, 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
+         'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'grade': r.grade, 'class': evidence_class(r.grade), 'limits': sorted(set(r.limits)), 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
+     print(md[-1])
+-    return 1 if c['拒收'] else 0
++    return 10 if c['拒收'] else 0      # 10 专指“读到矛盾而拒收”。程序自身出错走下面的 2，不与拒收混用
+ 
+ 
+ if __name__ == '__main__':
+-    sys.exit(main(sys.argv))
++    try:
++        code = main(sys.argv)
++    except Exception as e:            # 任何未预料的异常都是运行失败，不是拒收
++        import traceback
++        traceback.print_exc()
++        print('intake 运行失败：%s: %s' % (type(e).__name__, e))
++        code = 2
++    sys.exit(code)
+diff -ruN a/libtable3.py b/libtable3.py
+--- a/libtable3.py	1969-12-31 16:00:00
++++ b/libtable3.py	2026-12-20 09:59:14
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python3
++"""libtable3 · 飞行选库公共表第三版（取代 libtable2.py，旧表保留不动）。纯标准库，无依赖，可整份复制。
++
++依据冻结母本 src218/graphics/src/apple/scene.rs：use_daylight 28-38、use_clear_dusk 40-42、use_night_town 87-103；
++选择完成后按实际选中的管线对象写 library 的位置在 1109-1113（rt 1、daylight 2、clear_dusk 3、其余 0），iOS 夜间 nocturnal 写 4。
++编号 5（night）只用于 night_town 单个 PSO，不会写进 route 的 library 列。
++
++expected(period, quality, weather, nocturnal_loaded, visibility) -> (允许的 library 编号集合, 说明)
++    period 0-3，quality 任意整数（不是 1 一律 hardware），weather 只认 0、1、2，visibility 为整数或 None。
++    晴黄昏走 clear_dusk 的条件是 weather == 0 且 visibility == 0；visibility 为 None 时返回空集合。
++    任何入参类型或取值不在范围内都返回空集合，不抛异常，不推定。
++
++judge(observed, period, quality, weather, nocturnal_loaded, visibility) -> (结论, 说明)
++    以 route 里记录的 library（母本代码按实际选中对象写入，候选改不到）为观测值，自报值只作一致性核对：
++    '一致'      观测值与自报值推出的预期相符。缺能见度的晴黄昏没有预期，观测到 2 或 3 都是缺证：
++                观测到 3 只说明当时选了 clear_dusk，不能反过来当作能见度的记录
++    '自报矛盾'  观测值在 {2,3,4} 里而与自报预期不同
++    '真实回退'  预期 {2,3,4} 而观测到 0 或 1：特化库没有被选中。这一趟不得计入候选或 A 对照
++    '缺证'      凭现有输入无法判定
++"""
++import json
++import sys
++
++
++def expected(period, quality, weather, nocturnal_loaded, visibility=None):
++    if not all(type(x) is int for x in (period, quality, weather)) or nocturnal_loaded not in (True, False, None):
++        return set(), '入参类型不对，无法判定'
++    if visibility is not None and type(visibility) is not int:
++        return set(), 'visibility 类型不对，无法判定'
++    if period not in (0, 1, 2, 3):
++        return set(), '未知时段'
++    if weather not in (0, 1, 2):
++        return set(), '未定义的天气 %d，不推定' % weather
++    if quality != 1:
++        return {1}, '非均衡档走 hardware'
++    if period == 0:
++        return {2}, '均衡白天走 daylight'
++    if period == 1:
++        if weather != 0:
++            return {2}, '均衡非晴黄昏走 daylight'
++        if visibility is None:
++            return set(), '晴黄昏还要看 visibility，记录里没有'
++        return ({3}, '均衡晴且无雾的黄昏走 clear_dusk') if visibility == 0 else ({2}, '均衡晴而有雾的黄昏走 daylight')
++    if period == 2:
++        return {1}, '暮光走 hardware'
++    if nocturnal_loaded is True:
++        return {4}, '均衡夜间且 nocturnal 已加载'
++    if nocturnal_loaded is False:
++        return {1}, '均衡夜间但 nocturnal 未加载，主库记 1（城镇 PSO 另用 night，须另核其加载）'
++    return set(), '夜间需要 nocturnal 的加载状态才能判定'
++
++
++def judge(observed, period, quality, weather, nocturnal_loaded, visibility=None):
++    if type(observed) is not int:
++        return '缺证', '没有观测到的 library'
++    want, why = expected(period, quality, weather, nocturnal_loaded, visibility)
++    if not want:
++        if period == 1 and quality == 1 and weather == 0 and visibility is None and type(period) is int and observed in (0, 1):
++            # 两种可能的预期（2 或 3）都是特化库，所以观测到 0、1 仍可判回退；观测到 2 或 3 则一律不可判
++            return '真实回退', '自报晴黄昏均衡档却观测到 %d，特化库没有被选中' % observed
++        return '缺证', why
++    if observed in want:
++        return '一致', '%s，观测 %d' % (why, observed)
++    if observed in (0, 1) and want <= {2, 3, 4}:
++        return '真实回退', '%s，却观测到 %d：特化库没有被选中' % (why, observed)
++    return '自报矛盾', '%s，却观测到 %d' % (why, observed)
++
++
++def rows():
++    out = []
++    for p in (0, 1, 2, 3):
++        for q in (0, 1, 2, 3):
++            for w in (0, 1, 2, 3):
++                for n in (True, False, None):
++                    for v in (None, 0, 1):
++                        libs, why = expected(p, q, w, n, v)
++                        out.append({'period': p, 'quality': q, 'weather': w, 'nocturnal_loaded': n, 'visibility': v, 'libraries': sorted(libs), 'why': why})
++    return out
++
++
++if __name__ == '__main__':
++    json.dump(rows(), sys.stdout, ensure_ascii=False, indent=1)
++    print()
++
++
++def facts(observed, period, quality, weather, nocturnal_loaded, visibility=None):
++    """把三件事分开报：有没有观测、能不能由自报值独立预测、两者是否相符。推导出来的东西永远不记成观测。"""
++    want, why = expected(period, quality, weather, nocturnal_loaded, visibility)
++    seen = type(observed) is int
++    return {'有观测': seen, '可独立预测': bool(want), '相符': (observed in want) if (seen and want) else None, '预期': sorted(want), '说明': why}
+diff -ruN a/negctl.py b/negctl.py
+--- a/negctl.py	2026-12-20 10:06:11
++++ b/negctl.py	2026-12-20 10:00:11
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""negctl · M1 R8 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
++"""negctl · M1 R9 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04、M4-R4-01..05 的反例和裁定口径，要求工具拦下。
+ 
+     python3 -B negctl.py [A1 目录]
+ 
+@@ -327,7 +327,7 @@
+         sha_ge, a1c = '2c4561ad86460189c06eab1c457f593c379d7e9b09b6d23344d2ad3e0e41241a', m.A1_SHA['clear_dusk']
+         f = stage('ok', lambda d: None)
+         expect('收件', '未改动的真实记录：选库规则、库来源、飞行状态已证，库源文缺失（没给源文）',
+-               [f[k]['state'] for k in ('选库规则', '库来源', '飞行状态', '库源文')] == ['已证', '已证', '已证', '缺证'], str({k: v['state'] for k, v in f.items()}))
++               [f[k]['state'] for k in ('选库规则', '库来源', '飞行状态', '库源文')] == ['缺证', '已证', '已证', '缺证'], str({k: v['state'] for k, v in f.items()}))
+         f = stage('wronglib', sub('data/route218.csv', ',GP,3,', ',GP,2,'))
+         expect('JM-R7-01', '自报晴黄昏却观测到 library=2 且没有 visibility：选库规则不可判，记缺证',
+                f['选库规则']['state'] == '缺证', str({k: f[k]['state'] for k in ('选库规则', '库源文')}))
+@@ -712,9 +712,15 @@
+ expect('JM-R7-01', '晴天但有雾（visibility 1、2、3）的均衡黄昏应得 daylight', all(libtable2.expected(1, 1, 0, None, v)[0] == {2} for v in (1, 2, 3)))
+ expect('JM-R7-01', '预期 2 却观测到 0：真实回退', libtable2.judge(0, 0, 1, 0, None, None)[0] == '真实回退')
+ expect('JM-R7-01', '观测到 3 而自报天气 1：自报矛盾', libtable2.judge(3, 1, 1, 1, None, None)[0] == '自报矛盾')
+-expect('JM-R7-01', '晴黄昏缺 visibility：预期不可判；观测到 3 则一致，观测到 2 则缺证',
+-       libtable2.expected(1, 1, 0, None, None)[0] == set() and libtable2.judge(3, 1, 1, 0, None, None)[0] == '一致'
+-       and libtable2.judge(2, 1, 1, 0, None, None)[0] == '缺证')
++import libtable3
++expect('M4-R8-01', '反控：晴黄昏缺 visibility 时，观测到 3 和观测到 2 都是缺证，不凭库号补能见度',
++       libtable3.expected(1, 1, 0, None, None)[0] == set() and libtable3.judge(3, 1, 1, 0, None, None)[0] == '缺证'
++       and libtable3.judge(2, 1, 1, 0, None, None)[0] == '缺证')
++expect('M4-R8-01', '有 visibility 才可判：0 且观测 3 一致；1 且观测 2 一致；1 却观测 3 自报矛盾',
++       [libtable3.judge(3, 1, 1, 0, None, 0)[0], libtable3.judge(2, 1, 1, 0, None, 1)[0], libtable3.judge(3, 1, 1, 0, None, 1)[0]] == ['一致', '一致', '自报矛盾'])
++expect('M4-R8-01', '缺 visibility 而观测到 0 或 1：两种可能的预期都是特化库，仍判真实回退', libtable3.judge(1, 1, 1, 0, None, None)[0] == '真实回退')
++fx = libtable3.facts(3, 1, 1, 0, None, None)
++expect('JM-R8-01', '三件事分开报：有观测、不可独立预测、相符为空', fx['有观测'] is True and fx['可独立预测'] is False and fx['相符'] is None)
+ expect('M4-R7-06', '未定义的天气 3 不推定', libtable2.expected(1, 1, 3, None, 0)[0] == set() and libtable2.judge(2, 1, 1, 3, None, 0)[0] == '缺证')
+ with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
+     td = Path(td)
+@@ -750,6 +756,81 @@
+                          '--frozen', str(td / 'r5.json'), '--json', str(td / 'r5.json')], capture_output=True, text=True)
+     expect('M4-R7-03', 'check 的报告路径就是冻结文件：拒绝，冻结文件不被覆盖',
+            r.returncode == 0 and c5.returncode == 2 and json.loads((td / 'r5.json').read_text()).get('tool') == 'apply219 R5')
++
++# ============================================================ R9：M4-R8-01、02、03 与 JM-R8-02
++real9 = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b220/images/epGE/01-GP-d1q1')
++if not (real9 / 'run.json').is_file():
++    expect('R9', '真实 220 运行不在，R9 收件负控无法执行', False)
++else:
++    import shutil as _sh9
++    with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
++        td = Path(td)
++        PROOF = '220=' + str(A1.parent.parent / 'packages/dev220a/proof/src')
++
++        def run9(name, mutate, extra=()):
++            d = td / name / 'run'
++            (d / 'data').mkdir(parents=True)
++            for rel in ('run.json', 'launch.log', 'data/route218.csv', 'data/flight.csv', 'data/nora219.json'):
++                _sh9.copyfile(real9 / rel, d / rel)
++            mutate(d)
++            o = td / (name + '-out')
++            r = subprocess.run([sys.executable, '-B', str(HERE / 'intake.py'), '--out', str(o), '--no-hash', '--a1', str(A1), '--baseline-src', str(A1.parent / 'src218'),
++                                '--images', str(td / name), '--proof', PROOF] + list(extra), capture_output=True, text=True)
++            j = json.loads((o / 'intake.json').read_text())['runs'][0] if (o / 'intake.json').is_file() else None
++            return r.returncode, j, o
++
++        def sub9(rel, a, b):
++            def f(d):
++                t = (d / rel).read_text()
++                assert a in t, a
++                (d / rel).write_text(t.replace(a, b))
++            return f
++        rc, j, _ = run9('dusk', lambda d: None)
++        expect('M4-R8-01', '真实晴黄昏运行没有能见度记录：选库规则缺证，不再是已证', j['fields']['选库规则']['state'] == '缺证' and '未记录' in j['fields']['选库规则']['text'])
++
++        def add_vis(val):
++            def f(d):
++                rows = (d / 'data/flight.csv').read_text().splitlines()
++                (d / 'data/flight.csv').write_text('\n'.join([rows[0] + ',visibility'] + [x + ',' + val for x in rows[1:]]) + '\n')
++            return f
++        rc, j, _ = run9('vis0', add_vis('0'))
++        expect('M4-R8-01', '记录里有 visibility=0 时，晴黄昏观测到 3：选库规则已证', j['fields']['选库规则']['state'] == '已证', j['fields']['选库规则']['text'][:80])
++        rc, j, _ = run9('vis1', add_vis('1'))
++        expect('M4-R8-01', '记录里 visibility=1 却观测到 3：自报矛盾，违例', j['fields']['选库规则']['state'] == '违例')
++        rc, j, _ = run9('vis9', add_vis('9'))
++        expect('M4-R8-01', 'visibility 越界当作没有记录：缺证', j['fields']['选库规则']['state'] == '缺证')
++        # ---- M4-R8-02：夜库 A1 回退不能借票
++        sha_ge9 = '2c4561ad86460189c06eab1c457f593c379d7e9b09b6d23344d2ad3e0e41241a'
++        to_night = lambda d: (sub9('data/route218.csv', ',GP,3,', ',GP,5,')(d), sub9('data/route218.csv', sha_ge9, m.A1_SHA['night'])(d))
++        rc, j, _ = run9('night0', to_night)
++        expect('M4-R8-02', '夜库为 A1 原文且没有任何收据：库来源缺证', j['fields']['库来源']['state'] == '缺证', j['fields']['库来源']['text'][:50])
++        borrow = dict(Z, night=m.A1_SHA['night'])
++        for tag, kw in (('他臂的 a1 check 收据', dict(tool='msl219 R5', cand_dir=str(td))), ('GP 诊断收据', dict(tool='msl219 R5', package=False, allow_ray_kernel=['reflectedHit'], cand_dir=str(td / 'x'))),
++                        ('apply 生产记录', dict(tool='apply219 R5', patch='p', patch_sha256='a' * 64, written=True, out_sha256=borrow))):
++            (td / 'borrow.json').write_text(json.dumps(dict(good, night_policy='a1', cand_sha256=borrow, frozen=borrow, **kw)))
++            rc, j, _ = run9('night-' + tag[:2], to_night, ['--m1', str(td / 'borrow.json')])
++            expect('M4-R8-02', '%s 不能让夜库回退记已证' % tag, j['fields']['库来源']['state'] == '缺证', j['fields']['库来源']['state'])
++        # ---- M4-R8-03：拒收、运行失败、缺件分开
++        rc, j, o = run9('stale9', lambda d: (d / 'launch.log').write_text((d / 'launch.log').read_text() + 'Duo219 stale request ignored\n'))
++        expect('M4-R8-03', '读到矛盾而拒收：退出码 10', rc == 10 and j['grade'] == '拒收', 'exit=%d' % rc)
++        rc, j, o = run9('crash9', lambda d: None, ['--m1', str(td / 'nowhere.json')])
++        expect('M4-R8-03', '程序自身出错（收据文件不存在）：退出码 2，不是拒收，也不写结果', rc == 2 and j is None, 'exit=%d' % rc)
++        rc, j, o = run9('ok9', lambda d: None)
++        v = lambda *a: subprocess.run([sys.executable, '-B', str(HERE / 'verify_intake.py')] + [str(x) for x in a], capture_output=True, text=True).returncode
++        expect('M4-R8-03', '完整的 intake.json 且运行数对得上：校验通过', rc == 0 and v(o / 'intake.json', td / 'ok9') == 0)
++        full = (o / 'intake.json').read_text()
++        (td / 'cut.json').write_text(full[:len(full) // 2])
++        expect('M4-R8-03', '截断的 intake.json：校验不通过', v(td / 'cut.json', td / 'ok9') == 1)
++        (td / 'ok9' / 'run2' / 'data').mkdir(parents=True)
++        _sh9.copyfile(real9 / 'run.json', td / 'ok9' / 'run2' / 'run.json')
++        expect('M4-R8-03', '目录里多出一个运行而 json 里没有：校验不通过', v(o / 'intake.json', td / 'ok9') == 1)
++        # ---- JM-R8-02：启动行里同一槽出现两次
++        def dup_slot(d):
++            t = (d / 'launch.log').read_text()
++            mm = re.search(r' daylight=\S+', t)
++            (d / 'launch.log').write_text(t.replace(mm.group(0), mm.group(0) + mm.group(0), 1))
++        rc, j, _ = run9('dupslot', dup_slot)
++        expect('JM-R8-02', '启动行里 daylight 槽出现两次：启动日志违例', j['fields']['启动日志']['state'] == '违例', j['fields']['启动日志']['text'][:60])
+ 
+ print('负控与正控共 %d 项，%d 项符合预期' % (len(RESULTS), sum(RESULTS)))
+ sys.exit(0 if all(RESULTS) else 1)
+diff -ruN a/regrade.sh b/regrade.sh
+--- a/regrade.sh	2026-12-20 10:06:11
++++ b/regrade.sh	2026-12-20 10:00:11
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+-# 回读冻结的 220、221 实采并复算证据等级（R8）。输入只读。每次运行写进新的 evidence/regrade-<时刻>/，不覆盖旧结果。
+-# 冻结是“回读自冻”，只能得到受限准入。每个子任务的退出码逐个收集：检查类只接受 0，收件类接受 0 或 1（有拒收）。
++# 回读冻结的 220、221 实采并复算证据等级（R9）。输入只读。每次运行写进新的 evidence/regrade-<时刻>/，不覆盖旧结果。
++# 冻结是“回读自冻”，只能得到受限准入。每个子任务的退出码逐个收集：检查类只接受 0；收件类接受 0 或 10（10 专指有拒收），程序出错是 2，不算正常；收件输出另由 verify_intake.py 核完整和运行数。
+ # 任一子任务异常或少一份预期文件，本脚本非零退出，不更新 tmp/last-regrade，现场保留。
+ cd "$(dirname "$0")"; M="$PWD"; export TMPDIR="$M/tmp" PYTHONDONTWRITEBYTECODE=1
+ D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02; A=$D/baseline/A1
+@@ -25,10 +25,11 @@
+   IM=""; for d in $D/frames/b$b/images/*/; do IM="$IM --images $d"; done
+   EX=""; for p in $D/images/b$b/gi-pair/*/report.json; do [ -f "$p" ] && EX="$EX --pair $p"; done
+   [ -d $D/images/b$b/m5east ] && EX="$EX --archive $D/images/b$b/m5east"
+-  step intake-$b "0 1" python3 -B intake.py --out $O/intake-$b --baseline-src $D/baseline/src218 --a1 $A $IM --proof $b=$D/packages/$pk/proof/src --libs $b=$W/planes$b $M1S $EX
++  step intake-$b "0 10" python3 -B intake.py --out $O/intake-$b --baseline-src $D/baseline/src218 --a1 $A $IM --proof $b=$D/packages/$pk/proof/src --libs $b=$W/planes$b $M1S $EX
++  step verify-$b "0" python3 -B verify_intake.py $O/intake-$b/intake.json $D/frames/b$b/images/*/ > $O/verify-$b.log 2>&1
+   want="$want intake-$b/intake.json"
+ done
+ miss=""; for f in $want; do [ -s "$O/$f" ] || miss="$miss $f"; done
+ bad=$(grep -c '^异常' "$O/status.txt")
+ if [ "$bad" != "0" ] || [ -n "$miss" ]; then echo "复算不完整：异常 $bad 项，缺文件：${miss:-无}。未更新指针，现场在 $O"; grep '^异常' "$O/status.txt"; exit 1; fi
+-echo "$O" > tmp/last-regrade; echo "复算完整：$(wc -l < "$O/status.txt") 个子任务全部正常"; date '+复算时刻 %H:%M:%S'
++echo "$O" > tmp/last-regrade; echo "复算完整：子任务正常 $(grep -c '^正常' "$O/status.txt") / 实际执行 $(grep -c . "$O/status.txt")"; date '+复算时刻 %H:%M:%S'
+diff -ruN a/run_checks.sh b/run_checks.sh
+--- a/run_checks.sh	2026-12-20 10:06:11
++++ b/run_checks.sh	2026-12-20 10:00:11
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# 重跑 M1 R8 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
++# 重跑 M1 R9 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
+ set -uo pipefail
+ cd "$(dirname "$0")"
+ M="$PWD"
+diff -ruN a/sync/receipt-fields.md b/sync/receipt-fields.md
+--- a/sync/receipt-fields.md	2026-12-20 10:06:11
++++ b/sync/receipt-fields.md	2026-12-20 10:00:33
+@@ -63,3 +63,11 @@
+ 3. **选库公共表第二版** `libtable2.py`，sha256 `7f514bbebf0b6d6c10f184c4241a44d7f8aa07a0dbd497da45d723d32c93e802`，旧表 `libtable.py` 保留不动。变化：第五个入参 visibility（整数或 None）；晴黄昏走 clear_dusk 需要 weather 为 0 且 visibility 为 0，visibility 为 None 时预期不可判；weather 只认 0、1、2；行号注释改为 scene.rs 1109-1113。新增 `judge(observed, …)`：以 route 记录的 library 为观测值，自报值只作一致性核对，结论为 一致、自报矛盾、真实回退、缺证。新旧判读不一致时取较低等级。
+ 4. 收件验证里一张收据要能用，必须是 check 收据、检查的目录就是该运行源文所在目录、五个槽全部对上。单槽命中只是线索。
+ 5. `apply219` 和 `check` 的报告路径不得已存在、不得是链接、不得与任何输入或产物同路径；apply 先写暂存目录，五库回读一致后整体改名，再发布成功报告。
++
++## 八、R9 更新（10:02 PST，供 M5 只读）
++
++1. grade.py 不变，1168d5df…。
++2. **选库公共表第三版** `libtable3.py`，sha256 `054090a79303d2eff92932a2e35f4e89eba6ed40f8a037fec3011df46f7b8142`。`libtable2.py` 保留不动但不再使用。唯一的行为变化：晴黄昏均衡档缺能见度时，观测到 3 不再判一致，与观测到 2 一样是缺证；观测到 0、1 仍判真实回退。另加 `facts()`，把“有观测、可独立预测、相符”三件事分开报。M5 对 judge(3,1,1,0,True,None) 给缺证，M1 现在相同。
++3. 收件验证只从 flight.csv 的 `visibility` 列读能见度枚举（0-3、全程恒定），没有这一列就是未记录。不读 `visibility_m`，米值与枚举的对应归 M5 的口径。绝不由库号反推。
++4. 夜库 A1 原文回退的“库来源”与静审同一套绑定：check 收据、本臂（或本平面）源目录、五槽全等、声明 a1。借不到就是缺证。
++5. `intake.py` 退出码：0 无矛盾，10 有拒收，2 程序出错。`regrade.sh` 对收件输出另跑 `verify_intake.py` 核 JSON 完整和运行数。
+diff -ruN a/verify_intake.py b/verify_intake.py
+--- a/verify_intake.py	1969-12-31 16:00:00
++++ b/verify_intake.py	2026-12-20 10:00:11
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""verify_intake · 核一份 intake.json 是完整写出的，且运行数等于输入目录里实际的运行数。供 regrade.sh 区分“拒收”和“没跑完”。
++
++    python3 -B verify_intake.py <intake.json> <批次目录>…      退出码 0 完整，1 不完整或对不上
++"""
++import json
++import sys
++from pathlib import Path
++
++
++def main(argv):
++    try:
++        j = json.loads(Path(argv[1]).read_text(encoding='utf-8'))
++    except (OSError, ValueError) as e:
++        print('读不出完整的 JSON：%s' % e)
++        return 1
++    dirs = set()
++    for root in argv[2:]:
++        root = Path(root)
++        dirs |= {p.parent for p in list(root.glob('run.json')) + list(root.glob('*/run.json')) + list(root.glob('*/*/run.json'))}
++    runs = j.get('runs') if isinstance(j, dict) else None
++    if not isinstance(runs, list) or not str(j.get('tool', '')).startswith('intake '):
++        print('不是 intake 的输出')
++        return 1
++    if len(runs) != len(dirs) or {r.get('dir') for r in runs} != {str(d) for d in dirs}:
++        print('运行数对不上：json 里 %d 个，目录里 %d 个' % (len(runs), len(dirs)))
++        return 1
++    if any('grade' not in r or 'fields' not in r for r in runs):
++        print('有运行记录不完整')
++        return 1
++    print('完整：%d 个运行' % len(runs))
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main(sys.argv))

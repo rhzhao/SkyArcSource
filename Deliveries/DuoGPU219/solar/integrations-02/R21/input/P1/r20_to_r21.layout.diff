@@ -1,0 +1,346 @@
+--- ../../../../reviews/R20/07/input/P1/layout.rs	2026-12-20 08:02:53
++++ layout.rs	2026-12-20 08:07:14
+@@ -1,4 +1,16 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R20 (v20).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R21 (v21).
++//!
++//! R21 on top of R20: the R7 to R10 review items of this station, no format,
++//! addressing, switch or public signature change, no new public function.
++//! (A) N07-R9-05: a dirty cluster belongs to a local rebuild and is placed
++//! page by page, `DirtyCluster::placement` never answers `Run`; co-location
++//! stays a full-build matter. (B) N07-R9-05: every entry that writes a
++//! directory checks its shape first (`dir_shape`), so a truncated table or
++//! a tail column out of place is neither read past its end nor written.
++//! (C) N07-R9-09: the publication gate applies to a non-zero aux record the
++//! very rule of the reference reader and of S4 (`aux_sound`), instead of the
++//! wider R3 check. Not done: the gate does not tie the aux mode to the sun.
++//! R21 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R20 on top of R19: the R5 and R6 review items of this station, no format,
+ //! addressing, switch or public signature change and nothing added for row
+@@ -1176,6 +1188,10 @@
+     }
+     /// Last step before publishing. Counts pages and writes the header check.
+     pub fn seal_header(&mut self) {
++        // R21: nothing to seal in less than a header, and no panic.
++        if self.words.len() < HEAD_WORDS {
++            return;
++        }
+         let end = (self.words[H_DIR_WORDS] as usize).min(self.words.len());
+         let used = self.words[HEAD_WORDS..end]
+             .chunks_exact(COARSE_WORDS)
+@@ -1383,20 +1399,19 @@
+             if aux != 0 {
+                 let a = &words[aux + AUX_WORDS * ci..][..AUX_WORDS];
+                 let none = a.iter().all(|x| *x == 0);
+-                let (a0, a1) = (fl(a[0]), fl(a[1]));
+-                let bits = a[2] | a[3];
+-                // Every aux number is tested as a depth. No infinity, NaN or
+-                // out-of-domain value passes, in either mode.
+                 // Without a page the mask is legal only under the page-less
+                 // modifier (J07-R3-03). A dropped page must have left zeros.
++                // R21 (N07-R9-09): a record that is not all zero must pass
++                // the very rule the reference reader and S4 apply to it
++                // (`aux_sound`): depths, no zero pair, both values within the
++                // coarse upper bound, the cover-entry rules. The gate is no
++                // longer wider than the readers.
+                 let sane = if none {
+                     true
+                 } else if state < 2 || partial || (page == 0 && !solo) {
+                     false
+-                } else if mode == AUX_COVER {
+-                    bits != 0 && depth(a0) && depth(a1) && a0 <= a1 && !zero_pair(a0, a1)
+                 } else {
+-                    depth(a0) && (a[1] == empty || depth(a1))
++                    aux_sound(mode, lower, e, a)
+                 };
+                 if !sane {
+                     return Err(Fault::Check);
+@@ -1883,6 +1898,17 @@
+ /// and aux entry are cleared, and the slot it named is listed once in
+ /// `retired`. Run on a forked private directory, then `seal_header`.
+ pub fn invalidate(dir: &mut DirBuf, rect: Rect, retired: &mut Vec<u32>) -> Rect {
++    // R21 (N07-R9-05): a truncated directory or a tail column out of place is
++    // not touched. This function cannot report it: it withdraws nothing and
++    // returns the empty rectangle. `withdraw_rect` returns `Fault::Grid`.
++    if dir_shape(dir).is_err() {
++        return Rect {
++            x0: 0,
++            y0: 0,
++            x1: 0,
++            y1: 0,
++        };
++    }
+     let [cw, ch] = dir.coarse_grid();
+     let p = rect.pages();
+     let p = Rect {
+@@ -2010,7 +2036,8 @@
+ /// when the page number lies above the header capacity. The pool is
+ /// not touched and nothing here decides when the slot may be reused.
+ pub fn retire_entry(dir: &mut DirBuf, ci: usize) -> Option<u32> {
+-    if ci >= dir.cells() {
++    // R21 (N07-R9-05): a misshapen directory is not touched.
++    if dir_shape(dir).is_err() || ci >= dir.cells() {
+         return None;
+     }
+     let page = dir.get(ci).page;
+@@ -2418,7 +2445,10 @@
+         if self.exist != 0x0f {
+             return Placement::Single;
+         }
+-        cluster_placement(want, self.dirty, true)
++        // R21 (N07-R9-05): a dirty cluster belongs to a local rebuild, and a
++        // local rebuild places page by page. Never `Run` here: co-location is
++        // for a full build only, through `cluster_placement(.., true)`.
++        cluster_placement(want, self.dirty, false)
+     }
+ }
+ 
+@@ -2512,6 +2542,8 @@
+ /// the list fails `dirty_check`. Order of a local rebuild: this first, then
+ /// rasterise and commit run by run, then `seal_header` and `check`.
+ pub fn invalidate_ids(dir: &mut DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> Result<u32, Fault> {
++    // R21 (N07-R9-05): shape first, `Fault::Grid`, nothing read or written.
++    dir_shape(dir)?;
+     let [cw, ch] = dir.coarse_grid();
+     dirty_check(ids, cw, ch)?;
+     Ok(retire_sorted(dir, ids, retired))
+@@ -2713,6 +2745,8 @@
+     cursor: &DirtyCursor<'_>,
+     retired: &mut Vec<u32>,
+ ) -> Result<u32, Fault> {
++    // R21 (N07-R9-05): shape first, `Fault::Grid`, nothing read or written.
++    dir_shape(dir)?;
+     if cursor.grid() != dir.coarse_grid() {
+         return Err(Fault::Grid);
+     }
+@@ -2805,7 +2839,8 @@
+ /// `invalidate*` / `retire_entry`. The pool is not touched and nothing here
+ /// decides when the slot may be reused.
+ pub fn detach_page(dir: &mut DirBuf, ci: usize) -> Option<u32> {
+-    if ci >= dir.cells() {
++    // R21 (N07-R9-05): a misshapen directory is not touched.
++    if dir_shape(dir).is_err() || ci >= dir.cells() {
+         return None;
+     }
+     let e = dir.get(ci);
+@@ -2854,6 +2889,8 @@
+     new_cap: u32,
+     detached: &mut Vec<u32>,
+ ) -> Result<u32, Fault> {
++    // R21 (N07-R9-05): shape first, `Fault::Grid`, nothing read or written.
++    dir_shape(dir)?;
+     if new_cap > dir.words[H_PAGE_CAP] {
+         return Err(Fault::Pool);
+     }
+@@ -3288,6 +3325,8 @@
+ /// reported; the private directory is to be discarded all the same.
+ /// Returns the withdrawn rectangle in coarse cells.
+ pub fn withdraw_rect(dir: &mut DirBuf, rect: Rect, retired: &mut Vec<u32>) -> Result<Rect, Fault> {
++    // R21 (N07-R9-05): shape first, `Fault::Grid`, nothing read or written.
++    dir_shape(dir)?;
+     let [gw, gh] = dir.fine_grid();
+     if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 || rect.x1 > gw || rect.y1 > gh {
+         return Err(Fault::Grid);
+@@ -3657,49 +3696,62 @@
+     let bit = mask >> k & 1 != 0;
+     let (a0, a1) = (fl(a[0]), fl(a[1]));
+     let lower = dir[H_FLAGS] & FLAG_LOWER != 0;
++    if mode != AUX_EMPTY && mode != AUX_COVER {
++        return None;
++    }
++    // R21: the record rule is `aux_sound`, shared with the gate.
++    if !aux_sound(mode, lower, e, a) {
++        return Some(0);
++    }
++    if mode == AUX_EMPTY {
++        // Known empty, proven by this metadata alone: no page is read.
++        if bit {
++            return Some(1);
++        }
++        let never = a0 >= z + LIT_MARGIN && (a1 <= z + DARK_NEAR || a0 >= z + DARK_FAR);
++        return never.then_some(0);
++    }
++    (bit && lower && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
++}
++/// R21 (N07-R9-09): the one rule for an aux record that is not all zero,
++/// used by the publication gate and by the reference reader, and the rule of
++/// S4 `s4_summary07`. `e` is the raw coarse entry, already known to be whole
++/// (state 2 or 3, not partial), so its upper bound is a depth and no value of
++/// its page lies above it. `a` is the four-word record.
++/// Day mask: a0 is the least upper bound of an occupied cell, a1 the greatest
++/// lower bound or EMPTY when no cell has one, which a cover entry cannot say;
++/// a cover entry has no empty cell, so its mask is zero.
++/// Dusk mask: a0 is the least lower bound of a covered cell, a1 their
++/// greatest upper bound; a cover entry covers all 64 cells with its own two
++/// bounds, bit for bit.
++fn aux_sound(mode: u32, lower: bool, e: &[u32], a: &[u32]) -> bool {
++    let mask = a[2] as u64 | (a[3] as u64) << 32;
++    let (a0, a1) = (fl(a[0]), fl(a[1]));
+     let cover_entry = e[3] & 3 == 3;
+-    // The upper bound of a whole entry: no value of its page lies above it.
+     let ceiling = fl(e[0]);
+     if mode == AUX_EMPTY {
+-        // a0: least upper bound of an occupied cell. a1: greatest lower bound,
+-        // or EMPTY when no cell has one, which a cover entry cannot say.
+         let a1_ok = if a[1] == EMPTY[1].to_bits() {
+             !cover_entry
+         } else {
+             lower && depth(a1)
+         };
+-        let sound = depth(a0)
++        return depth(a0)
+             && !zero_pair(a0, a1)
+             && a1_ok
+             && a0 <= ceiling
+             && a1 <= ceiling
+             && !(cover_entry && mask != 0);
+-        if !sound {
+-            return Some(0);
+-        }
+-        // Known empty, proven by this metadata alone: no page is read.
+-        if bit {
+-            return Some(1);
+-        }
+-        let never = a0 >= z + LIT_MARGIN && (a1 <= z + DARK_NEAR || a0 >= z + DARK_FAR);
+-        return never.then_some(0);
+     }
+     if mode == AUX_COVER {
+-        // a0: least lower bound of a covered cell. a1: their greatest upper
+-        // bound. A cover entry covers all 64 cells with its own two bounds.
+-        let sound = mask != 0
++        return mask != 0
+             && depth(a0)
+             && depth(a1)
+             && !zero_pair(a1, a0)
+             && a0 <= a1
+             && a1 <= ceiling
+             && (!cover_entry || (a[0] == e[1] && a[1] == e[0] && mask == !0));
+-        if !sound {
+-            return Some(0);
+-        }
+-        return (bit && lower && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2);
+-    }
+-    None
++    }
++    false
+ }
+ 
+ /// CPU reference of the shader lookup, in f32. `frame` is what the host gives:
+@@ -4327,6 +4379,7 @@
+     cursor: &DirtyCursor<'_>,
+     sink: &mut dyn FnMut(u32),
+ ) -> Result<u32, Fault> {
++    dir_shape(dir)?;
+     if cursor.grid() != dir.coarse_grid() {
+         return Err(Fault::Grid);
+     }
+@@ -4733,7 +4786,7 @@
+     }
+ }
+ 
+-// R3 to R20: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R21: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6146,7 +6199,9 @@
+         assert_eq!(cl[2].anchor(), (4, 0));
+         // A partly dirty cluster and an odd-edge cluster place single pages.
+         assert_eq!(cl[0].placement(0b1111), Placement::Single); // clean members keep their slots
+-        assert_eq!(cl[0].placement(0b0110), Placement::Run(2)); // only the rebuilt members need pages
++        // R21 (N07-R9-05): a local rebuild never co-locates, even when only the
++        // rebuilt members need pages (this was Run(2) up to R20).
++        assert_eq!(cl[0].placement(0b0110), Placement::Single);
+         assert_eq!(cl[0].placement(0b1001), Placement::Keep);
+         assert_eq!(cl[2].placement(0b0101), Placement::Single); // odd last column
+         assert_eq!(cl[3].placement(0b0011), Placement::Single); // odd last row
+@@ -6154,7 +6209,10 @@
+         let full: Vec<DirtyCluster> = dirty_clusters(&[0, 1, 5, 6], 5, 3).unwrap().collect();
+         assert_eq!(full, vec![c(0, 0, 0b1111, 0b1111)]);
+         assert!(full[0].whole());
+-        assert_eq!(full[0].placement(0b1011), Placement::Run(3)); // one page missing
++        // R21: still Single from a dirty list, whole cluster or not. A full
++        // build asks `cluster_placement(.., true)` itself.
++        assert_eq!(full[0].placement(0b1011), Placement::Single);
++        assert_eq!(cluster_placement(0b1011, 0b1111, true), Placement::Run(3)); // one page missing
+         assert_eq!(full[0].placement(0b0100), Placement::Single);
+         assert_eq!(dirty_clusters(&[], 5, 3).unwrap().count(), 0);
+ 
+@@ -7025,6 +7083,76 @@
+     }
+ 
+     #[test]
++    fn r21_shape_guards_and_aux_gate() {
++        let (hi, lo) = scene();
++        let columns = COL_NEAR | COL_AUX_EMPTY | COL_SUPER;
++        let (dir, pool, _) = build_with([16, 16], 8, columns, &hi, &lo, None);
++        let n = pool.words.len();
++        assert_eq!(dir.check(n, S, T, MAGIC), Ok(()));
++
++        // No mutating entry touches a truncated directory, or one whose tail
++        // column is out of place. Nothing is read beyond the header, nothing
++        // is written, nothing is reported as retired.
++        let mut shifted = DirBuf {
++            words: dir.words.clone(),
++        };
++        shifted.words[H_AUX_BASE] += 1;
++        let mut bad = vec![
++            DirBuf { words: Vec::new() },
++            DirBuf {
++                words: dir.words[..20].to_vec(),
++            },
++            DirBuf {
++                words: dir.words[..dir.words.len() - 1].to_vec(),
++            },
++            shifted,
++        ];
++        let all = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 16,
++            y1: 16,
++        };
++        let nothing = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 0,
++            y1: 0,
++        };
++        let ids = [0u32, 1];
++        let cursor = DirtyCursor::new(&ids, 2, 2).unwrap();
++        for d in bad.iter_mut() {
++            let before = d.words.clone();
++            let mut retired = Vec::new();
++            assert_eq!(invalidate(d, all, &mut retired), nothing);
++            assert_eq!(invalidate_ids(d, &ids, &mut retired), Err(Fault::Grid));
++            assert_eq!(invalidate_cursor(d, &cursor, &mut retired), Err(Fault::Grid));
++            assert_eq!(withdraw_rect(d, all, &mut retired), Err(Fault::Grid));
++            assert_eq!(truncate_pages(d, 0, &mut retired), Err(Fault::Grid));
++            assert_eq!((retire_entry(d, 0), detach_page(d, 2)), (None, None));
++            assert!(retired.is_empty());
++            assert_eq!(d.words, before);
++        }
++        let mut tiny = DirBuf { words: vec![7; 8] };
++        tiny.seal_header();
++        assert_eq!(tiny.words, vec![7; 8]);
++
++        // The gate refuses an aux record the readers would call bad: here a
++        // value above the coarse upper bound of entry 2 (10), which the gate
++        // of R20 let through.
++        let a = dir.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++        assert!(dir.words[a..a + AUX_WORDS].iter().any(|x| *x != 0));
++        for word in [a, a + 1] {
++            let mut d = DirBuf {
++                words: dir.words.clone(),
++            };
++            d.words[word] = 11.0f32.to_bits();
++            d.seal_header();
++            assert_eq!(d.check(n, S, T, MAGIC), Err(Fault::Check));
++        }
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

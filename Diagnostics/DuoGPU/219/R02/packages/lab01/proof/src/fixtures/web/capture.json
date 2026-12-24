@@ -1,0 +1,118 @@
+{
+  "chrome": "158.0.8127.108",
+  "node": "v22.23.1",
+  "audit": [
+    {
+      "name": "00-skimming",
+      "first": 3,
+      "peak": 2.220446049250313e-16,
+      "at": 94,
+      "web": "b9c19593d403e0046c9859c6b6ec61d782f4e4c600e6d99c867a6e12f2c72d70",
+      "node": "868e37c63661e0eb767cba4f6c59fb769e598293a8027a5c695e73b24a087773"
+    },
+    {
+      "name": "01-level",
+      "first": 3,
+      "peak": 2.220446049250313e-16,
+      "at": 94,
+      "web": "0f50c704e3cf002481f3be976c02a9b290609bd737de882ffd58ae31795918fa",
+      "node": "d0a0a5a628e0ff971e29da8ee0af2531d1f8ccce317f885b7b7afbcfa3d61b55"
+    },
+    {
+      "name": "02-right",
+      "first": 3,
+      "peak": 2.220446049250313e-16,
+      "at": 94,
+      "web": "f8a32cf55e821c0042282ddbe52056847eee6110416ef155b9710bba1b32a191",
+      "node": "b575b075a9e9751936c93bd3b09b432d7df2004b7a1c584d5336a40804821108"
+    },
+    {
+      "name": "03-left",
+      "first": 3,
+      "peak": 2.220446049250313e-16,
+      "at": 94,
+      "web": "f1715c2aaf2d2c34aa9448784e6bf704e8e420ecd8d7579ff441f341b0f3e8c3",
+      "node": "5c72e2404c0bb2f7b83ea830204928ed9ac93f4001315d441f45a343712f636f"
+    },
+    {
+      "name": "04-pitch",
+      "first": 157,
+      "peak": 3.552713678800501e-15,
+      "at": 78,
+      "web": "fdbd5a9d19e45b62a8958e1b6a6ee2e914199b9749de3cd19003554e8ab1d4f8",
+      "node": "d89327b85a650eb2ab641559c7a76b8e2603c1600ed46d6b2dca8e839f71f414"
+    },
+    {
+      "name": "05-roll",
+      "first": 1,
+      "peak": 4.440892098500626e-16,
+      "at": 84,
+      "web": "5e028f3f10b8c0001ca901643b61c10556ce77c118ef8fceb38c510bea3d3ef6",
+      "node": "21e631c32ae3bc0cdb87c915661a81a5066579fbbb626a1a55e250673b31f6b5"
+    },
+    {
+      "name": "06-yaw",
+      "first": 2,
+      "peak": 4.440892098500626e-16,
+      "at": 86,
+      "web": "205f443a477c957bca9c3d5d016714ca21a93ba46808c497b6bbcde6b86eabde",
+      "node": "beaa4c68995897216d5e611566487255417508e878d519df985e7ecde28a21dd"
+    },
+    {
+      "name": "07-power",
+      "first": null,
+      "peak": 0,
+      "at": -1,
+      "web": "52be774976d4ec7a099a2c4f4affeed589a2bdab7a7accdcd3886ecdcd7f5f07",
+      "node": "52be774976d4ec7a099a2c4f4affeed589a2bdab7a7accdcd3886ecdcd7f5f07"
+    },
+    {
+      "name": "08-takeoff",
+      "first": 1232,
+      "peak": 2.7755575615628914e-17,
+      "at": 85,
+      "web": "f4be7b51d0338983a3fdcd0db882e35e651d7501b390a38344ccc30fa33ed538",
+      "node": "53e6cdcddf6a0a20c8bf62097c958415f74111f681d242ecda3f540b8622e852"
+    },
+    {
+      "name": "09-approach",
+      "first": null,
+      "peak": 0,
+      "at": -1,
+      "web": "d8d6bf0db81b742e3d55612b431e099c6304fcf864e30caf7d092392214bae66",
+      "node": "d8d6bf0db81b742e3d55612b431e099c6304fcf864e30caf7d092392214bae66"
+    },
+    {
+      "name": "10-contact",
+      "first": 3,
+      "peak": 2.220446049250313e-16,
+      "at": 94,
+      "web": "8c3731e25eb1b6e31e954554643d92b8bb92ea723ca37bd1f695cfd535430636",
+      "node": "517bb4932faf4116c6a01e6d60ae648c7d99dc9466bd0bbd028d0745bd41dad2"
+    },
+    {
+      "name": "11-stick",
+      "first": 92,
+      "peak": 4.440892098500626e-16,
+      "at": 84,
+      "web": "9229decc6d25013dc864f252d3721b4401032bceb5b2bb9d0dadab16a45c7b08",
+      "node": "84af109e16df97ad8d9da9975165bc3c3b43382c77da57b529cd319de3d6d379"
+    },
+    {
+      "name": "12-raw",
+      "first": 91,
+      "peak": 4.440892098500626e-16,
+      "at": 84,
+      "web": "e9ee1631d6c5489ab4a044626d85d286f3937d9c23e2eef7102655cb856d9eb3",
+      "node": "dcde4f3bdbd068d9145a0704379f324e911affd82353ab455bfd6ec5ccf149a7"
+    },
+    {
+      "name": "13-load",
+      "first": null,
+      "peak": 0,
+      "at": -1,
+      "web": "34d4ac6882ff06ccdae3b3468da908014ae77558fdbd9843b26cbb574d91c720",
+      "node": "34d4ac6882ff06ccdae3b3468da908014ae77558fdbd9843b26cbb574d91c720"
+    }
+  ]
+}

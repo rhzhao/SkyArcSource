@@ -1,0 +1,373 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R16 keeps the R12 assembly marker, R15 signatures and on-device ABI.
++//! R17 keeps the R12 assembly marker, R16 signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -42,15 +42,21 @@
+     })
+ }
+ 
+-fn writer_scratch(page_cap: u32, batched: bool) -> Option<u64> {
++fn writer_scratch(page_cap: u32, batched: bool, full: bool) -> Option<u64> {
+     use std::mem::size_of;
+     let n = if batched { RUN_MAX } else { 1 };
+     // P2 holds an Exact (default on full jobs) outside the strip loop.
+-    // Its Vec header lives here; the bitmap backing is charged separately.
++    // P2 charges the bitmap separately, including the fixed-capacity
++    // full writer. Workers borrow a single shared CSR view.
+     let mut staging = size_of::<Option<Pending>>().checked_mul(n.checked_add(1)?)?
+         .checked_add(size_of::<Exact<'_>>())?
++        .checked_add(size_of::<Option<Indexed<'_>>>())?
+         .checked_add(size_of::<Strip<'_>>())?
+         .checked_add(size_of::<Page>())?;
++    // The local descriptor is already inside Exact.
++    if full {
++        staging = staging.checked_add(size_of::<Claims<'_>>())?;
++    }
+     if page_cap != 0 {
+         // One Body in flush, and one synchronous P1 encoder page while
+         // that Body is borrowed. No slot-count or worker-count multiplier.
+@@ -130,7 +136,7 @@
+     };
+     Ok(WriterBudget {
+         claims: cap.div_ceil(64).checked_mul(8).ok_or(Fault::Size)?,
+-        scratch: writer_scratch(page_cap, batched && full).ok_or(Fault::Size)?,
++        scratch: writer_scratch(page_cap, batched && full, full).ok_or(Fault::Size)?,
+         written,
+         moving,
+         retired: if full { 0 } else { ids },
+@@ -253,7 +259,98 @@
+     }
+ }
+ 
+-/// P2 calls before any vertex gather, with no fusion, quad or day pass.
++/// Shared by all raster workers of one job. Before borrowing, P2 matches
++/// BinTag to the immutable AS, view, rows and snapshot and checks the
++/// selected path. CSR membership alone cannot establish that provenance.
++pub struct Indexed<'a> {
++    ticket: Ticket,
++    view: &'a View,
++    tris: &'a [V],
++    rows: u32,
++    start: &'a [u32],
++    list: &'a [u32],
++    day: bool,
++}
++
++impl<'a> Indexed<'a> {
++    pub fn borrow(
++        ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
++        band: &[[u16; 2]], start: &'a [u32], list: &'a [u32],
++    ) -> Result<Self, Fault> {
++        if !ticket.live() {
++            return Err(Fault::Snapshot);
++        }
++        let day = day_of(view.s).ok_or(Fault::Sun)?;
++        if day {
++            if !upper::supported(view) {
++                return Err(Fault::Grid);
++            }
++        } else {
++            if !lower::PAGE_DUSK || !lower::STRIP_REUSE {
++                return Err(Fault::Check);
++            }
++            // Structural guard, including empty bands. Active-light
++            // identity is checked independently by the frame owner.
++            if !lower::dusk_ready(view, view.s) {
++                return Err(Fault::Sun);
++            }
++        }
++        lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
++        Ok(Self { ticket, view, tris, rows, start, list, day })
++    }
++
++    pub fn raster_strip(
++        &self, ticket: Ticket, rect: Rect, hi: &mut [f32], lo: &mut [f32],
++        all_min: Option<&mut [f32]>, scratch: &mut lower::DuskScratch,
++    ) -> Result<[u64; 2], Fault> {
++        let band = (|| {
++            if ticket != self.ticket {
++                return Err(Fault::Snapshot);
++            }
++            let grid = self.view.grid;
++            let ids = lower::dusk_band(grid, self.rows, rect, self.start, self.list)?;
++            // A dusk local page row may be narrower than a full band.
++            // The daylight path only admits complete full-build strips.
++            if self.day && (rect.x0 != 0 || rect.x1 != grid[0]
++                || rect.y0 % self.rows != 0 || rect.y1 - rect.y0 != self.rows.min(grid[1] - rect.y0))
++            {
++                return Err(Fault::Grid);
++            }
++            if ids.is_empty() {
++                plane_sizes(rect, hi.len(), lo.len(), all_min.as_ref().map(|f| f.len()))?;
++            }
++            Ok(ids)
++        })();
++        let ids = match band {
++            Ok(ids) => ids,
++            Err(fault) => {
++                scratch.reset();
++                reject_planes(hi, lo, all_min);
++                return Err(fault);
++            }
++        };
++        if ids.is_empty() {
++            // Only an authenticated, complete CSR may supply this identity.
++            // Neither a missing stream nor a raw empty id slice reaches it.
++            scratch.reset();
++            hi.fill(EMPTY[0]);
++            lo.fill(EMPTY[1]);
++            if let Some(f) = all_min {
++                f.fill(f32::INFINITY);
++            }
++            return Ok([0, 0]);
++        }
++        // Both owners invalidate their planes on error. Do not gather
++        // again or retry a partially consumed band under the same ticket.
++        if self.day {
++            upper::raster_day_indexed(self.view, self.tris, ids, rect, hi, lo, all_min)
++        } else {
++            raster_dusk_indexed(self.view, self.tris, ids, rect, hi, lo, all_min, scratch)
++        }
++    }
++}
++
++/// R16 nonempty-band entry, also used by Indexed before any vertex gather.
+ /// Its live ticket must cover the complete AS stream and the CSR used
+ /// to borrow this band. Only that owner can certify an empty band.
+ /// Pass the original band even for a narrow exact run: S2 clips to rect.
+@@ -857,7 +954,7 @@
+ /// search a bounded tail only, never a full-pool scan per dirty tile. Slots
+ /// still referenced by any generation must not be in this free list.
+ fn take_slot(
+-    pool: &mut PoolBuf, previous: Option<u32>, cap: u32, dir: &DirBuf, claims: &mut Claims,
++    pool: &mut PoolBuf, previous: Option<u32>, cap: u32, dir: &DirBuf, claims: &mut Claims<'_>,
+ ) -> Result<Option<u32>, Fault> {
+     let n = pool.free.len();
+     if cap == 0 || n == 0 {
+@@ -1101,23 +1198,63 @@
+ // a page reference until the backend has completed that entire page.
+ type Placement = Result<Option<(u32, u32)>, Fault>;
+ 
+-// One transient bit per logical slot. Local jobs take the initial image
+-// after bulk invalidation and before the first slot write. Full builds
+-// retain the lazy per-strip allocation.
+-// This checks DIR uniqueness, not ownership across tickets. It contains
+-// neither a slot list for retirement nor any POOL data. S6 owns Direct.
++// P2 owns the DIR between full-strip calls. Never reuse the contents of
++// a bitmap across that boundary. M2's 16,384 slots fit the same 2 KiB
++// that PeakItems.claimed already reserves. No retained per-thread heap.
++const FULL_WORDS: usize = 16_384 / u64::BITS as usize;
++
+ #[derive(Default)]
+-struct Claims(Option<Vec<u64>>);
++enum Claims<'a> {
++    #[default]
++    Fresh,
++    Fixed(&'a mut [u64], bool),
++    Owned(Vec<u64>),
++}
+ 
+-impl Claims {
+-    // The sole scan site. Exact seeds it after withdrawal, including a
+-    // zero-capacity run. A full strip defers it until the first placement.
+-    // Some(empty) must never be interpreted as "not scanned".
++impl Claims<'_> {
++    fn ready(&self) -> bool {
++        matches!(self, Self::Fixed(_, true) | Self::Owned(_))
++    }
++
++    fn withdraw(&mut self, slot: u32) {
++        match self {
++            Self::Fixed(bits, true) => layout::unclaim(bits, slot),
++            Self::Owned(bits) => layout::unclaim(bits, slot),
++            _ => {} // First scan will see the already withdrawn victim.
++        }
++    }
++
++    // Exact owns its map across the whole authorised run list. Even
++    // Owned(empty) is a completed scan. Full commits seed lazily, once
++    // for all batches in this call, after candidate validated the DIR.
+     fn ensure(&mut self, dir: &DirBuf) -> Result<&mut [u64], Fault> {
+-        if self.0.is_none() {
+-            self.0 = Some(layout::claimed(&dir.words)?);
++        if matches!(self, Self::Fresh) {
++            let mut held = Vec::new();
++            layout::claimed_into(&dir.words, &mut held)?;
++            *self = Self::Owned(held);
+         }
+-        self.0.as_deref_mut().ok_or(Fault::Check)
++        match self {
++            Self::Owned(held) => Ok(held.as_mut_slice()),
++            Self::Fixed(bits, seeded) => {
++                if !*seeded {
++                    let cap = dir.words[layout::H_PAGE_CAP];
++                    if bits.len() != layout::claim_words(cap) {
++                        return Err(Fault::Size);
++                    }
++                    // DirBuf::get masks the row byte on both ABIs.
++                    // Like P1 claimed_into, visit even Unknown entries.
++                    for ci in 0..dir.cells() {
++                        let page = dir.get(ci).page;
++                        if page != 0 && !layout::claim(bits, cap, page - 1) {
++                            return Err(Fault::Check);
++                        }
++                    }
++                    *seeded = true;
++                }
++                Ok(&mut **bits)
++            }
++            Self::Fresh => Err(Fault::Check),
++        }
+     }
+ 
+     fn add(&mut self, dir: &DirBuf, cap: u32, slot: u32) -> Result<(), Fault> {
+@@ -1148,7 +1285,7 @@
+     }
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        body: &Body, claims: &mut Claims,
++        body: &Body, claims: &mut Claims<'_>,
+     ) -> Placement;
+ }
+ 
+@@ -1226,7 +1363,7 @@
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        body: &Body, claims: &mut Claims,
++        body: &Body, claims: &mut Claims<'_>,
+     ) -> Placement {
+         // No strip-sized reservation for empty or coarse-only output.
+         // Make the cleanup record infallible BEFORE taking a free slot.
+@@ -1250,11 +1387,8 @@
+             None => {
+                 let Some(slot) = format.replace(dir, self.pool, dirty, &mut self.weakest, page, ci)?
+                 else { return Ok(None) };
+-                // replace withdrew the only previous reference. If this
+-                // strip has no bitmap yet, claimed() sees the new DIR.
+-                if let Some(held) = claims.0.as_mut() {
+-                    layout::unclaim(held, slot);
+-                }
++                // replace withdrew the only previous reference.
++                claims.withdraw(slot);
+                 claims.add(dir, format.cap, slot)?;
+                 slot
+             }
+@@ -1288,7 +1422,7 @@
+ }
+ 
+ fn direct_result(
+-    dir: &DirBuf, cap: u32, dirty: &mut Dirty, claims: &mut Claims, written: Option<(u32, u32)>,
++    dir: &DirBuf, cap: u32, dirty: &mut Dirty, claims: &mut Claims<'_>, written: Option<(u32, u32)>,
+ ) -> Placement {
+     if let Some((number, code)) = written {
+         if code == 0 || code >= layout::CODE_LIMIT {
+@@ -1320,7 +1454,7 @@
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        body: &Body, claims: &mut Claims,
++        body: &Body, claims: &mut Claims<'_>,
+     ) -> Placement {
+         let written = if format.cap == 0 {
+             None
+@@ -1387,7 +1521,7 @@
+ 
+     fn place(
+         &mut self, format: &Format, dir: &mut DirBuf, dirty: &mut Dirty, ci: u32, page: &Page,
+-        body: &Body, claims: &mut Claims,
++        body: &Body, claims: &mut Claims<'_>,
+     ) -> Placement {
+         let dst = &mut *self.destination;
+         // The ledger owns a FREE -> STAGING transition before invoking
+@@ -1518,7 +1652,7 @@
+     next: usize,
+     remaining_pages: usize,
+     binding: Option<ExactBinding>,
+-    claims: Claims,
++    claims: Claims<'a>,
+     staged: usize,
+     dropped: u32,
+     progress: Progress,
+@@ -1562,7 +1696,7 @@
+             return Err(Fault::Check);
+         }
+         // Format checked the old header count against capacity. Only
+-        // claimed() determines the actual post-withdrawal occupancy.
++        // Claims determines the actual post-withdrawal occupancy.
+         let grid = dir.fine_grid();
+         let mut previous: Option<Rect> = None;
+         let mut remaining_pages = 0usize;
+@@ -1616,7 +1750,7 @@
+         }
+         // Zero capacity still has Some(empty bitmap) on a real run.
+         // Only Local::finish_exact can authorise a zero-run restamp.
+-        match (self.progress, self.strips.is_empty(), self.claims.0.is_some()) {
++        match (self.progress, self.strips.is_empty(), self.claims.ready()) {
+             (Progress::Restamp, true, false) | (Progress::Complete, false, true) =>
+                 self.binding.as_ref(),
+             _ => None,
+@@ -1918,7 +2052,7 @@
+ 
+ fn flush(
+     pending: &mut [Option<Pending>], strip: &Strip<'_>, format: &Format, dir: &mut DirBuf,
+-    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims, batch: Batch,
++    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims<'_>, batch: Batch,
+ ) -> Result<(), Fault> {
+     let n = pending.len();
+     if n == 0 || n > RUN_MAX || (SCORE_CAP && n > 1) {
+@@ -1981,7 +2115,7 @@
+ fn write_clusters(
+     p: Rect, mut free: usize, strip: &Strip<'_>,
+     policy: &Policy, pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
+-    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims,
++    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims<'_>,
+ ) -> Result<(), Fault> {
+     if pending.len() != RUN_MAX || free > format.cap as usize || SCORE_CAP {
+         return Err(Fault::Check);
+@@ -2096,21 +2230,38 @@
+     dir: &mut DirBuf, sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
++    if layout::claim_words(format.cap) == FULL_WORDS {
++        return commit_fixed::<N>(format, rect, hi, lo, floor, dir, sink, policy, dirty);
++    }
+     commit_prepared::<N, false>(
+         format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut Claims::default(),
+     )
+ }
+ 
++// Keep the fixed bitmap out of zero-capacity, Exact and general-cap
++// call frames. The same serial writer lends it to every placement.
++#[inline(never)]
++fn commit_fixed<const N: usize>(
++    format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
++    dir: &mut DirBuf, sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    let mut bits = [0u64; FULL_WORDS];
++    let mut claims = Claims::Fixed(&mut bits, false);
++    commit_prepared::<N, false>(
++        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut claims,
++    )
++}
++
+ fn commit_prepared<const N: usize, const EXACT: bool>(
+     format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+-    claims: &mut Claims,
++    claims: &mut Claims<'_>,
+ ) -> Result<(), Fault> {
+     // Exact::begin already checked the ordered list once. The sole
+     // EXACT caller compared this rectangle with the next list entry
+     // inside Local::submit, under the unchanged private header.
+     if EXACT {
+-        if N != 1 || claims.0.is_none() || sink.cluster_budget().is_some() {
++        if N != 1 || !claims.ready() || sink.cluster_budget().is_some() {
+             return Err(Fault::Check);
+         }
+         plane_sizes(rect, hi.len(), lo.len(), floor.map(|f| f.len()))?;

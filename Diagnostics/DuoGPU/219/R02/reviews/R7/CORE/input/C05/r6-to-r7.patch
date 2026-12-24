@@ -1,0 +1,793 @@
+--- ../../R6/C05/static/src/c05_world.rs	2026-12-20 09:24:03
++++ static/src/c05_world.rs	2026-12-20 09:36:57
+@@ -1,4 +1,4 @@
+-//! C05 R6 (Duo 219 R02) · world edits, per-part versioned publish and
++//! C05 R7 (Duo 219 R02) · world edits, per-part versioned publish and
+ //! save isolation for dynamic-world fixtures. Unwired prototype: compiled
+ //! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+@@ -518,25 +518,12 @@
+                 .clone()
+                 .filter(|s| s.gen == g)
+                 .ok_or(format!("confirm {}: no longer current", g.0))?;
+-            self.forfeited = None;
+-            self.lkg = Some(cur);
+-            self.lkg_intact = true;
+-            self.needs_rebuild = false;
++            self.finish_confirm(cur, vec![]);
+             return Ok(());
+         }
+         match self.probation.take() {
+             Some(p) if p.snap.gen == g => {
+-                self.retired.extend(p.standby);
+-                if self.needs_rebuild {
+-                    let q = std::mem::take(&mut self.quarantine);
+-                    self.retired.extend(
+-                        q.into_iter()
+-                            .filter(|r| !p.snap.parts.contains(&(r.part, r.gen))),
+-                    );
+-                }
+-                self.lkg = Some(p.snap);
+-                self.lkg_intact = true;
+-                self.needs_rebuild = false;
++                self.finish_confirm(p.snap, p.standby);
+                 Ok(())
+             }
+             other => {
+@@ -636,6 +623,25 @@
+                 revert_world_to: Some(lkg.rev),
+             });
+         }
++        // JC-R6-03 failure exit: a frame on the CONFIRMED in-use commit
++        // failed (C01 Sticky) and a core-resource fault cannot be excluded.
++        // Stop frames, quarantine it, drop rollback eligibility, cancel any
++        // build that depends on it, rebuild every part.
++        if self.probation.is_none()
++            && self.forfeited.is_none()
++            && self.lkg.as_ref().is_some_and(|l| l.gen == g)
++            && self.current.as_ref().is_some_and(|c| c.gen == g)
++        {
++            if let Some(b) = self.building.take() {
++                self.retired
++                    .extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++            }
++            self.enter_rebuild(g);
++            return Err(format!(
++                "confirmed commit {} failed: frames stopped, target() rebuilds every part",
++                g.0
++            ));
++        }
+         Err(format!(
+             "fail {}: neither the build nor the probation commit",
+             g.0
+@@ -647,7 +653,11 @@
+         self.fail(g, Fail::Revert)
+     }
+     /// Tiered pressure. Published parts are never retired here (C06-R2-02).
+-    pub fn pressure(&mut self, level: Pressure) -> Vec<Retired> {
++    /// `rollback_pending` (C06-R6-01): true when C01 has returned Rollback
++    /// and the caller has not yet called fail(). Ask Ledger::can_forfeit()
++    /// first. While a rollback is pending the probation and its standby (the
++    /// rollback target's parts) are kept; only L2 drops the build.
++    pub fn pressure(&mut self, level: Pressure, rollback_pending: bool) -> Vec<Retired> {
+         // Order (C06-R3-01, proven by static/joint_test.rs against C01's
+         // budget219.rs): standby goes into the returned list AND stays in
+         // take_retired(); the probation ends without rollback; L2 drops the
+@@ -656,7 +666,11 @@
+         // forfeit, C01 still protects them and retire_part returns nothing).
+         // The published snapshot is never retired.
+         let mut out = vec![];
+-        if let Some(p) = self.probation.take() {
++        if let Some(p) = if rollback_pending {
++            None
++        } else {
++            self.probation.take()
++        } {
+             out.extend(p.standby);
+             self.forfeited = Some(p.snap.gen);
+             self.lkg = None;
+@@ -769,6 +783,24 @@
+     }
+     pub fn lkg(&self) -> Option<&Snapshot> {
+         self.lkg.as_ref().filter(|_| self.lkg_intact)
++    }
++    /// The single confirm finalizer (C06-R6-05, JC-R6-03): both the
++    /// probation path and the pressure-forfeited path end here. Standby and
++    /// quarantined versions not used by `snap` are handed over exactly once,
++    /// then the rebuild flag is cleared.
++    fn finish_confirm(&mut self, snap: Snapshot, standby: Vec<Retired>) {
++        let mut out: Vec<Retired> = standby;
++        out.extend(std::mem::take(&mut self.quarantine));
++        out.retain(|r| !snap.parts.contains(&(r.part, r.gen)));
++        for r in out {
++            if !self.retired.contains(&r) {
++                self.retired.push(r);
++            }
++        }
++        self.forfeited = None;
++        self.lkg = Some(snap);
++        self.lkg_intact = true;
++        self.needs_rebuild = false;
+     }
+     /// C06-R5-02: quarantine the failed in-use snapshot (frames stop:
+     /// snapshot() is None), drop every fingerprint, and remember the failed
+@@ -2342,9 +2374,9 @@
+         let g = p.target(Delta::GEOM, 2, &[]).unwrap();
+         let (_, vv) = p.building().unwrap();
+         p.deliver(g, Part::Rt, vv).unwrap();
+-        p.pressure(Pressure::L1);
++        p.pressure(Pressure::L1, false);
+         assert!(p.take_retired().is_empty(), "L1 keeps the build");
+-        p.pressure(Pressure::L2);
++        p.pressure(Pressure::L2, false);
+         assert_eq!(
+             p.take_retired(),
+             vec![Retired {
+@@ -2356,7 +2388,7 @@
+         assert_eq!(p.pending(), Delta::GEOM, "edit stays pending after L2");
+         p.target(Delta::NONE, 3, &[]).unwrap();
+         let s2 = deliver_all(&mut p);
+-        p.pressure(Pressure::L1);
++        p.pressure(Pressure::L1, false);
+         let r = p.take_retired();
+         assert_eq!(r.len(), 7, "standby released early");
+         assert!(r.iter().all(|x| x.gen == s1.gen));
+@@ -2647,7 +2679,7 @@
+         let s1 = published(&mut p, Delta::ALL, 1);
+         p.target(Delta::GEOM, 2, &[]).unwrap();
+         let s2 = deliver_all(&mut p);
+-        let handed = p.pressure(Pressure::L1);
++        let handed = p.pressure(Pressure::L1, false);
+         assert_eq!(
+             handed.len(),
+             7,
+@@ -2668,7 +2700,7 @@
+         p.target(Delta::LIGHT, 3, &[]).unwrap();
+         // Without a later confirm, the next edit is still allowed.
+         let s3 = deliver_all(&mut p);
+-        p.pressure(Pressure::L2);
++        p.pressure(Pressure::L2, false);
+         // R5 (C06-R4-01): nothing new starts on an unconfirmed commit.
+         assert!(p.target(Delta::LIGHT, 4, &[]).is_err());
+         assert!(p.lkg().is_none() && p.snapshot() == Some(&s3));
+@@ -2794,7 +2826,7 @@
+         published(&mut p, Delta::ALL, 1);
+         p.target(Delta::GEOM, 2, &[]).unwrap();
+         let s2 = deliver_all(&mut p);
+-        p.pressure(Pressure::L1);
++        p.pressure(Pressure::L1, false);
+         let _ = p.take_retired();
+         // C06 example: s3 started before s2 is confirmed -> refused now.
+         assert!(p.target(Delta::LIGHT, 3, &[]).is_err());
+@@ -2890,7 +2922,7 @@
+         published(&mut q, Delta::ALL, 1);
+         q.target(Delta::GEOM, 2, &[]).unwrap();
+         let s2 = deliver_all(&mut q);
+-        q.pressure(Pressure::L1);
++        q.pressure(Pressure::L1, false);
+         assert!(q.fail(s2.gen, Fail::Revert).is_err());
+         assert!(q.confirm(s2.gen).is_err());
+         assert!(q.rollback_to_lkg().is_err());
+@@ -2924,7 +2956,7 @@
+         published(&mut p, Delta::ALL, 1);
+         p.target(Delta::GEOM, 2, &[]).unwrap();
+         let s2 = deliver_all(&mut p);
+-        p.pressure(Pressure::L1);
++        p.pressure(Pressure::L1, false);
+         assert!(
+             p.drop_parts(&[Part::Rt]).is_err(),
+             "forfeited and unconfirmed: queued, not published"
+@@ -2991,4 +3023,71 @@
+             .iter()
+             .any(|i| i.owner == 0 && i.effect == Effect::Main));
+     }
++    // ---- R7: C06-R6 counterexamples ----
++
++    #[test]
++    fn r6_01_pressure_while_rollback_pending_keeps_the_target() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s1 = published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        // C01 said Rollback; before fail() runs, pressure arrives.
++        let handed = p.pressure(Pressure::L1, true);
++        assert!(handed.is_empty(), "standby (S1 parts) kept");
++        assert_eq!(p.in_probation(), Some(s2.gen));
++        let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++        assert_eq!(fb.snapshot.parts, s1.parts, "rollback to S1 still possible");
++        assert!(!p.needs_rebuild());
++        // Control: without a pending rollback the old behaviour stays.
++        p.target(Delta::GEOM, 3, &[]).unwrap();
++        deliver_all(&mut p);
++        assert_eq!(p.pressure(Pressure::L1, false).len(), 7);
++    }
++
++    #[test]
++    fn r6_05_rebuild_then_pressure_then_confirm_retires_the_quarantine_once() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap();
++        let s2 = deliver_all(&mut p);
++        let _ = p.pressure(Pressure::L1, false);
++        let _ = p.take_retired();
++        assert!(p.fail(s2.gen, Fail::Revert).is_err()); // quarantine S2's parts
++        p.target(Delta::LIGHT, 3, &[]).unwrap();
++        let s3 = deliver_all(&mut p);
++        let _ = p.pressure(Pressure::L1, false); // path B: pressure before confirm
++        let _ = p.take_retired();
++        p.confirm(s3.gen).unwrap();
++        let r = p.take_retired();
++        let q: Vec<Retired> = r.iter().copied().filter(|x| x.gen == s2.gen).collect();
++        assert_eq!(
++            q.len(),
++            7,
++            "S2 quarantine retired exactly once via the forfeited path"
++        );
++        assert!(!p.needs_rebuild() && p.lkg() == Some(&s3));
++        assert!(p.take_retired().is_empty());
++    }
++
++    #[test]
++    fn r6_jc03_confirmed_commit_failure_has_an_exit() {
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let s1 = published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap(); // a build depending on S1
++        assert!(
++            p.fail(s1.gen, Fail::Revert).is_err(),
++            "Sticky on a confirmed commit: rebuild exit"
++        );
++        assert!(p.needs_rebuild() && p.snapshot().is_none() && p.lkg().is_none());
++        assert!(p.building().is_none(), "dependent build cancelled");
++        assert!(p.confirm(s1.gen).is_err());
++        p.target(Delta::LIGHT, 3, &[]).unwrap();
++        assert_eq!(p.needed().len(), 7);
++        let s3 = deliver_all(&mut p);
++        p.confirm(s3.gen).unwrap();
++        assert_eq!(
++            p.take_retired().iter().filter(|r| r.gen == s1.gen).count(),
++            7
++        );
++    }
+ }
+--- ../../R6/C05/static/joint_test.rs	2026-12-20 09:24:39
++++ static/joint_test.rs	2026-12-20 09:37:26
+@@ -1,7 +1,7 @@
+ //! C05 R5 · joint test (R6): this round static Publisher with the newest real
+ //! C01 budget219.rs (C01 R5), in place. CPU only.
+ //!   rustc --edition 2021 --test static/joint_test.rs -o tmp/joint && tmp/joint --nocapture
+-#[path = "../../../R6/C01/budget219.rs"]
++#[path = "../../../R7/C01/budget219.rs"]
+ #[allow(dead_code)]
+ mod c01;
+ #[path = "src/c05_world.rs"]
+@@ -99,7 +99,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    let handed = p.pressure(Pressure::L1);
++    let handed = p.pressure(Pressure::L1, !l.can_forfeit());
+     // C01 R4: retiring before the forfeit is now reported as refused.
+     let probe = l.retire_part(handed[0].part as u8, handed[0].gen.0);
+     assert!(
+@@ -190,7 +190,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    p.pressure(Pressure::L1);
++    p.pressure(Pressure::L1, !l.can_forfeit());
+     let items: Vec<(u8, u64)> = p
+         .take_retired()
+         .iter()
+@@ -239,7 +239,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    p.pressure(Pressure::L1);
++    p.pressure(Pressure::L1, !l.can_forfeit());
+     let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+     assert!(l.forfeit_rollback(&items).refused.is_empty());
+     // Two frames on s2 in flight.
+@@ -262,3 +262,82 @@
+     assert!(p.snapshot().is_none());
+     println!("r5_01 joint: ok");
+ }
++
++#[test]
++fn r6_01_rollback_pending_then_pressure_then_rollback() {
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    let s2 = build(&mut p, Delta::GEOM, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s2, true, &leases, Outcome::GpuError), Verdict::Rollback);
++    // Pressure arrives before fail(): ask the ledger first (C06-R6-01).
++    let pending = !l.can_forfeit();
++    assert!(pending, "C01 reports the rollback as pending");
++    let handed = p.pressure(Pressure::L2, pending);
++    assert!(handed.is_empty(), "S1 standby kept for the rollback");
++    let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++    assert_eq!(fb.snapshot.parts, s1.parts);
++    l.advance_with(&snap(&fb.snapshot), How::Rollback, vec![]).unwrap();
++    let mut refused = 0;
++    for r in p.take_retired() {
++        refused += l.retire_part(r.part as u8, r.gen.0).refused.len();
++    }
++    assert_eq!(refused, 0);
++    let v = frame(&mut l, &fb.snapshot, false, &leases, Outcome::Completed);
++    println!("frame after rollback under pressure: {v:?}");
++    let freed = l.collect();
++    let s1_ids: Vec<_> = s1.parts.iter().map(|&(part, g)| leases[&(part as u8, g.0)].id()).collect();
++    assert!(freed.iter().all(|f| !s1_ids.contains(&f.id)), "no S1 lease released");
++    println!("r6_01 joint: ok (released {})", freed.len());
++}
++
++#[test]
++fn r6_05_rebuild_pressure_confirm_retires_quarantine_with_no_refusal() {
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    let s2 = build(&mut p, Delta::GEOM, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    let _ = p.pressure(Pressure::L1, !l.can_forfeit());
++    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
++    assert!(l.forfeit_rollback(&items).refused.is_empty());
++    let v2 = frame(&mut l, &s2, false, &leases, Outcome::GpuError);
++    println!("S2 forfeited frame failed: {v2:?}");
++    assert!(p.fail(s2.gen, Fail::Revert).is_err() && p.needs_rebuild());
++    // Rebuild S3, pressure again before its confirm.
++    let s3 = build(&mut p, Delta::LIGHT, 3);
++    admit_new(&mut l, &s3, &mut leases);
++    l.advance_with(&snap(&s3), How::Publish, vec![]).unwrap();
++    let _ = p.pressure(Pressure::L1, !l.can_forfeit());
++    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
++    let _ = l.forfeit_rollback(&items);
++    let v3 = frame(&mut l, &s3, false, &leases, Outcome::Completed);
++    println!("S3 first frame: {v3:?}");
++    p.confirm(s3.gen).unwrap();
++    let mut retired = 0;
++    let mut refused = 0;
++    for r in p.take_retired() {
++        let x = l.retire_part(r.part as u8, r.gen.0);
++        retired += x.retired.len();
++        refused += x.refused.len();
++    }
++    println!("quarantine handover: retired {retired}, refused {refused}");
++    assert_eq!(refused, 0);
++    assert!(!p.needs_rebuild());
++    // A later edit can still be committed.
++    p.target(Delta::LIGHT, 4, &[]).unwrap();
++    println!("r6_05 joint: ok");
++}
+--- ../../R6/C05/diagnostic/decide222.py	2026-12-20 09:25:11
++++ diagnostic/decide222.py	2026-12-20 09:36:02
+@@ -1,4 +1,4 @@
+-"""C05 R6 · offline decision tool (DYN219 stage only; PUB219 publication is judged by check222/compare222) for the 222 --dynamic219 diagnostic (read only).
++"""C05 R7 · offline decision tool (DYN219 stage only; PUB219 publication is judged by check222/compare222) for the 222 --dynamic219 diagnostic (read only).
+ 
+ Usage (R4-compatible): python3 -I -B decide222.py LOG [LOG ...] [--dyn219 PATH] [--json]
+        python3 -I -B decide222.py --self-test
+@@ -28,7 +28,9 @@
+ R6 (C06-R5-09/12): every line is parsed with NaN/Infinity rejected and every
+ used field type-checked; any malformed input is a HARD finding for that file
+ (never a crash). Paint needs applied exactly true and note exactly "".
+-Exit: 0 PASS (DYN219 stage only, no device claim), 1 BLOCKED, 2 INCOMPLETE/PREFLIGHT.
++Exit (R7, C06-R6-04): 3 STAGE-CONSISTENT (DYN219 evidence stage only, never an
++overall pass), 1 BLOCKED, 2 INCOMPLETE/PREFLIGHT. decide222 alone never returns
++0; overall acceptance needs check222 (exit 0) and C01 compare222 as well.
+ """
+ from pathlib import Path
+ import json
+@@ -233,7 +235,7 @@
+     elif incomplete:
+         d, e = 'INCOMPLETE', 2
+     else:
+-        d, e = 'PASS (DYN219 stage only, no device claim; PUB219 not judged here)', 0
++        d, e = 'STAGE-CONSISTENT (DYN219 stage only; not a pass; PUB219 judged by check222/compare222)', 3
+     return {'decision': d, 'exit': e, 'hard': hard, 'incomplete': incomplete, 'notes': notes}
+ 
+ 
+@@ -268,9 +270,9 @@
+         def run(name, paths, want, dyn=None):
+             r = decide(paths, dyn)
+             cases.append((name, r['exit'] == want, r['decision'], r['hard'][:2] + r['incomplete'][:2]))
+-        run('eight real modes -> PASS', allf, 0)
++        run('eight real modes -> STAGE-CONSISTENT exit 3 (never 0)', allf, 3)
+         here_rs = next((p / 'R4dyn/C05/dynamic/dyn219.rs' for p in here.parents if (p / 'R4dyn/C05/dynamic/dyn219.rs').exists()), None)
+-        run('eight real modes + --dyn219 cross-check -> PASS', allf, 0, here_rs)
++        run('eight real modes + --dyn219 cross-check -> exit 3', allf, 3, here_rs)
+         run('base only -> PREFLIGHT', [files['base']], 2)
+         run('missing move (redo present) -> INCOMPLETE', [files[m] for m in MODES if m != 'move'], 2)
+         trunc = Path(td) / 'undo_trunc.log'
+--- ../../R6/C05/diagnostic/check222.py	2026-12-20 09:21:57
++++ diagnostic/check222.py	2026-12-20 09:35:52
+@@ -1,9 +1,13 @@
+-"""C05 R6 (R5 + C06-R5-07/08/09/12: PUB219 must exist and be sealed, complete classes, strict paint, robust args) · offline check of one batch of 222 logs against C05's
++"""C05 R7 (R6 + C06-R6-02/06, JC-R6-02: recomputed seals, launch binding, observed RT, six shots, exit 0/3/2/1) · offline check of one batch of 222 logs against C05's
+ independent expectations (evidence/expect222.json, built by expect222.py
+ from dry222a's own code). Read only; changes no package and no evidence gate.
+ 
+ Usage: python3 -I -B check222.py [--expect expect222.json] [--platform ios|mac] [--working-set BYTES] [--rt off] BASE.log MODE.log [...]
+-       (flags in any order; R5 order still accepted). Exit 0 consistent, 1 HARD, 2 UNDECIDABLE/INCOMPLETE.
++       (flags in any order; R5/R6 command lines still accepted).
++Exit: 0 overall consistent with every item proven by the logs; 3 evidence
++stage consistent but some overall item unproven (no launch id, profile only
++declared, RT not observed...); 2 required evidence missing; 1 contradiction.
++With the current 222 capture format (no shared launch id) the best is 3.
+ R6: every log must carry exactly one complete C05 DYN219 launch AND one PUB219
+ launch: start first, end last, seq 0..n strictly increasing, end.lines and
+ end.content match, every line edit == the DYN219 mode and build == 222;
+@@ -54,7 +58,7 @@
+ 
+ 
+ def load(path):
+-    pub, dyn, order = [], {}, []
++    pub, raw, dyn, order = [], [], {}, []
+     def finite(c):
+         raise ValueError(f'non-finite {c}')
+     for n, line in enumerate(Path(path).read_text(errors='replace').splitlines(), 1):
+@@ -70,6 +74,7 @@
+                 raise ValueError(f'{path}:{n}: {tag[:6]} line is not an object')
+             if sink == 'pub':
+                 pub.append(ev)
++                raw.append(line[i:].rstrip('\r\n'))
+             elif 'src' not in ev and 'event' in ev:
+                 order.append(ev['event'])
+                 dyn[ev['event']] = ev
+@@ -93,6 +98,23 @@
+     bad = [e.get('seq') for e in pub if e.get('edit') != mode or e.get('build') != 222]
+     if bad:
+         raise ValueError(f'{path}: PUB219 lines {bad[:5]} not edit={mode} build=222')
++    # C06-R6-02: recompute both seals with C01's algorithm (compare222.seal).
++    if 'all' not in end or 'pub' not in end:
++        raise LookupError(f'{path}: PUB219 end has no all/pub seal')
++    if end['all'] != seal(raw[:-1]):
++        raise ValueError(f'{path}: PUB219 all-seal does not match the lines (edited or spliced)')
++    if end['pub'] != seal([l for l, e in zip(raw, pub) if e.get('kind') == 'content']):
++        raise ValueError(f'{path}: PUB219 content seal does not match the content lines')
++    meta = {'launch': None, 'rt': None, 'platform': dyn['plan'].get('platform') or pub[0].get('platform')}
++    la, lb = dyn['plan'].get('launch'), pub[0].get('launch')
++    if la is not None or lb is not None:
++        if la != lb:
++            raise ValueError(f'{path}: DYN219 launch {la!r} != PUB219 launch {lb!r}: two launches spliced')
++        meta['launch'] = la
++    # C06-R6-06: an app-declared unavailable required channel is not evidence.
++    for e in pub:
++        if e.get('kind') == 'unavailable' and e.get('ch') in ('main', 'mirror', 'shadow'):
++            raise LookupError(f'{path}: required channel {e.get("ch")} declared unavailable ({e.get("name")})')
+     sums = {}
+     for e in pub:
+         if e.get('kind') != 'content' or 'regions' not in e:
+@@ -115,16 +137,68 @@
+         regs = sums.get((ch, None))
+         if not regs or any(r not in regs for r in ('old', 'near', 'far', 'rest')):
+             raise LookupError(f'{path}: {ch} content with old/near/far/rest regions missing')
+-    return mode, sums, dyn
++    # JC-R6-02: this launch's six shots against its own content.
++    shots = [e for e in pub if e.get('kind') == 'shot']
++    if [e.get('image') for e in shots] != list(range(1, 7)) or [e.get('view') for e in shots] != VIEW_LABELS:
++        raise LookupError(f'{path}: shots {[e.get("image") for e in shots]} / views not exactly DYN-01..06 in order')
++    if len({e.get('serial') for e in shots}) != 6:
++        raise ValueError(f'{path}: shot serials repeat')
++    rts = set()
++    blas_tot = {r: sum(v.get(r, 0) for (ch, c), v in sums.items() if ch == 'blas') for r in ('old', 'near', 'far')}
++    for e in shots:
++        rt = (e.get('obs') or {}).get('rt', {}).get('s')
++        rts.add(rt)
++        fr = e.get('in_frustum')
++        if not isinstance(fr, dict):
++            raise LookupError(f'{path}: shot {e.get("image")} has no in_frustum')
++        for ch in ('main', 'shadow') + (('blas',) if rt == 'yes' else ()):
++            for r in ('old', 'near', 'far'):
++                pair = (fr.get(ch) or {}).get(r)
++                if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in pair)):
++                    raise LookupError(f'{path}: shot {e.get("image")} in_frustum {ch}/{r} missing')
++                seen_, total = pair
++                want = blas_tot[r] if ch == 'blas' else sums[(ch, None)][r]
++                if not 0 <= seen_ <= total or total != want:
++                    raise ValueError(f'{path}: shot {e.get("image")} {ch}/{r} seen/total {pair} vs content {want}')
++    if len(rts) == 1 and rts <= {'yes', 'no'}:
++        meta['rt'] = rts.pop()
++    return mode, sums, dyn, meta
+ 
+ 
++M64 = (1 << 64) - 1
++UNPROVEN = []
++VIEW_LABELS = ['old_front', 'old_back', 'move_front', 'move_back', 'rebuild_front', 'rebuild_back']
++
++
++def _fnv(h, data):
++    for b in data:
++        h = ((h ^ b) * 0x100000001B3) & M64
++    return h
++
++
++def _mix(x):
++    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
++    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
++    return x ^ (x >> 31)
++
++
++def seal(lines):
++    """Same algorithm as C01 R6 compare222.seal (lines = raw 'PUB219 {...}' strings)."""
++    seed, ordered, total = 0xCBF29CE484222325, 0, 0
++    for n, line in enumerate(lines):
++        own = _fnv(seed, line.encode())
++        ordered = _fnv(seed if n == 0 else ordered, own.to_bytes(8, 'little'))
++        total = (total + _mix(own ^ 0x9E3779B97F4A7C15)) & M64
++    return {'n': len(lines), 'h': f'{ordered:016x}', 'm': f'{total:016x}'}
++
++
+ PLATFORM = {'name': None, 'ws': None, 'rt_off': False}
+ 
+ 
+-def profile(base):
++def profile(base, rt_obs=None):
+     classes = {int(c) for (ch, c), regs in base.items() if ch == 'blas' and sum(regs.values()) > 0}
+     if not classes:
+-        return ('no_rt' if PLATFORM['rt_off'] else 'unobserved'), None
++        return ('no_rt' if rt_obs == 'no' else 'unobserved'), None
+     open_ = max(classes) + 1
+     if 4 in classes:
+         return 'mobile', open_
+@@ -138,6 +212,7 @@
+ 
+ def check(logs):
+     hard, undecidable, ok = [], [], []
++    UNPROVEN.clear()
+     runs = []
+     for p in logs:
+         try:
+@@ -148,6 +223,18 @@
+             hard.append(f'{p}: {type(e).__name__}: {e}')
+     if hard or undecidable:
+         return hard, undecidable, ok
++    rts = {r[3]['rt'] for r in runs}
++    rt_obs = rts.pop() if len(rts) == 1 else None
++    if None in {r[3]['rt'] for r in runs} or rt_obs is None:
++        UNPROVEN.append('RT state not observed consistently in shot.obs.rt')
++    if PLATFORM['rt_off'] and rt_obs == 'yes':
++        hard.append('--rt off contradicts shot.obs.rt = yes')
++    if not all(r[3]['launch'] for r in runs):
++        UNPROVEN.append('same launch for DYN219 and PUB219: no shared launch id field in the logs')
++    plats = {r[3]['platform'] for r in runs}
++    if PLATFORM['name'] and plats != {None} and plats != {PLATFORM['name']}:
++        hard.append(f'--platform {PLATFORM["name"]} contradicts logged platform {plats}')
++    runs = [r[:3] for r in runs]
+     seen = [r[0] for r in runs]
+     for m in SITES:
+         if seen.count(m) != 1:
+@@ -155,10 +242,13 @@
+     base = next((r for r in runs if r[0] == 'base'), None)
+     if base is None:
+         return ['no base launch'], [], []
+-    prof, open_ = profile(base[1])
++    prof, open_ = profile(base[1], rt_obs)
+     ok.append(f'profile {prof}, open {open_}')
++    classes = {int(c) for (ch, c), regs in base[1].items() if ch == 'blas' and sum(regs.values()) > 0}
++    if prof in K06_BY_CLASS and 4 not in classes and plats == {None}:
++        UNPROVEN.append(f'tier profile {prof} only declared (--platform/--working-set), not proven by the log')
+     if prof == 'unobserved':
+-        undecidable.append('INCOMPLETE no BLAS content and no --rt off: RT state not observed; BLAS not judged')
++        undecidable.append('INCOMPLETE no BLAS content and RT not observed off: BLAS not judged')
+     if prof in K06_BY_CLASS:
+         need = [c for c in range(open_) if K06_BY_CLASS[prof][c] > 0]
+         for mode, sums, _ in runs:
+@@ -212,36 +302,69 @@
+ 
+ def self_test():
+     import tempfile
+-    def log(mode, prof, open_, deltas, paint=None, note=''):
++    def finalize(dyn, pub, mode, launch=None):
++        """Number, stamp and seal one launch exactly as the C01 collector does."""
++        if launch is not None:
++            dyn[0]['launch'] = launch
++            pub[0]['launch'] = launch
++        pub = [dict(e) for e in pub if e.get('kind') != 'end']
++        for i, e in enumerate(pub):
++            e.update(seq=i, edit=mode, build=222)
++        lines = ['PUB219 ' + json.dumps(e) for e in pub]
++        content = [l for l, e in zip(lines, pub) if e['kind'] == 'content']
++        end = {'seq': len(pub), 'edit': mode, 'build': 222, 'kind': 'end', 'lines': len(pub), 'content': len(content),
++               'shots': sum(e['kind'] == 'shot' for e in pub), 'pub': seal(content), 'all': seal(lines)}
++        lines.append('PUB219 ' + json.dumps(end))
++        return ''.join('DYN219 ' + json.dumps(e) + '\n' for e in dyn) + ''.join(l + '\n' for l in lines)
++
++    def parse(text):
++        dyn = [json.loads(l[7:]) for l in text.splitlines() if l.startswith('DYN219 ')]
++        pub = [json.loads(l[7:]) for l in text.splitlines() if l.startswith('PUB219 ')]
++        return dyn, pub
++
++    def log(mode, prof, open_, deltas, paint=None, note='', launch='L1', rt=None):
+         dyn = [{"event": "plan", "mode": mode, "applied": True, "note": note}, {"event": "k06"}, {"event": "sites"}, {"event": "stream"}]
+         pub = [{"kind": "start", "schema": 2}]
+         base = {'old': 3300, 'near': 0, 'far': 0, 'rest': 99}
++        tot = {r: base[r] + deltas.get(r, 0) * K for r in base}
+         for ch in ('main', 'mirror', 'shadow'):
+             for page in ('district/0', 'district/1'):
+-                tot = {r: base[r] + deltas.get(r, 0) * K for r in base}
+                 reg = {r: {'n': tot[r] // 2 if page == 'district/0' else tot[r] - tot[r] // 2} for r in base}
+                 pub.append({'kind': 'content', 'ch': ch, 'name': page, 'regions': reg})
++        blas = {r: 0 for r in ('old', 'near', 'far')}
+         if prof != 'no_rt':
+             for c in range(min(open_, 4 if prof == 'desktop' else 5)):
+                 k06 = K06_BY_CLASS[prof][c]
+                 reg = {'old': {'n': 7 + k06 + deltas.get('old', 0) * k06}, 'near': {'n': deltas.get('near', 0) * k06}, 'far': {'n': deltas.get('far', 0) * k06}, 'rest': {'n': 50}}
++                for r in blas:
++                    blas[r] += reg[r]['n']
+                 pub.append({'kind': 'content', 'ch': 'blas', 'name': f'class/{c}', 'regions': reg})
+-        pub.append({'kind': 'end', 'lines': len(pub), 'content': sum(e['kind'] == 'content' for e in pub)})
+-        for i, e in enumerate(pub):
+-            e.update(seq=i, edit=mode, build=222)
++        rt = rt or ('no' if prof == 'no_rt' else 'yes')
++        for i, lab in enumerate(VIEW_LABELS, 1):
++            fr = {ch: {r: [tot[r], tot[r]] for r in ('old', 'near', 'far')} for ch in ('main', 'shadow')}
++            if rt == 'yes':
++                fr['blas'] = {r: [blas[r], blas[r]] for r in blas}
++            pub.append({'kind': 'shot', 'image': i, 'view': lab, 'serial': 100 + i, 'in_frustum': fr, 'obs': {'rt': {'s': rt}}})
+         dyn += [{"event": "shells", **(paint or {'painted_k06_faces': 0, 'painted_other_faces': 0, 'painted': 0})}, {"event": "views"}, {"event": "verdict", "ok": True}]
+-        return ''.join('DYN219 ' + json.dumps(e) + '\n' for e in dyn) + ''.join('PUB219 ' + json.dumps(e) + '\n' for e in pub)
++        return finalize(dyn, pub, mode, launch)
++
+     def reseal(text, extra):
+-        """Insert one PUB219 event before end and reseal seq/counts (a valid launch)."""
+-        dyn = [l for l in text.splitlines() if l.startswith('DYN219 ')]
+-        pub = [json.loads(l[7:]) for l in text.splitlines() if l.startswith('PUB219 ')]
++        dyn, pub = parse(text)
++        pub = [e for e in pub if e['kind'] != 'end']
++        pub.insert(len(pub) - 6, dict(extra))
++        return finalize(dyn, pub, pub[0]['edit'])
++
++    def reseal_drop(text, name):
++        dyn, pub = parse(text)
++        pub = [e for e in pub if e['kind'] != 'end' and e.get('name') != name]
+         mode = pub[0]['edit']
+-        pub.insert(len(pub) - 1, dict(extra))
+-        pub[-1]['lines'] = len(pub) - 1
+-        pub[-1]['content'] = sum(e['kind'] == 'content' for e in pub)
+-        for i, e in enumerate(pub):
+-            e.update(seq=i, edit=mode, build=222)
+-        return '\n'.join(dyn) + '\n' + ''.join('PUB219 ' + json.dumps(e) + '\n' for e in pub)
++        cls = sum(1 for e in pub if e.get('ch') == 'blas')
++        # keep shot blas totals consistent with the remaining content
++        tot = {r: sum(e['regions'][r]['n'] for e in pub if e.get('ch') == 'blas') for r in ('old', 'near', 'far')}
++        for e in pub:
++            if e['kind'] == 'shot' and 'blas' in e['in_frustum']:
++                e['in_frustum']['blas'] = {r: [tot[r], tot[r]] for r in tot}
++        return finalize(dyn, pub, mode)
+     cases = []
+     with tempfile.TemporaryDirectory() as td:
+         def batch(prof, open_, tweak=None, platform=None):
+@@ -313,15 +436,6 @@
+         h, u, _ = check(allno)
+         cases.append(('eight launches without PUB219 -> INCOMPLETE, never 0', bool(u) and not (not h and not u)))
+         drop3 = lambda t: reseal_drop(t, 'class/3')
+-        def reseal_drop(text, name):
+-            dyn = [l for l in text.splitlines() if l.startswith('DYN219 ')]
+-            pub = [json.loads(l[7:]) for l in text.splitlines() if l.startswith('PUB219 ') and f'"{name}"' not in l]
+-            mode = pub[0]['edit']
+-            pub[-1]['lines'] = len(pub) - 1
+-            pub[-1]['content'] = sum(e['kind'] == 'content' for e in pub)
+-            for i, e in enumerate(pub):
+-                e.update(seq=i, edit=mode, build=222)
+-            return '\n'.join(dyn) + '\n' + ''.join('PUB219 ' + json.dumps(e) + '\n' for e in pub)
+         allc3 = []
+         for m in SITES:
+             q = Path(td) / f'r6-noc3-{m}.log'
+@@ -345,6 +459,73 @@
+         cases.append(('--expect before --platform (C06-R5-12) -> exit 0', rc == 0))
+         rc = main(['--platform', 'android', str(good['base'])])
+         cases.append(('bad --platform value -> exit 1', rc == 1))
++        # R7 negatives (C06-R6-02/06, JC-R6-02) and exit codes.
++        PLATFORM.update(name='ios', ws=None, rt_off=False)
++        g7 = {}
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r7-{m}.log'
++            q.write_text(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None))
++            g7[m] = q
++        def v7(m, f, tag):
++            q = Path(td) / f'r7-{m}-{tag}.log'
++            q.write_text(f(g7[m].read_text()))
++            return [str(q if k == m else v) for k, v in g7.items()]
++        rc = main([*map(str, g7.values())])
++        cases.append(('R7 sealed batch with launch id, class/4, RT observed -> exit 0', rc == 0))
++        def strip_seal(t):
++            d, pb = parse(t)
++            for e in pb:
++                e.pop('all', None)
++                e.pop('pub', None)
++            return ''.join('DYN219 ' + json.dumps(e) + '\n' for e in d) + ''.join('PUB219 ' + json.dumps(e) + '\n' for e in pb)
++        cases.append(('end without all/pub seal -> exit 2', main(v7('base', strip_seal, 'noseal')) == 2))
++        def edit_line(t):
++            # Change one content count, keep seq, lines, content counts and the old seals.
++            out, done = [], False
++            for l in t.splitlines():
++                if not done and l.startswith('PUB219 ') and '"kind": "content"' in l:
++                    e = json.loads(l[7:])
++                    e['regions']['rest']['n'] += 1
++                    l, done = 'PUB219 ' + json.dumps(e), True
++                out.append(l)
++            return '\n'.join(out) + '\n'
++        cases.append(('content edited, seq/counts intact -> exit 1 (seal)', main(v7('remove', edit_line, 'edit')) == 1))
++        def other_launch(t):
++            d, pb = parse(t)
++            return finalize(d, [e for e in pb if e['kind'] != 'end'], pb[0]['edit'], launch=None).replace('"launch": "L1"', '"launch": "L2"', 1)
++        cases.append(('DYN and PUB from two launches -> exit 1', main(v7('move', other_launch, 'twolaunch')) == 1))
++        cases.append(('--rt off while shot.obs.rt = yes -> exit 1', main(['--rt', 'off', *map(str, g7.values())]) == 1))
++        def five_shots(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end' and not (e['kind'] == 'shot' and e['image'] == 6)]
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('only five shots -> exit 2', main(v7('rebuild', five_shots, 'five')) == 2))
++        def bad_frustum(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end']
++            for e in pb:
++                if e['kind'] == 'shot' and e['image'] == 3:
++                    e['in_frustum']['main']['old'] = [1, 1]
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('in_frustum total != own content -> exit 1', main(v7('base', bad_frustum, 'frustum')) == 1))
++        def unavailable_main(t):
++            d, pb = parse(t)
++            pb = [e for e in pb if e['kind'] != 'end']
++            pb.insert(1, {'kind': 'unavailable', 'ch': 'main', 'name': 'district/0', 'why': 'app says so'})
++            return finalize(d, pb, pb[0]['edit'])
++        cases.append(('app-declared unavailable main -> exit 2', main(v7('paint', unavailable_main, 'unav')) == 2))
++        nolaunch = []
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r7-nl-{m}.log'
++            q.write_text(log(m, 'mobile', 5, dict(sgn), PAINT if m == 'paint' else None, launch=None))
++            nolaunch.append(str(q))
++        cases.append(('no launch id (current 222 format) -> exit 3, not 0', main(nolaunch) == 3))
++        decl = []
++        for m, sgn in SITES.items():
++            q = Path(td) / f'r7-decl-{m}.log'
++            q.write_text(log(m, 'mobile', 4, dict(sgn), PAINT if m == 'paint' else None))
++            decl.append(str(q))
++        cases.append(('profile only declared by --platform -> exit 3', main(['--platform', 'ios', *decl]) == 3))
+     for name, good in cases:
+         print('ok  ' if good else 'BAD ', name)
+     return all(g for _, g in cases)
+@@ -353,6 +534,7 @@
+ def main(argv):
+     if argv == ['--self-test']:
+         return 0 if self_test() else 1
++    PLATFORM.update(name=None, ws=None, rt_off=False)  # no state across calls
+     files, i = [], 0
+     try:
+         while i < len(argv):
+@@ -387,10 +569,21 @@
+         print('ok  ', x)
+     for x in und:
+         print('UNDECIDABLE', x)
++    for x in UNPROVEN:
++        print('UNPROVEN', x)
+     for x in hard:
+         print('HARD', x)
+-    print('decision:', 'BLOCKED' if hard else ('UNDECIDABLE' if und else 'CONSISTENT with C05 expectations'))
+-    return 1 if hard else (2 if und else 0)
++    if hard:
++        print('decision: BLOCKED')
++        return 1
++    if und:
++        print('decision: INCOMPLETE (never a pass)')
++        return 2
++    if UNPROVEN:
++        print('decision: STAGE-CONSISTENT (evidence stage only; overall unproven; not a pass)')
++        return 3
++    print('decision: CONSISTENT with C05 expectations, all items proven by the logs')
++    return 0
+ 
+ 
+ if __name__ == '__main__':

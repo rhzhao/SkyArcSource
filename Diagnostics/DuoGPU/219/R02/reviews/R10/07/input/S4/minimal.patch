@@ -1,0 +1,279 @@
+--- /dev/null
++++ b/period07.metal
+@@ -0,0 +1,146 @@
++// R10. Optional entry points inside s4_shared_read07, after the common
++// binding and projection checks. SUPER is the same-ticket canonical
++// P1 reduction. A zero map authorizes nothing, including at ragged edges.
++inline int s4_period_super07(device const uint* dir, uint base, metal::uint2 c,
++                             uint cw, float z, bool lower, bool day) {
++    const uint tile = (c.y >> 2u) * ((cw + 3u) >> 2u) + (c.x >> 2u);
++    device const uint* t = dir + base + 4u * tile;
++    const uint map = t[2];
++    if (map == 0u) return 4;
++    const uint sub = ((c.y & 3u) << 2u) | (c.x & 3u);
++    const uint state = (map >> (2u * sub)) & 3u;
++    if (state == 0u) return 0;
++    if (state == 1u) return 1; // explicit Empty, independent of other members
++    if (state == 3u && !lower) return -1;
++
++    // Day and non-Cover cells use the all-caster maximum first. A partial
++    // member disables this bound but not the independent Cover reduction.
++    if (day || state == 2u) {
++        const uint top = t[0];
++        if (top != 0x7f800000u) {
++            if (!s4_depth07(top)) return -1;
++            if (as_type<float>(top) < z + 0.49f) return 1;
++        }
++        if (state == 2u) return 4;
++    }
++
++    // Dusk Cover: minimum first. Only a minimum below the light cut
++    // leaves an all-caster bright proof possible. Near proof uses the
++    // Cover maximum, never the all-caster maximum of unrelated cells.
++    const uint low = t[1];
++    if (!s4_depth07(low)) return -1;
++    const float lo = as_type<float>(low);
++    if (!day && lo < z + 0.49f) {
++        const uint top = t[0];
++        if (top == 0x7f800000u) return 4;
++        if (!s4_depth07(top) || as_type<float>(top) < lo) return -1;
++        return as_type<float>(top) < z + 0.49f ? 1 : 4;
++    }
++    if (lo <= z + 0.67f || lo >= z + 965.85f) return 4;
++    const uint high = t[3];
++    if (!s4_depth07(high) || s4_zero_pair07(low, high)) return -1;
++    const float hi = as_type<float>(high);
++    if (hi < lo) return -1;
++    return hi < z + 965.85f ? 2 : 4;
++}
++
++// Upper and explicit Empty have no covering witness. Read the upper
++// before the page word. A negative exit from seal + upper can only
++// defer to RT. Every positive raw record still checks its entire shape.
++inline int s4_empty_or_upper07(device const uint* e, uint cap, bool rowsABI,
++                               bool solo, thread S4Work07& q, thread uint& page) {
++    const uint h = e[0];
++    if (q.state == 1u) {
++        const uint emptyBits = as_type<uint>(-100000.0f);
++        return q.code == 0u && h == emptyBits && e[1] == emptyBits && e[2] == 0u ? 1 : -1;
++    }
++    const bool partial = h == 0x7f800000u;
++    if (!partial && !s4_depth07(h)) return -1;
++    const bool lit = !partial && as_type<float>(partial ? 0u : h) < q.z + 0.49f;
++    if (!lit && q.code == 0u && !solo) return 0;
++    if (e[1] != 0xff800000u) return -1;
++    uint rows;
++    if (!s4_page07(e[2], q.code, q.state, cap, rowsABI, page, rows)) return -1;
++    if (partial) {
++        if (rows != 0u || page == 0u) return -1;
++        q.complete = false;
++        q.nearBase = 0u;
++        return 4;
++    }
++    if (lit || s4_row_empty07(rows, q.k)) return 1;
++    q.complete = true;
++    q.coarseHiBits = h;
++    q.coarseLoBits = 0xff800000u;
++    return 4;
++}
++
++// Only complete Cover reaches these two readers. The caller consumes
++// e[2] once before accepting a verdict or continuing to a page.
++inline int s4_day_empty07(device const uint* e, thread S4Work07& q) {
++    const uint h = e[0];
++    if (!s4_depth07(h)) return -1;
++    const float hi = as_type<float>(h);
++    // A Cover has no empty lanes, so day SOLO cannot turn this into light.
++    if (q.code == 0u && s4_excludes07(hi, q.z)) return 0;
++    const uint l = e[1];
++    if (!s4_depth07(l) || s4_zero_pair07(h, l)) return -1;
++    const int verdict = s4_pair07(hi, as_type<float>(l), q.z, true);
++    if (verdict != 0 || q.code == 0u) return verdict;
++    q.coarseHiBits = h;
++    q.coarseLoBits = l;
++    return 4;
++}
++
++inline int s4_dusk_range07(device const uint* e, thread S4Work07& q) {
++    const uint l = e[1];
++    if (!s4_depth07(l)) return -1;
++    const float lo = as_type<float>(l);
++    // S3 Cover stores the minimum of 64 complete lower witnesses. At
++    // the far edge every fine upper is >= lo. No bright/near proof can
++    // exist. Keep the page when S5 could still use an independent floor.
++    if (lo >= q.z + 965.85f &&
++        (q.code == 0u || q.nearBase == 0u || lo <= q.z + 966.15f)) return 0;
++    if (q.code == 0u && lo >= q.z + 0.49f && lo <= q.z + 0.67f) return 0;
++    const bool nearRange = lo > q.z + 0.67f && lo < q.z + 965.85f;
++    const uint h = e[0];
++    if (!s4_depth07(h) || s4_zero_pair07(h, l)) return -1;
++    const float hi = as_type<float>(h);
++    if (lo > hi) return -1;
++    if (nearRange && hi < q.z + 965.85f) return 2;
++    if (hi < q.z + 0.49f) return 1;
++    if (q.code == 0u) return 0;
++    q.coarseHiBits = h;
++    q.coarseLoBits = l;
++    return 4;
++}
++
++inline int s4_period_coarse07(device const uint* dir, thread S4Head07& head,
++                              metal::uint2 coarse, bool day, bool rowsABI,
++                              bool wantFloor, thread S4Work07& q, thread uint& page) {
++    if (head.columns.y != 0u) {
++        const int tile = s4_period_super07(dir, head.columns.y, coarse, head.grid.x,
++                                           q.z, q.lower, day);
++        if (tile != 4) return tile;
++    }
++    device const uint* e = dir + 32u + 4u * q.ci;
++    const uint seal = e[3];
++    q.state = seal & 3u;
++    if (q.state == 0u) return 0;
++    q.code = seal >> 2u;
++    if (!wantFloor || q.code == 0u) q.nearBase = 0u;
++    if (q.state != 3u) {
++        return s4_empty_or_upper07(e, head.grid.y, rowsABI, head.columns.z != 0u, q, page);
++    }
++    if (!q.lower) return -1;
++    const int verdict = day ? s4_day_empty07(e, q) : s4_dusk_range07(e, q);
++    if (verdict <= 0) return verdict;
++    uint rows;
++    if (!s4_page07(e[2], q.code, q.state, head.grid.y, rowsABI, page, rows)) return -1;
++    if (verdict != 4) return verdict;
++    q.complete = true;
++    // For a full Cover the dusk AUX mask is all ones and its min/max
++    // repeat this very pair (or the record is disabled). Skip only AUX,
++    // never the checked fine continuation or its three-word export.
++    if (!day) head.columns.x = 0u;
++    return 4;
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R9 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R10 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -11,4 +11,5 @@
+     "order07.metal": "69956c7e099765e4598d4f0bdcb3cf4bb544024be6b683e9a509d47bd06911d7",
+     "shared07.metal": "80b63f03b41fa68777f445c7370b7b8308e146969635c70cf4c2aa9239094c40",
++    "period07.metal": "52a4aa8679d0cd72d0236794e40f660c4c3d8b30296701b5878f4f297759915c",
+     "rows07.metal": "b97ddf715dbdf3443de7dd6e7afb8cbd9a28500df3fbb5095e684e5681855f58",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+@@ -93,5 +94,25 @@
+ 
+ 
+-def _shared(src, mono_period):
++def _periods(reader, day_empty, dusk_range):
++    """Replace only the selected coarse read, after projection and before AUX."""
++    if not (day_empty or dusk_range):
++        return reader
++    begin = "        if (head.columns.y != 0u) {"
++    end = "        if (q.complete && head.columns.x != 0u &&"
++    if reader.count(begin) != 1 or reader.count(end) != 1 or reader.index(begin) >= reader.index(end):
++        raise ValueError("S4 period reader boundaries changed")
++    reference = reader[reader.index(begin):reader.index(end)]
++    selected = """        const int coarseResult = s4_period_coarse07(dir, head, coarse, day,
++                                                      version == 0x07219002u, wantFloor, q, page);
++        if (coarseResult != 4) return coarseResult;
++"""
++    if not (day_empty and dusk_range):
++        condition = "day" if day_empty else "!day"
++        selected = (f"        if ({condition}) {{\n" + selected + "        } else {\n"
++                    + reference + "        }\n")
++    return _read("period07.metal") + "\n" + _one(reader, reference, selected + "\n")
++
++
++def _shared(src, mono_period, day_empty, dusk_range):
+     """Reuse the ordered predicates, replace the entire evaluator and lookup."""
+     src = _tiered(src, True)
+@@ -105,5 +126,5 @@
+                  "    if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return false;")
+     prefix = _one(prefix, duplicate, duplicate.splitlines()[0])
+-    reader = _read("shared07.metal")
++    reader = _periods(_read("shared07.metal"), day_empty, dusk_range)
+     if mono_period:
+         # Specialize after the common loads. Both arms receive a checked address.
+@@ -163,7 +184,10 @@
+ 
+ def msl(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+-        row_mask=False, order=False, shared=False) -> str:
+-    if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order, shared)):
++        row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False) -> str:
++    if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order,
++                                         shared, day_empty, dusk_range)):
+         raise ValueError("S4 requires boolean switches")
++    if (day_empty or dusk_range) and not shared:
++        raise ValueError("S4 day_empty and dusk_range require explicit shared=True")
+     if shared and (order or tiered or coalesce or wave):
+         raise ValueError("S4 shared selects a separate scalar reader")
+@@ -176,5 +200,5 @@
+     src = _read("lookup07.metal")
+     if shared:
+-        return _entries(_shared(src, mono_period), row_mask)
++        return _entries(_shared(src, mono_period, day_empty, dusk_range), row_mask)
+     if tiered or order:
+         src = _tiered(src, order)
+@@ -213,10 +237,12 @@
+     if marker.resolve(strict=True) != marker or not marker.is_file():
+         raise ValueError("S4 missing baseline manifest")
++    base = _directory(d / "work")
+     if work is None:
+-        work = _directory(d / "work")
++        work = base
+     root = _directory(root)
+-    if work != d / "work" or work not in root.parents:
++    if (work != base and base not in work.parents) or work not in root.parents:
+         raise ValueError("S4 requires a clone below D/work")
+-    parts = tuple(part.casefold() for part in root.relative_to(work).parts)
++    # M2 can narrow work to a subdirectory. Never narrow the exclusions.
++    parts = tuple(part.casefold() for part in root.relative_to(base).parts)
+     if parts[0] == "app" or "packages" in parts:
+         raise ValueError("S4 refuses public targets")
+@@ -227,5 +253,6 @@
+ 
+ def apply(root: Path, *, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+-          row_mask=False, order=False, shared=False, work=None, src=None, d=None):
++          row_mask=False, order=False, shared=False, work=None, src=None, d=None,
++          day_empty=False, dusk_range=False):
+     """Add source only to the designated research clone, before S5 and M2."""
+     root = _clone(root, work, src, d)
+@@ -240,5 +267,6 @@
+             raise ValueError(f"218 shader drift: {path.name}")
+     fragment = msl(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+-                   wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared)
++                   wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
++                   day_empty=day_empty, dusk_range=dusk_range)
+     folder = apple / "solar219"
+     if folder.is_symlink():
+@@ -252,5 +280,5 @@
+ 
+ def transform(src: str, mode="on", *, tiered=False, mono_period=False, row_mask=False, order=False,
+-              shared=False) -> str:
++              shared=False, day_empty=False, dusk_range=False) -> str:
+     """Source-only embedding. For actual variants pass msl() to M2 instead."""
+     if mode == "off":
+@@ -276,5 +304,5 @@
+         raise ValueError("S4: missing or duplicate town_sun")
+     fragment = msl(tiered=tiered, mono_period=mono_period, row_mask=row_mask, order=order,
+-                   shared=shared) if mode == "on" else """
++                   shared=shared, day_empty=day_empty, dusk_range=dusk_range) if mode == "on" else """
+ inline int sun219_checked(device const uint*, device const uint*, metal::float3,
+                           metal::float3, metal::uint4) {
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R9 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R10 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "632b42c8261fe54e24a11618b7fc5925a5631da355e1939b707191b81fa2ae7c":
++    if sha256(data).hexdigest() != "bf4665c297cd12ca84e16c5250f2ff54c1d32bae5f90ab830daae8a56bfa65a3":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r9_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r10_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

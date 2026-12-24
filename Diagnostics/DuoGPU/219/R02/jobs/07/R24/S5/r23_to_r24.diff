@@ -1,0 +1,521 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R23. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R24. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -12,10 +12,12 @@
+ 
+ # Pinned by R02/baseline/A1.sha256. Includes the global ABI, all six ray
+ # kernels, the exact period specialization and the unmodified fade expression.
+-_NATIVE = frozenset({
++_SUN_A1 = frozenset({
+     "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+     "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+     "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++})
++_NATIVE = _SUN_A1 | frozenset({
+     "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+     "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+ })
+@@ -83,10 +85,12 @@
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+                      zero_mul_guard=False, direct_residual=None, defer_nearest=None,
+                      narrow_proof=None, packed_s5_res=None, site_proof=None,
+-                     s4_ray_proof=None) -> str:
++                     s4_ray_proof=None, s4_lazy_head=False, s4_no_tail=False) -> str:
+     """Resolve the same request before M2 stages any owner, including all-off."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+-             s5_min, live, s5_scope, lazy, zero_mul_guard)
++             s5_min, live, s5_scope, lazy, zero_mul_guard, s4_lazy_head, s4_no_tail)
++    if s4_lazy_head and s4_no_tail:
++        raise ValueError("S5: select one S4 header layout")
+     if zero_mul_guard:
+         raise ValueError("S5: preserve every caller's original multiply and query")
+     # S4 exposes checked and three-word readers with an explicit version.
+@@ -105,6 +109,8 @@
+         branch = "full"
+     if (s5_prune or lazy or s5_compact) and branch != "near":
+         raise ValueError("S5: prune, lazy and compact require near")
++    if s4_no_tail and branch == "near":
++        raise ValueError("S5: no_tail has no allMin column")
+     if direct_residual is not None and type(direct_residual) is not bool:
+         raise ValueError("S5: direct_residual must be None or a boolean")
+     if direct_residual and not ((live or s5_scope) and outline_fence and not s5_compact):
+@@ -463,6 +469,44 @@
+     return block
+ 
+ 
++def _same_library(src, block, a_lib):
++    """Undo only M2's fixed splices in memory. Do not guess the period.
++
++    Requiring the whole frozen text also pins nativeAny, nativeHit,
++    city_query, the original blocks test and both smoothstep expressions.
++    """
++    marker = "// 07/M2 " if block == _SITE else "// ---- 07 C02 light07 semantics v9 "
++    start = _one(src, marker)
++    town = _one(src, _HEAD)
++    if not start < _one(src, _LOOKUP) < town or not src[start:town].rstrip().endswith("}"):
++        raise ValueError("S5: unexpected M2 insertion point")
++    work = src[:start] + src[town:]
++    if block != _SITE:
++        work = _edit(work, _mask(work), ((block, _SITE),))
++    sizes = ", constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]\n"
++    entry = (", device const uint* dir07 [[buffer(8)]]\n"
++             ", device const uint* pool07 [[buffer(9)]]\n"
++             ", constant M2Control07& k07 [[buffer(10)]]\n")
++    decl = ("device const uint* dir07,\n    device const uint* pool07,\n"
++            "    constant M2Control07& k07,\n    ")
++    args = "dir07, pool07, k07, "
++    if work.count(sizes + entry) != 10:
++        raise ValueError("S5: expected DIR/POOL/control on all ten entries")
++    work = work.replace(sizes + entry, sizes)
++    for name in ("town_sun", "landscape"):
++        fn = name + "("
++        head = fn + "\n    "
++        if work.count(head + decl) != 1 or work.count(fn + args) == 0:
++            raise ValueError("S5: missing helper binding for " + name)
++        if len(re.findall(r"\b" + name + r"\s*\(", _mask(work))) != 1 + work.count(fn + args):
++            raise ValueError("S5: unbound helper call to " + name)
++        work = work.replace(head + decl, head).replace(fn + args, fn)
++    if sha256(work.encode("utf-8")).hexdigest() not in _SUN_A1:
++        raise ValueError("S5: cannot reconstruct the original solar library")
++    if a_lib is not None and (type(a_lib) is not str or work != a_lib):
++        raise ValueError("S5: A reference is from a different library")
++
++
+ def _s4_anchor(code, anchor):
+     # Mirror S4._linked on whitespace, including wrapped record members.
+     pattern = re.escape(anchor).replace(r"\ ", r"\s+")
+@@ -547,7 +591,7 @@
+     raise ValueError("S5: unrecognized M2 ray path")
+ 
+ 
+-def _frame_checked(code, export):
++def _frame_checked(code, export, no_tail):
+     """Only reuse S4's stronger frame gate if it dominates the actual read."""
+     # Match the complete binding and both possible prefixes. Ignore comments
+     # and formatting only. Unknown producers cannot authorize a near arm.
+@@ -575,13 +619,119 @@
+     shared = ("inline int s4_shared_read07(" + args +
+               "uint version, bool wantFloor, thread S4Fine07& f, thread float& hi) { " + gate)
+     selector = "inline uint s4_order_near07(thread S07NearMin&, uint base) { return base; }"
++    finish = ("return s4_public07(verdict); }" if no_tail else
++              "if (verdict != 5) return verdict; s4_export07(ctx, f, hi); return 0; }")
+     return (prefix.count(selector) == 1 and prefix.count(shared) == 1 and body.startswith(
+         "S4Fine07 f = {}; float hi = 0.0f; const bool wantFloor = s4_order_near07(ctx, 1u) != 0u; "
+         "const int verdict = s4_shared_read07(dir, pool, o, ray, frame, version, wantFloor, f, hi); "
+-        "if (verdict != 5) return verdict; s4_export07(ctx, f, hi); return 0; }"))
++        + finish))
+ 
+ 
+-def _ray_checked(code, export):
++def _head_path(lazy_head, no_tail):
++    """Literal control-flow anchors, never an alternate implementation.
++
++    Match the capacity and all column checks in order, including the
++    provisional shape-only head when a second stage is selected.
++    """
++    shape = """
++        const uint flags = dir[23];
++        if ((flags & ~1u) != 2u) return false;
++        const uint logical = dir[24], cap = dir[21];
++        if (logical < 32u || logical > frame.z || cap >= (1u << 24u)) return false;
++        if (cap * 132u > frame.w) return false;
++        const uint cw = dir[18], ch = dir[19];
++        const uint widthBits = dir[12], heightBits = dir[13];
++        if (cw == 0u || ch == 0u || cw > 2048u || ch > 2048u) return false;
++        const uint count = cw * ch;
++        if (logical != 32u + 4u * count ||
++            widthBits != as_type<uint>(float(cw << 3u)) ||
++            heightBits != as_type<uint>(float(ch << 3u))) return false;
++        const uint expected = sun.y > 0x3f000000u ? 1u : 2u;
++    """
++    tail = """
++        const uint used = dir[28];
++        if (used != 0u && (used <= logical || used > frame.z)) return false;
++        const uint nearBase = dir[26], auxBase = dir[27], rawMode = dir[29];
++        const uint superBase = dir[30];
++        if (used == 0u) {
++            if ((nearBase | auxBase | rawMode | superBase) != 0u) return false;
++        } else {
++            uint end = logical;
++            if (nearBase != 0u) {
++                if (nearBase != end) return false;
++                end += count;
++            }
++            if (auxBase != 0u) {
++                if (auxBase != end || (rawMode & ~4u) != expected ||
++                    (expected == 2u && (flags & 1u) == 0u)) return false;
++                end += 4u * count;
++            } else if (rawMode != 0u) return false;
++            if (superBase != 0u) {
++                if (superBase != end) return false;
++                end += 4u * ((cw + 3u) >> 2u) * ((ch + 3u) >> 2u);
++            }
++            if (end != used) return false;
++        }
++    """
++    if no_tail:
++        tail = """
++            if (dir[28] != 0u) return false;
++            if ((dir[26] | dir[27] | dir[29] | dir[30]) != 0u) return false;
++            const uint nearBase = 0u, auxBase = 0u, superBase = 0u, rawMode = 0u;
++        """
++    basis = """
++        const metal::uint4 ub(dir[4], dir[5], dir[6], dir[7]);
++        const metal::uint4 vb(dir[8], dir[9], dir[10], dir[11]);
++        const metal::uint4 db(widthBits, heightBits, dir[14], dir[15]);
++        if (!s4_axis07(ub.xyz) || !s4_axis07(vb.xyz) ||
++            !s4_finite4_07(metal::uint4(ub.w, vb.w, db.zw))) return false;
++        const metal::float4 dim = as_type<metal::float4>(db);
++        if (metal::any(dim.zw < metal::float2(0.125f)) ||
++            metal::any(dim.zw > metal::float2(16.0f)) ||
++            metal::any(dim.xy * dim.zw > metal::float2(65536.0f))) return false;
++        head.u = ub; head.v = vb; head.dim = db;
++    """
++    commit = """
++        head.grid = metal::uint4(cw, cap, flags, nearBase);
++        head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected);
++        return true; }
++    """
++    if lazy_head:
++        split = """
++            head.grid = metal::uint4(cw, cap, flags, ch);
++            head.columns = metal::uint4(logical, count, 0u, expected);
++            return true; }
++            inline bool s4_tail07(device const uint* dir, metal::uint4 frame, thread S4Head07& head) {
++            const uint cw = head.grid.x, cap = head.grid.y, flags = head.grid.z;
++            const uint expected = head.columns.w;
++            const uint ch = head.grid.w;
++            const uint logical = head.columns.x, count = head.columns.y;
++        """
++        return " ".join((shape + basis + split + tail + commit).split())
++    return " ".join((shape + tail + basis + commit).split())
++
++
++def _pool_checked(text):
++    """Link slot validation to the cap already checked against frame.w."""
++    slot = ("inline bool s4_slot07(uint slot, uint cap, uint code, uint k) { "
++            "return slot < cap && code != 0u && k < 64u; }")
++    start = ("inline uint s4_slot_address07(device const uint* pool, uint slot, uint cap, "
++             "uint code, uint ci, uint k, bool complete) { "
++             "if (!s4_slot07(slot, cap, code, k)) return 0u; const uint base = slot * 132u; ")
++    scalar = ("if (pool[base] != code || pool[base + 1u] != ci) return 0u; "
++              "if (complete) { if ((pool[base + 2u] & pool[base + 3u]) != 0xffffffffu) return 0u; "
++              "} else if ((pool[base + 2u + (k >> 5u)] & (1u << (k & 31u))) == 0u) return 0u; ")
++    grouped = ("const metal::uint4 page = s4_record07(pool, base); "
++               "if (page.x != code || page.y != ci) return 0u; "
++               "if (complete) { if ((page.z & page.w) != 0xffffffffu) return 0u; "
++               "} else if ((page[2u + (k >> 5u)] & (1u << (k & 31u))) == 0u) return 0u; ")
++    end = "return base + 4u + 2u * k; }"
++    return (text.count(slot) == 1 and text.count(start) == 1 and
++            any(start + body + end in text for body in (scalar, grouped)) and
++            text.count("q.pageCap = ") == 1)
++
++
++def _ray_checked(code, export, lazy_head, no_tail):
+     """Only after _frame_checked: prove the exact S4 path from tag to decode.
+ 
+     A matching guard somewhere in a library is insufficient. Check the
+@@ -592,6 +742,8 @@
+     if "#" in part:
+         return False
+     text = " ".join(part.split())
++    if not _pool_checked(text):
++        return False
+ 
+     def after(header):
+         name = header.split("(")[0].split()[-1]
+@@ -601,7 +753,7 @@
+ 
+     decode = after("inline bool s4_decode07(device const uint* dir, metal::float3 ray, "
+                    "metal::uint4 frame, thread S4Head07& head) {")
+-    if not decode.startswith(
++    identity = (
+             "const metal::uint3 sun = as_type<metal::uint3>(ray); "
+             "if (sun.y < as_type<uint>(0.0523f) || sun.y >= 0x40000000u) return false; "
+             "const metal::uint2 xz = sun.xz & metal::uint2(0x7fffffffu); "
+@@ -610,56 +762,93 @@
+             "if (dir[16] != frame.x || dir[17] != frame.y || dir[3] != as_type<uint>(32.0f) || "
+             "dir[22] != 132u) return false; "
+             "if (metal::any(sun != metal::uint3(dir[0], dir[1], dir[2])) || "
+-            "metal::abs(metal::dot(ray, ray) - 1.0f) > 4e-6f) return false;"):
+-        return False
+-    checked_head = decode.partition("inline int s4_project07(")[0]
+-    if (checked_head.count("return true;") != 1 or
+-            "const uint expected = sun.y > 0x3f000000u ? 1u : 2u;" not in checked_head or
+-            "if (logical < 32u || logical > frame.z || cap >= (1u << 24u)) return false; "
+-            "if (cap * 132u > frame.w) return false;" not in checked_head or
+-            "if (nearBase != 0u) { if (nearBase != end) return false; end += count; }"
+-            not in checked_head or
+-            "if (auxBase != end || (rawMode & ~4u) != expected || "
+-            "(expected == 2u && (flags & 1u) == 0u)) return false;" not in checked_head or
+-            "if (end != used) return false;" not in checked_head or
+-            not checked_head.rstrip().endswith(
+-                "head.grid = metal::uint4(cw, cap, flags, nearBase); "
+-                "head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected); return true; }")):
++            "metal::abs(metal::dot(ray, ray) - 1.0f) > 4e-6f) return false; ")
++    if decode.partition("inline int s4_project07(")[0].rstrip() != identity + _head_path(lazy_head, no_tail):
+         return False
+     args = "(device const uint* dir, metal::float3 o, metal::float3 ray, metal::uint4 frame, "
+     project = after("inline int s4_project07" + args +
+                     "thread S4Head07& head, thread metal::uint2& fine, thread float& z) {")
+-    if not project.startswith(
++    projection = (
+             "const metal::uint3 mag = as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu); "
+             "if (metal::any((mag >= metal::uint3(0x47000000u)) | "
+             "((mag != metal::uint3(0u)) & (mag < metal::uint3(0x00800000u))))) return -1; "
+-            "if (!s4_decode07(dir, ray, frame, head)) return -1;"):
++            "if (!s4_decode07(dir, ray, frame, head)) return -1; "
++            "const metal::float4 u = as_type<metal::float4>(head.u); "
++            "const metal::float4 v = as_type<metal::float4>(head.v); "
++            "const metal::float4 dim = as_type<metal::float4>(head.dim); "
++            "const metal::float2 cell = (metal::float2(metal::dot(o, u.xyz), metal::dot(o, v.xyz)) "
++            "- metal::float2(u.w, v.w)) / dim.zw; const metal::uint2 coord = as_type<metal::uint2>(cell); "
++            "if (!s4_depth07(coord.x) || !s4_depth07(coord.y) || "
++            "!metal::all((cell >= metal::float2(0.0f)) & (cell < dim.xy))) return -1; "
++            "fine = static_cast<metal::uint2>(cell); "
++            "if (metal::any(fine >= static_cast<metal::uint2>(dim.xy))) return -1; "
++            "z = metal::dot(o, ray); if (!s4_depth07(as_type<uint>(z))) return -1; ")
++    if lazy_head:
++        projection += "if (!s4_tail07(dir, frame, head)) return -1; "
++    if project.partition("inline int s4_prepare07(")[0].rstrip() != projection + "return 4; }":
+         return False
+-    projection = project.partition("inline int s4_prepare07(")[0].rstrip()
+-    if projection.count("return 4;") != 1 or not projection.endswith(
+-            "z = metal::dot(o, ray); if (!s4_depth07(as_type<uint>(z))) return -1; return 4; }"):
+-        return False
+     prepare = after("inline int s4_prepare07" + args +
+                     "thread S4Head07& head, thread metal::uint2& coarse, thread S4Work07& q) {")
+-    if not prepare.startswith("metal::uint2 fine; "
+-                              "if (s4_project07(dir, o, ray, frame, head, fine, q.z) != 4) return -1;"):
++    if not prepare.startswith(
++            "metal::uint2 fine; if (s4_project07(dir, o, ray, frame, head, fine, q.z) != 4) return -1; "
++            "const uint cw = head.grid.x; coarse = fine >> 3u; q.ci = coarse.y * cw + coarse.x; "
++            "q.k = ((fine.y & 7u) << 3u) | (fine.x & 7u); q.pageCap = head.grid.y; "
++            "q.lower = (head.grid.z & 1u) != 0u; q.nearBase = " +
++            ("0u" if no_tail else "head.grid.w") + "; return 4; }"):
+         return False
+     inputs = "(device const uint* dir, device const uint* pool, metal::float3 o, metal::float3 ray, metal::uint4 frame, "
+     entry = after("inline int s4_lookup07" + inputs + "thread Evidence& ctx, uint version) {")
+     gate = "if (!s4_binding07(dir, frame, version)) return -1; "
+     regular = "if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;"
++    page = ("inline uint s4_cell_address07(device const uint* pool, uint page, S4Work07 q) { "
++            "if (page == 0u) return 0u; "
++            "return s4_slot_address07(pool, page - 1u, q.pageCap, q.code, q.ci, q.k, q.complete); }")
+     if entry.startswith(gate):
+-        return entry.startswith(gate + "S4Head07 head = {}; S4Work07 q = {}; "
+-                                "metal::uint2 coarse = metal::uint2(0u); " + regular +
+-                                " q.readRows = version == 0x07219002u; const bool day = head.columns.w == 1u;")
++        prefix = (gate + "S4Head07 head = {}; S4Work07 q = {}; metal::uint2 coarse = metal::uint2(0u); "
++                  + regular + " q.readRows = version == 0x07219002u; const bool day = head.columns.w == 1u; ")
++        calls = ("return s4_eval07(dir, pool, head, coarse, q, ctx, day); }",
++                 "if (day) return s4_eval07<true>(dir, pool, head, coarse, q, ctx); "
++                 "return s4_eval07<false>(dir, pool, head, coarse, q, ctx); }")
++        if lazy_head or no_tail or not any(entry.startswith(prefix + call) for call in calls):
++            return False
++        base = ("inline uint s4_base_address07(device const uint* pool, S4Work07 q) { "
++                "return s4_slot_address07(pool, q.slot, q.pageCap, q.code, q.ci, q.k, q.complete); }")
++        ordered = "s4_cell_address07(" in text
++        address = "s4_cell_address07(pool, page, q)" if ordered else "s4_base_address07(pool, q)"
++        return (text.count(page if ordered else base) == 1 and
++                text.count("const uint addr = " + address + "; if (addr == 0u) return 0;") == 1)
+     if not entry.startswith("S4Fine07 f = {};"):
+         return False
+     # _frame_checked pins the entire shared dispatcher, including verdict 5.
+     shared = after("inline int s4_shared_read07" + inputs +
+                    "uint version, bool wantFloor, thread S4Fine07& f, thread float& hi) {")
+-    return shared.startswith(gate + "bool day; uint addr; { S4Work07 q = {}; uint page; "
++    if not shared.startswith(gate + "bool day; uint addr; { S4Work07 q = {}; uint page; "
+                              "S4Head07 head = {}; metal::uint2 coarse; " + regular +
+-                             " day = head.columns.w == 1u;")
++                             " day = head.columns.w == 1u;"):
++        return False
++    body = shared.partition("inline void s4_export07(")[0].rstrip()
++    if "s4_lean_page07(" in body and (
++            "if (q.complete && page != 0u && q.nearBase == 0u && head.columns.x != 0u) { "
++            "return s4_lean_page07(dir, pool, head.columns.x, page, q, day); }" not in body or
++            body.count("s4_lean_page07(") != 1):
++        return False
++    if no_tail:
++        if any(s in body for s in ("s4_order_super07(", "s4_aux_open07(", "s4_lean_page07(")):
++            return False
++        if "const bool keep = false;" not in text:
++            return False
++    elif ("inline void s4_export07(thread S07NearMin& dst, S4Fine07 f, float hi) { "
++          "s4_write_min07(dst, f.nearWord, f.span.y, hi, f.z); }") not in text:
++        return False
++    word = "0u" if no_tail else "q.complete && q.nearBase >= 36u ? q.nearBase + q.ci : 0u"
++    fine = ("if (page == 0u) return 0; addr = s4_cell_address07(pool, page, q); "
++            "if (addr == 0u) return 0; f.span = s4_span07(q); f.z = q.z; f.lower = q.lower; "
++            "f.nearWord = " + word + "; f.owner = q.ci; } ")
++    endings = ("return s4_shared_tail07(pool, addr, f, hi, day); }",
++               "if (day) return s4_shared_tail07<true>(pool, addr, f, hi); "
++               "return s4_shared_tail07<false>(pool, addr, f, hi); }")
++    return (text.count(page) == 1 and body.count("f.nearWord = ") == 1 and
++            any(body.endswith(fine + end) for end in endings))
+ 
+ 
+ def _shared_guards(code, fragment, lazy, reuse_frame, reuse_ray):
+@@ -669,6 +858,15 @@
+     edits = [("    if (version != 0x07219001u && version != 0x07219002u) return -1;\n", "")]
+     if "s4_finish_min07" in code:
+         # R16: pin the entire producer chain, not just the helper name.
++        _one(code, "inline int s4_finish_min07(")
++        if "inline int s4_shared_read07(" not in code:
++            _s4_anchor(code, "inline void s4_candidate07(thread S07NearMin& lite, S4Work07 q, float hi) { "
++                       "if (!q.complete || q.code == 0u || q.nearBase < 36u || !s4_depth07(q.coarseHiBits) || "
++                       "!s4_depth07(as_type<uint>(hi)) || hi > as_type<float>(q.coarseHiBits)) return; "
++                       "if (q.state == 2u) { if (q.coarseLoBits != 0xff800000u) return; "
++                       "} else if (q.state == 3u) { if (!q.lower || q.coarseLoBits == 0xff800000u || "
++                       "s4_zero_pair07(q.coarseHiBits, q.coarseLoBits)) return; } else return; "
++                       "s4_write_min07(lite, q.nearBase + q.ci, q.coarseLoBits, hi, q.z); }")
+         # Even a locally rechecked ray must have a certified producer.
+         public = _s4_anchor(code, "inline int s4_public07(int c) { "
+                             "return c == 0 || c == 1 || c == 2 ? c : -1; }")
+@@ -691,8 +889,7 @@
+                             "return s4_finish_min07(result, frame.z, outMin); }")
+         if not public < writer < finish < export < _one(code, _LOOKUP):
+             raise ValueError("S5: S4 evidence checks must precede the lookup")
+-        if not _frame_checked(code, export) or not _ray_checked(code, export):
+-            return None, False
++        # with_floor has already checked the exact dispatch and pool.
+         if reuse_frame:
+             edits.append(("    if (frame.x == 0u || frame.y == 0u || "
+                           "frame.z < 32u || frame.w < 4u) return -1;\n", ""))
+@@ -732,11 +929,6 @@
+             re.search(r"(?m)^\s*#\s*(?:define|undef)\s+(?:L07_SEMANTICS|l07_site_open|m2_lookup07)\b",
+                       code[:start] + code[end:])):
+         raise ValueError("S5: the C02 site must be the sole lookup caller")
+-    # _variant requires the exact _e57 = g.sun and gated seven-argument call.
+-    # _shared_guards has already pinned the public S4 result and its exporter.
+-    _one(code, "inline int s4_finish_min07(")
+-    _s4_anchor(code, "metal::any(sun != metal::uint3(dir[0], dir[1], dir[2]))")
+-    _s4_anchor(code, "if (dir[16] != frame.x || dir[17] != frame.y ||")
+ 
+ 
+ def _tag_reader(code, requested):
+@@ -973,13 +1165,15 @@
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,
+-                packed_s5_res=None, site_proof=None, s4_ray_proof=None, s5_ctx=False) -> str:
++                packed_s5_res=None, site_proof=None, s4_ray_proof=None, s5_ctx=False,
++                s4_lazy_head=False, s4_no_tail=False, a_lib=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+                       direct_residual=direct_residual, defer_nearest=defer_nearest,
+                       narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
+-                      s4_ray_proof=s4_ray_proof, s5_ctx=s5_ctx)
++                      s4_ray_proof=s4_ray_proof, s5_ctx=s5_ctx, a_lib=a_lib,
++                      s4_lazy_head=s4_lazy_head, s4_no_tail=s4_no_tail)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+@@ -987,56 +1181,83 @@
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False, direct_residual=None, defer_nearest=None,
+-               narrow_proof=None, packed_s5_res=None, site_proof=None, s4_ray_proof=None) -> str:
++               narrow_proof=None, packed_s5_res=None, site_proof=None, s4_ray_proof=None,
++               s4_lazy_head=False, s4_no_tail=False, a_lib=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+                               direct_residual=direct_residual, defer_nearest=defer_nearest,
+                               narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
+-                              s4_ray_proof=s4_ray_proof)
++                              s4_ray_proof=s4_ray_proof, s4_lazy_head=s4_lazy_head,
++                              s4_no_tail=s4_no_tail)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+     code = _mask(src)
+     if branch == "split" and _SITE in code:
+-        _variant(code, "split")
++        if s4_lazy_head or s4_no_tail:
++            raise ValueError("S5: a pure M2 split has no S4 header")
++        _same_library(src, _variant(code, "split"), a_lib)
+         return src
+-    original = _variant(code, "on", require_near=branch == "near")
++    original = _variant(code, "on")
++    _same_library(src, original, a_lib)
++    # Wiring/recipe conflicts are errors. Missing positive evidence on
++    # an otherwise well-formed arm never upgrades an ambiguous site.
++    tail = bool(re.search(r"\bs4_tail07\b", code))
++    closed = bool(re.search(r"\bf\.nearWord\s*=\s*0u\s*;", code))
++    if (tail, closed) != (s4_lazy_head, s4_no_tail):
++        raise ValueError("S5: S4 header does not match this recipe")
++    if (tail or closed) and "inline int s4_shared_read07(" not in code:
++        raise ValueError("S5: alternate S4 headers require shared")
++    forced = any((s4_ray_proof, site_proof, packed_s5_res, narrow_proof,
++                  direct_residual, defer_nearest))
++    version_gate = _version_gate(code)
++    _pin_narrow_site(src, code)
+     if branch == "split":
+-        # M2's on-arm still has C02's domain contract. An admitted lane
+-        # is unresolved (0), an excluded one invalid (-1). Both run A.
+-        # The independent, ungated split library was handled above.
++        # M2's on-arm retains the pinned origin and domain gate. Both
++        # unresolved (0) and excluded (-1) take this library's A query.
+         return _edit(src, code, ((_CALL, "0"),))
++    checked = _s4_anchor(code, "inline int sun219_checked_abi(device const uint* dir, "
++                         "device const uint* pool, metal::float3 o, metal::float3 ray, "
++                         "metal::uint4 frame, uint version) { uint unused = 0u; "
++                         "return s4_public07(s4_lookup07(dir, pool, o, ray, frame, unused, version)); }")
++    if (not _frame_checked(code, checked, closed) or not _ray_checked(code, checked, tail, closed)):
++        if forced:
++            raise ValueError("S5: missing mandatory S4 path or pool proof")
++        return _edit(src, code, ((_CALL, "0"),))
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+     # R18: the unscoped near path used to call s5_distance even on -1/0.
+     # Generate only the nearest leaf and dispatch at the original site.
+     defer = branch == "near" and not live and not s5_compact and defer_nearest is not False
+     fragment = _fragment_for(branch, s5_prune, s5_compact, live or defer, lazy)
+     direct = live and outline_fence and not s5_compact and direct_residual is not False
+-    gate = _version_gate(code) if branch == "near" or direct else None
++    gate = version_gate if branch == "near" or direct else None
+     # Resolve the reader exactly once. Only this complete three-word chain
+     # can share the C02 site without the legacy live + outline restriction.
+     # Retain the ray checks (including dot) before the sole allMin load.
+     tag_request = True if site_proof or s4_ray_proof else packed_s5_res
+-    tagged = s5_compact and lazy and _tag_reader(code, tag_request)
+-    share_site = tagged and site_proof is not False and narrow_proof is not False
++    tagged = share_site = False
+     ray_checked = False
+     if branch == "near":
+-        # S4's standalone tail experiments have no aggregate recipe yet.
+-        # Never import either one under an existing S6 path identity.
+-        if re.search(r"\bs4_tail07\b|\bf\.nearWord\s*=\s*0u\s*;", code):
+-            raise ValueError("S5: unregistered S4 tail recipe")
+-        fragment, ray_checked = _shared_guards(code, fragment, lazy, defer or share_site,
+-                                               share_site and s4_ray_proof is not False)
++        try:
++            _binding(code, True)
++            tagged = s5_compact and lazy and _tag_reader(code, tag_request)
++            if s5_compact and lazy and tag_request is not False and not tagged:
++                raise ValueError("S5: missing tagged producer on this arm")
++            share_site = tagged and site_proof is not False and narrow_proof is not False
++            fragment, ray_checked = _shared_guards(code, fragment, lazy, defer or share_site,
++                                                   share_site and s4_ray_proof is not False)
++        except ValueError:
++            if forced:
++                raise
++            fragment = None
+         if fragment is None:
+-            if any((s4_ray_proof, site_proof, packed_s5_res, narrow_proof,
+-                    direct_residual, defer_nearest)):
++            if forced:
+                 raise ValueError("S5: required near producer is not certified")
+             # No inferred authority from a local direction check. Keep the
+             # original C02 site and its CityHit and fade, without any read.
+             return _edit(src, code, ((_CALL, "0"),))
+-        _pin_narrow_site(src, code)
+         if s4_ray_proof and not ray_checked:
+             raise ValueError("S5: missing mandatory S4 ray checks")
+         if lazy and not share_site:

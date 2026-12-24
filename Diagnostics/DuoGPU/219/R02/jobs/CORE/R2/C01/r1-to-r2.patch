@@ -1,0 +1,2737 @@
+--- R1/C01/budget219.rs
++++ R2/C01/budget219.rs
+@@ -1,21 +1,94 @@
+-//! Duo219 R1 · C01 · cross-module resource budget and lifetime audit.
++//! Duo219 R2 · C01 · allocation leases, submission tickets and physical reclamation.
+ //!
+-//! std only, no Metal types. Nothing here allocates GPU memory or decides
+-//! which shader runs. Modules ask before they allocate, tell the ledger when
+-//! a frame starts and completes, and read back one frozen answer per frame.
+-//! A normal launch (`Limits::normal`) refuses every request, so the shipped
+-//! A path keeps zero candidate bytes. Callers may skip constructing a
+-//! `Ledger` at all in that case.
++//! std only, no Metal types. This module never publishes a world: versions
++//! come from C05's `Publisher` as plain integers in a `Snap`. Modules ask
++//! before they allocate, open a ticket for every command buffer they encode,
++//! tell the ledger what the ticket binds, and free a GPU object only after
++//! `collect` returns its lease.
++//!
++//! One thread only. Call from the render thread, never from a Metal
++//! completion handler. A normal launch (`Limits::normal`) refuses every
++//! allocation, so the shipped A path keeps zero candidate bytes.
+ #![allow(dead_code)]
+ 
+ use std::fmt;
+ 
+ pub type Bytes = u64;
+ 
+-/// Scene / acceleration-structure generation (C02 `LightKey.snapshot`).
+-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+-pub struct Gen(pub u64);
++/// Integer mirror of C05's committed `Snapshot`.
++/// `vv` is `[geom, light, resident]`. `parts[Part as usize]` is the commit
++/// number that delivered the part, 0 when the snapshot has no such part.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub struct Snap {
++    pub gen: u64,
++    pub vv: [u64; 3],
++    pub parts: [u64; 8],
++}
+ 
++/// 0..=2 name a version-vector domain, 8..=15 name a part.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Key(pub u8);
++
++impl Key {
++    pub const GEOM: Key = Key(0);
++    pub const LIGHT: Key = Key(1);
++    pub const RESIDENT: Key = Key(2);
++    pub fn part(part: u8) -> Key {
++        Key(8 + part)
++    }
++}
++
++impl Snap {
++    fn get(&self, key: Key) -> Option<u64> {
++        match key.0 {
++            0..=2 => Some(self.vv[key.0 as usize]),
++            8..=15 => Some(self.parts[key.0 as usize - 8]),
++            _ => None,
++        }
++    }
++}
++
++/// The versions a lease or a candidate depends on. At most two.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub struct Bind([Option<(Key, u64)>; 2]);
++
++impl Bind {
++    pub const NONE: Bind = Bind([None, None]);
++    pub fn part(part: u8, gen: u64) -> Bind {
++        Bind([Some((Key::part(part), gen)), None])
++    }
++    pub fn domain(domain: u8, version: u64) -> Bind {
++        Bind([Some((Key(domain), version)), None])
++    }
++    /// Both this binding and the first item of `other`.
++    pub fn and(self, other: Bind) -> Bind {
++        Bind([self.0[0], other.0[0]])
++    }
++    fn items(self) -> impl Iterator<Item = (Key, u64)> {
++        self.0.into_iter().flatten()
++    }
++    fn bound(self) -> bool {
++        self.items().next().is_some()
++    }
++    fn valid(self) -> bool {
++        self.items()
++            .all(|(k, v)| matches!(k.0, 0..=2 | 8..=15) && v != 0)
++    }
++    fn matches(self, s: &Snap) -> bool {
++        self.items().all(|(k, v)| s.get(k) == Some(v))
++    }
++    /// No snapshot from `s` onward can reference this binding again.
++    fn dead(self, s: &Snap) -> bool {
++        self.items().any(|(k, v)| match k.0 {
++            0..=2 => s.get(k).is_some_and(|now| v < now),
++            _ => v <= s.gen && s.get(k) != Some(v),
++        })
++    }
++    fn within(self, outer: Bind) -> bool {
++        self.items().all(|i| outer.items().any(|o| o == i))
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+ pub struct Owner(pub &'static str);
+ 
+@@ -23,7 +96,7 @@
+ pub enum Class {
+     /// Lives as long as the scene: libraries, pipeline states.
+     Resident,
+-    /// Bound to one generation: acceleration structures, sun tables, hit tables.
++    /// Bound to versions: acceleration structures, sun tables, hit tables.
+     Generation,
+     /// Exists only while the meter is open.
+     OnDemand,
+@@ -39,7 +112,32 @@
+     Background,
+ }
+ 
++/// GPU work that is not a presented frame.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Job {
++    Build,
++    Meter,
++}
++
++/// How a committed command buffer ended.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Outcome {
++    Completed,
++    /// iOS refused background work (Metal error code 7). Not a fault.
++    Suspended,
++    GpuError,
++}
++
++/// How a lease is released after `retire`.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Track {
++    /// The owner calls `touch` for every submission that binds the resource.
++    Touch,
++    /// No such guarantee. Wait for every submission begun before the retire.
++    Whole,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum Cause {
+     Budget,
+     Alloc,
+@@ -65,9 +163,9 @@
+     Normal,
+     Pressure,
+     WrongPhase {
+-        class: Class,
+         phase: Phase,
+     },
++    WrongClass(Class),
+     OverOwner {
+         owner: Owner,
+         held: Bytes,
+@@ -79,28 +177,35 @@
+         want: Bytes,
+         cap: Bytes,
+     },
+-    NoGen,
+-    StaleGen {
+-        have: Gen,
+-        need: Gen,
++    Overflow,
++    Unbound,
++    BadBind,
++    Stale {
++        bind: Bind,
++        gen: u64,
+     },
+-    Torn {
+-        part: &'static str,
+-        have: Gen,
+-        need: Gen,
++    StaleSnapshot {
++        have: u64,
++        seen: u64,
+     },
+-    Missing(&'static str),
+     TooManyFrames,
++    TooManyTickets,
+     Busy {
+         bytes: Bytes,
+         frames: usize,
++        jobs: usize,
+     },
+     UnknownLease,
++    UnknownTicket,
++    Retired,
++    NotArmed,
+     Sticky(Cause),
+     TooManyFeatures,
+     Unsettled {
+         transient: Bytes,
+         retiring: Bytes,
++        behind: Bytes,
++        on_demand: Bytes,
+     },
+     LibraryId(u8),
+     LibraryLate {
+@@ -124,21 +229,25 @@
+     }
+ }
+ 
+-/// Permission to hold `bytes`. Not `Clone`; hand it back with `retire`.
++/// Read-only handle to a lease.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
++pub struct LeaseId(u32);
++
++/// Permission to hold bytes. Not `Clone`; hand it back with `retire`.
+ #[derive(Debug)]
+ pub struct Lease {
+     id: u32,
+ }
+ 
+ impl Lease {
+-    pub fn id(&self) -> u32 {
+-        self.id
++    pub fn id(&self) -> LeaseId {
++        LeaseId(self.id)
+     }
+ }
+ 
+ #[derive(Clone, PartialEq, Eq, Debug)]
+ pub struct Released {
+-    pub id: u32,
++    pub id: LeaseId,
+     pub owner: Owner,
+     pub bytes: Bytes,
+ }
+@@ -149,62 +258,65 @@
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum State {
+     Off,
+-    On(Gen),
++    On(Bind),
+     Failed(Cause),
+ }
+ 
+-/// One submitted frame. Every pass of the frame reads the same generation
+-/// and the same candidate switches from this value.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Kind {
++    Frame,
++    Build,
++    Meter,
++}
++
++/// A command buffer that is being encoded. Every pass reads the same
++/// snapshot and the same candidate switches from this value.
+ #[derive(Debug)]
+-pub struct Frame {
++pub struct Ticket {
+     serial: u64,
+-    gen: Gen,
++    slot: u8,
++    kind: Kind,
++    snap: Snap,
++    epoch: u64,
+     on: u32,
+ }
+ 
+-impl Frame {
+-    pub fn gen(&self) -> Gen {
+-        self.gen
++impl Ticket {
++    pub fn snap(&self) -> &Snap {
++        &self.snap
+     }
+     pub fn candidate(&self, f: FeatureId) -> bool {
+         self.on >> f.0 & 1 == 1
+     }
+ }
+ 
++/// A committed command buffer. It can only be ended.
++#[derive(Debug)]
++pub struct Pending {
++    serial: u64,
++    slot: u8,
++    on: u32,
++}
++
+ pub struct Limits {
+-    /// Not a trial, arm A, meter closed. Every request is refused.
++    /// Not a trial, arm A, meter closed. Every allocation is refused.
+     pub normal: bool,
+     /// The arm selected for this process ("A", "G", ...).
+     pub arm: &'static str,
++    /// The arm ships its own ray-tracing libraries (G GS FS F F2 GP).
++    pub variant: bool,
+     /// Cap on all candidate bytes held at once, live and retiring.
+     pub peak: Bytes,
+     /// Per-owner caps. An owner that is not listed has cap 0.
+     pub owners: Vec<(Owner, Bytes)>,
+-    /// Parts that must carry the same generation to publish a world.
+-    pub parts: Vec<&'static str>,
+-    /// Command buffers allowed in flight (render.rs IN_FLIGHT = 3).
++    /// Frame command buffers allowed in flight (render.rs IN_FLIGHT = 3).
+     pub in_flight: usize,
+-}
+-
+-impl Limits {
+-    /// Parts of one consistent snapshot. `accel` and `hit` only exist with RT.
+-    pub fn parts(rt: bool) -> Vec<&'static str> {
+-        let mut p = vec![
+-            "geometry",
+-            "instances",
+-            "materials",
+-            "main",
+-            "shadow",
+-            "mirror",
+-        ];
+-        if rt {
+-            p.extend(["accel", "hit"]);
+-        }
+-        p
+-    }
++    /// Release by per-submission touch records. Off: every lease is `Whole`.
++    pub touch_reclaim: bool,
+ }
+ 
+-const MAX_FRAMES: usize = 8;
++const MAX_TICKETS: usize = 8;
++const MAX_FRAMES: usize = 4;
+ const MAX_FEATURES: usize = 32;
+ const LIBRARIES: usize = 6;
+ 
+@@ -213,22 +325,35 @@
+     owner: Owner,
+     class: Class,
+     bytes: Bytes,
+-    gen: Option<Gen>,
+-    /// `Some(serial)`: retired, free once every frame up to `serial` is done.
++    bind: Bind,
++    track: Track,
++    /// Bit i: the ticket in slot i bound this resource and has not ended.
++    touched: u8,
++    /// `Some(serial)`: retired when `serial` was the newest ticket.
+     retiring: Option<u64>,
++    /// Feature index and the epoch at which it was armed with this lease.
++    feature: Option<(u8, u64)>,
+ }
+ 
++#[derive(Clone, Copy)]
++struct Live {
++    serial: u64,
++    kind: Kind,
++    tag: u64,
++    submitted: bool,
++}
++
+ struct Switch {
+     name: &'static str,
+     state: State,
+     sticky: Option<Cause>,
+-    leases: Vec<u32>,
+     falls: u32,
+ }
+ 
+ #[derive(Default, Clone)]
+ struct Library {
+-    attempts: u8,
++    tried: Vec<String>,
++    failed: u8,
+     frozen: Option<(String, String)>,
+ }
+ 
+@@ -239,26 +364,37 @@
+     pub launch_resident: Bytes,
+     pub transient: Bytes,
+     pub retiring: Bytes,
++    pub behind: Bytes,
+     pub denied: u32,
+     pub stale_rejected: u32,
+     pub owners: Vec<(&'static str, Bytes, Bytes)>,
+     pub features: Vec<(&'static str, State, u32)>,
+     pub libraries: Vec<(u8, String, u8)>,
++    /// Ray-tracing libraries do not all come from the selected arm.
++    pub mixed: bool,
++    pub failed_compiles: u32,
++    /// False: the run cannot be used for timing.
++    pub run_valid: bool,
+ }
+ 
+ impl fmt::Display for Report {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         write!(
+             f,
+-            "Duo219 budget held={} peak={} launch_resident={} transient={} retiring={} denied={} stale={}",
+-            self.held, self.peak, self.launch_resident, self.transient, self.retiring, self.denied,
+-            self.stale_rejected
++            "Duo219 budget held={} peak={} launch_resident={} transient={} retiring={} behind={} denied={} stale={} mixed={} failed_compiles={} run_valid={}",
++            self.held, self.peak, self.launch_resident, self.transient, self.retiring, self.behind,
++            self.denied, self.stale_rejected, self.mixed, self.failed_compiles, self.run_valid
+         )?;
+         for (name, held, peak) in &self.owners {
+             write!(f, " {name}={held}/{peak}")?;
+         }
+         for (name, state, falls) in &self.features {
+-            write!(f, " {name}={state:?}x{falls}")?;
++            let state = match state {
++                State::Off => "off".to_owned(),
++                State::On(_) => "on".to_owned(),
++                State::Failed(cause) => format!("{cause:?}"),
++            };
++            write!(f, " {name}={state}x{falls}")?;
+         }
+         for (id, origin, attempts) in &self.libraries {
+             write!(f, " lib{id}={origin}x{attempts}")?;
+@@ -271,11 +407,12 @@
+     limits: Limits,
+     phase: Phase,
+     tight: bool,
+-    world: Option<Gen>,
++    seen: Option<Snap>,
+     slots: Vec<Slot>,
+     next_id: u32,
+-    frames: [Option<u64>; MAX_FRAMES],
++    tickets: [Option<Live>; MAX_TICKETS],
+     serial: u64,
++    epoch: u64,
+     features: Vec<Switch>,
+     libraries: [Library; LIBRARIES],
+     peak: Bytes,
+@@ -292,11 +429,12 @@
+             limits,
+             phase: Phase::Launch,
+             tight: false,
+-            world: None,
++            seen: None,
+             slots: Vec::new(),
+             next_id: 1,
+-            frames: [None; MAX_FRAMES],
++            tickets: [None; MAX_TICKETS],
+             serial: 0,
++            epoch: 0,
+             features: Vec::new(),
+             libraries: Default::default(),
+             peak: 0,
+@@ -310,9 +448,6 @@
+     pub fn phase(&self) -> Phase {
+         self.phase
+     }
+-    pub fn world(&self) -> Option<Gen> {
+-        self.world
+-    }
+ 
+     fn cap(&self, owner: Owner) -> Bytes {
+         self.limits
+@@ -322,15 +457,25 @@
+             .map_or(0, |o| o.1)
+     }
+     fn held(&self, pick: impl Fn(&Slot) -> bool) -> Bytes {
+-        self.slots.iter().filter(|s| pick(s)).map(|s| s.bytes).sum()
++        self.slots
++            .iter()
++            .filter(|s| pick(s))
++            .fold(0, |sum, s| sum.saturating_add(s.bytes))
+     }
+-    fn in_flight(&self) -> usize {
+-        self.frames.iter().flatten().count()
++    fn count(&self, pick: impl Fn(Kind) -> bool) -> usize {
++        self.tickets
++            .iter()
++            .flatten()
++            .filter(|l| pick(l.kind))
++            .count()
+     }
+     fn deny<T>(&mut self, fault: Fault) -> Result<T, Fault> {
+         self.denied += 1;
+         Err(fault)
+     }
++    fn is_behind(&self, s: &Slot) -> bool {
++        s.retiring.is_none() && self.seen.as_ref().is_some_and(|seen| s.bind.dead(seen))
++    }
+ 
+     /// Ask before allocating. A refusal means: take the original path.
+     pub fn admit(
+@@ -338,7 +483,8 @@
+         owner: Owner,
+         class: Class,
+         bytes: Bytes,
+-        gen: Option<Gen>,
++        bind: Bind,
++        track: Track,
+     ) -> Result<Lease, Fault> {
+         if self.limits.normal {
+             return self.deny(Fault::Normal);
+@@ -355,20 +501,29 @@
+             }
+         };
+         if !allowed {
+-            return self.deny(Fault::WrongPhase { class, phase });
++            return self.deny(Fault::WrongPhase { phase });
+         }
+-        if class == Class::Generation {
+-            let Some(have) = gen else {
+-                return self.deny(Fault::NoGen);
+-            };
+-            if let Some(need) = self.world.filter(|w| have < *w) {
+-                self.stale_rejected += 1;
+-                return self.deny(Fault::StaleGen { have, need });
+-            }
++        if !bind.valid() {
++            return self.deny(Fault::BadBind);
+         }
++        if class == Class::Generation && !bind.bound() {
++            return self.deny(Fault::Unbound);
++        }
++        if let Some(seen) = self.seen.filter(|seen| bind.dead(seen)) {
++            self.stale_rejected += 1;
++            return self.deny(Fault::Stale {
++                bind,
++                gen: seen.gen,
++            });
++        }
+         let cap = self.cap(owner);
+         let own = self.held(|s| s.owner == owner);
+-        if own.saturating_add(bytes) > cap {
++        let all = self.held(|_| true);
++        let (Some(own_after), Some(all_after)) = (own.checked_add(bytes), all.checked_add(bytes))
++        else {
++            return self.deny(Fault::Overflow);
++        };
++        if own_after > cap {
+             return self.deny(Fault::OverOwner {
+                 owner,
+                 held: own,
+@@ -376,8 +531,7 @@
+                 cap,
+             });
+         }
+-        let all = self.held(|_| true);
+-        if all.saturating_add(bytes) > self.limits.peak {
++        if all_after > self.limits.peak {
+             return self.deny(Fault::OverPeak {
+                 held: all,
+                 want: bytes,
+@@ -391,13 +545,16 @@
+             owner,
+             class,
+             bytes,
+-            gen,
++            bind,
++            track,
++            touched: 0,
+             retiring: None,
++            feature: None,
+         });
+-        self.peak = self.peak.max(all + bytes);
++        self.peak = self.peak.max(all_after);
+         match self.owner_peak.iter_mut().find(|o| o.0 == owner) {
+-            Some(o) => o.1 = o.1.max(own + bytes),
+-            None => self.owner_peak.push((owner, own + bytes)),
++            Some(o) => o.1 = o.1.max(own_after),
++            None => self.owner_peak.push((owner, own_after)),
+         }
+         if class == Class::Resident {
+             self.launch_resident += bytes;
+@@ -413,131 +570,249 @@
+     }
+ 
+     /// Logical release. The bytes stay on the books until `collect` returns
+-    /// the lease, which happens after the last frame that could reference it.
++    /// the lease.
+     pub fn retire(&mut self, lease: Lease) {
+         self.retire_id(lease.id);
+     }
+ 
+     /// Leases whose GPU objects may be dropped now.
++    ///
++    /// `Track::Touch`: every submission that bound the lease has ended, and no
++    /// ticket that began before the retire is still being encoded.
++    /// `Track::Whole`, or `touch_reclaim` off: every ticket that began before
++    /// the retire has ended.
+     pub fn collect(&mut self) -> Vec<Released> {
+-        let oldest = self.frames.iter().flatten().min().copied();
++        let tickets = self.tickets;
++        let by_touch = self.limits.touch_reclaim;
+         let mut out = Vec::new();
+-        self.slots.retain(|s| match s.retiring {
+-            Some(after) if oldest.is_none_or(|o| o > after) => {
++        self.slots.retain(|s| {
++            let Some(after) = s.retiring else {
++                return true;
++            };
++            let meter = s.class == Class::OnDemand;
++            let mut earlier = tickets.iter().flatten().filter(|l| l.serial <= after);
++            let busy = if by_touch && s.track == Track::Touch {
++                s.touched != 0 || earlier.any(|l| !l.submitted && (l.kind == Kind::Meter) == meter)
++            } else {
++                earlier.next().is_some()
++            };
++            if !busy {
+                 out.push(Released {
+-                    id: s.id,
++                    id: LeaseId(s.id),
+                     owner: s.owner,
+                     bytes: s.bytes,
+                 });
+-                false
+             }
+-            _ => true,
++            busy
+         });
+         out
+     }
+ 
+-    /// Publish one complete world. Every required part must carry `gen`, and
+-    /// `gen` must be newer than the current world. On any error the current
+-    /// world stays. Returns live generation-bound leases that are now behind,
+-    /// for their owners to retire.
+-    pub fn publish(&mut self, gen: Gen, parts: &[(&'static str, Gen)]) -> Result<Vec<u32>, Fault> {
+-        if let Some(need) = self.world.filter(|w| gen <= *w) {
+-            self.stale_rejected += 1;
+-            return Err(Fault::StaleGen { have: gen, need });
+-        }
+-        for &part in &self.limits.parts {
+-            if !parts.iter().any(|p| p.0 == part) {
+-                return Err(Fault::Missing(part));
++    /// The snapshot the next frame will use. Rejects anything older than what
++    /// was already seen and drops candidates that no longer match.
++    pub fn advance(&mut self, snap: &Snap) -> Result<(), Fault> {
++        if let Some(seen) = &self.seen {
++            if snap.gen < seen.gen || snap.vv.iter().zip(seen.vv).any(|(new, old)| *new < old) {
++                self.stale_rejected += 1;
++                return Err(Fault::StaleSnapshot {
++                    have: snap.gen,
++                    seen: seen.gen,
++                });
+             }
+         }
+-        if let Some(&(part, have)) = parts.iter().find(|p| p.1 != gen) {
+-            return Err(Fault::Torn {
+-                part,
+-                have,
+-                need: gen,
+-            });
+-        }
+-        self.world = Some(gen);
++        self.seen = Some(*snap);
+         for i in 0..self.features.len() {
+-            if matches!(self.features[i].state, State::On(g) if g != gen) {
++            if matches!(self.features[i].state, State::On(bind) if !bind.matches(snap)) {
+                 self.drop_feature(i, Cause::Stale);
+             }
+         }
+-        Ok(self
+-            .slots
++        Ok(())
++    }
++
++    fn open(&mut self, kind: Kind, tag: u64, snap: Snap, on: u32) -> Result<Ticket, Fault> {
++        let slot = self
++            .tickets
+             .iter()
+-            .filter(|s| s.retiring.is_none() && s.gen.is_some_and(|g| g < gen))
+-            .map(|s| s.id)
+-            .collect())
++            .position(Option::is_none)
++            .ok_or(Fault::TooManyTickets)?;
++        self.serial += 1;
++        let serial = self.serial;
++        self.tickets[slot] = Some(Live {
++            serial,
++            kind,
++            tag,
++            submitted: false,
++        });
++        Ok(Ticket {
++            serial,
++            slot: slot as u8,
++            kind,
++            snap,
++            epoch: self.epoch,
++            on,
++        })
+     }
+ 
+-    /// Freeze the generation and the candidate switches for one frame.
+-    pub fn begin_frame(&mut self) -> Result<Frame, Fault> {
+-        let gen = self.world.ok_or(Fault::Missing("world"))?;
+-        if self.phase != Phase::Flight && self.phase != Phase::Launch {
+-            return Err(Fault::WrongPhase {
+-                class: Class::Transient,
+-                phase: self.phase,
+-            });
++    /// Freeze the snapshot and the candidate switches for one frame.
++    pub fn begin_frame(&mut self, snap: &Snap) -> Result<Ticket, Fault> {
++        if !matches!(self.phase, Phase::Launch | Phase::Flight) {
++            return Err(Fault::WrongPhase { phase: self.phase });
+         }
+-        if self.in_flight() >= self.limits.in_flight {
++        if self.count(|k| k == Kind::Frame) >= self.limits.in_flight {
+             return Err(Fault::TooManyFrames);
+         }
+-        self.serial += 1;
+-        let serial = self.serial;
+-        *self
+-            .frames
+-            .iter_mut()
+-            .find(|f| f.is_none())
+-            .ok_or(Fault::TooManyFrames)? = Some(serial);
++        if self.tickets.iter().all(Option::is_some) {
++            return Err(Fault::TooManyTickets);
++        }
++        self.advance(snap)?;
+         let mut on = 0;
+         for (i, s) in self.features.iter().enumerate() {
+-            if s.state == State::On(gen) {
++            if matches!(s.state, State::On(_)) {
+                 on |= 1 << i;
+             }
+         }
+-        Ok(Frame { serial, gen, on })
++        self.open(Kind::Frame, snap.gen, *snap, on)
+     }
+ 
+-    /// A frame is about to bind the resource behind `lease`.
+-    pub fn touch(&mut self, frame: &Frame, lease: &Lease) -> Result<(), Fault> {
+-        let slot = self
++    /// A build, upload or meter command buffer. `tag` is free for the caller;
++    /// builds pass the generation under construction.
++    pub fn begin_job(&mut self, job: Job, tag: u64) -> Result<Ticket, Fault> {
++        let (kind, allowed) = match job {
++            Job::Build => (
++                Kind::Build,
++                matches!(self.phase, Phase::Launch | Phase::Flight),
++            ),
++            Job::Meter => (Kind::Meter, self.phase == Phase::Meter),
++        };
++        if !allowed {
++            return Err(Fault::WrongPhase { phase: self.phase });
++        }
++        // Frames always keep their slots.
++        if self.count(|k| k != Kind::Frame) >= MAX_TICKETS - self.limits.in_flight {
++            return Err(Fault::TooManyTickets);
++        }
++        self.open(kind, tag, Snap::default(), 0)
++    }
++
++    fn live(&self, slot: u8, serial: u64) -> Result<usize, Fault> {
++        match self.tickets.get(slot as usize) {
++            Some(Some(l)) if l.serial == serial => Ok(slot as usize),
++            _ => Err(Fault::UnknownTicket),
++        }
++    }
++
++    /// The ticket is about to bind the resource behind `id`.
++    pub fn touch(&mut self, t: &Ticket, id: LeaseId) -> Result<(), Fault> {
++        self.live(t.slot, t.serial)?;
++        let s = self
+             .slots
+-            .iter()
+-            .find(|s| s.id == lease.id)
++            .iter_mut()
++            .find(|s| s.id == id.0)
+             .ok_or(Fault::UnknownLease)?;
+-        let (class, gen, retiring) = (slot.class, slot.gen, slot.retiring);
+-        match gen {
+-            Some(have) if class == Class::Generation && have != frame.gen => {
++        // Retired before this ticket began: the owner may already have dropped it.
++        if s.retiring.is_some_and(|after| after < t.serial) {
++            return Err(Fault::Retired);
++        }
++        // Meter work and scene work never share resources.
++        if (s.class == Class::OnDemand) != (t.kind == Kind::Meter) {
++            return Err(Fault::WrongClass(s.class));
++        }
++        if t.kind == Kind::Frame && !s.bind.matches(&t.snap) {
++            let bind = s.bind;
++            self.stale_rejected += 1;
++            return Err(Fault::Stale {
++                bind,
++                gen: t.snap.gen,
++            });
++        }
++        s.touched |= 1 << t.slot;
++        Ok(())
++    }
++
++    /// Bind every lease the candidate was armed with when the ticket began.
++    pub fn touch_feature(&mut self, t: &Ticket, f: FeatureId) -> Result<(), Fault> {
++        self.live(t.slot, t.serial)?;
++        if !t.candidate(f) {
++            return Err(Fault::NotArmed);
++        }
++        let mut stale = None;
++        for s in &mut self.slots {
++            let Some((feature, armed)) = s.feature else {
++                continue;
++            };
++            if feature != f.0 || armed > t.epoch || s.retiring.is_some_and(|a| a < t.serial) {
++                continue;
++            }
++            if !s.bind.matches(&t.snap) {
++                stale = Some(s.bind);
++                break;
++            }
++            s.touched |= 1 << t.slot;
++        }
++        match stale {
++            Some(bind) => {
+                 self.stale_rejected += 1;
+-                Err(Fault::StaleGen {
+-                    have,
+-                    need: frame.gen,
++                Err(Fault::Stale {
++                    bind,
++                    gen: t.snap.gen,
+                 })
+             }
+-            // Retired before this frame began: the owner may already have dropped it.
+-            _ if retiring.is_some_and(|after| after < frame.serial) => Err(Fault::UnknownLease),
+-            _ => Ok(()),
++            None => Ok(()),
+         }
+     }
+ 
+-    /// Command buffer reached Completed (`ok`) or Error.
+-    pub fn end_frame(&mut self, frame: Frame, ok: bool) {
+-        for f in &mut self.frames {
+-            if *f == Some(frame.serial) {
+-                *f = None;
+-            }
++    /// The command buffer was committed. It can no longer bind anything.
++    pub fn submit(&mut self, t: Ticket) -> Result<Pending, Fault> {
++        let i = self.live(t.slot, t.serial)?;
++        if let Some(l) = &mut self.tickets[i] {
++            l.submitted = true;
+         }
+-        if !ok {
++        Ok(Pending {
++            serial: t.serial,
++            slot: t.slot,
++            on: t.on,
++        })
++    }
++
++    fn close(&mut self, i: usize) {
++        self.tickets[i] = None;
++        for s in &mut self.slots {
++            s.touched &= !(1 << i);
++        }
++    }
++
++    /// The command buffer was never committed (no drawable). Not a fault.
++    pub fn cancel(&mut self, t: Ticket) -> Result<(), Fault> {
++        let i = self.live(t.slot, t.serial)?;
++        self.close(i);
++        Ok(())
++    }
++
++    /// The committed command buffer reached Completed or Error. A ticket this
++    /// ledger does not know changes nothing.
++    pub fn end(&mut self, p: Pending, outcome: Outcome) -> Result<(), Fault> {
++        let i = self.live(p.slot, p.serial)?;
++        self.close(i);
++        if outcome == Outcome::GpuError {
+             // The error cannot be attributed, so every candidate that ran goes.
+-            for i in 0..self.features.len() {
+-                if frame.on >> i & 1 == 1 {
+-                    self.drop_feature(i, Cause::GpuError);
++            for f in 0..self.features.len() {
++                if p.on >> f & 1 == 1 {
++                    self.drop_feature(f, Cause::GpuError);
+                 }
+             }
+         }
++        Ok(())
+     }
+ 
++    /// Tickets, encoding or committed, opened with this tag.
++    pub fn in_flight(&self, tag: u64) -> usize {
++        self.tickets
++            .iter()
++            .flatten()
++            .filter(|l| l.tag == tag)
++            .count()
++    }
++
+     pub fn feature(&mut self, name: &'static str) -> Result<FeatureId, Fault> {
+         if let Some(i) = self.features.iter().position(|s| s.name == name) {
+             return Ok(FeatureId(i as u8));
+@@ -549,7 +824,6 @@
+             name,
+             state: State::Off,
+             sticky: None,
+-            leases: Vec::new(),
+             falls: 0,
+         });
+         Ok(FeatureId(self.features.len() as u8 - 1))
+@@ -559,32 +833,40 @@
+         self.features[f.0 as usize].state
+     }
+ 
+-    /// The candidate is complete for `gen` and may run from the next frame.
+-    /// On error the leases are retired and the original path stays.
+-    pub fn arm(&mut self, f: FeatureId, gen: Gen, leases: Vec<Lease>) -> Result<(), Fault> {
++    /// The candidate is complete for the current snapshot and may run from
++    /// the next frame. On error the leases are retired and the original path
++    /// stays.
++    pub fn arm(&mut self, f: FeatureId, bind: Bind, leases: Vec<Lease>) -> Result<(), Fault> {
+         let i = f.0 as usize;
+         let fault = if self.limits.normal {
+             Some(Fault::Normal)
++        } else if self.tight {
++            Some(Fault::Pressure)
++        } else if !matches!(self.phase, Phase::Launch | Phase::Flight) {
++            Some(Fault::WrongPhase { phase: self.phase })
+         } else if let Some(cause) = self.features[i].sticky {
+             Some(Fault::Sticky(cause))
+-        } else if self.world != Some(gen) {
++        } else if !bind.valid() {
++            Some(Fault::BadBind)
++        } else if let Some(seen) = self.seen.filter(|seen| !bind.matches(seen)) {
+             self.stale_rejected += 1;
+-            Some(match self.world {
+-                Some(need) => Fault::StaleGen { have: gen, need },
+-                None => Fault::Missing("world"),
++            Some(Fault::Stale {
++                bind,
++                gen: seen.gen,
+             })
+         } else {
+             leases
+                 .iter()
+                 .find_map(|l| match self.slots.iter().find(|s| s.id == l.id) {
+                     None => Some(Fault::UnknownLease),
+-                    Some(s) if s.retiring.is_some() => Some(Fault::UnknownLease),
+-                    Some(s) if s.class == Class::Generation && s.gen != Some(gen) => {
+-                        Some(Fault::StaleGen {
+-                            have: s.gen.unwrap_or(Gen(0)),
+-                            need: gen,
+-                        })
++                    Some(s) if s.retiring.is_some() || s.feature.is_some() => Some(Fault::Retired),
++                    Some(s) if !matches!(s.class, Class::Generation | Class::Resident) => {
++                        Some(Fault::WrongClass(s.class))
+                     }
++                    Some(s) if !s.bind.within(bind) => Some(Fault::Stale {
++                        bind: s.bind,
++                        gen: self.seen.map_or(0, |n| n.gen),
++                    }),
+                     _ => None,
+                 })
+         };
+@@ -594,23 +876,32 @@
+             }
+             return Err(fault);
+         }
+-        self.drop_feature_leases(i);
+-        self.features[i].leases = leases.into_iter().map(|l| l.id).collect();
+-        self.features[i].state = State::On(gen);
++        self.retire_feature_leases(i);
++        self.epoch += 1;
++        for l in leases {
++            if let Some(s) = self.slots.iter_mut().find(|s| s.id == l.id) {
++                s.feature = Some((f.0, self.epoch));
++            }
++        }
++        self.features[i].state = State::On(bind);
+         Ok(())
+     }
+ 
+-    fn drop_feature_leases(&mut self, i: usize) {
+-        for id in std::mem::take(&mut self.features[i].leases) {
+-            self.retire_id(id);
++    fn retire_feature_leases(&mut self, i: usize) {
++        let after = self.serial;
++        for s in &mut self.slots {
++            if s.feature.is_some_and(|f| f.0 as usize == i) {
++                s.retiring.get_or_insert(after);
++            }
+         }
+     }
+ 
+     fn drop_feature(&mut self, i: usize, cause: Cause) {
+-        self.drop_feature_leases(i);
++        self.retire_feature_leases(i);
+         let s = &mut self.features[i];
+         if matches!(s.state, State::On(_)) {
+             s.falls += 1;
++            self.epoch += 1;
+         }
+         s.state = State::Failed(cause);
+         if cause.sticky() {
+@@ -618,16 +909,17 @@
+         }
+     }
+ 
+-    /// The candidate cannot be trusted. Frames already begun keep what they
++    /// The candidate cannot be trusted. Tickets already begun keep what they
+     /// froze. The next frame takes the original path.
+     pub fn fail(&mut self, f: FeatureId, cause: Cause) {
+         self.drop_feature(f.0 as usize, cause);
+     }
+ 
+-    /// Memory warning. Every candidate falls back, new requests are refused
+-    /// until `relax`, and the caller cancels the returned transient and
+-    /// on-demand leases.
+-    pub fn pressure(&mut self) -> Vec<u32> {
++    /// Memory warning. Every candidate falls back, `admit` and `arm` are
++    /// refused until `relax`, and the caller cancels and retires the returned
++    /// leases: everything still live that is not resident, including tables
++    /// under construction.
++    pub fn pressure(&mut self) -> Vec<LeaseId> {
+         self.tight = true;
+         for i in 0..self.features.len() {
+             if matches!(self.features[i].state, State::On(_)) {
+@@ -636,10 +928,8 @@
+         }
+         self.slots
+             .iter()
+-            .filter(|s| {
+-                s.retiring.is_none() && matches!(s.class, Class::Transient | Class::OnDemand)
+-            })
+-            .map(|s| s.id)
++            .filter(|s| s.retiring.is_none() && s.class != Class::Resident)
++            .map(|s| LeaseId(s.id))
+             .collect()
+     }
+ 
+@@ -647,21 +937,29 @@
+         self.tight = false;
+     }
+ 
+-    /// Phase change. Flight cannot start while meter bytes exist, and the
+-    /// meter cannot open while flight frames are in flight.
++    /// Phase change. `Launch` cannot be re-entered. Flight cannot start while
++    /// meter bytes or meter jobs exist. The meter cannot open while frames or
++    /// builds are in flight.
+     pub fn enter(&mut self, to: Phase) -> Result<(), Fault> {
+-        let meter = self.held(|s| s.class == Class::OnDemand);
+-        let frames = self.in_flight();
+-        let blocked = match to {
+-            Phase::Flight | Phase::Launch => meter > 0,
+-            Phase::Meter => frames > 0 || self.limits.normal,
+-            Phase::Background => false,
+-        };
+-        if blocked {
+-            return Err(Fault::Busy {
+-                bytes: meter,
++        let bytes = self.held(|s| s.class == Class::OnDemand);
++        let frames = self.count(|k| k == Kind::Frame);
++        let builds = self.count(|k| k == Kind::Build);
++        let meters = self.count(|k| k == Kind::Meter);
++        let busy = |jobs| {
++            Err(Fault::Busy {
++                bytes,
+                 frames,
+-            });
++                jobs,
++            })
++        };
++        match to {
++            Phase::Launch if self.phase != Phase::Launch => {
++                return Err(Fault::WrongPhase { phase: self.phase });
++            }
++            Phase::Flight | Phase::Launch if bytes > 0 || meters > 0 => return busy(meters),
++            Phase::Meter if self.limits.normal => return Err(Fault::Normal),
++            Phase::Meter if frames > 0 || builds > 0 => return busy(builds),
++            _ => {}
+         }
+         self.phase = to;
+         Ok(())
+@@ -669,6 +967,7 @@
+ 
+     /// Record one `new_library_with_source` result for an application library
+     /// (0 raster, 1 hardware, 2 daylight, 3 clear_dusk, 4 nocturnal, 5 night).
++    /// One attempt per origin: the arm's variant first if it has one, then A.
+     pub fn library(&mut self, id: u8, origin: &str, sha: &str, ok: bool) -> Result<(), Fault> {
+         let i = id as usize;
+         if i >= LIBRARIES {
+@@ -681,14 +980,11 @@
+             });
+         }
+         let variant = origin != "A";
+-        if variant && (self.limits.normal || origin != self.limits.arm || id == 0) {
++        let legal = !self.limits.normal && self.limits.variant && origin == self.limits.arm;
++        if variant && (!legal || id == 0) {
+             return Err(Fault::LibraryOrigin { id });
+         }
+         let lib = &mut self.libraries[i];
+-        // One variant attempt, then at most one A attempt.
+-        if lib.attempts >= 2 || (lib.attempts == 1 && variant) {
+-            return Err(Fault::LibraryRetry { id });
+-        }
+         if lib
+             .frozen
+             .as_ref()
+@@ -696,36 +992,68 @@
+         {
+             return Err(Fault::LibraryDrift { id });
+         }
+-        if lib.frozen.is_some() {
++        let repeated = lib.tried.iter().any(|o| o == origin);
++        if lib.frozen.is_some() || repeated || (variant && !lib.tried.is_empty()) {
+             return Err(Fault::LibraryRetry { id });
+         }
+-        lib.attempts += 1;
++        lib.tried.push(origin.to_owned());
+         if ok {
+             lib.frozen = Some((origin.to_owned(), sha.to_owned()));
++        } else {
++            lib.failed += 1;
+         }
+         Ok(())
+     }
+ 
+-    /// Steady state: no scratch left and nothing waiting to be freed.
++    /// Live leases that no current or future snapshot can reference.
++    pub fn behind(&self) -> Vec<LeaseId> {
++        self.slots
++            .iter()
++            .filter(|s| self.is_behind(s))
++            .map(|s| LeaseId(s.id))
++            .collect()
++    }
++
++    /// Steady state: no scratch, nothing waiting to be freed, nothing left
++    /// from an older snapshot, no meter memory outside the meter.
+     pub fn settled(&self) -> Result<(), Fault> {
+         let transient = self.held(|s| s.class == Class::Transient && s.retiring.is_none());
+         let retiring = self.held(|s| s.retiring.is_some());
+-        if transient + retiring > 0 {
++        let behind = self.held(|s| self.is_behind(s));
++        let on_demand = match self.phase {
++            Phase::Meter => 0,
++            _ => self.held(|s| s.class == Class::OnDemand),
++        };
++        if transient > 0 || retiring > 0 || behind > 0 || on_demand > 0 {
+             return Err(Fault::Unsettled {
+                 transient,
+                 retiring,
++                behind,
++                on_demand,
+             });
+         }
+         Ok(())
+     }
+ 
+     pub fn report(&self) -> Report {
++        let rt = &self.libraries[1..];
++        let mut origins: Vec<&str> = rt
++            .iter()
++            .filter_map(|l| l.frozen.as_ref())
++            .map(|f| f.0.as_str())
++            .collect();
++        let off_arm = self.limits.variant && origins.iter().any(|o| *o != self.limits.arm);
++        origins.sort_unstable();
++        origins.dedup();
++        let mixed = origins.len() > 1 || off_arm;
++        let failed_compiles = self.libraries.iter().map(|l| u32::from(l.failed)).sum();
+         Report {
+             held: self.held(|_| true),
+             peak: self.peak,
+             launch_resident: self.launch_resident,
+             transient: self.held(|s| s.class == Class::Transient && s.retiring.is_none()),
+             retiring: self.held(|s| s.retiring.is_some()),
++            behind: self.held(|s| self.is_behind(s)),
+             denied: self.denied,
+             stale_rejected: self.stale_rejected,
+             owners: self
+@@ -742,12 +1070,15 @@
+                 .libraries
+                 .iter()
+                 .enumerate()
+-                .filter(|(_, l)| l.attempts > 0)
++                .filter(|(_, l)| !l.tried.is_empty())
+                 .map(|(i, l)| {
+                     let origin = l.frozen.as_ref().map_or("-", |f| f.0.as_str());
+-                    (i as u8, origin.to_owned(), l.attempts)
++                    (i as u8, origin.to_owned(), l.tried.len() as u8)
+                 })
+                 .collect(),
++            mixed,
++            failed_compiles,
++            run_valid: !mixed && failed_compiles == 0,
+         }
+     }
+ }
+@@ -761,11 +1092,17 @@
+     const BUILD: Owner = Owner("solar07.build");
+     const METER: Owner = Owner("meter");
+     const LIB: Owner = Owner("library");
++    // C05 `Part as u8` and `Domain as u8`.
++    const RT: u8 = 1;
++    const SHADOW: u8 = 3;
++    const GEOM: u8 = 0;
++    const LIGHT: u8 = 1;
+ 
+     fn limits(arm: &'static str) -> Limits {
+         Limits {
+             normal: false,
+             arm,
++            variant: matches!(arm, "G" | "GS" | "FS" | "F" | "F2" | "GP"),
+             peak: 48 * MIB,
+             owners: vec![
+                 (DIR, 4 * MIB),
+@@ -773,22 +1110,31 @@
+                 (METER, 24 * MIB),
+                 (LIB, 8 * MIB),
+             ],
+-            parts: Limits::parts(true),
+             in_flight: 3,
++            touch_reclaim: true,
+         }
+     }
+-    fn world(g: u64) -> Vec<(&'static str, Gen)> {
+-        Limits::parts(true)
+-            .into_iter()
+-            .map(|p| (p, Gen(g)))
+-            .collect()
++    /// Commit `gen`. Geometry-dependent parts were delivered by commit `geom`,
++    /// light-dependent parts by commit `light`.
++    fn snap(gen: u64, geom: u64, light: u64) -> Snap {
++        Snap {
++            gen,
++            vv: [geom, light, 1],
++            parts: [geom, geom, geom, light, light, geom, geom, 0],
++        }
+     }
+     fn flying(arm: &'static str) -> Ledger {
+         let mut l = Ledger::new(limits(arm));
+-        l.publish(Gen(1), &world(1)).unwrap();
++        l.advance(&snap(1, 1, 1)).unwrap();
+         l.enter(Phase::Flight).unwrap();
+         l
+     }
++    fn sun_table() -> Bind {
++        Bind::part(RT, 1).and(Bind::domain(LIGHT, 1))
++    }
++    fn ids(released: Vec<Released>) -> Vec<LeaseId> {
++        released.into_iter().map(|r| r.id).collect()
++    }
+ 
+     #[test]
+     fn normal_launch_holds_nothing() {
+@@ -802,290 +1148,334 @@
+             Class::Transient,
+             Class::OnDemand,
+         ] {
+-            assert_eq!(
+-                l.admit(DIR, class, 1, Some(Gen(1))).unwrap_err(),
+-                Fault::Normal
+-            );
++            let refused = l.admit(DIR, class, 1, Bind::part(RT, 1), Track::Touch);
++            assert_eq!(refused.unwrap_err(), Fault::Normal);
+         }
+-        assert!(l.enter(Phase::Meter).is_err());
++        assert_eq!(l.enter(Phase::Meter), Err(Fault::Normal));
+         assert_eq!(
+             l.library(1, "G", "x", true),
+             Err(Fault::LibraryOrigin { id: 1 })
+         );
+         l.library(1, "A", "x", true).unwrap();
+         let f = l.feature("solar07.day").unwrap();
+-        l.publish(Gen(1), &world(1)).unwrap();
+-        assert_eq!(l.arm(f, Gen(1), Vec::new()), Err(Fault::Normal));
++        assert_eq!(l.arm(f, Bind::NONE, Vec::new()), Err(Fault::Normal));
++        let t = l.begin_frame(&snap(1, 1, 1)).unwrap();
++        assert!(!t.candidate(f));
+         let r = l.report();
+         assert_eq!((r.held, r.peak, r.launch_resident), (0, 0, 0));
+-        assert!(!l.begin_frame().unwrap().candidate(f));
++        assert!(r.run_valid);
+     }
+ 
+     #[test]
+-    fn unlisted_owner_and_caps_are_refused() {
++    fn caps_and_unlisted_owners_are_refused() {
+         let mut l = flying("G");
++        let bind = Bind::part(RT, 1);
+         assert!(matches!(
+-            l.admit(Owner("hiz"), Class::Transient, 1, None),
++            l.admit(Owner("hiz"), Class::Transient, 1, Bind::NONE, Track::Touch),
+             Err(Fault::OverOwner { cap: 0, .. })
+         ));
+         assert!(matches!(
+-            l.admit(DIR, Class::Generation, 5 * MIB, Some(Gen(1))),
++            l.admit(DIR, Class::Generation, 5 * MIB, bind, Track::Touch),
+             Err(Fault::OverOwner { .. })
+         ));
++        let unbound = l.admit(DIR, Class::Generation, MIB, Bind::NONE, Track::Touch);
++        assert_eq!(unbound.unwrap_err(), Fault::Unbound);
++        let bad = l.admit(
++            DIR,
++            Class::Generation,
++            MIB,
++            Bind::domain(5, 1),
++            Track::Touch,
++        );
++        assert_eq!(bad.unwrap_err(), Fault::BadBind);
+         assert_eq!(
+-            l.admit(DIR, Class::Generation, MIB, None).unwrap_err(),
+-            Fault::NoGen
++            l.admit(LIB, Class::Resident, MIB, Bind::NONE, Track::Whole)
++                .unwrap_err(),
++            Fault::WrongPhase {
++                phase: Phase::Flight
++            }
+         );
+-        assert!(matches!(
+-            l.admit(LIB, Class::Resident, MIB, None),
+-            Err(Fault::WrongPhase {
+-                phase: Phase::Flight,
+-                ..
+-            })
+-        ));
+         let mut tight = Ledger::new(Limits {
+             peak: 3 * MIB,
+             ..limits("G")
+         });
+         let _a = tight
+-            .admit(DIR, Class::Generation, 2 * MIB, Some(Gen(1)))
++            .admit(DIR, Class::Generation, 2 * MIB, bind, Track::Touch)
+             .unwrap();
+         assert!(matches!(
+-            tight.admit(BUILD, Class::Transient, 2 * MIB, None),
++            tight.admit(BUILD, Class::Transient, 2 * MIB, Bind::NONE, Track::Touch),
+             Err(Fault::OverPeak { .. })
+         ));
+         assert_eq!(tight.report().denied, 1);
+     }
+ 
+     #[test]
+-    fn relight_counts_both_generations_until_the_last_frame_completes() {
++    fn c06_01_pressure_blocks_arm_and_lists_tables_under_construction() {
+         let mut l = flying("G");
+-        let f = l.feature("solar07.dusk").unwrap();
+-        let old = l.admit(DIR, Class::Generation, MIB, Some(Gen(1))).unwrap();
+-        let old_id = old.id();
+-        l.arm(f, Gen(1), vec![old]).unwrap();
+-        let a = l.begin_frame().unwrap();
+-        let b = l.begin_frame().unwrap();
+-        assert!(a.candidate(f) && b.candidate(f));
+-
+-        // Next generation is built next to the live one.
+-        let scratch = l.admit(BUILD, Class::Transient, 8 * MIB, None).unwrap();
+-        let new = l.admit(DIR, Class::Generation, MIB, Some(Gen(2))).unwrap();
+-        assert_eq!(l.report().held, 10 * MIB);
+-        assert!(l.publish(Gen(2), &world(2)).unwrap().is_empty());
+-        // The old table was dropped by the publish but frames a, b may use it.
+-        assert_eq!(l.state(f), State::Failed(Cause::Stale));
+-        assert!(l.collect().is_empty());
+-        let c = l.begin_frame().unwrap();
+-        assert_eq!((c.gen(), c.candidate(f)), (Gen(2), false));
+-        assert_eq!(l.touch(&c, &new), Ok(()));
+-        l.arm(f, Gen(2), vec![new]).unwrap();
+-        l.retire(scratch);
+-        l.end_frame(a, true);
+-        assert!(l.collect().is_empty());
+-        l.end_frame(b, true);
+-        // Scratch was retired while c was in flight, so it waits for c.
+-        assert_eq!(
+-            l.collect(),
+-            vec![Released {
+-                id: old_id,
+-                owner: DIR,
+-                bytes: MIB
+-            }]
+-        );
+-        assert!(l.settled().is_err());
+-        l.end_frame(c, true);
++        let sun = l.feature("solar07.dusk").unwrap();
++        let free = l.feature("hiz").unwrap();
++        l.arm(free, Bind::NONE, Vec::new()).unwrap();
++        // A table is still being built when the warning arrives.
++        let table = l
++            .admit(DIR, Class::Generation, 2 * MIB, sun_table(), Track::Touch)
++            .unwrap();
++        assert_eq!(l.pressure(), vec![table.id()]);
++        assert_eq!(l.state(free), State::Failed(Cause::MemoryWarning));
++        // The background task finishes before `relax`. Neither candidate returns.
++        assert_eq!(l.arm(sun, sun_table(), vec![table]), Err(Fault::Pressure));
++        assert_eq!(l.arm(free, Bind::NONE, Vec::new()), Err(Fault::Pressure));
+         assert_eq!(l.collect().len(), 1);
+-        l.settled().unwrap();
+-        let r = l.report();
+-        assert_eq!((r.held, r.peak), (MIB, 10 * MIB));
+-        assert!(l.begin_frame().unwrap().candidate(f));
+-    }
+-
+-    #[test]
+-    fn stale_torn_and_incomplete_worlds_keep_the_current_snapshot() {
+-        let mut l = flying("V");
+-        assert!(matches!(
+-            l.publish(Gen(1), &world(1)),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-        let mut torn = world(2);
+-        torn[3].1 = Gen(1);
++        let t = l.begin_frame(&snap(1, 1, 1)).unwrap();
++        assert!(!t.candidate(sun) && !t.candidate(free));
++        l.cancel(t).unwrap();
++        let refused = l.admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch);
++        assert_eq!(refused.unwrap_err(), Fault::Pressure);
++        l.relax();
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        l.arm(sun, sun_table(), vec![table]).unwrap();
++        // Arming is a scene operation, not a meter one.
++        l.enter(Phase::Meter).unwrap();
+         assert_eq!(
+-            l.publish(Gen(2), &torn),
+-            Err(Fault::Torn {
+-                part: "main",
+-                have: Gen(1),
+-                need: Gen(2)
++            l.arm(free, Bind::NONE, Vec::new()),
++            Err(Fault::WrongPhase {
++                phase: Phase::Meter
+             })
+-        );
+-        let mut short = world(2);
+-        short.retain(|p| p.0 != "accel");
+-        assert_eq!(l.publish(Gen(2), &short), Err(Fault::Missing("accel")));
+-        let mut extra = world(2);
+-        extra.push(("solar07", Gen(1)));
+-        assert!(matches!(
+-            l.publish(Gen(2), &extra),
+-            Err(Fault::Torn {
+-                part: "solar07",
+-                ..
+-            })
+-        ));
+-        assert_eq!(l.world(), Some(Gen(1)));
+-        l.publish(Gen(3), &world(3)).unwrap();
+-        assert!(matches!(
+-            l.publish(Gen(2), &world(2)),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-        assert!(matches!(
+-            l.admit(DIR, Class::Generation, 1, Some(Gen(2))),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-        assert_eq!(l.report().stale_rejected, 3);
+-    }
+-
+-    #[test]
+-    fn a_failure_never_changes_a_frame_that_already_began() {
+-        let mut l = flying("G");
+-        let f = l.feature("hiz").unwrap();
+-        let g = l.feature("solar07.day").unwrap();
+-        l.arm(f, Gen(1), Vec::new()).unwrap();
+-        l.arm(g, Gen(1), Vec::new()).unwrap();
+-        let a = l.begin_frame().unwrap();
+-        l.fail(f, Cause::Bounds);
+-        assert!(a.candidate(f) && a.candidate(g));
+-        let b = l.begin_frame().unwrap();
+-        assert!(!b.candidate(f) && b.candidate(g));
+-        // Bounds heals with a new arm; a GPU error does not.
+-        l.arm(f, Gen(1), Vec::new()).unwrap();
+-        l.end_frame(b, false);
+-        assert_eq!(l.state(g), State::Failed(Cause::GpuError));
+-        assert_eq!(
+-            l.arm(g, Gen(1), Vec::new()),
+-            Err(Fault::Sticky(Cause::GpuError))
+         );
+-        l.end_frame(a, false);
+-        assert_eq!(
+-            l.arm(f, Gen(1), Vec::new()),
+-            Err(Fault::Sticky(Cause::GpuError))
+-        );
+-        let c = l.begin_frame().unwrap();
+-        assert!(!c.candidate(f) && !c.candidate(g));
+     }
+ 
+     #[test]
+-    fn a_late_table_cannot_arm_and_a_frame_cannot_bind_another_generation() {
++    fn c06_02_meter_and_build_jobs_hold_what_they_bound() {
+         let mut l = flying("G");
+-        let f = l.feature("solar07.day").unwrap();
+-        let late = l.admit(DIR, Class::Generation, MIB, Some(Gen(1))).unwrap();
+-        let keep = l.admit(DIR, Class::Generation, MIB, Some(Gen(1))).unwrap();
+-        assert_eq!(l.publish(Gen(2), &world(2)).unwrap().len(), 2);
+-        assert!(matches!(
+-            l.arm(f, Gen(1), vec![late]),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-        assert_eq!(l.state(f), State::Off);
+-        let frame = l.begin_frame().unwrap();
+-        assert!(matches!(
+-            l.touch(&frame, &keep),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-        // The refused lease was retired by arm and is gone once no frame can see it.
+-        l.end_frame(frame, true);
+-        assert_eq!(l.collect().len(), 1);
+-        let wrong = l.admit(DIR, Class::Generation, MIB, Some(Gen(3))).unwrap();
+-        assert!(matches!(
+-            l.arm(f, Gen(2), vec![wrong]),
+-            Err(Fault::StaleGen { .. })
+-        ));
+-    }
+-
+-    #[test]
+-    fn in_flight_limit_matches_the_renderer() {
+-        let mut l = flying("A");
+-        let frames: Vec<_> = (0..3).map(|_| l.begin_frame().unwrap()).collect();
+-        assert_eq!(l.begin_frame().unwrap_err(), Fault::TooManyFrames);
+-        for f in frames {
+-            l.end_frame(f, true);
+-        }
+-        l.begin_frame().unwrap();
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
+         assert_eq!(
+-            Ledger::new(limits("A")).begin_frame().unwrap_err(),
+-            Fault::Missing("world")
++            l.begin_job(Job::Meter, 0).unwrap_err(),
++            Fault::WrongPhase {
++                phase: Phase::Flight
++            }
+         );
+-    }
+-
+-    #[test]
+-    fn meter_memory_exists_only_while_the_meter_is_open() {
+-        let mut l = flying("A");
+-        assert!(matches!(
+-            l.admit(METER, Class::OnDemand, MIB, None),
+-            Err(Fault::WrongPhase {
+-                phase: Phase::Flight,
+-                ..
+-            })
+-        ));
+-        let frame = l.begin_frame().unwrap();
++        l.enter(Phase::Meter).unwrap();
++        assert!(l.begin_frame(&snap(1, 1, 1)).is_err());
++        let buffers = l
++            .admit(METER, Class::OnDemand, 12 * MIB, Bind::NONE, Track::Touch)
++            .unwrap();
++        let blas = l
++            .admit(METER, Class::OnDemand, 4 * MIB, Bind::NONE, Track::Whole)
++            .unwrap();
++        let job = l.begin_job(Job::Meter, 0).unwrap();
++        l.touch(&job, buffers.id()).unwrap();
++        l.touch(&job, blas.id()).unwrap();
++        // The meter cannot bind scene resources.
+         assert_eq!(
+-            l.enter(Phase::Meter),
+-            Err(Fault::Busy {
+-                bytes: 0,
+-                frames: 1
+-            })
++            l.touch(&job, table.id()),
++            Err(Fault::WrongClass(Class::Generation))
+         );
+-        l.end_frame(frame, true);
+-        l.enter(Phase::Meter).unwrap();
+-        assert!(l.begin_frame().is_err());
+-        let buffers = l.admit(METER, Class::OnDemand, 12 * MIB, None).unwrap();
+-        let blas = l.admit(METER, Class::OnDemand, 4 * MIB, None).unwrap();
+-        assert!(l.admit(BUILD, Class::Transient, MIB, None).is_err());
+-        // Backgrounding is always allowed, but it is not a way back to flight.
++        let job = l.submit(job).unwrap();
++        // Cancel, background and memory warning while the GPU is still running.
++        assert_eq!(l.pressure(), vec![table.id(), buffers.id(), blas.id()]);
++        l.retire(buffers);
++        l.retire(blas);
++        assert!(l.collect().is_empty());
+         l.enter(Phase::Background).unwrap();
+         assert_eq!(
+             l.enter(Phase::Flight),
+             Err(Fault::Busy {
+                 bytes: 16 * MIB,
+-                frames: 0
++                frames: 0,
++                jobs: 1
+             })
+         );
+-        assert_eq!(l.pressure(), vec![buffers.id(), blas.id()]);
+-        l.retire(buffers);
+-        l.retire(blas);
++        l.end(job, Outcome::Suspended).unwrap();
+         assert!(l.enter(Phase::Flight).is_err());
+         assert_eq!(l.collect().len(), 2);
+         l.enter(Phase::Flight).unwrap();
++        l.relax();
++
++        // A build with no frame in flight: staging waits for the build itself.
++        let stage = l
++            .admit(BUILD, Class::Transient, MIB, Bind::NONE, Track::Touch)
++            .unwrap();
++        let build = l.begin_job(Job::Build, 2).unwrap();
++        l.touch(&build, stage.id()).unwrap();
++        let build = l.submit(build).unwrap();
++        assert_eq!(l.in_flight(2), 1);
++        l.retire(stage);
++        assert!(l.collect().is_empty());
+         assert_eq!(
+-            l.admit(BUILD, Class::Transient, MIB, None).unwrap_err(),
+-            Fault::Pressure
++            l.enter(Phase::Meter),
++            Err(Fault::Busy {
++                bytes: 0,
++                frames: 0,
++                jobs: 1
++            })
+         );
+-        l.relax();
++        l.end(build, Outcome::Completed).unwrap();
++        assert_eq!((l.collect().len(), l.in_flight(2)), (1, 0));
++        l.retire(table);
++        assert_eq!(l.collect().len(), 1);
+         l.settled().unwrap();
+         let r = l.report();
+-        assert_eq!((r.held, r.launch_resident, r.peak), (0, 0, 16 * MIB));
++        assert_eq!((r.held, r.launch_resident, r.peak), (0, 0, 17 * MIB));
+     }
+ 
+     #[test]
+-    fn memory_warning_returns_every_candidate_to_the_original_path() {
++    fn c06_03_dropped_drawables_and_background_errors_are_not_faults() {
+         let mut l = flying("G");
+-        let f = l.feature("solar07.dusk").unwrap();
+-        let table = l.admit(DIR, Class::Generation, MIB, Some(Gen(1))).unwrap();
+-        l.arm(f, Gen(1), vec![table]).unwrap();
+-        let scratch = l.admit(BUILD, Class::Transient, MIB, None).unwrap();
+-        assert_eq!(l.pressure(), vec![scratch.id()]);
+-        assert_eq!(l.state(f), State::Failed(Cause::MemoryWarning));
+-        l.retire(scratch);
+-        assert_eq!(l.collect().len(), 2);
+-        l.relax();
+-        let table = l.admit(DIR, Class::Generation, MIB, Some(Gen(1))).unwrap();
+-        l.arm(f, Gen(1), vec![table]).unwrap();
++        let s = snap(1, 1, 1);
++        let f = l.feature("solar07.day").unwrap();
++        l.arm(f, Bind::NONE, Vec::new()).unwrap();
++        // No drawable five times in a row: nothing leaks, nothing is disabled.
++        for _ in 0..5 {
++            let t = l.begin_frame(&s).unwrap();
++            assert!(t.candidate(f));
++            l.cancel(t).unwrap();
++        }
++        // A ticket from another ledger changes nothing here.
++        let mut other = flying("G");
++        let g = other.feature("solar07.day").unwrap();
++        other.arm(g, Bind::NONE, Vec::new()).unwrap();
++        let foreign = other.begin_frame(&s).unwrap();
++        let foreign = other.submit(foreign).unwrap();
++        assert_eq!(l.end(foreign, Outcome::GpuError), Err(Fault::UnknownTicket));
++        assert_eq!(l.state(f), State::On(Bind::NONE));
++        // Error code 7 after backgrounding.
++        let t = l.begin_frame(&s).unwrap();
++        let p = l.submit(t).unwrap();
++        l.end(p, Outcome::Suspended).unwrap();
++        assert_eq!(l.state(f), State::On(Bind::NONE));
++        // A real GPU error is permanent for the candidates that ran.
++        let t = l.begin_frame(&s).unwrap();
++        let p = l.submit(t).unwrap();
++        l.end(p, Outcome::GpuError).unwrap();
++        assert_eq!(l.state(f), State::Failed(Cause::GpuError));
+         assert_eq!(
+-            l.report().features,
+-            vec![("solar07.dusk", State::On(Gen(1)), 1)]
++            l.arm(f, Bind::NONE, Vec::new()),
++            Err(Fault::Sticky(Cause::GpuError))
+         );
++        assert!(!l.begin_frame(&s).unwrap().candidate(f));
+     }
+ 
+     #[test]
+-    fn one_origin_per_library_and_one_fallback() {
++    fn c06_06_versions_come_only_from_the_snapshot() {
++        let mut l = flying("G");
++        let s1 = snap(1, 1, 1);
++        let hiz = l.feature("hiz").unwrap();
++        l.arm(hiz, Bind::part(RT, 1), Vec::new()).unwrap();
++        let sun = l.feature("solar07.dusk").unwrap();
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        let table_id = table.id();
++        l.arm(sun, sun_table(), vec![table]).unwrap();
++        let spare = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        let a = l.begin_frame(&s1).unwrap();
++        assert!(a.candidate(hiz) && a.candidate(sun));
++        l.touch_feature(&a, sun).unwrap();
++        let a = l.submit(a).unwrap();
++
++        // Relight: commit 2 inherits every geometry part from commit 1.
++        let s2 = snap(2, 1, 2);
++        l.advance(&s2).unwrap();
++        assert_eq!(l.state(hiz), State::On(Bind::part(RT, 1)));
++        assert_eq!(l.state(sun), State::Failed(Cause::Stale));
++        let b = l.begin_frame(&s2).unwrap();
++        assert!(b.candidate(hiz) && !b.candidate(sun));
++        assert_eq!(l.touch(&b, table_id), Err(Fault::Retired));
++        assert!(matches!(
++            l.touch(&b, spare.id()),
++            Err(Fault::Stale { gen: 2, .. })
++        ));
++        assert_eq!(l.behind(), vec![spare.id()]);
++        // Nothing older than what a frame already used is accepted.
++        assert_eq!(
++            l.begin_frame(&s1).unwrap_err(),
++            Fault::StaleSnapshot { have: 1, seen: 2 }
++        );
++        assert!(matches!(
++            l.admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch),
++            Err(Fault::Stale { .. })
++        ));
++        assert!(matches!(
++            l.arm(sun, sun_table(), Vec::new()),
++            Err(Fault::Stale { .. })
++        ));
++        // A table for the commit under construction is fine, a shadow part of
++        // an aborted commit is not.
++        let next = Bind::part(RT, 3).and(Bind::domain(LIGHT, 3));
++        let building = l
++            .admit(DIR, Class::Generation, MIB, next, Track::Touch)
++            .unwrap();
++        assert!(l.behind().iter().all(|id| *id != building.id()));
++        l.advance(&snap(4, 1, 4)).unwrap();
++        assert_eq!(l.behind(), vec![spare.id(), building.id()]);
++        assert!(matches!(l.settled(), Err(Fault::Unsettled { behind, .. }) if behind == 2 * MIB));
++        // Frame a still holds the old table.
++        assert!(l.collect().is_empty());
++        l.end(a, Outcome::Completed).unwrap();
++        assert_eq!(ids(l.collect()), vec![table_id]);
++        l.cancel(b).unwrap();
++        assert!(l.report().stale_rejected >= 4);
++    }
++
++    #[test]
++    fn c06_07_armed_leases_stay_bindable_and_every_class_is_version_checked() {
++        let mut l = flying("G");
++        let f = l.feature("solar07.day").unwrap();
++        let g = l.feature("hiz").unwrap();
++        let table = l
++            .admit(DIR, Class::Generation, MIB, Bind::part(RT, 1), Track::Touch)
++            .unwrap();
++        let id = table.id();
++        l.arm(f, Bind::part(RT, 1), vec![table]).unwrap();
++        let t = l.begin_frame(&snap(1, 1, 1)).unwrap();
++        l.touch(&t, id).unwrap();
++        l.touch_feature(&t, f).unwrap();
++        assert_eq!(l.touch_feature(&t, g), Err(Fault::NotArmed));
++        // Scratch cannot be armed, and a lease cannot serve two candidates.
++        let geom1 = Bind::domain(GEOM, 1);
++        let scratch = l
++            .admit(BUILD, Class::Transient, MIB, geom1, Track::Touch)
++            .unwrap();
++        assert_eq!(
++            l.arm(g, geom1, vec![scratch]),
++            Err(Fault::WrongClass(Class::Transient))
++        );
++        let wide = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        assert!(matches!(
++            l.arm(g, Bind::part(RT, 1), vec![wide]),
++            Err(Fault::Stale { .. })
++        ));
++        // Versioned scratch is checked exactly like a table.
++        let stage = l
++            .admit(BUILD, Class::Transient, MIB, geom1, Track::Touch)
++            .unwrap();
++        l.touch(&t, stage.id()).unwrap();
++        let t = l.submit(t).unwrap();
++        let s3 = snap(3, 3, 3);
++        let u = l.begin_frame(&s3).unwrap();
++        assert_eq!(l.state(f), State::Failed(Cause::Stale));
++        assert!(matches!(
++            l.touch(&u, stage.id()),
++            Err(Fault::Stale { gen: 3, .. })
++        ));
++        assert_eq!(l.behind(), vec![stage.id()]);
++        assert!(matches!(l.settled(), Err(Fault::Unsettled { behind, .. }) if behind == MIB));
++        l.retire(stage);
++        l.cancel(u).unwrap();
++        l.end(t, Outcome::Completed).unwrap();
++        assert_eq!(l.collect().len(), 4);
++        l.settled().unwrap();
++    }
++
++    #[test]
++    fn c06_10_a_partial_fallback_invalidates_the_run() {
+         let mut l = Ledger::new(limits("G"));
+         l.library(0, "A", "r", true).unwrap();
+         assert_eq!(
+@@ -1093,6 +1483,10 @@
+             Err(Fault::LibraryRetry { id: 0 })
+         );
+         assert_eq!(
++            l.library(0, "G", "r", true),
++            Err(Fault::LibraryOrigin { id: 0 })
++        );
++        assert_eq!(
+             l.library(1, "F", "x", true),
+             Err(Fault::LibraryOrigin { id: 1 })
+         );
+@@ -1101,6 +1495,7 @@
+             l.library(1, "A", "h0", true),
+             Err(Fault::LibraryDrift { id: 1 })
+         );
++        assert!(l.report().run_valid);
+         // Variant fails once, A compiles once, nothing after that.
+         l.library(2, "G", "d", false).unwrap();
+         assert_eq!(
+@@ -1112,12 +1507,15 @@
+             l.library(2, "A", "d0", true),
+             Err(Fault::LibraryRetry { id: 2 })
+         );
+-        assert_eq!(
+-            l.library(0, "G", "r", true),
+-            Err(Fault::LibraryOrigin { id: 0 })
+-        );
+         assert_eq!(l.library(6, "A", "", true), Err(Fault::LibraryId(6)));
+-        l.publish(Gen(1), &world(1)).unwrap();
++        let r = l.report();
++        assert_eq!((r.mixed, r.failed_compiles, r.run_valid), (true, 1, false));
++        let text = r.to_string();
++        assert!(
++            text.contains(" mixed=true failed_compiles=1 run_valid=false"),
++            "{text}"
++        );
++        assert!(text.ends_with("lib0=Ax1 lib1=Gx1 lib2=Ax2"), "{text}");
+         l.enter(Phase::Flight).unwrap();
+         assert_eq!(
+             l.library(3, "G", "c", true),
+@@ -1126,8 +1524,195 @@
+                 phase: Phase::Flight
+             })
+         );
+-        let text = l.report().to_string();
+-        assert!(text.starts_with("Duo219 budget held=0 peak=0"), "{text}");
+-        assert!(text.ends_with("lib0=Ax1 lib1=Gx1 lib2=Ax2"), "{text}");
++
++        // The same origin is never compiled twice, A included.
++        let mut a = Ledger::new(limits("A"));
++        a.library(1, "A", "h", false).unwrap();
++        assert_eq!(
++            a.library(1, "A", "h", true),
++            Err(Fault::LibraryRetry { id: 1 })
++        );
++        assert_eq!(
++            a.library(2, "G", "d", true),
++            Err(Fault::LibraryOrigin { id: 2 })
++        );
++        let r = a.report();
++        assert_eq!((r.mixed, r.failed_compiles, r.run_valid), (false, 1, false));
++
++        // A variant arm whose libraries all fell back is not that arm.
++        let mut all = Ledger::new(limits("F"));
++        for id in 1..=4 {
++            all.library(id, "A", "s", true).unwrap();
++        }
++        assert!(all.report().mixed);
++        // V arms carry no libraries of their own: all A is the valid state.
++        let mut v = Ledger::new(limits("VS"));
++        for id in 0..=4 {
++            v.library(id, "A", "s", true).unwrap();
++        }
++        assert!(v.report().run_valid);
+     }
++
++    #[test]
++    fn c06_13_phases_overflow_and_ticket_limits() {
++        let mut l = flying("A");
++        assert_eq!(
++            l.enter(Phase::Launch),
++            Err(Fault::WrongPhase {
++                phase: Phase::Flight
++            })
++        );
++        l.enter(Phase::Background).unwrap();
++        assert!(l.enter(Phase::Launch).is_err());
++        l.enter(Phase::Flight).unwrap();
++
++        let mut big = Ledger::new(Limits {
++            peak: u64::MAX,
++            owners: vec![(DIR, u64::MAX)],
++            ..limits("G")
++        });
++        let bind = Bind::part(RT, 1);
++        let _kept = big
++            .admit(DIR, Class::Generation, 100, bind, Track::Touch)
++            .unwrap();
++        let huge = big.admit(DIR, Class::Generation, u64::MAX, bind, Track::Touch);
++        assert_eq!(huge.unwrap_err(), Fault::Overflow);
++        assert_eq!(big.report().peak, 100);
++
++        let s = snap(1, 1, 1);
++        let frames: Vec<_> = (0..3).map(|_| l.begin_frame(&s).unwrap()).collect();
++        assert_eq!(l.begin_frame(&s).unwrap_err(), Fault::TooManyFrames);
++        for f in frames {
++            l.cancel(f).unwrap();
++        }
++        // Jobs can never take the slots frames need.
++        let jobs: Vec<_> = (0..5)
++            .map(|_| l.begin_job(Job::Build, 9).unwrap())
++            .collect();
++        assert_eq!(
++            l.begin_job(Job::Build, 9).unwrap_err(),
++            Fault::TooManyTickets
++        );
++        assert_eq!(l.in_flight(9), 5);
++        let frames: Vec<_> = (0..3).map(|_| l.begin_frame(&s).unwrap()).collect();
++        for t in frames.into_iter().chain(jobs) {
++            l.cancel(t).unwrap();
++        }
++        assert_eq!(l.in_flight(9), 0);
++    }
++
++    #[test]
++    fn jc_01_a_lease_waits_only_for_the_submissions_that_bound_it() {
++        let mut l = flying("G");
++        let s = snap(1, 1, 1);
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        let unused = l
++            .admit(BUILD, Class::Transient, MIB, Bind::NONE, Track::Touch)
++            .unwrap();
++        let (table_id, unused_id) = (table.id(), unused.id());
++        let a = l.begin_frame(&s).unwrap();
++        l.touch(&a, table_id).unwrap();
++        let a = l.submit(a).unwrap();
++        let b = l.begin_frame(&s).unwrap();
++        let b = l.submit(b).unwrap();
++        l.retire(table);
++        l.retire(unused);
++        // Never bound: free at once, although two frames are in flight.
++        assert_eq!(ids(l.collect()), vec![unused_id]);
++        // Bound by a only: free when a completes, although b is in flight.
++        l.end(a, Outcome::Completed).unwrap();
++        assert_eq!(ids(l.collect()), vec![table_id]);
++        l.end(b, Outcome::Completed).unwrap();
++
++        // A ticket still being encoded may bind a lease retired after it began.
++        let late = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        let late_id = late.id();
++        let t = l.begin_frame(&s).unwrap();
++        l.retire(late);
++        assert!(l.collect().is_empty());
++        l.touch(&t, late_id).unwrap();
++        let t = l.submit(t).unwrap();
++        // The next frame began after the retire and cannot bind it.
++        let next = l.begin_frame(&s).unwrap();
++        assert_eq!(l.touch(&next, late_id), Err(Fault::Retired));
++        assert!(l.collect().is_empty());
++        l.end(t, Outcome::Completed).unwrap();
++        assert_eq!(ids(l.collect()), vec![late_id]);
++        l.cancel(next).unwrap();
++        l.settled().unwrap();
++    }
++
++    #[test]
++    fn jc_01_without_proof_every_earlier_submission_must_end() {
++        for by_touch in [false, true] {
++            let mut l = Ledger::new(Limits {
++                touch_reclaim: by_touch,
++                ..limits("G")
++            });
++            let s = snap(1, 1, 1);
++            let track = if by_touch { Track::Whole } else { Track::Touch };
++            let table = l
++                .admit(DIR, Class::Generation, MIB, sun_table(), track)
++                .unwrap();
++            let unused = l
++                .admit(BUILD, Class::Transient, MIB, Bind::NONE, track)
++                .unwrap();
++            let a = l.begin_frame(&s).unwrap();
++            l.touch(&a, table.id()).unwrap();
++            let a = l.submit(a).unwrap();
++            let b = l.begin_frame(&s).unwrap();
++            let b = l.submit(b).unwrap();
++            l.retire(table);
++            l.retire(unused);
++            let c = l.begin_frame(&s).unwrap();
++            assert!(l.collect().is_empty());
++            l.end(a, Outcome::Completed).unwrap();
++            assert!(l.collect().is_empty());
++            l.end(b, Outcome::Completed).unwrap();
++            // c began after the retire and does not hold them.
++            assert_eq!(l.collect().len(), 2);
++            l.cancel(c).unwrap();
++        }
++    }
++
++    #[test]
++    fn a_failure_never_changes_a_ticket_that_already_began() {
++        let mut l = flying("G");
++        let s = snap(1, 1, 1);
++        let f = l.feature("solar07.dusk").unwrap();
++        let g = l.feature("hiz").unwrap();
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        l.arm(f, sun_table(), vec![table]).unwrap();
++        l.arm(g, Bind::NONE, Vec::new()).unwrap();
++        let a = l.begin_frame(&s).unwrap();
++        // The main pass finds a bad index. Shadow and mirror of this frame
++        // still use the table; the next frame does not.
++        l.fail(f, Cause::Bounds);
++        assert!(a.candidate(f) && a.candidate(g));
++        l.touch_feature(&a, f).unwrap();
++        let b = l.begin_frame(&s).unwrap();
++        assert!(!b.candidate(f) && b.candidate(g));
++        assert_eq!(l.touch_feature(&b, f), Err(Fault::NotArmed));
++        assert_eq!(a.snap(), b.snap());
++        assert!(l.collect().is_empty());
++        let a = l.submit(a).unwrap();
++        l.cancel(b).unwrap();
++        assert!(l.collect().is_empty());
++        l.end(a, Outcome::Completed).unwrap();
++        assert_eq!(l.collect().len(), 1);
++        // Bounds heals with a new table.
++        let table = l
++            .admit(DIR, Class::Generation, MIB, sun_table(), Track::Touch)
++            .unwrap();
++        l.arm(f, sun_table(), vec![table]).unwrap();
++        let features = l.report().features;
++        assert_eq!(features[0], ("solar07.dusk", State::On(sun_table()), 1));
++        assert_eq!(SHADOW, 3);
++    }
+ }
+--- R1/C01/audit219.py
++++ R2/C01/audit219.py
+@@ -1,59 +1,130 @@
+-"""Duo219 R1 · C01 · 只读静态合并检查。
++"""Duo219 R2 · C01 · 只读静态合并检查。
+ 
+ 用法（不写入被检查的目录，不运行 cargo、GPU 或设备）：
+     python3 -I -B audit219.py <root> [--base <src218>] [--owners owners.json]
+     python3 -I -B audit219.py --self-test <空目录>
+ 
++<root> 是要检查的源码树（例如 D/work/app）。母本默认取 $D/baseline/src218；没有环境变量 D 时
++从本文件所在位置向上找同时含 baseline/src218 和 work 的目录。
++
+ 检查项：
+-  libs      bench219 目录只含约定的 arm 和五个库名，嵌入体积不超过 owners.json 的 package_cap_bytes
+-  owner     相对母本新增的 GPU 分配点必须落在 owners.json 登记的文件内
+-  startup   登记为按需（OnDemand）的负责人之外，库编译点数量与母本一致，否则列为 REVIEW
++  libs      bench219 只含约定的 arm 和五个库名。逐个输出实际字节数（MEASURE）。
++            owners.json 填了 package_cap_bytes 才判超限，不填只量不判
++  owner     相对母本新增的 GPU 分配点必须落在 owners.json 登记的文件内，或是登记过的调用点（calls）
++  startup   按需（OnDemand）负责人之外，每个文件的库与管线编译点数量与母本一致。逐文件判，不互相抵消
+   resident  新增的进程级静态量不得持有 Metal 对象
+-  abort     新增分配点所在行不得直接 unwrap/expect（分配失败必须能回退），列为 REVIEW
+-退出码 0 表示没有 FAIL。REVIEW 需要人工确认，不代表通过。
++  abort     新增分配点所在行不得直接 unwrap/expect，列为 REVIEW
++比较前先去掉注释、字符串内容和仅测试编译的条目（#[test]、#[cfg(test)]、#[cfg(all(test, ..))]）。
++退出码 0 表示没有 FAIL。REVIEW 需要人工确认，MEASURE 只是量出的数，都不代表通过。
+ """
++import difflib
+ import json
++import os
+ import pathlib
+ import re
+ import sys
+ 
+ ARMS = ("G", "GS", "FS", "F", "F2", "GP")
+ LIBS = ("hardware", "daylight", "clear_dusk", "nocturnal", "night")
+-ALLOC = (
+-    "new_library_with_source(",
+-    "new_render_pipeline_state(",
+-    "new_compute_pipeline_state",
+-    "new_buffer(",
+-    "new_buffer_with_data(",
+-    "new_buffer_with_bytes_no_copy(",
+-    "new_texture(",
+-    "new_heap(",
+-    "new_acceleration_structure",
+-    "new_depth_stencil_state(",
+-    "new_sampler(",
++APPLE = "graphics/src/apple"
++_COMPILE = (
++    r"\bnew_(?:library_with_(?:source|data|file)|default_library|render_pipeline_state|compute_pipeline_state)\w*\s*\("
++    r"|\bnew(?:LibraryWith|DefaultLibrary|RenderPipelineStateWith|ComputePipelineStateWith)\w*"
+ )
+-COMPILE = ("new_library_with_source(", "new_render_pipeline_state(", "new_compute_pipeline_state")
++COMPILE = re.compile(_COMPILE)
++ALLOC = re.compile(
++    _COMPILE
++    # metal-rs 方法
++    + r"|\bnew_(?:buffer|texture|heap|acceleration_structure|depth_stencil_state|sampler|command_queue)\w*\s*\("
++    # 母本常用的 ObjC selector 写法（render.rs:69-94）
++    + r"|\bnew(?:BufferWith|TextureWith|AccelerationStructure|HeapWith|DepthStencilStateWith|SamplerStateWith|CommandQueue)\w*"
++    # 母本自带的包装函数和成组分配
++    + r"|(?<!fn )(?<![A-Za-z0-9_.])(?:shared|buffer|texture|allocate_texture)\s*\("
++    + r"|\b(?:Scaler|Targets)::new\s*\("
++)
+ METAL = re.compile(
+     r"\b(Buffer|Texture|Library|RenderPipelineState|ComputePipelineState|AccelerationStructure|Heap|CommandQueue|Device)\b"
+ )
+-# 母本自带的分配包装函数（render.rs 的 shared、buffer、texture）。
+-HELPER = re.compile(r"(?<![A-Za-z0-9_.])(shared|buffer|texture)\(")
+ STATIC = re.compile(r"^\s*(pub(\([a-z]+\))?\s+)?static\s|thread_local!")
+-APPLE = "graphics/src/apple"
++TEST = re.compile(r"#\[\s*(?:cfg\s*\(\s*(?:all\s*\(\s*)?test\b[^\]]*|test)\s*\]")
+ 
+ 
++def strip(text):
++    """去掉注释和字符串内容，保留行号。"""
++    out, i, n = [], 0, len(text)
++
++    def skip(j, mark=""):
++        out.append(mark + "\n" * text.count("\n", i, j))
++        return j
++
++    while i < n:
++        c = text[i]
++        if text.startswith("//", i):
++            j = text.find("\n", i)
++            i = n if j < 0 else j
++        elif text.startswith("/*", i):
++            j = text.find("*/", i + 2)
++            i = skip(n if j < 0 else j + 2)
++        elif c == '"':
++            j = i + 1
++            while j < n and text[j] != '"':
++                j += 2 if text[j] == "\\" else 1
++            i = skip(min(j + 1, n), '""')
++        elif c == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")) and re.match(r'r#*"', text[i : i + 12]):
++            hashes = len(re.match(r"r(#*)", text[i:]).group(1))
++            j = text.find('"' + "#" * hashes, i + 2 + hashes)
++            i = skip(n if j < 0 else j + 1 + hashes, '""')
++        elif c == "'" and i + 2 < n and (text[i + 1] == "\\" or text[i + 2] == "'"):
++            j = text.find("'", i + 2)
++            i = skip(n if j < 0 else j + 1, "''")
++        else:
++            out.append(c)
++            i += 1
++    return "".join(out)
++
++
++def drop_tests(code):
++    """去掉仅测试编译的条目，保留行号。输入须已 strip。"""
++    out, i = [], 0
++    for m in TEST.finditer(code):
++        if m.start() < i:
++            continue
++        depth, j, end = 0, m.end(), len(code)
++        while j < len(code):
++            c = code[j]
++            if c in "([":
++                depth += 1
++            elif c in ")]":
++                depth -= 1
++            elif c == ";" and depth == 0:
++                end = j + 1
++                break
++            elif c == "{" and depth == 0:
++                braces = 0
++                while j < len(code):
++                    braces += (code[j] == "{") - (code[j] == "}")
++                    if braces == 0:
++                        break
++                    j += 1
++                end = min(j + 1, len(code))
++                break
++            j += 1
++        out.append(code[i : m.start()] + "\n" * code.count("\n", m.start(), end))
++        i = end
++    out.append(code[i:])
++    return "".join(out)
++
++
+ def sources(root):
+     base = root / APPLE
+     if not base.is_dir():
+         raise SystemExit(f"缺少 {base}")
+-    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in sorted(base.rglob("*.rs"))}
++    return {
++        p.relative_to(root).as_posix(): drop_tests(strip(p.read_text(encoding="utf-8")))
++        for p in sorted(base.rglob("*.rs"))
++    }
+ 
+ 
+-def count(text, needles):
+-    extra = len(HELPER.findall(text)) if needles is ALLOC else 0
+-    return extra + sum(text.count(n) for n in needles)
+-
+-
+ def owner_of(rel, owners):
+     for name, spec in owners.items():
+         for f in spec.get("files", ()):
+@@ -62,9 +133,19 @@
+     return None
+ 
+ 
+-def new_lines(text, old):
+-    seen = set(old.splitlines())
+-    return [(n, line) for n, line in enumerate(text.splitlines(), 1) if line not in seen]
++def added(code, before):
++    """真正新增或改动的行：(行号, 该行起的语句文本)。重复已有的行也算新增。"""
++    new, old = code.splitlines(), before.splitlines()
++    out = []
++    for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
++        if tag in ("insert", "replace"):
++            for j in range(j1, j2):
++                if new[j].strip():
++                    k = j
++                    while ";" not in new[k] and k + 1 < len(new) and k < j + 8:
++                        k += 1
++                    out.append((j + 1, new[j], " ".join(new[j : k + 1])))
++    return out
+ 
+ 
+ def audit(root, base, table):
+@@ -74,14 +155,16 @@
+     def add(level, check, detail):
+         out.append((level, check, detail))
+ 
+-    # libs
+     bench = root / APPLE / "bench219"
+     total = 0
+     if bench.is_dir():
+         for entry in sorted(bench.iterdir()):
+             if entry.name.startswith("."):
+                 continue
+-            if not entry.is_dir() or entry.name not in ARMS:
++            if not entry.is_dir():
++                add("REVIEW", "libs", f"约定外的文件 {entry.name}，确认没有被嵌入")
++                continue
++            if entry.name not in ARMS:
+                 add("FAIL", "libs", f"约定外的条目 {entry.name}")
+                 continue
+             for lib in sorted(entry.iterdir()):
+@@ -92,40 +175,47 @@
+                     continue
+                 size = lib.stat().st_size
+                 total += size
+-                add("PASS" if size else "FAIL", "libs", f"{entry.name}/{lib.name} {size} B")
++                add("MEASURE" if size else "FAIL", "libs", f"{entry.name}/{lib.name} {size} B")
+     cap = table.get("package_cap_bytes")
+     if cap is None:
+-        add("REVIEW", "libs", f"变体库嵌入 {total} B，owners.json 未填 package_cap_bytes")
++        add("MEASURE", "libs", f"变体库合计 {total} B，未设上限，只量不判")
+     else:
+-        add("PASS" if total <= cap else "FAIL", "libs", f"变体库嵌入 {total} B，上限 {cap} B")
++        add("PASS" if total <= cap else "FAIL", "libs", f"变体库合计 {total} B，上限 {cap} B")
+ 
+     new, old = sources(root), sources(base)
+-    compile_delta = 0
+-    for rel, text in new.items():
++    drift = 0
++    for rel, code in new.items():
+         before = old.get(rel, "")
+         who = owner_of(rel, owners)
+-        grew = count(text, ALLOC) - count(before, ALLOC)
++        grew = len(ALLOC.findall(code)) - len(ALLOC.findall(before))
++        # 别人文件里对已登记分配函数的调用，按 owners.json 的 calls 归到分配者名下。
++        for name, spec in owners.items():
++            listed = sum(code.count(c) - before.count(c) for c in spec.get("calls", {}).get(rel, ()))
++            if listed > 0:
++                grew -= listed
++                add("PASS", "owner", f"{rel} 新增 {listed} 个登记的调用点，负责人 {name}")
+         if grew > 0:
+             if who is None:
+                 add("FAIL", "owner", f"{rel} 新增 {grew} 个分配点，没有登记负责人")
+             else:
+                 add("PASS", "owner", f"{rel} 新增 {grew} 个分配点，负责人 {who}")
+         if not (who and owners[who].get("class") == "OnDemand"):
+-            compile_delta += count(text, COMPILE) - count(before, COMPILE)
+-        for n, line in new_lines(text, before):
+-            code = line.split("//")[0]
+-            if STATIC.search(code) and METAL.search(code):
++            delta = len(COMPILE.findall(code)) - len(COMPILE.findall(before))
++            if delta:
++                drift += 1
++                add("REVIEW", "startup", f"{rel} 库与管线编译点相对母本 {delta:+d}")
++        if code == before:
++            continue
++        for n, line, statement in added(code, before):
++            if STATIC.search(line) and METAL.search(statement):
+                 add("FAIL", "resident", f"{rel}:{n} 进程级静态量持有 Metal 对象")
+-            if (any(a in code for a in ALLOC) or HELPER.search(code)) and (".unwrap()" in code or ".expect(" in code):
+-                add("REVIEW", "abort", f"{rel}:{n} 分配失败会直接中止，确认是否只在测试内")
++            if ALLOC.search(line) and (".unwrap()" in line or ".expect(" in line):
++                add("REVIEW", "abort", f"{rel}:{n} 分配失败会直接中止")
+     for rel in old:
+         if rel not in new:
+             add("REVIEW", "owner", f"{rel} 被删除")
+-    add(
+-        "PASS" if compile_delta == 0 else "REVIEW",
+-        "startup",
+-        f"按需负责人之外的库与管线编译点相对母本 {compile_delta:+d}",
+-    )
++    if not drift:
++        add("PASS", "startup", "按需负责人之外，各文件库与管线编译点数量与母本一致")
+     return out
+ 
+ 
+@@ -134,43 +224,102 @@
+         print(f"{level} {check} {detail}")
+     fail = sum(r[0] == "FAIL" for r in results)
+     review = sum(r[0] == "REVIEW" for r in results)
+-    print(f"audit219 fail={fail} review={review}")
++    measure = sum(r[0] == "MEASURE" for r in results)
++    print(f"audit219 fail={fail} review={review} measure={measure}")
+     return fail
+ 
+ 
++def find_d(start):
++    env = os.environ.get("D")
++    if env:
++        return pathlib.Path(env)
++    for p in (start, *start.parents):
++        if (p / "baseline" / "src218").is_dir() and (p / "work").is_dir():
++            return p
++    raise SystemExit("找不到 D：请设置环境变量 D，或用 --base 指明母本")
++
++
+ def self_test(scratch):
+-    """最小复现：合成两棵目录树，确认每条 FAIL 都会触发。scratch 必须是空目录。"""
++    """最小复现：合成两棵目录树，确认每条规则都会触发。scratch 必须是空目录。"""
+     scratch = pathlib.Path(scratch)
+     if not scratch.is_dir() or any(scratch.iterdir()):
+         raise SystemExit("self-test 需要一个空目录")
+     base, root = scratch / "base", scratch / "root"
++    pipeline = "fn compile() {\n    let l = d.new_library_with_source(a, &o)?;\n    let p = d.new_render_pipeline_state(&x)?;\n}\n"
++    render_rs = "fn shared(d: &D) -> B {\n    let b = shared(d, n).unwrap();\n    b\n}\n"
+     for tree in (base, root):
+         (tree / APPLE).mkdir(parents=True)
+-        (tree / APPLE / "pipeline.rs").write_text("let l = d.new_library_with_source(a, &o)?;\n")
+-    table = {"package_cap_bytes": 8, "owners": {"meter": {"class": "OnDemand", "files": [APPLE + "/meter/"]}}}
+-    assert render(audit(root, base, table)) == 0
++        (tree / APPLE / "pipeline.rs").write_text(pipeline)
++        (tree / APPLE / "render.rs").write_text(render_rs)
++    table = {
++        "package_cap_bytes": None,
++        "owners": {
++            "meter": {"class": "OnDemand", "files": [APPLE + "/meter/"]},
++            "probe": {"class": "Transient", "files": [], "calls": {APPLE + "/scene.rs": ["super::gp::Targets::new("]}},
++        },
++    }
++
++    def levels(results, level):
++        return sorted(f"{r[1]} {r[2]}" for r in results if r[0] == level)
++
++    clean = audit(root, base, table)
++    assert not levels(clean, "FAIL") and not levels(clean, "REVIEW"), clean
++
++    # 登记过的按需负责人、注释、字符串和测试代码都不算。
+     (root / APPLE / "bench219" / "G").mkdir(parents=True)
+-    (root / APPLE / "bench219" / "G" / "daylight.metal").write_text("12345678")
++    (root / APPLE / "bench219" / "G" / "daylight.metal").write_text("123456789")
+     (root / APPLE / "meter").mkdir()
+-    (root / APPLE / "meter" / "core.rs").write_text("let b = d.new_buffer(n, o);\nlet l = d.new_library_with_source(a, &o)?;\n")
++    (root / APPLE / "meter" / "core.rs").write_text(
++        "fn run() {\n    let b = d.new_buffer(n, o);\n    let l = d.new_library_with_source(a, &o)?;\n}\n"
++    )
++    (root / APPLE / "notes.rs").write_text(
++        "// d.new_buffer(n, o) in a comment\n"
++        'const HELP: &str = "call shared(d, n) and newBufferWithLength:";\n'
++        "#[cfg(all(test, target_os = \"macos\"))]\nfn probe(a: [u8; 4]) {\n    let t = d.new_texture(&desc).unwrap();\n}\n"
++        "#[test]\nfn t() {\n    static KEEP: OnceLock<Buffer> = OnceLock::new();\n}\n"
++    )
+     ok = audit(root, base, table)
+-    assert not [r for r in ok if r[0] != "PASS"], ok
+-    (root / APPLE / "bench219" / "G" / "daylight.metal").write_text("123456789")
++    assert not levels(ok, "FAIL") and not levels(ok, "REVIEW"), ok
++    assert levels(ok, "MEASURE") == ["libs G/daylight.metal 9 B", "libs 变体库合计 9 B，未设上限，只量不判"], ok
++    table["package_cap_bytes"] = 8
++    assert levels(audit(root, base, table), "FAIL") == ["libs 变体库合计 9 B，上限 8 B"]
++    table["package_cap_bytes"] = None
++
++    # 约定外的库、母本式 ObjC 分配、包装函数、成组分配。
+     (root / APPLE / "bench219" / "ZZ").mkdir()
++    (root / APPLE / "bench219" / "README.md").write_text("notes")
+     (root / APPLE / "bench219" / "G" / "apple.metal").write_text("x")
+     (root / APPLE / "hiz.rs").write_text(
+-        "static KEEP: OnceLock<Buffer> = OnceLock::new();\nlet t = d.new_texture(&desc);\nlet b = shared(d, n).unwrap();\ne.set_vertex_buffer(0, Some(&b), 0);\n"
++        "static KEEP: OnceLock<\n    Buffer,\n> = OnceLock::new();\n"
++        "#[cfg(any(target_os = \"ios\", test))]\nfn build() {\n"
++        "    let raw: *mut Object = msg_send![d, newBufferWithLength:n options:o];\n"
++        "    let t = allocate_texture(d, &td).unwrap();\n"
++        "    let s = Scaler::new(d, a, b);\n"
++        "    e.set_vertex_buffer(0, Some(&b), 0);\n}\n"
+     )
+-    (root / APPLE / "pipeline.rs").write_text(
+-        "let l = d.new_library_with_source(a, &o)?;\nlet m = d.new_library_with_source(b, &o)?;\n"
++    # 一个文件少一处编译、另一个文件多一处，不得抵消。重复已有的 unwrap 行也要报。
++    (root / APPLE / "pipeline.rs").write_text("fn compile() {\n    let l = d.new_library_with_source(a, &o)?;\n}\n")
++    (root / APPLE / "scene.rs").write_text(
++        "fn sneak() {\n    let p = d.new_render_pipeline_state(&x)?;\n    let g = super::gp::Targets::new(d, size)?;\n}\n"
+     )
++    (root / APPLE / "render.rs").write_text(render_rs + "fn again(d: &D) -> B {\n    let b = shared(d, n).unwrap();\n    b\n}\n")
+     bad = audit(root, base, table)
+-    fails = sorted({r[1] for r in bad if r[0] == "FAIL"})
+-    reviews = sorted({r[1] for r in bad if r[0] == "REVIEW"})
+-    assert fails == ["libs", "owner", "resident"], fails
+-    assert sum(r[0] == "FAIL" and r[1] == "libs" for r in bad) == 3, bad
+-    assert sum(r[0] == "FAIL" and r[1] == "owner" for r in bad) == 2, bad
+-    assert reviews == ["abort", "startup"], reviews
++    assert levels(bad, "FAIL") == [
++        "libs 约定外的库 G/apple.metal",
++        "libs 约定外的条目 ZZ",
++        f"owner {APPLE}/hiz.rs 新增 3 个分配点，没有登记负责人",
++        f"owner {APPLE}/render.rs 新增 1 个分配点，没有登记负责人",
++        f"owner {APPLE}/scene.rs 新增 1 个分配点，没有登记负责人",
++        f"resident {APPLE}/hiz.rs:1 进程级静态量持有 Metal 对象",
++    ], levels(bad, "FAIL")
++    assert levels(bad, "REVIEW") == [
++        f"abort {APPLE}/hiz.rs:7 分配失败会直接中止",
++        f"abort {APPLE}/render.rs:6 分配失败会直接中止",
++        "libs 约定外的文件 README.md，确认没有被嵌入",
++        f"startup {APPLE}/pipeline.rs 库与管线编译点相对母本 -1",
++        f"startup {APPLE}/scene.rs 库与管线编译点相对母本 +1",
++    ], levels(bad, "REVIEW")
++    assert f"owner {APPLE}/scene.rs 新增 1 个登记的调用点，负责人 probe" in levels(bad, "PASS"), levels(bad, "PASS")
+     render(bad)
+     print("self-test ok")
+ 
+@@ -178,21 +327,16 @@
+ def main(argv):
+     if len(argv) == 3 and argv[1] == "--self-test":
+         return self_test(argv[2])
+-    if len(argv) < 2:
++    if len(argv) < 2 or len(argv) % 2:
+         raise SystemExit(__doc__)
+     here = pathlib.Path(__file__).resolve().parent
+     root = pathlib.Path(argv[1])
+-    base = here.parents[3] / "baseline" / "src218"
+-    owners = here / "owners.json"
+-    rest = argv[2:]
+-    while rest:
+-        key, value, rest = rest[0], rest[1], rest[2:]
+-        if key == "--base":
+-            base = pathlib.Path(value)
+-        elif key == "--owners":
+-            owners = pathlib.Path(value)
+-        else:
+-            raise SystemExit(f"未知参数 {key}")
++    options = dict(zip(argv[2::2], argv[3::2]))
++    unknown = set(options) - {"--base", "--owners"}
++    if unknown:
++        raise SystemExit(f"未知参数 {sorted(unknown)}")
++    base = pathlib.Path(options["--base"]) if "--base" in options else find_d(here) / "baseline" / "src218"
++    owners = pathlib.Path(options.get("--owners", here / "owners.json"))
+     table = json.loads(owners.read_text(encoding="utf-8"))
+     sys.exit(1 if render(audit(root, base, table)) else 0)
+ 
+--- R1/C01/owners.json
++++ R2/C01/owners.json
+@@ -1,25 +1,21 @@
+ {
+-  "schema": 1,
+-  "note": "cap_bytes 与 package_cap_bytes 为 null 表示主线程尚未定预算。这里没有任何实测占用。files 以 / 结尾表示目录前缀。路径按各人 api.md 02:12 版本填写，接线变动后由 C01 更新。",
++  "schema": 2,
++  "note": "cap_bytes 与 package_cap_bytes 为 null 表示尚未定预算：按裁定先实量，不臆造上限。这里没有任何实测内存占用。files 以 / 结尾表示目录前缀。hiz 尚无文件名，V2 交付后补。",
+   "package_cap_bytes": null,
+   "owners": {
+-    "library": {
+-      "author": "C03",
+-      "class": "Resident",
+-      "cap_bytes": null,
+-      "files": ["graphics/src/apple/pipeline.rs", "graphics/src/apple/lab218.rs"]
+-    },
+-    "meter": {
+-      "author": "I1",
+-      "class": "OnDemand",
+-      "cap_bytes": null,
+-      "files": ["graphics/src/apple/meter.rs", "graphics/src/apple/meter/"]
+-    },
+-    "solar07": {
+-      "author": "P1 P2 S6 M2",
+-      "class": "Generation",
+-      "cap_bytes": null,
+-      "files": ["graphics/src/apple/solar219/"]
+-    }
++    "library": {"author": "C03", "class": "Resident", "cap_bytes": null,
++      "files": ["graphics/src/apple/pipeline.rs", "graphics/src/apple/lab218.rs"]},
++    "meter": {"author": "I1", "class": "OnDemand", "cap_bytes": null,
++      "files": ["graphics/src/apple/meter.rs", "graphics/src/apple/meter/"]},
++    "solar07": {"author": "P1 P2 S6 M2", "class": "Generation", "cap_bytes": null,
++      "files": ["graphics/src/apple/solar219/"]},
++    "segments": {"author": "V1", "class": "Generation", "cap_bytes": null,
++      "files": ["graphics/src/apple/v219.rs"]},
++    "hiz": {"author": "V2", "class": "Generation", "cap_bytes": null, "files": []},
++    "indirect": {"author": "V3", "class": "Transient", "cap_bytes": null,
++      "files": ["graphics/src/apple/v3.rs", "graphics/src/apple/v3_core.rs"]},
++    "glass_probe": {"author": "G1", "class": "Transient", "cap_bytes": null,
++      "files": ["graphics/src/apple/gp219.rs"],
++      "calls": {"graphics/src/apple/scene.rs": ["super::gp219::Targets::new("]}}
+   }
+ }
+--- R1/C01/patch.py
++++ R2/C01/patch.py
+@@ -1,26 +1,39 @@
+-"""Duo219 R1 · C01 · 可插拔补丁。
++"""Duo219 R2 · C01 · 可插拔补丁（最小：只新增一个文件）。
+ 
+ apply(root)        只新增 graphics/src/apple/budget219.rs，不碰任何已有文件。
+-apply_hooks(root)  供 C03 可选调用一次：在 mod.rs 的 `mod lab218;` 后加一行 `mod budget219;`。
++apply_hooks(root)  可选，本轮裁定为不接入。只加一行 `#[cfg(test)] mod budget219;`，仅测试编译。
+ revert(root)       撤掉上面两步。
+ 
+-root 必须是 D/work/ 下的母本克隆。锚点不是恰好一处就拒绝。导入本文件没有副作用。
++root 必须是 D/work/ 下的母本克隆。D 取环境变量 D；没有时从本文件位置向上找同时含
++baseline/src218 和 work 的目录，所以本文件被复制到 D/reviews/ 之类的位置也能用。
++锚点不是恰好一处就拒绝。导入本文件没有副作用。
+ """
++import os
+ import pathlib
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-WORK = HERE.parents[3] / "work"
+ SOURCE = HERE / "budget219.rs"
+ TARGET = "graphics/src/apple/budget219.rs"
+ MOD = "graphics/src/apple/mod.rs"
+ ANCHOR = "mod lab218;\n"
+-HOOK = "mod budget219;\n"
++HOOK = "#[cfg(test)]\nmod budget219;\n"
+ 
+ 
++def work():
++    env = os.environ.get("D")
++    if env:
++        return pathlib.Path(env).resolve() / "work"
++    for p in (HERE, *HERE.parents):
++        if (p / "baseline" / "src218").is_dir() and (p / "work").is_dir():
++            return p / "work"
++    raise RuntimeError("拒绝：找不到 D，请设置环境变量 D")
++
++
+ def _root(root):
+     root = pathlib.Path(root).resolve()
+-    if WORK.resolve() not in root.parents:
+-        raise RuntimeError(f"拒绝：{root} 不在 {WORK} 下")
++    allowed = work()
++    if allowed not in root.parents:
++        raise RuntimeError(f"拒绝：{root} 不在 {allowed} 下")
+     if not (root / MOD).is_file():
+         raise RuntimeError(f"拒绝：{root} 不是母本克隆，缺少 {MOD}")
+     return root
+@@ -44,12 +57,12 @@
+         raise RuntimeError("拒绝：先运行 apply(root)")
+     path = root / MOD
+     text = path.read_text(encoding="utf-8")
+-    if text.count(HOOK) == 1:
++    if text.count("mod budget219;") == 1 and text.count(ANCHOR + HOOK) == 1:
+         return "C01 hook 已在"
+-    if text.count(HOOK) or text.count(ANCHOR) != 1:
+-        raise RuntimeError(f"拒绝：{MOD} 锚点 {ANCHOR!r} 出现 {text.count(ANCHOR)} 次")
++    if text.count("mod budget219;") or text.count(ANCHOR) != 1:
++        raise RuntimeError(f"拒绝：{MOD} 锚点 {ANCHOR!r} 出现 {text.count(ANCHOR)} 次，或已有其他形式的 hook")
+     path.write_text(text.replace(ANCHOR, ANCHOR + HOOK), encoding="utf-8")
+-    return "C01 hook 已装"
++    return "C01 hook 已装（仅测试编译）"
+ 
+ 
+ def revert(root):
+@@ -58,7 +71,7 @@
+     text = path.read_text(encoding="utf-8")
+     if text.count(ANCHOR + HOOK) == 1:
+         path.write_text(text.replace(ANCHOR + HOOK, ANCHOR), encoding="utf-8")
+-    elif text.count(HOOK):
++    elif text.count("mod budget219;"):
+         raise RuntimeError(f"拒绝：{MOD} 中的 hook 不在原位置")
+     target = root / TARGET
+     if target.exists():
+--- R1/C01/api.md
++++ R2/C01/api.md
+@@ -1,70 +1,114 @@
+-# CORE / C01 R1 · 跨模块资源预算与生命周期合并检查 · 接口 v1（02:12 PST）
++# CORE / C01 R2 · 分配、票据与物理回收 · 接口 v2.1（02:38 PST，02:45 C05 v2.1 确认对齐）
+ 
+-母本 D/baseline/src218（218.sha256 82ac9e58…）。C01 不改任何共享文件，不改别人的接口，不接线。只新增一个独立文件，由 C03 或主线程决定是否接入。
++母本 D/baseline/src218 不变。R1 文件不动。本版是可独立组装的全量稿，取代 R1 的 `budget219.rs`。**仍是未接线原型**：按裁定，试验中不接入，219 普通启动保持原样。
+ 
+-## 1 交付物（全部在 D/jobs/CORE/R1/C01/）
+-| 文件 | 用途 |
++**对 C05 R2/api.md v2.0 的答复：确认，采用 C05 的词汇（`Gen`、`Vv`、`Part`、部件版本 = 交付它的提交号）。** v2.0 草稿里我自己的 `World{geom,light}` 作废。下面只列两处落地方式上的调整，语义与 C05 草稿一致。
++
++## 0 分工（裁定：C05::Publisher 唯一发布者）
++
++| 归谁 | 内容 |
+ |---|---|
+-| `budget219.rs` | 独立核心，仅用 std，无 Metal 类型。`Ledger` 做预算准入、同代发布、在途帧回收、候选回退、选库审计 |
+-| `audit219.py` | 只读静态合并检查：包内多库体积、GPU 分配点普查、标尺与启动常驻、负责人对照表 |
+-| `owners.json` | 分配点负责人与上限表（上限为待主线程填的预算，非实测） |
+-| `patch.py` | `apply(root)` 只新增 `graphics/src/apple/budget219.rs`；`apply_hooks(root)` 给 C03 可选调用，只加一行 `mod budget219;`；`revert(root)` |
+-| `report.md` | 影响、复用、证据、未验、责任、回退 |
++| **C05::Publisher** | `target / deliver / abort / commit / snapshot / take_retired`、必需部件表、部件版本与继承、版本向量 `Vv`、逻辑退役清单 |
++| **C01::Ledger** | 预算准入与租约、帧与作业的票据、租约被哪些提交触达、GPU 用完后的物理放行、候选开关的失败降级、选库审计 |
+ 
+-## 2 负责人命名（Owner，字符串常量，别人不用引入我的类型也能对上）
+-`scene`（母本原有，不进账）、`library`（C03 选库）、`meter`（I1）、`solar07.dir` `solar07.pool` `solar07.build`（P1/P2）、`hiz`（V2）、`indirect`（V3）、`upload`（母本 Uploads，不进账）。未登记的负责人上限为 0，准入一律拒绝。`owners.json` 供静态检查按文件归属使用，07 的三个名字在那里合并为 `solar07` 一项。
++R1 的 `Ledger::publish`、`Limits.parts`、`Ledger::world`、`Gen` 全部删除。C01 不生成任何版本号，不判断部件是否齐备。`Vv.resident` 指流送页驻留，归 C05。C01 内部另有一个候选启用集合的计数，只用于票据冻结，不进共享向量。
+ 
+-## 3 四类资源与阶段
+-| Class | 含义 | 允许阶段 |
+-|---|---|---|
+-| `Resident` | 随场景常驻（库、PSO） | 只在 `Launch`（场景加载线程）。飞行中不得新增，对应母本 “Never compile during a period switch” |
+-| `Generation` | 绑定场景/光照代号（AS、太阳表 DIR、命中表） | `Launch`、`Flight`。必须带代号，低于现役代号直接拒绝 |
+-| `Transient` | 建表、暂存、上传 | `Launch`、`Flight`。稳定后必须为 0 |
+-| `OnDemand` | 标尺 | 只在 `Meter`。回到 `Flight` 前必须全部物理回收 |
++## 1 两处调整
+ 
+-普通启动（非 trial、arm=A、非 meter）`Limits.normal=true`：所有准入都拒绝，账面恒为 0。建议 C03 在这种启动下根本不构造 `Ledger`（`Option<Box<Ledger>>` 为 None），A 路径无新增开销。
++**调整一：边界用整数镜像，两个文件互不 import。** 这样任何一方单独组装、单独 `rustc --test` 都成立，接线处一行转换。
+ 
+-## 4 Rust 接口（`super::budget219`）
+ ```rust
+-pub struct Gen(pub u64);                       // 场景/AS 代号，对应 C02 LightKey.snapshot
+-pub struct Owner(pub &'static str);
++pub struct Snap { pub gen: u64, pub vv: [u64; 3], pub parts: [u64; 8] }
++// gen = Snapshot.gen.0；vv = [geom, light, resident]；parts[Part as usize] = 该部件版本，0 表示快照里没有这个部件
++pub struct Key(pub u8);            // 0..=2 = Domain::{Geom, Light, Resident}；8 + (Part as u8) = 部件
++pub struct Bind(/* 最多两项 (Key, u64) */);
++Bind::NONE; Bind::part(part: u8, gen: u64); Bind::domain(domain: u8, version: u64); bind.and(other)
++```
++
++- 接线处一行：`let (gen, vv, parts) = snapshot.mirror(); let snap = Snap { gen, vv, parts };`（C05 v2.1 已提供 `mirror()`，判别值固定为 Geometry=0 … Segments=6，Geom=0 Light=1 Resident=2）。
++- C05 第 3 节第 1 条的 `Some((part, gen))` 对应 `Bind::part(part as u8, gen.0)`。
++- 不属于 C05 部件的资源（07 太阳表、Hi-Z）用域绑定，例如太阳表 `Bind::part(RT, g).and(Bind::domain(LIGHT, v))`。
++- `touch` 的判定就是 C05 第 3 节第 2 条：票据冻结的快照里，绑定的每一项版本都相等才通过。
++
++**调整二：帧票据分编码期和提交后两个类型。** `Ticket` 只在编码期存在，能 `touch`、能 `cancel`。`submit` 把它换成 `Pending`，`Pending` 只能 `end`。这样“提交后再取消”和“未提交就报完成”在类型上写不出来。与 C05 草稿的名字对应：
++
++| C05 草稿 | C01 实现 |
++|---|---|
++| `begin_frame(&Snapshot) -> Frame` | `begin_frame(&Snap) -> Result<Ticket, Fault>` |
++| `begin_job(gen)` | `begin_job(Job::Build 或 Job::Meter, tag: u64) -> Result<Ticket, Fault>`，建表作业的 `tag` 传在建代号 |
++| `touch(&frame, &lease)` | `touch(&Ticket, LeaseId)`。`arm` 会拿走 `Lease`，所以改用可复制的 `LeaseId`（C06-R1-07） |
++| `cancel_frame(frame)` | `cancel(Ticket)` |
++| — | `submit(Ticket) -> Result<Pending, Fault>`，在 `cmd.commit()` 之后 |
++| `end_frame(frame, Outcome)`、`end_job(job)` | `end(Pending, Outcome)` |
++
++**围栏（C05 第 2 节 `deliver` 的前提）。** 建表作业的 `end(.., Completed)` 返回之后才能 `deliver`。`abort` 或新 `target` 时，在途作业触达过的租约由票据扣住，`retire` 了也不会被 `collect()` 放行。C05 可用 `Ledger::in_flight(tag)` 查某一代是否还有在途的帧或作业。
++
++**逻辑退役到物理释放。** `take_retired()` 给出的每一项，由持有者对相应租约调 `retire`。**只有 `collect()` 返回的租约才能真正释放。**
++
++## 2 调用约束（写给 C03，C06-R1-03；本轮不接线）
++
++全部调用都在渲染线程。`Ledger` 和 `Publisher` 都不是线程安全的，**不得在 `add_completed_handler` 里调用**。
++
++| 母本位置 | 调用 |
++|---|---|
++| render.rs `draw()`，`scene.encode` 之前 | `let snap = publisher.snapshot()` 转成 `Snap`，`let t = ledger.begin_frame(&snap)?` |
++| 每个通道绑定候选资源前 | `ledger.touch(&t, id)` 或 `ledger.touch_feature(&t, f)` |
++| render.rs:565 `next_drawable()` 返回 `None` | `ledger.cancel(t)`。这一帧没有提交，不算故障 |
++| `cmd.commit()` 之后 | `let p = ledger.submit(t)?`，`p` 随 `cmd` 存进 `submitted` |
++| render.rs:394 `poll()` 弹出 `submitted` 时 | `Completed` → `end(p, Outcome::Completed)`；`Error` 且 `code == 7` → `Outcome::Suspended`；其他错误 → `Outcome::GpuError` |
++| 建表、上传、BLAS 构建的命令缓冲 | `begin_job(Job::Build, gen)` → `touch` → `submit` → 完成后 `end` → 再 `deliver` |
++| 标尺的每个命令缓冲 | `begin_job(Job::Meter, 0)` → `touch` → `submit` → `end` |
++
++`Suspended` 只释放票据，不关任何候选。只有 `GpuError` 让该票据里启用的候选在本进程内不再启用。
++
++## 3 类型与方法（`super::budget219`）
++
++```rust
+ pub enum Class { Resident, Generation, OnDemand, Transient }
+ pub enum Phase { Launch, Flight, Meter, Background }
+-pub enum Cause { Budget, Alloc, Compile, Stale, Bounds, NoRt, GpuError, MemoryWarning, Cancelled, Incomplete }
+-pub struct Limits { pub normal: bool, pub arm: &'static str, pub peak: u64,
+-                    pub owners: Vec<(Owner, u64)>, pub parts: Vec<&'static str>, pub in_flight: usize }
++pub enum Job { Build, Meter }
++pub enum Outcome { Completed, Suspended, GpuError }
++pub enum Track { Touch, Whole }   // Touch：持有者保证每次绑定都调 touch；Whole：无法保证
++pub struct LeaseId(u32);          // Copy，只读句柄
++pub struct Limits { pub normal: bool, pub arm: &'static str, pub variant: bool, pub peak: u64,
++                    pub owners: Vec<(Owner, u64)>, pub in_flight: usize, pub touch_reclaim: bool }
+ impl Ledger {
+   pub fn new(limits: Limits) -> Self;
+-  pub fn enter(&mut self, to: Phase) -> Result<(), Fault>;      // 进 Flight 要求标尺字节为 0；进 Meter 要求无在途帧
+-  pub fn admit(&mut self, owner: Owner, class: Class, bytes: u64, gen: Option<Gen>) -> Result<Lease, Fault>; // 分配之前调用，拒绝即走原路径
+-  pub fn retire(&mut self, lease: Lease);                        // 逻辑释放，字节仍计入峰值
+-  pub fn collect(&mut self) -> Vec<Released>;                    // 最后可能引用它的在途帧完成后才返回，可以真正释放
+-  pub fn publish(&mut self, gen: Gen, parts: &[(&'static str, Gen)]) -> Result<Vec<u32>, Fault>; // 同代整组发布，拒陈旧、拒撕裂
+-  pub fn begin_frame(&mut self) -> Result<Frame, Fault>;         // 冻结本帧代号与各候选开关
+-  pub fn touch(&mut self, f: &Frame, l: &Lease) -> Result<(), Fault>; // 跨代引用拒绝
+-  pub fn end_frame(&mut self, f: Frame, ok: bool);               // 命令缓冲 Completed/Error
++  pub fn enter(&mut self, to: Phase) -> Result<(), Fault>;
++  pub fn admit(&mut self, owner: Owner, class: Class, bytes: u64, bind: Bind, track: Track) -> Result<Lease, Fault>;
++  pub fn retire(&mut self, lease: Lease);
++  pub fn collect(&mut self) -> Vec<Released>;
++  pub fn advance(&mut self, snap: &Snap) -> Result<(), Fault>;   // commit 之后、下一帧之前告知新快照。可省略，begin_frame 会代做
++  pub fn begin_frame(&mut self, snap: &Snap) -> Result<Ticket, Fault>;
++  pub fn begin_job(&mut self, job: Job, tag: u64) -> Result<Ticket, Fault>;
++  pub fn touch(&mut self, t: &Ticket, id: LeaseId) -> Result<(), Fault>;
++  pub fn touch_feature(&mut self, t: &Ticket, f: FeatureId) -> Result<(), Fault>;
++  pub fn submit(&mut self, t: Ticket) -> Result<Pending, Fault>;
++  pub fn cancel(&mut self, t: Ticket) -> Result<(), Fault>;
++  pub fn end(&mut self, p: Pending, outcome: Outcome) -> Result<(), Fault>;
+   pub fn feature(&mut self, name: &'static str) -> Result<FeatureId, Fault>;
+-  pub fn arm(&mut self, f: FeatureId, gen: Gen, leases: Vec<Lease>) -> Result<(), Fault>;
+-  pub fn fail(&mut self, f: FeatureId, cause: Cause);            // 下一帧起走原路径，租约自动进回收队列
+-  pub fn pressure(&mut self) -> Vec<u32>;                        // 内存告警：候选全部回退，返回要取消的租约
+-  pub fn library(&mut self, id: u8, origin: &str, sha: &str, ok: bool) -> Result<(), Fault>; // 选库审计
+-  pub fn settled(&self) -> Result<(), Fault>;                    // 稳定后无暂存、无待回收
+-  pub fn report(&self) -> Report;                                // Display 为单行 "Duo219 budget ..."
++  pub fn arm(&mut self, f: FeatureId, bind: Bind, leases: Vec<Lease>) -> Result<(), Fault>;
++  pub fn fail(&mut self, f: FeatureId, cause: Cause);
++  pub fn pressure(&mut self) -> Vec<LeaseId>;
++  pub fn relax(&mut self);
++  pub fn library(&mut self, id: u8, origin: &str, sha: &str, ok: bool) -> Result<(), Fault>;
++  pub fn in_flight(&self, tag: u64) -> usize;
++  pub fn behind(&self) -> Vec<LeaseId>;
++  pub fn settled(&self) -> Result<(), Fault>;
++  pub fn report(&self) -> Report;      // 含 mixed、failed_compiles、run_valid
+ }
+-impl Frame { pub fn gen(&self) -> Gen; pub fn candidate(&self, f: FeatureId) -> bool; }
++impl Ticket { pub fn snap(&self) -> &Snap; pub fn candidate(&self, f: FeatureId) -> bool; }
+ ```
+ 
+-## 5 四条不变量
+-1. **同帧同快照。** 主画面、阴影、镜像、光追只读 `Frame::gen()` 和 `Frame::candidate()`。帧开始后发生的失败和发布都不改变该帧，下一帧才生效。
+-2. **同代发布。** `publish` 要求 `Limits.parts` 列出的每一项代号相同且高于现役代号。缺项、代号不齐或迟到任务都拒绝，现役快照不变。可选候选（太阳表、Hi-Z）不在必需项内，代号不符只关掉该候选，回原查询。
+-3. **最后一次 GPU 使用后回收。** `retire` 记下当时已开始的最大帧号，这些帧全部结束后 `collect` 才放行。切光时两代、暂存、上传同时计入 `peak`。
+-4. **回退单向。** `Compile`、`NoRt`、`GpuError` 在进程内粘住，不再重新启用。`Stale`、`Budget`、`Alloc`、`MemoryWarning` 等到下一代可以重新 `arm`。
++## 4 规则
+ 
+-## 6 选库审计（配合 C03 §3、§4，不替代）
+-每个库 id（0–5）每进程最多两次编译尝试（变体一次，A 回退一次），来源只能是 A 或当前 arm，首次成功后来源和 sha 冻结，飞行阶段不得再编。违反时返回 `Fault::Library*`，C03 可以直接打印，不要求改 `lab218` 的任何签名。C03 若接入，在每次 `new_library_with_source` 返回后调用一次 `library(id, origin, sha, ok)` 即可。
++1. **同帧同快照。** 帧票据在 `begin_frame` 时冻结整份 `Snap` 和候选开关。之后的失败、换代、内存告警都不改变已开始的票据。
++2. **拒陈旧。** 帧的 `gen` 或 `vv` 任一分量低于已见过的值即拒绝。租约的 `Bind` 与票据快照不符，`touch` 拒绝，不分资源类别。新快照到来时，`Bind` 不再相符的候选自动降级，其租约进入回收。只绑定未变部件的候选继续有效（换光后只绑 `Rt` 的候选不受影响）。
++3. **物理回收（JC-01 并行试）。** `Track::Touch` 的租约按提交核销：触达过它的每一次提交都结束，且没有早于退役时刻开始、仍在编码的票据，才放行。从未被触达、也没有这类编码中票据的租约立即放行。`Track::Whole` 的租约或 `Limits.touch_reclaim = false` 时退回保守规则：退役时刻之前开始的所有提交都结束才放行。
++4. **回退单向。** `Compile`、`NoRt`、`GpuError` 在进程内粘住。内存告警期间 `admit` 和 `arm` 都拒绝，`pressure()` 降级全部候选并返回所有仍存活的非常驻租约（含在建的 `Generation`）。
++5. **阶段。** 不能从其他阶段回到 `Launch`。进 `Flight` 要求标尺字节为 0 且没有在途的标尺作业。进 `Meter` 要求没有在途的帧和建表作业。
++6. **选库。** 每库同一来源只许尝试一次，最多一次变体加一次 A。任一光追库的冻结来源与所选 arm 不一致、各库来源不止一种，或有编译失败，`report().run_valid = false`，即裁定的“部分回退整趟无效”。
+ 
+-## 7 给各位的可选接入点（都不强制，未接入时行为与母本相同）
+-- C03：`apply_hooks(root)` 一行 `mod budget219;`。trial 结束时把 `report()` 追加到 stderr。
+-- I1：标尺打开前 `enter(Meter)`，每个缓冲、测试 BLAS、管线 `admit(Owner("meter"), OnDemand, …)`，回收完 `enter(Flight)`。`memory_warning` 调 `pressure()`。
+-- P2/S6/M2：DIR 用 `Generation`，POOL 用 `Resident` 上限加 `Generation` 页或整池按 `Generation` 记，建表暂存用 `Transient`。`Ticket` 过期等价 `fail(f, Cause::Stale)`。
+-- V2/V3：Hi-Z 与间接命令缓冲按 `Generation` 或 `Transient` 记，尺寸变化时旧缓冲 `retire`。
++## 5 文件
++
++`budget219.rs`、`audit219.py`、`owners.json`、`patch.py` 都是全量稿；`r1-to-r2.patch` 是相对 R1 的最小补丁；`report.md` 含对 C06、JC 的逐条答复。

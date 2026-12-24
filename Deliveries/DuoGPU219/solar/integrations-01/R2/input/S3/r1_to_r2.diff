@@ -1,0 +1,813 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,335 +1,502 @@
+-//! SS07 / S3. Worker-local planes, then a single writer into a private DIR.
+-//! The caller owns the build ticket and the GPU lifetime of every pool slot.
+-//! Never submit unfinished planes or release an old slot from this module.
++//! R02 / 07 / S3. Worker strips and a single writer into an unpublished DIR.
++//! Only the P2 owner consumes S6's live request and holds physical pool leases.
++//! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+-    Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, State, Ticket, View, COARSE_WORDS, EMPTY,
+-    HEAD_WORDS, MAGIC, PAGE_CELLS, PAGE_SIDE, PAGE_WORDS, UNKNOWN, V,
++    self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, State, Ticket, View,
++    AUX_COVER, AUX_EMPTY, AUX_WORDS, COARSE_AXIS_MAX, EMPTY, FLAG_LOWER, FLAG_UPPER,
++    HEAD_WORDS, PAGE_CELLS, PAGE_SIDE, PAGE_WORDS, UNKNOWN, V,
+ };
+-use super::light07::Z_LIMIT;
+-
+-/// Both planes must cover precisely the same complete, page-aligned rectangle.
+-fn shape(rect: Rect, grid: [u32; 2], hi: usize, lo: usize) -> Result<(), Fault> {
+-    if rect.x0 >= rect.x1
+-        || rect.y0 >= rect.y1
+-        || rect.x1 > grid[0]
+-        || rect.y1 > grid[1]
+-        || [rect.x0, rect.y0, rect.x1, rect.y1]
+-            .iter()
+-            .any(|x| x % PAGE_SIDE != 0)
++use super::light07::{fin, zok, PAD};
++use super::lower::{self, Lower};
++use super::upper::{self, ProjectedFace, Upper, MAX_VISITS};
++
++/// Per direction, never per worker. Call once per successful strip before
++/// committing it. No half-charge if either counter would exceed the budget.
++pub fn charge(total: &mut [u64; 2], visits: [u64; 2]) -> Result<(), Fault> {
++    let add = |a: u64, b: u64| {
++        a.checked_add(b).filter(|&n| n <= MAX_VISITS).ok_or(Fault::Budget)
++    };
++    *total = [add(total[0], visits[0])?, add(total[1], visits[1])?];
++    Ok(())
++}
++
++fn shape(
++    rect: Rect, grid: [u32; 2], h: usize, l: usize, floor: Option<usize>,
++) -> Result<(), Fault> {
++    if grid.iter().any(|&n| n == 0 || n > PAGE_SIDE * COARSE_AXIS_MAX || n % PAGE_SIDE != 0)
++        || !rect.aligned() || rect.x0 >= rect.x1 || rect.y0 >= rect.y1
++        || rect.x1 > grid[0] || rect.y1 > grid[1]
+     {
+         return Err(Fault::Grid);
+     }
+-    if hi != lo || rect.w().checked_mul(rect.h()) != Some(hi) {
++    if h != l || rect.w().checked_mul(rect.h()) != Some(h)
++        || floor.is_some_and(|n| n != h / PAGE_CELLS)
++    {
+         return Err(Fault::Size);
+     }
+     Ok(())
+ }
+ 
+-/// P2 worker entry. Use the final city AS primitive set including off-camera
+-/// casters. The returned counts are for the caller's per-direction work limit.
+-/// Empty input cannot establish that a complete AS stream was supplied.
+ pub fn raster_strip(
+-    view: &View,
+-    tris: &[V],
+-    rect: Rect,
+-    hi: &mut [f32],
+-    lo: &mut [f32],
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++) -> Result<[u64; 2], Fault> {
++    raster(view, tris, rect, hi, lo, None, false)
++}
++
++pub fn raster_strip_with_min(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: &mut [f32],
++) -> Result<[u64; 2], Fault> {
++    raster(view, tris, rect, hi, lo, Some(all_min), false)
++}
++
++pub fn raster_strip_fused(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++) -> Result<[u64; 2], Fault> {
++    raster(view, tris, rect, hi, lo, None, true)
++}
++
++pub fn raster_strip_fused_with_min(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: &mut [f32],
++) -> Result<[u64; 2], Fault> {
++    raster(view, tris, rect, hi, lo, Some(all_min), true)
++}
++
++// Both algorithms have one failure contract. Only a successful complete
++// reduction can turn the local EMPTY identity into a geometric empty cell.
++fn raster(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++    mut floor: Option<&mut [f32]>, fused: bool,
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+-        shape(rect, view.grid, hi.len(), lo.len())?;
++        shape(rect, view.grid, hi.len(), lo.len(), floor.as_ref().map(|f| f.len()))?;
+         if tris.is_empty() || tris.len() % 3 != 0 {
+             return Err(Fault::Size);
+         }
++        if !upper::supported(view) {
++            return Err(Fault::Grid);
++        }
+         hi.fill(EMPTY[0]);
+         lo.fill(EMPTY[1]);
+-        let up = super::upper::upper(view, tris, rect, hi).ok_or(Fault::Budget)?;
+-        let down = super::lower::lower(view, tris, rect, lo).ok_or(Fault::Budget)?;
+-        Ok([up, down])
++        if fused {
++            return fused_faces(view, tris, rect, hi, lo, floor.as_deref_mut());
++        }
++        let up = match floor.as_deref_mut() {
++            Some(f) => upper::upper_with_min(view, tris, rect, hi, f),
++            None => upper::upper(view, tris, rect, hi),
++        }.ok_or(Fault::Budget)?;
++        let down = lower::lower(view, tris, rect, lo).ok_or(Fault::Budget)?;
++        let mut visits = [0; 2];
++        charge(&mut visits, [up, down])?;
++        Ok(visits)
+     })();
+     if result.is_err() {
+         hi.fill(UNKNOWN[0]);
+         lo.fill(UNKNOWN[1]);
++        if let Some(f) = floor {
++            f.fill(f32::NEG_INFINITY);
++        }
+     }
+     result
+ }
+ 
+-// The entire current page lives on the writer's stack. No dense GPU fine
+-// table or per-cell allocations. A missing lower bound cannot certify dark.
++fn area(r: Rect) -> u64 {
++    u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0)
++}
++
++// JC-01. One projection, normal and set of edge coefficients per primitive.
++// Only S1 can exclude a face. The S2 support box is never clipped to the face.
++fn fused_faces(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++    mut floor: Option<&mut [f32]>,
++) -> Result<[u64; 2], Fault> {
++    let mut visits = [0; 2];
++    let pages = rect.pages();
++    let (rx, ry) = (PAD / view.dx, PAD / view.dy);
++    if let Some(f) = floor.as_deref_mut() {
++        f.fill(f32::INFINITY);
++    }
++    for t in tris.chunks_exact(3) {
++        let face = ProjectedFace::project(view, [t[0], t[1], t[2]]).ok_or(Fault::NonFinite)?;
++        let Some(span) = face.span(view, rect) else {
++            continue;
++        };
++        let upper = Upper::from_face(&face);
++        let lower = Lower::from_face(&face);
++        let inside = lower.span(view, rect);
++        charge(&mut visits, [area(span), inside.map_or(0, area)])?;
++        if let Some(f) = floor.as_deref_mut() {
++            // The entire padded outer AABB participates, even for unstable
++            // faces and faces rejected by a later cell/edge intersection.
++            let z = face.all_min();
++            if !zok(z) {
++                return Err(Fault::NonFinite);
++            }
++            let p = span.pages();
++            for y in p.y0..p.y1 {
++                let base = (y - pages.y0) as usize * pages.w();
++                for x in p.x0..p.x1 {
++                    let k = base + (x - pages.x0) as usize;
++                    f[k] = f[k].min(z);
++                }
++            }
++        }
++        for y in span.y0..span.y1 {
++            let base = (y - rect.y0) as usize * rect.w();
++            let low_y = f64::from(y) - ry;
++            let high_y = f64::from(y + 1) + ry;
++            let row = inside.filter(|r| y >= r.y0 && y < r.y1);
++            for x in span.x0..span.x1 {
++                let k = base + (x - rect.x0) as usize;
++                let a = [f64::from(x) - rx, low_y];
++                let b = [f64::from(x + 1) + rx, high_y];
++                let ceiling = upper.upper(a, b);
++                if let Some(z) = ceiling {
++                    if !zok(z) {
++                        return Err(Fault::NonFinite);
++                    }
++                    hi[k] = hi[k].max(z);
++                }
++                if row.is_some_and(|r| x >= r.x0 && x < r.x1) {
++                    if let Some(z) = lower.lower(a, b) {
++                        if !(zok(z) && ceiling.is_some_and(|h| z <= h)) {
++                            return Err(Fault::NonFinite);
++                        }
++                        lo[k] = lo[k].max(z);
++                    }
++                }
++            }
++        }
++    }
++    Ok(visits)
++}
++
++// Every value in this summary is an extremum of *stored* f32 values.
++// No averaging or requantisation. Empty/cover masks summarize different
++// proofs: never infer a bit from an unallocated slot or a missing witness.
+ struct Page {
+     hi: [f32; PAGE_CELLS],
+     lo: [f32; PAGE_CELLS],
+     coarse: Coarse,
+-    refine: bool,
++    empty: u64,
++    covered: u64,
++    min_occupied_hi: f32,
++    max_lo: f32,
++    min_covered_lo: f32,
++    max_covered_hi: f32,
+ }
+ 
+ impl Page {
+     fn reduce(
+-        hi: &[f32],
+-        lo: &[f32],
+-        base: usize,
+-        stride: usize,
+-        min_gain: f32,
++        hi: &[f32], lo: &[f32], base: usize, stride: usize, use_lower: bool,
+     ) -> Result<Self, Fault> {
+-        let mut h = [EMPTY[0]; PAGE_CELLS];
+-        let mut l = [EMPTY[1]; PAGE_CELLS];
++        let mut page = Self {
++            hi: [EMPTY[0]; PAGE_CELLS],
++            lo: [EMPTY[1]; PAGE_CELLS],
++            coarse: Coarse::UNKNOWN,
++            empty: 0,
++            covered: 0,
++            min_occupied_hi: f32::INFINITY,
++            max_lo: f32::NEG_INFINITY,
++            min_covered_lo: f32::INFINITY,
++            max_covered_hi: f32::NEG_INFINITY,
++        };
+         let mut top = EMPTY[0];
+-        let mut bottom = f32::INFINITY;
+-        let mut min_hi = f32::INFINITY;
+-        let mut max_lo = f32::NEG_INFINITY;
+         for y in 0..PAGE_SIDE as usize {
+             let row = base + y * stride;
+             for x in 0..PAGE_SIDE as usize {
+-                let src = row + x;
+-                let dst = y * PAGE_SIDE as usize + x;
+-                let (a, b) = (hi[src], lo[src]);
+-                // Projected world depths (|o_i| < 32768, unit light) lie
+-                // inside +/-65536. Fresh S2 planes use finite EMPTY[1]
+-                // for no cover. -Inf in a worker plane signals failure.
+-                // PAD also rules out a zero-initialized pair.
+-                let no_cover = b == EMPTY[1];
+-                if !(a == EMPTY[0] || a.abs() < Z_LIMIT)
+-                    || (a == 0.0 && b == 0.0)
+-                    || !(no_cover || (b.abs() < Z_LIMIT && b <= a))
++                let k = y * PAGE_SIDE as usize + x;
++                let bit = 1u64 << k;
++                let h = hi[row + x];
++                let witness = lo[row + x];
++                // Never reduce an unfinished lower plane as an upper-only
++                // build. Successful no-cover is the finite EMPTY marker.
++                if !(h == EMPTY[0] || zok(h))
++                    || !(witness == EMPTY[1] || (zok(witness) && witness <= h))
++                    || (h == 0.0 && witness == 0.0)
+                 {
+                     return Err(Fault::NonFinite);
+                 }
+-                let bound = if no_cover { f32::NEG_INFINITY } else { b };
+-                h[dst] = a;
+-                l[dst] = b;
+-                top = top.max(a);
+-                min_hi = min_hi.min(a);
+-                bottom = bottom.min(bound);
+-                max_lo = max_lo.max(bound);
+-            }
+-        }
+-        // A single uncovered cell disables coarse DARK. Different cells
+-        // may be covered by different triangles, so take min, never max.
+-        let state = if top == EMPTY[0] {
+-            bottom = EMPTY[1];
+-            State::Empty
+-        } else if bottom.is_finite() {
+-            State::Cover
++                let l = if use_lower { witness } else { EMPTY[1] };
++                page.hi[k] = h;
++                page.lo[k] = l;
++                top = top.max(h);
++                if h == EMPTY[0] {
++                    page.empty |= bit;
++                } else {
++                    page.min_occupied_hi = page.min_occupied_hi.min(h);
++                }
++                if l != EMPTY[1] {
++                    page.covered |= bit;
++                    page.min_covered_lo = page.min_covered_lo.min(l);
++                    page.max_covered_hi = page.max_covered_hi.max(h);
++                    page.max_lo = page.max_lo.max(l);
++                }
++            }
++        }
++        // Max is valid across triangles in one cell. Across cells, a
++        // single missing witness blocks DARK for the entire coarse cell.
++        let (state, bottom) = if page.empty == u64::MAX {
++            (State::Empty, EMPTY[1])
++        } else if page.covered == u64::MAX {
++            (State::Cover, page.min_covered_lo)
+         } else {
+-            State::Upper
++            (State::Upper, f32::NEG_INFINITY)
+         };
+-        // A mixed occupancy or a transition to a valid lower bound is a
+-        // discrete change. Uniform proofs need no slot, even at min_gain=0.
+-        let refine = top != EMPTY[0]
+-            && (min_hi == EMPTY[0]
+-                || top - min_hi > min_gain
+-                || (max_lo.is_finite() && (!bottom.is_finite() || max_lo - bottom > min_gain)));
+-        Ok(Self {
+-            hi: h,
+-            lo: l,
+-            refine,
+-            coarse: Coarse {
+-                hi: top,
+-                lo: bottom,
+-                page: 0,
+-                seal: state as u32,
+-            },
+-        })
+-    }
+-}
+-
+-/// P1 v1 private, unsealed header. Recheck structural limits before any
+-/// coarse writes; final checksum, light and AS identity are checked at bind.
+-fn dimensions(dir: &DirBuf, pool: &PoolBuf) -> Result<[u32; 2], Fault> {
+-    let w = &dir.words;
+-    if w.len() < HEAD_WORDS || w[20] != MAGIC || w[3] != (HEAD_WORDS as f32).to_bits() {
+-        return Err(Fault::Magic);
+-    }
+-    let [cw, ch] = [w[18], w[19]];
+-    let count = cw.checked_mul(ch).ok_or(Fault::Size)?;
+-    let words = (count as usize)
+-        .checked_mul(COARSE_WORDS)
+-        .and_then(|v| v.checked_add(HEAD_WORDS))
+-        .ok_or(Fault::Size)?;
+-    if count == 0
+-        || words != w.len()
+-        || w[24] as usize != words
+-        || w[22] as usize != PAGE_WORDS
+-        || (w[21] as usize).checked_mul(PAGE_WORDS) != Some(pool.words.len())
++        page.coarse = Coarse { hi: top, lo: bottom, page: 0, seal: state as u32 };
++        Ok(page)
++    }
++
++    fn refine(&self, gain: f32) -> bool {
++        if self.empty == u64::MAX {
++            return false;
++        }
++        self.empty != 0
++            || (self.covered != 0 && self.covered != u64::MAX)
++            || self.coarse.hi - self.min_occupied_hi > gain
++            || (self.covered != 0 && self.max_lo - self.min_covered_lo > gain)
++    }
++}
++
++// P1 v2. Only the CPU mirror of an unpublished directory is accepted.
++// Its checksum and pages_used are finalised by P2 after all strips. The
++// optional columns follow, and never change, the original four-word entry.
++struct Format {
++    lower: bool,
++    cap: u32,
++    near: usize,
++    aux: usize,
++    mode: u32,
++}
++
++impl Format {
++    fn read(dir: &DirBuf, pool: &PoolBuf) -> Result<Self, Fault> {
++        use super::layout::{
++            H_AUX_BASE, H_AUX_MODE, H_BASE, H_CH, H_CW, H_DIR_WORDS, H_DX, H_DY, H_FLAGS,
++            H_H, H_MAGIC, H_NEAR_BASE, H_PAGE_CAP, H_PAGE_WORDS, H_SUN, H_TAIL_WORDS, H_U,
++            H_V, H_W,
++        };
++        let w = dir.words.get(..HEAD_WORDS).ok_or(Fault::Size)?;
++        if w[H_MAGIC] != layout::MAGIC
++            || w[H_BASE] != (HEAD_WORDS as f32).to_bits()
++            || w[H_PAGE_WORDS] != PAGE_WORDS as u32
++            || w[H_FLAGS] & !FLAG_LOWER != FLAG_UPPER
++            || w[30] != 0
++        {
++            return Err(Fault::Magic);
++        }
++        let [cw, ch] = [w[H_CW], w[H_CH]];
++        if !(1..=COARSE_AXIS_MAX).contains(&cw) || !(1..=COARSE_AXIS_MAX).contains(&ch)
++            || w[H_W] != ((cw * PAGE_SIDE) as f32).to_bits()
++            || w[H_H] != ((ch * PAGE_SIDE) as f32).to_bits()
++        {
++            return Err(Fault::Grid);
++        }
++        let f = |i: usize| f32::from_bits(w[i]);
++        let triple = |i: usize| [f(i), f(i + 1), f(i + 2)];
++        let view = View::from_parts(
++            triple(H_SUN), triple(H_U), triple(H_V), f(H_U + 3), f(H_V + 3),
++            [cw * PAGE_SIDE, ch * PAGE_SIDE], f(H_DX), f(H_DY),
++        )?;
++        if !upper::supported(&view) {
++            return Err(Fault::Grid);
++        }
++        let cap = w[H_PAGE_CAP];
++        if cap >= 1 << 24 || pool.words.len() != cap as usize * PAGE_WORDS
++            || pool.free.len() > cap as usize
++        {
++            return Err(Fault::Pool);
++        }
++        // cw, ch <= 2048. Even both columns fit in 32-bit word offsets.
++        let n = (cw * ch) as usize;
++        let mut end = HEAD_WORDS + layout::COARSE_WORDS * n;
++        let near = w[H_NEAR_BASE] as usize;
++        let aux = w[H_AUX_BASE] as usize;
++        let mode = w[H_AUX_MODE];
++        let lower = w[H_FLAGS] & FLAG_LOWER != 0;
++        if w[H_DIR_WORDS] as usize != end || (near != 0 && near != end) {
++            return Err(Fault::Size);
++        }
++        if near != 0 {
++            end += n;
++        }
++        if aux != 0 {
++            let expected = if view.s[1] > 0.5 { AUX_EMPTY } else { AUX_COVER };
++            if aux != end || mode != expected || (mode == AUX_COVER && !lower) {
++                return Err(Fault::Size);
++            }
++            end += AUX_WORDS * n;
++        } else if mode != 0 {
++            return Err(Fault::Size);
++        }
++        let used = if near == 0 && aux == 0 { 0 } else { end };
++        if w[H_TAIL_WORDS] as usize != used || end != dir.words.len() {
++            return Err(Fault::Size);
++        }
++        Ok(Self { lower, cap, near, aux, mode })
++    }
++
++    fn clear(&self, dir: &mut DirBuf, ci: usize) {
++        if self.near != 0 {
++            dir.words[self.near + ci] = 0;
++        }
++        if self.aux != 0 {
++            let offset = self.aux + AUX_WORDS * ci;
++            dir.words[offset..offset + AUX_WORDS].fill(0);
++        }
++        dir.set(ci, Coarse::UNKNOWN);
++    }
++
++    fn store(&self, dir: &mut DirBuf, ci: usize, page: &Page, e: Coarse, floor: Option<f32>) {
++        if self.near != 0 {
++            // This is an independent proof over ALL outer spans, including
++            // degenerate faces. A missing or inconsistent floor proves nothing.
++            dir.words[self.near + ci] = floor.filter(|&z| {
++                page.empty != u64::MAX && zok(z)
++                    && z <= page.min_occupied_hi && z <= page.min_covered_lo
++            }).map_or(0, layout::near_encode);
++        }
++        if self.aux != 0 {
++            // Only mirror actual, fully written fine values. In particular
++            // pool exhaustion cannot turn an absent page into an empty mask.
++            let offset = self.aux + AUX_WORDS * ci;
++            let out = &mut dir.words[offset..offset + AUX_WORDS];
++            let values = match (self.mode, e.page != 0) {
++                (AUX_EMPTY, true) => {
++                    Some((page.min_occupied_hi, page.max_lo.max(EMPTY[1]), page.empty))
++                }
++                (AUX_COVER, true) if page.covered != 0 => {
++                    Some((page.min_covered_lo, page.max_covered_hi, page.covered))
++                }
++                _ => None,
++            };
++            if let Some((a, b, bits)) = values {
++                out.copy_from_slice(&[a.to_bits(), b.to_bits(), bits as u32, (bits >> 32) as u32]);
++            } else {
++                out.fill(0);
++            }
++        }
++        dir.set(ci, e);
++    }
++}
++
++/// Keep adjacent logical pages adjacent in the physical pool where possible.
++/// The initial stack already pops in ascending order. For recycled slots,
++/// search a bounded tail only, never a full-pool scan per dirty tile. Slots
++/// still referenced by any generation must not be in this free list.
++fn take_slot(pool: &mut PoolBuf, previous: Option<u32>, cap: u32) -> Result<Option<u32>, Fault> {
++    let n = pool.free.len();
++    if n == 0 {
++        return Ok(None);
++    }
++    if let Some(target) = previous.and_then(|s| s.checked_add(1)) {
++        if pool.free[n - 1] != target {
++            let first = n.saturating_sub(16);
++            if let Some(i) = pool.free[first..].iter().rposition(|&v| v == target) {
++                pool.free.swap(first + i, n - 1);
++            }
++        }
++    }
++    let slot = pool.free[n - 1];
++    // The CPU mirror is authoritative for the free list. A nonzero code
++    // here would mean a duplicate allocation or a stale free slot.
++    if slot >= cap || pool.words[slot as usize * PAGE_WORDS] != 0 {
++        return Err(Fault::Pool);
++    }
++    Ok(pool.alloc())
++}
++
++/// Both entry points take the ticket of the source request, never one
++/// reconstructed from the destination directory. Only P2 owns retirement.
++pub fn index_strip(
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], dir: &mut DirBuf,
++    pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    commit(ticket, rect, hi, lo, None, dir, pool, policy, dirty)
++}
++
++pub fn index_strip_with_min(
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: &[f32],
++    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    commit(ticket, rect, hi, lo, Some(all_min), dir, pool, policy, dirty)
++}
++
++fn commit(
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
++    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    if ticket.snapshot == 0 || ticket.epoch == 0 || dir.words.len() < HEAD_WORDS
++        || ticket != dir.ticket()
+     {
+-        return Err(Fault::Size);
+-    }
+-    if cw > 32767 || ch > 32767 {
+-        return Err(Fault::Grid);
+-    }
+-    let grid = [
+-        cw.checked_mul(PAGE_SIDE).ok_or(Fault::Grid)?,
+-        ch.checked_mul(PAGE_SIDE).ok_or(Fault::Grid)?,
+-    ];
+-    if grid.map(|s| (s as f32).to_bits()) != [w[12], w[13]] {
+-        return Err(Fault::Grid);
+-    }
+-    Ok(grid)
+-}
+-
+-/// P2 single-writer entry, after BOTH raster jobs succeeded for the same
+-/// ticket, snapshot and light. Existing affected entries must be invalidated
+-/// on the private DIR first. Never publish on Err. dirty.pages also records
+-/// new slots for cancellation cleanup; old slots belong to previous DIRs.
+-pub fn index_strip(
+-    ticket: Ticket,
+-    rect: Rect,
+-    hi: &[f32],
+-    lo: &[f32],
+-    dir: &mut DirBuf,
+-    pool: &mut PoolBuf,
+-    policy: &Policy,
+-    dirty: &mut Dirty,
+-) -> Result<(), Fault> {
+-    let grid = dimensions(dir, pool)?;
+-    shape(rect, grid, hi.len(), lo.len())?;
+-    if !policy.min_gain.is_finite() || policy.min_gain < 0.0 {
++        return Err(Fault::Snapshot);
++    }
++    let format = Format::read(dir, pool)?;
++    shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
++    if !fin(policy.min_gain) || policy.min_gain < 0.0 {
+         return Err(Fault::NonFinite);
+     }
+-    if ticket.epoch == 0 || dir.ticket() != ticket {
+-        return Err(Fault::Snapshot);
+-    }
+-    let pages = rect.pages();
+-    let count = pages.w() * pages.h();
+-    dirty
+-        .pages
+-        .try_reserve(count.min(pool.free.len()))
+-        .map_err(|_| Fault::Budget)?;
+-    let cw = grid[0] / PAGE_SIDE;
++    let p = rect.pages();
++    let cw = dir.coarse_grid()[0];
++    // Reject duplicate/overlapping commits BEFORE touching a prior winner.
++    // Each invalidation first records old slots in P2's retirement set and then
++    // clears the page number. Never add them to the new-slot cleanup list.
++    for y in p.y0..p.y1 {
++        for x in p.x0..p.x1 {
++            let old = dir.get((y * cw + x) as usize);
++            if old.seal != 0 || old.page != 0 {
++                return Err(Fault::Snapshot);
++            }
++        }
++    }
++    let count = p.w() * p.h();
++    dirty.pages.try_reserve(count.min(pool.free.len())).map_err(|_| Fault::Budget)?;
+     let mut write = || -> Result<(), Fault> {
+-        for cy in pages.y0..pages.y1 {
+-            for cx in pages.x0..pages.x1 {
+-                let ci = cy * cw + cx;
+-                if dir.get(ci as usize).seal & 3 != State::Unknown as u32 {
+-                    return Err(Fault::Snapshot);
+-                }
+-                let base = (cy * PAGE_SIDE - rect.y0) as usize * rect.w()
+-                    + (cx * PAGE_SIDE - rect.x0) as usize;
+-                let page = Page::reduce(hi, lo, base, rect.w(), policy.min_gain)?;
++        // Continue physical runs over strip boundaries as well as within
++        // the current strip. P2 supplies Dirty in deterministic commit order.
++        let mut previous = dirty.pages.last().copied();
++        for y in p.y0..p.y1 {
++            for x in p.x0..p.x1 {
++                let ci = y * cw + x;
++                let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
++                let base = (y * PAGE_SIDE - rect.y0) as usize * rect.w()
++                    + (x * PAGE_SIDE - rect.x0) as usize;
++                let page = Page::reduce(hi, lo, base, rect.w(), format.lower)?;
+                 let mut e = page.coarse;
+-                if page.refine {
+-                    if let Some(slot) = pool.alloc() {
+-                        if slot >= dir.words[21] {
+-                            return Err(Fault::Pool);
+-                        }
++                let mut near = floor.map(|f| f[local]);
++                if page.refine(policy.min_gain) {
++                    if let Some(slot) = take_slot(pool, previous, format.cap)? {
+                         dirty.pages.push(slot);
+-                        // Only a completed page gets a nonzero pointer and seal.
+                         let code = pool.write(slot, ci, u64::MAX, &page.hi, &page.lo);
+                         if code == 0 || code >= 1 << 30 {
+                             return Err(Fault::Pool);
+                         }
+                         e.page = slot + 1;
+                         e.seal |= code << 2;
++                        previous = Some(slot);
+                     } else {
+-                        // No slot: retain this page's own coarse proof only.
+-                        // Unknown queries must take the original city_query.
++                        // An absent refinement cannot open the optional
++                        // residual shortcut. A valid coarse bound survives.
++                        near = None;
+                         dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
+                     }
+                 }
+-                dir.set(ci as usize, e);
++                // Store into the private DIR only after writing the complete
++                // pool page. Missing pages leave the coarse proof intact.
++                format.store(dir, ci as usize, &page, e, near);
+             }
+         }
+         Ok(())
+     };
+     if let Err(fault) = write() {
+-        // No partial coarse winners, even if a late page failed. Newly
+-        // touched slots stay in dirty.pages for the owner's disposal.
+-        discard(dir, rect);
++        // Failed candidates must be discarded. Zero private entries without
++        // retiring any slot twice. P2 cleans up unreferenced dirty.pages.
++        for y in p.y0..p.y1 {
++            for x in p.x0..p.x1 {
++                format.clear(dir, (y * cw + x) as usize);
++            }
++        }
+         return Err(fault);
+     }
+-    dirty.coarse = Some(dirty.coarse.map_or(pages, |r| r.union(pages)));
++    dirty.coarse = Some(dirty.coarse.map_or(p, |old| old.union(p)));
+     Ok(())
+ }
+-
+-// Already-invalidated private strip only. Do not call layout::invalidate:
+-// new slots are tracked in dirty.pages, not the old DIR's retirement list.
+-fn discard(dir: &mut DirBuf, rect: Rect) {
+-    let p = rect.pages();
+-    let cw = dir.coarse_grid()[0];
+-    for y in p.y0..p.y1 {
+-        for x in p.x0..p.x1 {
+-            dir.set((y * cw + x) as usize, Coarse::UNKNOWN);
+-        }
+-    }
+-}
+-
+-/// Optional checked P2 adapter for scoped workers. The planes stay borrowed
+-/// until commit, so a worker cannot recycle them under an outstanding result.
+-/// The callback captures the ORIGINAL ticket, not a mutable "latest" pointer.
+-pub struct Completed<'a, F> {
+-    header: [u32; 18],
+-    rect: Rect,
+-    hi: &'a [f32],
+-    lo: &'a [f32],
+-    current: F,
+-    pub visits: [u64; 2],
+-}
+-
+-pub fn prepare<'a, F: Fn() -> bool>(
+-    view: &View,
+-    tris: &[V],
+-    rect: Rect,
+-    hi: &'a mut [f32],
+-    lo: &'a mut [f32],
+-    snapshot: u32,
+-    epoch: u32,
+-    current: F,
+-) -> Result<Completed<'a, F>, Fault> {
+-    if epoch == 0 || !current() {
+-        hi.fill(UNKNOWN[0]);
+-        lo.fill(UNKNOWN[1]);
+-        return Err(Fault::Snapshot);
+-    }
+-    let visits = raster_strip(view, tris, rect, hi, lo)?;
+-    if !current() {
+-        hi.fill(UNKNOWN[0]);
+-        lo.fill(UNKNOWN[1]);
+-        return Err(Fault::Snapshot);
+-    }
+-    let mut header = [0; 18];
+-    header[0..3].copy_from_slice(&view.s.map(f32::to_bits));
+-    header[3] = (HEAD_WORDS as f32).to_bits();
+-    let word = |x: f64| (x as f32).to_bits();
+-    header[4..7].copy_from_slice(&view.u.map(word));
+-    header[7] = word(view.u0);
+-    header[8..11].copy_from_slice(&view.v.map(word));
+-    header[11] = word(view.v0);
+-    header[12..14].copy_from_slice(&view.grid.map(|n| (n as f32).to_bits()));
+-    header[14..16].copy_from_slice(&[word(view.dx), word(view.dy)]);
+-    header[16..18].copy_from_slice(&[snapshot, epoch]);
+-    Ok(Completed {
+-        header,
+-        rect,
+-        hi,
+-        lo,
+-        current,
+-        visits,
+-    })
+-}
+-
+-impl<F: Fn() -> bool> Completed<'_, F> {
+-    /// Consume once. Even after success P2 must recheck the ticket at upload
+-    /// and frame publication. Err means discard this private generation.
+-    pub fn commit(
+-        self,
+-        dir: &mut DirBuf,
+-        pool: &mut PoolBuf,
+-        policy: &Policy,
+-        dirty: &mut Dirty,
+-    ) -> Result<(), Fault> {
+-        if !(self.current)() || dir.words.get(..18) != Some(&self.header[..]) {
+-            return Err(Fault::Snapshot);
+-        }
+-        let ticket = Ticket {
+-            snapshot: self.header[16],
+-            epoch: self.header[17],
+-        };
+-        index_strip(
+-            ticket, self.rect, self.hi, self.lo, dir, pool, policy, dirty,
+-        )?;
+-        if !(self.current)() {
+-            discard(dir, self.rect);
+-            return Err(Fault::Snapshot);
+-        }
+-        Ok(())
+-    }
+-}
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Stage the S3 module only. No runtime registration or public package edit."""
++"""R2 S3. Stage a single Rust file for M2 in an isolated clone of 218."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -8,19 +8,20 @@
+     root = Path(root).resolve(strict=True)
+     apple = root / "graphics/src/apple"
+     if work not in root.parents or apple.resolve(strict=True) != apple:
+-        raise ValueError("S3 requires an isolated source clone below R02/work")
+-    lighting = apple / "lighting.wgsl"
+-    if sha256(lighting.read_bytes()).hexdigest() != "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0":
+-        raise ValueError("S3: changed city lighting reference")
+-    anchor = "let rays = Rays::build_buffer(d, q, gate, points, total)?;"
+-    if (apple / "trace.rs").read_text().count(anchor) != 1:
+-        raise ValueError("S3: changed final city AS input")
++        raise ValueError("S3 requires a real 218 clone inside R02/work")
++    for name, digest in (
++        ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
++        ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
++    ):
++        anchor = apple / name
++        if anchor.is_symlink() or sha256(anchor.read_bytes()).hexdigest() != digest:
++            raise ValueError(f"S3: frozen 218 anchor drift in {name}")
+     solar = apple / "solar219"
+     if solar.is_symlink():
+-        raise ValueError("S3: unexpected solar219 symlink")
++        raise ValueError("S3 refuses a redirected solar219")
++    source = Path(__file__).with_name("index.rs").read_bytes()
+     solar.mkdir(exist_ok=True)
+-    name = "index.rs"
+-    source = Path(__file__).with_name(name).read_bytes()
+-    with (solar / name).open("xb") as f:
+-        f.write(source)
+-    return [solar / name]
++    target = solar / "index.rs"
++    with target.open("xb") as stream:
++        stream.write(source)
++    return [target]

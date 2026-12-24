@@ -1,0 +1,18 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dry222a/proof/src/graphics/src/apple/dyn219.rs	2026-12-20 04:52:18
++++ tmp/fakeD/work/w222/graphics/src/apple/dyn219.rs	2026-12-20 07:44:49
+@@ -299,9 +299,14 @@
+             say("revision", &format!("\"ok\":{},\"pages\":{pages},\"views\":[{}]", report.ok, names.join(",")));
+             collect(|c| {
+                 for (region, delta) in &expect {
+-                    for ch in [Channel::Main, Channel::Mirror, Channel::Shadow, Channel::Blas] {
++                    for ch in [Channel::Main, Channel::Mirror, Channel::Shadow] {
+                         c.expect(ch, region, *delta);
+                     }
++                    // C03 R4links (C06-R3-05.4): TraceBuilder keeps only solid
++                    // building surfaces, maps tiers by cap and fit() may drop
++                    // classes, so C05's raster count is not a BLAS count.
++                    c.unavailable(Channel::Blas, &format!("expect/{region}"),
++                        "BLAS count not derivable from the raster expectation; judge old/destination symmetry");
+                 }
+                 for v in &views {
+                     c.view(&format!("site/{}", v.label), &[v.eye, v.target].concat());

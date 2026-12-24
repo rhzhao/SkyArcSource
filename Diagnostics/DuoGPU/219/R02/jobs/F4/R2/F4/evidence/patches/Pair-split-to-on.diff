@@ -1,0 +1,72 @@
+--- Pair-split/hardware.metal
++++ Pair-on/hardware.metal
+@@ -4903,6 +4903,26 @@
+     return Surface {_e427 * metal::float4(p_71, 1.0), p_71, _e431, payload, local_6, v_16.part, metal::float2(_e433, 0.0)};
+ }
+ 
++inline metal::float2 f4Octaves(
++    metal::float2 u, metal::float2 v,
++    metal::texture2d<float, metal::access::sample> tex, metal::sampler smp
++) {
++    const metal::float2x2 turn = metal::float2x2(metal::float2(1.58, 1.29), metal::float2(-1.29, 1.58));
++    float a = 0.0, b = 0.0, weight = 0.53;
++    for (int octave = 0; octave < 5; ++octave) {
++        float na = noise(u, tex, smp);
++        float nb = noise(v, tex, smp);
++        a = a + (weight * na);
++        b = b + (weight * nb);
++        if (octave < 4) {
++            u = (turn * u) + metal::float2(1.43);
++            v = (turn * v) + metal::float2(1.43);
++            weight = weight * 0.5;
++        }
++    }
++    return metal::float2(a, b);
++}
++
+ inline void f4Slopes(
+     Surface s_22, metal::float3 p_72, thread metal::float3& n_27, thread metal::float3& c_23,
+     float footprint_1, float dist_16, thread float& vis_3, constant Globals& g,
+@@ -4910,19 +4930,22 @@
+     device type_15 const& blocks, constant _mslBufferSizes& _buffer_sizes
+ ) {
+     float exposed = 1.0;
+-    float _e1088 = fbm((p_72.xz + metal::float2(p_72.y * 0.21, p_72.y * 0.14)) * 0.026, noise_tex, repeat_samp);
++    metal::float2 f4Pair0 = f4Octaves((p_72.xz + metal::float2(p_72.y * 0.21, p_72.y * 0.14)) * 0.026, p_72.xz * 0.0031, noise_tex, repeat_samp);
++    float _e1088 = f4Pair0.x;
+     float _e1092 = n_27.y;
+     float rock_3 = metal::smoothstep(0.196, 0.517, (1.0 - _e1092) + (0.16 * _e1088));
+-    float _e1102 = fbm(p_72.xz * 0.0031, noise_tex, repeat_samp);
++    float _e1102 = f4Pair0.y;
+     metal::float3 fields = metal::mix(metal::float3(0.067, 0.133, 0.047), metal::float3(0.36, 0.32, 0.137), _e1102 * _e1102);
+     c_23 = metal::mix(fields, metal::float3(0.013, 0.066, 0.042), metal::smoothstep(0.46, 0.66, (_e1088 * 0.41) + (_e1102 * 0.59)));
+     metal::float3 _e1126 = c_23;
+     c_23 = metal::mix(_e1126, metal::float3(0.148, 0.136, 0.115) * (0.53 + (_e1088 * 0.97)), rock_3);
+     metal::float3 _e1146 = c_23;
+     c_23 = metal::mix(metal::float3(0.61, 0.467, 0.261) * (0.79 + (0.26 * _e1088)), _e1146, metal::smoothstep(0.55, 5.8, p_72.y + (2.0 * _e1102)));
+-    float _e1173 = fbm(metal::float2((p_72.x * 0.031) + (p_72.z * 0.026), (p_72.y * 0.064) + (metal::sin(p_72.z * 0.004) * 0.66)), noise_tex, repeat_samp);
+-    float _e1186 = fbm(metal::float2((p_72.z + (p_72.x * 0.67)) * 0.018, (p_72.y * 0.009) + _e1102), noise_tex, repeat_samp);
+-    float _e1204 = fbm(metal::float2((p_72.x - p_72.z) * 0.02, ((p_72.y + (p_72.x * 0.037)) + (p_72.z * 0.17)) * 0.151), noise_tex, repeat_samp);
++    metal::float2 f4Pair1 = f4Octaves(metal::float2((p_72.x * 0.031) + (p_72.z * 0.026), (p_72.y * 0.064) + (metal::sin(p_72.z * 0.004) * 0.66)), metal::float2((p_72.z + (p_72.x * 0.67)) * 0.018, (p_72.y * 0.009) + _e1102), noise_tex, repeat_samp);
++    float _e1173 = f4Pair1.x;
++    float _e1186 = f4Pair1.y;
++    metal::float2 f4Pair2 = f4Octaves(metal::float2((p_72.x - p_72.z) * 0.02, ((p_72.y + (p_72.x * 0.037)) + (p_72.z * 0.17)) * 0.151), metal::float2((((p_72.x * 0.75) - p_72.z) * 0.0065) + (_e1102 * 0.82), (p_72.y + (p_72.z * 0.26)) * 0.019), noise_tex, repeat_samp);
++    float _e1204 = f4Pair2.x;
+     metal::float3 _e1212 = c_23;
+     c_23 = _e1212 * ((0.4 + (_e1088 * 0.45)) + (_e1173 * 0.27));
+     metal::float3 _e1223 = c_23;
+@@ -4932,7 +4955,7 @@
+     metal::float3 _e1246 = c_23;
+     float _e1254 = noise(p_72.xz * 0.25, noise_tex, repeat_samp);
+     c_23 = metal::mix(_e1246, metal::float3(0.013, 0.067, 0.034) * (0.48 + (_e1254 * 0.91)), grove * metal::smoothstep(0.32, 0.65, _e1102));
+-    float _e1283 = fbm(metal::float2((((p_72.x * 0.75) - p_72.z) * 0.0065) + (_e1102 * 0.82), (p_72.y + (p_72.z * 0.26)) * 0.019), noise_tex, repeat_samp);
++    float _e1283 = f4Pair2.y;
+     float _e1289 = noise((p_72.xz * 0.134) + metal::float2(_e1102), noise_tex, repeat_samp);
+     float _e1293 = noise(p_72.xz * 0.284, noise_tex, repeat_samp);
+     float canopy = _e1289 + (0.39 * _e1293);
+@@ -9988,4 +10011,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R2 pair split
++// duo219 F4-R2 pair on

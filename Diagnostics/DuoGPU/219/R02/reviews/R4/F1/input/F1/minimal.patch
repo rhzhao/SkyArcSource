@@ -1,0 +1,387 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 facade-only projection. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -126,7 +126,7 @@
+     return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or project its only reachable geometry arm."""
+     if mode == "off":
+         return src
+@@ -148,30 +148,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/page_patch.py
++++ b/page_patch.py
+@@ -300,7 +300,7 @@
+     return _once(out, _LANG, _LANG + "// duo219 " + tag + "\n")
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Separate PSO library, never a drop-in replacement for all facade draws.
+ 
+     C03 must compile the ordinary PSO from A and select this PSO only for
+@@ -322,7 +322,7 @@
+         return _once(out, _LANG, _LANG + "// duo219 JF1-01 split\n")
+     common = _compact(land)
+     # Generate the same companion shape everywhere. Night selection MUST use A.
+-    # It is source-identical in the daylight chain (at_night becomes false).
++    # Keep the native predicate and its per-library arity, including night().
+     helpers = [_page_sun(src), _page_night(src)]
+     helpers.extend((_paving(src), _forward(land), common))
+     body = "\n\n".join(helpers)
+@@ -330,30 +330,3 @@
+                    "surfaceColors", "water_radiance(", "kovik_surface(", "facade_glass("):
+         _check(banned not in body, "reflection in opaque core " + banned)
+     return _insert(src, "JF1-01 on", body, "f1_opaque_core")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off" or mode == "split":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "metal::float4 f1_opaque_core")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1_patch.py
++++ b/jf1_patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -146,7 +146,7 @@
+     return "\n\n".join([eclipse,ground,land]), fs, common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated bed edit."""
+     if mode == "off":
+         return src
+@@ -170,30 +170,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 bed " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1/bed/patch.py
++++ b/jf1/bed/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 bed. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -146,7 +146,7 @@
+     return "\n\n".join([eclipse,ground,land]), fs, common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated bed edit."""
+     if mode == "off":
+         return src
+@@ -170,30 +170,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 bed " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1/wall/patch.py
++++ b/jf1/wall/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 wall. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 wall. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -144,7 +144,7 @@
+     return t, _once(fs, "= wall_finish(", "= f1_wall_finish("), common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated wall edit."""
+     if mode == "off":
+         return src
+@@ -168,30 +168,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 wall " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1/paving/patch.py
++++ b/jf1/paving/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 paving. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 paving. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -149,7 +149,7 @@
+     return t, _once(fs, "= district_paving(", "= f1_paving("), common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated paving edit."""
+     if mode == "off":
+         return src
+@@ -173,30 +173,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 paving " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1/contact/patch.py
++++ b/jf1/contact/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 contact. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -133,7 +133,7 @@
+     return t, _once(fs, "= street_contact(", "= f1_street_contact_vis("), common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated contact edit."""
+     if mode == "off":
+         return src
+@@ -157,30 +157,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 contact " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)
+--- a/jf1/corner/patch.py
++++ b/jf1/corner/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 JF1-R2-02 corner. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R4 JF1-R2-02 corner. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -135,7 +135,7 @@
+     return "\n\n".join(helpers), fs, common
+ 
+ 
+-def _literal(src: str, mode="on") -> str:
++def transform(src: str, mode="on") -> str:
+     """Preserve FS bytes or apply the isolated corner edit."""
+     if mode == "off":
+         return src
+@@ -159,30 +159,3 @@
+            "view isolation")
+     lang = "// language: metal2.4\n"
+     return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 corner " if mode == "on" else "") + mode + "\n")
+-
+-
+-# The original night library alone takes no Globals argument. Use the
+-# complete hardware A1 predicate at the same position, including sunset.
+-# Daylight has positive gain, nocturnal has zero gain and zero period bits.
+-# The generic library remains valid for continuous time and weather.
+-_PREDICATE = """bool f1_at_night(
+-    constant Globals& g
+-) {
+-    float _e3 = g.sun.w;
+-    bool _e6 = sunset(g);
+-    return (_e3 == 0.0) && !(_e6);
+-}"""
+-
+-
+-def transform(src: str, mode="on") -> str:
+-    out = _literal(src, mode)
+-    if mode == "off":
+-        return out
+-    predicate = _PREDICATE
+-    if hashlib.sha256(src.encode("utf-8")).hexdigest() == "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
+-        predicate = _once(predicate, "g.sun.w", "0.24f")
+-    clone = _function(out, "inline metal::float4 f1_landscape")
+-    step = re.findall(r"(?m)^    bool _e60 = at_night\((?:g)?\);$", clone)
+-    _check(len(step) == 1, "period call")
+-    new = _once(clone, step[0], "    bool _e60 = f1_at_night(g);")
+-    return _once(out, clone, predicate + "\n\n" + new)

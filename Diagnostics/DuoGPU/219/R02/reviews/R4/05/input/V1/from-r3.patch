@@ -1,0 +1,578 @@
+--- a/graphics/src/apple/v219.rs
++++ b/graphics/src/apple/v219.rs
+@@ -39,6 +39,21 @@
+ pub(crate) use c04b219::shore;
+ 
+ pub(crate) const EDGE_ENABLED: bool = false;
++// R4 is authorized for a later photo-only edge experiment. This guard
++// runs at scene creation, not per draw. Live flight has no opt-in here.
++pub(crate) fn edge_photo(args: impl IntoIterator<Item = String>) -> bool {
++    let mut it = args.into_iter();
++    let mut seen = false;
++    while let Some(a) = it.next() {
++        if a == "--duo" {
++            if seen || !matches!(it.next().as_deref(), Some("nora-photos" | "photos")) {
++                return false;
++            }
++            seen = true;
++        }
++    }
++    seen
++}
+ const WORLD: f32 = 32768.;
+ type Box3 = [f32; 6];
+ 
+@@ -167,9 +182,8 @@
+         })
+     }
+ 
+-    pub(crate) fn matches(
++    pub(crate) fn matches_upload(
+         &self,
+-        tiles: &[Tile],
+         len: u32,
+         generation: u64,
+         width: u32,
+@@ -184,6 +198,17 @@
+                     u64::from(len) * u64::from(width),
+                 ]
+             && self.parents.last().is_some_and(|p| p.ix.end == len)
++    }
++
++    pub(crate) fn matches(
++        &self,
++        tiles: &[Tile],
++        len: u32,
++        generation: u64,
++        width: u32,
++        bytes: [u64; 2],
++    ) -> bool {
++        self.matches_upload(len, generation, width, bytes)
+             && self.parents.len() == tiles.len()
+             && self
+                 .parents
+@@ -455,11 +480,14 @@
+         }
+         result
+     }
+-    pub(crate) fn begin(&mut self) -> Option<()> {
++    pub(crate) fn reset(&mut self) {
+         self.draws.clear();
+-        self.ends[0] = 0;
++        self.ends = [0; PAGES];
+         self.page = 0;
+         self.compact_parents = 0;
++    }
++    pub(crate) fn begin(&mut self) -> Option<()> {
++        self.reset();
+         (EDGE_ENABLED && self.draws.capacity() > 0).then_some(())
+     }
+     pub(crate) fn plan(
+@@ -528,7 +556,10 @@
+     }
+     pub(crate) fn pages(&self) -> impl Iterator<Item = &[Range<u32>]> {
+         // Private offsets are written only from draws.len() in order.
+-        self.ends.windows(2).map(|r| &self.draws[r[0]..r[1]])
++        self.ends
++            .windows(2)
++            .take(self.page)
++            .map(|r| &self.draws[r[0]..r[1]])
+     }
+ }
+ 
+@@ -642,55 +673,44 @@
+             mode,
+         }
+     }
++    // No row number is assigned here. observe() can return without registering
++    // a callback, and asynchronous photo frames can still fail after commit.
+     pub(crate) fn commit(self) -> bool {
+-        use std::sync::{Mutex, OnceLock};
+-        static LOG: OnceLock<Mutex<Result<Option<Log>, String>>> = OnceLock::new();
++        let valid = self.frame.valid(&self.counts) && self.mode != Mode::Cull;
+         let state = LOG.get_or_init(|| Mutex::new(open_log().map_err(|e| e.to_string())));
+         let Ok(mut lock) = state.lock() else {
+             return false;
+         };
+-        match &mut *lock {
+-            Ok(None) => true,
++        let result = match &mut *lock {
++            Ok(None) => return valid,
++            Ok(Some(log)) if valid => log.stage(self),
++            Ok(Some(_)) => Err("invalid frame"),
+             Err(e) => {
+                 eprintln!("V1 receipt unavailable {e}");
+-                false
+-            }
+-            Ok(Some(log)) => match log.write(self) {
+-                Ok(valid) => valid,
+-                Err(e) => {
+-                    eprintln!("V1 receipt write failed {e}");
+-                    *lock = Err(e.to_string());
+-                    false
+-                }
+-            },
+-        }
+-    }
+-}
+-
+-struct Log {
+-    file: std::fs::File,
+-    serial: u32,
+-}
+-impl Log {
+-    fn write(&mut self, receipt: Receipt) -> std::io::Result<bool> {
+-        use std::io::Write;
+-        let Receipt {
+-            frame: f,
+-            counts: c,
+-            mode,
+-        } = receipt;
+-        let name = match mode {
++                return false;
++            }
++        };
++        if let Err(e) = result {
++            eprintln!("V1 staging rejected {e}");
++            *lock = Err(e.into());
++            return false;
++        }
++        true
++    }
++    fn arm(&self) -> &'static str {
++        match self.mode {
+             Mode::Split => "VS",
+             Mode::Observe => "VO",
+-            Mode::Cull => return Err(std::io::Error::other("V1 no V ledger")),
+-        };
+-        if self.serial >= 690 {
+-            return Err(std::io::Error::other("V1 extra submission"));
+-        }
+-        let serial = self.serial + 1;
+-        let valid = f.valid(&c);
+-        let row = format!(
+-            "{serial},{name},{},{},{},{},{},{},{},{},{:016x},{:016x},{:016x},{:016x},{}\n",
++            Mode::Cull => "V",
++        }
++    }
++    fn write_row(&self, serial: usize, out: &mut impl std::io::Write) -> std::io::Result<()> {
++        let f = &self.frame;
++        let c = self.counts;
++        writeln!(
++            out,
++            "{serial},{},{},{},{},{},{},{},{},{},{:016x},{:016x},{:016x},{:016x},1",
++            self.arm(),
+             f.pages,
+             f.compact,
+             f.parents,
+@@ -702,12 +722,192 @@
+             f.identity,
+             f.parent_hash,
+             f.original,
+-            f.merged,
+-            u8::from(valid)
+-        );
+-        self.file.write_all(row.as_bytes())?;
+-        self.serial = serial;
+-        Ok(valid)
++            f.merged
++        )
++    }
++}
++
++use std::{
++    io,
++    path::PathBuf,
++    sync::{Mutex, OnceLock},
++};
++const FRAMES: usize = 690;
++const HEADER: &str = "serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid";
++static LOG: OnceLock<Mutex<Result<Option<Log>, String>>> = OnceLock::new();
++struct Log {
++    dir: PathBuf,
++    mode: String,
++    staged: Vec<Receipt>,
++}
++impl Log {
++    fn stage(&mut self, row: Receipt) -> Result<(), &'static str> {
++        if self.staged.len() >= FRAMES {
++            return Err("extra submission");
++        }
++        if let Some(first) = self.staged.first() {
++            if first.mode != row.mode || first.frame.identity != row.frame.identity {
++                return Err("arm or upload changed");
++            }
++        }
++        self.staged.push(row);
++        Ok(())
++    }
++
++    // The three CSVs are unquoted, fixed-schema outputs of 221c Trial::flush.
++    // CRC and final marker bind them to the same submission snapshot.
++    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
++        let path = self.dir.join(name);
++        let meta = path.symlink_metadata()?;
++        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
++            return Err(io::Error::other("V1 bad evidence file"));
++        }
++        std::fs::read(path)
++    }
++    fn csv(&self, meta: &serde_json::Value, name: &str, header: &str) -> io::Result<String> {
++        let bytes = self.read(name)?;
++        let mut crc = flate2::Crc::new();
++        crc.update(&bytes);
++        if meta["files_crc32"][name] != format!("{:08x}", crc.sum()) {
++            return Err(io::Error::other(format!("V1 CRC {name}")));
++        }
++        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
++        let mut lines = text.lines();
++        if lines.next() != Some(header) || lines.count() != FRAMES || !text.ends_with('\n') {
++            return Err(io::Error::other(format!("V1 incomplete {name}")));
++        }
++        Ok(text)
++    }
++    fn joined(&self) -> io::Result<()> {
++        if self.staged.len() != FRAMES
++            || self.dir.is_symlink()
++            || self.dir.parent().is_none_or(|p| p.is_symlink())
++        {
++            return Err(io::Error::other("V1 incomplete trial"));
++        }
++        let meta: serde_json::Value =
++            serde_json::from_slice(&self.read("nora219.json")?).map_err(io::Error::other)?;
++        let arm = self.staged[0].arm();
++        if meta["run"].as_str() != self.dir.file_name().and_then(|v| v.to_str())
++            || meta["mode"] != self.mode
++            || meta["rows"] != FRAMES
++            || meta["interrupted"] != false
++            || meta["lab"]["actual"] != arm
++            || meta["lab"]["requested"] != arm
++        {
++            return Err(io::Error::other("V1 I2 identity or interruption"));
++        }
++        let route = self.csv(&meta,"route218.csv","serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin")?;
++        let flight = self.csv(&meta,"flight.csv","id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
++        let nora = self.csv(&meta,"nora.csv","serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen,displayed")?;
++        let rows = route
++            .lines()
++            .skip(1)
++            .zip(flight.lines().skip(1))
++            .zip(nora.lines().skip(1));
++        let (mut submit, mut start, mut present) = (0.0, 0.0, 0.0);
++        for (i, ((route, flight), nora)) in rows.enumerate() {
++            let bad = || io::Error::other(format!("V1 I2 mismatch at {}", i + 1));
++            let r: Vec<_> = route.split(',').collect();
++            let f: Vec<_> = flight.split(',').collect();
++            let n: Vec<_> = nora.split(',').collect();
++            let c = self.staged[i].counts;
++            if r.len() != 16
++                || f.len() != 37
++                || n.len() != 22
++                || r[0] != (i + 1).to_string()
++                || n[0] != r[0]
++                || r[1] != arm
++                || r[11] != arm
++                || r[12] != arm
++                || r[15] != "A"
++                || r[7] != c.batches.to_string()
++                || r[8] != c.rejected.to_string()
++                || r[9] != c.selected.to_string()
++                || r[10] != c.triangles.to_string()
++                || n[1] != f[0]
++                || n[2] != f[4]
++                || n[3] != r[3]
++                || n[4] != r[4]
++                || n[5] != r[5]
++                || f[32] != "4"
++                || f[33] != "0"
++                || n[20] != "1"
++            {
++                return Err(bad());
++            }
++            let number = |s: &str| {
++                s.parse::<f64>()
++                    .ok()
++                    .filter(|x| x.is_finite())
++                    .ok_or_else(bad)
++            };
++            let (sent, a, b, p) = (
++                number(n[14])?,
++                number(f[30])?,
++                number(f[31])?,
++                number(f[29])?,
++            );
++            // Fixed capture is not a display benchmark. An explicit zero is
++            // a delivered callback with no displayed frame. -1 means absent.
++            if !(sent > submit && a >= sent && a > start && b > a && p >= 0.)
++                || n[21] != if p > 0. { "1" } else { "0" }
++                || p > 0. && (p < b || p <= present)
++            {
++                return Err(bad());
++            }
++            (submit, start) = (sent, a);
++            if p > 0. {
++                present = p;
++            }
++        }
++        Ok(())
++    }
++    fn publish(self) -> io::Result<()> {
++        use std::io::Write;
++        self.joined()?;
++        let tmp = self.dir.join("v1.frames.csv.part");
++        let dst = self.dir.join("v1.frames.csv");
++        let mut out = io::BufWriter::new(std::fs::File::create_new(&tmp)?);
++        writeln!(out, "{HEADER}")?;
++        for (i, row) in self.staged.iter().enumerate() {
++            row.write_row(i + 1, &mut out)?;
++        }
++        out.flush()?;
++        out.get_ref().sync_all()?;
++        drop(out);
++        // Unique Trial directory. Never replace a previous or foreign receipt.
++        std::fs::hard_link(&tmp, &dst)?;
++        let _ = std::fs::remove_file(tmp);
++        Ok(())
++    }
++}
++
++// Called exactly once by the trial owner after finished() flushes I2 and
++// before V3 can publish its seal. No submission or wait is added to a frame.
++pub(crate) fn finish() -> bool {
++    let Some(state) = LOG.get() else {
++        let args: Vec<_> = std::env::args().collect();
++        return !(args
++            .windows(2)
++            .any(|a| a[0] == "--duo" && matches!(a[1].as_str(), "nora-photos" | "nora-stages"))
++            && args
++                .windows(2)
++                .any(|a| a[0] == "--experiment219" && matches!(a[1].as_str(), "VS" | "VO")));
++    };
++    let Ok(mut lock) = state.lock() else {
++        return false;
++    };
++    match std::mem::replace(&mut *lock, Err("V1 closed".into())) {
++        Ok(Some(log)) => log
++            .publish()
++            .map_err(|e| eprintln!("V1 invalid receipt {e}"))
++            .is_ok(),
++        Ok(None) => true,
++        Err(e) => {
++            eprintln!("V1 invalid receipt {e}");
++            false
++        }
+     }
+ }
+ 
+@@ -736,7 +936,7 @@
+     if !matches!(unique("--duo")?, Some("nora-photos" | "nora-stages")) {
+         return Ok(None);
+     }
+-    // R2 I2 generates a private unique label if omitted. Never guess it
++    // I2 generates a private unique label if omitted. Never guess it
+     // from the directory list or reuse the old 218 fallback directory.
+     let label = unique("--run")?
+         .filter(|s| {
+@@ -748,7 +948,7 @@
+     Ok(Some(label))
+ }
+ fn open_log() -> std::io::Result<Option<Log>> {
+-    use std::io::{Error, ErrorKind, Write};
++    use std::io::{Error, ErrorKind};
+     let args: Vec<_> = std::env::args().collect();
+     let Some(run) = run_label(&args)? else {
+         return Ok(None);
+@@ -760,9 +960,10 @@
+     if root.is_symlink() || dir.is_symlink() || !dir.is_dir() {
+         return Err(bad());
+     }
+-    let mut file = std::fs::File::create_new(dir.join("v1.frames.csv"))?;
+-    writeln!(file,"serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid")?;
+-    Ok(Some(Log { file, serial: 0 }))
++    let mode = args.windows(2).find(|a| a[0] == "--duo").ok_or_else(bad)?[1].clone();
++    let mut staged = Vec::new();
++    staged.try_reserve_exact(FRAMES).map_err(io::Error::other)?;
++    Ok(Some(Log { dir, mode, staged }))
+ }
+ 
+ // Work in homogeneous clip space, directly from the actual bound uniforms.
+--- a/graphics/src/apple/c04b219.rs
++++ b/graphics/src/apple/c04b219.rs
+@@ -1,4 +1,4 @@
+-//! 219 · C04 R3 · building boundary runs for V-A (V1), an independent
++//! 219 · C04 R4 · building boundary runs for V-A (V1), an independent
+ //! read-only sample interface for V1/V3, occluder eligibility for V-B (V2)
+ //! and a bypass-only occluder quad extractor (J05-01). Pure CPU, no Metal,
+ //! no previous-frame or background state.
+@@ -539,6 +539,10 @@
+ }
+ 
+ /// Whole page. None means: keep every parent of this page on the A path.
++/// `short` is derived from the vertex count (16-bit index buffer). A caller
++/// that knows the real GPU index width, or that builds logical runs for a
++/// page whose 16-bit parents start at odd offsets (V1 page 3, VO witness
++/// only), must use `table_short` (N05-R3-05 item 5).
+ pub(crate) fn table(
+     vertices: &[Vertex],
+     indices: &[u32],
+@@ -547,11 +551,33 @@
+     generation: u64,
+     wet_line: impl Fn(f32, f32) -> f32,
+ ) -> Option<Table> {
++    table_short(
++        vertices,
++        indices,
++        tiles,
++        vertices.len() <= 65536,
++        p,
++        generation,
++        wet_line,
++    )
++}
++
++/// As `table`, with the alignment rule chosen by the caller: `short` true
++/// enforces even starts (16-bit GPU indices), false accepts any start (u32
++/// indices, or logical-only runs that are never submitted).
++pub(crate) fn table_short(
++    vertices: &[Vertex],
++    indices: &[u32],
++    tiles: &[Tile],
++    short: bool,
++    p: Params,
++    generation: u64,
++    wet_line: impl Fn(f32, f32) -> f32,
++) -> Option<Table> {
+     let len = u32::try_from(indices.len()).ok()?;
+     if tiles.is_empty() || len == 0 {
+         return None;
+     }
+-    let short = vertices.len() <= 65536;
+     let mut first = Vec::new();
+     first.try_reserve_exact(tiles.len().checked_add(1)?).ok()?;
+     let mut all: Vec<Run> = Vec::new();
+@@ -1210,6 +1236,25 @@
+     }
+ 
+     #[test]
++    fn table_short_matches_v1_page3_contract() {
++        // 16-bit page whose second parent starts at an odd index.
++        let (mut vs, mut ix) = (vec![], vec![]);
++        for i in 0..9 {
++            let i0 = vs.len() as u32;
++            let x = i as f32 * 30.;
++            vs.extend([[x, 5., 0.], [x + 1., 5., 0.], [x, 6., 0.]].map(|p| v(p, 1.)));
++            ix.extend([i0, i0 + 1, i0 + 2]);
++        }
++        let tiles = vec![tile(0..3), tile(3..27)];
++        assert!(table(&vs, &ix, &tiles, DEFAULT, 1, SEA).is_none());
++        let t = table_short(&vs, &ix, &tiles, false, DEFAULT, 1, SEA).unwrap();
++        assert!(check(t.get(1).unwrap(), &(3..27)));
++        // Same answer as V1's per-parent call with short && !unaligned_parent.
++        let direct = runs(&vs, &ix, 3..27, false, DEFAULT, &SEA).unwrap();
++        assert_eq!(t.get(1).unwrap(), &direct[..]);
++    }
++
++    #[test]
+     fn r3_guards_bounds_alignment_and_three_vertex_material() {
+         let (vs, ix) = street(20, 11., 3., 1.);
+         let n = ix.len() as u32;
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -166,13 +166,30 @@
+     }
+ 
+     #[allow(dead_code)]
+-    pub(super) fn witness_draw219(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
++    #[must_use = "a failed witness is not a zero-sample result"]
++    pub(super) fn witness_draw219(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>)
++        -> Result<(), &'static str> {
+         let (ty, buf) = self.witness_indices219();
+         let offset = u64::from(ix.start) * u64::from(self.index_bytes219());
+         if ix.is_empty() || ix.start % 3 != 0 || ix.end % 3 != 0
+-            || ix.end > self.len || offset % 4 != 0 { return; }
++            || ix.end > self.len || offset % 4 != 0 {
++            return Err("V1 invalid witness range or alignment");
++        }
++        let (ids, table) = self.cuts219.as_deref().ok_or("V1 missing witness page")?;
++        let width = match ty { MTLIndexType::UInt16 => 2u64, MTLIndexType::UInt32 => 4u64 };
++        // The caller preflights all parents once. Recheck the actual immutable
++        // bindings here in O(1), including the widened short-page companion.
++        if !self.facade || width != u64::from(self.index_bytes219())
++            || buf.length() != width * u64::from(self.len)
++            || ids.contains(&0)
++            || *ids != [self.v.contents() as usize, self.i.contents() as usize, buf.contents() as usize]
++            || !table.matches_upload(self.len, self.generation219, self.main_index_bytes219(),
++                                     [self.v.length(), self.i.length()]) {
++            return Err("V1 stale witness binding or length");
++        }
+         enc.set_vertex_buffer(0, Some(&self.v), 0);
+         enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
++        Ok(())
+     }
+ 
+     pub(super) fn index_bytes219(&self) -> u32 {
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -673,7 +673,8 @@
+             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
+             experiment218: Default::default(),
+             receipt219: None,
+-            edges219: geometry::v219::Edges::new(matches!(super::lab218::arm(), super::lab218::Arm::V)),
++            edges219: geometry::v219::Edges::new(matches!(super::lab218::arm(), super::lab218::Arm::V)
++                && geometry::v219::EDGE_ENABLED && geometry::v219::edge_photo(std::env::args())),
+             planar_encoded: false,
+             cover: super::mirror_crop::Cover::new(heights),
+             rects: Vec::new(),
+@@ -1260,10 +1261,10 @@
+             let cull = mode == CityMode::Cull;
+             let mut audit = v219::Frame::default();
+             let plan219 = (|| {
++                if cull { self.edges219.begin()?; }
+                 if self.city.len() != v219::PAGES { return None; }
+                 let view = v219::View::new(&u.vp, &u.origin)?;
+                 let selected = |t: &Tile| visible(&clip, t) && range(t, detail);
+-                if cull { self.edges219.begin()?; }
+                 let mut counts = v219::Counts::default();
+                 let mut generations = [0u64; v219::PAGES];
+                 for (page, m) in self.city.iter().enumerate() {
+@@ -1296,7 +1297,11 @@
+             stats.rejected = counts.rejected;
+             stats.selected = counts.selected;
+             stats.triangles = counts.triangles;
+-            if !cull {
++            if plan219.is_none() {
++                if cull { self.edges219.reset(); }
++                eprintln!("V1 plan rejected {mode:?}, original city retained, trial invalid");
++            }
++            if !cull && plan219.is_some() {
+                 self.receipt219 = Some(v219::Receipt::new(audit, counts, mode));
+             }
+         }
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -557,7 +557,14 @@
+             cmd.new_render_command_encoder(pass).end_encoding();
+         }
+         // V1-219: ownership ends with this command, including early returns.
+-        let mut receipt219 = self.scene.as_mut().and_then(|scene| scene.receipt219.take());
++        let mut receipt219 = self.scene.as_mut().and_then(|scene| {
++            // Includes V, which never creates a receipt, and drawable loss.
++            // I2 also exports this sentinel in route218.csv on submission.
++            if scene.experiment218.rejected == u32::MAX {
++                if let Some(t) = trial.as_mut() { t.interrupt(); }
++            }
++            scene.receipt219.take()
++        });
+         let fx =
+             s.fx.as_ref()
+                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
+@@ -616,7 +623,8 @@
+             }
+         }
+         // V1-219: after cmd.commit(), I2 postcommit and existing completion
+-        // checks. Never create a serial for an unsubmitted or paused frame.
++        // checks. Queue only a tentative receipt. No serial or valid row is
++        // published before the I2 flush and the completed callback join.
+         if let (Some(receipt), Some(t)) = (receipt219, trial) {
+             if (t.diagnostic && cmd.status() != MTLCommandBufferStatus::Completed)
+                 || !receipt.commit()

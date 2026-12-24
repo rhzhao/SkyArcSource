@@ -1,0 +1,303 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R24/P2/upload.rs	2026-12-20 08:52:43
++++ upload.rs	2026-12-20 09:04:21
+@@ -1,5 +1,13 @@
+-//! 07 / P2 · R24 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R25 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R25 (D/reviews/R24/07/development.md): full second seal relies on S3
++//! `validate_into` (P1 `verify_claims` inside) — P2's extra map scan is
++//! gone; S1 `DayCsrCharge` observed at every CSR growth / release in `run`
++//! and `ProjectionCharge::receipt` read on every exit into `BuildCharge`
++//! (csr / day peak & held); S2 `DuskScratch::tracked` workers sum their
++//! high-water on drop (`BuildCharge.dusk_peak`); dusk route also needs a
++//! legal flags value; `split_opts_for` for M2 (dusk_indexed only if proven).
++//!
+ //! R24 (D/reviews/R23/07/development.md): S3 `bind_target` on all four
+ //! production paths (Writer / Exact × Whole / Direct, incl. explicit-empty
+ //! Exact) with the job's real plan, frozen source and ticket; full builds
+@@ -225,7 +233,7 @@
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, Ticket, View, EMPTY, PAGE_SIDE, V,
+ };
+ use std::collections::{BTreeMap, VecDeque};
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{mpsc, Arc, Condvar, Mutex};
+ 
+ /// C02 PAD in metres; binning adds one more whole cell on every side.
+@@ -1049,6 +1057,16 @@
+     /// a fallback to binning held is 0, the projection peak stays here).
+     pub projection_held: u64,
+     pub projection_transient: u64,
++    /// R25 (S1 `DayReceipt`): CSR (binning) high-water and still-held
++    /// bytes, and the combined day peak / held of the whole job (every
++    /// exit, incl. cancel, error, allocation failure).
++    pub csr_peak: u64,
++    pub csr_held: u64,
++    pub day_peak: u64,
++    pub day_held: u64,
++    /// R25 (S2 `DuskScratch::tracked`): sum of every dusk worker's own
++    /// high-water, accumulated on drop (normal, cancelled, early, unwind).
++    pub dusk_peak: u64,
+ }
+ 
+ fn round_up(n: u64, align: u64) -> Result<u64, Fault> {
+@@ -3703,6 +3721,9 @@
+             bin_tag: tag,
+             need_bin,
+             claims: Vec::new(),
++            day_csr: upper::DayCsrCharge::default(),
++            proj_workers: 0,
++            dusk_peak: 0,
+         })
+     }
+ 
+@@ -3734,6 +3755,9 @@
+             day_charge,
+             full_seal,
+             mut claims,
++            day_csr,
++            proj_workers,
++            dusk_peak,
+             ..
+         } = job;
+         // R8: the path that actually ran. Only the DayProjection → binning
+@@ -3758,31 +3782,43 @@
+         // when the build failed or was dropped over budget); the live
+         // cache's own figure can only raise it. An inconsistent charge
+         // (`split` refuses) is reported as over.
+-        let attempted = day.is_some() || day_fell_back;
+-        let cache_bytes = match day.as_ref() {
+-            Some(d) => d.projection_bytes().unwrap_or(u64::MAX),
+-            None => 0,
+-        };
+-        let projection_actual = if attempted { day_charge.peak.max(cache_bytes) } else { 0 };
+-        let projection_reserved = if attempted {
+-            day_charge.reserved.max(if day_charge.reserved == 0 { self.day_scratch as u64 } else { 0 })
+-        } else {
+-            0
+-        };
+-        let split = if attempted { day_charge.split(day_fell_back) } else { Ok((0, 0)) };
+-        let (projection_held, projection_transient, bad) = match split {
+-            Ok((h, t)) => (h, t, false),
+-            Err(_) => (0, projection_actual, true),
+-        };
+-        self.last_charge = Some(BuildCharge {
+-            projection_reserved,
+-            projection_actual,
+-            scratch_actual: scratch.bytes(),
+-            over: bad || projection_actual > projection_reserved,
+-            projection_held,
+-            projection_transient,
+-        });
++        // R25 (S1 R24 `ProjectionCharge::receipt`): read on EVERY exit —
++        // not filtered by day / fallback (cancel, error and allocation
++        // failure included). The projection is dropped right here, so
++        // `released = true`. CSR and projection never overlap on P2's
++        // order (CSR released before a projection build, rebuilt only after
++        // the projection was dropped) → concurrent CSR 0 when a projection
++        // was attempted; otherwise no projection term exists anyway.
+         drop(day);
++        let attempted = day_charge.reserved != 0 || day_fell_back;
++        let concurrent_csr = if attempted { 0 } else { day_csr.peak() };
++        let dusk_over = dusk_peak == u64::MAX;
++        let scratch_actual = scratch.bytes();
++        self.last_charge = Some(match day_charge.receipt(&day_csr, concurrent_csr, proj_workers, true) {
++            Ok(r) => BuildCharge {
++                projection_reserved: r.projection_reserved,
++                projection_actual: r.projection_peak,
++                scratch_actual,
++                over: r.over || dusk_over,
++                projection_held: r.projection_held,
++                projection_transient: r.projection_transient,
++                csr_peak: r.csr_peak,
++                csr_held: r.csr_held,
++                day_peak: r.peak,
++                day_held: r.held,
++                dusk_peak,
++            },
++            // An unreadable receipt is charged as over, never as fit.
++            Err(_) => BuildCharge {
++                projection_reserved: day_charge.reserved,
++                projection_actual: day_charge.peak,
++                scratch_actual,
++                over: true,
++                csr_peak: day_csr.peak(),
++                dusk_peak,
++                ..BuildCharge::default()
++            },
++        });
+         if let Some(p) = pool {
+             self.pool = Some(p);
+         }
+@@ -3882,17 +3918,15 @@
+         let checked = if full {
+             // R24 (S3 R24 `validate_into`): the second seal consumes the
+             // writer's REAL exported occupancy with the job's own external
+-            // plan; then P2 cross-checks the count against what it wrote
+-            // (Whole: its new page list; Direct: the S6 staged count).
++            // plan. R25: P1 `verify_claims` runs inside it (S3 index.rs) —
++            // P2 does not scan the map a second time.
+             let pl: Option<&dirty::Plan> = match plan.as_deref() {
+                 Some(p) => Some(p),
+                 None => handle.local_plan(),
+             };
+-            let staged = self.ledger.as_ref().map(|l| l.staged_count());
+             match (full_seal, pl) {
+                 (Some(s), Some(pl)) => s
+-                    .validate_into(&mut dir, self.pool_words(), view.s, ticket, self.abi(), pl, &mut claims)
+-                    .and_then(|()| occupancy_matches(&claims, dirty.pages.len(), self.direct, staged)),
++                    .validate_into(&mut dir, self.pool_words(), view.s, ticket, self.abi(), pl, &mut claims),
+                 _ => Err(Fault::Snapshot),
+             }
+         } else {
+@@ -4348,6 +4382,12 @@
+     /// R24 (S3 R23 `finish_into`): the full build's exported real
+     /// occupancy map (exactly `claim_words(cap)`; this job only).
+     claims: Vec<u64>,
++    /// R25 (S1): the job's CSR observations (every growth / release).
++    day_csr: upper::DayCsrCharge,
++    /// R25: raster workers that read the projection (0 if none started).
++    proj_workers: usize,
++    /// R25 (S2): sum of dusk worker high-waters; `u64::MAX` = overflow.
++    dusk_peak: u64,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -4758,6 +4798,8 @@
+             }
+             return local.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+         }
++        // R25 (S1): first observation — the CSR as this job found it.
++        observe_csr(job);
+         if job.explicit_empty {
+             return Err(Outcome::Rejected(Fault::Snapshot));
+         }
+@@ -4804,7 +4846,10 @@
+                     job.day_fell_back = true;
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+-                    bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++                    observe_csr(job);
++                    let built = bin(&mut job.scratch, view, tris, plan);
++                    observe_csr(job);
++                    built.map_err(Outcome::Rejected)?;
+                 }
+                 Err(Fault::Budget) => {
+                     if !guard.live() {
+@@ -4813,7 +4858,10 @@
+                     job.day_fell_back = true;
+                     early_path_mismatch(job)?;
+                     release_bins(&mut job.scratch);
+-                    bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++                    observe_csr(job);
++                    let built = bin(&mut job.scratch, view, tris, plan);
++                    observe_csr(job);
++                    built.map_err(Outcome::Rejected)?;
+                 }
+                 Err(f) => {
+                     return Err(if guard.live() {
+@@ -4844,13 +4892,18 @@
+             }
+             // Keep the CSR capacity for reuse; only the tag is invalidated.
+             job.scratch.bins = None;
+-            bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++            // R25 (S1): observe after growth, also when binning failed.
++            let built = bin(&mut job.scratch, view, tris, plan);
++            observe_csr(job);
++            built.map_err(Outcome::Rejected)?;
+             job.scratch.bins = Some(tag);
+             job.need_bin = false;
+         }
+         // R24: the Exact state is now begun AFTER the Indexed source (S3 R23:
+         // the source must outlive what is bound to it) — see below.
+         let threads = plan.threads.clamp(1, 64).min(n);
++        // R25 (S1 receipt): workers that will read the projection.
++        job.proj_workers = if job.day.is_some() { threads } else { 0 };
+         let window = plan.window.max(threads);
+         let row_band = plan.strip_rows;
+         // R16 (S2 R15 `raster_dusk_indexed`): one decision per job. The
+@@ -5003,6 +5056,9 @@
+         let local = &mut job.local;
+         let mut fatal: Option<Fault> = None;
+         let mut cancelled = false;
++        // R25 (S2 R24): one shared high-water counter per job.
++        let dusk_total_cell = AtomicU64::new(0);
++        let dusk_total = &dusk_total_cell;
+         std::thread::scope(|sc| {
+             for _ in 0..threads {
+                 let tx = tx.clone();
+@@ -5011,7 +5067,9 @@
+                 sc.spawn(move || {
+                     // R9 (S2): one private dusk page scratch per worker
+                     // thread, dropped when the thread exits.
+-                    let mut dusk = lower::DuskScratch::default();
++                    // R25 (S2 R24): tracked worker — its high-water is added
++                    // to the job total on drop, on every exit path.
++                    let mut dusk = lower::DuskScratch::tracked(dusk_total);
+                     let mut gather = gathers
+                         .lock()
+                         .map(|mut g| g.pop())
+@@ -5222,6 +5280,8 @@
+             }
+         }
+         *planes = plane_pool.into_inner().unwrap_or_default();
++        // R25 (S2): every worker has dropped by now (scope joined).
++        job.dusk_peak = dusk_total_cell.load(Ordering::Acquire);
+         *gather = gathers.into_inner().unwrap_or_default();
+         match (cancelled || !guard.live(), fatal) {
+             (true, _) => Err(Outcome::Cancelled),
+@@ -5270,20 +5330,9 @@
+     if day {
+         common && flags == 3 && full
+     } else {
+-        common && lower::PAGE_DUSK && lower::STRIP_REUSE
+-    }
+-}
+-/// R24: the exported real occupancy must account for exactly what this
+-/// full build wrote — Whole: its new page list (fresh DIR, all named pages
+-/// are new); Direct: the S6 ledger's staged count. Count only (the map's
+-/// bit order is S3 / P1's); any mismatch rejects the candidate.
+-fn occupancy_matches(claims: &[u64], whole_pages: usize, direct: bool, staged: Option<usize>) -> Result<(), Fault> {
+-    let set: u64 = claims.iter().map(|w| u64::from(w.count_ones())).sum();
+-    let wrote = if direct { staged.ok_or(Fault::Check)? } else { whole_pages };
+-    if set != wrote as u64 {
+-        return Err(Fault::Check);
++        // R25 (S2 R24): the dusk route also needs a legal DIR (flags 2 / 3).
++        common && (flags == 2 || flags == 3) && lower::PAGE_DUSK && lower::STRIP_REUSE
+     }
+-    Ok(())
+ }
+ 
+ /// R24 (M2, no Solar): recipe facts for the gather-free route.
+@@ -5305,7 +5354,31 @@
+     indexed_route(day, ask.flags, ask.full, ask.fused, ask.quad_off, ask.projection)
+ }
+ 
++/// R25 (M2, same signatures old and new): the only way M2 should set
++/// `SplitOpts.dusk_indexed = true` — for THIS direction and the ACTUAL
++/// recipe, proven by the same pre-plan run / S3 use; otherwise false (the
++/// gather reservation stays). After the build, check `last_charge()`:
++/// a run that refused the indexed gate rejects the job (never re-gathers),
++/// so a granted saving can only be used by a run that actually took it.
++pub fn split_opts_for(ask: &RouteAsk, day: bool, low_memory: bool, batched: bool) -> SplitOpts {
++    SplitOpts {
++        low_memory,
++        batched,
++        dusk_indexed: gather_free_route(ask, day),
++    }
++}
+ 
++/// R25 (S1 `DayCsrCharge::observe`): the binning CSR's real capacities
++/// (band / start / list, 4 B each; no separate fill buffer here → 0) at
++/// every growth and release in this job. A refusal is sticky inside S1
++/// and makes the end-of-job receipt fail (charged as over, never as fit).
++fn observe_csr<K>(job: &mut Job<K>) {
++    let s = &job.scratch;
++    let caps = [s.band.capacity(), s.start.capacity(), s.list.capacity()];
++    let _ = job.day_csr.observe(caps, 0);
++}
++
++
+ /// R22 (N07-R8-02 / R10-06 / R14-07): the projection already fell back
+ /// (its cache was dropped first). When the registered path carries the
+ /// dayproj bit, the actual path can no longer match — refuse NOW with the

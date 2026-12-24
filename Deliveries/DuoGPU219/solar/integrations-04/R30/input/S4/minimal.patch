@@ -1,0 +1,150 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R29 S4. Bind the requested reader and actual S5 exits to M2's final triplet."""
++"""R30 S4. Close both M2 arms against one original request before writing."""
+ from hashlib import sha256
+ from inspect import signature
+@@ -526,5 +526,5 @@
+         _reader_selection(fragment, selected, enabled)
+     record = {
+-        "schema": "S4-R29",
++        "schema": "S4-R30",
+         "p1_depth": depth_fingerprints(),
+         "depth_sha256": _DEPTH_SHA,
+@@ -633,4 +633,9 @@
+     "s4_dusk_range",
+ )
++_READER = {3: "wave", 4: "coalesce", 5: "mono_period", 7: "tiered", 13: "row_mask",
++           17: "order", 20: "shared", 22: "day_empty", 23: "dusk_range"}
++_CONSUMER = {0: "enabled", 1: "outline_fence", 2: "s5_ctx", 6: "zero_mul_guard",
++             8: "s5_prune", 11: "s5_compact", 18: "live", 21: "lazy"}
++_BRANCH = {14: "split", 15: "near", 16: "full"}
+ 
+ 
+@@ -640,11 +645,7 @@
+         raise ValueError("S4 requires the complete 24-bit M2 assembly")
+     raw = x5.get("s5_branch", "off")
+-    fields = {3: "wave", 4: "coalesce", 5: "mono_period", 7: "tiered", 13: "row_mask",
+-              17: "order", 20: "shared", 22: "day_empty", 23: "dusk_range"}
+-    flags = {0: "enabled", 1: "outline_fence", 2: "s5_ctx", 6: "zero_mul_guard",
+-             8: "s5_prune", 11: "s5_compact", 18: "live", 21: "lazy"}
+-    selected = {i: x4[name] for i, name in fields.items()}
+-    selected.update({i: x5.get(name, False) for i, name in flags.items()})
+-    selected.update({14: raw == "split", 15: raw == "near", 16: raw == "full"})
++    selected = {i: x4[name] for i, name in _READER.items()}
++    selected.update({i: x5.get(name, False) for i, name in _CONSUMER.items()})
++    selected.update({i: raw == name for i, name in _BRANCH.items()})
+     request = {name: bool(bits & (1 << i)) for i, name in enumerate(_REQUEST_KEYS)}
+     if any(bool(bits & (1 << i)) is not choice for i, choice in selected.items()):
+@@ -658,5 +659,5 @@
+     # A floor alias and an explicit near can generate identical MSL. Keep
+     # the caller's original bits in both receipts even in that case.
+-    s5_bits = sum(1 << i for i, choice in selected.items() if i not in fields and choice)
++    s5_bits = sum(1 << i for i, choice in selected.items() if i not in _READER and choice)
+     return request, s5_bits
+ 
+@@ -667,6 +668,75 @@
+     return _reader_batch(manifest, expected_version, expected_assembly, s5, s5_options,
+                          s4, c02, manifest_sources, 0)
++
++
++def _raw_request(keys, lean_page):
++    if (type(keys) is not dict or keys.keys() != set(_REQUEST_KEYS) or
++            any(type(v) is not bool for v in keys.values()) or
++            (lean_page is not None and type(lean_page) is not bool)):
++        raise ValueError("S4 requires M2's exact 24 booleans and raw lean choice")
++    return {name: keys[name] for name in _REQUEST_KEYS}
++
++
++def terminal_post(*, keys, lean_page, s4, s5, c02, manifest_sources):
++    """M2 owns both variant passes. This callback only signs their final text."""
++    original = _raw_request(keys, lean_page)
++    bits = sum(1 << i for i, name in enumerate(_REQUEST_KEYS) if original[name])
++    branches = [name for i, name in _BRANCH.items() if original[_REQUEST_KEYS[i]]]
++    if len(branches) > 1 or original["zero_mul_guard"] or original["s5_ctx"]:
++        raise ValueError("S4 conflicting or unsupported terminal branch")
++    x4 = {name: original[_REQUEST_KEYS[i]] for i, name in _READER.items()}
++    x5 = {name: original[_REQUEST_KEYS[i]] for i, name in _CONSUMER.items()}
++    x5["s5_branch"] = branches[0] if branches else "off"
++    branch = s5.validate_options(**x5)
++    manifest = host_manifest(s5_branch=branch, lean_page=lean_page, **x4)
++    tag = 0x0710 + (0 if lean_page is None else 1 if lean_page else 2)
++    check_split = getattr(s5, "checked_split", None)
++    if not callable(check_split):
++        raise ValueError("S4 needs the same S5 checker for the independent split arm")
++    reader = reader_post(manifest=manifest, expected_version=tag, expected_assembly=bits,
++                         s5=s5, s5_options=x5, s4=s4, c02=c02, manifest_sources=manifest_sources)
++    frozen_lean = lean_page
++    closed = False
+ 
++    def post(text, *, a_lib=None):
++        if closed:
++            raise ValueError("S4 terminal batch is closed")
++        return reader(text, a_lib=a_lib)
+ 
++    def finish_arms(on, split, *, a_libs, chain, keys, lean_page):
++        nonlocal closed
++        if closed:
++            raise ValueError("S4 terminal batch was consumed or failed")
++        closed = True
++        if _raw_request(keys, lean_page) != original or lean_page is not frozen_lean:
++            raise ValueError("S4 request changed before write")
++        if any(type(arm) is not dict or arm.keys() != _SUN.keys() or
++               any(type(t) is not str for t in arm.values()) for arm in (on, split)):
++            raise ValueError("S4 requires two complete final triplets")
++        receipt = reader.finish(on, chain=chain)
++        if (receipt["request"] != original or receipt["assembly"] != bits or
++                receipt["version_tag"] != tag or receipt["lean_code"] != tag - 0x0710 or
++                receipt["lean_enabled"] is not manifest["lean_enabled"] or
++                receipt["row_mask"] is not original["s4_row_mask"] or
++                receipt["msl_sha256"] != manifest["msl_sha256"] or
++                receipt["recipe_sha256"] != manifest["recipe_sha256"] or
++                receipt["s5_branch"] != branch):
++            raise ValueError("S4 terminal receipt differs from preflight")
++        hashes = check_split(split, a_libs=a_libs, on_receipt=receipt, chain=chain,
++                             on=on, expected_assembly=bits)
++        # S5 rechecks the pending on bytes after its last external call.
++        # M2 compares both digest maps with the queued files before writing.
++        if (type(hashes) is not dict or hashes.keys() != _SUN.keys() or
++                _raw_request(keys, lean_page) != original):
++            raise ValueError("S4 split receipt or original request changed at close")
++        return receipt, hashes
++
++    # Never expose the one-arm finish on this path. Even S5 off must
++    # consume both receipts. The source-only period trial stays separate.
++    post.allow_a = False
++    post.finish_arms = finish_arms
++    return post
++
++
+ def period_candidate(*, period, s4, s5, c02, m2, manifest_sources):
+     """One source-only triplet. Never write it or allocate an S6 key for it."""
+@@ -795,6 +865,8 @@
+         if period:
+             return {**receipt, "issuable": False}
+-        if type(sub.get("s5_bits")) is not int or sub["s5_bits"] != s5_bits:
+-            raise ValueError("S4 and S5 did not consume the same raw assembly request")
++        selection = dict(s5_bits=s5_bits, version_tag=expected_version, row_mask=x4["row_mask"],
++                         lean_code=pinned["lean_code"], lean_enabled=pinned["lean_enabled"])
++        if any(type(sub.get(k)) is not type(v) or sub[k] != v for k, v in selection.items()):
++            raise ValueError("S4 and S5 disagree on the raw request, ABI or actual reader")
+         return {**receipt, "version_tag": expected_version, "assembly": expected_assembly,
+                 "request": request, "lean_enabled": pinned["lean_enabled"]}
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R29 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R30 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -62,7 +62,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "e46da01639e76464b27155b8983f5f0ea7b971f38e24e9292874ef067f138f4b":
++    if sha256(data).hexdigest() != "1f99339d94b39b10678ca1882b9f89efa92b05e9909ea313ddb8bf881004c56b":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r29_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r30_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

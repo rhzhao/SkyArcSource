@@ -1,0 +1,603 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,11 +1,11 @@
+-//! 07/S6 R9. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R10. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+ use super::light07::{self, guard_build, DOMAIN, ORIGIN_LIFT, PAD};
+ use std::sync::{
+-    atomic::{AtomicU32, AtomicU8, Ordering},
+-    Arc,
++    atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
++    Arc, OnceLock,
+ };
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -355,57 +355,247 @@
+     Some(strips)
+ }
+ 
+-/// Only on a private fork of the checked resident. The owner checks its
+-/// live capability, base, view and configured ABI before forking. A stamp
+-/// alone never grants publication. Do not seal until the last commit.
+-pub fn prepare_local(
+-    dir: &mut DirBuf,
+-    ticket: layout::Ticket,
+-    ids: &[u32],
+-    direct: bool,
+-) -> Result<(Vec<Rect>, Vec<u32>), Error> {
+-    if dir.words.len() < layout::HEAD_WORDS || !ticket.live() || dir.ticket() != ticket {
+-        return Err(Error::Stale);
++// One gate for this plan, shared only with its single private repair.
++// The window is 0 while idle, (first << 32 | end) during one write, and
++// SEALED only when the last successful piece has been accounted for.
++const SEALED: u64 = u64::MAX;
++
++fn write_span(first: u32, end: u32) -> u64 {
++    (u64::from(first) << 32) | u64::from(end)
++}
++
++struct LocalGate {
++    base: [u32; layout::HEAD_WORDS],
++    words: usize,
++    binding: OnceLock<(usize, bool)>,
++    window: AtomicU64,
++}
++
++impl LocalGate {
++    // Allocation identity is a secondary guard against replacing the fork.
++    // The immutable IDs, original ticket, resident key and header are also
++    // required. No address is dereferenced or used to infer a version.
++    fn bound(&self, dir: &DirBuf, direct: bool) -> bool {
++        dir.words.len() == self.words
++            && self.binding.get() == Some(&(dir.words.as_ptr() as usize, direct))
+     }
+-    let [cw, ch] = dir.coarse_grid();
+-    let strips = exact_dirty_strips(ids, cw, ch).ok_or(Error::InvalidInput)?;
+-    // Bound every write of P1 invalidate before touching the first entry.
+-    // The read-only base has already passed P1's full content check.
+-    column_flags(dir)?;
+-    let w = &dir.words;
+-    let cells = (cw * ch) as usize;
+-    let table = layout::HEAD_WORDS + cells * layout::COARSE_WORDS;
+-    let [mx, my] = layout::super_grid(cw, ch);
+-    let mut end = table;
+-    for (offset, words) in [
+-        (layout::H_NEAR_BASE, cells),
+-        (layout::H_AUX_BASE, cells * layout::AUX_WORDS),
+-        (layout::H_SUPER_BASE, (mx * my) as usize * layout::SUPER_WORDS),
+-    ] {
+-        if w[offset] != 0 {
+-            if w[offset] as usize != end {
+-                return Err(Error::Mismatch);
+-            }
+-            end += words;
++
++    fn writing(&self, ci: u32) -> bool {
++        let span = self.window.load(Ordering::Acquire);
++        let first = (span >> 32) as u32;
++        span != SEALED && first <= ci && ci < span as u32
++    }
++}
++
++/// P2 owns this across begin/run/end. It never borrows the request or
++/// the movable Job. The single writer passes it through S3 Exact.
++#[must_use]
++pub struct Local {
++    ticket: Ticket,
++    gate: Arc<LocalGate>,
++    ids: Arc<Vec<u32>>,
++    header: [u32; layout::HEAD_WORDS],
++    direct: bool,
++    at: usize,
++    remaining: usize,
++    failed: bool,
++    finished: bool,
++}
++
++impl Drop for Local {
++    fn drop(&mut self) {
++        if !self.finished {
++            let _ = self.ticket.revoke(Revoker::Producer);
++        }
++    }
++}
++
++impl Local {
++    pub fn ticket(&self) -> layout::Ticket {
++        self.ticket.layout_ticket()
++    }
++
++    pub fn direct(&self) -> bool {
++        self.direct
++    }
++
++    fn check(&self, dir: &DirBuf) -> Result<(), layout::Fault> {
++        let state = if self.direct { STAGING } else { BUILDING };
++        if self.ticket.state.load(Ordering::Acquire) != state
++            || !self.gate.bound(dir, self.direct)
++            || dir.words.get(..layout::HEAD_WORDS) != Some(&self.header[..])
++        {
++            return Err(layout::Fault::Snapshot);
+         }
++        Ok(())
+     }
+-    if w[layout::H_DIR_WORDS] as usize != table || w.len() != end
+-        || w[layout::H_TAIL_WORDS] as usize != (if end == table { 0 } else { end })
++
++    /// Register BEFORE S3 touches coarse entries, even if no fine page
++    /// will be written. Advance only after its actual commit returns Ok.
++    pub fn submit(
++        &mut self,
++        dir: &mut DirBuf,
++        rect: Rect,
++        write: impl FnOnce(&mut DirBuf) -> Result<(), layout::Fault>,
++    ) -> Result<(), layout::Fault> {
++        if self.failed {
++            return Err(layout::Fault::Snapshot);
++        }
++        self.failed = true;
++        let result = self.write_piece(dir, rect, write);
++        if result.is_ok() {
++            self.failed = false;
++        } else {
++            let _ = self.ticket.revoke(Revoker::Producer);
++        }
++        result
++    }
++
++    fn write_piece(
++        &mut self,
++        dir: &mut DirBuf,
++        rect: Rect,
++        write: impl FnOnce(&mut DirBuf) -> Result<(), layout::Fault>,
++    ) -> Result<(), layout::Fault> {
++        use super::layout::Fault;
++        self.check(dir)?;
++        let [w, h] = dir.fine_grid();
++        if self.remaining == 0 || !rect.aligned() || rect.x0 >= rect.x1
++            || rect.y0 >= rect.y1 || rect.x1 > w || rect.y1 > h
++        {
++            return Err(Fault::Grid);
++        }
++        // Reborrow the immutable list at the committed offset. Include
++        // one following ID: P1 allows a prefix, but this path requires
++        // the entire next maximal run. No self-reference or suffix scan.
++        let end = self.at.checked_add(rect.w() / PAGE_SIDE as usize).ok_or(Fault::Grid)?;
++        if end > self.ids.len() {
++            return Err(Fault::Check);
++        }
++        let limit = (end + 1).min(self.ids.len());
++        let mut cursor = layout::DirtyCursor::for_dir(&self.ids[self.at..limit], dir)?;
++        let piece = cursor.expect(rect)?;
++        if cursor.peek() != Some(piece) {
++            return Err(Fault::Check);
++        }
++        let start = self.ids[self.at];
++        let stop = self.ids[end - 1] + 1;
++        let span = write_span(start, stop);
++        {
++            // Close Direct permission even if the callback unwinds.
++            struct Window<'a>(&'a AtomicU64);
++            impl Drop for Window<'_> {
++                fn drop(&mut self) {
++                    self.0.store(0, Ordering::Release);
++                }
++            }
++            self.gate.window.compare_exchange(0, span, Ordering::AcqRel, Ordering::Acquire)
++                .map_err(|_| Fault::Snapshot)?;
++            let _window = Window(&self.gate.window);
++            write(dir)?;
++        }
++        self.check(dir)?;
++        cursor.advance(piece)?;
++        if self.at + cursor.consumed() != end {
++            return Err(Fault::Check);
++        }
++        if end == self.ids.len() {
++            cursor.finish()?;
++        }
++        self.at = end;
++        self.remaining -= 1;
++        Ok(())
++    }
++
++    /// Required also for a validated empty restamp. P2 calls this before
++    /// seal_header changes the header and after all dispatched S3 work.
++    pub fn finish(mut self, dir: &DirBuf) -> Result<(), layout::Fault> {
++        self.check(dir)?;
++        if self.failed || self.at != self.ids.len() || self.remaining != 0 {
++            return Err(layout::Fault::Check);
++        }
++        // P2 can bypass the raster worker entirely for zero runs. Still
++        // require S3's format, policy and completion checks on this fork.
++        // No planes, claims, page writes or second withdrawal are involved.
++        if self.ids.is_empty() {
++            super::index::Exact::begin(self.ticket(), &[], dir, self.direct)?.finish()?;
++        }
++        self.gate.window.compare_exchange(0, SEALED, Ordering::AcqRel, Ordering::Acquire)
++            .map_err(|_| layout::Fault::Snapshot)?;
++        self.check(dir)?;
++        self.finished = true;
++        Ok(())
++    }
++}
++
++/// P2 passes an exclusively owned fork of the exact resident, never
++/// the resident itself. Verify authority before the only withdrawal.
++pub fn prepare_local(
++    plan: &Plan,
++    resident: Option<Key>,
++    dir: &mut DirBuf,
++    ids: &[u32],
++    direct: bool,
++) -> Result<(Local, Vec<Rect>, Vec<u32>), Error> {
++    if plan.ticket.state.load(Ordering::Acquire) != BUILDING {
++        return Err(Error::Stale);
++    }
++    let gate = plan.local.as_ref().ok_or(Error::Mismatch)?;
++    let base = resident.ok_or(Error::Mismatch)?;
++    if !plan.matches_scope(resident, Some(ids))
++        || plan.next.deps.is_some_and(|d| d.direct != direct)
++        || gate.base[layout::H_SNAPSHOT] != base.snapshot
++        || gate.base[layout::H_EPOCH] != base.epoch
++        || dir.words.len() != gate.words || gate.words < layout::HEAD_WORDS
++        || dir.ticket() != plan.layout_ticket() || dir.abi() != plan.abi()
++        || dir.fine_grid() != plan.next.view.grid
+     {
+         return Err(Error::Mismatch);
+     }
+-    // P2's split form also takes exactly these same runs through invalidate.
+-    // Clear intersecting summaries once per run, never per missing corner.
+-    let mut retired = reserved(if direct { ids.len().min(cw as usize) } else { ids.len() })?;
+-    for &strip in &strips {
+-        layout::invalidate(dir, strip, &mut retired);
+-        if direct {
+-            retired.clear();
+-        }
++    // A checked resident's fork changes only these three header words.
++    // This also bounds every offset used by the P1 withdrawal.
++    if (0..layout::HEAD_WORDS).any(|i| {
++        !matches!(i, layout::H_SNAPSHOT | layout::H_EPOCH | layout::H_CHECK)
++            && gate.base[i] != dir.words[i]
++    }) {
++        return Err(Error::Mismatch);
+     }
+-    // Direct still owns all detached slots through its old lease. Never
+-    // leak the temporary slot list to Whole's retirement queue.
+-    Ok((strips, if direct { Vec::new() } else { retired }))
++    plan.check_columns(column_flags(dir)?)?;
++    let cursor = layout::DirtyCursor::for_dir(&plan.ids, dir).map_err(|_| Error::InvalidInput)?;
++    let mut preview = cursor.restart();
++    let mut strips = Vec::new();
++    while let Some(run) = preview.peek() {
++        strips.try_reserve(1).map_err(|_| Error::Allocation)?;
++        strips.push(run.fine());
++        preview.advance(run).map_err(|_| Error::Mismatch)?;
++    }
++    preview.finish().map_err(|_| Error::Mismatch)?;
++    // The validated base can retire at most its occupied slots. No
++    // dense retirement vector for a mostly page-less directory.
++    let mut retired = reserved(cursor.total().min(gate.base[layout::H_PAGES_USED] as usize))?;
++    let mut header = [0; layout::HEAD_WORDS];
++    header.copy_from_slice(&dir.words[..layout::HEAD_WORDS]);
++    gate.binding.set((dir.words.as_ptr() as usize, direct)).map_err(|_| Error::Stale)?;
++    let local = Local {
++        ticket: plan.ticket.clone(),
++        gate: gate.clone(),
++        ids: plan.ids.clone(),
++        header,
++        direct,
++        at: 0,
++        remaining: strips.len(),
++        failed: false,
++        finished: false,
++    };
++    if !local.ticket.live() {
++        return Err(Error::Stale);
++    }
++    layout::invalidate_cursor(dir, &cursor, &mut retired).map_err(|_| Error::Mismatch)?;
++    if !local.ticket.live() {
++        return Err(Error::Stale);
++    }
++    // Only Whole consumes retired slots. Direct still holds the old lease.
++    Ok((local, strips, if direct { Vec::new() } else { retired }))
+ }
+ 
+ /// All inputs not local to one object. Resource is the device/pool epoch,
+@@ -458,6 +648,7 @@
+ const PATH_DAY: u32 = 1 << 3;
+ const PATH_QUAD: u32 = 3 << 4;
+ const PATH_FUSED: u32 = 1 << 6;
++const PATH_MERGE_GAP: u32 = 1 << 7;
+ const PATH_CLUSTER: u32 = 1 << 11;
+ const PATH_KNOWN: u32 = (1 << 12) - 1;
+ const RECIPE_MASK: u64 = 0xffff_00ff_ffff_0000;
+@@ -745,6 +936,7 @@
+ pub struct Plan {
+     ticket: Ticket,
+     path_state: AtomicU8,
++    local: Option<Arc<LocalGate>>,
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+     reason: Option<Reason>,
+@@ -812,6 +1004,17 @@
+             && self.paths().is_some_and(|p| p.selected & PATH_CLUSTER != 0)
+     }
+ 
++    /// Neither a matching numeric stamp nor a successfully uploaded DIR
++    /// substitutes for closing the exact repair on this allocation.
++    fn coverage_ready(&self, dir: &DirBuf, direct: bool) -> bool {
++        match &self.local {
++            None => self.all(),
++            Some(gate) => !self.all()
++                && gate.window.load(Ordering::Acquire) == SEALED
++                && gate.bound(dir, direct),
++        }
++    }
++
+     /// Check the scope of a Grant. An empty local edit is
+     /// Some(&[]), never permission to replace the entire table.
+     pub fn matches_scope(&self, resident: Option<Key>, ids: Option<&[u32]>) -> bool {
+@@ -820,6 +1023,9 @@
+         }
+         if self.all() {
+             return ids.is_none();
++        }
++        if self.paths().is_some_and(|p| p.selected & PATH_MERGE_GAP != 0) {
++            return false;
+         }
+         resident.is_some() && resident == self.base_key() && ids.is_some_and(|given| {
+             std::ptr::eq(given, self.ids.as_slice()) || given == self.ids.as_slice()
+@@ -856,8 +1062,8 @@
+         false
+     }
+ 
+-    /// S3 admission for a local raster. The list is strictly increasing,
+-    /// so checking the distance between endpoints also excludes every gap.
++    /// S3 rechecks the exact run opened by Local::submit. Membership
++    /// alone would also admit an otherwise valid run out of sequence.
+     pub fn allows_strip(&self, rect: Rect) -> bool {
+         let [w, h] = self.next.view.grid;
+         if !self.ticket.live() || self.all() || !rect.aligned()
+@@ -868,9 +1074,9 @@
+         }
+         let r = rect.pages();
+         let row = r.y0 * (w / PAGE_SIDE);
+-        let first = row + r.x0;
+-        let Ok(i) = self.ids.binary_search(&first) else { return false };
+-        self.ids.get(i + r.w() - 1) == Some(&(row + r.x1 - 1))
++        self.local.as_ref().is_some_and(|gate| {
++            gate.window.load(Ordering::Acquire) == write_span(row + r.x0, row + r.x1)
++        })
+     }
+ 
+     pub fn ticket(&self) -> &Ticket {
+@@ -1472,6 +1678,7 @@
+         };
+         let mut plan = Plan {
+             path_state: AtomicU8::new(UNREPORTED),
++            local: None,
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
+                 stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
+@@ -1493,6 +1700,14 @@
+             receivers: Vec::new(),
+         };
+         plan.collect(motion, width)?;
++        if !plan.all() {
++            plan.local = Some(Arc::new(LocalGate {
++                base: self.published_header.ok_or(Error::Mismatch)?,
++                words: self.published_words,
++                binding: OnceLock::new(),
++                window: AtomicU64::new(0),
++            }));
++        }
+         // Plan is still private: no worker can observe the unissued key.
+         let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
+         next.key.epoch = issue(&LAST_EPOCH)?;
+@@ -1556,6 +1771,7 @@
+         let expected_state = if direct { STAGING } else { BUILDING };
+         if !frame.coherent()
+             || plan.ticket.state.load(Ordering::Acquire) != expected_state
++            || !plan.coverage_ready(dir, direct)
+             || frame.key != plan.key()
+             || self.latest_deps != plan.next.deps
+             || self.latest_source != plan.next.source
+@@ -1955,9 +2171,8 @@
+         full.into_iter().chain(local.into_iter().flatten().map(layout::PageRun::fine))
+     }
+ 
+-    /// Only a private, fresh DIR may be passed. Copy from the exact published
+-    /// base with its pool still pinned. Clear whole coarse certificates first;
+-    /// clearing just a fine validity bit would leave a stale coarse winner.
++    /// Legacy constructors return no Local capability. Only full builds
++    /// may use them. Local jobs fork the pinned resident and prepare_local.
+     pub fn directory(
+         &self,
+         base: Option<(&DirBuf, Key)>,
+@@ -1979,8 +2194,7 @@
+         self.make_directory(base, page_cap, flags, columns, false)
+     }
+ 
+-    /// Only SlotLedger owns Direct references. The returned Dirty never
+-    /// includes a release or upload list, even on a partial fork.
++    /// Only SlotLedger owns Direct references. Full builds only.
+     pub fn directory_direct(
+         &self,
+         base: Option<(&DirBuf, Key)>,
+@@ -1993,7 +2207,7 @@
+ 
+     fn make_directory(
+         &self,
+-        base: Option<(&DirBuf, Key)>,
++        _base: Option<(&DirBuf, Key)>,
+         page_cap: u32,
+         flags: u32,
+         columns: u32,
+@@ -2009,54 +2223,18 @@
+         if flags & layout::FLAG_LOWER == 0 && columns & layout::COL_AUX_COVER != 0 {
+             return Err(Error::InvalidInput);
+         }
+-        let k = self.key();
+-        let mut delta = layout::Dirty::default();
+-        if self.all() {
+-            // A full replacement leaves retirement of the complete previous
+-            // generation (possibly in a different pool) with its original owner.
+-            let dir = DirBuf::with_abi(
+-                &self.next.view,
+-                self.layout_ticket(),
+-                page_cap,
+-                flags,
+-                columns,
+-                self.abi(),
+-            )
+-            .map_err(|_| Error::Allocation)?;
+-            return Ok((dir, delta));
+-        }
+-        let (src, old) = base.ok_or(Error::Mismatch)?;
+-        if self.base_key() != Some(old) || old.inputs != k.inputs {
++        if !self.all() {
+             return Err(Error::Mismatch);
+         }
+-        let words = (page_cap as usize)
+-            .checked_mul(layout::PAGE_WORDS)
+-            .ok_or(Error::InvalidInput)?;
+-        check_dir(src, old, words, self.abi())?;
+-        if src.words[layout::H_PAGE_CAP] != page_cap
+-            || src.words[layout::H_FLAGS] != flags
+-            || column_flags(src)? != columns
+-        {
+-            return Err(Error::Mismatch);
+-        }
+-        let mut dir = src
+-            .fork(k.snapshot, k.epoch)
+-            .map_err(|_| Error::Allocation)?;
+-        let (strips, retired) = prepare_local(&mut dir, self.layout_ticket(), &self.ids, direct)?;
+-        if !self.ticket.live() {
+-            return Err(Error::Stale);
+-        }
+-        delta.retired = retired;
+-        // This bounding box is a transfer hint only. Never rasterize it.
+-        for r in strips {
+-            let pages = r.pages();
+-            delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+-        }
+-        // P1 clears the coarse item and near/aux plus each intersected
+-        // 4x4 summary. S3 reduces all 16 children after rebuilding strips.
+-        // P2 alone retires the old slots, once the last reference completes.
+-        dir.seal_header();
+-        Ok((dir, delta))
++        let dir = DirBuf::with_abi(
++            &self.next.view,
++            self.layout_ticket(),
++            page_cap,
++            flags,
++            columns,
++            self.abi(),
++        ).map_err(|_| Error::Allocation)?;
++        Ok((dir, layout::Dirty::default()))
+     }
+ }
+ 
+@@ -2507,6 +2685,10 @@
+         }
+         if plan.next.deps.is_some_and(|d| !d.direct)
+             || (!plan.all() && (self.resident.is_none() || self.resident != plan.base_key()))
++            || (!plan.all() && !plan.local.as_ref().is_some_and(|gate| {
++                gate.binding.get().is_some_and(|&(_, direct)| direct)
++                    && gate.window.load(Ordering::Acquire) == 0
++            }))
+         {
+             return Err(Error::Mismatch);
+         }
+@@ -2844,8 +3026,9 @@
+         if ci >= plan.cells() || ci > layout::PAGE_MASK || valid == 0 {
+             return Err(Error::InvalidInput);
+         }
+-        // Every local order, including Row, is limited to the same closure.
+-        if !plan.contains_page(ci) {
++        // Local::submit proved this entire run against the frozen IDs.
++        // No write to a later run or a post-finish page is permitted.
++        if !plan.all() && !plan.local.as_ref().is_some_and(|gate| gate.writing(ci)) {
+             return Err(Error::Mismatch);
+         }
+         for k in 0..layout::PAGE_CELLS {
+--- a/patch.py
++++ b/patch.py
+@@ -1,47 +1,50 @@
+-"""Stage the sibling S6 R9 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R10 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "87ada5aab02138d59d2d83bb551f1895c6043f8293836d1156cb334f2d60519d"
++PAYLOAD = "e9af3a57bf0f0cf248ba7084ed03d005365d275d86876d8c93f15bdc4121bec6"
+ 
+ 
+-def apply(root: Path, *, work=None):
+-    default = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    work = default if work is None else Path(work).absolute()
++def apply(root: Path, *, work=None, src=None, d=None):
++    script = Path(__file__).absolute()
++    source = script.with_name("dirty.rs")
++    src = script.parent.parent if src is None else Path(src).absolute()
++    if script.parent != src / "S6" or ".." in src.parts:
++        raise ValueError("S6 must be loaded from the selected R10 snapshot")
++    # A standalone frozen copy may have a different parent. Never find
++    # payloads by walking up the tree. Only the baseline identifies D.
++    if d is None:
++        d = next((p for p in src.parents if (p / "baseline/218.sha256").is_file()), None)
++    if d is None:
++        raise ValueError("S6 requires the frozen 218 baseline root")
++    d = Path(d).absolute()
++    manifest = d / "baseline/218.sha256"
++    if (".." in d.parts or not manifest.is_file() or manifest.resolve(strict=True) != manifest
++            or sha256(manifest.read_bytes()).hexdigest() !=
++            "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
++        raise ValueError("S6 requires the same frozen 218 baseline")
++    base = d / "work"
++    work = base if work is None else Path(work).absolute()
+     root = Path(root).absolute()
+-    # M2 may provide a relocated D/work with the same frozen 218 manifest.
+-    # A narrower directory inside the standard work tree is also valid.
+-    base = default if work == default or default in work.parents else work
+-    if (base.name != "work" or ".." in work.parts or not work.is_dir()
++    if ((work != base and base not in work.parents) or ".." in work.parts or not work.is_dir()
+             or work.resolve(strict=True) != work or work not in root.parents
+             or ".." in root.parts or "packages" in root.parts
+             or root == base / "app" or base / "app" in root.parents):
+         raise ValueError("S6 requires a private clone under D/work")
+-    if base != default:
+-        if default.parent in base.parents:
+-            raise ValueError("S6 cannot redirect work into another R02 tree")
+-        manifest = base.parent / "baseline/218.sha256"
+-        if (not manifest.is_file() or manifest.resolve(strict=True) != manifest
+-                or sha256(manifest.read_bytes()).hexdigest() !=
+-                "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
+-            raise ValueError("S6 requires the same frozen 218 baseline")
+     apple = root / "graphics/src/apple"
+     if (root.resolve(strict=True) != root
+             or not apple.is_dir() or apple.resolve(strict=True) != apple):
+         raise ValueError("S6 requires an unlinked clone")
+-    script = Path(__file__).absolute()
+-    source = script.with_name("dirty.rs")
+-    if (script.parent.name != "S6" or ".." in script.parts
+-            or root in script.parents or script.parent in root.parents):
++    if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     for path in (script, source):
+         if (not path.is_file() or path.resolve(strict=True) != path
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R9.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R9 payload drift")
++    if not module.startswith(b"//! 07/S6 R10.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R10 payload drift")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

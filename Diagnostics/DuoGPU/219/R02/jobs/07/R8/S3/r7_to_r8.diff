@@ -1,0 +1,448 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,4 @@
+-//! R02 / 07 / R7 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R8 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+@@ -14,7 +14,7 @@
+ // Assembly option. A change of policy requires a new full direction build.
+ pub const SCORE_CAP: bool = false;
+ 
+-/// Group only neighbouring refinements from one row of one strip.
++/// One horizontal run or the admitted corners of a single 2x2 tile.
+ pub const RUN_MAX: usize = 4;
+ 
+ /// For a caller with a certified DIR and the actual receiver's projected
+@@ -309,6 +309,18 @@
+             State::Upper => self.empty != 0 || self.covered != 0
+                 || self.coarse.hi - self.min_occupied_hi > gain,
+             State::Unknown => false,
++        }
++    }
++
++    // A single predicate for the reference order, the short-budget
++    // count, and the actual writes. A SOLO decision precedes admission.
++    fn demand(&self, format: &Format, policy: &Policy) -> Demand {
++        if format.solo && self.aux_solo_ok(format.mode) {
++            Demand::Solo
++        } else if self.refine(policy.min_gain) {
++            Demand::Fine
++        } else {
++            Demand::Coarse
+         }
+     }
+ 
+@@ -349,6 +361,13 @@
+     }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Demand {
++    Coarse,
++    Solo,
++    Fine,
++}
++
+ type Rank = (u64, u32);
+ 
+ // Only the CPU mirror of an unpublished directory is accepted.
+@@ -529,7 +548,7 @@
+             // P1 sees only cells with that evidence AND actual validity.
+             // A single missing bit clears the row, even if hi looks empty.
+             let rows = layout::empty_rows(page.valid & page.empty, &page.hi);
+-            if rows != 0 && !dir.set_rows(ci, rows) {
++            if rows != 0 && !layout::set_rows_checked(dir, ci, rows, page.valid, &page.hi) {
+                 return Err(Fault::Check);
+             }
+         }
+@@ -864,6 +883,14 @@
+ 
+ trait Admission {
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty, count: usize) -> Result<(), Fault>;
++    // Only a full build with an exclusive allocator may reorder writes.
++    // Some(0) still means cluster mode, with no page admissions left.
++    fn cluster_budget(&self) -> Option<usize> {
++        None
++    }
++    fn reserve_cluster(&mut self, format: &Format, cis: &[u32]) -> Result<bool, Fault> {
++        self.reserve_run(format, cis.len())
++    }
+     // true means the next count single writes are guaranteed contiguous.
+     // false must be side-effect free. Never retry a failed partial write.
+     fn reserve_run(&mut self, _format: &Format, _count: usize) -> Result<bool, Fault> {
+@@ -879,15 +906,20 @@
+     pool: &'a mut PoolBuf,
+     previous: Option<u32>,
+     weakest: Option<Rank>,
++    clusters: bool,
+ }
+ 
+ impl<'a> Mirror<'a> {
+     fn new(pool: &'a mut PoolBuf) -> Self {
+-        Self { pool, previous: None, weakest: None }
++        Self { pool, previous: None, weakest: None, clusters: false }
+     }
+ }
+ 
+ impl Admission for Mirror<'_> {
++    fn cluster_budget(&self) -> Option<usize> {
++        self.clusters.then_some(self.pool.free.len())
++    }
++
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty, count: usize) -> Result<(), Fault> {
+         check_mirror(format, self.pool)?;
+         dirty.pages.try_reserve(count.min(self.pool.free.len())).map_err(|_| Fault::Budget)?;
+@@ -1021,17 +1053,43 @@
+ struct LedgerRuns<'job, 'page> {
+     plan: &'job super::dirty::Plan,
+     ledger: &'job mut super::dirty::SlotLedger,
++    clusters: bool,
+     pool_words: usize,
+     destination: &'job mut dyn FnMut(u32) -> Option<&'page mut [u32]>,
+ }
+ 
+ impl Admission for LedgerRuns<'_, '_> {
++    fn cluster_budget(&self) -> Option<usize> {
++        (self.clusters && self.plan.all()).then(|| self.ledger.free_count())
++    }
++
++    fn reserve_cluster(&mut self, _: &Format, cis: &[u32]) -> Result<bool, Fault> {
++        self.ledger.reserve_cluster(self.plan, cis).map_err(ledger_fault)
++    }
++
+     fn prepare(&mut self, format: &Format, dirty: &mut Dirty, _: usize) -> Result<(), Fault> {
+         check_direct(format, dirty, self.pool_words)?;
+-        // The configuration remains Direct+runs even when an incremental
+-        // job or a fragmented pool forces single-slot placement.
++        // P2 Paths::bits: Direct, rows, horizontal runs and Cluster2x2.
++        // Clusters never need to fake the horizontal-run selection.
++        let runs = match self.plan.paths() {
++            Some(paths) => {
++                let bits = paths.selected;
++                // P2 may dispatch a local edit via the runs adapter
++                // when both options are on. It always uses commit::<1>.
++                let cluster = bits & (1 << 11) != 0;
++                if bits & 1 == 0 || (bits & 2 != 0) != format.rows
++                    || ((self.plan.all() || self.clusters) && cluster != self.clusters)
++                    || (!self.clusters && bits & 4 == 0)
++                {
++                    return Err(Fault::Snapshot);
++                }
++                bits & 4 != 0
++            }
++            None if self.clusters => return Err(Fault::Snapshot),
++            None => true, // R7 runs ticket
++        };
+         if self.ledger.page_cap() != format.cap
+-            || !self.plan.matches_backend(format.columns(), true, true)
++            || !self.plan.matches_backend(format.columns(), true, runs)
+         {
+             return Err(Fault::Snapshot);
+         }
+@@ -1129,7 +1187,7 @@
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+     let ticket = plan_ticket(plan, dir)?;
+-    let sink = LedgerRuns { plan, ledger, pool_words, destination: &mut destination };
++    let sink = LedgerRuns { plan, ledger, pool_words, clusters: false, destination: &mut destination };
+     let result = if plan.all() {
+         commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+     } else {
+@@ -1142,6 +1200,40 @@
+     result
+ }
+ 
++/// R8. The plan and slot ledger must belong to this one physical pool.
++/// A local edit cannot reserve a cluster or rewrite an unrelated page.
++pub fn index_strip_direct_clusters<'a>(
++    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
++    ledger: &mut super::dirty::SlotLedger,
++    mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
++) -> Result<(), Fault> {
++    let ticket = plan_ticket(plan, dir)?;
++    let sink = LedgerRuns { plan, ledger, pool_words, clusters: true, destination: &mut destination };
++    let result = if plan.all() {
++        commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
++    } else {
++        commit::<1>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
++    };
++    if !plan.ticket().live() {
++        return Err(Fault::Snapshot);
++    }
++    result
++}
++
++/// P2 selects this entry only for a full Whole build. A score heap can
++/// change winners after the strip and cannot use prefix admission.
++pub fn index_strip_clusters(
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    if SCORE_CAP {
++        return Err(Fault::Check);
++    }
++    let sink = Mirror { clusters: true, ..Mirror::new(pool) };
++    commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
++}
++
+ /// Whole, full rebuild only. Local edits use the R5 single-page entries.
+ pub fn index_strip_runs(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+@@ -1175,11 +1267,17 @@
+     near: Option<f32>,
+ }
+ 
+-// Only actual refinements enter this bounded row queue. No lookahead
+-// into another row, no second raster pass and no heap of page payloads.
++// Row is the original admission path. In a cluster, every member has
++// already won admission; fragmentation can only affect its slot.
++#[derive(Clone, Copy)]
++enum Batch {
++    Row,
++    Cluster { reserved: bool },
++}
++
+ fn flush(
+     pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
+-    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims,
++    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims, batch: Batch,
+ ) -> Result<(), Fault> {
+     let n = pending.len();
+     if n == 0 || n > RUN_MAX || (SCORE_CAP && n > 1) {
+@@ -1188,7 +1286,10 @@
+     // First finish ALL writes and validate the run. No early row hint
+     // can survive a broken promise on page two, three or four.
+     let mut stamps = [None; RUN_MAX];
+-    let contiguous = n >= 2 && n <= format.cap as usize && sink.reserve_run(format, n)?;
++    let contiguous = match batch {
++        Batch::Row => n >= 2 && n <= format.cap as usize && sink.reserve_run(format, n)?,
++        Batch::Cluster { reserved } => reserved,
++    };
+     let mut next = None;
+     for (i, item) in pending.iter().enumerate() {
+         let item = item.as_ref().ok_or(Fault::Check)?;
+@@ -1196,7 +1297,9 @@
+         match sink.place(format, dir, dirty, ci, &item.page, claims)? {
+             Some((number, code)) => {
+                 if number == 0 || number > format.cap || code == 0 || code >= layout::CODE_LIMIT
+-                    || next.is_some_and(|pair| pair != (ci, number))
++                    || next.is_some_and(|(owner, slot)| {
++                        slot != number || (matches!(batch, Batch::Row) && owner != ci)
++                    })
+                 {
+                     return Err(Fault::Pool);
+                 }
+@@ -1206,7 +1309,7 @@
+                 stamps[i] = Some((number, code));
+             }
+             // A broken promise may follow a partial write. Do not retry.
+-            None if contiguous => return Err(Fault::Pool),
++            None if contiguous || matches!(batch, Batch::Cluster { .. }) => return Err(Fault::Pool),
+             None => {}
+         }
+     }
+@@ -1225,6 +1328,121 @@
+     Ok(())
+ }
+ 
++// The strip may start or end in the middle of a world-aligned tile.
++// Work only from immutable, already rasterized planes in this strip.
++fn write_clusters(
++    p: Rect, mut free: usize, read: impl Fn(u32, u32) -> Result<Pending, Fault>,
++    policy: &Policy, pending: &mut [Option<Pending>], format: &Format, dir: &mut DirBuf,
++    dirty: &mut Dirty, sink: &mut impl Admission, claims: &mut Claims,
++) -> Result<(), Fault> {
++    if pending.len() != RUN_MAX || free > format.cap as usize || SCORE_CAP {
++        return Err(Fault::Check);
++    }
++    let [cw, ch] = dir.coarse_grid();
++    for by in ((p.y0 & !1)..p.y1).step_by(2) {
++        // The original winners in these rows are the first F eligible
++        // cells, top row first. Each row is still visited left to right.
++        // Only a tight two-row band needs a count of its top row. Stop
++        // as soon as the bottom row cannot win any slot.
++        let mut quota = [free; 2];
++        if free != 0 && free < 2 * p.w() && by >= p.y0 && by + 1 < p.y1 {
++            let mut top = 0;
++            for x in p.x0..p.x1 {
++                let page = read(x, by)?.page;
++                if page.demand(format, policy) == Demand::Fine {
++                    top += 1;
++                    if top == free {
++                        break;
++                    }
++                }
++            }
++            quota = [top, free - top];
++        }
++        for bx in ((p.x0 & !1)..p.x1).step_by(2) {
++            let members = layout::cluster_members(bx, by, cw, ch);
++            let mut want = 0u8;
++            let mut n = 0;
++            for (corner, member) in members.iter().enumerate() {
++                let x = bx + (corner as u32 & 1);
++                let y = by + (corner as u32 >> 1);
++                if x < p.x0 || x >= p.x1 || y < p.y0 || y >= p.y1 {
++                    continue;
++                }
++                let item = read(x, y)?;
++                if *member != Some(item.ci) {
++                    return Err(Fault::Grid);
++                }
++                let demand = item.page.demand(format, policy);
++                let refine = demand == Demand::Fine;
++                let remaining = &mut quota[corner >> 1];
++                if refine && *remaining != 0 {
++                    *remaining -= 1;
++                    want |= 1 << corner;
++                    pending[n] = Some(item);
++                    n += 1;
++                    continue;
++                }
++                // A rejected refinement is a real budget drop even if a
++                // later top-row winner still has its physical slot free.
++                let near = if refine {
++                    dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
++                    None
++                } else {
++                    item.near
++                };
++                format.store(dir, item.ci as usize, &item.page, item.page.coarse, near,
++                    demand == Demand::Solo)?;
++            }
++            if n == 0 {
++                continue;
++            }
++            free = free.checked_sub(n).ok_or(Fault::Pool)?;
++            let run = layout::cluster_run(want);
++            if run.count as usize != n {
++                return Err(Fault::Check);
++            }
++            let mut cis = [0u32; RUN_MAX];
++            for (corner, &offset) in run.offset.iter().enumerate() {
++                if offset == layout::CLUSTER_NONE {
++                    continue;
++                }
++                let i = offset as usize;
++                let ci = members[corner].ok_or(Fault::Grid)?;
++                if i >= n || pending[i].as_ref().map(|item| item.ci) != Some(ci) {
++                    return Err(Fault::Check);
++                }
++                cis[i] = ci;
++            }
++            let reserved = n > 1 && sink.reserve_cluster(format, &cis[..n])?;
++            if reserved || n <= 2 {
++                flush(&mut pending[..n], format, dir, dirty, sink, claims, Batch::Cluster { reserved })?;
++            } else {
++                // No slots were acquired. Try each occupied half once.
++                // A second miss uses singles in the same compact order.
++                let mut start = 0;
++                for half in layout::cluster_halves(want) {
++                    let count = half.count_ones() as usize;
++                    let end = start + count;
++                    if count == 0 || count > 2 || end > n {
++                        return Err(Fault::Check);
++                    }
++                    let reserved = count == 2 && sink.reserve_cluster(format, &cis[start..end])?;
++                    flush(&mut pending[start..end], format, dir, dirty, sink, claims,
++                        Batch::Cluster { reserved })?;
++                    start = end;
++                }
++                if start != n {
++                    return Err(Fault::Check);
++                }
++            }
++        }
++        if sink.cluster_budget() != Some(free) {
++            return Err(Fault::Pool);
++        }
++    }
++    Ok(())
++}
++
+ fn commit<const N: usize>(
+     ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+@@ -1258,38 +1476,45 @@
+         // commits, in stable strip order, with row-major admission here.
+         let mut pending: [Option<Pending>; N] = std::array::from_fn(|_| None);
+         let mut claims = Claims::default();
++        let read = |x: u32, y: u32| -> Result<Pending, Fault> {
++            let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
++            let base = (y * PAGE_SIDE - rect.y0) as usize * rect.w()
++                + (x * PAGE_SIDE - rect.x0) as usize;
++            let page = Page::reduce(format.lower, |dx, dy| {
++                let i = base + dy * rect.w() + dx;
++                (hi[i], lo[i])
++            })?;
++            Ok(Pending { ci: y * cw + x, page, near: floor.map(|f| f[local]) })
++        };
++        if let Some(free) = sink.cluster_budget() {
++            return write_clusters(
++                p, free, &read, policy, &mut pending, &format, dir, dirty, &mut sink, &mut claims,
++            );
++        }
+         for y in p.y0..p.y1 {
+             let mut count = 0;
+             for x in p.x0..p.x1 {
+-                let ci = y * cw + x;
+-                let local = (y - p.y0) as usize * p.w() + (x - p.x0) as usize;
+-                let base = (y * PAGE_SIDE - rect.y0) as usize * rect.w()
+-                    + (x * PAGE_SIDE - rect.x0) as usize;
+-                let page = Page::reduce(format.lower, |x, y| {
+-                    let i = base + y * rect.w() + x;
+-                    (hi[i], lo[i])
+-                })?;
+-                let near = floor.map(|f| f[local]);
+-                let solo = format.solo && page.aux_solo_ok(format.mode);
+-                if !solo && page.refine(policy.min_gain) {
++                let Pending { ci, page, near } = read(x, y)?;
++                let demand = page.demand(&format, policy);
++                if demand == Demand::Fine {
+                     pending[count] = Some(Pending { ci, page, near });
+                     count += 1;
+                     if count == N {
+-                        flush(&mut pending, &format, dir, dirty, &mut sink, &mut claims)?;
++                        flush(&mut pending, &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
+                         count = 0;
+                     }
+                 } else {
+                     // A known empty, a uniform bound or an explicit SOLO
+                     // mask breaks adjacency. It consumes no physical slot.
+                     if count != 0 {
+-                        flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims)?;
++                        flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
+                         count = 0;
+                     }
+-                    format.store(dir, ci as usize, &page, page.coarse, near, solo)?;
++                    format.store(dir, ci as usize, &page, page.coarse, near, demand == Demand::Solo)?;
+                 }
+             }
+             if count != 0 {
+-                flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims)?;
++                flush(&mut pending[..count], &format, dir, dirty, &mut sink, &mut claims, Batch::Row)?;
+             }
+         }
+         Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R7 S3. M2 pins both regular files before loading this assembly step."""
++"""R8 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,8 +16,8 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R7 S3.') or not data.startswith(b"//! R02 / 07 / R7 / S3."):
+-        raise ValueError("S3 requires adjacent R7 sources")
++    if not step.startswith(b'"""R8 S3.') or not data.startswith(b"//! R02 / 07 / R8 / S3."):
++        raise ValueError("S3 requires adjacent R8 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 

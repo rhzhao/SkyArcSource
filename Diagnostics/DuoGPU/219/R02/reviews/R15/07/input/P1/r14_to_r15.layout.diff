@@ -1,0 +1,300 @@
+--- ../../../../reviews/R14/07/input/P1/layout.rs	2026-12-20 06:44:56
++++ layout.rs	2026-12-20 06:52:47
+@@ -1,5 +1,16 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R14 (v14).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R15 (v15).
+ //!
++//! R15 on top of R14: no format, ABI, addressing, shader or switch change and
++//! no signature changed. (A) One new entry, `budget_items` (`BudgetAsk` ->
++//! `BudgetItems`), with `budget_bound` for the buffers really obtained:
++//! checked, allocation-free, one direction; column words, DIR and POOL
++//! logical and bound-to-granule sizes, mirror and its free list as separate
++//! items. It refuses illegal columns or flags, a wrong ABI, an illegal
++//! granule and any truncation, and it reuses `dir_items` and `tail_words`.
++//! (B) The only existing body touched: `validate_abi` keeps its slot bitmap
++//! on the stack up to 16384 pages instead of allocating it per call.
++//! R15 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R14 on top of R13: additions only, no existing function body changed, no
+ //! format, ABI, addressing, shader or switch change. (A) Checked byte
+ //! formulas item by item, to be shared with P2: `DirItems`, `dir_items`,
+@@ -1224,7 +1235,18 @@
+             return Err(Fault::Pool);
+         }
+         // Each slot belongs to at most one coarse cell of a directory.
+-        let mut seen = zeroed((cap as usize + 31) / 32).ok_or(Fault::Size)?;
++        // R15: up to SEEN_STACK_PAGES pages the bitmap lives on the stack
++        // (2 KiB), so the gate before every publication allocates nothing
++        // for the usual capacity. A larger capacity still uses the heap.
++        let seen_words = (cap as usize + 31) / 32;
++        let mut seen_small = [0u32; SEEN_STACK_PAGES / 32];
++        let mut seen_large: Vec<u32>;
++        let seen: &mut [u32] = if seen_words <= seen_small.len() {
++            &mut seen_small[..seen_words]
++        } else {
++            seen_large = zeroed(seen_words).ok_or(Fault::Size)?;
++            &mut seen_large[..]
++        };
+         let empty = EMPTY[0].to_bits();
+         for (ci, e) in words[HEAD_WORDS..table]
+             .chunks_exact(COARSE_WORDS)
+@@ -4113,7 +4135,164 @@
+     Ok(slots)
+ }
+ 
+-// R3 to R14: written by hand, never formatted, compiled or run. Only the R1
++// ---- R15: one checked, allocation-free budget entry -------------------------
++//
++// One direction, one DIR, one pool, asked before anything is allocated. It
++// reuses `dir_items` and `tail_words` (R14), `SLOT_LIMIT` (R12) and the very
++// legality functions of the builder. How many copies exist (ring, staged,
++// both directions) is the owner's multiplier. Fixed 132-word pages only.
++
++/// Pages up to which `validate_abi` keeps its slot bitmap on the stack.
++const SEEN_STACK_PAGES: usize = 16384;
++/// The buffer really bound for a pool of zero pages.
++pub const POOL_PLACEHOLDER_BYTES: u64 = 16;
++
++/// What a builder is about to allocate for one direction. Plain data.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct BudgetAsk {
++    /// Fine grid, both axes multiples of 8, coarse axes 1..=2048.
++    pub grid: [u32; 2],
++    /// `FLAG_UPPER`, optionally with `FLAG_LOWER`.
++    pub flags: u32,
++    /// `COL_*` request bits.
++    pub columns: u32,
++    /// `MAGIC` or `MAGIC_ROWS`. `MAGIC` must not come with `COL_ROWS`.
++    pub abi: u32,
++    /// Slots of the one pool. Zero is legal.
++    pub page_cap: u32,
++    /// Granule in bytes of the buffers really bound: a power of two, >= 4.
++    pub align: u32,
++    /// Whole-pool mode keeps a CPU mirror of the pool; direct mode does not.
++    pub mirrored: bool,
++}
++/// The answer, item by item. A field ending in `_words` counts u32 words, one
++/// ending in `_bytes` counts bytes. Logical = declared size; bound = rounded
++/// up to the granule, with the placeholder for a pool of zero pages.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct BudgetItems {
++    /// One DIR in logical bytes, item by item.
++    pub dir: DirItems,
++    /// Words of the tail columns, the number `PeakInput::columns_words` wants.
++    pub tail_words: usize,
++    /// Logical words of one DIR, the length of `DirBuf::words`.
++    pub dir_words: u32,
++    pub dir_bound_bytes: u64,
++    /// `page_cap * 132`.
++    pub pool_words: u32,
++    /// `page_cap * 528`, zero for zero pages.
++    pub pool_bytes: u64,
++    pub pool_bound_bytes: u64,
++    /// CPU mirror of the pool in whole-pool mode, zero in direct mode.
++    pub mirror_bytes: u64,
++    /// `PoolBuf::free` in whole-pool mode, 4 bytes per slot; zero in direct mode.
++    pub mirror_free_bytes: u64,
++}
++impl BudgetItems {
++    /// One DIR, logical bytes.
++    pub fn dir_bytes(&self) -> Option<u64> {
++        self.dir.total()
++    }
++    /// One bound DIR plus the bound pool.
++    pub fn gpu_bytes(&self) -> Option<u64> {
++        self.dir_bound_bytes.checked_add(self.pool_bound_bytes)
++    }
++    /// One CPU copy of the DIR plus the mirror and its free list.
++    pub fn cpu_bytes(&self) -> Option<u64> {
++        self.dir
++            .total()?
++            .checked_add(self.mirror_bytes)?
++            .checked_add(self.mirror_free_bytes)
++    }
++    /// `frame[2]` and `frame[3]` for buffers of exactly the bound sizes.
++    pub fn frame_words(&self) -> Option<[u32; 2]> {
++        Some([
++            u32::try_from(self.dir_bound_bytes / 4).ok()?,
++            u32::try_from(self.pool_bound_bytes / 4).ok()?,
++        ])
++    }
++}
++/// `align` must be a power of two.
++fn align_up(bytes: u64, align: u64) -> Option<u64> {
++    Some(bytes.checked_add(align - 1)? & !(align - 1))
++}
++/// The one budget entry. Allocates nothing and touches no buffer.
++/// `Fault::Check`: illegal flags or columns, by the builder's own rules.
++/// `Fault::Magic`: an unknown ABI, or `MAGIC` together with `COL_ROWS`
++/// (`MAGIC_ROWS` without the bit is accepted, as `DirBuf::with_abi` does).
++/// `Fault::Pool`: a capacity above `SLOT_LIMIT`. `Fault::Budget`: a granule
++/// that is not a power of two or below 4. `Fault::Grid`: an illegal grid.
++/// `Fault::Size`: any overflow.
++pub fn budget_items(ask: &BudgetAsk) -> Result<BudgetItems, Fault> {
++    if !flags_legal(ask.flags) || !columns_legal(ask.flags, ask.columns) {
++        return Err(Fault::Check);
++    }
++    if !abi_known(ask.abi) || (ask.abi == MAGIC && ask.columns & COL_ROWS != 0) {
++        return Err(Fault::Magic);
++    }
++    if ask.page_cap > SLOT_LIMIT {
++        return Err(Fault::Pool);
++    }
++    if ask.align < 4 || !ask.align.is_power_of_two() {
++        return Err(Fault::Budget);
++    }
++    let dir = dir_items(ask.grid, ask.columns).ok_or(Fault::Grid)?;
++    let tail = tail_words(ask.grid, ask.columns).ok_or(Fault::Size)?;
++    let dir_bytes = dir.total().ok_or(Fault::Size)?;
++    let dir_words = u32::try_from(dir_bytes / 4).map_err(|_| Fault::Size)?;
++    let align = ask.align as u64;
++    let dir_bound_bytes = align_up(dir_bytes, align).ok_or(Fault::Size)?;
++    let pool_words = ask
++        .page_cap
++        .checked_mul(PAGE_WORDS as u32)
++        .ok_or(Fault::Size)?;
++    let pool_bytes = ask.page_cap as u64 * PAGE_BYTES as u64;
++    let pool_bound_bytes =
++        align_up(pool_bytes.max(POOL_PLACEHOLDER_BYTES), align).ok_or(Fault::Size)?;
++    let (mirror_bytes, mirror_free_bytes) = if ask.mirrored {
++        (pool_bytes, 4 * ask.page_cap as u64)
++    } else {
++        (0, 0)
++    };
++    Ok(BudgetItems {
++        dir,
++        tail_words: tail,
++        dir_words,
++        dir_bound_bytes,
++        pool_words,
++        pool_bytes,
++        pool_bound_bytes,
++        mirror_bytes,
++        mirror_free_bytes,
++    })
++}
++/// After allocating: the two buffers really obtained, in BYTES, against the
++/// budget. Returns the two word counts for the frame. `Fault::Size`: a size
++/// that is not a multiple of 4, a DIR buffer shorter than the logical DIR (a
++/// word count passed as bytes lands here, being four times too small), or a
++/// word count beyond u32. `Fault::Pool`: a pool buffer shorter than the
++/// logical pool or than the placeholder.
++pub fn budget_bound(
++    items: &BudgetItems,
++    dir_bound_bytes: u64,
++    pool_bound_bytes: u64,
++) -> Result<[u32; 2], Fault> {
++    if dir_bound_bytes % 4 != 0 || pool_bound_bytes % 4 != 0 {
++        return Err(Fault::Size);
++    }
++    let dir_bytes = items.dir.total().ok_or(Fault::Size)?;
++    if dir_bound_bytes < dir_bytes {
++        return Err(Fault::Size);
++    }
++    if pool_bound_bytes < items.pool_bytes.max(POOL_PLACEHOLDER_BYTES) {
++        return Err(Fault::Pool);
++    }
++    Ok([
++        u32::try_from(dir_bound_bytes / 4).map_err(|_| Fault::Size)?,
++        u32::try_from(pool_bound_bytes / 4).map_err(|_| Fault::Size)?,
++    ])
++}
++
++// R3 to R15: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6001,6 +6180,93 @@
+     }
+ 
+     #[test]
++    fn r15_budget() {
++        let ask = BudgetAsk {
++            grid: [1024, 1024],
++            flags: FLAG_LOWER | FLAG_UPPER,
++            columns: 0,
++            abi: MAGIC,
++            page_cap: 16384,
++            align: 16384,
++            mirrored: true,
++        };
++        let it = budget_items(&ask).unwrap();
++        assert_eq!((it.tail_words, it.dir_words, it.dir_bound_bytes), (0, 65_568, 278_528));
++        assert_eq!((it.pool_words, it.pool_bytes), (2_162_688, 8_650_752));
++        assert_eq!((it.pool_bound_bytes, it.mirror_bytes), (8_650_752, 8_650_752));
++        assert_eq!((it.mirror_free_bytes, it.dir_bytes()), (65_536, Some(262_272)));
++        assert_eq!((it.gpu_bytes(), it.cpu_bytes()), (Some(8_929_280), Some(8_978_560)));
++        assert_eq!(it.frame_words(), Some([69_632, 2_162_688]));
++        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let cols = budget_items(&BudgetAsk { columns: all, ..ask }).unwrap();
++        assert_eq!((cols.tail_words, cols.dir_bytes()), (86_016, Some(606_336)));
++        assert_eq!(cols.dir_bound_bytes, 622_592);
++
++        // The numbers are those of a directory and a pool really built that way.
++        let small = BudgetAsk {
++            grid: [16, 16],
++            page_cap: 8,
++            align: 4,
++            ..ask
++        };
++        let s = budget_items(&small).unwrap();
++        let built = DirBuf::with_columns(&view([16, 16]), T, 8, small.flags, 0).unwrap();
++        assert_eq!(s.dir_words as usize, built.words.len());
++        assert_eq!(s.pool_words as usize, PoolBuf::new(8).unwrap().words.len());
++        assert_eq!(s.frame_words(), Some([built.words.len() as u32, 8 * 132]));
++
++        // Direct mode and zero pages: no mirror, the placeholder is what gets bound.
++        let direct = BudgetAsk {
++            page_cap: 0,
++            mirrored: false,
++            ..ask
++        };
++        let d = budget_items(&direct).unwrap();
++        assert_eq!((d.pool_bytes, d.pool_bound_bytes), (0, 16_384));
++        assert_eq!((d.mirror_bytes, d.mirror_free_bytes), (0, 0));
++        let tight = budget_items(&BudgetAsk { align: 16, ..direct }).unwrap();
++        assert_eq!(tight.pool_bound_bytes, 16);
++
++        // Refusals: grid, columns and flags, ABI, capacity, granule.
++        let bad = |a: BudgetAsk| budget_items(&a).err();
++        assert_eq!(bad(BudgetAsk { grid: [1024, 1020], ..ask }), Some(Fault::Grid));
++        let both = COL_AUX_EMPTY | COL_AUX_COVER;
++        assert_eq!(bad(BudgetAsk { columns: both, ..ask }), Some(Fault::Check));
++        assert_eq!(bad(BudgetAsk { columns: COL_AUX_SOLO, ..ask }), Some(Fault::Check));
++        assert_eq!(bad(BudgetAsk { columns: 1 << 20, ..ask }), Some(Fault::Check));
++        let upper_only = BudgetAsk {
++            flags: FLAG_UPPER,
++            columns: COL_AUX_COVER,
++            ..ask
++        };
++        assert_eq!(bad(upper_only), Some(Fault::Check));
++        assert_eq!(bad(BudgetAsk { flags: FLAG_LOWER, ..ask }), Some(Fault::Check));
++        assert_eq!(bad(BudgetAsk { columns: COL_ROWS, ..ask }), Some(Fault::Magic));
++        assert_eq!(bad(BudgetAsk { abi: 7, ..ask }), Some(Fault::Magic));
++        assert_eq!(bad(BudgetAsk { abi: MAGIC_ROWS, ..ask }), None);
++        assert_eq!(bad(BudgetAsk { page_cap: 1 << 24, ..ask }), Some(Fault::Pool));
++        assert_eq!(bad(BudgetAsk { align: 24, ..ask }), Some(Fault::Budget));
++        assert_eq!(bad(BudgetAsk { align: 2, ..ask }), Some(Fault::Budget));
++
++        // The buffers really obtained, in bytes.
++        assert_eq!(budget_bound(&it, 278_528, 8_650_752), Ok([69_632, 2_162_688]));
++        assert_eq!(budget_bound(&it, 262_272, 8_667_136), Ok([65_568, 2_166_784]));
++        // A word count passed as bytes, an odd size, a short pool.
++        assert_eq!(budget_bound(&it, 65_568, 8_650_752), Err(Fault::Size));
++        assert_eq!(budget_bound(&it, 262_274, 8_650_752), Err(Fault::Size));
++        assert_eq!(budget_bound(&it, 278_528, 8_650_748), Err(Fault::Pool));
++        assert_eq!(budget_bound(&d, 278_528, 12), Err(Fault::Pool));
++        assert_eq!(budget_bound(&d, 278_528, 16), Ok([69_632, 4]));
++
++        // `validate_abi` on both sides of its stack bitmap.
++        let (hi, lo) = scene();
++        let (big, big_pool, _) = build([16, 16], 20_000, &hi, &lo);
++        assert_eq!(big.check(big_pool.words.len(), S, T, MAGIC), Ok(()));
++        let (usual, usual_pool, _) = build([16, 16], 16_384, &hi, &lo);
++        assert_eq!(usual.check(usual_pool.words.len(), S, T, MAGIC), Ok(()));
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

@@ -1,0 +1,357 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R20. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R21. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -254,8 +254,13 @@
+     /// omitted. P2 can retain X alongside the row bands for dirty runs.
+     #[inline]
+     pub fn project(&self, tri: [V; 3]) -> Option<FaceBin> {
++        self.projected(project_points(&self.view, tri)?)
++    }
++
++    #[inline]
++    fn projected(&self, points: [Point; 3]) -> Option<FaceBin> {
+         let v = &self.view;
+-        let (lo, hi) = bounds(&project_points(v, tri)?)?;
++        let (lo, hi) = bounds(&points)?;
+         let axis = |k: usize, pitch: f64| {
+             let pad = light07::PAD / pitch + 1.0;
+             let start = (lo[k] - pad).floor().max(0.0) as u32;
+@@ -1366,6 +1371,13 @@
+         if cache.projection_bytes()? != charge.peak {
+             return Err(Fault::Check);
+         }
++        // A refused trial has no resident bytes. Keep its high-water mark
++        // even when P2 aborts this ticket without ever starting a worker.
++        if visits.iter().any(|&n| n > super::upload::DIRECTION_BUDGET) {
++            drop(cache);
++            charge.budget_refused = true;
++            return Err(Fault::Budget);
++        }
+         charge.retained = u64::try_from(cache.memory.resident).map_err(|_| Fault::Size)?;
+         Ok((cache, visits))
+     }
+@@ -2137,12 +2149,93 @@
+ /// Successful u32 prefixes bound the list. This is a payload bound, not
+ /// permission to ignore old capacity, allocator rounding or plane storage.
+ pub fn day_csr_bound(grid: [u32; 2], triangles: usize, rows: u32) -> Result<u64, Fault> {
++    let [retained, fill] = csr_columns(grid, triangles, rows, None)?;
++    retained.checked_add(fill).ok_or(Fault::Size)
++}
++
++/// [band + start + list, ordinary P2 scatter cursors], bytes. An exact
++/// reference count is usable only after scanning all final AS faces.
++fn csr_columns(
++    grid: [u32; 2], triangles: usize, rows: u32, complete: Option<u64>,
++) -> Result<[u64; 2], Fault> {
+     day_band_bound(grid, triangles, rows)?;
+     let n = u64::try_from(triangles).map_err(|_| Fault::Size)?;
+     let b = u64::from(grid[1].div_ceil(rows));
+-    let refs = n.checked_mul(b).ok_or(Fault::Size)?.min(u64::from(u32::MAX));
+-    n.checked_add(refs).and_then(|x| x.checked_add(2 * b + 1))
+-        .and_then(|x| x.checked_mul(4)).ok_or(Fault::Size)
++    let limit = n.checked_mul(b).ok_or(Fault::Size)?.min(u64::from(u32::MAX));
++    let refs = complete.unwrap_or(limit);
++    if refs > limit {
++        return Err(Fault::Size);
++    }
++    let retained = n.checked_add(refs).and_then(|x| x.checked_add(b + 1))
++        .and_then(|x| x.checked_mul(4)).ok_or(Fault::Size)?;
++    Ok([retained, 4 * b])
++}
++
++/// Post-selection only, on the full-build M2 selection format. A nonempty
++/// or lent workspace needs separate admission, not a zero-gather discount.
++/// Return a replacement P2 split, never an incremental charge on top of it.
++pub fn day_peak<M: super::upload::GpuMem>(
++    solar: &super::upload::Solar<M, dirty::Key>, plan: &dirty::Plan,
++    schedule: &super::upload::Plan, actual: dirty::AsStamp, points: &[V],
++    overheads: &super::upload::Overheads,
++) -> Result<super::upload::PeakSplit, Fault> {
++    let shape = solar.shape();
++    let selected = solar.paths(schedule);
++    if !plan.all() || plan.paths().map(|p| p.selected) != Some(selected.bits())
++        || plan.abi() != solar.abi() || !plan.matches_backend(shape.columns, selected.direct, selected.runs)
++        || plan.key().inputs.selection != (u64::from(shape.page_cap) | u64::from(shape.flags) << 32)
++        || selected.reuse_bins || selected.runs && selected.cluster
++        || selected.quad != super::upload::Quad::Off
++    {
++        return Err(Fault::Check);
++    }
++    if solar.workspace_bytes() != Some(0) {
++        return Err(Fault::Budget);
++    }
++    plan.with_as_points(actual, points, |_| ()).map_err(|_| Fault::Snapshot)?;
++    let request = plan.upload_with_columns(None, shape.columns).map_err(|_| Fault::Snapshot)?;
++    let view = request.view();
++    let n = actual.triangles;
++    let rows = schedule.strip_rows;
++    if !supported(view) || light07::day_of(view.s) != Some(true)
++        || request.bin_key(points.len(), rows).is_none()
++        || dirty::Projection::of(view).ok() != Some(plan.key().inputs.projection)
++    {
++        return Err(Fault::Snapshot);
++    }
++    let bins = day_csr_bound(view.grid, n, rows)?;
++    let base = super::upload::PeakInput {
++        grid: view.grid, triangles: n, bands_per_tri: view.grid[1].div_ceil(rows) as usize,
++        columns_words: super::layout::tail_words(view.grid, shape.columns).ok_or(Fault::Size)?,
++    };
++    let spec = solar.peer_spec(schedule, base, None, false)?;
++    let locked_gather_free = solar.gather_free(schedule, &spec)
++        && day_indexed_ok(true, shape.flags, selected.fused, true, selected.day_projection);
++    let mut split = solar.peak_split(schedule, &spec, overheads)?;
++    let items = &mut split.items;
++    let full_copy = (n as u64).checked_mul(36 * schedule.threads.clamp(1, 64) as u64)
++        .ok_or(Fault::Size)?;
++    if (items.gather == 0) != locked_gather_free
++        || !locked_gather_free && items.gather < full_copy
++        || selected.day_projection != spec.projection_bytes.is_some()
++        || items.projection != spec.projection_bytes.unwrap_or(0)
++    {
++        return Err(Fault::Check);
++    }
++    // Retain P2's own plane/window, writer, ledger and lifetime split.
++    // candidate_split may zero gather after constructing the raw totals.
++    // Reconstruct those totals once, using the final columns only.
++    items.bins = bins;
++    items.bins_or_projection = bins.max(items.projection);
++    split.exclusive = items.bins_or_projection;
++    items.transient = [items.planes, items.bins_or_projection, items.dusk, items.gather,
++        items.claimed, items.s3_staging, items.local].into_iter()
++        .try_fold(0u64, |acc, n| acc.checked_add(n).ok_or(Fault::Size))?;
++    items.total = items.resident.checked_add(items.transient).ok_or(Fault::Size)?;
++    if !request.live() || solar.workspace_bytes() != Some(0) {
++        return Err(Fault::Snapshot);
++    }
++    Ok(split)
+ }
+ 
+ /// One job, independent of the number of worker threads. The optional
+@@ -2159,8 +2252,193 @@
+     }
+     let n = triangles.checked_add(triangles.div_ceil(DAY_BAND_GROUP)).ok_or(Fault::Size)?;
+     u64::try_from(storage_bytes::<[u16; 2]>(n)?).map_err(|_| Fault::Size)
++}
++
++/// One independent complete CSR for one S6 capability. Only the input
++/// positions are shared. No retained cross-frame pointer or second list.
++pub struct PreSegment<'a> {
++    request: dirty::Upload,
++    points: &'a [V],
++    rows: u32,
++    flags: u32,
++    day: bool,
++    band: Vec<[u16; 2]>,
++    start: Vec<u32>,
++    list: Vec<u32>,
++}
++
++impl<'a> PreSegment<'a> {
++    fn route(plan: &dirty::Plan, day: bool, flags: u32) -> Result<(), Fault> {
++        let choice = plan.paths().ok_or(Fault::Snapshot)?;
++        let path = super::upload::Paths::from_bits(choice.selected).ok_or(Fault::Check)?;
++        if !plan.ticket().live() || !plan.all() || path.reuse_bins || path.share
++            || plan.key().inputs.selection >> 32 != u64::from(flags)
++            || path.runs && path.cluster || flags != (FLAG_UPPER | FLAG_LOWER)
++            || !super::index::indexed_ok(Some(day), true, flags, path.fused,
++                path.quad == super::upload::Quad::Off, path.day_projection)
++        {
++            return Err(Fault::Check);
++        }
++        Ok(())
++    }
++
++    fn new(
++        plan: &dirty::Plan, day: bool, points: &'a [V], rows: u32, flags: u32,
++        budget: &mut DayBudget,
++    ) -> Result<Self, Fault> {
++        Self::route(plan, day, flags)?;
++        let request = plan.upload(None).map_err(|_| Fault::Snapshot)?;
++        let view = request.view();
++        let key = request.key();
++        if request.coarse().is_some() || request.bin_key(points.len(), rows).is_none()
++            || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++            || light07::day_of(view.s) != Some(day)
++            || !day && !super::lower::dusk_ready(view, view.s)
++        {
++            return Err(Fault::Snapshot);
++        }
++        let n = points.len() / 3;
++        let bands = view.grid[1].div_ceil(rows) as usize;
++        csr_columns(view.grid, n, rows, Some(0))?;
++        let band = day_storage(n, budget)?;
++        let mut start = day_storage(bands + 1, budget)?;
++        start.resize(bands + 1, 0);
++        Ok(Self { request, points, rows, flags, day, band, start, list: Vec::new() })
++    }
++
++    fn count(&mut self, interval: [u16; 2], refs_left: &mut usize) -> Result<(), Fault> {
++        let [lo, hi] = interval;
++        if interval != [1, 0] {
++            if lo > hi || hi as usize + 1 >= self.start.len() {
++                return Err(Fault::Check);
++            }
++            *refs_left = refs_left.checked_sub(usize::from(hi - lo) + 1).ok_or(Fault::Budget)?;
++            for k in lo..=hi {
++                let count = &mut self.start[k as usize + 1];
++                *count = count.checked_add(1).ok_or(Fault::Budget)?;
++            }
++        }
++        self.band.push(interval);
++        Ok(())
++    }
++
++    fn prefix(&mut self) -> Result<usize, Fault> {
++        if !self.request.live() || self.band.len() != self.points.len() / 3 {
++            return Err(Fault::Snapshot);
++        }
++        let mut total = 0u32;
++        for end in &mut self.start[1..] {
++            total = total.checked_add(*end).ok_or(Fault::Budget)?;
++            *end = total;
++        }
++        let [retained, _] = csr_columns(self.request.view().grid, self.band.len(),
++            self.rows, Some(u64::from(total)))?;
++        usize::try_from(retained).map_err(|_| Fault::Size)
++    }
++
++    fn scatter(&mut self, budget: &mut DayBudget) -> Result<(), Fault> {
++        if !self.request.live() {
++            return Err(Fault::Snapshot);
++        }
++        let last = self.start.len() - 1;
++        let total = self.start[last];
++        self.list = day_storage(total as usize, budget)?;
++        self.list.resize(total as usize, 0);
++        // The end of each row doubles as its descending fill cursor.
++        // Descending original face ids thus yield ascending row contents.
++        for (id, &[lo, hi]) in self.band.iter().enumerate().rev() {
++            if id % 1024 == 0 && !self.request.live() {
++                return Err(Fault::Snapshot);
++            }
++            for k in lo..=hi {
++                let cursor = &mut self.start[k as usize + 1];
++                *cursor = cursor.checked_sub(1).ok_or(Fault::Check)?;
++                *self.list.get_mut(*cursor as usize).ok_or(Fault::Check)? = id as u32;
++            }
++        }
++        self.start.copy_within(1.., 0);
++        self.start[last] = total;
++        Ok(())
++    }
++
++    pub fn bytes(&self) -> usize {
++        // All three capacities passed the same checked DayBudget.
++        4 * (self.band.capacity() + self.start.capacity() + self.list.capacity())
++    }
++
++    /// Call once per direction before launching workers. Even identical
++    /// epoch numbers from independent trackers do not identify a ticket.
++    pub fn indexed(&self, plan: &dirty::Plan) -> Result<super::index::Indexed<'_>, Fault> {
++        Self::route(plan, self.day, self.flags)?;
++        if !self.request.ticket().same(plan.ticket()) || self.request.key() != plan.key() {
++            return Err(Fault::Snapshot);
++        }
++        let source = super::index::Indexed::borrow_for(
++            plan.layout_ticket(), self.request.view(), self.points, self.rows,
++            &self.band, &self.start, &self.list, true, self.flags, false, true, false,
++        )?;
++        if !self.request.live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(source)
++    }
+ }
+ 
++/// J07-R10-01, opt-in full-build form. Call before either ordinary bin
++/// allocation. The caller charges both CSRs together, and the one existing
++/// producer stream once. A failure drops both private outputs.
++pub fn presegment_pair<'a>(
++    plans: [&dirty::Plan; 2], actual: dirty::AsStamp, points: &'a [V],
++    rows: [u32; 2], flags: [u32; 2], bytes: usize,
++) -> Result<[PreSegment<'a>; 2], Fault> {
++    let [day, dusk] = plans;
++    let (a, b) = (day.key(), dusk.key());
++    if day.ticket().same(dusk.ticket()) || !actual.matches(a) || !actual.matches(b)
++        || a.world != b.world || a.inputs.selection != b.inputs.selection
++        || actual.vertex_count().ok() != Some(points.len())
++    {
++        return Err(Fault::Snapshot);
++    }
++    // Both S6 capabilities check the very same immutable producer slice
++    // before and after the pass. Neither borrowed callback parameter escapes.
++    day.with_as_points(actual, points, |p| {
++        dusk.with_as_points(actual, p, |stream| {
++            let mut budget = DayBudget { limit: bytes, peak: 0 };
++            let mut left = PreSegment::new(day, true, points, rows[0], flags[0], &mut budget)?;
++            let mut right = PreSegment::new(dusk, false, points, rows[1], flags[1], &mut budget)?;
++            let first = BinGrid::new(left.request.view(), rows[0]).ok_or(Fault::Grid)?;
++            let second = BinGrid::new(right.request.view(), rows[1]).ok_or(Fault::Grid)?;
++            // Account for both eventual lists before walking a huge span.
++            let mut refs_left = budget.remaining() / std::mem::size_of::<u32>();
++            for (id, face) in stream.chunks_exact(3).enumerate() {
++                if id % 1024 == 0 && (!left.request.live() || !right.request.live()) {
++                    return Err(Fault::Snapshot);
++                }
++                let tri = [face[0], face[1], face[2]];
++                if !tri.iter().flatten().all(|x| x.abs() <= light07::DOMAIN) {
++                    return Err(Fault::NonFinite);
++                }
++                let span = |grid: &BinGrid| {
++                    grid.projected(tri.map(|v| grid.view.project(v)))
++                        .map(FaceBin::bands).ok_or(Fault::NonFinite)
++                };
++                left.count(span(&first)?, &mut refs_left)?;
++                right.count(span(&second)?, &mut refs_left)?;
++            }
++            let need = left.prefix()?.checked_add(right.prefix()?).ok_or(Fault::Size)?;
++            if need > bytes {
++                return Err(Fault::Budget);
++            }
++            left.scatter(&mut budget)?;
++            right.scatter(&mut budget)?;
++            if left.bytes().checked_add(right.bytes()) != Some(budget.peak) {
++                return Err(Fault::Check);
++            }
++            Ok([left, right])
++        }).map_err(|_| Fault::Snapshot)?
++    }).map_err(|_| Fault::Snapshot)?
++}
++
+ enum DaySource<'a> {
+     Csr { start: &'a [u32], list: &'a [u32] },
+     // Prefix of group envelopes, then one inclusive interval per AS face.
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R20 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R21 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "72113accf5746a868b0ffb4cfd86864b6d97bd8698a82f0531225b12ce60dcab"
++PAYLOAD_SHA = "24975a3fa3a46161c575159a70c864d6d41bbf9c433fdecfb2b022fd909aa90a"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R20 S1.') or not src.startswith(b"//! R02 07/S1 R20."):
+-        raise ValueError("S1 requires the R20 pair")
++    if not body.startswith(b'"""R21 S1.') or not src.startswith(b"//! R02 07/S1 R21."):
++        raise ValueError("S1 requires the R21 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R20 patch")
++        raise ValueError("S1 payload differs from this R21 patch")
+     return src, sha256(body).digest()
+ 
+ 

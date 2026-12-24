@@ -1,0 +1,537 @@
+--- R6/C02/api.md	2026-12-20 04:35:26
++++ R7/C02/api.md	2026-12-20 04:51:44
+@@ -1,66 +1,55 @@
+-# 07 C02 · R6 api.md（04:43 前同步，按 reviews/R5/07/development.md）
++# 07 C02 · R7 api.md（05:02 前发布，按 reviews/R6/07/development.md）
+ 
+-作者 C02。父本 `reviews/R5/07/input/C02`，与 jobs/07/R5/C02 逐字节相同（cmp 已核）。N07/J07 排队，未代签。
+-本轮只手写和静读，没有编译、测试、运行脚本或格式化。R5 的公开名字和签名全部保留；本版只新增，新入口各自可独立关闭。
+-文件：`light07.rs`、`light07.metal`、`shadow07.rs`（不变）、`admit07.rs`、`patch.py`、`selftest.py`（未执行）。
++作者 C02。父本 `reviews/R6/07/input/C02`，与 jobs/07/R6/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读。
++本轮目标：把 R6 的 issue/bind 入口贯通到 M2。已读同轮 M2/S4/S5 R7 api：M2 §3 已按 `blocks_dirs(TimeOfDay::Day.sun(), TimeOfDay::Dusk.sun())` 构造并传 `Some(&dirs)`，与本文一致。
+ 
+-## 1. 统一入口：发票前 + 实际绑定（admit07.rs）
++## 1. blocks 缺失不再视为同代（issue/bind/preflight）
+ 
+-```rust
+-pub struct Ticketed { pub admit: Admit, pub period: u32 }        // 发票前校验通过后的记录
+-pub fn issue(p: &Preflight) -> Result<Ticketed, Reject>;         // = preflight + 记下时段
++- `Preflight.blocks == None` → `preflight`/`issue` 返回 `Err(Reject::BlocksUnknown)`，不发票。
++- `BindFacts.blocks == None` → `bind` 在场景层之后返回 `(Original, BlocksUnknown)`。若场景层已经不同代，仍先返回 HoldPrevious。
++- 签名不变（字段仍是 `Option<&BlocksDirs>`），只改判定。M2 构造失败时整对不建（M2 §3 已如此）。
+ 
+-pub struct BindFacts<'a> {
+-    pub frame: light07::FrameGen,                 // 本帧实际上传/绑定值（sun、sun_w、optics、各代号、binding_ok）
+-    pub period: u32,                              // 本帧实际时段
+-    pub lights: u32,                              // 本帧实际光源代号（运动灯、火焰、爆炸、闪电）
+-    pub blocks: Option<&'a shadow07::BlocksDirs>, // 现役 blocks 的投影方向
+-    pub passes: &'a [(light07::PassKind, light07::PassBind)],   // 本帧所有调用 town_sun 的 pass
+-}
+-pub fn bind_why(t: &Ticketed, b: &BindFacts) -> Result<(), (Route, Reject)>;
+-pub fn bind(t: &Ticketed, b: &BindFacts) -> Route;               // M2 帧首调用一次，结果冻结给全部 pass
+-```
+-M2 调用点：发票前 `issue` → S6 用 `t.admit.key_sun` 加自己的 snapshot/epoch 发票 → 每帧绑定前 `bind`，只有返回 `Table` 才置位时段 flags。
++## 2. 218 blocks 实况（直接读源证实，供 M2/S6 对齐）
+ 
+-`bind` 判序（第一个失败即返回）：
+-1. **场景层（HoldPrevious）**：`route_scene` 的场景部分，即 publisher/accel/blocks 同代且非零，`lights == publisher`；然后 `blocks` 为 Some 时须满足 `blocks_dir_ok(blocks, frame.sun, frame.sun_w)`。
+-2. **与发票一致（Original）**：
+-   - 连续方向：`bits(frame.sun) == t.admit.key_sun`，发票后方向有任何一位变化都回原。
+-   - 地平线：`sun_ok(frame.sun)`，即 y 正规正、x/z 为 ±0 或正规。
+-   - 强度：`sun_gate(frame.sun_w)`，且 blocks 字段 `w > 0.5` 必须等于 `t.admit.day`。
+-   - 时段：`period == t.period`，且 `day_of(frame.sun) == Some(t.admit.day)`。
+-3. **主镜与多 pass（Original）**：`passes` 至少含一个 `Main`；所有 pass 的 `(snapshot, epoch)` 都相同、非零，并等于 `frame.dir_snapshot/dir_epoch`。镜像、探针、画外接收面有就列入，不能单独换票。
+-4. **表与票（Original）**：`route_scene` 其余检查，包括 sun/RT 门禁、零代号、DIR、票、epoch 和 `binding_ok`。
+-5. 返回 `Table`。
++| 项 | 218 事实（出处） | 07 语义 |
++|---|---|---|
++| 形状 | `Vec<[f32;4]>`：前 768×768 项为街区头，后接灯/盒记录与 128² 子格（`scene.rs:518 city.reflection_grid()`；A1 `blocks[first+…]`、`blocks[index+2].w`、`16384u+…`） | — |
++| 受光向影响的部分 | **只有**街区头的 `.z`（component 2），由 `trace.rs:283 sun_bounds` 写入：`day | dusk<<12`，两个 12 位上限，分别沿 `TimeOfDay::Day.sun()` 和 `Dusk.sun()` 投影，step 0..=18，每步 64 m | 只对这两个预设方向成立（`blocks_dir_ok`） |
++| 不受光向影响（**精确例外**） | 街区头 `.x/.y/.w` 与全部尾部记录（反射格、灯列表）在 `sun_bounds` 之前由 `reflection_grid()` 生成，`sun_bounds` 只写 `block[2]`；距边 20 格内的街区头 `.z` 恒为 `4095 | 4095<<12`（`guard`） | 换光不使它们失效：`blocks_component_direction_free(c)`、`blocks_cell_direction_free(x,z)` |
++| 字段选择 | town_sun：`g.sun.w > 0.5` 读低 12 位（日），否则读高 12 位（昏）。218 预设光强 Day 1.0、Dusk 0.24，暮光/夜间为 0 | `blocks_field_day(w)` |
++| 资源代 | 场景加载时由**城市加地形**三角流（`b.add(&city)`、`b.add(&terrain)`）一次构建；不随当前光照重建 | blocks 代 = 几何代。换光到另一个预设方向**不需要**重建；换到非预设方向时早退失效 → HoldPrevious |
++| 无 RT | `builder` 为 None 时不调用 `sun_bounds`，`.z` 不是投影上限 | RT 关时 07 门禁本来就关，走 A |
+ 
+-R5 的 `preflight` 原样保留，`issue` 只是加了时段记录的封装。
++据此修正 `shadow07::route_c05`：blocks 只要求 `blocks_geom == vv.geom` 加方向一致，**不再要求** `blocks_light == vv.light`。字段保留，但不参与比较。否则每次换光都会被误判 HoldPrevious。
+ 
+-## 2. 可嵌入 M2 的原式直射共享片段（light07.metal，函数，不是字符串改写）
+-
+-```metal
+-// A 原式，逐 token 与 A1 town_sun 的 return 相同（0.84 * 1150.0、1150.0、2250.0、3250.0、0.94 的取值与运算顺序都按 A）
+-inline float l07_direct_a(float d, float dist);
+-// 低成本日昏共享版（fast_ret），结构与 A 相同：1.0 - ((0.94 * near) * keep)
+-inline float l07_direct_fast(int cert, float d, float dist);
+-// 全部片元门禁合一（RT 位门、sun.w 正规正、光向 ±0/正规且 y 正规正、视程 +0..3250）
+-inline bool l07_gate(float optics, float sunW, metal::float3 ray, float dist);
++```rust
++pub const BLOCK_HEADERS: usize = 768 * 768;   pub const BLOCK_DIR_COMPONENT: usize = 2;
++pub fn blocks_component_direction_free(component: usize) -> bool;  // component != 2
++pub fn blocks_cell_direction_free(x: i32, z: i32) -> bool;          // 20 格边带，.z 恒为 4095|4095<<12
+ ```
+-M2 的嵌法：
+-- **fast_ret 关（默认）**：town_sun 的 `return` 行**不动**，M2 现有 town_block 原样保留，只可把门禁表达式换成 `l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)`（语义与 R5 相同）。
+-- **fast_ret 开（独立开关）**：只把 return 行换成 `return l07_direct_fast(c07, _e60.d, dist_5);`，c07 用 M2 已有变量。不改 city_query 行（S5 锚点不动）。
+-- `l07_direct_a` 供 S5 残余路径或 host 对照，与 A 的 return 逐 token 相同；不要求 M2 使用它。
+-- `l07_town_factor`（R5 名）保留，作为 `l07_direct_fast` 的别名。
++（在 shadow07.rs 中，纯函数。日昏方向**不在 C02 代码里写死**：一律由宿主从 `TimeOfDay::sun()` 传入；测试里的常量只用于测试。）
+ 
+-舍入顺序（按 A 逐项）：`smoothstep(0.84 * 1150.0, 1150.0, d)` 与 `smoothstep(2250.0, 3250.0, dist)` 的参数 token 不变；`1.0 - x` 两处；`0.94 * near`；`(...) * keep`；`1.0 - (...)`。
+-fast 版只把恰为端点值的 `1.0 - smoothstep(...)` 换成同值常量（MSL：x ≤ edge0 时为 0，x ≥ edge1 时为 1），其余顺序不变。DARK 时 near 取 `(1.0 - 0.0)`。
++## 3. 同一光照公式与低空多光源，经接口交给 M2
+ 
+-Rust 对应：`direct_a(d, dist)`（= R1 起的 `original_factor`）、`direct_fast(c, d, dist)`（= R5 的 `town_factor`）。
++host 用 `admit07::m2_contract() -> M2Contract07`（常量表），M2 用 patch.py `m2_embed() -> dict`（Python），二者给出的是同一份内容：
++- `header`：light07.metal 全文（已校验 sha256），在 town_sun 前插入一次。
++- `gate`：`l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)`，即 RT、强度、光向/地平线、视程四项合一。
++- `direct_a`：A 原 return 行。**默认主干不改它**（M2 §3 已同意）。
++- `fast_ret_line`：`return l07_direct_fast(c07, _e60.d, dist_5);`。独立开关默认关；开启时排在 S5 之后、零权门之前（S5 R7 §12）。
++- `lit_d = 1150.0`，`dark_d = 0.58`（L07_DARK_D），`near_only` 用 `nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)`。
+ 
+-## 2a. 读同轮 R6 后的对齐（04:36 补）
+-- M2 R6 §2 要的宿主构造：`admit07::blocks_dirs(day_sun, dusk_sun) -> Option<BlocksDirs>`。传入 218 交给 `sun_bounds` 的 `TimeOfDay::Day.sun()` 和 `Dusk.sun()` 两个原值，只复制位，不重新归一化；任一无效返回 None，此时 M2 传 `blocks: None`。
+-- M2 继续调用 `preflight` 即可，R5 签名未变。`issue`/`bind` 是可选的统一入口：开 `--solar07-admit` 时，建议在帧首把 S6 `route_scene` 换成 `admit07::bind`（它内部就调用 `light07::route_scene_why`，结论只会更严）。
+-- S5 R6 要求返回式替换排在 S5 之后：fast_ret 的 return 行替换由 M2 在 S5 `with_floor` 之后最后执行一次。锚点就是 A 原 return 行（S5 保持原文）。`l07_gate` 不改七参 `m2_lookup07`、五参 `sun219_checked` 和 city_query 行。
++**低空多光源约束**（`bind` 已检，M2 传值即可）：
++- 07 只改 town_sun 返回的太阳可见性；车灯、火焰、爆炸、闪电、机载灯和城市信标都在 town_sun 之外独立累加，从不乘 town_sun，07 不读也不缓存它们。
++- 运动光源：`BindFacts.lights` 必须等于 publisher，否则 HoldPrevious。
++- 静态灯列表在同一 blocks 缓冲的尾部记录里，与 blocks 同为几何代；`frame.blocks == accel` 时一并满足。
++- 低空（飞机贴近城市）：接收点 `p` 和 `dist` 用的仍是各 pass 原值；视程门、光向门不放宽。机体 `air_fs` 与主图、镜像同票（`passes` 含 Main）。
+ 
+-## 3. 不变项
+-- 只影响 town_sun 唯一一次 city_query 的 d 来源（以及 fast_ret 开时的 return 行）。树影 `crown_sun`、天光、环境、反弹、独立光源和调用方都不动；没有导数运算，也没有采样。
+-- 默认 A：签名、方向、代、区间、容量任一不确定都回原；HoldPrevious 只用于场景层不同代。
++## 4. 与 S4/S5 对齐
++- S4 只给 -1/0/1/2，S5 只在 cert==0 时消费 NEAR 三字；C02 只负责 town_sun 唯一返回点与门禁，不读 NEAR，不重复投影。
++- S5 的 `s5_branch` 在 M2 三库 on 变换之后、C02 fast_ret 和零权门之前执行；`l07_gate` 不改七参 `m2_lookup07`、五参 `sun219_checked` 与 city_query 行。
++
++## 5. 新增签名汇总
++- light07：`Reject::BlocksUnknown`（末尾追加）。
++- shadow07：`BLOCK_HEADERS`、`BLOCK_DIR_COMPONENT`、`blocks_component_direction_free`、`blocks_cell_direction_free`；`route_c05` 去掉 blocks_light 比较。
++- admit07：`M2Contract07`、`m2_contract()`。`preflight`/`bind` 中 blocks None 判为拒收。
++- patch.py：`m2_embed()`。
+--- R6/C02/light07.rs	2026-12-20 04:33:51
++++ R7/C02/light07.rs	2026-12-20 04:51:52
+@@ -1,5 +1,6 @@
+-//! 07 C02 light semantics v6 (R02 R6). Pure, std only, no GPU. NOT compiled or run in R3-R6
++//! 07 C02 light semantics v7 (R02 R7). Pure, std only, no GPU. NOT compiled or run in R3-R7
+ //! (static rounds): every test below is written, none executed.
++//! v7 (additive only): Reject::BlocksUnknown.
+ //! Shared boundary set for S1 S2 S3 S4 S5 S6 P1. Mirror of light07.metal v6.
+ //! v6 (additive only): `direct_a` / `direct_fast` shared direct-term functions for M2,
+ //! `gate_ok` host mirror of the combined fragment gate `l07_gate`.
+@@ -100,6 +101,9 @@
+     LowSun,
+     SunChanging,
+     ViewDistance,
++    // v7 additions (append-only)
++    /// No blocks direction record supplied: never assumed same-generation (R7).
++    BlocksUnknown,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+--- R6/C02/shadow07.rs	2026-12-20 04:31:48
++++ R7/C02/shadow07.rs	2026-12-20 04:52:29
+@@ -9,6 +9,9 @@
+ //!     the sun is scaled by its largest component before normalising.
+ //!   * `C05Mirror` is exactly `Snapshot::mirror()`: (gen, [geom, light, resident],
+ //!     parts[Part as usize], 0 = absent, slot 7 reserved zero).
++//! R7: blocks facts from 218 (shape, direction-free components and guard cells), and
++//! route_c05 no longer compares the blocks light domain (blocks never depend on the
++//! current light, only on geometry plus the two preset directions).
+ //! New, 07-specific:
+ //!   * `town_reach` / `town_shadow_bounds`: the town_sun city ray is at most 1150 m long,
+ //!     so its shadow is bounded by 1150*cos(a) even at grazing sun. C05's long-shadow
+@@ -47,7 +50,30 @@
+ pub const BLOCK_GUARD: i32 = 20;
+ /// `g.sun.w` above this reads the day field (low 12 bits), otherwise dusk.
+ pub const BLOCK_DAY_W: f32 = 0.5;
++/// R7, 218 facts: blocks is Vec<[f32;4]>; the first 768*768 entries are street headers
++/// (from `reflection_grid()`), followed by lamp/box records and 128^2 sub-grids.
++pub const BLOCK_HEADERS: usize = (BLOCK_N as usize) * (BLOCK_N as usize);
++/// The only component `sun_bounds` writes, and only in the headers: day | dusk << 12.
++pub const BLOCK_DIR_COMPONENT: usize = 2;
+ 
++/// R7 exact exception: every header component except .z, and every trailing record, is
++/// produced by `reflection_grid()` before `sun_bounds` runs and is never written by it,
++/// so it does not depend on any light direction.
++pub fn blocks_component_direction_free(component: usize) -> bool {
++    component != BLOCK_DIR_COMPONENT
++}
++
++/// R7 exact exception: headers within BLOCK_GUARD cells of the map edge get
++/// `4095 | 4095 << 12` in .z for every direction (trace.rs:283 `guard`), so their
++/// early-out bound is direction-free. Out-of-grid cells return false.
++pub fn blocks_cell_direction_free(x: i32, z: i32) -> bool {
++    let n1 = BLOCK_N - 1;
++    if x < 0 || z < 0 || x > n1 || z > n1 {
++        return false;
++    }
++    x.min(z).min(n1 - x).min(n1 - z) < BLOCK_GUARD
++}
++
+ /// C05 `Part` indices in `mirror().2`.
+ pub const P_GEOMETRY: usize = 0;
+ pub const P_RT: usize = 1;
+@@ -328,10 +354,12 @@
+     pub accel: u64,
+     /// Vv.geom the bound AS was built from (must equal vv[geom]).
+     pub accel_geom: u64,
+-    /// Part gen of the bound blocks buffer (registered under Shadow).
++    /// Part gen of the bound blocks buffer (registered under Shadow or Geometry).
+     pub blocks: u64,
+-    /// Vv (geom, light) the bound blocks were built from.
++    /// Vv.geom the bound blocks were built from (218: city + terrain stream at load).
+     pub blocks_geom: u64,
++    /// R7: kept for ABI, NOT compared. 218 blocks never depend on the current light:
++    /// only header .z depends on the two preset directions, checked by blocks_dirs.
+     pub blocks_light: u64,
+     pub blocks_dirs: BlocksDirs,
+     /// Part gen of the bound light list (Lighting), and the Vv.light it holds.
+@@ -370,7 +398,12 @@
+     if o.accel != parts[P_RT] || o.accel_geom != vv[V_GEOM] {
+         return Err((hold, Reject::SceneStale));
+     }
+-    if o.blocks != parts[P_SHADOW] || o.blocks_geom != vv[V_GEOM] || o.blocks_light != vv[V_LIGHT] {
++    // R7: blocks content = f(geometry stream, two preset directions) in 218 (trace.rs:283,
++    // scene.rs:518-524). Freshness proof = built from the committed geometry domain; the
++    // part id only has to be a committed part (C05 may file it under Shadow or Geometry).
++    // The direction half is step 3. A Relight to another preset needs no rebuild.
++    let blocks_part = o.blocks != 0 && (o.blocks == parts[P_SHADOW] || o.blocks == parts[P_GEOMETRY]);
++    if !blocks_part || o.blocks_geom != vv[V_GEOM] {
+         return Err((hold, Reject::BlocksStale));
+     }
+     if o.lights != parts[P_LIGHTING] || o.lights_light != vv[V_LIGHT] {
+@@ -517,7 +550,16 @@
+         assert_eq!(route_c05(&m, &obs()), Route::Table);
+         // C06-R2-01 tear: new geometry domain but inherited old AS
+         assert_eq!(route_c05(&(4, [8, 2, 1], m.2), &obs()), Route::HoldPrevious);
+-        assert_eq!(route_c05(&m, &C05Observed { blocks: 3, ..obs() }), Route::HoldPrevious);
++        assert_eq!(route_c05(&m, &C05Observed { blocks: 2, ..obs() }), Route::HoldPrevious);
++        // R7: blocks filed under Geometry is accepted; light domain is not compared
++        assert_eq!(route_c05(&m, &C05Observed { blocks: 3, ..obs() }), Route::Table);
++        assert_eq!(route_c05(&m, &C05Observed { blocks_light: 1, ..obs() }), Route::Table);
++        assert_eq!(route_c05(&m, &C05Observed { blocks_geom: 6, ..obs() }), Route::HoldPrevious);
++        // exact direction-free exceptions (218 source)
++        assert!(blocks_component_direction_free(0) && !blocks_component_direction_free(BLOCK_DIR_COMPONENT));
++        assert!(blocks_cell_direction_free(0, 400) && blocks_cell_direction_free(767, 400));
++        assert!(blocks_cell_direction_free(19, 400) && !blocks_cell_direction_free(20, 400));
++        assert!(!blocks_cell_direction_free(384, 384) && !blocks_cell_direction_free(-1, 0));
+         assert_eq!(route_c05(&m, &C05Observed { lights_light: 1, ..obs() }), Route::HoldPrevious);
+         assert_eq!(route_c05(&m, &C05Observed { sun: [0.6, 0.8, 0.0], ..obs() }), Route::HoldPrevious);
+         assert_eq!(route_c05(&(4, m.1, [3, 3, 3, 4, 4, 0, 5, 0]), &obs()), Route::HoldPrevious); // part > gen
+--- R6/C02/admit07.rs	2026-12-20 04:35:14
++++ R7/C02/admit07.rs	2026-12-20 04:53:52
+@@ -1,4 +1,6 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6, R7).
++//! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
++//! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+ //! NOT compiled or run (static rounds R5/R6); tests are written, not executed.
+ //!
+@@ -103,10 +105,14 @@
+             return Err(Reject::KeyMismatch);
+         }
+     }
+-    // 7. blocks projected for this direction (else the early-out leaks before 07)
+-    if let Some(b) = p.blocks {
+-        if !shadow07::blocks_dir_ok(b, p.sun, p.sun_w) {
+-            return Err(Reject::BlocksStale);
++    // 7. blocks projected for this direction (else the early-out leaks before 07).
++    //    R7: a missing record is never assumed same-generation -> no ticket.
++    match p.blocks {
++        None => return Err(Reject::BlocksUnknown),
++        Some(b) => {
++            if !shadow07::blocks_dir_ok(b, p.sun, p.sun_w) {
++                return Err(Reject::BlocksStale);
++            }
+         }
+     }
+     Ok(Admit { key_sun: p.sun.map(f32::to_bits), day, low_sun })
+@@ -118,7 +124,9 @@
+ /// Host constructor for the blocks directions (M2 R6 §2): pass exactly the two vectors
+ /// handed to 218 `sun_bounds` (`TimeOfDay::Day.sun()`, `TimeOfDay::Dusk.sun()`, already
+ /// normalised by glam). Bits are copied, nothing is re-normalised. None if either is
+-/// not a valid admitted direction (then pass `blocks: None` and S6 decides).
++/// not a valid admitted direction: then do not build (A). R7: `blocks: None` is refused
++/// by preflight/issue/bind. Directions are never hard-coded here: the host passes the
++/// values of its own period table.
+ pub fn blocks_dirs(day_sun: [f32; 3], dusk_sun: [f32; 3]) -> Option<BlocksDirs> {
+     if light07::guard_build(day_sun).is_err() || light07::guard_build(dusk_sun).is_err() {
+         return None;
+@@ -168,9 +176,13 @@
+     if let Err((Route::HoldPrevious, why)) = rest {
+         return Err((hold, why));
+     }
+-    if let Some(dirs) = b.blocks {
+-        if !shadow07::blocks_dir_ok(dirs, f.sun, f.sun_w) {
+-            return Err((hold, Reject::BlocksStale));
++    match b.blocks {
++        // R7: unknown blocks directions are not same-generation; keep the original query
++        None => return Err((orig, Reject::BlocksUnknown)),
++        Some(dirs) => {
++            if !shadow07::blocks_dir_ok(dirs, f.sun, f.sun_w) {
++                return Err((hold, Reject::BlocksStale));
++            }
+         }
+     }
+     // 2. agreement with what was admitted before the ticket
+@@ -208,62 +220,118 @@
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// R7: one lighting formula and the multi-light constraints, handed to M2 as data
++
++/// Host-side contract for M2. The same strings are returned by patch.py `m2_embed()`
++/// (Python side), so M2 never re-derives them from a C02 output text.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct M2Contract07 {
++    /// Fragment gate expression at the town_sun site (inside town_sun scope).
++    pub gate: &'static str,
++    /// A's own return line; the default trunk keeps it untouched.
++    pub direct_a_line: &'static str,
++    /// Optional fast_ret replacement of that line (after S5, before the zero-weight gate).
++    pub fast_ret_line: &'static str,
++    pub fast_ret_default: bool,
++    /// Hit distances substituted for LIT / DARK (fed to the unchanged return).
++    pub lit_d: f32,
++    pub dark_d: f32,
++    /// NEAR_ONLY query: nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene).
++    pub near_only_call: &'static str,
++    /// Only header component 2 of blocks depends on the two preset directions.
++    pub blocks_component: usize,
++    /// bind() requires BindFacts.lights == publisher (moving lights, fire, explosions,
++    /// lightning); local lights are summed outside town_sun and never multiplied by it.
++    pub lights_must_equal_publisher: bool,
++    /// bind() requires a Main pass; mirror, probes, off-screen and aircraft passes share
++    /// its (snapshot, epoch).
++    pub main_pass_required: bool,
++}
++
++pub const M2_CONTRACT: M2Contract07 = M2Contract07 {
++    gate: "l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)",
++    direct_a_line: "    return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));\n",
++    fast_ret_line: "    return l07_direct_fast(c07, _e60.d, dist_5);\n",
++    fast_ret_default: false,
++    lit_d: light07::LIMIT,
++    dark_d: light07::DARK_D,
++    near_only_call: "nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)",
++    blocks_component: shadow07::BLOCK_DIR_COMPONENT,
++    lights_must_equal_publisher: true,
++    main_pass_required: true,
++};
++
++pub fn m2_contract() -> M2Contract07 {
++    M2_CONTRACT
++}
++
+ #[cfg(test)]
+ mod tests {
+-    // Written for the next compile round; NOT executed in R5/R6.
++    // Written for the next compile round; NOT executed in R5-R7.
+     use super::*;
+ 
+-    // DAY_SUN / LOW_SUN of period.rs normalised by hand (|s|^2 - 1 within 4e-6).
++    // Test-only stand-ins for the host's TimeOfDay::{Day,Dusk}.sun() (period.rs DAY_SUN /
++    // LOW_SUN normalised by hand, |s|^2 - 1 within 4e-6). Production code never embeds them.
+     const DAY: [f32; 3] = [0.52874, 0.77213, 0.35249];
+     const DUSK: [f32; 3] = [-0.41345, 0.14561, -0.89881];
+ 
+     fn dirs() -> BlocksDirs {
+         BlocksDirs { day: DAY.map(f32::to_bits), dusk: DUSK.map(f32::to_bits) }
+     }
+-    fn base(sun: [f32; 3], w: f32, period: u32) -> Preflight<'static> {
+-        Preflight { sun, sun_w: w, period, stable_frames: 3, view: None, blocks: None }
++    fn base<'a>(sun: [f32; 3], w: f32, period: u32, d: &'a BlocksDirs) -> Preflight<'a> {
++        Preflight { sun, sun_w: w, period, stable_frames: 3, view: None, blocks: Some(d) }
+     }
+ 
+     #[test]
+     fn presets_admit() {
+-        let a = preflight(&base(DAY, 1.0, 0)).unwrap();
++        let d = dirs();
++        let a = preflight(&base(DAY, 1.0, 0, &d)).unwrap();
+         assert!(a.day && !a.low_sun && a.key_sun == DAY.map(f32::to_bits));
+-        let b = preflight(&base(DUSK, 0.24, 1)).unwrap();
++        let b = preflight(&base(DUSK, 0.24, 1, &d)).unwrap();
+         assert!(!b.day && b.low_sun);
+-        let d = dirs();
+-        assert!(preflight(&Preflight { blocks: Some(&d), ..base(DUSK, 0.24, 1) }).is_ok());
++        // R7: a missing blocks record is never assumed same-generation
++        assert_eq!(preflight(&Preflight { blocks: None, ..base(DUSK, 0.24, 1, &d) }), Err(Reject::BlocksUnknown));
++        assert_eq!(issue(&Preflight { blocks: None, ..base(DAY, 1.0, 0, &d) }), Err(Reject::BlocksUnknown));
+     }
+ 
+     #[test]
+     fn rejections_in_order() {
+-        assert_eq!(preflight(&base([f32::NAN, 0.7, 0.7], 1.0, 0)), Err(Reject::SunNonFinite));
+-        assert_eq!(preflight(&base(DAY, 0.0, 0)), Err(Reject::NoDirectSun)); // twilight / night
+-        assert_eq!(preflight(&base(DAY, f32::from_bits(1), 0)), Err(Reject::NoDirectSun));
+-        assert_eq!(preflight(&base(DAY, 1.0, 1)), Err(Reject::PeriodMismatch));
+-        assert_eq!(preflight(&base(DAY, 0.24, 0)), Err(Reject::PeriodMismatch)); // field disagrees
+-        assert_eq!(preflight(&base(DAY, 1.0, 3)), Err(Reject::PeriodMismatch));
+-        assert_eq!(preflight(&base(DAY, 1.0, 9)), Err(Reject::PeriodMismatch));
++        let d = dirs();
++        assert_eq!(preflight(&base([f32::NAN, 0.7, 0.7], 1.0, 0, &d)), Err(Reject::SunNonFinite));
++        assert_eq!(preflight(&base(DAY, 0.0, 0, &d)), Err(Reject::NoDirectSun)); // twilight / night
++        assert_eq!(preflight(&base(DAY, f32::from_bits(1), 0, &d)), Err(Reject::NoDirectSun));
++        assert_eq!(preflight(&base(DAY, 1.0, 1, &d)), Err(Reject::PeriodMismatch));
++        assert_eq!(preflight(&base(DAY, 0.24, 0, &d)), Err(Reject::PeriodMismatch)); // field disagrees
++        assert_eq!(preflight(&base(DAY, 1.0, 3, &d)), Err(Reject::PeriodMismatch));
++        assert_eq!(preflight(&base(DAY, 1.0, 9, &d)), Err(Reject::PeriodMismatch));
+         // 2 deg sun: y = 0.0349, x = 0.99939
+-        assert_eq!(preflight(&base([0.99939, 0.0349, 0.0], 0.24, 1)), Err(Reject::LowSun));
++        assert_eq!(preflight(&base([0.99939, 0.0349, 0.0], 0.24, 1, &d)), Err(Reject::LowSun));
+         assert_eq!(
+-            preflight(&Preflight { stable_frames: 1, ..base(DAY, 1.0, 0) }),
++            preflight(&Preflight { stable_frames: 1, ..base(DAY, 1.0, 0, &d) }),
+             Err(Reject::SunChanging)
+         );
+         let bad_view = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+         assert_eq!(
+-            preflight(&Preflight { view: Some(bad_view), ..base(DAY, 1.0, 0) }),
++            preflight(&Preflight { view: Some(bad_view), ..base(DAY, 1.0, 0, &d) }),
+             Err(Reject::KeyMismatch)
+         );
+-        let d = dirs();
+         // continuous relight to a non-preset direction: blocks would leak first
+         let moved = [0.6, 0.8, 0.0];
+-        assert_eq!(
+-            preflight(&Preflight { blocks: Some(&d), ..base(moved, 1.0, 0) }),
+-            Err(Reject::BlocksStale)
+-        );
+-        assert!(preflight(&base(moved, 1.0, 0)).is_ok()); // no blocks given: S6 decides
++        assert_eq!(preflight(&base(moved, 1.0, 0, &d)), Err(Reject::BlocksStale));
++        assert_eq!(preflight(&Preflight { blocks: None, ..base(moved, 1.0, 0, &d) }), Err(Reject::BlocksUnknown));
+     }
+ 
++    #[test]
++    fn m2_contract_constants() {
++        let c = m2_contract();
++        assert_eq!(c.lit_d, light07::LIMIT);
++        assert_eq!(c.dark_d, light07::DARK_D);
++        assert_eq!(c.blocks_component, shadow07::BLOCK_DIR_COMPONENT);
++        assert!(c.gate.starts_with("l07_gate(") && c.fast_ret_line.contains("l07_direct_fast("));
++        assert!(!c.fast_ret_default && c.lights_must_equal_publisher && c.main_pass_required);
++    }
++
+     fn gen(sun: [f32; 3], w: f32) -> light07::FrameGen {
+         light07::FrameGen {
+             sun,
+@@ -285,7 +353,7 @@
+         let d = dirs();
+         assert_eq!(blocks_dirs(DAY, DUSK), Some(d));
+         assert_eq!(blocks_dirs(DAY, [0.0, -1.0, 0.0]), None);
+-        let t = issue(&Preflight { blocks: Some(&d), ..base(DUSK, 0.24, 1) }).unwrap();
++        let t = issue(&base(DUSK, 0.24, 1, &d)).unwrap();
+         assert_eq!(t.period, 1);
+         let pb = PassBind { snapshot: 5, epoch: 9 };
+         let mm = [(PassKind::Main, pb), (PassKind::Mirror, pb), (PassKind::Probe, pb)];
+@@ -299,11 +367,21 @@
+         assert_eq!(bind(&t, &BindFacts { blocks: Some(&other), ..ok }), Route::HoldPrevious);
+         // continuous direction change since the ticket
+         let turn = [DUSK[0], f32::from_bits(DUSK[1].to_bits() + 1), DUSK[2]];
+-        assert_eq!(bind(&t, &BindFacts { frame: gen(turn, 0.24), blocks: None, ..ok }), Route::Original);
++        // with the real blocks record the moved direction is a blocks leak first: keep old frame
++        assert_eq!(bind(&t, &BindFacts { frame: gen(turn, 0.24), ..ok }), Route::HoldPrevious);
++        // R7: without a blocks record nothing is assumed: original query
++        assert_eq!(
++            bind_why(&t, &BindFacts { frame: gen(turn, 0.24), blocks: None, ..ok }),
++            Err((Route::Original, Reject::BlocksUnknown))
++        );
++        assert_eq!(bind_why(&t, &BindFacts { blocks: None, ..ok }), Err((Route::Original, Reject::BlocksUnknown)));
++        // scene incoherence still wins over a missing record
++        assert_eq!(bind(&t, &BindFacts { lights: 4, blocks: None, ..ok }), Route::HoldPrevious);
+         // intensity: night, subnormal, or a field flip
+         assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, 0.0), ..ok }), Route::Original);
+         assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, f32::from_bits(1)), ..ok }), Route::Original);
+-        assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, 0.6), blocks: None, ..ok }), Route::Original);
++        // w = 0.6 reads the day field: the DAY projection does not match DUSK -> keep old frame
++        assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, 0.6), ..ok }), Route::HoldPrevious);
+         // period changed
+         assert_eq!(bind(&t, &BindFacts { period: 0, ..ok }), Route::Original);
+         // main missing, mirror on another binding, or a zero binding
+--- R6/C02/patch.py	2026-12-20 04:35:21
++++ R7/C02/patch.py	2026-12-20 04:54:24
+@@ -1,10 +1,11 @@
+-"""07 C02 light semantics v6 + shadow07 + admit07 (R02 R6). No top-level side effects.
+-Standalone and relocatable: works unchanged from jobs/07/R6/C02, a frozen review
++"""07 C02 light semantics v7 + shadow07 + admit07 (R02 R7). No top-level side effects.
++Standalone and relocatable: works unchanged from jobs/07/R7/C02, a frozen review
+ input/C02, or a published copy, because it reads ONLY its own directory's payload files
+ and verifies each by sha256 first (never a previous round, never a sibling directory).
+-NOT executed in R3-R6 (static rounds). M2 does not need this transform: it embeds the
++NOT executed in R3-R7 (static rounds). M2 does not need this transform: it embeds the
+ shared functions of light07.metal (l07_gate, l07_direct_fast, l07_direct_a) in its own
+-single rewrite; this transform remains C02's standalone reference assembly.
++single rewrite, taking every string from m2_embed() (same content as Rust
++admit07::M2_CONTRACT); this transform remains C02's standalone reference assembly.
+ 
+ transform(src, mode='on', near=True, fast_ret=False) -> str
+   off   : returns src unchanged (identity, same object).
+@@ -34,12 +35,14 @@
+ 
+ # sha256 of the payload files that must sit next to this script (N07-R3-01).
+ PAYLOAD = {
+-    'light07.rs': '9c19757d60ae437abb3545e170a364a1d6e0e81ba06458dacaffce6aaeb89b0e',
++    'light07.rs': 'a15acf6ce03642fa69f5bd96cc2ca0111303d3fe20da5ca8711429fafce5755c',
+     'light07.metal': '221153a54a68ae598ba25ecacf3308bece13d33e5d8858de40790200d3c600a9',
+-    'shadow07.rs': 'd8d18026936e6a381a863e706ba7a12a1b96f0cf652b390bb70bc589e202e0f9',
+-    'admit07.rs': 'add3109b5ea85ac06d825811805a75576a4a69b8bbdbd2780f3622ad5032b983',
++    'shadow07.rs': 'ee151bb9f2d48acb1ef155da39cd6d6a684ba4cd367839d3e0794c2d0b017d74',
++    'admit07.rs': '59408aab89fb0f2a673b386ade7261913a8fa9086221694272b7a6ac3bed2204',
+ }
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
++GATE = 'l07_gate(g.optics.x, _e57.w, _e57.xyz, dist_5)'
++NEAR_ONLY_CALL = 'nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)'
+ 
+ SITE = ('    CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, '
+         'nativeScene, surfaceColors, _buffer_sizes);\n')
+@@ -92,6 +95,27 @@
+             '    }\n')
+ 
+ 
++def m2_embed():
++    """R7: everything M2 needs to embed C02 in its own single rewrite, as data.
++    Same strings as Rust admit07::M2_CONTRACT. 'header' is the hash-checked
++    light07.metal (insert once before town_sun). The default trunk keeps 'direct_a_line'
++    (A's return) untouched; 'fast_ret_line' is an independent switch applied after S5
++    and before the zero-weight gate."""
++    return {
++        'header': payload('light07.metal'),
++        'gate': GATE,
++        'direct_a_line': RET,
++        'fast_ret_line': FAST_RET,
++        'fast_ret_default': False,
++        'lit_d': '1150.0',
++        'dark_d': 'L07_DARK_D',
++        'near_only_call': NEAR_ONLY_CALL,
++        'blocks_component': 2,
++        'lights_must_equal_publisher': True,
++        'main_pass_required': True,
++    }
++
++
+ def transform(src, mode='on', near=True, fast_ret=False):
+     if mode == 'off':
+         return src
+--- R6/C02/selftest.py	2026-12-20 04:34:54
++++ R7/C02/selftest.py	2026-12-20 04:54:35
+@@ -1,4 +1,4 @@
+-"""C02 v6 minimal offline repro. Written only; NOT run in R3-R6 (static rounds).
++"""C02 v7 minimal offline repro. Written only; NOT run in R3-R7 (static rounds).
+ PYTHONDONTWRITEBYTECODE=1 python3 -I -B selftest.py <A1 dir> <out dir>"""
+ import sys
+ import importlib.util
+@@ -12,6 +12,9 @@
+     spec.loader.exec_module(m)
+     for name in m.PAYLOAD:
+         m.payload(name)  # hash and link checks of every payload next to the script
++    e = m.m2_embed()  # R7: the M2 contract is data, consistent with the transform
++    assert e['gate'] == m.GATE and e['direct_a_line'] == m.RET and e['fast_ret_line'] == m.FAST_RET
++    assert e['fast_ret_default'] is False and 'l07_gate' in e['header'] and e['blocks_component'] == 2
+     out.mkdir(parents=True, exist_ok=True)
+     for n in sorted(set(m.NATIVE) | {'apple', 'post'}):
+         s = (a1 / f'{n}.metal').read_text()

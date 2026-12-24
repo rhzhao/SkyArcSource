@@ -1,0 +1,678 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R8. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R9. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -123,6 +123,13 @@
+ // back to BUILDING: an abandoned candidate always needs a fresh epoch.
+ const STAGING: u8 = 3;
+ 
++#[derive(Clone, Copy)]
++enum Revoker {
++    Owner,
++    Producer,
++    Ledger,
++}
++
+ /// A layout::Ticket only identifies a header. This non-forgeable capability
+ /// must accompany the candidate even while it waits for a free ring slot.
+ #[derive(Clone, Debug)]
+@@ -152,6 +159,19 @@
+ 
+     pub fn same(&self, other: &Ticket) -> bool {
+         Arc::ptr_eq(&self.state, &other.state)
++    }
++
++    // Withdrawal never releases storage. Only the frame owner can withdraw
++    // a published ticket. Cleanup can repeat after a failed code clear.
++    fn revoke(&self, by: Revoker) -> Result<(), Error> {
++        self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
++            let allowed = match by {
++                Revoker::Owner => true,
++                Revoker::Producer => matches!(state, BUILDING | STAGING),
++                Revoker::Ledger => state == STAGING,
++            };
++            (allowed || state == REVOKED).then_some(REVOKED)
++        }).map(|_| ()).map_err(|_| Error::Stale)
+     }
+ }
+ 
+@@ -291,40 +311,101 @@
+     })
+ }
+ 
+-fn rows(fine: Rect, width: u32) -> impl Iterator<Item = std::ops::Range<usize>> {
+-    let r = fine.pages();
+-    (r.y0..r.y1).map(move |y| (y * width + r.x0) as usize..(y * width + r.x1) as usize)
++/// Union the *separate* edit envelopes. A cursor per visible-in-table
++/// envelope, not per overlapping page. Never join unrelated districts by
++/// bounding the whole batch. The heap emits spans in global page order.
++fn closure(changes: &[Impact], cw: u32, ch: u32) -> Result<Vec<u32>, Error> {
++    use std::{cmp::Reverse, collections::BinaryHeap};
++    let mut cursors = BinaryHeap::new();
++    for r in changes.iter().filter_map(|c| c.affected).map(Rect::pages) {
++        if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > cw || r.y1 > ch {
++            return Err(Error::InvalidInput);
++        }
++        let row = r.y0 * cw;
++        cursors.try_reserve(1).map_err(|_| Error::Allocation)?;
++        cursors.push(Reverse((row + r.x0, row + r.x1, r.y1 - r.y0)));
++    }
++    let mut ids = Vec::new();
++    let mut end = 0;
++    while let Some(Reverse((first, stop, left))) = cursors.pop() {
++        if stop > end {
++            let start = first.max(end);
++            ids.try_reserve((stop - start) as usize).map_err(|_| Error::Allocation)?;
++            ids.extend(start..stop);
++            end = stop;
++        }
++        if left > 1 {
++            cursors.push(Reverse((first + cw, stop + cw, left - 1)));
++        }
++    }
++    layout::dirty_check(&ids, cw, ch).map_err(|_| Error::InvalidInput)?;
++    Ok(ids)
+ }
+ 
+ /// Upload::coarse emits strictly ascending global indices. Coalesce only
+ /// adjacent members in one coarse row. Each rectangle lies inside one
+ /// original P2 bin since strip_rows is a multiple of PAGE_SIDE.
+ pub fn exact_dirty_strips(ids: &[u32], cw: u32, ch: u32) -> Option<Vec<Rect>> {
+-    let count = cw.checked_mul(ch)?;
+-    if count == 0 || ids.len() > count as usize {
+-        return None;
++    let runs = layout::dirty_runs(ids, cw, ch).ok()?;
++    let mut strips = Vec::new();
++    for run in runs {
++        strips.try_reserve(1).ok()?;
++        strips.push(run.fine());
+     }
+-    cw.checked_mul(PAGE_SIDE)?;
+-    ch.checked_mul(PAGE_SIDE)?;
+-    let mut out: Vec<Rect> = Vec::new();
+-    let mut prior = None;
+-    for &ci in ids {
+-        if ci >= count || prior.is_some_and(|p| p >= ci) {
+-            return None;
+-        }
+-        prior = Some(ci);
+-        let x0 = (ci % cw) * PAGE_SIDE;
+-        let y0 = (ci / cw) * PAGE_SIDE;
+-        if let Some(last) = out.last_mut() {
+-            if last.y0 == y0 && last.x1 == x0 {
+-                last.x1 += PAGE_SIDE;
+-                continue;
++    Some(strips)
++}
++
++/// Only on a private fork of the checked resident. The owner checks its
++/// live capability, base, view and configured ABI before forking. A stamp
++/// alone never grants publication. Do not seal until the last commit.
++pub fn prepare_local(
++    dir: &mut DirBuf,
++    ticket: layout::Ticket,
++    ids: &[u32],
++    direct: bool,
++) -> Result<(Vec<Rect>, Vec<u32>), Error> {
++    if dir.words.len() < layout::HEAD_WORDS || !ticket.live() || dir.ticket() != ticket {
++        return Err(Error::Stale);
++    }
++    let [cw, ch] = dir.coarse_grid();
++    let strips = exact_dirty_strips(ids, cw, ch).ok_or(Error::InvalidInput)?;
++    // Bound every write of P1 invalidate before touching the first entry.
++    // The read-only base has already passed P1's full content check.
++    column_flags(dir)?;
++    let w = &dir.words;
++    let cells = (cw * ch) as usize;
++    let table = layout::HEAD_WORDS + cells * layout::COARSE_WORDS;
++    let [mx, my] = layout::super_grid(cw, ch);
++    let mut end = table;
++    for (offset, words) in [
++        (layout::H_NEAR_BASE, cells),
++        (layout::H_AUX_BASE, cells * layout::AUX_WORDS),
++        (layout::H_SUPER_BASE, (mx * my) as usize * layout::SUPER_WORDS),
++    ] {
++        if w[offset] != 0 {
++            if w[offset] as usize != end {
++                return Err(Error::Mismatch);
+             }
++            end += words;
+         }
+-        out.try_reserve(1).ok()?;
+-        out.push(Rect { x0, y0, x1: x0 + PAGE_SIDE, y1: y0 + PAGE_SIDE });
+     }
+-    Some(out)
++    if w[layout::H_DIR_WORDS] as usize != table || w.len() != end
++        || w[layout::H_TAIL_WORDS] as usize != (if end == table { 0 } else { end })
++    {
++        return Err(Error::Mismatch);
++    }
++    // P2's split form also takes exactly these same runs through invalidate.
++    // Clear intersecting summaries once per run, never per missing corner.
++    let mut retired = reserved(if direct { ids.len().min(cw as usize) } else { ids.len() })?;
++    for &strip in &strips {
++        layout::invalidate(dir, strip, &mut retired);
++        if direct {
++            retired.clear();
++        }
++    }
++    // Direct still owns all detached slots through its old lease. Never
++    // leak the temporary slot list to Whole's retirement queue.
++    Ok((strips, if direct { Vec::new() } else { retired }))
+ }
+ 
+ /// All inputs not local to one object. Resource is the device/pool epoch,
+@@ -667,7 +748,8 @@
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+     reason: Option<Reason>,
+-    mask: Vec<bool>,
++    // Sorted closure shared with Upload. Full builds use an implicit range.
++    ids: Arc<Vec<u32>>,
+     changes: Vec<Impact>,
+     world_sweep: Option<Bounds>,
+     receivers: Vec<u64>,
+@@ -709,9 +791,7 @@
+         if !matched || state.is_err() {
+             // Close only this in-progress capability. A finalizer that
+             // already closed the report won the race and returned above.
+-            let _ = self.ticket.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+-                matches!(old, BUILDING | STAGING).then_some(REVOKED)
+-            });
++            let _ = self.ticket.revoke(Revoker::Producer);
+             return Err(Error::Mismatch);
+         }
+         Ok(())
+@@ -725,10 +805,74 @@
+             ).is_ok()
+     }
+ 
+-    fn clustered(&self) -> bool {
+-        self.paths().is_some_and(|p| p.selected & PATH_CLUSTER != 0)
++    /// Physical clustering is permitted only on a new full directory.
++    /// Even four dirty corners don't grant a second local commit order.
++    pub fn allows_cluster(&self) -> bool {
++        self.ticket.live() && self.all()
++            && self.paths().is_some_and(|p| p.selected & PATH_CLUSTER != 0)
++    }
++
++    /// Check the scope of a Grant. An empty local edit is
++    /// Some(&[]), never permission to replace the entire table.
++    pub fn matches_scope(&self, resident: Option<Key>, ids: Option<&[u32]>) -> bool {
++        if !self.ticket.live() {
++            return false;
++        }
++        if self.all() {
++            return ids.is_none();
++        }
++        resident.is_some() && resident == self.base_key() && ids.is_some_and(|given| {
++            std::ptr::eq(given, self.ids.as_slice()) || given == self.ids.as_slice()
++        })
++    }
++
++    fn cells(&self) -> u32 {
++        let [cw, ch] = self.next.view.grid.map(|n| n / PAGE_SIDE);
++        cw * ch
++    }
++
++    fn contains_page(&self, ci: u32) -> bool {
++        ci < self.cells() && (self.all() || self.ids.binary_search(&ci).is_ok())
++    }
++
++    fn intersects_pages(&self, r: Rect) -> bool {
++        let cw = self.next.view.grid[0] / PAGE_SIDE;
++        let mut y = r.y0;
++        while y < r.y1 {
++            let i = self.ids.partition_point(|&ci| ci < y * cw + r.x0);
++            let Some(&ci) = self.ids.get(i) else { return false };
++            let row = ci / cw;
++            if row >= r.y1 {
++                return false;
++            }
++            let x = ci % cw;
++            if x >= r.x0 && x < r.x1 {
++                return true;
++            }
++            // Jump across empty rows. A hit left of x0 must be on a
++            // later row, so that row must still be searched from x0.
++            y = if x < r.x0 { row } else { row + 1 };
++        }
++        false
+     }
+ 
++    /// S3 admission for a local raster. The list is strictly increasing,
++    /// so checking the distance between endpoints also excludes every gap.
++    pub fn allows_strip(&self, rect: Rect) -> bool {
++        let [w, h] = self.next.view.grid;
++        if !self.ticket.live() || self.all() || !rect.aligned()
++            || rect.x0 >= rect.x1 || rect.x1 > w || rect.y1 > h
++            || rect.y0.checked_add(PAGE_SIDE) != Some(rect.y1)
++        {
++            return false;
++        }
++        let r = rect.pages();
++        let row = r.y0 * (w / PAGE_SIDE);
++        let first = row + r.x0;
++        let Ok(i) = self.ids.binary_search(&first) else { return false };
++        self.ids.get(i + r.w() - 1) == Some(&(row + r.x1 - 1))
++    }
++
+     pub fn ticket(&self) -> &Ticket {
+         &self.ticket
+     }
+@@ -809,7 +953,7 @@
+     fn touches_edit(&self, bounds: Bounds, receiver: bool) -> Result<bool, Error> {
+         let view = &self.next.view;
+         if let Some(r) = rect(view, bounds, receiver)? {
+-            if rows(r, view.grid[0] / PAGE_SIDE).any(|row| self.mask[row].contains(&true)) {
++            if self.intersects_pages(r.pages()) {
+                 return Ok(true);
+             }
+             if r.x0 > 0 && r.y0 > 0 && r.x1 < view.grid[0] && r.y1 < view.grid[1] {
+@@ -879,24 +1023,20 @@
+         self.reason.is_some()
+     }
+     pub fn dirty(&self) -> impl Iterator<Item = u32> + '_ {
+-        self.mask
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(i, &d)| d.then_some(i as u32))
++        let count = if self.all() { self.cells() } else { 0 };
++        (0..count).chain(self.ids.iter().copied())
+     }
+ 
+     /// Row-major P1 SUPER indices. A boundary tile may have <16 children.
+-    /// P2 may expand the actual dirty set when coalescing whole strips.
+-    /// S3 must then reduce every intersected tile, not just this minimum set.
++    /// S3 re-reduces every touched tile, including its clean neighbours.
+     pub fn dirty_super(&self) -> impl Iterator<Item = u32> + '_ {
+         let [w, h] = self.next.view.grid.map(|n| n / PAGE_SIDE);
+         let [cols, rows] = layout::super_grid(w, h);
+         (0..cols * rows).filter(move |&i| {
+             let x = (i % cols) * 4;
+             let y = (i / cols) * 4;
+-            self.all() || (y..(y + 4).min(h)).any(|row| {
+-                let start = (row * w + x) as usize;
+-                self.mask[start..start + (w - x).min(4) as usize].contains(&true)
++            self.all() || self.intersects_pages(Rect {
++                x0: x, x1: (x + 4).min(w), y0: y, y1: (y + 4).min(h),
+             })
+         })
+     }
+@@ -976,11 +1116,6 @@
+             for r in [old_in_target, current.as_ref().map(|p| p.rect)].into_iter().flatten() {
+                 affected = Some(affected.map_or(r, |all| all.union(r)));
+             }
+-            if let Some(r) = affected {
+-                for row in rows(r, width) {
+-                    self.mask[row].fill(true);
+-                }
+-            }
+             self.changes.try_reserve(1).map_err(|_| Error::Allocation)?;
+             self.changes.push(Impact {
+                 id,
+@@ -1001,8 +1136,8 @@
+                 self.reason.get_or_insert(Reason::InputsChanged);
+             }
+         }
+-        if self.reason.is_some() {
+-            self.mask.fill(true);
++        if self.reason.is_none() {
++            self.ids = Arc::new(closure(&self.changes, width, v.grid[1] / PAGE_SIDE)?);
+         }
+         // List old and new receivers, including removals. A source edit also
+         // changes its own reception even when no caster column changed.
+@@ -1062,7 +1197,7 @@
+ 
+     fn revoke(slot: &mut Option<Ticket>) {
+         if let Some(t) = slot.take() {
+-            t.state.store(REVOKED, Ordering::Release);
++            let _ = t.revoke(Revoker::Owner);
+         }
+     }
+ 
+@@ -1304,13 +1439,10 @@
+         check_references(&inventory)?;
+         let [width, height] = view.grid.map(|n| n / PAGE_SIDE);
+         let count = width.checked_mul(height).ok_or(Error::InvalidInput)?;
+-        // A v1 DIR is addressed in u32 words. Reject impossible sizes before
+-        // allocating even the one-byte-per-coarse-entry scratch bitmap.
++        // A v1 DIR is addressed in u32 words. Full builds allocate no IDs.
+         if count > (u32::MAX - layout::HEAD_WORDS as u32) / layout::COARSE_WORDS as u32 {
+             return Err(Error::InvalidInput);
+         }
+-        let mut mask = reserved(count as usize)?;
+-        mask.resize(count as usize, false);
+         let reason = match self.published.as_deref() {
+             None => Some(Reason::Initial),
+             Some(s)
+@@ -1355,7 +1487,7 @@
+                 paths,
+             }),
+             reason,
+-            mask,
++            ids: Arc::new(Vec::new()),
+             changes: Vec::new(),
+             world_sweep: None,
+             receivers: Vec::new(),
+@@ -1442,7 +1574,11 @@
+         // change the pool geometry or the meaning of those cells, even
+         // for a legacy caller that didn't pin columns at begin time.
+         if !plan.all() && !self.published_header.as_ref().is_some_and(|old| {
+-            [
++            plan.base_key().is_some_and(|key| {
++                self.published.as_ref().is_some_and(|s| s.key == key)
++                    && old[layout::H_SNAPSHOT] == key.snapshot
++                    && old[layout::H_EPOCH] == key.epoch
++            }) && [
+                 layout::H_MAGIC,
+                 layout::H_PAGE_CAP,
+                 layout::H_FLAGS,
+@@ -1812,37 +1948,11 @@
+     /// can be split into strips by P2 without rescanning the AS once per page.
+     pub fn strips(&self) -> impl Iterator<Item = Rect> + '_ {
+         let [w, h] = self.next.view.grid;
+-        let width = (w / PAGE_SIDE) as usize;
+-        let mut i = 0;
+-        std::iter::from_fn(move || {
+-            if self.all() && i == 0 {
+-                i = self.mask.len();
+-                return Some(Rect {
+-                    x0: 0,
+-                    y0: 0,
+-                    x1: w,
+-                    y1: h,
+-                });
+-            }
+-            while i < self.mask.len() && !self.mask[i] {
+-                i += 1;
+-            }
+-            if i == self.mask.len() {
+-                return None;
+-            }
+-            let first = i;
+-            let row = i / width;
+-            while i < (row + 1) * width && self.mask[i] {
+-                i += 1;
+-            }
+-            let y0 = row as u32 * PAGE_SIDE;
+-            Some(Rect {
+-                x0: (first % width) as u32 * PAGE_SIDE,
+-                y0,
+-                x1: (i - row * width) as u32 * PAGE_SIDE,
+-                y1: y0 + PAGE_SIDE,
+-            })
+-        })
++        let full = self.all().then_some(Rect { x0: 0, y0: 0, x1: w, y1: h });
++        // closure() checked this immutable list before issuing the ticket.
++        // This iterator is descriptive. prepare_local is the fallible gate.
++        let local = layout::dirty_runs(&self.ids, w / PAGE_SIDE, h / PAGE_SIDE);
++        full.into_iter().chain(local.into_iter().flatten().map(layout::PageRun::fine))
+     }
+ 
+     /// Only a private, fresh DIR may be passed. Copy from the exact published
+@@ -1932,22 +2042,14 @@
+         let mut dir = src
+             .fork(k.snapshot, k.epoch)
+             .map_err(|_| Error::Allocation)?;
+-        if !direct {
+-            delta.retired = reserved(self.dirty().count())?;
++        let (strips, retired) = prepare_local(&mut dir, self.layout_ticket(), &self.ids, direct)?;
++        if !self.ticket.live() {
++            return Err(Error::Stale);
+         }
+-        for r in self.strips() {
+-            let pages = if direct {
+-                // No list of releasable pages in Direct. The base lease
+-                // still owns every detached page, including its row proof.
+-                for row in rows(r, self.next.view.grid[0] / PAGE_SIDE) {
+-                    for ci in row {
+-                        let _ = layout::retire_entry(&mut dir, ci);
+-                    }
+-                }
+-                r.pages()
+-            } else {
+-                layout::invalidate(&mut dir, r, &mut delta.retired)
+-            };
++        delta.retired = retired;
++        // This bounding box is a transfer hint only. Never rasterize it.
++        for r in strips {
++            let pages = r.pages();
+             delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+         }
+         // P1 clears the coarse item and near/aux plus each intersected
+@@ -2002,24 +2104,16 @@
+         Ok(request)
+     }
+ 
+-    /// Pass the actual key of P2's resident CPU directory. A missing or
+-    /// different base forces Scope::All on the legacy path. A partial
+-    /// cluster grant requires that exact base. Abort and reissue a full
+-    /// ticket if its physical pool has gone away.
++    /// A missing or different resident requires abort and a new full
++    /// ticket. Never silently turn a local lease into a full write grant.
+     pub fn upload(&self, resident: Option<Key>) -> Result<Upload, Error> {
+         if self.ticket.cancelled() {
+             return Err(Error::Stale);
+         }
+-        if !self.all() && self.clustered() && (resident.is_none() || resident != self.base_key()) {
++        let ids = (!self.all()).then(|| self.ids.clone());
++        if !self.matches_scope(resident, ids.as_ref().map(|v| v.as_slice())) {
+             return Err(Error::Mismatch);
+         }
+-        let ids = if !self.all() && resident.is_some() && resident == self.base_key() {
+-            let mut v = reserved(self.dirty().count())?;
+-            v.extend(self.dirty());
+-            Some(Arc::new(v))
+-        } else {
+-            None
+-        };
+         Ok(Upload {
+             ticket: self.ticket.clone(),
+             ids,
+@@ -2249,6 +2343,9 @@
+     free: Vec<u32>,
+     staged: Vec<u32>,
+     job: Option<Ticket>,
++    // The immediate physical base, even when it names zero fine pages.
++    // A fresh ledger or a retired base cannot service a local plan.
++    resident: Option<Key>,
+     fork_epoch: Option<u32>,
+     failed: bool,
+     next_code: u32,
+@@ -2373,6 +2470,7 @@
+             free,
+             staged: reserved(cap as usize)?,
+             job: None,
++            resident: None,
+             fork_epoch: None,
+             failed: false,
+             next_code: 1,
+@@ -2407,7 +2505,9 @@
+         if self.job.is_some() || !plan.ticket.live() {
+             return Err(Error::Stale);
+         }
+-        if plan.next.deps.is_some_and(|d| !d.direct) {
++        if plan.next.deps.is_some_and(|d| !d.direct)
++            || (!plan.all() && (self.resident.is_none() || self.resident != plan.base_key()))
++        {
+             return Err(Error::Mismatch);
+         }
+         // Even a second ledger with identical capacity and page stamps
+@@ -2440,7 +2540,7 @@
+         if !plan.all() || cis.len() < 2 {
+             return Ok(false);
+         }
+-        if !plan.clustered() {
++        if !plan.allows_cluster() {
+             self.failed = true;
+             return Err(Error::Mismatch);
+         }
+@@ -2448,7 +2548,7 @@
+         let [cw, ch] = plan.next.view.grid.map(|n| n / PAGE_SIDE);
+         let mut want = 0u8;
+         for &ci in cis {
+-            if ci > layout::PAGE_MASK || ci as usize >= plan.mask.len() {
++            if ci > layout::PAGE_MASK || ci >= plan.cells() {
+                 return Err(Error::InvalidInput);
+             }
+             want |= 1 << layout::cluster_index(ci % cw, ci / cw);
+@@ -2616,7 +2716,7 @@
+         }
+         if pages.len() != out.len() || pages.len() > MAX_RUN
+             || pages.iter().enumerate().any(|(i, p)| {
+-                p.ci as usize >= plan.mask.len() || p.valid == 0
++                !plan.contains_page(p.ci) || p.valid == 0
+                     || pages[..i].iter().any(|other| other.ci == p.ci)
+             })
+         {
+@@ -2741,12 +2841,11 @@
+             return Err(Error::Mismatch);
+         }
+         self.failed = true;
+-        if ci as usize >= plan.mask.len() || ci > layout::PAGE_MASK || valid == 0 {
++        if ci >= plan.cells() || ci > layout::PAGE_MASK || valid == 0 {
+             return Err(Error::InvalidInput);
+         }
+-        // A broad strip must never move an untouched neighbour just to
+-        // complete a physical cluster during a local edit.
+-        if !plan.all() && plan.clustered() && !plan.mask[ci as usize] {
++        // Every local order, including Row, is limited to the same closure.
++        if !plan.contains_page(ci) {
+             return Err(Error::Mismatch);
+         }
+         for k in 0..layout::PAGE_CELLS {
+@@ -2844,12 +2943,7 @@
+         }
+         // Stop the worker before clearing even a single page. A failed
+         // clear is retryable, but the candidate can never be published.
+-        match plan.ticket.state.compare_exchange(
+-            STAGING, REVOKED, Ordering::AcqRel, Ordering::Acquire,
+-        ) {
+-            Ok(_) | Err(REVOKED) => {}
+-            Err(_) => return Err(Error::Stale),
+-        }
++        plan.ticket.revoke(Revoker::Ledger)?;
+         self.failed = true;
+         self.fork_epoch = None;
+         if let Some(group) = self.cluster.filter(|r| r.count == self.remaining) {
+@@ -2888,9 +2982,14 @@
+                 return Err(Error::Mismatch);
+             }
+             if slot.refs == 0 {
++                if !plan.contains_page(ci) {
++                    return Err(Error::Mismatch);
++                }
+                 fresh += 1;
+-            } else if plan.all() || plan.mask[ci as usize]
++            } else if plan.contains_page(ci)
+                 || plan.base_key().map(|key| key.epoch) != Some(slot.last_epoch)
++                || (plan.abi() == layout::MAGIC_ROWS
++                    && dir.rows(ci as usize) != (slot.owner >> 24) as u8)
+             {
+                 return Err(Error::Mismatch);
+             }
+@@ -2901,7 +3000,7 @@
+         if fresh != self.staged.len() {
+             return Err(Error::Mismatch);
+         }
+-        if !plan.all() && plan.clustered() {
++        if !plan.all() {
+             // Also reject silently dropping a clean page, which would
+             // otherwise need no write callback at all. A prior generation
+             // may still be in flight, so inspect only the immediate base.
+@@ -2910,9 +3009,10 @@
+                 if slot.refs == 0 || slot.last_epoch != base {
+                     continue;
+                 }
+-                let ci = (slot.owner & layout::PAGE_MASK) as usize;
+-                let dirty = *plan.mask.get(ci).ok_or(Error::Mismatch)?;
+-                if !dirty && held[index / 64] & (1u64 << (index % 64)) == 0 {
++                let ci = slot.owner & layout::PAGE_MASK;
++                if ci >= plan.cells() || (!plan.contains_page(ci)
++                    && held[index / 64] & (1u64 << (index % 64)) == 0)
++                {
+                     return Err(Error::Mismatch);
+                 }
+             }
+@@ -3013,6 +3113,7 @@
+             self.staged.clear();
+             self.job = None;
+             self.fork_epoch = None;
++            self.resident = Some(lease.key);
+             result = Ok(lease);
+             true
+         });
+@@ -3048,6 +3149,9 @@
+                 self.return_slot(i as u32);
+             }
+         }
++        if self.resident == Some(lease.key) {
++            self.resident = None;
++        }
+         lease.retired = true;
+         Ok(())
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,29 +1,47 @@
+-"""Stage the sibling S6 R8 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R9 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "c2e20b36e3b08323217c57575ef24b488aa6413b4f9091e28aed48461bd2f7ae"
++PAYLOAD = "87ada5aab02138d59d2d83bb551f1895c6043f8293836d1156cb334f2d60519d"
+ 
+ 
+-def apply(root: Path):
+-    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++def apply(root: Path, *, work=None):
++    default = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++    work = default if work is None else Path(work).absolute()
+     root = Path(root).absolute()
++    # M2 may provide a relocated D/work with the same frozen 218 manifest.
++    # A narrower directory inside the standard work tree is also valid.
++    base = default if work == default or default in work.parents else work
++    if (base.name != "work" or ".." in work.parts or not work.is_dir()
++            or work.resolve(strict=True) != work or work not in root.parents
++            or ".." in root.parts or "packages" in root.parts
++            or root == base / "app" or base / "app" in root.parents):
++        raise ValueError("S6 requires a private clone under D/work")
++    if base != default:
++        if default.parent in base.parents:
++            raise ValueError("S6 cannot redirect work into another R02 tree")
++        manifest = base.parent / "baseline/218.sha256"
++        if (not manifest.is_file() or manifest.resolve(strict=True) != manifest
++                or sha256(manifest.read_bytes()).hexdigest() !=
++                "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"):
++            raise ValueError("S6 requires the same frozen 218 baseline")
+     apple = root / "graphics/src/apple"
+-    if (work not in root.parents or ".." in root.parts or root.resolve(strict=True) != root
++    if (root.resolve(strict=True) != root
+             or not apple.is_dir() or apple.resolve(strict=True) != apple):
+-        raise ValueError("S6 requires a private 218 clone below R02/work")
++        raise ValueError("S6 requires an unlinked clone")
+     script = Path(__file__).absolute()
+     source = script.with_name("dirty.rs")
+-    if script.parent.name != "S6" or ".." in script.parts:
++    if (script.parent.name != "S6" or ".." in script.parts
++            or root in script.parents or script.parent in root.parents):
+         raise ValueError("S6 requires its own snapshot directory")
+     for path in (script, source):
+         if (not path.is_file() or path.resolve(strict=True) != path
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R8.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R8 payload drift")
++    if not module.startswith(b"//! 07/S6 R9.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R9 payload drift")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

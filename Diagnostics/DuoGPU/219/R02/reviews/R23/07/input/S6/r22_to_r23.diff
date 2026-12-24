@@ -1,0 +1,611 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R22. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R23. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -110,6 +110,11 @@
+ static LAST_SNAPSHOT: AtomicU32 = AtomicU32::new(0);
+ // Across all profiles and tracker lifetimes. Never wrap or silently reuse an ID.
+ static LAST_EPOCH: AtomicU32 = AtomicU32::new(0);
++
++/// The first globally issued epoch names this Tracker's lineage. No
++/// additional counter or GPU ABI. Physical ownership is checked separately.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct PoolId(std::num::NonZeroU32);
+ 
+ fn issue(seq: &AtomicU32) -> Result<u32, Error> {
+     seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+@@ -158,6 +163,7 @@
+ #[derive(Clone, Debug)]
+ pub struct Ticket {
+     state: Arc<AtomicU8>,
++    pool: Option<PoolId>,
+     stamp: layout::Ticket,
+     withdrawal: Option<Withdrawal>,
+ }
+@@ -204,7 +210,8 @@
+     }
+ 
+     pub fn same(&self, other: &Ticket) -> bool {
+-        Arc::ptr_eq(&self.state, &other.state)
++        self.pool == other.pool && self.stamp == other.stamp
++            && Arc::ptr_eq(&self.state, &other.state)
+     }
+ 
+     // Withdrawal never releases storage. Only the frame owner can withdraw
+@@ -1974,6 +1981,7 @@
+         }
+         let mut caster_edit = false;
+         let mut receiver_edit = false;
++        let mut material_visibility = false;
+         // Three-way merge. A transient object can exist only in the edit
+         // log, before, between or after the two sorted endpoint streams.
+         for (id, before, after, segments) in edit_stream(old, new, motion) {
+@@ -1983,6 +1991,12 @@
+             }
+             let mut swept = match (before, after) {
+                 (Some(x), Some(y)) => {
++                    // A Region07 box alone does not prove that the final
++                    // caster set was re-issued after a material/visibility
++                    // edit. The publisher must version all affected refs.
++                    material_visibility |= (x.caster || y.caster)
++                        && (x.material != y.material || x.visibility != y.visibility
++                            || x.caster != y.caster);
+                     if path.is_none()
+                         && (x.transform != y.transform
+                             || x.mesh != y.mesh
+@@ -2063,6 +2077,7 @@
+         }
+         if let (Some(a), Some(b)) = (baseline.and_then(|s| s.deps), self.next.deps) {
+             if (a.casters != b.casters && !caster_edit)
++                || (material_visibility && a.casters == b.casters)
+                 || (a.receivers != b.receivers && !receiver_edit)
+             {
+                 self.reason.get_or_insert(Reason::InputsChanged);
+@@ -2174,6 +2189,12 @@
+ /// Keep the prior immutable scene alive on the renderer until its GPU fence.
+ #[derive(Default)]
+ pub struct Tracker {
++    pool: Option<PoolId>,
++    // The first authenticated drain happens after M2 has put Solar in
++    // its final Arc<Mutex<_>>. A move thereafter invalidates continuation.
++    drain_location: Option<usize>,
++    direct_owner: Option<DirectOwner>,
++    issued: Option<Ticket>,
+     withdrawal: Option<Withdrawal>,
+     disabled: bool,
+     published: Option<Arc<Scene>>,
+@@ -2278,8 +2299,8 @@
+     pub fn release_revoked<T, E>(
+         &mut self, release: impl FnOnce(&Ticket) -> Result<T, E>,
+     ) -> Result<Option<T>, E> {
+-        if self.draining {
+-            return Ok(None); // only the complete R22 transaction can finish it
++        if self.drain_location.is_some() || self.draining || self.latest_paths.is_some() {
++            return Ok(None); // a bound pool requires the checked drain
+         }
+         let Some(ticket) = self.revoked_live() else { return Ok(None) };
+         let released = release(ticket)?;
+@@ -2297,7 +2318,7 @@
+         // resume can only build afresh; a withdrawn recipe stays disabled.
+     }
+ 
+-    /// R22. Hold Slot then the corresponding Solar, never wait on a job
++    /// R23. Hold Slot then the corresponding Solar, never wait on a job
+     /// under either lock. The host joins the old writer and returns every
+     /// scratch loan before passing true. A missing live is NOT a receipt
+     /// for earlier ring uses, unpublished work or retiring Direct leases.
+@@ -2305,6 +2326,40 @@
+         &mut self, solar: &mut super::upload::Solar<M, Key>, writers_exited: bool,
+     ) -> Result<Drain, super::upload::Refuse> {
+         use super::upload::{Backend, Refuse};
++        // A validated active generation (or exact pending stage) anchors
++        // the association. An address alone can never initiate a drain.
++        let location = std::ptr::from_ref(&*solar) as usize;
++        let before = solar.health();
++        let staged = solar.staged().map(|(_, t, _)| t);
++        let issued = self.issued.as_ref().ok_or(Refuse::Ledger(Error::Stale))?;
++        if self.pool.is_none() || issued.pool != self.pool
++            || self.drain_location.is_some_and(|addr| addr != location)
++            || (before.backend == Backend::Direct && self.resident_ticket.is_some()
++                && self.direct_owner.is_none())
++            || (before.backend == Backend::Whole && self.direct_owner.is_some())
++            || self.latest_deps.is_some_and(|d| d.direct != (before.backend == Backend::Direct))
++            || staged.is_some_and(|t| t != issued.layout_ticket() || !issued.revoked())
++            || self.resident_ticket.as_ref().is_some_and(|t| t.pool != self.pool)
++            || before.live_generation.is_some() != before.live_ticket.is_some()
++            || before.live_ticket.is_some_and(|stamp| {
++                self.unpinned || self.resident_ticket.as_ref().map(Ticket::layout_ticket) != Some(stamp)
++                    || !solar.resident().is_some_and(|k|
++                        k.snapshot == stamp.snapshot && k.epoch == stamp.epoch
++                            && (self.published.as_ref().is_some_and(|s| s.key == k)
++                                || self.latest == Some(k)))
++            })
++            || (before.live_ticket.is_none() && (before.prev_pinned
++                || (self.resident_ticket.is_some() && !self.unpinned)
++                || (self.drain_location.is_none() && staged.is_none())))
++        {
++            return Err(Refuse::Ledger(Error::Mismatch));
++        }
++        if before.abandoned || before.surrendering
++            || self.direct_owner.as_ref().is_some_and(|owner|
++                owner.0.lost.load(Ordering::Acquire) || owner.0.closed.load(Ordering::Acquire))
++        {
++            return Err(Refuse::Ledger(Error::Stale));
++        }
+         if self.withdrawn() {
+             self.withdraw();
+         }
+@@ -2314,34 +2369,17 @@
+         {
+             return Err(Refuse::Ledger(Error::Stale));
+         }
++        self.drain_location = Some(location);
+         self.draining = true;
+-        if !writers_exited {
++        if !writers_exited || before.ledger_lent || !before.ledger_known {
+             return Ok(Drain::Waiting);
+         }
+-        let before = solar.health();
+-        if before.ledger_lent || !before.ledger_known {
+-            return Ok(Drain::Waiting);
+-        }
+-        if before.abandoned || before.surrendering {
+-            return Err(Refuse::Ledger(Error::Stale));
+-        }
+-        if let Some(stamp) = before.live_ticket {
+-            if self.unpinned || self.revoked_live().map(Ticket::layout_ticket) != Some(stamp) {
+-                return Err(Refuse::Ledger(Error::Mismatch));
+-            }
+-        } else if before.live_generation.is_some() || before.prev_pinned
+-            || (self.resident_ticket.is_some() && !self.unpinned)
++        if self.direct_owner.as_ref().is_some_and(|o|
++            o.0.published.load(Ordering::Acquire) != solar.pool_release().outstanding_leases)
+         {
+             return Err(Refuse::Ledger(Error::Mismatch));
+         }
+-        // A revoked private stage may survive joining the writer. Match
+-        // the last globally issued epoch, never just the scene number.
+-        if let Some((_, stamp, _)) = solar.staged() {
+-            if !self.latest.is_some_and(|k| k.snapshot == stamp.snapshot
+-                && k.epoch == stamp.epoch && stamp.epoch != 0)
+-            {
+-                return Err(Refuse::Ledger(Error::Mismatch));
+-            }
++        if staged.is_some() {
+             solar.discard();
+         }
+         // Check need BEFORE P2 examines prev. A short watermark is a
+@@ -2350,24 +2388,15 @@
+         if pending.completed < pending.need {
+             return Ok(Drain::Waiting);
+         }
+-        if before.live_ticket.is_some() {
+-            let t = self.revoked_live().ok_or(Refuse::Ledger(Error::Mismatch))?;
+-            match solar.release_revoked_live(t) {
+-                Ok(_) => self.unpinned = true,
+-                Err(Refuse::InFlight { .. } | Refuse::LedgerLent) => return Ok(Drain::Waiting),
+-                Err(e) => return Err(e),
+-            }
+-        } else if before.cleanup_pending || before.quarantined_plans != 0
+-            || pending.retiring_leases != 0
+-        {
+-            // Drive P2's private cleanup without trimming another Pair's
+-            // shared workspace. Replay only its own already consumed prefix.
+-            // Before the first completion the owner must recover the
+-            // mapping or surrender this pool. Never issue complete(0).
+-            if pending.completed == 0 || pending.completed == u64::MAX {
+-                return Err(Refuse::Ledger(Error::Allocation));
+-            }
+-            solar.complete(pending.completed);
++        // R23 P2 pumps reclaim even with live == None. The saved physical
++        // grant wins over a more recent cancelled request. No complete()
++        // call, no synthetic serial, including a queue with zero readers.
++        let t = self.revoked_live().or_else(|| self.issued.as_ref().filter(|t| t.revoked()))
++            .ok_or(Refuse::Ledger(Error::Mismatch))?;
++        match solar.release_revoked_live(t) {
++            Ok(_) => self.unpinned = true,
++            Err(Refuse::InFlight { .. } | Refuse::LedgerLent) => return Ok(Drain::Waiting),
++            Err(e) => return Err(e),
+         }
+         let h = solar.health();
+         let r = solar.pool_release();
+@@ -2380,6 +2409,8 @@
+             || (h.backend == Backend::Direct && !h.pool_idle)
+             || h.retiring_leases != 0 || r.retiring_leases != 0 || r.outstanding_leases != 0
+             || r.completed != h.completed || r.completed < r.need
++            || self.direct_owner.as_ref().is_some_and(|o|
++                o.0.published.load(Ordering::Acquire) != 0)
+         {
+             return Ok(Drain::Waiting);
+         }
+@@ -2448,7 +2479,8 @@
+         self.minimum_snapshot = snapshot;
+         if self.owner.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
+             self.fork_for = self.owner.as_ref()
+-                .filter(|t| t.authorized())
++                .filter(|t| t.authorized() && self.published.as_ref().is_some_and(|s|
++                    s.inventory.complete && s.domain.is_some()))
+                 .map(|_| snapshot);
+             Self::revoke(&mut self.owner);
+         } else {
+@@ -2466,12 +2498,15 @@
+     /// Completion-side failure only revokes its own in-progress request.
+     /// A late failure must not tear down the new binding.
+     pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
++        if self.pool != ticket.pool {
++            return Err(Error::Mismatch);
++        }
+         // Direct cleanup may already have stopped the worker. Only remove
+         // that exact owner and never tear down an authorized generation.
+         let state = ticket.state.load(Ordering::Acquire);
+-        if self.owner.is_none() && state == REVOKED && self.latest.is_some_and(|key| {
+-            key.snapshot == ticket.stamp.snapshot && key.epoch == ticket.stamp.epoch
+-        }) {
++        if self.owner.is_none() && state == REVOKED
++            && self.issued.as_ref().is_some_and(|t| t.same(ticket))
++        {
+             // Same globally unique epoch, already cancelled. Acknowledge
+             // only; never use this as a receipt for pages or worker exit.
+             return Ok(());
+@@ -2489,7 +2524,8 @@
+     }
+ 
+     pub fn current(&self, t: &Ticket) -> bool {
+-        !self.withdrawn() && t.stamp.snapshot >= self.minimum_snapshot
++        self.pool == t.pool && !self.draining && !self.withdrawn()
++            && t.stamp.snapshot >= self.minimum_snapshot
+             && self.owner.as_ref().is_some_and(|p| p.same(t))
+             && t.live()
+     }
+@@ -2716,7 +2752,9 @@
+         // A publisher edit has its own explicit invalidate_before call.
+         // An invalid build request alone must never advance that fence.
+         let advance = self.would_invalidate(key.snapshot)?;
+-        if !deps.valid(key, &view) || !paths.permits(key, deps) {
++        if !deps.valid(key, &view) || !paths.permits(key, deps)
++            || !source.is_some_and(|s| s.matches(key))
++        {
+             return Err(Error::Mismatch);
+         }
+         let plan = self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps),
+@@ -2828,7 +2866,15 @@
+         } else if unordered {
+             return Err(Error::InvalidInput);
+         }
+-        check_references(&mut inventory, budget)?;
++        if let Err(error) = check_references(&mut inventory, budget) {
++            // An inconsistent reference map cannot authorize even a
++            // single local cell. A separately stamped final AS still
++            // allows a full rebuild; never retain this map as a base.
++            if error != Error::Mismatch || budget.is_none() || source.is_none() {
++                return Err(error);
++            }
++            inventory = Inventory::default();
++        }
+         let domain = batch.as_ref().and_then(|b| b.domain(key, deps?, &inventory));
+         let [width, height] = view.grid.map(|n| n / PAGE_SIDE);
+         let count = width.checked_mul(height).ok_or(Error::InvalidInput)?;
+@@ -2899,6 +2945,7 @@
+             local: None,
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
++                pool: self.pool,
+                 stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
+                 withdrawal: self.withdrawal,
+             },
+@@ -2956,6 +3003,11 @@
+         let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
+         next.key.epoch = issue(&LAST_EPOCH)?;
+         plan.ticket.stamp.epoch = next.key.epoch;
++        if self.pool.is_none() {
++            self.pool = std::num::NonZeroU32::new(next.key.epoch).map(PoolId);
++        }
++        plan.ticket.pool = self.pool;
++        self.issued = Some(plan.ticket.clone());
+         self.fork_for = None;
+         if self.keep_previous && self.owner.as_ref().is_some_and(Ticket::authorized) {
+             self.previous = self.owner.take();
+@@ -2983,12 +3035,18 @@
+         // Whole has not flipped its ring yet. A just-withdrawn physical
+         // success is not permission to complete the host-side swap.
+         let old = self.resident_ticket.clone();
++        let base = self.published.clone();
++        let header = self.published_header;
++        let words = self.published_words;
+         self.publish_with(plan, frame, dir, pool_words, || true)?;
+         if !plan.ticket.authorized() {
+             self.withdraw();
+             // P2 has not flipped. The old physical ticket is the one it
+             // still needs for release, not this rejected Whole candidate.
+             self.resident_ticket = old;
++            self.published = base;
++            self.published_header = header;
++            self.published_words = words;
+             return Err(Error::Stale);
+         }
+         Ok(())
+@@ -3019,6 +3077,14 @@
+         direct: bool,
+         activate: impl FnOnce() -> bool,
+     ) -> Result<(), Error> {
++        // An obsolete worker never executes an owner transition, even
++        // if withdrawal raced the last preflight. The current owner
++        // observes permanent withdrawal independently of this callback.
++        if plan.ticket.pool != self.pool
++            || !self.owner.as_ref().is_some_and(|t| t.same(plan.ticket()))
++        {
++            return Err(Error::Stale);
++        }
+         if self.withdrawn() {
+             self.withdraw();
+             return Err(Error::Stale);
+@@ -4021,10 +4087,16 @@
+     /// is released when a borrowed workspace guard happens to exit.
+     pub fn holders_exited(&self) -> bool {
+         self.owners.load(Ordering::Acquire) == SCENE_EXITED
++    }
++
++    /// Only this reservation's sealed command prefix. An empty, sealed
++    /// queue may be complete even while a writer still owns the resources.
++    pub fn readers_exited(&self) -> bool {
++        self.last == Some(self.completed)
+     }
+ 
+     pub fn ready(&self) -> bool {
+-        self.bytes != 0 && self.last == Some(self.completed) && self.holders_exited()
++        self.bytes != 0 && self.readers_exited() && self.holders_exited()
+     }
+ 
+     /// GPU retirement and last host/job exit are independent receipts.
+@@ -4050,22 +4122,28 @@
+     }
+ }
+ 
++fn ticket_storage(count: usize) -> Option<u64> {
++    use std::alloc::Layout;
++    let (ticket, _) = Layout::new::<[usize; 2]>().extend(Layout::new::<AtomicU8>()).ok()?;
++    u64::try_from(ticket.pad_to_align().size().checked_mul(count)?).ok()
++}
++
+ /// A job and its cleanup retry share one Ticket. Allow one more ticket
+ /// while the next request awaits admission. They can never hold two
+ /// candidate bitmaps at once. The resident shares its directory ticket.
+ pub fn direct_charge(page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge> {
+-    use std::alloc::Layout;
+     if ring_max == 0 {
+         return None;
+     }
+     let leases = ring_max.checked_add(retiring)?.checked_add(1)?;
+-    let (ticket, _) = Layout::new::<[usize; 2]>().extend(Layout::new::<AtomicU8>()).ok()?;
+-    let tickets = ticket.pad_to_align().size().checked_mul(leases.checked_add(1)?)?;
+     let heap_bytes = direct_heap_bytes(page_cap, leases)?
+-        .checked_add(u64::try_from(tickets).ok()?)?;
++        .checked_add(ticket_storage(leases.checked_add(1)?)?)?;
+     let total_bytes = heap_bytes.checked_add(payload::<SlotLedger>(1)?)?
+-        .checked_add(payload::<DirectOwner>(1)?)?
+-        .checked_add(payload::<Ticket>(1)?)?
++        // P2 loan credential plus Tracker's retirement witness. They
++        // reference the same allocation, as do issued and resident tickets
++        // for a freshly published generation. Charge inline handles only.
++        .checked_add(payload::<DirectOwner>(2)?)?
++        .checked_add(payload::<Ticket>(2)?)?
+         .checked_add(payload::<SlotLease>(leases)?)?;
+     Some(DirectCharge {
+         total_bytes,
+@@ -4175,6 +4253,7 @@
+     pub quarantined_pages: u64,
+     pub ledger_heap: u64,
+     pub lease_heap: u64,
++    pub ticket_heap: u64,
+     pub heap_bytes: u64,
+     pub total_bytes: u64,
+     pub abandoned_bytes: u64,
+@@ -4195,6 +4274,7 @@
+             quarantined_pages: self.quarantined_pages.checked_add(other.quarantined_pages)?,
+             ledger_heap: self.ledger_heap.checked_add(other.ledger_heap)?,
+             lease_heap: self.lease_heap.checked_add(other.lease_heap)?,
++            ticket_heap: self.ticket_heap.checked_add(other.ticket_heap)?,
+             heap_bytes: self.heap_bytes.checked_add(other.heap_bytes)?,
+             total_bytes: self.total_bytes.checked_add(other.total_bytes)?,
+             abandoned_bytes: self.abandoned_bytes.checked_add(other.abandoned_bytes)?,
+@@ -4205,6 +4285,7 @@
+ #[derive(Debug)]
+ pub struct SlotLedger {
+     identity: Arc<PoolIdentity>,
++    pool: Option<PoolId>,
+     lease_limit: usize,
+     leases: usize,
+     // Moved ring -> retiring leases retain their heap charge. Only a
+@@ -4407,7 +4488,15 @@
+             return None;
+         }
+         let ledger_heap = self.ledger_heap_bytes()?;
+-        let heap_bytes = ledger_heap.checked_add(self.lease_heap)?;
++        // Count a state once per directory, even when its ticket is
++        // also held by Tracker. A detached writer and its cleanup are
++        // mutually exclusive. External requests use the admission bound.
++        if self.job.is_some() && self.cleanup.is_some() {
++            return None;
++        }
++        let private = usize::from(self.job.is_some() || self.cleanup.is_some());
++        let ticket_heap = ticket_storage(self.leases.checked_add(private)?)?;
++        let heap_bytes = ledger_heap.checked_add(self.lease_heap)?.checked_add(ticket_heap)?;
+         let total_bytes = heap_bytes.checked_add(payload::<SlotLedger>(1)?)?
+             .checked_add(payload::<SlotLease>(self.leases)?)?;
+         Some(DirectUsage {
+@@ -4422,6 +4511,7 @@
+             quarantined_pages: u64::try_from(self.quarantined).ok()?,
+             ledger_heap,
+             lease_heap: self.lease_heap,
++            ticket_heap,
+             heap_bytes,
+             total_bytes,
+             abandoned_bytes: if closed { total_bytes } else { 0 },
+@@ -4456,6 +4546,7 @@
+         }
+         Ok(Self {
+             identity: Arc::new(PoolIdentity { cap, ..PoolIdentity::default() }),
++            pool: None,
+             lease_limit: usize::MAX,
+             leases: 0,
+             lease_heap: 0,
+@@ -4565,6 +4656,9 @@
+     /// Preflight before P2 gives up a candidate, borrows the workspace or
+     /// mutates the fork. A busy ledger does not cancel its current writer.
+     pub fn can_begin(&self, plan: &Plan) -> Result<(), Error> {
++        if self.pool.is_some() && self.pool != plan.ticket.pool {
++            return Err(Error::Mismatch);
++        }
+         if self.identity.lost.load(Ordering::Acquire) || self.leases >= self.lease_limit {
+             return Err(Error::Exhausted);
+         }
+@@ -4598,6 +4692,7 @@
+         plan.ticket.state.compare_exchange(
+             BUILDING, STAGING, Ordering::AcqRel, Ordering::Acquire,
+         ).map_err(|_| Error::Stale)?;
++        self.pool = plan.ticket.pool;
+         self.job = Some(plan.ticket.clone());
+         self.cluster_usage = (0, 0);
+         self.fork_epoch = plan.base_key().filter(|_| !plan.all()).map(|key| key.epoch);
+@@ -5110,7 +5205,7 @@
+         if remaining == 0 {
+             return Err(Error::InvalidInput);
+         }
+-        if self.abandoned() {
++        if self.abandoned() || self.identity.lost.load(Ordering::Acquire) {
+             return Err(Error::Stale);
+         }
+         self.detach_revoked()?;
+@@ -5141,7 +5236,11 @@
+             self.clear_left = at;
+             remaining -= 1;
+         }
+-        if !self.staged.is_empty() {
++        if let Some((at, _)) = self.staged.iter().enumerate().max_by_key(|(_, s)| **s) {
++            // P2 can only classify a permanently unreachable physical
++            // suffix. Do not hide it behind a lower, transient failure.
++            let last = self.staged.len() - 1;
++            self.staged.swap(at, last);
+             return Err(Error::Allocation);
+         }
+         self.cleanup = None;
+@@ -5160,6 +5259,7 @@
+ 
+     pub fn quarantine_private(&mut self, ticket: &Ticket, index: u32) -> Result<(), Error> {
+         if self.abandoned() || self.identity.lost.load(Ordering::Acquire)
++            || self.pool != ticket.pool
+             || self.job.is_some() || self.remaining != 0 || self.cluster.is_some()
+             || !ticket.revoked() || !self.cleanup.as_ref().is_some_and(|t| t.same(ticket))
+             || self.clear_left != 0 || self.staged.last() != Some(&index)
+@@ -5284,7 +5384,7 @@
+         dir: &DirBuf,
+         sink: &mut dyn layout::PageSink,
+     ) -> Result<SlotLease, Error> {
+-        if !self.owns(plan) {
++        if self.pool != tracker.pool || !self.owns(plan) {
+             return Err(Error::Stale);
+         }
+         if !self.sink_fits(sink) {
+@@ -5308,7 +5408,9 @@
+         logical_pool_words: usize,
+         clear_code: impl FnMut(u32) -> bool,
+     ) -> Result<SlotLease, Error> {
+-        if !self.owns(plan) {
++        if self.pool != tracker.pool || !self.owns(plan)
++            || tracker.direct_owner.as_ref().is_some_and(|o| !o.matches(self))
++        {
+             return Err(Error::Stale);
+         }
+         // Run P1's complete directory validation once. The callback can
+@@ -5365,6 +5467,7 @@
+             self.discard_checked(plan, clear_code)?;
+             return Err(result.err().filter(|e| *e != Error::Mismatch).unwrap_or(error));
+         }
++        tracker.direct_owner = Some(self.owner());
+         result
+     }
+ 
+@@ -5387,7 +5490,9 @@
+         ring_last_use: u64,
+         completed: u64,
+     ) -> Result<(), Error> {
+-        if !Arc::ptr_eq(&self.identity, &lease.identity) || lease.retired {
++        if self.pool != lease.ticket.pool
++            || !Arc::ptr_eq(&self.identity, &lease.identity) || lease.retired
++        {
+             return Err(Error::Stale);
+         }
+         lease.last_use = lease.last_use.max(ring_last_use);
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R22 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R23 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "4b1f15a121ed3f540b78614e8102ce86c63150a2103df13bd6f051e78075b0e8"
++PAYLOAD = "eca6db2c7a7a182095f6710ca427ea1e379347d4939a464809649e9730052d19"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R22 snapshot")
++        raise ValueError("S6 must be loaded from the selected R23 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R22.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R22 payload drift")
++    if not module.startswith(b"//! 07/S6 R23.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R23 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (
+@@ -124,10 +124,28 @@
+         folder = os.open(dest.parent.name, flags, dir_fd=parent)
+         try:
+             create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+-            with os.fdopen(os.open(dest.name, create, 0o644, dir_fd=folder), "wb") as stream:
+-                if os.fstat(stream.fileno()).st_nlink != 1:
+-                    raise ValueError("S6 destination linked during creation")
+-                stream.write(module)
++            fd = os.open(dest.name, create, 0o644, dir_fd=folder)
++            try:
++                created = os.fstat(fd)
++                try:
++                    with os.fdopen(fd, "wb", closefd=False) as stream:
++                        if created.st_nlink != 1:
++                            raise ValueError("S6 destination linked during creation")
++                        if stream.write(module) != len(module):
++                            raise OSError("short S6 payload write")
++                    current = os.stat(dest.name, dir_fd=folder, follow_symlinks=False)
++                    if current.st_nlink != 1 or not os.path.samestat(created, current):
++                        raise ValueError("S6 destination replaced during creation")
++                except BaseException:
++                    try:
++                        current = os.stat(dest.name, dir_fd=folder, follow_symlinks=False)
++                        if current.st_nlink == 1 and os.path.samestat(created, current):
++                            os.unlink(dest.name, dir_fd=folder)
++                    except FileNotFoundError:
++                        pass
++                    raise
++            finally:
++                os.close(fd)
+         finally:
+             os.close(folder)
+     finally:

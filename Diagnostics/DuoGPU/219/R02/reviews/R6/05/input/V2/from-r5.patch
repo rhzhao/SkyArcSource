@@ -1,0 +1,1664 @@
+--- a/chain.py
++++ b/chain.py
+@@ -1,4 +1,4 @@
+-"""In-memory R4 review chain only."""
++"""Only the review cohort and optional C03 compatibility fixture, in memory."""
+ import importlib.util
+ from pathlib import Path
+ import runpy
+@@ -7,7 +7,7 @@
+ D=patch.BASE
+ B=D/'baseline/src218'
+ A=B/patch.APPLE
+-HOST=D/'jobs/01/R3'
++HOST=D/'reviews/R5/01/input'
+ G1=D/'jobs/02/R3/G1'
+ def load(path):
+     spec=importlib.util.spec_from_file_location(path.name+'_patch',path/'patch.py')
+@@ -15,12 +15,14 @@
+     spec.loader.exec_module(module)
+     return module
+ 
+-def before(folder):
+-    # R3 apply does not call apply_hooks: only C03 does that.
+-    i2,i1,c03=[load(HOST/x) for x in ('I2','I1','C03')]
++def before(folder, c03_path=HOST/'C03', *, with_g1=True):
++    # R5 apply does not call apply_hooks: only C03 does that.
++    i2,i1,c03=load(HOST/'I2'),load(HOST/'I1'),load(c03_path)
+     assert i2.RENDER not in i2.FILES and 'render.rs' not in i1.FILES
+-    src={n:(A/n).read_text() for n in ('mod.rs','render.rs','geometry.rs','scene.rs','pipeline.rs','trial.rs','host.rs','inputs.rs','notes.rs')}
++    src={n:(A/n).read_text() for n in ('mod.rs','render.rs','geometry.rs','scene.rs','pipeline.rs','trial.rs','host.rs','inputs.rs','notes.rs','lab218.rs','ui.rs')}
+     src['trial.rs']=i2.transform(i2.TRIAL,src['trial.rs'])
++    assert src['trial.rs']==(HOST/'I2/full'/patch.APPLE/'trial.rs').read_text()
++    src['ui.rs']=i1.transform('ui.rs',src['ui.rs'])
+     v1=load(folder/'V1')
+     plan=v1.plan(B)
+     src.update({k.name:v for k,v in plan.items()})
+@@ -31,10 +33,28 @@
+         file=Path(name)
+         if file.parent==patch.APPLE and file.name in src:
+             src[file.name]=patch._one(src[file.name],old,new)
++    for name, tail in c03._appends():
++        if Path(name).parent==patch.APPLE:
++            src[Path(name).name]+=tail
++    if not with_g1:
++        return src
+     g1=load(G1)
+     for n,_,_ in g1.host_edits()+g1.installed_edits():
+         if n not in src:
+             src[n]=(A/n).read_text()
++    if with_g1=='compat':
++        # Private instance of G1 only. Extend both halves of its one literal
++        # closing-anchor edit. Keep all C03 fields, no alternate shader or arm.
++        post='            post: make(d, &post, "vs", "fs", false)?,\n'
++        fields='            seq219: 0,\n            gen219: 0,\n'
++        edits=list(g1.host_edits())
++        hits=[i for i,(n,a,b) in enumerate(edits) if n=='pipeline.rs' and a==post+'        })']
++        if len(hits)!=1 or src['pipeline.rs'].count(post+fields+'        })')!=1:
++            raise ValueError('unrecognized public initializer')
++        i=hits[0]
++        name,old,new=edits[i]
++        edits[i]=(name,patch._one(old,post,post+fields),patch._one(new,post,post+fields))
++        g1.host_edits=lambda:edits
+     return g1.host_sources(src,g3=True,gc3=True)
+ 
+ def finish(src):
+--- a/pins.py
++++ b/pins.py
+@@ -1,75 +1,78 @@
+-"""R4 is an immutable reference. Never refresh a pin during acceptance."""
++"""Immutable 05/01 R5 reviews + explicitly taken R6 finalizers. No auto-refresh."""
+ from hashlib import sha256
+ from pathlib import Path
+-from patch import BASE as D, HERE as J
++from patch import BASE as D, HERE
++J=HERE.resolve()
++PEERS=J/'cohort'
++SELF='jobs/05/R6/V2/'
++OLD=D/'reviews/R5/05/input'
++HOST=D/'reviews/R5/01/input'
++COMPAT='9e01550729fddfb27a8ebf06735dca71507af87aa6d56892a646756e63ce42c1'
++REVIEW='defb809031e7832f1e4559ad3f335eab33d46ddbe4a922da95f61ba87f503443'
++COHORT='6b5a9e65640698a81df7f0f49ee653e4bef8369413e79b3b13bc920fb9a5bbb3'
+ 
+-ROOT = D / 'reviews/R4/05'
+-PEERS = ROOT / 'input'
+-REVIEW = '7709364d90e0cbfae232a070b9cb447d7a1966ec5cd49912973c2e385c66b917'
+-STALE = {
+-    'V3/v3_close.rs': 'b714991a5ec14da0cc445b6a4dd81c2dab2ba04ed29e801cb0a13803774e5c33',
+-    'V3/minimal-vb.patch': 'df8b965184dd9f10da22b3ef49c679d0ee3639e35a9d53e4f6a82880dde95f11',
+-}
+-
+-def digest(path):
+-    if not path.is_file() or path.resolve(strict=True) != path:
+-        raise ValueError(f'missing or linked input {path}')
+-    return sha256(path.read_bytes()).hexdigest()
++def digest(p):
++    if not p.is_file() or p.resolve(strict=True)!=p:
++        raise ValueError('missing or linked '+str(p))
++    return sha256(p.read_bytes()).hexdigest()
+ 
+ def read(path):
+-    result = {}
+-    for row in path.read_text().splitlines():
+-        h, name = row.split('  ', 1)
+-        if name in result or Path(name).is_absolute() or '..' in Path(name).parts or str(Path(name)) != name:
+-            raise ValueError(f'duplicate or unsafe pin {name}')
+-        result[name] = h
+-    return result
++    out={}
++    for line in path.read_text().splitlines():
++        h,n=line.split('  ',1)
++        if n in out or not n or Path(n).is_absolute() or '..' in Path(n).parts or str(Path(n))!=n:
++            raise ValueError('bad or duplicate pin '+n)
++        out[n]=h
++    return out
+ 
+-def check(base, entries):
+-    for n, h in entries.items():
+-        if digest(base/n) != h:
+-            raise ValueError(f'drift {n}')
++def check(base,entries):
++    for n,h in entries.items():
++        if digest(base/n)!=h:
++            raise ValueError('changed '+n)
+ 
+ def expected():
+-    if digest(J/'review-inputs.sha256') != REVIEW:
+-        raise ValueError('review root changed')
+-    check(D, read(J/'review-inputs.sha256'))
+-    table = read(ROOT/'input.sha256')
+-    if len(table) != 177:
+-        raise ValueError('incomplete R4 review')
+-    check(PEERS, table)
+-    old = read(PEERS/'V2/partners.sha256')
+-    updated, stale = {}, {}
+-    for n, h in old.items():
+-        if n.startswith('jobs/05/R4/'):
+-            k = n.removeprefix('jobs/05/R4/')
+-            if h != table[k]:
+-                stale[k] = h
+-            h = table[k]
+-            if k.startswith('V2/'):
+-                n = 'jobs/05/R5/' + k
+-        elif n.startswith('jobs/05/R3/'):
+-            continue  # no 221 package comparison
+-        updated[n] = h
+-    if stale != STALE:
+-        raise ValueError('unexpected change in old cohort')
+-    for k in ['V1/full/graphics/src/apple/c04b219.rs','C04/src/c04mirror219.rs',
+-              'V1/mirror/c04mirror219.rs','V3/full/VB/graphics/src/apple/geometry.rs']:
+-        updated['jobs/05/R4/'+k] = table[k]
+-    for copies in [('C04/src/c04b219.rs','V1/c04b219.rs','V1/full/graphics/src/apple/c04b219.rs'),
+-                   ('C04/src/c04mirror219.rs','V1/mirror/c04mirror219.rs')]:
+-        if len({table[k] for k in copies}) != 1:
+-            raise ValueError('mixed C04 sources')
+-    for n in ['interface.sha256','minimal.patch']:
+-        if digest(J/n) != table['V2/'+n]:
+-            raise ValueError(f'changed interface {n}')
+-    check(J, read(J/'interface.sha256'))
+-    return updated
++    if digest(J/'review-inputs.sha256')!=REVIEW or digest(J/'cohort.sha256')!=COHORT:
++        raise ValueError('review or cohort digest drift')
++    check(D,read(J/'review-inputs.sha256'))
++    if digest(J/'compat.sha256')!=COMPAT:
++        raise ValueError('C03 R6 static reference drift')
++    compat=read(J/'compat.sha256')
++    check(J,compat)
++    a,b,c=read(OLD.parent/'input.sha256'),read(HOST.parent/'input.sha256'),read(J/'cohort.sha256')
++    if (len(a),len(b),len(c))!=(179,154,15):
++        raise ValueError('incomplete snapshot')
++    for base,group in [(OLD,a),(HOST,b),(PEERS,c)]:
++        check(base,group)
++    for group in [('C04/src/c04b219.rs','V1/c04b219.rs','V1/full/graphics/src/apple/c04b219.rs'),
++                  ('C04/src/c04mirror219.rs','V1/mirror/c04mirror219.rs')]:
++        if len({a[k] for k in group})!=1:
++            raise ValueError('mixed C04')
++    if a['C04/src/c04b219.rs']!=c['V1/c04b219.rs']:
++        raise ValueError('wrong main table')
++    # Relate both copies of the CPU ABI to the actual V3 modules, not a historical name.
++    for local,remote in [('ref_core.rs','V3/v3_core.rs'),('ref_indirect.rs','V3/indirect.rs')]:
++        if digest(J/local)!=c[remote] or a[remote]!=c[remote]:
++            raise ValueError('mixed CPU reference '+local)
++    if digest(J/'interface.sha256')!=a['V2/interface.sha256']:
++        raise ValueError('V2 contract drift')
++    interfaces=read(J/'interface.sha256')
++    check(J,interfaces)
++    entries={str((HOST/n).relative_to(D)):h for n,h in b.items() if
++             n in ('C03/patch.py','I1/patch.py','I2/patch.py','I2/probe.rs','I2/ledger_patch.py',
++                   'I2/ledger_guard.py','I2/duo-nora.py','I2/map_patch.py','I2/map_cut219.rs',
++                   'I2/motion_patch.py','I2/full/graphics/src/apple/trial.rs') or n.startswith('C03/src/')}
++    entries.update({str((OLD/n).relative_to(D)):a[n] for n in
++        ['V3/host_hooks.py','V3/patch.py','V1/patch.py','C04/src/c04b219.rs','C04/src/c04mirror219.rs']})
++    entries.update({SELF+'cohort/'+n:h for n,h in c.items()})
++    entries.update({SELF+n:h for n,h in {**interfaces,**compat}.items()})
++    entries.update({k:h for k,h in read(OLD/'V2/partners.sha256').items() if k.startswith('jobs/02/R3/G1/')})
++    return entries
+ 
+ def verify():
+-    entries = expected()
+-    if read(J/'partners.sha256') != entries:
+-        raise ValueError('partner list differs from pinned cohort')
+-    check(D,entries)
+-    print('R4 review 177 and partner files',len(entries),'verified; corrected',*STALE)
++    entries=expected()
++    if read(J/'partners.sha256')!=entries:
++        raise ValueError('partner list differs from pinned R5/R6 cohort')
++    check(D,{k:h for k,h in entries.items() if not k.startswith(SELF)})
++    check(J,{k[len(SELF):]:h for k,h in entries.items() if k.startswith(SELF)})
++    print('R5 05 179, R5 01 154, R6 cohort 15 and partners',len(entries),'verified')
+     return entries
+--- a/check.py
++++ b/check.py
+@@ -12,6 +12,7 @@
+ 
+ import patch
+ import chain
++import endpoint
+ import rollback_test
+ 
+ D = patch.BASE
+@@ -120,7 +121,7 @@
+     reject(lambda:patch._coverage(hardware.replace('struct land_vsOutput {','struct land_vsOutput { float d [[clip_distance]];',1)))
+     manifest=(D/'baseline/218.sha256').read_text()
+     for file in [A/n for n in ('geometry.rs','inputs.rs','scene.rs','pipeline.rs','render.rs',
+-                               'mod.rs','trial.rs','host.rs','notes.rs')]+[B/'crates/sky-world/src/kovik.rs']:
++                               'mod.rs','trial.rs','host.rs','notes.rs','lab218.rs','ui.rs','trace.rs')]+[B/'crates/sky-world/src/kovik.rs',B/'platform/Apple/duo-flight.py',B/'platform/Apple/duo-nora.py']:
+         assert hashlib.sha256(file.read_bytes()).hexdigest()+'  '+str(file.relative_to(B)) in manifest.splitlines(), file
+     print('218 touched source/fixture hashes OK')
+     inputs = pins.verify()
+@@ -139,7 +140,9 @@
+     assert 'scene.experiment218.rejected == u32::MAX' in default['render.rs']
+     assert default['mod.rs'].index('if t.finished(now) {') < default['mod.rs'].index('let v1_ok = geometry::v219::finish();') < default['mod.rs'].index('self.gpu.finalize_v3(v1_ok);')
+     assert '8192 - 3' in default['v3_core.rs'] and 'words[len + 1..] != [1, 2]' in default['v3_core.rs']
+-    print('R4 default A static check: edge disabled, no V2, tentative receipts, V1 before V3, three controls')
++    assert default['mod.rs'].count('lab218::trial_closed()')==1
++    assert default['lab218.rs'].count('pub(super) fn trial_closed()')==1
++    print('R6 static VA: edge disabled, no V2, C03 endpoint, V1 before V3, three controls')
+     edits = adapter(src)
+     assert edits['scene.rs'].endswith(src['scene.rs'].split('impl Scene {\n',1)[1])
+     reject(lambda: adapter({**src, **edits}))
+@@ -176,8 +179,8 @@
+     assert (out/'minimal.patch').read_bytes()==(J/'minimal.patch').read_bytes()
+     extra=PEERS/'V3/minimal-vb.patch'
+     deltas.append((extra,{**additions,**combined}))
+-    for name,data in {**additions,**combined}.items():
+-        assert (PEERS/'V3/full/VB'/patch.APPLE/name).read_bytes()==data.encode(), name
++    reference=pins.read(PEERS/'V3/full-vb.sha256')
++    assert reference=={n:hashlib.sha256(data.encode()).hexdigest() for n,data in {**additions,**combined}.items()}
+     print('frozen V3 VB sources byte-exact',len({**additions,**combined}))
+     for delta,expect in deltas:
+         permitted={f'{prefix}/{patch.APPLE}/{n}' for n in expect for prefix in ('a','b')}
+@@ -188,7 +191,40 @@
+         assert all((apple/n).read_bytes()==data.encode() for n,data in expect.items())
+         print('delta matches script exactly',delta.name)
+     final=chain.finish({**src,**combined,**additions})
+-    print('R3 I2/I1 private, V1.plan, C03 I2/I1 delayed hooks, G1 GC3, V2, V3.prepare(vb=True), motion, map OK')
++    print('R5 I2/I1, R6 V1.plan, R5 C03 delayed hooks and registry, original G1 GC3, R6 V2/V3, motion, map')
++    endpoint.exercise(endpoint.fixture(out,RUST,original,final,v3),'R5')
++    compat=J/'compat/C03'
++    try:
++        chain.before(PEERS,compat)
++    except ValueError as e:
++        assert 'GP219 anchor count 0' in str(e) and 'post: make(' in str(e),e
++        print('R6 C03 + optional R3 G1 rejected as expected:',e)
++    else:
++        raise AssertionError('unexpected G1 protocol change')
++    bare=chain.before(PEERS,compat,with_g1=False)
++    bare.update(adapter(bare))
++    v3.prepare(bare.__getitem__,True)
++    print('R6 C03 standalone no G1: V2 and V3 prepare OK')
++    alt=chain.before(PEERS,compat,with_g1='compat')
++    assert alt['pipeline.rs'].count('            seq219: 0,\n            gen219: 0,')==1
++    assert 'gp219: None' in alt['pipeline.rs']
++    with_v2={**alt,**adapter(alt)}
++    added,changed=v3.prepare(with_v2.__getitem__,True)
++    alt_final=chain.finish({**with_v2,**added,**changed})
++    for name,tokens in [('scene.rs',['self.experiment218.seq = pipes.seq219;',
++                         'self.experiment218.gen = pipes.gen219;', 'super::lab218::note_use(&self.experiment218);']),
++                         ('pipeline.rs',['p.seq219 = super::lab218::next_programs_seq();',
++                         'p.gen219 = super::lab218::build_gen();'])]:
++        for token in tokens:
++            assert alt_final[name].count(token)==alt[name].count(token)==1,token
++    compat_out=out/'compat'
++    compat_out.mkdir()
++    print('R6 C03 + private G1 compatibility branch, original seq and generation references preserved')
++    endpoint.exercise(endpoint.fixture(compat_out,RUST,alt,alt_final,v3),'R6')
++    for name in ('mod.rs','lab218.rs','pipeline.rs','scene.rs','render.rs','geometry.rs'):
++        (compat_out/name).write_text(alt_final[name])
++        subprocess.run([RUST/'rustfmt','--edition','2021','--config','skip_children=true',
++                        '--emit','stdout',compat_out/name],check=True,stdout=subprocess.DEVNULL)
+     for name,data in final.items():
+         if not name.endswith('.rs'):
+             continue
+@@ -211,9 +247,19 @@
+         assert (J/local).read_bytes()==(PEERS/'V3'/other).read_bytes()
+     v3vb = additions['v3_vb.rs']
+     assert v3vb.count('.v3_indirect(') == 1
+-    assert '.v3_indirect(e, s.first..s.first + s.count, &full, i as u64 * STRIDE)' in v3vb
++    assert '.v3_indirect(e, s.first..s.first + s.count, &full, i, offset)' in v3vb
++    for token in ['if i != issued.len()', 'issued.push((i, offset));',
++                  'bound != i || offset != i as u64 * STRIDE','full_instance,proposal_executed',
++                  'if !slots.is_empty() || clear.len() != 1','return self.close_frame(serial);']:
++        assert token in v3vb,token
++    for token in ['args.contents().is_null()','(slot as u64).checked_mul(20)!=Some(at)',
++                  'words != [ix.end-ix.start,1,ix.start,0,0]']:
++        assert token in v3geo,token
++    core=additions['v3.rs']
++    assert 'n.div_ceil(GROUP).max(1)' in core and 'audit::actual(&p.expected, calls)' in core
++    assert core.index('audit::controls(&words, records.len())?')<core.index('state.finish(cmd,serial,')
+     assert 'c.set_buffer(1, Some(&proposed), 0)' in v3vb
+-    print('R4 VB-I call uses full only. Proposed is compute output. No VB-P.')
++    print('R6 VB-I call uses full only. Proposed is compute output. No VB-P.')
+     for test in [J/'cpu_test.rs',J/'block_test.rs',J/'batch_test.rs',J/'binding_test.rs']:
+         binary = out/test.stem
+         subprocess.run([RUST/'rustc','--edition=2021','--test',test,'-o',binary],cwd=out,check=True)
+@@ -222,7 +268,7 @@
+             print(line.split('; finished in ')[0])
+         result.check_returncode()
+     assert inputs == pins.verify()
+-    print('PASS R5 CPU/static only. No renderer run, VB-P or execution evidence.')
++    print('PASS R6 CPU/static only. No renderer run, VB-P or execution evidence.')
+ 
+ if __name__ == '__main__':
+     verify()
+--- a/pin_test.py
++++ b/pin_test.py
+@@ -1,44 +1,54 @@
+-"""Regression cases use private copies, never edit upstream manifests."""
++"""Negative pins in a private fixture only. Keep the initial source intact."""
+ from pathlib import Path
+-from tempfile import mkdtemp
++import tempfile
++from unittest.mock import patch
+ import sys
+-from unittest.mock import patch
+ import pins
+ 
+ def run():
+     if not __debug__ or not sys.dont_write_bytecode:
+         raise RuntimeError('use python3 -Bu pin_test.py')
+-    src = pins.J
+-    tmp = src/'tmp'
++    entries=pins.verify()
++    tmp=pins.J/'tmp'
+     tmp.mkdir(exist_ok=True)
+-    assert tmp.resolve(strict=True) == tmp
+-    root = Path(mkdtemp(prefix='pins-',dir=tmp))
+-    for name in ['review-inputs.sha256','interface.sha256','minimal.patch',*pins.read(src/'interface.sha256')]:
+-        (root/name).write_bytes((src/name).read_bytes())
+-    current = (src/'partners.sha256').read_text().splitlines(True)
+-    cases = {}
+-    for short, prior in pins.STALE.items():
+-        target = '  jobs/05/R4/'+short+'\n'
+-        assert sum(s.endswith(target) for s in current)==1
+-        cases['stale '+short] = [prior+target if s.endswith(target) else s for s in current]
+-        cases['missing '+short] = [s for s in current if not s.endswith(target)]
+-    cases['duplicate'] = current+[current[0]]
+-    cases['mixed C04'] = [s.replace('jobs/05/R4/V1/c04b219.rs','jobs/05/R3/V1/c04b219.rs') for s in current]
+-    with patch.object(pins,'J',root):
+-        manifest = root/'partners.sha256'
+-        manifest.write_text(''.join(current))
++    assert tmp.resolve(strict=True)==tmp
++    out=Path(tempfile.mkdtemp(prefix='badpins-',dir=tmp))
++    fixed=['review-inputs.sha256','compat.sha256','cohort.sha256','interface.sha256','ref_core.rs','ref_indirect.rs']
++    for name in fixed+[n[len(pins.SELF):] for n in entries if n.startswith(pins.SELF)]:
++        dest=out/name
++        dest.parent.mkdir(exist_ok=True,parents=True)
++        dest.write_bytes((pins.J/name).read_bytes())
++    raw=(pins.J/'partners.sha256').read_text()
++    cases={}
++    for label in ('C03','I2','I1'):
++        old='reviews/R5/01/input/'+label+'/patch.py'
++        cases['R3 '+label]=raw.replace(old,'jobs/01/R3/'+label+'/patch.py')
++    for label in ('V3/v3_close.rs','V3/minimal-vb.patch','V1/collector.py','V3/host_hooks.py','V3/indirect.rs'):
++        cases['absent '+label]=''.join(row for row in raw.splitlines(True) if not row.endswith('/'+label+'\n'))
++    cases['duplicate']=raw+raw.splitlines(True)[0]
++    cases['mixed C04']=raw.replace('C04/src/c04b219.rs','V1/c04b219.rs')
++    with patch.object(pins,'J',out),patch.object(pins,'PEERS',out/'cohort'):
++        manifest=out/'partners.sha256'
++        manifest.write_text(raw)
+         pins.verify()
+-        for kind, bad in cases.items():
+-            manifest.write_text(''.join(bad))
+-            try:
+-                pins.verify()
+-            except ValueError as error:
+-                assert 'partner list differs' in str(error) or 'duplicate or unsafe' in str(error)
+-                print('rejected',kind)
+-            else:
+-                raise AssertionError(kind)
++        for label,bad in cases.items():
++            assert raw!=bad
++            manifest.write_text(bad)
++            try: pins.verify()
++            except ValueError as err:
++                assert 'duplicate pin' in str(err) or 'partner list differs' in str(err)
++                print('rejected',label)
++            else: raise AssertionError(label)
++        manifest.write_text(raw)
++        with (out/'compat/C03/src/lab218_tail.rs').open('ab') as f:
++            f.write(b'//drift')
++        try: pins.verify()
++        except ValueError as err:
++            assert 'changed compat/C03/src/lab218_tail.rs' in str(err)
++            print('rejected changed R6 registry')
++        else: raise AssertionError('changed R6 registry accepted')
+     pins.verify()
+-    print('PASS',len(cases),'negative partner cases')
++    print('PASS',len(cases)+1,'negative pins')
+ 
+ if __name__=='__main__':
+     run()
+--- a/binding219.rs
++++ b/binding219.rs
+@@ -1,6 +1,6 @@
+ //! Offline CPU contract. No encoder, submission, visibility result or skip API.
+ //! Plan is independently supplied from the original selection and page snapshot.
+-//! Capture is synthetic in R5. An R4 CSV lacks the binding trace and cannot
++//! Capture is synthetic in R6. A legacy CSV lacks the binding trace and cannot
+ //! be turned into one by inferring offsets from the planned slot sequence.
+ use crate::{
+     hiz_math::{self as hiz, Layout, Query, Row},
+@@ -42,6 +42,9 @@
+ 
+ #[derive(Clone, Copy)]
+ pub struct Capture<'a> {
++    // IDs observed with the mapped readbacks, independent of the plan and draw tap.
++    pub full_id: u64,
++    pub proposed_id: u64,
+     pub reduction_control: [u32; 4],
+     pub completed_command: Option<u64>,
+     pub full: Option<&'a [u8]>,
+@@ -91,6 +94,7 @@
+         || p.full_id == 0
+         || p.proposed_id == 0
+         || p.full_id == p.proposed_id
++        || (c.full_id, c.proposed_id) != (p.full_id, p.proposed_id)
+         || [c.clear, c.direct, c.indirect]
+             .iter()
+             .any(|v| v.len() != n.div_ceil(GROUP))
+--- a/binding_test.rs
++++ b/binding_test.rs
+@@ -1,5 +1,8 @@
+ #![allow(dead_code)]
+ mod binding219;
++mod companion;
++#[path = "companion_test.rs"]
++mod companion_tests;
+ mod hiz_math;
+ #[path = "ref_indirect.rs"]
+ mod indirect;
+@@ -137,6 +140,8 @@
+     }
+     fn capture(&self) -> Capture<'_> {
+         Capture {
++            full_id: 7,
++            proposed_id: 8,
+             reduction_control: STAMP,
+             completed_command: Some(18),
+             full: Some(&self.full),
+--- /dev/null
++++ b/companion.rs
+@@ -0,0 +1,259 @@
++//! One offline VO frame, with V-B explicitly requested. Never a run seal.
++//! Selection comes from the original CPU traversal. Receipt is independently
++//! recorded at completion. Missing input is distinct from a completed empty tap.
++use crate::{
++    binding219::{audit, Capture, Plan, ReadbackOnly},
++    hiz_math::{Layout, MAX_QUERIES},
++    v3_core::{self as core, Draw, Page, Slot, Totals, GROUP},
++};
++use std::ops::Range;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Programs {
++    R5Frozen,
++    R6Used {
++        seq: u64,
++        generation: u64,
++        installed: u64,
++    },
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Frame {
++    pub programs: Programs,
++    pub serial: u32,
++    pub world: u64,
++    pub seal: u64,
++    pub command: u64,
++    pub size: [u32; 2],
++    pub vp: [u32; 16],
++    pub origin: [u32; 4],
++    pub period: u8,
++    pub library: u8,
++}
++#[derive(Clone, Copy)]
++pub struct Visit<'a> {
++    pub object: usize,
++    pub page: usize,
++    pub generation: u64,
++    pub width: u32,
++    pub indices: u32,
++    pub selected: &'a [(usize, Range<u32>, u32)], // tile, far, reach bits
++}
++
++pub struct Selection<'a> {
++    pub frame: Frame,
++    pub pages: &'a [Page],
++    pub visits: &'a [Visit<'a>], // exactly base plus every compact page, in order
++    pub slots: &'a [Slot],
++}
++#[derive(Clone, Copy)]
++pub struct Receipt<'a> {
++    pub completed: Option<Frame>,
++    pub pages: &'a [Page],
++    pub tap: Option<&'a [Slot]>,
++    pub draws: Option<&'a [Draw]>,
++    pub totals: Totals,
++    pub va: &'a [Vec<u64>],
++    pub vb: Option<Capture<'a>>,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Diagnostic {
++    EmptyVaOnly,
++    Readback(ReadbackOnly),
++}
++
++fn same_slots(a: &[Slot], b: &[Slot]) -> bool {
++    a.len() == b.len()
++        && a.iter().zip(b).all(|(x, y)| {
++            x.page == y.page
++                && x.tile == y.tile
++                && x.parent == y.parent
++                && x.first == y.first
++                && x.count == y.count
++                && x.plane == y.plane
++                && x.bounds.map(f32::to_bits) == y.bounds.map(f32::to_bits)
++        })
++}
++
++pub fn inspect(
++    s: &Selection<'_>,
++    r: Receipt<'_>,
++    plan: Option<&Plan<'_>>,
++) -> Result<Diagnostic, String> {
++    let f = s.frame;
++    let n = s.slots.len();
++    let vp = f.vp.map(f32::from_bits);
++    let origin = f.origin.map(f32::from_bits);
++    if let Programs::R6Used {
++        seq,
++        generation,
++        installed,
++    } = f.programs
++    {
++        if seq == 0 || generation == 0 || generation != installed {
++            return Err("unbound program instance".into());
++        }
++    }
++    if r.completed != Some(f)
++        || !(1..=core::FRAMES).contains(&f.serial)
++        || f.command == 0
++        || !vp.iter().chain(&origin).all(|x| x.is_finite())
++        || origin[3] != 0.
++        || [vp[2], vp[6], vp[10]] != [0.; 3]
++        || !(0.01..=16.).contains(&vp[14])
++        || f.world == 0
++        || f.seal == 0
++        || f.size[0] < 2
++        || Layout::new(f.size).is_none()
++        || f.period > 1
++        || !(f.library == 1 || f.library == 2 + f.period)
++        || n > MAX_QUERIES
++        || s.pages != r.pages
++        || s.visits.len() != core::FROZEN.len() + 1
++        || !r.tap.is_some_and(|t| same_slots(s.slots, t))
++        || r.va.len() != n.div_ceil(GROUP).max(1)
++    {
++        return Err("stale, incomplete or unsupported frame".into());
++    }
++    core::inventory(s.pages)?;
++    let mut original = core::Summary::default();
++    let mut parents = Vec::new();
++    let mut draws = Vec::new();
++    for (i, v) in s.visits.iter().enumerate() {
++        if v.page != i
++            || v.object == 0
++            || s.visits[..i].iter().any(|x| x.object == v.object)
++            || v.indices == 0
++            || v.indices % 3 != 0
++        {
++            return Err("missing or repeated original page".into());
++        }
++        if i != 0 {
++            let p = s.pages[i - 1];
++            if (p.generation, p.main_width, p.indices) != (v.generation, v.width, v.indices) {
++                return Err("wrong original upload".into());
++            }
++        }
++        for (tile, ix, _) in v.selected {
++            if ix.end > v.indices || (i != 0 && *tile >= s.pages[i - 1].tiles) {
++                return Err("invalid original selection".into());
++            }
++            if i != 0 {
++                parents.push((i, *tile, ix.clone()));
++            }
++        }
++        for range in original.page(i, v.generation, v.width, v.selected.iter().cloned())? {
++            draws.push(Draw {
++                object: v.object,
++                generation: v.generation,
++                width: v.width.into(),
++                range,
++            });
++        }
++    }
++    core::actual(&draws, r.draws)?;
++    if core::coverage(s.pages, &parents, s.slots)? != r.totals {
++        return Err("V1/VA counts".into());
++    }
++    if n == 0 {
++        if r.vb.is_some() || plan.is_some() {
++            return Err("unexpected empty-frame VB payload".into());
++        }
++        core::controls(&r.va[0], 0)?;
++        return Ok(Diagnostic::EmptyVaOnly);
++    }
++    let (Some(p), Some(c)) = (plan, r.vb) else {
++        return Err("absent VB on nonempty selection".into());
++    };
++    if p.command != f.command
++        || p.vp.map(f32::to_bits) != f.vp
++        || p.origin.map(f32::to_bits) != f.origin
++        || p.stamp[1] != f.serial
++        || p.size != f.size
++        || p.pages != s.pages
++        || p.parents != parents
++        || !same_slots(s.slots, p.slots)
++        || c.clear != r.va
++    {
++        return Err("unrelated VB plan or clear counts".into());
++    }
++    for (g, chunk) in s.slots.chunks(GROUP).enumerate() {
++        for (slot, &hits) in chunk.iter().zip(core::controls(&r.va[g], chunk.len())?) {
++            core::reject_hit(slot, hits)?;
++            if hits > u64::from(f.size[0]) * u64::from(f.size[1]) * u64::from(slot.count / 3) {
++                return Err("impossible VA sample count".into());
++            }
++        }
++    }
++    audit(p, c).map(Diagnostic::Readback)
++}
++
++// Offline continuity only. The terminal, callback and file ledgers remain mandatory.
++// A cancelled command never reaches push; any invalid receipt poisons this sequence.
++#[derive(Default)]
++pub struct Sequence {
++    serial: u32,
++    failed: bool,
++    first: Option<Frame>,
++    pages: Vec<Page>,
++    commands: std::collections::HashSet<u64>,
++    ticket: Option<(u32, u32)>,
++    va: core::Evidence,
++    vb: core::Evidence,
++}
++impl Sequence {
++    pub fn push(
++        &mut self,
++        s: &Selection<'_>,
++        r: Receipt<'_>,
++        plan: Option<&Plan<'_>>,
++    ) -> Result<Diagnostic, String> {
++        if self.failed {
++            return Err("sequence already invalid".into());
++        }
++        self.failed = true;
++        let f = s.frame;
++        if self.serial + 1 != f.serial || !self.commands.insert(f.command) {
++            return Err("out of order or duplicate command token".into());
++        }
++        let verdict = inspect(s, r, plan)?;
++        if let Some(first) = self.first {
++            if first.programs != f.programs
++                || first.world != f.world
++                || first.seal != f.seal
++                || first.size != f.size
++                || first.period != f.period
++                || first.library != f.library
++                || self.pages != s.pages
++            {
++                return Err("frozen snapshot changed".into());
++            }
++        } else {
++            self.first = Some(f);
++            self.pages = s.pages.to_vec();
++        }
++        if let (Some(p), Some(c)) = (plan, r.vb) {
++            let [generation, _, view, table] = p.stamp;
++            if self
++                .ticket
++                .is_some_and(|(old, last)| old != generation || view <= last)
++            {
++                return Err("stale VB ticket".into());
++            }
++            self.ticket = Some((generation, table));
++            for (i, slot) in s.slots.iter().enumerate() {
++                let (g, j) = (i / GROUP, i % GROUP + 1);
++                self.va.note(f.serial, slot.plane != 0, r.va[g][j]);
++                self.vb
++                    .note(f.serial, c.rows[i].meta[1] != 0, c.direct[g][j]);
++            }
++        }
++        self.serial = f.serial;
++        self.failed = false;
++        Ok(verdict)
++    }
++    pub fn controls_complete(&self) -> bool {
++        !self.failed && self.serial == core::FRAMES && self.va.complete() && self.vb.complete()
++    }
++}
+--- /dev/null
++++ b/companion_test.rs
+@@ -0,0 +1,507 @@
++use super::*;
++use companion::*;
++use v3_core::{Draw, Totals};
++
++fn frame() -> Frame {
++    Frame {
++        programs: Programs::R5Frozen,
++        serial: 261,
++        world: 27,
++        seal: 1901,
++        command: 18,
++        size: SIZE,
++        vp: VP.map(f32::to_bits),
++        origin: [0; 4],
++        period: 1,
++        library: 3,
++    }
++}
++fn visits(c: &Case) -> Vec<Visit<'static>> {
++    let mut v = vec![Visit {
++        object: 201,
++        page: 0,
++        generation: 0,
++        width: 4,
++        indices: 300,
++        selected: &[(0, 0..3, 0), (1, 3..6, 0)],
++    }];
++    for (i, p) in c.pages.iter().enumerate() {
++        v.push(Visit {
++            object: 202 + i,
++            page: i + 1,
++            generation: p.generation,
++            width: p.main_width,
++            indices: p.indices,
++            selected: &[],
++        });
++    }
++    v
++}
++fn base() -> Draw {
++    Draw {
++        object: 201,
++        generation: 0,
++        width: 4,
++        range: 0..6,
++    }
++}
++fn selection<'a>(c: &'a Case, v: &'a [Visit<'a>]) -> Selection<'a> {
++    Selection {
++        frame: frame(),
++        pages: &c.pages,
++        visits: v,
++        slots: &c.slots,
++    }
++}
++fn empty<'a>(c: &'a Case, draws: &'a [Draw], va: &'a [Vec<u64>]) -> Receipt<'a> {
++    Receipt {
++        completed: Some(frame()),
++        pages: &c.pages,
++        tap: Some(&[]),
++        draws: Some(draws),
++        totals: Totals::default(),
++        va,
++        vb: None,
++    }
++}
++#[test]
++fn zero_compact_slots_preserve_original_base_and_require_va() {
++    let c = Case::new(&[]);
++    let mut v = visits(&c);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let r = empty(&c, &d, &va);
++    let s = selection(&c, &v);
++    assert_eq!(inspect(&s, r, None), Ok(Diagnostic::EmptyVaOnly));
++    for bad in [
++        Receipt { draws: None, ..r },
++        Receipt {
++            draws: Some(&[]),
++            ..r
++        },
++        Receipt { tap: None, ..r },
++        Receipt {
++            completed: None,
++            ..r
++        },
++        Receipt {
++            pages: &c.pages[..21],
++            ..r
++        },
++        Receipt { va: &[], ..r },
++        Receipt {
++            totals: Totals {
++                batches: 1,
++                ..Totals::default()
++            },
++            ..r
++        },
++        Receipt {
++            vb: Some(c.capture()),
++            ..r
++        },
++    ] {
++        assert!(inspect(&s, bad, None).is_err());
++    }
++    assert!(inspect(&s, r, Some(&c.plan())).is_err());
++    for wrong in [
++        vec![vec![1, 2]],
++        vec![vec![1, 0, 2]],
++        vec![vec![0, 1, 2]],
++        vec![vec![1, 1, 0]],
++        vec![vec![1, 1, 1, 2]],
++        vec![vec![1, 1, 2]; 2],
++    ] {
++        assert!(inspect(&s, Receipt { va: &wrong, ..r }, None).is_err());
++    }
++    v[0].selected = &[];
++    assert_eq!(
++        inspect(
++            &selection(&c, &v),
++            Receipt {
++                draws: Some(&[]),
++                ..r
++            },
++            None
++        ),
++        Ok(Diagnostic::EmptyVaOnly)
++    );
++}
++#[test]
++fn zero_requires_all_visits_and_one_generation() {
++    let c = Case::new(&[]);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let r = empty(&c, &d, &va);
++    for n in 0..10 {
++        let mut v = visits(&c);
++        match n {
++            0 => {
++                v.pop();
++            }
++            1 => v.swap(1, 2),
++            2 => v[1].generation += 1,
++            3 => v[3].width = 4,
++            4 => v[4].object = v[3].object,
++            5 => v[0].generation = 23,
++            6 => v[2].indices -= 3,
++            7 => v[2].selected = &[(0, 0..3, 0)],
++            8 => v[0].selected = &[(1, 0..3, 0), (2, 6..9, 0)],
++            _ => v[1].selected = &[(0, 0..u32::MAX, 0)],
++        }
++        assert!(inspect(&selection(&c, &v), r, None).is_err(), "fault {n}");
++    }
++}
++#[test]
++fn empty_fallback_never_fabricates_a_port_or_final_proof() {
++    let c = Case::new(&[]);
++    let v = visits(&c);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let r = empty(&c, &d, &va);
++    let mut s = selection(&c, &v);
++    let mut run = Sequence::default();
++    for serial in 1..=690 {
++        s.frame.serial = serial;
++        s.frame.command = serial as u64 + 500;
++        let r = Receipt {
++            completed: Some(s.frame),
++            ..r
++        };
++        assert_eq!(run.push(&s, r, None), Ok(Diagnostic::EmptyVaOnly));
++    }
++    assert!(!run.controls_complete());
++    for bad in [
++        Frame {
++            serial: 691,
++            ..s.frame
++        },
++        Frame {
++            serial: 0,
++            ..s.frame
++        },
++        Frame { seal: 0, ..s.frame },
++        Frame {
++            period: 0,
++            ..s.frame
++        },
++        Frame {
++            world: 0,
++            ..s.frame
++        },
++        Frame {
++            size: [1, 2],
++            ..s.frame
++        },
++    ] {
++        assert!(inspect(
++            &Selection { frame: bad, ..s },
++            Receipt {
++                completed: Some(bad),
++                ..r
++            },
++            None
++        )
++        .is_err());
++    }
++    for stale in [
++        Frame {
++            serial: 689,
++            ..s.frame
++        },
++        Frame {
++            world: 28,
++            ..s.frame
++        },
++        Frame { seal: 1, ..s.frame },
++        Frame {
++            command: 1,
++            ..s.frame
++        },
++        Frame {
++            library: 1,
++            ..s.frame
++        },
++        Frame {
++            period: 0,
++            ..s.frame
++        },
++    ] {
++        assert!(inspect(
++            &s,
++            Receipt {
++                completed: Some(stale),
++                ..r
++            },
++            None
++        )
++        .is_err());
++    }
++}
++#[test]
++fn nonempty_needs_matching_command_maps_and_clear_tape() {
++    let c = two();
++    let mut v = visits(&c);
++    v[1].selected = &[(0, 0..3, 0)];
++    v[2].selected = &[(1, 0..3, 0)];
++    let d = [
++        base(),
++        Draw {
++            object: 202,
++            generation: 10,
++            width: 4,
++            range: 0..3,
++        },
++        Draw {
++            object: 203,
++            generation: 11,
++            width: 4,
++            range: 0..3,
++        },
++    ];
++    let p = c.plan();
++    let s = selection(&c, &v);
++    let b = c.capture();
++    let r = Receipt {
++        totals: v3_core::coverage(&c.pages, &c.parents, &c.slots).unwrap(),
++        vb: Some(b),
++        tap: Some(&c.slots),
++        ..empty(&c, &d, &c.controls)
++    };
++    assert_eq!(
++        inspect(&s, r, Some(&p)),
++        Ok(Diagnostic::Readback(ReadbackOnly {
++            slots: 2,
++            zero_proposals: 2
++        }))
++    );
++    assert!(inspect(&s, r, None).is_err());
++    assert!(inspect(&s, Receipt { vb: None, ..r }, Some(&p)).is_err());
++    for x in [
++        Capture { full_id: 8, ..b },
++        Capture {
++            proposed_id: 7,
++            ..b
++        },
++        Capture { full_id: 99, ..b },
++        Capture {
++            clear: &[vec![1, 1, 0, 1, 2]],
++            ..b
++        },
++    ] {
++        assert!(inspect(&s, Receipt { vb: Some(x), ..r }, Some(&p)).is_err());
++    }
++    let mut wrong = c.slots.clone();
++    wrong[1].bounds[3] += 0.01;
++    assert!(inspect(
++        &s,
++        Receipt {
++            tap: Some(&wrong),
++            ..r
++        },
++        Some(&p)
++    )
++    .is_err());
++    assert!(inspect(&s, r, Some(&Plan { slots: &wrong, ..p })).is_err());
++    let too_many = [vec![1, 4097, 0, 1, 2]];
++    assert!(inspect(
++        &s,
++        Receipt {
++            va: &too_many,
++            vb: Some(Capture {
++                clear: &too_many,
++                ..b
++            }),
++            ..r
++        },
++        Some(&p)
++    )
++    .is_err());
++}
++
++#[test]
++fn discontinuity_poisons_even_if_later_corrected() {
++    let c = Case::new(&[]);
++    let v = visits(&c);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let r = empty(&c, &d, &va);
++    let mut s = selection(&c, &v);
++    for bad in [
++        Frame {
++            serial: 2,
++            command: 19,
++            world: 28,
++            ..frame()
++        },
++        Frame {
++            serial: 2,
++            command: 18,
++            ..frame()
++        },
++        Frame {
++            serial: 3,
++            command: 19,
++            ..frame()
++        },
++    ] {
++        let mut seq = Sequence::default();
++        s.frame = Frame {
++            serial: 1,
++            ..frame()
++        };
++        seq.push(
++            &s,
++            Receipt {
++                completed: Some(s.frame),
++                ..r
++            },
++            None,
++        )
++        .unwrap();
++        s.frame = bad;
++        assert!(seq
++            .push(
++                &s,
++                Receipt {
++                    completed: Some(bad),
++                    ..r
++                },
++                None
++            )
++            .is_err());
++        s.frame = Frame {
++            serial: 2,
++            command: 19,
++            ..frame()
++        };
++        assert!(seq
++            .push(
++                &s,
++                Receipt {
++                    completed: Some(s.frame),
++                    ..r
++                },
++                None
++            )
++            .is_err());
++    }
++}
++
++#[test]
++fn empty_frames_do_not_consume_vb_tickets_or_replace_real_controls() {
++    let blank = Case::new(&[]);
++    let v = visits(&blank);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let zero = empty(&blank, &d, &va);
++    let mut c = two();
++    c.slots[0].plane = 1;
++    c.queries[1].opaque_static = false;
++    c.rows[1] = Row {
++        stamp: STAMP,
++        meta: [1, 0, 2, 0],
++        z: [0.; 4],
++    };
++    c.proposed[20] = 3;
++    c.controls[0][2] = 1;
++    let mut visits_full = visits(&c);
++    visits_full[1].selected = &[(0, 0..3, 0)];
++    visits_full[2].selected = &[(1, 0..3, 0)];
++    let draws = [
++        base(),
++        Draw {
++            object: 202,
++            generation: 10,
++            width: 4,
++            range: 0..3,
++        },
++        Draw {
++            object: 203,
++            generation: 11,
++            width: 4,
++            range: 0..3,
++        },
++    ];
++    let mut run = Sequence::default();
++    for serial in 1..=690 {
++        assert!(!run.controls_complete());
++        if serial == 261 {
++            let s = selection(&c, &visits_full);
++            let receipt = Receipt {
++                totals: v3_core::coverage(&c.pages, &c.parents, &c.slots).unwrap(),
++                vb: Some(c.capture()),
++                tap: Some(&c.slots),
++                ..empty(&c, &draws, &c.controls)
++            };
++            let wrong = Plan {
++                origin: [0.01, 0., 0., 0.],
++                ..c.plan()
++            };
++            assert!(inspect(&s, receipt, Some(&wrong)).is_err());
++            let out = run.push(&s, receipt, Some(&c.plan())).unwrap();
++            assert_eq!(
++                out,
++                Diagnostic::Readback(ReadbackOnly {
++                    slots: 2,
++                    zero_proposals: 1
++                })
++            );
++        } else {
++            let f = Frame {
++                serial,
++                command: serial as u64 + 500,
++                ..frame()
++            };
++            let s = Selection {
++                frame: f,
++                ..selection(&blank, &v)
++            };
++            run.push(
++                &s,
++                Receipt {
++                    completed: Some(f),
++                    ..zero
++                },
++                None,
++            )
++            .unwrap();
++        }
++    }
++    assert!(run.controls_complete());
++}
++
++#[test]
++fn used_program_credentials_are_optional_only_for_frozen_r5() {
++    let c = Case::new(&[]);
++    let v = visits(&c);
++    let d = [base()];
++    let va = [vec![1, 1, 2]];
++    let r = empty(&c, &d, &va);
++    let mut s = selection(&c, &v);
++    for (seq, generation, installed, ok) in [
++        (0, 5, 5, false),
++        (1, 0, 0, false),
++        (4, 5, 4, false),
++        (4, 5, 5, true),
++    ] {
++        s.frame.programs = Programs::R6Used {
++            seq,
++            generation,
++            installed,
++        };
++        assert!(inspect(&s, r, None).is_err());
++        assert_eq!(
++            inspect(
++                &s,
++                Receipt {
++                    completed: Some(s.frame),
++                    ..r
++                },
++                None
++            )
++            .is_ok(),
++            ok
++        );
++    }
++}
+--- /dev/null
++++ b/collector_profile.py
+@@ -0,0 +1,37 @@
++"""Assemble exactly one offline fixed VS/VO collector for a known C03 revision.
++Schema 2 alone cannot distinguish R5 and R6. No log, transport or device access.
++"""
++def assemble(flight, profile, owner, after_flush):
++    if profile not in ('R5','R6') or owner not in ('I2','V1','V3'):
++        raise ValueError('unrecognized collector profile')
++    revision=int(profile[1])
++    if owner in ('V1','V3'):
++        text=after_flush(flight,c03=revision)
++        if text.count(f'if ledger: opts.v3_c03_revision={revision}')!=1:
++            raise ValueError('collector did not bind C03 revision')
++        return text
++    return bind_i2(after_flush(flight),profile)
++
++
++def bind_i2(text, profile):
++    """Allow only the selected exact shape, including empty R6 unexpected."""
++    if profile not in ('R5','R6') or '# V2 pinned close profile' in text:
++        raise ValueError('unsupported or duplicate close profile')
++    if text.count('def ledger_receipt(')!=1 or text.count('state=ledger_json(line[')!=1:
++        raise ValueError('expected one two-terminal collector')
++    keys='schema valid lock registered expected missing duplicate late parts requested actual seal'
++    strict=f"set(state)!=set('{keys}'.split())"
++    if text.count('    if type(state) is not dict or '+strict+':\n')!=1:
++        raise ValueError('unrecognized registration validator')
++    if profile=='R6':
++        predicate="("+strict.replace("missing duplicate","missing unexpected duplicate")+" or state['unexpected']!=[])"
++        text=text.replace(strict,predicate,1)
++    anchor='    ledger_artifacts(state,opts)\n    return state['
++    if text.count(anchor)!=1:
++        raise ValueError('unrecognized artifact gate')
++    text=text.replace(anchor,'''    # V2 pinned close profile '''+profile+'''
++    if state['expected']!=expected or [p['name'] for p in state['parts']]!=expected:
++        raise RuntimeError('registration order mismatch')
++'''+anchor)
++    compile(text,'offline-collector','exec')
++    return text
+--- /dev/null
++++ b/endpoint.py
+@@ -0,0 +1,150 @@
++"""Extract the actual R6 finalizers and C03 close registry into a CPU double.
++No host client is executed. Only pure guards see synthetic input numbers."""
++import ast
++import json
++import runpy
++import subprocess
++from types import SimpleNamespace
++import chain
++import collector_profile
++from pins import J, PEERS, OLD
++
++def one(src,token):
++    if src.count(token)!=1:
++        raise ValueError('unique anchor required '+token)
++    return src.index(token)
++
++def block(src):
++    begin=one(src,'                if t.finished(now) {')
++    end=src.index('\n                }',begin)+18
++    result=src[begin:end]
++    assert result.endswith('}') and one(result,'lab218::trial_closed();')<one(result,'self.action(Action::Home);')
++    return result
++
++def fixture(out, rust, before, final, v3):
++    v1=chain.load(PEERS/'V1')
++    for trial in [before['trial.rs'],final['trial.rs']]:
++        assert v1.check_grace(trial)==v3.check_grace(trial)==800
++        for invalid in [trial.replace('from_millis(800)','from_millis(799)'),
++                        trial.replace('match self.flush()', 'match self.other_flush()')]:
++            for check in [v1.check_grace,v3.check_grace]:
++                try: check(invalid)
++                except ValueError: continue
++                raise AssertionError('accepted grace or flush drift')
++    print('Trial::finished: 800 ms structure intact before/after motion, 8 drift cases rejected')
++    single=block(v1.finish_hook(before['mod.rs'],before['trial.rs']))
++    joint=block(final['mod.rs'])
++    render=final['render.rs']
++    finish=render[one(render,'    pub(super) fn finalize_v3('):one(render,'    pub(super) fn abort_v3(')]
++    reg='lab218::close_part("V1", v1_ok);'
++    for text in (single,joint):
++        assert one(text,'geometry::v219::finish();')<one(text,reg)<one(text,'lab218::trial_closed();')
++    assert joint.index(reg)<one(joint,'self.gpu.finalize_v3(v1_ok);')<joint.index('lab218::trial_closed();')
++    assert one(finish,'V219 closed valid=')<one(finish,'lab218::close_part("V3", valid);')
++    assert (final['mod.rs']+render).count('lab218::close_part(')==2
++    assert 'missing final presentation callback 690' in final['v3_close.rs']
++    assert 't[20] != "1"' in final['v3_close.rs']
++    lab=final['lab218.rs']
++    registry=lab[one(lab,'type Artifact = (String, u64, u32);'):one(lab,'// --- map settle hand-off')]
++    close=final['v3_close.rs']
++    callback=close[one(close,'        let serial = (i + 1).to_string();'):one(close,'        submit = sub;')]
++    text=(J/'endpoint.rs.in').read_text()
++    for key,value in [('REGISTRY',registry),('SINGLE',single),('JOINT',joint),('FINALIZE',finish),('CALLBACK',callback)]:
++        token='/* '+key+' */'
++        one(text,token)
++        text=text.replace(token,value)
++        (out/(key+'.rs.txt')).write_text(value)
++    (out/'endpoint.rs').write_text(text)
++    subprocess.run([rust/'rustc','--edition=2021','endpoint.rs','-o','endpoint'],cwd=out,check=True)
++    def run(*args):
++        return subprocess.run([out/'endpoint',*args],cwd=out,stderr=subprocess.PIPE,check=True).stderr
++    assert not run('callbacks')
++    print('V3 callback predicate: displayed and delivered-zero positives, 7 bad records rejected')
++    return run
++
++def collectors(profile):
++    i2=chain.load(chain.HOST/'I2')
++    nora,flight=[i2.transform(n,(chain.B/n).read_text()) for n in [i2.NORA,i2.FLIGHT]]
++    via=runpy.run_path(str(PEERS/'V3/host_hooks.py'))
++    nora,flight=via['forward'](nora,flight)
++    assert '--v3-hiz' in flight and '--v3-proof' in nora
++    transforms=[runpy.run_path(str(chain.HOST/'I2/ledger_patch.py'))['after_flush'],
++                runpy.run_path(str(PEERS/'V1/collector.py'))['after_flush'],via['after_flush']]
++    for label,cook in zip(['I2','V1','V3'],transforms):
++        cooked=cook(flight)
++        strict=collector_profile.assemble(flight,profile,label,cook)
++        if label=='I2':
++            try: collector_profile.bind_i2(strict,profile)
++            except ValueError: pass
++            else: raise AssertionError('allowed duplicate profile')
++        # Never execute the host application. Extract pure receipt functions.
++        module=ast.parse(strict)
++        allow={'barrier','_v_prefix','_v219_only','ledger_json','_i2_check','_i2_receipt',
++               'ledger_receipt','ledger_state','ledger_variant','ledger_artifacts'}
++        module.body=[f for f in module.body if isinstance(f,ast.FunctionDef) and f.name in allow]
++        scope={}
++        exec(compile(module,'offline-'+label,'exec'),scope)
++        for again in transforms:
++            try: again(strict)
++            except (RuntimeError,ValueError): continue
++            raise AssertionError('collector layered twice')
++        native=ast.parse(cooked)
++        native.body=[f for f in native.body if isinstance(f,ast.FunctionDef) and f.name in allow]
++        base={}
++        exec(compile(native,'offline-original-'+label,'exec'),base)
++        yield label,scope['ledger_receipt'],base['ledger_receipt']
++
++def exercise(run,profile):
++    wanted='0123456789abcdef'
++    good=run('joint','VO','proof')
++    print(profile,'CPU joint output',good.decode().rstrip())
++    private=b'V219 closed valid=true\n'
++    prefix,public=good.split(private)
++    assert public.startswith(b'Duo219 closed ')
++    state=json.loads(public[14:])
++    assert [p['name'] for p in state['parts']]==['V1','V3']
++    def mutate(**changes):
++        return prefix+private+b'Duo219 closed '+json.dumps({**state,**changes}).encode()+b'\n'
++    old=runpy.run_path(str(OLD/'V3/host_hooks.py'))
++    assert old['barrier']((prefix+private).decode().splitlines(),'nora-stages','cpu6',1)[0]
++    print('R5 prefix-only false acceptance reproduced')
++    assert b'V219 closed' not in run('joint','A')
++    assert ('unexpected' in state)==(profile=='R6')
++    for label,guard,base in collectors(profile):
++        opts=SimpleNamespace(arm='VO',mode='nora-stages',v3_proof=True,v3_hiz=True,v3_c03_revision=int(profile[1]))
++        if profile=='R6' and label=='I2':
++            try: base(good,opts,'cpu6',14,15)
++            except ValueError as e:
++                assert 'Wrong public close fields' in str(e)
++                print('R5 I2 strict original rejected R6 unexpected field, profile required')
++            else: raise AssertionError('R5 shape changed')
++        else:
++            assert base(good,opts,'cpu6',14,15)[0]==wanted
++            assert base(prefix+private,opts,'cpu6',13,15)==(None,15)
++        for arm in ['VS','VO']:
++            for args in [(arm,),('joint',arm)]:
++                plain=SimpleNamespace(arm=arm,mode=opts.mode,v3_c03_revision=int(profile[1]))
++                assert guard(run(*args),plain,'cpu6',3)[0]==wanted
++        assert guard(prefix,opts,'cpu6',10)==(None,15)
++        assert guard(prefix+private,opts,'cpu6',13,15)==(None,15)
++        assert guard(good,opts,'cpu6',14.99,15)[0]==wanted
++        bad=[run('joint','VO','proof',tag) for tag in ['bad1','bad3','duplicate','late','missing','other']]
++        bad.extend([prefix+public+private,good+public,good+private,prefix+private,good[:-1],
++                    mutate(valid=False),mutate(missing=['V3']),mutate(duplicate=['V1']),
++                    mutate(late=['V1']),mutate(registered=1),mutate(expected=['V1']),
++                    mutate(lock='poisoned'),mutate(schema=1),mutate(actual='VS'),mutate(requested='VS'),
++                    mutate(seal='bad'),mutate(parts=state['parts'][:1]),mutate(parts=[state['parts'][0]]*2),
++                    good.replace(b'rows=690',b'rows=689'),good.replace(b'run=cpu6',b'run=other')])
++        bad.extend([mutate(unexpected=['X']),mutate(unexpected=None),mutate(unknown=[]),
++                    mutate(parts=state['parts'][::-1]),mutate(expected=state['expected'][::-1]),
++                    mutate(registered=True),mutate(schema=True),mutate(schema=3)])
++        opposite=dict(state)
++        if profile=='R6': del opposite['unexpected']
++        else: opposite['unexpected']=[]
++        bad.append(prefix+private+b'Duo219 closed '+json.dumps(opposite).encode()+b'\n')
++        cases=[(x,14,True) for x in bad]+[(good,15,False),(good,16,True)]
++        for i,(data,now,exited) in enumerate(cases):
++            try: guard(data,opts,'cpu6',now,15,exited)
++            except (ValueError,RuntimeError,TimeoutError): continue
++            raise AssertionError((label,i,data))
++        print(label,'embedded guard: VS/VO solo and joint + proof, shared synthetic deadline, rejected',len(cases),'bad receipts and all duplicate installations')
+--- /dev/null
++++ b/endpoint.rs.in
+@@ -0,0 +1,81 @@
++// CPU-only harness. Registry and completion blocks come from the assembled texts.
++// Stub successful flush, probe publication and fixed arm metadata, never encode.
++#![allow(dead_code)]
++fn arg(v:&str)->bool {std::env::args().any(|s|s==v)}
++mod lab218 {
++    pub(super) enum Arm { A, VS, VO }
++    pub(super) fn arm()->Arm {match requested() {"VS"=>Arm::VS,"VO"=>Arm::VO,_=>Arm::A}}
++    fn requested()->&'static str {if super::arg("VS"){"VS"}else if super::arg("VO"){"VO"}else{"A"}}
++    fn actual()->String {requested().into()}
++    fn seal()->String {"0123456789abcdef".into()}
++    fn json_escape(s:&str)->String {s.into()} // fixed ASCII fixture names only
++    pub(super) static V3_ARGS:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
++    /* REGISTRY */
++}
++mod geometry {pub mod v219 {pub fn finish()->bool{!crate::arg("bad1")}}}
++mod v3 {
++    pub fn launched()->bool{crate::arg("proof")}
++    pub fn requested()->bool{launched()}
++    pub fn abort(_why:&str){}
++}
++mod render {
++    pub struct Probe;
++    impl Probe {
++        fn publish(&mut self,v1_ok:bool)->Result<(),String>{
++            if v1_ok && !crate::arg("bad3"){Ok(())}else{Err("failed".into())}
++        }
++        fn fail(&mut self,_why:&str){}
++    }
++    pub struct Scene {pub v3_probe:Option<Probe>}
++    impl Scene {fn v3_close(&mut self,_why:&str){}}
++    pub struct Dummy {pub scene:Option<Scene>}
++    impl Dummy {
++        /* FINALIZE */
++    }
++}
++enum Action {Home}
++struct Trial;
++impl Trial {
++    fn finished(&self,_now:())->bool {eprintln!("Duo done rows=690 interrupted=false");true}
++}
++struct Client {gpu:render::Dummy,trial:Option<Trial>}
++impl Client {
++    fn action(&self,_a:Action){}
++    fn single(&mut self,t:&Trial,now:()){
++        /* SINGLE */
++    }
++    fn joint(&mut self,t:&Trial,now:()){
++        /* JOINT */
++    }
++}
++// Single-row V3 callback criterion. The numeric strings are synthetic.
++fn callback(i:usize, seen:&str, displayed:&str, show:&str, gpu_end:&str)->Result<(),String>{
++    let (submit,gpu,presented)=(0.,0.,0.);
++    let mut t=vec![String::new();22]; let mut f=vec![String::new();37]; let r=vec![String::new();16];
++    t[0]=(i+1).to_string(); t[14]="1".into(); t[20]=seen.into(); t[21]=displayed.into();
++    f[30]="2".into(); f[31]=gpu_end.into(); f[29]=show.into(); f[32]="4".into(); f[33]="0".into();
++    /* CALLBACK */
++    Ok(())
++}
++fn main(){
++    if arg("callbacks"){
++        assert!(callback(689,"1","1","4","3").is_ok());
++        assert!(callback(689,"1","0","0","3").is_ok());
++        assert_eq!(callback(689,"0","0","-1","3").unwrap_err(),"missing final presentation callback 690");
++        assert_eq!(callback(30,"0","0","-1","3").unwrap_err(),"missing presentation callback 31");
++        for (seen,displayed,show,end) in [("1","0","-1","3"),("1","1","4","NaN"),
++             ("1","1","4","2"),("1","1","1","3"),("1","0","4","3")] {
++            assert!(callback(689,seen,displayed,show,end).is_err());
++        }
++        return;
++    }
++    lab218::V3_ARGS.set(arg("proof")).unwrap();
++    let mut client=Client{trial:Some(Trial),gpu:render::Dummy{scene:Some(render::Scene{
++        v3_probe:if arg("missing"){None}else{Some(render::Probe)}
++    })}};
++    eprintln!("Duo start mode=nora-stages run=cpu6 legs=1");
++    if arg("other"){lab218::close_part("X",true);}
++    if arg("duplicate"){lab218::close_part("V1",true);}
++    if arg("joint"){client.joint(&Trial,());}else{client.single(&Trial,());}
++    if arg("late"){lab218::close_part("V1",true);}
++}
+--- a/partners.sha256
++++ b/partners.sha256
+@@ -1,28 +1,54 @@
+-ce71dbe3ca07f6acc820f1a947059c07c88f3773b0d951c33332a2bc0acc19c8  jobs/05/R4/V1/patch.py
+-a9c79ea08d985dddaa854d70f5cd2b5b18c8338b1d08b8b1723b56cf40f155ba  jobs/05/R4/V1/v219.rs
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R4/V1/c04b219.rs
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R4/C04/src/c04b219.rs
+-5ca76d0e231f301f99c9564bf6ea9457d0c8c9a274c5942d0c4f9dbf8aa905ab  jobs/05/R4/V3/patch.py
+-0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R4/V3/indirect.rs
+-df752edce7cd64d8499391dbc797d155dc377e68f9bebfbfc32d711a850af9d6  jobs/05/R4/V3/v3.rs
+-e7a29ff32f408d3b8cd2086734cafcb1ecb7bb75fafee4203dfe5330398f4af2  jobs/05/R4/V3/v3_vb.rs
+-0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R4/V3/v3_core.rs
++7eb6f0b7fd1345921cd10e80a169dbb8ab25e97c3ea8ff25af1295eee2172f29  reviews/R5/01/input/C03/patch.py
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  reviews/R5/01/input/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  reviews/R5/01/input/C03/src/edits/10_lab_head.old
++04038ae0a9aa1e9705145504d025717df2a0de8f06136b3a388c516b22f4e5ba  reviews/R5/01/input/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  reviews/R5/01/input/C03/src/edits/11_lab_test.old
++2af6e57490841483126af17065ed23506d65f6fd6d054c84254fafde2784b5f1  reviews/R5/01/input/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  reviews/R5/01/input/C03/src/edits/20_pipe_libs.old
++155b244f2944972b67415d8b0ec68ff3b4cd94cc54a435dd4a7e80c3afc46a8d  reviews/R5/01/input/C03/src/lab218_head.rs
++df0c4d11ee7e94ee7de9ebf7ed0ced760c5c8785df4fec27550d28fbfe4619e7  reviews/R5/01/input/C03/src/lab218_tail.rs
++c3158481547a421aef56123342c1506ea2c0ae1436d88ac89ba8f234f4a95fec  reviews/R5/01/input/C03/src/lab219_build.rs
++2caade362e2441a3511028fe9348c59e1df40aae63729845dd5ba1c7afae258f  reviews/R5/01/input/I1/patch.py
++08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1  reviews/R5/01/input/I2/duo-nora.py
++fbeead6956aef772c28a1356053be2bd1a38d2bd2f47a97a3e9c07854d06eee8  reviews/R5/01/input/I2/full/graphics/src/apple/trial.rs
++4346267252c4870e463addb17fc0ec9cd274060d1d8d027d5123911160b465b8  reviews/R5/01/input/I2/ledger_guard.py
++c829709b46cb5990e5ce60b496d8289bf419e8ddd96cf7ac7c936da249f9cc4f  reviews/R5/01/input/I2/ledger_patch.py
++a508ad901aa8ff6fa7e6fdca7bfceb0d291bbd802c7276f04505bbdfaf06e602  reviews/R5/01/input/I2/map_cut219.rs
++5735afb37e0e92708075c473d81bae2d249d4b3f07191bffae4deb2ffe5567f0  reviews/R5/01/input/I2/map_patch.py
++efc4064b162803096d20b069ad7876a0ff8d233fdaafd09f1c2a7d605a5c83fe  reviews/R5/01/input/I2/motion_patch.py
++0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3  reviews/R5/01/input/I2/patch.py
++0008b895894d5b0e0a9fa3097bfacaab1893104ad5c4148e3859de6b23e334bd  reviews/R5/01/input/I2/probe.rs
++39db50954b44655c60c1f146405da7a972c9d2a36b4b8d6b86384ea40f82aa97  reviews/R5/05/input/V3/host_hooks.py
++b7c25bf52fe6aaf8be2b1f90bc68a4f2e586040a0baf156f02f202bd79025c8e  reviews/R5/05/input/V3/patch.py
++b7d27641b39bb07ea223b1ca13d5bb44daca0cc1548b1a778aedc5948d52c3f2  reviews/R5/05/input/V1/patch.py
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  reviews/R5/05/input/C04/src/c04b219.rs
++72e61491238ab3acd59368c9e55ecaa2ddc03099471205827bfdf9f18998b8c4  reviews/R5/05/input/C04/src/c04mirror219.rs
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R6/V2/cohort/V1/c04b219.rs
++46c7b4bf34011825bcad2ca0d6fee9b959c957f92b0d8571f2367fd9783f2288  jobs/05/R6/V2/cohort/V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  jobs/05/R6/V2/cohort/V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  jobs/05/R6/V2/cohort/V1/v219.rs
++ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  jobs/05/R6/V2/cohort/V3/full-vb.sha256
++3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  jobs/05/R6/V2/cohort/V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R6/V2/cohort/V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  jobs/05/R6/V2/cohort/V3/indirect.rs
++2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  jobs/05/R6/V2/cohort/V3/minimal-vb.patch
++7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  jobs/05/R6/V2/cohort/V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  jobs/05/R6/V2/cohort/V3/tail_io.rs
++cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  jobs/05/R6/V2/cohort/V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  jobs/05/R6/V2/cohort/V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  jobs/05/R6/V2/cohort/V3/v3_core.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  jobs/05/R6/V2/cohort/V3/v3_vb.rs
++a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R6/V2/patch.py
++f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R6/V2/hiz219.rs
++d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R6/V2/hiz_math.rs
++e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R6/V2/hiz219.metal
++7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  jobs/05/R6/V2/compat/C03/patch.py
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  jobs/05/R6/V2/compat/C03/src/lab218_tail.rs
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  jobs/05/R6/V2/compat/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  jobs/05/R6/V2/compat/C03/src/edits/10_lab_head.old
++66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  jobs/05/R6/V2/compat/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  jobs/05/R6/V2/compat/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  jobs/05/R6/V2/compat/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  jobs/05/R6/V2/compat/C03/src/edits/20_pipe_libs.old
+ d9c8c8a97064e4fb00e4030588d623eea4690c07e7b77882b21e61a9a6b24b9b  jobs/02/R3/G1/patch.py
+-c97fca824b30dfb7a4f1c46c65c87d1dd18b6b99df87609acebf477e6decc48c  jobs/01/R3/I1/patch.py
+-4cd38ccc383ee79d71646d22000c41642cba2d5ecca7010ba32307fe2056c633  jobs/01/R3/I2/patch.py
+-6aba8b38c6079bcb51d7aa643830a05f2138ac01b5d8483c8b21326a8cacf406  jobs/01/R3/C03/patch.py
+-bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R4/V3/indirect.metal
+-f9894b82bed2b72cbd0f22533812016d6e76b2800fb234bfe747bbc409ad1378  jobs/01/R3/I2/map_patch.py
+-0c9c582f0458120800aa70950ca79d96c3a75d9a4b0fabb2af59c3b37622b645  jobs/01/R3/I2/motion_patch.py
+-a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R5/V2/patch.py
+-f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R5/V2/hiz219.rs
+-d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R5/V2/hiz_math.rs
+-e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R5/V2/hiz219.metal
+-29027c5741cede184ea2df1d20c563c65695519b93927274ec36287c627df83e  jobs/05/R4/V3/v3_close.rs
+-07e5fe398608b2ebed7dd2c4b24be102596d5d09e07d472726ef7df36285e8da  jobs/01/R3/I2/map_cut219.rs
+ 41969639be7c44a736f227f18d391316f3520efc493e30eb02455439eb552479  jobs/02/R3/G1/gp219.rs
+-4729b4e1f36eef4cd9c0a4996e457d2e60ca078f8626b27b6e18cd5858da7957  jobs/05/R4/V3/minimal-vb.patch
+-4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R4/V1/full/graphics/src/apple/c04b219.rs
+-5850373da2c6d35374f5f49129f596802fa2950740ff943442fb291932dd36ef  jobs/05/R4/C04/src/c04mirror219.rs
+-5850373da2c6d35374f5f49129f596802fa2950740ff943442fb291932dd36ef  jobs/05/R4/V1/mirror/c04mirror219.rs
+-d5d5a46cd918482ebab6684d634d892af699189b9ccc7b5691e8e3615db36b0f  jobs/05/R4/V3/full/VB/graphics/src/apple/geometry.rs
+--- a/review-inputs.sha256
++++ b/review-inputs.sha256
+@@ -1,6 +1,7 @@
+-4c3bfda03727aa2d48513fe8eac03e9250c393c4a7b7835aedf0ca712d22d422  jobs/05/R4/N05/report.md
+-1008d8826536c1c1c08a7914b16077e7f1c5c200e5417df88556de6ce2f20e2a  jobs/05/R4/J05/report.md
+-16d671a17930d69f496d478615f7c25c0344f050cedea7b8b539193e7075414b  reviews/R4/05/input.sha256
+-ad3bd8bc25be1304b0c0702223c3a95135eb87ec356b3e4268cd6c0fd4a5b7a1  reviews/R4/05/decision.md
++d1e6e6fcb925478a5c393b23baf7bd1b43b8e5062de295a59ad2ad576b268dff  jobs/05/R5/N05/report.md
++26393c624de87d7795e4cfad50f4d44828269c6ee74f98c138ef000cf776e4f0  jobs/05/R5/J05/report.md
++c0a3cb9ddfce2aa13625fe55ba2db627fff36fb510462067daba7a86525344a8  reviews/R5/05/input.sha256
++cc9f8832ced61ef042c48545464426b8a4b948c9a41f839666a392c0e8fc603f  reviews/R5/05/decision.md
++6e204c3a309c5292fed3a6daa3f993ddda326edd81e981184f1376497808388b  reviews/R5/01/input.sha256
+ 82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  baseline/218.sha256
+ 03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513  baseline/A1.sha256
+--- /dev/null
++++ b/compat.sha256
+@@ -0,0 +1,8 @@
++7124f4763421a2ffd0c4727577d16e0fe0794463fc5b620e2a10fb8f99d60545  compat/C03/patch.py
++02509d061b77c29dfae12e2b1f05ed3781a40e4ab788c0204ee4ab315ddcfaf3  compat/C03/src/lab218_tail.rs
++4903959422669b206a36f7aad907d1569613e1a14e7d7c44e439d5f5b8afeebe  compat/C03/src/edits/10_lab_head.new
++bd2124dc1d1a65867c964e3e3c42219e36ab15161e462fb8c28c39add3af9af4  compat/C03/src/edits/10_lab_head.old
++66bd5657904db8ce03e92110dd9f5e74a2366cc8a79507668fdc6c543b468a67  compat/C03/src/edits/11_lab_test.new
++03fec545381bd1bc0fb7a2f1225313285a9a0260634d5e9f77ef41aaf69ef2ce  compat/C03/src/edits/11_lab_test.old
++121cf138f74080df79031e0c9c9662746aba485ae3f818cab610172c3df3b04d  compat/C03/src/edits/20_pipe_libs.new
++2baca8dbbb295008a56f2d687ed3cc3c6fd8e6eb6a8639407724b52339d5261f  compat/C03/src/edits/20_pipe_libs.old
+--- /dev/null
++++ b/cohort.sha256
+@@ -0,0 +1,15 @@
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  V1/c04b219.rs
++46c7b4bf34011825bcad2ca0d6fee9b959c957f92b0d8571f2367fd9783f2288  V1/collector.py
++9a0b2ea8493fc68304531d6699c5193873bf0e7ec71ffaf2ff941d15dcb335d7  V1/patch.py
++8daf2a9415c862dfccd5e014617bd88d1208bc70bfcc63dc38f29b748dfcd22c  V1/v219.rs
++ad4ef33e4fb1552cb3aa7b4ffa54204ad1efce99422077297d9a2da82c2fd6e8  V3/full-vb.sha256
++3853920fd50bed738adb50b5ca45da8e4fd287d7d4384dfb73dde4b23fb4c8d6  V3/host_hooks.py
++bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  V3/indirect.metal
++0e6a42cf5a2d35b090137ac1c227e87586f8a6385b3dd62fdba81504bb21bfef  V3/indirect.rs
++2e68bf508d0d0bf53a4995d30f168f25d30e4249d74044efc9c86a847c502f4f  V3/minimal-vb.patch
++7ee5bb7903275a504c4264d3050e1770e9a6112f08d2b767652abc696d509e28  V3/patch.py
++9364297dd12a06c8ca0690867e1a8e54c2330b3a4fbb222ae1b08719ad519d27  V3/tail_io.rs
++cbfb6a008c630c902317872af849329398d5b5213656ff35f769bfed5fa97500  V3/v3.rs
++67ca8d6d81eacecd6eeb92331a1060e06c106bf0e94106485fa74f9640f4903a  V3/v3_close.rs
++0f3ca319621a465a6cee96d1f1fa5a35032630b4a48dc4a7ff1154db82cc8682  V3/v3_core.rs
++828ea4abbe27980b2db18ce239f81a33ef97bf849b3662a00e4003a958b1448a  V3/v3_vb.rs
+--- a/minimal.patch
++++ b/minimal.patch
+@@ -178,7 +178,7 @@
+              grove: pipe("grove_vs", "tree_fs")?,
+ --- a/graphics/src/apple/v219.rs
+ +++ b/graphics/src/apple/v219.rs
+-@@ -70,6 +70,7 @@
++@@ -59,6 +59,7 @@
+      bounds: Box3,
+      tile: u32,
+      retain: bool,
+@@ -186,7 +186,7 @@
+  }
+  
+  struct Parent {
+-@@ -160,6 +161,8 @@
++@@ -149,6 +150,8 @@
+                      bounds: r.bounds,
+                      tile,
+                      retain: r.class.keep_r2(),
+@@ -195,7 +195,7 @@
+                  });
+              }
+              if at != ix.end || begin == segments.len() {
+-@@ -1056,3 +1059,9 @@
++@@ -1216,3 +1219,9 @@
+          0
+      }
+  }

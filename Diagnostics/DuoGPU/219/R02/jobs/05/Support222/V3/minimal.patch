@@ -1,0 +1,400 @@
+--- a/guard.py
++++ b/guard.py
+@@ -1,4 +1,4 @@
+-"""F1 support only. No engine hooks, cache writes, live paths or capture commands."""
++"""F1 / 222. Read only explicitly named, finished raw tags. No launch or output files."""
+ import argparse
+ import csv
+ import hashlib
+@@ -12,18 +12,22 @@
+ D = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
+ F = D / "reviews/R2/F1/input/F1"
+ I = D / "jobs/01/R4dynB/I2"
+-C = D / "jobs/CORE/R4dyn/C01"
++C = D / "jobs/CORE/R4/C01/diagnostic"
++EVIDENCE = D / "jobs/CORE/R4dyn/C01/dyn219_evidence.rs"
++TAKE = "dbe8c1283fb5a0fe7755af22865f55947daa8d427682c311b833ec421e85b372"
++FRAME = "94d1ed1b2eaddc2d8251db1664f8fb8ad500f0180f547c9aa30dda701ca55e11"
+ LOCK = "844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7"
+ FROZEN = "d5eb7ebd2b49170"
+ I2 = "bda9d5c10394d07e046e8b8426aeef736785cfb2582f1e9505bebc1064cb763a"
+-C01 = "ef87b3ac5a556c6252215797557dd31dd0fb52915a5888bf149b197ed6ab8084"
++C01 = "881f1cf205fc3664645a0fd361554000cea706bfd47c461ecc67283371bbce7e"
+ CHANNELS = ("main", "mirror", "shadow", "blas", "material", "light")
+-MODES = ("base", "move", "undo", "redo", "reject", "remove", "rebuild", "paint")
++MODES = ("base", "remove", "move", "rebuild", "paint", "undo", "redo", "reject")
+ RESTORE = {"undo":"base", "reject":"base", "redo":"move"}
+ BASE = ("b7223c8befd5f07a", "9000037dfb342b05")
+ LIMITS = dict(runtime_cache_reuse=False, image_approval=False, performance_approval=False,
+               fallback="A", unobserved=["flame", "lightning", "BLAS internals", "mirror/shadow texels",
+-                                       "stale callbacks outside archive", "live undo/redo", "exposed pixels"])
++                                       "stale callbacks outside selected tags", "live undo/redo", "exposed pixels",
++                                       "paint on reflection shells", "resident tile identities without PUB219 stream"])
+ 
+ 
+ def need(ok, why):
+@@ -47,7 +51,7 @@
+ 
+ 
+ def tool(path, digest):
+-    # Execute only the two immutable, local, standard-library protocol readers.
++    # Execute only the immutable, local, standard-library protocol readers.
+     scope = {"__file__":str(path), "__name__":"frozen_protocol"}
+     exec(compile(pinned(path, digest), str(path), "exec"), scope)
+     return SimpleNamespace(**{k:v for k,v in scope.items() if not k.startswith("__")})
+@@ -65,7 +69,7 @@
+     sources = {path:h for h,path in (x.split() for x in expected.decode().splitlines())}
+     need(set(sources)==set(i2.ENGINE)|set(i2.VERSIONS) and
+          all(sources[k]==v for k,v in i2.ENGINE.items()) and i2.ATTEST221==LOCK, "protocol ancestry")
+-    pinned(C/"dyn219_evidence.rs", sources["graphics/src/apple/dyn219_evidence.rs"])
++    pinned(EVIDENCE, sources["graphics/src/apple/dyn219_evidence.rs"])
+     libs = {"A":{}, "FS":{}, "F":{}}
+     for row in entries:
+         arm, name = row["arm"], row["library"]
+@@ -149,6 +153,10 @@
+ 
+ def active(rows):
+     events = [x for x in rows if x["kind"] in ("shot","stream")]
++    # The frozen R4dynB C03 calls Collector::shot but does not call Collector::stream.
++    # Absent telemetry stays unknown. Never infer a resident set from upload counters.
++    if [x["kind"] for x in events]==["shot"]*6:
++        return [None]*6
+     need(len(events)==12 and [x["kind"] for x in events] in
+          (["shot","stream"]*6,["stream","shot"]*6), "ambiguous stream association")
+     streams = [r for r in events if r["kind"]=="stream"]
+@@ -177,21 +185,27 @@
+                                 "lock","source","exe","signed_exe")}
+     shared.update(rt=lab["rt"],post=lab["post"],weather=0)
+     execution = fingerprint([shared,arm,lab["seal"],lab["libs"]])
+-    frames, pictures = [], []
++    frames, pictures, uploads = [], [], []
+     shots = [x for x in rows if x["kind"]=="shot"]
+     need(len(shots)==len(r["frames"])==6, "six shots required")
+-    for i,(s,f,a) in enumerate(zip(shots,r["frames"],active(rows)),1):
++    residency = active(rows)
++    for i,(s,f,a) in enumerate(zip(shots,r["frames"],residency),1):
++        uploads.append([f["uploads"],f["uploaded_bytes"]])
+         need(s["image"]==i and s["serial"]==i-1 and f["file"]==f"DYN-{i:02}.png" and
+              f["gpu_status"]==4 and f["publication"]==s["pub"]==rows[-1]["pub"] and
+              f["crc32"]==s["crc32"] and f["states"]==s["obs"] and f["uniform_digest"]==s["uniforms"]
+-             and f["in_frustum"]==s["in_frustum"] and a["uploaded"]==[f["uploads"],f["uploaded_bytes"]],
++             and f["in_frustum"]==s["in_frustum"] and (a is None or a["uploaded"]==uploads[-1]),
+              f"{mode} DYN-{i:02} stale or mixed shot")
+         library = "hardware" if r["q"]==2 else ("daylight","clear_dusk")[r["period"]]
+         need(f["library_sha256"]==parent_info["libs"][arm][library], "not frozen F1")
+         frames.append(fingerprint([shared,scene,i,s["view"],f["pose_sha256"],f["input_size"],
+-                                   f["output_size"],f["uniform_digest"],f["states"],a["all"],f["in_frustum"]]))
++                                   f["output_size"],f["uniform_digest"],f["states"],a and a["all"],f["in_frustum"]]))
+         pictures.append(f["sha256"])
+-    return dict(run=r["run"],scene=scene, channels=channels, region_counts=region_counts(rows),
++    return dict(run=r["run"],scene=scene,publication=pub,raw_pub=rows[-1]["pub"],uploads=uploads,
++                views=[dict(id=f["file"][:-4],label=f["label"],pose_sha256=f["pose_sha256"],
++                            file=f["file"],sha256=f["sha256"],crc32=f["crc32"]) for f in r["frames"]],
++                resources=lab["resources"],content=lab["content"],seal=lab["seal"],
++                resident="UNOBSERVED" if residency[0] is None else "RECORDED", channels=channels, region_counts=region_counts(rows),
+                 execution=execution, frames=frames,
+                 images=pictures, receipt=fingerprint([r["run"],r["hashes"],rows[-1]["all"]]))
+ 
+@@ -200,6 +214,7 @@
+     need(x["receipt"]!=y["receipt"] and x["run"].casefold()!=y["run"].casefold(), "replayed evidence")
+     need(x["scene"]==y["scene"], "scene drift: "+str([k for k in CHANNELS if x["channels"][k]!=y["channels"][k]]))
+     need((x["execution"]!=y["execution"])==cross_arm, "execution mismatch")
++    need(x["uploads"]==y["uploads"], "upload counters differ")
+     need(x["frames"]==y["frames"], "frame inputs differ "+str(differences(x,y,"frames")))
+     return differences(x,y,"images")
+ 
+@@ -219,6 +234,7 @@
+     def __init__(self):
+         self.used = False
+         self.seen = set()
++        self.sources = {}
+ 
+     def reserve(self, label, hashes):
+         need(re.fullmatch("[a-zA-Z0-9-]{1,48}",label), "bad run")
+@@ -235,100 +251,212 @@
+         return read_batch(self,*args)
+ 
+ 
+-def receipt(batch, root, spec, cert, i2, c01):
+-    label, seal = spec["run"], spec["complete"]
++def tagdir(tag):
++    need(isinstance(tag,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,56}',tag), "invalid tag")
++    return D/"frames/b222/dynamic"/tag
++
++
++def manifest(root, i2, cert, p):
++    # Check completion before opening any child log. No glob over the campaign.
++    ended = i2.read(root/"finished.json")
++    signatures = {"finished.json":sha(ended)}
++    def read(name):
++        raw = i2.read(root/name)
++        signatures[name] = sha(raw)
++        return i2.obj(raw)
++    plan = read("plan.json")
++    i2.matches(plan, build=222, period=p, mode="photos", lock=cert["lock"],
++               script=TAKE, order=list(i2.LABELS))
++    i2.matches(read("park.json"), build=222, arguments=[], same_usb=True)
++    before = read("before.json")
++    i2.matches(before, matched=True, transport="wired", devicePin=cert["pin"],
++               product="iPhone19,4", app=i2.APP)
++    arm, q, modes = plan["arm"], plan["quality"], plan["modes"]
++    need(arm in ("F","A") and type(q) is int and q in (1,2), "bad arm or quality")
++    need(type(modes) is list and 1<=len(modes)<=len(MODES) and
++         set(modes)<=set(MODES) and len(set(modes))==len(modes), "wrong or repeated mode")
++    folders = [f"{i:02}-{m}" for i,m in enumerate(modes,1)]
++    need({child.name for child in root.iterdir()}==set(folders)|set(signatures), "unexpected tag contents")
++    seals = i2.obj(ended)["runs"]
++    need(isinstance(seals,list) and len(seals)==len(modes), "missing completed runs")
++    entries = {}
++    for name,m,digest in zip(folders,modes,seals):
++        need(i2.hexd(digest), "invalid complete hash")
++        part = root/name
++        filename = name+"/complete.json"
++        complete = read(filename)
++        need(signatures[filename]==digest, "finished/run hash mismatch "+name)
++        label = complete["run"]
++        need(re.fullmatch(f"D222-{p}-{q}-{arm}-{m}-[0-9a-f]{{14}}",label), "wrong capture label")
++        entries[m] = (part,label,digest,before)
++    return arm,q,entries,signatures
++
++
++def receipt(batch, entry, cert, i2, c01, frame):
++    run,label,seal,before = entry
+     batch.reserve(label,[seal])
+-    run = root/"runs"/label
+     complete = run/"complete.json"
+     cover = i2.obj(pinned(complete,seal))
+-    need(cover["run"]==label, "wrong receipt")
++    expected = {"before.json","after.json","launch.log","run.json"}
++    datafiles = {*i2.FILES,"flight.csv","route218.csv","dynamic219.json"}
++    need({p.name for p in run.iterdir()}==expected|{"complete.json","data"} and
++         cover["run"]==label and set(cover["hashes"])==expected|{"data/"+n for n in datafiles},
++         "unexpected run or receipt set")
++    need(not (run/"data").is_symlink() and {p.name for p in (run/"data").iterdir()}==datafiles, "incomplete raw set")
++    paths = {key:run/key for key in cover["hashes"]}
++    initial = identities(paths)
+     result = i2.intake(run,cert)
+     need(result["run"]==label and result["complete_checked"] is True and
+-         all(cover["hashes"].get(k)==v for k,v in result["hashes"].items()), "unsealed run")
++         cover["hashes"]==result["hashes"], "unsealed run")
++    need((before["os"],before["osBuild"])==(result["os"],result["osBuild"]), "tag OS mismatch")
+     log = pinned(run/"launch.log",result["hashes"]["launch.log"]).decode()
+-    need(not re.search(r"(?im)^\s*(?:Duo save error|Duo219 stale|GPU error|MTLCommandBufferError|"
+-                       r"command buffer (?:failed|error)|thread .*panicked|fatal error|cancelled)",log),
+-         "failed launch "+label)
++    need(not re.search(r"(?im)^\s*(?:Duo save error|Duo photo error|Duo219 stale|GPU error|"
++                       r"Metal submission error|MTLCommandBufferError|command buffer (?:failed|error)|"
++                       r"thread .*panicked|fatal error|cancelled)",log), "failed launch "+label)
+     for key in ("launch.log","data/dynamic219.json"):
+         value = result["hashes"][key]
+         need(value not in batch.seen, "replayed launch or photo metadata")
+         batch.seen.add(value)
+     rows = c01.load(log,label)
++    raw = i2.obj(pinned(paths["data/dynamic219.json"],result["hashes"]["data/dynamic219.json"]))
++    projection = [r for r in frame.check(raw,log,i2.SIZE) if r[0]!="INFO"]
++    need(len(projection)==6 and all(x[0]=="VERIFIED" for x in projection),
++         "C01 framing "+label+" "+str([x[1] for x in projection if x[0]!="VERIFIED"]))
+     pinned(complete,seal)
+-    return result,rows,run/"data"
+-
+-
+-def inspect_batch(batch, index, pin, proof, i2, c01):
+-    # Future offline export, never discover or follow paths from the campaign.
+-    index = Path(index).absolute()
+-    root = index.parent
+-    need(root!=D and root.resolve(strict=True)==root and index.name=="sealed.json", "export root")
+-    spec = i2.obj(pinned(index,pin))
+-    need(spec["schema"]=="F1-V3/1" and spec["parent"]==fingerprint(proof) and
+-         spec["sealed"] is True and type(spec["period"]) is int and spec["period"] in (0,1) and
+-         type(spec["q"]) is int and spec["q"] in (1,2), "wrong parent, period or quality")
+-    need(isinstance(spec["blocked"],list), "missing quarantine record")
+-    for block in spec["blocked"]:
+-        need(isinstance(block["hashes"],list), "bad quarantine record")
+-        batch.reserve(block["run"],block["hashes"])
+-    arms = spec["arms"]
+-    need(set(arms) in ({"A"},{"F"},{"A","F"}) and all(set(a)==set(MODES) for a in arms.values()),
+-         "incomplete arm or unexpected mode")
+-    cert = i2.release(root/"archive")
+-    need(cert["lock"]==spec["lock"] and cert["source"]==spec["source"] and
+-         cert["tag"]==spec["package"], "unbound diagnostic build")
+-    groups, links, notes = {}, {}, {}
+-    for arm in sorted(arms):
+-        group, runs, logs, images = {}, [], {}, {}
+-        for mode in MODES:
+-            r,records,folder = receipt(batch,root,arms[arm][mode],cert,i2,c01)
+-            need((r["arm"],r["period"],r["q"],r["mode"])==(arm,spec["period"],spec["q"],mode),
+-                 "wrong arm, period, quality or mode")
+-            logs[mode], images[mode] = records, folder
+-            runs.append(r)
+-        need(i2.cohort(runs)["intake"]=="accepted","I2 cohort")
+-        for mode in MODES[1:]:
+-            comparison = c01.compare(logs["base"],logs[mode],logs["move"] if mode=="redo" else None,
+-                                     images["base"],images[mode])
+-            bad = [k for status,k,_,required in comparison.rows
+-                   if status=="FAIL" or (status=="UNOBSERVED" and required)]
+-            need(comparison.verdict()=="PASS", f"C01 {arm}/{mode} {comparison.verdict()} {bad[:5]}")
+-            notes[arm+"/"+mode] = [k for status,k,_,_ in comparison.rows if status=="UNOBSERVED"]
+-        for r in runs:
+-            group[r["mode"]] = snapshot(r,logs[r["mode"]],proof)
+-        for sample in group.values():
+-            sample["changes_from_base"] = [ch for ch in CHANNELS
+-                if sample["channels"][ch]!=group["base"]["channels"][ch]]
+-        groups[arm] = group
+-        links[arm] = check_links(group)
+-    if len(groups)==2:
+-        links["A/F"] = {m:compare_pair(groups["A"][m],groups["F"][m],True) for m in MODES}
+-    pinned(index,pin)
+-    different = any(ids for g in links.values() for ids in g.values())
+-    return dict(status="HOLD_PNG_BYTES" if different else "PAIRED_INPUTS_ONLY" if len(groups)==2
+-                else "SINGLE_ARM_ONLY", scope="dynamic photos only", package=cert["tag"],
+-                period=spec["period"],q=spec["q"], parent=spec["parent"], index=pin,
+-                groups=groups, png_byte_differences=links, c01_unobserved=notes, **LIMITS)
++    need(initial==identities(paths), "run changed while reading "+label)
++    return result,rows,run/"data",initial,projection
++
++
++def identities(paths):
++    result={}
++    for path in paths.values():
++        need(path.resolve(strict=True)==path and path.is_file(), "unsafe evidence "+path.name)
++        stat=path.stat()
++        result[path]=(stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns)
++    return result
++
++
++def compare_scene(c01,logs,images,arm,mode):
++    report=c01.compare(logs["base"],logs[mode],logs["move"] if mode=="redo" else None,
++                       images["base"],images[mode])
++    bad=[k for status,k,_,required in report.rows if status=="FAIL" or
++         status=="UNOBSERVED" and (required or k.startswith("file/"))]
++    need(report.verdict()=="PASS" and not bad, f"C01 {arm}/{mode} {report.verdict()} {bad[:5]}")
++    checked=[k for status,k,_,_ in report.rows if status=="VERIFIED"]
++    need(all(checked.count("file/"+v)==2 and checked.count("pose/"+v)==1 for v in c01.VIEWS),
++         "incomplete file/pose check")
++    return dict(verdict=report.verdict(),verified=len(checked),files=12,
++                unobserved=[k for status,k,_,_ in report.rows if status=="UNOBSERVED"])
++
++
++def collect(batch, tags, p, cert, i2):
++    groups, pins = {}, {}
++    for tag in tags:
++        root=tagdir(tag)
++        need(tag.casefold() not in batch.seen, "duplicate tag")
++        batch.seen.add(tag.casefold())
++        arm,q,entries,pin=manifest(root,i2,cert,p)
++        target=groups.setdefault((q,arm),{})
++        need(target.keys().isdisjoint(entries), "ambiguous duplicate modes "+tag)
++        target.update(entries)
++        pins[tag]=pin
++    need(groups and all(set(arm)==set(MODES) for arm in groups.values()), "need each of eight modes exactly once")
++    need(all((q,"F") in groups for q,_ in groups), "missing F for requested quality")
++    return groups,pins
++
++
++def inspect_period(batch,tags,p,proof,cert,i2,c01,frame):
++    pending,pins=collect(batch,tags,p,cert,i2)
++    comparisons = {}
++    for q in sorted({q for q,_ in pending}):
++        groups, links, notes = {}, {}, {}
++        for arm in ("A","F"):
++            if (q,arm) not in pending:
++                continue
++            logs,images,runs,checks={},{},[],{}
++            for mode in MODES:
++                part = pending[q,arm][mode]
++                r,records,folder,identity,checks[mode]=receipt(batch,part,cert,i2,c01,frame)
++                need((r["arm"],r["period"],r["q"],r["mode"])==(arm,p,q,mode),
++                     "wrong arm, period, quality or mode")
++                batch.sources.update(identity)
++                logs[mode],images[mode]=records,folder
++                runs.append(r)
++            need(i2.cohort(runs)["intake"]=="accepted","I2 cohort")
++            for mode in MODES[1:]:
++                notes[arm+"/"+mode]=compare_scene(c01,logs,images,arm,mode)
++            group = {}
++            for r in runs:
++                mode=r["mode"]
++                sample=group[mode]=snapshot(r,logs[mode],proof)
++                part,_,digest,_=pending[q,arm][mode]
++                sample.update(tag=part.parent.name,folder=part.name,complete=digest,projection=checks[mode])
++            for sample in group.values():
++                sample["changes_from_base"]=[ch for ch in CHANNELS if sample["channels"][ch]!=group["base"]["channels"][ch]]
++            groups[arm] = group
++            links[arm] = check_links(group)
++        if "A" in groups:
++            links["A/F"]={m:compare_pair(groups["A"][m],groups["F"][m],True) for m in MODES}
++        different=any(ids for g in links.values() for ids in g.values())
++        comparisons[str(q)]=dict(status="HOLD_PNG_BYTES" if different else
++                                "PAIRED_INPUTS_ONLY" if "A" in groups else "F_RESTORATION_ONLY",
++                                groups=groups,png_byte_differences=links,c01=notes)
++    return dict(period=p,quality=comparisons,tags=pins,signature=fingerprint(pins))
++
++
++def protocols():
++    i2=tool(I/"duo-dynamic.py",I2)
++    c01=tool(C/"compare222.py",C01)
++    frame=tool(C/"frame222.py",FRAME)
++    need(i2.MODES==c01.EDITS==MODES and i2.LABELS==c01.VIEWS, "reader order drift")
++    return i2,c01,frame
++
++
++def inspect_batch(batch, requests, proof, i2, c01, frame, deny=()):
++    need(all(type(p) is int and p in (0,1) and tags for p,tags in requests.items()),"invalid period")
++    for token in deny:
++        need(re.fullmatch(r"[0-9a-f]{64}|[a-zA-Z0-9-]{1,48}",token),"invalid blocked token")
++        batch.seen.add(token.casefold())
++    selected=[tagdir(t).name.casefold() for tags in requests.values() for t in tags]
++    need(selected and len(selected)==len(set(selected)),"duplicate or absent tags")
++    cert=i2.release(D)
++    periods={}
++    for p,tags in requests.items():
++        key=("day","dusk")[p]
++        periods[key]=inspect_period(batch,tags,p,proof,cert,i2,c01,frame)
++    need(cert==i2.release(D),"222 release changed during intake")
++    for key,period in periods.items():
++        for tag,pin in period["tags"].items():
++            need(manifest(tagdir(tag),i2,cert,period["period"])[3]==pin,"changed tag "+tag)
++    need(batch.sources==identities({k:k for k in batch.sources}), "evidence changed during comparison")
++    hold=any(q["status"]=="HOLD_PNG_BYTES" for item in periods.values() for q in item["quality"].values())
++    return dict(status="HOLD_PNG_BYTES" if hold else "INPUT_CHECKS_ONLY",
++                scope="222 independent full rebuilds",parent=fingerprint(proof),
++                readers=dict(i2=I2,c01=C01,frame=FRAME,dyn_take=TAKE),periods=periods,
++                release={k:cert[k] for k in ("tag","lock","source","exe","signed")},**LIMITS)
+ 
+ 
+ def main():
+-    parser = argparse.ArgumentParser()
+-    option = parser.add_mutually_exclusive_group()
+-    option.add_argument("--parent",action="store_true")
+-    option.add_argument("--sealed",nargs=2,metavar=("INDEX","SHA256"))
+-    args = parser.parse_args()
+-    if not args.parent and not args.sealed:
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--day",action="extend",nargs="+",metavar="TAG")
++    parser.add_argument("--dusk",action="extend",nargs="+",metavar="TAG")
++    parser.add_argument("--deny",action="append",default=[],metavar="FAILED_RUN_OR_SHA256")
++    parser.add_argument("--parent",action="store_true")
++    args=parser.parse_args()
++    requests={p:tags for p,tags in enumerate((args.day,args.dusk)) if tags}
++    if not requests and not args.parent:
+         print(json.dumps(dict(status="OFF",**LIMITS)))
+         return 2
+     try:
+-        i2 = tool(I/"duo-dynamic.py",I2)
+-        c01 = tool(C/"compare219.py",C01)
+-        proof = parent(i2)
++        need(not args.parent or (not requests and not args.deny), "parent takes no tags or deny list")
++        i2,c01,frame=protocols()
++        proof=parent(i2)
+         if args.parent:
+-            result = dict(status="PARENT_ONLY",parent=fingerprint(proof),proof=proof,**LIMITS)
++            result=dict(status="PARENT_ONLY",parent=fingerprint(proof),proof=proof,
++                        readers=dict(i2=I2,c01=C01,frame=FRAME,dyn_take=TAKE),**LIMITS)
+         else:
+-            result = Batch().consume(inspect_batch,*args.sealed,proof,i2,c01)
+-        print(json.dumps(result,sort_keys=True,indent=2,allow_nan=False))
++            result=Batch().consume(inspect_batch,requests,proof,i2,c01,frame,args.deny)
++        print(json.dumps(result,sort_keys=True,ensure_ascii=False,indent=2,allow_nan=False))
+         return int(result["status"]=="HOLD_PNG_BYTES")
+     except Exception as exc:
+         print(json.dumps(dict(status="BLOCKED",error=str(exc),**LIMITS)),file=sys.stderr)

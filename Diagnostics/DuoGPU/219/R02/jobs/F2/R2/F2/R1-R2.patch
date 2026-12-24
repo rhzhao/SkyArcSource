@@ -1,0 +1,304 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,5 @@
+-"""Build 218 A1 -> F2 R1. No generated MSL is loaded at import time."""
++"""Build 218 A1 -> F2 R2. No generated MSL is loaded at import time."""
++import tempfile
+ from hashlib import sha256
+ from pathlib import Path
+ from textwrap import dedent, indent
+@@ -42,26 +43,41 @@
+     return indent(dedent(block), "    ").rstrip("\n")
+ 
+ 
++def _driver(glass, compact, name):
++    signature = _part(glass, "metal::float3 facade_glass(", "    metal::float3 environment")
++    signature = signature.replace("facade_glass(", name + "(")
++    rays = _part(glass, "    metal::float4 _e8 =", "    bool _e18 =")
++    light = _part(glass, "    bool _e18 =", "    metal::float3 _e28 =")
++    view = _part(glass, "    float _e169 =", "    float fresnel =")
++    fresnel = "    float fresnel = f2_fresnel(_e169);\n"
++    sun = _part(glass, "    metal::float4 _e180 =", "    float gloss_1 =")
++    gloss = "    float gloss_1 = f2_gloss(_e18, _e183, fp_5);\n"
++    # No eyeRay use after reflect + dot on the compact path. In sunset,
++    # gloss is zero and the sun dot is not requested.
++    env = """    F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
++        noise_tex, repeat_samp, height_tex, twilight_map);
++"""
++    query = """    metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
++        g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
++        nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++"""
++    finish = """    return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
++        exposure_2, horizon.blend, _e166, fresnel, gloss_1);
++}"""
++    if compact:
++        guarded = "    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));\n"
++        return signature + rays + view + light + env + guarded + query + fresnel + gloss + finish
++    return signature + rays + light + env + query + view + fresnel + sun + gloss + finish
++
++
+ def _module(glass, wall, compact):
+-    # Splice the current library's own blocks. In particular clear_dusk has
+-    # literal sunlight and cloud values that must never come from hardware.
+-    params = _part(glass, "    metal::float3 p_41,", "\n) {")
+-    resources = params[params.index("    constant Globals& g,"):]
+-    first_angle = "    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));"
+-    solar_angle = """    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));"""
+-    if first_angle not in glass or solar_angle not in glass:
+-        raise ValueError("F2 angular terms drifted")
++    resources = _part(glass, "    constant Globals& g,", "\n) {")
+     slots = {
+-        "glass_parameters": params,
+         "resources": resources,
++        "wall_resources": resources,
++        "drivers": _driver(glass, False, "facade_glass") + "\n\n" +
++                   _driver(glass, compact, "f2_curtain"),
+         "environment": _part(glass, "    metal::float3 _e28 =", "    metal::float3 _e166 =").rstrip(),
+-        "angle_parameters": ("    float _e169, float _e183" if compact
+-                             else "    metal::float3 eyeRay, metal::float3 ray_9"),
+-        "angles_before": first_angle + "\n" + solar_angle if compact else "",
+-        "view_after": "" if compact else first_angle,
+-        "sun_after": "" if compact else solar_angle,
+-        "angle_arguments": "_e169, _e183" if compact else "eyeRay, ray_9",
+         "finish_glass": _part(glass, "    float _e198 =", "\n}"),
+         "coverage": _stage(_part(wall, "        metal::float2 tangent =", "        metal::float4 _e463 =")),
+         "lighting": _stage(_part(wall, "        metal::float4 _e463 =", "        if ((a_8.w - k_6)")),
+@@ -88,34 +104,95 @@
+     module = _module(glass, wall, mode == "on")
+     modified = _replace(paving, _SIDE + wall, _SIDE + _WINDOW)
+     modified = _replace(modified, "    metal::float3 glass = {};\n", "")
+-    out = _replace(src, paving, module + "\n" + modified)
+-    # Leave the original facade_glass definition and its non-CBD callers alone.
++    out = _replace(src, glass + "\n\n" + paving, module + "\n" + modified)
+     return _replace(out, _TOWER, _TOWER.replace("facade_glass(", "f2_curtain("))
+ 
+ 
+-def apply(root: Path):
+-    """Optional main-thread assembler. Never invoked by transform or on import."""
+-    d = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02")
+-    work = (d / "work").resolve(strict=True)
++_WGSL = {
++    "graphics/shaders/district.wgsl": "60cd3366c65ef02021a84c095485d145943e42f0175b4487a4ee4c4e15253b0f",
++    "graphics/shaders/scene.wgsl": "d2dbe24f5cb619be96ebd0b6208405f20aa6c7073dae9d78dda37cf3d8e82d07",
++    "graphics/shaders/city_rays.wgsl": "329f24e1ddcdd907c341b2de9c08be49c0e4ceeacaeeed6d30a51421b02e78de",
++    "graphics/src/apple/lighting.wgsl": "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0",
++    "graphics/shaders/common.wgsl": "a391b9cc0ece34daf1cdd63d831981fe96d2d816bf30a8158b864f5d95d21efb",
++}
++_SLOTS = {"F2": "on", "FS": "split"}
++
++
++def baseline(override=None):
++    if override is not None:
++        base = Path(override).expanduser().resolve(strict=True)
++    else:
++        base = next((p / "baseline" for p in Path(__file__).resolve().parents
++                     if (p / "baseline/A1.sha256").is_file()), None)
++    if base is None or not (base / "A1.sha256").is_file():
++        raise ValueError("F2 baseline not found, specify --baseline <baseline>")
++    for name, expected in (
++        ("218", "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"),
++        ("A1", "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513"),
++    ):
++        if sha256((base / (name + ".sha256")).read_bytes()).hexdigest() != expected:
++            raise ValueError("F2 baseline manifest drift: " + name)
++    return base
++
++
++def _sources(root):
++    for path, expected in _WGSL.items():
++        file = root / path
++        if file.resolve(strict=True) != file or sha256(file.read_bytes()).hexdigest() != expected:
++            raise ValueError("F2 source mismatch: " + path)
++
++
++def render(base, mode, build=transform):
++    if mode not in _SLOTS.values():
++        raise ValueError("F2 needs split or on for a candidate")
++    outputs = {}
++    for lib, expected in zip(_LIBS, _SHA):
++        name = lib + ".metal"
++        raw = (base / "A1" / name).read_bytes()
++        if sha256(raw).hexdigest() != expected:
++            raise ValueError("F2 library mismatch: " + name)
++        outputs[name] = build(raw.decode(), mode).encode()
++    return outputs
++
++
++def fingerprints(outputs):
++    if set(outputs) != {name + ".metal" for name in _LIBS}:
++        raise ValueError("F2 requires exactly five libraries")
++    return {name: sha256(data).hexdigest() for name, data in outputs.items()}
++
++
++def _publish(dest, outputs):
++    """Private staging. Failed staging stays quarantined per SSD retention rules."""
++    expected = fingerprints(outputs)
++    if dest.resolve() != dest or dest.exists() or dest.is_symlink():
++        raise ValueError("F2 refuses redirection or duplicate assembly")
++    dest.parent.mkdir(parents=True, exist_ok=True)
++    stage = Path(tempfile.mkdtemp(dir=dest.parent, prefix="." + dest.name + "-pending-"))
++    try:
++        for name, data in outputs.items():
++            with (stage / name).open("xb") as stream:
++                stream.write(data)
++        actual = fingerprints({p.name: p.read_bytes() for p in stage.iterdir()})
++        if actual != expected:
++            raise ValueError("F2 staged digest mismatch")
++        if dest.exists() or dest.is_symlink():
++            raise FileExistsError(dest)
++        stage.rename(dest)
++    except Exception as exc:
++        raise RuntimeError(f"F2_GROUP_FAILED {dest.name} retained={stage}") from exc
++    return expected
++
++
++def apply(root: Path, mode="on", slot="F2"):
++    """Main thread only. FS is optional and must be explicitly reserved for F2."""
++    if slot not in _SLOTS or _SLOTS[slot] != mode:
++        raise ValueError("F2 expects (on,F2) or (split,FS)")
++    base = baseline()
++    work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+     root = Path(root).resolve(strict=True)
+     apple = root / "graphics/src/apple"
+-    if work != d / "work" or work not in root.parents or apple.resolve(strict=True) != apple:
++    if (base.parent != work.parent or work.resolve(strict=True) != work or
++            work not in root.parents or apple.resolve(strict=True) != apple):
+         raise ValueError("F2 requires a real clone under D/work")
+-    source = root / "graphics/shaders/district.wgsl"
+-    if sha256(source.read_bytes()).hexdigest() != "60cd3366c65ef02021a84c095485d145943e42f0175b4487a4ee4c4e15253b0f":
+-        raise ValueError("F2 district shader is not frozen 218")
+-    dest = apple / "bench219/F2"
+-    if dest.resolve() != dest or dest.exists() or dest.is_symlink():
+-        raise ValueError("F2 refuses redirection or duplicate assembly")
+-    outputs = {}
+-    for lib, expected in zip(_LIBS, _SHA):
+-        file = lib + ".metal"
+-        raw = (d / "baseline/A1" / file).read_bytes()
+-        if sha256(raw).hexdigest() != expected:
+-            raise ValueError("F2 input mismatched: " + file)
+-        src = raw.decode()
+-        outputs[file] = transform(src).encode()
+-    dest.mkdir(parents=True)
+-    for file, data in outputs.items():
+-        with (dest / file).open("xb") as stream:
+-            stream.write(data)
++    _sources(root)
++    return _publish(apple / "bench219" / slot, render(base, mode))
+--- a/f2.metal.in
++++ b/f2.metal.in
+@@ -1,4 +1,4 @@
+-// F2 R1. Keep the exact per-library arithmetic in the inserted blocks.
++// F2 R2. Keep the exact per-library arithmetic in the inserted blocks.
+ // Per invocation only. No references to a preceding frame or another view.
+ struct F2Environment {
+     metal::float3 sky;
+@@ -21,39 +21,40 @@
+     return F2Environment{_e165, blend_1};
+ }
+ 
++inline metal::float3 f2_trace(
++    metal::float3 p_41, metal::float3 n_11, metal::float3 ray_9,
++    float fp_5, metal::float3 _e165,
++@resources
++) {
++    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    return _e166;
++}
++
++inline float f2_fresnel(
++    float _e169
++) {
++    float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
++    return fresnel;
++}
++
++inline float f2_gloss(
++    bool _e18, float _e183, float fp_5
++) {
++    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    return gloss_1;
++}
++
+ inline metal::float3 f2_finish_glass(
+     metal::float3 p_41, metal::float3 n_11, metal::float3 tint_3,
+     float light, float fp_5, bool framed, constant Globals& g,
+-    bool _e18, float exposure_2, float blend_1, metal::float3 _e166,
+-@angle_parameters
++    float exposure_2, float blend_1, metal::float3 _e166, float fresnel, float gloss_1
+ ) {
+-@view_after
+-    float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+-@sun_after
+-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+-    // Preserve the framed warm interior and unframed subpixel mullions.
+ @finish_glass
+ }
+ 
+-inline metal::float3 f2_curtain(
+-@glass_parameters
+-) {
+-    metal::float4 _e8 = g.origin;
+-    metal::float4 _e13 = g.eye;
+-    metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+-    metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
+-    bool _e18 = no_direct_sun(g);
+-    metal::float4 _e21 = g.sun;
+-    float _e24 = sat(metal::dot(n_11, _e21.xyz));
+-    float exposure_2 = _e18 ? 0.0 : (light * _e24);
+-    F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+-        noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float3 _e165 = horizon.sky;
+-@angles_before
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+-        _e18, exposure_2, horizon.blend, _e166, @angle_arguments);
+-}
++// Two short drivers keep 59 and the terminal on the A angular schedule.
++// One shared sky/ridge loop, one city query site, one composition body.
++@drivers
+ 
+ // Separate continuous coverage from the binary film gate. The footprint
+ // is passed by value from landscape. All edges use the original footprint.
+@@ -64,17 +65,21 @@
+     float halfHeight;
+     float story;
+     float ribs;
+-    float fade;
+     float mask;
+     metal::float3 wall;
+ };
+ 
+-inline F2Coverage f2_coverage(
++struct F2Pane {
++    F2Coverage geometry;
++    float fade;
++};
++
++inline F2Pane f2_coverage(
+     metal::float3 p_42, metal::float3 n_12, float fp_6,
+     float k_6, metal::float3 c_19, metal::float2 w
+ ) {
+ @coverage
+-    return F2Coverage{cells_1, pitch_2, panes, w.y, _e366, _e379, fade_1, mask_1, c_19};
++    return F2Pane{F2Coverage{cells_1, pitch_2, panes, w.y, _e366, _e379, mask_1, c_19}, fade_1};
+ }
+ 
+ inline metal::float3 f2_frontage(
+@@ -97,11 +102,12 @@
+ inline metal::float3 f2_window(
+     metal::float4 a_8, metal::float3 p_42, float fp_6, metal::float3 n_12,
+     float light_1, float k_6, float near_2, metal::float3 baseColor, metal::float2 w,
+-@resources
++@wall_resources
+ ) {
+-    F2Coverage cover = f2_coverage(p_42, n_12, fp_6, k_6, baseColor, w);
++    F2Pane pane = f2_coverage(p_42, n_12, fp_6, k_6, baseColor, w);
++    F2Coverage cover = pane.geometry;
+     metal::float2 cells_1 = cover.cells;
+-    float fade_1 = cover.fade;
++    float fade_1 = pane.fade;
+     float mask_1 = cover.mask;
+     metal::float3 c_19 = cover.wall;
+     metal::float3 glass = {};

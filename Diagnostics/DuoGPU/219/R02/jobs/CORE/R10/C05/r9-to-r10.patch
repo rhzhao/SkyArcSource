@@ -1,0 +1,922 @@
+--- a/static/src/c05_world.rs	2026-12-20 09:59:28
++++ b/static/src/c05_world.rs	2026-12-20 10:11:10
+@@ -1,4 +1,4 @@
+-//! C05 R9 (Duo 219 R02) · world edits, per-part versioned publish and
++//! C05 R10 (Duo 219 R02) · world edits, per-part versioned publish and
+ //! save isolation for dynamic-world fixtures. Unwired prototype: compiled
+ //! only under cfg(test) when C03 adds the hook; the 219 launch is unchanged.
+ //!
+@@ -230,14 +230,34 @@
+     Revert,
+ }
+ 
+-/// Leave to give up the kept snapshot, issued by the ledger for one commit
+-/// (C01 `ForfeitPermit`). The glue implements this for the ledger's type
+-/// (`fn gen(&self) -> u64 { ForfeitPermit::gen(self) }`); there is no other
+-/// way to let the standby go (C06-R8-03).
+-pub trait ForfeitLeave {
+-    fn gen(&self) -> u64;
++/// A forfeit proposal (C06-R9-01). Making it changes nothing; it is applied
++/// only after the ledger accepted the same items in the same exclusive
++/// access, and only if this publisher has not changed since.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Handover {
++    instance: u64,
++    epoch: u64,
++    gen: Gen,
++    items: Vec<Retired>,
+ }
++impl Handover {
++    /// The (part, version) pairs to hand to the ledger's forfeit.
++    pub fn items(&self) -> Vec<(u8, u64)> {
++        self.items.iter().map(|r| (r.part as u8, r.gen.0)).collect()
++    }
++    pub fn gen(&self) -> Gen {
++        self.gen
++    }
++}
++static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
++#[derive(Clone, Debug)]
++struct Settling {
++    gen: Gen,
++    standby: Vec<Retired>,
++    prev_lkg: Option<Snapshot>,
++}
++
+ /// Memory pressure tiers (JC-R2-03). L0 is "none". Never retires a part of
+ /// the published snapshot.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+@@ -308,6 +328,12 @@
+     /// Parts of the snapshot quarantined when the rebuild started; retired
+     /// once, when the rebuild is confirmed.
+     quarantine: Vec<Retired>,
++    /// Bumped by every state change; a Handover from an older epoch is void.
++    epoch: u64,
++    instance: u64,
++    /// JC-R9-02 (opt-in): confirm keeps the standby until settle().
++    settle_mode: bool,
++    settling: Option<Settling>,
+ }
+ 
+ impl Publisher {
+@@ -338,8 +364,18 @@
+             needs_rebuild: false,
+             failed: BTreeSet::new(),
+             quarantine: vec![],
++            epoch: 0,
++            instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            settle_mode: false,
++            settling: None,
+         })
+     }
++    /// JC-R9-02 parallel try: confirm keeps the standby until settle(g).
++    pub fn new_settling(required: &[Part], fp_inherit: bool) -> Result<Self, String> {
++        let mut p = Self::new(required, fp_inherit)?;
++        p.settle_mode = true;
++        Ok(p)
++    }
+     pub fn required(&self) -> &BTreeSet<Part> {
+         &self.required
+     }
+@@ -352,6 +388,7 @@
+     /// count as ALL. An uncommitted build is superseded; its dirty domains
+     /// stay pending. Refused while a probation commit awaits confirm/fail.
+     pub fn target(&mut self, d: Delta, rev: u64, fps: &[(Part, Fp)]) -> Result<Gen, String> {
++        self.epoch += 1;
+         if let Some(p) = &self.probation {
+             return Err(format!(
+                 "probation commit {} not confirmed or failed",
+@@ -451,6 +488,7 @@
+     /// probation: replaced versions are held (not retired) until `confirm`.
+     /// Inherited versions come only from the published snapshot.
+     pub fn commit(&mut self) -> Option<Snapshot> {
++        self.epoch += 1;
+         let b = self.building.as_ref()?;
+         if b.got != b.needed {
+             return None;
+@@ -547,6 +585,48 @@
+     /// LKG under a new gen and strictly newer vv, zero rebuild; its fresh
+     /// parts are retired. Fails when there is nothing intact to return to.
+     pub fn fail(&mut self, g: Gen, kind: Fail) -> Result<Fallback, String> {
++        self.epoch += 1;
++        // JC-R9-02: a frame of the just-confirmed commit failed inside its
++        // settle window: return to the previous LKG (new epoch, zero rebuild).
++        if self.settling.as_ref().is_some_and(|st| st.gen == g) {
++            let st = self.settling.take().expect("checked");
++            self.failed.insert(g);
++            let Some(prev) = st.prev_lkg else {
++                self.enter_rebuild(g);
++                return Err(format!(
++                    "commit {g:?} failed while settling with no previous LKG: rebuild"
++                ));
++            };
++            let failed_snap = self.current.clone();
++            let gen = self.bump();
++            let mut vv = Vv::default();
++            for dom in Delta::ALL.domains() {
++                let v = self.counters.get(dom) + 1;
++                self.counters.set(dom, v);
++                vv.set(dom, v);
++            }
++            if let Some(fs) = failed_snap {
++                for &(part, pg) in &fs.parts {
++                    if !prev.parts.contains(&(part, pg)) {
++                        self.retired.push(Retired { part, gen: pg });
++                    }
++                }
++            }
++            let snap = Snapshot {
++                gen,
++                vv,
++                rev: prev.rev,
++                parts: prev.parts.clone(),
++            };
++            self.current = Some(snap.clone());
++            self.lkg = Some(snap.clone());
++            self.lkg_intact = true;
++            let _ = kind;
++            return Ok(Fallback {
++                snapshot: snap,
++                revert_world_to: Some(prev.rev),
++            });
++        }
+         if self.forfeited == Some(g) && self.probation.is_none() {
+             // The unconfirmed commit failed and there is no last good one.
+             self.enter_rebuild(g);
+@@ -663,47 +743,70 @@
+         let g = self.in_probation().ok_or("no probation commit")?;
+         self.fail(g, Fail::Revert)
+     }
+-    /// Tiered pressure. Published parts are never retired here (C06-R2-02).
+-    /// `rollback_pending` (C06-R6-01): true when C01 has returned Rollback
+-    /// and the caller has not yet called fail(). Ask Ledger::can_forfeit()
+-    /// first. While a rollback is pending the probation and its standby (the
+-    /// rollback target's parts) are kept; only L2 drops the build.
+-    pub fn pressure<P: ForfeitLeave + ?Sized>(
+-        &mut self,
+-        level: Pressure,
+-        permit: Option<&P>,
+-    ) -> Vec<Retired> {
+-        // C06-R8-03: no bare bool. Only a leave issued by the ledger for the
+-        // commit now in use lets the standby go; no leave, or a leave for
+-        // another commit, keeps it (a rollback may be owed).
+-        let in_use = self.in_probation();
+-        let rollback_pending = !matches!((permit, in_use), (Some(p), Some(g)) if p.gen() == g.0);
+-        // Order (C06-R3-01, proven by static/joint_test.rs against C01's
+-        // budget219.rs): standby goes into the returned list AND stays in
+-        // take_retired(); the probation ends without rollback; L2 drops the
+-        // build. The caller then calls Ledger::forfeit_rollback FIRST and
+-        // only then Ledger::retire_part for each take_retired() item (before
+-        // forfeit, C01 still protects them and retire_part returns nothing).
+-        // The published snapshot is never retired.
+-        let mut out = vec![];
+-        if let Some(p) = if rollback_pending {
+-            None
+-        } else {
+-            self.probation.take()
+-        } {
+-            out.extend(p.standby);
++    /// C06-R9-01, step 1: propose giving up the standby. Changes nothing.
++    pub fn propose_forfeit(&self) -> Option<Handover> {
++        if let Some(p) = &self.probation {
++            return Some(Handover {
++                instance: self.instance,
++                epoch: self.epoch,
++                gen: p.snap.gen,
++                items: p.standby.clone(),
++            });
++        }
++        self.settling.as_ref().map(|st| Handover {
++            instance: self.instance,
++            epoch: self.epoch,
++            gen: st.gen,
++            items: st.standby.clone(),
++        })
++    }
++    /// Step 3, only after the ledger accepted `h.items()` in the same
++    /// exclusive access. A proposal from another publisher or an older
++    /// epoch is refused and changes nothing.
++    pub fn apply_forfeit(&mut self, h: Handover) -> Result<(), String> {
++        if h.instance != self.instance || h.epoch != self.epoch {
++            return Err(format!("handover for gen {} is stale or foreign", h.gen.0));
++        }
++        if self.probation.as_ref().is_some_and(|p| p.snap.gen == h.gen) {
++            let p = self.probation.take().expect("checked");
++            self.retired.extend(p.standby);
+             self.forfeited = Some(p.snap.gen);
+             self.lkg = None;
+             self.lkg_intact = false;
++        } else if self.settling.as_ref().is_some_and(|st| st.gen == h.gen) {
++            let st = self.settling.take().expect("checked");
++            self.retired.extend(st.standby);
++        } else {
++            return Err(format!("handover for gen {}: nothing to give up", h.gen.0));
+         }
+-        if level >= Pressure::L2 {
+-            if let Some(b) = self.building.take() {
+-                out.extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
+-            }
++        self.epoch += 1;
++        Ok(())
++    }
++    /// L2: cancel the build in progress; probation and standby untouched.
++    pub fn cancel_build(&mut self) -> Vec<Retired> {
++        let mut out = vec![];
++        if let Some(b) = self.building.take() {
++            out.extend(b.got.iter().map(|&part| Retired { part, gen: b.gen }));
++            self.retired.extend(out.iter().copied());
++            self.epoch += 1;
+         }
+-        self.retired.extend(out.iter().copied());
+         out
+     }
++    /// JC-R9-02: every frame of `g` up to the confirm-time watermark ended
++    /// without error (ledger signal): hand the standby over.
++    pub fn settle(&mut self, g: Gen) -> Result<(), String> {
++        match self.settling.take() {
++            Some(st) if st.gen == g => {
++                self.retired.extend(st.standby);
++                self.epoch += 1;
++                Ok(())
++            }
++            other => {
++                self.settling = other;
++                Err(format!("settle {}: not settling", g.0))
++            }
++        }
++    }
+     /// Atomic removal with dependency closure (Rt takes GlassMask along).
+     /// Works before the first commit. With a published snapshot: one new
+     /// gen, same vv, the build in progress is superseded (edit stays
+@@ -721,6 +824,7 @@
+         drop: &[Part],
+         enable: &[Part],
+     ) -> Result<Option<Snapshot>, String> {
++        self.epoch += 1;
+         if self.building.is_some() || self.needs_rebuild {
+             return Err(
+                 "part change during a build or a rebuild: retry after commit/confirm".into(),
+@@ -809,9 +913,19 @@
+     /// quarantined versions not used by `snap` are handed over exactly once,
+     /// then the rebuild flag is cleared.
+     fn finish_confirm(&mut self, snap: Snapshot, standby: Vec<Retired>) {
++        self.epoch += 1;
+         let mut out: Vec<Retired> = standby;
+         out.extend(std::mem::take(&mut self.quarantine));
+         out.retain(|r| !snap.parts.contains(&(r.part, r.gen)));
++        if self.settle_mode {
++            let prev = self.lkg.clone().filter(|_| self.lkg_intact);
++            self.settling = Some(Settling {
++                gen: snap.gen,
++                standby: out,
++                prev_lkg: prev,
++            });
++            out = vec![];
++        }
+         for r in out {
+             if !self.retired.contains(&r) {
+                 self.retired.push(r);
+@@ -858,6 +972,9 @@
+             v.extend(b.got.iter().map(|&q| (q, b.gen, "building")));
+         }
+         v.extend(p.quarantine.iter().map(|r| (r.part, r.gen, "quarantine")));
++        if let Some(st) = &p.settling {
++            v.extend(st.standby.iter().map(|r| (r.part, r.gen, "settling")));
++        }
+         v
+     }
+ 
+@@ -871,6 +988,12 @@
+         }
+         if let Some(g) = self.forfeited {
+             return Err(format!("forfeited commit {} awaits confirm or fail", g.0));
++        }
++        if let Some(st) = &self.settling {
++            return Err(format!(
++                "commit {} still settling (frames up to the watermark)",
++                st.gen.0
++            ));
+         }
+         Ok(())
+     }
+@@ -2047,18 +2170,20 @@
+ mod tests {
+     use super::*;
+ 
+-    /// Test leave: the ledger's permit for commit `0`.
+-    struct Leave(u64);
+-    impl ForfeitLeave for Leave {
+-        fn gen(&self) -> u64 {
+-            self.0
+-        }
+-    }
+-    /// R8-style call: `pending == false` means the ledger would issue a leave
+-    /// for the commit in use.
++    /// R8-style pressure for ledger-less tests: `pending == false` means the
++    /// ledger accepted the forfeit in the same exclusive access.
+     fn pr(p: &mut Publisher, level: Pressure, pending: bool) -> Vec<Retired> {
+-        let leave = (!pending).then(|| Leave(p.in_probation().map_or(0, |g| g.0)));
+-        p.pressure(level, leave.as_ref())
++        let mut out = vec![];
++        if !pending {
++            if let Some(h) = p.propose_forfeit() {
++                out.extend(h.items.iter().copied());
++                p.apply_forfeit(h).unwrap();
++            }
++        }
++        if level >= Pressure::L2 {
++            out.extend(p.cancel_build());
++        }
++        out
+     }
+ 
+     /// R7-style call mapped onto the R8 check: one ticket, RT off iff skipped.
+@@ -3342,6 +3467,12 @@
+                 }
+                 5 => {
+                     let _ = pr(p, Pressure::L2, true);
++                }
++                7 => {
++                    if let Some(st) = &p.settling {
++                        let g = st.gen;
++                        let _ = p.settle(g);
++                    }
+                 }
+                 _ => {
+                     if p.required().contains(&Part::Rt) {
+@@ -3353,104 +3484,205 @@
+             }
+         }
+         let mut sequences = 0u64;
+-        let events = 7u32;
+-        for len in 1..=5u32 {
+-            for code in 0..events.pow(len) {
+-                let mut p = Publisher::new(ALLP, false).unwrap();
+-                let s0 = published(&mut p, Delta::ALL, 1);
+-                let mut handed: BTreeSet<(Part, Gen)> = BTreeSet::new();
+-                let mut rev = 1;
+-                let mut c = code;
+-                for _ in 0..len {
+-                    let e = (c % events) as u8;
+-                    c /= events;
+-                    step(&mut p, &mut rev, e);
+-                    let roots: BTreeSet<(Part, Gen)> = Publisher::roots_of(&p)
+-                        .into_iter()
+-                        .map(|(q, g, _)| (q, g))
+-                        .collect();
+-                    for r in p.take_retired() {
+-                        assert!(
+-                            !roots.contains(&(r.part, r.gen)),
+-                            "seq {code}/{len}: {r:?} handed while still a root (JC-R8-02)"
+-                        );
+-                        assert!(
+-                            handed.insert((r.part, r.gen)),
+-                            "seq {code}/{len}: {r:?} handed twice"
+-                        );
++        for (settle, events) in [(false, 7u32), (true, 8u32)] {
++            for len in 1..=5u32 {
++                for code in 0..events.pow(len) {
++                    let mut p = if settle {
++                        Publisher::new_settling(ALLP, false).unwrap()
++                    } else {
++                        Publisher::new(ALLP, false).unwrap()
++                    };
++                    let s0 = published(&mut p, Delta::ALL, 1);
++                    if settle {
++                        p.settle(s0.gen).unwrap();
+                     }
+-                    if let Some(s) = p.snapshot() {
+-                        for pv in &s.parts {
++                    let mut handed: BTreeSet<(Part, Gen)> = BTreeSet::new();
++                    let mut rev = 1;
++                    let mut c = code;
++                    for _ in 0..len {
++                        let e = (c % events) as u8;
++                        c /= events;
++                        step(&mut p, &mut rev, e);
++                        let roots: BTreeSet<(Part, Gen)> = Publisher::roots_of(&p)
++                            .into_iter()
++                            .map(|(q, g, _)| (q, g))
++                            .collect();
++                        for r in p.take_retired() {
+                             assert!(
+-                                !handed.contains(pv),
+-                                "seq {code}/{len}: shown part {pv:?} handed over"
++                                !roots.contains(&(r.part, r.gen)),
++                                "seq {code}/{len}: {r:?} handed while still a root (JC-R8-02)"
+                             );
+-                        }
+-                    }
+-                    if let Some(l) = p.lkg() {
+-                        assert!(
+-                            !p.failed.contains(&l.gen),
+-                            "seq {code}/{len}: failed gen is LKG"
+-                        );
+-                        for pv in &l.parts {
+                             assert!(
+-                                !handed.contains(pv),
+-                                "seq {code}/{len}: LKG part {pv:?} handed over"
++                                handed.insert((r.part, r.gen)),
++                                "seq {code}/{len}: {r:?} handed twice"
+                             );
+                         }
+-                    }
+-                    if p.needs_rebuild() {
+-                        // Only the rebuild's own probation commit may be shown,
+-                        // and every part in it must be fresh (no quarantined
+-                        // version reaches a frame).
+-                        if let Some(sn) = p.snapshot() {
+-                            assert_eq!(
+-                                p.in_probation().or(p.forfeited()),
+-                                Some(sn.gen),
+-                                "seq {code}/{len}: non-probation snapshot shown during rebuild"
+-                            );
++                        if let Some(s) = p.snapshot() {
++                            for pv in &s.parts {
++                                assert!(
++                                    !handed.contains(pv),
++                                    "seq {code}/{len}: shown part {pv:?} handed over"
++                                );
++                            }
++                        }
++                        if let Some(l) = p.lkg() {
+                             assert!(
+-                                sn.parts.iter().all(|&(_, g)| g == sn.gen),
+-                                "seq {code}/{len}: rebuild shows an inherited part"
++                                !p.failed.contains(&l.gen),
++                                "seq {code}/{len}: failed gen is LKG"
+                             );
++                            for pv in &l.parts {
++                                assert!(
++                                    !handed.contains(pv),
++                                    "seq {code}/{len}: LKG part {pv:?} handed over"
++                                );
++                            }
+                         }
++                        if p.needs_rebuild() {
++                            // Only the rebuild's own probation commit may be shown,
++                            // and every part in it must be fresh (no quarantined
++                            // version reaches a frame).
++                            if let Some(sn) = p.snapshot() {
++                                assert_eq!(
++                                    p.in_probation().or(p.forfeited()),
++                                    Some(sn.gen),
++                                    "seq {code}/{len}: non-probation snapshot shown during rebuild"
++                                );
++                                assert!(
++                                    sn.parts.iter().all(|&(_, g)| g == sn.gen),
++                                    "seq {code}/{len}: rebuild shows an inherited part"
++                                );
++                            }
++                        }
+                     }
++                    if !p.needs_rebuild()
++                        && p.in_probation().is_none()
++                        && p.forfeited().is_none()
++                        && p.settling.is_none()
++                    {
++                        assert!(
++                            p.quarantine.is_empty(),
++                            "seq {code}/{len}: quarantine left after quiescence"
++                        );
++                    }
++                    let _ = s0;
++                    sequences += 1;
+                 }
+-                if !p.needs_rebuild() && p.in_probation().is_none() && p.forfeited().is_none() {
+-                    assert!(
+-                        p.quarantine.is_empty(),
+-                        "seq {code}/{len}: quarantine left after quiescence"
+-                    );
+-                }
+-                let _ = s0;
+-                sequences += 1;
+             }
+         }
+-        assert_eq!(sequences, 7 + 49 + 343 + 2401 + 16807);
++        assert_eq!(
++            sequences,
++            (7 + 49 + 343 + 2401 + 16807) + (8 + 64 + 512 + 4096 + 32768)
++        );
+         println!("JC-R7-03: {sequences} sequences, invariants held");
+     }
+     // ---- R9: C06-R8-03, JC-R8-01/02 ----
+ 
+     #[test]
+-    fn r8_03_only_a_leave_for_the_commit_in_use_releases_the_standby() {
++    fn r9_01_handover_is_two_phase_and_the_ledger_is_the_only_gate() {
+         let mut p = Publisher::new(ALLP, false).unwrap();
+-        published(&mut p, Delta::ALL, 1);
++        let s1 = published(&mut p, Delta::ALL, 1);
+         p.target(Delta::GEOM, 2, &[]).unwrap();
+         let s2 = deliver_all(&mut p);
++        // Proposing changes nothing (ledger may refuse: rollback owed).
++        let h = p.propose_forfeit().unwrap();
++        assert_eq!(h.items().len(), 7);
++        assert_eq!(p.in_probation(), Some(s2.gen));
++        assert!(p.take_retired().is_empty());
++        // Ledger refused -> no apply; the rollback still works.
++        let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++        assert_eq!(fb.snapshot.parts, s1.parts);
++        // The old proposal is now stale.
++        assert!(p.apply_forfeit(h).is_err());
++        assert_eq!(
++            p.take_retired().len(),
++            7,
++            "S2's fresh parts, from the rollback"
++        );
++        // A proposal from another publisher is refused.
++        let mut q = Publisher::new(ALLP, false).unwrap();
++        published(&mut q, Delta::ALL, 1);
++        q.target(Delta::GEOM, 2, &[]).unwrap();
++        deliver_all(&mut q);
++        p.target(Delta::GEOM, 3, &[]).unwrap();
++        let s3 = deliver_all(&mut p);
++        let foreign = q.propose_forfeit().unwrap();
++        assert!(p.apply_forfeit(foreign).is_err());
++        assert_eq!(p.in_probation(), Some(s3.gen), "unchanged");
++        // Valid: applied once; a second apply of the same proposal is refused.
++        let h3 = p.propose_forfeit().unwrap();
++        p.apply_forfeit(h3.clone()).unwrap();
++        assert_eq!(p.take_retired().len(), 7);
++        assert!(p.apply_forfeit(h3).is_err());
++        // L2 cancels a build independently.
++        p.confirm(s3.gen).unwrap();
++        p.target(Delta::LIGHT, 4, &[]).unwrap();
++        let (g, vv) = p.building().unwrap();
++        p.deliver(g, Part::Shadow, vv).unwrap();
++        assert_eq!(
++            p.cancel_build(),
++            vec![Retired {
++                part: Part::Shadow,
++                gen: g
++            }]
++        );
++    }
++
++    #[test]
++    fn jc_r9_01_late_same_generation_error_after_confirm() {
++        // Default mode (R9 semantics): G2 confirmed by F2, standby retired;
++        // F3 of G2 fails later -> no rollback target (negative control).
++        let mut p = Publisher::new(ALLP, false).unwrap();
++        let g1 = published(&mut p, Delta::ALL, 1);
++        p.target(Delta::GEOM, 2, &[]).unwrap();
++        let g2 = deliver_all(&mut p);
++        p.confirm(g2.gen).unwrap();
++        assert_eq!(p.take_retired().len(), 7, "G1 standby already handed over");
+         assert!(
+-            p.pressure::<Leave>(Pressure::L1, None).is_empty(),
+-            "no leave: standby kept"
++            p.fail(g2.gen, Fail::Revert).is_err(),
++            "default: late error is a rebuild, G1 gone"
+         );
++        // Settle mode (JC-R9-02): the standby waits for settle().
++        let mut q = Publisher::new_settling(ALLP, false).unwrap();
++        q.target(Delta::ALL, 1, &[]).unwrap();
++        let h1 = deliver_all(&mut q);
++        q.confirm(h1.gen).unwrap();
++        q.settle(h1.gen).unwrap();
++        q.target(Delta::GEOM, 2, &[]).unwrap();
++        let h2 = deliver_all(&mut q);
++        q.confirm(h2.gen).unwrap();
+         assert!(
+-            p.pressure(Pressure::L1, Some(&Leave(99))).is_empty(),
+-            "leave for another commit: kept"
++            q.take_retired().is_empty(),
++            "standby held during the settle window"
+         );
+-        assert_eq!(p.in_probation(), Some(s2.gen));
++        assert!(
++            q.target(Delta::LIGHT, 3, &[]).is_err(),
++            "no new edit while settling"
++        );
++        let fb = q.fail(h2.gen, Fail::Revert).unwrap();
+         assert_eq!(
+-            p.pressure(Pressure::L1, Some(&Leave(s2.gen.0))).len(),
+-            7,
+-            "leave for S2: released"
++            fb.snapshot.parts, h1.parts,
++            "rolled back to G1, zero rebuild"
+         );
++        assert!(fb.snapshot.gen > h2.gen);
++        let r = q.take_retired();
++        assert_eq!(r.len(), 7);
++        assert!(
++            r.iter().all(|x| x.gen == h2.gen),
++            "only G2's fresh parts retired"
++        );
++        assert!(q.confirm(h2.gen).is_err());
++        // Clean settle path.
++        q.target(Delta::LIGHT, 4, &[]).unwrap();
++        let h4 = deliver_all(&mut q);
++        q.confirm(h4.gen).unwrap();
++        assert!(q.take_retired().is_empty());
++        q.settle(h4.gen).unwrap();
++        assert_eq!(
++            q.take_retired().len(),
++            2,
++            "Shadow and Lighting of the re-epoched G1"
++        );
++        let _ = g1;
+     }
+ 
+     #[test]
+--- a/static/joint_test.rs	2026-12-20 10:00:51
++++ b/static/joint_test.rs	2026-12-20 10:13:00
+@@ -1,7 +1,7 @@
+ //! C05 R5 · joint test (R6): this round static Publisher with the newest real
+ //! C01 budget219.rs (C01 R5), in place. CPU only.
+ //!   rustc --edition 2021 --test static/joint_test.rs -o tmp/joint && tmp/joint --nocapture
+-#[path = "../../../R9/C01/budget219.rs"]
++#[path = "../../../R10/C01/budget219.rs"]
+ #[allow(dead_code)]
+ mod c01;
+ #[path = "src/c05_world.rs"]
+@@ -9,14 +9,16 @@
+ mod c05;
+ 
+ use c01::{Bind, Class, How, Ledger, Limits, Outcome, Owner, Snap, Track, Verdict};
+-use c05::{Delta, Fail, ForfeitLeave, Part, Pressure, Publisher, Snapshot, ALL_PARTS};
++use c05::{Delta, Fail, Part, Pressure, Publisher, Snapshot, ALL_PARTS};
+ 
+-// The one line of glue C03 writes (C06-R8-03): the ledger's permit is the
+-// only way to let the standby go.
+-impl ForfeitLeave for c01::ForfeitPermit {
+-    fn gen(&self) -> u64 {
+-        c01::ForfeitPermit::gen(self)
+-    }
++/// C06-R9-01: the one exclusive hand-over C03 performs. Propose (no state
++/// change) -> ledger forfeit under its own permit -> apply only on Ok.
++fn hand(l: &mut Ledger, p: &mut Publisher) -> Option<c01::Retire> {
++    let h = p.propose_forfeit()?;
++    let items = h.items();
++    let r = l.forfeit_handover(&items, || p.apply_forfeit(h).is_ok()).ok()?;
++    let _ = p.take_retired(); // the same items, already given to the ledger
++    Some(r)
+ }
+ use std::collections::BTreeMap;
+ 
+@@ -107,20 +109,14 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    let handed = p.pressure(Pressure::L1, l.forfeit_permit().as_ref());
+-    // C01 R4: retiring before the forfeit is now reported as refused.
+-    let probe = l.retire_part(handed[0].part as u8, handed[0].gen.0);
+-    assert!(
+-        probe.retired.is_empty() && !probe.refused.is_empty(),
+-        "C01 R4 reports the protected lease"
+-    );
+-    // Fixed order, one call: forfeit + retire.
+-    let items: Vec<(u8, u64)> = p
+-        .take_retired()
+-        .iter()
+-        .map(|r| (r.part as u8, r.gen.0))
+-        .collect();
+-    let r = l.forfeit_with(l.forfeit_permit().expect("permit"), &items).unwrap();
++    let h = p.propose_forfeit().expect("proposal");
++    let handed = h.items();
++    // Retiring before the forfeit is reported as refused (C01).
++    let probe = l.retire_part(handed[0].0, handed[0].1);
++    assert!(probe.retired.is_empty() && !probe.refused.is_empty(), "C01 reports the protected lease");
++    // Exclusive hand-over: the ledger checks, then runs the publisher's apply.
++    let r = l.forfeit_handover(&handed, || p.apply_forfeit(h).is_ok()).unwrap();
++    let _ = p.take_retired();
+     assert!(r.refused.is_empty());
+     let retired = r.retired.len();
+     assert_eq!(retired, 7, "every s1 lease retired through retire_part");
+@@ -198,13 +194,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    p.pressure(Pressure::L1, l.forfeit_permit().as_ref());
+-    let items: Vec<(u8, u64)> = p
+-        .take_retired()
+-        .iter()
+-        .map(|r| (r.part as u8, r.gen.0))
+-        .collect();
+-    let r = l.forfeit_with(l.forfeit_permit().expect("permit"), &items).unwrap();
++    let r = hand(&mut l, &mut p).expect("handover");
+     assert!(r.refused.is_empty() && r.retired.len() == 7);
+     // No new edit on the unconfirmed s2 (C06-R4-01 trigger is refused).
+     assert!(p.target(Delta::LIGHT, 3, &[]).is_err());
+@@ -247,9 +237,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    p.pressure(Pressure::L1, l.forfeit_permit().as_ref());
+-    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+-    assert!(l.forfeit_with(l.forfeit_permit().expect("permit"), &items).unwrap().refused.is_empty());
++    assert!(hand(&mut l, &mut p).expect("handover").refused.is_empty());
+     // Two frames on s2 in flight.
+     let open = |l: &mut Ledger| {
+         let t = l.begin_frame(&snap(&s2), false).unwrap();
+@@ -286,10 +274,9 @@
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+     assert_eq!(frame(&mut l, &s2, true, &leases, Outcome::GpuError), Verdict::Rollback);
+     // Pressure arrives before fail(): ask the ledger first (C06-R6-01).
+-    let pending = l.forfeit_permit().is_none();
+-    assert!(pending, "C01 reports the rollback as pending");
+-    let handed = p.pressure(Pressure::L2, l.forfeit_permit().as_ref());
+-    assert!(handed.is_empty(), "S1 standby kept for the rollback");
++    assert!(hand(&mut l, &mut p).is_none(), "rollback owed: ledger refuses, apply not run");
++    let _ = p.cancel_build(); // L2
++    assert_eq!(p.in_probation(), Some(s2.gen), "S1 standby kept for the rollback");
+     let fb = p.fail(s2.gen, Fail::Revert).unwrap();
+     assert_eq!(fb.snapshot.parts, s1.parts);
+     l.advance_with(&snap(&fb.snapshot), How::Rollback, vec![]).unwrap();
+@@ -319,9 +306,7 @@
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    let _ = p.pressure(Pressure::L1, l.forfeit_permit().as_ref());
+-    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+-    assert!(l.forfeit_with(l.forfeit_permit().expect("permit"), &items).unwrap().refused.is_empty());
++    assert!(hand(&mut l, &mut p).expect("handover").refused.is_empty());
+     let v2 = frame(&mut l, &s2, false, &leases, Outcome::GpuError);
+     println!("S2 forfeited frame failed: {v2:?}");
+     assert!(p.fail(s2.gen, Fail::Revert).is_err() && p.needs_rebuild());
+@@ -329,9 +314,7 @@
+     let s3 = build(&mut p, Delta::LIGHT, 3);
+     admit_new(&mut l, &s3, &mut leases);
+     l.advance_with(&snap(&s3), How::Publish, vec![]).unwrap();
+-    let _ = p.pressure(Pressure::L1, l.forfeit_permit().as_ref());
+-    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+-    let _ = l.forfeit_with(l.forfeit_permit().expect("permit"), &items).unwrap();
++    let _ = hand(&mut l, &mut p);
+     let v3 = frame(&mut l, &s3, false, &leases, Outcome::Completed);
+     println!("S3 first frame: {v3:?}");
+     p.confirm(s3.gen).unwrap();
+@@ -350,23 +333,22 @@
+     println!("r6_05 joint: ok");
+ }
+ 
+-/// R8: pressure through C01's permit (JC-R7-03 ①); the bool is permit.is_none().
++/// Pressure through the exclusive hand-over; L2 also cancels the build.
+ fn pressure_with_permit(l: &mut Ledger, p: &mut Publisher, level: Pressure) -> (usize, bool) {
+-    let permit = l.forfeit_permit();
+-    let pending = permit.is_none();
+-    let _ = p.pressure(level, permit.as_ref());
+-    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+-    match permit {
+-        Some(pm) => {
+-            let r = l.forfeit_with(pm, &items).unwrap();
+-            assert!(r.refused.is_empty(), "refused {:?}", r.refused);
+-            (r.retired.len(), pending)
++    let mut n = 0;
++    let mut pending = true;
++    if let Some(r) = hand(l, p) {
++        pending = false;
++        assert!(r.refused.is_empty(), "refused {:?}", r.refused);
++        n = r.retired.len();
++    }
++    if level >= Pressure::L2 {
++        for r in p.cancel_build() {
++            let _ = l.retire_part(r.part as u8, r.gen.0);
+         }
+-        None => {
+-            assert!(items.is_empty(), "no permit: nothing may be handed over");
+-            (0, pending)
+-        }
++        let _ = p.take_retired();
+     }
++    (n, pending)
+ }
+ 
+ #[test]
+@@ -523,7 +505,7 @@
+ }
+ 
+ #[test]
+-fn r9_leave_for_another_commit_keeps_the_standby() {
++fn r9_stale_proposal_is_refused_inside_the_handover() {
+     let mut l = ledger();
+     let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
+     let mut leases = BTreeMap::new();
+@@ -532,16 +514,51 @@
+     l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
+     assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
+     p.confirm(s1.gen).unwrap();
+-    // Permit taken while S1 was in use, then S2 is advanced: the old permit
+-    // names S1 and must not release S2's standby.
+-    let stale = l.forfeit_permit();
+     let s2 = build(&mut p, Delta::GEOM, 2);
+     admit_new(&mut l, &s2, &mut leases);
+     l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+-    assert!(p.pressure(Pressure::L1, stale.as_ref()).is_empty(), "stale permit: standby kept");
+-    let fresh = l.forfeit_permit();
+-    assert_eq!(p.pressure(Pressure::L1, fresh.as_ref()).len(), 7);
+-    let items: Vec<(u8, u64)> = p.take_retired().iter().map(|r| (r.part as u8, r.gen.0)).collect();
+-    assert!(l.forfeit_with(fresh.unwrap(), &items).unwrap().refused.is_empty());
+-    println!("r9 permit-gen joint: ok");
++    let stale = p.propose_forfeit().expect("proposal");
++    let fresh = p.propose_forfeit().expect("proposal");
++    // The fresh one is applied through the ledger ...
++    let items = fresh.items();
++    let r = l.forfeit_handover(&items, || p.apply_forfeit(fresh).is_ok()).unwrap();
++    assert_eq!((r.retired.len(), r.refused.len()), (7, 0));
++    let _ = p.take_retired();
++    // ... the stale twin is refused by the publisher inside the handover,
++    // and the ledger stays unchanged.
++    let items = stale.items();
++    assert!(l.forfeit_handover(&items, || p.apply_forfeit(stale).is_ok()).is_err());
++    assert!(p.take_retired().is_empty());
++    println!("r9 stale-proposal joint: ok");
+ }
++
++
++#[test]
++fn r10_rollback_owed_then_stale_true_permit_cannot_drop_the_standby() {
++    // C06-R9-01 reproduction: take S2's genuine permit, S2's frame fails
++    // (Rollback owed), then try to forfeit with the old permit.
++    let mut l = ledger();
++    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
++    let mut leases = BTreeMap::new();
++    let s1 = build(&mut p, Delta::ALL, 1);
++    admit_new(&mut l, &s1, &mut leases);
++    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s1, true, &leases, Outcome::Completed), Verdict::Confirmed);
++    p.confirm(s1.gen).unwrap();
++    let s2 = build(&mut p, Delta::GEOM, 2);
++    admit_new(&mut l, &s2, &mut leases);
++    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
++    assert_eq!(frame(&mut l, &s2, true, &leases, Outcome::GpuError), Verdict::Rollback);
++    let h = p.propose_forfeit().expect("proposal");
++    let items = h.items();
++    let mut ran = false;
++    assert!(l.forfeit_handover(&items, || { ran = true; p.apply_forfeit(h).is_ok() }).is_err(), "ledger refuses: rollback owed");
++    assert!(!ran, "apply never ran: the publisher did not change");
++    assert!(p.take_retired().is_empty(), "standby handed: 0");
++    let fb = p.fail(s2.gen, Fail::Revert).unwrap();
++    assert_eq!(fb.snapshot.parts, s1.parts);
++    l.advance_with(&snap(&fb.snapshot), How::Rollback, vec![]).unwrap();
++    let v = frame(&mut l, &fb.snapshot, false, &leases, Outcome::Completed);
++    println!("rollback after refused stale permit: {v:?}");
++    println!("r10 stale-permit joint: ok");
++}
+--- a/static/run_joint.sh	2026-12-20 10:00:31
++++ b/static/run_joint.sh	2026-12-20 10:12:25
+@@ -1,17 +1,17 @@
+ #!/bin/bash
+-# C05 R9 · joint test with a hash-closure header (JC-R7-01). CPU only.
++# C05 R10 · joint test with a hash-closure header (JC-R7-01). CPU only.
+ # Usage: bash static/run_joint.sh > evidence/joint-test.log
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ R=./.local/rust
+ export PATH=$R/cargo/bin:$PATH CARGO_HOME=$R/cargo RUSTUP_HOME=$R/rustup TMPDIR=$PWD/tmp
+-C01=../../R9/C01/budget219.rs
++C01=../../R10/C01/budget219.rs
+ FX=static/evidence/k06-340.bin
+ CMD="rustc --edition 2021 --test -D warnings static/joint_test.rs -o tmp/joint"
+ printf '# closure {"static/joint_test.rs":"%s","static/src/c05_world.rs":"%s","%s":"%s","%s":"%s"} cmd="%s" toolchain="%s" at=%s\n' \
+   "$(shasum -a 256 static/joint_test.rs | cut -c1-64)" "$(shasum -a 256 static/src/c05_world.rs | cut -c1-64)" \
+   "$C01" "$(shasum -a 256 $C01 | cut -c1-64)" "$FX" "$(shasum -a 256 $FX | cut -c1-64)" "$CMD" "$(rustc --version)" "$(date +%T)"
+ $CMD
+-for t in publish_confirm r4_01_forfeited_commit_fails r5_01_two r6_01_rollback r6_05_rebuild r8_ r9_; do
++for t in publish_confirm r4_01_forfeited_commit_fails r5_01_two r6_01_rollback r6_05_rebuild r8_ r9_ r10_; do
+   ./tmp/joint --nocapture --test-threads 1 "$t" 2>&1 | grep -v '^test c0[15]::'
+ done
+--- a/static/run_self.sh	2026-12-20 10:00:32
++++ b/static/run_self.sh	2026-12-20 10:12:25
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# C05 R9 · static self-test with a hash-closure header (JC-R7-01). CPU only.
++# C05 R10 · static self-test with a hash-closure header (JC-R7-01). CPU only.
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ R=./.local/rust
+--- a/static/patch.py	2026-12-20 10:01:11
++++ b/static/patch.py	2026-12-20 10:13:17
+@@ -1,4 +1,4 @@
+-"""C05 R9 · install the static world/publisher draft into a D/work clone.
++"""C05 R10 · install the static world/publisher draft into a D/work clone.
+ 
+ apply(root)       adds graphics/src/apple/c05_world.rs only (new file, R3
+                   static source). Touches no shared file; without apply_hooks it is
+@@ -22,7 +22,7 @@
+ REL = 'graphics/src/apple/c05_world.rs'
+ MOD = 'graphics/src/apple/mod.rs'
+ ANCHOR = 'mod ray;\n'
+-HOOK = ('mod ray;\n// C05 219 R9: world edits, probation publisher, save guard (tests only, unwired).\n'
++HOOK = ('mod ray;\n// C05 219 R10: world edits, probation publisher, save guard (tests only, unwired).\n'
+         '#[cfg(test)]\nmod c05_world;\n')
+ 
+ 
+@@ -50,7 +50,7 @@
+     if dst.exists():
+         if dst.read_bytes() == body:
+             raise ValueError(f'{REL} already installed; refusing a second apply')
+-        raise ValueError(f'{REL} exists and is not C05 R9; refusing')
++        raise ValueError(f'{REL} exists and is not C05 R10; refusing')
+     with open(dst, 'xb') as f:
+         f.write(body)
+     return hashlib.sha256(body).hexdigest()
+@@ -80,5 +80,5 @@
+     dst = root / REL
+     if dst.exists():
+         if dst.read_bytes() != SRC.read_bytes():
+-            raise ValueError(f'{REL} differs from C05 R9 source; refusing to delete')
++            raise ValueError(f'{REL} differs from C05 R10 source; refusing to delete')
+         dst.unlink()

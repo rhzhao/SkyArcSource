@@ -1,0 +1,210 @@
+--- ../../../../reviews/R18/07/input/P1/layout.rs	2026-12-20 07:33:38
++++ layout.rs	2026-12-20 07:40:22
+@@ -1,5 +1,19 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R18 (v18).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R19 (v19).
+ //!
++//! R19 on top of R18: the R4 review item N07-R4-05, no format, ABI,
++//! addressing, switch or public signature change. The reference lookup
++//! (`query_abi`, MSL `sun219_ref_abi`) now reads the mask column only for a
++//! whole entry, beside its page or page-less under the solo modifier with no
++//! stamp; a partial entry never reads it. `aux_verdict` (MSL `aux219`) takes
++//! the coarse entry and applies the record checks of S4 `s4_summary07`:
++//! depths, no zero pair, both values within the coarse upper bound, the
++//! cover-entry rules; a record that is not all zero and fails one is a bad
++//! record and answers 0. "Known empty, proven by metadata" is kept: an Empty
++//! entry, a row bit, a set mask bit of a sound day record and an Empty tile
++//! cell still answer 1 without a page. The reference writer no longer writes
++//! a record whose two bounds are both zero, in either mode.
++//! R19 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R18 on top of R17: no format, ABI, addressing, shader, switch or existing
+ //! signature change; the two-level index is as it was. Two entries, each in
+ //! place of work that exists today. `claimed_slice` seeds a claim bitmap in a
+@@ -1798,7 +1812,10 @@
+             let masked = complete
+                 && valid == u64::MAX
+                 && (entry.page != 0 || (solo && !missed))
+-                && !(mode == AUX_COVER && zero_pair(a0, a1));
++                // R19: in either mode. The readers (S4, `aux_verdict`) refuse
++                // a record whose two bounds are both zero, so none is written
++                // and the page answers for such an entry.
++                && !zero_pair(a0, a1);
+             let aux = if !masked || mode == 0 || (mode == AUX_COVER && mask == 0) {
+                 [0; AUX_WORDS]
+             } else {
+@@ -3585,7 +3602,14 @@
+ 
+ /// J07-01 column. `Some(1)` and `Some(2)` equal what the fine cell would say.
+ /// `Some(0)` proves the fine cell cannot certify. `None`: read the page.
+-fn aux_verdict(dir: &[u32], ci: u32, k: usize, z: f32) -> Option<i32> {
++/// R19 (N07-R4-05): `e` is the raw coarse entry of this cell, and the caller
++/// has already established that it is a WHOLE entry (state 2 or 3, not
++/// partial, upper bound a depth) and that the column may be read for it (a
++/// page, or page-less under the solo modifier). `None`: no claim, read the
++/// page. `Some(0)`: a record that is not all zero and fails a check below is
++/// a bad record, the original query, no page read; so is the valid negative
++/// shortcut. The checks are those of S4 `s4_summary07`, one for one.
++fn aux_verdict(dir: &[u32], ci: u32, k: usize, z: f32, e: &[u32]) -> Option<i32> {
+     // The low two bits select the mask kind, bit 2 only permits page-less entries.
+     let (base, mode) = (dir[H_AUX_BASE] as usize, dir[H_AUX_MODE] & 3);
+     if base == 0 || base < dir[H_DIR_WORDS] as usize {
+@@ -3597,23 +3621,53 @@
+     if a.iter().all(|x| *x == 0) {
+         return None;
+     }
+-    let bit = (a[2] as u64 | (a[3] as u64) << 32) >> k & 1 != 0;
++    let mask = a[2] as u64 | (a[3] as u64) << 32;
++    let bit = mask >> k & 1 != 0;
+     let (a0, a1) = (fl(a[0]), fl(a[1]));
++    let lower = dir[H_FLAGS] & FLAG_LOWER != 0;
++    let cover_entry = e[3] & 3 == 3;
++    // The upper bound of a whole entry: no value of its page lies above it.
++    let ceiling = fl(e[0]);
+     if mode == AUX_EMPTY {
++        // a0: least upper bound of an occupied cell. a1: greatest lower bound,
++        // or EMPTY when no cell has one, which a cover entry cannot say.
++        let a1_ok = if a[1] == EMPTY[1].to_bits() {
++            !cover_entry
++        } else {
++            lower && depth(a1)
++        };
++        let sound = depth(a0)
++            && !zero_pair(a0, a1)
++            && a1_ok
++            && a0 <= ceiling
++            && a1 <= ceiling
++            && !(cover_entry && mask != 0);
++        if !sound {
++            return Some(0);
++        }
++        // Known empty, proven by this metadata alone: no page is read.
+         if bit {
+             return Some(1);
+         }
+         let never = a0 >= z + LIT_MARGIN && (a1 <= z + DARK_NEAR || a0 >= z + DARK_FAR);
+         return never.then_some(0);
+     }
+-    let cover = mode == AUX_COVER
+-        && dir[H_FLAGS] & FLAG_LOWER != 0
+-        && bit
+-        && depth(a0)
+-        && depth(a1)
+-        && a0 <= a1
+-        && !zero_pair(a1, a0);
+-    (cover && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2)
++    if mode == AUX_COVER {
++        // a0: least lower bound of a covered cell. a1: their greatest upper
++        // bound. A cover entry covers all 64 cells with its own two bounds.
++        let sound = mask != 0
++            && depth(a0)
++            && depth(a1)
++            && !zero_pair(a1, a0)
++            && a0 <= a1
++            && a1 <= ceiling
++            && (!cover_entry || (a[0] == e[1] && a[1] == e[0] && mask == !0));
++        if !sound {
++            return Some(0);
++        }
++        return (bit && lower && a0 > z + DARK_NEAR && a1 < z + DARK_FAR).then_some(2);
++    }
++    None
+ }
+ 
+ /// CPU reference of the shader lookup, in f32. `frame` is what the host gives:
+@@ -3736,12 +3790,19 @@
+         return 1;
+     }
+     let k = ((fy & 7) * 8 + (fx & 7)) as usize;
+-    if let Some(c) = aux_verdict(dir, ci, k, z) {
+-        return c;
+-    }
+-    // A page fault is ambiguous, never empty. The page number is the low 24
+-    // bits only: offset, capacity, stamp and owner are all checked below.
++    // The page number is the low 24 bits only.
+     let (page, code) = (e[2] & PAGE_MASK, e[3] >> 2);
++    // R19 (N07-R4-05): the mask column is read only for a whole entry, and
++    // only beside its page or, page-less, under the solo modifier with no
++    // stamp. A partial entry never reads it: its page decides.
++    let solo = dir[H_AUX_MODE] & AUX_SOLO != 0;
++    if !partial && (page != 0 || (solo && code == 0)) {
++        if let Some(c) = aux_verdict(dir, ci, k, z, e) {
++            return c;
++        }
++    }
++    // A page fault is ambiguous, never empty. Offset, capacity, stamp and
++    // owner are all checked below.
+     if page == 0 || page > dir[H_PAGE_CAP] || code == 0 {
+         return 0;
+     }
+@@ -4554,7 +4615,7 @@
+     }
+ }
+ 
+-// R3 to R18: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R19: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -6727,6 +6788,61 @@
+         claimed_slice(&c.words, &mut cb).unwrap();
+         assert!(c.seal_claims(cpool.words.len(), &mut cb).is_ok());
+         assert_eq!(c.words, cols.words);
++    }
++
++    #[test]
++    fn r19_aux_gate_and_record_checks() {
++        let (hi, lo) = scene();
++        // Entry 2 of the scene: columns 0..4 empty, columns 4..8 covered (10, 5).
++        let probe = |d: &DirBuf, p: &PoolBuf| (ask(d, p, at(1, 9, 0.0)), ask(d, p, at(5, 9, 0.0)));
++        let with = |base: &DirBuf, edits: &[(usize, u32)]| {
++            let mut d = DirBuf {
++                words: base.words.clone(),
++            };
++            for (i, word) in edits {
++                d.words[*i] = *word;
++            }
++            d
++        };
++        let e = HEAD_WORDS + COARSE_WORDS * 2;
++
++        let (day, pool, _) = build_with([16, 16], 8, COL_AUX_EMPTY, &hi, &lo, None);
++        let a = day.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++        assert!(day.get(2).page != 0 && day.words[a + 2] != 0);
++        // Known empty from the mask alone, dark from the page.
++        assert_eq!(probe(&day, &pool), (1, 2));
++        // A bad depth, a value above the coarse bound, an infinite lower bound:
++        // a bad record answers the original query and reads no page.
++        let bad = [
++            (a, f32::NAN.to_bits()),
++            (a, 70000.0f32.to_bits()),
++            (a, 11.0f32.to_bits()),
++            (a + 1, INF_BITS),
++        ];
++        for edit in bad {
++            assert_eq!(probe(&with(&day, &[edit]), &pool), (0, 0));
++        }
++        // A partial entry never reads the column, whatever it claims: the page decides.
++        let claims_all = [(e, INF_BITS), (e + 1, NEG_INF_BITS), (a + 2, !0), (a + 3, !0)];
++        assert_eq!(probe(&with(&day, &claims_all), &pool), (1, 2));
++        // Neither does a page-less entry without the solo modifier.
++        assert_eq!(probe(&with(&day, &[(e + 2, 0), (e + 3, 2)]), &pool), (0, 0));
++
++        let (dusk, pool, _) = build_with([16, 16], 8, COL_AUX_COVER, &hi, &lo, None);
++        let a = dusk.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++        assert!(dusk.get(2).page != 0 && dusk.words[a + 2] != 0);
++        // Lit from the page, dark from the mask.
++        assert_eq!(probe(&dusk, &pool), (1, 2));
++        // Above the coarse bound, bounds out of order, a mask of no cell.
++        let bad = [
++            vec![(a + 1, 11.0f32.to_bits())],
++            vec![(a, 12.0f32.to_bits())],
++            vec![(a + 2, 0), (a + 3, 0)],
++        ];
++        for edits in bad {
++            assert_eq!(probe(&with(&dusk, &edits), &pool), (0, 0));
++        }
++        assert_eq!(probe(&with(&dusk, &claims_all), &pool), (1, 2));
+     }
+ 
+     #[test]

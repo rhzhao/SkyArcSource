@@ -1,0 +1,656 @@
+--- a/hit_pair.py
++++ b/hit_pair.py
+@@ -5,11 +5,13 @@
+ from hashlib import sha256
+ from pathlib import Path
+ import json
++import math
+ import re
+ import struct
+ 
+ KEYS = ('A-E', 'A-C', 'G-E', 'G-C')
+ EFFECTS = {'main', 'shadow', 'mirror', 'as', 'hit', 'geometry', 'materials', 'lights'}
++SIZES = {1: (1536, 1081), 2: (2853, 2007)}
+ PIXEL = struct.Struct('<II')
+ PLANES = '0d60f2a8e4e3d47e698d778be1fe552c133e5c49c116b7b3168454dbd926679a'
+ 
+@@ -21,28 +23,57 @@
+     return json.loads(blob)
+ 
+ 
++def night_library(libs):
++    """Normalize the two independently sealed lab.libs loaded states."""
++    try:
++        full, town = (libs[k]['loaded'] for k in ('nocturnal', 'night'))
++    except (KeyError, TypeError) as exc:
++        raise ValueError('missing night loads') from exc
++    if type(full) is not bool or type(town) is not bool or full == town:
++        raise ValueError('ambiguous night loads')
++    return 4 if full else 5
++
++
+ def verify_pose(p):
+-    required = {'width','height','camera','snapshot','published','library','town',
+-                'period','serial','package','quality','resources','weather','shot',
+-                'trace','selection','build','inputs_sha256','city_triangles','terrain_triangles'}
+-    if not required <= set(p) or any(p[k] in (None, '', [], {}) for k in required):
++    sizes = ('city_triangles', 'terrain_triangles', 'vehicle_triangles')
++    positive = ('width', 'height', 'serial', 'library', 'town', 'quality', 'build',
++                'shot', 'loaded_night', *sizes)
++    required = {'camera', 'snapshot', 'published', 'period', 'package', 'resources',
++                'weather', 'nora', 'trace', 'selection', 'inputs_sha256', *positive}
++    if type(p) is not dict or not required <= p.keys():
+         raise ValueError('missing trusted pose data')
++    for key in positive:
++        if type(p[key]) is not int or p[key] <= 0:
++            raise ValueError('invalid '+key)
++    if max(p[k] for k in sizes) > 1 << 24 or p['build'] < 221:
++        raise ValueError('invalid AS size or package build')
++    if SIZES.get(p['quality']) != (p['width'], p['height']):
++        raise ValueError('wrong quality or dimensions')
++    camera = p['camera']
++    if (type(camera) is not list or len(camera) != 3
++            or any(type(x) not in (float, int) or not -math.inf < x < math.inf for x in camera)):
++        raise ValueError('missing finite camera coordinates')
+     pub = p['published']
+-    if (not EFFECTS <= set(pub) or any(t != p['snapshot'] for t in pub.values())
+-            or not p['snapshot'] or not p['trace'] or not re.fullmatch('[0-9a-f]{64}',p['inputs_sha256'])):
++    if (type(pub) is not dict or not EFFECTS <= pub.keys()
++            or any(type(t) is not type(p['snapshot']) or t != p['snapshot'] for t in pub.values())
++            or any(not ((type(p[k]) is str and p[k].strip()) or (type(p[k]) is int and p[k] > 0))
++                   for k in ('snapshot','trace','package','resources'))
++            or type(p['inputs_sha256']) is not str
++            or not re.fullmatch('[0-9a-f]{64}', p['inputs_sha256'])):
+         raise ValueError('incomplete or stale publication')
+-    for key in ('width','height','serial','library','town','quality','build','city_triangles','terrain_triangles'):
+-        if type(p[key]) is not int or p[key]<=0:
+-            raise ValueError('invalid '+key)
+-    if max(p['city_triangles'],p['terrain_triangles']) > 1<<24 or p['build']<220:
+-        raise ValueError('invalid AS size or package build')
++    period, shot = p['period'], p['shot']
++    if (type(period) is not int or period not in range(4) or type(p['nora']) is not bool
++            or type(p['weather']) is not int or p['weather'] != 0
++            or (p['nora'] and (period > 1 or shot > 5))
++            or (not p['nora'] and (shot > 56 or (shot-1)//14 != period))):
++        raise ValueError('wrong capture mode, shot, weather or period')
+     s = p['selection']
+-    if len(s)!=4 or not all(type(x) is bool for x in s):
++    if type(s) is not list or len(s) != 4 or not all(type(x) is bool for x in s):
+         raise ValueError('missing actual selection')
+     day, clear, night, mixed = s
+-    period = p['period']
+     lib = 4 if night else 3 if clear else 2 if day else 1
+-    if (p['quality'] not in (1,2) or type(period) is not int or period not in range(4)
++    if (p['loaded_night'] not in (4, 5)
++            or (night and p['loaded_night'] != 4) or (mixed and p['loaded_night'] != 5)
+             or (day and period not in (0,1))
+             or (clear and not (day and period==1 and p['weather']==0))
+             or ((night or mixed) and period!=3) or (night and mixed)
+@@ -51,13 +82,19 @@
+ 
+ 
+ def compare(planes, records, expected, *, allow_empty_night=False):
+-    if set(planes)!=set(KEYS) or set(records)!=set(KEYS):
++    if type(allow_empty_night) is not bool:
++        raise ValueError('explicit boolean night policy required')
++    if (not isinstance(planes, dict) or not isinstance(records, dict)
++            or set(planes)!=set(KEYS) or set(records)!=set(KEYS)):
+         raise ValueError('need A and GC3 identity and material planes')
+     verify_pose(expected)
+     hashes = manifest()
+     runs = set()
+     for k in KEYS:
+         r = records[k]
++        if not isinstance(r, dict) or type(planes[k]) is not bytes or type(r.get('run')) is not str:
++            raise ValueError('invalid capture record, payload or run in '+k)
++        verify_pose(r.get('pose'))
+         if (r.get('pose')!=expected or r.get('plane')!=k or r.get('variant')!='GC3'
+                 or r.get('library_sha256')!=hashes[k][str(expected['library'])]
+                 or r.get('town_sha256')!=hashes[k][str(expected['town'])]
+@@ -88,10 +125,13 @@
+             if prim>=expected['terrain_triangles'] or v<6 or tag not in (1.,2.,3.):
+                 raise ValueError(f'pixel {pos}: invalid terrain branch')
+         elif (not 65536<=tag<1<<24 or not tag.is_integer()
+-                or (kind<5 and int(tag)>>16!=2)
++                or (kind<5 and (int(tag)>>16!=2 or prim>=expected['vehicle_triangles']))
+                 or (kind==5 and (prim>=expected['city_triangles'] or v>=1100))):
+             raise ValueError(f'pixel {pos}: invalid city or aircraft hit')
+         counts[kind]+=1
+-    if not any(k>=2 for k in counts) and not (allow_empty_night and expected['period']==3):
++    control = (allow_empty_night and not expected['nora'] and expected['period']==3
++               and expected['shot'] in (46,49) and counts[1]==0
++               and counts[0]==expected['width']*expected['height'])
++    if not any(k>=2 for k in counts) and not control:
+         raise ValueError('no winning glass samples')
+     return dict(counts)
+--- /dev/null
++++ b/vpi.rs
+@@ -0,0 +1,181 @@
++//! CPU-only side model for the final, immutable surface rows in AS order.
++//! Never changes a primitive ID or exports an index as a hit. No render hooks.
++use std::collections::HashMap;
++
++pub const MAX_UNIQUE: usize = 65_534;
++type Bits = [u32; 4];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Snapshot {
++    pub session: u64,
++    pub generation: u64,
++    // Published together with AS, primitive order and material contents.
++    pub publication: [u8; 32],
++    pub primitives: usize,
++}
++
++#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
++pub enum Mode {
++    #[default]
++    Original,
++    Palette,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fallback {
++    Disabled,
++    TooManyDistinct,
++    Allocation,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Reject {
++    InvalidSnapshot,
++    Stale,
++    InvalidId,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct Material {
++    pub primitive: usize,
++    pub bits: Bits,
++    pub coral: bool,
++    pub city: bool,
++}
++
++pub struct Table<'a> {
++    stamp: Snapshot,
++    rows: &'a [[f32; 4]],
++    palette: Result<Palette, Fallback>,
++}
++
++struct Palette {
++    index: Vec<u16>, // same order and length as the original rows
++    words: Vec<Bits>,
++    coral_end: u16,
++    city_start: u16,
++}
++
++// Keep the *rejection* test in city_query. NaNs fail both '<' predicates.
++// No FP arithmetic, canonicalization or tolerance is applied to the stored key.
++fn group(w: f32) -> usize {
++    if w < 0.0 {
++        0
++    } else if w < 0.5 {
++        1
++    } else {
++        2
++    }
++}
++
++fn pack(rows: &[[f32; 4]]) -> Result<Palette, Fallback> {
++    let mut slots = HashMap::new();
++    let mut counts = [0u16; 3];
++    for row in rows {
++        let key = row.map(f32::to_bits);
++        if slots.contains_key(&key) {
++            continue;
++        }
++        if slots.len() == MAX_UNIQUE {
++            return Err(Fallback::TooManyDistinct);
++        }
++        slots.try_reserve(1).map_err(|_| Fallback::Allocation)?;
++        slots.insert(key, u16::MAX);
++        counts[group(row[3])] += 1;
++    }
++
++    let coral_end = counts[0];
++    let city_start = coral_end + counts[1];
++    let mut next = [0, coral_end, city_start];
++    let mut words = Vec::new();
++    let mut index = Vec::new();
++    words
++        .try_reserve_exact(slots.len())
++        .map_err(|_| Fallback::Allocation)?;
++    words.resize(slots.len(), [0; 4]);
++    index
++        .try_reserve_exact(rows.len())
++        .map_err(|_| Fallback::Allocation)?;
++    // Stable first occurrence within each group, independent of hash order.
++    for row in rows {
++        let key = row.map(f32::to_bits);
++        let slot = slots
++            .get_mut(&key)
++            .expect("immutable rows visited in pass one");
++        if *slot == u16::MAX {
++            let cursor = &mut next[group(row[3])];
++            *slot = *cursor;
++            *cursor += 1;
++            words[usize::from(*slot)] = key;
++        }
++        index.push(*slot);
++    }
++    Ok(Palette {
++        index,
++        words,
++        coral_end,
++        city_start,
++    })
++}
++
++impl<'a> Table<'a> {
++    pub fn build(mode: Mode, stamp: Snapshot, rows: &'a [[f32; 4]]) -> Result<Self, Reject> {
++        if stamp.session == 0
++            || stamp.generation == 0
++            || stamp.publication == [0; 32]
++            || !(1..=1 << 24).contains(&stamp.primitives)
++            || stamp.primitives != rows.len()
++        {
++            return Err(Reject::InvalidSnapshot);
++        }
++        let palette = match mode {
++            Mode::Original => Err(Fallback::Disabled),
++            Mode::Palette => pack(rows),
++        };
++        Ok(Self {
++            stamp,
++            rows,
++            palette,
++        })
++    }
++
++    // Logical index + palette payload only. The oracle is always retained.
++    pub fn layout(&self) -> Result<(usize, usize, u16, u16), Fallback> {
++        let p = self.palette.as_ref().map_err(|reason| *reason)?;
++        Ok((
++            p.words.len(),
++            2 * p.index.len() + 16 * p.words.len(),
++            p.coral_end,
++            p.city_start,
++        ))
++    }
++
++    pub fn lookup(&self, current: Snapshot, primitive: usize) -> Result<Material, Reject> {
++        if current != self.stamp {
++            return Err(Reject::Stale);
++        }
++        if primitive >= self.rows.len() {
++            return Err(Reject::InvalidId);
++        }
++        Ok(match &self.palette {
++            Ok(p) => {
++                let slot = p.index[primitive];
++                Material {
++                    primitive,
++                    bits: p.words[usize::from(slot)],
++                    coral: slot < p.coral_end,
++                    city: slot >= p.city_start,
++                }
++            }
++            Err(_) => {
++                let row = self.rows[primitive];
++                Material {
++                    primitive,
++                    bits: row.map(f32::to_bits),
++                    coral: row[3] < 0.0,
++                    city: !(row[3] < 0.5),
++                }
++            }
++        })
++    }
++}
+--- a/check.py
++++ b/check.py
+@@ -1,7 +1,8 @@
+-"""G2 R3 — only static assembly and CPU-fixture extraction in this folder."""
++"""G2 R4 — only static assembly and CPU-fixture extraction in this folder."""
+ from pathlib import Path
+ from hashlib import sha256
+ import struct
++from unittest.mock import patch as substitute
+ import patch
+ import audit
+ import hit_pair
+@@ -53,6 +54,9 @@
+         reject(patch.glass_source,target)
+         reject(patch.replay_source,target+' ')
+         reject(patch.replay_source,src,'skip')
++        assert 'if (_e44.w < 0.5)' in function(src,'city_query')
++        assert '(_e15.w < 0.0)' in function(src,'reefHit')
++        assert 'surfaceColors[static_cast<uint>(index_2)]' in function(src,'material')
+         orig=function(src,'reflectedHit')
+         on,off=patch.replay_source(target),patch.replay_source(src,'off')
+         assert function(off,'reflectedHit')==orig and 'gb219Proposal' not in off
+@@ -68,6 +72,7 @@
+             assert s in on, s
+         assert 'device metal::float4 const* surfaceColors' in on and 'table[id >> 6u]' in on
+         print(file.stem,'GC3',sha256(target.encode()).hexdigest())
++    print('PASS 5 libraries: raw material index, city <0.5 rejection, reef <0.0 predicate')
+     print('PASS 7 libraries x 3 modes + default / drift / no host / 5 A-GC3 pairs / original traversal and flying, scene, water, terrain, city and six kernels / full replay pair and minimal delta')
+ 
+ 
+@@ -99,10 +104,33 @@
+ 
+ 
+ def check_pair():
++    def lab(full, town):
++        return {'nocturnal':{'loaded':full}, 'night':{'loaded':town}}
++    assert hit_pair.night_library(lab(True,False))==4
++    assert hit_pair.night_library(lab(False,True))==5
++    for bad in ({},None,lab(True,True),lab(False,False),lab(1,False),lab(False,None)):
++        reject(hit_pair.night_library,bad)
++    # Validate the real source dimensions before reducing pixels in the CPU fixture.
++    for q, shape in ((1,(1536,1081)), (2,(2853,2007))):
++        pose = fixture()
++        pose.update(quality=q, width=shape[0], height=shape[1], library=3, town=3,
++                    selection=[True, True, False, False])
++        hit_pair.verify_pose(pose)
++        reject(hit_pair.verify_pose, dict(pose, quality=3-q))
++    with substitute.dict(hit_pair.SIZES, {1:(1,1), 2:(1,1)}):
++        tiny_planes()
++
++
++def fixture():
++    return dict(width=1,height=1,camera=[1.,1.,2.],snapshot='g4',published={k:'g4' for k in hit_pair.EFFECTS},
++           period=1,quality=1,serial=565,package='fixture',resources='data',weather=0,
++           shot=4,nora=True,trace='t4',build=221,inputs_sha256='a'*64,city_triangles=45,
++           terrain_triangles=23,vehicle_triangles=14,loaded_night=4)
++
++
++def tiny_planes():
+     table=hit_pair.manifest()
+-    p=dict(width=1,height=1,camera=[1.,1.,2.],snapshot='g4',published={k:'g4' for k in hit_pair.EFFECTS},
+-           period=1,quality=1,serial=565,package='fixture',resources='data',weather=0,
+-           shot='Nora-04',trace='t4',build=221,inputs_sha256='a'*64,city_triangles=45,terrain_triangles=23)
++    p=fixture()
+     def data(k,prim=13,d=0x40c00000,tag=0x47800000,kind=5):
+         return struct.pack('<II',(0xe0000000 if k.endswith('E') else 0xc0000000)|(kind<<24)|prim,
+                            d if k.endswith('E') else tag)
+@@ -115,12 +143,28 @@
+     planes={k:data(k) for k in hit_pair.KEYS}
+     night={k:data(k,0,0,0,0) for k in hit_pair.KEYS}
+     for q in [1,2]:
+-        for period,lib,town,sel in [(0,1,1,'0000'),(0,2,2,'1000'),(1,3,3,'1100'),(3,4,4,'0010'),(3,1,5,'0001')]:
++        for period,lib,town,sel in [(0,1,1,'0000'),(0,2,2,'1000'),(1,3,3,'1100'),
++                                  (2,1,1,'0000'),(3,1,1,'0000'),(3,4,4,'0010'),(3,1,5,'0001')]:
++            p.update(nora=period<2,shot=(4,4,32,46)[period],loaded_night=5 if town==5 else 4)
+             p.update(period=period,library=lib,town=town,quality=q,selection=[c=='1' for c in sel])
+             assert compare(planes)=={5:1}
+             reject(compare,night)
+             if period==3:
+-                assert compare(night,empty=True)=={0:1}
++                for shot in (46,49):
++                    p.update(shot=shot)
++                    assert compare(night,empty=True)=={0:1}
++                    reject(compare,{k:data(k,0,0,0,1) for k in hit_pair.KEYS},empty=True)
++                    reject(compare,night,empty=1)
++                with substitute.dict(hit_pair.SIZES, {q:(2,1)}):
++                    p.update(width=2)
++                    mixed={k:night[k]+data(k,0,0,0,1) for k in hit_pair.KEYS}
++                    reject(compare,mixed,empty=True)
++                    p.update(width=1)
++                p.update(shot=48)
++                reject(compare,night,empty=True)
++                p.update(shot=46)
++                if town in (4,5):
++                    reject(hit_pair.verify_pose,dict(p,loaded_night=9-town))
+             else:
+                 reject(compare,night,empty=True)
+             reject(compare,planes,{'town_sha256':table['G-C'][str(town)]})
+@@ -136,9 +180,29 @@
+         reject(compare,{k:data(k,**bad) for k in hit_pair.KEYS})
+     assert compare({k:data(k,kind=6,tag=0x40400000) for k in hit_pair.KEYS})=={6:1}
+     assert compare({k:data(k,kind=2,tag=0x48000000) for k in hit_pair.KEYS})=={2:1}
+-    for bad in (dict(selection=[False]*4),dict(quality=3),dict(build=219),dict(inputs_sha256=''),
++    for kind in (2,3,4):
++        def air(prim):
++            return {k:data(k,kind=kind,prim=prim,tag=0x48000000) for k in hit_pair.KEYS}
++        assert compare(air(13))=={kind:1}
++        reject(compare,air(14))
++        reject(compare,air(0xffffff))
++        p.update(vehicle_triangles=1<<24)
++        assert compare(air(0xffffff))=={kind:1}
++        p.update(vehicle_triangles=14)
++    for key in p:
++        reject(hit_pair.verify_pose,{k:v for k,v in p.items() if k!=key})
++    for key in ('city_triangles','terrain_triangles','vehicle_triangles'):
++        for value in (0,-1,True,1.0,(1<<24)+1):
++            reject(hit_pair.verify_pose,dict(p,**{key:value}))
++    for bad in (dict(trace=-1),dict(camera=[0,True,2]),dict(camera=[1,2,float('nan')]),
++                dict(build=220),dict(nora=True),dict(nora=0),dict(shot=46.0),
++                dict(loaded_night=0),dict(weather=None),dict(quality=True),dict(period=3.0),
++                dict(selection=None),dict(selection=[False,False,False,1]),dict(library=4),
++                dict(selection=[False]*4),dict(quality=3),dict(build=219),dict(inputs_sha256=''),
+                 dict(selection=[False,False,True,True]),dict(published={**p['published'],'indirect':'old'})):
+         reject(hit_pair.verify_pose,{**p,**bad})
++        reject(compare,planes,{'pose':dict(p,**bad)})
++    print('PASS R4 build 220 / all missing keys / 3 aircraft slots at N-1,N,0xffffff / 24-bit bounds / 46,49 all no-ray only / full,mixed night loads and real quality sizes')
+     print('PASS GC3 E/C 5 library selections x 2 qualities / mixed town / night opt-in / old variants, same-color different ID, t and tag ULP, duplicate run, invalid limits, stale publication rejected')
+ 
+ 
+--- /dev/null
++++ b/vpi_cases.rs
+@@ -0,0 +1,135 @@
++// Standalone CPU fixture. No renderer, device, command buffer or timer.
++mod vpi;
++use vpi::*;
++
++fn frame(n: usize, generation: u64) -> Snapshot {
++    Snapshot {
++        session: 8,
++        generation,
++        publication: [generation as u8; 32],
++        primitives: n,
++    }
++}
++
++fn check(rows: &[[f32; 4]], generation: u64, expected: Result<(usize, usize, u16, u16), Fallback>) {
++    let s = frame(rows.len(), generation);
++    let original = Table::build(Mode::default(), s, rows).unwrap();
++    assert_eq!(original.layout(), Err(Fallback::Disabled));
++    let candidate = Table::build(Mode::Palette, s, rows).unwrap();
++    assert_eq!(candidate.layout(), expected);
++    for (id, row) in rows.iter().enumerate() {
++        let value = candidate.lookup(s, id).unwrap();
++        assert_eq!(value, original.lookup(s, id).unwrap());
++        assert_eq!(value.bits, row.map(f32::to_bits));
++        assert_eq!(value.primitive, id);
++        assert_eq!(value.city, !(row[3] < 0.5));
++        assert_eq!(value.coral, row[3] < 0.);
++    }
++    for table in [&original, &candidate] {
++        for stale in [
++            Snapshot { session: 9, ..s },
++            Snapshot {
++                generation: generation + 1,
++                ..s
++            },
++            Snapshot {
++                publication: [0xff; 32],
++                ..s
++            },
++            Snapshot {
++                primitives: rows.len() + 1,
++                ..s
++            },
++        ] {
++            assert_eq!(table.lookup(stale, 0), Err(Reject::Stale));
++        }
++        for invalid in [rows.len(), usize::MAX] {
++            assert_eq!(table.lookup(s, invalid), Err(Reject::InvalidId));
++        }
++    }
++    println!("PASS VPI generation={generation} N={} layout={expected:?} all IDs, 128 bits, city, coral, stale, bounds",rows.len());
++}
++
++fn tags() {
++    let mut rows = Vec::new();
++    // 5 coral, 5 neither, 8 city (including unordered w). Check both zero
++    // signs, subnormal edges, the immediate neighbours of 0.5 and NaN payloads.
++    let tags = [
++        0xbf800000, 0x80000001, 0xff800000, 0x80800000, 0xbf000000, 0, 0x80000000, 1, 0x3effffff,
++        0x3e800000, 0x3f000000, 0x3f000001, 0x47800000, 0x4b7fffff, 0x7f800000, 0x7fc00001,
++        0xffc00002, 0x7f800001,
++    ];
++    for w in tags {
++        rows.push([0., 1., 0.25, f32::from_bits(w)]);
++    }
++    for lane in 0..3 {
++        for word in [0x7fc00001, 0x7fc00002, 0xff800001] {
++            let mut r = rows[5];
++            r[lane] = f32::from_bits(word);
++            rows.push(r);
++        }
++    }
++    rows.push([-0., 1., 0.25, 0.]);
++    rows.rotate_left(7);
++    rows.extend_from_within(..);
++    check(&rows, 1, Ok((28, 560, 5, 20)));
++    let nan = f32::from_bits(0x7fc00001);
++    assert!(!(nan < 0.5) && !(nan >= 0.5));
++    println!("PASS negative control: unordered w fails proposed >=0.5 city gate but survives original <0.5 rejection");
++}
++
++fn edits() {
++    let a = [0., 1., 0.5, 65536.];
++    let b = [0., 1., 0.5, -1.];
++    let c = [0., 1., 0.5, 0.];
++    let shared = [a, b, a, c];
++    let old = Table::build(Mode::Palette, frame(4, 2), &shared).unwrap();
++    check(&shared, 2, Ok((3, 56, 1, 2)));
++    check(&[c, b, c, c], 3, Ok((2, 40, 1, 2))); // change both users, unchanged length
++    check(&[b, a, c], 4, Ok((3, 54, 1, 2))); // remove first face and shift IDs
++    check(&[b, a, c, a], 5, Ok((3, 56, 1, 2))); // reinsert/move
++    check(&shared, 6, Ok((3, 56, 1, 2))); // undo with new publication
++    assert_eq!(old.lookup(frame(4, 6), 0), Err(Reject::Stale));
++    assert_eq!(
++        old.lookup(frame(4, 2), 0).unwrap().bits,
++        a.map(f32::to_bits)
++    );
++    check(&[a; 64], 7, Ok((1, 144, 0, 0)));
++    let s = frame(4, 8);
++    for bad in [
++        frame(4, 0),
++        frame(3, 8),
++        frame((1 << 24) + 1, 8),
++        Snapshot { session: 0, ..s },
++        Snapshot {
++            publication: [0; 32],
++            ..s
++        },
++    ] {
++        assert!(matches!(
++            Table::build(Mode::Palette, bad, &shared),
++            Err(Reject::InvalidSnapshot)
++        ));
++    }
++    assert!(matches!(
++        Table::build(Mode::Palette, frame(0, 1), &[]),
++        Err(Reject::InvalidSnapshot)
++    ));
++}
++
++fn capacity() {
++    // Unique RGB words with the same rock tag cannot be merged.
++    let mut rows: Vec<_> = (0..MAX_UNIQUE).map(|i| [i as f32, 0., 0., 0.]).collect();
++    rows.push(rows[0]);
++    check(&rows, 8, Ok((65534, 1179614, 0, 65534)));
++    rows.push([65534., 0., 0., 0.]);
++    rows.push([1., 0., 0., -1.]);
++    rows.push([0., 0., 0., 65536.]);
++    check(&rows, 9, Err(Fallback::TooManyDistinct));
++}
++
++fn main() {
++    tags();
++    edits();
++    capacity();
++}
+--- a/verify.sh
++++ b/verify.sh
+@@ -3,11 +3,12 @@
+ cd "$(dirname "$0")"
+ mkdir -p tmp
+ . ./env.sh
++python3 -B assemble.py > assembly.log
+ python3 -B check.py > static.log
+-rustfmt --edition 2021 --check cases.rs replay_cases.rs sve_cases.rs rce_cases.rs
++rustfmt --edition 2021 --check cases.rs replay_cases.rs sve_cases.rs rce_cases.rs vpi_cases.rs
+ : > cases.log
+ : > counts.log
+-for unit in cases replay_cases sve_cases rce_cases; do
++for unit in cases replay_cases sve_cases rce_cases vpi_cases; do
+     if [ "$unit" = cases ]; then set -- --cfg g2_fixture; else set --; fi
+     rustc --edition 2021 -D warnings "$@" "$unit.rs" -o "tmp/$unit"
+     "tmp/$unit" >> cases.log 2>> counts.log
+--- /dev/null
++++ b/regression.py
+@@ -0,0 +1,60 @@
++"""Optional differential fixture against the signed R3 G2 intake. No renderer."""
++from hashlib import sha256
++from importlib.util import module_from_spec, spec_from_file_location
++from unittest.mock import patch as substitute
++import struct
++import check
++import hit_pair
++import patch
++
++
++def parent():
++    path = patch.BASE / 'reviews/R3/02/input/G2/hit_pair.py'
++    if sha256(path.read_bytes()).hexdigest() != '508eba1b3344949ffdfd618ec86f32fba921f6286a6793dcdf5deb530d816881':
++        raise ValueError('unexpected parent')
++    spec = spec_from_file_location('frozen_g2', path)
++    module = module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def exercise(module, pose, kind, primitive):
++    registry = module.manifest()
++    planes, records = {}, {}
++    for key in module.KEYS:
++        e = key.endswith('E')
++        prefix = 0xe0000000 if e else 0xc0000000
++        bits = (0x40c00000 if e else 0x48000000) if kind >= 2 else 0
++        planes[key] = struct.pack('<II', prefix | kind << 24 | primitive, bits)
++        records[key] = dict(plane=key, pose=pose.copy(), variant='GC3', run='case-'+key,
++            library_sha256=registry[key]['4'], town_sha256=registry[key]['4'],
++            payload_sha=sha256(planes[key]).hexdigest())
++    try:
++        module.compare(planes, records, pose, allow_empty_night=True)
++    except ValueError as err:
++        return 'reject '+str(err)
++    return 'accept'
++
++
++def main():
++    old = parent()
++    p = dict(check.fixture(), period=3, shot=46, nora=False, library=4, town=4,
++             selection=[False,False,True,False])
++    with substitute.dict(hit_pair.SIZES, {1:(1,1)}):
++        for name, pose, kind, primitive, ok in [
++                ('in-range', p, 2, 13, True), ('night-46', p, 0, 0, True),
++                ('night-49', dict(p,shot=49), 0, 0, True),
++                ('aircraft-N', p, 2, 14, False),
++                ('missing-aircraft-count', {k:v for k,v in p.items() if k!='vehicle_triangles'}, 2, 0, False),
++                ('old-build', dict(p,build=220), 2, 1, False),
++                ('night-48', dict(p,shot=48), 0, 0, False), ('night-miss', p, 1, 0, False),
++                ('wrong-loaded-night', dict(p,loaded_night=5), 2, 1, False),
++                ('wrong-quality-size', dict(p,quality=2), 2, 1, False),
++                ('unknown-quality-bool', dict(p,quality=True), 2, 1, False)]:
++            before, after = (exercise(m, pose, kind, primitive) for m in (old, hit_pair))
++            assert (before == 'accept') == (name != 'unknown-quality-bool') and (after == 'accept') == ok, name
++            print(name, 'R3='+before, 'R4='+after)
++
++
++if __name__ == '__main__':
++    main()

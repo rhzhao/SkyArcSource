@@ -1,0 +1,75 @@
+--- a/lean_patch.py
++++ b/lean_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional R7 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
++"""Optional R8 I1 layer. Call apply(clone) after C03 and revert(clone) before I1 removal."""
+ from pathlib import Path
+ import os
+ import runpy
+@@ -62,7 +62,7 @@
+         before, after = after, before
+     for name, data in before.items():
+         if (apple/name).read_bytes() != data:
+-            raise ValueError('R7 I1 source mismatch or duplicate operation: '+name)
++            raise ValueError('R8 I1 source mismatch or duplicate operation: '+name)
+     publish({apple/name:(before[name],after[name]) for name in CHANGED})
+ 
+ 
+--- a/lean/runtime.sha256
++++ b/lean/runtime.sha256
+@@ -1,4 +1,4 @@
+-36914d0793a362b41f1fa27eac8fbd278c5daa7f3a2c47becce13d347f683c34  full/graphics/src/apple/meter.rs
++09d00359c7920ddd9c52267fbd2613d025e5af1465fced0e9fca667b7b832df7  full/graphics/src/apple/meter.rs
+ 0d6e706e98e476b7f223d9dc4b6f71f2138c47820534e1230d949adcbb14f21f  full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  full/graphics/src/apple/meter/platform.rs
+ 3443ad40090c1901d3de6241d036893c35b723e0d243081f8f1fccff90d534e5  full/graphics/src/apple/meter/verify.rs
+@@ -7,7 +7,7 @@
+ c303b6cdc828f2c5c2ed8b91610f93381aa77c5490200916bad176eae4a9252f  full/graphics/src/apple/meter/panel.rs
+ cec2f9e30f0c87b2e3c5048bd558495bf3e80498b4ff85c6c191e3c9cf05f802  full/graphics/src/apple/meter/meter.metal
+ 63ef3f770aac3400c8fe77e17687f3a3cf6591fa8fc819ceae16a131fffbb509  full/graphics/src/apple/meter/sha.in
+-9681b2f0813c7be6f1ee6962ad78b59bfb491c580c2ea47fb818e8fc1f3484cb  lean/full/graphics/src/apple/meter.rs
++d130c88d4d4c730564906c0efba21ff9638685e8ffbcaddb9194e03213808774  lean/full/graphics/src/apple/meter.rs
+ 37167cadde8563f02546ef3798bdc4a30b373db697201073c197dd22c4527a84  lean/full/graphics/src/apple/meter/plan.rs
+ 97a906dd9a53cbf044a85f144d64206ffa276c7d471db808d4bfd7692c640877  lean/full/graphics/src/apple/meter/platform.rs
+ 37df440e8483920770737a8bba350826a1133dc1df5417a654070f318bbba01d  lean/full/graphics/src/apple/meter/verify.rs
+--- a/lean/full/graphics/src/apple/meter.rs
++++ b/lean/full/graphics/src/apple/meter.rs
+@@ -426,6 +426,13 @@
+             return;
+         }
+         if b == Developer && self.meter.is_none() {
++            // A diagnostic process can return to the home screen. The CLI
++            // allow-list does not cover this manual route. Inspect argv only
++            // on an actual tap, never in flight or in the frame loop.
++            if std::env::args_os().any(|a| a == "--diag219" || a == "--map-cut219") {
++                eprintln!("Duo meter rejected diagnostic launch");
++                return;
++            }
+             self.meter = Some(Box::new(Panel {
+                 developer: true,
+                 ..Default::default()
+@@ -546,7 +553,15 @@
+         };
+         t.resolved = true;
+         report.log();
++        // A matching library seal cannot identify a particular meter run.
++        // Require the joined report to belong to this automatic request.
++        let task_match = t.req.automatic
++            && !t.req.dvfs_guard
++            && !t.req.lean_host
++            && t.req.mode == report.mode
++            && t.req.run == report.run;
+         let recovery = if t.req.recovery.is_some()
++            && task_match
+             && !t.recovery_blocked.get()
+             && report.saved
+             && report.handoff_safe()
+@@ -559,7 +574,7 @@
+             t.req.recovery.take()
+         } else {
+             if t.req.recovery.is_some() {
+-                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
++                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={} task_match={task_match}",
+                     report.run, report.saved, report.handoff_safe(), t.recovery_blocked.get(),
+                     self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
+             }

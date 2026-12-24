@@ -1,0 +1,609 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R23 S2. Single opaque city-AS face over an expanded closed cell.
++//! R24 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -8,6 +8,7 @@
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+ use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, Upper, MAX_VISITS};
+ use std::cell::OnceCell;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
+ // Same positive lower limit as C02 shadow07. The fused entry calls
+@@ -811,7 +812,8 @@
+     list.get(start[i] as usize..start[i + 1] as usize).ok_or(Fault::Size)
+ }
+ 
+-const WORKER: usize = std::mem::size_of::<DuskScratch>();
++// Includes the exit receipt handle even for idle and empty-only workers.
++const WORKER: usize = std::mem::size_of::<DuskWorker<'static>>();
+ // The stage descriptor and the collection OR resolution view are only
+ // needed on ranked strips. Neither view owns another array.
+ const PAGE_VIEW: usize = {
+@@ -822,7 +824,7 @@
+ // A singleton owns exactly one immutable face. Only ranked runs need
+ // the second face, the decoded record and a collection/resolution view.
+ const SINGLE: usize = std::mem::size_of::<FaceSlot<'static>>()
+-    + std::mem::size_of::<DuskSource<'static>>()
++    + std::mem::size_of::<Strip<'static>>()
+     + std::mem::size_of::<Witness<'static, 'static>>();
+ const RANKED: usize = std::mem::size_of::<FaceSlot<'static>>() + PAGE_STRIDE + PAGE_VIEW
+     + std::mem::size_of::<BandFold>();
+@@ -856,8 +858,45 @@
+     let bytes = WORKER.checked_add(RESOLVE).and_then(|n| n.checked_add(extra))
+         .ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
++}
++
++/// Same recipe as S3 Indexed::borrow_for. The owner separately checks
++/// the actual sun, immutable AS and BinTag, and locks the route on failure.
++pub fn dusk_indexed_ok(flags: u32, fused: bool, quad_off: bool, projection: bool) -> bool {
++    use super::layout::{FLAG_LOWER, FLAG_UPPER};
++    PAGE_DUSK && STRIP_REUSE && !fused && quad_off && !projection
++        && (flags == FLAG_UPPER || flags == (FLAG_UPPER | FLAG_LOWER))
+ }
+ 
++/// Before binning, an authenticated band cannot contain more entries
++/// than the original AS face count. In particular, a compact cursor
++/// cannot spill into the wide heap even in the longest shadow band.
++pub fn dusk_indexed_bytes_per_thread(
++    grid: [u32; 2], rows: u32, triangles: usize,
++) -> Result<u64, Fault> {
++    if !PAGE_DUSK || !STRIP_REUSE {
++        return Err(Fault::Check);
++    }
++    if triangles == 0 || triangles > u32::MAX as usize {
++        return Err(Fault::Size);
++    }
++    let coding = BandIds::for_len(Some(triangles));
++    if !coding.compact() {
++        return dusk_bytes_per_thread(grid, rows);
++    }
++    check_bands(grid, rows)?;
++    let rect = Rect { x0: 0, y0: 0, x1: grid[0], y1: grid[1].min(rows) };
++    let pages = rect.pages().w().checked_mul(rect.pages().h()).ok_or(Fault::Size)?;
++    let work = BandWork::select(coding, triangles, rect, pages)?;
++    let mut extra = work.payload(pages)?;
++    // A large unmasked maximum can still have a smaller masked tail
++    // or an authorised one-row edit. Singletons never enter that path.
++    if matches!(work, BandWork::Staged) && TIGHT_DUSK && pages > MAX_WORDS * 64 {
++        extra = extra.checked_add(scan_bytes(MAX_WORDS * 64)?).ok_or(Fault::Size)?;
++    }
++    u64::try_from(WORKER.checked_add(extra).ok_or(Fault::Size)?).map_err(|_| Fault::Size)
++}
++
+ /// Private payload for one fresh worker and one authorised strip, including
+ /// an authenticated empty band. This prices an existing borrow, never
+ /// proves its completeness or covers a retained workspace.
+@@ -881,9 +920,7 @@
+         return Err(Fault::Budget);
+     }
+     // Reserve both phases even though projection and resolution alternate.
+-    // Strip already contains DuskSource, which SINGLE normally prices.
+-    let bytes = std::mem::size_of::<Strip<'static>>()
+-        + (SINGLE - std::mem::size_of::<DuskSource<'static>>()) + RANKED + STAGING
++    let bytes = SINGLE + RANKED + STAGING
+         + std::mem::size_of::<ProjectedFace>() + std::mem::size_of::<Upper>();
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+@@ -912,61 +949,43 @@
+         return Err(Fault::Check);
+     }
+     let workers = threads.clamp(1, 64).min(strips.len());
+-    let mut active = 0usize;
+-    let mut ranked = 0usize;
+-    let mut staged = 0usize;
+-    let mut heap = (0usize, 0usize);
+-    let mut scan = (0usize, 0usize);
++    // Each worker reaches its maximum on one of its own strips. Keep
++    // only the T largest charges. This also covers cancellation after
++    // any subset and does not allocate or sort a second dispatch list.
++    let mut largest = [0usize; 64];
++    let mut heap_sum = 0usize;
++    let mut heap_max = 0usize;
+     for &rect in strips {
+         let ids = dusk_band(grid, strip_rows, rect, start, list)?;
+         if ids.is_empty() {
+             continue;
+         }
+-        active += 1;
+         let r = rect.pages();
+         let pages = r.w().checked_mul(r.h()).ok_or(Fault::Size)?;
+-        // Each strip runs at most once. For each class the sum of per-worker
+-        // maxima is bounded by both the total requests and T times the max.
+-        let wide_heap = dusk_peak_bytes_checked(pages)?;
+         let coding = BandIds::select(Some(ids));
+-        // Same dispatch as raster_source. One face needs one slot, but
+-        // never enters tight or allocates a page array, even on a long run.
+-        if coding.single(ids.len()) {
+-            continue;
++        let work = BandWork::select(coding, ids.len(), rect, pages)?;
++        let mut charge = work.payload(pages)?;
++        if matches!(work, BandWork::Wide) {
++            let heap = dusk_peak_bytes_checked(pages)?;
++            if TIGHT_DUSK && !SHORT_SCRATCH {
++                // Legacy can keep a large heap through a smaller masked
++                // call. Price the independently attained maxima together.
++                heap_sum = heap_sum.checked_add(heap).ok_or(Fault::Size)?;
++                heap_max = heap_max.max(heap);
++            } else {
++                charge = charge.checked_add(heap).ok_or(Fault::Size)?;
++            }
+         }
+-        ranked += 1;
+-        if coding.inline_run(rect, pages) {
+-            continue;
+-        }
+-        if coding.compact() || mask_words(pages) != 0 {
+-            staged += 1;
+-        }
+-        let charge = if coding.compact() { 0 } else { wide_heap };
+-        for (bound, bytes) in [(&mut heap, charge),
+-                               (&mut scan, scan_bytes(pages)?)] {
+-            bound.0 = bound.0.checked_add(bytes).ok_or(Fault::Size)?;
+-            bound.1 = bound.1.max(bytes);
++        if charge > largest[workers - 1] {
++            let pos = largest[..workers].partition_point(|&v| v >= charge);
++            largest.copy_within(pos..workers - 1, pos + 1);
++            largest[pos] = charge;
+         }
+     }
+-    let descriptors = STAGING.checked_mul(staged.min(workers)).ok_or(Fault::Size)?;
+-    let ranks = RANKED.checked_mul(ranked.min(workers)).ok_or(Fault::Size)?;
+-    let slots = SINGLE.checked_mul(active.min(workers))
+-        .and_then(|n| n.checked_add(ranks))
+-        .and_then(|n| n.checked_add(descriptors)).ok_or(Fault::Size)?;
+-    let fixed = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
+-        .ok_or(Fault::Size)?;
+-    let mut extra = 0usize;
+-    for (sum, largest) in [heap, scan] {
+-        let cap = largest.checked_mul(workers).ok_or(Fault::Size)?;
+-        extra = extra.checked_add(sum.min(cap)).ok_or(Fault::Size)?;
+-    }
+-    // Different workers can use different paths simultaneously. Bound
+-    // each by the larger class, not max(total_heap, total_scan).
+-    if SHORT_SCRATCH {
+-        let cap = heap.1.max(scan.1).checked_mul(workers).ok_or(Fault::Size)?;
+-        extra = extra.min(cap);
+-    }
+-    let bytes = fixed.checked_add(extra).ok_or(Fault::Size)?;
++    let fixed = WORKER.checked_mul(workers).ok_or(Fault::Size)?;
++    let heap = heap_sum.min(heap_max.checked_mul(workers).ok_or(Fault::Size)?);
++    let bytes = largest[..workers].iter().try_fold(fixed.checked_add(heap).ok_or(Fault::Size)?,
++        |total, &extra| total.checked_add(extra).ok_or(Fault::Size))?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
+@@ -975,6 +994,80 @@
+     pages: Vec<DuskPage>,
+     inline: Option<[DuskPage; INLINE_PAGES]>,
+     indexed: bool,
++    peak: u64,
++}
++
++/// One per scoped worker, one shared counter per job. No heap handle
++/// and no atomic operation in the raster loop.
++pub struct DuskWorker<'a> {
++    scratch: DuskScratch,
++    total: &'a AtomicU64,
++}
++
++impl std::ops::Deref for DuskWorker<'_> {
++    type Target = DuskScratch;
++    fn deref(&self) -> &Self::Target {
++        &self.scratch
++    }
++}
++
++impl std::ops::DerefMut for DuskWorker<'_> {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        &mut self.scratch
++    }
++}
++
++impl Drop for DuskWorker<'_> {
++    fn drop(&mut self) {
++        let amount = self.scratch.peak_bytes();
++        let _ = self.total.fetch_update(Ordering::AcqRel, Ordering::Acquire,
++            |sum| Some(sum.saturating_add(amount)));
++    }
++}
++
++// Empty strips are resolved by the authenticated S3 source before
++// reaching this selector. A raw empty slice cannot buy the empty tier.
++#[derive(Clone, Copy)]
++enum BandWork {
++    Single,
++    Inline,
++    Masked(usize),
++    Staged,
++    Wide,
++}
++
++impl BandWork {
++    fn select(coding: BandIds, len: usize, rect: Rect, n: usize) -> Result<Self, Fault> {
++        if n == 0 || len == 0 {
++            return Err(Fault::Size);
++        }
++        if n > MAX_PAGES {
++            return Err(Fault::Budget);
++        }
++        let mask = mask_words(n);
++        Ok(if coding.single(len) {
++            Self::Single
++        } else if coding.inline_run(rect, n) {
++            Self::Inline
++        } else if mask != 0 {
++            Self::Masked(mask)
++        } else if coding.compact() {
++            Self::Staged
++        } else {
++            Self::Wide
++        })
++    }
++
++    // Excludes the worker object and any actual heap capacity.
++    fn payload(self, n: usize) -> Result<usize, Fault> {
++        match self {
++            Self::Single => Ok(SINGLE),
++            Self::Inline | Self::Wide => Ok(SINGLE + RANKED),
++            Self::Staged => Ok(SINGLE + RANKED + STAGING),
++            Self::Masked(_) => (SINGLE + RANKED + STAGING)
++                .checked_add(scan_bytes(n)?).ok_or(Fault::Size),
++        }
++    }
+ }
+ 
+ // Only ordinals in the complete, immutable band are narrowed. Each
+@@ -991,10 +1084,14 @@
+     const MASK24: u32 = (1 << 24) - 1;
+ 
+     fn select(ids: Option<&[u32]>) -> Self {
++        Self::for_len(ids.map(|order| order.len()))
++    }
++
++    fn for_len(len: Option<usize>) -> Self {
+         if !PAGE_DUSK || !STRIP_REUSE || WIDE_DUSK_IDS {
+             return Self::Wide;
+         }
+-        match ids.map(|order| order.len()) {
++        match len {
+             Some(n) if n != 0 && n <= Self::MASK12 as usize => Self::Pair12,
+             Some(n) if n != 0 && n <= Self::MASK24 as usize => Self::Pair24,
+             _ => Self::Wide,
+@@ -1228,10 +1325,28 @@
+ }
+ 
+ impl DuskScratch {
++    pub fn tracked(total: &AtomicU64) -> DuskWorker<'_> {
++        DuskWorker { scratch: Self::default(), total }
++    }
++
++    /// Current retained page allocation only. Never use as a high-water mark.
+     pub fn bytes(&self) -> usize {
+         self.pages.capacity() * PAGE_STRIDE
+     }
+ 
++    /// One worker over the entire attempt, including authenticated empty
++    /// bands and early exits. Only a new worker starts a new receipt.
++    pub fn peak_bytes(&self) -> u64 {
++        self.peak.max(WORKER as u64)
++    }
++
++    fn observe(&mut self, payload: usize, heap: usize) -> Result<(), Fault> {
++        let bytes = WORKER.checked_add(payload).and_then(|v| v.checked_add(heap))
++            .and_then(|v| u64::try_from(v).ok());
++        self.peak = self.peak.max(bytes.unwrap_or(u64::MAX));
++        bytes.map(|_| ()).ok_or(Fault::Size)
++    }
++
+     fn clear_strip(&mut self) {
+         self.pages.clear();
+         self.inline = None;
+@@ -1245,7 +1360,7 @@
+         self.indexed = false;
+     }
+ 
+-    fn prepare(&mut self, n: usize) -> Result<&mut [DuskPage], Fault> {
++    fn prepare(&mut self, n: usize, payload: usize) -> Result<&mut [DuskPage], Fault> {
+         if n == 0 || n > MAX_PAGES {
+             return Err(Fault::Budget);
+         }
+@@ -1263,7 +1378,11 @@
+             if bytes / PAGE_STRIDE < n {
+                 return Err(Fault::Budget);
+             }
++            // A failed request keeps its attempted upper bound. An
++            // over-allocation is recorded before rejection and release.
++            self.observe(payload, bytes)?;
+             self.pages.try_reserve_exact(bytes / PAGE_STRIDE).map_err(|_| Fault::Budget)?;
++            self.observe(payload, self.bytes())?;
+             if self.bytes() > bytes {
+                 self.pages = Vec::new();
+                 return Err(Fault::Budget);
+@@ -1438,47 +1557,60 @@
+     written: usize,
+ }
+ 
++// Full-domain traversal uses the same immutable S1 view as day. The
++// S6 exact local window has a different authority and cannot mint it.
++enum DuskFeed<'a, 'src> {
++    Window(&'a super::dirty::Plan, super::dirty::AsStamp),
++    Full(&'a super::upper::FrozenFaces<'src>),
++}
++
+ // One complete outer-span reduction precedes ANY lower work. Even a slab
+ // with no stable normal participates in both hi and the independent all_min.
+ fn collect_pages(
+     view: &View, source: &DuskSource<'_>, rect: Rect, pad: [f64; 2], pages: &mut PageStore<'_>,
+     mut all_min: Option<&mut [f32]>, count: &mut u64, mut local: Option<&mut LocalScan<'_>>,
+-    window: Option<(&super::dirty::Plan, super::dirty::AsStamp)>,
++    feed: Option<DuskFeed<'_, '_>>,
+ ) -> Result<(), Fault> {
+     let len = u32::try_from(source.len()).map_err(|_| Fault::Size)?;
+     if len == 0 {
+         return Err(Fault::Size);
+     }
+     let mut fold = BandFold::default();
+-    if let Some((plan, actual)) = window {
++    if let Some(feed) = feed {
+         if source.ids.is_some() || local.is_some() {
+             return Err(Fault::Check);
+         }
+         // S6 checks the pinned post-fit stamp and live ticket at each
+         // segment. Bind the visitor's slice to the global order also used
+         // by the second pass. A short middle segment is never a tail.
+-        use super::dirty::Error;
+-        let mut failure = None;
+-        let done = plan.with_as_chunks(actual, source.tris, SEGMENT_FACES as usize, |first, chunk| {
++        let mut step = |first: usize, chunk: &[V]| {
+             let take = (len - fold.next).min(SEGMENT_FACES);
+             if first != fold.next as usize || take == 0 || chunk.len() != take as usize * 3 {
+-                return Err(Error::Mismatch);
++                return Err(Fault::Check);
+             }
+             let end = fold.next + take;
+             // Both bounds are face offsets in a complete, validated &[V].
+             if !std::ptr::eq(chunk, &source.tris[first * 3..end as usize * 3]) {
+-                return Err(Error::Mismatch);
++                return Err(Fault::Check);
+             }
+             feed_segment(view, source, rect, pad, pages, all_min.as_deref_mut(), count,
+-                         None, &mut fold, end).map_err(|fault| {
+-                failure = Some(fault);
+-                Error::InvalidInput
+-            })
+-        });
+-        if let Some(fault) = failure {
+-            return Err(fault);
++                         None, &mut fold, end)
++        };
++        match feed {
++            DuskFeed::Full(frozen) => frozen.visit(SEGMENT_FACES as usize, step)?,
++            DuskFeed::Window(plan, actual) => {
++                let mut failure = None;
++                let done = plan.with_as_chunks(actual, source.tris, SEGMENT_FACES as usize,
++                    |first, chunk| step(first, chunk).map_err(|fault| {
++                        failure = Some(fault);
++                        super::dirty::Error::InvalidInput
++                    }));
++                if let Some(fault) = failure {
++                    return Err(fault);
++                }
++                done.map_err(|_| Fault::Snapshot)?;
++            }
+         }
+-        done.map_err(|_| Fault::Snapshot)?;
+     } else {
+         // Indexed jobs already hold an authenticated complete CSR.
+         while fold.next < len {
+@@ -1804,7 +1936,8 @@
+         let mut stage = Stage::new(grid.w(), self.source.len(), coding, false)?;
+         collect_pages(view, &self.source, self.rect, self.pad,
+                       &mut PageStore::Staged(&mut *self.lo, &mut stage),
+-                      all_min, &mut self.visits[0], None, window)?;
++                      all_min, &mut self.visits[0], None,
++                      window.map(|(plan, actual)| DuskFeed::Window(plan, actual)))?;
+         if stage.begin == stage.end {
+             self.empty_rows(grid.y0, grid.y1);
+             return Ok(());
+@@ -2391,10 +2524,10 @@
+     // leaders inside FaceSlot, already priced in SINGLE and RANKED.
+     let projection = bytes(1, size_of::<ProjectedFace>() + size_of::<Option<Upper>>()
+         + size_of::<[V; 3]>())?;
+-    let worker = bytes(1, SINGLE + RANKED + size_of::<Strip<'static>>()
++    let worker = bytes(1, SINGLE + RANKED
+         + size_of::<[u64; COVER_WORDS]>() + size_of::<Vec<DuskPage>>()
+         + 3 * size_of::<Vec<f32>>() + 2 * size_of::<DuskCoarseBytes>()
+-        + size_of::<super::dirty::BuildGuard>())?;
++        + size_of::<super::dirty::BuildGuard>() + size_of::<super::upper::FrozenFaces<'static>>())?;
+     let private = [pages, floor, planes, projection, worker].into_iter()
+         .try_fold(0u64, |total, n| total.checked_add(n).ok_or(Fault::Size))?;
+     Ok(DuskCoarseBytes { borrowed, pages, floor, planes, projection, worker, private })
+@@ -2443,9 +2576,25 @@
+     Ok(())
+ }
+ 
+-fn coarse_buffer<T: Copy>(n: usize, initial: T) -> Result<Vec<T>, Fault> {
++fn coarse_buffer<T: Copy>(
++    n: usize, initial: T, held: &mut u64, peak: &mut u64,
++) -> Result<Vec<T>, Fault> {
++    // All four arrays are fresh. Charge the requested bytes before the
++    // fallible reserve, then the actual allocation BEFORE any rejection.
++    let prior = *held;
++    let amount = |count: usize| {
++        count.checked_mul(std::mem::size_of::<T>()).and_then(|b| u64::try_from(b).ok())
++            .and_then(|b| prior.checked_add(b)).unwrap_or(u64::MAX)
++    };
++    let ask = amount(n);
++    *peak = (*peak).max(ask);
++    if ask == u64::MAX {
++        return Err(Fault::Size);
++    }
+     let mut buf = Vec::new();
+     buf.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
++    *held = amount(buf.capacity());
++    *peak = (*peak).max(*held);
+     if buf.capacity() != n {
+         return Err(Fault::Budget);
+     }
+@@ -2460,6 +2609,20 @@
+ pub fn raster_dusk_coarse(
+     plan: &super::dirty::Plan, req: &Upload, actual: super::dirty::AsStamp,
+     points: &[V], rows: u32, flags: u32, columns: u32, strips: &[Rect], grant: Option<u64>,
++    submit: impl FnMut(Rect, &[f32], &[f32], Option<&[f32]>) -> Result<(), Fault>,
++) -> Result<([u64; 2], DuskCoarseBytes), Fault> {
++    let mut peak = 0;
++    raster_dusk_coarse_charged(plan, req, actual, points, rows, flags, columns, strips,
++                               grant, &mut peak, submit)
++}
++
++/// P2 owns the high-water slot across all exits. A retry may merge
++/// nonoverlapping attempts by maximum only after the old worker exits.
++#[allow(clippy::too_many_arguments)]
++pub fn raster_dusk_coarse_charged(
++    plan: &super::dirty::Plan, req: &Upload, actual: super::dirty::AsStamp,
++    points: &[V], rows: u32, flags: u32, columns: u32, strips: &[Rect], grant: Option<u64>,
++    peak: &mut u64,
+     mut submit: impl FnMut(Rect, &[f32], &[f32], Option<&[f32]>) -> Result<(), Fault>,
+ ) -> Result<([u64; 2], DuskCoarseBytes), Fault> {
+     let limit = grant.ok_or(Fault::Budget)?;
+@@ -2478,6 +2641,8 @@
+     {
+         return Err(Fault::Snapshot);
+     }
++    let mut held = bound.worker.checked_add(bound.projection).ok_or(Fault::Size)?;
++    *peak = (*peak).max(held);
+     coarse_partition(grid, rows, strips)?;
+     let entire = Rect { x0: 0, y0: 0, x1: grid[0], y1: grid[1] };
+     let n = dusk_region(view, entire, points.len())?;
+@@ -2488,22 +2653,26 @@
+     // also poison earlier private writes, including on callback unwind.
+     let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
+     let receipt = plan.with_as_points(actual, points, |tris| {
+-        let mut pages = coarse_buffer(n, DuskPage::EMPTY)?;
+-        let mut floor = coarse_buffer(if near { n } else { 0 }, f32::INFINITY)?;
++        let frozen = super::upper::FrozenFaces::new(plan, req, actual, tris, rows)?;
++        if !std::ptr::eq(frozen.points(), tris) || !std::ptr::eq(frozen.view(), view) {
++            return Err(Fault::Snapshot);
++        }
++        let mut pages = coarse_buffer(n, DuskPage::EMPTY, &mut held, peak)?;
++        let mut floor = coarse_buffer(if near { n } else { 0 }, f32::INFINITY, &mut held, peak)?;
+         let pad = dusk_pad(view);
+         let mut visits = [0_u64; 2];
+         // S6 with_as_chunks checks producer identity, exact slices and
+         // cancellation. Keep all upper contenders, even partial casters.
+         collect_pages(view, &DuskSource { tris, ids: None }, entire, pad,
+                       &mut PageStore::Ready(&mut pages), near.then_some(floor.as_mut_slice()),
+-                      &mut visits[0], None, Some((plan, actual)))?;
++                      &mut visits[0], None, Some(DuskFeed::Full(&frozen)))?;
+         // The whole source must pass before a plane is allocated. Retain
+         // the conservative sum in the receipt even across these phases.
+-        let mut hi = coarse_buffer(plane, light07::UNKNOWN[0])?;
+-        let mut lo = coarse_buffer(plane, light07::UNKNOWN[1])?;
++        let mut hi = coarse_buffer(plane, light07::UNKNOWN[0], &mut held, peak)?;
++        let mut lo = coarse_buffer(plane, light07::UNKNOWN[1], &mut held, peak)?;
+         let used = coarse_charge(tris.len(), pages.capacity(), floor.capacity(),
+                                  hi.capacity().max(lo.capacity()))?;
+-        if used != bound || used.private > limit {
++        if used != bound || used.private != held || used.private > limit {
+             return Err(Fault::Budget);
+         }
+         for &rect in strips {
+@@ -2578,25 +2747,32 @@
+                 return Err(Fault::Check);
+             }
+         }
+-        let storage = mask_words(n);
+         let coding = BandIds::select(ids);
++        let work = BandWork::select(coding, ids.map_or(tris.len() / 3, |order| order.len()), rect, n)?;
++        let payload = work.payload(n)?;
+         if scratch.indexed != ids.is_some() || coding.compact() {
+             // Release before any other path acquires exclusive storage.
+             // Short runs use the inline slots, longer compact bands borrow lo.
+             scratch.reset();
+         }
+         scratch.indexed = ids.is_some();
++        if SHORT_SCRATCH && matches!(work, BandWork::Masked(_)) {
++            // The previous heap peak was recorded when it was allocated.
++            // Its lifetime ends before the noinline masked frame starts.
++            scratch.pages = Vec::new();
++        }
++        scratch.observe(payload, scratch.bytes())?;
+         let mut dst = Strip {
+             source: DuskSource { tris, ids },
+             rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
+             pad: dusk_pad(view), pitch: [view.dx, view.dy],
+         };
+-        if coding.single(dst.source.len()) {
++        if matches!(work, BandWork::Single) {
+             dst.single_band(view, all_min.as_deref_mut())?;
+-        } else if coding.inline_run(rect, n) {
++        } else if matches!(work, BandWork::Inline) {
+             // Never narrow the input to hits in this X run. Even a face
+             // that cannot witness coverage contributes to upper and floor.
+-            let pages = scratch.prepare(n)?;
++            let pages = scratch.prepare(n, payload)?;
+             collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
+                           all_min.as_deref_mut(), &mut dst.visits[0], None, None)?;
+             if pages.iter().all(DuskPage::proven_empty) {
+@@ -2604,13 +2780,7 @@
+             } else {
+                 dst.scan_run(view, PageInput::Ready(pages))?;
+             }
+-        } else if storage != 0 {
+-            // No page or cursor is borrowed here. End ownership of any
+-            // retained wide-strip vector BEFORE entering tight (noinline).
+-            // clear() alone would keep both payloads live on this worker.
+-            if SHORT_SCRATCH && scratch.pages.capacity() != 0 {
+-                scratch.pages = Vec::new();
+-            }
++        } else if let BandWork::Masked(storage) = work {
+             let floor = all_min.as_deref_mut();
+             match storage {
+                 2 => dst.tight::<2>(view, floor, coding)?,
+@@ -2622,12 +2792,12 @@
+                 FULL_MASK => dst.tight::<FULL_MASK>(view, floor, coding)?,
+                 _ => return Err(Fault::Size),
+             }
+-        } else if coding.compact() {
++        } else if matches!(work, BandWork::Staged) {
+             // The unmasked path preserves the R17 page order and its
+             // page-count admission limit. No second page array is live.
+             dst.staged(view, all_min.as_deref_mut(), coding, None)?;
+         } else {
+-            let pages = scratch.prepare(n)?;
++            let pages = scratch.prepare(n, payload)?;
+             collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
+                           all_min.as_deref_mut(), &mut dst.visits[0], None, None)?;
+             dst.scan(view, PageInput::Ready(pages))?;
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R23 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R24 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R23 S2.') or not body.startswith(b"//! R23 S2."):
+-        raise ValueError("S2 requires both R23 sources")
++    if not code.startswith(b'"""R24 S2.') or not body.startswith(b"//! R24 S2."):
++        raise ValueError("S2 requires both R24 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-c035ff4065938814fdac54c8f3f99ec9c1f472dee6a5cbc4c8812def59506376 patch.py
+-d4c2818e2fb2aa5e00974ef125413e016e3570699a260a0acf34f926ac400768 lower.rs
++7aa571f06e092cebf584a5b4dee8101761a45e7165e3d552f96526e0843ab2b1 patch.py
++5eac1f3ada5509f1438659bde6b1c11299e6e8171838b00c5712da9bd45b9ca1 lower.rs

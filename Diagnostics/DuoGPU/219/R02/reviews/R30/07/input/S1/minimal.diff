@@ -1,0 +1,231 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R29. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R30. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1832,15 +1832,10 @@
+     }
+     if matches!(fault, Fault::Budget) {
+         charge.budget_refused = true;
+-        let actual = registered & !(1 << 3);
+-        let report = plan.confirm_paths(actual);
+-        if plan.reject_build().is_err() || !plan.ticket().revoked()
+-            || !matches!(report, Err(dirty::Error::Mismatch))
+-        {
+-            return Err(Outcome::Cancelled);
+-        }
+-        return Err(Outcome::PathMismatch { requested: registered, actual });
+-    }
++    }
++    // The private projection failed before any alternate route ran.
++    // Neither a refusal nor the cap gives us an observed path mask.
++    // Only P2's real requested/actual pair may enter S6 fault collection.
+     let _ = plan.reject_build();
+     Err(Outcome::Rejected(fault))
+ }
+@@ -3129,8 +3124,9 @@
+             }
+             0
+         };
+-        if inline.checked_add(ordinary).ok_or(Fault::Size)? > held.build
+-            || items.bins > held.exclusive
++        let minimum = [inline, ordinary, items.dusk, items.claimed, items.local]
++            .into_iter().try_fold(0u64, u64::checked_add).ok_or(Fault::Size)?;
++        if held.resident == 0 || minimum > held.build || items.bins > held.exclusive
+             || held.workspace.checked_add(held.build).and_then(|v| v.checked_add(held.exclusive))
+                 .and_then(|v| v.checked_add(held.resident)).is_none_or(|v| v == u64::MAX)
+         {
+@@ -3261,25 +3257,14 @@
+         _ => return Err(Fault::Snapshot),
+     };
+     let workers = threads.min(strips);
+-    let projected = match projection {
+-        Some(n) => n.checked_add((workers * DAY_ROW_BYTES) as u64).ok_or(Fault::Size)?,
+-        None => 0,
+-    };
+-    let overlap = if path.share || path.reuse_bins { bins } else { 0 };
+-    let exclusive = day_overlap(bins, overlap, projected)?;
++    let exclusive = day_exclusive(bins, projection, workers, path.share || path.reuse_bins)?;
+     let ask = super::upload::RouteAsk {
+         flags, full: plan.all(), fused: schedule.fused,
+         quad_off: path.quad == super::upload::Quad::Off, projection: path.day_projection,
+     };
+     let gather_free = !restamp && !path.reuse_bins && super::upload::gather_free_route(&ask, day)
+         && super::index::indexed_ok(Some(day), ask.full, flags, ask.fused, ask.quad_off, ask.projection);
+-    // P2's plane pool covers the configured window PLUS worker slots.
+-    // Keep the full column width even for narrow local rectangles.
+-    let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
+-    let fine = u64::from(view.grid[0]) * u64::from(rows);
+-    let near = if columns & super::layout::COL_NEAR != 0 { fine / 64 * 4 } else { 0 };
+-    let planes = fine.checked_mul(8).and_then(|n| n.checked_add(near))
+-        .and_then(|n| n.checked_mul(lanes as u64)).ok_or(Fault::Size)?;
++    let planes = day_planes(view, schedule, columns & super::layout::COL_NEAR != 0)?;
+     let gather = if gather_free { 0 } else {
+         (points.len() as u64).checked_mul(std::mem::size_of::<V>() as u64)
+             .and_then(|n| n.checked_mul(workers as u64)).ok_or(Fault::Size)?
+@@ -3298,6 +3283,93 @@
+     })
+ }
+ 
++// P2 keeps the configured window PLUS worker slots. Even for a narrow
++// local rectangle the pool is priced at full width.
++fn day_planes(view: &View, schedule: &super::upload::Plan, near: bool) -> Result<u64, Fault> {
++    let threads = schedule.threads.clamp(1, 64);
++    let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
++    let fine = u64::from(view.grid[0]) * u64::from(schedule.strip_rows);
++    let floor = if near { fine / 64 * 4 } else { 0 };
++    fine.checked_mul(8).and_then(|n| n.checked_add(floor))
++        .and_then(|n| n.checked_mul(lanes as u64)).ok_or(Fault::Size)
++}
++
++// Admission and the optional quote must agree on simultaneous storage.
++// Projection bytes do not include the per-worker row masks.
++fn day_exclusive(
++    bins: u64, projection: Option<u64>, workers: usize, shared: bool,
++) -> Result<u64, Fault> {
++    let Some(bytes) = projection else { return Ok(bins) };
++    if bytes == 0 || !(1..=64).contains(&workers) {
++        return Err(Fault::Check);
++    }
++    let masks = (workers as u64).checked_mul(DAY_ROW_BYTES as u64).ok_or(Fault::Size)?;
++    let projected = bytes.checked_add(masks).ok_or(Fault::Size)?;
++    day_overlap(bins, if shared { bins } else { 0 }, projected)
++}
++
++/// Optional, allocation-free daylight quote for one full candidate only.
++/// Input: P2's unissued split for this view and schedule. Keep its gather
++/// decision and all writer allowances. No point loan, reservation or proof
++/// of measured capacity. Never substitute this for a held split on a retry.
++pub fn day_quote(
++    mut split: super::upload::PeakSplit, view: &View,
++    schedule: &super::upload::Plan, shared: bool,
++) -> Result<super::upload::PeakSplit, Fault> {
++    let rows = schedule.strip_rows;
++    if !supported(view) || light07::day_of(view.s) != Some(true)
++        || rows == 0 || rows % PAGE_SIDE != 0
++    {
++        return Err(Fault::Check);
++    }
++    let workers = schedule.threads.clamp(1, 64).min(view.grid[1].div_ceil(rows) as usize);
++    let items = &mut split.items;
++    // Only the two known full-width plane layouts are meaningful here.
++    // A projection excludes the additional complete-cover column.
++    let base_planes = day_planes(view, schedule, false)?;
++    if workers == 0 || split.resident == 0 || items.bins == 0
++        || (items.planes != base_planes
++            && (items.projection != 0 || items.planes != day_planes(view, schedule, true)?))
++        || items.bins_or_projection != split.exclusive
++        || items.bins.max(items.projection) > split.exclusive
++        || items.projection != 0 && (schedule.fused || items.gather == 0)
++    {
++        return Err(Fault::Check);
++    }
++    let columns = items.planes.checked_add(items.gather).ok_or(Fault::Size)?;
++    let inline = if split.workspace == 0 { columns } else {
++        if split.workspace != columns { return Err(Fault::Check); }
++        0
++    };
++    // P2 includes both possible worker accounts in build before selection.
++    // Replace those terms once. The ordinary amount is never a dusk peak.
++    let quoted = items.dusk.checked_add(items.plain_workers).ok_or(Fault::Size)?;
++    let other = split.build.checked_sub(quoted).ok_or(Fault::Check)?;
++    let minimum = [inline, items.claimed, items.local].into_iter()
++        .try_fold(0u64, u64::checked_add).ok_or(Fault::Size)?;
++    if other < minimum || split.build == u64::MAX {
++        return Err(Fault::Budget);
++    }
++    items.dusk = 0;
++    items.plain_workers = (workers as u64).checked_mul(super::lower::dusk_plain_worker_base())
++        .ok_or(Fault::Size)?;
++    split.build = other.checked_add(items.plain_workers).ok_or(Fault::Size)?;
++    let projection = (items.projection != 0).then_some(items.projection);
++    split.exclusive = split.exclusive.max(day_exclusive(items.bins, projection, workers, shared)?);
++    items.bins_or_projection = split.exclusive;
++    // A gather-free P2 candidate can still have pre-discount raw totals.
++    items.transient = [items.planes, split.exclusive, items.plain_workers, items.gather,
++        items.claimed, items.s3_staging, items.local].into_iter()
++        .try_fold(0u64, u64::checked_add).ok_or(Fault::Size)?;
++    items.total = items.resident.checked_add(items.transient).ok_or(Fault::Size)?;
++    if items.total == u64::MAX || [split.resident, split.workspace, split.exclusive, split.build]
++        .into_iter().try_fold(0u64, u64::checked_add).is_none_or(|n| n == u64::MAX)
++    {
++        return Err(Fault::Size);
++    }
++    Ok(split)
++}
++
+ /// Post-selection only, on the full-build M2 selection format. A nonempty
+ /// or lent workspace needs separate admission, not a zero-gather discount.
+ /// Return a replacement P2 split, never an incremental charge on top of it.
+@@ -3365,32 +3437,17 @@
+         }
+         items.gather = 0;
+     }
+-    // Day uses ordinary workers even with PAGE_DUSK enabled. Replace the
+-    // proposal's worker terms exactly once; no reduction of an active grant.
+-    let plain = frozen.plain_bound();
+-    let quoted = items.dusk.checked_add(items.plain_workers).ok_or(Fault::Size)?;
+-    split.build = split.build.checked_sub(quoted).ok_or(Fault::Check)?
+-        .checked_add(plain).ok_or(Fault::Size)?;
+-    items.dusk = 0;
+-    items.plain_workers = plain;
+-    // Retain P2's own plane/window, writer, ledger and lifetime split.
+-    // candidate_split may zero gather after constructing the raw totals.
+-    // Reconstruct those totals once, using the final columns only.
++    // Bind the same full-grid quote to this frozen source. A shared
++    // workspace observation alone does not prove a release boundary.
+     items.bins = frozen.bins;
+-    // An empty private workspace and P2's release_bins before projection
+-    // give a phase boundary. A shared workspace observation is not a loan
+-    // receipt. Reserve both payloads until its owner can prove exclusion.
+-    items.bins_or_projection = frozen.exclusive_bound();
+-    split.exclusive = items.bins_or_projection;
+-    items.transient = [items.planes, items.bins_or_projection, items.plain_workers, items.gather,
+-        items.claimed, items.s3_staging, items.local].into_iter()
+-        .try_fold(0u64, |acc, n| acc.checked_add(n).ok_or(Fault::Size))?;
+-    items.total = items.resident.checked_add(items.transient).ok_or(Fault::Size)?;
++    let split = day_quote(split, view, schedule, selected.share)?;
++    if split.items.plain_workers != frozen.plain_bound() || split.exclusive < frozen.exclusive_bound() {
++        return Err(Fault::Check);
++    }
+     if !request.live() || solar.workspace_bytes() != Some(0) {
+         return Err(Fault::Snapshot);
+     }
+-    // This is a proposal. Only the host that actually held the split can
+-    // pass it to FrozenDay::admitted, after joint direction selection.
++    // A proposal is not a receipt. S6 arms the independently held split.
+     Ok(split)
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R29 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R30 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "e365fb6b183c521362d7f978b3aa38e858bb71592fe3d0f6880c22682dee5937"
++PAYLOAD_SHA = "2a02e9a9ac083ade3a5c45be2ec9ccecb00f3af517e0ed752b11e3d2521ed9e1"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R29 S1.') or not src.startswith(b"//! R02 07/S1 R29."):
+-        raise ValueError("S1 requires the R29 pair")
++    if not body.startswith(b'"""R30 S1.') or not src.startswith(b"//! R02 07/S1 R30."):
++        raise ValueError("S1 requires the R30 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R29 patch")
++        raise ValueError("S1 payload differs from this R30 patch")
+     return src, sha256(body).digest()
+ 
+ 

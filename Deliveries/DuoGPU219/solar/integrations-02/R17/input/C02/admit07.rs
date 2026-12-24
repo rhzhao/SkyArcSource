@@ -1,0 +1,1630 @@
+//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight).
+//! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+//! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+//! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+//! NOT compiled or run (static rounds R5/R6); tests are written, not executed.
+//!
+//! `issue` (= R5 `preflight` + period record) runs ONCE before S6 issues a ticket.
+//! `bind` runs once per frame before M2 sets any period flag; its Route is frozen for
+//! every pass of that frame. Failing either means the original city_query (A), or
+//! HoldPrevious for scene-level incoherence. Correctness never depends on an admit:
+//! the Metal bit gates still apply. Independent switch: the host may skip admit07.
+#![allow(dead_code)]
+
+use super::light07::{self, PassBind, PassKind, Reject, Route};
+use super::shadow07::{self, BlocksDirs};
+
+/// = 218 `TimeOfDay` order (period.rs).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Period {
+    Day = 0,
+    Dusk = 1,
+    Sunset = 2,
+    Night = 3,
+}
+impl Period {
+    pub fn from_u32(p: u32) -> Option<Period> {
+        match p {
+            0 => Some(Period::Day),
+            1 => Some(Period::Dusk),
+            2 => Some(Period::Sunset),
+            3 => Some(Period::Night),
+            _ => None,
+        }
+    }
+}
+
+/// Uploaded sun bits must have been identical for at least this many frames.
+pub const MIN_STABLE: u32 = 2;
+/// Below this sin(elevation) (~3 deg) no ticket is issued (same value as C05/shadow07).
+pub const ADMIT_MIN_SIN: f32 = shadow07::LOW_SUN_SIN;
+/// Up to this sin(elevation) the direction counts as "low sun" (reviewed dusk preset
+/// LOW_SUN has y = 0.1456): S1/S2 may pick their anisotropic grids. Semantics unchanged.
+pub const LOW_SUN_HI: f32 = 0.17;
+/// `g.sun.w` above this reads the blocks day field (town_sun), = shadow07::BLOCK_DAY_W.
+pub const DAY_W: f32 = shadow07::BLOCK_DAY_W;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Preflight<'a> {
+    /// Exactly the vector that will be uploaded to g.sun.xyz.
+    pub sun: [f32; 3],
+    /// Exactly g.sun.w.
+    pub sun_w: f32,
+    /// 218 TimeOfDay as u32.
+    pub period: u32,
+    /// Consecutive frames the uploaded sun bits have not changed (this one included).
+    pub stable_frames: u32,
+    /// Table view (s, u, v) the builder will use; s must equal `sun` bit for bit.
+    pub view: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    /// Directions the live blocks buffer was projected with.
+    pub blocks: Option<&'a BlocksDirs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admit {
+    /// bits for LightKey.sun (S6 adds snapshot/epoch).
+    pub key_sun: [u32; 3],
+    /// table profile: ray.y > 0.5 (equal to the blocks field by step 3).
+    pub day: bool,
+    pub low_sun: bool,
+}
+
+/// Fixed order; first failure returns. See api.md §1.
+pub fn preflight(p: &Preflight) -> Result<Admit, Reject> {
+    // 1. R4 precision contract on the direction
+    light07::guard_build(p.sun)?;
+    // 2. direct intensity
+    if !light07::sun_gate(p.sun_w) {
+        return Err(Reject::NoDirectSun);
+    }
+    // 3. period, table profile and blocks field agree
+    let day = light07::day_of(p.sun).ok_or(Reject::SunBelowHorizon)?;
+    let w_day = shadow07::blocks_field_day(p.sun_w).ok_or(Reject::NoDirectSun)?;
+    let want = match Period::from_u32(p.period) {
+        Some(Period::Day) => true,
+        Some(Period::Dusk) => false,
+        _ => return Err(Reject::PeriodMismatch),
+    };
+    if day != want || w_day != want {
+        return Err(Reject::PeriodMismatch);
+    }
+    // 4. low sun (sun.y already positive normal by step 1, so the compare is finite)
+    if p.sun[1] < ADMIT_MIN_SIN {
+        return Err(Reject::LowSun);
+    }
+    let low_sun = p.sun[1] < LOW_SUN_HI;
+    // 5. continuous light change: do not build for a direction that is still moving
+    if p.stable_frames < MIN_STABLE {
+        return Err(Reject::SunChanging);
+    }
+    // 6. builder view
+    if let Some((s, u, v)) = p.view {
+        light07::view_ok(s, u, v)?;
+        if s.map(f32::to_bits) != p.sun.map(f32::to_bits) {
+            return Err(Reject::KeyMismatch);
+        }
+    }
+    // 7. blocks projected for this direction (else the early-out leaks before 07).
+    //    R7: a missing record is never assumed same-generation -> no ticket.
+    match p.blocks {
+        None => return Err(Reject::BlocksUnknown),
+        Some(b) => {
+            if !shadow07::blocks_dir_ok(b, p.sun, p.sun_w) {
+                return Err(Reject::BlocksStale);
+            }
+        }
+    }
+    Ok(Admit { key_sun: p.sun.map(f32::to_bits), day, low_sun })
+}
+
+// ---------------------------------------------------------------------------
+// R6: one entry, two checkpoints
+
+/// Host constructor for the blocks directions (M2 R6 §2): pass exactly the two vectors
+/// handed to 218 `sun_bounds` (`TimeOfDay::Day.sun()`, `TimeOfDay::Dusk.sun()`, already
+/// normalised by glam). Bits are copied, nothing is re-normalised. None if either is
+/// not a valid admitted direction: then do not build (A). R7: `blocks: None` is refused
+/// by preflight/issue/bind. Directions are never hard-coded here: the host passes the
+/// values of its own period table.
+pub fn blocks_dirs(day_sun: [f32; 3], dusk_sun: [f32; 3]) -> Option<BlocksDirs> {
+    if light07::guard_build(day_sun).is_err() || light07::guard_build(dusk_sun).is_err() {
+        return None;
+    }
+    Some(BlocksDirs { day: day_sun.map(f32::to_bits), dusk: dusk_sun.map(f32::to_bits) })
+}
+
+/// What the pre-ticket check admitted. S6 adds its own snapshot/epoch to `admit.key_sun`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticketed {
+    pub admit: Admit,
+    pub period: u32,
+    /// R8: the builder view passed `view_ok` (4e-6) and equals the sun bit for bit.
+    pub view_checked: bool,
+}
+
+/// Pre-ticket checkpoint: `preflight` plus the period it was admitted for. R8 records
+/// whether the builder view was proven orthonormal; `freeze` refuses without it.
+pub fn issue(p: &Preflight) -> Result<Ticketed, Reject> {
+    let admit = preflight(p)?;
+    Ok(Ticketed { admit, period: p.period, view_checked: p.view.is_some() })
+}
+
+/// Facts recorded by M2 at the actual binding of one frame (never read back from GPU,
+/// never derived from the table header).
+#[derive(Clone, Copy, Debug)]
+pub struct BindFacts<'a> {
+    /// Actual uploads and stamps: sun, sun_w, optics, publisher/accel/blocks, DIR, ticket,
+    /// binding_ok (S6 checked_binding).
+    pub frame: light07::FrameGen,
+    /// Actual 218 TimeOfDay of this frame.
+    pub period: u32,
+    /// Generation of moving lights / fire / explosions / lightning bound this frame.
+    pub lights: u32,
+    /// Directions the bound blocks buffer was projected with.
+    pub blocks: Option<&'a BlocksDirs>,
+    /// Every pass that samples town_sun this frame (main, mirror, probes, off-screen).
+    pub passes: &'a [(PassKind, PassBind)],
+}
+
+/// Binding checkpoint. Order: scene (HoldPrevious) -> agreement with the ticket
+/// (Original) -> main/mirror/pass coherence (Original) -> table and ticket (Original).
+pub fn bind_why(t: &Ticketed, b: &BindFacts) -> Result<(), (Route, Reject)> {
+    let hold = Route::HoldPrevious;
+    let orig = Route::Original;
+    let f = &b.frame;
+    // 1. scene layer first: publisher/accel/blocks generation, lights generation.
+    //    Passes are checked below (an empty list is coherent for route_scene_why).
+    let rest = light07::route_scene_why(f, &light07::SceneExtra { lights: b.lights, passes: &[] });
+    if let Err((Route::HoldPrevious, why)) = rest {
+        return Err((hold, why));
+    }
+    match b.blocks {
+        // R7: unknown blocks directions are not same-generation; keep the original query
+        None => return Err((orig, Reject::BlocksUnknown)),
+        Some(dirs) => {
+            if !shadow07::blocks_dir_ok(dirs, f.sun, f.sun_w) {
+                // R10: same blocks as 218 renders A with -> the consistent frame is A.
+                // Holding here could freeze the display on a 1-ulp uniform difference.
+                return Err((orig, Reject::BlocksStale));
+            }
+        }
+    }
+    // 2. agreement with what was admitted before the ticket
+    if f.sun.map(f32::to_bits) != t.admit.key_sun {
+        return Err((orig, Reject::KeyMismatch)); // direction moved since the ticket
+    }
+    if !light07::sun_ok(f.sun) {
+        return Err((orig, Reject::SunBelowHorizon));
+    }
+    if !light07::sun_gate(f.sun_w) {
+        return Err((orig, Reject::NoDirectSun));
+    }
+    if shadow07::blocks_field_day(f.sun_w) != Some(t.admit.day)
+        || light07::day_of(f.sun) != Some(t.admit.day)
+        || b.period != t.period
+    {
+        return Err((orig, Reject::PeriodMismatch));
+    }
+    // 3. main + mirror + every other pass on one non-zero binding equal to the DIR
+    if !b.passes.iter().any(|(k, _)| *k == PassKind::Main) {
+        return Err((orig, Reject::PassSplit));
+    }
+    let want = PassBind { snapshot: f.dir_snapshot, epoch: f.dir_epoch };
+    if want.snapshot == 0 || want.epoch == 0 || !b.passes.iter().all(|(_, p)| *p == want) {
+        return Err((orig, Reject::PassSplit));
+    }
+    // 4. remaining route_scene checks (sun/RT gates, zero codes, DIR, ticket, binding)
+    rest
+}
+
+pub fn bind(t: &Ticketed, b: &BindFacts) -> Route {
+    match bind_why(t, b) {
+        Ok(()) => Route::Table,
+        Err((r, _)) => r,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R7: one lighting formula and the multi-light constraints, handed to M2 as data
+
+/// Host-side contract for M2. The same strings are returned by patch.py `m2_embed()`
+/// (Python side), so M2 never re-derives them from a C02 output text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct M2Contract07 {
+    /// Fragment gate expression at the town_sun site (inside town_sun scope).
+    pub gate: &'static str,
+    /// A's own return line; the default trunk keeps it untouched.
+    pub direct_a_line: &'static str,
+    /// Optional fast_ret replacement of that line (after S5, before the zero-weight gate).
+    pub fast_ret_line: &'static str,
+    pub fast_ret_default: bool,
+    /// Hit distances substituted for LIT / DARK (fed to the unchanged return).
+    pub lit_d: f32,
+    pub dark_d: f32,
+    /// NEAR_ONLY query: nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene).
+    pub near_only_call: &'static str,
+    /// Only header component 2 of blocks depends on the two preset directions.
+    pub blocks_component: usize,
+    /// bind() requires BindFacts.lights == publisher (moving lights, fire, explosions,
+    /// lightning); local lights are summed outside town_sun and never multiplied by it.
+    pub lights_must_equal_publisher: bool,
+    /// bind() requires a Main pass; mirror, probes, off-screen and aircraft passes share
+    /// its (snapshot, epoch).
+    pub main_pass_required: bool,
+}
+
+pub const M2_CONTRACT: M2Contract07 = M2Contract07 {
+    // R9: the one site entry (folded l07_gate_o); o07 = l07_origin(p_24), lifted once
+    gate: "l07_site_open(o07, _e57, g.optics.x, dist_5)",
+    direct_a_line: "    return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));\n",
+    fast_ret_line: "    return l07_direct_fast(c07, _e60.d, dist_5);\n",
+    fast_ret_default: false,
+    lit_d: light07::LIMIT,
+    dark_d: light07::DARK_D,
+    near_only_call: "nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene)",
+    blocks_component: shadow07::BLOCK_DIR_COMPONENT,
+    lights_must_equal_publisher: true,
+    main_pass_required: true,
+};
+
+pub fn m2_contract() -> M2Contract07 {
+    M2_CONTRACT
+}
+
+// ---------------------------------------------------------------------------
+// R8: type gates for every light direction, frozen ticket, cheap per-frame check
+
+/// The g.sun actually uploaded this frame (xyz + w). The only direction source for
+/// freeze/frame_check: it can only be built from the real uniform value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformSun {
+    bits: [u32; 4],
+}
+impl UniformSun {
+    pub fn from_uniform(g_sun: [f32; 4]) -> UniformSun {
+        UniformSun { bits: g_sun.map(f32::to_bits) }
+    }
+    pub fn dir(&self) -> [f32; 3] {
+        [f32::from_bits(self.bits[0]), f32::from_bits(self.bits[1]), f32::from_bits(self.bits[2])]
+    }
+    pub fn w(&self) -> f32 {
+        f32::from_bits(self.bits[3])
+    }
+    pub fn bits(&self) -> [u32; 4] {
+        self.bits
+    }
+}
+
+/// Exception 1 of 2: the day direction 218 `sun_bounds` projected blocks with
+/// (TimeOfDay::Day.sun() as passed there). Not taken from the frame uniform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlocksDayDir {
+    bits: [u32; 3],
+}
+impl BlocksDayDir {
+    pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<BlocksDayDir> {
+        light07::guard_build(v).ok()?;
+        Some(BlocksDayDir { bits: v.map(f32::to_bits) })
+    }
+}
+/// Exception 2 of 2: the dusk direction 218 `sun_bounds` projected blocks with
+/// (TimeOfDay::Dusk.sun() as passed there). A distinct type: day/dusk cannot be swapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlocksDuskDir {
+    bits: [u32; 3],
+}
+impl BlocksDuskDir {
+    pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<BlocksDuskDir> {
+        light07::guard_build(v).ok()?;
+        Some(BlocksDuskDir { bits: v.map(f32::to_bits) })
+    }
+}
+pub fn blocks_dirs_typed(day: BlocksDayDir, dusk: BlocksDuskDir) -> BlocksDirs {
+    BlocksDirs { day: day.bits, dusk: dusk.bits }
+}
+
+/// Integer stamps M2 records from the actual binding of one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamps07 {
+    pub publisher: u32,
+    pub accel: u32,
+    pub blocks: u32,
+    pub lights: u32,
+    pub dir_snapshot: u32,
+    pub dir_epoch: u32,
+    pub ticket_snapshot: u32,
+    pub ticket_epoch: u32,
+    pub binding_ok: bool,
+    /// The one binding M2 freezes for every pass of the frame.
+    pub pass: PassBind,
+}
+
+/// Lightweight ticket produced once per scene configuration / light-key change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frozen07 {
+    sun: [u32; 4],
+    period: u32,
+    day: bool,
+    publisher: u32,
+    accel: u32,
+    blocks: u32,
+    lights: u32,
+    snapshot: u32,
+    epoch: u32,
+}
+impl Frozen07 {
+    pub fn day(&self) -> bool {
+        self.day
+    }
+    pub fn period(&self) -> u32 {
+        self.period
+    }
+    pub fn binding(&self) -> PassBind {
+        PassBind { snapshot: self.snapshot, epoch: self.epoch }
+    }
+    /// R11: the frozen uniform direction bits (xyz), for the same-source check.
+    pub fn key_sun(&self) -> [u32; 3] {
+        [self.sun[0], self.sun[1], self.sun[2]]
+    }
+}
+
+/// Full check (R7 `bind_why`) at scene configuration or light-key change; the result is
+/// valid only while every frozen bit stays equal (checked by `frame_check`).
+pub fn freeze(
+    t: &Ticketed,
+    sun: UniformSun,
+    optics_x: f32,
+    period: u32,
+    blocks: &BlocksDirs,
+    s: &Stamps07,
+    passes: &[(PassKind, PassBind)],
+) -> Result<Frozen07, (Route, Reject)> {
+    if !t.view_checked {
+        // builder precision unproven: never certify (nothing may be classified lit)
+        return Err((Route::Original, Reject::ViewNotOrthonormal));
+    }
+    let d = sun.dir();
+    let frame = light07::FrameGen {
+        sun: d,
+        sun_w: sun.w(),
+        optics_x,
+        publisher: s.publisher,
+        accel: s.accel,
+        blocks: s.blocks,
+        dir_snapshot: s.dir_snapshot,
+        dir_epoch: s.dir_epoch,
+        ticket_snapshot: s.ticket_snapshot,
+        ticket_epoch: s.ticket_epoch,
+        binding_ok: s.binding_ok,
+    };
+    let facts = BindFacts { frame, period, lights: s.lights, blocks: Some(blocks), passes };
+    bind_why(t, &facts)?;
+    if s.pass != (PassBind { snapshot: s.dir_snapshot, epoch: s.dir_epoch }) {
+        return Err((Route::Original, Reject::PassSplit));
+    }
+    Ok(Frozen07 {
+        sun: sun.bits(),
+        period,
+        day: t.admit.day,
+        publisher: s.publisher,
+        accel: s.accel,
+        blocks: s.blocks,
+        lights: s.lights,
+        snapshot: s.dir_snapshot,
+        epoch: s.dir_epoch,
+    })
+}
+
+/// Per-frame check: integer compares only (frozen ticket vs actual uniform and stamps).
+pub fn frame_check_why(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Result<(), (Route, Reject)> {
+    let orig = Route::Original;
+    // 1. scene layer: incoherent -> keep the previous complete frame; coherent but
+    //    different from the frozen scene -> original query (re-freeze; no old-table reuse)
+    if s.publisher == 0 || s.accel == 0 || s.publisher != s.accel {
+        return Err((Route::HoldPrevious, Reject::SceneStale));
+    }
+    if s.blocks == 0 || s.blocks != s.accel {
+        return Err((Route::HoldPrevious, Reject::BlocksStale));
+    }
+    if s.lights == 0 || s.lights != s.publisher {
+        return Err((Route::HoldPrevious, Reject::LightsStale));
+    }
+    if s.publisher != f.publisher || s.accel != f.accel || s.blocks != f.blocks || s.lights != f.lights {
+        return Err((orig, Reject::GenMismatch));
+    }
+    // 2. light key: every uploaded bit, w included (continuous relight -> original)
+    if sun.bits() != f.sun {
+        return Err((orig, Reject::KeyMismatch));
+    }
+    // 3. RT bit gate (positive finite > 0.5)
+    let ob = optics_x.to_bits();
+    if !(ob > light07::HALF_BITS && ob < light07::EXP_MASK) {
+        return Err((orig, Reject::RtOff));
+    }
+    // 4. table and ticket exactly the frozen pair, one binding for every pass
+    let pair = f.binding();
+    if s.dir_snapshot != pair.snapshot
+        || s.dir_epoch != pair.epoch
+        || s.ticket_snapshot != pair.snapshot
+        || s.ticket_epoch != pair.epoch
+        || s.pass != pair
+    {
+        return Err((orig, Reject::GenMismatch));
+    }
+    if !s.binding_ok {
+        return Err((orig, Reject::BindingUnchecked));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// R10: one consistent-frame selector, chosen once per frame
+
+/// World / actual AS / blocks / lights snapshots agree (integers only). If not, even A
+/// would mix versions in one frame: the host keeps the previous complete frame.
+pub fn scene_consistent(s: &Stamps07) -> Result<(), Reject> {
+    if s.publisher == 0 || s.accel == 0 || s.publisher != s.accel {
+        return Err(Reject::SceneStale);
+    }
+    if s.blocks == 0 || s.blocks != s.accel {
+        return Err(Reject::BlocksStale);
+    }
+    if s.lights == 0 || s.lights != s.publisher {
+        return Err(Reject::LightsStale);
+    }
+    Ok(())
+}
+
+/// Everything a refused freeze depended on; a refusal is reused only for an equal key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Probe07 {
+    t: Ticketed,
+    sun: UniformSun,
+    optics: u32,
+    period: u32,
+    blocks: BlocksDirs,
+    s: Stamps07,
+    passes_ok: bool,
+}
+
+/// Frame-start selector: HoldPrevious only for mixed snapshots, Original for every
+/// "07 unusable" case, Table otherwise. The refusal cache keeps the refusal's own route
+/// (never turns a hold into an original or vice versa); holds are never cached.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Selector07 {
+    ticket: Option<Ticketed>,
+    frozen: Option<Frozen07>,
+    refused: Option<(Probe07, Route)>,
+}
+
+impl Selector07 {
+    pub fn new() -> Selector07 {
+        Selector07::default()
+    }
+    /// Withdrawal, new scene, re-activation: forget the frozen ticket and refusals.
+    pub fn revoke(&mut self) {
+        *self = Selector07::default();
+    }
+    pub fn frozen(&self) -> Option<&Frozen07> {
+        self.frozen.as_ref()
+    }
+    /// The one selection of a frame; its result is bound for every pass.
+    pub fn select(
+        &mut self,
+        t: &Ticketed,
+        sun: UniformSun,
+        optics_x: f32,
+        period: u32,
+        blocks: &BlocksDirs,
+        s: &Stamps07,
+        passes: &[(PassKind, PassBind)],
+    ) -> Route {
+        // 1. mixed snapshots: keep the previous complete frame (not cached)
+        if scene_consistent(s).is_err() {
+            return Route::HoldPrevious;
+        }
+        // 2. passes of this frame on the one frozen binding, main present
+        let passes_ok = passes.iter().any(|(k, _)| *k == PassKind::Main) && passes.iter().all(|(_, p)| *p == s.pass);
+        if !passes_ok {
+            return Route::Original;
+        }
+        // 3. a new admission invalidates everything derived from the old one
+        if self.ticket != Some(*t) {
+            self.frozen = None;
+            self.refused = None;
+            self.ticket = Some(*t);
+        }
+        // 4. cheap path: frozen ticket vs actual uniform and stamps
+        if let Some(fz) = self.frozen {
+            if fz.period() == period {
+                match frame_check_why(&fz, sun, optics_x, s) {
+                    Ok(()) => return Route::Table,
+                    Err((Route::HoldPrevious, _)) => return Route::HoldPrevious,
+                    Err(_) => {}
+                }
+            }
+            self.frozen = None; // uniform, period, scene or ticket changed: re-freeze, never reuse
+        }
+        // 5. refused before with exactly these inputs: same route again
+        let probe = Probe07 { t: *t, sun, optics: optics_x.to_bits(), period, blocks: *blocks, s: *s, passes_ok };
+        if let Some((p, r)) = self.refused {
+            if p == probe {
+                return r;
+            }
+        }
+        // 6. full check once for this key
+        match freeze(t, sun, optics_x, period, blocks, s, passes) {
+            Ok(fz) => {
+                self.frozen = Some(fz);
+                self.refused = None;
+                Route::Table
+            }
+            Err((r, _)) => {
+                if r != Route::HoldPrevious {
+                    self.refused = Some((probe, r));
+                }
+                r
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R11: explicit non-committable decision, scene check without a ticket, same source
+
+/// Frame decision for M2. NoCommit = this frame must not be encoded / committed /
+/// presented; the host keeps its previous complete scene. Never replace it by a
+/// flags-0 A frame (that would mix world versions).
+#[must_use = "NoCommit means this frame must not be committed / presented"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision07 {
+    Table,
+    Original,
+    NoCommit(Reject),
+}
+impl Decision07 {
+    pub fn committable(&self) -> bool {
+        !matches!(self, Decision07::NoCommit(_))
+    }
+    pub fn flags_allowed(&self) -> bool {
+        matches!(self, Decision07::Table)
+    }
+    /// R10-compatible view: NoCommit -> HoldPrevious.
+    pub fn route(&self) -> Route {
+        match self {
+            Decision07::Table => Route::Table,
+            Decision07::Original => Route::Original,
+            Decision07::NoCommit(_) => Route::HoldPrevious,
+        }
+    }
+    fn from_route(r: Route, why: Reject) -> Decision07 {
+        match r {
+            Route::Table => Decision07::Table,
+            Route::Original => Decision07::Original,
+            Route::HoldPrevious => Decision07::NoCommit(why),
+        }
+    }
+}
+
+/// The four scene stamps, available every frame with or without a table/ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneStamps07 {
+    pub publisher: u32,
+    pub accel: u32,
+    pub blocks: u32,
+    pub lights: u32,
+}
+
+/// Must run once per frame BEFORE any binding decision, even when no table exists:
+/// an incomplete world (mixed world / AS / blocks / lights versions) is NoCommit.
+pub fn scene_decision(s: &SceneStamps07) -> Decision07 {
+    let probe = Stamps07 {
+        publisher: s.publisher,
+        accel: s.accel,
+        blocks: s.blocks,
+        lights: s.lights,
+        dir_snapshot: 0,
+        dir_epoch: 0,
+        ticket_snapshot: 0,
+        ticket_epoch: 0,
+        binding_ok: false,
+        pass: PassBind { snapshot: 0, epoch: 0 },
+    };
+    match scene_consistent(&probe) {
+        Ok(()) => Decision07::Original,
+        Err(why) => Decision07::NoCommit(why),
+    }
+}
+
+impl Selector07 {
+    /// `select` with an explicit non-committable result (same arguments, same order).
+    pub fn decide(
+        &mut self,
+        t: &Ticketed,
+        sun: UniformSun,
+        optics_x: f32,
+        period: u32,
+        blocks: &BlocksDirs,
+        s: &Stamps07,
+        passes: &[(PassKind, PassBind)],
+    ) -> Decision07 {
+        let why = scene_consistent(s).err().unwrap_or(Reject::SceneStale);
+        Decision07::from_route(self.select(t, sun, optics_x, period, blocks, s, passes), why)
+    }
+}
+
+/// R12: initialisation (including the synchronous before/settle commit) uses exactly
+/// the frame-start scene rule. NoCommit -> that frame is not committed either.
+pub fn init_decision(s: &SceneStamps07) -> Decision07 {
+    scene_decision(s)
+}
+
+/// R12: decision before a new ticket/table replaces the live pair.
+#[must_use = "only Publish may swap the live pair; NoCommit also blocks the frame"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishGate07 {
+    /// Built for exactly the current, consistent scene: the swap may happen.
+    Publish,
+    /// The world moved while building: drop the candidate, keep the old pair and its
+    /// in-flight pages; the frame is decided at frame start as usual.
+    KeepOld(Reject),
+    /// The current scene itself is incomplete: do not publish and do not commit.
+    NoCommit(Reject),
+}
+
+pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07 {
+    if let Decision07::NoCommit(why) = scene_decision(now) {
+        return PublishGate07::NoCommit(why);
+    }
+    if let Decision07::NoCommit(why) = scene_decision(built_for) {
+        return PublishGate07::KeepOld(why);
+    }
+    if built_for != now {
+        return PublishGate07::KeepOld(Reject::GenMismatch);
+    }
+    PublishGate07::Publish
+}
+
+/// Strict same-source check of the light direction: the admitted ticket key, the frozen
+/// uniform, the DIR key recorded on the CPU by P2/S6 (never read back from the GPU) and
+/// this frame's uniform carry identical xyz bits.
+pub fn same_source(t: &Ticketed, fz: &Frozen07, dir_key_sun: [u32; 3], uniform: UniformSun) -> Result<(), Reject> {
+    let u = uniform.bits();
+    let now = [u[0], u[1], u[2]];
+    if t.admit.key_sun != fz.key_sun() || dir_key_sun != fz.key_sun() || now != fz.key_sun() {
+        return Err(Reject::KeyMismatch);
+    }
+    Ok(())
+}
+
+pub fn frame_check(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Route {
+    match frame_check_why(f, sun, optics_x, s) {
+        Ok(()) => Route::Table,
+        Err((r, _)) => r,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R14: lightweight pre-build eligibility (M2) and one impact-merge entry (S6)
+
+/// Capabilities known to the host before building: hardware RT available, P2 checked
+/// budget admission passed, the DIR ABI assembled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps07 {
+    pub rt: bool,
+    pub budget: bool,
+    pub abi: bool,
+}
+
+#[must_use = "only Build may start a table build; NoCommit also blocks the frame"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prebuild07 {
+    Build(Ticketed),
+    /// No capability / no resources / not admitted: hardware original path, no table.
+    Original(Reject),
+    /// World / AS / blocks / lights generations disagree: keep the previous frame.
+    NoCommit(Reject),
+}
+
+/// One source for direction, intensity, period, projection domain and generations:
+/// the actual uniform, the actual period, the builder view (s must equal the uniform
+/// direction bit for bit) and one set of scene stamps. Integer / bit work only.
+pub fn prebuild(
+    sun: UniformSun,
+    period: u32,
+    stable_frames: u32,
+    view: ([f32; 3], [f32; 3], [f32; 3]),
+    blocks: &BlocksDirs,
+    scene: &SceneStamps07,
+    caps: Caps07,
+) -> Prebuild07 {
+    if let Decision07::NoCommit(why) = scene_decision(scene) {
+        return Prebuild07::NoCommit(why);
+    }
+    if !caps.rt {
+        return Prebuild07::Original(Reject::RtOff);
+    }
+    if !caps.abi {
+        return Prebuild07::Original(Reject::GenMismatch);
+    }
+    if !caps.budget {
+        return Prebuild07::Original(Reject::BindingUnchecked);
+    }
+    let p = Preflight { sun: sun.dir(), sun_w: sun.w(), period, stable_frames, view: Some(view), blocks: Some(blocks) };
+    match issue(&p) {
+        Ok(t) => Prebuild07::Build(t),
+        Err(why) => Prebuild07::Original(why),
+    }
+}
+
+/// One edit as S6 sees it. Undo is the inverse edit (impact sets are symmetric).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit07 {
+    Add { bounds: [f32; 6] },
+    Remove { bounds: [f32; 6] },
+    /// swept = continuous motion (hull of old and new also affected); a cross-region
+    /// teleport may pass false (old and new only).
+    Move { old: [f32; 6], new: [f32; 6], swept: bool },
+    /// Uploaded g.sun.xyz before / after.
+    Relight { old_sun: [f32; 3], new_sun: [f32; 3] },
+}
+
+impl Edit07 {
+    pub fn inverse(&self) -> Edit07 {
+        match *self {
+            Edit07::Add { bounds } => Edit07::Remove { bounds },
+            Edit07::Remove { bounds } => Edit07::Add { bounds },
+            Edit07::Move { old, new, swept } => Edit07::Move { old: new, new: old, swept },
+            Edit07::Relight { old_sun, new_sun } => Edit07::Relight { old_sun: new_sun, new_sun: old_sun },
+        }
+    }
+}
+
+/// Conservative affected region of one box: town_sun shadow receivers (1150 m capped)
+/// and the street-header cells for both preset directions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region07 {
+    pub town: [f32; 6],
+    pub blocks_day: Option<shadow07::CellRect>,
+    pub blocks_dusk: Option<shadow07::CellRect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Impact07 {
+    Nothing,
+    Regions(Vec<Region07>),
+    /// Any doubt: S6 rebuilds the whole table (218/221 always do: no stable ids).
+    Whole(Reject),
+}
+
+fn hull(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), a[3].max(b[3]), a[4].max(b[4]), a[5].max(b[5])]
+}
+
+fn dir_of(bits: [u32; 3]) -> [f32; 3] {
+    [f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2])]
+}
+
+fn region(b: [f32; 6], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Option<Region07> {
+    let town = shadow07::town_shadow_bounds(b, floor, sun)?;
+    // blocks_dirty: None also means "box entirely off the grid", which is a legal
+    // empty set there; a non-finite box was already refused by town_shadow_bounds.
+    Some(Region07 {
+        town,
+        blocks_day: shadow07::blocks_dirty(b, dir_of(dirs.day)),
+        blocks_dusk: shadow07::blocks_dirty(b, dir_of(dirs.dusk)),
+    })
+}
+
+/// The single safe entry for S6: merge every edit of one commit (cross-region moves,
+/// deletes revealing casters behind, undo, relight) into conservative regions, or Whole.
+pub fn impact(edits: &[Edit07], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
+    if edits.is_empty() {
+        return Impact07::Nothing;
+    }
+    if light07::guard_build(sun).is_err() {
+        return Impact07::Whole(Reject::SunNonFinite);
+    }
+    let mut out = Vec::new();
+    for e in edits {
+        let boxes: [Option<[f32; 6]>; 3] = match *e {
+            Edit07::Add { bounds } | Edit07::Remove { bounds } => [Some(bounds), None, None],
+            Edit07::Move { old, new, swept } => [Some(old), Some(new), if swept { Some(hull(old, new)) } else { None }],
+            Edit07::Relight { old_sun, new_sun } => {
+                if shadow07::relight_scope(old_sun, new_sun) == shadow07::Relit::Whole {
+                    return Impact07::Whole(Reject::KeyMismatch);
+                }
+                [None, None, None]
+            }
+        };
+        for b in boxes.iter().flatten() {
+            match region(*b, floor, sun, dirs) {
+                Some(r) => out.push(r),
+                None => return Impact07::Whole(Reject::OriginNonFinite),
+            }
+        }
+    }
+    if out.is_empty() {
+        Impact07::Nothing
+    } else {
+        Impact07::Regions(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R15: one arbitration order, per-direction budget, in-frame revoke, impact accumulator
+
+/// Every fact the frame decision depends on, recorded by M2 (never read back from GPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts07 {
+    /// None = no 07 resource exists yet (unknown resources, table-less start).
+    pub scene: Option<SceneStamps07>,
+    pub rt: bool,
+    /// An activated, not revoked table this frame (P2 acquire ok + checked_binding Some).
+    pub table: bool,
+    /// This direction's budget admission (see `budget_matches`); false = no resources.
+    pub budget: bool,
+    /// Uniform equals the preset direction of the blocks field it reads.
+    pub blocks_dir_ok: bool,
+    /// Uniform equals the frozen ticket bit for bit (false = relight).
+    pub uniform_same: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why07 {
+    SceneMixed,
+    RtOff,
+    NoTable,
+    Budget,
+    BlocksStale,
+    Relight,
+}
+
+/// The single, total order. NoCommit only for mixed scene generations; a missing
+/// table, unknown resources, no budget, stale blocks direction or a relight are all
+/// committable original queries (a missing table is never treated as an old frame).
+pub fn arbitrate(f: &Facts07) -> (Decision07, Option<Why07>) {
+    match f.scene {
+        Some(s) => {
+            if let Decision07::NoCommit(why) = scene_decision(&s) {
+                return (Decision07::NoCommit(why), Some(Why07::SceneMixed));
+            }
+        }
+        None => return (Decision07::Original, Some(Why07::NoTable)),
+    }
+    let checks = [
+        (f.rt, Why07::RtOff),
+        (f.table, Why07::NoTable),
+        (f.budget, Why07::Budget),
+        (f.blocks_dir_ok, Why07::BlocksStale),
+        (f.uniform_same, Why07::Relight),
+    ];
+    for (ok, why) in checks {
+        if !ok {
+            return (Decision07::Original, Some(why));
+        }
+    }
+    (Decision07::Table, None)
+}
+
+/// Result of P2's checked admission for ONE direction. Never shared across directions,
+/// tickets or AS generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetGrant07 {
+    pub day: bool,
+    pub key_sun: [u32; 3],
+    pub snapshot: u32,
+    pub ok: bool,
+}
+
+pub fn budget_matches(g: &BudgetGrant07, t: &Ticketed, snapshot: u32) -> bool {
+    g.ok && snapshot != 0 && g.snapshot == snapshot && g.day == t.admit.day && g.key_sun == t.admit.key_sun
+}
+
+/// R14 `prebuild` order with a per-direction grant instead of one budget flag.
+pub fn prebuild_dir(
+    sun: UniformSun,
+    period: u32,
+    stable_frames: u32,
+    view: ([f32; 3], [f32; 3], [f32; 3]),
+    blocks: &BlocksDirs,
+    scene: &SceneStamps07,
+    rt: bool,
+    abi: bool,
+    grant: &BudgetGrant07,
+) -> Prebuild07 {
+    let caps = Caps07 { rt, budget: true, abi };
+    match prebuild(sun, period, stable_frames, view, blocks, scene, caps) {
+        Prebuild07::Build(t) => {
+            if budget_matches(grant, &t, scene.accel) {
+                Prebuild07::Build(t)
+            } else {
+                Prebuild07::Original(Reject::BindingUnchecked)
+            }
+        }
+        other => other,
+    }
+}
+
+/// A ticket was revoked during this frame. Not yet encoded: a Table frame falls back to
+/// the original query. Already encoded: the bound resources stay pinned by S6/P2 until
+/// completion, so the frame is a consistent old snapshot and keeps its decision.
+pub fn on_revoke(decided: Decision07, encoded: bool) -> Decision07 {
+    match (decided, encoded) {
+        (Decision07::Table, false) => Decision07::Original,
+        (d, _) => d,
+    }
+}
+
+/// S6 accumulator for one commit's edits. Never clears itself: S6 calls `clear` only
+/// after the rebuild that used the result succeeded, so a failed apply can be retried.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactAcc07 {
+    edits: Vec<Edit07>,
+    /// R16: the base generation every accumulated edit belongs to (None = not bound).
+    base: Option<u32>,
+    /// R16: edits from two base generations were mixed; take() is Whole until clear().
+    mixed: bool,
+}
+impl ImpactAcc07 {
+    pub fn new() -> ImpactAcc07 {
+        ImpactAcc07::default()
+    }
+    pub fn push(&mut self, e: Edit07) {
+        self.edits.push(e);
+    }
+    /// Undo of an earlier edit: its inverse joins the same commit (impact is symmetric).
+    pub fn undo(&mut self, e: Edit07) {
+        self.edits.push(e.inverse());
+    }
+    /// R16: bind (or confirm) the base generation of this accumulation. A different base
+    /// (or 0) poisons the accumulator: take() returns Whole(GenMismatch) until clear().
+    pub fn bind_base(&mut self, base: u32) -> bool {
+        let ok = base != 0 && self.base.map_or(true, |b| b == base);
+        if ok {
+            self.base = Some(base);
+        } else {
+            self.mixed = true;
+        }
+        ok
+    }
+    pub fn base(&self) -> Option<u32> {
+        self.base
+    }
+    /// R17: the net change of ONE object id in this commit, in exactly the multiset S6
+    /// `StableBatch::impact` consumes (edit_stream): old position -> Remove, final
+    /// position -> Add, every motion segment box -> Add. Unchanged with no path -> nothing
+    /// (S6 skips it too). Cross-region teleport = old + new; delete = old only; create =
+    /// new only; undo is folded into the net change by the caller before recording.
+    pub fn record(&mut self, old: Option<[f32; 6]>, new: Option<[f32; 6]>, path: &[[f32; 6]]) {
+        if old == new && path.is_empty() {
+            return;
+        }
+        if let Some(bounds) = old {
+            self.edits.push(Edit07::Remove { bounds });
+        }
+        if let Some(bounds) = new {
+            self.edits.push(Edit07::Add { bounds });
+        }
+        for &bounds in path {
+            self.edits.push(Edit07::Add { bounds });
+        }
+    }
+    /// R17: a change of the light key inside the dependency domain (uploaded direction
+    /// bits). Different bits -> a Relight edit, so take() returns Whole.
+    pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]) {
+        if old_key != new_key {
+            let f = |k: [u32; 3]| [f32::from_bits(k[0]), f32::from_bits(k[1]), f32::from_bits(k[2])];
+            self.edits.push(Edit07::Relight { old_sun: f(old_key), new_sun: f(new_key) });
+        }
+    }
+    pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
+        if self.mixed {
+            return Impact07::Whole(Reject::GenMismatch);
+        }
+        impact(&self.edits, floor, sun, dirs)
+    }
+    pub fn clear(&mut self) {
+        self.edits.clear();
+        self.base = None;
+        self.mixed = false;
+    }
+    pub fn len(&self) -> usize {
+        self.edits.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R16: canonical light key, built once from the original UniformSun
+
+/// The one canonical representation of the light, created once from the actual uniform
+/// before any budget request, used unchanged for the grant, the ticket and the binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonLight07 {
+    key_sun: [u32; 3],
+    w_bits: u32,
+    day: bool,
+}
+
+/// The only place the canonical key is made. Refuses (A) on any invalid light: R4
+/// precision contract, intensity, horizon, and the table profile (y > 0.5) must agree
+/// with the blocks field (w > 0.5).
+pub fn canon(u: UniformSun) -> Result<CanonLight07, Reject> {
+    let d = u.dir();
+    light07::guard_build(d)?;
+    if !light07::sun_gate(u.w()) {
+        return Err(Reject::NoDirectSun);
+    }
+    let day = light07::day_of(d).ok_or(Reject::SunBelowHorizon)?;
+    if shadow07::blocks_field_day(u.w()) != Some(day) {
+        return Err(Reject::PeriodMismatch);
+    }
+    let b = u.bits();
+    Ok(CanonLight07 { key_sun: [b[0], b[1], b[2]], w_bits: b[3], day })
+}
+
+impl CanonLight07 {
+    pub fn key_sun(&self) -> [u32; 3] {
+        self.key_sun
+    }
+    pub fn day(&self) -> bool {
+        self.day
+    }
+    pub fn uniform(&self) -> UniformSun {
+        UniformSun { bits: [self.key_sun[0], self.key_sun[1], self.key_sun[2], self.w_bits] }
+    }
+    /// Same canonical representation: all four uploaded components bit for bit.
+    pub fn matches(&self, u: UniformSun) -> bool {
+        u.bits() == [self.key_sun[0], self.key_sun[1], self.key_sun[2], self.w_bits]
+    }
+    /// The direction key to request THIS direction's budget with (P2 fills `ok`).
+    pub fn grant(&self, snapshot: u32, ok: bool) -> BudgetGrant07 {
+        BudgetGrant07 { day: self.day, key_sun: self.key_sun, snapshot, ok }
+    }
+}
+
+pub fn budget_matches_canon(g: &BudgetGrant07, c: &CanonLight07, snapshot: u32) -> bool {
+    g.ok && snapshot != 0 && g.snapshot == snapshot && g.day == c.day && g.key_sun == c.key_sun
+}
+
+/// Pre-build with the grant checked BEFORE the ticket exists (the canonical key is the
+/// one the grant was requested with). Over budget / wrong light / no capability ->
+/// Original; mixed generations -> NoCommit.
+pub fn prebuild_canon(
+    c: &CanonLight07,
+    period: u32,
+    stable_frames: u32,
+    view: ([f32; 3], [f32; 3], [f32; 3]),
+    blocks: &BlocksDirs,
+    scene: &SceneStamps07,
+    rt: bool,
+    abi: bool,
+    grant: &BudgetGrant07,
+) -> Prebuild07 {
+    if let Decision07::NoCommit(why) = scene_decision(scene) {
+        return Prebuild07::NoCommit(why);
+    }
+    if !rt {
+        return Prebuild07::Original(Reject::RtOff);
+    }
+    if !abi {
+        return Prebuild07::Original(Reject::GenMismatch);
+    }
+    if !budget_matches_canon(grant, c, scene.accel) {
+        return Prebuild07::Original(Reject::BindingUnchecked);
+    }
+    let caps = Caps07 { rt, budget: true, abi };
+    match prebuild(c.uniform(), period, stable_frames, view, blocks, scene, caps) {
+        Prebuild07::Build(t) if t.admit.key_sun == c.key_sun && t.admit.day == c.day => Prebuild07::Build(t),
+        Prebuild07::Build(_) => Prebuild07::Original(Reject::KeyMismatch),
+        other => other,
+    }
+}
+
+/// After binding: this frame's uniform is still the same canonical light.
+pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool {
+    c.matches(u)
+}
+
+#[cfg(test)]
+mod tests {
+    // Written for the next compile round; NOT executed in R5-R16.
+    use super::*;
+
+    // Test-only stand-ins for the host's TimeOfDay::{Day,Dusk}.sun() (period.rs DAY_SUN /
+    // LOW_SUN normalised by hand, |s|^2 - 1 within 4e-6). Production code never embeds them.
+    const DAY: [f32; 3] = [0.52874, 0.77213, 0.35249];
+    const DUSK: [f32; 3] = [-0.41345, 0.14561, -0.89881];
+
+    fn dirs() -> BlocksDirs {
+        BlocksDirs { day: DAY.map(f32::to_bits), dusk: DUSK.map(f32::to_bits) }
+    }
+    fn base<'a>(sun: [f32; 3], w: f32, period: u32, d: &'a BlocksDirs) -> Preflight<'a> {
+        Preflight { sun, sun_w: w, period, stable_frames: 3, view: None, blocks: Some(d) }
+    }
+
+    #[test]
+    fn presets_admit() {
+        let d = dirs();
+        let a = preflight(&base(DAY, 1.0, 0, &d)).unwrap();
+        assert!(a.day && !a.low_sun && a.key_sun == DAY.map(f32::to_bits));
+        let b = preflight(&base(DUSK, 0.24, 1, &d)).unwrap();
+        assert!(!b.day && b.low_sun);
+        // R7: a missing blocks record is never assumed same-generation
+        assert_eq!(preflight(&Preflight { blocks: None, ..base(DUSK, 0.24, 1, &d) }), Err(Reject::BlocksUnknown));
+        assert_eq!(issue(&Preflight { blocks: None, ..base(DAY, 1.0, 0, &d) }), Err(Reject::BlocksUnknown));
+    }
+
+    #[test]
+    fn rejections_in_order() {
+        let d = dirs();
+        assert_eq!(preflight(&base([f32::NAN, 0.7, 0.7], 1.0, 0, &d)), Err(Reject::SunNonFinite));
+        assert_eq!(preflight(&base(DAY, 0.0, 0, &d)), Err(Reject::NoDirectSun)); // twilight / night
+        assert_eq!(preflight(&base(DAY, f32::from_bits(1), 0, &d)), Err(Reject::NoDirectSun));
+        assert_eq!(preflight(&base(DAY, 1.0, 1, &d)), Err(Reject::PeriodMismatch));
+        assert_eq!(preflight(&base(DAY, 0.24, 0, &d)), Err(Reject::PeriodMismatch)); // field disagrees
+        assert_eq!(preflight(&base(DAY, 1.0, 3, &d)), Err(Reject::PeriodMismatch));
+        assert_eq!(preflight(&base(DAY, 1.0, 9, &d)), Err(Reject::PeriodMismatch));
+        // 2 deg sun: y = 0.0349, x = 0.99939
+        assert_eq!(preflight(&base([0.99939, 0.0349, 0.0], 0.24, 1, &d)), Err(Reject::LowSun));
+        assert_eq!(
+            preflight(&Preflight { stable_frames: 1, ..base(DAY, 1.0, 0, &d) }),
+            Err(Reject::SunChanging)
+        );
+        let bad_view = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(
+            preflight(&Preflight { view: Some(bad_view), ..base(DAY, 1.0, 0, &d) }),
+            Err(Reject::KeyMismatch)
+        );
+        // continuous relight to a non-preset direction: blocks would leak first
+        let moved = [0.6, 0.8, 0.0];
+        assert_eq!(preflight(&base(moved, 1.0, 0, &d)), Err(Reject::BlocksStale));
+        assert_eq!(preflight(&Preflight { blocks: None, ..base(moved, 1.0, 0, &d) }), Err(Reject::BlocksUnknown));
+    }
+
+    #[test]
+    fn m2_contract_constants() {
+        let c = m2_contract();
+        assert_eq!(c.lit_d, light07::LIMIT);
+        assert_eq!(c.dark_d, light07::DARK_D);
+        assert_eq!(c.blocks_component, shadow07::BLOCK_DIR_COMPONENT);
+        assert!(c.gate.starts_with("l07_site_open(o07,") && c.fast_ret_line.contains("l07_direct_fast("));
+        assert!(!c.fast_ret_default && c.lights_must_equal_publisher && c.main_pass_required);
+    }
+
+    fn gen(sun: [f32; 3], w: f32) -> light07::FrameGen {
+        light07::FrameGen {
+            sun,
+            sun_w: w,
+            optics_x: 1.0,
+            publisher: 5,
+            accel: 5,
+            blocks: 5,
+            dir_snapshot: 5,
+            dir_epoch: 9,
+            ticket_snapshot: 5,
+            ticket_epoch: 9,
+            binding_ok: true,
+        }
+    }
+
+    #[test]
+    fn bind_checkpoint() {
+        let d = dirs();
+        assert_eq!(blocks_dirs(DAY, DUSK), Some(d));
+        assert_eq!(blocks_dirs(DAY, [0.0, -1.0, 0.0]), None);
+        let t = issue(&base(DUSK, 0.24, 1, &d)).unwrap();
+        assert_eq!(t.period, 1);
+        let pb = PassBind { snapshot: 5, epoch: 9 };
+        let mm = [(PassKind::Main, pb), (PassKind::Mirror, pb), (PassKind::Probe, pb)];
+        let ok = BindFacts { frame: gen(DUSK, 0.24), period: 1, lights: 5, blocks: Some(&d), passes: &mm };
+        assert_eq!(bind(&t, &ok), Route::Table);
+        // scene first: stale blocks generation or lights beat everything else
+        assert_eq!(bind(&t, &BindFacts { frame: light07::FrameGen { blocks: 4, ..gen(DUSK, 0.24) }, ..ok }), Route::HoldPrevious);
+        assert_eq!(bind(&t, &BindFacts { lights: 4, ..ok }), Route::HoldPrevious);
+        // blocks projected for another direction: R10 -> A (218 renders A with these blocks)
+        let other = BlocksDirs { day: d.day, dusk: DAY.map(f32::to_bits) };
+        assert_eq!(
+            bind_why(&t, &BindFacts { blocks: Some(&other), ..ok }),
+            Err((Route::Original, Reject::BlocksStale))
+        );
+        // continuous direction change since the ticket
+        let turn = [DUSK[0], f32::from_bits(DUSK[1].to_bits() + 1), DUSK[2]];
+        // a 1-ulp move off the preset must never freeze the display: original query
+        assert_eq!(bind(&t, &BindFacts { frame: gen(turn, 0.24), ..ok }), Route::Original);
+        // R7: without a blocks record nothing is assumed: original query
+        assert_eq!(
+            bind_why(&t, &BindFacts { frame: gen(turn, 0.24), blocks: None, ..ok }),
+            Err((Route::Original, Reject::BlocksUnknown))
+        );
+        assert_eq!(bind_why(&t, &BindFacts { blocks: None, ..ok }), Err((Route::Original, Reject::BlocksUnknown)));
+        // scene incoherence still wins over a missing record
+        assert_eq!(bind(&t, &BindFacts { lights: 4, blocks: None, ..ok }), Route::HoldPrevious);
+        // intensity: night, subnormal, or a field flip
+        assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, 0.0), ..ok }), Route::Original);
+        assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, f32::from_bits(1)), ..ok }), Route::Original);
+        // w = 0.6 reads the day field: the DAY projection does not match DUSK -> A (R10)
+        assert_eq!(bind(&t, &BindFacts { frame: gen(DUSK, 0.6), ..ok }), Route::Original);
+        // period changed
+        assert_eq!(bind(&t, &BindFacts { period: 0, ..ok }), Route::Original);
+        // main missing, mirror on another binding, or a zero binding
+        let no_main = [(PassKind::Mirror, pb)];
+        assert_eq!(bind(&t, &BindFacts { passes: &no_main, ..ok }), Route::Original);
+        let split = [(PassKind::Main, pb), (PassKind::Mirror, PassBind { snapshot: 5, epoch: 8 })];
+        assert_eq!(bind(&t, &BindFacts { passes: &split, ..ok }), Route::Original);
+        // table / ticket layer
+        assert_eq!(bind(&t, &BindFacts { frame: light07::FrameGen { binding_ok: false, ..gen(DUSK, 0.24) }, ..ok }), Route::Original);
+        assert_eq!(bind(&t, &BindFacts { frame: light07::FrameGen { optics_x: 0.5, ..gen(DUSK, 0.24) }, ..ok }), Route::Original);
+    }
+
+    #[test]
+    fn r8_type_gates_freeze_frame_check() {
+        // zenith sun: exact orthonormal view, so the precision gate can be satisfied by hand
+        let up = [0.0f32, 1.0, 0.0];
+        let day = BlocksDayDir::from_sun_bounds_input(up).unwrap();
+        let dusk = BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap();
+        assert!(BlocksDayDir::from_sun_bounds_input([0.0, -1.0, 0.0]).is_none());
+        let d = blocks_dirs_typed(day, dusk);
+        assert_eq!(d.day, up.map(f32::to_bits));
+        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        let pre = Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&d) };
+        let t = issue(&pre).unwrap();
+        assert!(t.view_checked && t.admit.day);
+        let pb = PassBind { snapshot: 5, epoch: 9 };
+        let s = Stamps07 {
+            publisher: 5,
+            accel: 5,
+            blocks: 5,
+            lights: 5,
+            dir_snapshot: 5,
+            dir_epoch: 9,
+            ticket_snapshot: 5,
+            ticket_epoch: 9,
+            binding_ok: true,
+            pass: pb,
+        };
+        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb)];
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        let fz = freeze(&t, u, 1.0, 0, &d, &s, &passes).unwrap();
+        assert!(fz.day() && fz.period() == 0 && fz.binding() == pb);
+        assert_eq!(frame_check(&fz, u, 1.0, &s), Route::Table);
+        // precision unproven (no view at issue): freeze refuses, nothing can be lit
+        let t2 = issue(&Preflight { view: None, ..pre }).unwrap();
+        assert_eq!(freeze(&t2, u, 1.0, 0, &d, &s, &passes), Err((Route::Original, Reject::ViewNotOrthonormal)));
+        // per-frame: uniform bit change (direction or w) -> original, re-freeze needed
+        let w2 = UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9]);
+        assert_eq!(frame_check_why(&fz, w2, 1.0, &s), Err((Route::Original, Reject::KeyMismatch)));
+        let turn = UniformSun::from_uniform([f32::from_bits(1), 1.0, 0.0, 1.0]);
+        assert_eq!(frame_check(&fz, turn, 1.0, &s), Route::Original);
+        // RT bits
+        assert_eq!(frame_check(&fz, u, 0.5, &s), Route::Original);
+        assert_eq!(frame_check(&fz, u, f32::NAN, &s), Route::Original);
+        // scene incoherent -> hold; coherent but new -> original (no old-table reuse)
+        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { blocks: 4, ..s }), Route::HoldPrevious);
+        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { lights: 4, ..s }), Route::HoldPrevious);
+        let next = Stamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6, ..s };
+        assert_eq!(frame_check_why(&fz, u, 1.0, &next), Err((Route::Original, Reject::GenMismatch)));
+        // ticket / pass / binding
+        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { dir_epoch: 10, ..s }), Route::Original);
+        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { pass: PassBind { snapshot: 5, epoch: 8 }, ..s }), Route::Original);
+        assert_eq!(frame_check(&fz, u, 1.0, &Stamps07 { binding_ok: false, ..s }), Route::Original);
+        // exceptions as types
+        assert!(shadow07::DirFreeComponent::new(0).is_some() && shadow07::DirFreeComponent::new(2).is_none());
+        assert!(shadow07::GuardCell::new(3, 400).is_some() && shadow07::GuardCell::new(384, 384).is_none());
+    }
+
+    #[test]
+    fn r10_selector_once_per_frame() {
+        let up = [0.0f32, 1.0, 0.0];
+        let d = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        let t = issue(&Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&d) }).unwrap();
+        let pb = PassBind { snapshot: 5, epoch: 9 };
+        let s = Stamps07 {
+            publisher: 5,
+            accel: 5,
+            blocks: 5,
+            lights: 5,
+            dir_snapshot: 5,
+            dir_epoch: 9,
+            ticket_snapshot: 5,
+            ticket_epoch: 9,
+            binding_ok: true,
+            pass: pb,
+        };
+        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb), (PassKind::Main, pb)];
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        let mut sel = Selector07::new();
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &passes), Route::Table); // freeze
+        assert!(sel.frozen().is_some());
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &passes), Route::Table); // frame_check only
+        // mixed snapshots: hold, twice in a row (never cached as an original)
+        let mixed = Stamps07 { blocks: 4, ..s };
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &mixed, &passes), Route::HoldPrevious);
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &mixed, &passes), Route::HoldPrevious);
+        assert_eq!(scene_consistent(&mixed), Err(Reject::BlocksStale));
+        // a 1-ulp uniform move off the blocks preset: original, twice (cached with its route)
+        let moved = UniformSun::from_uniform([f32::from_bits(1), 1.0, 0.0, 1.0]);
+        assert_eq!(sel.select(&t, moved, 1.0, 0, &d, &s, &passes), Route::Original);
+        assert!(sel.frozen().is_none());
+        assert_eq!(sel.select(&t, moved, 1.0, 0, &d, &s, &passes), Route::Original);
+        // back to the admitted value: freeze again
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &passes), Route::Table);
+        // night (w = 0): original, scene still consistent
+        let night = UniformSun::from_uniform([0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(sel.select(&t, night, 1.0, 0, &d, &s, &passes), Route::Original);
+        // mirror pass on another binding: original
+        let split = [(PassKind::Main, pb), (PassKind::Mirror, PassBind { snapshot: 5, epoch: 8 })];
+        assert_eq!(sel.select(&t, u, 1.0, 0, &d, &s, &split), Route::Original);
+        sel.revoke();
+        assert!(sel.frozen().is_none());
+    }
+
+    #[test]
+    fn r11_no_commit_and_same_source() {
+        // scene check without any ticket or table
+        let ok = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
+        assert_eq!(scene_decision(&ok), Decision07::Original);
+        let torn = SceneStamps07 { accel: 6, ..ok };
+        let d = scene_decision(&torn);
+        assert!(!d.committable() && !d.flags_allowed() && d.route() == Route::HoldPrevious);
+        assert_eq!(scene_decision(&SceneStamps07 { blocks: 4, ..ok }), Decision07::NoCommit(Reject::BlocksStale));
+        assert_eq!(scene_decision(&SceneStamps07 { lights: 0, ..ok }), Decision07::NoCommit(Reject::LightsStale));
+        assert!(Decision07::Table.flags_allowed() && Decision07::Original.committable());
+        assert!(!Decision07::Original.flags_allowed());
+        // decide maps a hold to NoCommit and keeps Table / Original
+        let up = [0.0f32, 1.0, 0.0];
+        let bd = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let view = Some((up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        let t = issue(&Preflight { sun: up, sun_w: 1.0, period: 0, stable_frames: 3, view, blocks: Some(&bd) }).unwrap();
+        let pb = PassBind { snapshot: 5, epoch: 9 };
+        let s = Stamps07 {
+            publisher: 5,
+            accel: 5,
+            blocks: 5,
+            lights: 5,
+            dir_snapshot: 5,
+            dir_epoch: 9,
+            ticket_snapshot: 5,
+            ticket_epoch: 9,
+            binding_ok: true,
+            pass: pb,
+        };
+        let passes = [(PassKind::Main, pb), (PassKind::Mirror, pb)];
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        let mut sel = Selector07::new();
+        assert_eq!(sel.decide(&t, u, 1.0, 0, &bd, &s, &passes), Decision07::Table);
+        assert_eq!(
+            sel.decide(&t, u, 1.0, 0, &bd, &Stamps07 { accel: 6, ..s }, &passes),
+            Decision07::NoCommit(Reject::SceneStale)
+        );
+        // same source: ticket key, frozen uniform, CPU DIR key and this frame's uniform
+        let fz = *sel.frozen().unwrap();
+        let key = up.map(f32::to_bits);
+        assert_eq!(same_source(&t, &fz, key, u), Ok(()));
+        let other = [0u32, 0x3f80_0001, 0];
+        assert_eq!(same_source(&t, &fz, other, u), Err(Reject::KeyMismatch));
+        let moved = UniformSun::from_uniform([0.0, f32::from_bits(0x3f80_0001), 0.0, 1.0]);
+        assert_eq!(same_source(&t, &fz, key, moved), Err(Reject::KeyMismatch));
+        // w is not a direction bit: same source still holds (frame_check handles w)
+        assert_eq!(same_source(&t, &fz, key, UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9])), Ok(()));
+    }
+
+    #[test]
+    fn r12_no_commit_loop() {
+        let ok = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
+        let torn = SceneStamps07 { blocks: 4, ..ok };
+        // initialisation follows the frame-start rule
+        assert_eq!(init_decision(&ok), Decision07::Original);
+        assert_eq!(init_decision(&torn), Decision07::NoCommit(Reject::BlocksStale));
+        // before publishing a new pair
+        assert_eq!(publish_gate(&ok, &ok), PublishGate07::Publish);
+        assert_eq!(publish_gate(&ok, &torn), PublishGate07::NoCommit(Reject::BlocksStale));
+        let next = SceneStamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6 };
+        assert_eq!(publish_gate(&ok, &next), PublishGate07::KeepOld(Reject::GenMismatch));
+        assert_eq!(publish_gate(&torn, &ok), PublishGate07::KeepOld(Reject::BlocksStale));
+    }
+
+    #[test]
+    fn r14_prebuild_and_impact() {
+        let up = [0.0f32, 1.0, 0.0];
+        let dirs = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        let scene = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
+        let caps = Caps07 { rt: true, budget: true, abi: true };
+        assert!(matches!(prebuild(u, 0, 3, view, &dirs, &scene, caps), Prebuild07::Build(_)));
+        let torn = SceneStamps07 { accel: 6, ..scene };
+        assert_eq!(prebuild(u, 0, 3, view, &dirs, &torn, caps), Prebuild07::NoCommit(Reject::SceneStale));
+        assert_eq!(prebuild(u, 0, 3, view, &dirs, &scene, Caps07 { rt: false, ..caps }), Prebuild07::Original(Reject::RtOff));
+        assert_eq!(
+            prebuild(u, 0, 3, view, &dirs, &scene, Caps07 { budget: false, ..caps }),
+            Prebuild07::Original(Reject::BindingUnchecked)
+        );
+        // view s must be the uniform direction (one source)
+        let other_view = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        assert!(matches!(prebuild(u, 0, 3, other_view, &dirs, &scene, caps), Prebuild07::Build(_)));
+        let tilted = UniformSun::from_uniform([0.6, 0.8, 0.0, 1.0]);
+        assert_eq!(prebuild(tilted, 0, 3, view, &dirs, &scene, caps), Prebuild07::Original(Reject::KeyMismatch));
+
+        // impact merge
+        let sun = [0.70710677f32, 0.70710677, 0.0]; // unit within 4e-6 (45 deg)
+        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
+        let b = [5000.0, 0.0, 5000.0, 5010.0, 30.0, 5010.0];
+        assert_eq!(impact(&[], 0.0, sun, &dirs), Impact07::Nothing);
+        match impact(&[Edit07::Move { old: a, new: b, swept: false }], 0.0, sun, &dirs) {
+            Impact07::Regions(r) => assert_eq!(r.len(), 2), // cross-region teleport: old + new
+            other => panic!("{other:?}"),
+        }
+        match impact(&[Edit07::Move { old: a, new: b, swept: true }], 0.0, sun, &dirs) {
+            Impact07::Regions(r) => assert_eq!(r.len(), 3), // plus the swept hull
+            other => panic!("{other:?}"),
+        }
+        let undo = Edit07::Move { old: a, new: b, swept: true }.inverse();
+        assert_eq!(undo, Edit07::Move { old: b, new: a, swept: true });
+        match impact(&[Edit07::Remove { bounds: a }, Edit07::Relight { old_sun: up, new_sun: up }], 0.0, sun, &dirs) {
+            Impact07::Regions(r) => assert!(r.len() == 1 && r[0].town[0] <= -8.0),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            impact(&[Edit07::Relight { old_sun: up, new_sun: [0.6, 0.8, 0.0] }], 0.0, sun, &dirs),
+            Impact07::Whole(Reject::KeyMismatch)
+        );
+        let bad = [f32::NAN, 0.0, 0.0, 1.0, 1.0, 1.0];
+        assert_eq!(impact(&[Edit07::Add { bounds: bad }], 0.0, sun, &dirs), Impact07::Whole(Reject::OriginNonFinite));
+        assert_eq!(impact(&[Edit07::Add { bounds: a }], 0.0, [0.0, -1.0, 0.0], &dirs), Impact07::Whole(Reject::SunNonFinite));
+    }
+
+    #[test]
+    fn r15_arbitrate_budget_revoke_acc() {
+        let ok = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
+        let all = Facts07 { scene: Some(ok), rt: true, table: true, budget: true, blocks_dir_ok: true, uniform_same: true };
+        assert_eq!(arbitrate(&all), (Decision07::Table, None));
+        // mixed scene beats everything, even with no table / no budget
+        let mixed = Facts07 { scene: Some(SceneStamps07 { blocks: 4, ..ok }), table: false, budget: false, ..all };
+        assert_eq!(arbitrate(&mixed), (Decision07::NoCommit(Reject::BlocksStale), Some(Why07::SceneMixed)));
+        // unknown resources: table-less start is a committable original, never an old frame
+        assert_eq!(arbitrate(&Facts07 { scene: None, ..all }), (Decision07::Original, Some(Why07::NoTable)));
+        assert_eq!(arbitrate(&Facts07 { rt: false, table: false, ..all }), (Decision07::Original, Some(Why07::RtOff)));
+        assert_eq!(arbitrate(&Facts07 { table: false, budget: false, ..all }), (Decision07::Original, Some(Why07::NoTable)));
+        assert_eq!(arbitrate(&Facts07 { budget: false, ..all }), (Decision07::Original, Some(Why07::Budget)));
+        assert_eq!(
+            arbitrate(&Facts07 { blocks_dir_ok: false, uniform_same: false, ..all }),
+            (Decision07::Original, Some(Why07::BlocksStale))
+        );
+        assert_eq!(arbitrate(&Facts07 { uniform_same: false, ..all }), (Decision07::Original, Some(Why07::Relight)));
+
+        // per-direction budget, no cross inheritance
+        let up = [0.0f32, 1.0, 0.0];
+        let dirs = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        let day = BudgetGrant07 { day: true, key_sun: up.map(f32::to_bits), snapshot: 5, ok: true };
+        assert!(matches!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &day), Prebuild07::Build(_)));
+        let dusk_grant = BudgetGrant07 { day: false, ..day };
+        assert_eq!(
+            prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &dusk_grant),
+            Prebuild07::Original(Reject::BindingUnchecked)
+        );
+        let old_gen = BudgetGrant07 { snapshot: 4, ..day };
+        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &old_gen), Prebuild07::Original(Reject::BindingUnchecked));
+        let other_dir = BudgetGrant07 { key_sun: DUSK.map(f32::to_bits), ..day };
+        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, true, true, &other_dir), Prebuild07::Original(Reject::BindingUnchecked));
+        assert_eq!(prebuild_dir(u, 0, 3, view, &dirs, &ok, false, true, &day), Prebuild07::Original(Reject::RtOff));
+
+        // revoke inside a frame
+        assert_eq!(on_revoke(Decision07::Table, false), Decision07::Original);
+        assert_eq!(on_revoke(Decision07::Table, true), Decision07::Table);
+        assert_eq!(on_revoke(Decision07::NoCommit(Reject::SceneStale), false), Decision07::NoCommit(Reject::SceneStale));
+
+        // accumulator: never clears itself, undo = inverse, retry after failure
+        let sun = [0.70710677f32, 0.70710677, 0.0];
+        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
+        let mut acc = ImpactAcc07::new();
+        acc.push(Edit07::Add { bounds: a });
+        acc.undo(Edit07::Add { bounds: a });
+        assert_eq!(acc.len(), 2);
+        assert!(matches!(acc.take(0.0, sun, &dirs), Impact07::Regions(_)));
+        assert_eq!(acc.len(), 2); // still there for a retry
+        acc.clear();
+        assert!(acc.is_empty() && acc.take(0.0, sun, &dirs) == Impact07::Nothing);
+    }
+
+    #[test]
+    fn r16_canonical_light_and_base_binding() {
+        let up = [0.0f32, 1.0, 0.0];
+        let dirs = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let scene = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
+        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
+        // built once from the uniform, before any budget request
+        let c = canon(u).unwrap();
+        assert!(c.day() && c.key_sun() == up.map(f32::to_bits) && c.uniform() == u && c.matches(u));
+        let grant = c.grant(5, true);
+        match prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &grant) {
+            Prebuild07::Build(t) => assert_eq!(t.admit.key_sun, c.key_sun()),
+            other => panic!("{other:?}"),
+        }
+        // over budget, other direction's grant, old generation: original
+        let none = c.grant(5, false);
+        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &none), Prebuild07::Original(Reject::BindingUnchecked));
+        let dusk = BudgetGrant07 { day: false, ..grant };
+        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &dusk), Prebuild07::Original(Reject::BindingUnchecked));
+        assert_eq!(
+            prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &c.grant(4, true)),
+            Prebuild07::Original(Reject::BindingUnchecked)
+        );
+        // no capability: original; mixed generations: no commit
+        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, false, true, &grant), Prebuild07::Original(Reject::RtOff));
+        let torn = SceneStamps07 { lights: 4, ..scene };
+        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &torn, true, true, &grant), Prebuild07::NoCommit(Reject::LightsStale));
+        // wrong light never gets a canonical key
+        assert_eq!(canon(UniformSun::from_uniform([0.0, 1.0, 0.0, 0.0])), Err(Reject::NoDirectSun));
+        assert_eq!(canon(UniformSun::from_uniform([0.0, 1.0, 0.0, 0.24])), Err(Reject::PeriodMismatch)); // y>0.5 but dusk field
+        assert_eq!(canon(UniformSun::from_uniform([0.0, -1.0, 0.0, 1.0])), Err(Reject::SunBelowHorizon));
+        // after binding: same canonical representation, w included
+        assert!(bind_canon(&c, u) && !bind_canon(&c, UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9])));
+
+        // accumulator bound to one base generation
+        let sun = [0.70710677f32, 0.70710677, 0.0];
+        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
+        let mut acc = ImpactAcc07::new();
+        assert!(acc.bind_base(7) && acc.bind_base(7));
+        acc.push(Edit07::Add { bounds: a });
+        assert!(matches!(acc.take(0.0, sun, &dirs), Impact07::Regions(_)));
+        assert!(!acc.bind_base(8)); // edits from another base: poisoned
+        assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::GenMismatch));
+        acc.clear();
+        assert!(acc.base().is_none() && acc.take(0.0, sun, &dirs) == Impact07::Nothing && !acc.bind_base(0));
+    }
+
+    #[test]
+    fn r17_record_matches_s6_multiset() {
+        let up = [0.0f32, 1.0, 0.0];
+        let dirs = blocks_dirs_typed(
+            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
+            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
+        );
+        let sun = [0.70710677f32, 0.70710677, 0.0];
+        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
+        let b = [9000.0, 0.0, -9000.0, 9010.0, 40.0, -8990.0];
+        let seg = [0.0, 0.0, 0.0, 9010.0, 50.0, 10.0];
+        let mut acc = ImpactAcc07::new();
+        acc.record(Some(a), Some(a), &[]); // unchanged: nothing
+        assert!(acc.is_empty());
+        acc.record(Some(a), Some(b), &[]); // cross-region teleport: old + new
+        assert_eq!(acc.len(), 2);
+        acc.record(Some(b), None, &[]); // delete: old only
+        acc.record(None, Some(a), &[seg]); // create with one motion segment
+        assert_eq!(acc.len(), 5);
+        match acc.take(0.0, sun, &dirs) {
+            Impact07::Regions(r) => assert_eq!(r.len(), 5), // one region per recorded box
+            other => panic!("{other:?}"),
+        }
+        // same light key: nothing; different: Whole
+        let k = up.map(f32::to_bits);
+        acc.record_relight(k, k);
+        assert_eq!(acc.len(), 5);
+        acc.record_relight(k, DUSK.map(f32::to_bits));
+        assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::KeyMismatch));
+    }
+}

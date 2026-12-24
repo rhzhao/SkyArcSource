@@ -1,0 +1,234 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R9. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R10. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -50,7 +50,7 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R9" not in text.partition("\n")[0]:
++    if "S5 R10" not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+@@ -66,30 +66,35 @@
+         branch="near", live=False, lazy=False) -> str:
+     """Emit only the requested M2 helper. Legacy reader keys have one ABI."""
+     _options(branch, s5_ctx, s5_prune, s5_compact, s5_min, live, lazy)
+-    if (s5_prune or lazy) and branch != "near":
+-        raise ValueError("S5: prune and lazy need a NEAR reader")
++    if (s5_prune or lazy or s5_compact) and branch != "near":
++        raise ValueError("S5: prune, lazy and compact need a NEAR reader")
+     if branch in ("off", "split"):
+         return ""
+     src = _fragment("residual07.metal")
+     marker = "// S5_NEAR_BEGIN\n"
++    wide = "// S5_WIDE_BEGIN\n"
+     dispatch = "// S5_DISPATCH_BEGIN\n"
+     guard = "    // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
+-    if src.count(marker) != 1 or src.count(dispatch) != 1:
++    if any(src.count(key) != 1 for key in (marker, wide, dispatch)):
+         raise ValueError("S5: residual boundary changed")
+     full, near = src.split(marker)
+     near, legacy = near.split(dispatch)
+     if branch == "full":
+         return full
++    near, wide_body = near.split(wide)
++    leaf = "inline float s5_far_checked07("
+     field = "    // S5_LAZY if (!sameField) return 0;\n"
+     reader = "inline int s5_min_at07("
+-    if any(near.count(key) != 1 for key in (guard, field, reader, "/*S5_GAIN*/")):
++    if any(near.count(key) != 1 for key in (guard, field, reader, leaf, "/*S5_GAIN*/")):
+         raise ValueError("S5: negative guard changed")
+     near = near.replace(guard, guard.replace("// S5_PRUNE ", "") if s5_prune or lazy else "")
+     near = near.replace(field, field.replace("// S5_LAZY ", "") if lazy else "")
+     near = near.replace("/*S5_GAIN*/", ", bool sameField" if lazy else "")
+     if lazy:
+         near = near.replace(reader, "__attribute__((noinline)) int s5_min_at07(")
+-    return full + near + ("" if live else legacy)
++    if s5_compact:
++        return full + near.replace(leaf, "__attribute__((noinline)) float s5_far_checked07(")
++    return full + near + wide_body + ("" if live else legacy)
+ 
+ 
+ def enumeration_msl() -> str:
+@@ -274,6 +279,7 @@
+     counts = {"s07_certify_outlined(": 0, "s07_residual_rt_outlined(": 0,
+               "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+               "s5_full_query07(": 3 if near else 2 if attached else 0,
++              "s5_far_checked07(": 2 if near else 0,
+               "s5_closest07(": 2 if near else 0, "S5SunDistance07": 0,
+               "s5_min_at07(": 2 if near else 0,
+               "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
+@@ -322,8 +328,8 @@
+     ))
+ 
+ 
+-def _scoped(src, code, original, branch, fragment, outline, read):
+-    """Consume the return value of the isolated lookup in a switch.
++def _scoped(src, code, original, branch, fragment, outline, read, compact, live):
++    """Consume the return value of the lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+     The RT bodies accept neither evidence nor a verdict. Only the distance
+@@ -339,21 +345,34 @@
+               "        switch (" + condition + ") {\n"
+               "            case 1: _e60.d = 1150.0; break;\n"
+               "            case 2: _e60.d = 0.58; break;\n")
+-    if branch == "near":
+-        closest = _FULL_CALL.replace("s5_full_query07(", "s5_closest07(")
+-        result += "            case 3: " + closest + " break;\n"
+-    result += ("            default: " + _FULL_CALL + " break;\n"
+-               "        }\n"
+-               "    }\n")
++    if compact:
++        # The negative sentinel is private to this scope. Neither a bad
++        # native result nor a rejected lane can feed it to smoothstep.
++        result += ("            case 3:\n"
++                   "                _e60.d = s5_ray_ok(o07, _e57.xyz, g)\n"
++                   "                    ? s5_far_checked07(o07, _e57.xyz, nativeScene) : -1.0f;\n"
++                   "                break;\n"
++                   "            default: _e60.d = -1.0f; break;\n"
++                   "        }\n"
++                   "        if (_e60.d < 0.0f) {\n"
++                   "            " + _FULL_CALL + "\n"
++                   "        }\n")
++    else:
++        if branch == "near":
++            closest = _FULL_CALL.replace("s5_full_query07(", "s5_closest07(")
++            result += "            case 3: " + closest + " break;\n"
++        result += ("            default: " + _FULL_CALL + " break;\n"
++                   "        }\n")
++    result += "    }\n"
+ 
+     if outline:
+         functions = ["inline float s5_full_query07("]
+-        if branch == "near":
++        if branch == "near" and not compact:
+             functions.append("inline float s5_closest07(")
+         fragment = _edit(fragment, _mask(fragment), [
+             (fn, fn.replace("inline ", "__attribute__((noinline)) ")) for fn in functions
+         ])
+-    isolate = "__attribute__((noinline)) int m2_lookup07("
++    isolate = "__attribute__((noinline)) int m2_lookup07(" if live or outline else _LOOKUP
+     header = "struct S5SunDistance07 { float d; };\n"
+     edits = [(_LOOKUP, header + fragment + "\n" + isolate), (original, result)]
+     if branch == "near":
+@@ -362,16 +381,16 @@
+ 
+ 
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+-                live=False, s5_scope=False, lazy=False) -> str:
++                live=False, s5_scope=False, lazy=False, s5_compact=False) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+-    _options(branch, outline_fence, s5_prune, live, s5_scope, lazy)
++    _options(branch, outline_fence, s5_prune, live, s5_scope, lazy, s5_compact)
+     live = live or s5_scope
+     if branch == "off" and (live or outline_fence):
+         branch = "full"
+     if branch == "split" and (live or outline_fence):
+         raise ValueError("S5: pure split cannot isolate lookup or RT")
+-    if (s5_prune or lazy) and branch != "near":
+-        raise ValueError("S5: prune and lazy require near")
++    if (s5_prune or lazy or s5_compact) and branch != "near":
++        raise ValueError("S5: prune, lazy and compact require near")
+     if branch == "off":
+         return src
+     code = _mask(src)
+@@ -386,9 +405,11 @@
+     if lazy and "float sunw," not in code[_one(code, _LOOKUP):_one(code, _READ_ABI)].partition(")")[0]:
+         raise ValueError("S5: expected M2 sun strength parameter")
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+-    fragment = msl(branch=branch, s5_prune=s5_prune, live=live, lazy=lazy)
+-    if live:
+-        return _scoped(src, code, original, branch, fragment, outline_fence, read)
++    fragment = msl(branch=branch, s5_prune=s5_prune, live=live, lazy=lazy,
++                   s5_compact=s5_compact)
++    if live or s5_compact:
++        return _scoped(src, code, original, branch, fragment, outline_fence, read,
++                       s5_compact, live)
+     edits = [(_LOOKUP, fragment + "\n" + _LOOKUP)]
+     if branch == "near":
+         edits.extend(((_READ_ABI, read), (_ORIGINAL, _DISTANCE)))
+@@ -402,12 +423,15 @@
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False) -> str:
+-    """R9 lazy controls the load. R8 live controls the outer scope."""
++    """Compact isolates nearest RT. Lazy gates allMin. Live isolates lookup."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min,
+              live, s5_scope, lazy)
+     if s5_branch == "split" and (enabled or s5_ctx or s5_compact or s5_min):
+         raise ValueError("S5: pure split cannot request a reader")
++    if s5_ctx and not enabled:
++        raise ValueError("S5: context compatibility requires floor")
+     if s5_branch == "off" and enabled:
+         s5_branch = "near"
+     return with_branch(src, branch=s5_branch, outline_fence=outline_fence,
+-                       s5_prune=s5_prune, live=live or s5_scope, lazy=lazy)
++                       s5_prune=s5_prune, live=live or s5_scope, lazy=lazy,
++                       s5_compact=s5_compact)
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R9. Insert after city_query and S4. The reference and fallback
++// 07/S5 R10. Insert after city_query and S4. The reference and fallback
+ // both execute the original opaque any-hit, then closest-hit if needed.
+ // No certificate, table contents or unverified query API enter this call.
+ inline float s5_full_query07(
+@@ -72,8 +72,27 @@
+     return s5_min_at07(dir + evidence.address, cut, evidence.ceiling);
+ }
+ 
+-// The caller has already consumed verdict 3. Never accept an address, a
+-// projected bound, or a lookup result as a ray interval or hit distance.
++// Only for verdict 3 and an admitted ray. No bound or page is an RT
++// argument. Keep the ID local and report a contradiction as negative.
++inline float s5_far_checked07(
++    metal::float3 o, metal::float3 ray,
++    metal::raytracing::primitive_acceleration_structure nativeScene
++) {
++    const metal::float2 hit = nativeHit(o, ray, 1150.0, 0.58, nativeScene);
++    const uint raw = as_type<uint>(hit.x);
++    const uint id = as_type<uint>(hit.y);
++    // Preserve the miss pair and distinguish it from a hit at tMax.
++    // The 218 primitive AS is capped at 2^24 entries (exact float IDs).
++    if (id == as_type<uint>(-1.0f)) {
++        if (raw == as_type<uint>(1150.0f)) return hit.x;
++    } else if (id < as_type<uint>(16777216.0f) &&
++               raw > as_type<uint>(0.84f * 1150.0f) && raw <= as_type<uint>(1150.0f)) {
++        if (as_type<uint>(float(uint(hit.y))) == id) return hit.x;
++    }
++    return -1.0f;
++}
++
++// S5_WIDE_BEGIN
+ inline float s5_closest07(
+     metal::float3 o, metal::float3 ray, constant Globals& g,
+     metal::raytracing::primitive_acceleration_structure nativeScene,
+@@ -81,19 +100,8 @@
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+     if (s5_ray_ok(o, ray, g)) {
+-        const metal::float2 hit = nativeHit(o, ray, 1150.0, 0.58, nativeScene);
+-        const uint raw = as_type<uint>(hit.x);
+-        const uint id = as_type<uint>(hit.y);
+-        // Preserve the miss pair and distinguish it from a hit at tMax.
+-        // The 218 primitive AS is capped at 2^24 entries (exact float IDs).
+-        if (id == as_type<uint>(-1.0f)) {
+-            if (raw == as_type<uint>(1150.0f)) return hit.x;
+-        } else if (id < as_type<uint>(16777216.0f) &&
+-                   raw > as_type<uint>(0.84f * 1150.0f) && raw <= as_type<uint>(1150.0f)) {
+-            // A near result contradicts the certificate. A malformed result
+-            // also defers to the original. Never clamp to a projected bound.
+-            if (as_type<uint>(float(uint(hit.y))) == id) return hit.x;
+-        }
++        const float d = s5_far_checked07(o, ray, nativeScene);
++        if (d >= 0.0f) return d;
+     }
+     return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
+ }

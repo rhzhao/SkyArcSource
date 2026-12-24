@@ -1,0 +1,534 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R24. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R25. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1288,8 +1288,8 @@
+ 
+ /// Per-job observations of band, start, list and the live scatter cursor.
+ /// All four elements are four bytes. Observe before first growth, after
+-/// each resize/reserve, at fill creation and after every release. A moved
+-/// allocation may coexist with its predecessor even if Vec grew in place.
++/// each resize/reserve, at fill creation and after every release. During
++/// replacement the old allocation must still be held at the sample.
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct DayCsrCharge {
+     slots: [usize; 4],
+@@ -1297,6 +1297,9 @@
+     held: u64,
+     peak: u64,
+     seen: bool,
++    // Raw snapshots around an opaque bin() cannot witness a dead cursor.
++    // Direct captures are for the owners of the complete allocation path.
++    observed_storage: bool,
+ }
+ 
+ impl DayCsrCharge {
+@@ -1306,6 +1309,12 @@
+         }
+         let [band, start, list] = capacities;
+         let next = [band, start, list, fill_capacity];
++        if self.seen && next.iter().zip(&self.slots).filter(|&(n, o)| n > o).count() > 1 {
++            // Multiple reallocations were skipped. Their order and the
++            // intervals in which both allocations existed are unknowable.
++            self.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
+         let mut held = 0u64;
+         let mut during = 0u64;
+         // Sticky refusal even if conversion or addition below fails.
+@@ -1322,6 +1331,7 @@
+         self.slots = next;
+         if fill_capacity != 0 {
+             self.scatter = [band, start, fill_capacity];
++            self.observed_storage = true;
+         }
+         self.held = held;
+         self.peak = prior_peak.max(during);
+@@ -1329,8 +1339,218 @@
+         Ok(())
+     }
+ 
+-    pub fn peak(&self) -> u64 { self.peak }
+-    pub fn held(&self) -> u64 { self.held }
++    /// Take the actual Vec capacities, including an empty but still lent
++    /// allocation. Never substitute the requested size or the face count.
++    #[allow(clippy::ptr_arg)]
++    pub fn capture(
++        &mut self, band: &Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
++    ) -> Result<(), Fault> {
++        self.observe([band.capacity(), start.capacity(), list.capacity()], 0)?;
++        self.observed_storage = true;
++        Ok(())
++    }
++
++    /// No sample is distinct from a proven loan of three vacant vectors.
++    /// The peak already includes the still-held capacity.
++    pub fn finish(self) -> Result<[u64; 2], Fault> {
++        if self.peak == u64::MAX {
++            return Err(Fault::Size);
++        }
++        if !self.seen || self.slots[3] != 0 || self.held > self.peak
++            || self.peak != 0 && !self.observed_storage
++        {
++            return Err(Fault::Check);
++        }
++        Ok([self.peak, self.held])
++    }
++
++    pub fn peak(&self) -> u64 {
++        if self.seen && (self.peak == 0 || self.observed_storage) { self.peak } else { u64::MAX }
++    }
++    pub fn held(&self) -> u64 {
++        if self.seen && self.peak != u64::MAX { self.held } else { u64::MAX }
++    }
++
++    // A reserve can coexist with the old allocation. Preflight is only
++    // an admission check. The measured charge comes from capture/observe.
++    fn admit(&self, current: usize, required: usize, limit: u64) -> Result<(), Fault> {
++        let extra = if required > current {
++            u64::try_from(required).ok().and_then(|n| n.checked_mul(4)).ok_or(Fault::Size)?
++        } else {
++            0
++        };
++        if !self.seen || self.slots[3] != 0 {
++            return Err(Fault::Check);
++        }
++        if self.peak > limit || self.held.checked_add(extra).ok_or(Fault::Size)? > limit {
++            return Err(Fault::Budget);
++        }
++        Ok(())
++    }
++
++    /// First half of the parallel P2 route. The band is returned empty
++    /// with space for all original face slots. Never reallocate on push.
++    #[allow(clippy::ptr_arg)]
++    pub fn prepare_band(
++        &mut self, band: &mut Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
++        count: usize, limit: u64,
++    ) -> Result<(), Fault> {
++        self.capture(band, start, list)?;
++        self.scatter = [0; 3];
++        if count == 0 || count > u32::MAX as usize {
++            return Err(Fault::Size);
++        }
++        self.admit(band.capacity(), count, limit)?;
++        let old = grow_empty_column(band, count)?;
++        self.capture(band, start, list)?;
++        drop(old);
++        self.admit(0, 0, limit)
++    }
++
++    /// P2 has already projected the complete original stream, in parallel
++    /// if desired. Consume its actual intervals, not a second set of bins.
++    /// Caller invalidates BinTag before any mutation, reissues on success.
++    #[allow(clippy::ptr_arg)]
++    pub fn scatter(
++        &mut self, band: &Vec<[u16; 2]>, start: &mut Vec<u32>, list: &mut Vec<u32>,
++        bands: usize, limit: u64, live: impl Fn() -> bool,
++    ) -> Result<(), Fault> {
++        if !self.seen || self.slots != [band.capacity(), start.capacity(), list.capacity(), 0] {
++            // A final sample cannot recover a missed band growth.
++            self.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
++        self.scatter = [0; 3];
++        let mut work = CsrWrite {
++            bill: self, band, start, list, fill: Vec::new(), complete: false,
++        };
++        work.run(bands, limit, live)?;
++        work.complete = true;
++        drop(work);
++        self.finish().map(|_| ())
++    }
++}
++
++/// A changed Vec capacity does not prove that realloc moved. On growth
++/// allocate explicitly and keep the old empty column alive until capture.
++/// No element copy, no change to the other columns, no guessed overlap.
++fn grow_empty_column<T>(column: &mut Vec<T>, required: usize) -> Result<Vec<T>, Fault> {
++    column.clear();
++    let mut replacement = Vec::new();
++    if required <= column.capacity() {
++        return Ok(replacement);
++    }
++    replacement.try_reserve_exact(required).map_err(|_| Fault::Budget)?;
++    Ok(std::mem::replace(column, replacement))
++}
++
++/// Borrow only the three original columns. The short-lived cursor is
++/// owned here so every error, cancellation and unwind ends its lifetime
++/// before the external Job sees the remaining loan.
++struct CsrWrite<'a> {
++    bill: &'a mut DayCsrCharge,
++    band: &'a Vec<[u16; 2]>,
++    start: &'a mut Vec<u32>,
++    list: &'a mut Vec<u32>,
++    fill: Vec<u32>,
++    complete: bool,
++}
++
++impl Drop for CsrWrite<'_> {
++    fn drop(&mut self) {
++        if !self.complete {
++            self.start.clear();
++            self.list.clear();
++            self.bill.scatter = [0; 3];
++        }
++        drop(std::mem::take(&mut self.fill));
++        // observe poisons the bill on arithmetic failure. Never replace
++        // it with a successful zero receipt during error handling.
++        let _ = self.bill.capture(self.band, self.start, self.list);
++    }
++}
++
++impl CsrWrite<'_> {
++    fn run(&mut self, bands: usize, limit: u64, live: impl Fn() -> bool) -> Result<(), Fault> {
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        if bands == 0 || bands > COARSE_AXIS_MAX as usize
++            || self.band.is_empty() || self.band.len() > u32::MAX as usize
++        {
++            return Err(Fault::Size);
++        }
++        self.start.clear();
++        self.list.clear();
++        self.bill.admit(self.start.capacity(), bands + 1, limit)?;
++        let old = grow_empty_column(self.start, bands + 1)?;
++        self.bill.capture(self.band, self.start, self.list)?;
++        drop(old);
++        self.bill.admit(0, bands, limit)?;
++        self.start.resize(bands + 1, 0);
++        let mut refs = 0u32;
++        for (face, &[lo, hi]) in self.band.iter().enumerate() {
++            if face % 256 == 0 && !live() {
++                return Err(Fault::Snapshot);
++            }
++            if [lo, hi] == [1, 0] {
++                continue;
++            }
++            if lo > hi || usize::from(hi) >= bands {
++                return Err(Fault::Check);
++            }
++            refs = refs.checked_add(u32::from(hi - lo) + 1).ok_or(Fault::Budget)?;
++            for k in lo..=hi {
++                // Every per-band count is bounded by the checked total.
++                self.start[usize::from(k) + 1] += 1;
++            }
++        }
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        for k in 0..bands {
++            self.start[k + 1] = self.start[k + 1].checked_add(self.start[k]).ok_or(Fault::Size)?;
++        }
++        if self.start[bands] != refs {
++            return Err(Fault::Check);
++        }
++        self.bill.admit(self.list.capacity(), refs as usize, limit)?;
++        let old = grow_empty_column(self.list, refs as usize)?;
++        self.bill.capture(self.band, self.start, self.list)?;
++        drop(old);
++        self.bill.admit(0, bands, limit)?;
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        self.list.resize(refs as usize, 0);
++        self.fill.try_reserve_exact(bands).map_err(|_| Fault::Budget)?;
++        self.bill.observe([self.band.capacity(), self.start.capacity(), self.list.capacity()],
++            self.fill.capacity())?;
++        if self.bill.peak > limit {
++            return Err(Fault::Budget);
++        }
++        self.fill.extend_from_slice(&self.start[..bands]);
++        for (face, &[lo, hi]) in self.band.iter().enumerate() {
++            if face % 256 == 0 && !live() {
++                return Err(Fault::Snapshot);
++            }
++            for k in lo..=hi {
++                let cursor = &mut self.fill[usize::from(k)];
++                if *cursor >= self.start[usize::from(k) + 1] {
++                    return Err(Fault::Check);
++                }
++                self.list[*cursor as usize] = face as u32;
++                *cursor += 1;
++            }
++        }
++        if self.fill.as_slice() != &self.start[1..] {
++            return Err(Fault::Check);
++        }
++        if !live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }
+ }
+ 
+ /// Only the mutually scheduled CSR and projection payloads. This is not
+@@ -1364,23 +1584,20 @@
+     pub fn receipt(
+         &self, csr: &DayCsrCharge, concurrent_csr: u64, workers: usize, released: bool,
+     ) -> Result<DayReceipt, Fault> {
+-        if csr.peak == u64::MAX {
+-            return Err(Fault::Size);
+-        }
++        let [csr_peak, csr_held] = csr.finish()?;
+         let masks = u64::try_from(workers).ok()
+             .and_then(|n| n.checked_mul(DAY_ROW_BYTES as u64)).ok_or(Fault::Size)?;
+         let projected = self.peak.max(self.retained.checked_add(masks).ok_or(Fault::Size)?);
+         let retained = if released { 0 } else { self.retained };
+-        let held = csr.held.checked_add(retained).ok_or(Fault::Size)?;
+-        let overlap = if retained == 0 { concurrent_csr } else { concurrent_csr.max(csr.held) };
+-        let peak = csr.peak.max(overlap.checked_add(projected).ok_or(Fault::Size)?);
++        let held = csr_held.checked_add(retained).ok_or(Fault::Size)?;
++        let overlap = if retained == 0 { concurrent_csr } else { concurrent_csr.max(csr_held) };
++        let peak = csr_peak.max(overlap.checked_add(projected).ok_or(Fault::Size)?);
+         Ok(DayReceipt {
+             projection_reserved: self.reserved, projection_peak: self.peak,
+             projection_held: retained, projection_transient: self.peak.saturating_sub(retained),
+-            csr_peak: csr.peak, csr_held: csr.held, peak, held,
+-            over: !csr.seen || self.split(false).is_err() || workers > 64 || workers != 0 && self.retained == 0
+-                || concurrent_csr > csr.peak || retained != 0 && concurrent_csr < csr.held
+-                || csr.slots[3] != 0,
++            csr_peak, csr_held, peak, held,
++            over: self.split(false).is_err() || workers > 64 || workers != 0 && self.retained == 0
++                || concurrent_csr > csr_peak || retained != 0 && concurrent_csr < csr_held,
+         })
+     }
+ 
+@@ -2065,6 +2282,42 @@
+         scratch_bytes: usize,
+         live: impl Fn() -> bool,
+     ) -> Option<Self> {
++        let mut bill = DayCsrCharge::default();
++        Self::build_charged(view, tris, strip_rows, ticket, scratch_bytes, &mut bill, live)
++    }
++
++    /// The packed path scatters in place, without a separate cursor.
++    /// Private columns die on any failed build. The job keeps the peak
++    /// even if the last allocation was larger than try_reserve requested.
++    pub fn build_charged(
++        view: &View, tris: &'a [V], strip_rows: u32, ticket: Ticket,
++        scratch_bytes: usize, bill: &mut DayCsrCharge, live: impl Fn() -> bool,
++    ) -> Option<Self> {
++        if bill.held != 0 || bill.peak == u64::MAX {
++            return None;
++        }
++        struct PackedTrial<'b> {
++            budget: DayBudget,
++            bill: &'b mut DayCsrCharge,
++            issued: bool,
++        }
++        impl Drop for PackedTrial<'_> {
++            fn drop(&mut self) {
++                self.bill.peak = self.bill.peak.max(u64::try_from(self.budget.peak).unwrap_or(u64::MAX));
++                if !self.issued {
++                    // All private allocations were declared after this guard.
++                    let _ = self.bill.observe([0; 3], 0);
++                }
++            }
++        }
++        bill.observe([0; 3], 0).ok()?;
++        // Private allocations below all pass through the budget counter,
++        // including a refused allocation before the third column exists.
++        bill.observed_storage = true;
++        bill.scatter = [0; 3];
++        let mut trial = PackedTrial {
++            budget: DayBudget { limit: scratch_bytes, peak: 0 }, bill, issued: false,
++        };
+         if !ticket.live() || !live() || light07::day_of(view.s) != Some(true)
+             || tris.is_empty() || tris.len() % 3 != 0
+         {
+@@ -2078,11 +2331,12 @@
+         if count > u32::MAX as usize {
+             return None;
+         }
+-        let mut left = DayBudget { limit: scratch_bytes, peak: 0 };
+-        let mut offsets = day_storage::<u32>(bands + 1, &mut left).ok()?;
+-        let mut words = day_storage::<[u16; 2]>(count, &mut left).ok()?;
++        let mut offsets = day_storage::<u32>(bands + 1, &mut trial.budget).ok()?;
++        trial.bill.observe([0, offsets.capacity(), 0], 0).ok()?;
++        let mut words = day_storage::<[u16; 2]>(count, &mut trial.budget).ok()?;
++        trial.bill.observe([words.capacity(), offsets.capacity(), 0], 0).ok()?;
+         offsets.resize(bands + 1, 0u32);
+-        let limit = left.remaining() / std::mem::size_of::<u32>();
++        let limit = trial.budget.remaining() / std::mem::size_of::<u32>();
+         let mut refs = 0usize;
+         for (i, t) in tris.chunks_exact(3).enumerate() {
+             if i % 256 == 0 && !live() {
+@@ -2116,7 +2370,8 @@
+         if end as usize != refs {
+             return None;
+         }
+-        let mut ids = day_storage::<u32>(refs, &mut left).ok()?;
++        let mut ids = day_storage::<u32>(refs, &mut trial.budget).ok()?;
++        trial.bill.capture(&words, &offsets, &ids).ok()?;
+         ids.resize(refs, u32::MAX);
+         for (i, &word) in words.iter().enumerate().rev() {
+             if i % 256 == 0 && !live() {
+@@ -2134,7 +2389,21 @@
+         {
+             return None;
+         }
++        if trial.bill.held != u64::try_from(trial.budget.peak).ok()? {
++            return None;
++        }
++        trial.issued = true;
+         Some(Self { ticket, grid, tris, words, offsets, ids })
++    }
++
++    /// End the private packed loan before retrying the ordinary route.
++    pub fn release(self, bill: &mut DayCsrCharge) -> Result<(), Fault> {
++        if bill.slots != [self.words.capacity(), self.offsets.capacity(), self.ids.capacity(), 0] {
++            bill.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
++        drop(self);
++        bill.observe([0; 3], 0)
+     }
+ 
+     /// Worker path. A successful empty range proves absence even when this
+@@ -2644,8 +2913,10 @@
+                 Some(allowed) => charge.reserved != allowed || charge.peak > allowed
+                     || charge.budget_refused || charge.retained == 0 || workers == 0
+                     || concurrent_csr != 0 || csr.held != 0,
++                // Without a projection P2 passes the measured CSR peak
++                // as the overlap. Both that and zero give the same bill.
+                 None => *charge != ProjectionCharge::default() || workers != 0
+-                    || concurrent_csr != 0 || csr.peak == 0
++                    || csr.peak == 0
+                     || csr.scatter.iter().zip(self.scatter).any(|(&got, need)| got < need),
+             };
+         Ok(r)
+@@ -3371,6 +3642,76 @@
+ }
+ 
+ impl<'a> DayNarrow<'a> {
++    /// Exclusive ordinary CSR build, including the initial borrow, a
++    /// possible band growth and the real scatter cursor. Never issue a
++    /// new BinTag on error. The caller owns all three retained buffers.
++    #[allow(clippy::too_many_arguments)]
++    pub fn build_charged(
++        plan: &dirty::Plan, actual: dirty::AsStamp, tris: &'a [V], rows: u32,
++        band: &'a mut Vec<[u16; 2]>, start: &'a mut Vec<u32>, list: &'a mut Vec<u32>,
++        limit: u64, bill: &mut DayCsrCharge, live: impl Fn() -> bool,
++    ) -> Result<Self, Fault> {
++        bill.capture(band, start, list)?;
++        let key = plan.key();
++        let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
++        let req = plan.upload_with_columns(plan.base_key(), columns).map_err(|_| Fault::Snapshot)?;
++        let view = req.view();
++        if !live() || !req.live() || !actual.matches(key)
++            || actual.vertex_count().ok() != Some(tris.len())
++            || req.bin_key(tris.len(), rows).is_none()
++            || req.coarse().is_some_and(|ids| ids.is_empty())
++            || light07::day_of(view.s) != Some(true)
++            || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++        {
++            return Err(Fault::Snapshot);
++        }
++        let selected = plan.paths().ok_or(Fault::Snapshot)?.selected;
++        let path = super::upload::Paths::from_bits(selected).ok_or(Fault::Check)?;
++        if key.inputs.selection >> 32 != u64::from(FLAG_UPPER | FLAG_LOWER)
++            || path.fused || path.quad != super::upload::Quad::Off
++            || path.day_projection || path.reuse_bins || path.cluster && path.runs
++            || !plan.all() && (path.merge_gap || path.runs || path.cluster)
++            || !plan.matches_backend(columns, path.direct, path.runs)
++        {
++            return Err(Fault::Check);
++        }
++        let grid = BinGrid::new(view, rows).ok_or(Fault::Grid)?;
++        let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
++        let count = actual.triangles;
++        let bands = view.grid[1].div_ceil(rows) as usize;
++        start.clear();
++        list.clear();
++        bill.prepare_band(band, start, list, count, limit)?;
++        bill.admit(start.capacity(), bands + 1, limit)?;
++        let mut invalid = false;
++        let pass = plan.with_as_chunks(actual, tris, 1024, |first, chunk| {
++            if !live() || first != band.len() {
++                return Err(dirty::Error::Stale);
++            }
++            for face in chunk.chunks_exact(3) {
++                let Some(span) = grid.project([face[0], face[1], face[2]]) else {
++                    invalid = true;
++                    return Err(dirty::Error::InvalidInput);
++                };
++                band.push(span.bands());
++            }
++            Ok(())
++        });
++        if pass.is_err() || band.len() != count {
++            band.clear();
++            return Err(if invalid { Fault::NonFinite } else { Fault::Snapshot });
++        }
++        bill.scatter(band, start, list, bands, limit, || live() && req.live())?;
++        let [peak, held] = bill.finish()?;
++        let mut result = Self::borrow(plan, actual, tris, rows, band, start, list)?;
++        if !live() || !req.live() || result.bytes[0] != held {
++            return Err(Fault::Snapshot);
++        }
++        result.bytes = [held, peak];
++        guard.handoff();
++        Ok(result)
++    }
++
+     pub fn borrow(
+         plan: &dirty::Plan, actual: dirty::AsStamp, tris: &'a [V], rows: u32,
+         band: &'a Vec<[u16; 2]>, start: &'a Vec<u32>, list: &'a Vec<u32>,
+@@ -3380,16 +3721,17 @@
+         frozen_day_indexed(plan, &request, actual, tris, rows, band, start, list,
+             plan.all(), FLAG_UPPER | FLAG_LOWER, false, true, false)?;
+         let held = day_csr_bytes(band, start, list)?;
+-        let fill = 4 * u64::from(request.view().grid[1].div_ceil(rows));
+-        let bytes = [held, held.checked_add(fill).ok_or(Fault::Size)?];
++        // An immutable borrow after scatter cannot see a dead allocation
++        // or the old side of a realloc. Never mint a receipt from shape.
++        let bytes = [held, u64::MAX];
+         if !request.live() {
+             return Err(Fault::Snapshot);
+         }
+         Ok(Self { request, tris, rows, start, list, bytes, near: columns & super::layout::COL_NEAR != 0 })
+     }
+ 
+-    /// [live CSR capacities, CSR plus P2's fill payload at scatter].
+-    /// The two columns overlap. Neither includes the producer or planes.
++    /// Legacy order [held, peak]. A borrow-only peak is unknown (MAX).
++    /// For checked billing use the original job's DayCsrCharge::finish.
+     pub fn peak_bytes(&self) -> [u64; 2] {
+         self.bytes
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R24 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R25 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "df6b8ef2a69824f746c82bddae97c22bc3312f61be8efcad76cfe505157196ae"
++PAYLOAD_SHA = "1ea493dcb3caad734d8c46a08b3c77845127929655801633348362adfa08beeb"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R24 S1.') or not src.startswith(b"//! R02 07/S1 R24."):
+-        raise ValueError("S1 requires the R24 pair")
++    if not body.startswith(b'"""R25 S1.') or not src.startswith(b"//! R02 07/S1 R25."):
++        raise ValueError("S1 requires the R25 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R24 patch")
++        raise ValueError("S1 payload differs from this R25 patch")
+     return src, sha256(body).digest()
+ 
+ 

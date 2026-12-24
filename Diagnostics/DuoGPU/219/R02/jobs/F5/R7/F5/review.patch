@@ -1,0 +1,623 @@
+--- a/assembly_check.py
++++ b/assembly_check.py
+@@ -42,5 +42,5 @@
+     expected={'material':patch.transform,'height':patch.transform_height,'prefetch':patch.transform_prefetch}
+     check(patch.ARMS==expected,'unexpected public registry')
+-    for key in ('light','winner','interleave','defer_air','stream','neighbour','zero_lake','zero_spray'):
++    for key in ('light','winner','interleave','defer_air','stream','neighbour','zero_lake','zero_spray','contact'):
+         exact_reject(lambda:patch.apply(base,arm=key),'F5 unknown arm')
+     try:
+@@ -56,5 +56,5 @@
+     finally:
+         del patch.ARMS['stream']
+-    print('8 keys: exact unknown arm. Simulated stream admission detected by registry and directory-reason mismatch.')
++    print('9 keys: exact unknown arm. Simulated stream admission detected by registry and directory-reason mismatch.')
+ 
+ 
+@@ -97,5 +97,5 @@
+                 if tag=='height' and mode=='split':
+                     other=HERE/'evidence'/'prefetch-split'/file.name
+-                    check(out.replace('R6 height split','R6 prefetch split')==other.read_text(),'split differs')
++                    check(out.replace('R7 height split','R7 prefetch split')==other.read_text(),'split differs')
+                 if mode=='on' and lib=='hardware':
+                     delta=(HERE/'evidence'/(tag+'.patch')).read_text()
+--- /dev/null
++++ b/contact.py
+@@ -0,0 +1,52 @@
++"""JF5-R6-01. CPU-only part 7 and isolated AO probes. No exported Metal transform."""
++from pathlib import Path
++import sys
++import patch
++from verify import fn, wrap, translate, HERE, check, compile_cpu
++
++
++def run(root):
++    libs=patch.frozen(root)
++    shared=(HERE/'cpu.cpp').read_text().split('// @MSL')[0]
++    # Record the deterministic response in addition to ray inputs, separately from AO.
++    shared=patch._replace(shared,'return {r*.23f+.41f,hitWeight};',
++                         'record(r*.23f+.41f);record(hitWeight);return {r*.23f+.41f,hitWeight};')
++    code=calls=''
++    reference=None
++    for i,lib in enumerate(patch.LIBS):
++        src=libs[lib]
++        original=fn(src,'landscape')
++        check('(_e5.xyz + _e9.xyz)) : s_22.local;' in original,'part 7 position convention')
++        body=translate(fn(wrap(src),'landscape'))
++        a=body.index('metal::float2 foot_3 =')
++        b=body.index('metal::float3 lake_2 =',a)
++        check(body.index(' = water_radiance(')<a and body[b:].split(';')[0].endswith(' * contact_2'),'lake order')
++        block=body[a:b].strip()
++        if reference is None:reference=block
++        check(block==reference and block.count(';')==7,'contact drift')
++        print(lib,'part 7 contact CPU slice',patch._hash(block),flush=True)
++        helpers=['packet','rotate','sat','gradient','water_light','wash_phase','shore_wash',
++                 'period_has','no_direct_sun','sunset','at_night','afterglow','twilight','sunColor','water_radiance']
++        code+='namespace test_'+lib+' {\n'+translate('\n'.join(fn(src,n) for n in helpers))+'\n'
++        for name in ('A','split','on'):
++            replacement=block if name=='A' else (
++                'Pair value=evaluate(p_72,_e263,'+('true' if name=='on' else 'false')+',snapshot);\n'
++                'float hull_ao=value.h,contact_2=value.c; took=value.fast;')
++            result=patch._replace(body,block,replacement+'''
++        seen={hull_ao,contact_2,took};
++        packetX=_e263.x; mirror=mirror_ray; normal=water_n;''')
++            code+='namespace '+name+' {\n'+result+'\n}\n'
++        code+='}\n'
++        calls+=f'run("{lib}",{i},'+','.join('test_'+lib+'::'+n+'::landscape' for n in ('A','split','on'))+');\n'
++    saturated=reference[reference.index('float hull_ao ='):]
++    for expr in ('metal::smoothstep(0.32f, 1.39f, hull + (0.42f * _e263.x))',
++                 'metal::smoothstep(-1.0f, 2.56f, pier + (0.53f * _e263.x))'):
++        saturated=patch._replace(saturated,expr,'1.f')
++    unit=(HERE/'contact_cpu.cpp').read_text()
++    for key,value in [('FULL',reference),('SATURATED',saturated),('KERNELS',code),('CALLS',calls)]:
++        unit=patch._replace(unit,'// @'+key,value)
++    for opt in (False,True,'stress'):
++        compile_cpu(shared+unit,'contact',opt)
++
++
++if __name__=='__main__':run(Path(sys.argv[1]))
+--- /dev/null
++++ b/contact_cpu.cpp
+@@ -0,0 +1,186 @@
++// The proof is scoped to the frozen layout and a small, explicit test domain.
++// A changed generation may call its full current reference, never use this shortcut.
++#include <cassert>
++struct State{
++    unsigned scene=218,layout=218;
++    bool canonical=true,validFrame=true,nondegenerate=true;
++} snapshot;
++struct Pair{float h,c;bool fast;};
++Pair seen;
++bool took;
++float packetX;
++float3 mirror,normal;
++uint bits(float f){uint u;memcpy(&u,&f,4);return u;}
++bool same(Pair a,Pair b){return bits(a.h)==bits(b.h)&&bits(a.c)==bits(b.c);}
++bool bounded(float v,float lim){return std::isfinite(v)&&std::abs(v)<=lim;}
++bool admit(float3 p,float wave,State s){
++    return s.scene==s.layout && s.canonical && s.validFrame && s.nondegenerate &&
++        bounded(p.x,32768) && bounded(p.y,32768) && bounded(p.z,32768) &&
++        bounded(wave,1) && std::abs(p.x+7936.f)>=32.f;
++}
++Pair full(float3 p_72,float3 _e263){
++    // @FULL
++    return {hull_ao,contact_2,false};
++}
++Pair upper(){
++    // @SATURATED
++    return {hull_ao,contact_2,true};
++}
++Pair evaluate(float3 p,float3 wave,bool on,State s){
++    if(on && admit(p,wave.x,s))return upper();
++    return full(p,wave);
++}
++void directed(){
++    int n=0,far=0,guards=0,centres=0,halves=0;
++    auto probe=[&](float3 p,float wave,bool expect,State s=State{}){
++        float3 w={wave,0,0};
++        Pair a=full(p,w),b=evaluate(p,w,true,s);
++        assert(b.fast==expect && same(a,b));
++        ++n;far+=b.fast;
++        return b;
++    };
++    for(float sign:{-1.f,1.f}){
++        float edge=-7936+sign*32;
++        for(float x:{nextafterf(edge,-65536.f),edge,nextafterf(edge,65536.f)})
++        for(float z:{4905.2f,4908.f,4912.f,4916.f,4948.f,4980.f})
++        for(float w:{-1.f,0.f,1.f,nextafterf(1.f,0),nextafterf(-1.f,0),
++                     nextafterf(1.f,65536.f),nextafterf(-1.f,-65536.f)}){
++            bool xOK=sign>0?x>=edge:x<=edge;
++            probe(float3{x,738,z},w,xOK&&w>=-1&&w<=1);
++        }
++        for(int axis=0;axis<3;++axis){
++            float3 p={edge,738,4912};
++            p[axis]=sign*32768;probe(p,0,true);
++            p[axis]=nextafterf(p[axis],sign*65536.f);probe(p,0,false);
++        }
++        // Hull-only and stale-local-origin mutants both erase real pier contact.
++        float3 end={-7936+sign*17,738,4912};
++        Pair orig=probe(end,0,false);
++        assert(!same(orig,upper()) && std::abs(end.x+7936.f)>12);
++        float3 cameraLocal=end-float3{sign*2048,0,-512};
++        assert(admit(cameraLocal,0,State{}) && !same(orig,upper()));
++        // Translated layout, using the inverse translation as the current exact reference.
++        float3 shift={sign*16384,0,-8192},now=end+shift;
++        State moved{219,219,false,true,true};
++        auto current=[&](float3 world,State s){
++            if(admit(world,0,s))return upper();
++            return full(world-shift,float3(0));
++        };
++        assert(same(current(now,moved),orig) && !same(current(now,State{}),orig));
++        assert(same(current(end,moved),upper()) && !same(current(end,moved),orig));
++    }
++    for(int i=0;i<=10;++i){
++        float x=-7936+4.8f*(i*.5f-2.5f);
++        for(float px:{nextafterf(x,-65536.f),x,nextafterf(x,65536.f)}){
++            Pair b=probe(float3{px,738,4905.2f},0,false);
++            if(i%2)++halves;else{assert(b.h<1);++centres;}
++        }
++    }
++    for(float x:{-7954.f,-7918.f,-7938.5f,-7933.5f})
++        for(float z:{4908.f,4912.f,4916.f,4980.f})probe(float3{x,738,z},0,false);
++    for(State invalid:{State{219,218},State{219,219,false},State{218,218,true,false},
++                       State{218,218,true,true,false}}){
++        probe(float3{1024,0,4912},0,false,invalid);++guards;
++    }
++    // Large wave invalidates the bound even at exactly 32 m.
++    assert(!same(probe(float3{-7904,738,4912},-32,false),upper()));
++    int rejected=0;
++#ifndef __FAST_MATH__
++    for(float v:{NAN,INFINITY,-INFINITY})for(int k=0;k<4;++k){
++        float3 p={1024,738,4912},w={0,0,0};
++        if(k<3)p[k]=v;else w.x=v;
++        assert(!evaluate(p,w,true,State{}).fast);++rejected; // no claim on invalid reference value
++    }
++#endif
++    std::printf("contact directed=%d far=%d centers=%d halfSlots=%d invalidState=%d nonfiniteFallback=%d hullOnly/localOrigin/movedLayout/largeWave mutants detected\n",
++                n,far,centres,halves,guards,rejected);
++}
++// @KERNELS
++struct Capture{
++    Pair ao;
++    float wave;
++    float3 n,r;
++    float4 out;
++    std::vector<uint> events;
++    int hits;
++};
++struct Delta{
++    int ao=0,wave=0,normal=0,ray=0,out=0,events=0,hits=0;
++    int changed=0,fastChanged=0,preFog=0,farAO=0,farOut=0;
++    void add(int index,const char* tag,const Capture& a,const Capture& b){
++        int before=ao+wave+normal+ray+out+events+hits;
++
++        // Last seven words are fog marker, color, position. All service calls precede it.
++        for(auto stream:{&a.events,&b.events})
++            assert(stream->size()>=7 && (*stream)[stream->size()-7]==bits(10.f));
++        preFog+=a.events.size()!=b.events.size() ||
++                !std::equal(a.events.begin(),a.events.end()-7,b.events.begin());
++        farAO+=b.ao.fast&&!same(a.ao,b.ao);
++        farOut+=b.ao.fast&&memcmp(&a.out,&b.out,16)!=0;
++        if(!out && memcmp(&a.out,&b.out,16)!=0){
++            for(int j=0;j<4;++j)if(bits(a.out[j])!=bits(b.out[j])){
++                std::printf(" first output %s i=%d fast=%d lane=%d out=%08x/%08x packet=%08x/%08x hull=%08x/%08x contact=%08x/%08x\n",
++                    tag,index,int(b.ao.fast),j,bits(a.out[j]),bits(b.out[j]),bits(a.wave),bits(b.wave),
++                    bits(a.ao.h),bits(b.ao.h),bits(a.ao.c),bits(b.ao.c));
++                break;
++            }
++        }
++        ao+=!same(a.ao,b.ao);wave+=bits(a.wave)!=bits(b.wave);
++        normal+=memcmp(&a.n,&b.n,12)!=0;ray+=memcmp(&a.r,&b.r,12)!=0;
++        out+=memcmp(&a.out,&b.out,16)!=0;events+=a.events!=b.events;hits+=a.hits!=b.hits;
++        if(before!=ao+wave+normal+ray+out+events+hits){
++            if(!changed)std::printf(" first %s i=%d fast=%d packet=%08x/%08x hull=%08x/%08x contact=%08x/%08x\n",
++                tag,index,int(b.ao.fast),bits(a.wave),bits(b.wave),bits(a.ao.h),bits(b.ao.h),bits(a.ao.c),bits(b.ao.c));
++            ++changed;fastChanged+=b.ao.fast;
++        }
++    }
++    void report(const char* tag){
++        std::printf(" %s delta AO=%d wave=%d normal=%d ray=%d output=%d eventTrace=%d callCount=%d\n",
++                    tag,ao,wave,normal,ray,out,events,hits);
++        std::printf(" %s beforeFog=%d farAO=%d farOut=%d\n",tag,preFog,farAO,farOut);
++        std::printf(" %s changed=%d onFar=%d onFallback=%d %s\n",tag,changed,fastChanged,changed-fastChanged,
++                    changed?"HOLD divergence":"no delta in sample");
++#ifndef __OPTIMIZE__
++        assert(!changed);
++#endif
++    }
++};
++template<class Fn>void run(const char* lib,int slot,Fn a,Fn split,Fn on){
++    Delta ds,dt;
++    int far=0,contacts=0,hits=0,forced=0;
++    for(int i=0;i<4096;++i){
++        float side=i%2?-1.f:1.f,edge=-7936+side*32;
++        float xs[]={nextafterf(edge,-65536.f),edge,nextafterf(edge,65536.f),
++                    -7936+side*17,-7936+4.8f*((i/16)%6-2.5f),-7936+4.8f*((i/16)%5-2.f),
++                    side*20000,-7936.f};
++        float zs[]={4905.2f,4912,4908,4916,4948,4980,18000,-20000};
++        float3 p={xs[(i/2)%8],738,zs[(i/96)%8]};
++        Globals g={};g.origin={i%3?0.f:2048.f,0,-512,0};
++        float3 local=p-g.origin.xyz;
++        g.eye.xyz=local+float3{8,120,12};g.eye.w=.13f*i;g.optics.x=i%11?1:0;
++        g.sun={.5f,.22f,-.8f,slot==1?1.f:slot==2?.24f:0.f};
++        Surface surf={local,{0,1,0},{.42f,.28f,1.2f,i%4?.3f:1.01f}};
++        bedHeight=737;hitWeight=.7f;
++        snapshot=State{};if(i%13==0)snapshot.layout=217;
++        auto exec=[&](Fn f){
++            events.clear();sceneCalls=0;took=false;
++            float4 out=f(surf,p,121,.4f,.8f,.75f,g,Tex{1},Samp{},Tex{2},Tex{3},Tex{4},
++                         type_15{5},AS{6},AS{7},type_15{8},AS{9},Tex{10},_mslBufferSizes{});
++            return Capture{seen,packetX,normal,mirror,out,events,sceneCalls};
++        };
++        auto ref=exec(a),base=exec(split),trial=exec(on);
++        assert(!ref.ao.fast && !base.ao.fast && trial.ao.fast==admit(p,trial.wave,snapshot));
++        assert(ref.hits==int(g.optics.x>.5f) && !ref.events.empty());
++        for(int j=0;j<4;++j)assert(std::isfinite(ref.out[j]));
++        far+=trial.ao.fast;contacts+=ref.ao.c<1;hits+=ref.hits;
++        forced+=i%13==0 && std::abs(p.x+7936.f)>=32 && !trial.ao.fast;
++        ds.add(i,"split",ref,base);dt.add(i,"on",ref,trial);
++    }
++    assert(far && contacts && hits && forced);
++    std::printf("%s N=4096 fast=%d contact=%d rayCalls=%d staleFallback=%d\n",lib,far,contacts,hits,forced);
++    ds.report("split");dt.report("on");
++}
++int main(){
++    directed();
++    // @CALLS
++}
+--- a/inheritance.py
++++ b/inheritance.py
+@@ -9,10 +9,10 @@
+ 
+ def audit(batch):
+-    root=batch/'reviews/R5/F5'
+-    check(sha256((root/'input.sha256').read_bytes()).hexdigest()=='aba53352d5e2e184e42367e0600cba6d75f4a4e67ad4be86d3a4db95459c0955','parent fingerprint')
++    root=batch/'reviews/R6/F5'
++    check(sha256((root/'input.sha256').read_bytes()).hexdigest()=='158aee35619f74083099320c2468f4f41ae3f72445b01c484d883fbd668ee4a1','parent fingerprint')
+     for item in (root/'input.sha256').read_text().splitlines():
+         expected,file=item.split('  ',1)
+         check(sha256((root/'input'/file).read_bytes()).hexdigest()==expected,file)
+-    print('Frozen R5 parent verified',len((root/'input.sha256').read_text().splitlines()))
++    print('Frozen R6 parent verified',len((root/'input.sha256').read_text().splitlines()))
+     parent=root/'input/F5'
+     a=patch.frozen(batch/'baseline/A1')
+@@ -27,5 +27,5 @@
+                 old=(parent/path).read_text()
+                 new=(HERE/path).read_text()
+-                expected=patch._replace(old,'// duo219 F5 R5 ','// duo219 F5 R6 ')
++                expected=patch._replace(old,'// duo219 F5 R6 ','// duo219 F5 R7 ')
+                 check(expected==new,'nontrivial delta '+str(path))
+                 m=patch._mask(new)
+--- a/interleave.py
++++ b/interleave.py
+@@ -58,6 +58,6 @@
+                 if line.startswith('CASE,'):rows.append(line[5:])
+                 else:print(line)
+-            check(len(rows)==2304,'directed count')
+-            table=('opaquePolicy,queryPolicy,terrainPolicy,source,candidateDistance,material1,terrainDistance,cityBound,admissionID,resolvedDistance,reliefBound,original,trial,kind,id,bounceD,R,G,B,W\n'
++            check(len(rows)==4608,'directed count')
++            table=('opaque,rayX,rayY,rayZ,opaquePolicy,queryPolicy,terrainPolicy,source,candidateDistance,material1,terrainDistance,cityBound,admissionID,resolvedDistance,reliefBound,original,trial,kind,id,bounceD,R,G,B,W\n'
+                    +'\n'.join(rows)+'\n')
+             dest=HERE/('preempt-'+name+('-O2' if fast else '-O0')+'.csv')
+--- a/interleave_cpu.cpp
++++ b/interleave_cpu.cpp
+@@ -2,5 +2,6 @@
+ #include <cassert>
+ int opaquePolicy,cityPolicy,terrainPolicy;
+-bool focus=false;
++bool focus=false,inject=false;
++int farCut=0,farReplay=0,wrongWin=0;
+ int changedDistance=0,rejectedMaterial=0,replacedAndRejected=0,smallId=0,cut=0,replayed=0;
+ float opaque;
+@@ -69,5 +70,15 @@
+     // Only the inland wrappers may request the CPU cut. Sea and glass are controls.
+     bool inland=route==Lake || route==Paving;
++    // Fault only the distance seen by the speculative probe. No hardware error model.
++    float saved=opaque;
++    if(inject)opaque=step4(step4(saved,INFINITY),INFINITY);
+     run(inland?inland_only:scene_ray);
++    opaque=saved;
++    if(inject){
++        assert(inland && ref.kind==2 && ref.id==1 && ref.d==cityD && cityD<terrainD);
++        assert(originalOrder=="CRMT" && order=="Pt" && skipped && logbook.kind==3 && logbook.d==terrainD);
++        ++wrongWin;
++        return result;
++    }
+     assert(ref.kind==logbook.kind && ref.id==logbook.id);
+     assert(std::equal(ref.queries.end()-5,ref.queries.end(),logbook.queries.end()-5));
+@@ -75,8 +86,8 @@
+     assert(std::equal(ref.queries.begin(),ref.queries.begin()+11*ref.rays,logbook.queries.begin()));
+     if(focus){
+-        float lo=12.f-.002f;
++        float lo=opaque-.002f;
+         bool allow=cityD!=lo || !(cityPolicy&1);
+         int id=allow?1:2;
+-        float d=allow?cityD:12.f;
++        float d=allow?cityD:opaque;
+         bool reject=surface[id].w<.5f;
+         bool strict=terrainD<step4(lo,0);
+@@ -88,9 +99,13 @@
+         assert(ref.queries.size()==27 && val(9)==d && val(10)==id && val(19)==6.f);
+         if(strict){
+-            ++cut; changedDistance+=d<12; rejectedMaterial+=reject;
+-            replacedAndRejected+=d<12 && reject;smallId+=id==1 && d==12;
++            ++cut; changedDistance+=d<opaque; rejectedMaterial+=reject;
++            replacedAndRejected+=d<opaque && reject;smallId+=id==1 && d==opaque;
+         }else ++replayed;
+-        std::printf("CASE,%d,%d,%d,%s,%.9g,%.0f,%.9g,%.9g,%d,%.9g,%.9g,%s,%s,%d,%d,%08x,%08x,%08x,%08x,%08x\n",
+-             opaquePolicy,cityPolicy,terrainPolicy,route==Lake?"lake":"paving",cityD,surface[1].w,
++        if(opaque>1000){
++            farCut+=strict;farReplay+=!strict;
++            assert(r.x>.47f && r.y>.35f && r.y<.37f);
++        }
++        std::printf("CASE,%.9g,%.9g,%.9g,%.9g,%d,%d,%d,%s,%.9g,%.0f,%.9g,%.9g,%d,%.9g,%.9g,%s,%s,%d,%d,%08x,%08x,%08x,%08x,%08x\n",
++             opaque,r.x,r.y,r.z,opaquePolicy,cityPolicy,terrainPolicy,route==Lake?"lake":"paving",cityD,surface[1].w,
+              terrainD,ref.cityBound,id,d,ref.reliefBound,originalOrder.c_str(),order.c_str(),ref.kind,ref.id,
+              ref.queries[22],ref.queries[23],ref.queries[24],ref.queries[25],ref.queries[26]);
+@@ -146,4 +161,5 @@
+         // Oblique pavement rays exact at a 3:4:5 ratio.
+         g.eye.xyz=p+float3{0,ray.y>0?.6f*dist:-.6f*dist,-.8f*dist};
++        if(focus && ray.x!=0)g.eye.xyz=p+float3{-ray.x,ray.y,-ray.z}*dist;
+         expect=g.optics.x>=.5f && g.origin.w<=.5f && dist<3900 && ray.y>0;
+         // @PAVING
+@@ -155,4 +171,5 @@
+     assert(skyCalls-sky==(which==Lake || which==Paving));
+     assert(st.calls-before==int(expect));st.early+=!expect;
++    if(inject)--st.calls; // account the intentionally wrong trajectory separately
+ }
+ 
+@@ -193,13 +210,21 @@
+             }
+         }
+-        focus=true;
+-        opaque=12;
+-        float lo=opaque-.002f,step=step4(lo,0);
+-        for(float d:{lo,nextafterf(lo,INFINITY),opaque})for(float w:{0.f,131073.f})
+-        for(float t:{step,nextafterf(step,0),8.f})for(Route k:{Lake,Paving}){
+-            cityD=d;surface[1].w=w;terrainD=t;
+-            caller(k,g,p,ray,300);
+-        }
+-        focus=false;
++        for(float first:{12.f,1088.f}){
++            focus=true;opaque=first;
++            float3 direction=first>1000?float3{.48f,.36f,.8f}:ray;
++            float lo=opaque-.002f,step=step4(lo,0);
++            for(float d:{lo,nextafterf(lo,INFINITY),opaque})for(float w:{0.f,131073.f})
++            for(float t:{step,nextafterf(step,0),8.f})for(Route k:{Lake,Paving}){
++                cityD=d;surface[1].w=w;terrainD=t;
++                caller(k,g,p,direction,300);
++            }
++            if(first>1000){
++                inject=true;
++                cityD=nextafterf(lo,INFINITY);terrainD=nextafterf(cityD,INFINITY);
++                for(Route k:{Lake,Paving})caller(k,g,p,direction,300);
++                inject=false;
++            }
++            focus=false;
++        }
+         surface[1].w=131073;
+         opaque=cityD=12;
+@@ -238,5 +263,8 @@
+     std::printf("oblique inland flight prefix and bound mixed air/city/terrain=%d/%d/%d skips=%d\n",mixedAir,mixedCity,mixedTerrain,mixedSkip);
+     assert(wrongClosed==32 && wrongOpen==32 && raw6==64);
+-    assert(cut==1536 && replayed==768 && changedDistance && rejectedMaterial && replacedAndRejected && smallId);
++    assert(cut==3072 && replayed==1536 && changedDistance && rejectedMaterial && replacedAndRejected && smallId);
++    assert(farCut==1536 && farReplay==768 && wrongWin==128);
++    std::printf("far 1088m cut=%d replay=%d step4=%.9g synthetic +8ulp probe wrong winner=%d/128 (excluded from equality counts)\n",
++        farCut,farReplay,1088.f-step4(1088.f,0),wrongWin);
+     std::printf("directed cut=%d replay=%d cutWithDistanceChange=%d cutWithRejection=%d both=%d lowIdTie=%d\n",
+         cut,replayed,changedDistance,rejectedMaterial,replacedAndRejected,smallId);
+--- /dev/null
++++ b/review_check.py
+@@ -0,0 +1,86 @@
++"""Check the R7 CPU evidence, including intentionally divergent outputs, on the recorded toolchain."""
++import csv
++import re
++from collections import Counter
++from pathlib import Path
++from hashlib import sha256
++from patch import LIBS
++from verify import check, HERE
++
++
++def blocks(s,tag):
++    parts=s.split(tag+' -O')
++    check(len(parts)==4,tag+' flags')
++    for i,(part,flags) in enumerate(zip(parts[1:],('0 -ffp-contract=off','2 -ffp-contract=fast','2 -ffast-math'))):
++        check(part.splitlines()[0]==flags,tag+' order')
++        rows=re.split(r'^(\w+) N=',part,flags=re.M)
++        check(tuple(rows[1::2])==LIBS,tag+' missing library')
++        for name,body in zip(rows[1::2],rows[2::2]):
++            yield i,name,body
++
++
++def metrics(body,key):
++    matches=re.findall('^ '+key+r' (.*)$',body,re.M)
++    check(len(matches)==1,key)
++    return dict((k,int(v)) for k,v in re.findall(r'(\w+)=(\d+)',matches[0]))
++
++
++def contact(s):
++    check(s.count('contact directed=320 far=126')==3,'directed')
++    for i,name,body in blocks(s,'contact'):
++        check(body.startswith('4096 fast=1418 contact=1104 rayCalls=3723 staleFallback=118'),'contact samples')
++        for variant in ('split','on'):
++            mode=i if variant=='on' and name in ('hardware','night') else 0
++            wave=(0,616,2043)[mode]
++            color=7 if mode==2 else 0
++            check(metrics(body,variant+' delta')==dict(AO=color,wave=wave,normal=0,ray=0,
++                  output=color,eventTrace=color,callCount=0),'contact differences')
++            check((' '+variant+' beforeFog=0 farAO=0 farOut=0\n') in body,'contact trace')
++            check((' '+variant+' changed='+str(wave)+' ') in body,'contact count')
++    check(s.count('first output on i=375 fast=0 lane=0 out=3cf28980/3cf28982')==2,'fast-math witness')
++
++
++def zero(s):
++    lake,spray=s.split('spray standalone')
++    for tag,text in [('lake',lake),('spray',spray)]:
++        for i,name,body in blocks(text,tag+'-zero'):
++            check(body.startswith('8192 ') and ' HOLD '+name+':' in body,'zero samples')
++            check(not any(metrics(body,'split').values()),'split drift')
++            m=metrics(body,'on')
++            fast_lake=i==2 and tag=='lake'
++            dead=(2208,2154,2154+(name not in ('hardware','night')))[i] if tag=='lake' else (3232,3210,3210)[i]
++            check(m['deadWhiteOrSpray']==dead and m['retainedSamples']==0,'inactive change')
++            check(m['output']==([23,32,44,35,20][LIBS.index(name)] if fast_lake else 0),'output')
++            check(bool(m['liveAny'])==fast_lake,'live delta')
++    check(lake.count('first output change')==5 and 'first output change' not in spray,'output witnesses')
++
++
++def run():
++    for name,probe in [('zero',zero),('contact',contact)]:
++        s=(HERE/(name+'.txt')).read_text()
++        probe(s)
++        for bad in (s.replace('hardware N=','missing N=',1),s.replace('output=0','output=1',1),s.split('-ffast-math')[0]):
++            try:probe(bad)
++            except (AssertionError,ValueError):continue
++            raise AssertionError('log mutant survived')
++        print(name,'five library records in all three modes, known differences reproduced. Wrong library, split and truncated logs rejected.')
++    log=(HERE/'interleave.txt').read_text()
++    check(log.count('synthetic +8ulp probe wrong winner=128/128')==4,'wrong winner')
++    files=sorted(HERE.glob('preempt-*.csv'))
++    check(len(files)==4,'trace count')
++    for p in files:
++        check(sha256(p.read_bytes()).hexdigest() in log,p.name)
++        with p.open() as f:rows=list(csv.DictReader(f))
++        check(len(rows)==4608,'directed rows')
++        keys=Counter()
++        for r in rows:
++            check((r['original'],r['kind'],r['id'])==('CRMT','3','11'),'winner')
++            keys[(r['opaque'],r['source'],r['trial'])]+=1
++        check(keys==Counter({(x,src,t):n for x in ('12','1088') for src in ('lake','paving')
++                    for t,n in [('Pt',768),('PtCRMT',384)]}),'coverage')
++        print(p.name,len(rows),'distance and route partitions complete')
++    check((HERE/'vectors.txt').read_text().count('doubleSignWrong=1 >= mutant caught=5')==2,'grazing')
++    print('CPU evidence complete. HOLD. No claim on GPU or scene dispatch.')
++
++
++if __name__=='__main__':run()
+--- a/vectors.py
++++ b/vectors.py
+@@ -25,5 +25,6 @@
+         sign='((metal::dot(n_8, ray_6) > 0.0) ? n_8 : -(n_8))'
+         # The mutations are applied to the actual CPU expressions, not to the reference.
+-        variant=patch._replace(variant,sign,'(fault==1?n_8:(fault==2?-('+sign+'):'+sign+'))')
++        variant=patch._replace(variant,sign,'(fault==1?n_8:(fault==2?-('+sign+'):(fault==5?'+
++                               sign.replace('> 0.0','>= 0.0')+':'+sign+')))')
+         sea=patch._replace(sea,'metal::float3 rayRT =', 'if(fault==3)slopeRT=metal::float2(0.0);\n metal::float3 rayRT =')
+         sea=patch._replace(sea,'0.035, 0.0)','(fault==4?-0.035:0.035), 0.0)')
+--- a/vectors_cpu.cpp
++++ b/vectors_cpu.cpp
+@@ -39,5 +39,38 @@
+     return true;
+ }
++// Direct city_reflection inputs avoid losing the tiny component in camera subtraction.
++// Axis cases and the products by 1/2 in the cancellation example are exact.
++void grazing(){
++    Globals g={};g.optics.x=1;
++    int plus=0,minus=0,exact=0,ge=0,wideWrong=0;
++    auto test=[&](float3 n,float3 r,float expected){
++        volatile float xy=n.x*r.x+n.y*r.y;
++        float dot=xy+n.z*r.z;
++        assert(dot==expected);
++        plus+=dot>0;minus+=dot<0;exact+=dot==0;
++        wideWrong+=(inner(widen(n),widen(r))>0)!=(dot>0);
++        float3 start=(dot>0?n:-n)*.11f;
++        for(int mode:{0,5}){
++            calls=0;fault=mode;
++            city_reflection(float3(0),n,r,.25f,float3(0),g,Tex{},Samp{},Tex{},Tex{},
++                            type_15{},AS{},AS{},type_15{},AS{},Tex{},_mslBufferSizes{});
++            assert(calls==1 && !observedWater);
++            bool ok=true;
++            for(int j=0;j<3;++j){assert(dir[j]==r[j]);ok&=pt[j]==start[j];}
++            assert(ok==(mode==0 || dot!=0));ge+=!ok;
++        }
++    };
++    for(float x:{-1.e-7f,-0x1p-126f,-0.f,0.f,0x1p-126f,1.e-7f}){
++        test(float3{1,0,0},float3{x,.6f,.8f},x);
++        test(float3{0,0,-1},float3{.8f,.6f,-x},x);
++    }
++    // Half products cancel after the middle add rounds away a positive term.
++    test(float3{.70710677f,1.e-8f,.70710677f},float3{.5f,.70710677f,-.5f},0);
++    assert(plus==4 && minus==4 && exact==5 && ge==5 && wideWrong==1);
++    std::printf("direct grazing float + / - / zero=%d/%d/%d minNormal=0x1p-126 doubleSignWrong=%d >= mutant caught=%d\n",
++                plus,minus,exact,wideWrong,ge);
++}
+ int main(){
++    grazing();
+     int count[3]={},positive=0,negative=0,tangent=0,detected[5]={},near=0,mid=0,far=0;
+     float3 points[]={{0,0,0},{1,-2,4}};
+--- a/verify.py
++++ b/verify.py
+@@ -31,4 +31,5 @@
+     env=dict(os.environ,TMPDIR=str(tmp),CLANG_MODULE_CACHE_PATH=str(tmp/'modules'))
+     opts=['-O2','-ffp-contract=fast'] if fast else ['-O0','-ffp-contract=off']
++    if fast=='stress':opts=['-O2','-ffast-math']
+     print(name,*opts,flush=True)
+     subprocess.run(['/usr/bin/clang++','-std=c++17','-fno-modules',*opts,str(cpp),'-o',str(tmp/'unit')],
+--- a/zero.py
++++ b/zero.py
+@@ -81,5 +81,5 @@
+         print(arm,'standalone CPU. RG8Unorm pinned. 5 x 7 negative format, LOD and derivative mutations rejected.',flush=True)
+         unit=common+(HERE/'zero_cpu.cpp').read_text().replace('// @KERNELS',code).replace('// @RUN',run_calls).replace('@LAKE','true' if arm=='lake' else 'false')
+-        for fast in (False,True):compile_cpu(unit,arm+'-zero',fast)
++        for fast in (False,True,"stress"):compile_cpu(unit,arm+'-zero',fast)
+ 
+ 
+--- a/zero_cpu.cpp
++++ b/zero_cpu.cpp
+@@ -3,7 +3,7 @@
+ constexpr bool lakeMode=@LAKE;
+ uint bits(float v){uint u;memcpy(&u,&v,4);return u;}
+-bool canSkip(float x,bool format=true,bool explicitLOD=true,bool finiteInputs=true){
+-    return format && explicitLOD && finiteInputs && (bits(x)&0x7fffffffu)==0;
+-}
++// Texture format and explicit LOD are properties checked by zero.py.
++// This experiment is restricted to the bounded, finite fixture inputs.
++bool canSkip(float x){return x==0.f;}
+ struct Sample {int target;uint u,v,level,value;
+     bool operator==(const Sample& b)const{
+@@ -103,21 +103,40 @@
+                bits(lakeMode?ref.product:ref.weight),bits(lakeMode?trial.product:trial.weight));
+         }
++        if(!experiment.out && (diff(ref.out.xyz,trial.out.xyz)||diff(ref.out.w,trial.out.w))){
++            for(int j=0;j<4;++j)if(diff(ref.out[j],trial.out[j])){
++                std::printf("first output change i=%d lane=%d gate=%08x skip=%d A=%08x split=%08x on=%08x\n",
++                            i,j,bits(gate),int(skip),bits(ref.out[j]),bits(base.out[j]),bits(trial.out[j]));
++                break;
++            }
++        }
+         control.add(ref,base,false);experiment.add(ref,trial,skip);
+     }
+-    assert(rp && rn && skips && nonzeroGate && threshold && mask==15 && (slot!=0||washCalls));
++    #ifndef __FAST_MATH__
++    assert(rp && rn);
++#endif
++    assert(skips && nonzeroGate && threshold && mask==15 && (slot!=0||washCalls));
+     assert(reads[0]==(lakeMode?8192*3:inside) && reads[1]==reads[0]);
+     std::printf("%s N=8192 rapid(+0/-0)=%d/%d y=.06=%d falls=%d pivots=%d washCallsAll=%d tinyNonzero=%d skip=%d targetReads=%d/%d/%d\n",
+         lib,rp,rn,threshold,inside,mask,washCalls,tiny,skips,reads[0],reads[1],reads[2]);
+     control.print("split");experiment.print("on");
++    #ifndef __FAST_MATH__
+     assert(reads[2]==reads[0]-(lakeMode?3:1)*skips && !control.any && !control.dead && experiment.dead);
++#else
++    std::printf(" fast-math stress only: splitDelta=%d readCountDelta=%d signedZeroNotGuaranteed=1\n",
++                control.any,reads[2]-reads[0]+(lakeMode?3:1)*skips);
++#endif
+     if(experiment.any || experiment.dead)
+         std::printf(" HOLD %s: original intermediate or live bit pattern changed\n",lib);
+ }
+ int main(){
++#ifndef __FAST_MATH__
+     assert(canSkip(+0.f)&&canSkip(-0.f)&&!canSkip(nextafterf(0,1))&&!canSkip(-1.e-9f));
+-    assert(!canSkip(NAN)&&!canSkip(INFINITY)&&!canSkip(0,false)&&!canSkip(0,true,false)&&!canSkip(0,true,true,false));
++    assert(!canSkip(NAN)&&!canSkip(INFINITY));
+     volatile float z=0.f,bad=-1.f,inf=INFINITY;
+     assert(bits(z*bad)!=bits(z*0.f) && std::isnan(z*inf));
+-    std::printf("PASS exact signed zero, nonzero adjacent, format/derivative/finite fallback. Signed texture and infinite operand are counterexamples.\n");
++    std::printf("IEEE CPU only: +/-0, adjacent nonzero and NaN gate. Negative and infinite operands are counterexamples.\n");
++#else
++    std::printf("CPU fast-math finite samples only. No IEEE signed-zero or nonfinite assertions. Not Metal.\n");
++#endif
+     // @RUN
+ }

@@ -1,0 +1,347 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R28/P2/upload.rs	2026-12-20 09:49:34
++++ upload.rs	2026-12-20 10:07:02
+@@ -1,4 +1,12 @@
+-//! 07 / P2 · R28 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R29 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R29 (R28 N07-01/02, J07-01): `arm_budget` arms every limit of a ticket
++//! at once; `begin` refuses a budgeted ticket missing any of its direction's
++//! limits and checks the frozen day with S1 `matches_job`; columns the job
++//! may not inherit are released before seeding; plane / gather growth frees
++//! the old block first and reserves the net increase atomically (separate
++//! high-water); CSR columns and fill are admitted before allocation; plain
++//! idle workers are charged (`PeakItems.plain_workers`).
+ //!
+ //! R28 (R27 N07-03/04): every plane / gather growth is gated BEFORE it
+ //! allocates against the same-ticket approved split (`arm_work_limits`)
+@@ -650,6 +658,8 @@
+     pub claimed: u64,
+     pub s3_staging: u64,
+     pub local: u64,
++    /// R29: plain idle DuskScratch storage of workers off the page path.
++    pub plain_workers: u64,
+     pub resident: u64,
+     pub transient: u64,
+     pub total: u64,
+@@ -776,6 +786,14 @@
+         0
+     };
+     let gather = ck_mul(ck_mul(threads, tris)?, 36)?;
++    // R29 (N07-R28-02): workers off the dusk page path still instantiate a
++    // plain, idle DuskScratch — ordinary worker storage (S2
++    // `dusk_plain_worker_base`), charged here, outside the dusk receipt.
++    let plain_workers = if lower::PAGE_DUSK && !plan.fused {
++        0
++    } else {
++        ck_mul(threads, lower::dusk_plain_worker_base())?
++    };
+     let claimed = ck_mul(cap.div_ceil(64), 8)?;
+     let local = ck_mul(spec.authorised_cells.unwrap_or(cells).min(cells), 20)?;
+     let bins_or_projection = bins.max(projection);
+@@ -790,6 +808,7 @@
+         claimed,
+         spec.s3_staging_bytes,
+         local,
++        plain_workers,
+     ]
+     .into_iter()
+     .try_fold(0u64, ck_add)?;
+@@ -809,6 +828,7 @@
+         claimed,
+         s3_staging: spec.s3_staging_bytes,
+         local,
++        plain_workers,
+         resident,
+         transient,
+         total: ck_add(resident, transient)?,
+@@ -1239,7 +1259,7 @@
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+     let ws = ck_add(items.planes, items.gather)?;
+-    let rest = [items.dusk, items.claimed, work, items.local]
++    let rest = [items.dusk, items.claimed, work, items.local, items.plain_workers]
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+     let (workspace, build) = if opts.low_memory {
+@@ -3435,6 +3455,16 @@
+         self.work_limit = Some((ticket.clone(), planes, gather));
+     }
+ 
++    /// R29 (J07-R28-01): arm ALL limits of this ticket in one call, under
++    /// the same Solar lock, right after issuance. Same slots as the single
++    /// arms; `begin` refuses a budgeted ticket missing any of its direction's
++    /// limits (day: frozen plan, dusk: dusk limits; both: workspace).
++    pub fn arm_budget(&mut self, ticket: &dirty::Ticket, arm: BudgetArm) {
++        self.frozen_day = arm.frozen_day;
++        self.dusk_limit = arm.dusk.map(|(d, c)| (ticket.clone(), d, c));
++        self.work_limit = Some((ticket.clone(), arm.planes, arm.gather));
++    }
++
+     /// R15: accounting of the last finished build (None before the first).
+     pub fn last_charge(&self) -> Option<BuildCharge> {
+         self.last_charge
+@@ -3612,11 +3642,27 @@
+             let Some(pl) = local_plan else {
+                 return Err(Outcome::Rejected(Fault::Snapshot));
+             };
+-            if armed_day.as_ref().is_some_and(|f| !f.matches_ticket(pl.ticket()))
++            // R29 (N07-R28-02): the frozen day plan must be the ADMITTED one
++            // for this very job (ticket, schedule, flags), not just the ticket.
++            if armed_day.as_ref().is_some_and(|f| !f.matches_job(pl.ticket(), plan, self.flags))
+                 || armed_dusk.as_ref().is_some_and(|(t, _, _)| !t.same(pl.ticket()))
+                 || armed_work.as_ref().is_some_and(|(t, _, _)| !t.same(pl.ticket()))
+             {
+                 return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++            // R29 (N07-R28-01, J07-R28-01): a budgeted ticket must carry ALL
++            // of its direction's limits — day: frozen plan + workspace;
++            // dusk: dusk limits + workspace. Missing any → refuse now, before
++            // any allocation (never "unmetered").
++            let day = super::light07::day_of(view.s);
++            let complete_arm = armed_work.is_some()
++                && match day {
++                    Some(true) => armed_day.is_some(),
++                    Some(false) => armed_dusk.is_some(),
++                    None => false,
++                };
++            if !complete_arm {
++                return Err(Outcome::Rejected(Fault::Budget));
+             }
+         }
+         let armed_dusk = armed_dusk.map(|(_, d, c)| (d, c));
+@@ -5207,6 +5253,16 @@
+             }
+         }
+         // R28: what the workspace holds before any band grows it.
++        // R29 (N07-R28-01): limits first; columns the job may not inherit
++        // (over its approved split, or gather on an Indexed job) are released
++        // BEFORE seeding — never borrowed at a zero budget.
++        let (planes_limit, gather_limit) = job.work_limit.unwrap_or((u64::MAX, u64::MAX));
++        if indexed || job.scratch.gather_bytes() > gather_limit {
++            job.scratch.gather = Vec::new();
++        }
++        if job.scratch.planes_bytes() > planes_limit {
++            job.scratch.planes = Vec::new();
++        }
+         let ws_planes0 = job.scratch.planes_bytes();
+         let ws_gather0 = job.scratch.gather_bytes();
+         let Scratch {
+@@ -5329,8 +5385,12 @@
+         // the workspace already holds; gated limits from `arm_work_limits`.
+         let planes_cell = AtomicU64::new(ws_planes0);
+         let gather_cell = AtomicU64::new(ws_gather0);
++        // R29 (N07-R28-02): current-holding counters (released blocks are
++        // subtracted) plus separate high-water marks (fetch_max).
++        let planes_peak = AtomicU64::new(ws_planes0);
++        let gather_peak = AtomicU64::new(ws_gather0);
+         let (planes_bytes, gather_bytes) = (&planes_cell, &gather_cell);
+-        let (planes_limit, gather_limit) = job.work_limit.unwrap_or((u64::MAX, u64::MAX));
++        let (planes_hw, gather_hw) = (&planes_peak, &gather_peak);
+         let dusk_total = &dusk_total_cell;
+         // R27 (N07-R26-01): the same condition under which `raster` / S3
+         // Indexed really use the dusk page scratch (and S2 prices it).
+@@ -5404,7 +5464,7 @@
+                             };
+                             // Count first, reserve exactly, then copy.
+                             let need = ids.iter().filter(|&&t| take(t)).count() * 3;
+-                            grow = gate_growth(&mut gather, need, 12, gather_bytes, gather_limit);
++                            grow = gate_growth(&mut gather, need, 12, gather_bytes, gather_hw, gather_limit);
+                             if grow.is_ok() {
+                                 for &t in ids {
+                                     if take(t) {
+@@ -5425,7 +5485,7 @@
+                         let pages = rect.pages();
+                         let floor_len = if min { pages.w() * pages.h() } else { 0 };
+                         if grow.is_ok() {
+-                            grow = gate_planes(&mut buf, len, floor_len, planes_bytes, planes_limit);
++                            grow = gate_planes(&mut buf, len, floor_len, planes_bytes, planes_hw, planes_limit);
+                         }
+                         if grow.is_ok() {
+                             buf.0.resize(len, 0.0);
+@@ -5596,8 +5656,8 @@
+         // R25 (S2): every worker has dropped by now (scope joined).
+         job.dusk_peak = dusk_total_cell.load(Ordering::Acquire);
+         // R28 (N07-R27-03): workspace high-waters (counters only grow).
+-        job.planes_peak = planes_cell.load(Ordering::Acquire);
+-        job.gather_peak = gather_cell.load(Ordering::Acquire);
++        job.planes_peak = planes_peak.load(Ordering::Acquire);
++        job.gather_peak = gather_peak.load(Ordering::Acquire);
+         *gather = gathers.into_inner().unwrap_or_default();
+         match (cancelled || !guard.live(), fatal) {
+             (true, _) => Err(Outcome::Cancelled),
+@@ -5649,6 +5709,17 @@
+         // R25 (S2 R24): the dusk route also needs a legal DIR (flags 2 / 3).
+         common && (flags == 2 || flags == 3) && lower::PAGE_DUSK && lower::STRIP_REUSE
+     }
++}
++
++/// R29 (J07-R28-01): every approved limit of one ticket, armed at once.
++pub struct BudgetArm {
++    /// Day: S1 `freeze_day` → `admitted_with_plain` result for this job.
++    pub frozen_day: Option<upper::FrozenDay>,
++    /// Dusk: (dusk worker peak, CSR bytes).
++    pub dusk: Option<(u64, u64)>,
++    /// Approved planes / gather split (gather may be 0 when Indexed).
++    pub planes: u64,
++    pub gather: u64,
+ }
+ 
+ /// R24 (M2, no Solar): recipe facts for the gather-free route.
+@@ -5730,46 +5801,67 @@
+     }
+ }
+ 
+-/// R28 (N07-R27-03): gate one workspace growth BEFORE it happens — charge
+-/// the predicted new bytes to the job counter and refuse over the approved
+-/// split (no allocation then) — then reserve exactly and record any extra
+-/// capacity the allocator really gave. `limit = u64::MAX` = no budget.
++/// R29 (N07-R28-02): gate one workspace growth BEFORE it happens. Plane /
++/// gather contents are discardable at this point (cleared / rewritten), so
++/// the old block is released first — no old + new coexistence. The net
++/// increase is reserved atomically against the approved split (rolled back
++/// and refused over it, nothing allocated); after the exact reservation the
++/// allocator's real capacity is charged, and an overshoot past the split
++/// stops the job at once. `cur` = bytes held now, `hw` = high-water.
+ fn gate_growth<T>(
+     v: &mut Vec<T>,
+     target: usize,
+     elem: u64,
+-    counter: &AtomicU64,
++    cur: &AtomicU64,
++    hw: &AtomicU64,
+     limit: u64,
+ ) -> Result<(), Fault> {
+     let old = v.capacity();
+-    let add = (target.saturating_sub(old) as u64).checked_mul(elem).ok_or(Fault::Size)?;
+-    if add != 0 {
+-        let before = counter.fetch_add(add, Ordering::AcqRel);
+-        if before.checked_add(add).map_or(true, |t| t > limit) {
++    if target <= old {
++        return Ok(());
++    }
++    let old_bytes = (old as u64).saturating_mul(elem);
++    let want = (target as u64).checked_mul(elem).ok_or(Fault::Size)?;
++    let net = want - old_bytes;
++    let before = cur.fetch_add(net, Ordering::AcqRel);
++    match before.checked_add(net) {
++        Some(t) if t <= limit => {
++            hw.fetch_max(t, Ordering::AcqRel);
++        }
++        _ => {
++            cur.fetch_sub(net, Ordering::AcqRel);
+             return Err(Fault::Budget);
+         }
+     }
+-    v.try_reserve_exact(target.saturating_sub(v.len()))
+-        .map_err(|_| Fault::Budget)?;
+-    let extra = (v.capacity().saturating_sub(old.max(target)) as u64).saturating_mul(elem);
++    *v = Vec::new();
++    if v.try_reserve_exact(target).is_err() {
++        cur.fetch_sub(want, Ordering::AcqRel);
++        return Err(Fault::Budget);
++    }
++    let extra = (v.capacity() as u64).saturating_mul(elem).saturating_sub(want);
+     if extra != 0 {
+-        counter.fetch_add(extra, Ordering::AcqRel);
++        let t = cur.fetch_add(extra, Ordering::AcqRel).saturating_add(extra);
++        hw.fetch_max(t, Ordering::AcqRel);
++        if t > limit {
++            return Err(Fault::Budget);
++        }
+     }
+     Ok(())
+ }
+ 
+-/// R28: the three strip planes of one band (hi, lo: `len`; all_min:
++/// R29: the three strip planes of one band (hi, lo: `len`; all_min:
+ /// `floor_len`), each through `gate_growth` (4 B per element).
+ fn gate_planes(
+     buf: &mut Planes,
+     len: usize,
+     floor_len: usize,
+-    counter: &AtomicU64,
++    cur: &AtomicU64,
++    hw: &AtomicU64,
+     limit: u64,
+ ) -> Result<(), Fault> {
+-    gate_growth(&mut buf.0, len, 4, counter, limit)?;
+-    gate_growth(&mut buf.1, len, 4, counter, limit)?;
+-    gate_growth(&mut buf.2, floor_len, 4, counter, limit)
++    gate_growth(&mut buf.0, len, 4, cur, hw, limit)?;
++    gate_growth(&mut buf.1, len, 4, cur, hw, limit)?;
++    gate_growth(&mut buf.2, floor_len, 4, cur, hw, limit)
+ }
+ 
+ /// R27 (N07-R26-05): the approved CSR bound of this job — the day's frozen
+@@ -5777,7 +5869,19 @@
+ fn csr_limit_of(frozen: Option<&upper::FrozenDay>, dusk: Option<(u64, u64)>) -> Option<u64> {
+     frozen.map(|f| f.csr_bound()).or(dusk.map(|(_, c)| c))
+ }
++/// R29 (N07-R28-02): BEFORE a CSR allocation — the three columns held now
++/// plus the new request must fit the approved bound; nothing is allocated
++/// on refusal (4 B per element in every column and the fill copy).
++fn csr_admit(s: &Scratch, extra: usize, limit: Option<u64>) -> Result<(), Fault> {
++    let held = (s.band.capacity() + s.start.capacity() + s.list.capacity()) as u64 * 4;
++    let total = held.saturating_add(extra as u64);
++    if limit.is_some_and(|l| total > l) {
++        return Err(Fault::Budget);
++    }
++    Ok(())
++}
+ 
++
+ /// R26 (N07-R25-01, S1 `DayCsrCharge::capture`): one sample at entry and
+ /// after EVERY single-column growth / release, and an `observe` with the
+ /// live fill copy while it exists — never a single snapshot outside.
+@@ -5805,9 +5909,13 @@
+     if bands >= u16::MAX as usize || n > u32::MAX as usize {
+         return Err(Fault::Size);
+     }
+-    s.band.clear();
+-    let grown = s.band.try_reserve(n);
++    // R29 (N07-R28-02): release first (no old + new coexistence), admit,
++    // then allocate exactly.
++    s.band = Vec::new();
+     csr_sample(csr, s, limit)?;
++    csr_admit(s, n.saturating_mul(4), limit)?;
++    let grown = s.band.try_reserve_exact(n);
++    csr_sample(csr, s, limit)?;
+     grown.map_err(|_| Fault::Budget)?;
+     s.band.resize(n, [1, 0]);
+     csr_sample(csr, s, limit)?;
+@@ -5838,9 +5946,11 @@
+     if bad.load(Ordering::Relaxed) {
+         return Err(Fault::NonFinite);
+     }
+-    s.start.clear();
++    s.start = Vec::new();
++    csr_sample(csr, s, limit)?;
++    csr_admit(s, (bands + 1).saturating_mul(4), limit)?;
+     // R27 (N07-R26-05): fallible growth, sampled before it is used.
+-    let grown = s.start.try_reserve(bands + 1);
++    let grown = s.start.try_reserve_exact(bands + 1);
+     csr_sample(csr, s, limit)?;
+     grown.map_err(|_| Fault::Budget)?;
+     s.start.resize(bands + 1, 0);
+@@ -5859,14 +5969,19 @@
+             .ok_or(Fault::Budget)?;
+     }
+     let total = s.start[bands] as usize;
+-    s.list.clear();
+-    let grown = s.list.try_reserve(total);
++    // R29 (N07-R28-02): discardable — release first, admit the new
++    // request against the approved CSR bound, only then allocate.
++    s.list = Vec::new();
+     csr_sample(csr, s, limit)?;
++    csr_admit(s, total.saturating_mul(4), limit)?;
++    let grown = s.list.try_reserve_exact(total);
++    csr_sample(csr, s, limit)?;
+     grown.map_err(|_| Fault::Budget)?;
+     s.list.resize(total, 0);
+     csr_sample(csr, s, limit)?;
+     // R27 (N07-R26-05): the fill cursor copy is a fallible, sampled
+     // allocation (4 B per band), refused over the approved bound.
++    csr_admit(s, bands.saturating_mul(4), limit)?;
+     let mut fill: Vec<u32> = Vec::new();
+     fill.try_reserve_exact(bands).map_err(|_| Fault::Budget)?;
+     fill.extend_from_slice(&s.start[..bands]);

@@ -1,0 +1,113 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R2 in-place correction. One frozen 218 A1 source in, one MSL source out.
++"""SupportF V1 / alternate in-place F1 dispatch for the next batch. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -94,39 +94,45 @@
+     return function, common
+ 
+ 
++def _schedule(fs):
++    """Use exclusions to route common labels to the first possible A test.
+ 
+-def _schedule(fs):
+-    """Only group existing mutually exclusive tests. Never duplicate a leaf.
+-
+-    All four literal exits (51, 52, 47/53 and 49) need raw in [47,53].
+-    The next four exits imply rint(raw) >= 32, including wall's raw 38..45,
+-    metal's raw 33/34/35 and rounded 63/64. The dominant 0 falls straight
+-    through. Preserve the rint and all raw comparisons at their old precision.
++    All non-hits run the full original ladder. A 33 or 40 must still reach
++    the wall and metal tests in that order. Keep the one rint after the
++    literal exits, and the contact, window and river tests in the shared tail.
+     """
++    first = "    if (s_22.paint.w == 51.0) {\n"
+     number = "    float material_1 = metal::rint(s_22.paint.w);\n"
+-    first = "    if (s_22.paint.w == 51.0) {\n"
+-    end = "    metal::float3 _e2526 = n_27;\n"
+-    before, tail = _cut(fs, first)
+-    literals, tail = _cut(first + tail, number)
+-    materials, after = _cut(tail, end)
+-    arms = re.findall(r"(?ms)^    if \([^\n]+\) \{\n.*?^    \}\n", materials)
+-    _check(len(arms) == 4 and "".join(arms) == materials, "four disjoint exits")
+-    _check(all(token in arm for arm, token in zip(arms, (
+-        "kovik_surface(", "facade_glass(", "wall_finish(", "bool metal_ ="))), "material order")
+-    _check(literals.count("return F1Surface") == 4, "literal exits")
+-    literal_guard = "    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {\n"
+-    material_guard = "    if (material_1 >= 32.0) {\n"
+-    # Metal first, then wall. No new illumination, fog or texture call.
+-    ordered = "".join(arms[i] for i in (3, 2, 0, 1))
+-    result = (before + literal_guard + textwrap.indent(literals, "    ") + "    }\n" +
+-              number + material_guard + textwrap.indent(ordered, "    ") + "    }\n" + end + after)
+-    _check(result.count("return F1Surface") == 10 and
+-           result.count("fog(") == result.count("tonemap(") == 9, "identical exits")
+-    return result
++    wall = "    if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {\n"
++    paving = "    metal::float3 _e2526 = n_27;\n"
++    before, rest = _cut(fs, first)
++    literals, rest = _cut(first + rest, number)
++    kovik_glass, rest = _cut(rest, wall)
++    wall_metal, tail = _cut(wall + rest, paving)
++    _check([part.count("return F1Surface") for part in (literals, kovik_glass, wall_metal, tail)]
++           == [4, 2, 2, 2], "dispatch boundaries")
++    # The dome inventory favors 0, 48, 61, 40, 33 and 46. At 47 the
++    # literal exit wins. Strict half-integer gaps send ties to the full
++    # ladder. No classification decides a shading result or street contact.
++    return (
++        before +
++        "    const bool v1Paving = (s_22.paint.w == 0.0) ||\n"
++        "        ((s_22.paint.w > 45.0) && (s_22.paint.w < 49.0) && (s_22.paint.w != 47.0)) ||\n"
++        "        ((s_22.paint.w > 60.5) && (s_22.paint.w < 62.5));\n"
++        "    const bool v1Full = !(v1Paving ||\n"
++        "        ((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) ||\n"
++        "        ((s_22.paint.w > 32.5) && (s_22.paint.w < 36.5)));\n"
++        "    if (v1Full) {\n" + textwrap.indent(literals, "    ") + "    }\n" +
++        number +
++        "    if (!v1Paving) {\n"
++        "        if (v1Full) {\n" + textwrap.indent(kovik_glass, "        ") + "        }\n" +
++        textwrap.indent(wall_metal, "    ") + "    }\n" +
++        paving + tail
++    )
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+-    """Build R1 FS exactly or reschedule its branch tests in place."""
++    """Build exact FS or the independent SupportF V1 variant from A1."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -146,4 +152,30 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + mode + "\n")
++    mark = "F1 split" if mode == "split" else "F1 SupportF V1 dispatch on"
++    return _once(out, lang, lang + "// duo219 " + mark + "\n")
++
++
++# A1 -> F1 R2 as pinned in assist-221.csv (dev221c).
++_F221 = {
++    "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877":
++        "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
++    "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d":
++        "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
++    "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9":
++        "761ddc9430bfc54c686267ec08c2d3546d291ebd7c34c0a34a989a57ceabca78",
++    "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6":
++        "968d560064f89653526574a6e6bf98d425830bbf649b28a72f9b94d797d1aca4",
++    "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896":
++        "c0a675eabd0afd2493ab098552b57ca7dda7328387a92529e30f953131075ebb",
++}
++
++
++def choose(src: str, frozen_f: str, *, enabled=False) -> str:
++    """Opt-in build choice. Never edit an assembled library or stack patches."""
++    _check(type(enabled) is bool, "expected a boolean switch")
++    _check(isinstance(src, str) and isinstance(frozen_f, str), "expected MSL strings")
++    a = hashlib.sha256(src.encode("utf-8")).hexdigest()
++    _check(a in _A1 and _F221[a] == hashlib.sha256(frozen_f.encode("utf-8")).hexdigest(),
++           "A1 and frozen F221 do not match")
++    return transform(src, "on") if enabled else frozen_f

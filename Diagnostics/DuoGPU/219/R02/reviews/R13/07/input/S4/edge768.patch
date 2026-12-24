@@ -1,0 +1,87 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2136,14 +2136,19 @@
+     if ((dist_5 > 3250.0) || metal::any(metal::abs(p_24.xz) >= metal::float2(24576.0))) {
+         return 1.0;
+     }
+-    metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));
+-    float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
+-    uint limits = static_cast<uint>(_e30);
+-    float _e39 = g.sun.w;
+-    uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
+-    if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
+-        return 1.0;
++    const metal::float2 uv768 = (p_24.xz + metal::float2(24576.0)) / metal::float2(64.0);
++    const uint count768 = as_type<uint>(g.canopy_origin.x);
++    if (metal::all(as_type<metal::uint2>(uv768) < metal::uint2(as_type<uint>(768.0f))) &&
++        count768 >= as_type<uint>(589824.0f) && count768 < as_type<uint>(16777216.0f)) {
++        metal::uint2 cell_1 = static_cast<metal::uint2>(uv768);
++        float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
++        uint limits = static_cast<uint>(_e30);
++        float _e39 = g.sun.w;
++        uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
++        if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
++            return 1.0;
++        }
+     }
+     metal::float4 _e57 = g.sun;
+     CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);
+     return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2132,14 +2132,19 @@
+     if ((dist_5 > 3250.0) || metal::any(metal::abs(p_24.xz) >= metal::float2(24576.0))) {
+         return 1.0;
+     }
+-    metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));
+-    float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
+-    uint limits = static_cast<uint>(_e30);
+-    float _e39 = g.sun.w;
+-    uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
+-    if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
+-        return 1.0;
++    const metal::float2 uv768 = (p_24.xz + metal::float2(24576.0)) / metal::float2(64.0);
++    const uint count768 = as_type<uint>(g.canopy_origin.x);
++    if (metal::all(as_type<metal::uint2>(uv768) < metal::uint2(as_type<uint>(768.0f))) &&
++        count768 >= as_type<uint>(589824.0f) && count768 < as_type<uint>(16777216.0f)) {
++        metal::uint2 cell_1 = static_cast<metal::uint2>(uv768);
++        float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
++        uint limits = static_cast<uint>(_e30);
++        float _e39 = g.sun.w;
++        uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
++        if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
++            return 1.0;
++        }
+     }
+     metal::float4 _e57 = g.sun;
+     CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);
+     return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2132,14 +2132,19 @@
+     if ((dist_5 > 3250.0) || metal::any(metal::abs(p_24.xz) >= metal::float2(24576.0))) {
+         return 1.0;
+     }
+-    metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));
+-    float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
+-    uint limits = static_cast<uint>(_e30);
+-    float _e39 = 0.24f;
+-    uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
+-    if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
+-        return 1.0;
++    const metal::float2 uv768 = (p_24.xz + metal::float2(24576.0)) / metal::float2(64.0);
++    const uint count768 = as_type<uint>(g.canopy_origin.x);
++    if (metal::all(as_type<metal::uint2>(uv768) < metal::uint2(as_type<uint>(768.0f))) &&
++        count768 >= as_type<uint>(589824.0f) && count768 < as_type<uint>(16777216.0f)) {
++        metal::uint2 cell_1 = static_cast<metal::uint2>(uv768);
++        float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
++        uint limits = static_cast<uint>(_e30);
++        float _e39 = 0.24f;
++        uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);
++        if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {
++            return 1.0;
++        }
+     }
+     metal::float4 _e57 = g.sun;
+     CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);
+     return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));

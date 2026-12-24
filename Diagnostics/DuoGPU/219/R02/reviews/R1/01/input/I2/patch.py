@@ -1,0 +1,232 @@
+"""I2 R1. Import from assembly only. Pure transformations are CPU-testable."""
+import hashlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+APPLE = 'graphics/src/apple/'
+HOST = 'platform/Apple/'
+TRIAL, ROUTE, RENDER = (APPLE + p for p in ('trial.rs','route/nora.rs','render.rs'))
+FLIGHT, NORA, METER = (HOST + p for p in ('duo-flight.py','duo-nora.py','duo-meter-export.py'))
+SHA = {
+    TRIAL: 'af9ab82f4daa3585acf1fe8f08956a309dd085bb429281e6676649ce7c15d8ab',
+    ROUTE: '4d89f16a4a1a1ba93cc52c95e61ebf5ff981c0d90458a77728bbc0f2d0bb601e',
+    RENDER: '0b7255fa869ecfae01d9d0e8aa4b10f0c3a34d09b927949d0a5c24beb9c27479',
+    FLIGHT: '4e19dcc0bf64994a9c36830539ece6ef8fce3fea4be5f4b8c1441b610988dd6d',
+    NORA: '36c6fc3fae7031379a85f8abdb170302b9d3073b5ff19b29870e65a9fb7aef5f',
+}
+
+
+def sub(src, old, new):
+    if src.count(old) != 1:
+        raise ValueError('I2 anchor drift: ' + repr(old[:90]))
+    return src.replace(old, new)
+
+
+def trial(src):
+    src = sub(src, '    telemetry: Vec<String>,', '''    telemetry: Vec<String>,
+    probe219: Option<Probe219>,
+    expected_quality219: u8,''')
+    start = src.index('            if args.iter().any(|a| matches!(a.as_str(), "--only-shot"')
+    end = src.index('        } else {', start)
+    src = sub(src, src[start:end], '''            let unique = |key: &str| {
+                let n = args.iter().filter(|v| v.as_str() == key).count();
+                n == 0 || (n == 1 && arg(key).is_some())
+            };
+            if !["--duo", "--quality", "--only-period", "--run"].iter().all(|k| unique(k))
+                || !matches!(arg("--quality").unwrap_or("1"), "1" | "2")
+                || !matches!(arg("--only-period").unwrap_or("1"), "0" | "1")
+                || args.iter().any(|a| matches!(a.as_str(),
+                    "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror" |
+                    "--period" | "--rt-off" | "--verify" | "--verify-tour" | "--meter" |
+                    "--arc49" | "--drone" | "--map" | "--experiment218" | "--cold"))
+                || (mode == "nora" && arg("--experiment219") == Some("GP"))
+            {
+                eprintln!("Duo save error invalid Nora arguments");
+                return None;
+            }
+            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok()?)
+''')
+    src = sub(src, '''        let path = PathBuf::from(std::env::var_os("HOME")?)''', '''        let auto;
+        let label = if nora.is_some() && arg("--run").is_none() {
+            auto = format!("nora-{}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos());
+            auto.as_str()
+        } else {
+            if nora.is_some() && arg("--run") != Some(label) {
+                eprintln!("Duo save error invalid run label");
+                return None;
+            }
+            label
+        };
+        let path = PathBuf::from(std::env::var_os("HOME")?)''')
+    src = sub(src, '        if let Err(e) = fs::create_dir_all(&path) {', '''        // Never let a failed or late capture reuse another run's files.
+        if nora.is_some() {
+            if let Err(e) = fs::create_dir_all(path.parent()?).and_then(|_|fs::create_dir(&path)) {
+                eprintln!("Duo save error Nora directory: {e}");
+                return None;
+            }
+        } else if let Err(e) = fs::create_dir_all(&path) {''')
+    src = sub(src, '            telemetry: vec![],', '''            telemetry: vec![],
+            probe219: nora.map(|_| Probe219::new(args,label,mode)),
+            expected_quality219: arg("--quality").and_then(|q| q.parse().ok()).unwrap_or(1),''')
+    src = sub(src, '        self.period = period;\n        self.local = if self.frames.is_empty()', '''        if s.weather != 0 || s.visibility != 0 || s.is_arc49() || s.is_quad() {
+            self.interrupted = true;
+            return false;
+        }
+        self.period = period;
+        self.local = if self.frames.is_empty()''')
+    src = sub(src, 'if ready && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {',
+              'if ready && (self.nora.is_some() || self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)) {')
+    src = sub(src, '                self.thermal = (msg_send![info, thermalState], msg_send![info, isLowPowerModeEnabled]);',
+              '''                let low:objc::runtime::BOOL=msg_send![info, isLowPowerModeEnabled];
+                self.thermal = (msg_send![info, thermalState], (low!=objc::runtime::NO) as i8);''')
+    src = sub(src, '        if v.pose.arc49 != self.airframe {', '''        if let Some(period) = self.nora {
+            let q=self.expected_quality219;
+            let size=if q==1 {[1536,1081]} else {[2853,2007]};
+            let lib=if q==1 {2+period} else {1};
+            if v.quality!=q || v.period!=period || v.preview || v.map || !v.rays || fx!=(q==1)
+                || self.sample218.library!=lib || input!=size || out!=[2853,2007]
+                || [base.width() as u32,base.height() as u32]!=out
+                || [drawable.texture().width() as u32,drawable.texture().height() as u32]!=out
+            {
+                eprintln!("Duo Nora mismatch q={} period={} rt={} fx={} lib={} {:?} -> {:?}",
+                    v.quality,v.period,v.rays,fx,self.sample218.library,input,out);
+                self.interrupted=true;
+            }
+        }
+        if v.pose.arc49 != self.airframe {''')
+    src = sub(src, '                eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);',
+              '''                let startup=now.duration_since(start).as_secs_f64()*1000.;
+                if let Some(probe)=&mut self.probe219 {
+                    probe.meta["startup_ms"]=startup.into();
+                    probe.meta["gpu"]=d.name().to_string().into();
+                    probe.meta["period"]=v.period.into();
+                    probe.meta["quality"]=v.quality.into();
+                }
+                eprintln!("Nora startup_ms={startup:.3}");''')
+    src = sub(src, '        let dest = dir.join(format!("{:02}.png", self.id));',
+              '''        let dest = if self.nora.is_some() {
+            dir.join(format!("Nora-{:02}.png",self.id))
+        } else {
+            dir.join(format!("{:02}.png",self.id))
+        };''')
+    src = sub(src, '''            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle")?;
+            for line in &self.telemetry { writeln!(out,"{line}")?; }''', '''            let probe=self.probe219.as_ref().ok_or_else(||io::Error::other("missing Nora probe"))?;
+            if probe.submissions.len()!=self.frames.len() {
+                return Err(io::Error::other("Nora submission count mismatch"));
+            }
+            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen")?;
+            for ((line,sub),frame) in self.telemetry.iter().zip(&probe.submissions).zip(&self.frames) {
+                let seen=frame.stamp.lock().unwrap().present.is_some();
+                writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{}",sub.time,sub.in_flight,
+                    sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8)?;
+            }''')
+    src = sub(src, 'candidate_tris")?;', 'candidate_tris,requested,actual,library_sha256,resources,library_origin")?;')
+    src = sub(src, '        let arm=super::lab218::arm();', '''        let arm=super::lab218::arm();
+        let requested=super::lab218::requested();
+        let requested=if requested.bytes().all(|b|b.is_ascii_alphanumeric()) {requested} else {"INVALID"};
+        let actual=super::lab218::actual();
+        let resources=super::lab218::resources();''')
+    src = sub(src, '''            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{}",i+1,s.library,m as u8,
+                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;''', '''            let sha=super::lab218::lib_sha(s.library);
+            let origin=super::lab218::lib_origin(s.library);
+            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
+                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;''')
+    src = sub(src, '        self.write_rows(self.path.join("flight.csv"), &self.frames)', '''        self.write_rows(self.path.join("flight.csv"), &self.frames)?;
+        if let Some(probe)=&self.probe219 {
+            probe.save(&self.path)?;
+        }
+        Ok(())''')
+    return src + '\n' + (HERE / 'probe.rs').read_text()
+
+
+def route(src):
+    src = sub(src, 'PHOTOS: [usize; 4] = [150, 264, 429, 504]', 'PHOTOS: [usize; 5] = [150, 264, 429, 504, 549]')
+    src = sub(src, 'LABELS: [&str; 4]', 'LABELS: [&str; 5]')
+    return sub(src, '    "Nora-04 东岸越顶",', '''    "Nora-04 东岸越顶",
+    "Nora-05 高楼越顶",''')
+
+
+def render(src):
+    return sub(src, '''        cmd.present_drawable(drawable);
+        cmd.commit();''', '''        cmd.present_drawable(drawable);
+        // I2-219 submission
+        if let Some(t) = trial.as_mut() {
+            t.submitting(&self.submitted);
+        }
+        cmd.commit();''')
+
+
+def flight(src):
+    src = sub(src, "            '--quality', '1', '--duo', opts.mode, '--run', run]", """            '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
+    if hasattr(opts,'arm'):
+        args += ['--experiment219', opts.arm]""")
+
+
+    # Pull interrupted Nora evidence after flush, then reject on validation.
+    anchor = "                if any(s.startswith(('Duo done', 'Duo save error', 'Duo photo error')) for s in lines):"
+    return sub(src, anchor, """                if opts.mode.startswith("nora") and any(
+                        re.fullmatch(r"Duo done rows=[0-9]+ interrupted=true", s) for s in lines):
+                    break
+""" + anchor)
+
+
+def transform(name, old):
+    if name == METER:
+        return (HERE / 'duo-meter-export.py').read_text()
+    if hashlib.sha256(old.encode()).hexdigest() != SHA[name]:
+        raise ValueError('I2 requires unchanged 218 file: ' + name)
+    if name == NORA:
+        return (HERE / 'duo-nora.py').read_text()
+    return {TRIAL:trial, ROUTE:route, FLIGHT:flight, RENDER:render}[name](old)
+
+
+def assemble(root: Path, names, undo=False):
+    root = root.resolve(strict=True)
+    work = D / 'work'
+    if work not in root.parents or work.resolve() != work:
+        raise ValueError('Expected clone below D/work')
+    if RENDER in names and not undo:
+        # Same private clone and trial implementation as the I2.apply step.
+        installed = root / TRIAL
+        if installed.resolve() != installed or installed.read_text()!=transform(
+                TRIAL,(D/'baseline/src218'/TRIAL).read_text()):
+            raise ValueError("I2.apply must precede apply_hooks")
+    plan = []
+    for name in names:
+        dest = root / name
+        if dest.resolve() != dest or dest.is_symlink() or (dest.exists() and dest.stat().st_nlink != 1):
+            raise ValueError('Not a private clone file: '+name)
+        old = None if name == METER else (D / 'baseline/src218' / name).read_bytes().decode()
+        new = transform(name,old)
+        want, replacement = (new,old) if undo else (old,new)
+        if (dest.read_bytes().decode() if dest.exists() else None) != want:
+            raise ValueError('I2 drift or already applied: '+name)
+        if name.endswith('.py'):
+            compile(new,name,'exec')
+        plan.append((dest,replacement))
+    for dest,value in plan:
+        if value is None:
+            dest.unlink()  # only explicit revert of an unchanged I2 addition
+        else:
+            dest.write_text(value)
+
+
+FILES = (TRIAL,ROUTE,FLIGHT,NORA,METER)
+
+
+def apply(root: Path):
+    assemble(root,FILES)
+
+
+def apply_hooks(root: Path):
+    assemble(root,(RENDER,))
+
+
+def revert_hooks(root: Path):
+    assemble(root,(RENDER,),True)
+
+
+def revert(root: Path):
+    assemble(root,FILES,True)

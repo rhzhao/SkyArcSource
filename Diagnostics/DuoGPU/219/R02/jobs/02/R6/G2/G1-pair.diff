@@ -1,0 +1,14 @@
+--- a/pair.py
++++ b/pair.py
+@@ -57,6 +57,11 @@
+         else:
+             if not (65536<=tag<2**24 and tag.is_integer()):
+                 raise ValueError('invalid packed surface')
++            # Positive finite FP32 words. 0.11f rounds below binary64 0.11.
++            if kind==5 and d < 0x3de147ae:
++                raise ValueError('city distance below FP32 bias')
++            if kind<5 and d < 0x3d0f5c29:
++                raise ValueError('aircraft distance below FP32 bias')
+             if kind==5 and (primitive>=limits[0] or v>=1100):
+                 raise ValueError('city ID or reach out of range')
+             if kind<5 and (int(tag)>>16!=2 or primitive>=limits[2]):

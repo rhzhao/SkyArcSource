@@ -1,0 +1,411 @@
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -443,12 +443,8 @@
+             }
+         });
+         let gpu = stamp.clone();
+-        let live = self.probe219.as_ref().map(|p| Arc::clone(&p.live));
+         let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
+             let obj = raw.cast::<Object>();
+-            if let Some(counter) = &live {
+-                counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+-            }
+             let times = unsafe {
+                 (
+                     msg_send![obj, GPUStartTime],
+@@ -610,11 +606,12 @@
+             if probe.submissions.len()!=self.frames.len() {
+                 return Err(io::Error::other("Nora submission count mismatch"));
+             }
+-            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen")?;
++            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen,displayed")?;
+             for ((line,sub),stamp) in self.telemetry.iter().zip(&probe.submissions).zip(&stamps) {
+                 let seen=stamp.present.is_some();
+-                writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{}",sub.time,sub.in_flight,
+-                    sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8)?;
++                let displayed=stamp.present.is_some_and(|t| t>0.);
++                writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{},{}",sub.time,sub.in_flight,
++                    sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8,displayed as u8)?;
+             }
+             out.flush()?;
+         }
+@@ -722,7 +719,6 @@
+     restore: bool,
+     vm: (u64, u64),
+     power: (isize, isize, i8),
+-    live: Arc<std::sync::atomic::AtomicUsize>,
+     pending: Option<(f64, usize)>,
+     checked: Option<Instant>,
+     submissions: Vec<Submission219>,
+@@ -802,7 +798,6 @@
+             restore,
+             vm: (0, 0),
+             power: (0, -1, -1),
+-            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+             pending: None,
+             checked: None,
+             submissions: Vec::with_capacity(3000),
+@@ -895,6 +890,14 @@
+             "seal_before",
+             "seal_after",
+             "recovery_safe",
++            "drift_version",
++            "dvfs_guard",
++            "content_bound",
++            "backgrounded",
++            "missing_callback",
++            "metal_error",
++            "metadata_stable",
++            "recovery_requested",
+         ] {
+             handoff[k] = checks[k].clone();
+         }
+@@ -945,15 +948,13 @@
+ }
+ 
+ impl Trial {
+-    pub(super) fn submitting(&mut self, _pending: &std::collections::VecDeque<CommandBuffer>) {
++    pub(super) fn submitting(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
+         if let Some(probe) = &mut self.probe219 {
+             // An allocation failure exits observe before creating a row or handler.
+             if self.frames.len() == probe.submissions.len() + 1 && probe.pending.is_none() {
+-                let live = probe
+-                    .live
+-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+-                    + 1;
+-                probe.pending = Some((unsafe { CACurrentMediaTime() }, live));
++                // The renderer retires this queue in order before checking IN_FLIGHT.
++                // Callback scheduling is independent of command retirement.
++                probe.pending = Some((unsafe { CACurrentMediaTime() }, pending.len() + 1));
+             }
+         }
+     }
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -118,6 +118,10 @@
+             '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
+     if hasattr(opts,'arm'):
+         args += ['--experiment219', opts.arm]
++    if getattr(opts,'motion219',None):
++        if opts.mode!='nora-photos' or opts.arm=='GP':
++            raise ValueError('Motion requires non-GP Nora photos')
++        args += ['--motion219',opts.motion219]
+     if opts.photo_weather:
+         args += ['--photo-weather', str(opts.photo_weather)]
+     if opts.full_mirror:
+--- a/platform/Apple/duo-meter-export.py
++++ b/platform/Apple/duo-meter-export.py
+@@ -89,6 +89,69 @@
+             require(math.isclose(statistics.median(ms),row['gpu_median_ms']) and
+                     math.isclose(ms[math.ceil(.95*len(ms))-1],row['gpu_p95_ms']),
+                     'Unreproducible sample summary')
++
++
++def check_drift_v3(device,checks):
++    guard=checks['dvfs_guard']
++    probes=checks['settle_samples']
++    require(checks['drift_version']==3 and type(guard) is bool and isinstance(probes,list)
++            and (guard or not probes) and (not guard or (checks['mode'] in ('quick','full')
++            and checks['recovery_requested'] is False)),'Invalid DVFS guard')
++    base=device['thermal0']
++    excursion=base!=device['thermal1']
++    for r in checks['tests']+checks['samples']+probes:
++        require(all(type(r[k]) is int and r[k] in range(4) for k in ('thermal0','thermal1')),
++                'Invalid thermal sample')
++        excursion |= r['thermal0']!=base or r['thermal1']!=base
++    require(not excursion or checks['drift'],'Unreported thermal excursion')
++    require(not any(s['role']=='dvfs_settle' for s in checks['samples']),'Settle in measured sequence')
++    all_samples=checks['samples']+probes
++    for group in (checks['samples'],probes):
++        seq=[s['command'] for s in group]
++        require(seq==sorted(seq) and all(type(i) is int and 1<=i<=checks['submitted'] for i in seq),
++                'Wrong submission order')
++    require(len(set(s['command'] for s in all_samples))==len(all_samples),'Repeated meter command')
++    counts={}
++    prev=None
++    for item in sorted(all_samples,key=lambda s:s['command']):
++        if item['role']=='dvfs_settle':
++            key=item['block'],item['block_n']
++            ordinal=counts.get(key,0)
++            require(prev and (prev['block'],prev['block_n'])==key
++                    and prev['role']==('warmup' if not ordinal else 'dvfs_settle')
++                    and item['command']==prev['command']+1 and item['ordinal']==ordinal<4
++                    and item['valid'] is False and (item['test'],item['n'])==('writes',262144),
++                    'Invalid settle probe placement or identity')
++            counts[key]=ordinal+1
++        elif prev and prev['role']=='dvfs_settle':
++            require(item['role']=='before' and item['ordinal']==0
++                    and (item['block'],item['block_n'])==(prev['block'],prev['block_n']),
++                    'Settle outside control bracket')
++        prev=item
++    if checks['status']=='passed':
++        require(prev and prev['role']!='dvfs_settle' and not any(s.get('cancelled') or s['errors'] for s in probes),
++                'Unfinished or failed guard')
++    seal=checks['recovery_seal']
++    lab=device['app_libraries']
++    require(seal['seal']==[checks['seal_before'],checks['seal_after']] and
++            seal['content']==lab['content'] and seal['seal_version']==lab['seal_version']==2
++            and checks['content_bound'] is bool(re.fullmatch('[0-9a-f]{16}',lab['content']))
++            and (not checks['recovery_requested'] or checks['content_bound'] is True),
++            'Inconsistent content handoff')
++    if int(checks.get('build','0'))>=221 or 'libs' in lab:
++        # Standalone meter uses the unchanged v1 field order when content is empty.
++        nora=runpy.run_path(str(ROOT/'duo-nora.py'))
++        bound=dict(lab)
++        if not checks['content_bound']:
++            require(bound.pop('content')=='','Malformed unbound content')
++            bound.pop('seal_version')
++        require(bound['requested']==bound['actual']=='A' and bound['partial']==''
++                and bound['seal']==nora['generation'](bound),'Unverified meter generation')
++        require(seal['thermal']==[device['thermal0'],device['thermal1']]
++                and all(seal[k]==checks[k] for k in ('submitted','completed','retired','metadata_stable'))
++                and seal['live']==checks['resources']['live'],'Inconsistent retirement snapshot')
++    return (device['rt'] is True and checks['backgrounded'] is False and checks['missing_callback'] is None
++            and checks['metal_error'] is None and checks['metadata_stable'] is True)
+ 
+ 
+ def validate(dest,run=None,build=None,mode=None):
+@@ -159,12 +222,16 @@
+                   and bool(re.fullmatch('[a-f0-9]{16}',checks['seal_before'])))
+         if status=='passed':
+             require(not checks['drift_incomplete'],'Incomplete passing drift block')
++    if 'drift_version' in checks or int(checks['build'])>=221:
++        safe=check_drift_v3(device,checks)
++        complete=complete and safe
+     expected=complete and (status=='passed' or
+               (checks['mode']=='cancel' and status=='cancelled' and checks['reason']=='auto-cancel') or
+               (checks['mode']=='fail' and status=='failed' and checks['injected'] is True
+                and checks['errors']==1 and checks['reason'].startswith('injected')))
+     return dict(run=checks['run'],build=checks['build'],mode=checks['mode'],status=status,
+-                expected=expected,drift_incomplete=checks.get('drift_incomplete'),
++                expected=expected,dvfs_guard=checks.get('dvfs_guard'),settle_count=len(checks.get('settle_samples',[])),
++                drift_incomplete=checks.get('drift_incomplete'),
+                 drift_reasons=checks.get('drift_reasons'),valid=valid,errors=checks['errors'],drift=checks['drift'],
+                 submitted=checks['submitted'],completed=checks['completed'],reason=checks['reason'],
+                 sha256={k:hashlib.sha256((dest/k).read_bytes()).hexdigest() for k in FILES})
+--- a/platform/Apple/duo-nora.py
++++ b/platform/Apple/duo-nora.py
+@@ -239,6 +239,10 @@
+     for key in LIBS:
+         fields.extend(lab['libs'][key][k] for k in ('origin','sha256','note'))
+     fields.append(lab['resources'])
++    if 'content' in lab or 'seal_version' in lab:
++        require(lab.get('seal_version')==2 and re.fullmatch('[0-9a-f]{16}',lab.get('content','')),
++                'Missing scene content or wrong seal version')
++        fields.append(lab['content'])
+     h=0xcbf29ce484222325
+     for v in fields:
+         for b in v.encode()+bytes([255]):
+@@ -254,6 +258,7 @@
+         item=lab['libs'][key]
+         src,sha,note=(item[k] for k in ('origin','sha256','note'))
+         require(item['id']==i and type(item['loaded']) is bool,'Bad library id or flag')
++        require(item.get('error','')=='','Rejected library compilation: '+key)
+         if not item['loaded']:
+             require(i not in (0,library) and (src,sha,note)==('-','',''),'Bad unloaded library')
+             continue
+@@ -282,6 +287,10 @@
+             and h['seal_before']==h['seal_after']==app['lab']['seal']
+             and h['retired'] is True and h['recovery_safe'] is True and h['live']==0
+             and 0<h['submitted']==h['completed'],'Unsafe or stale meter handoff')
++    if int(app['build'])>=221 or h.get('drift_version') is not None:
++        require(h['drift_version']==3 and h['content_bound'] is True and h['recovery_requested'] is True
++                and h['metadata_stable'] is True and h['dvfs_guard'] is False and h['backgrounded'] is False
++                and h['missing_callback'] is None and h['metal_error'] is None,'Invalid recovery guard')
+     require((h['mode'] in ('quick','full') and h['status']=='passed' and h['errors']==0)
+             or (h['mode']=='cancel' and h['status']=='cancelled' and h['reason']=='auto-cancel')
+             or (h['mode']=='fail' and h['status']=='failed' and h['injected'] is True and h['errors']==1),
+@@ -309,6 +318,8 @@
+             and 'name="'+app['gpu']+'"' in caps, 'Hardware render RT not confirmed')
+     library = 1 if q==2 else 2+p
+     modern=meta['build']>=220
++    if meta['build']>=221:
++        require(lab.get('seal_version')==2,'Missing v2 seal')
+     origin,sha=check_libraries(lab,arm,library,modern)
+     if modern:
+         require(app['interrupted'] is False and app['end_battery_state'] in range(4)
+@@ -319,24 +330,71 @@
+     require(lab['post']=='799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9'
+             and lab['libs']['apple']['sha256']=='37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
+             'Base raster or post changed')
+-    for k,v in [('library_sha256',sha),('resources',lab['resources'])]:
++    for k,v in [('library_sha256',sha),('resources',lab['resources']),('content',lab.get('content'))]:
+         require(meta.get(k) in (None,v), f'Unexpected {k}')
+     return dict(arm=arm, requested=arm, actual=lab['actual'], library=str(library), library_origin=origin,
+                 library_sha256=sha, resources=lab['resources'])
+ 
+ 
++def motion_indices(window):
++    match=re.fullmatch(r'([0-9]+)-([0-9]+)',window)
++    require(match,'Use LO-HI')
++    lo,hi=map(int,match.groups())
++    require(0<=lo<=hi<630 and hi-lo<32,'Window out of bounds')
++    return range(lo,hi+1)
++
++
++def check_motion(path,window,rows,photos,receipt):
++    indices=motion_indices(window)
++    folder=path/'Motion'
++    require(folder.is_dir() and not folder.is_symlink(),'Missing or linked Motion directory')
++    names=[f'frame-{i:04}.png' for i in indices]
++    require(sorted(p.name for p in folder.iterdir())==names,'Motion file set mismatch')
++    ordered=[]
++    for i,name in zip(indices,names):
++        p=folder/name
++        require(p.is_file() and not p.is_symlink(),'Invalid motion file')
++        sha=verify_photo(p,(2853,2007))
++        if receipt is not None:
++            require(receipt['hashes'].get('data/Motion/'+name)==sha,'Motion receipt mismatch')
++        if i in SHOTS:
++            number=SHOTS.index(i)+1
++            require(rows[i]['id']==f'{number:02}' and photos[f'Nora-{number:02}.png']==sha,
++                    'Overlap differs from numbered image')
++        ordered.append(dict(index=i,serial=i+61,name=name,sha256=sha))
++    return dict(window=window,full_nora_checked=True,receipt_checked=receipt is not None,frames=ordered)
++
++
+ def validate(run_dir, **expected):
+     run_dir = Path(run_dir)
+-    meta = json.loads((run_dir/'run.json').read_text())
++    manifest=run_dir/'run.json'
++    require(manifest.is_file() and not manifest.is_symlink(),'Missing or linked run.json')
++    meta = json.loads(manifest.read_text())
++    motion_window=expected.pop('motion219',None)
++    if 'motion219' in meta:
++        require(motion_window in (None,meta['motion219']) and type(meta['motion219']) is str,'Wrong motion window')
++        motion_window=meta['motion219']
+     path = run_dir/'data'
++    require(not path.is_symlink(),'Linked run data')
++    if motion_window is not None:
++        motion_indices(motion_window)
++        require(meta['build']>=220 and meta['mode']=='nora-photos' and meta['arm']!='GP' and not meta.get('recovery'),
++                'Motion restricted to non-GP Nora photos')
++    else:
++        require(not (path/'Motion').exists() and not (path/'Motion').is_symlink(),'Undeclared Motion window')
+     app = json.loads((path/'nora219.json').read_text())
+     frozen = check_identity(meta,app)
++    content=expected.pop('content',None)
++    if content is not None:
++        require(app['lab'].get('content')==content,'Wrong expected scene content')
+     for k,v in expected.items():
+         if v is not None:
+             require((frozen if k in frozen else meta)[k]==v, f'Wrong requested {k}')
+     log = run_dir/'launch.log'
+     if log.is_file():
+-        require('Duo219 stale' not in log.read_text(errors='replace'), 'Stale snapshot in log')
++        launch=log.read_text(errors='replace')
++        require(not any(error in launch for error in ('Duo219 stale','Metal submission error',
++                'Duo save error','Duo photo error')), 'Stale snapshot, failed capture or submission in log')
+     mode,p,q = meta['mode'],meta['period'],meta['quality']
+     flight,trace,route = [read(path/name) for name in ('flight.csv','nora.csv','route218.csv')]
+     require(len(flight)==len(trace)==len(route)==app['rows'] and flight and
+@@ -347,8 +405,12 @@
+     names = ['flight.csv','route218.csv','nora.csv']+photos
+     if mode=='nora-stages':
+         names.append('stages.csv')
++    require(all((path/k).is_file() and not (path/k).is_symlink() for k in names+['nora219.json']),
++            'Missing or linked telemetry')
+     require(app['files_crc32']=={k:f'{zlib.crc32((path/k).read_bytes()):08x}' for k in names},
+             'Mixed or damaged run files')
++    receipt=None
++    require(not (run_dir/'complete.json').is_symlink(),'Linked receipt')
+     if (run_dir/'complete.json').is_file():
+         receipt=json.loads((run_dir/'complete.json').read_text())
+         covered={'run.json','data/nora219.json'}|{'data/'+k for k in names}
+@@ -401,6 +463,8 @@
+         submitted,gpu = submit,start
+         require(t['present_seen'] in ('0','1') and ((show==-1)==(t['present_seen']=='0')),
+                 f'Callback identity {serial}')
++        if 'displayed' in t or meta['build']>=221:
++            require(t.get('displayed')==str(int(show>0)),f'Unexpected displayed flag {serial}')
+         if show>0:
+             require(show>=end and show>presented, f'Out of order presentation {serial}')
+             presented=show
+@@ -425,13 +489,16 @@
+                   recovery=bool(meta.get('recovery',False)), startup_ms=app['startup_ms'],
+                   lead_frames=len(lead), lead_uploads=sum(int(r['uploads']) for r in lead),
+                   lead_missing=sum(float(r['present_s'])<=0 for r in lead),
++                  displayed=sum(float(r['present_s'])>0 for r in flight),
++                  zero_present=sum(float(r['present_s'])==0 for r in flight),
++                  vm_age_max_ms=max(float(r['vm_age_ms']) for r in flight),
+                   missing_callbacks=sum(r['present_seen']=='0' for r in flight),
+                   battery=battery, thermal=heat,
+                   peak=max(int(r['allocated_bytes']) for r in flight),
+                   process_peak_bytes=app['process_peak_bytes'],
+                   first_frame={k:flight[0][k] for k in ('cpu_ms','encode_ms','submit_s','gpu_start_s',
+                               'gpu_end_s','present_s','thermal','battery_state','allocated_bytes')},
+-                  **frozen)
++                  content=app['lab'].get('content'),seal=app['lab'].get('seal'),**frozen)
+     if mode=='nora':
+         result['all'] = summarize(rows)
+         result['sections'] = {n:summarize([r for r in rows if r['id']==n]) for n in LABELS}
+@@ -467,6 +534,9 @@
+                     'Wrong capture location')
+         if mode=='nora-photos':
+             result['photos'] = {name:verify_photo(path/name,SIZES[q][2:]) for name in photos}
++            if motion_window is not None:
++                require(app['interrupted'] is False,'Interrupted motion')
++                result['motion219']=check_motion(path,motion_window,rows,result['photos'],receipt)
+         else:
+             result['markers'] = stage_trace(path,flight)
+     return result
+@@ -494,8 +564,10 @@
+     parser.add_argument('--quality',type=int,choices=(1,2))
+     parser.add_argument('--experiment219',dest='arm',choices=ARMS)
+     parser.add_argument('--build',type=int)
++    parser.add_argument('--motion219','--motion',metavar='LO-HI')
+     parser.add_argument('--library-sha256')
+     parser.add_argument('--resources')
++    parser.add_argument('--content',help='Expected 16-digit scene content stamp (seal v2)')
+     parser.add_argument('--recover-run',metavar='METER_LABEL-nora',
+                         help='Copy a completed in-process recovery only, without launching')
+     how = parser.add_mutually_exclusive_group(required=True)
+@@ -503,20 +575,27 @@
+     how.add_argument('--offline',type=Path)
+     opts=parser.parse_args()
+     flags=[v.split('=',1)[0] for v in sys.argv[1:] if v.startswith('--')]
++    flags=['--motion219' if v=='--motion' else v for v in flags]
+     if len(set(flags))!=len(flags):
+         parser.error('Duplicate argument')
++    if opts.content is not None and not re.fullmatch('[0-9a-f]{16}',opts.content):
++        parser.error('Invalid content stamp')
+     if opts.offline:
+         if opts.recover_run:
+             parser.error('Recovery collection requires --output')
+         result=validate(opts.offline,mode=opts.mode,period=opts.period,quality=opts.quality,
+                         arm=opts.arm,build=opts.build,library_sha256=opts.library_sha256,
+-                        resources=opts.resources)
++                        resources=opts.resources,motion219=opts.motion219,content=opts.content)
+         print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+         return
+     opts.mode=opts.mode or 'nora'
+     opts.period=1 if opts.period is None else opts.period
+     opts.quality=opts.quality or 1
+     opts.arm=opts.arm or 'A'
++    if opts.motion219 is not None:
++        motion_indices(opts.motion219)
++        if opts.mode!='nora-photos' or opts.arm=='GP' or opts.recover_run:
++            parser.error('Motion requires non-GP nora-photos')
+     if opts.mode=='nora' and opts.arm=='GP':
+         parser.error('GP is diagnostic only')
+     if opts.recover_run is not None and (opts.mode!='nora' or opts.arm!='A' or
+@@ -525,7 +604,7 @@
+     helpers=device_helpers()
+     device,udid=helpers['duo']()
+     build=int(helpers['device_build'](device) or 0)
+-    if build<219 or opts.build not in (None,build):
++    if build<(220 if opts.motion219 else 219) or opts.build not in (None,build):
+         parser.error('Wrong installed Build')
+     label=opts.recover_run or (f'{opts.mode}-{build}-'+datetime.now().strftime('%m%d%H%M%S-')
+                                +secrets.token_hex(4))
+@@ -537,7 +616,9 @@
+     meta=dict(build=build,mode=opts.mode,period=opts.period,ids=LABELS,weather=0,model='Arc07',
+               run=label,start=time.time(),quality=opts.quality,arm=opts.arm,
+               recovery=bool(opts.recover_run),library_sha256=opts.library_sha256,
+-              resources=opts.resources)
++              resources=opts.resources,content=opts.content)
++    if opts.motion219 is not None:
++        meta['motion219']=opts.motion219
+     (dest/'run.json').write_text(json.dumps(meta,indent=2))
+     print(dest,flush=True)
+     if opts.recover_run:

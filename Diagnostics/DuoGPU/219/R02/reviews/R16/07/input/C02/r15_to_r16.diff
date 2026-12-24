@@ -1,0 +1,315 @@
+--- R15/C02/api.md	2026-12-20 06:50:38
++++ R16/C02/api.md	2026-12-20 06:59:21
+@@ -1,58 +1,31 @@
+-# 07 C02 · R15 api.md（06:58 前写明，按 reviews/R14/07/development.md）
++# 07 C02 · R16 api.md（07:08 前发布，按 reviews/R15/07/development.md）
+ 
+-父本 `reviews/R14/07/input/C02`，与 jobs/07/R14/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。
+-**保留 M2 现用签名**（已 grep M2 R15 m2.rs：`init_decision`、`scene_decision`、`Selector07`、`Decision07`、`Stamps07`、`SceneStamps07`、`publish_gate`、`PublishGate07`、`Preflight`/`issue`、`blocks_dirs_typed`、`UniformSun`），R14 的 `prebuild`/`Caps07`/`impact` 也原样保留。
+-不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py；`blockguard07.py` 与 `PROPOSAL-blocks768.md` 继续单独隔离、默认关、只此一份。
++父本 `reviews/R15/07/input/C02`，与 jobs/07/R15/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R15 稿不改。
++**只加不破**：R15 及更早的全部签名保留（M2 现用的 `init_decision`/`scene_decision`/`Selector07`/`publish_gate`/`issue`/`blocks_dirs_typed`，S6 现用的 `ImpactAcc07::take(&self)`/`len()`、`blocks_dirs`）。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md（街区头默认行为不变，guard 仍隔离）。
+ 
+-## 1. 互斥优先级（admit07.rs 新增，唯一裁决）
++## 1. 规范光键：从原 UniformSun 只建一次（解决"准入前 key_sun 未生成"）
+ ```rust
+-pub struct Facts07 {
+-    pub scene: Option<SceneStamps07>,   // None = 本帧尚无任何 07 资源（未知资源，无表启动）
+-    pub rt: bool,
+-    pub table: bool,                    // 本帧确有已激活且未撤的表（P2 acquire 成功 + checked_binding Some）
+-    pub budget: bool,                   // 本方向预算准入（见 §2），false = 资源不足
+-    pub blocks_dir_ok: bool,            // 当前 uniform 与 blocks 当前字段的预设方向逐位相同
+-    pub uniform_same: bool,             // uniform 与冻结票逐位相同（false = 换光）
++pub struct CanonLight07 { /* 私有：key_sun [u32;3]，w_bits u32，day bool */ }
++pub fn canon(u: UniformSun) -> Result<CanonLight07, Reject>;      // 只此一处由 uniform 生成
++impl CanonLight07 {
++    pub fn key_sun(&self) -> [u32; 3];   pub fn day(&self) -> bool;   pub fn uniform(&self) -> UniformSun;
++    pub fn matches(&self, u: UniformSun) -> bool;                       // 四分量逐位相同（含 w）
++    pub fn grant(&self, snapshot: u32, ok: bool) -> BudgetGrant07;     // 向 P2 申请时用的方向键
+ }
+-pub enum Why07 { SceneMixed, RtOff, NoTable, Budget, BlocksStale, Relight }
+-pub fn arbitrate(f: &Facts07) -> (Decision07, Option<Why07>);
++pub fn budget_matches_canon(g: &BudgetGrant07, c: &CanonLight07, snapshot: u32) -> bool;
++pub fn prebuild_canon(c: &CanonLight07, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
++                      blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
++                      grant: &BudgetGrant07) -> Prebuild07;
++pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool;           // 绑定后：本帧 uniform 仍是同一规范表示
+ ```
+-固定次序，先命中先返回：
+-1. `scene = Some(s)` 且 `scene_decision(s)` 为 NoCommit → **NoCommit**（SceneMixed）：世界、AS、blocks、光源代不齐，保留旧帧。
+-2. `scene = None` → **Original**（NoTable）：无表启动；07 还没有接管任何数据，A 就是 218 原样，可以提交。**缺表绝不当作旧帧。**
+-3. `!rt` → Original（RtOff）。
+-4. `!table` → Original（NoTable）。
+-5. `!budget` → Original（Budget）。
+-6. `!blocks_dir_ok` → Original（BlocksStale）。
+-7. `!uniform_same` → Original（Relight），宿主随后重新 issue/freeze。
+-8. 否则 → **Table**。
+-NoCommit 只来自第 1 项；其他所有情况都回原查询，可提交。
++- `canon` 检查：`guard_build`（有穷、无次正规、y 正规正、单位）、`sun_gate(w)`、`day_of` 存在，且 `day_of == (w > 0.5)`，即 07 剖面与 blocks 字段一致。失败返回 `Reject`，**不建任何东西**，走 A。
++- **顺序**：`let c = canon(u)?` → M2 用 `c.grant(...)` 的方向键（`c.day()`、`c.key_sun()`）向 P2 申请**本方向**准入 → `prebuild_canon(&c, …, &grant)`：先判场景（NoCommit）、rt、abi、`budget_matches_canon`（准入方向/键/AS 代号必须与 c 一致），再由 `c.uniform()` 构造 Preflight 并 issue，最后断言 `t.admit.key_sun == c.key_sun()`。→ S6 发票 → 绑定后每帧 `bind_canon(&c, u)`，加上 R8 的 `frame_check`。
++- 日、昏各自独立：一个 CanonLight07 只对应一个方向；另一方向需要自己的 canon 和准入，不继承。
++- 结果映射：超预算 → `Original(BindingUnchecked)`；错光（canon 失败、视图 s 不同源、绑定后 bits 变化）→ Original；无能力（rt/abi）→ Original；代不齐 → `NoCommit`。Original 一律走原库/原查询。
+ 
+-## 2. 两方向预算不交叉继承
+-```rust
+-pub struct BudgetGrant07 { pub day: bool, pub key_sun: [u32; 3], pub snapshot: u32, pub ok: bool }   // P2 checked 准入的结果，逐方向一份
+-pub fn budget_matches(g: &BudgetGrant07, t: &Ticketed, snapshot: u32) -> bool;
+-pub fn prebuild_dir(sun: UniformSun, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
+-                    blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
+-                    grant: &BudgetGrant07) -> Prebuild07;
+-```
+-- 准入只有在 `ok`、`day == t.admit.day`、`key_sun == t.admit.key_sun`、`snapshot` 等于当前 AS 代号时才算数。日的准入不能给昏用，旧代或旧方向的准入也不能给新票用。
+-- `prebuild_dir` = R14 `prebuild` 的判序，只是把 `caps.budget` 换成 `budget_matches(grant, &t, scene.accel)`。在 issue 之后才检查（需要 `t`）：不匹配 → `Original(BindingUnchecked)`。
+-- M2 当前方向优先：只为 `t.admit.day` 对应的方向申请准入；另一方向的准入不影响本方向。
+-
+-## 3. 一帧内撤销
+-```rust
+-pub fn on_revoke(decided: Decision07, encoded: bool) -> Decision07;
+-```
+-- 本 command buffer 尚未编码就被撤票：Table → Original（flags=0，本帧走原查询），Original 与 NoCommit 不变。
+-- 已经编码（表已绑定）：维持原决定，可以提交。在途资源由 S6/P2 保活到完成，这一帧的数据是一致的旧快照。
+-- 撤票后宿主调用 `Selector07::revoke()`，下一帧重新判定。
+-
+-## 4. S6 接 impact 的累积器
+-```rust
+-pub struct ImpactAcc07 { /* edits: Vec<Edit07> */ }
+-impl ImpactAcc07 { pub fn new() -> Self; pub fn push(&mut self, e: Edit07); pub fn undo(&mut self, e: Edit07);  // undo = push(e.inverse())
+-                   pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;         // 只计算，不清空
+-                   pub fn clear(&mut self); pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool; }
+-```
+-- （06:52 定稿修订）同一帧的所有改动累积后一次 `take`。`take` **从不清空**：S6 用结果重建成功后再 `clear`；失败（含 `Whole` 整建失败）时保留全部编辑，可以重发。218/221 只整建。
++## 2. S6 跨区合并：旧代与临时失效
++- **旧代**：新票整建或局部重建期间，旧对（DIR/POOL 与在途页）只供**已编码的在途帧**使用，直到其完成水位（S6/P2）。新帧在新表发布前一律走 Original（帧首 `Selector07` 的票对不符），不能拿旧代证明服务新世界。
++- **临时失效**：局部路径（仅将来有稳定 ID 时）中，`Impact07::Regions` 覆盖的格在新证明写入前先置 UNKNOWN，查询得 AMBIG，走原查询，永不判亮或判暗。整页或任何不确定 → `Whole`，整建。
++- **代号绑定（新增）**：`ImpactAcc07::bind_base(&mut self, base: u32) -> bool`。累积的编辑必须属于同一个 base 代；出现不同 base 时返回 false，并把累积器标为混代，此后 `take` 恒返回 `Whole(GenMismatch)`，直到 `clear`。`take(&self)` 与 `len()` 签名不变。S6 现有的 `StableBatch` 自行比对 base key，可以不调用，调用了只会更严。
++- 218/221 没有稳定 ID，仍只整建。
+--- R15/C02/admit07.rs	2026-12-20 06:50:42
++++ R16/C02/admit07.rs	2026-12-20 07:00:25
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -962,6 +962,10 @@
+ #[derive(Clone, Debug, Default)]
+ pub struct ImpactAcc07 {
+     edits: Vec<Edit07>,
++    /// R16: the base generation every accumulated edit belongs to (None = not bound).
++    base: Option<u32>,
++    /// R16: edits from two base generations were mixed; take() is Whole until clear().
++    mixed: bool,
+ }
+ impl ImpactAcc07 {
+     pub fn new() -> ImpactAcc07 {
+@@ -974,23 +978,134 @@
+     pub fn undo(&mut self, e: Edit07) {
+         self.edits.push(e.inverse());
+     }
++    /// R16: bind (or confirm) the base generation of this accumulation. A different base
++    /// (or 0) poisons the accumulator: take() returns Whole(GenMismatch) until clear().
++    pub fn bind_base(&mut self, base: u32) -> bool {
++        let ok = base != 0 && self.base.map_or(true, |b| b == base);
++        if ok {
++            self.base = Some(base);
++        } else {
++            self.mixed = true;
++        }
++        ok
++    }
++    pub fn base(&self) -> Option<u32> {
++        self.base
++    }
+     pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
++        if self.mixed {
++            return Impact07::Whole(Reject::GenMismatch);
++        }
+         impact(&self.edits, floor, sun, dirs)
+     }
+     pub fn clear(&mut self) {
+         self.edits.clear();
++        self.base = None;
++        self.mixed = false;
+     }
+     pub fn len(&self) -> usize {
+         self.edits.len()
+     }
+     pub fn is_empty(&self) -> bool {
+         self.edits.is_empty()
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R16: canonical light key, built once from the original UniformSun
++
++/// The one canonical representation of the light, created once from the actual uniform
++/// before any budget request, used unchanged for the grant, the ticket and the binding.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct CanonLight07 {
++    key_sun: [u32; 3],
++    w_bits: u32,
++    day: bool,
++}
++
++/// The only place the canonical key is made. Refuses (A) on any invalid light: R4
++/// precision contract, intensity, horizon, and the table profile (y > 0.5) must agree
++/// with the blocks field (w > 0.5).
++pub fn canon(u: UniformSun) -> Result<CanonLight07, Reject> {
++    let d = u.dir();
++    light07::guard_build(d)?;
++    if !light07::sun_gate(u.w()) {
++        return Err(Reject::NoDirectSun);
++    }
++    let day = light07::day_of(d).ok_or(Reject::SunBelowHorizon)?;
++    if shadow07::blocks_field_day(u.w()) != Some(day) {
++        return Err(Reject::PeriodMismatch);
++    }
++    let b = u.bits();
++    Ok(CanonLight07 { key_sun: [b[0], b[1], b[2]], w_bits: b[3], day })
++}
++
++impl CanonLight07 {
++    pub fn key_sun(&self) -> [u32; 3] {
++        self.key_sun
++    }
++    pub fn day(&self) -> bool {
++        self.day
++    }
++    pub fn uniform(&self) -> UniformSun {
++        UniformSun { bits: [self.key_sun[0], self.key_sun[1], self.key_sun[2], self.w_bits] }
++    }
++    /// Same canonical representation: all four uploaded components bit for bit.
++    pub fn matches(&self, u: UniformSun) -> bool {
++        u.bits() == [self.key_sun[0], self.key_sun[1], self.key_sun[2], self.w_bits]
++    }
++    /// The direction key to request THIS direction's budget with (P2 fills `ok`).
++    pub fn grant(&self, snapshot: u32, ok: bool) -> BudgetGrant07 {
++        BudgetGrant07 { day: self.day, key_sun: self.key_sun, snapshot, ok }
++    }
++}
++
++pub fn budget_matches_canon(g: &BudgetGrant07, c: &CanonLight07, snapshot: u32) -> bool {
++    g.ok && snapshot != 0 && g.snapshot == snapshot && g.day == c.day && g.key_sun == c.key_sun
++}
++
++/// Pre-build with the grant checked BEFORE the ticket exists (the canonical key is the
++/// one the grant was requested with). Over budget / wrong light / no capability ->
++/// Original; mixed generations -> NoCommit.
++pub fn prebuild_canon(
++    c: &CanonLight07,
++    period: u32,
++    stable_frames: u32,
++    view: ([f32; 3], [f32; 3], [f32; 3]),
++    blocks: &BlocksDirs,
++    scene: &SceneStamps07,
++    rt: bool,
++    abi: bool,
++    grant: &BudgetGrant07,
++) -> Prebuild07 {
++    if let Decision07::NoCommit(why) = scene_decision(scene) {
++        return Prebuild07::NoCommit(why);
++    }
++    if !rt {
++        return Prebuild07::Original(Reject::RtOff);
++    }
++    if !abi {
++        return Prebuild07::Original(Reject::GenMismatch);
++    }
++    if !budget_matches_canon(grant, c, scene.accel) {
++        return Prebuild07::Original(Reject::BindingUnchecked);
++    }
++    let caps = Caps07 { rt, budget: true, abi };
++    match prebuild(c.uniform(), period, stable_frames, view, blocks, scene, caps) {
++        Prebuild07::Build(t) if t.admit.key_sun == c.key_sun && t.admit.day == c.day => Prebuild07::Build(t),
++        Prebuild07::Build(_) => Prebuild07::Original(Reject::KeyMismatch),
++        other => other,
+     }
+ }
+ 
++/// After binding: this frame's uniform is still the same canonical light.
++pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool {
++    c.matches(u)
++}
++
+ #[cfg(test)]
+ mod tests {
+-    // Written for the next compile round; NOT executed in R5-R15.
++    // Written for the next compile round; NOT executed in R5-R16.
+     use super::*;
+ 
+     // Test-only stand-ins for the host's TimeOfDay::{Day,Dusk}.sun() (period.rs DAY_SUN /
+@@ -1402,5 +1517,56 @@
+         assert_eq!(acc.len(), 2); // still there for a retry
+         acc.clear();
+         assert!(acc.is_empty() && acc.take(0.0, sun, &dirs) == Impact07::Nothing);
++    }
++
++    #[test]
++    fn r16_canonical_light_and_base_binding() {
++        let up = [0.0f32, 1.0, 0.0];
++        let dirs = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
++        let scene = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        // built once from the uniform, before any budget request
++        let c = canon(u).unwrap();
++        assert!(c.day() && c.key_sun() == up.map(f32::to_bits) && c.uniform() == u && c.matches(u));
++        let grant = c.grant(5, true);
++        match prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &grant) {
++            Prebuild07::Build(t) => assert_eq!(t.admit.key_sun, c.key_sun()),
++            other => panic!("{other:?}"),
++        }
++        // over budget, other direction's grant, old generation: original
++        let none = c.grant(5, false);
++        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &none), Prebuild07::Original(Reject::BindingUnchecked));
++        let dusk = BudgetGrant07 { day: false, ..grant };
++        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &dusk), Prebuild07::Original(Reject::BindingUnchecked));
++        assert_eq!(
++            prebuild_canon(&c, 0, 3, view, &dirs, &scene, true, true, &c.grant(4, true)),
++            Prebuild07::Original(Reject::BindingUnchecked)
++        );
++        // no capability: original; mixed generations: no commit
++        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &scene, false, true, &grant), Prebuild07::Original(Reject::RtOff));
++        let torn = SceneStamps07 { lights: 4, ..scene };
++        assert_eq!(prebuild_canon(&c, 0, 3, view, &dirs, &torn, true, true, &grant), Prebuild07::NoCommit(Reject::LightsStale));
++        // wrong light never gets a canonical key
++        assert_eq!(canon(UniformSun::from_uniform([0.0, 1.0, 0.0, 0.0])), Err(Reject::NoDirectSun));
++        assert_eq!(canon(UniformSun::from_uniform([0.0, 1.0, 0.0, 0.24])), Err(Reject::PeriodMismatch)); // y>0.5 but dusk field
++        assert_eq!(canon(UniformSun::from_uniform([0.0, -1.0, 0.0, 1.0])), Err(Reject::SunBelowHorizon));
++        // after binding: same canonical representation, w included
++        assert!(bind_canon(&c, u) && !bind_canon(&c, UniformSun::from_uniform([0.0, 1.0, 0.0, 0.9])));
++
++        // accumulator bound to one base generation
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let mut acc = ImpactAcc07::new();
++        assert!(acc.bind_base(7) && acc.bind_base(7));
++        acc.push(Edit07::Add { bounds: a });
++        assert!(matches!(acc.take(0.0, sun, &dirs), Impact07::Regions(_)));
++        assert!(!acc.bind_base(8)); // edits from another base: poisoned
++        assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::GenMismatch));
++        acc.clear();
++        assert!(acc.base().is_none() && acc.take(0.0, sun, &dirs) == Impact07::Nothing && !acc.bind_base(0));
+     }
+ }
+--- R15/C02/patch.py	2026-12-20 06:50:42
++++ R16/C02/patch.py	2026-12-20 07:00:25
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R15). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R16). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -26,7 +26,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '279e38955a12cb06188d74a6d2a70472d806b6212543969a450be5a83c3910d6',
++    'admit07.rs': 'bbbf0682b25b0d238916d6c1dec2819d9c88c0eda2d09cfe9861878b543b6d51',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

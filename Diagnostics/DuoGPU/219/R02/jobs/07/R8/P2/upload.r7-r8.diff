@@ -1,0 +1,522 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R7/P2/upload.rs	2026-12-20 04:54:48
++++ upload.rs	2026-12-20 05:07:33
+@@ -1,5 +1,13 @@
+-//! 07 / P2 · R7 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R8 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R8 (D/reviews/R7/07/development.md): optional 2×2 local page order
++//! (`page_order`, S3 `index_strip[_direct]_clusters`, full builds; then runs,
++//! then single pages); shared scratch lent exclusively (Busy instead of a
++//! second temporary copy); requested vs actual Paths recorded, a candidate
++//! whose actual path differs from the registered one is never staged
++//! (`PathMismatch`), Direct confirms via S6 `confirm_paths`; DayProjection
++//! falls back only on Budget (S1 R8); `peak_two_generations` for M2.
++//!
+ //! R7 (D/reviews/R6/07/development.md): row-mask ABI carried end to end —
+ //! ABI fixed by `columns & COL_ROWS`, private DIR checked `dir.abi() ==
+ //! abi()`, `validate_abi` before staging, `frame_fits_abi` before
+@@ -149,8 +157,14 @@
+ 
+ /// JC-R2-02 trial (independent, default off): one binning / plane
+ /// workspace shared by the day and dusk profiles. Never changes table bytes.
++/// R8: lent exclusively — while one profile's job holds it, the other
++/// profile's `begin` returns `Busy` instead of allocating a second copy
++/// (no doubled temporary tables when day and dusk build together).
+ #[derive(Default)]
+-pub struct SharedScratch(Scratch);
++pub struct SharedScratch {
++    ws: Scratch,
++    lent: bool,
++}
+ 
+ #[derive(Clone, Copy, Debug)]
+ pub struct Plan {
+@@ -185,16 +199,39 @@
+ pub enum Outcome {
+     /// Private candidate ready for S6 (every strip committed; any raster
+     /// error rejects the whole direction, S3 R2).
++    /// R8: `requested` = Paths bits in force at `begin`; `actual` = the
++    /// path that really ran (equal here, otherwise `PathMismatch`).
+     Staged {
+         strips: usize,
+         pages: usize,
+         visits: [u64; 2],
++        requested: u32,
++        actual: u32,
+     },
+     /// Grant died. No bindable byte changed; new slots returned.
+     Cancelled,
+-    /// Another job of this profile still owns the POOL mirror.
++    /// Another job of this profile still owns the POOL mirror (or the
++    /// shared scratch, R8).
+     Busy,
+     Rejected(Fault),
++    /// R8: the path that actually ran (e.g. DayProjection fell back to
++    /// binning) differs from the registered one. The candidate was dropped
++    /// and never staged; M2 re-registers `actual` in the S6 key and rebuilds.
++    PathMismatch {
++        requested: u32,
++        actual: u32,
++    },
++}
++
++/// R8: physical page order inside the POOL (S3 / P1 2×2 local order).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum PageOrder {
++    /// Original strip order (default, the reference).
++    #[default]
++    Row,
++    /// Adjacent ambiguous pages of a 2×2 coarse cluster in consecutive
++    /// slots, only for pages the original policy would allocate anyway.
++    Cluster2x2,
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -256,6 +293,29 @@
+     pub ledger_free: Option<usize>,
+ }
+ 
++/// R8: inputs of the two-generation peak bound (no GPU access).
++#[derive(Clone, Copy, Debug)]
++pub struct PeakInput {
++    /// Fine grid [W, H] of this profile.
++    pub grid: [u32; 2],
++    /// P1 tail-column words (near / aux / summary), 0 without columns.
++    pub columns_words: usize,
++    /// Final city AS triangles fed to the build.
++    pub triangles: usize,
++    /// Upper bound of strip bands one triangle can touch (>= 1).
++    pub bands_per_tri: usize,
++}
++
++/// R8: upper bound in bytes while two generations stay resident and one
++/// build runs (GPU / CPU resident, build-time transient).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Peak {
++    pub gpu: u64,
++    pub cpu: u64,
++    pub transient: u64,
++    pub total: u64,
++}
++
+ /// Outcome of moving a stage into a ring slot (N07-R3-04).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Up {
+@@ -339,6 +399,8 @@
+     live: Live,
+     /// Direct backend: the S6 plan whose ledger job owns the STAGING pages.
+     plan: Option<Arc<dirty::Plan>>,
++    /// R8: Paths bits of the path that actually produced this candidate.
++    actual: u32,
+ }
+ 
+ #[derive(Default)]
+@@ -443,6 +505,10 @@
+     day_scratch: usize,
+     /// R7: serials completed out of order, above the contiguous watermark.
+     done_ahead: std::collections::BTreeSet<u64>,
++    /// R8: 2×2 local page order request (default Row).
++    order: PageOrder,
++    /// R8: Paths bits M2 registered in the S6 key (None = paths(plan)).
++    registered: Option<u32>,
+     pub stats: Stats,
+ }
+ 
+@@ -475,6 +541,8 @@
+     pub share: bool,
+     pub reuse_bins: bool,
+     pub slim: bool,
++    /// R8: 2×2 local page order.
++    pub cluster: bool,
+ }
+ impl Paths {
+     /// Stable bit order (append-only across rounds).
+@@ -494,6 +562,7 @@
+             | (self.share as u32) << 8
+             | (self.reuse_bins as u32) << 9
+             | (self.slim as u32) << 10
++            | (self.cluster as u32) << 11
+     }
+ }
+ 
+@@ -647,6 +716,8 @@
+             day: false,
+             day_scratch: 0,
+             done_ahead: std::collections::BTreeSet::new(),
++            order: PageOrder::Row,
++            registered: None,
+             stats: Stats::default(),
+         })
+     }
+@@ -668,6 +739,19 @@
+     /// original binning runs. `scratch_bytes` caps S1's temporary tables;
+     /// exceeding it (or any build failure) falls back to binning for that
+     /// build. A change must come with a new S6 grant (full rebuild).
++    /// R8 switch: physical page order (S3 2×2 local order). Takes effect at
++    /// the next `begin`; part of `Paths::bits` → a change needs a new grant.
++    pub fn page_order(&mut self, order: PageOrder) {
++        self.order = order;
++    }
++
++    /// R8: the Paths bits M2 wrote into the S6 algorithm key for the next
++    /// grants. A build whose actual path differs is never staged
++    /// (`Outcome::PathMismatch`). None: compare against `paths(plan)`.
++    pub fn register_paths(&mut self, bits: Option<u32>) {
++        self.registered = bits;
++    }
++
+     pub fn day_projection(&mut self, on: bool, scratch_bytes: usize) {
+         self.day = on;
+         self.day_scratch = scratch_bytes;
+@@ -686,6 +770,7 @@
+             share: self.shared.is_some(),
+             reuse_bins: self.reuse_bins,
+             slim: self.slim,
++            cluster: self.order == PageOrder::Cluster2x2,
+         }
+     }
+ 
+@@ -723,27 +808,30 @@
+         self.shared = Some(s);
+     }
+ 
+-    /// Own scratch, or the shared one (left empty while borrowed; a
+-    /// concurrent borrower simply gets a fresh empty workspace — no wait).
+-    fn borrow_scratch(&mut self) -> Scratch {
++    /// Own scratch, or the shared one lent exclusively (R8). None: the
++    /// shared workspace is already lent to the other profile (or its lock
++    /// is poisoned) — the caller reports `Busy` and allocates nothing.
++    fn borrow_scratch(&mut self) -> Option<Scratch> {
+         match &self.shared {
+             Some(s) => match s.lock() {
+-                Ok(mut g) => std::mem::take(&mut g.0),
+-                Err(_) => Scratch::default(),
++                Ok(mut g) if !g.lent => {
++                    g.lent = true;
++                    Some(std::mem::take(&mut g.ws))
++                }
++                _ => None,
+             },
+-            None => std::mem::take(&mut self.scratch),
++            None => Some(std::mem::take(&mut self.scratch)),
+         }
+     }
+ 
+-    /// Return scratch; the shared slot keeps whichever workspace is larger.
++    /// Return scratch and end the exclusive lend (R8).
+     fn return_scratch(&mut self, mine: Scratch) {
+         self.stats.scratch_bytes = self.stats.scratch_bytes.max(mine.bytes());
+         match &self.shared {
+             Some(s) => {
+                 if let Ok(mut g) = s.lock() {
+-                    if g.0.bytes() < mine.bytes() {
+-                        g.0 = mine;
+-                    }
++                    g.ws = mine;
++                    g.lent = false;
+                 }
+             }
+             None => self.scratch = mine,
+@@ -1279,13 +1367,62 @@
+         match &self.shared {
+             Some(s) => {
+                 if let Ok(mut g) = s.lock() {
+-                    shrink(&mut g.0);
++                    if !g.lent {
++                        shrink(&mut g.ws);
++                    }
+                 }
+             }
+             None => shrink(&mut self.scratch),
+         }
+     }
+ 
++    /// R8: worst-case bytes for this profile with two generations resident
++    /// (old pages held by in-flight frames + new pages) and one build.
++    /// GPU: RING_MAX DIR ring slots + the real POOL (pages of both
++    /// generations share it; their sum is capped by page_cap — beyond that
++    /// S6 / S3 drop pages, never overwrite in-flight ones).
++    /// CPU: RING_MAX CPU DIR copies (3 with slim) + staged DIR + [Whole:
++    /// CPU POOL mirror]. Transient: strip planes, max(binning, S1
++    /// DayProjection cap), S3 claimed bitmap. Saturating arithmetic.
++    pub fn peak_two_generations(&self, plan: &Plan, input: &PeakInput) -> Peak {
++        let [w, h] = input.grid;
++        let (w, h) = (w as u64, h as u64);
++        let dir_bytes = 128u64
++            .saturating_add((w / 8).saturating_mul(h / 8).saturating_mul(16))
++            .saturating_add((input.columns_words as u64).saturating_mul(4));
++        let cap = self.page_cap as u64;
++        let pool = cap.saturating_mul(layout::PAGE_BYTES as u64).max(16);
++        let ring = RING_MAX as u64;
++        let cpu_dirs = if self.slim { 3 } else { ring };
++        let gpu = ring.saturating_mul(dir_bytes).saturating_add(pool);
++        let cpu = cpu_dirs
++            .saturating_mul(dir_bytes)
++            .saturating_add(dir_bytes)
++            .saturating_add(if self.direct { 0 } else { pool });
++        let threads = plan.threads.clamp(1, 64) as u64;
++        let window = (plan.window as u64).max(threads);
++        let rows = plan.strip_rows as u64;
++        let mut planes = (threads + window).saturating_mul(w).saturating_mul(rows).saturating_mul(8);
++        if self.columns & layout::COL_NEAR != 0 {
++            planes = planes.saturating_add(
++                (threads + window).saturating_mul(w / 8).saturating_mul(rows / 8).saturating_mul(4),
++            );
++        }
++        let tris = input.triangles as u64;
++        let binning = tris
++            .saturating_mul(4)
++            .saturating_add(tris.saturating_mul(4).saturating_mul(input.bands_per_tri.max(1) as u64));
++        let projection = if self.day_eligible(plan) { self.day_scratch as u64 } else { 0 };
++        let claimed = cap.div_ceil(64).saturating_mul(8);
++        let transient = planes.saturating_add(binning.max(projection)).saturating_add(claimed);
++        Peak {
++            gpu,
++            cpu,
++            transient,
++            total: gpu.saturating_add(cpu).saturating_add(transient),
++        }
++    }
++
+     /// R6: CPU / GPU capacities right now (no GPU readback).
+     pub fn capacity(&self) -> Capacity {
+         Capacity {
+@@ -1463,6 +1600,16 @@
+         if !grant.live.live() {
+             return Err(Outcome::Cancelled);
+         }
++        // R8: the path P2 would run must be the one registered in the S6
++        // key; a known mismatch costs no build and stages nothing.
++        let requested = self.paths(plan).bits();
++        let registered = self.registered.unwrap_or(requested);
++        if requested != registered {
++            return Err(Outcome::PathMismatch {
++                requested: registered,
++                actual: requested,
++            });
++        }
+         // N07-R2-04: the staged candidate is discarded only after every
+         // check below has passed (just before the POOL is checked out).
+         let (cw, ch) = (w / PAGE_SIDE, h / PAGE_SIDE);
+@@ -1514,7 +1661,11 @@
+             // leases). P2 keeps no retired list there — no second ledger.
+             retired.clear();
+         }
+-        let mut scratch = self.borrow_scratch();
++        // R8: a shared workspace lent to the other profile → Busy, never a
++        // second temporary copy.
++        let Some(mut scratch) = self.borrow_scratch() else {
++            return Err(Outcome::Busy);
++        };
+         let tag = BinTag {
+             view: *view,
+             rows: plan.strip_rows,
+@@ -1600,6 +1751,9 @@
+             live: grant.live.clone(),
+             quad: self.quad,
+             runs: self.runs,
++            requested,
++            registered,
++            cluster: self.order == PageOrder::Cluster2x2,
+         })
+     }
+ 
+@@ -1624,8 +1778,18 @@
+             live: handle,
+             day,
+             day_fell_back,
++            requested,
++            registered,
+             ..
+         } = job;
++        // R8: the path that actually ran. Only the DayProjection → binning
++        // fallback changes a configuration bit (S3's single-page fallbacks
++        // inside runs / 2×2 do not: S6 keeps the configured bit).
++        let actual = if day_fell_back {
++            requested & !(1 << 3)
++        } else {
++            requested
++        };
+         // R7: S1 projection accounting; release its temporary tables now.
+         if day.is_some() {
+             self.stats.projection_used += 1;
+@@ -1649,6 +1813,11 @@
+             Ok(()) if !live.live() || !handle.live() => Err(Outcome::Cancelled),
+             // Another activation happened meanwhile: `retired` is stale.
+             Ok(()) if base_gen != self.live_generation() => Err(Outcome::Cancelled),
++            // R8: never stage a table under a key that names another path.
++            Ok(()) if actual != registered => Err(Outcome::PathMismatch {
++                requested: registered,
++                actual,
++            }),
+             other => other,
+         };
+         let drop_new = |s: &mut Self| {
+@@ -1696,6 +1865,7 @@
+             ring: None,
+             live: handle,
+             plan,
++            actual,
+         });
+         // Best effort now; `activate` retries before calling S6.
+         let _ = self.stage_upload();
+@@ -1703,6 +1873,8 @@
+             strips: strips.len(),
+             pages,
+             visits,
++            requested,
++            actual,
+         }
+     }
+ }
+@@ -1873,6 +2045,15 @@
+             // Ledger checked out by a running job (cannot coexist with a
+             // stage in practice): keep the stage, retry next frame.
+             return Activate::RingBusy;
++        }
++        // R8 (S6 begin_paths): confirm the actual path on the same plan
++        // before approval. InvalidInput = plan carries no path choice (R7
++        // begin_versioned); P2's own registered == actual check in `end`
++        // is then the authority. Any other error refuses activation.
++        let actual = self.staged.as_ref().map_or(0, |s| s.actual);
++        match plan.confirm_paths(actual) {
++            Ok(()) | Err(dirty::Error::InvalidInput) => {}
++            Err(_) => return fail(self, tracker, false),
+         }
+         let pool_words = self.pool_words();
+         let Some(st) = self.staged.take() else {
+@@ -2001,6 +2182,12 @@
+     day: Option<upper::DayProjection>,
+     day_bytes: Option<usize>,
+     day_fell_back: bool,
++    /// R8: Paths bits in force at `begin`, and the bits registered in the
++    /// S6 key; the actual path is `requested` minus any fallback.
++    requested: u32,
++    registered: u32,
++    /// R8: 2×2 local page order captured at `begin`.
++    cluster: bool,
+ }
+ 
+ /// J07-R3-01: once per non-empty strip, after a successful raster and
+@@ -2100,11 +2287,30 @@
+     plan: &dirty::Plan,
+     gpu: &dyn GpuMem,
+     runs: bool,
++    cluster: bool,
+ ) -> Result<(), Fault> {
+     let all_min = if min { Some(&buf.2[..]) } else { None };
+     // Logical capacity: no slot at or beyond it is ever mapped (R6).
+     let cap = u32::try_from(pool_words / layout::PAGE_WORDS).map_err(|_| Fault::Pool)?;
+-    let r = if runs {
++    let r = if cluster {
++        // R8 S3 2×2 local order (full builds only; caller passes `cluster`
++        // only when `full`). S6 reserve_cluster inside S3; corners missing,
++        // odd last row/column and fragmentation fall back to single pages.
++        // Still exactly one 132-word page per destination call.
++        index::index_strip_direct_clusters(
++            plan,
++            rect,
++            &buf.0,
++            &buf.1,
++            all_min,
++            dir,
++            pool_words,
++            policy,
++            dirty,
++            ledger,
++            |slot| page_slice(gpu, cap, slot),
++        )
++    } else if runs {
+         // R6 S3 contiguous runs (2–4 adjacent full pages in one coarse row,
+         // S6 reserve_run); S3 itself falls back to single pages for partial
+         // plans or when S6 has no whole run. Still one 132-word page per
+@@ -2166,6 +2372,22 @@
+ ) -> Result<(), Fault> {
+     let all_min = if min { Some(&buf.2[..]) } else { None };
+     index::index_strip_runs(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
++}
++
++/// R8: Whole backend with S3 2×2 local page order (full builds only).
++#[allow(clippy::too_many_arguments)]
++fn commit_clusters(
++    ticket: Ticket,
++    rect: Rect,
++    buf: &Planes,
++    min: bool,
++    dir: &mut DirBuf,
++    pool: &mut PoolBuf,
++    policy: &Policy,
++    dirty: &mut Dirty,
++) -> Result<(), Fault> {
++    let all_min = if min { Some(&buf.2[..]) } else { None };
++    index::index_strip_clusters(ticket, rect, &buf.0, &buf.1, all_min, dir, pool, policy, dirty)
+ }
+ 
+ impl<K> Job<K> {
+@@ -2190,12 +2412,18 @@
+         // Any failure (budget, scratch cap, allocation, cancellation) falls
+         // back to the original binning for this build — never to "empty".
+         if let Some(bytes) = job.day_bytes.take() {
+-            match upper::DayProjection::build(view, tris, ticket, bytes, || guard.live()) {
+-                Ok((cache, cost)) if cost[0] <= DIRECTION_BUDGET && cost[1] <= DIRECTION_BUDGET => {
++            // R8 (S1 R8): only a budget / memory refusal may fall back to
++            // binning (and that fallback is reported as PathMismatch in
++            // `end`, never published under the dayproj key). Bad or empty
++            // input, wrong direction, revoked ticket: reject the candidate.
++            let built = upper::DayProjection::build(view, tris, ticket, bytes, || guard.live());
++            let over = |c: &[u64; 2]| c[0] > DIRECTION_BUDGET || c[1] > DIRECTION_BUDGET;
++            match built {
++                Ok((cache, cost)) if !over(&cost) => {
+                     job.visits = cost;
+                     job.day = Some(cache);
+                 }
+-                _ => {
++                Ok(_) | Err(Fault::Budget) => {
+                     if !guard.live() {
+                         return Err(Outcome::Cancelled);
+                     }
+@@ -2203,6 +2431,13 @@
+                     job.scratch.bins = None;
+                     bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
+                 }
++                Err(f) => {
++                    return Err(if guard.live() {
++                        Outcome::Rejected(f)
++                    } else {
++                        Outcome::Cancelled
++                    });
++                }
+             }
+         }
+         let threads = plan.threads.clamp(1, 64).min(n);
+@@ -2233,7 +2468,7 @@
+         let pool_words = job.pool_words;
+         let dirty = &mut job.dirty;
+         let (fused, min, quad) = (plan.fused, job.min, job.quad);
+-        let (runs, full) = (job.runs, job.full);
++        let (runs, full, cluster) = (job.runs, job.full, job.cluster);
+         let day = job.day.as_ref();
+         let visits = &mut job.visits;
+         let mut fatal: Option<Fault> = None;
+@@ -2368,7 +2603,11 @@
+                                     dplan.as_deref(),
+                                     gpu.as_deref(),
+                                 ) {
+-                                    // Whole runs only for full builds (S3 R6).
++                                    // Full builds: 2×2 clusters (R8) → runs
++                                    // (R6) → single pages (S3 R8 order).
++                                    (Some(p), _, _, _) if cluster && full => commit_clusters(
++                                        ticket, strips[k], &buf, min, dir, p, policy, dirty,
++                                    ),
+                                     (Some(p), _, _, _) if runs && full => commit_runs(
+                                         ticket, strips[k], &buf, min, dir, p, policy, dirty,
+                                     ),
+@@ -2377,7 +2616,7 @@
+                                     }
+                                     (None, Some(l), Some(pl), Some(g)) => commit_direct(
+                                         ticket, strips[k], &buf, min, dir, pool_words, policy,
+-                                        dirty, l, pl, g, runs,
++                                        dirty, l, pl, g, runs, cluster && full,
+                                     ),
+                                     _ => Err(Fault::Pool),
+                                 };

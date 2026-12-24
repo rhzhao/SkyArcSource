@@ -1,0 +1,276 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R26. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R27. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -491,6 +491,23 @@
+ const PREDECESSOR_SLOTS: usize = 2048;
+ const ROW_WORDS: usize = (COARSE_AXIS_MAX as usize + 63) / 64;
+ pub const DAY_ROW_BYTES: usize = std::mem::size_of::<[u64; ROW_WORDS]>();
++
++/// Pre-ticket only. The caller has already reserved every other item
++/// (including any shared loan). This is a ceiling on row masks alone.
++/// P2 must re-price the full schedule before using a lower worker count.
++pub fn day_worker_limit(limit: u64, fixed: u64, requested: usize) -> Result<usize, Fault> {
++    if requested == 0 {
++        return Err(Fault::Size);
++    }
++    let room = limit.checked_sub(fixed).ok_or(Fault::Budget)?;
++    let unit = u64::try_from(DAY_ROW_BYTES).map_err(|_| Fault::Size)?;
++    let fit = room.checked_div(unit).ok_or(Fault::Size)?;
++    if fit == 0 {
++        return Err(Fault::Budget);
++    }
++    Ok(requested.min(fit.min(64) as usize))
++}
++
+ const NO_LINK: u32 = u32::MAX;
+ // Source-level rollback inside the opt-in dayproj path. Neither the
+ // ordered local grant nor the floating point solver depends on this.
+@@ -1311,6 +1328,7 @@
+     projection_csr: Option<u64>,
+     started_bins: bool,
+     refused: bool,
++    limit: Option<u64>,
+ }
+ 
+ impl DayCsrCharge {
+@@ -1367,6 +1385,13 @@
+         self.held = held;
+         self.peak = prior_peak.max(during);
+         self.seen = true;
++        // Even on refusal, preserve actual capacity and observe releases.
++        // A caller cannot revive an over-limit loan with a larger retry.
++        if self.limit.is_some_and(|limit| self.peak > limit) {
++            self.refused = true;
++            self.scatter = [0; 3];
++            return Err(Fault::Budget);
++        }
+         Ok(())
+     }
+ 
+@@ -1430,23 +1455,46 @@
+         if self.seen && self.peak != u64::MAX { self.held } else { u64::MAX }
+     }
+ 
+-    // A reserve can coexist with the old allocation. Preflight is only
+-    // an admission check. The measured charge comes from capture/observe.
+-    fn admit(&mut self, current: usize, required: usize, limit: u64) -> Result<(), Fault> {
+-        let extra = if required > current {
+-            u64::try_from(required).ok().and_then(|n| n.checked_mul(4)).ok_or(Fault::Size)?
+-        } else {
+-            0
+-        };
+-        if !self.seen || self.slots[3] != 0 {
++    /// Required element counts, not bytes. Price replacements in P2 order
++    /// (band, start, list), keeping each old column through its replacement
++    /// and releasing it before the next. The cursor then overlaps all three.
++    /// A zero requirement retains that column's current capacity. Repeat
++    /// after counting references, and capture every actual allocation.
++    pub fn preflight(
++        &mut self, required: [usize; 3], fill: usize, limit: u64,
++    ) -> Result<(), Fault> {
++        if !self.seen || self.slots[3] != 0 || self.packed.is_some()
++            || self.projection_csr.is_some() || self.peak == u64::MAX
++        {
++            self.refused = true;
+             return Err(Fault::Check);
+         }
+-        if self.peak > limit {
++        let ceiling = self.limit.unwrap_or(limit).min(limit);
++        self.limit = Some(ceiling);
++        if self.refused || self.peak > ceiling {
+             self.refused = true;
++            return Err(Fault::Budget);
+         }
+-        if self.refused || self.held.checked_add(extra).ok_or(Fault::Size)? > limit {
++        // Fail closed on any arithmetic error, but never enter requested
++        // bytes as an observation in the actual high-water column.
++        self.refused = true;
++        let bytes = |n: usize| u64::try_from(n).ok()
++            .and_then(|v| v.checked_mul(4)).ok_or(Fault::Size);
++        let mut held = self.held;
++        for (&old, new) in self.slots[..3].iter().zip(required) {
++            if new <= old {
++                continue;
++            }
++            let coexist = held.checked_add(bytes(new)?).ok_or(Fault::Size)?;
++            if coexist > ceiling {
++                return Err(Fault::Budget);
++            }
++            held = coexist.checked_sub(bytes(old)?).ok_or(Fault::Check)?;
++        }
++        if held.checked_add(bytes(fill)?).ok_or(Fault::Size)? > ceiling {
+             return Err(Fault::Budget);
+         }
++        self.refused = false;
+         Ok(())
+     }
+ 
+@@ -1463,11 +1511,11 @@
+         if count == 0 || count > u32::MAX as usize {
+             return Err(Fault::Size);
+         }
+-        self.admit(band.capacity(), count, limit)?;
++        self.preflight([count, 0, 0], 0, limit)?;
+         let old = grow_empty_column(band, count)?;
+         self.capture(band, start, list)?;
+         drop(old);
+-        self.admit(0, 0, limit)
++        Ok(())
+     }
+ 
+     /// P2 has already projected the complete original stream, in parallel
+@@ -1550,11 +1598,11 @@
+         }
+         self.start.clear();
+         self.list.clear();
+-        self.bill.admit(self.start.capacity(), bands + 1, limit)?;
++        self.bill.preflight([0, bands + 1, 0], bands, limit)?;
+         let old = grow_empty_column(self.start, bands + 1)?;
+         self.bill.capture(self.band, self.start, self.list)?;
+         drop(old);
+-        self.bill.admit(0, bands, limit)?;
++        self.bill.preflight([0; 3], bands, limit)?;
+         self.start.resize(bands + 1, 0);
+         let mut refs = 0u32;
+         for (face, &[lo, hi]) in self.band.iter().enumerate() {
+@@ -1582,11 +1630,13 @@
+         if self.start[bands] != refs {
+             return Err(Fault::Check);
+         }
+-        self.bill.admit(self.list.capacity(), refs as usize, limit)?;
++        // Count is exact for this immutable band column. Reject before
++        // allocating even the list if the later fill would not fit.
++        self.bill.preflight([0, 0, refs as usize], bands, limit)?;
+         let old = grow_empty_column(self.list, refs as usize)?;
+         self.bill.capture(self.band, self.start, self.list)?;
+         drop(old);
+-        self.bill.admit(0, bands, limit)?;
++        self.bill.preflight([0; 3], bands, limit)?;
+         if !live() {
+             return Err(Fault::Snapshot);
+         }
+@@ -1594,10 +1644,6 @@
+         self.fill.try_reserve_exact(bands).map_err(|_| Fault::Budget)?;
+         self.bill.observe([self.band.capacity(), self.start.capacity(), self.list.capacity()],
+             self.fill.capacity())?;
+-        if self.bill.peak > limit {
+-            self.bill.refused = true;
+-            return Err(Fault::Budget);
+-        }
+         self.fill.extend_from_slice(&self.start[..bands]);
+         for (face, &[lo, hi]) in self.band.iter().enumerate() {
+             if face % 256 == 0 && !live() {
+@@ -3003,6 +3049,33 @@
+         self.ticket.same(ticket) && self.ticket.live()
+     }
+ 
++    /// Compare with the independent reservation, not with numbers reported
++    /// by a projection attempt. No mutable pending state survives a refusal.
++    /// The scheduler must still compare the job's ticket again at checkout.
++    pub fn admitted(
++        self, ticket: &dirty::Ticket, held: &super::upload::PeakSplit,
++    ) -> Result<Self, Fault> {
++        if !self.matches_ticket(ticket) {
++            return Err(Fault::Snapshot);
++        }
++        let items = &held.items;
++        if items.projection != self.projection.unwrap_or(0)
++            || items.bins_or_projection != held.exclusive
++        {
++            return Err(Fault::Check);
++        }
++        if self.bins > items.bins || self.exclusive > held.exclusive {
++            return Err(Fault::Budget);
++        }
++        if let Some(bytes) = self.projection {
++            // Never silently change worker count under a live grant.
++            if day_worker_limit(held.exclusive, bytes, self.workers)? != self.workers {
++                return Err(Fault::Budget);
++            }
++        }
++        Ok(self)
++    }
++
+     fn accepts_bins(&self, csr: &DayCsrCharge) -> bool {
+         if csr.projection_csr.is_some() {
+             return false;
+@@ -3194,14 +3267,13 @@
+         }
+         items.gather = 0;
+     }
+-    // Each worker still creates the inline DuskScratch on day jobs, but
+-    // only a dusk job can allocate its page vector. No stack discount for
+-    // the active row mask, even if the final strip needs fewer workers.
+-    let workers = (std::mem::size_of::<super::lower::DuskScratch>() as u64)
+-        .checked_mul(threads).ok_or(Fault::Size)?;
+-    split.build = split.build.checked_sub(items.dusk).ok_or(Fault::Check)?
+-        .checked_add(workers).ok_or(Fault::Size)?;
+-    items.dusk = workers;
++    // Preserve any larger worker allowance supplied by P2. A disabled
++    // variable page heap alone does not prove zero inline worker storage.
++    let workers = super::lower::dusk_worker_base().checked_mul(threads).ok_or(Fault::Size)?;
++    if workers > items.dusk {
++        split.build = split.build.checked_add(workers - items.dusk).ok_or(Fault::Size)?;
++        items.dusk = workers;
++    }
+     // Retain P2's own plane/window, writer, ledger and lifetime split.
+     // candidate_split may zero gather after constructing the raw totals.
+     // Reconstruct those totals once, using the final columns only.
+@@ -3218,6 +3290,8 @@
+     if !request.live() || solar.workspace_bytes() != Some(0) {
+         return Err(Fault::Snapshot);
+     }
++    // This is a proposal. Only the host that actually held the split can
++    // pass it to FrozenDay::admitted, after joint direction selection.
+     Ok(split)
+ }
+ 
+@@ -3809,10 +3883,13 @@
+         let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
+         let count = actual.triangles;
+         let bands = view.grid[1].div_ceil(rows) as usize;
++        // The cursor length is already known. Price it before modifying
++        // either column, then price the exact list once spans are frozen.
++        bill.preflight([count, bands + 1, 0], bands, limit)?;
+         start.clear();
+         list.clear();
+         bill.prepare_band(band, start, list, count, limit)?;
+-        bill.admit(start.capacity(), bands + 1, limit)?;
++        bill.preflight([0, bands + 1, 0], bands, limit)?;
+         let mut invalid = false;
+         let pass = plan.with_as_chunks(actual, tris, 1024, |first, chunk| {
+             if !live() || first != band.len() {
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R26 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R27 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "9f718816aa8bec6882ef6b1efbd1ea043a6a030388c348a28537a52b9a7f8965"
++PAYLOAD_SHA = "bb3658d55d077d014c2af375b1f1131551c70705962cb59162dc9dcf5c1be85a"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R26 S1.') or not src.startswith(b"//! R02 07/S1 R26."):
+-        raise ValueError("S1 requires the R26 pair")
++    if not body.startswith(b'"""R27 S1.') or not src.startswith(b"//! R02 07/S1 R27."):
++        raise ValueError("S1 requires the R27 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R26 patch")
++        raise ValueError("S1 payload differs from this R27 patch")
+     return src, sha256(body).digest()
+ 
+ 

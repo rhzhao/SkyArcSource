@@ -1,0 +1,313 @@
+--- R13/C02/api.md	2026-12-20 06:26:48
++++ R14/C02/api.md	2026-12-20 06:35:10
+@@ -1,33 +1,39 @@
+-# 07 C02 · R13 api.md（06:37 前同步，按 reviews/R12/07/development.md）
++# 07 C02 · R14 api.md（06:48 前同步，低内存独立研发副本）
+ 
+-父本 `reviews/R12/07/input/C02`，与 jobs/07/R12/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读，**未编译、未装配**。
++父本 `reviews/R13/07/input/C02`，与 jobs/07/R13/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。
++不变项：`light07.rs`、`light07.metal`、`shadow07.rs`、`patch.py` 的语义与签名不变；`blockguard07.py` 与 `PROPOSAL-blocks768.md` **只保留这一份**，逐字节沿用 R13，默认关，不改 A。
++d/work/src 具名合同照旧（patch.py 的 PAYLOAD 只因 admit07 新增内容而更新哈希）。
+ 
+-## 0. 不变项（逐字节沿用 R12 文件，标明无改）
+-`light07.rs`、`light07.metal`、`shadow07.rs`、`admit07.rs`、`patch.py`、`selftest.py`：**无改**，与 R12 逐字节相同。签名、`PAYLOAD` 哈希、`apply(root, *, work=None, src=None, d=None)` 的 d/work/src 显式合同全部沿用 R12。主稿不改 A。
+-
+-## 1. 新增：街区头寻址守卫提案（独立文件，默认关）
+-文件：`blockguard07.py`（无顶层副作用）、`PROPOSAL-blocks768.md`（数学依据与影响）。
+-```python
+-def block_guard(lib: str, enabled: bool = False) -> str   # enabled=False 原样返回同一对象
++## 1. 建表前资格判定（admit07.rs 新增，给 M2）
++```rust
++pub struct Caps07 { pub rt: bool, pub budget: bool, pub abi: bool }   // 硬件 RT 可用；P2 预算准入（checked）通过；DIR ABI 已装配
++pub enum Prebuild07 { Build(Ticketed), Original(Reject), NoCommit(Reject) }   // #[must_use]
++pub fn prebuild(sun: UniformSun, period: u32, stable_frames: u32,
++                view: ([f32; 3], [f32; 3], [f32; 3]), blocks: &BlocksDirs,
++                scene: &SceneStamps07, caps: Caps07) -> Prebuild07;
+ ```
+-- 只改 town_sun 内三处、各一次：
+-  1. 格号行之后加 `const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);`；
+-  2. 街区头读取改为只在 `cellOk07` 时读：`float _e30 = 0.0; if (cellOk07) { _e30 = blocks[...].z; }`；
+-  3. 高度早退改为 `if (cellOk07 && (p_24.y >= ...))`。
+-  另外，若库中含 C02 域门，把唯一的 `l07_site_open(o07, _e57, g.optics.x, dist_5)` 换成 `(cellOk07 && l07_site_open(...))`：没有合法格时 c07 = -1，**走原硬件 city_query**。
+-- 在 town_sun 前插入一个 MSL 辅助函数 `l07_block_cell_ok(float2 xz, uint2 cell)`：xz 两分量位级有限，且 `cell < 768`。
+-- 不改 218/221 源码、共享 WGSL、公用宿主、绑定或返回式；不改 S4/S5 的文本。
+-- 顺序：由 M2 在 S5 之后、零权门之后、`check_site` 之前调用（因为 S5 以原高度早退行为锚点）。开启后若要对 A 做逐项比对，应比较 `check_site(lib, block_guard(A1_lib, True))`。`check_site` 本身无需改动：域门子串仍只出现一次，也没有新增 0.12。
+-- 锚点漂移或重复应用直接抛错，不放宽。
++- **同一来源**：光向与强度只取 `UniformSun`（即本帧真实上传值），`Preflight` 由它构造；视图 `s` 必须与它逐位相同；时段是宿主实际 period；资源代号是同一组 `SceneStamps07`。
++- 判序：① `scene_decision(scene)` 为 NoCommit → `NoCommit`（世界不同代，保留旧帧，不建表）；② `caps.rt == false` → `Original(RtOff)`（无能力，走硬件原路径，指 A 原库或 flags=0 的原查，由 M2 区分）；③ `caps.abi == false` → `Original(GenMismatch)`；④ `caps.budget == false` → `Original(BindingUnchecked)`（资源不足，不建表）；⑤ `issue(&Preflight{…, view: Some(view), blocks: Some(blocks)})` 失败 → `Original(why)`；⑥ 全部通过 → `Build(Ticketed)`。
++- 只做整数与位级判定，不分配内存，不读 GPU；`Build` 之后仍走 R12/R13 的 `publish_gate` 与帧首 `Selector07::decide`。缺表或表被撤，帧首自然回 Original。
+ 
+-## 2. 协助 M2 接入 init_decision / publish_gate（签名保持 R12）
++## 2. S6 单一安全入口：影响合并（admit07.rs 新增）
+ ```rust
+-pub fn init_decision(s: &SceneStamps07) -> Decision07;                        // R12，未改
+-pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;  // R12，未改
++pub enum Edit07 {
++    Add { bounds: [f32; 6] },
++    Remove { bounds: [f32; 6] },
++    Move { old: [f32; 6], new: [f32; 6], swept: bool },      // swept=true：连续移动，加上新旧外包；跨区瞬移可为 false
++    Relight { old_sun: [f32; 3], new_sun: [f32; 3] },        // 上传的 g.sun.xyz 原值
++}
++impl Edit07 { pub fn inverse(&self) -> Edit07; }             // 撤销 = 逆编辑；影响集合对称
++pub struct Region07 { pub town: [f32; 6], pub blocks_day: Option<CellRect>, pub blocks_dusk: Option<CellRect> }
++pub enum Impact07 { Nothing, Regions(Vec<Region07>), Whole(Reject) }
++pub fn impact(edits: &[Edit07], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;
+ ```
+-- **初始化**（M2 R13 m2.rs:1232 `match activate(&mut solar, &mut tracker, &plan, &frame)` 之前）：用该 Scene 的四个戳算 `init_decision`。结果为 NoCommit 时，不激活、不提交首帧，Pair 不进入 Slot；结果为 Original 时照常激活（之后由帧首决定）。
+-- **重新激活发布前**（M2 R13 `settle` 中 m2.rs:922 `activate(&mut sol, &mut p.tracker, &plan, &frame)` 之前）：`built_for` = 重建开始时记录的四个戳，`now` = 当前四个戳。
+-  - `Publish` → 调用 activate；
+-  - `KeepOld(_)` → `p.tracker.abort(plan.ticket())`，保留旧对与在途页，本帧照常走帧首判定；
+-  - `NoCommit(_)` → 同样 abort，并让本 command buffer 走 M2 已有的 `Reason::NoCommit`。
+-- 帧首：沿用 M2 R12/R13 已接的 `scene_decision`（m2.rs:566）与 `Selector07::decide`。
++- 每个盒（旧、新，以及 `swept` 时的外包）分别计算：`town = shadow07::town_shadow_bounds(盒, floor, sun)`（城市太阳阴影的接收区，1150 m 封顶），`blocks_day/dusk = shadow07::blocks_dirty(盒, 两预设方向)`（街区头脏格；两个预设方向各算一次）。
++- 删除并显露后楼：被删盒的阴影接收区覆盖了所有因此变化的格；后楼自身的阴影原本就在表中，`hi` 从完整点流重算时会自然留下，不需要额外区域。
++- 合并规则：任一盒计算失败（非有限、倒置、低于地平线的太阳等）→ `Whole(...)`；Relight 新旧位不同 → `Whole(KeyMismatch)`（整表换光，旧表留给在途帧）；位相同 → 不产生区域；空编辑 → `Nothing`。
++- `Regions` 只是保守并集清单，S6 可以再合并成页矩形。**218/221 没有稳定 ID，仍然只整建**；本入口供将来有稳定 ID 的低内存局部路径使用。S6 遇到 `Whole` 必须整建。
++
++## 3. 其他
++- `same_source`、`scene_decision`、`init_decision`、`publish_gate`、`Selector07`：签名不变。
++- 不改其他岗位，也不改父本。
+--- R13/C02/admit07.rs	2026-12-20 06:26:09
++++ R14/C02/admit07.rs	2026-12-20 06:36:18
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R12; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -702,12 +702,159 @@
+     match frame_check_why(f, sun, optics_x, s) {
+         Ok(()) => Route::Table,
+         Err((r, _)) => r,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R14: lightweight pre-build eligibility (M2) and one impact-merge entry (S6)
++
++/// Capabilities known to the host before building: hardware RT available, P2 checked
++/// budget admission passed, the DIR ABI assembled.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Caps07 {
++    pub rt: bool,
++    pub budget: bool,
++    pub abi: bool,
++}
++
++#[must_use = "only Build may start a table build; NoCommit also blocks the frame"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Prebuild07 {
++    Build(Ticketed),
++    /// No capability / no resources / not admitted: hardware original path, no table.
++    Original(Reject),
++    /// World / AS / blocks / lights generations disagree: keep the previous frame.
++    NoCommit(Reject),
++}
++
++/// One source for direction, intensity, period, projection domain and generations:
++/// the actual uniform, the actual period, the builder view (s must equal the uniform
++/// direction bit for bit) and one set of scene stamps. Integer / bit work only.
++pub fn prebuild(
++    sun: UniformSun,
++    period: u32,
++    stable_frames: u32,
++    view: ([f32; 3], [f32; 3], [f32; 3]),
++    blocks: &BlocksDirs,
++    scene: &SceneStamps07,
++    caps: Caps07,
++) -> Prebuild07 {
++    if let Decision07::NoCommit(why) = scene_decision(scene) {
++        return Prebuild07::NoCommit(why);
++    }
++    if !caps.rt {
++        return Prebuild07::Original(Reject::RtOff);
++    }
++    if !caps.abi {
++        return Prebuild07::Original(Reject::GenMismatch);
++    }
++    if !caps.budget {
++        return Prebuild07::Original(Reject::BindingUnchecked);
++    }
++    let p = Preflight { sun: sun.dir(), sun_w: sun.w(), period, stable_frames, view: Some(view), blocks: Some(blocks) };
++    match issue(&p) {
++        Ok(t) => Prebuild07::Build(t),
++        Err(why) => Prebuild07::Original(why),
++    }
++}
++
++/// One edit as S6 sees it. Undo is the inverse edit (impact sets are symmetric).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Edit07 {
++    Add { bounds: [f32; 6] },
++    Remove { bounds: [f32; 6] },
++    /// swept = continuous motion (hull of old and new also affected); a cross-region
++    /// teleport may pass false (old and new only).
++    Move { old: [f32; 6], new: [f32; 6], swept: bool },
++    /// Uploaded g.sun.xyz before / after.
++    Relight { old_sun: [f32; 3], new_sun: [f32; 3] },
++}
++
++impl Edit07 {
++    pub fn inverse(&self) -> Edit07 {
++        match *self {
++            Edit07::Add { bounds } => Edit07::Remove { bounds },
++            Edit07::Remove { bounds } => Edit07::Add { bounds },
++            Edit07::Move { old, new, swept } => Edit07::Move { old: new, new: old, swept },
++            Edit07::Relight { old_sun, new_sun } => Edit07::Relight { old_sun: new_sun, new_sun: old_sun },
++        }
++    }
++}
++
++/// Conservative affected region of one box: town_sun shadow receivers (1150 m capped)
++/// and the street-header cells for both preset directions.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Region07 {
++    pub town: [f32; 6],
++    pub blocks_day: Option<shadow07::CellRect>,
++    pub blocks_dusk: Option<shadow07::CellRect>,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Impact07 {
++    Nothing,
++    Regions(Vec<Region07>),
++    /// Any doubt: S6 rebuilds the whole table (218/221 always do: no stable ids).
++    Whole(Reject),
++}
++
++fn hull(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
++    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), a[3].max(b[3]), a[4].max(b[4]), a[5].max(b[5])]
++}
++
++fn dir_of(bits: [u32; 3]) -> [f32; 3] {
++    [f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2])]
++}
++
++fn region(b: [f32; 6], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Option<Region07> {
++    let town = shadow07::town_shadow_bounds(b, floor, sun)?;
++    // blocks_dirty: None also means "box entirely off the grid", which is a legal
++    // empty set there; a non-finite box was already refused by town_shadow_bounds.
++    Some(Region07 {
++        town,
++        blocks_day: shadow07::blocks_dirty(b, dir_of(dirs.day)),
++        blocks_dusk: shadow07::blocks_dirty(b, dir_of(dirs.dusk)),
++    })
++}
++
++/// The single safe entry for S6: merge every edit of one commit (cross-region moves,
++/// deletes revealing casters behind, undo, relight) into conservative regions, or Whole.
++pub fn impact(edits: &[Edit07], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
++    if edits.is_empty() {
++        return Impact07::Nothing;
++    }
++    if light07::guard_build(sun).is_err() {
++        return Impact07::Whole(Reject::SunNonFinite);
++    }
++    let mut out = Vec::new();
++    for e in edits {
++        let boxes: [Option<[f32; 6]>; 3] = match *e {
++            Edit07::Add { bounds } | Edit07::Remove { bounds } => [Some(bounds), None, None],
++            Edit07::Move { old, new, swept } => [Some(old), Some(new), if swept { Some(hull(old, new)) } else { None }],
++            Edit07::Relight { old_sun, new_sun } => {
++                if shadow07::relight_scope(old_sun, new_sun) == shadow07::Relit::Whole {
++                    return Impact07::Whole(Reject::KeyMismatch);
++                }
++                [None, None, None]
++            }
++        };
++        for b in boxes.iter().flatten() {
++            match region(*b, floor, sun, dirs) {
++                Some(r) => out.push(r),
++                None => return Impact07::Whole(Reject::OriginNonFinite),
++            }
++        }
+     }
++    if out.is_empty() {
++        Impact07::Nothing
++    } else {
++        Impact07::Regions(out)
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    // Written for the next compile round; NOT executed in R5-R7.
++    // Written for the next compile round; NOT executed in R5-R14.
+     use super::*;
+ 
+     // Test-only stand-ins for the host's TimeOfDay::{Day,Dusk}.sun() (period.rs DAY_SUN /
+@@ -1009,4 +1156,57 @@
+         assert_eq!(publish_gate(&ok, &next), PublishGate07::KeepOld(Reject::GenMismatch));
+         assert_eq!(publish_gate(&torn, &ok), PublishGate07::KeepOld(Reject::BlocksStale));
+     }
++
++    #[test]
++    fn r14_prebuild_and_impact() {
++        let up = [0.0f32, 1.0, 0.0];
++        let dirs = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let view = (up, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
++        let u = UniformSun::from_uniform([0.0, 1.0, 0.0, 1.0]);
++        let scene = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        assert!(matches!(prebuild(u, 0, 3, view, &dirs, &scene, caps), Prebuild07::Build(_)));
++        let torn = SceneStamps07 { accel: 6, ..scene };
++        assert_eq!(prebuild(u, 0, 3, view, &dirs, &torn, caps), Prebuild07::NoCommit(Reject::SceneStale));
++        assert_eq!(prebuild(u, 0, 3, view, &dirs, &scene, Caps07 { rt: false, ..caps }), Prebuild07::Original(Reject::RtOff));
++        assert_eq!(
++            prebuild(u, 0, 3, view, &dirs, &scene, Caps07 { budget: false, ..caps }),
++            Prebuild07::Original(Reject::BindingUnchecked)
++        );
++        // view s must be the uniform direction (one source)
++        let other_view = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
++        assert!(matches!(prebuild(u, 0, 3, other_view, &dirs, &scene, caps), Prebuild07::Build(_)));
++        let tilted = UniformSun::from_uniform([0.6, 0.8, 0.0, 1.0]);
++        assert_eq!(prebuild(tilted, 0, 3, view, &dirs, &scene, caps), Prebuild07::Original(Reject::KeyMismatch));
++
++        // impact merge
++        let sun = [0.70710677f32, 0.70710677, 0.0]; // unit within 4e-6 (45 deg)
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let b = [5000.0, 0.0, 5000.0, 5010.0, 30.0, 5010.0];
++        assert_eq!(impact(&[], 0.0, sun, &dirs), Impact07::Nothing);
++        match impact(&[Edit07::Move { old: a, new: b, swept: false }], 0.0, sun, &dirs) {
++            Impact07::Regions(r) => assert_eq!(r.len(), 2), // cross-region teleport: old + new
++            other => panic!("{other:?}"),
++        }
++        match impact(&[Edit07::Move { old: a, new: b, swept: true }], 0.0, sun, &dirs) {
++            Impact07::Regions(r) => assert_eq!(r.len(), 3), // plus the swept hull
++            other => panic!("{other:?}"),
++        }
++        let undo = Edit07::Move { old: a, new: b, swept: true }.inverse();
++        assert_eq!(undo, Edit07::Move { old: b, new: a, swept: true });
++        match impact(&[Edit07::Remove { bounds: a }, Edit07::Relight { old_sun: up, new_sun: up }], 0.0, sun, &dirs) {
++            Impact07::Regions(r) => assert!(r.len() == 1 && r[0].town[0] <= -8.0),
++            other => panic!("{other:?}"),
++        }
++        assert_eq!(
++            impact(&[Edit07::Relight { old_sun: up, new_sun: [0.6, 0.8, 0.0] }], 0.0, sun, &dirs),
++            Impact07::Whole(Reject::KeyMismatch)
++        );
++        let bad = [f32::NAN, 0.0, 0.0, 1.0, 1.0, 1.0];
++        assert_eq!(impact(&[Edit07::Add { bounds: bad }], 0.0, sun, &dirs), Impact07::Whole(Reject::OriginNonFinite));
++        assert_eq!(impact(&[Edit07::Add { bounds: a }], 0.0, [0.0, -1.0, 0.0], &dirs), Impact07::Whole(Reject::SunNonFinite));
++    }
+ }
+--- R13/C02/patch.py	2026-12-20 06:26:09
++++ R14/C02/patch.py	2026-12-20 06:36:18
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R12). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R14). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -26,7 +26,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'e5ab6de6d22b6fa9bed1fb1a48a39b269f34454afe401a17afbbc2a785cb2711',
++    'admit07.rs': '52e1bac49f22a4135f49a2982b9927cfcba5514c4b0d6c71a908878232991e7e',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

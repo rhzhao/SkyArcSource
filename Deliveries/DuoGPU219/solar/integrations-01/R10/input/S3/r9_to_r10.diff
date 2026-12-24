@@ -1,0 +1,344 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,4 @@
+-//! R02 / 07 / R9 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R10 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+@@ -876,8 +876,9 @@
+ // a page reference until the backend has completed that entire page.
+ type Placement = Result<Option<(u32, u32)>, Fault>;
+ 
+-// One transient bit per logical slot, only when acquiring pages. Local
+-// strips share it for the lifetime of the single writer's private fork.
++// One transient bit per logical slot. Local jobs take the initial image
++// after bulk invalidation and before the first slot write. Full builds
++// retain the lazy per-strip allocation.
+ // This checks DIR uniqueness, not ownership across tickets. It contains
+ // neither a slot list for retirement nor any POOL data. S6 owns Direct.
+ #[derive(Default)]
+@@ -1158,6 +1159,9 @@
+     dir: &mut DirBuf, ledger: &mut super::dirty::SlotLedger, sink: &mut dyn layout::PageSink,
+     policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
++    if !plan.all() {
++        return Err(Fault::Snapshot);
++    }
+     let ticket = plan_ticket(plan, dir, rect)?;
+     let cap = ledger.page_cap();
+     let words = (cap as usize).checked_mul(PAGE_WORDS).ok_or(Fault::Pool)?;
+@@ -1203,26 +1207,31 @@
+     Ok(ticket)
+ }
+ 
+-/// One local job, one writer. No reference to the worker planes or the
+-/// pool survives a call. The addresses below identify stable host storage
+-/// during this job only. They are never dereferenced or used as a grant.
++/// Borrow P2's ordered dispatch list. S6 Local checks its actual authority
++/// against the plan's IDs at write time and requires independent completion.
++/// Default is an inert placeholder for a full build, even for zero runs.
+ #[derive(Default)]
+-pub struct Exact {
+-    binding: Option<(ExactBinding, Format)>,
++pub struct Exact<'a> {
++    strips: &'a [Rect],
++    next: usize,
++    binding: Option<ExactBinding>,
+     claims: Claims,
+     staged: usize,
+     dropped: u32,
+     failed: bool,
+ }
+ 
+-#[derive(PartialEq, Eq)]
+ struct ExactBinding {
+     ticket: Ticket,
++    direct: bool,
++    format: Format,
+     header: [u32; HEAD_WORDS],
++    // Guard the scratch bitmap against accidental changes of backing
++    // storage. Neither address can authorise a page or advance a cursor.
+     directory: usize,
+     words: usize,
+     mirror: Option<usize>,
+-    gain: u32,
++    gain: Option<u32>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -1231,9 +1240,59 @@
+     Direct(&'a super::dirty::Plan),
+ }
+ 
+-impl Exact {
++impl<'a> Exact<'a> {
++    /// Called once on a private fork after S6 prepare_local. No busy
++    /// worker, cancellation path or empty job may fabricate completion.
++    pub fn begin(
++        ticket: Ticket, strips: &'a [Rect], dir: &DirBuf, direct: bool,
++    ) -> Result<Self, Fault> {
++        let format = candidate(ticket, dir)?;
++        if direct && SCORE_CAP {
++            return Err(Fault::Check);
++        }
++        let grid = dir.fine_grid();
++        let mut previous: Option<Rect> = None;
++        for &rect in strips {
++            bounds(rect, grid)?;
++            // A gap is legitimate. Adjacent pieces of one row should
++            // have been a single maximal run, even at a 2x2 boundary.
++            if rect.y1 - rect.y0 != PAGE_SIDE || previous.is_some_and(|p| {
++                rect.y0 < p.y0 || (rect.y0 == p.y0 && rect.x0 <= p.x1)
++            }) {
++                return Err(Fault::Grid);
++            }
++            previous = Some(rect);
++        }
++        let binding = ExactBinding {
++            ticket,
++            direct,
++            format,
++            header: dir.words[..HEAD_WORDS].try_into().map_err(|_| Fault::Size)?,
++            directory: dir.words.as_ptr() as usize,
++            words: dir.words.len(),
++            mirror: None,
++            gain: None,
++        };
++        let claims = if strips.is_empty() || format.cap == 0 {
++            Claims::default()
++        } else {
++            Claims(Some(layout::claimed(&dir.words)?))
++        };
++        Ok(Self { strips, binding: Some(binding), claims, ..Self::default() })
++    }
++
++    /// Only S3's successful writes. P2 must also consume Local::finish
++    /// on this same unpublished fork, before sealing the header.
++    pub fn finish(self) -> Result<(), Fault> {
++        if self.binding.is_none() || self.failed || self.next != self.strips.len() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
++    }
++
+     fn submit(
+-        &mut self, source: LocalSource<'_>, rect: Rect, hi: &[f32], lo: &[f32],
++        &mut self, local: &mut super::dirty::Local, source: LocalSource<'_>,
++        rect: Rect, hi: &[f32], lo: &[f32],
+         floor: Option<&[f32]>, dir: &mut DirBuf, sink: impl Admission,
+         policy: &Policy, dirty: &mut Dirty,
+     ) -> Result<(), Fault> {
+@@ -1243,49 +1302,48 @@
+             return Err(Fault::Snapshot);
+         }
+         self.failed = true;
+-        let (ticket, mirror) = match source {
+-            LocalSource::Whole(ticket, ptr) => (ticket, Some(ptr)),
+-            LocalSource::Direct(plan) => {
+-                if plan.all() {
+-                    return Err(Fault::Snapshot);
+-                }
+-                (plan_ticket(plan, dir, rect)?, None)
++        let binding = self.binding.as_mut().ok_or(Fault::Snapshot)?;
++        let expected = self.strips.get(self.next) == Some(&rect)
++            && local.ticket() == binding.ticket && local.direct() == binding.direct
++            && binding.direct == matches!(source, LocalSource::Direct(_))
++            && self.staged == dirty.pages.len() && self.dropped == dirty.dropped;
++        let claims = &mut self.claims;
++        // S6 checks the next authorised run before invoking this closure.
++        // Keep our gate inside it so a mismatch also fails the S6 job.
++        // S6 can still reject a cancelled ticket after the final write.
++        local.submit(dir, rect, |dir| {
++            let gain = policy.min_gain.to_bits();
++            if !expected || dir.words.len() != binding.words
++                || dir.words.as_ptr() as usize != binding.directory
++                || dir.words[..HEAD_WORDS] != binding.header[..]
++                || *binding.gain.get_or_insert(gain) != gain
++            {
++                return Err(Fault::Snapshot);
+             }
+-        };
+-        if self.staged != dirty.pages.len() || self.dropped != dirty.dropped {
+-            return Err(Fault::Snapshot);
+-        }
+-        // Format::read depends only on the header and the backing length.
+-        // Pin both, including projection bits and column offsets, so the
+-        // short runs need not reconstruct the same View for every page.
+-        let key = ExactBinding {
+-            ticket,
+-            header: dir.words.get(..HEAD_WORDS).ok_or(Fault::Size)?
+-                .try_into().map_err(|_| Fault::Size)?,
+-            directory: dir.words.as_ptr() as usize,
+-            words: dir.words.len(),
+-            mirror,
+-            gain: policy.min_gain.to_bits(),
+-        };
+-        let format = match &self.binding {
+-            Some((previous, format)) if previous == &key => *format,
+-            Some(_) => return Err(Fault::Snapshot),
+-            None => {
+-                let format = candidate(ticket, dir)?;
+-                self.binding = Some((key, format));
+-                format
+-            }
+-        };
+-        // Deliberately single-slot for every local layout. No 2x2
+-        // rounding, group reservation, or replacement of clean neighbours.
+-        commit_prepared::<1>(
+-            format, rect, hi, lo, floor, dir, sink, policy, dirty, Some(&mut self.claims),
+-        )?;
+-        if let LocalSource::Direct(plan) = source {
+-            if !plan.ticket().live() {
++            let ticket = match source {
++                LocalSource::Whole(ticket, ptr) => {
++                    if *binding.mirror.get_or_insert(ptr) != ptr {
++                        return Err(Fault::Snapshot);
++                    }
++                    ticket
++                }
++                LocalSource::Direct(plan) if !plan.all() => plan_ticket(plan, dir, rect)?,
++                LocalSource::Direct(_) => return Err(Fault::Snapshot),
++            };
++            if ticket != binding.ticket {
+                 return Err(Fault::Snapshot);
+             }
+-        }
++            commit_prepared::<1>(
++                binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, Some(claims),
++            )?;
++            if let LocalSource::Direct(plan) = source {
++                if !plan.ticket().live() {
++                    return Err(Fault::Snapshot);
++                }
++            }
++            Ok(())
++        })?;
++        self.next += 1;
+         self.staged = dirty.pages.len();
+         self.dropped = dirty.dropped;
+         self.failed = false;
+@@ -1296,16 +1354,18 @@
+ /// P2 passes exactly one S6 prepare_local run after withdrawing the
+ /// entire closure on a private fork. A Ticket alone carries no ID set.
+ pub fn index_strip_exact(
+-    exact: &mut Exact, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
++    exact: &mut Exact<'_>, local: &mut super::dirty::Local,
++    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+     dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let source = LocalSource::Whole(ticket, pool.words.as_ptr() as usize);
+-    exact.submit(source, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty)
++    exact.submit(local, source, rect, hi, lo, all_min, dir, Mirror::new(pool), policy, dirty)
+ }
+ 
+ /// Direct keeps all leases in the S6 ledger, including on failure.
+ pub fn index_strip_direct_exact<'a>(
+-    exact: &mut Exact, plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
++    exact: &mut Exact<'_>, local: &mut super::dirty::Local,
++    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
+     all_min: Option<&[f32]>, dir: &mut DirBuf, pool_words: usize, policy: &Policy,
+     dirty: &mut Dirty, ledger: &mut super::dirty::SlotLedger,
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+@@ -1313,26 +1373,25 @@
+     let sink = LedgerRuns {
+         plan, ledger, pool_words, clusters: false, exact: true, destination: &mut destination,
+     };
+-    exact.submit(LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)
++    exact.submit(local, LocalSource::Direct(plan), rect, hi, lo, all_min, dir, sink, policy, dirty)
+ }
+ 
+-/// S6 owns all reservations. P2 must check the physical backing and
+-/// supply only the named private slot, never a mutable whole-pool slice.
++/// Full builds only. Local grants must enter via Local::submit.
++/// P2 supplies only the named private slot, never a whole-pool slice.
+ pub fn index_strip_direct_runs<'a>(
+     plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+     dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
+     ledger: &mut super::dirty::SlotLedger,
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
++    if !plan.all() {
++        return Err(Fault::Snapshot);
++    }
+     let ticket = plan_ticket(plan, dir, rect)?;
+     let sink = LedgerRuns {
+         plan, ledger, pool_words, clusters: false, exact: false, destination: &mut destination,
+     };
+-    let result = if plan.all() {
+-        commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+-    } else {
+-        commit::<1>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+-    };
++    let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     // Even a pure Empty strip can lose its authority during construction.
+     if !plan.ticket().live() {
+         return Err(Fault::Snapshot);
+@@ -1349,17 +1408,13 @@
+     mut destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+ ) -> Result<(), Fault> {
+     let ticket = plan_ticket(plan, dir, rect)?;
+-    if plan.all() && !plan.allows_cluster() {
++    if !plan.all() || !plan.allows_cluster() {
+         return Err(Fault::Snapshot);
+     }
+     let sink = LedgerRuns {
+         plan, ledger, pool_words, clusters: true, exact: false, destination: &mut destination,
+     };
+-    let result = if plan.all() {
+-        commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+-    } else {
+-        commit::<1>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty)
+-    };
++    let result = commit::<RUN_MAX>(ticket, rect, hi, lo, all_min, dir, sink, policy, dirty);
+     if !plan.ticket().live() {
+         return Err(Fault::Snapshot);
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R9 S3. M2 pins both regular files before loading this assembly step."""
++"""R10 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,28 +16,30 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R9 S3.') or not data.startswith(b"//! R02 / 07 / R9 / S3."):
+-        raise ValueError("S3 requires adjacent R9 sources")
++    if not step.startswith(b'"""R10 S3.') or not data.startswith(b"//! R02 / 07 / R10 / S3."):
++        raise ValueError("S3 requires adjacent R10 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 
+-def apply(root: Path, *, work=None, score_cap=False):
++def apply(root: Path, *, work=None, score_cap=False, src=None, d=None):
+     if type(score_cap) is not bool:
+         raise ValueError("S3 score_cap must be boolean")
++    if src is not None and Path(src).absolute() / "S3" != Path(__file__).absolute().parent:
++        raise ValueError("S3 must be loaded from the selected source tree")
+     data, pinned = _sources()
+     switch = b"pub const SCORE_CAP: bool = false;"
+     if data.count(switch) != 1:
+         raise ValueError("S3 admission switch drift")
+     if score_cap:
+         data = data.replace(switch, b"pub const SCORE_CAP: bool = true;")
+-    if work is None:
+-        work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    work = Path(work).absolute()
++    base = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02") if d is None else Path(d).absolute()
++    allowed = base / "work"
++    work = allowed if work is None else Path(work).absolute()
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+-    if (work not in root.parents or ".." in root.parts or work.resolve(strict=True) != work
+-            or not work.is_dir() or work.name != "work"
+-            or root.relative_to(work).parts[0].casefold() == "app"
++    if ((work != allowed and allowed not in work.parents)
++            or work not in root.parents or ".." in root.parts or work.resolve(strict=True) != work
++            or not work.is_dir() or root.relative_to(allowed).parts[0].casefold() == "app"
+             or any(part.casefold() == "packages" for part in root.parts)
+             or root.resolve(strict=True) != root or apple.resolve(strict=True) != apple
+             or not apple.is_dir()):

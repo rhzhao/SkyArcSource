@@ -1,0 +1,215 @@
+--- R12/C02/api.md	2026-12-20 06:17:12
++++ R13/C02/api.md	2026-12-20 06:26:48
+@@ -1,56 +1,33 @@
+-# 07 C02 · R12 api.md（06:31 前同步，按 reviews/R11/07/development.md）
++# 07 C02 · R13 api.md（06:37 前同步，按 reviews/R12/07/development.md）
+ 
+-父本 `reviews/R11/07/input/C02`，与 jobs/07/R11/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读，**未编译、未装配**。
+-R11 的 Rust/MSL 公开签名全部保留；本版改的是 patch.py 的入口合同、`check_site` 的宽容范围，并新增 NoCommit 闭环函数。
++父本 `reviews/R12/07/input/C02`，与 jobs/07/R12/C02 逐字节相同（cmp 已核）。Neon 未恢复，未代签。只手写和静读，**未编译、未装配**。
+ 
+-## 1. 入口合同（patch.py，与 M2 `_owner_kw` 一致）
+-```python
+-def apply(root, *, work=None, src=None, d=None) -> list[Path]
+-```
+-- **d**：冻结 D（M2 传 `D`）。缺省时**只**从本文件的祖先目录中寻找含 `baseline/A1.sha256` 的冻结树；找不到就拒绝。模块中**不再有**硬编码的 D。
+-- **work**：D/work 或其子目录（M2 传 `_work_root(work)`）；缺省为 `d/'work'`。拒绝符号链接、拒绝不在 `d/'work'` 之下的路径。
+-- **root**：必须位于 work 之下的独立私副本。拒绝 `d/work/app` 及其内部、`d/packages`、`d/baseline`，拒绝符号链接与解析后的外跳。
+-- **src**：本轮 input 的共同根（M2 传 `_source(src)`）。载荷取自 `src/'C02'`，必须是本文件所在目录本身（同源），否则拒绝；每个载荷先核 sha256 再写入。
+-- 写入只有 `root/graphics/src/apple/solar219/{light07.rs, shadow07.rs, admit07.rs, light07.metal}`，且这些文件必须原本不存在。不读前轮，不碰包、母本、计时树。
+-- `transform`、`site_block`、`m2_embed`、`check_site` 不写文件；`payload()` 与 `apply` 一样只读同源目录。
++## 0. 不变项（逐字节沿用 R12 文件，标明无改）
++`light07.rs`、`light07.metal`、`shadow07.rs`、`admit07.rs`、`patch.py`、`selftest.py`：**无改**，与 R12 逐字节相同。签名、`PAYLOAD` 哈希、`apply(root, *, work=None, src=None, d=None)` 的 d/work/src 显式合同全部沿用 R12。主稿不改 A。
+ 
+-## 2. check_site（R12 修订：不误拒 S5，保留坏数拒收）
++## 1. 新增：街区头寻址守卫提案（独立文件，默认关）
++文件：`blockguard07.py`（无顶层副作用）、`PROPOSAL-blocks768.md`（数学依据与影响）。
+ ```python
+-def check_site(lib, a_lib=None) -> str      # 返回 'site' 或 'A'；不符就抛 RuntimeError
++def block_guard(lib: str, enabled: bool = False) -> str   # enabled=False 原样返回同一对象
+ ```
+-- 先**屏蔽注释与字符串**（与 S5 `_mask` 同规则），再检查 town_sun 函数体。
+-- **A 形态**（recipe 全关，或 S5 split）：town_sun 中没有 `o07`/`l07_` 记号，且含 A 原 city_query 行与原 return 行。给出 `a_lib` 时，town_sun 函数体必须与 A1 中的逐字节相同（A 逐项同源）。返回 `'A'`。
+-- **site 形态**（含 S5 的 full、near、scoped、outline 各变体）：
+-  - `metal::float4 _e57 = g.sun;` 恰好一次，`_e57` 不再被赋值；
+-  - `const metal::float3 o07 = l07_origin(p_24);` 恰好一次，`o07` 不再被赋值；
+-  - `l07_site_open(o07, _e57, g.optics.x, dist_5)` 恰好一次（可以作为 S5 `switch` 的条件）；
+-  - 抬升字面量 `0.12`（`(?<![\d.])0\.12(?!\d)`）在 town_sun 中出现 0 次；`0.125` 等其他数字不算；
+-  - 每个 `o07, X` 中的 X 必须是 `_e57.xyz`，只有域门那一处可以是 `_e57`；
+-  - `city_query(` 的第一、二个参数必须是 `o07, _e57.xyz`，允许出现 1 到 2 次（S5 near 与 scoped 可能各有一次回退）；不得出现 `city_query(p_24`。
+-  - 返回 `'site'`。
+-- 坏数拒收照旧：重复抬升、`_e57` 或 `o07` 被重新赋值、方向参数被替换、缺域门，全部拒绝。
++- 只改 town_sun 内三处、各一次：
++  1. 格号行之后加 `const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);`；
++  2. 街区头读取改为只在 `cellOk07` 时读：`float _e30 = 0.0; if (cellOk07) { _e30 = blocks[...].z; }`；
++  3. 高度早退改为 `if (cellOk07 && (p_24.y >= ...))`。
++  另外，若库中含 C02 域门，把唯一的 `l07_site_open(o07, _e57, g.optics.x, dist_5)` 换成 `(cellOk07 && l07_site_open(...))`：没有合法格时 c07 = -1，**走原硬件 city_query**。
++- 在 town_sun 前插入一个 MSL 辅助函数 `l07_block_cell_ok(float2 xz, uint2 cell)`：xz 两分量位级有限，且 `cell < 768`。
++- 不改 218/221 源码、共享 WGSL、公用宿主、绑定或返回式；不改 S4/S5 的文本。
++- 顺序：由 M2 在 S5 之后、零权门之后、`check_site` 之前调用（因为 S5 以原高度早退行为锚点）。开启后若要对 A 做逐项比对，应比较 `check_site(lib, block_guard(A1_lib, True))`。`check_site` 本身无需改动：域门子串仍只出现一次，也没有新增 0.12。
++- 锚点漂移或重复应用直接抛错，不放宽。
+ 
+-## 3. NoCommit 闭环（admit07.rs，新增）
++## 2. 协助 M2 接入 init_decision / publish_gate（签名保持 R12）
+ ```rust
+-pub enum PublishGate07 { Publish, KeepOld(Reject), NoCommit(Reject) }
+-/// 初始化（含 before/settle 同步提交）：与帧首相同，先判场景。
+-pub fn init_decision(scene: &SceneStamps07) -> Decision07;          // = scene_decision
+-/// 发布前（新票/新表替换旧对之前）：建表时的场景与当前场景比较。
+-pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;
++pub fn init_decision(s: &SceneStamps07) -> Decision07;                        // R12，未改
++pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;  // R12，未改
+ ```
+-- **初始化**：`init_decision` 返回 NoCommit 时，同步提交的那一帧也不得提交；不能先提交一帧 flags=0 再等待 settle。
+-- **发布前**：`now` 不一致 → `NoCommit`（本帧不提交，旧对保留）；`built_for != now`（建表期间世界已换）→ `KeepOld`（丢弃候选，旧对与在途页保留，帧照常由帧首决定）；否则 `Publish`。
+-- **帧首**：先 `scene_decision`，再 `Selector07::decide`（R11），任一 NoCommit 都不提交。三处使用同一套判据（`scene_consistent`），不会出现某一处放行混帧。
+-
+-## 4. 决策：缺块、极低太阳、多个人造光源
+-| 情况 | 决策 |
+-|---|---|
+-| blocks 方向记录缺失 | `issue` 返回 `BlocksUnknown`，不发票，走 A（可提交） |
+-| blocks 代号与 AS/世界不同 | 场景不一致 → NoCommit |
+-| blocks 方向与当前 uniform 不符 | Original（A），不保留旧帧（R10） |
+-| 极低太阳 y < 0.0523（约 3°） | 不发票，A；0.0523 ≤ y < 0.17 标记 low_sun，语义不变 |
+-| 太阳在地平线或以下 / w 非正规正 | 无直射 → A |
+-| 多个人造光源（信标、车灯、火焰、爆炸、闪电、机载灯） | 都在 town_sun 外独立累加，07 不读不改；由本帧 uniform 或静态几何算出的光源与 publisher 同代；独立上传的光源缓冲用它自己的代号，与 publisher 不等即 NoCommit |
+-
+-## 5. 两份冻结源码
+-只按需静读 `D/baseline/src218` 与 `D/packages/dev221c/proof/src` 的源码文本。C02 的载荷只依赖 A1 MSL 中 town_sun 的形状（transform 与 check_site 的锚点）。dev221c 的 town_sun 是否同形：未核，遇锚点不符时由 transform/check_site 抛错拒绝，不放宽。
++- **初始化**（M2 R13 m2.rs:1232 `match activate(&mut solar, &mut tracker, &plan, &frame)` 之前）：用该 Scene 的四个戳算 `init_decision`。结果为 NoCommit 时，不激活、不提交首帧，Pair 不进入 Slot；结果为 Original 时照常激活（之后由帧首决定）。
++- **重新激活发布前**（M2 R13 `settle` 中 m2.rs:922 `activate(&mut sol, &mut p.tracker, &plan, &frame)` 之前）：`built_for` = 重建开始时记录的四个戳，`now` = 当前四个戳。
++  - `Publish` → 调用 activate；
++  - `KeepOld(_)` → `p.tracker.abort(plan.ticket())`，保留旧对与在途页，本帧照常走帧首判定；
++  - `NoCommit(_)` → 同样 abort，并让本 command buffer 走 M2 已有的 `Reason::NoCommit`。
++- 帧首：沿用 M2 R12/R13 已接的 `scene_decision`（m2.rs:566）与 `Selector07::decide`。
+--- /dev/null	2026-12-20 06:27:57
++++ R13/C02/blockguard07.py	2026-12-20 06:27:13
+@@ -0,0 +1,84 @@
++"""07 C02 R13 PROPOSAL (default OFF): town_sun street-header addressing guard.
++No top-level side effects; pure text transform; reads and writes no file.
++NOT executed (static round). See PROPOSAL-blocks768.md for the FP32 argument.
++
++block_guard(lib, enabled=False) -> str
++  enabled False: returns `lib` unchanged (the same object). A is untouched.
++  enabled True : inside town_sun only, exactly once each
++    1. after the cell line: const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);
++    2. the street-header read happens only when cellOk07 (no index 768 is ever formed
++       into a load);
++    3. the height early-out requires cellOk07;
++    4. if the C02 domain gate is present, it becomes (cellOk07 && l07_site_open(...)),
++       so a position without a legal cell takes the ORIGINAL hardware city_query.
++  Inserts the helper l07_block_cell_ok once before town_sun.
++  Order (M2): after S5 and the zero-weight gate, before C02 check_site (S5 anchors the
++  original height early-out line). Anchor drift or double application raises.
++"""
++
++HEAD = 'float town_sun(\n'
++CELL = ('    metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / '
++        'metal::float2(64.0));\n')
++READ = '    float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;\n'
++EARLY_HEIGHT = '    if (p_24.y >= (static_cast<float>(packed_1) - 8.0)) {\n'
++GATE = 'l07_site_open(o07, _e57, g.optics.x, dist_5)'
++
++OK_LINE = '    const bool cellOk07 = l07_block_cell_ok(p_24.xz, cell_1);\n'
++GUARDED_READ = ('    float _e30 = 0.0;\n'
++                '    if (cellOk07) {\n'
++                '        _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;\n'
++                '    }\n')
++GUARDED_EARLY = '    if (cellOk07 && (p_24.y >= (static_cast<float>(packed_1) - 8.0))) {\n'
++GUARDED_GATE = '(cellOk07 && ' + GATE + ')'
++
++HELPER = (
++    '// ---- C02 R13 block guard (proposal, default off) ----\n'
++    '// A legal street-header cell: both xz components finite on bits (the original\n'
++    '// |xz| < 24576 filter does not reject NaN) and both cell indices < 768. At\n'
++    '// x or z = 24575.998046875 (largest f32 below 24576) the original expression\n'
++    '// (p + 24576) / 64 rounds to exactly 768.0 (ties-to-even), i.e. one past the row.\n'
++    'inline bool l07_block_cell_ok(metal::float2 xz, metal::uint2 cell) {\n'
++    '    const metal::uint2 e = as_type<metal::uint2>(xz) & metal::uint2(0x7f800000u);\n'
++    '    return metal::all(e != metal::uint2(0x7f800000u)) && metal::all(cell < metal::uint2(768u));\n'
++    '}\n'
++    '// ---- end C02 R13 block guard ----\n')
++
++
++def _body_span(lib):
++    if lib.count(HEAD) != 1:
++        raise RuntimeError('C02 block_guard: town_sun not found exactly once')
++    start = lib.index(HEAD)
++    end = lib.find('\n}\n', start)
++    if end < 0:
++        raise RuntimeError('C02 block_guard: town_sun has no end')
++    return start, end
++
++
++def block_guard(lib, enabled=False):
++    if not enabled:
++        return lib
++    if not isinstance(lib, str):
++        raise TypeError('C02 block_guard: lib must be str')
++    if 'l07_block_cell_ok' in lib or 'cellOk07' in lib:
++        raise RuntimeError('C02 block_guard: already applied')
++    start, end = _body_span(lib)
++    body = lib[start:end]
++    for anchor in (CELL, READ, EARLY_HEIGHT):
++        if body.count(anchor) != 1:
++            raise RuntimeError('C02 block_guard: anchor drift: %r' % anchor[:60])
++    if not body.index(CELL) < body.index(READ) < body.index(EARLY_HEIGHT):
++        raise RuntimeError('C02 block_guard: cell / read / early-out order changed')
++    gates = body.count(GATE)
++    if gates > 1:
++        raise RuntimeError('C02 block_guard: more than one C02 domain gate')
++    new = body.replace(CELL, CELL + OK_LINE, 1)
++    new = new.replace(READ, GUARDED_READ, 1)
++    new = new.replace(EARLY_HEIGHT, GUARDED_EARLY, 1)
++    if gates == 1:
++        new = new.replace(GATE, GUARDED_GATE, 1)
++    # post-conditions inside town_sun: one guarded read, no unguarded header read left,
++    # one guarded early-out, the gate (if any) guarded exactly once
++    if (new.count(GUARDED_READ) != 1 or READ in new or new.count(GUARDED_EARLY) != 1
++            or EARLY_HEIGHT in new or new.count(GUARDED_GATE) != gates):
++        raise RuntimeError('C02 block_guard: post-condition failed')
++    return lib[:start] + HELPER + new + lib[end:]
+--- /dev/null	2026-12-20 06:27:57
++++ R13/C02/PROPOSAL-blocks768.md	2026-12-20 06:27:54
+@@ -0,0 +1,41 @@
++# C02 R13 提案：town_sun 街区头寻址越过 768（默认关）
++
++来源：R12 S4 报告第 5 项。本提案只做静读与推导，**未编译、未运行、未上机**。不改 218/221 源码、共享 WGSL 或公用宿主；补丁是 `blockguard07.py`，默认关闭，主稿 A 不变。
++
++## 1. 原式（A1 五库 town_sun，逐字）
++```metal
++if ((dist_5 > 3250.0) || metal::any(metal::abs(p_24.xz) >= metal::float2(24576.0))) { return 1.0; }
++metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));
++float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;
++```
++
++## 2. FP32 边界推导
++- 通过过滤的最大正值：|x| < 24576，所以 x ≤ pred(24576) = 24576 − 2⁻⁹ = **24575.998046875**（[16384, 32768) 区间的 ulp 为 2⁻⁹）。
++- 加法 x + 24576：精确和为 49151.998046875，位于 [32768, 65536)，该区间的 ulp 为 2⁻⁸ = 0.00390625。相邻可表示数是 49151.99609375 和 49152.0，精确和恰在两者正中。按 IEEE 就近偶数舍入，49152.0（=3·2¹⁴，尾数低位为偶）胜出。
++- 除以 64 是 2 的幂，结果精确：49152/64 = **768.0**，`uint` 转换得 768。
++- 下一个更小的值 x = 24575.99609375：和 49151.99609375 可精确表示，/64 = 767.99993896484375，取整为 767。所以**每个轴只有这一个浮点值**落到 768。
++- 若编译器（fast-math）改写成 `x/64 + 384`：x/64 = 383.999969482421875，精确；加 384 后为 767.999969482421875，恰为 [512, 1024) 区间半个 ulp（2⁻¹⁵），就近偶数舍入同样得 768.0。结论不变。
++- 负侧：x ≥ −24575.998046875，和 ≥ 2⁻⁹ > 0，格号 ≥ 0，不越界。±Inf 被 `abs(...) >= 24576` 拒收。**NaN 不会被拒收**（比较为假），NaN 转 `uint` 的结果未定义；在 fast-math（nnan）下，编译器还可以假设不存在 NaN。
++
++## 3. 越过逻辑头 ≠ 实际 MTLBuffer 越界
++`blocks` 是 `Vec<[f32;4]>`：前 768² = 589824 项是街区头，后面接盒与灯记录。总长 = 768² + 3·盒数 + 灯数（reflection.rs:64–104，`end += 3*h[1] + lamps`）。
++
++| 情况 | 读到的索引 | 逻辑后果 | 物理后果 |
++|---|---|---|---|
++| cell.x = 768，cell.y = k < 767 | 768(k+1)，即格 (0, k+1) | 读到下一行首格。x=0 属于 20 格边带，`.z = 4095 | 4095<<12`，高度早退只在 p.y ≥ 4087 时触发，**实际上等于不早退** | 在头区内，不越界 |
++| cell.x = 768，cell.y = 767 | 768²，第一条尾部记录 | 越过头区，把盒/灯数据当成上限读取 | 只要尾部记录 ≥ 1 条就在缓冲内 |
++| cell.y = 768 | 768² + cell.x（≤ 768² + 768） | 越过头区，读到记录区：`.z` 是任意盒/灯分量，`uint(...)` 的结果任意（负值转换未定义），**可能错误早退**，返回 1.0，即丢失城市阴影 | 尾部记录 ≥ cell.x+1 条时在缓冲内。218 城市的盒数很大，预计如此，但**静读无法断言**；运行时缓冲长度未取证 |
++| NaN 坐标 | 未定义 | 未定义 | 未定义 |
++
++## 4. 可能影响
++- 只涉及世界坐标 x 或 z 恰为 24575.998046875 的片元（地图 +X/+Z 边缘，距中心约 24.6 km 的一条线），且需在视距 3250 m 内。对 218 现有画面的可见影响预计可以忽略，但它确实是一个未定义读取的隐患（尤其在 z 方向）。
++- 关闭 07 时这个问题照样存在，属于 A 的既有依赖。S4/S5 在 town_sun 后段的拒收**不能**保护前段这次读取。
++
++## 5. 补丁（blockguard07.py，默认关）
++- `l07_block_cell_ok(xz, cell)`：xz 位级有限，且两个格号都 < 768。
++- 只有 `cellOk07` 时才读街区头；高度早退要求 `cellOk07`；若有 C02 域门，改为 `(cellOk07 && l07_site_open(...))`，没有合法格就走**原硬件 city_query**。
++- 开启后与 A 的差别：上述单值线上 A 原本会读邻格或记录区；补丁改为不早退、直接做原查询。NaN 坐标不再读取街区头。其他所有位置与 A 逐字节相同（代码路径与值都不变）。
++- 不选择钳位到 767：钳位会把一个不属于该点的格当作证明，可能错误早退。
++
++## 6. 未验
++未编译 MSL；没有运行时 blocks 长度；没有像素对拍；dev221c 的 town_sun 锚点是否相同未核（不符时 `block_guard` 抛错）。

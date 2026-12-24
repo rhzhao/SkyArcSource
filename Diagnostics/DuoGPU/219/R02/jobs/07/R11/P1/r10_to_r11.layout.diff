@@ -1,0 +1,451 @@
+--- ../../../../reviews/R10/07/input/P1/layout.rs	2026-12-20 05:49:01
++++ layout.rs	2026-12-20 06:09:37
+@@ -1,5 +1,18 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R10 (v10).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R11 (v11).
+ //!
++//! R11 on top of R10, additions only, no existing function body changed.
++//! (A) Defences so that no coarse state certifies through a reference to a
++//! page that is not there: `DirtyCursor::finish_exact` (zero pieces pass only
++//! when the ticket authorised zero pages), `detach_page` and `truncate_pages`
++//! (a lost page or a shortened pool leaves no dangling reference),
++//! `pages_intact` (whole-pool check of every named page against the CPU
++//! mirror), `revoke` / `revoked` (a withdrawn candidate is refused by every
++//! entry). (B) An experiment that nothing here calls: row-compact pages
++//! (`stored_rows`, `compact_len`, `compact_row`, `compact_cell`,
++//! `compact_pack`, `compact_unpack`). Both ABIs, header, coarse entry, fine
++//! page, tail columns, addressing and shader are unchanged.
++//! R11 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R10 on top of R9: `DirtyCursor`, an ordered cursor over the exact dirty
+ //! region. The whole list is validated before a cursor exists; pieces are
+ //! consumed strictly in order as prefixes of the next run; `finish` succeeds
+@@ -2493,7 +2506,26 @@
+         } else {
+             Err(Fault::Check)
+         }
++    }
++    /// R11: whether the list is empty. A fact about the list, not a permission:
++    /// whether an empty list is allowed is decided by the ticket, see
++    /// `finish_exact`.
++    pub fn is_empty(&self) -> bool {
++        self.ids.is_empty()
+     }
++    /// R11: `finish` plus the zero-piece defence. Ok(total) only when every
++    /// dirty page was consumed exactly once AND the number of pages equals
++    /// `authorized`, the page count the S6 ticket authorised for this local
++    /// rebuild. An empty list therefore passes only when the ticket explicitly
++    /// authorised zero pages; a list that is shorter or longer than the
++    /// authorisation is `Fault::Check` even when it was covered exactly.
++    pub fn finish_exact(self, authorized: usize) -> Result<usize, Fault> {
++        if self.at == self.ids.len() && self.ids.len() == authorized {
++            Ok(self.at)
++        } else {
++            Err(Fault::Check)
++        }
++    }
+ }
+ 
+ /// The one invalidation of a local rebuild, through the cursor: exactly
+@@ -2576,6 +2608,287 @@
+     Ok(piece)
+ }
+ 
++// ---- R11 (A): no certificate through a dangling page reference -------------
++//
++// "Dangling": the page word of a coarse entry names a slot that does not
++// exist, is not this entry's, or carries another stamp. Readers already fall
++// back per cell in that case. These functions let a builder remove the
++// reference before publishing instead of relying on the reader, and let it
++// refuse or withdraw a candidate. All of them work on a PRIVATE directory (or
++// read-only on words) and never read a GPU buffer.
++
++/// The page of an entry is gone while the entry's content is still current
++/// (a page write was given up, the pool was shortened, the slot is missing).
++/// A whole Upper or Cover entry keeps `hi`, `lo` and its state: they were
++/// reduced from all 64 cells when the entry was built and do not depend on
++/// the page being present. A partial entry claims nothing without its page
++/// and becomes `Coarse::UNKNOWN`. In both cases page number and stamp are
++/// cleared together, and so are the row mask, the aux entry and, to stay
++/// conservative, the near word. Returns the slot the entry named, once.
++/// NOT for content that went stale (an edit, a new sun): that is
++/// `invalidate*` / `retire_entry`. The pool is not touched and nothing here
++/// decides when the slot may be reused.
++pub fn detach_page(dir: &mut DirBuf, ci: usize) -> Option<u32> {
++    if ci >= dir.cells() {
++        return None;
++    }
++    let e = dir.get(ci);
++    if e.page == 0 {
++        return None;
++    }
++    let cw = dir.words[H_CW];
++    let (x, y) = (ci as u32 % cw, ci as u32 / cw);
++    let cell = Rect {
++        x0: x,
++        y0: y,
++        x1: x + 1,
++        y1: y + 1,
++    };
++    let keep = e.seal & 3 >= 2 && !e.partial();
++    if keep {
++        // `set` also clears the row mask in the high byte of the page word.
++        dir.set(
++            ci,
++            Coarse {
++                hi: e.hi,
++                lo: e.lo,
++                page: 0,
++                seal: e.seal & 3,
++            },
++        );
++    } else {
++        dir.set(ci, Coarse::UNKNOWN);
++    }
++    dir.set_near(ci, 0);
++    dir.set_aux(ci, [0; AUX_WORDS]);
++    write_super(dir, cell, !keep);
++    Some(e.page - 1)
++}
++/// The pool that will really be bound is shorter than the logical capacity.
++/// Every reference to a slot at or beyond `new_cap` is detached with
++/// `detach_page`, the slots are appended to `detached` in coarse order, and
++/// the header capacity becomes `new_cap`. Returns how many were detached.
++/// `Fault::Pool` when `new_cap` is larger than the current capacity (growing
++/// is not done here), `Fault::Size` when `detached` cannot grow; in both
++/// cases nothing was changed. `new_cap == 0` is legal and leaves a directory
++/// without any page reference. The header check is NOT rewritten: call
++/// `seal_header` and then `check` before the directory goes anywhere.
++pub fn truncate_pages(
++    dir: &mut DirBuf,
++    new_cap: u32,
++    detached: &mut Vec<u32>,
++) -> Result<u32, Fault> {
++    if new_cap > dir.words[H_PAGE_CAP] {
++        return Err(Fault::Pool);
++    }
++    let cells = dir.cells();
++    let beyond = (0..cells).filter(|ci| dir.get(*ci).page > new_cap).count();
++    detached.try_reserve(beyond).map_err(|_| Fault::Size)?;
++    for ci in 0..cells {
++        if dir.get(ci).page > new_cap {
++            if let Some(slot) = detach_page(dir, ci) {
++                detached.push(slot);
++            }
++        }
++    }
++    dir.words[H_PAGE_CAP] = new_cap;
++    Ok(beyond as u32)
++}
++/// Whole-pool mode only, where a CPU mirror of the pool exists: every page a
++/// coarse entry names is present in `pool`, carries the stamp of the entry's
++/// seal (never zero), is owned by that entry and has at least one valid
++/// cell; under the row ABI the entry's row mask claims nothing the page does
++/// not justify. `validate_abi` checks the pool's length only, this checks its
++/// content. `Fault::Size` for a truncated table, `Fault::Magic` for an
++/// unknown ABI, `Fault::Pool` for a missing, foreign or restamped page,
++/// `Fault::Check` for an unjustified row bit. Direct mode has no mirror and
++/// must not read the GPU buffer: there the same guarantee is the ledger's.
++pub fn pages_intact(words: &[u32], pool: &[u32]) -> Result<(), Fault> {
++    if words.len() < HEAD_WORDS {
++        return Err(Fault::Size);
++    }
++    let abi = words[H_MAGIC];
++    if !abi_known(abi) {
++        return Err(Fault::Magic);
++    }
++    let cells = (words[H_CW] as usize)
++        .checked_mul(words[H_CH] as usize)
++        .ok_or(Fault::Size)?;
++    let end = cells
++        .checked_mul(COARSE_WORDS)
++        .and_then(|n| n.checked_add(HEAD_WORDS))
++        .ok_or(Fault::Size)?;
++    if end > words.len() {
++        return Err(Fault::Size);
++    }
++    let cap = words[H_PAGE_CAP];
++    for (ci, e) in words[HEAD_WORDS..end]
++        .chunks_exact(COARSE_WORDS)
++        .enumerate()
++    {
++        let (page, code, rows) = (e[2] & PAGE_MASK, e[3] >> 2, (e[2] >> ROWS_SHIFT) as u8);
++        if page == 0 {
++            // A row mask stands only beside a page (S4 / S6 writer rule).
++            if rows != 0 {
++                return Err(Fault::Check);
++            }
++            continue;
++        }
++        if page > cap || code == 0 {
++            return Err(Fault::Pool);
++        }
++        let at = (page - 1) as usize * PAGE_WORDS;
++        let Some(p) = pool.get(at..at + PAGE_WORDS) else {
++            return Err(Fault::Pool);
++        };
++        let valid = p[P_VALID] as u64 | (p[P_VALID + 1] as u64) << 32;
++        if p[P_CODE] != code || p[P_OWNER] as usize != ci || valid == 0 {
++            return Err(Fault::Pool);
++        }
++        if rows != 0 {
++            if abi != MAGIC_ROWS {
++                return Err(Fault::Check);
++            }
++            let mut hi = [0f32; PAGE_CELLS];
++            for k in 0..PAGE_CELLS {
++                hi[k] = f32::from_bits(p[P_CELLS + 2 * k]);
++            }
++            if !rows_justified(rows, valid, &hi) {
++                return Err(Fault::Check);
++            }
++        }
++    }
++    Ok(())
++}
++/// Tombstone for a candidate that must never be published (cancelled, seal
++/// refused, private pages that could not be cleared). Magic, snapshot and
++/// epoch become zero and the header is sealed again, so `validate*` answers
++/// `Fault::Magic`, `frame_fits*` false, `query*` -1, every commit
++/// `Fault::Snapshot`, and a `fork` of it is refused the same way. Not
++/// reversible: build a new directory. Page references are deliberately left
++/// in place, `claimed` and `names_slot` still see which private slots the
++/// candidate holds, so the owner can clear and return them. Works on the
++/// caller's private copy only; a generation already bound is not affected.
++pub fn revoke(dir: &mut DirBuf) {
++    if dir.words.len() < HEAD_WORDS {
++        return;
++    }
++    dir.words[H_MAGIC] = 0;
++    dir.words[H_SNAPSHOT] = 0;
++    dir.words[H_EPOCH] = 0;
++    dir.seal_header();
++}
++/// Whether these words are a revoked directory: a header whose magic is zero.
++pub fn revoked(words: &[u32]) -> bool {
++    words.len() >= HEAD_WORDS && words[H_MAGIC] == 0
++}
++
++// ---- R11 (B): row-compact pages, an experiment nothing here calls ----------
++//
++// A page that stores only the rows that are not certainly empty, located by a
++// population count. It pairs with the row ABI: stored = !row mask. These are
++// pure functions on words. No directory, no pool, no commit, no query and no
++// shader uses them; the 132-word page, its addressing and the packaged path
++// are exactly as before. Variable-length slots, a word offset in the coarse
++// entry and a new ABI id would be needed to switch this on, none of which
++// exists here.
++//
++// Compact page = [stamp, owner, valid low, valid high] then ROW_WORDS words
++// per stored row, rows in ascending order.
++
++/// One row of a page: eight cells, hi and lo each.
++pub const ROW_WORDS: usize = 2 * PAGE_SIDE as usize;
++
++/// Rows a compact page must store: every row that `empty_rows` does not prove
++/// empty. `empty_rows` looks at `hi` only; `compact_pack` checks `lo` too and
++/// refuses rather than lose a value.
++pub fn stored_rows(valid: u64, hi: &[f32; PAGE_CELLS]) -> u8 {
++    !empty_rows(valid, hi)
++}
++/// Words of a compact page with these stored rows: 4 to 132.
++pub fn compact_len(stored: u8) -> usize {
++    PAGE_HEAD_WORDS + ROW_WORDS * stored.count_ones() as usize
++}
++/// Word offset of a row inside a compact page. None for a row that is not
++/// stored (certainly empty, read nothing) and for `row >= 8`.
++pub fn compact_row(stored: u8, row: u32) -> Option<usize> {
++    if row >= 8 || (stored >> row) & 1 == 0 {
++        return None;
++    }
++    let below = stored & ((1u8 << row) - 1);
++    Some(PAGE_HEAD_WORDS + ROW_WORDS * below.count_ones() as usize)
++}
++/// Word offset of the `hi` of cell k = (fy & 7) * 8 + (fx & 7); `lo` is the
++/// next word. None when the row is not stored or `k >= 64`.
++pub fn compact_cell(stored: u8, k: usize) -> Option<usize> {
++    if k >= PAGE_CELLS {
++        return None;
++    }
++    Some(compact_row(stored, (k >> 3) as u32)? + 2 * (k & 7))
++}
++/// Packs a full 132-word page into `out`. Every row that is not stored must
++/// be all valid and hold the EMPTY pair in all eight cells, both words, so
++/// nothing is lost; otherwise None and `out` is untouched. None as well when
++/// `out` is shorter than `compact_len(stored)`. Writes stamp last, like every
++/// page write. Returns the number of words written.
++pub fn compact_pack(stored: u8, page: &[u32; PAGE_WORDS], out: &mut [u32]) -> Option<usize> {
++    let n = compact_len(stored);
++    if out.len() < n {
++        return None;
++    }
++    let valid = page[P_VALID] as u64 | (page[P_VALID + 1] as u64) << 32;
++    let empty = EMPTY[0].to_bits();
++    for r in 0..8usize {
++        if (stored >> r) & 1 == 0 {
++            let row = &page[P_CELLS + ROW_WORDS * r..][..ROW_WORDS];
++            if (valid >> (8 * r)) & 0xff != 0xff || row.iter().any(|w| *w != empty) {
++                return None;
++            }
++        }
++    }
++    out[P_CODE] = 0;
++    let mut at = PAGE_HEAD_WORDS;
++    for r in 0..8usize {
++        if (stored >> r) & 1 != 0 {
++            out[at..at + ROW_WORDS].copy_from_slice(&page[P_CELLS + ROW_WORDS * r..][..ROW_WORDS]);
++            at += ROW_WORDS;
++        }
++    }
++    out[P_VALID] = page[P_VALID];
++    out[P_VALID + 1] = page[P_VALID + 1];
++    out[P_OWNER] = page[P_OWNER];
++    out[P_CODE] = page[P_CODE];
++    Some(n)
++}
++/// The full 132-word page a compact page stands for: stored rows copied,
++/// the others filled with the EMPTY pair. None when `src` is shorter than
++/// `compact_len(stored)` or the valid mask says a row that is not stored was
++/// not entirely valid (such a row can never have been dropped).
++pub fn compact_unpack(stored: u8, src: &[u32]) -> Option<[u32; PAGE_WORDS]> {
++    let n = compact_len(stored);
++    if src.len() < n {
++        return None;
++    }
++    let valid = src[P_VALID] as u64 | (src[P_VALID + 1] as u64) << 32;
++    let empty = EMPTY[0].to_bits();
++    let mut page = [0u32; PAGE_WORDS];
++    page[..PAGE_HEAD_WORDS].copy_from_slice(&src[..PAGE_HEAD_WORDS]);
++    let mut at = PAGE_HEAD_WORDS;
++    for r in 0..8usize {
++        let dst = &mut page[P_CELLS + ROW_WORDS * r..][..ROW_WORDS];
++        if (stored >> r) & 1 != 0 {
++            dst.copy_from_slice(&src[at..at + ROW_WORDS]);
++            at += ROW_WORDS;
++        } else {
++            if (valid >> (8 * r)) & 0xff != 0xff {
++                return None;
++            }
++            dst.fill(empty);
++        }
++    }
++    Some(page)
++}
++
+ /// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+ /// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+ /// checked before the comparisons, so the result does not rely on how NaN or
+@@ -2977,7 +3290,7 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 to R10: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R11: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -4534,6 +4847,104 @@
+     }
+ 
+     #[test]
++    fn r11_defences() {
++        // Zero pieces pass only with an explicit authorisation of zero pages.
++        let none: [u32; 0] = [];
++        let c = DirtyCursor::new(&none, 5, 3).unwrap();
++        assert!(c.is_empty());
++        assert_eq!(c.restart().finish_exact(0), Ok(0));
++        assert_eq!(c.finish_exact(2), Err(Fault::Check));
++        let two = [1u32, 2];
++        let mut c = DirtyCursor::new(&two, 5, 3).unwrap();
++        let run = c.peek().unwrap();
++        c.advance(run).unwrap();
++        assert_eq!(c.finish_exact(2), Ok(2));
++        let mut c = DirtyCursor::new(&two, 5, 3).unwrap();
++        let run = c.peek().unwrap();
++        c.advance(run).unwrap();
++        assert_eq!(c.finish_exact(0), Err(Fault::Check));
++        let uncovered = DirtyCursor::new(&two, 5, 3).unwrap();
++        assert_eq!(uncovered.finish_exact(2), Err(Fault::Check));
++
++        let (hi, lo) = scene();
++        let (mut dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        assert_eq!(pages_intact(&dir.words, &pool.words), Ok(()));
++        let paged: Vec<usize> = (0..dir.cells()).filter(|ci| dir.get(*ci).page != 0).collect();
++        assert!(!paged.is_empty());
++        // A missing or restamped page is caught against the mirror.
++        assert_eq!(pages_intact(&dir.words, &pool.words[..0]), Err(Fault::Pool));
++        let mut forged = pool.words.clone();
++        let slot = (dir.get(paged[0]).page - 1) as usize;
++        forged[slot * PAGE_WORDS + P_CODE] ^= 1;
++        assert_eq!(pages_intact(&dir.words, &forged), Err(Fault::Pool));
++        // Truncation to zero pages leaves no reference and a table that still validates.
++        let before: Vec<Coarse> = paged.iter().map(|ci| dir.get(*ci)).collect();
++        let mut detached = Vec::new();
++        assert_eq!(truncate_pages(&mut dir, 9, &mut detached), Err(Fault::Pool));
++        assert_eq!(truncate_pages(&mut dir, 0, &mut detached), Ok(paged.len() as u32));
++        assert_eq!(detached.len(), paged.len());
++        dir.seal_header();
++        assert_eq!(dir.check(0, S, T, MAGIC), Ok(()));
++        assert_eq!(pages_intact(&dir.words, &[]), Ok(()));
++        for (ci, old) in paged.iter().zip(&before) {
++            let now = dir.get(*ci);
++            assert_eq!((now.page, now.code()), (0, 0));
++            if old.partial() {
++                assert_eq!(now, Coarse::UNKNOWN);
++            } else {
++                assert_eq!((now.hi, now.lo, now.state()), (old.hi, old.lo, old.state()));
++            }
++        }
++        assert_eq!(detach_page(&mut dir, paged[0]), None);
++        // A revoked candidate is refused everywhere, and so is a fork of it.
++        assert!(!revoked(&dir.words));
++        revoke(&mut dir);
++        assert!(revoked(&dir.words));
++        assert_eq!(dir.check(0, S, T, MAGIC), Err(Fault::Magic));
++        let n = dir.words.len() as u32;
++        assert!(!frame_fits(&dir.words, [7, 1, n, 0]));
++        let t2 = Ticket { snapshot: 8, epoch: 2 };
++        assert_eq!(dir.fork(8, 2).unwrap().check(0, S, t2, MAGIC), Err(Fault::Magic));
++    }
++
++    #[test]
++    fn r11_compact_rows() {
++        let mut hi = [EMPTY[0]; 64];
++        let mut lo = [EMPTY[1]; 64];
++        (hi[19], lo[19]) = (5.0, 4.0);
++        (hi[48], lo[48]) = (9.0, 8.0);
++        let valid = !0u64;
++        let stored = stored_rows(valid, &hi);
++        assert_eq!(stored, 0b0100_0100);
++        assert_eq!(compact_len(stored), 4 + 2 * 16);
++        assert_eq!(compact_row(stored, 2), Some(4));
++        assert_eq!(compact_row(stored, 6), Some(20));
++        assert_eq!(compact_row(stored, 0), None);
++        assert_eq!(compact_row(stored, 8), None);
++        assert_eq!(compact_cell(stored, 19), Some(10));
++        assert_eq!(compact_cell(stored, 48), Some(20));
++        assert_eq!(compact_cell(stored, 5), None);
++        assert_eq!(compact_cell(stored, 64), None);
++        let page = page_words(9, 3, valid, &hi, &lo).unwrap();
++        let mut out = [0u32; PAGE_WORDS];
++        assert_eq!(compact_pack(stored, &page, &mut out[..35]), None);
++        assert_eq!(compact_pack(stored, &page, &mut out), Some(36));
++        assert_eq!(out[10], 5.0f32.to_bits());
++        assert_eq!(out[11], 4.0f32.to_bits());
++        assert_eq!(compact_unpack(stored, &out[..36]), Some(page));
++        assert_eq!(compact_unpack(stored, &out[..35]), None);
++        // A row that holds a value, or an unknown cell, can never be dropped.
++        assert_eq!(compact_pack(stored & !0b100, &page, &mut out), None);
++        let holed = page_words(9, 3, valid ^ 1, &hi, &lo).unwrap();
++        assert_eq!(compact_pack(stored, &holed, &mut out), None);
++        assert_eq!(stored_rows(valid ^ 1, &hi), stored | 1);
++        // Extremes: nothing stored is the head alone, everything stored is the page.
++        assert_eq!((compact_len(0), compact_len(0xff)), (4, PAGE_WORDS));
++        assert_eq!(compact_pack(0xff, &page, &mut out), Some(PAGE_WORDS));
++        assert_eq!(out, page);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

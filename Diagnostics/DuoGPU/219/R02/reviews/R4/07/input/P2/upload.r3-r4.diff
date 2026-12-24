@@ -1,0 +1,351 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R3/P2/upload.rs	2026-12-20 03:12:49
++++ upload.rs	2026-12-20 04:07:55
+@@ -1,5 +1,12 @@
+-//! 07 / P2 · R3 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R4 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R4 (D/reviews/R3/07/decision.md): `activate` separates a cancelled grant
++//! (Refused, discarded), an allocation failure (NoMemory, discarded) and a
++//! genuinely full ring (RingBusy, kept) — N07-R3-04; optional slim ring that
++//! drops CPU DIR copies of retired slots (JC-R3-01, default off); optional
++//! S2 shared-edge cover pass per strip (J07-R3-01, `Quad`, default Off). The
++//! patch script works from any frozen copy of this directory (N07-R3-01).
++//!
+ //! Scope: only the town_sun city query table (P1 DIR + POOL). Casters are the
+ //! final city AS point stream of the granted snapshot, off-camera included
+ //! (cross-block buildings and off-screen receivers alike); moving lights,
+@@ -38,6 +45,7 @@
+ //! released only after every generation naming it retired: not live, not the
+ //! pinned previous-snapshot pair, and its last bound command buffer completed.
+ use super::index;
++use super::lower;
+ use super::layout::{
+     self, Coarse, DirBuf, Dirty, Fault, Policy, PoolBuf, Rect, Ticket, View, EMPTY, PAGE_SIDE, V,
+ };
+@@ -153,11 +161,16 @@
+     Live {
+         gen: u64,
+     },
+-    /// Ticket mismatch, base moved, or S6 verification failed (discarded).
++    /// Ticket mismatch (stage kept), or grant cancelled, base moved, stage
++    /// inconsistent, S6 verification failed (stage discarded, slots back).
+     Refused,
+     NotStaged,
+-    /// Every DIR ring slot is still bound or in flight; verify NOT called.
++    /// Grant still live and the ring is genuinely full (RING_MAX, all slots
++    /// pinned or in flight). Stage kept; verify NOT called; retry later.
+     RingBusy,
++    /// A ring buffer allocation failed or came back short. Stage discarded,
++    /// slots returned, verify NOT called, live untouched (N07-R3-04).
++    NoMemory,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -172,6 +185,25 @@
+     pub scratch_bytes: u64,
+     /// JC-R2-02: builds that reused the previous binning.
+     pub bins_reused: u64,
++    /// N07-R3-04: stages discarded because a ring buffer allocation failed.
++    pub no_memory: u64,
++}
++
++/// Outcome of moving a stage into a ring slot (N07-R3-04).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Up {
++    /// DIR + pages are in an unbound ring slot.
++    Ready,
++    /// Ring at RING_MAX, all slots pinned or in flight; retry next frame.
++    Busy,
++    /// Grant cancelled before any slot was taken.
++    Dead,
++    /// Allocator returned None or a short buffer.
++    NoMemory,
++    /// Stage inconsistent with slot bookkeeping or POOL range.
++    Invalid,
++    /// No stage.
++    Missing,
+ }
+ 
+ /// One immutable {DIR, POOL} pair for one frame. Lengths are the real
+@@ -314,9 +346,26 @@
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+     /// JC-R2-02 trial: skip rebinning on identical inputs (default off).
+     reuse_bins: bool,
++    /// JC-R3-01 trial: retired ring slots drop their CPU DIR (default off).
++    slim: bool,
++    /// J07-R3-01 shared-edge full-cover pass (S2), default Off.
++    quad: Quad,
+     pub stats: Stats,
+ }
+ 
++/// J07-R3-01 (S2 `quad_cover*`), parallel trial, default Off. Choosing
++/// Exact or Guarded is the host's declaration that the granted point stream
++/// is the final opaque city AS at full precision with no culling or alpha
++/// test (and, for Exact, watertight shared-edge intersection). A user switch
++/// alone is not that evidence; M2 also records the mode in the S6 key.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Quad {
++    #[default]
++    Off,
++    Exact,
++    Guarded,
++}
++
+ fn same_view(a: &View, b: &View) -> bool {
+     let f = |x: f64| x.to_bits();
+     a.grid == b.grid
+@@ -378,10 +427,26 @@
+             scratch: Scratch::default(),
+             shared: None,
+             reuse_bins: false,
++            slim: false,
++            quad: Quad::Off,
+             stats: Stats::default(),
+         })
+     }
+ 
++    /// J07-R3-01 switch (see `Quad`). Takes effect for the next `begin`; a
++    /// mode change must come with a new S6 grant (full rebuild).
++    pub fn quad_cover(&mut self, mode: Quad) {
++        self.quad = mode;
++    }
++
++    /// JC-R3-01 trial switch (P2 part): retired ring slots (not live, not
++    /// prev, not staged, last use completed) release their CPU DIR copy.
++    /// Live / prev / staged keep theirs for S6 `checked_binding` and forks.
++    /// Off (default) keeps every copy, as in R3. GPU bytes never change.
++    pub fn slim_ring(&mut self, on: bool) {
++        self.slim = on;
++    }
++
+     /// JC-R2-02 trial switch: reuse the previous strip binning when view,
+     /// strip height, point stream (address, length) and S6 snapshot are all
+     /// identical. Off (default) rebins on every build, as in R2.
+@@ -530,8 +595,21 @@
+             self.discard();
+             return Activate::Refused;
+         }
+-        if !self.stage_upload() {
+-            return Activate::RingBusy;
++        // N07-R3-04: only a genuinely full ring is RingBusy; a grant that died
++        // meanwhile, an allocation failure or inconsistent stage all discard
++        // (slots returned at once) and never call verify.
++        match self.stage_upload() {
++            Up::Ready => {}
++            Up::Busy => return Activate::RingBusy,
++            Up::NoMemory => {
++                self.discard();
++                self.stats.no_memory += 1;
++                return Activate::NoMemory;
++            }
++            Up::Dead | Up::Invalid | Up::Missing => {
++                self.discard();
++                return Activate::Refused;
++            }
+         }
+         let pool_words = self.pool_words();
+         let Some(st) = self.staged.take() else {
+@@ -611,36 +689,47 @@
+ 
+     /// Copy staged pages + DIR into a retired ring slot (unbound). Pages go
+     /// to FREE slots only, so no in-flight frame reads any written byte.
+-    fn stage_upload(&mut self) -> bool {
++    fn stage_upload(&mut self) -> Up {
+         let Some(mut st) = self.staged.take() else {
+-            return false;
+-        };
+-        // N07-R2-03: a cancelled grant never takes a ring slot or copies.
+-        if st.ring.is_none() && st.live.live() {
+-            st.ring = self.upload_stage(&st);
+-        }
+-        let done = st.ring.is_some();
++            return Up::Missing;
++        };
++        // N07-R2-03 / N07-R3-04: the live check sits right before the slot is
++        // taken; a cancelled grant never takes a ring slot or copies.
++        let up = if st.ring.is_some() {
++            Up::Ready
++        } else if !st.live.live() {
++            Up::Dead
++        } else {
++            match self.upload_stage(&st) {
++                Ok(i) => {
++                    st.ring = Some(i);
++                    Up::Ready
++                }
++                Err(e) => e,
++            }
++        };
+         self.staged = Some(st);
+-        done
++        up
+     }
+ 
+-    fn upload_stage(&mut self, st: &Stage<K>) -> Option<usize> {
++    fn upload_stage(&mut self, st: &Stage<K>) -> Result<usize, Up> {
+         if st
+             .written
+             .iter()
+             .any(|&s| self.slot_state.get(s as usize) != Some(&FREE))
+         {
+-            return None;
++            return Err(Up::Invalid);
+         }
+         let bytes = st.dir.bytes();
+         let i = self.take_ring(bytes.len())?;
+-        let src = self.pool.as_ref()?.bytes();
++        // POOL checked out only while a Job runs (no stage then): transient.
++        let src = self.pool.as_ref().ok_or(Up::Busy)?.bytes();
+         let (gpu, gpu_len) = (self.gpu_pool.ptr(), self.gpu_pool.len());
+         let mut moved = 0u64;
+         for &s in &st.written {
+             let r = PoolBuf::page_bytes(s);
+             if r.end > src.len() || r.end > gpu_len {
+-                return None;
++                return Err(Up::Invalid);
+             }
+             // SAFETY: range checked; slot FREE, named by no bindable DIR.
+             unsafe {
+@@ -651,7 +740,7 @@
+         let ring = &mut self.ring[i];
+         let cap = ring.mem.len();
+         if cap < bytes.len() {
+-            return None;
++            return Err(Up::NoMemory);
+         }
+         // SAFETY: slot retired (not pinned, last use completed); cap checked.
+         // The aligned tail past the DIR is zeroed so no stale words remain.
+@@ -664,7 +753,7 @@
+         self.stats.uploaded_pages += st.written.len() as u64;
+         self.stats.uploaded_bytes += moved + bytes.len() as u64;
+         self.stats.dir_bytes += bytes.len() as u64;
+-        Some(i)
++        Ok(i)
+     }
+ 
+     // ------------------------------------------------------------ lifetime
+@@ -704,6 +793,11 @@
+             }
+             self.gens.pop_front();
+             self.retired_upto = g;
++            // JC-R3-01 slim ring (switch): a retired, unpinned slot never
++            // binds again before being rewritten, so its CPU DIR is dropped.
++            if self.slim && self.ring[i].gen == g && !self.pinned(i) {
++                self.ring[i].cpu.words = Vec::new();
++            }
+         }
+         while let Some(&(g, s)) = self.orphans.front() {
+             if g > self.retired_upto {
+@@ -715,27 +809,30 @@
+         }
+     }
+ 
+-    fn take_ring(&mut self, bytes: usize) -> Option<usize> {
++    /// Err(Busy): every slot pinned or in flight and the ring is at RING_MAX.
++    /// Err(NoMemory): a new buffer was needed and the allocator failed or
++    /// returned less than asked (N07-R2-04 / N07-R3-04).
++    fn take_ring(&mut self, bytes: usize) -> Result<usize, Up> {
+         self.reclaim();
+         let free = (0..self.ring.len()).find(|&i| self.ring_free(i));
+         // N07-R2-04: aligned allocators may round up; reuse within 2x, and
+         // treat any buffer shorter than asked as an allocation failure.
+         let fits = |len: usize| len >= bytes && len <= bytes.saturating_mul(2);
+         match free {
+-            Some(i) if fits(self.ring[i].mem.len()) => Some(i),
++            Some(i) if fits(self.ring[i].mem.len()) => Ok(i),
+             Some(i) => {
+                 // Retired, so no GPU user: safe to replace (grid changed).
+-                let mem = (self.alloc)(bytes)?;
++                let mem = (self.alloc)(bytes).ok_or(Up::NoMemory)?;
+                 if mem.len() < bytes {
+-                    return None;
++                    return Err(Up::NoMemory);
+                 }
+                 self.ring[i].mem = mem;
+-                Some(i)
++                Ok(i)
+             }
+             None if self.ring.len() < RING_MAX => {
+-                let mem = (self.alloc)(bytes)?;
++                let mem = (self.alloc)(bytes).ok_or(Up::NoMemory)?;
+                 if mem.len() < bytes {
+-                    return None;
++                    return Err(Up::NoMemory);
+                 }
+                 self.ring.push(Ring {
+                     mem,
+@@ -748,9 +845,10 @@
+                     gen: 0,
+                     last_use: 0,
+                 });
+-                Some(self.ring.len() - 1)
++                Ok(self.ring.len() - 1)
+             }
+-            None => None,
++            // Ring at RING_MAX and every slot pinned or still in flight.
++            None => Err(Up::Busy),
+         }
+     }
+ 
+@@ -998,6 +1096,7 @@
+             full: !partial,
+             base_gen: self.live_generation(),
+             live: grant.live.clone(),
++            quad: self.quad,
+         })
+     }
+ 
+@@ -1130,8 +1229,30 @@
+     base_gen: Option<u64>,
+     /// The grant's cancellation handle, moved into the stage by `end`.
+     live: Live,
++    /// J07-R3-01 mode captured at `begin`.
++    quad: Quad,
+ }
+ 
++/// J07-R3-01: once per non-empty strip, after a successful raster and
++/// before the committer charges the budget. Uses the same binned FP32
++/// triangles as the raster (never stitched across strips). S2 only raises
++/// proven `lo` and adds its work to `v[1]`; any error rejects the direction.
++fn quad_pass(
++    mode: Quad,
++    view: &View,
++    tris: &[V],
++    rect: Rect,
++    buf: &mut Planes,
++    v: &mut [u64; 2],
++) -> Result<(), Fault> {
++    let (hi, lo) = (&buf.0, &mut buf.1);
++    match mode {
++        Quad::Off => Ok(()),
++        Quad::Exact => lower::quad_cover(view, tris, rect, hi, lo, v),
++        Quad::Guarded => lower::quad_cover_guarded(view, tris, rect, hi, lo, v),
++    }
++}
++
+ /// (hi, lo, all_min). all_min is per coarse cell and used only with `min`.
+ type Planes = (Vec<f32>, Vec<f32>, Vec<f32>);
+ type Msg = (usize, Result<[u64; 2], Fault>, Planes);
+@@ -1226,7 +1347,7 @@
+         let dir = &mut job.dir;
+         let pool = &mut job.pool;
+         let dirty = &mut job.dirty;
+-        let (fused, min) = (plan.fused, job.min);
++        let (fused, min, quad) = (plan.fused, job.min, job.quad);
+         let visits = &mut job.visits;
+         let mut fatal: Option<Fault> = None;
+         let mut cancelled = false;
+@@ -1286,7 +1407,12 @@
+                         let r = if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {
+-                            raster(view, &gather, rect, &mut buf, fused, min)
++                            match raster(view, &gather, rect, &mut buf, fused, min) {
++                                Ok(mut v) => {
++                                    quad_pass(quad, view, &gather, rect, &mut buf, &mut v).map(|()| v)
++                                }
++                                Err(f) => Err(f),
++                            }
+                         };
+                         if tx.send((i, r, buf)).is_err() {
+                             break;

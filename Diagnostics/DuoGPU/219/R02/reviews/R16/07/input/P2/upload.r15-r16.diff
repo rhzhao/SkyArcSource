@@ -1,0 +1,626 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R15/P2/upload.rs	2026-12-20 06:54:23
++++ upload.rs	2026-12-20 07:05:24
+@@ -1,4 +1,13 @@
+-//! 07 / P2 · R15 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R16 · solar219 staged build, S6-verified activation, reclaim.
++//!
++//! R16 (D/reviews/R15/07/development.md): P2-owned ring capacity
++//! (`RING_CAPACITY`, `cpu_dir_copies`); Solar-free candidates
++//! (`candidate_split` with P1 `budget_items_aligned`, `candidate_for` that
++//! gathers S1/S2/S3/S6/P1 items itself); existing-pool `pool_charge`
++//! (current / old / staged / own and shared workspace; lent ledger via S6
++//! `retained_direct` owner bound, never zero) and `pair_total_pools` /
++//! `admit_pair_pools`; the S2/S3 `raster_dusk_indexed` zero-copy dusk path
++//! (BinTag + `check_dusk_csr` gate, retained gather freed). R15 kept.
+ //!
+ //! R15 (D/reviews/R14/07/development.md): `peer_spec` fills PeakSpec from
+ //! the owners' checked items (S1 cap, S2 dusk_bytes_per_thread, S3
+@@ -814,8 +823,126 @@
+         need = need.min(total);
+     }
+     Ok(PairAdmit::Original { need, budget })
++}
++
++/// R16: what an existing Solar already holds, by owner class (see
++/// `Solar::pool_charge`). Unknown items are charged at an upper bound and
++/// flagged `conservative`; nothing unknown is charged as zero.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct PoolCharge {
++    /// live / prev ring entries + GPU POOL + Whole mirror + S6 ledger.
++    pub current: u64,
++    /// other ring entries still held + retiring leases + a surrendering pool.
++    pub old: u64,
++    /// staged DIR + its written / retired lists.
++    pub staged: u64,
++    /// this Solar's own workspace (real capacity).
++    pub workspace: u64,
++    /// the workspace shared by both directions (charge ONCE per pair).
++    pub shared_workspace: u64,
++    pub conservative: bool,
+ }
+ 
++/// R16: one direction with its existing pool (if any): the candidate's
++/// residents overlap the pool's current + staged (same POOL, same ring) —
++/// take the larger; `old` is held in addition; workspaces are one object.
++fn with_pool(c: &PeakSplit, pool: Option<&PoolCharge>) -> Result<PeakSplit, Fault> {
++    let Some(p) = pool else {
++        return Ok(*c);
++    };
++    Ok(PeakSplit {
++        resident: ck_add(c.resident.max(ck_add(p.current, p.staged)?), p.old)?,
++        workspace: c.workspace.max(p.workspace),
++        ..*c
++    })
++}
++
++fn pool_held(pool: Option<&PoolCharge>) -> Result<u64, Fault> {
++    match pool {
++        Some(p) => [p.current, p.old, p.staged, p.workspace]
++            .into_iter()
++            .try_fold(0u64, ck_add),
++        None => Ok(0),
++    }
++}
++
++/// R16: `pair_total` with the existing pools. The shared workspace object
++/// is charged once (the larger of the pools' report and the candidates'
++/// workspace), point stream and `retained_old` once.
++pub fn pair_total_pools(
++    day: &PeakSplit,
++    day_pool: Option<&PoolCharge>,
++    dusk: &PeakSplit,
++    dusk_pool: Option<&PoolCharge>,
++    shared_scratch: bool,
++    stream_bytes: u64,
++    retained_old: u64,
++) -> Result<u64, Fault> {
++    let d = with_pool(day, day_pool)?;
++    let k = with_pool(dusk, dusk_pool)?;
++    let shared = day_pool
++        .map_or(0, |p| p.shared_workspace)
++        .max(dusk_pool.map_or(0, |p| p.shared_workspace));
++    let base = pair_total(&d, &k, shared_scratch, stream_bytes, retained_old)?;
++    if shared_scratch {
++        // pair_total charged max(workspace); the shared object may be larger.
++        let ws = d.workspace.max(k.workspace);
++        ck_add(base, shared.saturating_sub(ws))
++    } else {
++        ck_add(base, shared)
++    }
++}
++
++/// R16: `admit_pair` with the existing pools; same order (current first).
++/// `Only`: the other direction's pool is still held and charged in full.
++pub fn admit_pair_pools(
++    p: &PairInput,
++    day_pool: Option<&PoolCharge>,
++    dusk_pool: Option<&PoolCharge>,
++    current: Direction,
++    budget: u64,
++) -> Result<PairAdmit, Fault> {
++    let (cur, cur_low, oth, oth_low, cur_pool, oth_pool) = match current {
++        Direction::Day => (&p.day, &p.day_low, &p.dusk, &p.dusk_low, day_pool, dusk_pool),
++        Direction::Dusk => (&p.dusk, &p.dusk_low, &p.day, &p.day_low, dusk_pool, day_pool),
++    };
++    let both = |c: &PeakSplit, o: &PeakSplit| -> Result<u64, Fault> {
++        match current {
++            Direction::Day => pair_total_pools(
++                c, cur_pool, o, oth_pool, p.shared_scratch, p.stream_bytes, p.retained_old,
++            ),
++            Direction::Dusk => pair_total_pools(
++                o, oth_pool, c, cur_pool, p.shared_scratch, p.stream_bytes, p.retained_old,
++            ),
++        }
++    };
++    let pick = |cl: bool, ol: bool, total: u64| match current {
++        Direction::Day => PairAdmit::Both { day_low: cl, dusk_low: ol, total },
++        Direction::Dusk => PairAdmit::Both { day_low: ol, dusk_low: cl, total },
++    };
++    for (c, o, cl, ol) in [(cur, oth, false, false), (cur, oth_low, false, true), (cur_low, oth_low, true, true)] {
++        let total = both(c, o)?;
++        if total <= budget {
++            return Ok(pick(cl, ol, total));
++        }
++    }
++    let shared = cur_pool
++        .map_or(0, |q| q.shared_workspace)
++        .max(oth_pool.map_or(0, |q| q.shared_workspace));
++    let fixed = [p.stream_bytes, p.retained_old, pool_held(oth_pool)?, shared]
++        .into_iter()
++        .try_fold(0u64, ck_add)?;
++    let mut need = u64::MAX;
++    for (c, low) in [(cur, false), (cur_low, true)] {
++        let total = ck_add(with_pool(c, cur_pool)?.alone()?, fixed)?;
++        if total <= budget {
++            return Ok(PairAdmit::Only { dir: current, low, total });
++        }
++        need = need.min(total);
++    }
++    Ok(PairAdmit::Original { need, budget })
++}
++
+ /// R15: post-build accounting (S1 actual projection vs reservation, real
+ /// workspace size at return). `over` = actual above reservation: M2 must
+ /// re-admit with the actual figure before the next build.
+@@ -851,44 +978,114 @@
+     low_memory: bool,
+     batched: bool,
+ ) -> Result<PeakSplit, Fault> {
+-    let [w, h] = spec.base.grid;
+-    if w == 0
+-        || h == 0
+-        || w % PAGE_SIDE != 0
+-        || h % PAGE_SIDE != 0
+-        || w / PAGE_SIDE > layout::COARSE_AXIS_MAX
+-        || h / PAGE_SIDE > layout::COARSE_AXIS_MAX
+-    {
+-        return Err(Fault::Grid);
++    // R16: kept for R15 callers; same lifetime classes, P1-bound residents.
++    candidate_split(
++        shape,
++        plan,
++        spec,
++        oh,
++        &SplitOpts {
++            low_memory,
++            batched,
++            dusk_indexed: false,
++        },
++    )
++}
++
++/// R16: ring capacity owned by P2 (M2 never guesses RING_MAX).
++pub const RING_CAPACITY: usize = RING_MAX;
++
++/// R16: CPU DIR copies kept by the ring (slim keeps 3), staged copy apart.
++pub fn cpu_dir_copies(slim: bool) -> u64 {
++    if slim {
++        3
++    } else {
++        RING_CAPACITY as u64
+     }
+-    let items = peak_items_for(shape, plan, spec)?;
+-    let dir = ck_add(
+-        layout::dir_bytes(spec.base.grid),
+-        layout::column_bytes(spec.base.grid, shape.columns),
++}
++
++/// R16: options of one candidate direction.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct SplitOpts {
++    pub low_memory: bool,
++    /// runs ‖ Cluster2x2 (S3 batched writer).
++    pub batched: bool,
++    /// This direction takes the S2 `raster_dusk_indexed` zero-copy path
++    /// (no gathered vertex copies; the retained gather is freed first).
++    pub dusk_indexed: bool,
++}
++
++/// R16 (M2, Solar-free candidate): one direction by lifetime class with
++/// P1 R15 `budget_items` for the residents — GPU DIR = RING_CAPACITY ×
++/// `dir_bound_bytes`, POOL = `pool_bound_bytes` (placeholder + alignment),
++/// CPU DIR = `cpu_dir_copies` + staged × logical `dir_bytes()`, Whole
++/// mirror = `mirror_bytes + mirror_free_bytes` (metadata charged). Align =
++/// `oh.gpu_align` (0 → 4; P1 refuses a non power of two). S3
++/// `writer_peak_parts` keep → resident, work → build; S6 ledger from the
++/// spec; per-allocation metadata incl. S6 `direct_allocations`.
++pub fn candidate_split(
++    shape: &Shape,
++    plan: &Plan,
++    spec: &PeakSpec,
++    oh: &Overheads,
++    opts: &SplitOpts,
++) -> Result<PeakSplit, Fault> {
++    let abi = if shape.columns & layout::COL_ROWS != 0 {
++        layout::MAGIC_ROWS
++    } else {
++        layout::MAGIC
++    };
++    // P1 R16 `budget_items_aligned`: P2's rounding (align <= 1: none).
++    let b = layout::budget_items_aligned(
++        &layout::BudgetAsk {
++            grid: spec.base.grid,
++            flags: shape.flags,
++            columns: shape.columns,
++            abi,
++            page_cap: shape.page_cap,
++            align: 4,
++            mirrored: !shape.direct,
++        },
++        oh.gpu_align,
+     )?;
+-    let ring = RING_MAX as u64;
+-    let cpu_dirs = if shape.slim { 3 } else { ring };
+-    let dir_gpu = ck_mul(ring, round_up(dir, oh.gpu_align)?)?;
+-    let pool_gpu = round_up(items.pool_gpu, oh.gpu_align)?;
++    let mut items = peak_items_for(shape, plan, spec)?;
++    if opts.dusk_indexed {
++        // No vertex copies on this path (S2 indexed; gather freed first).
++        items.gather = 0;
++    }
++    let dir = b.dir_bytes().ok_or(Fault::Size)?;
++    let ring = RING_CAPACITY as u64;
++    let cpu_dirs = cpu_dir_copies(shape.slim);
++    let dir_gpu = ck_mul(ring, b.dir_bound_bytes)?;
++    let pool_gpu = b.pool_bound_bytes;
+     let dir_cpu = ck_mul(cpu_dirs, dir)?;
++    let mirror = ck_add(b.mirror_bytes, b.mirror_free_bytes)?;
+     let ledger_allocs = if shape.direct {
+-        dirty::direct_allocations(shape.page_cap, RING_MAX + 1).ok_or(Fault::Size)?
++        // S6 R16 `direct_charge` (new pool: ring + candidate, no retiring).
++        dirty::direct_charge(shape.page_cap, RING_CAPACITY, 0)
++            .ok_or(Fault::Size)?
++            .allocations
+     } else {
+         0
+     };
+-    // GPU DIR ring + POOL + CPU DIR copies + staged DIR + [Whole mirror].
+-    let allocs = ck_add(ring + 1 + cpu_dirs + 1 + u64::from(!shape.direct), ledger_allocs)?;
++    // GPU DIR ring + POOL + CPU DIR copies + staged DIR + [Whole mirror,
++    // its free list] + S6 ledger allocations.
++    let allocs = ck_add(ring + 1 + cpu_dirs + 1 + 2 * u64::from(!shape.direct), ledger_allocs)?;
+     let meta = ck_mul(allocs, oh.per_alloc_meta)?;
+-    let (keep, work) =
+-        index::writer_peak_parts(shape.page_cap, shape.direct, batched, spec.authorised_cells)?;
+-    let resident = [dir_gpu, pool_gpu, dir_cpu, dir, items.pool_mirror, items.ledger, meta, keep]
++    let (keep, work) = index::writer_peak_parts(
++        shape.page_cap,
++        shape.direct,
++        opts.batched,
++        spec.authorised_cells,
++    )?;
++    let resident = [dir_gpu, pool_gpu, dir_cpu, dir, mirror, items.ledger, meta, keep]
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+     let ws = ck_add(items.planes, items.gather)?;
+     let rest = [items.dusk, items.claimed, work, items.local]
+         .into_iter()
+         .try_fold(0u64, ck_add)?;
+-    let (workspace, build) = if low_memory {
++    let (workspace, build) = if opts.low_memory {
+         (0, ck_add(rest, ws)?)
+     } else {
+         (ws, rest)
+@@ -902,6 +1099,75 @@
+     })
+ }
+ 
++/// R16 (M2): overheads P2 applies when M2 has none of its own. 16 KiB is
++/// the Apple-silicon VM page that shared MTLBuffers are rounded to; 64 B
++/// per allocation covers a Vec header plus an allocator header. Both are
++/// stated assumptions, not measurements; M2 may pass its own `Overheads`
++/// to `candidate_split` instead.
++pub const CONSERVATIVE_OVERHEADS: Overheads = Overheads {
++    gpu_align: 16 * 1024,
++    per_alloc_meta: 64,
++};
++
++/// R16 (M2's requested shape): a Solar-free candidate where P2 gathers the
++/// owners' checked items itself — S1 `projection_bound` (only when a day
++/// projection is possible and `day_scratch` is given), S2
++/// `dusk_bytes_per_thread` (non-fused dusk page path), S3 staging through
++/// `writer_peak_parts` (both batched choices, the larger kept), S6
++/// `direct_charge` (new pool), P1 `budget_items_aligned`, overheads
++/// `CONSERVATIVE_OVERHEADS`. Integer-wise conservative: no indexed dusk
++/// saving, whole-grid local bound. Any unknown item → Err (M2: level not
++/// provable, no estimate).
++pub fn candidate_for(
++    shape: &Shape,
++    plan: &Plan,
++    base: PeakInput,
++    low_memory: bool,
++    day_scratch: Option<usize>,
++) -> Result<PeakSplit, Fault> {
++    let day_possible = shape.flags == 2 && shape.columns & layout::COL_NEAR == 0 && !plan.fused;
++    let projection_bytes = match (day_possible, day_scratch) {
++        (true, Some(cap)) => Some(upper::projection_bound(base.grid, base.triangles, None, cap)?),
++        _ => None,
++    };
++    let dusk_bytes_per_thread = if lower::PAGE_DUSK && !plan.fused {
++        Some(lower::dusk_bytes_per_thread(base.grid, plan.strip_rows)?)
++    } else {
++        None
++    };
++    let ledger_bytes = if shape.direct {
++        dirty::direct_charge(shape.page_cap, RING_CAPACITY, 0)
++            .ok_or(Fault::Size)?
++            .total_bytes
++    } else {
++        0
++    };
++    let spec = PeakSpec {
++        base,
++        authorised_cells: None,
++        projection_bytes,
++        dusk_bytes_per_thread,
++        // Replaced by `writer_peak_parts` inside `candidate_split`.
++        s3_staging_bytes: 0,
++        ledger_bytes,
++    };
++    let oh = CONSERVATIVE_OVERHEADS;
++    let mut best: Option<PeakSplit> = None;
++    for batched in [false, true] {
++        let opts = SplitOpts {
++            low_memory,
++            batched,
++            dusk_indexed: false,
++        };
++        let s = candidate_split(shape, plan, &spec, &oh, &opts)?;
++        best = match best {
++            Some(b) if b.alone()? >= s.alone()? => Some(b),
++            _ => Some(s),
++        };
++    }
++    best.ok_or(Fault::Size)
++}
++
+ /// Outcome of moving a stage into a ring slot (N07-R3-04).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Up {
+@@ -1058,6 +1324,10 @@
+     /// Direct backend: the single S6 page ledger of this POOL; None while a
+     /// Job holds it (discards and retires are then queued).
+     ledger: Option<dirty::SlotLedger>,
++    /// R16 (S6 R16): this pool's owner credential, taken once from the
++    /// ledger at construction (no write right); lets `pool_charge` charge a
++    /// lent ledger via `retained_direct` instead of guessing.
++    ledger_owner: Option<dirty::DirectOwner>,
+     /// Direct: leases of retired generations awaiting `ledger.retire`.
+     /// R13: with the ring entry's last submitted use (S6 R12 `retire_after`
+     /// floor; the physical binding can outlive its last certified sample).
+@@ -1338,6 +1608,7 @@
+         if gpu_pool.len() < need || gpu_pool.len() / 4 > u32::MAX as usize {
+             return Err(Fault::Budget);
+         }
++        let ledger_owner = ledger.as_ref().map(|l| l.owner());
+         Ok(Self {
+             alloc,
+             page_cap,
+@@ -1348,6 +1619,7 @@
+             gpu_pool: Arc::new(gpu_pool),
+             direct,
+             ledger,
++            ledger_owner,
+             retiring: Vec::new(),
+             dead_plans: Vec::new(),
+             surrender: false,
+@@ -2403,7 +2675,9 @@
+         // to the retiring queue (each lease counted once).
+         // S6 R15 `direct_bound`: checked lease sum (ledger + inline leases).
+         let ledger_bytes = if self.direct {
+-            dirty::direct_bound(self.page_cap, RING_MAX, self.retiring.len()).ok_or(Fault::Size)?
++            dirty::direct_charge(self.page_cap, RING_CAPACITY, self.retiring.len())
++                .ok_or(Fault::Size)?
++                .total_bytes
+         } else {
+             0
+         };
+@@ -2431,6 +2705,122 @@
+         };
+         let batched = self.runs || self.order == PageOrder::Cluster2x2;
+         peak_split_for(&self.shape(), plan, &s, oh, self.low_memory, batched)
++    }
++
++    /// R16: what this Solar already holds, by owner class, for the pair
++    /// admission (`admit_pair_pools`). No allocation. Real lengths /
++    /// capacities where P2 can see them; where it cannot — ledger lent to a
++    /// Job, `heap_bytes` without information, shared workspace lent to the
++    /// other direction — an upper bound is charged and `conservative` set.
++    /// Ring buffers are checked against P1 `budget_bound` (a buffer shorter
++    /// than the logical DIR / POOL is refused, never charged smaller).
++    pub fn pool_charge(&self, plan: &Plan, spec: &PeakSpec, oh: &Overheads) -> Result<PoolCharge, Fault> {
++        // P1 R16: P2's own rounding (align <= 1 rounds nothing).
++        let b = layout::budget_items_aligned(
++            &layout::BudgetAsk {
++                grid: spec.base.grid,
++                flags: self.flags,
++                columns: self.columns,
++                abi: self.abi(),
++                page_cap: self.page_cap,
++                align: 4,
++                mirrored: !self.direct,
++            },
++            oh.gpu_align,
++        )?;
++        let mut conservative = false;
++        let (mut current, mut old, mut staged) = (0u64, 0u64, 0u64);
++        let staged_ring = self.staged.as_ref().and_then(|s| s.ring);
++        // The POOL (grid-independent) against P1: shorter than the logical
++        // pool / placeholder or not word-sized → refuse. Ring buffers are
++        // charged by real length (an older, smaller grid's DIR is legal).
++        layout::budget_bound(&b, b.dir_bound_bytes, self.gpu_pool.len() as u64)?;
++        let mut allocs = 1u64; // the GPU POOL
++        for (i, r) in self.ring.iter().enumerate() {
++            // Direct leases are charged once, inside the S6 pool charge
++            // below (S6 R16: `heap_bytes` already holds ring + retiring
++            // bitmaps) — never per lease here as well.
++            let n = ck_add(r.mem.len() as u64, ck_mul(r.cpu.words.capacity() as u64, 4)?)?;
++            allocs = ck_add(allocs, 2)?;
++            if self.live == Some(i) || self.prev == Some(i) {
++                current = ck_add(current, n)?;
++            } else if staged_ring == Some(i) {
++                staged = ck_add(staged, n)?;
++            } else {
++                old = ck_add(old, n)?;
++            }
++        }
++        current = ck_add(current, self.gpu_pool.len() as u64)?;
++        if !self.direct {
++            // Whole mirror + free list: real capacity when in hand, else
++            // (lent to a Job) P1's logical figure, flagged.
++            let logical = ck_add(b.mirror_bytes, b.mirror_free_bytes)?;
++            let n = match &self.pool {
++                Some(p) => ck_mul((p.words.capacity() + p.free.capacity()) as u64, 4)?.max(logical),
++                None => {
++                    conservative = true;
++                    logical
++                }
++            };
++            current = ck_add(current, n)?;
++            allocs = ck_add(allocs, 2)?;
++        } else {
++            // S6 R16 `retained_direct`: the ledger in hand, or — lent to a
++            // Job — this pool's own owner credential (conservative bound).
++            // Neither (or a wrong pool / lost ledger): refuse, never zero.
++            if self.ledger.is_none() {
++                conservative = true;
++            }
++            let c = dirty::retained_direct(
++                self.ledger.as_ref(),
++                self.ledger_owner.as_ref(),
++                self.page_cap,
++                RING_CAPACITY,
++                self.retiring.len(),
++            )
++            .ok_or(Fault::Size)?;
++            current = ck_add(current, c.total_bytes)?;
++            allocs = ck_add(allocs, c.allocations)?;
++        }
++        if let Some(s) = &self.staged {
++            staged = ck_add(staged, ck_mul(s.dir.words.capacity() as u64, 4)?)?;
++            staged = ck_add(staged, index::stage_list_bytes(&s.written, &s.retired)?)?;
++            allocs = ck_add(allocs, 3)?;
++        }
++        current = ck_add(current, ck_mul(allocs, oh.per_alloc_meta)?)?;
++        if self.surrender {
++            // A surrendering pool is held in full until `can_destroy`.
++            old = ck_add(old, current)?;
++            current = 0;
++        }
++        let (workspace, shared_workspace) = match &self.shared {
++            None => (self.scratch.bytes(), 0),
++            Some(s) => {
++                let known = match s.lock() {
++                    Ok(g) if !g.lent => Some(g.ws.bytes()),
++                    _ => None,
++                };
++                match known {
++                    Some(n) => (0, n),
++                    None => {
++                        // Lent to the other direction (or poisoned): its
++                        // contents are out of sight — charge this plan's
++                        // candidate workspace + exclusive class as bound.
++                        conservative = true;
++                        let c = self.peak_split(plan, spec, oh)?;
++                        (0, ck_add(c.workspace, c.exclusive)?)
++                    }
++                }
++            }
++        };
++        Ok(PoolCharge {
++            current,
++            old,
++            staged,
++            workspace,
++            shared_workspace,
++            conservative,
++        })
+     }
+ 
+     /// R15: bytes this Solar really holds now (ring buffers by length, CPU
+@@ -2447,9 +2837,18 @@
+             // S3 R15: the stage's written / retired lists (real capacity).
+             total = ck_add(total, index::stage_list_bytes(&s.written, &s.retired)?)?;
+         }
+-        // S6 R15: a Direct pool's ledger heap (held ledger only).
+-        if let Some(l) = &self.ledger {
+-            total = ck_add(total, l.heap_bytes().ok_or(Fault::Size)?)?;
++        // R16 (S6 R16): a Direct pool's ledger — in hand, or lent (owner
++        // credential bound); never skipped as zero, refused if unknowable.
++        if self.direct {
++            let c = dirty::retained_direct(
++                self.ledger.as_ref(),
++                self.ledger_owner.as_ref(),
++                self.page_cap,
++                RING_CAPACITY,
++                self.retiring.len(),
++            )
++            .ok_or(Fault::Size)?;
++            total = ck_add(total, c.total_bytes)?;
+         }
+         if !self.direct {
+             total = ck_add(total, ck_mul(self.page_cap as u64, layout::PAGE_BYTES as u64)?)?;
+@@ -3835,6 +4234,41 @@
+         let threads = plan.threads.clamp(1, 64).min(n);
+         let window = plan.window.max(threads);
+         let row_band = plan.strip_rows;
++        // R16 (S2 R15 `raster_dusk_indexed`): one decision per job. The
++        // dusk page path reads face ids straight from the binning (original
++        // order, full point stream) — no gathered vertex copies, no quad
++        // pass. Conditions exactly as S2 froze them; otherwise R15 path.
++        let indexed = job.day.is_none()
++            && !plan.fused
++            && lower::PAGE_DUSK
++            && lower::STRIP_REUSE
++            && job.quad == Quad::Off
++            && super::light07::day_of(view.s) == Some(false);
++        if indexed {
++            // S2/S3 R16: the binning must be this very point stream (view,
++            // band height, address, length, snapshot — length alone proves
++            // nothing) and the whole CSR complete; only then may an empty
++            // band become `empty_planes`. Any failure refuses the whole job.
++            let tag = BinTag {
++                view: *view,
++                rows: row_band,
++                ptr: tris.as_ptr() as usize,
++                len: tris.len(),
++                snapshot: ticket.snapshot,
++            };
++            if !job.scratch.bins.as_ref().is_some_and(|b| b.same(&tag)) {
++                return Err(Outcome::Rejected(Fault::Snapshot));
++            }
++            lower::check_dusk_csr(
++                view.grid,
++                row_band,
++                tris.len(),
++                &job.scratch.band,
++                &job.scratch.start,
++                &job.scratch.list,
++            )
++            .map_err(Outcome::Rejected)?;
++        }
+         let Scratch {
+             start,
+             list,
+@@ -3843,6 +4277,12 @@
+             ..
+         } = &mut job.scratch;
+         let (start, list) = (&*start, &*list);
++        if indexed {
++            // Free the retained gather capacity for real (S2: only a freed
++            // gather may leave the budget); workers keep empty lists.
++            gather.clear();
++            gather.shrink_to_fit();
++        }
+         gather.resize_with(gather.len().max(threads), Vec::new);
+         let gathers = Mutex::new(std::mem::take(gather));
+         let plane_pool = Mutex::new(std::mem::take(planes));
+@@ -3905,7 +4345,7 @@
+                         gather.clear();
+                         // R7: with the S1 DayProjection the bin lists were
+                         // not built for this job; never index them then.
+-                        if day.is_none() {
++                        if day.is_none() && !indexed {
+                             let band = (rect.y0 / row_band) as usize;
+                             let full = rect.x0 == 0 && rect.x1 == view.grid[0];
+                             for &t in &list[start[band] as usize..start[band + 1] as usize] {
+@@ -3940,6 +4380,19 @@
+                                 |_, _| true,
+                                 || guard.live(),
+                             )
++                        } else if indexed {
++                            // S2 `dusk_band`: this strip's original-order
++                            // id borrow (refuses a rect outside one band or
++                            // a bad CSR); empty only on the complete binning.
++                            lower::dusk_band(view.grid, row_band, rect, start, list).and_then(|ids| {
++                                if ids.is_empty() {
++                                    return empty_planes(&mut buf, min);
++                                }
++                                let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
++                                let floor = if min { Some(am.as_mut_slice()) } else { None };
++                                // S3 R16: same-shape entry, delegates to S2 once.
++                                index::raster_dusk_indexed(view, tris, ids, rect, hi, lo, floor, &mut dusk)
++                            })
+                         } else if gather.is_empty() {
+                             empty_planes(&mut buf, min)
+                         } else {

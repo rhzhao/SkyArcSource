@@ -1,0 +1,86 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 JF1-R2-02 corner. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -107,27 +107,36 @@
+     return function, common
+ 
+ 
+-def _project(common):
+-    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
+-    start = "    if (s_22.part == 7.0) {\n"
+-    end = "    if (landing_1) {\n        float "
+-    left, rest = _cut(common, start)
+-    dispatch, right = _cut(rest, end)
+-    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
+-    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
+-                         "== 86.0", "== 85.0", "== 3.5"], "part path")
+-    invoke = _arm(dispatch)
+-    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
+-           "forward dispatch")
+-    # Drop only the five declarations used exclusively by eliminated arms.
+-    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
+-        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
+-        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
+-    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
++def _corner(src, fs, common):
++    # Separate from reuse. Every invocation reads b,c and the one selected
++    # corner. Use a single rounded predicate for the address and the return.
++    t = _function(src, "float bed")
++    t = _once(t, " bed(", " f1_bed(")
++    pred = "((d_6.x + d_6.y) > 1.0)"
++    t = _once(t, "return " + pred + " ?", "return f1_upper ?")
++    t = _once(t, "    metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);",
++              "    bool f1_upper = " + pred + ";\n"
++              "    metal::int2 corner = f1_upper ? (m + metal::int2(1)) : m;\n"
++              "    metal::float4 _e25 = height_tex.read(metal::uint2(corner), 0);")
++    t = _once(t, "    metal::float4 _e48 = height_tex.read(metal::uint2(m + metal::int2(1)), 0);\n"
++                 "    float e = _e48.x;", "    float e = _e25.x;")
++    _check(t.count(".read(") == 3, "corner read count")
++    helpers = [t]
++    for sig, name in [("float", "building_eclipse"), ("metal::float3", "ground_radiance"),
++                      ("metal::float3", "land_radiance")]:
++        body = _function(src, sig + " " + name)
++        body = _once(body, " " + name + "(", " f1_" + name + "(")
++        target = "ground_radiance" if name == "land_radiance" else "bed"
++        helpers.append(_once(body, "= " + target + "(", "= f1_" + target + "("))
++    _check(fs.count("= land_radiance(") == 2, "land sites")
++    fs = fs.replace("= land_radiance(", "= f1_land_radiance(")
++    for target in ("building_eclipse(p_72,", "ground_radiance(_e3031, p_72,"):
++        common = _once(common, "= " + target, "= f1_" + target)
++    return "\n\n".join(helpers), fs, common
+ 
+ 
+ def _literal(src: str, mode="on") -> str:
+-    """Preserve FS bytes or project its only reachable geometry arm."""
++    """Preserve FS bytes or apply the isolated corner edit."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,9 +144,11 @@
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
++    helper = ""
+     if mode == "on":
+-        common = _project(common)
+-    functions = _RESULT + forward
++        helper, forward, common = _corner(src, forward, common)
++        helper += "\n\n"
++    functions = _RESULT + helper + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+     out = _once(src, original, functions + "\n" + common + "\n\n" + original)
+@@ -147,7 +158,7 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 corner " if mode == "on" else "") + mode + "\n")
+ 
+ 
+ # The original night library alone takes no Globals argument. Use the

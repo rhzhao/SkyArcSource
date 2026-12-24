@@ -1,0 +1,347 @@
+--- ../../../../reviews/R7/07/input/P1/layout.rs	2026-12-20 05:02:19
++++ layout.rs	2026-12-20 05:06:46
+@@ -1,5 +1,14 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R7 (v7).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R8 (v8).
+ //!
++//! R8 on top of R7: nothing but a set of pure helpers for an optional 2x2
++//! local page order (`cluster_*`, `Placement`). They compute which of a run
++//! of consecutive slots each page of a 2x2 block of coarse cells takes,
++//! covering odd edges, a missing page, fragmentation fallback and the
++//! rebuild of a single page. Both ABIs, the coarse addressing, the page
++//! format and the shader are unchanged, and no commit here calls them: row
++//! order remains the default.
++//! R8 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R7 on top of R6, no new format. (A) Every entry that reads, checks or
+ //! builds a table has a variant with an explicit `abi`; the bare entries
+ //! accept the base ABI only, `frame_fits` now included; `abi_agree` states
+@@ -1872,6 +1881,229 @@
+     !in_flight.iter().any(|w| names_slot(w, slot))
+ }
+ 
++// ---- R8: optional 2x2 local page order, pure helpers -----------------------
++//
++// Which physical slot a page lands in is invisible to every reader: a coarse
++// entry names its page explicitly. These helpers only compute an order, so
++// that the pages of neighbouring coarse cells can sit in neighbouring slots.
++// They allocate nothing, write no table and read no pool. Both ABIs, the
++// coarse addressing (ci = cy * CW + cx) and the shader are untouched, and the
++// commits of this module do not call them: row order stays the default.
++
++/// Offset of a cluster member that gets no page.
++pub const CLUSTER_NONE: u8 = 0xff;
++
++/// Member number of a coarse cell inside its 2x2 cluster: 0 upper left,
++/// 1 upper right, 2 lower left, 3 lower right. Clusters are anchored on even
++/// coarse coordinates of the table itself, independent of strips and cameras.
++pub fn cluster_index(cx: u32, cy: u32) -> u32 {
++    ((cy & 1) << 1) | (cx & 1)
++}
++
++/// Coarse indices of the four members of the cluster that contains (cx, cy),
++/// in member order. None for a member outside the grid: the odd last column
++/// has members 0 and 2 only, the odd last row members 0 and 1 only.
++pub fn cluster_members(cx: u32, cy: u32, cw: u32, ch: u32) -> [Option<u32>; 4] {
++    let (x0, y0) = (cx & !1, cy & !1);
++    let mut out = [None; 4];
++    for i in 0..4u32 {
++        let (x, y) = (x0 + (i & 1), y0 + (i >> 1));
++        if x < cw && y < ch {
++            out[i as usize] = y.checked_mul(cw).and_then(|row| row.checked_add(x));
++        }
++    }
++    out
++}
++
++/// Coarse indices of the wanted members that exist, packed in member order
++/// (upper left, upper right, lower left, lower right), and how many there
++/// are. Missing corners and members without a `want` bit are skipped. The
++/// k-th index of the list takes offset k of the cluster's run, the same
++/// packing as `cluster_run` when `want` only names members that exist.
++pub fn cluster_cis(cx: u32, cy: u32, cw: u32, ch: u32, want: u8) -> ([u32; 4], usize) {
++    let members = cluster_members(cx, cy, cw, ch);
++    let mut out = [0u32; 4];
++    let mut n = 0usize;
++    for i in 0..4usize {
++        if (want >> i) & 1 != 0 {
++            if let Some(ci) = members[i] {
++                out[n] = ci;
++                n += 1;
++            }
++        }
++    }
++    (out, n)
++}
++
++/// The run of consecutive slots one cluster asks for: how many, and the
++/// position of each member in it (`CLUSTER_NONE` for a member without a page).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct ClusterRun {
++    pub count: u32,
++    pub offset: [u8; 4],
++}
++
++/// Bit i of `want` set = member i wants a page. Members are packed in member
++/// order with no hole, so a cluster with one page missing asks for three
++/// slots, an edge cluster for one or two.
++pub fn cluster_run(want: u8) -> ClusterRun {
++    let mut run = ClusterRun {
++        count: 0,
++        offset: [CLUSTER_NONE; 4],
++    };
++    for i in 0..4usize {
++        if (want >> i) & 1 != 0 {
++            run.offset[i] = run.count as u8;
++            run.count += 1;
++        }
++    }
++    run
++}
++
++/// Slot of one member when the run starts at `first`. None when the member
++/// has no page, the member number is out of range, the sum overflows or the
++/// slot lies at or beyond the capacity. None means: this page was not placed.
++pub fn cluster_slot(run: &ClusterRun, first: u32, cap: u32, member: u32) -> Option<u32> {
++    let off = *run.offset.get(member as usize)?;
++    if off == CLUSTER_NONE || u32::from(off) >= run.count {
++        return None;
++    }
++    let slot = first.checked_add(u32::from(off))?;
++    if slot >= cap {
++        return None;
++    }
++    Some(slot)
++}
++
++/// First step back when no run of the whole cluster is free: the upper row
++/// (members 0 and 1) and the lower row (members 2 and 3) as two requests, each
++/// of which is the row run that already exists. After that, single slots in
++/// member order. Scattered slots cost locality only, never correctness.
++pub fn cluster_halves(want: u8) -> [u8; 2] {
++    [want & 0b0011, want & 0b1100]
++}
++
++/// What to do with one cluster in one build.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Placement {
++    /// Nothing of this cluster is written. Existing pages stay where they are.
++    Keep,
++    /// Each member of `want & rebuild` takes one single slot, in member
++    /// order. The other members are neither moved nor rewritten.
++    Single,
++    /// The whole cluster is new: ask for this many consecutive slots.
++    Run(u32),
++}
++
++/// `want`: members that need a page. `rebuild`: members this build writes.
++/// A run is proposed only for a full build that writes every wanted member
++/// and at least two of them. Rebuilding one page of a cluster is always
++/// `Single`: its neighbours keep their slots.
++pub fn cluster_placement(want: u8, rebuild: u8, full_build: bool) -> Placement {
++    let want = want & 0x0f;
++    let write = want & rebuild;
++    if write == 0 {
++        return Placement::Keep;
++    }
++    let n = write.count_ones();
++    if full_build && write == want && n >= 2 {
++        Placement::Run(n)
++    } else {
++        Placement::Single
++    }
++}
++
++/// Width and height of a rectangle of coarse cells that can be walked in
++/// cluster order: not empty and starting on even coarse coordinates, so that
++/// no cluster is cut by its upper or left edge.
++fn cluster_dims(pages: Rect) -> Option<(u64, u64)> {
++    if pages.x1 <= pages.x0 || pages.y1 <= pages.y0 || (pages.x0 | pages.y0) & 1 != 0 {
++        return None;
++    }
++    Some((u64::from(pages.x1 - pages.x0), u64::from(pages.y1 - pages.y0)))
++}
++
++/// The n-th coarse cell (cx, cy) of a rectangle of coarse cells in cluster
++/// order: cluster rows first, clusters left to right, members in member
++/// order. An odd last column or row yields clusters of two or one members.
++/// None when n is out of range or the rectangle does not start on even
++/// coordinates; the caller then keeps row order.
++pub fn cluster_walk(pages: Rect, n: u32) -> Option<(u32, u32)> {
++    let (w, h) = cluster_dims(pages)?;
++    let n = u64::from(n);
++    if n >= w * h {
++        return None;
++    }
++    let pair_rows = h / 2;
++    let rx: u64;
++    let ry: u64;
++    if n < 2 * w * pair_rows {
++        let ky = n / (2 * w);
++        let rem = n % (2 * w);
++        let full = w / 2;
++        if rem < 4 * full {
++            let i = rem % 4;
++            rx = 2 * (rem / 4) + (i & 1);
++            ry = 2 * ky + (i >> 1);
++        } else {
++            // Odd last column: one member per row.
++            rx = 2 * full;
++            ry = 2 * ky + (rem - 4 * full);
++        }
++    } else {
++        // Odd last row: a single row, left to right.
++        rx = n - 2 * w * pair_rows;
++        ry = 2 * pair_rows;
++    }
++    Some((pages.x0 + rx as u32, pages.y0 + ry as u32))
++}
++
++/// Inverse of `cluster_walk`: the position of (cx, cy) in cluster order.
++pub fn cluster_rank(pages: Rect, cx: u32, cy: u32) -> Option<u32> {
++    let (w, h) = cluster_dims(pages)?;
++    if cx < pages.x0 || cy < pages.y0 || cx >= pages.x1 || cy >= pages.y1 {
++        return None;
++    }
++    let (rx, ry) = (u64::from(cx - pages.x0), u64::from(cy - pages.y0));
++    let (kx, ky) = (rx / 2, ry / 2);
++    let rows_here: u64 = if 2 * ky + 1 < h { 2 } else { 1 };
++    let cols_here: u64 = if 2 * kx + 1 < w { 2 } else { 1 };
++    let rank = 2 * w * ky + 2 * rows_here * kx + (ry & 1) * cols_here + (rx & 1);
++    u32::try_from(rank).ok()
++}
++
++/// Page numbers for a whole rectangle of coarse cells when one run of slots
++/// starting at `first` is available. `wanted` and `out` are row major over
++/// the rectangle. The k-th wanted cell in cluster order gets slot `first + k`;
++/// `out` receives its page number (slot + 1), or 0 for a cell without a page.
++/// Returns the number of pages. None, with `out` untouched, when the
++/// rectangle cannot be walked, a length is wrong or the run would pass `cap`.
++pub fn cluster_assign(pages: Rect, wanted: &[bool], first: u32, cap: u32, out: &mut [u32]) -> Option<u32> {
++    let (w, h) = cluster_dims(pages)?;
++    let total = w * h;
++    if total > u64::from(u32::MAX) || wanted.len() as u64 != total || out.len() as u64 != total {
++        return None;
++    }
++    let count = wanted.iter().filter(|x| **x).count() as u64;
++    if cap >= 1 << 24 || u64::from(first) + count > u64::from(cap) {
++        return None;
++    }
++    for o in out.iter_mut() {
++        *o = 0;
++    }
++    let mut next = first;
++    for n in 0..total as u32 {
++        if let Some((cx, cy)) = cluster_walk(pages, n) {
++            let i = (cy - pages.y0) as usize * w as usize + (cx - pages.x0) as usize;
++            if wanted[i] {
++                out[i] = next + 1;
++                next += 1;
++            }
++        }
++    }
++    Some(count as u32)
++}
++
+ /// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+ /// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+ /// checked before the comparisons, so the result does not rely on how NaN or
+@@ -2273,7 +2505,7 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 to R7: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R8: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -3561,6 +3793,89 @@
+     }
+ 
+     #[test]
++    fn cluster_order_helpers() {
++        let quad = (cluster_index(4, 6), cluster_index(5, 6), cluster_index(4, 7), cluster_index(5, 7));
++        assert_eq!(quad, (0, 1, 2, 3));
++        // Odd last row and column of a 3 x 3 grid.
++        assert_eq!(cluster_members(1, 1, 3, 3), [Some(0), Some(1), Some(3), Some(4)]);
++        assert_eq!(cluster_members(2, 0, 3, 3), [Some(2), None, Some(5), None]);
++        assert_eq!(cluster_members(0, 2, 3, 3), [Some(6), Some(7), None, None]);
++        assert_eq!(cluster_members(2, 2, 3, 3), [Some(8), None, None, None]);
++        // Packed global indices for a ledger request, missing corners skipped.
++        assert_eq!(cluster_cis(1, 1, 3, 3, 0b1011), ([0, 1, 4, 0], 3));
++        assert_eq!(cluster_cis(2, 0, 3, 3, 0b1111), ([2, 5, 0, 0], 2));
++        assert_eq!(cluster_cis(2, 2, 3, 3, 0b1110), ([0, 0, 0, 0], 0));
++        // Runs: four pages, one page missing, a single page, none.
++        let none = CLUSTER_NONE;
++        assert_eq!(cluster_run(0b1111), ClusterRun { count: 4, offset: [0, 1, 2, 3] });
++        assert_eq!(cluster_run(0b1011), ClusterRun { count: 3, offset: [0, 1, none, 2] });
++        assert_eq!(cluster_run(0b0100), ClusterRun { count: 1, offset: [none, none, 0, none] });
++        assert_eq!(cluster_run(0).count, 0);
++        let run = cluster_run(0b1011);
++        assert_eq!((cluster_slot(&run, 10, 16, 0), cluster_slot(&run, 10, 16, 3)), (Some(10), Some(12)));
++        assert_eq!(cluster_slot(&run, 10, 16, 2), None);
++        assert_eq!(cluster_slot(&run, 14, 16, 3), None); // 14 + 2 reaches the capacity
++        assert_eq!(cluster_slot(&run, u32::MAX, u32::MAX, 3), None);
++        assert_eq!(cluster_slot(&run, 0, 16, 4), None);
++        assert_eq!(cluster_halves(0b1011), [0b0011, 0b1000]);
++        // Placement: a full build runs, one rebuilt page never moves its neighbours.
++        assert_eq!(cluster_placement(0b1111, 0b1111, true), Placement::Run(4));
++        assert_eq!(cluster_placement(0b1011, 0b1011, true), Placement::Run(3));
++        assert_eq!(cluster_placement(0b0100, 0b0100, true), Placement::Single);
++        assert_eq!(cluster_placement(0b1111, 0b0010, true), Placement::Single);
++        assert_eq!(cluster_placement(0b1111, 0b1111, false), Placement::Single);
++        assert_eq!(cluster_placement(0b1111, 0, true), Placement::Keep);
++        assert_eq!(cluster_placement(0, 0b1111, true), Placement::Keep);
++        // Walk and rank are inverse and visit every cell once, odd edges included.
++        for (w, h) in [(4u32, 4u32), (3, 3), (5, 2), (1, 1), (2, 7), (8, 8)] {
++            let pages = Rect {
++                x0: 6,
++                y0: 10,
++                x1: 6 + w,
++                y1: 10 + h,
++            };
++            let mut seen = vec![false; (w * h) as usize];
++            for n in 0..w * h {
++                let (cx, cy) = cluster_walk(pages, n).unwrap();
++                assert_eq!(cluster_rank(pages, cx, cy), Some(n));
++                let i = ((cy - 10) * w + (cx - 6)) as usize;
++                assert!(!seen[i]);
++                seen[i] = true;
++            }
++            assert_eq!(cluster_walk(pages, w * h), None);
++        }
++        let p3 = Rect {
++            x0: 0,
++            y0: 0,
++            x1: 3,
++            y1: 3,
++        };
++        let order: Vec<(u32, u32)> = (0..9).map(|n| cluster_walk(p3, n).unwrap()).collect();
++        let expect = vec![(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (2, 1), (0, 2), (1, 2), (2, 2)];
++        assert_eq!(order, expect);
++        // A rectangle that does not start on even coarse coordinates cuts clusters.
++        let odd = Rect {
++            x0: 1,
++            y0: 0,
++            x1: 4,
++            y1: 3,
++        };
++        assert_eq!(cluster_walk(odd, 0), None);
++        assert_eq!(cluster_rank(p3, 3, 0), None);
++        // Whole-rectangle assignment: row major in, page numbers out, slots in cluster order.
++        let wanted = [true, true, false, true, true, true, false, false, true];
++        let mut out = [9u32; 9];
++        assert_eq!(cluster_assign(p3, &wanted, 20, 64, &mut out), Some(6));
++        assert_eq!(out, [21, 22, 0, 23, 24, 25, 0, 0, 26]);
++        // Refusals leave `out` untouched.
++        let mut keep = [7u32; 9];
++        assert_eq!(cluster_assign(p3, &wanted, 60, 64, &mut keep), None); // 60 + 6 > 64
++        assert_eq!(cluster_assign(p3, &wanted[..8], 0, 64, &mut keep), None);
++        assert_eq!(cluster_assign(odd, &wanted, 0, 64, &mut keep), None);
++        assert_eq!(keep, [7u32; 9]);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

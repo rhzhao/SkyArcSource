@@ -1,0 +1,592 @@
+--- a/duo-map-cut.py
++++ b/duo-map-cut.py
+@@ -35,10 +35,11 @@
+ def parse(text,run,final=True):
+     events=[]
+     errors=[]
+-    if any(k in text for k in ('Duo219 stale','Metal submission error','A1 scene error:',
+-                                 'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
+-                                 'Metal render target allocation failed')):
+-        errors.append('Stale or failed submission')
++    for flag in ('Duo219 stale','Metal submission error','A1 scene error:',
++                 'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
++                 'Metal render target allocation failed'):
++        if flag in text:
++            errors.append('Console error: '+flag)
+     # Physical LF only. A CR CR LF anomaly is retained as evidence, never
+     # expanded into a spurious missing event or accepted as a clean run.
+     def fields(items):
+@@ -298,7 +299,7 @@
+                             settle_epoch=last_map['settle_epoch'],settled=True,confirmed=True,
+                             gpu_callbacks=len(callbacks),present_callbacks=len(callbacks),zero_present=0)
+         require(canonical(one('end')['handoff'])==canonical(expected_state),'No terminal presentation proof')
+-        handoff_confirmed=not (zero or gaps or bad or errors)
++        handoff_confirmed=not (zero or gaps or bad)
+     except ERRORS as err:
+         errors.append('Unconfirmed map handoff: '+str(err))
+     notes=rows('notes')
+@@ -316,7 +317,7 @@
+         return next((r.get('cpu_event_ms') for r in notes if r.get('phase')==phase),None)
+     pose={k:maps[0].get(k) for k in ('x','y','z','camera','vp')} if maps else None
+     result=dict(run=meta['run'],build=meta['build'],event_count=len(events),
+-        handoff_confirmed=handoff_confirmed,unit_digest=meta.get('unit_digest'),
++        handoff_confirmed=handoff_confirmed and not errors,unit_digest=meta.get('unit_digest'),
+         end_records=rows('end'),invalid_records=rows('invalid'),period=meta['period'],quality=meta['quality'],
+         map_pose=pose,notes_io=[[r.get('phase'),r.get('bytes')] for r in notes],
+         skip_drawable=sum(r.get('reason')=='drawable' for r in rows('skip')),
+@@ -439,6 +440,8 @@
+                   lines=len(lines),crc32=f'{zlib.crc32(body):08x}',stop=end['stop'],reserved=end['reserved'])
+     require(canonical(marker)==canonical(required),'Invalid map file commitment')
+     console=plain(dest/'launch.log')
++    require(terminal(console.decode(errors='replace'),meta['run'])==end['stop']
++            and meta['console']['end']==end['stop'],'Unbound device stop')
+     wire=[s[len(PREFIX):].removesuffix(b'\r') for s in console.split(b'\n')[:-1] if s.startswith(PREFIX.encode())]
+     require(lines==wire and not console.split(b'\n')[-1].startswith(PREFIX.encode()),'Map file and console differ')
+     return marker
+@@ -476,18 +479,35 @@
+ 
+ 
+ def terminal(text,run):
+-    if '"event":"end"' not in text:
++    """Return only an unambiguous device end, independently of host errors."""
++    if '"end"' not in text:
+         return None
+-    events,errors=parse(text,run,False)
+-    ends=[e for e in events if e['event']=='end']
+-    if not ends:
++    # Only LF commits a record. A second, partial protocol line may be
++    # another end. Never let a prior poll's stop override the final bytes.
++    lines=text.split('\n')
++    if 'DuoMap219' in lines[-1]:
+         return None
+-    end=ends[-1]
+-    if len(ends)!=1 or end is not events[-1] or end.get('reserved')!=end['seq']:
+-        return 'invalid'
+-    stop=end.get('stop')
+-    return stop if isinstance(stop,str) and stop in STOPS and (not errors or
+-                stop in ('timeout','missing','invalid','overflow','unsettled','unconfirmed')) else 'invalid'
++    found=None
++    for line in lines[:-1]:
++        if not line.startswith(PREFIX):
++            if 'DuoMap219' in line:
++                return None
++            continue
++        if found is not None or '\r' in line.removesuffix('\r'):
++            return None
++        try:
++            row=unique(line[len(PREFIX):].encode())
++            if row.get('event')!='end':
++                continue
++            stop=row['stop']
++            if not (row['run']==run and type(row['seq']) is int and 0<=row['seq']<=4096
++                    and type(row['reserved']) is int and row['reserved']==row['seq']
++                    and finite(row['s']) and row['s']>0 and type(stop) is str and stop in STOPS):
++                return None
++            found=stop
++        except ERRORS:
++            return None
++    return found
+ 
+ 
+ def console_ok(meta):
+@@ -504,8 +524,7 @@
+     def observe():
+         text=log.read_bytes().decode(errors='replace')
+         stop=terminal(text,meta['run'])
+-        if stop is not None:
+-            info['end']=stop
++        info['end']=stop
+         return text,stop
+     with log.open('xb') as f:
+         proc=subprocess.Popen(launch_args(device,meta),stdout=f,stderr=subprocess.STDOUT)
+@@ -525,13 +544,17 @@
+                     if stop is None:
+                         raise RuntimeError('Map console exited without end')
+                     break
++                if '"end"' in text:
++                    # Two complete terminal rows cannot become unique by waiting.
++                    seen,_=parse(text,meta['run'],False)
++                    require(sum(e['event']=='end' for e in seen)<2,'Duplicate map end')
+                 if tail is None and '"event":"invalid"' in text:
+                     if any(e['event']=='invalid' for e in parse(text,meta['run'],False)[0]):
+                         tail=now+5
+                 if tail is not None and now>=tail:
+-                    return 'end-timeout'
++                    raise TimeoutError('Missing end after device error')
+                 if now>=overall:
+-                    return 'host-timeout'
++                    raise TimeoutError('Map host timeout')
+                 time.sleep(.25)
+         finally:
+             if info['exit_code'] is None:
+@@ -542,7 +565,9 @@
+                 info['exit_code']=proc.wait(timeout=15)
+     # Never turn a nonzero or unknown exit into a positive verdict. Preserve
+     # the original device stop for the independent file pair, even on failure.
+-    return stop
++    _,final_stop=observe()
++    require(stop is not None and final_stop==stop,'Missing or conflicting final device end')
++    return final_stop
+ 
+ 
+ def replay(dest,meta):
+@@ -553,6 +578,7 @@
+         data=encode(result,tables,lab)
+     except ERRORS as exc:
+         result=dict(run=meta['run'],status='incomplete',flight_eligible=False,errors=[str(exc)],
++                    stop=meta.get('stop'),console=meta.get('console'),handoff_confirmed=False,
+                     log_sha256=hashlib.sha256(text.encode()).hexdigest())
+         events,_=parse(text,meta['run'])
+         tables={'first60.csv':[],'flight.csv':[],'stream.csv':[],'load.csv':[],'startup.csv':[]}
+@@ -581,6 +607,7 @@
+         manifest()
+         meta['stop']=record(device,meta,dest)
+         received=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
++        meta['console']['end']=received
+         require(received is not None and received==meta['stop'],'Missing or inconsistent terminal receipt')
+         manifest()  # Publish the actual end and console state before any copy.
+         pull_pair(device,meta,dest)
+@@ -588,10 +615,16 @@
+         require(helpers['duo']()==(device,udid) and int(helpers['device_build'](device))==meta['build'],
+                 'Device or Build changed')
+     except (*ERRORS,KeyboardInterrupt) as err:
+-        meta.update(stop=(meta.get('console') or {}).get('end') or 'invalid',error=str(err) or type(err).__name__)
++        # A failed copy or a changed logger must never rewrite the device verdict.
++        observed=None
++        try:
++            observed=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
++        except ERRORS:
++            pass
++        if 'console' in meta:
++            meta['console']['end']=observed
++        meta.update(stop=observed,error=str(err) or type(err).__name__)
+     finally:
+-        if meta['stop']=='pending':
+-            meta['stop']='invalid'
+         try:
+             manifest()
+         except OSError as exc:
+--- a/map_replay.py
++++ b/map_replay.py
+@@ -478,7 +478,7 @@
+     if old is None:
+         wire = dict(status='not_collected')
+     flags = [s for s in ('Duo219 stale','Metal submission error','A1 scene error:',
+-             'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error')
++             'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error','Metal render target allocation failed')
+              if s.encode() in launch]
+     trace, origin = console, 'launch.log'
+     export = {'console':wire, 'runtime_flags':flags, 'independent':{'status':'not_collected'}}
+--- a/ledger_guard.py
++++ b/ledger_guard.py
+@@ -161,16 +161,18 @@
+     for name in targets:
+         p=data/name
+         check(p.is_file() and p.stat().st_nlink==1 and p.stat().st_size>0)
+-    if state is not None:
+-        check(state['seal']==seal)
+-        for name,item in ledger_artifacts(state,opts).items():
+-            path=data/name
+-            check(path.stat().st_size==item['bytes'])
+-            crc=0
+-            with path.open('rb') as f:
+-                for chunk in iter(lambda:f.read(262144),b''):
+-                    crc=zlib.crc32(chunk,crc)
+-            check(item['crc32']==f'{crc:08x}')
++    check(type(state) is dict)
++    expected=['V1','V3'] if getattr(opts,'v3_proof',False) else ['V1']
++    check(state['seal']==seal and [p['name'] for p in state['parts']]==expected
++          and all(p['artifacts'] for p in state['parts']))
++    for name,item in ledger_artifacts(state,opts).items():
++        path=data/name
++        check(path.stat().st_size==item['bytes'])
++        crc=0
++        with path.open('rb') as f:
++            for chunk in iter(lambda:f.read(262144),b''):
++                crc=zlib.crc32(chunk,crc)
++        check(item['crc32']==f'{crc:08x}')
+     def plain(name):
+         p=data/name
+         check(p.is_file() and not p.is_symlink() and p.stat().st_size>0)
+--- a/ledger_patch.py
++++ b/ledger_patch.py
+@@ -1,4 +1,4 @@
+-"""Optional fixed VS/VO collector. Based on R6/V3 barrier plus the R5/C03 close."""
++"""Optional fixed VS/VO collector. Based on R6/V3 barrier plus the R7/C03 close."""
+ from pathlib import Path
+ import runpy
+ 
+@@ -8,8 +8,8 @@
+ FLIGHT=P['FLIGHT']
+ 
+ 
+-def transform(src,undo=False,*,c03=None):
+-    if c03 is not None and (type(c03) is not int or c03 not in (5,6)):
++def transform(src,undo=False,*,c03=6):
++    if type(c03) is not int or c03 not in (5,6):
+         raise ValueError('Unknown C03 revision')
+     start='def record(device, output, run, opts):'
+     deadline='            deadline = time.monotonic() + 700'
+@@ -25,8 +25,7 @@
+         (guard,"""    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
+     ledger_variant(opts)
+     if getattr(opts,'v3_proof',False) and (opts.mode!='nora-stages' or not ledger or opts.arm!='VO'):
+-        raise ValueError('Proof requires fixed VO stages')"""+(
+-            '' if c03 is None else f'\n    if ledger: opts.v3_c03_revision={c03}')),
++        raise ValueError('Proof requires fixed VO stages')"""+f'\n    if ledger: opts.v3_c03_revision={c03}'),
+         (start,(HERE/'ledger_guard.py').read_text()+'\n\n'+start),
+         (deadline,deadline+"""
+             expires = None
+@@ -69,7 +68,7 @@
+     return src
+ 
+ 
+-def after_flush(flight,*,c03=None):
++def after_flush(flight,*,c03=6):
+     return transform(flight,c03=c03)
+ 
+ 
+--- a/binding.py
++++ b/binding.py
+@@ -1,4 +1,4 @@
+-"""R6 read-only consistency check. Never launches, collects or signs a run."""
++"""R7 read-only consistency check. Never launches, collects or signs a run."""
+ import argparse
+ import hashlib
+ import json
+@@ -32,8 +32,8 @@
+             and lab['seal_version']==2 and lab['seal']==N['generation'](lab),'Stale build or generation')
+ 
+ 
+-def a_close(raw,meta,lab):
+-    require(raw.endswith(b'\n'),'Partial log')
++def a_close(raw,meta,lab,c03):
++    require(raw.endswith(b'\n') and b'Duo219 stale' not in raw,'Partial or stale log')
+     lines=[r.removesuffix(b'\r').decode(errors='replace') for r in raw.split(b'\n')[:-1]]
+     def one(prefix):
+         match=[(i,x) for i,x in enumerate(lines) if x.startswith(prefix)]
+@@ -50,7 +50,7 @@
+     expected=dict(schema=2,valid=True,lock='ok',registered=0,expected=[],missing=[],duplicate=[],
+                   late=[],parts=[],requested='A',actual='A',seal=lab['seal'])
+     state=parse(closed[14:].encode())
+-    if 'unexpected' in state:
++    if c03==6:
+         expected['unexpected']=[]
+     require(MAP['canonical'](state)==MAP['canonical'](expected),'Unexpected A terminal state')
+ 
+@@ -71,13 +71,13 @@
+         require(digest.hexdigest()==receipt['hashes'][name],'Changed '+name)
+ 
+ 
+-def fixed(root,meta,receipt,proof,variant):
++def fixed(root,meta,receipt,proof,variant,c03):
+     mode=meta['mode']
+     arm=meta['arm']
+     require(mode in ('nora-stages','nora-photos') and arm in ('A','VS','VO') and
+             not meta.get('recovery') and not (proof and (mode!='nora-stages' or arm!='VO')),
+             'Only fixed diagnostics with declared proof')
+-    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,motion219=meta.get('motion219'),
++    opts=SimpleNamespace(v3_c03_revision=c03,mode=mode,arm=arm,v3_proof=proof,motion219=meta.get('motion219'),
+                          v3_hiz=variant=='VB',v3_merge=variant=='VM')
+     _,extra=guard.ledger_variant(opts)
+     data=root/'data'
+@@ -103,7 +103,7 @@
+     lab=app['lab']
+     raw=plain(root/'launch.log')
+     if arm=='A':
+-        a_close(raw,meta,lab)
++        a_close(raw,meta,lab,c03)
+     else:
+         seal,_=guard.ledger_receipt(raw,opts,meta['run'],0,exited=True)
+         state=guard.ledger_state(raw)
+@@ -119,7 +119,8 @@
+     return lab,dict(callbacks=690,zero_serials=zero,all_displayed=not zero)
+ 
+ 
+-def bind(root,manifest_path,scope,run,build,proof=False,variant="VO"):
++def bind(root,manifest_path,scope,run,build,proof=False,variant="VO",*,c03=6):
++    require(type(c03) is int and c03 in (5,6),"Unknown public wire revision")
+     require(variant in ("VO","VM","VB") and (proof or variant=="VO"),"Invalid proof variant")
+     root=Path(root).absolute()
+     path=Path(manifest_path).absolute()
+@@ -140,7 +141,7 @@
+                       zero_serials=[],all_displayed=True,map_frames=result['frames'])
+     else:
+         require(set(receipt)=={'run','hashes'},'Unexpected fixed run protocol')
+-        lab,evidence=fixed(root,meta,receipt,proof,variant)
++        lab,evidence=fixed(root,meta,receipt,proof,variant,c03)
+     manifest(raw,scope,lab)
+     require(plain(root/'complete.json')==stamp and plain(path)==raw,'Input changed')
+     return dict(acceptance=False,flight_eligible=False,run=run,build=build,mode=meta['mode'],
+@@ -158,8 +159,9 @@
+     ap.add_argument('--run',required=True)
+     ap.add_argument('--v3-proof',action='store_true')
+     ap.add_argument('--proof-variant',choices=('VO','VM','VB'),default='VO')
++    ap.add_argument('--c03',type=int,choices=(5,6),default=6)
+     opts=ap.parse_args()
+     try:
+-        print(json.dumps(bind(opts.offline,opts.manifest,opts.scope,opts.run,opts.build,opts.v3_proof,opts.proof_variant),sort_keys=True))
++        print(json.dumps(bind(opts.offline,opts.manifest,opts.scope,opts.run,opts.build,opts.v3_proof,opts.proof_variant,c03=opts.c03),sort_keys=True))
+     except MAP['ERRORS'] as exc:
+         ap.error('Unbound input: '+str(exc))
+--- /dev/null
++++ b/cause.py
+@@ -0,0 +1,164 @@
++"""Offline first-map causal evidence experiment. No producer, no launch, no acceptance."""
++import argparse
++from decimal import Decimal
++import json
++from pathlib import Path
++import sys
++import map_replay as R
++
++PREFIX=b'DuoCause219 '
++PARENTS={'build':None,'installed':'build','encoded':'installed','committed':'encoded',
++         'complete':'encoded','present':'encoded'}
++KEYS={'schema','kind','run','gen','id','parent'}
++FRAME_KEYS={'program','library','serial','epoch','drawable_id','settle_epoch','frame_seq'}
++require=R.require
++
++
++def positive(value):
++    return type(value) is int and 0<value<2**64
++
++
++def seconds(value):
++    return type(value) in (Decimal,int) and Decimal(value).is_finite() and value>0
++
++
++def parse(line):
++    def unique(items):
++        row=dict(items)
++        require(len(items)==len(row),'duplicate JSON key')
++        return row
++    def invalid(_):
++        raise ValueError('nonfinite field')
++    row=json.loads(line.decode('utf8'),object_pairs_hook=unique,parse_float=Decimal,parse_constant=invalid)
++    require(type(row) is dict,'expected evidence object')
++    return row
++
++
++def chain(log):
++    rows=[]
++    parts=log.split(b'\n')
++    for index,line in enumerate(parts):
++        if b'DuoCause219' not in line:
++            continue
++        require(line.startswith(PREFIX) and index<len(parts)-1 and b'\r' not in line.removesuffix(b'\r'),
++                'malformed or truncated cause line')
++        rows.append(parse(line[len(PREFIX):]))
++        require(len(rows)<=len(PARENTS),'duplicate or extra cause event')
++    return rows
++
++
++def match(nodes,run,seal,events):
++    """Trace only explicit parents, never assign a parent by time or line order."""
++    kinds={}
++    ids=set()
++    for row in nodes:
++        kind=row['kind']
++        require(kind in PARENTS and kind not in kinds and positive(row['id']) and row['id'] not in ids,
++                'unknown, dropped, duplicate or branching event')
++        extra=({'seal'} if kind=='build' else {'clock','installed_s'} if kind=='installed'
++               else FRAME_KEYS | ({'callback_seq'} if kind in ('complete','present') else set()))
++        require(set(row)==KEYS|extra and type(row['schema']) is int and row['schema']==1
++                and row['run']==run and positive(row['gen']),'wrong event schema, run or generation')
++        kinds[kind]=row
++        ids.add(row['id'])
++    require(kinds.keys()==PARENTS.keys(),'missing explicit parent evidence')
++    root=kinds['build']
++    require(root['seal']==seal and root['parent'] is None,'wrong build root')
++    for k,parent in PARENTS.items():
++        row=kinds[k]
++        require(row['gen']==root['gen'],'different build generation')
++        if parent:
++            require(positive(row['parent']) and row['parent']==kinds[parent]['id'],'stale or crossed parent')
++    def single(event):
++        rows=[r for r in events if r['event']==event and r.get('map') is True and r['serial']==1]
++        require(len(rows)==1,'missing or duplicate map-1 '+event)
++        return rows[0]
++    f,done,shown=map(single,('frame','complete','present'))
++    require(not any(r['event']=='skip' and r.get('reason')=='drawable' and r['seq']<f['seq']
++                    for r in events),'unresolved earlier drawable loss')
++    require(f['library']==1 and f['rt'] is True and f['preview'] is False
++            and f['fx'] is (f['quality']==1),'wrong map rendering path')
++    ref={k:f[k] for k in ('library','serial','epoch','drawable_id','settle_epoch')}
++    ref.update(frame_seq=f['seq'],program=kinds['encoded']['program'])
++    require(positive(ref['program']),'unbound program')
++    for kind in ('encoded','committed','complete','present'):
++        row=kinds[kind]
++        require(all(type(row[k]) is int and row[k]==v for k,v in ref.items()),'crossed frame, program or drawable')
++    for key,cb in (('complete',done),('present',shown)):
++        link=kinds[key]['callback_seq']
++        require(type(link) is int and link==cb['seq'] and cb['epoch']==f['epoch'] and link>f['seq'],
++                'unbound callback')
++    require(shown['drawable_id']==f['drawable_id'] and shown['settle_epoch']==f['settle_epoch'],
++            'presentation belongs to another drawable')
++    require(type(done['status']) is int and done['status']==4 and seconds(shown['present_s']),
++            'failed GPU or no actual display')
++    # Only check clock order after causal identity. Never synthesize installed from ready.
++    ins=kinds['installed']
++    begin,end=done['gpu_start_s'],done['gpu_end_s']
++    require(ins['clock']=='ca_mach_seconds' and seconds(ins['installed_s']) and seconds(begin)
++            and seconds(end) and ins['installed_s']<=f['submit_s']<=begin<end<=shown['present_s']
++            and begin>ins['installed_s'],'unknown, zero or contradictory clock')
++    return dict(gen=root['gen'],**ref,parents={k:[v['id'],v['parent']] for k,v in kinds.items()},
++                installed_s=str(ins['installed_s']),gpu_start_s=str(begin),gpu_end_s=str(end),
++                presented_s=str(shown['present_s']))
++
++
++def allocation(events):
++    """Device allocation includes other clients of the allocator. No residency inference."""
++    rows=[]
++    previous=None
++    for frame in events:
++        if frame['event']!='frame' or frame.get('map') is not True:
++            continue
++        size=frame.get('allocated_bytes')
++        if not positive(size):
++            previous=None
++            continue
++        delta=None if previous is None or frame['serial']!=previous[0]+1 else size-previous[1]
++        uploaded=frame.get('charged_bytes')
++        rows.append(dict(serial=frame['serial'],allocated_bytes=size,delta_bytes=delta,charged_bytes=uploaded,
++                         upload_without_growth=bool(delta is not None and delta<=0 and positive(uploaded))))
++        previous=(frame['serial'],size)
++    return rows
++
++
++def analyze(root):
++    root=Path(root).absolute()
++    report=R.replay(root)
++    meta,data,old,digest=R.archive(root)
++    require(report['receipt_sha256']==digest,'archive changed')
++    result=dict(run=meta['run'],receipt_sha256=digest,original_status=old['status'] if old else None,
++                acceptance=False,flight_eligible=False,residency='unproven',first_map='unproven',
++                clock_order='unknown',allocation=[],trace=None)
++    if meta.get('protocol')!='map219-r5':
++        # Retain allocation observations even if the original presentation failed.
++        # Do not promote a damaged console or manufacture installation times.
++        if (report['generation_bound'] and report['export']['qualified_source']
++                and report['complete_callback_coverage'] and not report['issues']
++                and not report['streaming']['issues'] and report['evidence']=='launch.log'):
++            result['allocation']=allocation([parse(line[len(R.PREFIX):])
++                for line in data['launch.log'].split(b'\n')[:-1] if line.startswith(R.PREFIX)])
++        return dict(result,reason='legacy archive has no bound cause protocol')
++    if not (report['generation_bound'] and report['export']['qualified_source']
++            and report['complete_callback_coverage'] and not report['issues']
++            and not report['streaming']['issues'] and old['handoff_confirmed'] is True):
++        return dict(result,reason='original source or handoff failed')
++    events=[parse(line) for line in data[R.RAW].split(b'\n')[:-1]]
++    result['allocation']=allocation(events)
++    try:
++        trace=match(chain(data['launch.log']),meta['run'],report['resource_seal'],events)
++    except R.ERRORS as exc:
++        return dict(result,reason=str(exc))
++    return dict(result,first_map='chain_consistent_only',clock_order='consistent_only',trace=trace)
++
++
++if __name__=='__main__':
++    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
++    parser.add_argument('--offline',type=Path,required=True)
++    try:
++        result=analyze(parser.parse_args().offline)
++        print(json.dumps(result,ensure_ascii=False,allow_nan=False))
++        if result['trace'] is None:
++            sys.exit(1)
++    except R.ERRORS as exc:
++        sys.exit('Invalid map source: '+str(exc))
+--- /dev/null
++++ b/use_patch.py
+@@ -0,0 +1,79 @@
++"""I2 R7 optional observation in an isolated C03 R7 diagnostic clone. No public writes."""
++from pathlib import Path
++import runpy
++
++HERE=Path(__file__).resolve().parent
++P=runpy.run_path(str(HERE/'patch.py'))
++D=P['D']
++RENDER=P['RENDER']
++LAB=P['APPLE']+'lab218.rs'
++EDITS=(
++    ('    pending: Receiver<Scene>,','    pending: Receiver<(Scene, u64)>,'),
++    ('                            let _ = tx.send(scene);',
++     '''                            // I2 R7: get the generation on this build's worker, never on the receiver.
++                            let build219 = super::lab218::build_gen();
++                            let _ = tx.send((scene, build219));'''),
++    ('                Ok(s) => {\n                    self.scene = Some(s);',
++     '                Ok((s, _build219)) => {\n                    self.scene = Some(s);'),
++    ('                        scene.display_queue(&self.q);',
++     '''                        scene.display_queue(&self.q);
++                        super::lab218::installed(_build219);'''),
++    ('                scene.cancel_uploads(cmd);',
++     '''                super::lab218::use_dropped(&scene.experiment218);
++                scene.cancel_uploads(cmd);'''),
++    ('        // Track only committed work;',
++     '''        if let Some(scene) = &self.scene {
++            super::lab218::use_submitted(&scene.experiment218);
++        }
++        // Track only committed work;'''),
++)
++
++
++def transform(render,undo=False):
++    for old,new in (reversed(EDITS) if undo else EDITS):
++        render=P['sub'](render,new if undo else old,old if undo else new)
++    if not undo:
++        anchors=('match Scene::build(&worker,','let build219 = super::lab218::build_gen();',
++                 'tx.send((scene, build219))','Ok((s, _build219))','self.scene = Some(s);',
++                 'scene.display_queue(&self.q);','super::lab218::installed(_build219);',
++                 'let Some(drawable) = self.layer.next_drawable() else {',
++                 'super::lab218::use_dropped(&scene.experiment218);','scene.cancel_uploads(cmd);',
++                 'cmd.present_drawable(drawable);','// I2-219 submission',
++                 '// I2-220 postcommit','t.committed219();',
++                 'super::lab218::use_submitted(&scene.experiment218);','// Track only committed work;')
++        pos=[render.index(key) for key in anchors]
++        if (any(render.count(key)!=1 for key in anchors) or pos!=sorted(pos)
++                or render[pos[-5]:pos[-4]].count('cmd.commit();')!=1):
++            raise ValueError('Observation does not bracket real installation and commit')
++    return render
++
++
++def change(root,undo):
++    root=Path(root).absolute()
++    work=D/'work'
++    if (work not in root.parents or root.resolve(strict=True)!=root
++            or root.relative_to(work).parts[0].casefold() in ('app','dry222a','mix-dry222a')):
++        raise ValueError('Expected private diagnostic clone')
++    path=root/RENDER
++    for p in (path,root/LAB):
++        if p.resolve(strict=True)!=p or not p.is_file() or p.stat().st_nlink!=1:
++            raise ValueError('Unsafe observation input')
++    if not undo:
++        lab=(root/LAB).read_text()
++        for marker in ('thread_local!', 'static THIS_GEN:', 'pub(super) fn build_gen()',
++                       'pub(super) fn installed(', 'pub(super) fn use_dropped(', 'pub(super) fn use_submitted('):
++            if marker not in lab:
++                raise ValueError('Requires C03 R7 worker generation and use hooks')
++    before=path.read_bytes().decode()
++    after=transform(before,undo)
++    if transform(after,not undo)!=before:
++        raise ValueError('Observation rollback mismatch')
++    P['atomic_write'](path,after)
++
++
++def apply(root):
++    change(root,False)
++
++
++def revert(root):
++    change(root,True)
+--- a/snapshot.py
++++ b/snapshot.py
+@@ -33,6 +33,9 @@
+     import ledger_patch
+     flight=payload[patch.FLIGHT][1]
+     emit({patch.FLIGHT:(flight,ledger_patch.transform(flight))},'ledger/full','ledger.patch')
++    import use_patch
++    render=payload[patch.RENDER][1]
++    emit({patch.RENDER:(render,use_patch.transform(render))},'use/full','use.patch')
+     import motion_patch
+     trial=payload[patch.TRIAL][1]
+     emit({patch.TRIAL:(trial,motion_patch.transform(trial))},'motion/full','motion/changes.patch')

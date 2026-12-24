@@ -1,0 +1,919 @@
+--- tmp/parent/patch.py	2026-12-20 05:12:59
++++ patch.py	2026-12-20 05:23:28
+@@ -1,9 +1,18 @@
+-"""07/M2 R8 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R9 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
+ 
++R9 = R8 plus: ONE assembly entry over ONE same-round frozen tree (sources()
++manifest recorded); target selector target(root) -> plain218 | c03r3
++(dev221c C03 R3 layout, pipeline edit taken from bridge_c03.py unchanged);
++packages and D/work/app refused; C02 site_block is the town_sun embed (unique
++domain gate l07_site_open, origin lifted once by l07_origin, A return line
++untouched) with its hash-checked light07.metal header; M2 glue drops its own
++float gates; owner scripts get work=D/"work" when their apply accepts it;
++new keys s4_shared (S4 shared=) and s5_lazy (S5 lazy=).
++
+ R8 = R7 plus: assembly keys s4_order (S4 apply(order=True), day/dusk read
+ order; exclusive with s4_tiered/s4_coalesce/s4_wave), s5_live (S5
+ with_floor(live=True), evidence live-range isolation; not with split) and
+@@ -130,7 +139,8 @@
+ ASSEMBLY_KEYS = ('floor', 'outline_fence', 's5_ctx', 's4_wave', 's4_coalesce', 'mono_period', 'zero_mul_guard',
+                  's4_tiered', 's5_prune', 's2_local_dusk', 's3_score_cap', 's5_compact', 's2_page_dusk',
+                  's4_row_mask', 's5_split', 's5_near', 's5_full',  # R7: s5_* = S5 s5_branch one-hot
+-                 's4_order', 's5_live', 's2_strip_reuse')  # R8
++                 's4_order', 's5_live', 's2_strip_reuse',  # R8
++                 's4_shared', 's5_lazy')  # R9
+ # One same-round tree holding all ten owners, M2 being this directory
+ # (N07-R3-01: round dir, frozen input/ or published copy; never another round).
+ SRC = Path(os.environ.get('SKYARC_S07_SRC') or HERE.parent)  # still must contain this M2 (_source)
+@@ -302,39 +312,72 @@
+     return s4.rstrip('\n') + '\n' + s
+ 
+ 
+-def town_block():
+-    """Replacement for the single city_query line. LIT feeds the exact miss value
+-    (limit 1150.0), DARK the ray minimum 0.58 (< 966, smoothstep is exactly 0),
+-    into the UNCHANGED original return expression, so every path evaluates the
+-    same runtime arithmetic. o07 is the original argument expression, once.
+-    No early return: derivative and EXIT classes of town_sun are unchanged.
+-    The call and the city_query line are S5 anchors and must stay verbatim.
+-    R5 (C02 §2 / S5): view-distance bit gate outside the seven-argument call:
+-    only +0 <= dist_5 <= 3250 (bits <= 0x454b2000, 3250.0f) may use the table;
+-    -0, negative, NaN and Inf take the original query (dist > 3250 already
+-    returned earlier in town_sun; probes pass +0)."""
+-    return ('    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n'
+-            '    const int c07 = (as_type<uint>(dist_5) <= 0x454b2000u) ? '
+-            'm2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x) : -1;\n'
+-            '    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n'
+-            '    if (c07 == 2) {\n        _e60.d = 0.58;\n    } else if (c07 != 1) {\n'
+-            '        _e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);\n'
+-            '    }')
++# R9: the lookup call M2 hands to C02's site_block (S5 anchor, seven arguments,
++# the origin o07 lifted once by C02 l07_origin).
++LOOKUP = 'm2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)'
++SITE_QUERY = '_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);'
+ 
+ 
+-def transform(src, mode='on', s4=None, rows=False):
++def c02_embed(c02):
++    """R9: C02's ONE embed point. Returns (header, site): the hash-checked
++    light07.metal (inserted once with the glue) and site_block(LOOKUP), which
++    replaces the single city_query line of town_sun. site_block lifts the
++    origin once (l07_origin), applies the single folded domain gate
++    l07_site_open (RT, sun.w, direction / horizon, view distance, |o07| <
++    32768), keeps the city_query line verbatim and leaves A's return line (the
++    old lighting) untouched. M2 owns no gate of its own any more."""
++    if c02 is None or not callable(getattr(c02, 'site_block', None)) or not callable(getattr(c02, 'm2_embed', None)):
++        raise RuntimeError('C02 R9 site_block / m2_embed unavailable')
++    header = c02.m2_embed()['header']
++    site = c02.site_block(LOOKUP).rstrip('\n')
++    check_embed(header, site)
++    return header, site
++
++
++def check_embed(header, site):
++    """Shape of the C02 embed, independent of C02's own checks."""
++    ms = mask(site)
++    if (count(site, LOOKUP) != 1 or '0.12' in ms or count(site, SITE_QUERY) != 1
++            or count(site, 'l07_origin(p_24)') != 1 or count(site, 'l07_site_open(') != 1
++            or count(site, 'city_query(') != 1):
++        raise RuntimeError('C02 site_block shape drifted')
++    if 'inline bool  l07_site_open(' not in header and 'inline bool l07_site_open(' not in header:
++        raise RuntimeError('C02 header lacks l07_site_open')
++    if 'l07_origin(' not in header:
++        raise RuntimeError('C02 header lacks l07_origin')
++    for field, _, _ in CLEAR:
++        if field in mask(header):
++            raise RuntimeError('C02 header reads a period-frozen uniform: ' + field)
++    for bad in TAKEN_GLOBAL + DERIV:
++        if bad in mask(header):
++            raise RuntimeError('C02 header collides or uses a forbidden token: ' + bad)
++
++
++def transform(src, mode='on', s4=None, rows=False, embed=None):
++    """embed = c02_embed(...) for every mode but split / off (split is a pure
++    interface: slots and unused glue, town_sun body unchanged, no C02 header)."""
+     if mode not in MODES:
+         raise ValueError(mode)
+     if mode == 'off':
+         return src
+     if mode == 'on':
+         mode = 'both'
++    if mode != 'split' and embed is None:
++        raise RuntimeError('07 variants need the C02 site_block embed')
+     for bad in TAKEN:
+         if taken(src, bad):
+             raise RuntimeError('already patched or slot taken: ' + bad)
+     if count(src, 'float town_sun(\n') != 1 or count(src, ORIG) != 1 or count(src, RET) != 1:
+         raise RuntimeError('town_sun anchors drifted')
+     glue = snippet(mode, s4, rows)
++    if mode != 'split':
++        # C02 header and S4 sun219.metal share one file scope: no double definitions.
++        names = set(re.findall(r'inline\s+[\w:<>]+\s+(l07_\w+)\s*\(', mask(embed[0])))
++        names |= set(re.findall(r'#define\s+(L07_\w+)', embed[0]))
++        clash = sorted(n for n in names if s4 and taken(s4, n))
++        if clash:
++            raise RuntimeError(f'C02 header and S4 source both define {clash}')
++        glue = embed[0].rstrip('\n') + '\n' + glue
+     fns = functions(src)
+     need = callers(src, fns, 'town_sun')
+     entries = {n for n in need if fns[n][2]}
+@@ -352,17 +395,18 @@
+         else:
+             head = one(head, ' ' + name + '(\n    ', ' ' + name + '(\n    ' + DECL)
+         if name == 'town_sun' and mode != 'split':
+-            body = one(body, ORIG, town_block())
++            body = one(body, ORIG, embed[1])
+         s = s[:a] + head + body + s[b:]
+     first = min(fns[n][0] for n in need)
+     s = s[:first] + glue + '\n' + s[first:]
+-    rules(src, s, mode, s4, rows)
++    rules(src, s, mode, s4, rows, embed)
+     return s
+ 
+ 
+-def rules(src, out, mode, s4, rows=False):
+-    """M1 public rules restricted to what M2 changes. Raises on any breach."""
+-    extra = '' if mode == 'split' else (s4 or '')
++def rules(src, out, mode, s4, rows=False, embed=None):
++    """M1 public rules restricted to what M2 changes. Raises on any breach.
++    Owner text spliced in (S4 sun219.metal, C02 header) is accounted as extra."""
++    extra = '' if mode == 'split' else (s4 or '') + '\n' + embed[0]
+     ms, mo, mx = mask(src), mask(out), mask(extra)
+     for slot in BINDINGS:
+         if count(out, f'[[{slot}]]', mo) != len(ENTRIES):
+@@ -375,7 +419,7 @@
+                 count(out, value, mo) - count(extra, value, mx) != count(src, value, ms):
+             raise RuntimeError('period uniform or frozen literal count changed: ' + field)
+     glue = (glue_text(mode) if mode == 'split' else
+-            glue_text(mode, explicit=abi_entry(s4), rows=rows) + town_block())
++            glue_text(mode, explicit=abi_entry(s4), rows=rows) + embed[1])
+     for bad in GLUE_FORBID:
+         if bad in mask(glue):
+             raise RuntimeError('M2 glue contains forbidden token ' + bad)
+@@ -394,7 +438,7 @@
+     if mode == 'split':
+         if count(out, 'm2_lookup07(', mo) != 1 or count(out, ORIG, mo) != 1:
+             raise RuntimeError('split must leave town_sun computation unchanged')
+-    elif count(out, 'm2_lookup07(dir07, pool07, k07, o07', mo) != 1 or count(out, town_block(), mo) != 1:
++    elif count(out, 'm2_lookup07(dir07, pool07, k07, o07', mo) != 1 or count(out, embed[1], mo) != 1:
+         raise RuntimeError('lookup not unique')
+ 
+ 
+@@ -478,9 +522,9 @@
+     return out
+ 
+ 
+-def variants(s4, mode_override=None, post=None, rows=False):
++def variants(s4, mode_override=None, post=None, rows=False, embed=None):
+     src = a1_sources()
+-    v = {lib: transform(src[lib], mode_override or LIBS[lib], s4, rows) for lib in S07_LIBS}
++    v = {lib: transform(src[lib], mode_override or LIBS[lib], s4, rows, embed) for lib in S07_LIBS}
+     if post:
+         v = {lib: post(t) for lib, t in v.items()}
+     if (mode_override or 'both') in ('both', 'on', 'split'):
+@@ -711,7 +755,8 @@
+ 
+ 
+ 
+-def apply(root, s4=None, extra=True, work=None, post=None, post_name=None, pipeline=None, markers=None):
++def apply(root, s4=None, extra=True, work=None, post=None, post_name=None, pipeline=None, markers=None,
++          embed=None, sources_manifest=None, target_name='plain218'):
+     """work: test-only override of the allowed parent (default D/work).
+     post: optional callable applied to the on variants only (never split /
+     off / night); assemble() passes S5 `with_floor(…)` and/or the zero guard.
+@@ -725,20 +770,23 @@
+     if s4 is None:
+         s4 = (a / 'solar219/sun219.metal').read_text()
+     rows = bool((post_name or {}).get('s4_row_mask'))
+-    on = variants(s4, post=post, rows=rows)
++    on = variants(s4, post=post, rows=rows, embed=embed)
+     split = split_variants()
+     msl = {a / ON_ARM / f'{lib}.metal': text for lib, text in on.items()}
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R8',
++        'job': '07/M2 R9',
++        'target': target_name,
++        'sources': sources_manifest,
++        'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+         'abi': {'base': ABI_BASE, 'rows': ABI_ROWS if rows else None,
+                 'entry': 'sun219_checked_abi' if abi_entry(s4) else 'sun219_checked'},
+         'note': 'dev copy only; not the public package',
+         'a1_sha256': {lib: _sha_text(src[lib]) for lib in S07_LIBS},
+         's4_sha256': _sha_text(s4),
+         'post': post_name,
+-        'm2_sha256': {f: _sha(HERE / f) for f in ('patch.py', 'm2_219.metal', 'm2.rs', 'm2core.rs')},
++        'm2_sha256': {f: _sha(HERE / f) for f in ('patch.py', 'm2_219.metal', 'm2.rs', 'm2core.rs', 'bridge_c03.py')},
+         'arms': {'on': ON_ARM, 'split': SPLIT_ARM},
+         'allow_bind': list(BINDINGS),
+         'allow_missing': ['nocturnal', 'night'],
+@@ -925,26 +973,28 @@
+ 
+ 
+ S5_BRANCHES = ('off', 'split', 'near', 'full')
+-# R7: what each owner's script must offer for the keys actually used
+-# (checked by signature, never by calling), and what it must ship.
++# What each owner's script must offer for the keys actually used (checked by
++# signature, never by calling), and what it must ship. R9: C02 must also offer
++# site_block / m2_embed (M2's one MSL embed point).
+ NEEDS = {
+     'C02': ('apply', (), ('light07.rs', 'light07.metal', 'shadow07.rs', 'admit07.rs')),
+     'P1': (None, (), ('layout.rs',)),
+     'S1': ('apply', (), ('upper.rs',)),
+     'S2': ('apply', ('local_dusk', 'page_dusk'), ('lower.rs',)),
+     'S3': ('apply', ('score_cap',), ('index.rs',)),
+-    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave'), ()),  # + row_mask when s4_row_mask
++    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave'), ()),  # + row_mask/order/shared when on
+     'S5': ('apply', (), ()),
+     'S6': ('apply', (), ('dirty.rs',)),
+     'P2': (None, (), ('upload.rs',)),
+ }
+ BASE_FILES = ('trace.rs', 'scene.rs', 'render.rs', 'pipeline.rs', 'mod.rs')
++TARGETS = ('auto', 'plain218', 'c03r3')
+ 
+ 
+ def _keys(floor=False, outline_fence=False, s5_ctx=False, s4_wave=False, s4_coalesce=False,
+           mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False, s2_local_dusk=False,
+           s3_score_cap=False, s5_compact=False, s2_page_dusk=False, s4_row_mask=False, s5_branch='off',
+-          s4_order=False, s5_live=False, s2_strip_reuse=False):
++          s4_order=False, s5_live=False, s2_strip_reuse=False, s4_shared=False, s5_lazy=False):
+     """Assembly key dict (bit order = ASSEMBLY_KEYS). s5_branch -> one-hot."""
+     if s5_branch not in S5_BRANCHES:
+         raise RuntimeError(f's5_branch must be one of {S5_BRANCHES}')
+@@ -954,7 +1004,7 @@
+          's3_score_cap': s3_score_cap, 's5_compact': s5_compact, 's2_page_dusk': s2_page_dusk,
+          's4_row_mask': s4_row_mask, 's5_split': s5_branch == 'split', 's5_near': s5_branch == 'near',
+          's5_full': s5_branch == 'full', 's4_order': s4_order, 's5_live': s5_live,
+-         's2_strip_reuse': s2_strip_reuse}
++         's2_strip_reuse': s2_strip_reuse, 's4_shared': s4_shared, 's5_lazy': s5_lazy}
+     if any(type(v) is not bool for v in k.values()):
+         raise RuntimeError('assembly keys are booleans (s5_branch a string)')
+     assert set(k) == set(ASSEMBLY_KEYS)
+@@ -975,21 +1025,113 @@
+         out.append('s5_branch="split" is a pure interface: no other rewrite may be stacked (S5 R7)')
+     if k['s5_prune'] and (k['s5_full'] or k['s5_split']):
+         out.append('s5_prune only applies to the near branch / floor (S5 R7)')
+-    # R8
+     if k['s4_order'] and (k['s4_tiered'] or k['s4_coalesce'] or k['s4_wave']):
+         out.append('s4_order is mutually exclusive with s4_tiered / s4_coalesce / s4_wave (S4 R8)')
+     if k['s5_live'] and k['s5_split']:
+         out.append('s5_live cannot be stacked on s5_branch="split" (S5 R8)')
+     if k['s2_strip_reuse'] and not k['s2_page_dusk']:
+         out.append('s2_strip_reuse requires s2_page_dusk (S2 R8)')
++    # R9
++    if k['s4_shared'] and (k['s4_order'] or k['s4_tiered'] or k['s4_coalesce'] or k['s4_wave']):
++        out.append('s4_shared is mutually exclusive with s4_order / s4_tiered / s4_coalesce / s4_wave (S4 R9)')
++    near = k['s5_near'] or (k['floor'] and not (k['s5_split'] or k['s5_full']))
++    if k['s5_lazy'] and not near:
++        out.append('s5_lazy needs the near branch (s5_branch="near" or floor with s5_branch="off") (S5 R9)')
+     return out
+ 
+ 
+-def preflight(root, src=None, **keys):
++def _target_problems(r):
++    """Never the public package, never the shared app tree, never a link jump."""
++    out = []
++    work = (D / 'work').resolve()
++    if work not in r.parents:
++        out.append('assemble only into a clone below D/work: ' + str(r))
++    if 'packages' in r.parts or (D / 'packages').resolve() in r.parents:
++        out.append('refusing a target inside packages (07 never enters a package): ' + str(r))
++    if r == work / 'app' or (work / 'app') in r.parents:
++        out.append('refusing D/work/app (shared tree); clone it first')
++    return out
++
++
++def _bridge():
++    """bridge_c03.py of this snapshot (C03 R3 pipeline edit and markers); the
++    file itself is never changed by M2."""
++    import importlib.util
++    import sys
++    p = HERE / 'bridge_c03.py'
++    if p.is_symlink() or not p.is_file():
++        raise RuntimeError('bridge_c03.py missing next to M2 patch.py')
++    spec = importlib.util.spec_from_file_location('s07_m2_bridge_sel', p)
++    mod = importlib.util.module_from_spec(spec)
++    old = sys.dont_write_bytecode
++    sys.dont_write_bytecode = True
++    try:
++        spec.loader.exec_module(mod)
++    finally:
++        sys.dont_write_bytecode = old
++    return mod
++
++
++def target(root):
++    """R9 target selector. 'c03r3' when every C03 R3 marker (bridge_c03.C03_MARKERS,
++    i.e. the dev221c proof layout: lab218 pick/freeze, I1/I2 hooks) is present
++    exactly once; 'plain218' when none is present; anything in between raises.
++    Read only."""
++    r = Path(root).resolve()
++    b = _bridge()
++    hits = total = 0
++    for rel, marks in b.C03_MARKERS.items():
++        p = r / rel
++        text = p.read_text() if p.is_file() and not p.is_symlink() else ''
++        for m in marks:
++            total += 1
++            n = text.count(m)
++            if n > 1:
++                raise RuntimeError(f'C03 marker {m!r} more than once in {rel}')
++            hits += n
++    if hits == total:
++        return 'c03r3'
++    if hits == 0:
++        return 'plain218'
++    raise RuntimeError(f'partial C03 R3 tree ({hits}/{total} markers): neither plain 218 nor dev221c')
++
++
++def _resolve_target(root, want, pipeline):
++    if want not in TARGETS:
++        raise RuntimeError(f'target must be one of {TARGETS}')
++    got = target(root)
++    if pipeline is not None:  # bridge_c03.apply passes its own pipeline: C03 tree only
++        if got != 'c03r3':
++            raise RuntimeError('bridge pipeline given but the target is not a C03 R3 tree')
++        return got
++    if want != 'auto' and want != got:
++        raise RuntimeError(f'target {want} requested, tree is {got}')
++    return got
++
++
++def sources(src=None):
++    """R9 source manifest of the ONE same-round frozen tree: {owner: {relative
++    file: sha256}} for C02 P1 S1..S6 P2 and this M2 (tmp/ and caches excluded,
++    links and escapes refused). Read only; recorded in s07_manifest.json."""
++    s = _source(src)
++    out = {}
++    for who in ORDER + ('M2',):
++        base = s / who
++        out[who] = {str(Path(p).relative_to(base)): h for p, h in _payload(s, who)}
++    return out
++
++
++def _work_kw(fn):
++    """Unified work root (R9): passed only to owner scripts that accept it."""
++    return {'work': D / 'work'} if 'work' in inspect.signature(fn).parameters else {}
++
++
++def preflight(root, src=None, target='auto', pipeline=None, **keys):
+     """Read only. Every reason this assembly could not run cleanly, before
+-    anything is written: key conflicts, target outside D/work or not a clean
+-    218 baseline, missing owners / scripts / shipped files, owner scripts whose
+-    signature lacks a keyword this assembly needs, symlinks or path escapes.
++    anything is written: key conflicts, target outside D/work, in packages or
++    the shared app tree, not a clean 218 / dev221c baseline, missing owners /
++    scripts / shipped files, owner scripts whose signature lacks a keyword this
++    assembly needs, C02 without its embed point, symlinks or path escapes.
+     Empty list = go. Loading an owner script executes only its top level
+     (definitions; the frozen contract is no top-level side effects)."""
+     problems = []
+@@ -1002,20 +1144,23 @@
+     if r.is_symlink():
+         problems.append(f'target is a symlink: {r}')
+     r = r.resolve()
+-    if (D / 'work').resolve() not in r.parents:
+-        problems.append('assemble only into a clone below D/work: ' + str(r))
++    problems += _target_problems(r)
++    try:
++        _resolve_target(r, target, pipeline)
++    except (RuntimeError, OSError) as e:
++        problems.append(str(e))
+     a = r / 'graphics/src/apple'
+     for f in BASE_FILES:
+         p = a / f
+         if p.is_symlink() or not p.is_file():
+-            problems.append(f'target lacks 218 graphics/src/apple/{f}')
++            problems.append(f'target lacks graphics/src/apple/{f}')
+             continue
+         text = p.read_text()
+         hit = [m for m in HOOK_MARKERS.get(f'graphics/src/apple/{f}', ()) if m in text]
+         if hit:
+             problems.append(f'target {f} already carries 07 markers: {hit[:2]}')
+     if (a / 'solar219').exists() and any((a / 'solar219').iterdir()):
+-        problems.append('target solar219/ not empty (not a clean 218 clone)')
++        problems.append('target solar219/ not empty (not a clean clone)')
+     try:
+         s = _source(src)
+         plan_steps = steps(src)
+@@ -1051,14 +1196,19 @@
+         params = inspect.signature(f).parameters
+         # Keywords are passed only when switched on, so an older owner script
+         # stays assemblable with the key off; on, it must offer the keyword.
+-        extra_kw = {'S4': [('row_mask', k['s4_row_mask']), ('order', k['s4_order'])],
++        extra_kw = {'S4': [('row_mask', k['s4_row_mask']), ('order', k['s4_order']), ('shared', k['s4_shared'])],
+                     'S2': [('strip_reuse', k['s2_strip_reuse'])]}.get(who, [])
+         for name in kw + tuple(n for n, on in extra_kw if on):
+             if name not in params:
+                 problems.append(f'{who}.{fn} lacks keyword {name!r} (incompatible baseline)')
++        if who == 'C02':
++            try:
++                c02_embed(mod)
++            except Exception as e:  # noqa: BLE001
++                problems.append(f'C02 embed point unusable: {e}')
+         if who == 'S5':
+             use = (k['floor'] or k['outline_fence'] or k['s5_prune'] or k['s5_split'] or k['s5_near']
+-                   or k['s5_full'] or k['s5_live'])
++                   or k['s5_full'] or k['s5_live'] or k['s5_lazy'])
+             wf = getattr(mod, 'with_floor', None)
+             if use and not callable(wf):
+                 problems.append('S5 with_floor unavailable')
+@@ -1069,6 +1219,8 @@
+                     need.append('s5_branch')
+                 if k['s5_live']:
+                     need.append('live')
++                if k['s5_lazy']:
++                    need.append('lazy')
+                 problems += [f'S5.with_floor lacks keyword {n!r}' for n in need if n not in wp]
+     if not (s / 'M2' / 'm2_219.metal').is_file():
+         problems.append('M2 m2_219.metal missing')
+@@ -1079,59 +1231,72 @@
+              s4_coalesce=False, mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False,
+              s2_local_dusk=False, s3_score_cap=False, s5_compact=False, s2_page_dusk=False,
+              s4_row_mask=False, s5_branch='off', s4_order=False, s5_live=False, s2_strip_reuse=False,
+-             extra=True, pipeline=None, markers=None):
+-    """Same-tree 218 trunk: build the 07 dev copy on a clean D/work clone of
+-    src218 (any depth): every owner's apply in ORDER from the same round tree,
+-    then M2. C03 R3 is NOT assumed here (bridge_c03.py is the separate entry).
++             s4_shared=False, s5_lazy=False, target='auto', extra=True, pipeline=None, markers=None):
++    """R9 single assembly entry. Builds the 07 dev copy on a clean D/work clone
++    from ONE same-round frozen tree (`src`, default: this snapshot's parent):
++    every owner's apply in ORDER, then M2. `target` = auto | plain218 | c03r3:
++    auto picks the C03 R3 (dev221c) pipeline edit of bridge_c03.py when every
++    C03 marker is present, the plain 218 edit when none is, and refuses
++    otherwise. Never a package, never D/work/app.
+     Independent, default-off source switches (runtime switches are --solar07-*):
+       floor / outline_fence / s5_ctx / s5_prune   S5 with_floor (s5_ctx requires floor)
+-      s5_branch = off|split|near|full  S5 R7 explicit branch (with_floor s5_branch=)
+-      s4_tiered | s4_wave | s4_coalesce, mono_period  S4 apply keys (the three
+-                                       read paths are mutually exclusive)
+-      s4_row_mask                      S4 apply(row_mask=…): the libraries accept the
+-                                       MAGIC_ROWS control version; host COL_ROWS
+-                                       (--solar07-rows) is refused without it
++      s5_branch = off|split|near|full  S5 explicit branch (with_floor s5_branch=)
++      s4_tiered | s4_wave | s4_coalesce, mono_period  S4 apply keys (mutually exclusive)
++      s4_row_mask                      S4 apply(row_mask=…); host --solar07-rows needs it
+       s2_local_dusk / s2_page_dusk     S2 apply(local_dusk=…, page_dusk=…)
+-      s3_score_cap                     S3 apply(score_cap=…); excludes the runtime
+-                                       direct backend and runs (host falls back)
+-      zero_mul_guard                   M2 zero-weight gate (bit-exact ±0, JM-R3-01)
+-      s4_order                         R8 S4 apply(order=…): day coarse-lit first, dusk near-dark first
+-      s5_live                          R8 S5 with_floor(live=…): short evidence scope, isolated lookup
+-      s2_strip_reuse                   R8 S2 apply(strip_reuse=…), needs s2_page_dusk
+-    R7: preflight() runs first; any problem raises before the first write.
+-    Every key actually used is recorded in the manifest and compiled into
+-    solar219::S07_ASSEMBLY / S07_ROW_MASK / S07_SCORE_CAP (S6 algorithm key).
++      s3_score_cap                     S3 apply(score_cap=…); host drops direct/runs/quad2
++      zero_mul_guard                   M2 zero-weight gate (bit-exact ±0)
++      s4_order                         S4 apply(order=…)
++      s5_live                          S5 with_floor(live=…)
++      s2_strip_reuse                   S2 apply(strip_reuse=…), needs s2_page_dusk
++      s4_shared                        R9 S4 apply(shared=…): one common header/coarse read
++      s5_lazy                          R9 S5 with_floor(lazy=…): allMin read only when needed
++    Always: C02 site_block is the town_sun embed (unique domain gate, origin
++    lifted once, A return line untouched); owner scripts get work=D/'work'
++    when their apply accepts it. preflight() runs first; any problem raises
++    before the first write. Keys go to the manifest and solar219::S07_ASSEMBLY.
+     Returns the step list with fingerprints."""
+     kw = dict(floor=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s4_wave=s4_wave,
+               s4_coalesce=s4_coalesce, mono_period=mono_period, zero_mul_guard=zero_mul_guard,
+               s4_tiered=s4_tiered, s5_prune=s5_prune, s2_local_dusk=s2_local_dusk,
+               s3_score_cap=s3_score_cap, s5_compact=s5_compact, s2_page_dusk=s2_page_dusk,
+               s4_row_mask=s4_row_mask, s5_branch=s5_branch, s4_order=s4_order, s5_live=s5_live,
+-              s2_strip_reuse=s2_strip_reuse)
+-    problems = preflight(root, src, **kw)
++              s2_strip_reuse=s2_strip_reuse, s4_shared=s4_shared, s5_lazy=s5_lazy)
++    problems = preflight(root, src, target=target, pipeline=pipeline, **kw)
+     if problems:
+         raise RuntimeError('preflight refused:\n  ' + '\n  '.join(problems))
+     keys = _keys(**kw)
+     r = Path(root).resolve()
++    chosen = _resolve_target(r, target, pipeline)
++    if chosen == 'c03r3' and pipeline is None:
++        b = _bridge()
++        pipeline, markers = b.pipeline_c03, b.PIPELINE_MARKERS
++    manifest_sources = sources(src)
+     plan_steps = steps(src)
+     s5 = None
++    embed = None
+     for who in ORDER:
+         _recheck(plan_steps, who)
+         own = [x for x in plan_steps if x[0] == who]
+         if any(a == 'apply' for _, a, _, _ in own):
+             mod = _load(who, src=src)
++            wk = _work_kw(mod.apply)
+             if who == 'S4':
+-                sk = {k: True for k, on in (('row_mask', s4_row_mask), ('order', s4_order)) if on}
+-                mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave, **sk)
++                sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order),
++                                            ('shared', s4_shared)) if on}
++                mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave,
++                          **sk, **wk)
+             elif who == 'S2':
+                 rk = {'strip_reuse': True} if s2_strip_reuse else {}
+-                mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk)
++                mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk, **wk)
+             elif who == 'S3':
+-                mod.apply(r, score_cap=s3_score_cap)
++                mod.apply(r, score_cap=s3_score_cap, **wk)
+             else:
+-                mod.apply(r)
++                mod.apply(r, **wk)
+             if who == 'S5':
+                 s5 = mod
++            if who == 'C02':
++                embed = c02_embed(mod)
+         else:
+             for _, action, path, _ in own:
+                 if action != 'stage':
+@@ -1140,8 +1305,10 @@
+                 dst.parent.mkdir(exist_ok=True)
+                 with dst.open('xb') as f:
+                     f.write(Path(path).read_bytes())
+-    # S5 R8: live alone selects the full branch inside S5, so it counts as use.
+-    use_s5 = floor or outline_fence or s5_prune or s5_branch != 'off' or s5_live
++    if embed is None:
++        raise RuntimeError('C02 embed point not loaded')
++    # S5: live or lazy alone already change the branch inside S5, so they count as use.
++    use_s5 = floor or outline_fence or s5_prune or s5_branch != 'off' or s5_live or s5_lazy
+     if use_s5 and (s5 is None or not hasattr(s5, 'with_floor')):
+         raise RuntimeError('S5 with_floor unavailable')
+ 
+@@ -1150,6 +1317,8 @@
+             extra_kw = {'s5_branch': s5_branch} if s5_branch != 'off' else {}
+             if s5_live:
+                 extra_kw['live'] = True
++            if s5_lazy:
++                extra_kw['lazy'] = True
+             text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s5_prune=s5_prune,
+                                   s5_compact=s5_compact, **extra_kw)
+         if zero_mul_guard:
+@@ -1160,6 +1329,7 @@
+     # S4 text = the file S4's apply just landed (default or a variant path), so
+     # the variants and solar219/sun219.metal never diverge (N07-R3-06).
+     apply(r, s4=None, extra=extra, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
+-          pipeline=pipeline, markers=markers)
++          pipeline=pipeline, markers=markers, embed=embed, sources_manifest=manifest_sources,
++          target_name=chosen)
+     _recheck(plan_steps)
+     return plan_steps
+--- tmp/parent/m2.rs	2026-12-20 05:12:59
++++ m2.rs	2026-12-20 05:22:53
+@@ -1,4 +1,4 @@
+-//! 07/M2 R8 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R9 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -16,6 +16,13 @@
+ //! uniform change, `frame_check` per frame); withdrawal only from real
+ //! triggers in `poll` (ABI fault, refused re-activation, path mismatch).
+ //!
++//! R9: publication always needs the C02 frozen effective light (issue at scene
++//! configuration, freeze on activation / uniform change, frame_check every
++//! frame; main + mirror passes on one ticket), this frame's ABI and S6
++//! route_light; `--solar07-admit` / `--solar07-passes` are gone (no longer
++//! optional). P2 `request_bits` is the only request encoding. The MSL gate is
++//! C02 `l07_site_open` alone (patch.py embeds C02 `site_block`).
++//!
+ //! M2 only aggregates; every step belongs to its owner:
+ //!   S6 `new_snapshot` / `Tracker::begin[_with_columns]` (epoch issued by S6,
+ //!   input 0) -> P2 `Solar::build` (S1/S2/S3 strips, budget, bounded scratch;
+@@ -92,8 +99,6 @@
+         "SKYARC_SOLAR07_DIRECT",
+         "SKYARC_SOLAR07_HEADER",
+         "SKYARC_SOLAR07_REACTIVATE",
+-        "SKYARC_SOLAR07_PASSES",
+-        "SKYARC_SOLAR07_ADMIT",
+         "SKYARC_SOLAR07_ROWS",
+         "SKYARC_SOLAR07_RUNS",
+         "SKYARC_SOLAR07_DAYPROJ",
+@@ -112,12 +117,10 @@
+         direct: v[6].as_deref(),
+         header: v[7].as_deref(),
+         reactivate: v[8].as_deref(),
+-        passes: v[9].as_deref(),
+-        admit: v[10].as_deref(),
+-        rows: v[11].as_deref(),
+-        runs: v[12].as_deref(),
+-        dayproj: v[13].as_deref(),
+-        quad2: v[14].as_deref(),
++        rows: v[9].as_deref(),
++        runs: v[10].as_deref(),
++        dayproj: v[11].as_deref(),
++        quad2: v[12].as_deref(),
+     };
+     let cfg = *CONFIG.get_or_init(|| Config::from_args(args, &env, arm_a));
+     if cfg != Config::default() {
+@@ -183,9 +186,7 @@
+     NotCertified,
+     Capacity,
+     Route(Route),
+-    /// S6 route_scene refused the three passes of this frame (R5, optional).
+-    Passes(Route),
+-    /// C02 admit07::bind refused this frame (R6, optional).
++    /// C02 frozen light refused this frame (R9: mandatory frame_check / freeze).
+     Admit(light07::Route),
+     Refused,
+     Gate,
+@@ -267,8 +268,8 @@
+     columns: u32,
+     schedule: upload::Plan,
+     rebuild: Option<Rebuild>,
+-    /// R6: C02 admit07 record from before the ticket (`--solar07-admit`).
+-    admitted: Option<admit07::Ticketed>,
++    /// C02 issue record from before the ticket (R9: mandatory, scene configuration).
++    admitted: admit07::Ticketed,
+     /// R7: DIR ABI fixed at construction (P2 `Solar::abi`, S6 `abi_for_columns`);
+     /// written to the control block only after every check of the frame passed.
+     abi: u32,
+@@ -585,21 +586,13 @@
+                     p.memo = Some((b.ticket, b.dir_words, b.pool_words, r));
+                     r
+                 };
+-                // Three passes, one ticket: every bind_rays of this command
+-                // buffer binds this frozen value; S6 route_scene re-checks it.
+-                let split = if cfg.passes && binding.is_some() {
+-                    let r = passes(p, b.ticket, sun, optics);
+-                    (r != Route::UseTable).then_some(r)
+-                } else {
+-                    None
+-                };
+-                let binding = if split.is_some() { None } else { binding };
+-                // R6: C02 binding checkpoint (period, continuous direction,
+-                // intensity, horizon, main + mirror passes), only Table may set flags.
+-                // R8: frozen light ticket + integer frame check (C02 freeze /
+-                // frame_check); the full check runs only on (re)activation or
+-                // a uniform change.
+-                let admit = if cfg.admit && p.admitted.is_some() && binding.is_some() {
++                // R9 publication (mandatory, no switch): C02 frozen effective
++                // light (freeze on activation / uniform change, integer
++                // frame_check every frame; main + mirror passes on this one
++                // ticket) AND this frame's ABI (abi_good above) AND S6
++                // route_light. All three bind_rays of this command buffer
++                // bind this one Frame07. Anything else: flags 0 (A).
++                let admit = if binding.is_some() {
+                     let r = admit_frame(p, b.ticket, sun, optics, period);
+                     (r != light07::Route::Table).then_some(r)
+                 } else {
+@@ -608,13 +601,12 @@
+                 let binding = if admit.is_some() { None } else { binding };
+                 let bound = Bound { sun: p.sun, period: p.period, binding, abi: if abi_good { p.abi } else { 0 } };
+                 let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
+-                let reason = match (blocked, split, admit, binding, control.flags) {
++                let reason = match (blocked, admit, binding, control.flags) {
+                     _ if p.revoked => Reason::Revoked,
+-                    (Some(r), _, _, _, _) => r,
+-                    (None, Some(r), _, _, _) => Reason::Passes(r),
+-                    (None, None, Some(r), _, _) => Reason::Admit(r),
+-                    (None, None, None, None, _) => Reason::Refused,
+-                    (None, None, None, Some(_), 0) => Reason::Gate,
++                    (Some(r), _, _, _) => r,
++                    (None, Some(r), _, _) => Reason::Admit(r),
++                    (None, None, None, _) => Reason::Refused,
++                    (None, None, Some(_), 0) => Reason::Gate,
+                     _ => Reason::Table,
+                 };
+                 Frame07 {
+@@ -699,17 +691,7 @@
+     }
+ }
+ 
+-/// Three-pass same-ticket check through S6 `route_scene` (R5, optional).
+-fn passes(p: &Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32) -> Route {
+-    let gen = frame_gen(p, ticket, sun, optics);
+-    // Aircraft sunlight, planar reflection, survey / flight: one frozen Frame07.
+-    let one = light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch };
+-    let all = [one, one, one];
+-    let extra = light07::SceneExtra { lights: p.frame.key.snapshot, passes: &all };
+-    p.tracker.route_scene(&p.frame, &gen, &extra)
+-}
+-
+-/// C02 R8 (`--solar07-admit`): the full check moved to scene configuration and
++/// C02 R8/R9 (mandatory since R9): the full check moved to scene configuration and
+ /// light-key changes. `freeze` (= R7 bind_why: scene, blocks directions, ticket
+ /// agreement, main + mirror passes, table) runs when the pair was (re)activated
+ /// or the actual uniform changed; every other frame only `frame_check` on
+@@ -718,9 +700,7 @@
+ /// Passes: survey / flight and aircraft sunlight are main-view passes, the
+ /// planar reflection is the mirror pass; all three bind this one Frame07.
+ fn admit_frame(p: &mut Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32, period: u32) -> light07::Route {
+-    let Some(t) = p.admitted else {
+-        return light07::Route::Original;
+-    };
++    let t = p.admitted;
+     let pass = light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch };
+     let stamps = admit07::Stamps07 {
+         publisher: p.frame.key.snapshot,
+@@ -792,6 +772,11 @@
+             return Err(format!("S6 upload {e:?}"));
+         }
+     };
++    // S6 R9: live ticket, same base generation and the complete dirty closure.
++    if !plan.matches_scope(resident, req.coarse()) {
++        let _ = p.tracker.abort(plan.ticket());
++        return Err("S6 matches_scope refused the re-activation grant".into());
++    }
+     let solar = p.solar.clone();
+     let schedule = p.schedule;
+     let job_plan = plan.clone();
+@@ -1021,7 +1006,21 @@
+     // S6 R8 PathChoice: requested = this attempt (record only), selected = P2
+     // after its constraints; the key carries `selected`, never the request.
+     let selected = solar.paths(&schedule);
+-    let pc = dirty::PathChoice { requested: core::requested_bits(a, cfg.fused, share), selected: selected.bits() };
++    // P2 R9 request_bits is the ONE encoding of the request (record only).
++    let want = upload::Paths {
++        direct: a.direct,
++        rows: a.rows,
++        runs: a.runs,
++        day_projection: a.dayproj_mib != 0,
++        quad: upload::Quad::Off,
++        fused: cfg.fused,
++        merge_gap: schedule.merge_gap.is_some(),
++        share,
++        reuse_bins: false,
++        slim: false,
++        cluster: a.quad2,
++    };
++    let pc = dirty::PathChoice { requested: upload::request_bits(&want), selected: selected.bits() };
+     if selected.rows != a.rows || selected.direct != a.direct {
+         return Err(format!("P2 paths disagree with the attempt: {selected:?}"));
+     }
+@@ -1049,9 +1048,9 @@
+         snapshot,
+         epoch: 0, // S6 issues the epoch
+     };
+-    // C02 pre-ticket check (`--solar07-admit`), at scene configuration, before
++    // C02 pre-ticket check (R9: mandatory), at scene configuration, before
+     // S6 issues a ticket: view precision required (Some), blocks always Some.
+-    let admitted = if cfg.admit {
++    let admitted = {
+         let pre = admit07::Preflight {
+             sun,
+             sun_w: gain,
+@@ -1060,9 +1059,7 @@
+             view: Some((view.s, view.uf, view.vf)),
+             blocks: Some(&blocks),
+         };
+-        Some(admit07::issue(&pre).map_err(|e| format!("C02 admit {e:?}"))?)
+-    } else {
+-        None
++        admit07::issue(&pre).map_err(|e| format!("C02 issue {e:?}"))?
+     };
+     // S6 versioned dependencies: directions / casters / receivers are the one
+     // frozen 218 Scene (all non-zero), the real uniform gain, the columns
+@@ -1096,11 +1093,16 @@
+             return Err(format!("S6 upload {e:?}"));
+         }
+     };
++    // S6 R9: live ticket, same base generation and the complete dirty closure.
++    if !plan.matches_scope(resident, req.coarse()) {
++        let _ = tracker.abort(plan.ticket());
++        return Err("S6 matches_scope refused the grant".into());
++    }
+     let ticket = req.ticket().clone();
+     let live: Live = Arc::new(move || ticket.live());
+     let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
+     let direct = a.direct;
+-    let run = |pts: &[V]| {
++    let mut run = |pts: &[V]| {
+         if direct {
+             let grant = DirectGrant { plan: plan.clone(), base: resident, scope, live };
+             solar.build_direct(req.view(), pts, &grant, &schedule, &Policy::default())
+--- tmp/parent/m2core.rs	2026-12-20 05:12:59
++++ m2core.rs	2026-12-20 05:22:26
+@@ -184,13 +184,9 @@
+     /// AS point stream alive and rebuilds in the background, activation at a
+     /// frame boundary.
+     pub reactivate: bool,
+-    /// R5: three-pass same-ticket check through S6 `route_scene` (aircraft
+-    /// sunlight, planar reflection, survey / flight bind one frozen frame).
+-    pub passes: bool,
+-    /// R6: C02 admit07 `issue` before the S6 ticket and `bind` at the actual
+-    /// per-frame binding (period, continuous direction, intensity, horizon,
+-    /// blocks, main + mirror passes). Failure: no ticket / flags 0.
+-    pub admit: bool,
++    // R9: `passes` / `admit` are no longer switches. The C02 frozen light
++    // ticket (issue / freeze / frame_check, main + mirror passes on one
++    // ticket) is a mandatory part of publication (m2.rs `admit_frame`).
+     /// R7 `--solar07-rows`: MAGIC_ROWS DIR (COL_ROWS) end to end; needs the
+     /// `s4_row_mask` assembly key, else ignored (base ABI).
+     pub rows: bool,
+@@ -313,19 +309,6 @@
+ pub fn attempt_columns(cfg: Config, period: u32, a: Attempt) -> u32 {
+     cfg.columns.bits(period) | if a.rows { COL_ROWS } else { 0 }
+ }
+-/// R8 requested path bits in P2 `Paths::bits` order (bit 0 direct, 1 rows,
+-/// 2 runs, 3 day_projection, 6 fused, 8 share, 11 cluster). Recorded in the
+-/// S6 PathChoice as `requested` only; the key uses P2's `selected` and the
+-/// activation P2's `actual` (S6 confirm_paths).
+-pub fn requested_bits(a: Attempt, fused: bool, share: bool) -> u32 {
+-    u32::from(a.direct)
+-        | u32::from(a.rows) << 1
+-        | u32::from(a.runs) << 2
+-        | u32::from(a.dayproj_mib != 0) << 3
+-        | u32::from(fused) << 6
+-        | u32::from(share) << 8
+-        | u32::from(a.quad2) << 11
+-}
+ /// DIR ABI implied by the columns (P2 R7: fixed at construction).
+ pub fn expect_abi(columns: u32) -> u32 {
+     if columns & COL_ROWS != 0 {
+@@ -349,8 +332,6 @@
+     pub direct: Option<&'a str>,
+     pub header: Option<&'a str>,
+     pub reactivate: Option<&'a str>,
+-    pub passes: Option<&'a str>,
+-    pub admit: Option<&'a str>,
+     pub rows: Option<&'a str>,
+     pub runs: Option<&'a str>,
+     pub dayproj: Option<&'a str>,
+@@ -380,8 +361,6 @@
+             direct: flag(args, "--solar07-direct", env.direct),
+             header: flag(args, "--solar07-header", env.header),
+             reactivate: flag(args, "--solar07-reactivate", env.reactivate),
+-            passes: flag(args, "--solar07-passes", env.passes),
+-            admit: flag(args, "--solar07-admit", env.admit),
+             rows: flag(args, "--solar07-rows", env.rows),
+             runs: flag(args, "--solar07-runs", env.runs),
+             dayproj_mib: pick(args, "--solar07-dayproj", env.dayproj, |s| {
+@@ -554,8 +533,6 @@
+         direct: None,
+         header: None,
+         reactivate: None,
+-        passes: None,
+-        admit: None,
+         rows: None,
+         runs: None,
+         dayproj: None,
+@@ -587,12 +564,13 @@
+         assert_eq!(c.columns, Columns { near: true, aux: false, summary: true });
+         assert_eq!(c.active, Some(DUSK));
+         assert!(c.share && c.fused && c.aniso);
+-        assert!(!c.direct && !c.header && !c.reactivate && !c.passes); // R5 switches default off
+-        let r5 = s(&["--solar07", "dusk", "--solar07-direct", "--solar07-header", "--solar07-reactivate", "--solar07-passes"]);
++        assert!(!c.direct && !c.header && !c.reactivate); // R5 switches default off
++        let r5 = s(&["--solar07", "dusk", "--solar07-direct", "--solar07-header", "--solar07-reactivate"]);
+         let c5 = Config::from_args(&r5, &NOENV, true);
+-        assert!(c5.direct && c5.header && c5.reactivate && c5.passes && !c5.admit);
+-        let c6 = Config::from_args(&s(&["--solar07", "day", "--solar07-admit"]), &NOENV, true);
+-        assert!(c6.admit && !c6.direct);
++        assert!(c5.direct && c5.header && c5.reactivate);
++        // R9: removed switches are unknown flags now and change nothing.
++        let gone = Config::from_args(&s(&["--solar07", "day", "--solar07-admit", "--solar07-passes"]), &NOENV, true);
++        assert_eq!(gone, Config::from_args(&s(&["--solar07", "day"]), &NOENV, true));
+         assert_eq!(Config::from_args(&all, &NOENV, false), Config::default());
+         let off = s(&["--solar07-share", "--solar07-fused"]);
+         assert_eq!(Config::from_args(&off, &NOENV, true), Config::default());
+@@ -663,7 +641,6 @@
+         assert_eq!(next_withdraw(l[2]), Some(F_DAYPROJ));
+         assert_eq!(next_withdraw(*l.last().unwrap()), None);
+         assert!(uses(l[0], F_QUAD2) && !uses(l[1], F_QUAD2));
+-        assert_eq!(requested_bits(l[0], false, false), 1 | 2 | 8 | 1 << 11);
+         assert_eq!(expect_abi(COL_ROWS | COL_NEAR), ABI_ROWS);
+         assert!(abi_ok(ABI_ROWS, COL_ROWS, true) && !abi_ok(ABI_ROWS, COL_ROWS, false) && !abi_ok(ABI_BASE, COL_ROWS, true));
+         assert_eq!(Config::from_args(&s(&["--solar07", "day", "--solar07-dayproj", "999"]), &NOENV, true).dayproj_mib, 0);
+--- tmp/parent/m2_219.metal	2026-12-20 05:12:59
++++ m2_219.metal	2026-12-20 05:20:43
+@@ -1,23 +1,21 @@
+-// 07/M2 R7. City sun-visibility certificate call site glue (C02 semantics).
++// 07/M2 R9. City sun-visibility certificate call site glue (C02 semantics).
+ // dir07 = fragment buffer 8 (P1 DIR), pool07 = 9 (P1 POOL, >= 4 words, never read
+ // when the logical page count is 0), k07 = 10 (host control). frame is exactly the
+ // S6 checked_binding_abi result (AS snapshot, S6 epoch, real DIR words, real POOL
+-// words); flags bit0 day, bit1 dusk, set by the host once per command buffer;
+-// version = the DIR ABI the host bound (0x07219001 base, 0x07219002 row mask),
+-// never read from the DIR. S4 re-checks DIR[20] == version.
+-// Gates are integer tests on IEEE bits, safe under the default fast-math:
+-// optics finite and > 0.5, sun.w and ray.y positive normal finite.
++// words); flags bit0 day, bit1 dusk, set by the host once per command buffer from
++// the C02 frozen effective light; version = the DIR ABI the host bound this frame
++// (0x07219001 base, 0x07219002 row mask), never read from the DIR. S4 re-checks
++// DIR[20] == version.
++// R9: the ONLY enabling domain gate is C02 l07_site_open(o07, _e57, g.optics.x,
++// dist_5) in front of this call (RT, sun.w, direction / horizon, view distance,
++// |o07| < 32768, all integer bit tests); o is C02 l07_origin(p_24), lifted once.
++// This function keeps only the period selector, the host flags and the ABI gate;
++// sunw / optics stay in the signature (S5 anchor, seven arguments).
+ // Codes: -1 outside, 0 ambiguous, 1 lit, 2 near-dark.
+ struct M2Control07 { metal::uint4 frame; uint flags; uint version; uint pad1; uint pad2; };
+ inline int m2_lookup07(device const uint* dir07, device const uint* pool07, constant M2Control07& k07,
+                        metal::float3 o, metal::float3 ray, float sunw, float optics) {
+-    const uint ob = as_type<uint>(optics);
+-    if (ob <= 0x3f000000u || ob >= 0x7f800000u) return -1;
+-    const uint wb = as_type<uint>(sunw);
+-    if (wb < 0x00800000u || wb >= 0x7f800000u) return -1;
+-    const uint ry = as_type<uint>(ray.y);
+-    if (ry < 0x00800000u || ry >= 0x7f800000u) return -1;
+-    const bool day = ry > 0x3f000000u;
++    const bool day = as_type<uint>(ray.y) > 0x3f000000u;
+     /*M2_PERIOD*/
+     if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;
+     /*M2_ABI*/

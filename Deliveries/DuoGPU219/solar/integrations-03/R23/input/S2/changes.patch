@@ -1,0 +1,434 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R22 S2. Single opaque city-AS face over an expanded closed cell.
++//! R23 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -25,6 +25,8 @@
+ pub const LEGACY_DUSK_SCRATCH: bool = false;
+ /// Local assembly rollback for per-band cursor packing only.
+ pub const WIDE_DUSK_IDS: bool = false;
++/// Isolated full-build trial. No implicit substitution in the indexed path.
++pub const COARSE_DUSK: bool = false;
+ const SHORT_SCRATCH: bool = TIGHT_DUSK && !LEGACY_DUSK_SCRATCH;
+ /// Upper bound on the private page vector's payload per active worker.
+ pub const DUSK_PAGE_BUDGET: usize = 2 * 1024 * 1024;
+@@ -778,6 +780,18 @@
+     Ok(row)
+ }
+ 
++// P2 may schedule the focus band first. Its position in the schedule
++// is never a page offset. Derive the band from global fine coordinates.
++fn full_band(grid: [u32; 2], rows: u32, rect: Rect) -> Result<u32, Fault> {
++    let index = strip_index(grid, rows, rect)?;
++    if rect.x0 != 0 || rect.x1 != grid[0] || rect.y0 % rows != 0
++        || rect.h() != rows.min(grid[1] - rect.y0) as usize
++    {
++        return Err(Fault::Grid);
++    }
++    Ok(index)
++}
++
+ /// The owner must have checked the complete immutable CSR and its
+ /// generation first. Never turn a missing offset into an empty band.
+ pub fn dusk_band<'a>(
+@@ -2204,12 +2218,9 @@
+     }
+ }
+ 
+-// P2's worker path bypasses S3::shape. Check half-open bounds before
+-// Rect::w/h/pages, then check both slab lengths before borrowing scratch.
+-// The compact page mask and external floor column must use the same n.
+-fn dusk_shape(
+-    view: &View, rect: Rect, vertices: usize, hi: usize, lo: usize, floor: Option<usize>,
+-) -> Result<usize, Fault> {
++// Check half-open bounds before Rect::w/h/pages. A coarse reduction
++// has no full-size fine planes and must not claim to have checked them.
++fn dusk_region(view: &View, rect: Rect, vertices: usize) -> Result<usize, Fault> {
+     if !dusk_sun(view.s) {
+         return Err(Fault::Sun);
+     }
+@@ -2222,8 +2233,18 @@
+     }
+     let grid = rect.pages();
+     let n = grid.w().checked_mul(grid.h()).ok_or(Fault::Size)?;
+-    if vertices == 0 || vertices % 3 != 0 || vertices / 3 > u32::MAX as usize
+-        || n == 0 || n.checked_mul(PAGE_CELLS) != Some(hi)
++    if vertices == 0 || vertices % 3 != 0 || vertices / 3 > u32::MAX as usize || n == 0 {
++        return Err(Fault::Size);
++    }
++    Ok(n)
++}
++
++// The compact page mask and external floor column must use the same n.
++fn dusk_shape(
++    view: &View, rect: Rect, vertices: usize, hi: usize, lo: usize, floor: Option<usize>,
++) -> Result<usize, Fault> {
++    let n = dusk_region(view, rect, vertices)?;
++    if n.checked_mul(PAGE_CELLS) != Some(hi)
+         || rect.w().checked_mul(rect.h()) != Some(hi) || hi != lo
+         || floor.is_some_and(|len| len != n)
+     {
+@@ -2263,6 +2284,31 @@
+     raster_source(view, tris, Some(ids), rect, hi, lo, all_min, scratch)
+ }
+ 
++// Both bin-free alternatives derive the geometry and scope from the
++// actual upload. Neither a detached ID list nor a day projection qualifies.
++fn dusk_request(
++    plan: &super::dirty::Plan, req: &Upload, vertices: usize, rows: u32, flags: u32,
++) -> Result<super::upload::Paths, Fault> {
++    let choice = plan.paths().ok_or(Fault::Snapshot)?;
++    let path = super::upload::Paths::from_bits(choice.selected).ok_or(Fault::Check)?;
++    if flags != (super::layout::FLAG_UPPER | super::layout::FLAG_LOWER)
++        || path.fused || path.quad != super::upload::Quad::Off || path.day_projection
++        || path.reuse_bins || (path.runs && path.cluster)
++        || (!plan.all() && (path.merge_gap || path.runs || path.cluster))
++    {
++        return Err(Fault::Check);
++    }
++    let key = req.key();
++    if !req.live() || !req.ticket().same(plan.ticket()) || key != plan.key()
++        || req.bin_key(vertices, rows).is_none()
++        || super::dirty::Projection::of(req.view()).ok() != Some(key.inputs.projection)
++        || !plan.matches_scope(plan.base_key(), req.coarse())
++    {
++        return Err(Fault::Snapshot);
++    }
++    Ok(path)
++}
++
+ /// Low-memory alternative chosen BEFORE binning, one authorised window
+ /// at a time. The owner supplies the actual DIR flags and original S6
+ /// request. Local callers run synchronously inside the open exact grant.
+@@ -2275,32 +2321,13 @@
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+         let view = req.view();
+-        let key = req.key();
+-        let choice = plan.paths().ok_or(Fault::Snapshot)?;
+-        let path = super::upload::Paths::from_bits(choice.selected).ok_or(Fault::Check)?;
+-        if flags != (super::layout::FLAG_UPPER | super::layout::FLAG_LOWER)
+-            || path.fused || path.quad != super::upload::Quad::Off || path.day_projection
+-            || path.reuse_bins || (path.runs && path.cluster)
+-        {
+-            return Err(Fault::Check);
+-        }
++        dusk_request(plan, req, points.len(), rows, flags)?;
+         dusk_window_bytes(view.grid, rows, rect)?;
+         dusk_shape(view, rect, points.len(), hi.len(), lo.len(),
+                    all_min.as_ref().map(|m| m.len()))?;
+-        if !req.live() || !req.ticket().same(plan.ticket()) || key != plan.key()
+-            || req.bin_key(points.len(), rows).is_none()
+-            || super::dirty::Projection::of(view).ok() != Some(key.inputs.projection)
+-            || !plan.matches_scope(plan.base_key(), req.coarse())
+-        {
+-            return Err(Fault::Snapshot);
+-        }
+         let full = plan.all();
+         if full {
+-            if req.coarse().is_some() || rect.x0 != 0 || rect.x1 != view.grid[0]
+-                || rect.y0 % rows != 0 || rect.h() != rows.min(view.grid[1] - rect.y0) as usize
+-            {
+-                return Err(Fault::Grid);
+-            }
++            full_band(view.grid, rows, rect)?;
+         } else if !plan.allows_strip(rect) {
+             return Err(Fault::Snapshot);
+         }
+@@ -2331,6 +2358,198 @@
+     result
+ }
+ 
++// J07-R15-01. One immutable full-map reduction, then one synchronous
++// output strip at a time. No persistent second stream or per-band bins.
++const COVER_WORDS: usize = (COARSE_AXIS_MAX as usize + 63) / 64;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DuskCoarseBytes {
++    /// Shared input payload, owned and charged separately by the producer.
++    pub borrowed: u64,
++    pub pages: u64,
++    pub floor: u64,
++    pub planes: u64,
++    pub projection: u64,
++    pub worker: u64,
++    /// Named private payload, including the one serial worker.
++    pub private: u64,
++}
++
++fn coarse_charge(
++    vertices: usize, pages: usize, floor: usize, plane: usize,
++) -> Result<DuskCoarseBytes, Fault> {
++    use std::mem::size_of;
++    let bytes = |count: usize, stride: usize| {
++        let n = count.checked_mul(stride).ok_or(Fault::Size)?;
++        u64::try_from(n).map_err(|_| Fault::Size)
++    };
++    let borrowed = bytes(vertices, size_of::<V>())?;
++    let pages = bytes(pages, PAGE_STRIDE)?;
++    let floor = bytes(floor, size_of::<f32>())?;
++    let planes = bytes(plane, size_of::<[f32; 2]>())?;
++    // Projection scratch is constant. Resolution may reproject the two
++    // leaders inside FaceSlot, already priced in SINGLE and RANKED.
++    let projection = bytes(1, size_of::<ProjectedFace>() + size_of::<Option<Upper>>()
++        + size_of::<[V; 3]>())?;
++    let worker = bytes(1, SINGLE + RANKED + size_of::<Strip<'static>>()
++        + size_of::<[u64; COVER_WORDS]>() + size_of::<Vec<DuskPage>>()
++        + 3 * size_of::<Vec<f32>>() + 2 * size_of::<DuskCoarseBytes>()
++        + size_of::<super::dirty::BuildGuard>())?;
++    let private = [pages, floor, planes, projection, worker].into_iter()
++        .try_fold(0u64, |total, n| total.checked_add(n).ok_or(Fault::Size))?;
++    Ok(DuskCoarseBytes { borrowed, pages, floor, planes, projection, worker, private })
++}
++
++/// Preflight before creating any CSR, gather or plane queue. This does
++/// not include allocator bookkeeping, ordinary stack or Writer storage.
++pub fn dusk_coarse_bytes(
++    grid: [u32; 2], rows: u32, vertices: usize, columns: u32,
++) -> Result<DuskCoarseBytes, Fault> {
++    use super::layout::{COL_AUX_COVER, COL_AUX_SOLO, COL_NEAR, COL_ROWS, COL_SUPER};
++    if !COARSE_DUSK || !PAGE_DUSK || !STRIP_REUSE
++        || columns & !(COL_AUX_COVER | COL_AUX_SOLO | COL_NEAR | COL_ROWS | COL_SUPER) != 0
++        || (columns & COL_AUX_SOLO != 0 && columns & COL_AUX_COVER == 0)
++    {
++        return Err(Fault::Check);
++    }
++    check_bands(grid, rows)?;
++    if vertices == 0 || vertices % 3 != 0 || vertices / 3 > u32::MAX as usize {
++        return Err(Fault::Size);
++    }
++    let pages = ((grid[0] / PAGE_SIDE) as usize)
++        .checked_mul((grid[1] / PAGE_SIDE) as usize).ok_or(Fault::Size)?;
++    if pages > MAX_PAGES {
++        return Err(Fault::Budget);
++    }
++    let plane = (grid[0] as usize).checked_mul(grid[1].min(rows) as usize).ok_or(Fault::Size)?;
++    let floor = if columns & COL_NEAR != 0 { pages } else { 0 };
++    coarse_charge(vertices, pages, floor, plane)
++}
++
++// Match the exact complete strip schedule before doing any work. Check
++// cardinality AND uniqueness, including a short tail in arbitrary order.
++fn coarse_partition(grid: [u32; 2], rows: u32, strips: &[Rect]) -> Result<(), Fault> {
++    check_bands(grid, rows)?;
++    let bands = grid[1].div_ceil(rows);
++    if strips.len() != bands as usize {
++        return Err(Fault::Size);
++    }
++    let mut seen = [0_u64; COVER_WORDS];
++    for &r in strips {
++        if !super::layout::claim(&mut seen, bands, full_band(grid, rows, r)?) {
++            return Err(Fault::Check);
++        }
++    }
++    Ok(())
++}
++
++fn coarse_buffer<T: Copy>(n: usize, initial: T) -> Result<Vec<T>, Fault> {
++    let mut buf = Vec::new();
++    buf.try_reserve_exact(n).map_err(|_| Fault::Budget)?;
++    if buf.capacity() != n {
++        return Err(Fault::Budget);
++    }
++    buf.resize(n, initial);
++    Ok(buf)
++}
++
++/// Full builds only. The callback may write only to the private Writer
++/// bound to this plan and this partition. On ANY error discard the entire
++/// candidate, including strips already submitted. No publication here.
++#[allow(clippy::too_many_arguments)]
++pub fn raster_dusk_coarse(
++    plan: &super::dirty::Plan, req: &Upload, actual: super::dirty::AsStamp,
++    points: &[V], rows: u32, flags: u32, columns: u32, strips: &[Rect], grant: Option<u64>,
++    mut submit: impl FnMut(Rect, &[f32], &[f32], Option<&[f32]>) -> Result<(), Fault>,
++) -> Result<([u64; 2], DuskCoarseBytes), Fault> {
++    let limit = grant.ok_or(Fault::Budget)?;
++    let view = req.view();
++    let grid = view.grid;
++    let bound = dusk_coarse_bytes(grid, rows, points.len(), columns)?;
++    if bound.private > limit {
++        return Err(Fault::Budget);
++    }
++    let path = dusk_request(plan, req, points.len(), rows, flags)?;
++    if !plan.all() || req.coarse().is_some() || !plan.matches_backend(columns, path.direct, path.runs)
++        || !actual.matches(plan.key()) || actual.vertex_count().ok() != Some(points.len())
++        || path.rows != (columns & super::layout::COL_ROWS != 0)
++        || plan.upload_with_columns(None, columns).map_err(|_| Fault::Snapshot)?
++            .bin_key(points.len(), rows) != req.bin_key(points.len(), rows)
++    {
++        return Err(Fault::Snapshot);
++    }
++    coarse_partition(grid, rows, strips)?;
++    let entire = Rect { x0: 0, y0: 0, x1: grid[0], y1: grid[1] };
++    let n = dusk_region(view, entire, points.len())?;
++    let width = entire.pages().w();
++    let plane = entire.w().checked_mul(rows.min(grid[1]) as usize).ok_or(Fault::Size)?;
++    let near = columns & super::layout::COL_NEAR != 0;
++    // Only after establishing ownership. A refused later band must
++    // also poison earlier private writes, including on callback unwind.
++    let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
++    let receipt = plan.with_as_points(actual, points, |tris| {
++        let mut pages = coarse_buffer(n, DuskPage::EMPTY)?;
++        let mut floor = coarse_buffer(if near { n } else { 0 }, f32::INFINITY)?;
++        let pad = dusk_pad(view);
++        let mut visits = [0_u64; 2];
++        // S6 with_as_chunks checks producer identity, exact slices and
++        // cancellation. Keep all upper contenders, even partial casters.
++        collect_pages(view, &DuskSource { tris, ids: None }, entire, pad,
++                      &mut PageStore::Ready(&mut pages), near.then_some(floor.as_mut_slice()),
++                      &mut visits[0], None, Some((plan, actual)))?;
++        // The whole source must pass before a plane is allocated. Retain
++        // the conservative sum in the receipt even across these phases.
++        let mut hi = coarse_buffer(plane, light07::UNKNOWN[0])?;
++        let mut lo = coarse_buffer(plane, light07::UNKNOWN[1])?;
++        let used = coarse_charge(tris.len(), pages.capacity(), floor.capacity(),
++                                 hi.capacity().max(lo.capacity()))?;
++        if used != bound || used.private > limit {
++            return Err(Fault::Budget);
++        }
++        for &rect in strips {
++            if !req.live() {
++                return Err(Fault::Snapshot);
++            }
++            // Only full-width bands are contiguous. Do not use this
++            // offset calculation for a dirty run with an X origin.
++            let r = rect.pages();
++            let first = (r.y0 as usize).checked_mul(width).ok_or(Fault::Size)?;
++            let end = (r.y1 as usize).checked_mul(width).ok_or(Fault::Size)?;
++            let band = pages.get(first..end).ok_or(Fault::Size)?;
++            let minima = if near {
++                Some(floor.get(first..end).ok_or(Fault::Size)?)
++            } else {
++                None
++            };
++            let len = band.len().checked_mul(PAGE_CELLS).ok_or(Fault::Size)?;
++            let h = hi.get_mut(..len).ok_or(Fault::Size)?;
++            let l = lo.get_mut(..len).ok_or(Fault::Size)?;
++            if dusk_shape(view, rect, tris.len(), h.len(), l.len(), minima.map(|m| m.len()))?
++                != band.len()
++            {
++                return Err(Fault::Size);
++            }
++            let mut dst = Strip {
++                source: DuskSource { tris, ids: None }, rect, pad, visits,
++                pitch: [view.dx, view.dy], hi: h, lo: l,
++            };
++            if band.iter().all(DuskPage::proven_empty) {
++                dst.empty_rows(r.y0, r.y1);
++            } else {
++                dst.scan(view, PageInput::Ready(band))?;
++            }
++            visits = dst.visits;
++            if !req.live() {
++                return Err(Fault::Snapshot);
++            }
++            submit(rect, dst.hi, dst.lo, minima)?;
++        }
++        Ok((visits, used))
++    }).map_err(|_| Fault::Snapshot)??;
++    guard.handoff();
++    Ok(receipt)
++}
++
+ fn raster_source(
+     view: &View, tris: &[V], ids: Option<&[u32]>, rect: Rect, hi: &mut [f32], lo: &mut [f32],
+     mut all_min: Option<&mut [f32]>, scratch: &mut DuskScratch,
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R22 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R23 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R22 S2.') or not body.startswith(b"//! R22 S2."):
+-        raise ValueError("S2 requires both R22 sources")
++    if not code.startswith(b'"""R23 S2.') or not body.startswith(b"//! R23 S2."):
++        raise ValueError("S2 requires both R23 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -117,7 +117,10 @@
+ 
+ def preflight(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False,
+               page_dusk: bool = False, strip_reuse: bool = False,
+-              legacy_dusk_scratch: bool = False, wide_dusk_ids: bool = False):
++              legacy_dusk_scratch: bool = False, wide_dusk_ids: bool = False,
++              coarse_dusk: bool = False):
++    if coarse_dusk and (not page_dusk or not strip_reuse or legacy_dusk_scratch or wide_dusk_ids):
++        raise ValueError("S2 coarse_dusk needs page_dusk and strip_reuse without legacy overrides")
+     if strip_reuse and not page_dusk:
+         raise ValueError("S2 strip_reuse requires page_dusk")
+     if legacy_dusk_scratch and not (local_dusk and page_dusk and strip_reuse):
+@@ -132,7 +135,8 @@
+     for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk),
+                           (b"STRIP_REUSE", strip_reuse),
+                           (b"LEGACY_DUSK_SCRATCH", legacy_dusk_scratch),
+-                          (b"WIDE_DUSK_IDS", wide_dusk_ids)):
++                          (b"WIDE_DUSK_IDS", wide_dusk_ids),
++                          (b"COARSE_DUSK", coarse_dusk)):
+         marker = b"pub const " + name + b": bool = false;"
+         if type(enabled) is not bool or body.count(marker) != 1:
+             raise ValueError("S2 requires unique default-off dusk selectors")
+@@ -145,10 +149,11 @@
+ 
+ def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
+           strip_reuse: bool = False, legacy_dusk_scratch: bool = False,
+-          wide_dusk_ids: bool = False):
++          wide_dusk_ids: bool = False, coarse_dusk: bool = False):
+     dest, body = preflight(root, work=work, src=src, d=d, local_dusk=local_dusk,
+                            page_dusk=page_dusk, strip_reuse=strip_reuse,
+-                           legacy_dusk_scratch=legacy_dusk_scratch, wide_dusk_ids=wide_dusk_ids)
++                           legacy_dusk_scratch=legacy_dusk_scratch, wide_dusk_ids=wide_dusk_ids,
++                           coarse_dusk=coarse_dusk)
+     apple = dest.parent.parent
+     # Walk from the root without following a substituted path component.
+     # Pin the parent across exclusive creation. No write through a prior file.
+@@ -170,10 +175,27 @@
+             raise ValueError("S2 destination directory changed")
+         fd = os.open(dest.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o644, dir_fd=folder)
+-        with os.fdopen(fd, "wb") as out:
++        # Keep the exclusive descriptor pinned through flush and rollback.
++        # Never remove a replacement file if the directory entry changed.
++        try:
+             info = os.fstat(fd)
+-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+-                    or not os.path.samestat(info, dest.lstat())):
+-                raise ValueError("S2 requires a private single-link output")
+-            out.write(body)
++            try:
++                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
++                        or not os.path.samestat(info, dest.lstat())):
++                    raise ValueError("S2 requires a private single-link output")
++                with os.fdopen(fd, "wb", closefd=False) as out:
++                    if out.write(body) != len(body):
++                        raise OSError("S2 short output write")
++                if os.fstat(fd).st_nlink != 1 or not os.path.samestat(info, dest.lstat()):
++                    raise ValueError("S2 output changed during assembly")
++            except BaseException:
++                try:
++                    now = os.stat(dest.name, dir_fd=folder, follow_symlinks=False)
++                    if os.path.samestat(info, now):
++                        os.unlink(dest.name, dir_fd=folder)
++                except FileNotFoundError:
++                    pass
++                raise
++        finally:
++            os.close(fd)
+     return [dest]
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-bff22398bc8452de021f18bdb112bd1a2217c804de0073b69a4d805c64362916 patch.py
+-38025b5a1f1f93d6a8f19b77acab67ab0f8802cea0159178375524e4f226f454 lower.rs
++c035ff4065938814fdac54c8f3f99ec9c1f472dee6a5cbc4c8812def59506376 patch.py
++d4c2818e2fb2aa5e00974ef125413e016e3570699a260a0acf34f926ac400768 lower.rs

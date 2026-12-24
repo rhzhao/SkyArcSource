@@ -1,0 +1,458 @@
+--- ../../../../reviews/R6/07/input/P1/layout.rs	2026-12-20 04:42:15
++++ layout.rs	2026-12-20 04:52:31
+@@ -1,5 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R6 (v6).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R7 (v7).
+ //!
++//! R7 on top of R6, no new format. (A) Every entry that reads, checks or
++//! builds a table has a variant with an explicit `abi`; the bare entries
++//! accept the base ABI only, `frame_fits` now included; `abi_agree` states
++//! the rule that all sources must name the same ABI. (B) Three contracts are
++//! functions now: exclusive allocation (`claimed`, `claim`, `unclaim`, used
++//! inside every commit), scrubbing wrong rows (`rows_justified`,
++//! `scrub_rows`, `drop_row`, `clear_rows`) and retirement (`retire_entry`,
++//! `names_slot`, `retirable`).
++//! R7 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R6 on top of R5. (A) An optional ABI variant, `MAGIC_ROWS`, keeps an 8-bit
+ //! mask of rows known to be empty in the free high byte of the coarse page
+ //! word, so a query on such a row is lit without touching its page. A table
+@@ -287,7 +297,29 @@
+ #[inline(always)]
+ pub fn depth(x: f32) -> bool {
+     x.abs() < DEPTH_MAX
++}
++/// R7: the two layout versions that exist. Anything else is refused everywhere.
++pub fn abi_known(abi: u32) -> bool {
++    abi == MAGIC || abi == MAGIC_ROWS
++}
++/// R7: the ABI a column configuration asks for. The column configuration (part
++/// of the S6 key) is the single source of the ABI; the directory header, the
++/// control block and every `abi` argument must equal this value.
++pub fn columns_abi(columns: u32) -> u32 {
++    if columns & COL_ROWS != 0 {
++        MAGIC_ROWS
++    } else {
++        MAGIC
++    }
+ }
++/// R7: all sources must agree. Some(abi) when the list is not empty, every
++/// element is the same and that value is a known ABI. Typical call:
++/// `abi_agree(&[columns_abi(columns), dir.abi(), control_version])`.
++/// None means: bind nothing, use the original path.
++pub fn abi_agree(sources: &[u32]) -> Option<u32> {
++    let first = *sources.first()?;
++    (abi_known(first) && sources.iter().all(|s| *s == first)).then_some(first)
++}
+ /// Both values are zero of either sign. Real planes never produce such a pair
+ /// (hi >= lo + 2 PAD), so it is treated as zero fill: no proof.
+ #[inline(always)]
+@@ -844,6 +876,40 @@
+         d.seal_header();
+         Ok(d)
+     }
++    /// R7: construction with an explicit ABI. `columns` may or may not carry
++    /// `COL_ROWS`, but it may not contradict `abi`: the base ABI with
++    /// `COL_ROWS` set, or an unknown ABI, is `Fault::Magic`. The header of the
++    /// result always carries exactly `abi`.
++    pub fn with_abi(
++        view: &View,
++        ticket: Ticket,
++        page_cap: u32,
++        flags: u32,
++        columns: u32,
++        abi: u32,
++    ) -> Result<DirBuf, Fault> {
++        if !abi_known(abi) || (abi == MAGIC && columns & COL_ROWS != 0) {
++            return Err(Fault::Magic);
++        }
++        let columns = if abi == MAGIC_ROWS { columns | COL_ROWS } else { columns };
++        let dir = DirBuf::with_columns(view, ticket, page_cap, flags, columns)?;
++        if dir.abi() != abi {
++            return Err(Fault::Magic);
++        }
++        Ok(dir)
++    }
++    /// R7: `validate_abi` on this directory. The gate before publication, with
++    /// the ABI taken from the caller's configuration, never from `self`.
++    pub fn check(&self, pool_words: usize, sun: V, ticket: Ticket, abi: u32) -> Result<(), Fault> {
++        DirBuf::validate_abi(&self.words, pool_words, sun, ticket, abi)
++    }
++    /// R7: withdraws the whole row mask of an entry. Page number, stamp and
++    /// state stay. A no-op under the base ABI, where the byte is zero anyway.
++    pub fn clear_rows(&mut self, ci: usize) {
++        if ci < self.cells() {
++            self.words[HEAD_WORDS + COARSE_WORDS * ci + 2] &= PAGE_MASK;
++        }
++    }
+     /// Private copy for the next ticket. Untouched entries and their columns
+     /// keep their proofs, the caller invalidates every footprint that changed
+     /// before publishing. The ticket comes from S6, never from this table.
+@@ -1427,6 +1493,10 @@
+     if all_min.is_some_and(|m| m.len() != pages.w() * pages.h()) {
+         return Err(Fault::Grid);
+     }
++    // R7 exclusive allocation: the slots this directory already names. Every
++    // page the callback returns must claim a slot nobody in this directory
++    // holds, in the whole-pool and in the direct path alike.
++    let mut held = claimed(&dir.words)?;
+     let cw = dir.words[H_CW] as usize;
+     let lower = dir.words[H_FLAGS] & FLAG_LOWER != 0;
+     let mode = dir.words[H_AUX_MODE] & 3;
+@@ -1491,6 +1561,8 @@
+                     return Err(Fault::Pool);
+                 }
+                 dirty.retired.push(old.page - 1);
++                // This entry is about to be rewritten and no longer holds it.
++                unclaim(&mut held, old.page - 1);
+             }
+             // A page was wanted and the budget refused it.
+             let mut missed = false;
+@@ -1513,6 +1585,10 @@
+                             if p == 0 || p > dir.words[H_PAGE_CAP] || c == 0 || c >= CODE_LIMIT {
+                                 return Err(Fault::Pool);
+                             }
++                            // A slot another entry of this directory holds is a breach.
++                            if !claim(&mut held, dir.words[H_PAGE_CAP], p - 1) {
++                                return Err(Fault::Pool);
++                            }
+                             page = p;
+                             code = c;
+                         }
+@@ -1557,7 +1633,8 @@
+             // An entry without a page therefore keeps an empty mask: a missing
+             // page stays ambiguous and can never look like an empty row.
+             if entry.seal & 3 >= 2 && entry.page != 0 {
+-                let _ = dir.set_rows(ci, empty_rows(valid, &ph));
++                // R7: through the checked setter, the same one S3 may use.
++                let _ = set_rows_checked(dir, ci, empty_rows(valid, &ph), valid, &ph);
+             }
+             // Built, non-empty and without a single unknown cell.
+             let complete = entry.seal & 3 >= 2 && !entry.partial();
+@@ -1628,8 +1705,173 @@
+     // commit rebuilds it. A caster spanning several tiles clears all of them.
+     write_super(dir, p, true);
+     p
++}
++
++// ---- R7 contracts as functions: exclusive allocation -----------------------
++
++/// Bitmap, one bit per slot, of the slots the entries of one directory name.
++/// `Fault::Check` when two entries name the same slot, a page number exceeds
++/// the header capacity, or the capacity itself is out of range; `Fault::Size`
++/// for a truncated table. Page numbers are the low 24 bits of the page word.
++/// Exclusive inside ONE directory. Whether an older directory still names a
++/// slot is the retirement question, see `retirable`.
++pub fn claimed(words: &[u32]) -> Result<Vec<u64>, Fault> {
++    if words.len() < HEAD_WORDS {
++        return Err(Fault::Size);
++    }
++    let cap = words[H_PAGE_CAP];
++    let cells = (words[H_CW] as usize)
++        .checked_mul(words[H_CH] as usize)
++        .ok_or(Fault::Size)?;
++    let end = cells
++        .checked_mul(COARSE_WORDS)
++        .and_then(|n| n.checked_add(HEAD_WORDS))
++        .ok_or(Fault::Size)?;
++    if end > words.len() {
++        return Err(Fault::Size);
++    }
++    if cap >= 1 << 24 {
++        return Err(Fault::Check);
++    }
++    let n = (cap as usize + 63) / 64;
++    let mut held: Vec<u64> = Vec::new();
++    held.try_reserve_exact(n).map_err(|_| Fault::Size)?;
++    held.resize(n, 0);
++    for e in words[HEAD_WORDS..end].chunks_exact(COARSE_WORDS) {
++        let page = e[2] & PAGE_MASK;
++        if page != 0 && !claim(&mut held, cap, page - 1) {
++            return Err(Fault::Check);
++        }
++    }
++    Ok(held)
++}
++/// Takes a slot for one entry. False when the slot is already held, lies
++/// outside the capacity or outside the bitmap. The caller must treat false
++/// as a breach and must not write that slot into an entry.
++pub fn claim(held: &mut [u64], cap: u32, slot: u32) -> bool {
++    if slot >= cap {
++        return false;
++    }
++    let bit = 1u64 << (slot % 64);
++    match held.get_mut((slot / 64) as usize) {
++        Some(w) if *w & bit == 0 => {
++            *w |= bit;
++            true
++        }
++        _ => false,
++    }
++}
++/// Gives a slot back inside the bitmap, when the entry that held it is
++/// rewritten or retired. Says nothing about when the slot may be reused.
++pub fn unclaim(held: &mut [u64], slot: u32) {
++    if let Some(w) = held.get_mut((slot / 64) as usize) {
++        *w &= !(1u64 << (slot % 64));
++    }
++}
++
++// ---- R7 contracts as functions: scrubbing wrong rows -----------------------
++
++/// A row bit is justified by one thing only: the eight cells of that row were
++/// all valid and all EMPTY when the page was written. True when `rows` claims
++/// nothing beyond that.
++pub fn rows_justified(rows: u8, valid: u64, hi: &[f32; PAGE_CELLS]) -> bool {
++    rows & !empty_rows(valid, hi) == 0
++}
++/// The checked way to set a row mask: only bits that `valid` and `hi` of the
++/// page justify, only on an entry that already names its page, and under the
++/// rules of `set_rows` (row ABI, built non-empty entry, never all eight rows).
++/// Returns whether the mask was written. On false the entry keeps its mask.
++pub fn set_rows_checked(
++    dir: &mut DirBuf,
++    ci: usize,
++    rows: u8,
++    valid: u64,
++    hi: &[f32; PAGE_CELLS],
++) -> bool {
++    if ci >= dir.cells() || !rows_justified(rows, valid, hi) || dir.get(ci).page == 0 {
++        return false;
++    }
++    dir.set_rows(ci, rows)
++}
++/// Keeps only the justified bits of an entry's row mask, given the valid mask
++/// and upper bounds of its page as written. Clears, never sets. Returns the
++/// mask that remains. Zero and no write under the base ABI or out of range.
++pub fn scrub_rows(dir: &mut DirBuf, ci: usize, valid: u64, hi: &[f32; PAGE_CELLS]) -> u8 {
++    if dir.abi() != MAGIC_ROWS || ci >= dir.cells() {
++        return 0;
++    }
++    let keep = dir.rows(ci) & empty_rows(valid, hi);
++    let at = HEAD_WORDS + COARSE_WORDS * ci + 2;
++    dir.words[at] = (dir.words[at] & PAGE_MASK) | (keep as u32) << ROWS_SHIFT;
++    keep
++}
++/// Withdraws one row: a cell of it is no longer certain, so the shortcut for
++/// the whole row is void. Returns whether the bit was set. Never sets a bit.
++pub fn drop_row(dir: &mut DirBuf, ci: usize, row: u32) -> bool {
++    if dir.abi() != MAGIC_ROWS || ci >= dir.cells() || row >= 8 {
++        return false;
++    }
++    let at = HEAD_WORDS + COARSE_WORDS * ci + 2;
++    let bit = 1u32 << (ROWS_SHIFT + row);
++    let was = dir.words[at] & bit != 0;
++    dir.words[at] &= !bit;
++    was
+ }
+ 
++// ---- R7 contracts as functions: retirement ---------------------------------
++
++/// Retires one coarse entry of a PRIVATE directory: the entry becomes
++/// `Coarse::UNKNOWN` with no page and no stamp, its row mask, near word and
++/// aux entry are cleared, and the summary tile above it makes no claim until
++/// a commit rebuilds it. Returns the slot the entry named, once. The pool is
++/// not touched and nothing here decides when the slot may be reused.
++pub fn retire_entry(dir: &mut DirBuf, ci: usize) -> Option<u32> {
++    if ci >= dir.cells() {
++        return None;
++    }
++    let page = dir.get(ci).page;
++    dir.set(ci, Coarse::UNKNOWN);
++    dir.set_near(ci, 0);
++    dir.set_aux(ci, [0; AUX_WORDS]);
++    let cw = dir.words[H_CW];
++    let (x, y) = (ci as u32 % cw, ci as u32 / cw);
++    let cell = Rect {
++        x0: x,
++        y0: y,
++        x1: x + 1,
++        y1: y + 1,
++    };
++    write_super(dir, cell, true);
++    if page != 0 {
++        Some(page - 1)
++    } else {
++        None
++    }
++}
++/// Whether any entry of a directory names the slot. The state of the entry is
++/// not consulted: a named slot counts even on an entry that claims nothing.
++pub fn names_slot(words: &[u32], slot: u32) -> bool {
++    if words.len() < HEAD_WORDS || slot >= PAGE_MASK {
++        return false;
++    }
++    let cells = (words[H_CW] as usize).saturating_mul(words[H_CH] as usize);
++    let end = HEAD_WORDS
++        .saturating_add(cells.saturating_mul(COARSE_WORDS))
++        .min(words.len());
++    words[HEAD_WORDS..end]
++        .chunks_exact(COARSE_WORDS)
++        .any(|e| e[2] & PAGE_MASK == slot + 1)
++}
++/// Half of the retirement rule: true when none of the listed directories
++/// names the slot any more. The caller lists every directory that is live,
++/// kept as previous, or still referenced by a frame in flight. The other
++/// half, that the last GPU use of the last directory naming the slot has
++/// completed, is the owner's completion watermark. Both must hold before a
++/// slot returns to the free list or its stamp is cleared.
++pub fn retirable(slot: u32, in_flight: &[&[u32]]) -> bool {
++    !in_flight.iter().any(|w| names_slot(w, slot))
++}
++
+ /// C02 `light07::classify` with its bad-number guards. 0 ambiguous, 1 lit,
+ /// 2 dark. `range` is one fine cell or a complete coarse pair. Every value is
+ /// checked before the comparisons, so the result does not rely on how NaN or
+@@ -2003,8 +2245,18 @@
+ /// longer than the table, a pool of zero pages is legal with any placeholder,
+ /// and nothing is taken modulo the page size.
+ pub fn frame_fits(words: &[u32], frame: [u32; 4]) -> bool {
++    // R7: the bare entry accepts the base ABI only. A row-mask table fits
++    // nothing here and needs `frame_fits_abi(.., MAGIC_ROWS)`.
++    frame_fits_abi(words, frame, MAGIC)
++}
++/// R7: the same length gate for an explicit ABI. `abi` comes from the caller's
++/// configuration. A directory whose header does not carry exactly `abi`, or
++/// an unknown `abi`, fits nothing.
++pub fn frame_fits_abi(words: &[u32], frame: [u32; 4], abi: u32) -> bool {
+     let [snapshot, epoch, dir_words, pool_words] = frame;
+-    words.len() >= HEAD_WORDS
++    abi_known(abi)
++        && words.len() >= HEAD_WORDS
++        && words[H_MAGIC] == abi
+         && snapshot != 0
+         && epoch != 0
+         && words[H_SNAPSHOT] == snapshot
+@@ -2021,7 +2273,7 @@
+         + b.staging_pages as u64 * PAGE_BYTES as u64
+ }
+ 
+-// R3 to R6: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R7: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -3192,9 +3444,123 @@
+     }
+     fn p_as(_: &PoolBuf, code: u32, owner: u32, valid: u64, h: &[f32; 64], l: &[f32; 64]) -> [u32; PAGE_WORDS] {
+         page_words(code, owner, valid, h, l).unwrap()
++    }
++
++    #[test]
++    fn explicit_abi_everywhere() {
++        let (hi, lo) = scene();
++        let v = view([16, 16]);
++        assert!(abi_known(MAGIC) && abi_known(MAGIC_ROWS) && !abi_known(0) && !abi_known(MAGIC + 2));
++        assert_eq!((columns_abi(0), columns_abi(COL_NEAR | COL_ROWS)), (MAGIC, MAGIC_ROWS));
++        assert_eq!(abi_agree(&[MAGIC_ROWS, MAGIC_ROWS, MAGIC_ROWS]), Some(MAGIC_ROWS));
++        assert_eq!(abi_agree(&[MAGIC, MAGIC_ROWS]), None);
++        assert_eq!(abi_agree(&[]), None);
++        assert_eq!(abi_agree(&[5, 5]), None);
++        // Construction: the header always carries exactly the requested ABI.
++        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap().abi(), MAGIC_ROWS);
++        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, COL_ROWS, MAGIC_ROWS).unwrap().abi(), MAGIC_ROWS);
++        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC).unwrap().abi(), MAGIC);
++        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, COL_ROWS, MAGIC).err(), Some(Fault::Magic));
++        assert_eq!(DirBuf::with_abi(&v, T, 8, 3, 0, 5).err(), Some(Fault::Magic));
++        // Every gate takes the ABI from the caller. The bare gates are base only.
++        let mut rows = DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap();
++        let mut pool = PoolBuf::new(8).unwrap();
++        let mut dirty = Dirty::default();
++        commit_strip(T, v.whole(), &hi, &lo, &mut rows, &mut pool, &Policy::default(), &mut dirty).unwrap();
++        rows.seal_header();
++        let n = pool.words.len();
++        let f = [7, 1, rows.words.len() as u32, n as u32];
++        assert_eq!(rows.check(n, S, T, MAGIC_ROWS), Ok(()));
++        assert_eq!(rows.check(n, S, T, MAGIC), Err(Fault::Magic));
++        assert!(frame_fits_abi(&rows.words, f, MAGIC_ROWS));
++        assert!(!frame_fits(&rows.words, f));
++        assert!(!frame_fits_abi(&rows.words, f, MAGIC));
++        assert!(!frame_fits_abi(&rows.words, f, 5));
++        let (base, bpool, _) = build([16, 16], 8, &hi, &lo);
++        let fb = frame(&base, &bpool);
++        assert!(frame_fits(&base.words, fb) && frame_fits_abi(&base.words, fb, MAGIC));
++        assert!(!frame_fits_abi(&base.words, fb, MAGIC_ROWS));
++        // All sources must agree before anything is bound.
++        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), rows.abi(), MAGIC_ROWS]), Some(MAGIC_ROWS));
++        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), base.abi(), MAGIC_ROWS]), None);
++        assert_eq!(abi_agree(&[columns_abi(COL_ROWS), rows.abi(), MAGIC]), None);
+     }
+ 
+     #[test]
++    fn contracts_as_functions() {
++        let (hi, lo) = scene();
++        let v = view([16, 16]);
++        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        // Exclusive allocation inside one directory.
++        let mut held = claimed(&dir.words).unwrap();
++        assert_eq!(held, vec![0b11u64]);
++        assert!(!claim(&mut held, 8, 0) && !claim(&mut held, 8, 1));
++        assert!(claim(&mut held, 8, 5) && !claim(&mut held, 8, 5));
++        assert!(!claim(&mut held, 8, 8));
++        unclaim(&mut held, 5);
++        assert!(claim(&mut held, 8, 5));
++        let mut twice = DirBuf { words: dir.words.clone() };
++        let e = twice.get(2);
++        twice.set(
++            1,
++            Coarse {
++                hi: 10.0,
++                lo: f32::NEG_INFINITY,
++                page: e.page,
++                seal: State::Upper as u32 | 9 << 2,
++            },
++        );
++        assert_eq!(claimed(&twice.words).err(), Some(Fault::Check));
++        // A callback that hands out a slot the directory already holds is refused.
++        type Out = Result<Option<(u32, u32)>, Fault>;
++        let mut part = DirBuf::new(&v, 7, 1, 8, 3).unwrap();
++        let mut dirty = Dirty::default();
++        let mut same = |_: u32, _: u64, _: &[f32; PAGE_CELLS], _: &[f32; PAGE_CELLS]| -> Out { Ok(Some((1, 7))) };
++        let r = commit_strip_with(T, v.whole(), &hi, &lo, None, &mut part, &mut same, &Policy::default(), &mut dirty);
++        assert_eq!(r, Err(Fault::Pool));
++        // Retirement of an entry, and when its slot may go back.
++        assert!(names_slot(&dir.words, 0) && names_slot(&dir.words, 1) && !names_slot(&dir.words, 2));
++        let mut next = dir.fork(8, 2).unwrap();
++        assert_eq!(retire_entry(&mut next, 2), Some(0));
++        assert_eq!(retire_entry(&mut next, 2), None);
++        assert_eq!(retire_entry(&mut next, 99), None);
++        assert_eq!(next.get(2), Coarse::UNKNOWN);
++        next.seal_header();
++        let t2 = Ticket { snapshot: 8, epoch: 2 };
++        assert_eq!(DirBuf::validate(&next.words, pool.words.len(), S, t2), Ok(()));
++        // The old generation still names the slot: not retirable until it is gone.
++        assert!(!retirable(0, &[&dir.words[..], &next.words[..]]));
++        assert!(retirable(0, &[&next.words[..]]));
++        assert!(!retirable(1, &[&next.words[..]]));
++        assert!(retirable(0, &[]));
++        // Scrubbing rows: clears, never sets.
++        let mut r = DirBuf::with_abi(&v, T, 8, 3, 0, MAGIC_ROWS).unwrap();
++        let mut rp = PoolBuf::new(8).unwrap();
++        let mut d = Dirty::default();
++        commit_strip(T, v.whole(), &hi, &lo, &mut r, &mut rp, &Policy::default(), &mut d).unwrap();
++        assert!(r.set_rows(2, 0b0000_0111));
++        let mut cells = [10.0f32; 64];
++        for cell in cells.iter_mut().take(16) {
++            *cell = EMPTY[0]; // rows 0 and 1 are empty
++        }
++        assert!(rows_justified(0b11, !0, &cells) && !rows_justified(0b111, !0, &cells));
++        assert!(!rows_justified(0b11, !0 ^ 1, &cells)); // one unknown cell voids row 0
++        assert_eq!(scrub_rows(&mut r, 2, !0, &cells), 0b11);
++        assert_eq!(r.rows(2), 0b11);
++        assert!(drop_row(&mut r, 2, 0) && !drop_row(&mut r, 2, 0) && !drop_row(&mut r, 2, 8));
++        assert_eq!(r.rows(2), 0b10);
++        let page = r.get(2).page;
++        r.clear_rows(2);
++        assert_eq!((r.rows(2), r.get(2).page), (0, page));
++        // Under the base ABI these do nothing.
++        let mut b = DirBuf { words: dir.words.clone() };
++        assert_eq!(scrub_rows(&mut b, 2, !0, &cells), 0);
++        assert!(!drop_row(&mut b, 2, 0));
++        b.clear_rows(2);
++        assert_eq!(b.words, dir.words);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

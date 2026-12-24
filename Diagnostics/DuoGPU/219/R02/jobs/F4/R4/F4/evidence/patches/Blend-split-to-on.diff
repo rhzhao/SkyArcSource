@@ -1,0 +1,18 @@
+--- Blend-split/hardware.metal
++++ Blend-on/hardware.metal
+@@ -4726,6 +4726,9 @@
+     metal::float3 _e28 = metal::fwidth(s_21.local);
+     float footprint = metal::max(0.01, metal::length(_e28));
+     bool _e31 = at_night(g);
++    if (!_e31 && metal::smoothstep(3290.0, 5180.0, f4Distance) == 0.0) {
++        return metal::float4(0.0);
++    }
+     if (_e31) {
+         if (airport_1 || metal::all(metal::abs(metal::float3(p_70).xz - metal::float2(2496.0, -3072.0)) < metal::float2(2048.0, 2560.0))) {
+             metal::float3 _e44 = night_scene(s_21, p_70, n_32, footprint, g, noise_tex, repeat_samp, twilight_map, nativeScene, surfaceColors, blocks, _buffer_sizes);
+@@ -10048,4 +10051,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R4 Blend split
++// duo219 F4-R4 Blend on

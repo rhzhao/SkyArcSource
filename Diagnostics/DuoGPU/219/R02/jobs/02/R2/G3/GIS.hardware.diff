@@ -1,0 +1,40 @@
+--- A/hardware.metal
++++ GIS/hardware.metal
+@@ -1894,6 +1894,7 @@
+     return Bounce {hi, {}, metal::mix(_e213, _e214, haze_4), 1.0 - metal::smoothstep(8200.0, 12600.0, hi)};
+ }
+ 
++// duo219 R02 G3 in-place split
+ Bounce scene_ray(
+     metal::float3 p_20,
+     metal::float3 r_3,
+@@ -1919,6 +1920,7 @@
+         Bounce _e17 = hit_3;
+         return _e17;
+     }
++    const bool g3Glass = !water_1;
+     float _e21 = g.canopy_origin.z;
+     if (_e21 < 0.5) {
+         Bounce _e24 = hit_3;
+@@ -1926,7 +1928,7 @@
+         hit_3 = _e25;
+     }
+     float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
+-    if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
++    if (g3Glass || (metal::abs(p_20.z) < 7750.0)) {
+         float _e41 = hit_3.d;
+         float limit_6 = metal::min(reach_5, _e41);
+         CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
+@@ -1936,10 +1938,10 @@
+         }
+     }
+     float _e65 = hit_3.d;
+-    if (((r_3.y <= 0.78) && (!(water_1) || (r_3.y > 0.0))) && (_e65 > 6.0)) {
++    if (((r_3.y <= 0.78) && (g3Glass || (r_3.y > 0.0))) && (_e65 > 6.0)) {
+         float _e70 = hit_3.d;
+         metal::float2 _e72 = reliefHit(p_20, r_3, _e70, 6.0, nativeRelief);
+-        if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
++        if ((_e72.y >= 0.0) && (g3Glass || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
+             Bounce _e89 = terrainReturn(p_20, r_3, _e72.x, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+             hit_3 = _e89;
+         }

@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""intake · M1 R3 收件验证器（取代 R2 的 frames_index.py）。只读，不依赖构建号。
+
+    python3 -B intake.py --out <目录> --baseline-src <src218> --a1 <A1 目录>
+        --images <运行批次目录>…            每个目录下的 <批次>/<运行>/run.json，或直接是运行目录
+        --proof <构建号>=<该包 proof/src>…   提供 bench219/<臂>/<库>.metal 源文和该构建的 scene.rs
+        [--libs <构建号>=<目录>…]            另外的库源文目录，结构为 <名字>/<库>.metal（如 planes.py 的产物）
+        [--m1 <msl219 check --json 报告>…]   带 cand_sha256 的 M1 收据，按库指纹绑定
+        [--pair <M5 gi-pair report.json>…]   只转述其自报状态并核对运行编号与登记指纹
+        [--no-hash]                          不重算 complete.json 里的文件指纹
+
+每个运行逐字段给出三种状态之一：
+    已证  本工具自己读到并核对过，写明依据
+    缺失  没有可核对的材料，写明缺什么。缺失不是通过
+    违例  读到了，且与规则或其他记录矛盾
+不在本工具能力内的字段（逐像素、命中、相机、同代快照、编译）恒为缺失并单列。
+退出码：有违例 1，否则 0。0 只表示没有读到矛盾，不表示证据齐全。
+"""
+import csv
+import hashlib
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import msl219  # noqa: E402
+
+LIB_ID = {0: 'raster', 1: 'hardware', 2: 'daylight', 3: 'clear_dusk', 4: 'nocturnal', 5: 'night'}
+HOST_ARMS = ('A', 'VS', 'VO', 'V')        # 不换库的臂，库必须是 A 原文
+OUT_OF_SCOPE = ('逐像素一致', '命中图元与距离', '相机位姿', '同代快照与各效果发布代号', 'Metal 编译与寄存器')
+_RULE_FNS = ('use_daylight', 'use_clear_dusk', 'use_night_town')
+
+
+def _rule_text(scene_rs):
+    text = Path(scene_rs).read_text(encoding='utf-8')
+    out = []
+    for fn in _RULE_FNS:
+        m = re.search(r'^fn %s\(.*?^}' % fn, text, re.S | re.M)
+        out.append(m.group(0) if m else '')
+    out += re.findall(r'self\.experiment218\.library\s*=[^\n]*\n(?:\s*else[^\n]*\n)*', text)
+    out += re.findall(r'if self\.nocturnal[^\n]*experiment218\.library\s*=\s*4[^\n]*', text)
+    return out
+
+
+def expected_library(period, quality, weather, nocturnal_loaded):
+    """按 src218 scene.rs:28-42、87-103、1123-1127 的飞行选库规则。返回 (允许的编号集合, 说明)。"""
+    if quality != 1:
+        return {1}, '非均衡档走 hardware'
+    if period == 0:
+        return {2}, '均衡白天走 daylight'
+    if period == 1:
+        return ({3}, '均衡晴黄昏走 clear_dusk') if weather == 0 else ({2}, '均衡非晴黄昏走 daylight')
+    if period == 2:
+        return {1}, '暮光走 hardware'
+    if period == 3:
+        if nocturnal_loaded is True:
+            return {4}, '均衡夜间且 nocturnal 已加载'
+        if nocturnal_loaded is False:
+            return {1}, '均衡夜间但 nocturnal 未加载，主库记 1'
+        return set(), '夜间需要 lab.libs.nocturnal.loaded 才能判定'
+    return set(), '未知时段'
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+class Run:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.fields = {}
+
+    def put(self, name, state, text):
+        self.fields[name] = {'state': state, 'text': text}
+
+    def js(self, rel):
+        p = self.path / rel
+        try:
+            return json.loads(p.read_text(encoding='utf-8')) if p.is_file() else None
+        except ValueError:
+            return None
+
+
+def examine(run, ctx):
+    meta = run.js('run.json') or {}
+    build, arm = meta.get('build'), meta.get('arm', '?')
+    period, quality, weather = meta.get('period'), meta.get('quality'), meta.get('weather')
+    run.head = {'run': meta.get('run'), 'build': build, 'arm': arm, 'plane': meta.get('plane'), 'period': period,
+                'quality': quality, 'weather': weather, 'mode': meta.get('mode')}
+    known = ctx['known'].get(build, {})
+    nora = run.js('data/nora219.json') or run.js('data/photos219.json')
+    # ---- 路由记录
+    rows, route = [], run.path / 'data' / 'route218.csv'
+    if route.is_file():
+        with open(route, newline='') as fh:
+            rows = list(csv.DictReader(fh))
+    if not rows:
+        for f in ('选臂', '单一库', '选库规则', '库来源', '库源文', 'M1 静审'):
+            run.put(f, '缺失', '没有 data/route218.csv 记录')
+        sha = lid = None
+    else:
+        keys = Counter((r['library'], r['library_sha256'], r.get('library_origin', ''), r['requested'], r['actual'],
+                        r.get('arm', ''), r.get('resources', '')) for r in rows)
+        (lid, sha, origin, req, act, rarm, res), n = keys.most_common(1)[0]
+        lid = int(lid)
+        if len(keys) == 1:
+            run.put('单一库', '已证', '%d 行全部为 library=%d %s… resources=%s' % (n, lid, sha[:12], res))
+        else:
+            run.put('单一库', '违例', '%d 行里出现 %d 种库或选择组合' % (len(rows), len(keys)))
+        if req == act == arm == rarm:
+            run.put('选臂', '已证', 'route 的 requested、actual、arm 与 run.json 都是 %s' % arm)
+        else:
+            run.put('选臂', '违例', 'run.json=%s route arm=%s requested=%s actual=%s' % (arm, rarm, req, act))
+        # 选库规则：先确认该构建的 scene.rs 选库代码与 218 相同
+        libs = ((nora or {}).get('lab') or {}).get('libs') or {}
+        noct = libs.get('nocturnal', {}).get('loaded') if libs else None
+        if build not in ctx['rule_ok']:
+            run.put('选库规则', '缺失', '没有构建 %s 的 scene.rs，无法确认选库规则与 218 相同' % build)
+        elif not ctx['rule_ok'][build]:
+            run.put('选库规则', '缺失', '构建 %s 的 scene.rs 选库代码与 218 不同，规则需重写' % build)
+        elif meta.get('mode') not in ('nora-photos', 'photos', 'nora', 'route', 'timed', 'flight'):
+            run.put('选库规则', '缺失', '模式 %s 是否属于飞行选库路径未核对' % meta.get('mode'))
+        else:
+            want, why = expected_library(period, quality, weather, noct)
+            if not want:
+                run.put('选库规则', '缺失', why)
+            elif lid in want:
+                run.put('选库规则', '已证', '时段 %s 画质 %s 天气 %s：%s，实际 %d' % (period, quality, weather, why, lid))
+            else:
+                run.put('选库规则', '违例', '时段 %s 画质 %s 天气 %s：%s，实际却是 %d %s' % (period, quality, weather, why, lid, LIB_ID.get(lid)))
+        # 库来源：换库的臂不得静默回 A，不换库的臂必须是 A 原文
+        a1 = msl219.A1_SHA.get(LIB_ID.get(lid, ''), None)
+        if arm in HOST_ARMS:
+            ok = origin == 'A' and sha == a1
+            run.put('库来源', '已证' if ok else '违例', '不换库的臂，origin=%s，指纹%s A1 %s' % (origin, '等于' if sha == a1 else '不等于', LIB_ID.get(lid)))
+        elif origin == arm and sha != a1:
+            run.put('库来源', '已证', 'origin=%s 且指纹不是 A1 原文' % origin)
+        else:
+            run.put('库来源', '违例', '换库的臂却 origin=%s，指纹%s A1 原文（静默回 A）' % (origin, '等于' if sha == a1 else '不等于'))
+        # 库源文与 M1 静审
+        src = known.get(sha) or ({'A1': ('A', LIB_ID.get(lid))} if sha == a1 else {}).get('A1')
+        if src and src[1] != LIB_ID.get(lid):
+            run.put('库源文', '违例', 'library=%d 却对到 %s/%s' % (lid, src[0], src[1]))
+        elif src:
+            run.put('库源文', '已证', '指纹对到 %s/%s.metal（本工具重算）' % src)
+        else:
+            claim = [name for name, shas in ctx['claims'] if sha in shas]
+            run.put('库源文', '缺失', '没有见到这份库的源文' + ('；指纹只出现在登记表 %s，属对方自报' % claim[0] if claim else '，指纹未知'))
+        rec = ctx['receipts'].get(sha)
+        if src and src[0] == 'A':
+            run.put('M1 静审', '已证', 'A 原文，无需检查')
+        elif rec:
+            fails = sum(f['level'] == 'FAIL' for f in rec['findings'])
+            warns = sum(f['level'] == 'WARN' for f in rec['findings'])
+            loose = [k for k in ('waive', 'allow_missing', 'allow_bind', 'allow_ray_kernel') if rec.get(k)]
+            run.put('M1 静审', '违例' if fails else '已证', '%s：FAIL %d · WARN %d，模式 %s，放行选项 %s。只是静态结论' % (
+                rec['_file'], fails, warns, rec.get('mode'), {k: rec[k] for k in loose} or '无'))
+        else:
+            run.put('M1 静审', '缺失', '没有按该库指纹绑定的 M1 收据（需要 msl219.py check --json 的 cand_sha256）')
+    # ---- 平面
+    if meta.get('plane') is None:
+        run.put('诊断平面', '已证', '非诊断运行，无平面')
+    elif not meta.get('plane_sha'):
+        run.put('诊断平面', '缺失', 'run.json 有 plane=%s 但没有 plane_sha' % meta['plane'])
+    elif not sha:
+        run.put('诊断平面', '缺失', '有 plane_sha 但没有 route 可对')
+    elif meta['plane_sha'] != sha or meta.get('library_sha256') not in (None, sha):
+        run.put('诊断平面', '违例', 'plane_sha %s…、run.json library_sha256 %s…、route %s… 三者不一致' % (
+            meta['plane_sha'][:12], str(meta.get('library_sha256'))[:12], sha[:12]))
+    else:
+        run.put('诊断平面', '已证', 'plane=%s，plane_sha 等于 route 的库指纹%s' % (
+            meta['plane'], '' if meta.get('library_sha256') else '（run.json 未写 library_sha256）'))
+    # ---- 启动日志
+    log = run.path / 'launch.log'
+    line = re.search(r'^Duo\d+ requested=.*$', log.read_text(errors='replace'), re.M) if log.is_file() else None
+    if not line:
+        run.put('启动日志', '缺失', '没有 launch.log 或其中没有 Duo… requested= 行')
+    else:
+        loaded = dict((n, (o, s)) for n, o, s in re.findall(r'\b(hardware|daylight|clear_dusk|nocturnal|night)=([^:\s]+):(\S+)', line.group(0)))
+        name = LIB_ID.get(lid) if lid is not None else None
+        if sha is None:
+            run.put('启动日志', '缺失', '有启动行但没有 route 可对')
+        elif loaded.get(name, (None, None))[1] == sha:
+            run.put('启动日志', '已证', '启动时加载的 %s 指纹等于 route；night=%s:%s' % ((name,) + loaded.get('night', ('?', '?'))))
+        else:
+            run.put('启动日志', '违例', '启动时加载的 %s 指纹与 route 不同' % name)
+    # ---- 飞行状态
+    flight = run.path / 'data' / 'flight.csv'
+    if not flight.is_file():
+        run.put('飞行状态', '缺失', '没有 data/flight.csv')
+    else:
+        with open(flight, newline='') as fh:
+            fr = list(csv.DictReader(fh))
+        bad = [k for k, want in (('low_power', '0'), ('interrupted', '0'), ('quality', str(quality)), ('period', str(period)), ('weather', str(weather)))
+               if fr and k in fr[0] and any(r[k] != want for r in fr)]
+        absent = [k for k in ('low_power', 'interrupted', 'quality', 'period', 'weather') if fr and k not in fr[0]]
+        if bad:
+            run.put('飞行状态', '违例', '%d 行里这些列不恒等于预期：%s' % (len(fr), bad))
+        elif absent or not fr:
+            run.put('飞行状态', '缺失', '缺列 %s 或无数据行' % absent)
+        elif rows and len(fr) != len(rows):
+            run.put('飞行状态', '违例', 'flight %d 行，route %d 行' % (len(fr), len(rows)))
+        else:
+            run.put('飞行状态', '已证', '%d 行 low_power、interrupted 全 0，画质、时段、天气恒定且与 run.json 一致' % len(fr))
+    # ---- 结束状态
+    if nora is None:
+        run.put('结束状态', '缺失', '没有 data/nora219.json 或 photos219.json')
+    else:
+        lab = nora.get('lab') or {}
+        bad = [k for k, v in (('interrupted', nora.get('interrupted')), ('recovery', nora.get('recovery')), ('run.recovery', meta.get('recovery')),
+                              ('end_low_power', nora.get('end_low_power')), ('lab.partial', lab.get('partial'))) if v not in (False, 0, '')]
+        if bad:
+            run.put('结束状态', '违例', '这些字段不是干净值：%s' % bad)
+        elif str(nora.get('build')) != str(build) or nora.get('run') != meta.get('run'):
+            run.put('结束状态', '违例', '结束记录的构建或运行编号与 run.json 不同')
+        elif rows and nora.get('rows') not in (None, len(rows)):
+            run.put('结束状态', '违例', '结束记录 rows=%s，route %d 行' % (nora.get('rows'), len(rows)))
+        else:
+            run.put('结束状态', '已证', '未中断、非恢复、结束时非省电、lab.partial 为空，构建与运行编号一致')
+    # ---- 文件指纹与逐帧
+    comp = run.js('complete.json')
+    frames = []
+    if not comp or 'hashes' not in comp:
+        run.put('文件指纹', '缺失', '没有 complete.json 的 hashes')
+    elif ctx['no_hash']:
+        run.put('文件指纹', '缺失', '按 --no-hash 未重算')
+    else:
+        bad = [rel for rel, want in comp['hashes'].items() if not (run.path / rel).is_file() or sha_file(run.path / rel) != want]
+        run.put('文件指纹', '违例' if bad else '已证', ('%d 个文件与 complete.json 不符：%s' % (len(bad), bad[:3])) if bad
+                else '%d 个文件重算后与 complete.json 一致' % len(comp['hashes']))
+    by_serial = {r['serial']: r for r in rows}
+    data = run.path / 'data'
+    for f in sorted(data.rglob('*')) if data.is_dir() else []:
+        if f.suffix not in ('.png', '.gp219'):
+            continue
+        rel = str(f.relative_to(run.path))
+        fr = {'file': rel, '已证': [], '缺失': list(OUT_OF_SCOPE), '违例': []}
+        if comp and rel in comp.get('hashes', {}) and run.fields['文件指纹']['state'] == '已证':
+            fr['已证'].append('文件指纹')
+        else:
+            fr['缺失'].append('文件指纹')
+        side = Path(str(f) + '.json')
+        if f.suffix == '.gp219' and side.is_file():
+            try:
+                g = json.loads(side.read_text(encoding='utf-8'))
+            except ValueError:
+                g = {}
+            r = by_serial.get(str(g.get('serial')))
+            checks = (('运行编号', g.get('run') == meta.get('run')), ('平面', g.get('plane') == meta.get('plane')),
+                      ('库指纹对 route 同序号行', bool(r) and g.get('library_sha256') == r['library_sha256']))
+            for name, ok in checks:
+                fr['已证' if ok else '违例'].append(name)
+            fr['缺失'].append('town_sha256、same_command、seal 的含义由 M5 核对')
+        else:
+            fr['缺失'].append('该帧对应的 route 序号（图片没有随附记录）')
+        frames.append(fr)
+    bad = [f['file'] for f in frames if f['违例']]
+    if not frames:
+        run.put('帧文件', '缺失', 'data 下没有 png 或 gp219')
+    else:
+        run.put('帧文件', '违例' if bad else '已证', '%d 张 png、%d 个 gp219%s' % (
+            sum(f['file'].endswith('.png') for f in frames), sum(f['file'].endswith('.gp219') for f in frames),
+            '，其中 %d 个随附记录与运行不符' % len(bad) if bad else '，gp219 随附记录的运行编号、平面、库指纹与 route 一致'))
+    run.frames = frames
+    states = Counter(v['state'] for v in run.fields.values())
+    run.status = '有违例' if states['违例'] else '字段不全' if states['缺失'] else '所列字段已证'
+
+
+def main(argv):
+    opt = {'--images': [], '--proof': [], '--libs': [], '--m1': [], '--pair': [], '--out': [], '--baseline-src': [], '--a1': []}
+    no_hash, i = False, 1
+    while i < len(argv):
+        if argv[i] == '--no-hash':
+            no_hash, i = True, i + 1
+        elif argv[i] in opt:
+            opt[argv[i]].append(argv[i + 1])
+            i += 2
+        else:
+            print(__doc__)
+            return 2
+    if not (opt['--images'] and opt['--out'] and opt['--baseline-src'] and opt['--a1']):
+        print(__doc__)
+        return 2
+    out = Path(opt['--out'][0])
+    out.mkdir(parents=True, exist_ok=True)
+    for lib in msl219.LIBS:
+        if msl219.sha256(msl219.read(Path(opt['--a1'][0]) / (lib + '.metal'))) != msl219.A1_SHA[lib]:
+            print('A1 %s 指纹不符，停止。' % lib)
+            return 2
+    base_rule = _rule_text(Path(opt['--baseline-src'][0]) / 'graphics/src/apple/scene.rs')
+    ctx = {'known': {}, 'rule_ok': {}, 'claims': [], 'receipts': {}, 'no_hash': no_hash}
+    for spec in opt['--proof']:
+        b, _, src = spec.partition('=')
+        b, src = int(b), Path(src)
+        ctx['rule_ok'][b] = all(base_rule) and _rule_text(src / 'graphics/src/apple/scene.rs') == base_rule
+        table = ctx['known'].setdefault(b, {})
+        for f in sorted((src / 'graphics/src/apple/bench219').glob('*/*.metal')):
+            table.setdefault(msl219.sha256(msl219.read(f)), (f.parent.name, f.stem))
+    for spec in opt['--libs']:
+        b, _, src = spec.partition('=')
+        table = ctx['known'].setdefault(int(b), {})
+        for f in sorted(Path(src).glob('*/*.metal')):
+            table.setdefault(msl219.sha256(msl219.read(f)), (f.parent.name, f.stem))
+    for p in opt['--m1']:
+        j = json.loads(Path(p).read_text(encoding='utf-8'))
+        j['_file'] = Path(p).name
+        for sha in (j.get('cand_sha256') or {}).values():
+            ctx['receipts'][sha] = j
+    pairs = []
+    for p in opt['--pair']:
+        j = json.loads(Path(p).read_text(encoding='utf-8'))
+        shas = {s for plane in (j.get('registry') or {}).values() for s in plane.values()}
+        ctx['claims'].append((str(p), shas))
+        pairs.append((p, j))
+    runs = []
+    for root in opt['--images']:
+        root = Path(root)
+        for d in sorted({p.parent for p in list(root.glob('run.json')) + list(root.glob('*/run.json')) + list(root.glob('*/*/run.json'))}):
+            r = Run(d)
+            examine(r, ctx)
+            runs.append(r)
+    names = ['选臂', '单一库', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
+    md = ['# 收件验证 · M1 R3', '', '每格是 已证 / 缺失 / 违例。缺失不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺失：' + '、'.join(OUT_OF_SCOPE) + '。',
+          '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 小结 |', '|---|---|---|---|---|' + '---|' * (len(names) + 1)]
+    for r in runs:
+        h = r.head
+        md.append('| %s | %s | %s | %s | %s/%s | %s | %s |' % (
+            '/'.join(r.path.parts[-2:]), h['build'], h['arm'], h['plane'] or '—', h['period'], h['quality'],
+            ' | '.join(r.fields.get(n, {'state': '缺失'})['state'] for n in names), r.status))
+    md += ['', '## 缺失与违例明细', '']
+    for r in runs:
+        for n in names:
+            f = r.fields.get(n)
+            if f and f['state'] != '已证':
+                md.append('- %s · %s · **%s**：%s' % ('/'.join(r.path.parts[-2:]), n, f['state'], f['text']))
+    pair_out = []
+    if pairs:
+        md += ['', '## M5 配对报告（转述，不是本工具的结论）', '']
+    by_id = {r.head['run']: r for r in runs}
+    for p, j in pairs:
+        notes = []
+        for x in j.get('runs', []):
+            r = by_id.get(x.get('run'))
+            if r is None:
+                notes.append('运行 %s 不在本次收件范围' % x.get('run'))
+            elif r.head['plane'] != x.get('plane'):
+                notes.append('运行 %s 平面 %s，报告写 %s' % (x.get('run'), r.head['plane'], x.get('plane')))
+            elif r.status == '有违例':
+                notes.append('运行 %s 在本工具有违例' % x.get('run'))
+        rec = {'file': str(p), 'self_status': j.get('status'), 'release_approved': j.get('release_approved'), 'review': j.get('review'),
+               'reject': j.get('reject'), 'runs': len(j.get('runs', [])), 'frames': len(j.get('frames', {})), 'notes': notes}
+        pair_out.append(rec)
+        md.append('- `%s`：自报 status=%s，release_approved=%s，review=%s，reject=%s；%d 个运行、%d 帧。本工具核对运行编号与平面：%s' % (
+            p, rec['self_status'], rec['release_approved'], rec['review'], rec['reject'], rec['runs'], rec['frames'], notes or '一致'))
+    c = Counter(r.status for r in runs)
+    md += ['', '共 %d 个运行：%s。' % (len(runs), '，'.join('%s %d' % kv for kv in sorted(c.items())))]
+    (out / 'intake.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
+    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R3', 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
+        'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
+    print(md[-1])
+    return 1 if c['有违例'] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

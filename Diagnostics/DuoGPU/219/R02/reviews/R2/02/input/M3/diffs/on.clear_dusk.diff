@@ -1,0 +1,170 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/A1/clear_dusk.metal	2026-12-19 13:19:46
++++ out/on/clear_dusk.metal	2026-12-20 02:50:57
+@@ -1948,8 +1948,158 @@
+     hit_3.weight = _e112 * metal::exp(-(_e108) * extinction_1);
+     Bounce _e114 = hit_3;
+     return _e114;
++}
++
++// ==== M3 R2 shared reflected-scene hit record · begin ====
++// Resolve first, shade only the final winner. Same order, bounds, biases and
++// validity read as scene_ray: A's own flying() (untouched, aircraft shaded in
++// place exactly as A) -> reflectedHit (+-0.002 m, equal distance lowest ID) ->
++// material(id).w >= 0.5 && d < limit, city weight evaluated where A does ->
++// reliefHit (r.y <= 0.78, water r.y > 0, d > 6, water 0.26 m shore gate,
++// |z| < 7750). Deferred: building_light (+ surface_hit) and terrainReturn.
++// Local to one call, one snapshot of nativeVehicle / nativeScene / nativeRelief /
++// surfaceColors / vehicleColors. Never stored across draws or frames.
++// kind: 0 sky, 1 aircraft, 4 city, 5 terrain, 6 optics off. id: hardware float
++// primitive ID for city / terrain, -1 otherwise (aircraft ID: diag adapter).
++struct M3SceneHit {
++    float d;
++    float id;
++    uint kind;
++    float weight;
++    metal::float3 air;
++};
++
++M3SceneHit m3_scene_hit(
++    metal::float3 p_20,
++    metal::float3 r_3,
++    float fp_1,
++    float dist_3,
++    bool water_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    M3SceneHit h = M3SceneHit {12600.0, -1.0, 0u, 0.0, metal::float3(0.0)};
++    float _e14 = g.optics.x;
++    if (_e14 < 0.5) {
++        h.kind = 6u;
++        return h;
++    }
++    float _e21 = g.canopy_origin.z;
++    if (_e21 < 0.5) {
++        Bounce _e25 = flying(p_20, r_3, Bounce {12600.0, {}, metal::float3(0.0), 0.0}, g, vehicleColors, nativeVehicle, _buffer_sizes);
++        h.d = _e25.d;
++        h.air = _e25.rgb;
++        h.weight = _e25.weight;
++        h.kind = (_e25.weight != 0.0) ? 1u : 0u;
++    }
++    float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
++    if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
++        float _e41 = h.d;
++        float limit_6 = metal::min(reach_5, _e41);
++        // city_ray -> city_query(shadow = false); surface_hit only moves d.
++        metal::float2 _e39 = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
++        if (!(_e39.y < 0.0)) {
++            metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);
++            if (!(_e44.w < 0.5) && (_e39.x < limit_6)) {
++                h.d = _e39.x;
++                h.id = _e39.y;
++                h.kind = 4u;
++                h.weight = 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e39.x);
++            }
++        }
++    }
++    float _e65 = h.d;
++    if (((r_3.y <= 0.78) && (!(water_1) || (r_3.y > 0.0))) && (_e65 > 6.0)) {
++        float _e70 = h.d;
++        metal::float2 _e72 = reliefHit(p_20, r_3, _e70, 6.0, nativeRelief);
++        if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
++            // reliefHit may expand a very short bound to 6.001 m, as in A.
++            h.d = _e72.x;
++            h.id = _e72.y;
++            h.kind = 5u;
++        }
++    }
++    return h;
+ }
+ 
++Bounce m3_scene_shade(
++    metal::float3 p_20,
++    metal::float3 r_3,
++    float fp_1,
++    float dist_3,
++    bool water_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    constant _mslBufferSizes& _buffer_sizes,
++    M3SceneHit h
++) {
++    Bounce hit_3 = Bounce {12600.0, {}, metal::float3(0.0), 0.0};
++    if (h.kind == 6u) {
++        return hit_3;
++    }
++    if (h.kind == 5u) {
++        Bounce _e89 = terrainReturn(p_20, r_3, h.d, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
++        hit_3 = _e89;
++    } else if (h.kind == 4u) {
++        metal::float4 _e44 = material(h.id, surfaceColors, _buffer_sizes);
++        CityHit _e43 = surface_hit(h.d, r_3, _e44);
++        metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++        hit_3 = Bounce {_e43.d, {}, _e47, h.weight};
++    } else if (h.kind == 1u) {
++        hit_3 = Bounce {h.d, {}, h.air, h.weight};
++    }
++    float _e95 = 0.0f;
++    float _e102 = 0.0f;
++    float extinction_1 = (_e102 > 0.0) ? (3.912 / metal::max(1.0, _e95)) : 0.000035;
++    float _e108 = hit_3.d;
++    float _e112 = hit_3.weight;
++    hit_3.weight = _e112 * metal::exp(-(_e108) * extinction_1);
++    return hit_3;
++}
++
++Bounce m3_scene_ray(
++    metal::float3 p_20,
++    metal::float3 r_3,
++    float fp_1,
++    float dist_3,
++    bool water_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    M3SceneHit h = m3_scene_hit(p_20, r_3, fp_1, dist_3, water_1, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    return m3_scene_shade(p_20, r_3, fp_1, dist_3, water_1, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes, h);
++}
++// ==== M3 R2 shared reflected-scene hit record · end ====
++
+ metal::float3 water_radiance(
+     metal::float3 p_21,
+     metal::float3 r_4,
+@@ -1973,7 +2123,7 @@
+     if ((((_e13 < 0.5) || (_e19 > 0.5)) || (dist_4 >= 3900.0)) || (r_4.y <= 0.0)) {
+         return _e9;
+     }
+-    Bounce _e38 = scene_ray(p_21 + metal::float3(0.0, 0.04, 0.0), r_4, dist_4 * 0.001, dist_4, true, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    Bounce _e38 = m3_scene_ray(p_21 + metal::float3(0.0, 0.04, 0.0), r_4, dist_4 * 0.001, dist_4, true, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     return metal::mix(_e9, _e38.rgb, _e38.weight * (1.0 - metal::smoothstep(2350.0, 3900.0, dist_4)));
+ }
+ 

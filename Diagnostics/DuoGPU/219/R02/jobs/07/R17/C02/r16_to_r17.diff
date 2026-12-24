@@ -1,0 +1,165 @@
+--- R16/C02/api.md	2026-12-20 06:59:21
++++ R17/C02/api.md	2026-12-20 07:09:01
+@@ -1,31 +1,41 @@
+-# 07 C02 · R16 api.md（07:08 前发布，按 reviews/R15/07/development.md）
++# 07 C02 · R17 api.md（07:21 前发布，按 reviews/R16/07/development.md）
+ 
+-父本 `reviews/R15/07/input/C02`，与 jobs/07/R15/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R15 稿不改。
+-**只加不破**：R15 及更早的全部签名保留（M2 现用的 `init_decision`/`scene_decision`/`Selector07`/`publish_gate`/`issue`/`blocks_dirs_typed`，S6 现用的 `ImpactAcc07::take(&self)`/`len()`、`blocks_dirs`）。
+-不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md（街区头默认行为不变，guard 仍隔离）。
++父本 `reviews/R16/07/input/C02`，与 jobs/07/R16/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R16 稿不改。
++**旧路径保留**：全部既有签名不变；本版只新增 S6 生产者真正会调用的一个入口，不再提无调用的抽象。
++不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。
+ 
+-## 1. 规范光键：从原 UniformSun 只建一次（解决"准入前 key_sun 未生成"）
++## 1. 跨区旧址、新址与依赖域合并（admit07.rs 新增，对齐 S6 R16 `StableBatch::impact`）
+ ```rust
+-pub struct CanonLight07 { /* 私有：key_sun [u32;3]，w_bits u32，day bool */ }
+-pub fn canon(u: UniformSun) -> Result<CanonLight07, Reject>;      // 只此一处由 uniform 生成
+-impl CanonLight07 {
+-    pub fn key_sun(&self) -> [u32; 3];   pub fn day(&self) -> bool;   pub fn uniform(&self) -> UniformSun;
+-    pub fn matches(&self, u: UniformSun) -> bool;                       // 四分量逐位相同（含 w）
+-    pub fn grant(&self, snapshot: u32, ok: bool) -> BudgetGrant07;     // 向 P2 申请时用的方向键
++impl ImpactAcc07 {
++    /// 一个对象 ID 在本次提交中的净变化：旧址（首次出现前）、新址（最终）、全部运动段盒。
++    pub fn record(&mut self, old: Option<[f32; 6]>, new: Option<[f32; 6]>, path: &[[f32; 6]]);
++    /// 依赖域中的光键变化：新旧上传方向位不同即记 Relight（take → Whole）。
++    pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]);
+ }
+-pub fn budget_matches_canon(g: &BudgetGrant07, c: &CanonLight07, snapshot: u32) -> bool;
+-pub fn prebuild_canon(c: &CanonLight07, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
+-                      blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
+-                      grant: &BudgetGrant07) -> Prebuild07;
+-pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool;           // 绑定后：本帧 uniform 仍是同一规范表示
+ ```
+-- `canon` 检查：`guard_build`（有穷、无次正规、y 正规正、单位）、`sun_gate(w)`、`day_of` 存在，且 `day_of == (w > 0.5)`，即 07 剖面与 blocks 字段一致。失败返回 `Reject`，**不建任何东西**，走 A。
+-- **顺序**：`let c = canon(u)?` → M2 用 `c.grant(...)` 的方向键（`c.day()`、`c.key_sun()`）向 P2 申请**本方向**准入 → `prebuild_canon(&c, …, &grant)`：先判场景（NoCommit）、rt、abi、`budget_matches_canon`（准入方向/键/AS 代号必须与 c 一致），再由 `c.uniform()` 构造 Preflight 并 issue，最后断言 `t.admit.key_sun == c.key_sun()`。→ S6 发票 → 绑定后每帧 `bind_canon(&c, u)`，加上 R8 的 `frame_check`。
+-- 日、昏各自独立：一个 CanonLight07 只对应一个方向；另一方向需要自己的 canon 和准入，不继承。
+-- 结果映射：超预算 → `Original(BindingUnchecked)`；错光（canon 失败、视图 s 不同源、绑定后 bits 变化）→ Original；无能力（rt/abi）→ Original；代不齐 → `NoCommit`。Original 一律走原库/原查询。
++- 写入格式与 S6 `edit_stream` 消费的多重集一一对应：`old` → `Remove{old}`，`new` → `Add{new}`，每段 `path` → `Add{seg}`。`old == new` 且无路径时什么都不记（S6 同样跳过）。跨区瞬移 = 旧址加新址两盒；连续运动另记每段完整运动盒；删除 = 只有旧址；新建 = 只有新址；撤销按 ID 求净变化后再记（新旧相同且无路径即相互抵消）。
++- 依赖域 = (floor、blocks 两方向、太阳光键、base 代)。floor 与两方向由 S6 `ImpactDomain` 自行核对；光键变化用 `record_relight` 记录；base 代用 R16 `bind_base` 绑定。任一不一致 → `take` 返回 Whole → S6 整建。
++- 218/221 没有稳定 ID，只整建，不调用本入口。
+ 
+-## 2. S6 跨区合并：旧代与临时失效
+-- **旧代**：新票整建或局部重建期间，旧对（DIR/POOL 与在途页）只供**已编码的在途帧**使用，直到其完成水位（S6/P2）。新帧在新表发布前一律走 Original（帧首 `Selector07` 的票对不符），不能拿旧代证明服务新世界。
+-- **临时失效**：局部路径（仅将来有稳定 ID 时）中，`Impact07::Regions` 覆盖的格在新证明写入前先置 UNKNOWN，查询得 AMBIG，走原查询，永不判亮或判暗。整页或任何不确定 → `Whole`，整建。
+-- **代号绑定（新增）**：`ImpactAcc07::bind_base(&mut self, base: u32) -> bool`。累积的编辑必须属于同一个 base 代；出现不同 base 时返回 false，并把累积器标为混代，此后 `take` 恒返回 `Whole(GenMismatch)`，直到 `clear`。`take(&self)` 与 `len()` 签名不变。S6 现有的 `StableBatch` 自行比对 base key，可以不调用，调用了只会更严。
+-- 218/221 没有稳定 ID，仍只整建。
++## 2. 投影截断与长影边界（不改代码，明确出处）
++| 项 | 定义 | 出处 |
++|---|---|---|
++| town_sun 投影截断 | 接收点水平距离 ≤ `min((top−floor+0.12)·cot a, 1150·cos a)`，因为城市阴影射线限长 1150 m（t∈[0.58,1150]） | shadow07 `town_reach`/`town_shadow_bounds` |
++| 通用长影 | 太阳正弦 < 0.0523（约 3°）→ None/WHOLE（C05 规则），只用于非 town_sun 的阴影路径 | shadow07 `shadow_reach`/`shadow_bounds` |
++| blocks 投影截断 | 沿预设方向 step 0..=18（每步 64 m，共 1152 m），格号钳位在 0..767；网格外的投影者不进入 blocks | shadow07 `blocks_dirty`（照 218 trace.rs:283） |
++| 发票下限 | y < 0.0523 不发票（走 A）；0.0523 ≤ y < 0.17 标记 low_sun | admit07 `preflight` |
++| blocks 例外 1 | 街区头 `.x/.y/.w` 与尾部记录与光向无关 | shadow07 `DirFreeComponent`（`blocks_component_direction_free`） |
++| blocks 例外 2 | 距边 20 格内的街区头 `.z` 恒为 `4095 | 4095<<12` | shadow07 `GuardCell`（`blocks_cell_direction_free`） |
++| 街区头格号 768 | 只在提案中处理，默认关，不改 A | blockguard07.py |
++
++## 3. 不确定状态只能回原或停帧：M2 复用现有 API 的调用点（M2 R16 m2.rs 行号）
++| 状态 | 现有 API | 结果 | M2 调用点 |
++|---|---|---|---|
++| 世界/AS/blocks/光源代不齐（含多光源代号不一致） | `scene_decision` | NoCommit | m2.rs:665（已接） |
++| 换光（uniform 与规范键不同） | `bind_canon` | Original | m2.rs:927（已接） |
++| 冻结票失配、pass 分裂、RT 关等 | `Selector07::decide` | Original 或 NoCommit | m2.rs:930（已接） |
++| 预算未准入或准入方向/代不符 | `prebuild_canon` / `budget_matches_canon` | Original，不建表 | 发票前（m2.rs:1469 起 canon 之后）；运行中准入失效即不绑定表 → 帧首无表 → Original |
++| 撤票 | `on_revoke(decided, encoded)` | 未编码：Table → Original；已编码：保持 | 撤票事件处理处，在 `Selector07::revoke()` 之前调用 |
++| 发布前世界变化 | `publish_gate` | KeepOld 或 NoCommit | m2.rs:1051（已接） |
++| 无任何 07 资源 | `arbitrate` 的 `scene: None` 分支 | Original（无表启动） | 无 Pair 时直接走 A，不能停帧 |
++不会产生 Table 以外的"不确定放行"：以上每条要么回原，要么停帧（NoCommit）。
+--- R16/C02/admit07.rs	2026-12-20 07:00:25
++++ R17/C02/admit07.rs	2026-12-20 07:09:36
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -991,6 +991,33 @@
+     }
+     pub fn base(&self) -> Option<u32> {
+         self.base
++    }
++    /// R17: the net change of ONE object id in this commit, in exactly the multiset S6
++    /// `StableBatch::impact` consumes (edit_stream): old position -> Remove, final
++    /// position -> Add, every motion segment box -> Add. Unchanged with no path -> nothing
++    /// (S6 skips it too). Cross-region teleport = old + new; delete = old only; create =
++    /// new only; undo is folded into the net change by the caller before recording.
++    pub fn record(&mut self, old: Option<[f32; 6]>, new: Option<[f32; 6]>, path: &[[f32; 6]]) {
++        if old == new && path.is_empty() {
++            return;
++        }
++        if let Some(bounds) = old {
++            self.edits.push(Edit07::Remove { bounds });
++        }
++        if let Some(bounds) = new {
++            self.edits.push(Edit07::Add { bounds });
++        }
++        for &bounds in path {
++            self.edits.push(Edit07::Add { bounds });
++        }
++    }
++    /// R17: a change of the light key inside the dependency domain (uploaded direction
++    /// bits). Different bits -> a Relight edit, so take() returns Whole.
++    pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]) {
++        if old_key != new_key {
++            let f = |k: [u32; 3]| [f32::from_bits(k[0]), f32::from_bits(k[1]), f32::from_bits(k[2])];
++            self.edits.push(Edit07::Relight { old_sun: f(old_key), new_sun: f(new_key) });
++        }
+     }
+     pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07 {
+         if self.mixed {
+@@ -1568,5 +1595,36 @@
+         assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::GenMismatch));
+         acc.clear();
+         assert!(acc.base().is_none() && acc.take(0.0, sun, &dirs) == Impact07::Nothing && !acc.bind_base(0));
++    }
++
++    #[test]
++    fn r17_record_matches_s6_multiset() {
++        let up = [0.0f32, 1.0, 0.0];
++        let dirs = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let b = [9000.0, 0.0, -9000.0, 9010.0, 40.0, -8990.0];
++        let seg = [0.0, 0.0, 0.0, 9010.0, 50.0, 10.0];
++        let mut acc = ImpactAcc07::new();
++        acc.record(Some(a), Some(a), &[]); // unchanged: nothing
++        assert!(acc.is_empty());
++        acc.record(Some(a), Some(b), &[]); // cross-region teleport: old + new
++        assert_eq!(acc.len(), 2);
++        acc.record(Some(b), None, &[]); // delete: old only
++        acc.record(None, Some(a), &[seg]); // create with one motion segment
++        assert_eq!(acc.len(), 5);
++        match acc.take(0.0, sun, &dirs) {
++            Impact07::Regions(r) => assert_eq!(r.len(), 5), // one region per recorded box
++            other => panic!("{other:?}"),
++        }
++        // same light key: nothing; different: Whole
++        let k = up.map(f32::to_bits);
++        acc.record_relight(k, k);
++        assert_eq!(acc.len(), 5);
++        acc.record_relight(k, DUSK.map(f32::to_bits));
++        assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::KeyMismatch));
+     }
+ }
+--- R16/C02/patch.py	2026-12-20 07:00:25
++++ R17/C02/patch.py	2026-12-20 07:09:36
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R16). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R17). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -26,7 +26,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'bbbf0682b25b0d238916d6c1dec2819d9c88c0eda2d09cfe9861878b543b6d51',
++    'admit07.rs': 'f1710027b504717ee56ccd080c4edf4f126fe379bba277b462ee0213eab95696',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

@@ -1,0 +1,92 @@
+--- ../../../../reviews/R5/07/input/P1/layout219.metal	2026-12-20 04:28:35
++++ layout219.metal	2026-12-20 04:37:58
+@@ -1,4 +1,7 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v4 (R4), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v6 (R6), MSL side.
++// R6: optional row-mask ABI (S219_MAGIC_ROWS). `sun219_ref_abi` takes the
++// ABI from the control block and refuses any table of the other ABI;
++// `rows219` reads the mask of rows known to be empty from the coarse entry.
+ // R4: shared bit-level sun gate, no rewrite of a fine -inf lower bound,
+ // (0, 0) pairs make no claim, aux mode read through `& 3`.
+ // Layout constants, the near-column reader for S5, the two optional column
+@@ -17,6 +20,9 @@
+ // an infinity, including ray.y, the aux column and the summary column.
+ 
+ static constant uint S219_MAGIC = 0x07219001u;
++static constant uint S219_MAGIC_ROWS = 0x07219002u;  // R6 row-mask ABI, optional
++static constant uint S219_PAGE_MASK = 0x00ffffffu;   // page number in the coarse page word
++static constant uint S219_ROWS_SHIFT = 24u;          // row mask above it, row ABI only
+ static constant uint S219_HEAD = 32u;
+ static constant uint S219_PAGE_WORDS = 132u;
+ static constant uint S219_AXIS_MAX = 2048u;
+@@ -90,6 +96,19 @@
+     return true;
+ }
+ 
++// R6 row mask in the high byte of the coarse page word `e2`.
++//  1: the row of this pixel is known empty (row ABI only) -> lit.
++//  0: malformed for this ABI -> ambiguous, the original query.
++// -2: no claim, carry on with the mask column and the page.
++// Call it only for a built, non-empty entry (state >= 2), after its coarse
++// bounds failed to decide. It reads nothing.
++inline int rows219(uint e2, uint abi, uint fy) {
++    const uint rows = e2 >> S219_ROWS_SHIFT;
++    if (abi != S219_MAGIC_ROWS) return rows != 0u ? 0 : -2;
++    if (rows == 0xffu) return 0;                 // all eight rows is an empty entry, not a mask
++    return ((rows >> (fy & 7u)) & 1u) != 0u ? 1 : -2;
++}
++
+ // J07-R2-01 summary column, one entry per 4x4 coarse cells. (cx, cy) is the
+ // coarse cell of this very pixel. 1 / 2 / 0: exactly what its coarse entry
+ // would answer. -2: no claim, read the coarse entry. Only a cover cell (map
+@@ -139,12 +158,17 @@
+ // -1 outside, 0 ambiguous, 1 certainly lit, 2 certainly dark.
+ // `o` is the shaded point already lifted by 0.12 m, `ray` is g.sun.xyz of this frame.
+ // The caller (M2) has already gated optics and sun.w on their bit patterns.
+-inline int sun219_ref(device const uint* dir, device const uint* pool, metal::uint4 frame,
+-                      metal::float3 o, metal::float3 ray) {
++// R6: `abi` is the layout version the host put into the control block,
++// S219_MAGIC or S219_MAGIC_ROWS. DIR, POOL and control must agree: a table
++// whose magic is not exactly `abi` is refused, so an old table never survives
++// an ABI switch and a row-mask table is never read by a base reader.
++inline int sun219_ref_abi(device const uint* dir, device const uint* pool, metal::uint4 frame,
++                          uint abi, metal::float3 o, metal::float3 ray) {
++    if (abi != S219_MAGIC && abi != S219_MAGIC_ROWS) return -1;
+     // 1. Host key and lengths first. Nothing below reads beyond frame.z / frame.w.
+     if (frame.x == 0u || frame.y == 0u || frame.z < S219_HEAD) return -1;
+     if (dir[S219_H_SNAPSHOT] != frame.x || dir[S219_H_EPOCH] != frame.y ||
+-        dir[S219_H_MAGIC] != S219_MAGIC || dir[3] != as_type<uint>(32.0f) ||
++        dir[S219_H_MAGIC] != abi || dir[3] != as_type<uint>(32.0f) ||
+         dir[S219_H_PAGE_WORDS] != S219_PAGE_WORDS || (dir[S219_H_FLAGS] & ~1u) != 2u) return -1;
+     const uint cw = dir[S219_H_CW], ch = dir[S219_H_CH];
+     if (cw == 0u || ch == 0u || cw > S219_AXIS_MAX || ch > S219_AXIS_MAX) return -1;
+@@ -190,10 +214,18 @@
+         if (c != 0) return c;
+     }
+     // 5. Optional mask column, then the page. A page fault is ambiguous, never empty.
++    // 5a. R6 row mask, from the 16 bytes already read. Base ABI: a set high
++    //     byte is malformed, fall back. Row ABI: bit (f.y & 7) set means the
++    //     whole row is known empty, which is what any of its cells would say.
++    //     A zero bit claims nothing. A missing page is never an empty row.
++    const int r = rows219(e[2], abi, f.y);
++    if (r != -2) return r;
+     const uint k = (f.y & 7u) * 8u + (f.x & 7u);
+     const int m = aux219(dir, frame, ci, k, z);
+     if (m != -2) return m;
+-    const uint page = e[2], code = seal >> 2u;
++    // The page number is the low 24 bits only. Offset, capacity, stamp and
++    // owner are all checked before the fine cell is read.
++    const uint page = e[2] & S219_PAGE_MASK, code = seal >> 2u;
+     if (page == 0u || page > dir[S219_H_PAGE_CAP] || code == 0u) return 0;
+     device const uint* p = pool + (page - 1u) * S219_PAGE_WORDS;
+     const uint bit = (k < 32u ? p[2] >> k : p[3] >> (k - 32u)) & 1u;
+@@ -203,3 +235,9 @@
+     //    empty is only ever the EMPTY bit pattern under a set valid bit.
+     return s219_classify(p[4u + 2u * k], p[5u + 2u * k], z, lower);
+ }
++
++// Base ABI entry, unchanged behaviour: a row-mask table is refused here.
++inline int sun219_ref(device const uint* dir, device const uint* pool, metal::uint4 frame,
++                      metal::float3 o, metal::float3 ray) {
++    return sun219_ref_abi(dir, pool, frame, S219_MAGIC, o, ray);
++}

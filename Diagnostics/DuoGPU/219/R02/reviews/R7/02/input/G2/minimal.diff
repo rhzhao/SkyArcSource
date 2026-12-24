@@ -1,0 +1,485 @@
+--- a/G1-pair.diff
++++ /dev/null
+@@ -1,14 +0,0 @@
+---- a/pair.py
+-+++ b/pair.py
+-@@ -57,6 +57,11 @@
+-         else:
+-             if not (65536<=tag<2**24 and tag.is_integer()):
+-                 raise ValueError('invalid packed surface')
+-+            # Positive finite FP32 words. 0.11f rounds below binary64 0.11.
+-+            if kind==5 and d < 0x3de147ae:
+-+                raise ValueError('city distance below FP32 bias')
+-+            if kind<5 and d < 0x3d0f5c29:
+-+                raise ValueError('aircraft distance below FP32 bias')
+-             if kind==5 and (primitive>=limits[0] or v>=1100):
+-                 raise ValueError('city ID or reach out of range')
+-             if kind<5 and (int(tag)>>16!=2 or primitive>=limits[2]):
+--- /dev/null
++++ b/bounds_cases.py
+@@ -0,0 +1,236 @@
++"""R7 offline G2 boundaries. No secondary comparator or hardware substitute."""
++from copy import deepcopy
++from hashlib import sha256
++from importlib.util import module_from_spec, spec_from_file_location
++from pathlib import Path
++from unittest.mock import patch as substitute
++import json
++import struct
++import sys
++
++import hit_pair
++import patch
++from distance_cases import case_for, four_words, word
++from regression import d_pixel, sample
++
++CURRENT = '0e55d8bd20e63940496f7871b98d2d07b79f2b9ed19b691d3ba15b8633aa3b3d'
++PARENT = 'cdb20664812eb474b5cd22286f92fd95f0a8beeae9f9ae17beed04a0deb9aa0d'
++ROLES = ('A-E', 'G-E', 'A-C', 'G-C', 'D')
++GLASS = (32, 37, 63, 1, 2, 4, 5, 59, 100, 108)
++
++
++def parent():
++    path = patch.BASE / 'reviews/R6/02/input/G2/hit_pair.py'
++    if sha256(path.read_bytes()).hexdigest() != PARENT:
++        raise ValueError('unexpected R6 parent')
++    spec = spec_from_file_location('g2_frozen_r6', path)
++    module = module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def poses():
++    for quality in (1, 2):
++        for period in (0, 1):
++            lib = 2 + period
++            yield dict(quality=quality, period=period, nora=False, shot=7+period*14,
++                       library=lib, town=lib, selection=[True, bool(period), False, False])
++            yield dict(quality=quality, period=period, nora=True, shot=4, serial=565,
++                       library=1, town=1, selection=[False]*4)
++
++
++def evaluate(module, case, error=None):
++    p = case['expected']
++    with substitute.dict(module.SIZES, {p['quality']: (p['width'], p['height'])}):
++        try:
++            receipt = module.compare(**case)
++        except module.CoverageError as exc:
++            raise AssertionError('control city pixel missing') from exc
++        except ValueError as exc:
++            if error is None or error not in str(exc):
++                raise
++            return exc
++    assert error is None, ('unexpected acceptance', error)
++    assert receipt['status'] == 'DIAGNOSTIC_ONLY' and receipt['release'] is False
++    assert receipt['city_on_target'] == 1 and set(receipt['sources']) == set(ROLES)
++    return receipt
++
++
++def terrain(tag, state, t, pose):
++    # Bits 15 and 16 are distinct. Never infer acceptance from valid material.
++    case = case_for(6, t, True, pose)
++    flags, weight = struct.unpack('<If', d_pixel(tag, 6))
++    if state in ('valid', 'accepted'):
++        flags |= (1 << 12) | (1 << 13) | (1 << 15) | (1 << 24)
++    if state == 'accepted':
++        flags |= 1 << 16
++    raw = case['receiver'][:8] + struct.pack('<If', flags, weight)
++    case['receiver'] = raw
++    case['receiver_record']['payload_sha'] = sha256(raw).hexdigest()
++    return case
++
++
++def sources(case):
++    return {**case['records'], 'D': case['receiver_record']}
++
++
++def check_conflict(exc, case, offset):
++    assert isinstance(exc, hit_pair.ReceiverError)
++    r = exc.receipt
++    assert r['release'] is False and r['status'] == 'INVALID_RECEIVER'
++    assert (r['pixel'], r['x'], r['y']) == (offset, offset % 2, offset // 2)
++    assert r['d_bits'] == struct.unpack_from('<I', case['receiver'], offset*8)[0]
++    assert r['distance_bits'] == struct.unpack_from('<I', case['planes']['A-E'], offset*8+4)[0]
++    assert r['pose']['inputs_sha256'] == case['expected']['inputs_sha256']
++    assert set(r['sources']) == set(ROLES)
++    for k, record in sources(case).items():
++        assert r['sources'][k] == {name: v for name, v in record.items() if name != 'pose'}
++    return r
++
++
++def terrain_cases(old):
++    reach = word(1100.)
++    short = word(6.0008)
++    d_city = word(6.0002)
++    hi = max(d_city, word(6. + struct.unpack('<f', struct.pack('<I',word(.001)))[0]))
++    assert word(6.) < d_city < short <= hi == word(6.001) < reach
++    print(f'PASS short clamp d_city={d_city:#010x} t={short:#010x} hi={hi:#010x}')
++    values = (word(6.), short, word(6.001), reach-1, reach, reach+1, word(1200.), word(12600.))
++    n = rejected = 0
++    for pose in poses():
++        for tag in GLASS:
++            for state in ('accepted', 'valid', 'absent'):
++                for t in values:
++                    case = terrain(tag, state, t, pose)
++                    assert four_words(case)  # E/C alone can't see an earlier city.
++                    if old:
++                        evaluate(old, case)
++                    bad = state == 'accepted' and t >= reach
++                    res = evaluate(hit_pair, case, 'after accepted city' if bad else None)
++                    if bad:
++                        detail = check_conflict(res, case, 1)
++                        rejected += 1
++                        if n == 4:
++                            print('FIRST', json.dumps(detail, sort_keys=True))
++                    if n < len(values) * 3:
++                        print('tag', tag, state, f't={t:#010x}', 'reject' if bad else 'pass-this-gate')
++                    n += 1
++    assert (n, rejected) == (1920, 320)
++    print('PASS terrain', n, 'rejected', rejected, 'controls', n-rejected, 'R6_executed', bool(old))
++
++    # Two bad pixels. Preserve first in row-major order, even with good coverage.
++    case = terrain(32, 'accepted', reach, {})
++    case['expected'].update(width=2, height=2)
++    for k, r in sources(case).items():
++        r['pose'] = case['expected'].copy()
++        raw = case['receiver'] if k == 'D' else case['planes'][k]
++        raw = raw[:8] + raw[:8] + raw[8:] + raw[8:]
++        r['payload_sha'] = sha256(raw).hexdigest()
++        if k == 'D':
++            case['receiver'] = raw
++        else:
++            case['planes'][k] = raw
++    check_conflict(evaluate(hit_pair, case, 'after accepted city'), case, 2)
++    print('PASS first of two conflicts at x=0 y=1')
++    for tag in (7, 31, 118, 119, 120):
++        # A displaced city in water D has no matching glass ray or t in E/C.
++        d = terrain(tag, 'accepted', word(1200.), {})['receiver'][8:]
++        evaluate(hit_pair, sample([5,0], [d_pixel(32,5),d]))
++    print('PASS 5 water D controls paired with E/C no-ray')
++
++
++def aircraft_cases(old):
++    lo, hi = word(.035), word(12600.)
++    tests = ((word(.01), False), (lo-1, False), (lo, True), (lo+1, True),
++             (word(1100.), True), (hi-1, True), (hi, True), (hi+1, False))
++    n = bad = 0
++    for pose in poses():
++        for slot in (2,3,4):
++            for t, ok in tests:
++                case = case_for(slot, t, False, pose)
++                assert four_words(case) == ok
++                error = None if ok else ('aircraft distance below' if t < lo else 'invalid winner distance')
++                for module in ([old,hit_pair] if old else [hit_pair]):
++                    evaluate(module, case, error)
++                if n < 8:
++                    print(f'air t={t:#010x}', 'pass-this-gate' if ok else 'reject')
++                bad += not ok
++                n += 1
++    assert (n, bad) == (192, 72)
++    print('PASS 3 aircraft slots', n, 'rejected', bad, 'R6_executed', bool(old))
++
++
++def binding_cases():
++    n = 0
++    for pose in poses():
++        original = terrain(32, 'accepted', word(1100.)-1, pose)
++        evaluate(hit_pair, original)
++        for key in ROLES:
++            for foreign in ROLES:
++                if foreign == key:
++                    continue
++                # Identical E words on A/G cannot substitute for plane identity.
++                for field in ('plane','library_sha256','town_sha256','run'):
++                    damaged = deepcopy(original)
++                    rec = sources(damaged)
++                    rec[key][field] = rec[foreign][field]
++                    evaluate(hit_pair, damaged, 'reused capture' if field=='run' else 'wrong source')
++                    n += 1
++            for field, value in [('payload_sha','f'*64),('variant','D' if key!='D' else 'GC3'),
++                                 ('pose',dict(original['expected'],trace='foreign'))]:
++                damaged = deepcopy(original)
++                sources(damaged)[key][field] = value
++                evaluate(hit_pair, damaged, 'wrong source')
++                n += 1
++    assert n == 760
++    print('PASS five-plane normalized source substitutions rejected', n)
++
++
++def vectors():
++    # Cross-author data only. Compare E/C and E/C+D independently. No G1 copy.
++    def emit(case, ec, joint):
++        p = case['expected']
++        assert four_words(case) is ec
++        with substitute.dict(hit_pair.SIZES, {p['quality']: (p['width'], p['height'])}):
++            try:
++                result = hit_pair.compare(**case)
++            except hit_pair.CoverageError:
++                raise
++            except ValueError:
++                assert not joint
++            else:
++                assert joint and not result['release']
++        yield dict(words=[list(struct.unpack('<II', case['planes'][k][-8:])) for k in ROLES[:4]],
++                   limits=[p[k+'_triangles'] for k in ('city','terrain','vehicle')],
++                   D=struct.unpack('<I',case['receiver'][-8:-4])[0], ec=ec, joint=joint)
++    for kind in (2,3,4):
++        for t in (word(.01),word(.035)-1,word(.035),word(.035)+1,word(12600.)-1,word(12600.),word(12600.)+1):
++            ok = word(.035) <= t <= word(12600.)
++            yield from emit(case_for(kind,t,False,{}),ok,ok)
++    for kind in (2,3,4,5):
++        for t in (word(6.)-1,word(6.),word(6.)+1):
++            yield from emit(case_for(kind,t,True,{}),True,t>word(6.))
++    for state in ('accepted','valid','absent'):
++        for t in (word(6.),word(6.0008),word(1100.)-1,word(1100.),word(1100.)+1,word(1200.)):
++            yield from emit(terrain(32,state,t,{}),True,state!='accepted' or t<word(1100.))
++
++
++if __name__ == '__main__':
++    if not __debug__ or sys.argv[1:] not in ([],['--against-r6'],['--vectors']):
++        raise SystemExit('enable assertions and use [--against-r6 | --vectors]')
++    local = Path(__file__).with_name('hit_pair.py').resolve()
++    assert Path(hit_pair.__file__).resolve() == local and sha256(local.read_bytes()).hexdigest() == CURRENT
++    if sys.argv[1:] == ['--vectors']:
++        print(json.dumps(dict(g2_sha256=CURRENT, order=ROLES, cases=list(vectors())), indent=2))
++        raise SystemExit
++    old = parent() if sys.argv[1:] else None
++    print('G2', CURRENT, 'Python', sys.version.split()[0], 'fixed FP32 words')
++    if old:
++        print('R6', PARENT)
++    terrain_cases(old)
++    aircraft_cases(old)
++    binding_cases()
++    generated = list(vectors())
++    assert len(generated) == 51
++    print('PASS shared raw vectors', len(generated), 'E/C reject', sum(not v['ec'] for v in generated),
++          'E/C+D reject', sum(not v['joint'] for v in generated))
+--- a/check.py
++++ b/check.py
+@@ -1,4 +1,4 @@
+-"""G2 R6 — only static assembly and CPU-fixture extraction in this folder."""
++"""G2 R7 — only static assembly and CPU-fixture extraction in this folder."""
+ from pathlib import Path
+ from collections import Counter
+ from hashlib import sha256
+@@ -65,7 +65,15 @@
+         air = function(src,'air_intersection')
+         assert 'start_1 = metal::max(0.0,' in air and 'span_2, 0.035, nativeVehicle' in air
+         assert 'd_9 = start_1 + _e87.x;' in air
++        assert 'metal::max(rayBound, rayBias + 0.001f)' in function(src,'airHit')
++        assert 'float span_2 = metal::min(center_4 + 15.0, best_1.d) - start_1;' in air
++        assert 'if (span_2 <= 0.035)' in air
++        assert 'best_2 = _e110;' in function(src,'flying')
++        assert 'metal::max(rayBound_4, rayBias_4 + 0.001f)' in function(src,'reliefHit')
+         scene = function(src,'scene_ray')
++        assert 'Bounce hit_3 = Bounce {12600.0,' in scene
++        assert 'float limit_6 = metal::min(reach_5, _e41);' in scene
++        assert 'hit_3 = Bounce {_e43.d,' in scene and 'float _e70 = hit_3.d;' in scene
+         stages = ('metal::mix(500.0, 1100.0', '_e43.d < limit_6', 'float _e65 = hit_3.d;',
+                   '_e65 > 6.0', 'reliefHit(p_20, r_3, _e70, 6.0', 'hit_3 = _e89;')
+         offsets = [scene.index(token) for token in stages]
+--- a/distance_cases.py
++++ b/distance_cases.py
+@@ -8,7 +8,6 @@
+ 
+ import audit
+ import hit_pair
+-import pair_words
+ import patch
+ from regression import d_pixel, sample
+ 
+@@ -61,14 +60,12 @@
+ 
+ 
+ def four_words(case):
+-    # G1 reads A-E, G-E, A-C, G-C. D is intentionally absent at this layer.
+-    words = [struct.unpack('<II',case['planes'][k][-8:]) for k in ('A-E','G-E','A-C','G-C')]
+-    p=case['expected']
++    # Format gate only, using this author's actual implementation.
+     try:
+-        kind = pair_words.inspect(words, (p['city_triangles'],p['terrain_triangles'],p['vehicle_triangles']))
++        kinds = list(hit_pair._kinds(case['planes'],case['expected']))
+     except ValueError:
+         return False
+-    assert kind == (words[0][0] >> 24) & 15
++    assert kinds[-1] == (struct.unpack('<II',case['planes']['A-E'][-8:])[0] >> 24) & 15
+     return True
+ 
+ 
+@@ -84,8 +81,8 @@
+ 
+ 
+ def witnesses():
+-    # Expected status for R5, for R6's independent E/C word check, and for
+-    # R6 E/C+D. The floats used to generate inputs are rounded once to f32.
++    # Expected status for R5, for the local E/C format gate, and for
++    # the current E/C+D gate. The floats used to generate inputs are rounded once to f32.
+     city, air, six, reach = map(word,(.11,.035,6.,1100.))
+     for d in (word(.0625),city-1):
+         yield 5,d,False,True,False,'city distance below'
+@@ -114,10 +111,10 @@
+     if not __debug__:
+         raise ValueError('run with assertions enabled')
+     print('Python',sys.version.split()[0], 'deterministic boundary words, no sampling')
+-    for f in ('distance_cases.py','hit_pair.py','pair_words.py','regression.py'):
++    for f in ('distance_cases.py','hit_pair.py','regression.py'):
+         print(f, sha256(Path(__file__).with_name(f).read_bytes()).hexdigest())
+     assert hit_pair.CITY_MIN_BITS == word(.11) and hit_pair.AIR_MIN_BITS == word(.035)
+-    assert pair_words.value(word(.11)) < .11
++    assert struct.unpack('<f',struct.pack('<I',word(.11)))[0] < .11
+     for d,ok in [(word(.0625),False),(word(.11)-1,False),(word(.11),True),(word(.11)+1,True)]:
+         assert replay_city(d)==ok
+     print('PASS raw replay audit agrees on 0.0625 and FP32(0.11) -1/0/+1 ULP')
+@@ -147,7 +144,7 @@
+             if i==0:
+                 print(f'kind={kind} d=0x{d:08x} terrain_issued={int(issued)}',
+                       ('R5=' if old else 'R5_expected=')+('accept' if before else 'reject'),
+-                      'EC='+('accept' if ec else 'reject'),'R6='+actual)
++                      'EC='+('accept' if ec else 'reject'),'G2='+actual)
+     print('PASS 4 poses (07, 21, Nora-04 day/dusk), total',total,'rejected',rejected,
+           'new rejections',changes,'parent_executed',old is not None)
+ 
+--- a/hit_pair.py
++++ b/hit_pair.py
+@@ -262,7 +262,27 @@
+         marker = 'outer_sky' if tag == 100 else 'facade_glass'
+         if flags['night_path'] or not flags[marker] or not flags['city_issued']:
+             raise ValueError(f'pixel {pos}: incomplete glass receiver path')
++        # Accepted city d < min(previous, reach) <= 1100. A later
++        # terrain hit may exceed d at the short clamp, but even
++        # max(d, 6.001f) is strictly below 1100. Only a glass D event
++        # proves that the city actually won before terrain replaced it.
++        if kind == 6 and flags['accepted_city'] and distance >= 1100.0:
++            raise ValueError(f'pixel {pos}: terrain at or beyond 1100 m after accepted city')
+     return tag, weight
++
++
++class ReceiverError(ValueError):
++    """First D conflict after the five source records passed validation."""
++    def __init__(self, reason, pos, receiver, planes, expected, evidence):
++        x, y = pos % expected['width'], pos // expected['width']
++        bits, weight = PIXEL.unpack_from(receiver, pos * PIXEL.size)
++        _, distance = PIXEL.unpack_from(planes['A-E'], pos * PIXEL.size)
++        self.receipt = dict(status='INVALID_RECEIVER', release=False, reason=reason,
++                            pixel=pos, x=x, y=y, d_bits=bits, weight_bits=weight,
++                            distance_bits=distance, sources=evidence,
++                            pose={k: expected[k] for k in ('snapshot','trace','build',
++                                  'inputs_sha256','shot','serial','period','quality','nora')})
++        super().__init__(f'{reason} (x={x}, y={y}, D={bits:#010x}, t={distance:#010x})')
+ 
+ 
+ class CoverageError(ValueError):
+@@ -284,22 +304,25 @@
+     if not night or receiver is not None or receiver_record is not None:
+         _capture('D', receiver, receiver_record, expected, receiver_manifest(), runs)
+ 
++    sources = dict(records)
++    if receiver is not None:
++        sources['D'] = receiver_record
++    evidence = {k: {field: r[field] for field in ('plane','variant','run','library_sha256','town_sha256','payload_sha')}
++                for k, r in sources.items()}
+     counts = Counter()
+     by_tag = Counter()
+     positive = Counter()
+     for pos, (kind, distance) in enumerate(_winners(planes, expected)):
+         counts[kind] += 1
+         if receiver is not None:
+-            tag, weight = _receiver_at(pos, receiver, kind, distance, expected['period'])
++            try:
++                tag, weight = _receiver_at(pos, receiver, kind, distance, expected['period'])
++            except ValueError as exc:
++                raise ReceiverError(str(exc), pos, receiver, planes, expected, evidence) from exc
+             if kind == 5:
+                 by_tag[tag] += 1
+                 positive[tag] += int(weight > 0)
+     qualified = sum(by_tag[k] for k in TARGET)
+-    sources = dict(records)
+-    if receiver is not None:
+-        sources['D'] = receiver_record
+-    evidence = {k: {field: r[field] for field in ('run','library_sha256','town_sha256','payload_sha')}
+-                for k, r in sources.items()}
+     receipt = dict(status='INSUFFICIENT_CITY_ON_GLASS', release=False,
+                    kinds={k: counts[k] for k in range(7)}, city_by_receiver=dict(by_tag),
+                    positive_city_by_receiver=dict(positive), min_city=min_city,
+--- a/pair_words.py
++++ /dev/null
+@@ -1,62 +0,0 @@
+-"""Offline handoff fixture only. Exact value.._inspect excerpt of the
+-R5 G1 pair.py text after G1-pair.diff. Four planes cannot check D events.
+-No imports from the renderer, G1 host or any live diagnostic path.
+-"""
+-import struct
+-
+-
+-def check(ok, msg):
+-    if not ok:
+-        raise ValueError(msg)
+-
+-
+-def value(bits):
+-    return struct.unpack('<f',struct.pack('<I',bits))[0]
+-
+-
+-def bounds(limits):
+-    check(type(limits) in (tuple,list) and len(limits)==3 and
+-          all(type(n) is int and 0<n<=1<<24 for n in limits),'missing or invalid AS limits')
+-
+-
+-def inspect(words,limits):
+-    bounds(limits)
+-    return _inspect(words,limits)
+-
+-
+-def _inspect(words,limits):
+-    """Use raw words, preserving every integer bit and both FP32 encodings."""
+-    (ae,d),(ge,gd),(ac,m),(gc,gm)=words
+-    if ae>>28!=14 or ge>>28!=14 or ac>>28!=12 or gc>>28!=12:
+-        raise ValueError('wrong payload cookie')
+-    if ae!=ge or ac!=gc or ae^ac!=0x20000000:
+-        raise ValueError('receiver, winner or primitive mismatch')
+-    if gd!=d or gm!=m:
+-        raise ValueError('distance or material bits differ')
+-    kind=(ae>>24)&15
+-    if kind>=7:
+-        raise ValueError('overflow, non-glass or invalid winner')
+-    if kind<=1:
+-        if ae&0xffffff or d or m:
+-            raise ValueError('dirty no-ray/miss')
+-    else:
+-        v,tag=value(d),value(m)
+-        primitive=ae&0xffffff
+-        if not 0<v<=12600:
+-            raise ValueError('invalid winner distance')
+-        if kind==6:
+-            if primitive>=limits[1] or v<6 or tag not in (1.,2.,3.):
+-                raise ValueError('terrain ID, distance or branch out of range')
+-        else:
+-            if not (65536<=tag<2**24 and tag.is_integer()):
+-                raise ValueError('invalid packed surface')
+-            # Positive finite FP32 words. 0.11f rounds below binary64 0.11.
+-            if kind==5 and d < 0x3de147ae:
+-                raise ValueError('city distance below FP32 bias')
+-            if kind<5 and d < 0x3d0f5c29:
+-                raise ValueError('aircraft distance below FP32 bias')
+-            if kind==5 and (primitive>=limits[0] or v>=1100):
+-                raise ValueError('city ID or reach out of range')
+-            if kind<5 and (int(tag)>>16!=2 or primitive>=limits[2]):
+-                raise ValueError('invalid aircraft primitive or finish')
+-    return kind
+--- a/verify.sh
++++ b/verify.sh
+@@ -7,6 +7,8 @@
+ python3 -B check.py > static.log
+ python3 -B regression.py > regression.log
+ python3 -B distance_cases.py > distance.log
++python3 -B bounds_cases.py > bounds.log
++python3 -B bounds_cases.py --vectors > vectors.json
+ rustfmt --edition 2021 --check cases.rs replay_cases.rs sve_cases.rs rce_cases.rs vpi_cases.rs
+ : > cases.log
+ : > counts.log
+@@ -15,4 +17,4 @@
+     rustc --edition 2021 -D warnings "$@" "$unit.rs" -o "tmp/$unit"
+     "tmp/$unit" >> cases.log 2>> counts.log
+ done
+-cat static.log regression.log distance.log cases.log
++cat static.log regression.log distance.log bounds.log cases.log

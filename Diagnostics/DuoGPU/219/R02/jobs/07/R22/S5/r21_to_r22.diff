@@ -1,0 +1,265 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R21. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R22. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -82,12 +82,13 @@
+                      s5_prune=False, s5_compact=False, s5_min=False,
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+                      zero_mul_guard=False, direct_residual=None, defer_nearest=None,
+-                     narrow_proof=None, packed_s5_res=None, site_proof=None) -> str:
++                     narrow_proof=None, packed_s5_res=None, site_proof=None,
++                     s4_ray_proof=None) -> str:
+     """Resolve the same request before M2 stages any owner, including all-off."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard)
+     if zero_mul_guard:
+-        raise ValueError("S5: R21 preserves every caller's original multiply and query")
++        raise ValueError("S5: preserve every caller's original multiply and query")
+     # S4 exposes checked and three-word readers with an explicit version.
+     # The old context reader hardcodes the base version, even in a row build.
+     if s5_ctx:
+@@ -122,7 +123,12 @@
+         raise ValueError("S5: packed_s5_res needs compact + lazy on near")
+     if site_proof is not None and type(site_proof) is not bool:
+         raise ValueError("S5: site_proof must be None or a boolean")
+-    if site_proof and (not (s5_compact and lazy) or packed_s5_res is False or narrow_proof is False):
++    if s4_ray_proof is not None and type(s4_ray_proof) is not bool:
++        raise ValueError("S5: s4_ray_proof must be None or a boolean")
++    if s4_ray_proof and site_proof is False:
++        raise ValueError("S5: s4_ray_proof requires this invocation's site gate")
++    if (site_proof or s4_ray_proof) and (not (s5_compact and lazy) or
++                                         packed_s5_res is False or narrow_proof is False):
+         raise ValueError("S5: site_proof requires tagged compact + lazy near and the site gate")
+     return branch
+ 
+@@ -216,8 +222,11 @@
+         d = next((p for p in (snapshot, *snapshot.parents)
+                   if (p / "baseline/A1.sha256").is_file()), None)
+     if d is None:
+-        raise ValueError("S5: provide d for a detached snapshot")
++        raise ValueError("S5: missing frozen baseline root")
+     d = _directory(d)
++    if d not in snapshot.parents or snapshot.relative_to(d).parts[0].casefold() in {
++            "work", "baseline", "packages"}:
++        raise ValueError("S5: source and baseline must share the same diagnostics root")
+     if (_digest(d / "baseline/A1.sha256") !=
+             "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513" or
+             _digest(d / "baseline/218.sha256") !=
+@@ -560,11 +569,82 @@
+         "if (verdict != 5) return verdict; s4_export07(ctx, f, hi); return 0; }"))
+ 
+ 
+-def _shared_guards(code, fragment, lazy, reuse_frame):
++def _ray_checked(code, export):
++    """Only after _frame_checked: prove the exact S4 path from tag to decode.
++
++    A matching guard somewhere in a library is insufficient. Check the
++    prefix up to the mandatory call at each step. R22 specializes the
++    lean arms after projection. Unrecognized paths keep the S5 guard.
++    """
++    part = code[code.index("inline bool s4_binding07("):export]
++    if "#" in part:
++        return False
++    text = " ".join(part.split())
++
++    def after(header):
++        name = header.split("(")[0].split()[-1]
++        if text.count(header) != 1 or len(re.findall(r"\binline \w+ " + name + r"\s*\(", text)) != 1:
++            return ""
++        return text.partition(header)[2].lstrip()
++
++    decode = after("inline bool s4_decode07(device const uint* dir, metal::float3 ray, "
++                   "metal::uint4 frame, thread S4Head07& head) {")
++    if not decode.startswith(
++            "const metal::uint3 sun = as_type<metal::uint3>(ray); "
++            "if (sun.y < as_type<uint>(0.0523f) || sun.y >= 0x40000000u) return false; "
++            "const metal::uint2 xz = sun.xz & metal::uint2(0x7fffffffu); "
++            "if (metal::any((xz >= metal::uint2(0x40000000u)) | "
++            "((xz != metal::uint2(0u)) & (xz < metal::uint2(0x00800000u))))) return false; "
++            "if (dir[16] != frame.x || dir[17] != frame.y || dir[3] != as_type<uint>(32.0f) || "
++            "dir[22] != 132u) return false; "
++            "if (metal::any(sun != metal::uint3(dir[0], dir[1], dir[2])) || "
++            "metal::abs(metal::dot(ray, ray) - 1.0f) > 4e-6f) return false;"):
++        return False
++    checked_head = decode.partition("inline int s4_project07(")[0]
++    if ("const uint expected = sun.y > 0x3f000000u ? 1u : 2u;" not in checked_head or
++            "if (auxBase != end || (rawMode & ~4u) != expected || "
++            "(expected == 2u && (flags & 1u) == 0u)) return false;" not in checked_head or
++            "head.columns = metal::uint4(auxBase, superBase, rawMode & 4u, expected); return true; }"
++            not in checked_head):
++        return False
++    args = "(device const uint* dir, metal::float3 o, metal::float3 ray, metal::uint4 frame, "
++    project = after("inline int s4_project07" + args +
++                    "thread S4Head07& head, thread metal::uint2& fine, thread float& z) {")
++    if not project.startswith(
++            "const metal::uint3 mag = as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu); "
++            "if (metal::any((mag >= metal::uint3(0x47000000u)) | "
++            "((mag != metal::uint3(0u)) & (mag < metal::uint3(0x00800000u))))) return -1; "
++            "if (!s4_decode07(dir, ray, frame, head)) return -1;"):
++        return False
++    prepare = after("inline int s4_prepare07" + args +
++                    "thread S4Head07& head, thread metal::uint2& coarse, thread S4Work07& q) {")
++    if not prepare.startswith("metal::uint2 fine; "
++                              "if (s4_project07(dir, o, ray, frame, head, fine, q.z) != 4) return -1;"):
++        return False
++    inputs = "(device const uint* dir, device const uint* pool, metal::float3 o, metal::float3 ray, metal::uint4 frame, "
++    entry = after("inline int s4_lookup07" + inputs + "thread Evidence& ctx, uint version) {")
++    gate = "if (!s4_binding07(dir, frame, version)) return -1; "
++    regular = "if (s4_prepare07(dir, o, ray, frame, head, coarse, q) != 4) return -1;"
++    if entry.startswith(gate):
++        return entry.startswith(gate + "S4Head07 head = {}; S4Work07 q = {}; "
++                                "metal::uint2 coarse = metal::uint2(0u); " + regular +
++                                " q.readRows = version == 0x07219002u; const bool day = head.columns.w == 1u;")
++    if not entry.startswith("S4Fine07 f = {};"):
++        return False
++    # _frame_checked pins the entire shared dispatcher, including verdict 5.
++    shared = after("inline int s4_shared_read07" + inputs +
++                   "uint version, bool wantFloor, thread S4Fine07& f, thread float& hi) {")
++    return shared.startswith(gate + "bool day; uint addr; { S4Work07 q = {}; uint page; "
++                             "S4Head07 head = {}; metal::uint2 coarse; " + regular +
++                             " day = head.columns.w == 1u;")
++
++
++def _shared_guards(code, fragment, lazy, reuse_frame, reuse_ray):
+     """Only specialize the anchored, version-gated M2 call, never bare msl()."""
+     # Both M2 forms already reject unknown versions. S4 still checks the
+     # actual DIR binding and the frame lengths before accessing a record.
+     edits = [("    if (version != 0x07219001u && version != 0x07219002u) return -1;\n", "")]
++    ray_checked = False
+     if "s4_finish_min07" in code:
+         # R16: pin the entire producer chain, not just the helper name.
+         # Older readers without this finish keep the local range checks.
+@@ -583,6 +663,7 @@
+         if not public < finish < export < _one(code, _LOOKUP):
+             raise ValueError("S5: S4 evidence checks must precede the lookup")
+         if reuse_frame and _frame_checked(code, export):
++            ray_checked = reuse_ray and _ray_checked(code, export)
+             edits.append(("    if (frame.x == 0u || frame.y == 0u || "
+                           "frame.z < 32u || frame.w < 4u) return -1;\n", ""))
+         edits.extend((
+@@ -595,7 +676,7 @@
+         # caller and the check use the same immutable sun and direction.
+         _one(_mask(fragment), "if (!sameField) return 0;")
+         edits.append(("        ((bits.y > 0x3f000000u) != (power > 0x3f000000u)) ||\n", ""))
+-    return _edit(fragment, _mask(fragment), edits)
++    return _edit(fragment, _mask(fragment), edits), ray_checked
+ 
+ 
+ def _pin_narrow_site(src, code):
+@@ -668,7 +749,13 @@
+         field = "        if (!sameField) return 0;\n"
+         old += field
+         new = field + new
+-    edits = [(old, new), (cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n")]
++    edits = [(old, new)]
++    if args is None:
++        # S4 checked this very ray. Keep both finite depth checks and the
++        # independent strict interval gate before touching the NEAR word.
++        _one(_mask(fragment), cut)
++    else:
++        edits.append((cut, cut + "        if (!s5_ray_ok(" + args + ")) return 0;\n"))
+     read = _READ_LAZY
+     if not narrow:
+         edits.append(("uint version, bool sameField) {",
+@@ -677,11 +764,22 @@
+     return _edit(fragment, _mask(fragment), edits), read
+ 
+ 
+-def _fenced_lookup(fragment, read, narrow, tagged, share_site):
++def _fenced_lookup(fragment, read, narrow, tagged, share_site, ray_checked):
+     """Only after _variant and _shared_guards pin the seven unchanged arguments."""
+     if read not in (_READ_MIN_ABI, _READ_LAZY):
+         raise ValueError("S5: expected one residual reader")
+     signature = "inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {"
++    if ray_checked:
++        if not (narrow and tagged and share_site and read == _READ_LAZY):
++            raise ValueError("S5: shared ray requires the checked tagged site")
++        # Remove only our duplicate helper from the pinned residual. The
++        # mandatory S4 decode, origin and table checks remain untouched.
++        masked = _mask(fragment)
++        begin = _one(masked, signature)
++        end = _one(masked, "inline bool s5_depth07(")
++        if begin >= end:
++            raise ValueError("S5: residual helper order changed")
++        return _tagged_lookup(fragment[:begin] + fragment[end:], True, None, True)
+     inputs = ("    const uint optics = as_type<uint>(g.optics.x);\n"
+               "    const metal::float4 sun = g.sun;\n"
+               "    const uint power = as_type<uint>(sun.w);")
+@@ -750,7 +848,7 @@
+ 
+ 
+ def _scoped(src, code, original, branch, fragment, outline, read, compact, live, gate,
+-            narrow_proof, tagged, share_site):
++            narrow_proof, tagged, share_site, ray_checked):
+     """Consume the return value of the lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+@@ -774,7 +872,7 @@
+             narrow = share_site or (live and outline and read == _READ_LAZY and narrow_proof is not False)
+             if narrow:
+                 _pin_narrow_site(src, code)
+-            fragment, read = _fenced_lookup(fragment, read, narrow, tagged, share_site)
++            fragment, read = _fenced_lookup(fragment, read, narrow, tagged, share_site, ray_checked)
+         if gate is not None:
+             # R17 live + outline and R18 deferred near: load after the flags
+             # gate, use it for both admission and the one selected S4 read.
+@@ -823,12 +921,13 @@
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,
+-                packed_s5_res=None, site_proof=None) -> str:
++                packed_s5_res=None, site_proof=None, s4_ray_proof=None, s5_ctx=False) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+                       direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                      narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof)
++                      narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
++                      s4_ray_proof=s4_ray_proof, s5_ctx=s5_ctx)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+@@ -836,13 +935,14 @@
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False, direct_residual=None, defer_nearest=None,
+-               narrow_proof=None, packed_s5_res=None, site_proof=None) -> str:
++               narrow_proof=None, packed_s5_res=None, site_proof=None, s4_ray_proof=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+                               direct_residual=direct_residual, defer_nearest=defer_nearest,
+-                              narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof)
++                              narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
++                              s4_ray_proof=s4_ray_proof)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+@@ -866,14 +966,19 @@
+     # Resolve the reader exactly once. Only this complete three-word chain
+     # can share the C02 site without the legacy live + outline restriction.
+     # Retain the ray checks (including dot) before the sole allMin load.
+-    tagged = s5_compact and lazy and _tag_reader(code, True if site_proof else packed_s5_res)
++    tag_request = True if site_proof or s4_ray_proof else packed_s5_res
++    tagged = s5_compact and lazy and _tag_reader(code, tag_request)
+     share_site = tagged and site_proof is not False and narrow_proof is not False
++    ray_checked = False
+     if branch == "near":
+-        fragment = _shared_guards(code, fragment, lazy, defer or share_site)
++        fragment, ray_checked = _shared_guards(code, fragment, lazy, defer or share_site,
++                                               share_site and s4_ray_proof is not False)
++        if s4_ray_proof and not ray_checked:
++            raise ValueError("S5: missing mandatory S4 ray checks")
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+                        s5_compact, live, gate if direct or defer or share_site else None,
+-                       narrow_proof, tagged, share_site)
++                       narrow_proof, tagged, share_site, ray_checked)
+     # Apply attributes at the original splice. Never rediscover a transformed
+     # call or rename M2's seven-argument function in the post callback.
+     if outline_fence and branch == "near":

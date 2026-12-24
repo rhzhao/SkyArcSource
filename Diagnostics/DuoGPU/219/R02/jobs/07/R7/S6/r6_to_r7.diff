@@ -1,0 +1,750 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R6. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R7. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -116,6 +116,9 @@
+ const BUILDING: u8 = 0;
+ const PUBLISHED: u8 = 1;
+ const REVOKED: u8 = 2;
++// A Direct writer has taken this build capability. There is no transition
++// back to BUILDING: an abandoned candidate always needs a fresh epoch.
++const STAGING: u8 = 3;
+ 
+ /// A layout::Ticket only identifies a header. This non-forgeable capability
+ /// must accompany the candidate even while it waits for a free ring slot.
+@@ -131,7 +134,7 @@
+     }
+ 
+     pub fn live(&self) -> bool {
+-        self.state.load(Ordering::Acquire) == BUILDING
++        matches!(self.state.load(Ordering::Acquire), BUILDING | STAGING)
+     }
+ 
+     /// Build-side stop condition. Also true once published: a worker
+@@ -311,6 +314,40 @@
+     pub city: u64, // version of the final opaque caster stream
+     pub snapshot: u32,
+     pub epoch: u32,
++}
++
++/// Immutable publisher facts attached to the globally unique epoch. These
++/// are exact versions, not hashes of IDs or a camera-visible subset.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Dependencies {
++    pub directions: u64, // all contributing directions, including moving lights
++    pub casters: u64,    // complete final casting set; policy is Inputs::selection
++    pub receivers: u64,  // complete receiver domain, including offscreen
++    pub sun_w: u32,      // actual uniform, f32::to_bits
++    pub columns: u32,    // includes AUX mode, SOLO, NEAR, SUPER and ROWS
++    pub direct: bool,
++    pub runs: bool,      // requested allocator policy, not a promise of space
++}
++
++pub fn abi_for_columns(columns: u32) -> u32 {
++    layout::columns_abi(columns)
++}
++
++impl Dependencies {
++    // Only changes covered by two complete object inventories can be local.
++    // Any inclusion/fit or receiver-domain policy change must also advance
++    // Inputs::selection. collect checks each changed set has an actual delta.
++    fn same_policy(self, old: Self) -> bool {
++        self == Self { casters: self.casters, receivers: self.receivers, ..old }
++    }
++
++    fn valid(self, key: Key, view: &View) -> bool {
++        self.directions != 0 && self.casters != 0 && self.receivers != 0
++            && key.city != 0 && key.inputs.resource.version != 0
++            && (0x0080_0000..0x7f80_0000).contains(&self.sun_w)
++            && light07::day_of(view.s) == Some(self.sun_w > 0x3f00_0000)
++            && columns_match(view.s, self.columns)
++    }
+ }
+ 
+ /// Issued by the producer of the *actual*, immutable, post-fit AS stream.
+@@ -352,7 +389,7 @@
+         if !self.ticket.live() {
+             return Err(Error::Stale);
+         }
+-        if !actual.matches(self.key()) || self.source.is_some_and(|s| s != actual) {
++        if !actual.matches(self.key()) || self.next.source.is_some_and(|s| s != actual) {
+             return Err(Error::Mismatch);
+         }
+         Ok(())
+@@ -539,11 +576,12 @@
+     key: Key,
+     inventory: Inventory,
+     columns: Option<u32>,
++    deps: Option<Dependencies>,
++    source: Option<AsStamp>,
+ }
+ 
+ pub struct Plan {
+     ticket: Ticket,
+-    source: Option<AsStamp>,
+     base: Option<Arc<Scene>>,
+     next: Arc<Scene>,
+     reason: Option<Reason>,
+@@ -724,6 +762,7 @@
+         let new = &self.next.inventory.objects;
+         let (mut a, mut b, mut m) = (0, 0, 0);
+         let mut caster_edit = false;
++        let mut receiver_edit = false;
+         let mut world_sweep: Option<Bounds> = None;
+         // Three-way merge. A transient object can exist only in the edit
+         // log, before, between or after the two sorted endpoint streams.
+@@ -770,6 +809,8 @@
+             // the sweep, but cannot explain a change of final AS content.
+             let casts = endpoint_casts || transient || path.is_some();
+             caster_edit |= endpoint_casts && before != after;
++            receiver_edit |= before != after && (before.is_some_and(|o| o.receiver)
++                || after.is_some_and(|o| o.receiver));
+             if casts {
+                 world_sweep = Some(world_sweep.map_or(swept, |b| b.union(swept)));
+             }
+@@ -805,6 +846,13 @@
+         if !caster_edit && baseline.is_some_and(|s| s.key.city != self.next.key.city) {
+             self.reason.get_or_insert(Reason::UnexplainedCityChange);
+         }
++        if let (Some(a), Some(b)) = (baseline.and_then(|s| s.deps), self.next.deps) {
++            if (a.casters != b.casters && !caster_edit)
++                || (a.receivers != b.receivers && !receiver_edit)
++            {
++                self.reason.get_or_insert(Reason::InputsChanged);
++            }
++        }
+         if self.reason.is_some() {
+             self.mask.fill(true);
+         }
+@@ -853,6 +901,8 @@
+     owner: Option<Ticket>,
+     latest: Option<Key>,
+     latest_columns: Option<u32>,
++    latest_deps: Option<Dependencies>,
++    latest_source: Option<AsStamp>,
+     keep_previous: bool,
+     previous: Option<Ticket>,
+ }
+@@ -923,7 +973,9 @@
+     /// Completion-side failure only revokes its own in-progress request.
+     /// A late failure must not tear down the new binding.
+     pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
+-        if !self.current(ticket) {
++        // Direct cleanup may already have stopped the worker. Only remove
++        // that exact owner and never tear down an authorized generation.
++        if ticket.authorized() || !self.owner.as_ref().is_some_and(|t| t.same(ticket)) {
+             return Err(Error::Stale);
+         }
+         Self::revoke(&mut self.owner);
+@@ -962,7 +1014,7 @@
+         inventory: Inventory,
+         motion: &[Motion],
+     ) -> Result<Plan, Error> {
+-        self.prepare(key, view, inventory, motion, None)
++        self.prepare(key, view, inventory, motion, None, None, None)
+     }
+ 
+     /// Pin an explicit P1 column mode before superseding another job.
+@@ -977,7 +1029,7 @@
+         if !columns_match(view.s, columns) {
+             return Err(Error::InvalidInput);
+         }
+-        self.prepare(key, view, inventory, motion, Some(columns))
++        self.prepare(key, view, inventory, motion, Some(columns), None, None)
+     }
+ 
+     /// Optional R5 admission for the current 218 period and light uniform.
+@@ -1015,14 +1067,40 @@
+         columns: u32,
+         source: AsStamp,
+     ) -> Result<Plan, Error> {
+-        if !source.matches(key) {
+-            return Err(Error::Mismatch);
++        self.prepare(key, view, inventory, motion, Some(columns), None, Some(source))
++    }
++
++    /// Initial build and recovery share this entry. On a committed edit
++    /// advance invalidate_before first, including when admission may fail.
++    pub fn begin_versioned(
++        &mut self,
++        key: Key,
++        view: View,
++        inventory: Inventory,
++        motion: &[Motion],
++        deps: Dependencies,
++        source: Option<AsStamp>,
++    ) -> Result<Plan, Error> {
++        if !deps.valid(key, &view) {
++            return Err(Error::InvalidInput);
+         }
+-        let mut plan = self.begin_with_columns(key, view, inventory, motion, columns)?;
+-        plan.source = Some(source);
+-        Ok(plan)
++        self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source)
+     }
+ 
++    /// Same committed snapshot only. A pending replacement, even one for
++    /// the same geometry, disallows this shortcut. This never bypasses
++    /// actual uniforms, passes, authorization or DIR/POOL binding checks.
++    pub fn can_reuse_camera(&self, frame: &Frame, deps: Dependencies) -> bool {
++        self.latest == Some(frame.key)
++            && self.fork_for.is_none()
++            && self.owner.as_ref().is_some_and(Ticket::authorized)
++            && self.route(frame) == Route::UseTable
++            && self.published.as_ref().is_some_and(|s|
++                s.deps == Some(deps) && (s.inventory.complete || s.source.is_some()))
++            && self.published_header.as_ref().is_some_and(|h|
++                h[layout::H_MAGIC] == abi_for_columns(deps.columns))
++    }
++
+     fn prepare(
+         &mut self,
+         key: Key,
+@@ -1030,7 +1108,12 @@
+         inventory: Inventory,
+         motion: &[Motion],
+         columns: Option<u32>,
++        deps: Option<Dependencies>,
++        source: Option<AsStamp>,
+     ) -> Result<Plan, Error> {
++        if source.is_some_and(|s| !s.matches(key)) {
++            return Err(Error::Mismatch);
++        }
+         if key.epoch != 0 || key.snapshot == 0 || key.world == 0 || !key.valid_light() {
+             return Err(Error::InvalidInput);
+         }
+@@ -1043,9 +1126,12 @@
+             if key.world < last.world
+                 || (key.world > last.world && key.snapshot <= last.snapshot)
+                 || (key.world == last.world
+-                    && (self.owner.is_some()
++                    && (self.owner.as_ref().is_some_and(|t|
++                            t.state.load(Ordering::Acquire) != REVOKED)
+                         || key != (Key { epoch: 0, ..last })
+-                        || self.latest_columns != columns))
++                        || self.latest_columns != columns
++                        || self.latest_deps != deps
++                        || (self.latest_source.is_some() && self.latest_source != source)))
+             {
+                 return Err(Error::Stale);
+             }
+@@ -1085,14 +1171,17 @@
+             {
+                 Some(Reason::Interrupted)
+             }
+-            Some(s) if s.key.inputs != key.inputs || s.columns != columns => {
++            Some(s) if s.key.inputs != key.inputs || s.columns != columns
++                || s.deps.zip(deps).map_or(s.deps != deps, |(old, new)| !new.same_policy(old))
++                || s.source.is_some() != source.is_some()
++                || (s.key.city == key.city
++                    && s.source.map(|v| v.triangles) != source.map(|v| v.triangles)) => {
+                 Some(Reason::InputsChanged)
+             }
+             Some(s) if !s.inventory.complete || !inventory.complete => Some(Reason::Incomplete),
+             _ => None,
+         };
+         let mut plan = Plan {
+-            source: None,
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
+                 stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
+@@ -1103,6 +1192,8 @@
+                 key,
+                 inventory,
+                 columns,
++                deps,
++                source,
+             }),
+             reason,
+             mask,
+@@ -1122,6 +1213,8 @@
+         }
+         self.latest = Some(next.key);
+         self.latest_columns = columns;
++        self.latest_deps = deps;
++        self.latest_source = source;
+         self.owner = Some(plan.ticket.clone());
+         Ok(plan)
+     }
+@@ -1149,12 +1242,31 @@
+         pool_words: usize,
+         activate: impl FnOnce() -> bool,
+     ) -> Result<(), Error> {
++        self.commit(plan, frame, dir, pool_words, false, activate)
++    }
++
++    // Only SlotLedger can select Direct. A lease must be created inside
++    // the same decision that authorizes its immutable directory.
++    fn commit(
++        &mut self,
++        plan: &Plan,
++        frame: &Frame,
++        dir: &DirBuf,
++        pool_words: usize,
++        direct: bool,
++        activate: impl FnOnce() -> bool,
++    ) -> Result<(), Error> {
+         if !self.current(plan.ticket()) || self.latest != Some(plan.key()) {
+             return Err(Error::Stale);
+         }
+         let mut header = [0u32; layout::HEAD_WORDS];
++        let expected_state = if direct { STAGING } else { BUILDING };
+         if !frame.coherent()
++            || plan.ticket.state.load(Ordering::Acquire) != expected_state
+             || frame.key != plan.key()
++            || self.latest_deps != plan.next.deps
++            || self.latest_source != plan.next.source
++            || plan.next.deps.is_some_and(|d| d.direct != direct)
+             || check_dir(dir, frame.key, pool_words, plan.abi()).is_err()
+             || (dir.words[layout::H_PAGE_CAP] as usize).checked_mul(layout::PAGE_WORDS)
+                 != Some(pool_words)
+@@ -1221,11 +1333,11 @@
+     ) -> Option<[u32; 4]> {
+         let dir_words = dir_words.try_into().ok()?;
+         let pool_words = pool_words.try_into().ok()?;
+-        let control = self.binding_header_abi(
++        let control = self.checked_binding_header_abi(
+             frame, bound, dir.words.get(..layout::HEAD_WORDS)?, dir_words, pool_words, abi,
+         )?;
+         check_dir(dir, bound, pool_words, abi).ok()?;
+-        layout::frame_fits(&dir.words, control).then_some(control)
++        layout::frame_fits_abi(&dir.words, control, abi).then_some(control)
+     }
+ 
+     /// Optional compact ring. The caller pins the exact immutable resource
+@@ -1239,10 +1351,10 @@
+         dir_words: impl TryInto<usize>,
+         pool_words: impl TryInto<usize>,
+     ) -> Option<[u32; 4]> {
+-        self.binding_header_abi(frame, bound, header, dir_words, pool_words, layout::MAGIC)
++        self.checked_binding_header_abi(frame, bound, header, dir_words, pool_words, layout::MAGIC)
+     }
+ 
+-    fn binding_header_abi(
++    pub fn checked_binding_header_abi(
+         &self,
+         frame: &Frame,
+         bound: Key,
+@@ -1254,9 +1366,11 @@
+         let dir_words = dir_words.try_into().ok()?;
+         let pool_words = pool_words.try_into().ok()?;
+         let approved = self.published_header.as_ref()?;
++        // Use the published scene, never the pending replacement's ABI.
++        let configured = abi_for_columns(self.published.as_ref()?.columns.unwrap_or(0));
+         if self.route(frame) != Route::UseTable
+             || bound != frame.key
+-            || abi != approved[layout::H_MAGIC]
++            || layout::abi_agree(&[configured, abi, approved[layout::H_MAGIC]]) != Some(abi)
+             || header != approved.as_slice()
+             || self.published_words < layout::HEAD_WORDS
+             || dir_words < self.published_words
+@@ -1294,10 +1408,12 @@
+         abi: u32,
+     ) -> Option<[u32; 4]> {
+         let ticket = self.authorized_ticket(frame.key)?;
+-        if !lease.matches(frame.key, ticket.layout_ticket()) || !ticket.same(lease.ticket()) {
++        if !lease.matches_abi(frame.key, ticket.layout_ticket(), abi)
++            || !ticket.same(lease.ticket())
++        {
+             return None;
+         }
+-        self.binding_header_abi(frame, lease.key(), lease.header(), dir_words, pool_words, abi)
++        self.checked_binding_header_abi(frame, lease.key(), lease.header(), dir_words, pool_words, abi)
+     }
+ 
+     /// Optional C02 light gate, invoked with actual per-frame uniforms and
+@@ -1314,6 +1430,7 @@
+         let optics = light.optics_x.to_bits();
+         let strength = light.sun_w.to_bits();
+         if scene != Route::UseTable
++            || self.published.as_ref().and_then(|s| s.deps).is_some_and(|d| d.sun_w != strength)
+             || !(0x3f00_0001..0x7f80_0000).contains(&optics)
+             || !(0x0080_0000..0x7f80_0000).contains(&strength)
+             || !columns_match(light.sun, 0)
+@@ -1356,6 +1473,28 @@
+         }
+     }
+ 
++    /// Use the actual frame's dependency record, never the latest request.
++    /// This also works for an explicitly retained, still-authorized old
++    /// frame while an unrelated replacement is building. A caller with a
++    /// different target geometry must run route_pending first.
++    pub fn route_versioned(
++        &self,
++        frame: &Frame,
++        light: &light07::FrameGen,
++        extra: &light07::SceneExtra<'_>,
++        actual: Dependencies,
++    ) -> Route {
++        let route = self.route_scene(frame, light, extra);
++        if route != Route::UseTable {
++            return route;
++        }
++        if self.published.as_ref().and_then(|s| s.deps) == Some(actual) {
++            Route::UseTable
++        } else {
++            Route::Original
++        }
++    }
++
+     /// Compare the desired scene with the actual frame before resolving a
+     /// pending activation. A coherent AS for that geometry can always run A.
+     /// A different AS may only be presented with its entire previous scene.
+@@ -1464,8 +1603,7 @@
+         return Err(Error::Mismatch);
+     }
+     let p = key.inputs.projection;
+-    DirBuf::validate_abi(
+-        &dir.words,
++    dir.check(
+         pool_words,
+         p.sun.map(f32::from_bits),
+         layout::Ticket {
+@@ -1476,11 +1614,18 @@
+     )
+     .map_err(|_| Error::Mismatch)?;
+     let w = &dir.words;
+-    // Never interpret a missing page as an empty row. Require physical
+-    // backing even if an optional writer would otherwise allow a mask.
++    // S3 places proofs only on whole Upper entries with a physical page.
++    // Neither a partial bound nor a whole-cell cover proves an empty row.
+     if abi == layout::MAGIC_ROWS && w[layout::HEAD_WORDS..w[layout::H_DIR_WORDS] as usize]
+         .chunks_exact(layout::COARSE_WORDS)
+-        .any(|e| e[2] != 0 && e[2] & layout::PAGE_MASK == 0)
++        .enumerate()
++        .any(|(ci, e)| {
++            if e[2] & !layout::PAGE_MASK == 0 {
++                return false;
++            }
++            let cell = dir.get(ci);
++            cell.page == 0 || cell.partial() || cell.state() != layout::State::Upper
++        })
+     {
+         return Err(Error::Mismatch);
+     }
+@@ -1586,6 +1731,9 @@
+             return Err(Error::Stale);
+         }
+         self.check_columns(columns)?;
++        if self.next.deps.is_some_and(|d| d.direct != direct) {
++            return Err(Error::Mismatch);
++        }
+         if flags & layout::FLAG_LOWER == 0 && columns & layout::COL_AUX_COVER != 0 {
+             return Err(Error::InvalidInput);
+         }
+@@ -1594,12 +1742,13 @@
+         if self.all() {
+             // A full replacement leaves retirement of the complete previous
+             // generation (possibly in a different pool) with its original owner.
+-            let dir = DirBuf::with_columns(
++            let dir = DirBuf::with_abi(
+                 &self.next.view,
+                 self.layout_ticket(),
+                 page_cap,
+                 flags,
+                 columns,
++                self.abi(),
+             )
+             .map_err(|_| Error::Allocation)?;
+             return Ok((dir, delta));
+@@ -1621,14 +1770,24 @@
+         let mut dir = src
+             .fork(k.snapshot, k.epoch)
+             .map_err(|_| Error::Allocation)?;
+-        let mut detached = reserved(self.dirty().count())?;
++        if !direct {
++            delta.retired = reserved(self.dirty().count())?;
++        }
+         for r in self.strips() {
+-            let pages = layout::invalidate(&mut dir, r, &mut detached);
++            let pages = if direct {
++                // No list of releasable pages in Direct. The base lease
++                // still owns every detached page, including its row proof.
++                for row in rows(r, self.next.view.grid[0] / PAGE_SIDE) {
++                    for ci in row {
++                        let _ = layout::retire_entry(&mut dir, ci);
++                    }
++                }
++                r.pages()
++            } else {
++                layout::invalidate(&mut dir, r, &mut delta.retired)
++            };
+             delta.coarse = Some(delta.coarse.map_or(pages, |prev| prev.union(pages)));
+         }
+-        if !direct {
+-            delta.retired = detached;
+-        }
+         // P1 clears the coarse item and near/aux plus each intersected
+         // 4x4 summary. S3 reduces all 16 children after rebuilding strips.
+         // P2 alone retires the old slots, once the last reference completes.
+@@ -1646,17 +1805,20 @@
+     key: Key,
+     view: View,
+     columns: Option<u32>,
++    deps: Option<Dependencies>,
++    source: Option<AsStamp>,
+ }
+ 
+ impl Plan {
+     pub fn abi(&self) -> u32 {
+-        if self.next.columns.unwrap_or(0) & layout::COL_ROWS != 0 {
+-            layout::MAGIC_ROWS
+-        } else {
+-            layout::MAGIC
+-        }
++        abi_for_columns(self.next.columns.unwrap_or(0))
+     }
+ 
++    pub fn matches_backend(&self, columns: u32, direct: bool, runs: bool) -> bool {
++        self.ticket.live() && self.check_columns(columns).is_ok()
++            && self.next.deps.map_or(true, |d| d.direct == direct && d.runs == runs)
++    }
++
+     fn check_columns(&self, columns: u32) -> Result<(), Error> {
+         if !columns_match(self.next.view.s, columns)
+             || (columns & layout::COL_ROWS != 0 && self.next.columns.is_none())
+@@ -1697,6 +1859,8 @@
+             key: self.key(),
+             view: self.next.view,
+             columns: self.next.columns,
++            deps: self.next.deps,
++            source: self.next.source,
+         })
+     }
+ }
+@@ -1729,6 +1893,7 @@
+     /// merge gaps and ticket retries do not change triangle membership.
+     pub fn bin_key(&self, point_count: usize, strip_rows: u32) -> Option<BinKey> {
+         if !self.live()
++            || self.source.is_some_and(|s| s.vertex_count() != Ok(point_count))
+             || point_count == 0
+             || point_count % 3 != 0
+             || u32::try_from(point_count / 3).is_err()
+@@ -1744,6 +1909,8 @@
+             city: self.key.city,
+             snapshot: self.key.snapshot,
+             columns: self.columns,
++            deps: self.deps,
++            source: self.source,
+             point_count,
+             strip_rows,
+         })
+@@ -1759,6 +1926,8 @@
+     city: u64,
+     snapshot: u32,
+     columns: Option<u32>,
++    deps: Option<Dependencies>,
++    source: Option<AsStamp>,
+     point_count: usize,
+     strip_rows: u32,
+ }
+@@ -1821,7 +1990,7 @@
+     }
+ 
+     // Internal only. Call either after held_slots' full directory checks or
+-    // inside Tracker::publish_with, which has already validated the same DIR.
++    // inside Tracker::commit, which has already validated the same DIR.
+     fn checked_pages(
+         &self,
+         dir: &DirBuf,
+@@ -1832,12 +2001,10 @@
+         let mut held = reserved::<u64>(n)?;
+         held.resize(n, 0);
+         for (ci, slot, code) in named_pages(dir) {
+-            let bit = 1u64 << (slot % 64);
+-            if slot >= cap || held[slot / 64] & bit != 0 {
++            if !layout::claim(&mut held, cap as u32, slot as u32) {
+                 return Err(Error::Mismatch);
+             }
+             visit(ci, slot, code)?;
+-            held[slot / 64] |= bit;
+         }
+         if !self.ticket.live() {
+             return Err(Error::Stale);
+@@ -1921,6 +2088,7 @@
+     identity: Arc<()>,
+     ticket: Ticket,
+     key: Key,
++    abi: u32,
+     held: Vec<u64>,
+     header: [u32; layout::HEAD_WORDS],
+     last_use: u64,
+@@ -1944,8 +2112,17 @@
+         self.last_use
+     }
+ 
++    pub fn abi(&self) -> u32 {
++        self.abi
++    }
++
+     pub fn matches(&self, key: Key, ticket: layout::Ticket) -> bool {
++        self.matches_abi(key, ticket, layout::MAGIC)
++    }
++
++    pub fn matches_abi(&self, key: Key, ticket: layout::Ticket, abi: u32) -> bool {
+         !self.retired && self.ticket.authorized()
++            && layout::abi_agree(&[self.abi, self.header[layout::H_MAGIC], abi]) == Some(abi)
+             && key == self.key && key.snapshot != 0 && key.epoch != 0
+             && self.ticket.layout_ticket() == ticket
+             && ticket.snapshot == key.snapshot && ticket.epoch == key.epoch
+@@ -1959,7 +2136,17 @@
+         ticket: layout::Ticket,
+         serial: u64,
+     ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+-        if !self.matches(key, ticket) || serial == 0 || serial <= self.last_use {
++        self.pin_for_abi(key, ticket, serial, layout::MAGIC)
++    }
++
++    pub fn pin_for_abi(
++        &mut self,
++        key: Key,
++        ticket: layout::Ticket,
++        serial: u64,
++        abi: u32,
++    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
++        if !self.matches_abi(key, ticket, abi) || serial == 0 || serial <= self.last_use {
+             return Err(Error::Stale);
+         }
+         self.last_use = serial;
+@@ -1969,7 +2156,15 @@
+     /// Called once for a whole frame, before encoding any pass. The owner
+     /// also registers an abandoned submission in the same serial queue.
+     pub fn pin(&mut self, serial: u64) -> Result<&[u32; layout::HEAD_WORDS], Error> {
+-        self.pin_for(self.key, self.ticket.layout_ticket(), serial)
++        self.pin_abi(serial, layout::MAGIC)
++    }
++
++    pub fn pin_abi(
++        &mut self,
++        serial: u64,
++        abi: u32,
++    ) -> Result<&[u32; layout::HEAD_WORDS], Error> {
++        self.pin_for_abi(self.key, self.ticket.layout_ticket(), serial, abi)
+     }
+ }
+ 
+@@ -2021,6 +2216,14 @@
+         if self.job.is_some() || !plan.ticket.live() {
+             return Err(Error::Stale);
+         }
++        if plan.next.deps.is_some_and(|d| !d.direct) {
++            return Err(Error::Mismatch);
++        }
++        // Even a second ledger with identical capacity and page stamps
++        // cannot open another staging job on the same ticket.
++        plan.ticket.state.compare_exchange(
++            BUILDING, STAGING, Ordering::AcqRel, Ordering::Acquire,
++        ).map_err(|_| Error::Stale)?;
+         self.job = Some(plan.ticket.clone());
+         self.fork_epoch = plan.base_key().filter(|_| !plan.all()).map(|key| key.epoch);
+         self.failed = false;
+@@ -2042,7 +2245,9 @@
+             self.failed = true;
+             return Err(Error::InvalidInput);
+         }
+-        if self.free.len() < count || (count > 1 && !plan.all()) {
++        if self.free.len() < count
++            || (count > 1 && (!plan.all() || plan.next.deps.is_some_and(|d| !d.runs)))
++        {
+             return Ok(false);
+         }
+         if self.next_code > layout::CODE_LIMIT - count as u32 {
+@@ -2272,7 +2477,7 @@
+         self.next_code += 1;
+         let _ = self.free.pop();
+         self.remaining = self.remaining.saturating_sub(1);
+-        let owner = if plan.abi() == layout::MAGIC_ROWS {
++        let owner = if plan.abi() == layout::MAGIC_ROWS && valid == u64::MAX {
+             ci | (u32::from(layout::empty_rows(valid, hi)) << 24)
+         } else {
+             ci
+@@ -2317,6 +2522,14 @@
+     ) -> Result<(), Error> {
+         if !self.owns(plan) {
+             return Err(Error::Stale);
++        }
++        // Stop the worker before clearing even a single page. A failed
++        // clear is retryable, but the candidate can never be published.
++        match plan.ticket.state.compare_exchange(
++            STAGING, REVOKED, Ordering::AcqRel, Ordering::Acquire,
++        ) {
++            Ok(_) | Err(REVOKED) => {}
++            Err(_) => return Err(Error::Stale),
+         }
+         self.failed = true;
+         self.fork_epoch = None;
+@@ -2341,7 +2554,8 @@
+         let mut fresh = 0;
+         let held = plan.checked_pages(dir, |ci, index, code| {
+             let slot = self.slots[index];
+-            if slot.owner & layout::PAGE_MASK != ci || slot.code != code || slot.refs == u32::MAX
++            if slot.owner & layout::PAGE_MASK != ci || code == 0
++                || slot.code != code || slot.refs == u32::MAX
+                 || (plan.abi() == layout::MAGIC_ROWS
+                     && dir.rows(ci as usize) & !((slot.owner >> 24) as u8) != 0)
+             {
+@@ -2367,6 +2581,7 @@
+             identity: self.identity.clone(),
+             ticket: plan.ticket.clone(),
+             key: plan.key(),
++            abi: plan.abi(),
+             held,
+             header,
+             last_use: 0,
+@@ -2432,7 +2647,7 @@
+         // Run P1's complete directory validation once. The callback can
+         // refuse until the lease and all ownership checks are complete.
+         let mut result = Err(Error::Mismatch);
+-        let published = tracker.publish_with(plan, frame, dir, logical_pool_words, || {
++        let published = tracker.commit(plan, frame, dir, logical_pool_words, true, || {
+             let lease = match self.validated_lease(plan, dir) {
+                 Ok(lease) => lease,
+                 Err(error) => {
+@@ -2441,8 +2656,16 @@
+                 }
+             };
+             for i in held_indices(&lease.held) {
+-                self.slots[i].refs += 1;
+-                self.slots[i].last_epoch = lease.key.epoch;
++                let slot = &mut self.slots[i];
++                // Limit subsequent forks to the bits actually published.
++                // A dropped bit cannot reappear without a new physical page.
++                // Only private CPU ownership metadata changes here.
++                if lease.abi == layout::MAGIC_ROWS {
++                    let ci = slot.owner & layout::PAGE_MASK;
++                    slot.owner = ci | (u32::from(dir.rows(ci as usize)) << 24);
++                }
++                slot.refs += 1;
++                slot.last_epoch = lease.key.epoch;
+             }
+             self.staged.clear();
+             self.job = None;
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R6 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R7 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "26386c1f1b2b332021482ef2db03aa49f3f1553eb74fcc82b5aca706de8b9e56"
++PAYLOAD = "4975ca859fe34ed124b65b73bdc5247bd3029b5731da7116f8a39ec50be1f44b"
+ 
+ 
+ def apply(root: Path):
+@@ -22,8 +22,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R6.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R6 payload drift")
++    if not module.startswith(b"//! 07/S6 R7.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R7 payload drift")
+     for name, digest in (
+         ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+         ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),

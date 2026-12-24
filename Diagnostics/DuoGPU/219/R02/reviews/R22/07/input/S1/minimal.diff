@@ -1,0 +1,441 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R21. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R22. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1299,6 +1299,77 @@
+     memory: DayMemory,
+ }
+ 
++/// Consume the private result while the caller still holds the original
++/// S6 build guard. No ordinary bin allocation or page write on this edge.
++/// P2 must also check its external guard and return its own loans in end.
++pub fn finish_day_projection(
++    built: Result<(DayProjection, [u64; 2]), Fault>,
++    charge: &mut ProjectionCharge, plan: &dirty::Plan, registered: u32,
++) -> Result<(DayProjection, [u64; 2]), super::upload::Outcome> {
++    use super::upload::{Outcome, Paths, Quad, DIRECTION_BUDGET};
++    let result = (|| {
++        let path = Paths::from_bits(registered).ok_or(Fault::Check)?;
++        let key = plan.key();
++        let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
++        if !path.day_projection || path.fused || path.quad != Quad::Off
++            || columns & super::layout::COL_NEAR != 0
++            || key.inputs.selection >> 32 != u64::from(FLAG_UPPER)
++            || plan.paths().map(|p| p.selected) != Some(registered)
++            || !plan.matches_backend(columns, path.direct, path.runs)
++        {
++            return Err(Fault::Check);
++        }
++        charge.split(false)?;
++        let (cache, cost) = built?;
++        let req = plan.upload_with_columns(plan.base_key(), columns).map_err(|_| Fault::Snapshot)?;
++        let [w, h] = req.view().grid;
++        cache.region(req.view(), plan.layout_ticket(), Rect { x0: 0, y0: 0, x1: w, y1: h })?;
++        if charge.budget_refused || cache.projection_bytes()? != charge.peak
++            || u64::try_from(cache.memory.resident).ok() != Some(charge.retained)
++            || cache.plan.local == plan.all()
++            || dirty::Projection::of(req.view()).ok() != Some(key.inputs.projection)
++        {
++            return Err(Fault::Check);
++        }
++        if cache.plan.local && !cache.plan.segments.iter().map(|s| Rect {
++            x0: s.x0 * PAGE_SIDE, x1: s.x1 * PAGE_SIDE,
++            y0: s.y * PAGE_SIDE, y1: (s.y + 1) * PAGE_SIDE,
++        }).eq(plan.strips()) {
++            return Err(Fault::Snapshot);
++        }
++        if cost.iter().any(|&v| v > DIRECTION_BUDGET) {
++            return Err(Fault::Budget);
++        }
++        if !req.live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok((cache, cost))
++    })();
++    // The FnOnce and every failed cache have been dropped at this point.
++    let fault = match result {
++        Ok(value) => return Ok(value),
++        Err(f) => f,
++    };
++    charge.retained = 0;
++    if !plan.ticket().live() {
++        let _ = plan.reject_build();
++        return Err(Outcome::Cancelled);
++    }
++    if matches!(fault, Fault::Budget) {
++        charge.budget_refused = true;
++        let actual = registered & !(1 << 3);
++        let report = plan.confirm_paths(actual);
++        if plan.reject_build().is_err() || !plan.ticket().revoked()
++            || !matches!(report, Err(dirty::Error::Mismatch))
++        {
++            return Err(Outcome::Cancelled);
++        }
++        return Err(Outcome::PathMismatch { requested: registered, actual });
++    }
++    let _ = plan.reject_build();
++    Err(Outcome::Rejected(fault))
++}
++
+ impl DayProjection {
+     pub fn scratch_bytes(&self) -> usize {
+         self.memory.peak
+@@ -2209,24 +2280,48 @@
+         columns_words: super::layout::tail_words(view.grid, shape.columns).ok_or(Fault::Size)?,
+     };
+     let spec = solar.peer_spec(schedule, base, None, false)?;
+-    let locked_gather_free = solar.gather_free(schedule, &spec)
++    let locked_gather_free = solar.gather_free_for(schedule, &spec, true)
+         && day_indexed_ok(true, shape.flags, selected.fused, true, selected.day_projection);
+     let mut split = solar.peak_split(schedule, &spec, overheads)?;
+     let items = &mut split.items;
+-    let full_copy = (n as u64).checked_mul(36 * schedule.threads.clamp(1, 64) as u64)
+-        .ok_or(Fault::Size)?;
+-    if (items.gather == 0) != locked_gather_free
+-        || !locked_gather_free && items.gather < full_copy
++    let threads = schedule.threads.clamp(1, 64) as u64;
++    let full_copy = (n as u64).checked_mul(36 * threads).ok_or(Fault::Size)?;
++    if !locked_gather_free && items.gather < full_copy
+         || selected.day_projection != spec.projection_bytes.is_some()
+         || items.projection != spec.projection_bytes.unwrap_or(0)
+     {
+         return Err(Fault::Check);
++    }
++    // The common split may still include a gather required only at dusk.
++    // P2 moves planes AND gather to build in low-memory mode. Deduct
++    // exactly once and only from a recognised layout with no old loan.
++    if locked_gather_free && items.gather != 0 {
++        if items.gather != full_copy {
++            return Err(Fault::Check);
++        }
++        if split.workspace == 0 {
++            split.build = split.build.checked_sub(items.gather).ok_or(Fault::Check)?;
++        } else if items.planes.checked_add(items.gather) == Some(split.workspace) {
++            split.workspace = items.planes;
++        } else {
++            return Err(Fault::Check);
++        }
++        items.gather = 0;
+     }
++    // Each worker still creates the inline DuskScratch on day jobs, but
++    // only a dusk job can allocate its page vector. No stack discount for
++    // the active row mask, even if the final strip needs fewer workers.
++    let workers = (std::mem::size_of::<super::lower::DuskScratch>() as u64)
++        .checked_mul(threads).ok_or(Fault::Size)?;
++    split.build = split.build.checked_sub(items.dusk).ok_or(Fault::Check)?
++        .checked_add(workers).ok_or(Fault::Size)?;
++    items.dusk = workers;
++    let active = if selected.day_projection { threads * DAY_ROW_BYTES as u64 } else { 0 };
+     // Retain P2's own plane/window, writer, ledger and lifetime split.
+     // candidate_split may zero gather after constructing the raw totals.
+     // Reconstruct those totals once, using the final columns only.
+     items.bins = bins;
+-    items.bins_or_projection = bins.max(items.projection);
++    items.bins_or_projection = bins.max(items.projection.checked_add(active).ok_or(Fault::Size)?);
+     split.exclusive = items.bins_or_projection;
+     items.transient = [items.planes, items.bins_or_projection, items.dusk, items.gather,
+         items.claimed, items.s3_staging, items.local].into_iter()
+@@ -2569,8 +2664,8 @@
+         Self::build_banded(ticket, view, tris, rows, flags, scratch_bytes, live)
+     }
+ 
+-    /// Legacy upper-only borrow. P2 first validates the exact AS, including
+-    /// every miss, then lends its complete CSR for one structural check.
++    /// Legacy upper-only borrow. P2 pins the exact AS. A structural
++    /// CSR check alone cannot authenticate a missing interval.
+     pub fn borrow(
+         ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
+         band: &[[u16; 2]], start: &'a [u32], list: &'a [u32],
+@@ -2582,6 +2677,12 @@
+             return Err(Fault::Sun);
+         }
+         super::lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
++        let grid = BinGrid::new(view, rows).ok_or(Fault::Grid)?;
++        for (p, &span) in tris.chunks_exact(3).zip(band) {
++            if grid.project([p[0], p[1], p[2]]).ok_or(Fault::NonFinite)?.bands() != span {
++                return Err(Fault::Check);
++            }
++        }
+         Ok(Self { ticket, view, tris, rows, source: DaySource::Csr { start, list } })
+     }
+ 
+@@ -2717,6 +2818,162 @@
+     }
+ }
+ 
++/// Alternative to S3 Indexed::borrow_for, never a second CSR. The
++/// producer pins the original resident, AS and all three vectors until
++/// the last worker returns. No new capacity is reserved by this adapter.
++pub struct DayNarrow<'a> {
++    request: dirty::Upload,
++    tris: &'a [V],
++    rows: u32,
++    start: &'a [u32],
++    list: &'a [u32],
++    bytes: [u64; 2],
++    near: bool,
++}
++
++pub struct DayStrip<'a> {
++    request: &'a dirty::Upload,
++    tris: &'a [V],
++    ids: &'a [u32],
++    rect: Rect,
++    near: bool,
++}
++
++impl<'a> DayNarrow<'a> {
++    pub fn borrow(
++        plan: &dirty::Plan, actual: dirty::AsStamp, tris: &'a [V], rows: u32,
++        band: &'a Vec<[u16; 2]>, start: &'a Vec<u32>, list: &'a Vec<u32>,
++    ) -> Result<Self, Fault> {
++        let key = plan.key();
++        let choice = plan.paths().ok_or(Fault::Snapshot)?;
++        let path = super::upload::Paths::from_bits(choice.selected).ok_or(Fault::Check)?;
++        let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
++        if key.inputs.selection >> 32 != u64::from(FLAG_UPPER | FLAG_LOWER)
++            || path.fused || path.day_projection || path.quad != super::upload::Quad::Off
++            || path.reuse_bins || (path.cluster && path.runs)
++            || (!plan.all() && (path.merge_gap || path.runs || path.cluster))
++            || !plan.matches_backend(columns, path.direct, path.runs)
++        {
++            return Err(Fault::Check);
++        }
++        let request = plan.upload_with_columns(plan.base_key(), columns).map_err(|_| Fault::Snapshot)?;
++        let view = request.view();
++        if !request.ticket().same(plan.ticket()) || request.bin_key(tris.len(), rows).is_none()
++            || request.coarse().is_some_and(|ids| ids.is_empty())
++            || light07::day_of(view.s) != Some(true)
++            || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++        {
++            return Err(Fault::Snapshot);
++        }
++        let grid = BinGrid::new(view, rows).ok_or(Fault::Grid)?;
++        super::lower::check_dusk_csr(view.grid, rows, tris.len(), band, start, list)?;
++        // A self-consistent all-miss CSR is insufficient. Reconcile every
++        // interval, including misses, against the pinned post-fit source.
++        plan.with_as_chunks(actual, tris, 1024, |first, points| {
++            for (i, p) in points.chunks_exact(3).enumerate() {
++                let b = grid.project([p[0], p[1], p[2]]).ok_or(dirty::Error::InvalidInput)?;
++                if band.get(first + i) != Some(&b.bands()) {
++                    return Err(dirty::Error::Mismatch);
++                }
++            }
++            Ok(())
++        }).map_err(|_| Fault::Snapshot)?;
++        let slots = band.capacity().checked_add(start.capacity())
++            .and_then(|n| n.checked_add(list.capacity())).ok_or(Fault::Size)?;
++        let held = u64::try_from(slots).ok().and_then(|n| n.checked_mul(4)).ok_or(Fault::Size)?;
++        let fill = 4 * u64::from(view.grid[1].div_ceil(rows));
++        let bytes = [held, held.checked_add(fill).ok_or(Fault::Size)?];
++        if !request.live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(Self { request, tris, rows, start, list, bytes, near: columns & super::layout::COL_NEAR != 0 })
++    }
++
++    /// [live CSR capacities, CSR plus P2's fill payload at scatter].
++    /// The two columns overlap. Neither includes the producer or planes.
++    pub fn peak_bytes(&self) -> [u64; 2] {
++        self.bytes
++    }
++
++    pub fn strip(&self, plan: &dirty::Plan, rect: Rect) -> Result<DayStrip<'_>, Fault> {
++        let req = &self.request;
++        let view = req.view();
++        if !req.live() || !req.ticket().same(plan.ticket()) || req.key() != plan.key() {
++            return Err(Fault::Snapshot);
++        }
++        let ids = super::lower::dusk_band(view.grid, self.rows, rect, self.start, self.list)?;
++        if plan.all() {
++            if rect.x0 != 0 || rect.x1 != view.grid[0] || rect.y0 % self.rows != 0
++                || rect.y1 - rect.y0 != self.rows.min(view.grid[1] - rect.y0)
++            {
++                return Err(Fault::Grid);
++            }
++        } else {
++            // S6 pinned a strictly ordered list. Prove a maximal run
++            // without rescanning every other dirty row on each worker.
++            let dirty = req.coarse().ok_or(Fault::Snapshot)?;
++            let p = rect.pages();
++            let cw = view.grid[0] / PAGE_SIDE;
++            let first = p.y0 * cw + p.x0;
++            let end = p.y0 * cw + p.x1;
++            let i = dirty.binary_search(&first).map_err(|_| Fault::Snapshot)?;
++            let j = i.checked_add(p.w()).ok_or(Fault::Size)?;
++            if rect.y1 - rect.y0 != PAGE_SIDE
++                || dirty.get(j - 1) != Some(&(end - 1))
++                || (p.x0 != 0 && i != 0 && dirty[i - 1] == first - 1)
++                || (p.x1 != cw && dirty.get(j) == Some(&end))
++            {
++                return Err(Fault::Snapshot);
++            }
++        }
++        if !req.live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(DayStrip { request: req, tris: self.tris, ids, rect, near: self.near })
++    }
++}
++
++impl DayStrip<'_> {
++    /// Only the entire row band can supply a skip. The owner must still
++    /// replace old cells and complete both seals, even on a true result.
++    pub fn is_empty(&self) -> Result<bool, Fault> {
++        self.request.live().then_some(self.ids.is_empty()).ok_or(Fault::Snapshot)
++    }
++
++    /// Output payload, including for a certified empty row passed to S3.
++    /// The validated axes are bounded by COARSE_AXIS_MAX * PAGE_SIDE.
++    pub fn plane_bytes(&self) -> u64 {
++        let p = self.rect.pages();
++        8 * self.rect.w() as u64 * self.rect.h() as u64
++            + 4 * u64::from(self.near) * p.w() as u64 * p.h() as u64
++    }
++
++    pub fn raster(
++        self, hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>,
++    ) -> Result<[u64; 2], Fault> {
++        let result = (|| {
++            let empty = self.is_empty()?;
++            if self.near != all_min.is_some() {
++                return Err(Fault::Check);
++            }
++            let view = self.request.view();
++            let cost = if empty {
++                day_faces(view, self.tris, std::iter::empty(), self.rect,
++                    hi, lo, all_min.as_deref_mut(), true)?
++            } else if self.request.coarse().is_some() {
++                raster_day_segment(view, self.tris, self.ids, self.rect, hi, lo, all_min.as_deref_mut())?
++            } else {
++                raster_day_indexed(view, self.tris, self.ids, self.rect, hi, lo, all_min.as_deref_mut())?
++            };
++            self.request.live().then_some(cost).ok_or(Fault::Snapshot)
++        })();
++        if result.is_err() {
++            reject_day(hi, lo, all_min);
++        }
++        result
++    }
++}
++
+ /// Ordinary full daylight build (both bounds), non-fused, Quad::Off.
+ /// P2 owns the input tag. S3 Indexed checks the entire CSR once, then
+ /// lends the original nonempty band. A sparse slice alone cannot prove
+@@ -2725,6 +2982,10 @@
+     view: &View, tris: &[V], ids: &[u32], rect: Rect,
+     hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+ ) -> Result<[u64; 2], Fault> {
++    if rect.x0 != 0 || rect.x1 != view.grid[0] {
++        reject_day(hi, lo, all_min);
++        return Err(Fault::Grid);
++    }
+     if ids.is_empty() || ids.len() > tris.len() / 3 {
+         reject_day(hi, lo, all_min);
+         return Err(Fault::Size);
+@@ -2732,7 +2993,25 @@
+     day_faces(view, tris, ids.iter().map(|&i| i as usize), rect, hi, lo, all_min, true)
+ }
+ 
+-// Only a complete DaySource may supply an empty iterator.
++/// S3 Indexed has checked the entire partition and projection. Supply
++/// the whole nonempty band even for a single narrow S6 repair. Clipping
++/// takes place in the existing projected-face kernel, never on vertices.
++pub fn raster_day_segment(
++    view: &View, tris: &[V], ids: &[u32], rect: Rect,
++    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
++) -> Result<[u64; 2], Fault> {
++    if !valid_rect(view, rect) || rect.y0.checked_add(PAGE_SIDE) != Some(rect.y1) {
++        reject_day(hi, lo, all_min);
++        return Err(Fault::Grid);
++    }
++    if ids.is_empty() || ids.len() > tris.len() / 3 {
++        reject_day(hi, lo, all_min);
++        return Err(Fault::Size);
++    }
++    day_faces(view, tris, ids.iter().map(|&i| i as usize), rect, hi, lo, all_min, true)
++}
++
++// Only a complete checked source may supply an empty iterator.
+ fn day_faces<'a>(
+     view: &View, tris: &'a [V], ids: impl Iterator<Item = usize>, rect: Rect,
+     hi: &mut [f32], lo: &mut [f32], mut all_min: Option<&mut [f32]>, both: bool,
+@@ -2741,7 +3020,9 @@
+         if light07::day_of(view.s) != Some(true) {
+             return Err(Fault::Sun);
+         }
+-        if rect.x0 != 0 || rect.x1 != view.grid[0] {
++        if (rect.x0 != 0 || rect.x1 != view.grid[0])
++            && rect.y0.checked_add(PAGE_SIDE) != Some(rect.y1)
++        {
+             return Err(Fault::Grid);
+         }
+         if tris.is_empty() || tris.len() % 3 != 0 || tris.len() / 3 > u32::MAX as usize
+@@ -2758,11 +3039,11 @@
+         let mut block = usize::MAX;
+         let mut window: &'a [V] = &[];
+         let faces = ids.map(|id| {
++            if previous.is_some_and(|last| id <= last) {
++                return Err(Fault::Check);
++            }
++            previous = Some(id);
+             let (points, local): (&'a [V], usize) = if DAY_SEGMENTED {
+-                if previous.is_some_and(|last| id <= last) {
+-                    return Err(Fault::Check);
+-                }
+-                previous = Some(id);
+                 let next = id / DAY_CHUNK;
+                 if next != block {
+                     let first = next.checked_mul(3 * DAY_CHUNK).ok_or(Fault::Size)?;
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R21 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R22 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "24975a3fa3a46161c575159a70c864d6d41bbf9c433fdecfb2b022fd909aa90a"
++PAYLOAD_SHA = "9a4891c6da75fa23e4c2c33fe24f4899b2e7a1c0062ffea239aaea00219261c9"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R21 S1.') or not src.startswith(b"//! R02 07/S1 R21."):
+-        raise ValueError("S1 requires the R21 pair")
++    if not body.startswith(b'"""R22 S1.') or not src.startswith(b"//! R02 07/S1 R22."):
++        raise ValueError("S1 requires the R22 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R21 patch")
++        raise ValueError("S1 payload differs from this R22 patch")
+     return src, sha256(body).digest()
+ 
+ 
+@@ -78,6 +78,8 @@
+     profile = PROFILES.get(sha256(trace).hexdigest())
+     if profile is None or trace.count(b"let rays = Rays::build_buffer(d, q, gate, points, total)?;") != 1:
+         raise ValueError("S1 expects the plain218 or dev221c final city AS")
++    if trace != _local_file(base / profile / "graphics/src/apple/trace.rs"):
++        raise ValueError("S1 requires the selected AS profile in the same D")
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+         ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+@@ -94,7 +96,8 @@
+     src = _literal(script.parent.parent if src is None else Path(src).absolute())
+     base, work = _work_dir(work, d, src)
+     root = Path(root).absolute()
+-    if ".." in root.parts or work not in root.parents:
++    if (".." in root.parts or work not in root.parents or root == src
++            or src in root.parents or root in src.parents):
+         raise ValueError("S1 requires a private clone strictly below work")
+     parts = [part.casefold() for part in root.relative_to(base / "work").parts]
+     if parts[0] == "app" or "packages" in parts or "baseline" in parts:

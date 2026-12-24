@@ -1,0 +1,47 @@
+--- a/check_groups.py
++++ b/check_groups.py
+@@ -50,7 +50,7 @@
+             tables[tag]=dict(sources=inputs,libraries=hashes)
+             instances[tag]=by_name
+             for n,data in by_name.items():
+-                old=(check.D/'reviews/R5/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
++                old=(check.D/'reviews/R6/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
+                 assert data==old,(branch,mode,n)
+     raw=(json.dumps(tables,sort_keys=True,indent=2)+'\n').encode()
+     path=HERE/'groups.json'
+@@ -108,6 +108,15 @@
+             if profile:
+                 assert dict(ok.dedicated_libraries)=={n+'.metal':blobs[n+'.metal'] for n in air}
+                 assert set(ok.required_constants)==ready
++                # After a Rust policy downgrade, do a new A preflight, never
++                # relabel an already-approved candidate as the A approval.
++                rebuilt=pick('off',f=f,ag=f.generation)
++                assert rebuilt.branch=='A' and rebuilt==off and rebuilt is not off
++                assert not rebuilt.dedicated_libraries and not rebuilt.required_constants
++                hold(tag='off',f=f,ag=f.generation-1)
++                hold(tag='off',f=f,ar=a1-{'apple'})
++                print(platform,tag,'policy conflict -> fresh off selection',rebuilt.branch,
++                      'stale or incomplete A held')
+             else:
+                 assert not ok.dedicated_libraries and not ok.required_constants
+             mixed=dict(blobs)
+@@ -137,7 +146,7 @@
+     for name in ['scene','pipeline','trace','frame','inputs']:
+         rel='graphics/src/apple/'+name+'.rs'
+         print('clone',rel,group.digest((root/rel).read_bytes()))
+-    print('A1, R5 all 45 files byte-identical; all night=A1. All M1 disk and regenerated groups match')
++    print('A1, R6 all 45 files byte-identical; all night=A1. All M1 disk and regenerated groups match')
+ 
+ 
+ if __name__=='__main__':
+--- a/check_trials.py
++++ b/check_trials.py
+@@ -22,7 +22,7 @@
+             tag='// duo219 F1 on\n'
+             for mode,result in [('split',split),('on',b)]:
+                 orthogonal=fn(tag+a,mode)
+-                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R6 ')
++                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R7 ')
+                 assert orthogonal.count('// duo219 ')==1
+                 check.expect_error(fn,tag+tag+a,mode)
+             check.stage_guard(b)

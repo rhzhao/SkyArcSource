@@ -1,0 +1,183 @@
+--- R4dyn/C01/compare219.py
++++ R4/C01/diagnostic/compare222.py
+@@ -1,8 +1,11 @@
+-"""Duo219 R4dyn · C01 · 离线比对两次 --dynamic219 启动的发布证据。
++"""Duo219 R4 · C01 · 222 诊断包的离线判定（取代 R4dyn 的 compare222.py）。
+ 
+-    python3 -I -B compare219.py <base.log> <run.log> [--like <other.log>]
++相对 compare222.py：几何通道跨页归并后再判；换材质时顶点颜色表与命中表面表分别必须变化；
++投影者与 BLAS 的期望面数按保留档位的范围判。采集模块与日志格式不变。
++
++    python3 -I -B compare222.py <base.log> <run.log> [--like <other.log>]
+                                 [--base-images DIR] [--run-images DIR] [--tsv PATH]
+-    python3 -I -B compare219.py --self-test <samples 目录>
++    python3 -I -B compare222.py --self-test <samples 目录>
+ 
+ 输入是控制台日志原文，只取前缀为 "PUB219 " 的行，其他输出一律忽略。
+ 除非给了 --tsv，否则不写任何文件。
+@@ -135,10 +138,28 @@
+     identical = edit in ("undo", "reject")
+ 
+     # ---- 内容通道 ----------------------------------------------------------
++    # 几何通道按通道归并后再判：删掉或追加几千个顶点会让 100 万顶点一页的页界滑动，
++    # 同一个面换到相邻页是正常的。归并用面数和多重集摘要的和，与分页无关。
+     b, r = streams(base), streams(run)
+     if not r:
+         rep.add("FAIL", "content", "run 没有任何 content 行：只有自报号不构成发布证据")
+-    delta, changed, broken = {}, {}, set()
++
++    def rollup(table):
++        out = {}
++        for key, row in table.items():
++            if key[2] != "triangles":
++                continue
++            for region, d in list(row["regions"].items()) + [("*", row["all"])]:
++                n, m = out.get((key[0], region), (0, 0))
++                out[(key[0], region)] = (n + d["n"], (m + int(d["m"], 16)) & M64)
++        return out
++
++    rb, rr = rollup(b), rollup(r)
++    for (ch, region) in sorted(set(rb) | set(rr)):
++        x, y = rb.get((ch, region), (0, 0)), rr.get((ch, region), (0, 0))
++        rep.raw("rollup", ch, region, x[0], f"{x[1]:016x}", y[0], f"{y[1]:016x}")
++    delta = {k: rr.get(k, (0, 0))[0] - rb.get(k, (0, 0))[0] for k in set(rb) | set(rr)}
++    changed, tables = {}, {"vertex": [0, 0], "surfaces": [0, 0], "other": [0, 0]}
+     for key in sorted(set(b) | set(r)):
+         ch, name = key[0], f"{key[1]}#{key[3]}"
+         x, y = b.get(key), r.get(key)
+@@ -149,61 +170,56 @@
+                 rep.raw("content", ch, name, key[2], label, region, d["n"], d["h"], d["m"])
+             for c, d in row.get("classes", {}).items():
+                 rep.raw("class", ch, name, key[2], label, c, d["n"], d["h"], d["m"])
+-        if x is None or y is None:
+-            broken.add(ch)
+-            rep.add("UNOBSERVED", f"channel/{ch}", f"内容流 {name} 只出现在一份日志里，无法比对", ch in CHANNELS)
+-            continue
+-        if x.get("bad_index") or y.get("bad_index"):
++        if (x or y).get("bad_index"):
+             rep.add("FAIL", f"channel/{ch}", f"{name} 有越界索引")
+-        if same(x, y):
++        differs = x is None or y is None or not same(x, y)
++        if key[2] == "table" and ch == "material":
++            kind = "vertex" if key[1].endswith("/paint") else "surfaces" if key[1].startswith("surfaces/") else "other"
++            tables[kind][0] += 1
++            tables[kind][1] += differs
++        if differs:
++            changed.setdefault(ch, []).append(name)
++            if identical:
++                rep.add("FAIL", f"channel/{ch}", f"{name} 与 base 不同，{edit} 之后必须逐位相同")
++            elif x is None or y is None:
++                rep.add("INFO", f"channel/{ch}", f"内容流 {name} 只在一份日志里（页数变化），已并入通道归并")
++    for ch in GEOMETRY:
++        if (ch, "rest") not in rb or (ch, "rest") not in rr:
+             continue
+-        changed.setdefault(ch, []).append(name)
+-        if identical:
+-            rep.add("FAIL", f"channel/{ch}", f"{name} 与 base 不同，{edit} 之后必须逐位相同")
+-            continue
+-        if key[2] != "triangles":
+-            continue
+-        for region in x["regions"]:
+-            dn = y["regions"][region]["n"] - x["regions"][region]["n"]
+-            delta[(ch, region)] = delta.get((ch, region), 0) + dn
+-            if region == "rest":
+-                if (dn, x["regions"][region]["m"]) != (0, y["regions"][region]["m"]):
+-                    rep.add("FAIL", f"channel/{ch}", f"{name} 区域外的面变了（{dn:+d} 面），影响超出登记范围")
+-                elif x["regions"][region]["h"] != y["regions"][region]["h"]:
+-                    rep.add("INFO", f"channel/{ch}", f"{name} 区域外的面集合相同，顺序变了")
+-        if edit == "paint" and x["all"] != y["all"]:
+-            rep.add("FAIL", f"channel/{ch}", f"{name} 的位置摘要变了，换材质不应移动任何面")
+-        classes = sorted(c for c in set(x.get("classes", {})) | set(y.get("classes", {}))
+-                         if x.get("classes", {}).get(c) != y.get("classes", {}).get(c))
+-        if classes:
+-            rep.add("INFO", f"channel/{ch}", f"{name} 变化的材质类：{' '.join(classes)}")
++        if rb[(ch, "rest")] != rr[(ch, "rest")]:
++            rep.add("FAIL", f"channel/{ch}",
++                    f"归并后区域外的面变了（{delta[(ch, 'rest')]:+d} 面），影响超出登记范围")
++        if edit == "paint" and rb[(ch, "*")] != rr[(ch, "*")]:
++            rep.add("FAIL", f"channel/{ch}", "归并后的位置摘要变了，换材质不应移动任何面")
+ 
+     for ch in CHANNELS:
+         item = f"channel/{ch}"
+-        have = [k for k in b if k[0] == ch and k in r]
+-        if not have:
+-            if not rep.has("UNOBSERVED", item):
+-                rep.add("UNOBSERVED", item, "两份日志里都没有这条通道的真实内容", True)
++        pages = (sum(k[0] == ch for k in b), sum(k[0] == ch for k in r))
++        if not all(pages):
++            missing = " 和 ".join(l for l, n in zip(("base", "run"), pages) if not n)
++            rep.add("UNOBSERVED", item, f"{missing} 没有这条通道的真实内容", True)
+             continue
+-        if ch in broken or rep.has("FAIL", item):
++        if rep.has("FAIL", item):
+             continue
+         moved = {reg: delta.get((ch, reg), 0) for reg in names}
+         lost = -moved.get("old", 0)
+         others = {k: v for k, v in moved.items() if k not in ("old", target) and v}
+         if ch == "material":
+-            if edit in ("remove", "rebuild", "paint") and ch not in changed:
++            if identical:
++                rep.add("VERIFIED", item, f"{pages[1]} 张表与 base 逐位相同", True)
++            elif edit in ("remove", "rebuild", "paint") and ch not in changed:
+                 rep.add("FAIL", item, f"{edit} 之后材质通道没有任何变化")
+             else:
+                 note = "逐位相同" if ch not in changed else f"{len(changed[ch])} 张表有变化"
+-                rep.add("VERIFIED", item, f"{len(have)} 条内容流，{note}", True)
++                rep.add("VERIFIED", item, f"{pages[1]} 张表，{note}", True)
+             continue
+         if identical:
+-            rep.add("VERIFIED", item, f"{len(have)} 条内容流与 base 逐位相同", True)
++            rep.add("VERIFIED", item, f"{pages[1]} 条内容流与 base 逐位相同", True)
+         elif edit == "paint":
+             if any(moved.values()):
+                 rep.add("FAIL", item, f"换材质不应改变面数：{moved}")
+             else:
+-                rep.add("VERIFIED", item, f"{len(have)} 条内容流，位置与面数不变", True)
++                rep.add("VERIFIED", item, f"{pages[1]} 条内容流，归并后位置与面数不变", True)
+         elif lost <= 0:
+             rep.add("FAIL", item, f"旧址没有减少（{-lost:+d} 面），这条通道没有跟着更新")
+         elif others:
+@@ -215,11 +231,30 @@
+         else:
+             rep.add("VERIFIED", item, f"旧址 {-lost:+d} 面，{target} {lost:+d} 面，其余区域不变", True)
+ 
++    # 换材质：主画面与镜像共用的顶点颜色表、光追命中用的表面表，必须各自都变。
++    # 只有其中一张变，就是另一条通道还在用旧颜色。
++    if edit == "paint":
++        for kind, label in (("vertex", "顶点颜色表 */paint（主画面与镜像）"), ("surfaces", "命中表面表 surfaces/*（光追）")):
++            total, moved_tables = tables[kind]
++            if not total:
++                rep.add("UNOBSERVED", f"paint/{kind}", f"日志里没有{label}", True)
++            elif not moved_tables:
++                rep.add("FAIL", f"paint/{kind}", f"{label} {total} 张全部与 base 相同：这条通道没有换色")
++            else:
++                rep.add("VERIFIED", f"paint/{kind}", f"{label} {moved_tables}/{total} 张有变化", True)
++
++    # 期望面数。主画面与镜像是全部细节档，必须相等。投影者段和 BLAS 输入只含一部分档位
++    #（移动端 TraceBuilder::fit 会丢掉细档，casters 也只是一段），所以只要求同号且不超过期望。
+     for e in (x for x in run if x["kind"] == "expect"):
+-        got = delta.get((e["ch"], e["region"]), 0)
+-        status = "VERIFIED" if got == e["delta_faces"] else "FAIL"
+-        rep.add(status, f"expect/{e['ch']}/{e['region']}",
+-                f"期望 {e['delta_faces']:+d} 面，独立数得 {got:+d} 面")
++        got, want = delta.get((e["ch"], e["region"]), 0), e["delta_faces"]
++        item = f"expect/{e['ch']}/{e['region']}"
++        if e["ch"] in ("main", "mirror") or want == 0:
++            status = "VERIFIED" if got == want else "FAIL"
++            rep.add(status, item, f"期望 {want:+d} 面，独立数得 {got:+d} 面")
++        elif got and (got > 0) == (want > 0) and abs(got) <= abs(want):
++            rep.add("VERIFIED", item, f"全档期望 {want:+d} 面，这条通道保留的档位里数得 {got:+d} 面")
++        else:
++            rep.add("FAIL", item, f"全档期望 {want:+d} 面，数得 {got:+d} 面：应同号、非零且不超过期望")
+ 
+     if edit == "redo" or like is not None:
+         if like is None:
+@@ -348,7 +383,7 @@
+     else:
+         print("\n".join(lines))
+     count = lambda s: sum(r[0] == s for r in rep.rows)
+-    print(f"compare219 verdict={rep.verdict()} verified={count('VERIFIED')} "
++    print(f"compare222 verdict={rep.verdict()} verified={count('VERIFIED')} "
+           f"unobserved={count('UNOBSERVED')} fail={count('FAIL')} data_rows={len(rep.data)}")
+     return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep.verdict()]
+ 

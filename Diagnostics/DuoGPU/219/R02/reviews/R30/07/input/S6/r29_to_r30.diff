@@ -1,0 +1,303 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R29. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R30. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1805,6 +1805,29 @@
+     receipt: OnceLock<super::upload::BuildCharge>,
+ }
+ 
++impl StageBudget {
++    // This check is shared by the last pre-activation read and the commit
++    // under the tracker lock. A numerical fit alone never identifies a job.
++    fn accepts(&self, plan: &Plan, direct: bool, charge: &super::upload::BuildCharge)
++        -> Result<(), Error>
++    {
++        let key = plan.key();
++        let ticket = plan.layout_ticket();
++        let deps = plan.next.deps.ok_or(Error::Mismatch)?;
++        let paths = plan.paths().ok_or(Error::Mismatch)?;
++        if charge.ticket != Some(ticket) || !ticket.live() || plan.ticket.pool.is_none()
++            || ticket.snapshot != key.snapshot || ticket.epoch != key.epoch
++            || charge.direct != direct || deps.direct != direct || !paths.permits(key, deps)
++            || !plan.next.source.is_some_and(|s| s.matches(key))
++            || (!plan.all() && charge.claims_actual != 0)
++        {
++            return Err(Error::Mismatch);
++        }
++        let period = u32::try_from(key.inputs.light.id).map_err(|_| Error::Mismatch)?;
++        SerialBuild::receipt_fits(period, &self.split, charge)
++    }
++}
++
+ pub struct Plan {
+     impact: Option<super::admit07::Impact07>,
+     ticket: Ticket,
+@@ -1873,10 +1896,14 @@
+         use super::upload::{Backend, BudgetArm};
+         let guard = self.build_guard()?;
+         self.budget_required.store(true, Ordering::Release);
++        let health = solar.health();
+         if !self.ticket.live() || self.ticket.state.load(Ordering::Acquire) != BUILDING
+             || self.path_state.load(Ordering::Acquire) != UNREPORTED
+             || self.budget.get().is_some() || self.paths().is_none()
+-            || solar.staged().is_some() || !self.key().valid_light()
++            || health.staged || health.ledger_lent || health.direct_blocked
++            || health.surrendering || health.cleanup_pending || health.abandoned
++            || !self.key().valid_light() || self.ticket.pool.is_none()
++            || !self.layout_ticket().live() || !matches!(self.key().inputs.light.id, 1 | 2)
+             || !self.next.deps.is_some_and(|d| d.direct == (solar.backend() == Backend::Direct))
+             || (self.key().inputs.light.id == 1) != day.is_some()
+         {
+@@ -2920,19 +2947,20 @@
+         true
+     }
+ 
+-    /// Join first. P2 reports the registered selection in PathMismatch.requested.
+-    /// Only bits missing from that exact selection are evidence. Never charge a
+-    /// constrained-out request, a generic rejection or a sibling's failure.
++    /// Join first. Only P2 PathMismatch supplies both values. The requested
++    /// word must be the selection registered for this exact worker. Never
++    /// feed in the original user flags, the downgrade ladder or a pool error.
+     pub fn abort_path_fault(&mut self, t: &Ticket, registered: u32, actual: u32) -> bool {
+-        let Some(paths) = self.latest_paths else { return false };
+-        if !self.owns_attempt(t) || registered != paths.selected
+-            || actual & !registered != 0 || actual & !PATH_KNOWN != 0 || actual & PATH_QUAD != 0
+-            || actual & (PATH_RUNS | PATH_CLUSTER) == (PATH_RUNS | PATH_CLUSTER)
++        let (Some(paths), Some(key), Some(deps)) =
++            (self.latest_paths, self.latest, self.latest_deps) else { return false };
++        if !self.owns_attempt(t) || !paths.permits(key, deps)
++            || registered != paths.selected || actual == registered
++            || actual & !registered != 0 || registered & !PATH_KNOWN != 0
+         {
+             return false;
+         }
+         let lost = PathChoice { selected: registered & !actual, ..paths }.withdrawal_mask();
+-        if lost == 0 || t.withdrawal.is_none_or(|w| w.mask & lost != lost)
++        if lost == 0 || t.withdrawal.is_none_or(|w| w.blocked() || w.mask & lost != lost)
+             || !self.abort_fault(t)
+         {
+             return false;
+@@ -2963,30 +2991,39 @@
+         bits
+     }
+ 
+-    /// Called only on a genuine PathMismatch in the single collection
+-    /// phase. A closed frame refuses even a zero-bit addition, so a late
+-    /// caller must retain its record. Stale callbacks cannot veto a new
+-    /// frame. An unprovable *current* fault bars the table, not a feature.
++    /// C02 exposes the payload but no serial getter. Compare the still-open
++    /// accumulator with the one for this credential carrying that payload.
++    /// Only a private copy is read out. Never seal the host's merge here.
++    fn collecting_for(
++        cred: &super::admit07::FrameCred07, faults: &super::admit07::FaultFrame07,
++    ) -> bool {
++        if cred.serial() == 0 { return false; }
++        let mut copy = *faults;
++        let mut expected = super::admit07::FaultFrame07::open(cred);
++        expected.add(copy.seal());
++        *faults == expected || (expected.add_unattributed() && *faults == expected)
++    }
++
++    /// A closed or foreign frame may not consume the worker's record.
++    /// A superseded ticket cannot veto its successor. Supersets, unknown
++    /// encodings and changes limited to unmonitored bits only retire this
++    /// attempt. Pool/surrender/Busy never enter this function.
+     pub fn collect_path_fault(
+         &mut self, t: &Ticket, registered: u32, actual: u32,
+         built_for: Option<super::admit07::SceneStamps07>,
+         cred: &super::admit07::FrameCred07, faults: &mut super::admit07::FaultFrame07,
+     ) -> Result<(), Error> {
+         let wf = cred.world();
+-        if cred.serial() == 0 || !faults.add(0) { return Err(Error::Stale); }
++        if !Self::collecting_for(cred, faults) { return Err(Error::Stale); }
+         if !self.owns_attempt(t) { return Ok(()); }
+-        if wf.stamps().is_none() || built_for != wf.stamps()
+-            || !built_for.is_some_and(|s| s.publisher == t.stamp.snapshot)
++        if built_for != wf.stamps() || !built_for.is_some_and(|s|
++            [s.publisher, s.accel, s.blocks, s.lights] == [t.stamp.snapshot; 4])
++            || !self.abort_path_fault(t, registered, actual)
+         {
+             return self.abort(t);
+         }
+-        let bits = if self.abort_path_fault(t, registered, actual) {
+-            self.take_attempt_mask(t, built_for, wf)
+-        } else {
+-            self.abort(t)?;
+-            0
+-        };
+-        if bits == 0 { faults.add_unattributed(); } else { faults.add(bits); }
++        let bits = self.take_attempt_mask(t, built_for, wf);
++        if bits != 0 && !faults.add(bits) { return Err(Error::Stale); }
+         Ok(())
+     }
+ 
+@@ -3088,7 +3125,8 @@
+ 
+     /// Only after Outcome::Staged and confirm_paths. The sole producer
+     /// retains this Solar until publish or discard, even through RingBusy.
+-    /// last_charge alone has no ticket. Never carry it across a checkout.
++    /// P2 reports the job's layout ticket; the tracker supplies the pool
++    /// and Arc owner. Never carry this receipt across another checkout.
+     pub fn check_stage_charge<M: super::upload::GpuMem>(
+         &self, plan: &Plan, solar: &super::upload::Solar<M, Key>,
+         split: &super::upload::PeakSplit,
+@@ -3104,8 +3142,11 @@
+         // Once ownership is established any incoherent retry must also
+         // invalidate the previous successful check on this same Plan.
+         let guard = plan.build_guard()?;
+-        if !self.latest_deps.is_some_and(|d|
+-                d.direct == (solar.backend() == super::upload::Backend::Direct))
++        let direct = solar.backend() == super::upload::Backend::Direct;
++        let health = solar.health();
++        if health.ledger_lent || health.direct_blocked || health.surrendering
++            || health.cleanup_pending || health.abandoned
++            || plan.ticket.state.load(Ordering::Acquire) != (if direct { STAGING } else { BUILDING })
+             || plan.path_state.load(Ordering::Acquire) != MATCHED
+             || solar.staged().map(|(_, t, _)| t) != Some(plan.layout_ticket())
+         {
+@@ -3113,16 +3154,17 @@
+         }
+         plan.require_source(stamp)?;
+         let receipt = solar.last_charge().ok_or(Error::Mismatch)?;
+-        let period = u32::try_from(key.inputs.light.id).map_err(|_| Error::Mismatch)?;
+-        SerialBuild::receipt_fits(period, split, &receipt)?;
+         // Checking numbers after an unarmed build cannot grant approval.
+         // The owner guard closes this ticket even on a contradictory retry.
+         let approval = plan.budget.get().ok_or(Error::Mismatch)?;
+-        if approval.solar != std::ptr::from_ref(solar) as usize
+-            || approval.split != *split || *approval.receipt.get_or_init(|| receipt) != receipt
++        if approval.solar != std::ptr::from_ref(solar) as usize || approval.split != *split
+         {
+             return Err(Error::Mismatch);
+         }
++        approval.accepts(plan, direct, &receipt)?;
++        if *approval.receipt.get_or_init(|| receipt) != receipt || !self.current(plan.ticket()) {
++            return Err(Error::Stale);
++        }
+         plan.require_source(stamp)?;
+         guard.handoff();
+         Ok(())
+@@ -3282,7 +3324,12 @@
+         {
+             return Err(Error::Mismatch);
+         }
+-        self.host_full(key, view, deps, source, paths)
++        // A publisher that used a C02 budget grant must not bypass the
++        // receipt gate by forgetting to arm limits. Desktop builds without
++        // such a grant keep the ordinary begin_paths entry.
++        let plan = self.host_full(key, view, deps, source, paths)?;
++        plan.budget_required.store(true, Ordering::Release);
++        Ok(plan)
+     }
+ 
+     fn host_full(
+@@ -3719,7 +3766,8 @@
+         if !frame.coherent()
+             || plan.ticket.state.load(Ordering::Acquire) != expected_state
+             || (plan.budget_required.load(Ordering::Acquire)
+-                && plan.budget.get().and_then(|b| b.receipt.get()).is_none())
++                && !plan.budget.get().is_some_and(|b| b.receipt.get()
++                    .is_some_and(|c| b.accepts(plan, direct, c).is_ok())))
+             || !plan.coverage_ready(dir, direct)
+             || frame.key != plan.key()
+             || self.latest_deps != plan.next.deps
+@@ -4730,7 +4778,10 @@
+     // covered by the NEXT allocation envelope, including its initial borrow.
+     fn prior(&self, period: u32, split: &super::upload::PeakSplit, empty: bool) -> Option<u64> {
+         let Some(peer) = &self.peer else { return Some(0) };
+-        if !peer.ticket.authorized() || peer.key.inputs.light.id == u64::from(period) {
++        if !peer.ticket.authorized() || peer.key.inputs.light.id == u64::from(period)
++            || peer.receipt.ticket != Some(peer.ticket.layout_ticket())
++            || peer.receipt.direct != (peer.key.inputs.algorithm & u64::from(PATH_DIRECT) != 0)
++        {
+             return None;
+         }
+         let c = &peer.receipt;
+@@ -4807,6 +4858,8 @@
+             }
+         };
+         if !ticket.authorized() || !self.source.matches(key) || !key.valid_light()
++            || c.ticket != Some(ticket.layout_ticket())
++            || c.direct != (key.inputs.algorithm & u64::from(PATH_DIRECT) != 0)
+             || key.inputs.light.id != u64::from(period) || key.epoch <= before
+             || ticket.stamp.snapshot != key.snapshot || ticket.stamp.epoch != key.epoch
+             || ticket.pool.map(|p| p.0.get()) != Some(key.epoch)
+@@ -4832,6 +4885,12 @@
+     ) -> Result<(), Error> {
+         let items = &split.items;
+         let moving = Self::moving_limit(split)?;
++        // P2 R30 counts six measured terms. In particular, plain workers
++        // and the exported map are already included. Never borrow slack
++        // from unobserved writer work, local ids, resident or a peer.
++        let measured_limit = [split.exclusive, items.dusk, items.planes, items.gather,
++            items.plain_workers, items.claimed].into_iter()
++            .try_fold(0u64, u64::checked_add).ok_or(Error::Exhausted)?;
+         let planes = c.planes_actual.checked_add(c.gather_actual).ok_or(Error::Exhausted)?;
+         // P2 counts growth before reserve; allocator capacity may be
+         // larger. Price the higher observation independently per item.
+@@ -4842,8 +4901,13 @@
+             return Err(Error::InvalidInput);
+         }
+         if c.over || !c.complete || c.direction_day != Some(period == 1)
++            || !c.ticket.is_some_and(|t| t.live()) || c.unmeasured != 0
+             || c.frozen != (period == 1)
+-            || c.total_peak.checked_add(items.plain_workers).is_none_or(|n| n > moving)
++            || c.plain_actual > items.plain_workers || c.claims_actual > items.claimed
++            || measured_limit > moving || c.total_peak > measured_limit
++            || c.total_peak == u64::MAX
++            || (period == 1 && c.dusk_peak != 0)
++            || (period == 2 && (c.projection_reserved != 0 || c.projection_actual != 0))
+             || c.projection_held.checked_add(c.projection_transient) != Some(c.projection_actual)
+             || c.csr_peak > items.bins || c.day_peak > split.exclusive
+             || c.dusk_peak > items.dusk || c.projection_reserved > items.projection
+@@ -4854,8 +4918,8 @@
+             || c.day_held > c.day_peak || c.csr_peak > c.day_peak
+             || c.projection_actual > c.day_peak
+             || planes.checked_add(c.csr_held) != Some(c.scratch_actual)
+-            || work.checked_add(c.day_peak).and_then(|n| n.checked_add(c.dusk_peak))
+-                != Some(c.total_peak)
++            || [work, c.day_peak, c.dusk_peak, c.plain_actual, c.claims_actual]
++                .into_iter().try_fold(0u64, u64::checked_add) != Some(c.total_peak)
+         {
+             return Err(Error::Mismatch);
+         }
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R29 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R30 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "b8ac043b9f95be5ee7ba47d86bc23cc7bcf6884a8e7c26d3f4a7ed36e859efa1"
++PAYLOAD = "af61a6bad1b83127eaf378da47295d21277f50f82972920acca8beb5243da87a"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R29 snapshot")
++        raise ValueError("S6 must be loaded from the selected R30 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R29.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R29 payload drift")
++    if not module.startswith(b"//! 07/S6 R30.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R30 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

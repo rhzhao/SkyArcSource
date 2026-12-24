@@ -1,0 +1,18 @@
+--- Sand-split/hardware.metal
++++ Sand-on/hardware.metal
+@@ -4009,6 +4009,9 @@
+     metal::sampler repeat_samp
+ ) {
+     if (((((p_53.x < -805.0) || (p_53.x > 429.0)) || (p_53.z < -2410.0)) || (p_53.z > -1210.0)) || (p_53.y > 6.8)) {
++        return base;
++    }
++    if ((n_21.y <= 0.924) || (p_53.y <= -0.42)) {
+         return base;
+     }
+     float _e25 = noise(p_53.xz * 0.043, noise_tex, repeat_samp);
+@@ -9979,4 +9982,4 @@
+     return terrain_fsOutput { _e5 };
+ }
+ 
+-// duo219 F4-R7 Sand split
++// duo219 F4-R7 Sand on

@@ -1,0 +1,477 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R26 S2. Single opaque city-AS face over an expanded closed cell.
++//! R27 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -621,8 +621,9 @@
+     if max_pages <= INLINE_PAGES || mask_words(max_pages) != 0 {
+         return Ok(0);
+     }
+-    max_pages.checked_next_power_of_two().ok_or(Fault::Size)?
+-        .min(MAX_PAGES).checked_mul(PAGE_STRIDE).ok_or(Fault::Size)
++    // The checked rectangle already gives the exact number of records.
++    // prepare drops a smaller allocation before asking for this many.
++    max_pages.checked_mul(PAGE_STRIDE).ok_or(Fault::Size)
+ }
+ 
+ // The same class selects the const-generic stack frame and prices it.
+@@ -820,7 +821,45 @@
+ /// Also charge this object on other routes if the closure constructs it.
+ pub const fn dusk_worker_base() -> u64 {
+     WORKER as u64
++}
++
++/// Only for closures that actually instantiate the plain, idle scratch.
++/// This belongs to ordinary worker storage, outside the page receipt.
++pub const fn dusk_plain_worker_base() -> u64 {
++    std::mem::size_of::<DuskScratch>() as u64
++}
++
++/// Both the reusable path and S3's nested one-shot path need a meter.
++pub const fn dusk_metered(day: bool, fused: bool) -> bool {
++    !day && !fused && PAGE_DUSK
++}
++
++/// Split an inclusive batch once. Never infer a worker count from bytes.
++pub fn dusk_worker_parts(workers: usize, total: u64) -> Result<[u64; 2], Fault> {
++    if workers > 64 || workers == 0 && total != 0 {
++        return Err(Fault::Check);
++    }
++    if total == u64::MAX {
++        return Err(Fault::Budget);
++    }
++    let fixed = dusk_worker_base().checked_mul(workers as u64).ok_or(Fault::Size)?;
++    Ok([fixed, total.checked_sub(fixed).ok_or(Fault::Check)?])
+ }
++
++/// Pre-ticket trial only. Reprice the window, gather, shared workspace
++/// and both directions with the resulting schedule before issuing a grant.
++pub fn dusk_worker_limit(
++    limit: u64, fixed: u64, unit: u64, requested: usize,
++) -> Result<usize, Fault> {
++    if unit == 0 || requested == 0 || requested > 64 || limit == u64::MAX {
++        return Err(Fault::Check);
++    }
++    let slots = limit.checked_sub(fixed).ok_or(Fault::Budget)? / unit;
++    if slots == 0 {
++        return Err(Fault::Budget);
++    }
++    Ok(slots.min(requested as u64) as usize)
++}
+ // The stage descriptor and the collection OR resolution view are only
+ // needed on ranked strips. Neither view owns another array.
+ const PAGE_VIEW: usize = {
+@@ -897,6 +936,17 @@
+     }
+ }
+ 
++/// Inclusive unit for a tracked closure. A plain idle closure instead
++/// reserves dusk_plain_worker_base() in its ordinary worker account.
++pub fn dusk_unit_bytes(
++    grid: [u32; 2], rows: u32, triangles: usize, day: bool, fused: bool, indexed: bool,
++) -> Result<u64, Fault> {
++    if !dusk_metered(day, fused) {
++        return Ok(dusk_worker_base());
++    }
++    dusk_tier_bytes_per_thread(grid, rows, triangles, indexed)
++}
++
+ /// Before binning, an authenticated band cannot contain more entries
+ /// than the original AS face count. A compact cursor cannot spill into
+ /// the wide heap even in the longest shadow band. Once the full band
+@@ -1027,6 +1077,350 @@
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
++/// Ordinary dusk only. No packed/reused scatter, projection or coarse
++/// substitution. The immutable S6 source stays with the owner of the job.
++#[must_use]
++pub struct FrozenDusk {
++    ticket: super::dirty::Ticket,
++    recipe: super::upload::Plan,
++    flags: u32,
++    vertices: usize,
++    grid: [u32; 2],
++    rows: u32,
++    workers: usize,
++    unit: u64,
++    metered: bool,
++    indexed: bool,
++    bins: u64,
++    worker_budget: u64,
++    workspace: [u64; 2],
++    loan: Option<DuskWorkspace>,
++    joined: Option<u64>,
++    admitted: bool,
++    attempted: bool,
++    scatter: Option<[u64; 2]>,
++}
++
++pub fn freeze_dusk(
++    plan: &super::dirty::Plan, req: &Upload, actual: super::dirty::AsStamp,
++    points: &[V], schedule: &super::upload::Plan, flags: u32,
++) -> Result<FrozenDusk, Fault> {
++    use super::layout::{COL_NEAR, COL_ROWS, FLAG_LOWER, FLAG_UPPER};
++    use super::upload::{Paths, Quad, RouteAsk};
++    let key = plan.key();
++    let path = Paths::from_bits(plan.paths().ok_or(Fault::Snapshot)?.selected)
++        .ok_or(Fault::Check)?;
++    let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
++    let view = req.view();
++    let grid = view.grid;
++    let rows = schedule.strip_rows;
++    check_bands(grid, rows)?;
++    if !req.ticket().same(plan.ticket()) || req.key() != key || !req.live()
++        || !actual.matches(key) || actual.vertex_count().ok() != Some(points.len())
++        || !plan.matches_scope(plan.base_key(), req.coarse())
++        || req.bin_key(points.len(), rows).is_none() || !dusk_ready(view, view.s)
++        || super::dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++    {
++        return Err(Fault::Snapshot);
++    }
++    if (flags != FLAG_UPPER && flags != (FLAG_UPPER | FLAG_LOWER))
++        || key.inputs.selection >> 32 != u64::from(flags)
++        || path.fused != schedule.fused || path.merge_gap != schedule.merge_gap.is_some()
++        || path.rows != (columns & COL_ROWS != 0) || path.quad != Quad::Off
++        || path.day_projection || path.reuse_bins || path.runs && path.cluster
++        || !plan.all() && (path.runs || path.cluster || path.merge_gap)
++        || !plan.matches_backend(columns, path.direct, path.runs)
++    {
++        return Err(Fault::Check);
++    }
++    // S6 prepare_local emits one strip per maximal run in a coarse row.
++    // Count without allocating another copy of either IDs or rectangles.
++    let strips = match req.coarse() {
++        Some(ids) if !plan.all() => super::layout::dirty_runs(
++            ids, grid[0] / PAGE_SIDE, grid[1] / PAGE_SIDE,
++        )?.count(),
++        None if plan.all() => grid[1].div_ceil(rows) as usize,
++        _ => return Err(Fault::Snapshot),
++    };
++    if strips == 0 {
++        plan.with_as_points(actual, points, |_| ()).map_err(|_| Fault::Snapshot)?;
++    } else {
++        plan.with_as_chunks(actual, points, 1024, |_, _| Ok(())).map_err(|_| Fault::Snapshot)?;
++    }
++    let ask = RouteAsk {
++        flags, full: plan.all(), fused: schedule.fused, quad_off: true, projection: false,
++    };
++    let indexed = strips != 0 && super::upload::gather_free_route(&ask, false)
++        && super::index::indexed_ok(Some(false), ask.full, flags, ask.fused, true, false);
++    let threads = schedule.threads.clamp(1, 64);
++    let workers = threads.min(strips);
++    let metered = dusk_metered(false, schedule.fused);
++    let unit = dusk_unit_bytes(grid, rows, actual.triangles, false, schedule.fused, indexed)?;
++    let worker_budget = if metered {
++        unit.checked_mul(workers as u64).ok_or(Fault::Size)?
++    } else { 0 };
++    let bins = super::upper::day_csr_bound(grid, actual.triangles, rows)?;
++    let lanes = schedule.window.max(threads).checked_add(threads).ok_or(Fault::Size)?;
++    let fine = u64::from(grid[0]) * u64::from(rows);
++    let near = if columns & COL_NEAR != 0 { fine / 64 * 4 } else { 0 };
++    let planes = fine.checked_mul(8).and_then(|n| n.checked_add(near))
++        .and_then(|n| n.checked_mul(lanes as u64)).ok_or(Fault::Size)?;
++    let gather = if indexed { 0 } else {
++        (points.len() as u64).checked_mul(std::mem::size_of::<V>() as u64)
++            .and_then(|n| n.checked_mul(workers as u64)).ok_or(Fault::Size)?
++    };
++    Ok(FrozenDusk {
++        ticket: plan.ticket().clone(), recipe: *schedule, flags,
++        vertices: points.len(), grid, rows, workers,
++        unit, metered, indexed, bins, worker_budget, workspace: [planes, gather],
++        admitted: false, attempted: false, scatter: None, loan: None, joined: None,
++    })
++}
++
++impl FrozenDusk {
++    pub fn matches_ticket(&self, ticket: &super::dirty::Ticket) -> bool {
++        self.ticket.live() && self.ticket.same(ticket)
++    }
++    pub fn matches_job(
++        &self, ticket: &super::dirty::Ticket, actual: &super::upload::Plan, flags: u32,
++    ) -> bool {
++        self.admitted && self.matches_ticket(ticket) && flags == self.flags
++            && actual.strip_rows == self.rows && actual.threads == self.recipe.threads
++            && actual.window == self.recipe.window && actual.focus_row == self.recipe.focus_row
++            && actual.merge_gap == self.recipe.merge_gap && actual.fused == self.recipe.fused
++    }
++    pub fn csr_bound(&self) -> u64 { self.bins }
++    pub fn worker_bound(&self) -> u64 { self.worker_budget }
++    pub fn plain_bound(&self) -> u64 {
++        if self.metered { 0 } else { self.workers as u64 * dusk_plain_worker_base() }
++    }
++    pub fn gather_free(&self) -> bool { self.indexed && self.ticket.live() }
++
++    /// Without a separate ordinary stack grant, even idle scratch must
++    /// fit the worker reservation. No in-ticket concurrency reductions.
++    pub fn admitted(
++        self, ticket: &super::dirty::Ticket, held: &super::upload::PeakSplit,
++    ) -> Result<Self, Fault> {
++        self.admitted_with_plain(ticket, held, 0)
++    }
++
++    /// ordinary is the independently reserved idle scratch allowance,
++    /// never slack taken from a different component of the split.
++    pub fn admitted_with_plain(
++        mut self, ticket: &super::dirty::Ticket, held: &super::upload::PeakSplit, ordinary: u64,
++    ) -> Result<Self, Fault> {
++        if self.admitted || !self.matches_ticket(ticket) {
++            return Err(Fault::Snapshot);
++        }
++        let items = &held.items;
++        if items.projection != 0 || held.exclusive != items.bins_or_projection {
++            return Err(Fault::Check);
++        }
++        if ordinary == u64::MAX || self.plain_bound() > ordinary.max(items.dusk)
++            || self.bins > items.bins || self.bins > held.exclusive
++            || self.worker_budget > items.dusk || self.workspace[0] > items.planes
++            || self.workspace[1] > items.gather
++            || self.metered && self.workers != 0
++                && dusk_worker_limit(items.dusk, 0, self.unit, self.workers)? != self.workers
++        {
++            return Err(Fault::Budget);
++        }
++        self.loan = Some(DuskWorkspace {
++            limit: [items.planes, items.gather], held: [0; 2], peak: [0; 2],
++            opened: false, closed: false, refused: false, indexed: self.indexed,
++        });
++        self.admitted = true;
++        Ok(self)
++    }
++
++    /// Open at checkout, lend under one lock across the scope, then
++    /// reconcile after the channel and all private worker slots drain.
++    pub fn workspace(&mut self) -> Result<&mut DuskWorkspace, Fault> {
++        self.loan.as_mut().ok_or(Fault::Check)
++    }
++
++    /// The batch guard still writes its peak to Job on every error.
++    pub fn join_batch(&mut self, batch: DuskBatch<'_>) -> Result<(), Fault> {
++        if !self.admitted || !self.metered || self.joined.is_some() {
++            self.admitted = false;
++            return Err(Fault::Check);
++        }
++        self.admitted = false;
++        self.joined = Some(batch.finish(self.workers, self.worker_budget)?);
++        self.admitted = true;
++        Ok(())
++    }
++
++    /// Use S1's actual fallible fill, not a final-size assertion. P2
++    /// captures the loan before release, uses prepare_band, projects the
++    /// original faces and supplies the same three columns to this call.
++    #[allow(clippy::ptr_arg)]
++    pub fn scatter(
++        &mut self, csr: &mut super::upper::DayCsrCharge, band: &Vec<[u16; 2]>,
++        start: &mut Vec<u32>, list: &mut Vec<u32>, live: impl Fn() -> bool,
++    ) -> Result<(), Fault> {
++        self.scatter = None;
++        if std::mem::replace(&mut self.attempted, true) || !self.admitted
++            || !self.loan.as_ref().is_some_and(|ws| ws.opened && !ws.closed && !ws.refused)
++            || self.workers == 0 || !self.ticket.live() || !live()
++            || band.len() != self.vertices / 3
++        {
++            return Err(Fault::Snapshot);
++        }
++        let bands = self.grid[1].div_ceil(self.rows) as usize;
++        csr.scatter(band, start, list, bands, self.bins, || self.ticket.live() && live())?;
++        // Indexed::borrow_for checks the partition once on its own path.
++        if !self.indexed {
++            check_dusk_csr(self.grid, self.rows, self.vertices, band, start, list)?;
++        }
++        self.scatter = Some((*csr).finish()?);
++        Ok(())
++    }
++
++    /// workers counts joined closures, including unmetered ones. On the
++    /// page route only a successful DuskBatch::finish proves their exits.
++    /// This returns the CSR portion alone. Add the worker and two workspace
++    /// peaks exactly once. P2 still owns BinTag, S3 seal and live pool.
++    pub fn finish(
++        self, charge: &super::upper::ProjectionCharge, csr: &super::upper::DayCsrCharge,
++        workers: usize, peak: u64,
++    ) -> Result<super::upper::DayReceipt, Fault> {
++        let mut r = charge.receipt(csr, 0, 0, true)?;
++        let measured = if self.metered { workers } else { 0 };
++        r.over |= !self.admitted || !self.ticket.live() || workers != self.workers
++            || !self.loan.as_ref().is_some_and(|ws| ws.closed && !ws.refused)
++            || self.metered && workers != 0 && self.joined != Some(peak)
++            || *charge != super::upper::ProjectionCharge::default()
++            || dusk_worker_parts(measured, peak).is_err() || peak > self.worker_budget
++            || r.csr_peak > self.bins || if self.workers == 0 {
++                self.attempted || self.scatter.is_some()
++            } else {
++                self.scatter != Some([r.csr_peak, r.csr_held])
++            };
++        Ok(r)
++    }
++}
++
++type PlaneSet = (Vec<f32>, Vec<f32>, Vec<f32>);
++
++/// Payload only. Each Vec belongs to this one loan from checkout through
++/// the writer, channel, free list and return. Metadata belongs to P2.
++pub struct DuskWorkspace {
++    limit: [u64; 2],
++    held: [u64; 2],
++    peak: [u64; 2],
++    opened: bool,
++    closed: bool,
++    refused: bool,
++    indexed: bool,
++}
++
++impl DuskWorkspace {
++    pub fn peaks(&self) -> [u64; 2] { self.peak }
++
++    fn bytes<T>(n: usize) -> Result<u64, Fault> {
++        u64::try_from(n).ok().and_then(|v| v.checked_mul(std::mem::size_of::<T>() as u64))
++            .ok_or(Fault::Size)
++    }
++
++    fn sample(planes: &[PlaneSet], gather: &[Vec<V>]) -> Result<[u64; 2], Fault> {
++        let mut out = [0u64; 2];
++        for (hi, lo, near) in planes {
++            for v in [hi, lo, near] {
++                out[0] = out[0].checked_add(Self::bytes::<f32>(v.capacity())?).ok_or(Fault::Size)?;
++            }
++        }
++        for v in gather {
++            out[1] = out[1].checked_add(Self::bytes::<V>(v.capacity())?).ok_or(Fault::Size)?;
++        }
++        Ok(out)
++    }
++
++    fn record(&mut self, now: [u64; 2]) -> Result<(), Fault> {
++        self.held = now;
++        for (high, bytes) in self.peak.iter_mut().zip(now) {
++            *high = (*high).max(bytes);
++        }
++        if now[0] > self.limit[0] || now[1] > self.limit[1] {
++            return Err(Fault::Budget);
++        }
++        Ok(())
++    }
++
++    /// Even a retained gather that will be freed immediately must fit
++    /// the loan at entry. With a zero grant it must have been retired
++    /// under the previous owner's budget before checkout.
++    pub fn open(&mut self, planes: &[PlaneSet], gather: &mut Vec<Vec<V>>) -> Result<(), Fault> {
++        if self.opened || self.refused {
++            self.refused = true;
++            return Err(Fault::Check);
++        }
++        self.refused = true;
++        self.record(Self::sample(planes, gather)?)?;
++        if self.indexed {
++            gather.clear();
++            self.held[1] = 0;
++        }
++        self.opened = true;
++        self.refused = false;
++        Ok(())
++    }
++
++    // Only recycled buffers, before writing a strip. No live data may
++    // be copied away. Release first so old and new never overlap.
++    fn empty<T>(&mut self, slot: usize, v: &mut Vec<T>, n: usize) -> Result<(), Fault> {
++        if !self.opened || self.closed || self.refused || slot == 1 && self.indexed && n != 0 {
++            self.refused = true;
++            return Err(Fault::Check);
++        }
++        self.refused = true;
++        v.clear();
++        let base = self.held[slot].checked_sub(Self::bytes::<T>(v.capacity())?).ok_or(Fault::Check)?;
++        if v.capacity() < n {
++            let ask = base.checked_add(Self::bytes::<T>(n)?).ok_or(Fault::Size)?;
++            if ask > self.limit[slot] {
++                return Err(Fault::Budget);
++            }
++            *v = Vec::new();
++            self.held[slot] = base;
++            let allocated = v.try_reserve_exact(n);
++            let mut now = self.held;
++            now[slot] = base.checked_add(Self::bytes::<T>(v.capacity())?).ok_or(Fault::Size)?;
++            self.record(now)?;
++            allocated.map_err(|_| Fault::Budget)?;
++        }
++        self.refused = false;
++        Ok(())
++    }
++
++    pub fn empty_plane(&mut self, v: &mut Vec<f32>, cells: usize) -> Result<(), Fault> {
++        self.empty(0, v, cells)
++    }
++
++    /// Before the first append. The full authenticated band bounds
++    /// every x-filtered subset, including a certified empty row.
++    pub fn empty_gather(&mut self, v: &mut Vec<V>, faces: usize) -> Result<(), Fault> {
++        let Some(points) = faces.checked_mul(3) else {
++            self.refused = true;
++            return Err(Fault::Size);
++        };
++        self.empty(1, v, points)
++    }
++
++    pub fn close(&mut self, planes: &[PlaneSet], gather: &[Vec<V>]) -> Result<[u64; 2], Fault> {
++        let ready = self.opened && !self.closed && !self.refused;
++        self.refused = true;
++        let prior = self.held;
++        self.record(Self::sample(planes, gather)?)?;
++        if !ready || prior != self.held || self.indexed && self.held[1] != 0 {
++            return Err(Fault::Check);
++        }
++        self.closed = true;
++        self.refused = false;
++        Ok(self.peak)
++    }
++}
++
+ // Both routes record an attempted reservation BEFORE calling the allocator
+ // and the returned capacity BEFORE rejecting or releasing a larger block.
+ // MAX is a sticky refusal. Neither value is a process RSS measurement.
+@@ -1100,12 +1494,11 @@
+     pub fn finish(self, workers: usize, limit: u64) -> Result<u64, Fault> {
+         let exited = self.exited.load(Ordering::Acquire);
+         let peak = self.total.load(Ordering::Acquire);
+-        if workers > 64 || exited != workers as u64 || *self.output != 0
+-            || (workers == 0 && peak != 0) || peak < exited.saturating_mul(dusk_worker_base())
+-        {
++        if exited != workers as u64 || *self.output != 0 {
+             return Err(Fault::Check);
+         }
+-        if peak == u64::MAX || limit == u64::MAX || peak > limit {
++        dusk_worker_parts(workers, peak)?;
++        if limit == u64::MAX || peak > limit {
+             return Err(Fault::Budget);
+         }
+         Ok(peak)
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R26 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R27 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R26 S2.') or not body.startswith(b"//! R26 S2."):
+-        raise ValueError("S2 requires both R26 sources")
++    if not code.startswith(b'"""R27 S2.') or not body.startswith(b"//! R27 S2."):
++        raise ValueError("S2 requires both R27 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-e358e5c57ccac7d07aa3f1d9dff13273546df06c7a894e2fc5ebbf3cb9b3870d patch.py
+-ceda27642ab35fcaf818d721d9ab7405449ba4e303b952bacafbe9abe2b32712 lower.rs
++995664bede3c68dcd5999a678349dc636ee25ef83f4c8453137abaddf1b44cb5 patch.py
++2eca149bca44252c421b75368a829513ac8e80608be4b793555d85fee55139a4 lower.rs

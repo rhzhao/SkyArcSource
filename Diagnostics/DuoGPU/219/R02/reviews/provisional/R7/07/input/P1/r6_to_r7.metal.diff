@@ -1,0 +1,36 @@
+--- ../../../../reviews/R6/07/input/P1/layout219.metal	2026-12-20 04:42:15
++++ layout219.metal	2026-12-20 04:52:07
+@@ -1,4 +1,7 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v6 (R6), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v7 (R7), MSL side.
++// R7: no new format. Every entry has an explicit-ABI form (sun219_ref_abi,
++// near219_abi); the bare entries (sun219_ref, near219) accept the base ABI
++// only. super219, aux219 and rows219 are helpers called after that check.
+ // R6: optional row-mask ABI (S219_MAGIC_ROWS). `sun219_ref_abi` takes the
+ // ABI from the control block and refuses any table of the other ABI;
+ // `rows219` reads the mask of rows known to be empty from the coarse entry.
+@@ -80,7 +83,11 @@
+ // the lookup returned 0 for the same ray and gave this `ci`. false: no proof.
+ // Valid for a whole built entry, with or without a page. Never for a partial
+ // page. The stored zero word decodes to -inf and is refused.
+-inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin) {
++// R7: explicit ABI. `abi` is the control block's version. A directory whose
++// magic is not exactly `abi`, or an unknown `abi`, gives no proof.
++inline bool near219_abi(device const uint* dir, metal::uint4 frame, uint abi, uint ci, thread float& allMin) {
++    if ((abi != S219_MAGIC && abi != S219_MAGIC_ROWS) || frame.z < S219_HEAD ||
++        dir[S219_H_MAGIC] != abi) return false;
+     const uint base = dir[S219_H_NEAR_BASE];
+     const uint cw = dir[S219_H_CW], ch = dir[S219_H_CH];
+     if (base == 0u || cw == 0u || ch == 0u || cw > S219_AXIS_MAX || ch > S219_AXIS_MAX) return false;
+@@ -95,6 +102,11 @@
+     allMin = as_type<float>(bits);
+     return true;
+ }
++// Bare entry, base ABI only (R7: it now checks the magic). The row-mask path
++// calls near219_abi with the control block's version.
++inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin) {
++    return near219_abi(dir, frame, S219_MAGIC, ci, allMin);
++}
+ 
+ // R6 row mask in the high byte of the coarse page word `e2`.
+ //  1: the row of this pixel is known empty (row ABI only) -> lit.

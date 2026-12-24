@@ -1,0 +1,83 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R14. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R15. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -385,12 +385,50 @@
+     return _edit(src, code, edits)
+ 
+ 
+-def _residual_site(origin, route):
++def _fenced_lookup(code, fragment, read):
++    """Finish the ray check inside the outlined lookup, after the last load.
++
++    _variant pins the single g.sun assignment and the complete gated call.
++    Also require the M2 body to pass its values unchanged. Only then is
++    ray == g.sun.xyz true by construction, including signed zero.
++    """
++    start = code.index("{", _one(code, _LOOKUP)) + 1
++    end = code.index("}", start)
++    body = " ".join(code[start:end].split())
++    day = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
++    flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++    periods = ("", "if (!day) return -1;", "if (day) return -1;")
++    versions = ("if (k07.version != 0x07219001u) return -1;",
++                "if (k07.version != 0x07219001u && k07.version != 0x07219002u) return -1;")
++    if not any(body == " ".join(filter(None, (day, p, flags, v, _READ_ABI)))
++               for p in periods for v in versions):
++        raise ValueError("S5: unrecognized M2 ray path")
++    if read not in (_READ_MIN_ABI, _READ_LAZY):
++        raise ValueError("S5: expected one residual reader")
++    fragment = _edit(fragment, _mask(fragment), (
++        ("inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {",
++         "inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, float sunw, float rt) {"),
++        ("    const uint optics = as_type<uint>(g.optics.x);\n"
++         "    const metal::float4 sun = g.sun;\n"
++         "    const uint power = as_type<uint>(sun.w);",
++         "    const uint optics = as_type<uint>(rt);\n"
++         "    const uint power = as_type<uint>(sunw);"),
++        ("        metal::any(bits != as_type<metal::uint3>(sun.xyz)) ||\n", ""),
++    ))
++    # Neither the S4 record nor the allMin address crosses this call.
++    tail = ("const int proof07 = " + read[len("return "):] + "\n"
++            "    if (proof07 != 3) return proof07;\n"
++            "    return s5_ray_ok(o, ray, sunw, optics) ? 3 : 0;")
++    return fragment, tail
++
++
++def _residual_site(origin, route, fenced):
+     """Both lookup and nearest are outlined. Test only a real RT result.
+ 
+     Consume the last use of c07 before RT. A failed nearest attempt leaves
+     its local scope before the single original call. No switch fallthrough.
+     """
++    admitted = "c07 == 3" if fenced else "c07 == 3 && s5_ray_ok(o07, _e57.xyz, g)"
+     return (origin + "\n"
+             "    S5SunDistance07 _e60;\n"
+             "    {\n"
+@@ -399,7 +437,7 @@
+             "            case 1: _e60.d = 1150.0; break;\n"
+             "            case 2: _e60.d = 0.58; break;\n"
+             "            default:\n"
+-            "                if (c07 == 3 && s5_ray_ok(o07, _e57.xyz, g)) {\n"
++            "                if (" + admitted + ") {\n"
+             "                    const float nearest07 = s5_far_checked07(o07, _e57.xyz, nativeScene);\n"
+             "                    if (nearest07 >= 0.0f) {\n"
+             "                        _e60.d = nearest07;\n"
+@@ -429,10 +467,12 @@
+         # Preserve the complete C02 predicate, seven arguments and S4 ABI.
+         if branch != "near":
+             raise ValueError("S5: residual dispatch requires near")
++        if outline:
++            fragment, read = _fenced_lookup(code, fragment, read)
+         return _edit(src, code, (
+             (_LOOKUP, header + fragment + "\n" + _CERT),
+             (_READ_ABI, read),
+-            (original, _residual_site(origin, route)),
++            (original, _residual_site(origin, route, outline)),
+         ))
+     condition = route[len(prefix):-1]
+     # In live mode o07 belongs to the ray, outside the short table scope.

@@ -1,0 +1,937 @@
+--- R5/C01/budget219.rs
++++ R6/C01/budget219.rs
+@@ -186,6 +186,15 @@
+     Late,
+     /// A build or meter job failed on the GPU. Do not deliver its output.
+     JobFailed,
++    /// A build or meter job was refused by the system (background): its
++    /// references are settled and no GPU error is counted, but it produced
++    /// nothing. Do not deliver; keep the dirty domain and retry.
++    NotProduced,
++    /// A frame of a commit that was never proven failed and there is no
++    /// proven snapshot to go back to. The commit is sealed: its other frames
++    /// settle as `Late`, no new frame may open on it, it can never be
++    /// confirmed or become a rollback target. Stop drawing and rebuild.
++    RebuildRequired,
+ }
+ 
+ /// How a lease is released after `retire`.
+@@ -264,6 +273,11 @@
+     /// A frame of this commit failed in probation; advance to the rollback
+     /// snapshot before drawing again.
+     RollbackPending {
++        gen: u64,
++    },
++    /// A frame of this never-proven commit failed with nothing to roll back
++    /// to. Publish a fully rebuilt snapshot before drawing again.
++    RebuildPending {
+         gen: u64,
+     },
+     OverOwner {
+@@ -562,6 +576,10 @@
+     /// A frame of this commit asked for a rollback that has not happened yet.
+     /// Its other frames settle as `Late`, whatever their outcome.
+     rollback_pending: Option<u64>,
++    /// A never-proven commit that failed with no proven snapshot behind it.
++    must_rebuild: Option<u64>,
++    /// Frames whose caller-declared probation flag disagreed with the ledger.
++    probation_mismatch: u64,
+     slots: Vec<Slot>,
+     next_id: u32,
+     tickets: [Option<Live>; MAX_TICKETS],
+@@ -592,6 +610,8 @@
+             good: None,
+             proven: None,
+             rollback_pending: None,
++            must_rebuild: None,
++            probation_mismatch: 0,
+             slots: Vec::new(),
+             next_id: 1,
+             tickets: [None; MAX_TICKETS],
+@@ -622,6 +642,23 @@
+     /// The kept snapshot has been proven by a completed frame (or is a
+     /// re-issue of one that was). Only then can a failed commit roll back.
+     /// After a forfeit the kept snapshot is merely the one in use.
++    /// False between a `Rollback` verdict and the `How::Rollback` advance
++    /// that carries it out. Ask before `Publisher::pressure`.
++    pub fn can_forfeit(&self) -> bool {
++        self.rollback_pending.is_none()
++    }
++
++    /// The never-proven commit that failed with nothing to roll back to.
++    pub fn rebuild_required(&self) -> Option<u64> {
++        self.must_rebuild
++    }
++
++    /// Frames whose declared probation flag disagreed with what the ledger
++    /// derives from its own state. The derived value is the one used.
++    pub fn probation_mismatches(&self) -> u64 {
++        self.probation_mismatch
++    }
++
+     pub fn kept_is_proven(&self) -> bool {
+         self.good.is_some_and(|g| self.proven == Some(g.gen))
+     }
+@@ -638,6 +675,11 @@
+     /// yet, the first completed frame still reports `Confirmed`. A GPU error
+     /// on it is `Sticky`: there is nothing to roll back to.
+     pub fn forfeit_rollback(&mut self, retired: &[(u8, u64)]) -> Retire {
++        // A rollback has been asked for and not carried out yet: the kept
++        // snapshot is exactly what it needs. Nothing is given up.
++        if !self.can_forfeit() {
++            return Retire::default();
++        }
+         self.good = self.seen;
+         let mut out = Retire::default();
+         for &(part, gen) in retired {
+@@ -904,7 +946,19 @@
+         // C05 parts: 1 is Rt, 5 is GlassMask. The mask is meaningless without Rt.
+         if snap.parts[5] != 0 && snap.parts[1] == 0 {
+             return Err(Fault::BadSnapshot("GlassMask without Rt"));
++        }
++        if snap.parts.iter().all(|v| *v == 0) {
++            return Err(Fault::BadSnapshot("snapshot with no parts"));
++        }
++        if snap.vv.iter().all(|v| *v == 0) {
++            return Err(Fault::BadSnapshot("snapshot with no domain version"));
+         }
++        // A rollback is owed: only the rollback itself may advance.
++        if how == How::Publish {
++            if let Some(gen) = self.rollback_pending {
++                return Err(Fault::RollbackPending { gen });
++            }
++        }
+         let Some(seen) = self.seen else {
+             if how != How::Publish || snap.parts.iter().any(|v| *v != 0 && *v != snap.gen) {
+                 return Err(Fault::BadSnapshot("first snapshot inherits from nothing"));
+@@ -1036,6 +1090,7 @@
+         }
+         if self.seen.is_some_and(|s| s.gen != snap.gen) {
+             self.rollback_pending = None;
++            self.must_rebuild = None;
+         }
+         self.seen = Some(*snap);
+         if how == How::Rollback {
+@@ -1129,6 +1184,9 @@
+         }
+         if self.rollback_pending == Some(snap.gen) {
+             return Err(Fault::RollbackPending { gen: snap.gen });
++        }
++        if self.must_rebuild == Some(snap.gen) {
++            return Err(Fault::RebuildPending { gen: snap.gen });
+         }
+         match self.seen {
+             None => return Err(Fault::NoSnapshot),
+@@ -1277,9 +1335,16 @@
+             self.gpu_errors += 1;
+         }
+         let current = self.seen.is_some_and(|s| s.gen == p.gen);
+-        let condemned = p.kind == Kind::Frame && self.rollback_pending == Some(p.gen);
++        let condemned = p.kind == Kind::Frame
++            && (self.rollback_pending == Some(p.gen) || self.must_rebuild == Some(p.gen));
++        // Probation is what the ledger knows, not what the caller declared.
++        let unproven = self.proven != Some(p.gen);
++        if p.kind == Kind::Frame && p.probation != unproven {
++            self.probation_mismatch += 1;
++        }
+         Ok(match (p.kind, outcome) {
+-            (_, Outcome::Suspended) => Verdict::Done,
++            (Kind::Frame, Outcome::Suspended) => Verdict::Done,
++            (_, Outcome::Suspended) => Verdict::NotProduced,
+             // This commit is already being rolled back. Neither a late
+             // success nor a second failure of it decides anything.
+             _ if condemned => Verdict::Late,
+@@ -1298,7 +1363,7 @@
+             // says nothing about what is in use now.
+             (Kind::Frame, Outcome::GpuError) if !current => Verdict::Late,
+             (Kind::Frame, Outcome::GpuError)
+-                if p.probation
++                if unproven
+                     && self
+                         .good
+                         .is_some_and(|g| g.gen != p.gen && self.proven == Some(g.gen)) =>
+@@ -1319,7 +1384,13 @@
+                         self.drop_feature(f, Cause::GpuError);
+                     }
+                 }
+-                Verdict::Sticky
++                if unproven {
++                    // Never proven and nothing proven behind it: seal it.
++                    self.must_rebuild = Some(p.gen);
++                    Verdict::RebuildRequired
++                } else {
++                    Verdict::Sticky
++                }
+             }
+             (_, Outcome::GpuError) => Verdict::JobFailed,
+         })
+@@ -2364,7 +2435,7 @@
+                 jobs: 1
+             })
+         );
+-        assert_eq!(l.end(job, Outcome::Suspended), Ok(Verdict::Done));
++        assert_eq!(l.end(job, Outcome::Suspended), Ok(Verdict::NotProduced));
+         assert_eq!(l.collect().len(), 2);
+         l.enter(Phase::Flight).unwrap();
+         assert_eq!(l.relax(), Ok(Level::Shed));
+@@ -2697,10 +2768,20 @@
+             Err(Fault::BadSnapshot(_))
+         ));
+         // A failure of the next commit has no proven snapshot behind it.
+-        assert_eq!(frame(&mut l, &s3, true, Outcome::GpuError), Verdict::Sticky);
++        // R6: it is sealed, and only a rebuilt commit can be drawn.
++        assert_eq!(
++            frame(&mut l, &s3, true, Outcome::GpuError),
++            Verdict::RebuildRequired
++        );
++        assert_eq!(
++            l.begin_frame(&s3, true).unwrap_err(),
++            Fault::RebuildPending { gen: 3 }
++        );
++        let s4 = snap(4, 4, 4);
++        l.advance(&s4).unwrap();
+         // Once a frame proves a commit, rollback works again.
+         assert_eq!(
+-            frame(&mut l, &s3, true, Outcome::Completed),
++            frame(&mut l, &s4, true, Outcome::Completed),
+             Verdict::Confirmed
+         );
+         assert!(l.kept_is_proven());
+@@ -2784,4 +2865,116 @@
+         no_rt.parts[5] = 0;
+         fresh.advance(&no_rt).unwrap();
+     }
++
++    #[test]
++    fn c06_r5_01_a_late_success_never_confirms_a_commit_that_failed_with_no_backup() {
++        // First commit, two frames in flight, nothing proven behind it.
++        let mut l = flying("VS");
++        let s1 = snap(1, 1, 1);
++        let a = l.begin_frame(&s1, true).unwrap();
++        let b = l.begin_frame(&s1, true).unwrap();
++        let (a, b) = (l.submit(a).unwrap(), l.submit(b).unwrap());
++        assert_eq!(l.end(a, Outcome::GpuError), Ok(Verdict::RebuildRequired));
++        assert_eq!(l.rebuild_required(), Some(1));
++        // The late success of the same commit decides nothing.
++        assert_eq!(l.end(b, Outcome::Completed), Ok(Verdict::Late));
++        assert!(!l.kept_is_proven());
++        assert_eq!(
++            l.begin_frame(&s1, true).unwrap_err(),
++            Fault::RebuildPending { gen: 1 }
++        );
++        // The rebuild fails as well: sealed again, still nothing to go back to.
++        let s2 = snap(2, 2, 2);
++        l.advance(&s2).unwrap();
++        let c = l.begin_frame(&s2, true).unwrap();
++        let d = l.begin_frame(&s2, true).unwrap();
++        let (c, d) = (l.submit(c).unwrap(), l.submit(d).unwrap());
++        assert_eq!(l.end(c, Outcome::GpuError), Ok(Verdict::RebuildRequired));
++        assert_eq!(l.end(d, Outcome::Completed), Ok(Verdict::Late));
++        let reissue = Snap {
++            gen: 3,
++            vv: [3, 3, 1],
++            parts: s1.parts,
++        };
++        assert!(l.advance_with(&reissue, How::Rollback, Vec::new()).is_err());
++        // A second rebuild that draws is the first proven commit.
++        let s3 = snap(3, 3, 3);
++        l.advance(&s3).unwrap();
++        assert_eq!(l.rebuild_required(), None);
++        assert_eq!(
++            frame(&mut l, &s3, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++    }
++
++    #[test]
++    fn c06_r5_03_a_pending_rollback_keeps_its_target_and_blocks_a_publish() {
++        let mut l = flying("VS");
++        let (s1, s2) = (snap(1, 1, 1), snap(2, 2, 2));
++        let shadow1 = core(&mut l, SHADOW, 1, 2);
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        l.advance(&s2).unwrap();
++        assert_eq!(
++            frame(&mut l, &s2, true, Outcome::GpuError),
++            Verdict::Rollback
++        );
++        // Pressure arrives before the rollback is carried out.
++        assert!(!l.can_forfeit());
++        let r = l.forfeit_rollback(&[(SHADOW, 1)]);
++        assert!(r.retired.is_empty() && r.refused.is_empty());
++        assert_eq!(l.last_good(), Some(s1));
++        assert!(l.kept_is_proven());
++        let _ = shadow1;
++        assert_eq!(
++            l.advance(&snap(3, 3, 3)).unwrap_err(),
++            Fault::RollbackPending { gen: 2 }
++        );
++        let reissue = Snap {
++            gen: 3,
++            vv: [3, 3, 1],
++            parts: s1.parts,
++        };
++        l.advance_with(&reissue, How::Rollback, Vec::new()).unwrap();
++        assert!(l.can_forfeit());
++    }
++
++    #[test]
++    fn jc_r5_02_probation_is_derived_and_an_empty_snapshot_is_refused() {
++        let mut l = flying("VS");
++        let (s1, s2) = (snap(1, 1, 1), snap(2, 2, 2));
++        assert_eq!(
++            frame(&mut l, &s1, true, Outcome::Completed),
++            Verdict::Confirmed
++        );
++        l.advance(&s2).unwrap();
++        // The caller says "not in probation" about a commit nothing has proven.
++        assert_eq!(
++            frame(&mut l, &s2, false, Outcome::GpuError),
++            Verdict::Rollback
++        );
++        assert_eq!(l.probation_mismatches(), 1);
++        let mut fresh = Ledger::new(limits("VS"));
++        for bad in [
++            Snap {
++                gen: 1,
++                vv: [0, 0, 0],
++                parts: [0; 8],
++            },
++            Snap {
++                gen: 1,
++                vv: [0, 0, 0],
++                parts: [1, 1, 1, 1, 1, 1, 1, 0],
++            },
++            Snap {
++                gen: 1,
++                vv: [1, 1, 1],
++                parts: [0; 8],
++            },
++        ] {
++            assert!(matches!(fresh.advance(&bad), Err(Fault::BadSnapshot(_))));
++        }
++    }
+ }
+--- R5/C01/api.md
++++ R6/C01/api.md
+@@ -51,3 +51,39 @@
+        → ledger.forfeit_rollback(&items)，refused 应为空 → ledger.collect()
+        之后在该提交被一帧确认之前，C05 拒绝 target，C01 不把它当回滚目标
+ ```
++
++---
++
++## R6 增补（v7，2026-12-20 09:26 PST）· 以 R5 为父，上文未提到的保持不变
++
++### A. 离线工具（命令行与 R4、R5 兼容，旧命令原样可用）
++
++```
++python3 -I -B diagnostic/compare222.py <base.log> <run.log> [--like <move.log>] [--base-images DIR] [--run-images DIR]
++        [--tsv PATH] [--blas-faces N,N] [--expect222 expect222.json [--platform mobile|desktop]]
++python3 -I -B diagnostic/compare222.py --chain <八份日志> [--blas-faces ..] [--expect222 ..] [--images-root DIR]
++python3 -I -B diagnostic/frame222.py <dynamic219.json> <日志> [宽 高]
++```
++
++- 退出码不变：PASS 0，FAIL 1，INCOMPLETE 2。结论行多一个字段 `log_only=`，是不计“没给图片目录”时的结论。
++- **完整 PASS 需要两侧图片目录**（`--base-images` 和 `--run-images`，各含 `DYN-01.png` 至 `DYN-06.png`）。只给日志，最高是 INCOMPLETE。
++- `--chain --images-root DIR`：DIR 下按模式名分八个子目录。不给时链的结论最高是 INCOMPLETE。
++- **换材质（paint）最高是 INCOMPLETE**：采集模块只有整表摘要，没有逐行证据（`paint/rows`）。
++- `frame222.py` 最好的退出码是 2：`frame/origin` 一项永远是 UNOBSERVED（origin 不在凭据里）。逐帧的 VERIFIED 仍可单独看。
++- 元数据每帧要有 `row`，凭据要有 `serial` 和 `pub`，日志封口要有 `pub`。缺任何一个，该帧是 UNOBSERVED。
++- 可调用入口不变：`compare222.load / read / compare / render / chain / tier_faces`，`frame222.check / render / project`。`Report` 多一个 `log_only()`，`chain` 多一个可选参数 `images_root`。
++- 输出末尾有两行 `SCOPE 可判 …`、`SCOPE 未证 …`，把冷建对比能判的和不能判的分开列。
++
++### B. 静态稿 `budget219.rs`（未接线）
++
++| 变化 | 调用方要做的 |
++|---|---|
++| `Verdict::RebuildRequired`（新）：从未被证明的提交出错，且没有已证明的快照可回 | 停绘，`publisher.fail` 之后全代重建并 `advance`。该提交已封死：其余在途帧都是 `Late`，`begin_frame` 返回 `Fault::RebuildPending`，迟到的成功不会确认它 |
++| `Verdict::Sticky` 只剩“已证明的提交出错”这一种 | 语义同前 |
++| `Verdict::NotProduced`（新）：Build、Meter 任务被系统拒绝（`Suspended`） | 不交付，保留脏域重试。只有 `Done` 的构建票据可以 `deliver` |
++| `can_forfeit()`（新）；回滚待执行时 `forfeit_rollback` 什么都不放弃，返回空 | 调 `publisher.pressure` 之前先问 `can_forfeit()`，为假就先完成回滚 |
++| 回滚待执行时 `How::Publish` 返回 `Fault::RollbackPending` | 先 `How::Rollback` |
++| 试用状态由账本自己推导；`begin_frame` 的 `probation` 参数保留，只用来计数不一致（`probation_mismatches()`） | 签名不变 |
++| `advance` 拒绝部件全零或域版本全零的快照 | — |
++
++顺序（与 C05 对齐前以此为准）：`end` 的判决 → `Publisher` 结算 → `Ledger` 切换，三步之间不插入 `pressure`。
+--- R5/C01/evidence/joint.rs
++++ R6/C01/evidence/joint.rs
+@@ -1,4 +1,4 @@
+-//! C01 R5 evidence · C01 R5 `Ledger` and C05 R5 `Publisher` compiled together.
++//! C01 R6 evidence · C01 R6 `Ledger` and C05 `Publisher` (R6 if it builds, see log) compiled together.
+ //!
+ //! Both files are referenced where their authors keep them; nothing is
+ //! copied, edited or formatted. Build with `skip_children` if you format
+@@ -7,7 +7,7 @@
+ //! The real K06-340 fixture is C05's; set C05_FIXTURE to use another copy.
+ #[path = "../budget219.rs"]
+ mod c01;
+-#[path = "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R5/C05/static/src/c05_world.rs"]
++#[path = "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/CORE/R6/C05/static/src/c05_world.rs"]
+ mod c05;
+ 
+ #[cfg(test)]
+@@ -159,6 +159,28 @@
+     }
+ 
+     #[test]
++    fn c06_r5_01_two_frames_of_a_forfeited_commit_one_fails_and_the_late_success_confirms_nothing()
++    {
++        let (mut p, mut l, _, _) = started();
++        let (s2, _) = publish(&mut p, &mut l, Delta::LIGHT, 2);
++        let m2 = mirror(&s2);
++        l.advance(&m2).unwrap();
++        p.pressure(Pressure::L1);
++        assert!(l.forfeit_rollback(&items(&mut p)).refused.is_empty());
++        let a = l.begin_frame(&m2, true).unwrap();
++        let b = l.begin_frame(&m2, true).unwrap();
++        let (a, b) = (l.submit(a).unwrap(), l.submit(b).unwrap());
++        assert_eq!(l.end(a, Outcome::GpuError), Ok(Verdict::RebuildRequired));
++        assert!(p.fail(s2.gen, Fail::Revert).is_err());
++        assert!(p.needs_rebuild());
++        // B succeeds late. The ledger confirms nothing, so the publisher is never asked to.
++        assert_eq!(l.end(b, Outcome::Completed), Ok(Verdict::Late));
++        assert!(!l.kept_is_proven());
++        assert!(l.begin_frame(&m2, true).is_err());
++        assert!(p.needs_rebuild());
++    }
++
++    #[test]
+     fn c06_r4_01_a_forfeited_commit_that_fails_ends_in_a_full_rebuild_not_a_deadlock() {
+         let (mut p, mut l, _, _) = started();
+         let (s2, _) = publish(&mut p, &mut l, Delta::LIGHT, 2);
+@@ -168,9 +190,10 @@
+         assert!(l.forfeit_rollback(&items(&mut p)).refused.is_empty());
+         // Its first frame fails. There is no proven snapshot to return to.
+         assert_eq!(
+-            frame(&mut l, &m2, false, Outcome::GpuError),
+-            Verdict::Sticky
++            frame(&mut l, &m2, true, Outcome::GpuError),
++            Verdict::RebuildRequired
+         );
++        assert!(l.begin_frame(&m2, true).is_err());
+         assert!(p.fail(s2.gen, Fail::Revert).is_err());
+         assert!(p.needs_rebuild());
+         // The failure exit: stop drawing, rebuild every part, prove it.
+--- R5/C01/diagnostic/compare222.py
++++ R6/C01/diagnostic/compare222.py
+@@ -1,5 +1,8 @@
+-"""Duo219 R5 · C01 · 222 诊断包的离线判定。入口和原有参数与 R4 相同，判据更严。
++"""Duo219 R6 · C01 · 222 诊断包的离线判定。入口和原有参数与 R4、R5 相同，判据更严。
+ 
++R6：完整 PASS 必须核到两侧六张图的文件；只有日志时最高是 INCOMPLETE，另打印 log_only 结论。
++换材质没有逐行证据，结论最高是 INCOMPLETE。--chain 可加 --images-root DIR（DIR/<模式>/DYN-0N.png）。
++
+ 默认按完整口径判：必查项缺任何一个，结论就是 INCOMPLETE，不会是 PASS。
+ 
+     python3 -I -B compare222.py <base.log> <run.log> [--like <other.log>]
+@@ -9,7 +12,7 @@
+     python3 -I -B compare222.py --self-test <samples 目录>
+ 
+ 输入是控制台日志原文，只取前缀为 "PUB219 " 的行，其他输出一律忽略。
+-除非给了 --tsv，否则不写任何文件。
++除非给了 --tsv，否则不写任何文件（--self-test 会在临时目录里写占位图片，结束即删）。
+ 
+ 每一项判定只有三种结果：
+   VERIFIED    经验证一致：两边都有真实观测值，且符合该模式的判据
+@@ -39,6 +42,14 @@
+ DESTINATION = {"move": ("near", "new"), "redo": ("near", "new"), "rebuild": ("far", "new")}
+ 
+ 
++# JC-R5-03：冷建对比能判的和不能判的，分开列。
++SCOPE = (
++    "SCOPE 可判 两次冷启动之间：上传前内容的面数与摘要、区域盒内外、表面表与 BLAS 输入的对应、每图凭据与图片文件",
++    "SCOPE 未证 运行中的发布、换代、撤销、回滚与部件混代；GPU 内加速结构的内容；像素、遮挡、倒影与间接光；"
++    "八次启动都一样缺或一样错的类、行与页；换材质落在哪些行",
++)
++
++
+ def fnv(h, data):
+     for b in data:
+         h = ((h ^ b) * 0x100000001B3) & M64
+@@ -116,6 +127,14 @@
+             return "INCOMPLETE"
+         return "PASS"
+ 
++    def log_only(self):
++        """不计“没给图片目录”这一类缺项时的结论。只说明日志本身，不是完整结论。"""
++        if any(r[0] == "FAIL" for r in self.rows):
++            return "FAIL"
++        if any(r[0] == "UNOBSERVED" and r[3] and not r[1].startswith("file/") for r in self.rows):
++            return "INCOMPLETE"
++        return "PASS"
++
+     def has(self, status, needle):
+         return any(r[0] == status and needle in f"{r[1]} {r[2]}" for r in self.rows)
+ 
+@@ -186,8 +205,9 @@
+                 rep.raw("content", ch, name, key[2], label, region, d["n"], d["h"], d["m"])
+             for c, d in row.get("classes", {}).items():
+                 rep.raw("class", ch, name, key[2], label, c, d["n"], d["h"], d["m"])
+-        if (x or y).get("bad_index"):
+-            rep.add("FAIL", f"channel/{ch}", f"{name} 有越界索引")
++        for label, row in (("base", x), ("run", y)):
++            if row is not None and row.get("bad_index"):
++                rep.add("FAIL", f"channel/{ch}", f"{label} 的 {name} 有越界索引（{row.get('bad_index')}）")
+         if x is None or y is None or not same(x, y):
+             changed.setdefault(ch, []).append(name)
+             if identical:
+@@ -245,6 +265,15 @@
+                 elif twin["all"]["n"] != row["all"]["n"]:
+                     rep.add("FAIL", "material/lockstep",
+                             f"{label} {key[1]} 有 {row['all']['n']} 面，表面表 {twin['all']['n']} 行：命中材质会错位")
++        for key in table:
++            if key[0] == "material" and key[2] == "table" and surface(key[1]) \
++                    and ("blas", "class/" + key[1][9:], "triangles", key[3]) not in table:
++                rep.add("FAIL", "material/lockstep", f"{label} 有 {key[1]} 没有对应的 BLAS 类：表面表与光追输入对不上")
++    klass = lambda t: {k[1] for k in t if k[0] == "blas" and k[2] == "triangles" and k[1].startswith("class/")}
++    if klass(b) != klass(r):
++        gone = sorted(klass(b) ^ klass(r))
++        rep.add("FAIL" if (identical or edit == "paint") else "INFO", "channel/blas",
++                f"BLAS 类只在一份日志里：{' '.join(gone)}")
+     has_blas = all(any(k[0] == "blas" and k[2] == "triangles" for k in t) for t in (b, r))
+     if has_blas and not rep.has("FAIL", "material/lockstep") and not rep.has("UNOBSERVED", "material/lockstep"):
+         rep.add("VERIFIED", "material/lockstep", "两份日志里每个 BLAS 类的面数都等于其表面表行数", True)
+@@ -292,6 +321,17 @@
+         else:
+             rep.add("VERIFIED", "mirror/shell_grid", "反射分块表相对 base 已变化", True)
+ 
++    if edit == "paint":
++        key = ("mirror", "shell_grid", "table", 1)
++        if key not in b or key not in r:
++            rep.add("UNOBSERVED", "mirror/shell_grid", "缺反射分块表 shell_grid", True)
++        elif not same(b[key], r[key]):
++            rep.add("FAIL", "mirror/shell_grid", "换材质后反射分块表变了：按 C05 R4proof 壳的换色预期是 0，位置也不该动")
++        else:
++            rep.add("VERIFIED", "mirror/shell_grid", "反射分块表与 base 相同（壳保留旧色，见 H6）", True)
++        rep.add("UNOBSERVED", "paint/rows",
++                "采集模块只给整张表的摘要，没有逐行或色键证据：不能指认变的是目标楼的行，"
++                "也不能判 city/paint 与未命中行该不该变。换材质的结论到此为止", True)
+     # 换材质：旧址那栋楼所在的每一页、每一个 BLAS 类，对应的表都必须变。
+     # 别的页变了不算数：那可能只是共享材质的其他楼，或者换色做到一半被拒。
+     if edit == "paint":
+@@ -322,6 +362,16 @@
+     expects = [x for x in run if x["kind"] == "expect"]
+     if geometric and not any(e["ch"] == "main" and e["region"] == "old" for e in expects):
+         rep.add("UNOBSERVED", "expect", "日志里没有修订函数给出的期望面数", True)
++    if geometric:
++        have = [(e["ch"], e["region"]) for e in expects]
++        need = [(ch, reg) for ch in ("main", "mirror", "shadow") + (("blas",) if has_blas else ())
++                for reg in ["old"] + ([target] if target else [])]
++        for pair in sorted(set(have)):
++            if have.count(pair) > 1:
++                rep.add("FAIL", f"expect/{pair[0]}/{pair[1]}", "同一通道同一区域有不止一条期望")
++        absent = [f"{c}/{g}" for c, g in need if (c, g) not in have]
++        if absent:
++            rep.add("UNOBSERVED", "expect", f"期望面数不齐，缺 {' '.join(absent)}", True)
+     for e in expects:
+         got, want = delta.get((e["ch"], e["region"]), 0), e["delta_faces"]
+         item = f"expect/{e['ch']}/{e['region']}"
+@@ -401,7 +451,7 @@
+             rep.add("VERIFIED", f"crc/{view}", f"base {x['crc32']} run {y['crc32']}", True)
+             for label, row, folder in (("base", x, base_images), ("run", y, run_images)):
+                 if folder is None:
+-                    rep.add("UNOBSERVED", f"file/{view}", f"{label} 没有给图片目录，文件未核对")
++                    rep.add("UNOBSERVED", f"file/{view}", f"{label} 没有给图片目录，文件未核对", True)
+                     continue
+                 path = pathlib.Path(folder) / f"DYN-{image:02d}.png"
+                 if not path.is_file():
+@@ -479,7 +529,9 @@
+     else:
+         print("\n".join(lines))
+     count = lambda s: sum(r[0] == s for r in rep.rows)
+-    print(f"compare222 verdict={rep.verdict()} verified={count('VERIFIED')} "
++    for line in SCOPE:
++        print(line)
++    print(f"compare222 verdict={rep.verdict()} log_only={rep.log_only()} verified={count('VERIFIED')} "
+           f"unobserved={count('UNOBSERVED')} fail={count('FAIL')} data_rows={len(rep.data)}")
+     return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep.verdict()]
+ 
+@@ -504,7 +556,7 @@
+     return faces
+ 
+ 
+-def chain(paths, blas_faces=None):
++def chain(paths, blas_faces=None, images_root=None):
+     """八模式等价链（JC-R4-03 并行试）：base 之后依次是 remove move rebuild paint undo redo reject。
+     逐个与 base 比，再核模式之间的等价与分离。这些是八次冷启动整景重建之间的关系，
+     不是同一进程里的撤销、重做或回滚，不能当作在线回滚的证据。"""
+@@ -513,12 +565,20 @@
+     if [l[0]["edit"] for l in logs] != list(EDITS):
+         print(f"FAIL chain 需要按顺序给出八份日志 {' '.join(EDITS)}，实际是 {[l[0]['edit'] for l in logs]}")
+         return 1
+-    worst = 0
++    worst = log_worst = 0
+     for edit in EDITS[1:]:
+-        rep = compare(by["base"], by[edit], by["move"] if edit == "redo" else None, blas_faces=blas_faces)
++        folder = (lambda e: str(pathlib.Path(images_root) / e)) if images_root else (lambda e: None)
++        rep = compare(by["base"], by[edit], by["move"] if edit == "redo" else None,
++                      folder("base"), folder(edit), blas_faces)
+         code = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep.verdict()]
+         worst = 1 if 1 in (worst, code) else max(worst, code)
+-        print(f"{rep.verdict()} chain/{edit} " + "; ".join(f"{r[1]} {r[2]}" for r in rep.rows if r[0] == "FAIL")[:300])
++        quiet = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep.log_only()]
++        log_worst = 1 if 1 in (log_worst, quiet) else max(log_worst, quiet)
++        why = [r for r in rep.rows if r[0] == "FAIL"] or \
++              [r for r in rep.rows if r[0] == "UNOBSERVED" and r[3] and not r[1].startswith("file/")]
++        files = sum(r[0] == "UNOBSERVED" and r[1].startswith("file/") for r in rep.rows)
++        print(f"{rep.verdict()} chain/{edit} log_only={rep.log_only()} "
++              + "; ".join(f"{r[1]} {r[2]}" for r in why)[:300] + (f" 图片文件未核对 {files} 项" if files else ""))
+     sig = {e: tuple(sorted((k, json.dumps({a: v for a, v in row.items() if a not in ('seq', 'edit')}, sort_keys=True))
+                            for k, row in streams(l).items())) for e, l in by.items()}
+     poses = {e: tuple(x["pose"]["h"] for x in l if x["kind"] == "shot") for e, l in by.items()}
+@@ -529,8 +589,11 @@
+     for text, ok in checks:
+         print(("VERIFIED" if ok else "FAIL") + " chain/lattice " + text)
+         worst = 1 if not ok else worst
++        log_worst = 1 if not ok else log_worst
++    for line in SCOPE:
++        print(line)
+     print("INFO chain 以上是八次冷启动整景重建之间的等价关系，不是在线撤销、重做或回滚的证据")
+-    print(f"compare222 chain verdict={('PASS', 'FAIL', 'INCOMPLETE')[worst]}")
++    print(f"compare222 chain verdict={('PASS', 'FAIL', 'INCOMPLETE')[worst]} log_only={('PASS', 'FAIL', 'INCOMPLETE')[log_worst]}")
+     return worst
+ 
+ 
+@@ -544,7 +607,8 @@
+         faces = set(case["blas_faces"]) if case.get("blas_faces") else None
+         images = folder if case.get("images") else None
+         rep = compare(base, read(folder / case.get("log", name)), like, None, images, faces)
+-        got = rep.verdict()
++        got = rep.log_only() if images is None else rep.verdict()
++        assert images is not None or rep.verdict() != "PASS", (name, "没有图片也给了完整 PASS")
+         assert got == case["verdict"], (name, got, [r for r in rep.rows if r[0] in ("FAIL", "UNOBSERVED") and (r[0] == "FAIL" or r[3])])
+         for status, needle in case.get("must", []):
+             assert rep.has(status, needle), (name, status, needle, [r for r in rep.rows if r[0] != "INFO"])
+@@ -559,8 +623,77 @@
+             raise AssertionError(label)
+         except ValueError as e:
+             print("refused:", e)
++    # R6 负控：在样例上改一处再重新封口，日志本身完好，内容有错。
++    def forged(name, change):
++        rows = [dict(x) for x in read(folder / name)[:-1]]
++        rows = change(rows) or rows
++        raw = [PREFIX + json.dumps(dict(x, seq=n), ensure_ascii=False) for n, x in enumerate(rows)]
++        kinds = [x["kind"] for x in rows]
++        end = {"seq": len(raw), "edit": rows[0]["edit"], "build": rows[0]["build"], "kind": "end", "lines": len(raw),
++               "all": seal(raw), "pub": seal([l for l, k in zip(raw, kinds) if k == "content"])}
++        out = load("\n".join(raw + [PREFIX + json.dumps(end)]), name)
++        for x in out:                      # 每图凭据里的内容封口跟着新内容走，只留下要测的那一处错
++            if x["kind"] == "shot":
++                x["pub"] = end["pub"]
++        return out
++
++    def first(rows, test):
++        return next(i for i, x in enumerate(rows) if test(x))
++
++    def bad_index(rows):
++        rows[first(rows, lambda x: x["kind"] == "content" and x["ch"] == "main" and x["what"] == "triangles")]["bad_index"] = 1
++
++    def shell(rows):
++        i = first(rows, lambda x: x["kind"] == "content" and x["name"] == "shell_grid")
++        rows[i] = dict(rows[i], all=dict(rows[i]["all"], h="0" * 16))
++
++    def few(rows):
++        return [x for x in rows if x["kind"] != "expect" or (x["ch"], x["region"]) == ("main", "old")]
++
++    def twice(rows):
++        i = first(rows, lambda x: x["kind"] == "expect")
++        rows.insert(i, dict(rows[i]))
++
++    def orphan(rows):
++        del rows[first(rows, lambda x: x["kind"] == "content" and x["ch"] == "blas" and x["name"].startswith("class/"))]
++
++    faces = set(manifest.get("blas_faces", []))
++    for label, name, change, want, needle in (
++            ("run 单侧越界索引", "remove.log", bad_index, "FAIL", "run 的"),
++            ("换材质却动了反射分块", "paint.log", shell, "FAIL", "换材质后反射分块表变了"),
++            ("期望只剩 main/old", "remove.log", few, "INCOMPLETE", "期望面数不齐"),
++            ("同一期望两条", "remove.log", twice, "FAIL", "不止一条期望"),
++            ("表面表没有对应的 BLAS 类", "remove.log", orphan, "FAIL", "没有对应的 BLAS 类")):
++        rep = compare(base, forged(name, change), blas_faces=faces)
++        assert rep.log_only() == want and any(needle in r[2] for r in rep.rows), (label, rep.log_only(),
++            [r for r in rep.rows if r[0] == "FAIL" or (r[0] == "UNOBSERVED" and r[3])])
++        assert rep.verdict() != "PASS"
++        print(f"forged {label}: {rep.log_only()} [{needle}]")
++    # 完整 PASS 的唯一途径：两侧都给图片目录，文件的 CRC 与凭据相符。图片内容是占位字节，只测对号。
++    import tempfile
++    with tempfile.TemporaryDirectory() as tmp:
++        crcs = {}
++        for side in ("base", "run"):
++            (pathlib.Path(tmp) / side).mkdir()
++            for n in range(1, len(VIEWS) + 1):
++                data = f"{side} DYN-{n:02d}".encode()
++                (pathlib.Path(tmp) / side / f"DYN-{n:02d}.png").write_bytes(data)
++                crcs[side, n] = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
++
++        def stamp(side):
++            def change(rows):
++                for x in rows:
++                    if x["kind"] == "shot":
++                        x["crc32"] = crcs[side, x["image"]]
++            return change
++        b2, r2 = forged("base.log", stamp("base")), forged("remove.log", stamp("run"))
++        full = compare(b2, r2, None, str(pathlib.Path(tmp) / "base"), str(pathlib.Path(tmp) / "run"), faces)
++        assert full.verdict() == "PASS", [r for r in full.rows if r[0] == "FAIL" or (r[0] == "UNOBSERVED" and r[3])]
++        swapped = compare(b2, r2, None, str(pathlib.Path(tmp) / "run"), str(pathlib.Path(tmp) / "base"), faces)
++        assert swapped.verdict() == "FAIL" and swapped.has("FAIL", "实算")
++        print("images: 两侧图片相符 PASS；目录对调 FAIL")
+     order = [folder / f"{e}.log" for e in EDITS]
+-    assert chain(order, set(manifest.get("blas_faces", []))) == 0
++    assert chain(order, set(manifest.get("blas_faces", []))) == 2      # 没有图片、换材质无逐行证据：不是完整 PASS
+     assert chain(order[:1] + order[2:] + order[1:2]) == 1
+     print(f"self-test ok: {len(manifest['cases'])} cases")
+ 
+@@ -571,7 +704,7 @@
+         if len(argv) == 3 and argv[1] == "--self-test":
+             return self_test(argv[2])
+         extra = {}
+-        for flag in ("--blas-faces", "--expect222", "--platform"):
++        for flag in ("--blas-faces", "--expect222", "--platform", "--images-root"):
+             if flag in argv[1:-1]:
+                 i = argv.index(flag)
+                 extra[flag] = argv[i + 1]
+@@ -580,7 +713,7 @@
+         if "--expect222" in extra:
+             faces = (faces or set()) | tier_faces(extra["--expect222"], extra.get("--platform"))
+         if len(argv) > 1 and argv[1] == "--chain":
+-            sys.exit(chain(argv[2:], faces))
++            sys.exit(chain(argv[2:], faces, extra.get("--images-root")))
+         if len(argv) < 3 or len(argv) % 2 == 0:
+             raise SystemExit(__doc__)
+         options = dict(zip(argv[3::2], argv[4::2]))
+--- R5/C01/diagnostic/frame222.py
++++ R6/C01/diagnostic/frame222.py
+@@ -1,5 +1,9 @@
+-"""Duo219 R5 · C01 · 222 诊断照片的投影范围离线检查。入口和参数与 R4 相同。
++"""Duo219 R6 · C01 · 222 诊断照片的投影范围离线检查。入口和参数与 R4、R5 相同。
+ 
++R6：每张图要与同一次启动的发布内容绑定（凭据的 pub 等于日志封口的 pub，元数据的 row 等于凭据的 serial）；
++图号和帧号不得重复；vp 不得退化；入镜面数必须是 0<=seen<=total 的两个整数。
++origin 不在凭据里，像素框的位置无法与启动绑定，单列一条 UNOBSERVED，因此退出码最好也是 2。
++
+     python3 -I -B frame222.py <dynamic219.json> <含 PUB219 行的日志> [宽 高]
+     python3 -I -B frame222.py --self-test
+ 
+@@ -42,9 +46,19 @@
+ 
+ def finite(values, count):
+     return (isinstance(values, list) and len(values) == count
+-            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values))
++            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
++                    and abs(v) <= 3.4028234663852886e38 for v in values))
+ 
+ 
++def det4(m):
++    """4x4 行列式（列主序与行主序的行列式相同）。"""
++    def minor(rows, cols):
++        if len(rows) == 1:
++            return m[rows[0] * 4 + cols[0]]
++        return sum((-1) ** i * m[rows[0] * 4 + c] * minor(rows[1:], cols[:i] + cols[i + 1:]) for i, c in enumerate(cols))
++    return minor([0, 1, 2, 3], [0, 1, 2, 3])
++
++
+ def pose_digest(floats):
+     """与采集模块 Collector::shot 对 pose 的摘要相同：逐个 f32 的小端位模式。"""
+     seed, ordered, total = 0xCBF29CE484222325, 0, 0
+@@ -109,14 +123,22 @@
+     rows = compare222().load(log_text, "log")           # 单段、封口完好，否则 ValueError
+     start = rows[0]
+     regions = {g["name"]: g for g in start.get("regions", [])}
+-    shots = {r["image"]: r for r in rows if r["kind"] == "shot"}
++    shot_rows = [r for r in rows if r["kind"] == "shot"]
++    shots = {r.get("image"): r for r in shot_rows}
+     out = []
++    if len(shots) != len(shot_rows):
++        out.append(("FAIL", "log", "日志里同一个图号有不止一张图"))
++    final = rows[-1].get("pub")
+     if not isinstance(meta, dict) or not isinstance(meta.get("frames"), list):
+         return [("FAIL", "meta", "dynamic219.json 没有 frames 数组")]
+     for key, want in (("mode", start["edit"]), ("build", start["build"])):
+         if meta.get(key) != want:
+             out.append(("FAIL", "meta", f"元数据的 {key} 是 {meta.get(key)!r}，日志是 {want!r}：两者不是同一次启动"))
+     frames = {f.get("serial"): f for f in meta["frames"] if isinstance(f, dict)}
++    if len(frames) != len(meta["frames"]):
++        out.append(("FAIL", "meta", "frames 里有重复的 serial，或有不是对象的项"))
++    out.append(("UNOBSERVED", "frame/origin", "origin 只在元数据里，凭据的 pose 摘要不含它：像素框的位置没有与这次启动绑定，"
++                "只有“盒子整个入镜时入镜面数等于盒内面数”这一条间接约束"))
+     for image, site in enumerate(SITES, 1):
+         f, item = frames.get(image), f"frame/DYN-{image:02d}/{site}"
+         if f is None or site not in regions:
+@@ -132,6 +154,18 @@
+         if shot["pose"] != pose_digest(f["vp"] + f["eye"]):
+             out.append(("FAIL", item, "元数据的 vp 加 eye 与日志里这张图的 pose 摘要不符：不是同一帧，或数值被改过"))
+             continue
++        if abs(det4(f["vp"])) < 1e-30:
++            out.append(("FAIL", item, "vp 是退化矩阵（行列式为 0，例如近裁面为 0）：深度裁剪没有意义"))
++            continue
++        if final is None or "pub" not in shot or "serial" not in shot or "row" not in f:
++            out.append(("UNOBSERVED", item, "旧格式：缺日志内容封口、凭据的 pub 或 serial、元数据的 row，这张图没有与发布内容绑定"))
++            continue
++        if shot["pub"] != final:
++            out.append(("FAIL", item, "这张图凭据里的发布内容封口与日志结尾不同：拍图前后发布内容变过"))
++            continue
++        if shot["serial"] != f["row"]:
++            out.append(("FAIL", item, f"元数据的 row 是 {f['row']!r}，凭据的 serial 是 {shot['serial']!r}：不是同一帧"))
++            continue
+         state, share, box = project(f["vp"], f["origin"], regions[site])
+         text = f"{state}，可见部分占画面至多 {share * 100:.2f}%"
+         if box and size:
+@@ -142,8 +176,10 @@
+             out.append(("FAIL", item, text + "：这张图没有对着该区域"))
+             continue
+         seen = ((shot.get("in_frustum") or {}).get("main") or {}).get(site)
+-        if not seen:
++        if seen is None:
+             out.append(("UNOBSERVED", item, text + "；日志里没有入镜面数，无法交叉核对"))
++        elif not (isinstance(seen, list) and len(seen) == 2 and all(type(v) is int for v in seen) and 0 <= seen[0] <= seen[1]):
++            out.append(("FAIL", item, text + f"；入镜面数 {seen!r} 不是 0<=seen<=total 的两个整数"))
+         elif seen[1] > 0 and seen[0] == 0:
+             out.append(("FAIL", item, text + f"；但采集模块数到的入镜面数是 0/{seen[1]}：视锥平面的坐标约定与 vp 不一致"))
+         elif state == "inside" and seen[0] != seen[1]:
+@@ -189,29 +225,33 @@
+     centre = {"old": [0, 15, 0], "near": [60, 15, 0], "far": [400, 15, 0]}
+ 
+     def launch(edits=None, frames_edit=None, seen=9):
+-        frames, lines = [], [{"kind": "start", "schema": 2, "regions": regions}]
++        content = {"kind": "content", "ch": "main", "name": "district/0", "what": "triangles",
++                   "all": {"n": 9, "h": "0" * 16, "m": "0" * 16}}
++        head = [{"kind": "start", "schema": 2, "regions": regions}, content]
++        pub = cmp.seal([cmp.PREFIX + json.dumps(dict(content, seq=1, edit="remove", build=222))])
++        frames, lines = [], head
+         for image, site in enumerate(SITES, 1):
+             t = [c - o for c, o in zip(centre[site], origin)]
+             e = f32([t[0], t[1] + 20, t[2] + (90 if image % 2 else -90)])
+-            frame = {"serial": image, "origin": origin, "eye": e, "vp": look(e, t)}
++            frame = {"serial": image, "row": 100 + image, "origin": origin, "eye": e, "vp": look(e, t)}
+             (frames_edit or (lambda i, f: None))(image, frame)
+             frames.append(frame)
+             shot = {"kind": "shot", "image": image, "view": f"DYN-{image:02d}", "pose": pose_digest(frame["vp"] + frame["eye"]),
+-                    "in_frustum": {"main": {site: [seen, 9]}}}
++                    "in_frustum": {"main": {site: [seen, 9]}}, "pub": pub, "serial": 100 + image}
+             (edits or (lambda i, s: None))(image, shot)
+             lines.append(shot)
+         raw = [cmp.PREFIX + json.dumps(dict(l, seq=n, edit="remove", build=222)) for n, l in enumerate(lines)]
+         raw.append(cmp.PREFIX + json.dumps({"seq": len(raw), "edit": "remove", "build": 222, "kind": "end",
+-                                            "lines": len(raw), "all": cmp.seal(raw)}))
++                                            "lines": len(raw), "all": cmp.seal(raw), "pub": pub}))
+         return {"mode": "remove", "build": 222, "frames": frames}, "noise\n" + "\n".join(raw) + "\n"
+ 
+     def statuses(results):
+-        return {r[1]: r[0] for r in results if r[0] != "INFO"}
++        return {r[1]: r[0] for r in results if r[0] != "INFO" and r[1] != "frame/origin"}
+ 
+     meta, log = launch()
+     good = check(meta, log, (2853, 2007))
+     assert list(statuses(good).values()) == ["VERIFIED"] * 6, good
+-    assert render(good) == 0
++    assert render(good) == 2 and ("UNOBSERVED", "frame/origin") in [r[:2] for r in good]   # origin 未绑定：不是 0
+ 
+     def retarget(image, frame, eye, target):
+         if image == 1:
+@@ -241,6 +281,32 @@
+         first = next(r for r in results if r[1] == ("frame/DYN-02/old" if name == "convention" else "frame/DYN-01/old"))
+         assert first[0] == want and needle in first[2], (name, first)
+         print(f"{name}: {first[0]} {first[2][:60]}")
++    # R6 负控：发布内容封口不符、帧号不符、旧格式、近裁面为 0、入镜面数畸形、重复图号、超出 f32 的数
++    def one(results, image=1):
++        return next(r for r in results if r[1].startswith(f"frame/DYN-{image:02d}/") and r[0] != "INFO")
++    for name, kw, want, needle in (
++            ("pub-differs", dict(edits=lambda i, s: s.update(pub=dict(s["pub"], h="f" * 16)) if i == 1 else None), "FAIL", "发布内容封口"),
++            ("row-differs", dict(frames_edit=lambda i, f: f.update(row=7) if i == 1 else None), "FAIL", "不是同一帧"),
++            ("old-format", dict(edits=lambda i, s: s.pop("pub")), "UNOBSERVED", "旧格式"),
++            ("seen-over", dict(seen=10), "FAIL", "0<=seen<=total"),
++            ("seen-short", dict(edits=lambda i, s: s["in_frustum"]["main"].update({SITES[i - 1]: [9]})), "FAIL", "0<=seen<=total")):
++        got = one(check(*launch(**kw)))
++        assert got[0] == want and needle in got[2], (name, got)
++        print(f"{name}: {got[0]} {got[2][:50]}")
++    m0, l0 = launch()
++    # 近裁面为 0 的帧，凭据也按它生成，只留矩阵退化这一处问题
++    m1, l1 = launch(frames_edit=lambda i, f: f.update(vp=look(f["eye"], [c - o for c, o in zip(centre["old"], origin)], near=0.0)) if i == 1 else None)
++    got = one(check(m1, l1))
++    assert got[0] == "FAIL" and "退化" in got[2], got
++    print("near-zero:", got[0], got[2][:40])
++    dup = json.loads(json.dumps(m0))
++    dup["frames"].append(dict(dup["frames"][0]))
++    assert any(r[0] == "FAIL" and "重复" in r[2] for r in check(dup, l0))
++    huge = json.loads(json.dumps(m0))
++    huge["frames"][0]["vp"][0] = 1e39
++    assert one(check(huge, l0))[0] == "UNOBSERVED"
++    for broken in ({"frames": None}, {"mode": "remove", "build": 222, "frames": [None, 3, "x"]}, []):
++        assert any(r[0] in ("FAIL", "UNOBSERVED") for r in check(broken, l0))
+     # 元数据与日志不是同一次启动、vp 被改过、日志被截断或是两段
+     other = dict(meta, mode="base")
+     assert any(r[0] == "FAIL" and "同一次启动" in r[2] for r in check(other, log))
+@@ -274,7 +340,7 @@
+         with open(argv[2], encoding="utf-8", errors="replace") as f:
+             log = f.read()
+         results = check(meta, log, (int(argv[3]), int(argv[4])) if len(argv) == 5 else None)
+-    except (ValueError, KeyError, TypeError, OSError) as e:
++    except (ValueError, KeyError, TypeError, OSError, OverflowError, AttributeError, IndexError) as e:
+         print(f"frame222 refused={type(e).__name__}: {e}")
+         sys.exit(1)
+     sys.exit(render(results))
+--- R5/C01/diagnostic/unsupported.md
++++ R6/C01/diagnostic/unsupported.md
+@@ -48,3 +48,26 @@
+ - 同一进程多段日志、不同 build 的日志、区域定义不同的日志：拒绝或 FAIL。
+ - 旧址楼不在任何分区页里（`paint/vertex` 找不到该变的页）：未观测。
+ - 在线撤销、重做、回滚、热换：222 不产生这类证据。
++
++---
++
++## R6 增补（09:26 PST）
++
++**新增的上线前硬阻断**
++
++| # | 阻断 | 解除条件 |
++|---|---|---|
++| H9 | 完整 PASS 需要两侧六张图的文件与 CRC。只给日志最高是 INCOMPLETE | 主线程把每个模式的图片目录交给 `--base-images`、`--run-images` 或 `--images-root` |
++| H10 | 换材质没有逐行证据，结论最高是 INCOMPLETE | 采集模块给出目标楼的行号或色键（冻结包做不到，需要新包），或由 C05 `check222.py` 的独立色键预期核销 |
++| H11 | 投影框的 origin 没有与启动绑定 | 采集模块把 origin 写进凭据（需要新包）。在此之前投影框只能当参考 |
++
++**仍然判不了（C06-R5-08、09 剩余部分）**
++
++- 八次启动都漏报同一个 BLAS 类及其表面表：两两比较看不出来。需要按实测档位给出“应有哪些类”的独立预期，`expect222.json` 现在只有面数。
++- 同类两页交换一条不同材质的表面行、面序不动：行数与多重集都不变。需要稳定面 ID。
++- 旧址或目的盒内换入等量的邻楼三角：只核了净数与多重集，没有按位置推导残量。位置推导归主线程。
++- `city/paint`、共享色键的其他楼、未命中行该不该变：没有逐行依据。
++
++**正控有限的路径**
++
++- 给了图片目录并且 CRC 相符的完整 PASS：自测里用占位字节的文件测了相符判 PASS、目录对调判 FAIL。没有用真实 PNG 测过。
+--- R5/C01/diagnostic/samples/manifest.json
++++ R6/C01/diagnostic/samples/manifest.json
+@@ -1,5 +1,5 @@
+ {
+- "note": "每份日志都与 base.log 比对。日志由 demo.rs 驱动 dry222a 锁定的采集模块生成，玩具城市，不是真机数据。blas_faces 是这座玩具城里目标楼在 BLAS 输入中应有的面数。",
++ "note": "每份日志都与 base.log 比对。日志由 demo.rs 驱动 dry222a 锁定的采集模块生成，玩具城市，不是真机数据。blas_faces 是这座玩具城里目标楼在 BLAS 输入中应有的面数。 R6：没有图片目录的用例，这里写的是 log_only 结论；完整结论一律不是 PASS。",
+  "blas_faces": [
+   2
+  ],
+@@ -61,7 +61,7 @@
+    ]
+   },
+   "paint.log": {
+-   "verdict": "PASS",
++   "verdict": "INCOMPLETE",
+    "must": [
+     [
+      "VERIFIED",
+@@ -74,6 +74,14 @@
+     [
+      "VERIFIED",
+      "frustum/old_front"
++    ],
++    [
++     "UNOBSERVED",
++     "paint/rows"
++    ],
++    [
++     "VERIFIED",
++     "mirror/shell_grid"
+     ]
+    ],
+    "blas_faces": [

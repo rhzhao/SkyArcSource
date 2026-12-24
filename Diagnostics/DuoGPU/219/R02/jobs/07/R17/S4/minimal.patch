@@ -1,0 +1,157 @@
+--- a/period07.metal
++++ b/period07.metal
+@@ -101,2 +101,28 @@
+     return 4;
+ }
++
++// S4_LEAN_PAGE
++// Upper with a real page and no possible floor. Partial pages have
++// holes; a clear bit rejects before stamp/owner, never authorizes a read.
++// On complete pages require the same fine proof before consulting AUX.
++inline int s4_lean_page07(device const uint* dir, device const uint* pool,
++                          uint auxBase, uint page, S4Work07 q, bool day) {
++    if (page == 0u || !s4_slot07(page - 1u, q.pageCap, q.code, q.k)) return 0;
++    const uint base = (page - 1u) * 132u;
++    const uint valid = pool[base + 2u + (q.k >> 5u)];
++    if ((valid & (1u << (q.k & 31u))) == 0u) return 0;
++    if (pool[base] != q.code || pool[base + 1u] != q.ci) return 0;
++
++    device const uint* cell = pool + (base + 4u + 2u * q.k);
++    const metal::uint2 span = s4_span07(q);
++    float unused = 0.0f;
++    const int fine = day
++        ? s4_day_cell07(cell, span, q.z, q.lower, false, true, unused)
++        : s4_dusk_cell07(cell, span, q.z, q.lower, false, true, unused);
++    if (fine != 1 && fine != 2) return fine < 0 ? -1 : 0;
++    if (!q.complete) return fine;
++    // Disabled or inconclusive AUX permits the fine verdict. Malformed
++    // data, a day exclusion or a conflicting witness forces the old ray.
++    const int aux = s4_order_aux07(dir + auxBase + 4u * q.ci, q, day);
++    return (aux == 4 || aux == fine) ? fine : 0;
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R16 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R17 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -10,5 +10,5 @@
+     "order07.metal": "eccf0e7fde375d255a6fda45bde2882f6ccfb44ae71cc4438b573b5162ed362c",
+     "shared07.metal": "75a2f0204b30cf35358f5f6920c66b3eed0b490a558ec6857422b480da3580b0",
+-    "period07.metal": "2c1ed211f37bb0414a94f9dec0180c7cd1b7c5a1efd15cc7e13b69404108da65",
++    "period07.metal": "20fd0c76417ab58dc0d3c535b65292cee63349f7111721402d57d850428f03c7",
+     "rows07.metal": "53b301d0c1c507ecb83c38bd2a0afc7639885ff0f93306ac76641c65ccde87f9",
+     "coalesce07.metal": "0b2d59b2a239d311498c672cbb347188c1d89be1ba720330b25bf6aa4be936e6",
+@@ -110,5 +110,5 @@
+ 
+ 
+-def _periods(reader, day_empty, dusk_range):
++def _periods(reader, day_empty, dusk_range, lean_page):
+     """Select matching coarse and fine gates for each enabled period."""
+     if not (day_empty or dusk_range):
+@@ -129,14 +129,22 @@
+         if (coarseResult != 4) return coarseResult;
+ """
++    period, lean = _read("period07.metal").split("\n// S4_LEAN_PAGE\n")
++    if lean_page:
++        period += "\n" + lean
++        selected += """        if (q.state == 2u && page != 0u && q.nearBase == 0u &&
++            (!q.complete || head.columns.x != 0u)) {
++            return s4_lean_page07(dir, pool, head.columns.x, page, q, day);
++        }
++"""
+     if not (day_empty and dusk_range):
+         condition = "day" if day_empty else "!day"
+         selected = (f"        if ({condition}) {{\n" + selected + "        } else {\n"
+                     + reference + "        }\n")
+-    return _read("period07.metal") + "\n" + _one(reader, reference, selected + "\n")
++    return period + "\n" + _one(reader, reference, selected + "\n")
+ 
+ 
+-def _shared(src, mono_period, day_empty, dusk_range):
++def _shared(src, mono_period, day_empty, dusk_range, lean_page):
+     """Reuse the ordered predicates, replace the entire evaluator and lookup."""
+-    reader = _periods(_read("shared07.metal"), day_empty, dusk_range)
++    reader = _periods(_read("shared07.metal"), day_empty, dusk_range, lean_page)
+     if mono_period:
+         # Specialize after the common loads. Both arms receive a checked address.
+@@ -254,6 +262,8 @@
+ 
+ 
+-def msl(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
+-        row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False) -> str:
++def validate_options(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
++                     row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
++                     lean_page=None) -> None:
++    """Pure preflight. None follows the selected mono period(s), False restores R16."""
+     if any(type(k) is not bool for k in (tiered, mono_period, coalesce, wave, row_mask, order,
+                                          shared, day_empty, dusk_range)):
+@@ -267,7 +277,20 @@
+     if type(fine_rounds) is not int or fine_rounds not in (2, 4):
+         raise ValueError("S4 fine_rounds must be 2 or 4")
++    if lean_page is not None and type(lean_page) is not bool:
++        raise ValueError("S4 lean_page must be None or boolean")
++    if lean_page and not (mono_period and (day_empty or dusk_range)):
++        raise ValueError("S4 lean_page requires mono_period and a shared period")
++
++
++def msl(*, tiered=False, mono_period=False, coalesce=False, wave=False, fine_rounds=2,
++        row_mask=False, order=False, shared=False, day_empty=False, dusk_range=False,
++        lean_page=None) -> str:
++    validate_options(tiered=tiered, mono_period=mono_period, coalesce=coalesce, wave=wave,
++                     fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
++                     day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page)
+     src = _read("lookup07.metal")
+     if shared:
+-        src = _shared(src, mono_period, day_empty, dusk_range)
++        lean = mono_period and (day_empty or dusk_range) and lean_page is not False
++        src = _shared(src, mono_period, day_empty, dusk_range, lean)
+     elif tiered or order:
+         src = _tiered(src, order)
+@@ -348,5 +371,5 @@
+ def apply(root: Path, *, work=None, src=None, d=None, tiered=False, mono_period=False,
+           coalesce=False, wave=False, fine_rounds=2, row_mask=False, order=False, shared=False,
+-          day_empty=False, dusk_range=False):
++          day_empty=False, dusk_range=False, lean_page=None):
+     """Add source only to the designated research clone, before S5 and M2."""
+     root = _clone(root, work, src, d)
+@@ -354,5 +377,5 @@
+     fragment = msl(tiered=tiered, mono_period=mono_period, coalesce=coalesce,
+                    wave=wave, fine_rounds=fine_rounds, row_mask=row_mask, order=order, shared=shared,
+-                   day_empty=day_empty, dusk_range=dusk_range)
++                   day_empty=day_empty, dusk_range=dusk_range, lean_page=lean_page)
+     folder = apple / "solar219"
+     if folder.is_symlink() or folder.resolve() != folder:
+@@ -366,5 +389,5 @@
+ 
+ def transform(src: str, mode="on", *, tiered=False, mono_period=False, row_mask=False, order=False,
+-              shared=False, day_empty=False, dusk_range=False) -> str:
++              shared=False, day_empty=False, dusk_range=False, lean_page=None) -> str:
+     """Source-only embedding. For actual variants pass msl() to M2 instead."""
+     if mode == "off":
+@@ -393,5 +416,6 @@
+         raise ValueError("S4: unexpected full ray / solar declaration order")
+     fragment = msl(tiered=tiered, mono_period=mono_period, row_mask=row_mask, order=order,
+-                   shared=shared, day_empty=day_empty, dusk_range=dusk_range) if mode == "on" else """
++                   shared=shared, day_empty=day_empty, dusk_range=dusk_range,
++                   lean_page=lean_page) if mode == "on" else """
+ inline int sun219_checked(device const uint*, device const uint*, metal::float3,
+                           metal::float3, metal::uint4) {
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R16 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R17 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "9c542b0e61abab08d9fb518d532065ebba4a7081c0d85b2178bc7956f2893585":
++    if sha256(data).hexdigest() != "ee6f55d60608ff75474c36faf5b09b632e3891701092af28773a289e6d62c62b":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r16_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r17_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

@@ -1,0 +1,1247 @@
+diff -ru -x t tmp/parent/m2.rs ./m2.rs
+--- tmp/parent/m2.rs	2026-12-20 04:14:07
++++ ./m2.rs	2026-12-20 04:26:15
+@@ -1,49 +1,50 @@
+-//! 07/M2 R4 host side of the solar219 certificate. Dev copy only, never the
+-//! public package. Static source: not compiled, not run. R3msl adds the
+-//! generation-coded fallback reason (JM-R2-03) to the frozen per-frame choice.
++//! 07/M2 R5 host side of the solar219 certificate. Dev copy only, never the
++//! public package. Static source: not compiled, not run.
+ //!
+ //! M2 only aggregates; every step belongs to its owner:
+ //!   S6 `new_snapshot` / `Tracker::begin[_with_columns]` (epoch issued by S6,
+-//!   input 0) -> P2 `Solar::build` (S1/S2/S3 strips, budget, bounded scratch)
+-//!   -> P2 `activate(verify = S6 publish)` -> per frame: P2 `acquire(serial)`
+-//!   + S6 `route` + `checked_binding` -> one frozen `Frame07` for every pass
++//!   input 0) -> P2 `Solar::build` (S1/S2/S3 strips, budget, bounded scratch;
++//!   whole-pool backend by default, optional mirrorless `new_direct`) -> P2
++//!   `activate(verify = S6 publish)` -> per command buffer: P2 `acquire(serial)`
++//!   + S6 `route` + `checked_binding` (optional low-cost `checked_binding_header`,
++//!   optional three-pass `route_scene`) -> one frozen `Frame07` for every pass
+ //!   -> P2 `complete(serial)` once the command buffer is done or abandoned.
++//! Cancel (background, map switch, GPU error) -> optional re-activation: a
++//! background rebuild under a new S6 epoch, activated at a frame boundary.
+ //! M2 has no stamp counter, never reads GPU memory back and never derives a
+-//! stamp from the table (JC-02, N07-01..03, N07-R2-08).
++//! stamp from the table.
+ //!
+ //! Impact boundary: only the single `city_query` inside `town_sun` (city sun
+ //! direct visibility) of the hardware / daylight / clear_dusk libraries. Tree
+ //! shadow, sky, ambient, bounce, lamps, fire, explosions, lightning, moving
+ //! lights and every other ray query keep their own paths. Main view, mirror,
+ //! reflection probes, off-screen receivers and shadow receivers read one
+-//! {AS, blocks, DIR, POOL} generation: the pair is owned by the `Trace` that
+-//! owns the AS, built from the same immutable point stream (cross-block and
+-//! off-screen casters included) inside the same `Scene::build`, activated
+-//! before the first frame and selected once per command buffer.
++//! {AS, blocks, DIR, POOL} generation selected once per command buffer.
+ //!
+ //! Fallbacks to the original hardware query (same image): mode off, lab218 arm
+ //! not A, RT unavailable, any S6 / P2 refusal, activation-time binding None
+ //! (no pair, original library), variant compile failure (original library),
+ //! per frame: P2 not certified, capacity mismatch, S6 route not UseTable or
+-//! checked_binding None, sun not bit-equal, sun.w / optics.x / sun.y failing
+-//! the bit gates, revoked.
++//! binding None, pass split, sun not bit-equal, bit gates, revoked.
+ use super::dirty::{self, Frame, Inputs, Inventory, Key, Projection, Resource, Route, Tracker};
+ use super::layout::{self, Policy, View, FLAG_LOWER, FLAG_UPPER, V};
++use super::light07;
+ use super::m2core::{self as core, Bound, Config, Control, Env, Lib, Run, Source};
+ use super::m2core::{CONTROL_SLOT, DAY, DIR_SLOT, DUSK, POOL_SLOT};
+-use super::upload::{self, Activate, GpuMem, Grant, Live, Outcome, Scope, SharedScratch, Solar};
+-use metal::{Buffer, BufferRef, CommandBuffer, CommandBufferRef, DeviceRef, MTLCommandBufferStatus};
++use super::upload::{self, Activate, Backend, DirectGrant, GpuMem, Grant, Live, Outcome, Scope, SharedScratch, Solar};
+ use metal::RenderCommandEncoderRef;
++use metal::{Buffer, BufferRef, CommandBuffer, CommandBufferRef, DeviceRef, MTLCommandBufferStatus};
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+-use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+ 
+ /// P1 suggested cap per profile (8.25 MiB); pages beyond it keep coarse bounds only.
+ const PAGE_CAP: u32 = 16384;
+-/// Build recipe identity for S6 `Inputs::algorithm`: P2 strips over S1/S2/S3,
+-/// tier "1" grids. Columns, fused projection and the dusk grid are mixed in.
+-const ALGORITHM: u64 = 0x0007_0219_0003_0000;
++/// Build recipe identity for S6 `Inputs::algorithm` (job 07, recipe 5 in the
++/// top 16 bits). Mixed in below: assembly options `S07_ASSEMBLY` (bits 16..39),
++/// columns (bits 8..15), backend actually used (bit 1: direct) and fused
++/// projection (bit 0); changing any of them forces a full rebuild (S2–S6 R5).
++const ALGORITHM: u64 = 0x0705 << 48;
+ const _: () = assert!(
+     core::COL_NEAR == layout::COL_NEAR
+         && core::COL_AUX_EMPTY == layout::COL_AUX_EMPTY
+@@ -61,21 +62,32 @@
+ 
+ pub(crate) fn init(args: &[String], arm_a: bool) {
+     let get = |n: &str| std::env::var(n).ok();
+-    let (m, c, a, s, f, n) = (
+-        get("SKYARC_SOLAR07"),
+-        get("SKYARC_SOLAR07_COLUMNS"),
+-        get("SKYARC_SOLAR07_ACTIVE"),
+-        get("SKYARC_SOLAR07_SHARE"),
+-        get("SKYARC_SOLAR07_FUSED"),
+-        get("SKYARC_SOLAR07_ANISO"),
+-    );
++    let v: Vec<Option<String>> = [
++        "SKYARC_SOLAR07",
++        "SKYARC_SOLAR07_COLUMNS",
++        "SKYARC_SOLAR07_ACTIVE",
++        "SKYARC_SOLAR07_SHARE",
++        "SKYARC_SOLAR07_FUSED",
++        "SKYARC_SOLAR07_ANISO",
++        "SKYARC_SOLAR07_DIRECT",
++        "SKYARC_SOLAR07_HEADER",
++        "SKYARC_SOLAR07_REACTIVATE",
++        "SKYARC_SOLAR07_PASSES",
++    ]
++    .iter()
++    .map(|n| get(n))
++    .collect();
+     let env = Env {
+-        mode: m.as_deref(),
+-        columns: c.as_deref(),
+-        active: a.as_deref(),
+-        share: s.as_deref(),
+-        fused: f.as_deref(),
+-        aniso: n.as_deref(),
++        mode: v[0].as_deref(),
++        columns: v[1].as_deref(),
++        active: v[2].as_deref(),
++        share: v[3].as_deref(),
++        fused: v[4].as_deref(),
++        aniso: v[5].as_deref(),
++        direct: v[6].as_deref(),
++        header: v[7].as_deref(),
++        reactivate: v[8].as_deref(),
++        passes: v[9].as_deref(),
+     };
+     let cfg = *CONFIG.get_or_init(|| Config::from_args(args, &env, arm_a));
+     if cfg != Config::default() {
+@@ -127,9 +139,8 @@
+     }
+ }
+ 
+-/// Why a frame uses the table or the original query. Fallbacks are recorded
+-/// with the generation (snapshot, epoch) they belong to (JM-R2-03: only a
+-/// generation-coded fallback; a frame never mixes two decisions).
++/// Why a frame uses the table or the original query, recorded with the
++/// generation (snapshot, epoch) it belongs to (JM-R2-03).
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ enum Reason {
+     Table,
+@@ -137,9 +148,11 @@
+     NotCertified,
+     Capacity,
+     Route(Route),
++    /// S6 route_scene refused the three passes of this frame (R5, optional).
++    Passes(Route),
+     Refused,
+     Gate,
+-    /// cancel / invalidate_before was called for this Slot.
++    /// cancel / invalidate_before; re-activation pending or off.
+     Revoked,
+ }
+ 
+@@ -162,21 +175,52 @@
+     }
+ }
+ 
+-/// S6 checked_binding memo: valid while the bound ticket and both real
+-/// lengths are unchanged and the tracker was not touched (reset on revoke).
++/// S6 binding memo: valid while the bound ticket and both real lengths are
++/// unchanged and the tracker was not touched (reset on cancel / activation).
+ type Memo = (layout::Ticket, u32, u32, Option<[u32; 4]>);
++type Shared = Arc<Mutex<Solar<Mem, Key>>>;
+ 
++fn lock_solar(s: &Shared) -> MutexGuard<'_, Solar<Mem, Key>> {
++    s.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Host re-activation state (R5, `--solar07-reactivate`).
++enum Rebuild {
++    /// Background P2 build under the new S6 plan (new epoch).
++    Running { plan: Arc<dirty::Plan>, handle: std::thread::JoinHandle<Outcome> },
++    /// Staged but the ring was full at the last frame boundary: retry.
++    Staged { plan: Arc<dirty::Plan> },
++}
++
++/// P2 activation for the backend actually in use. Whole: S6 `tracker.publish`
++/// inside P2's verify. Direct: P2 `activate_direct`, whose last step is S6
++/// `ledger.publish` (never combined with `tracker.publish`).
++fn activate(sol: &mut Solar<Mem, Key>, tracker: &mut Tracker, plan: &dirty::Plan, frame: &Frame) -> Activate {
++    match sol.backend() {
++        Backend::Whole => sol.activate(plan.layout_ticket(), |dir, words| tracker.publish(plan, frame, dir, words).is_ok()),
++        Backend::Direct => sol.activate_direct(tracker, frame),
++    }
++}
++
+ struct Pair {
+     period: u32,
+     sun: [u32; 3],
+     key: Key,
+     frame: Frame,
+-    solar: Solar<Mem, Key>,
++    solar: Shared,
+     tracker: Tracker,
+     /// Activation-time real pair: bound with flags 0 if acquire ever fails.
+     dir: Buffer,
+     pool: Buffer,
+     memo: Option<Memo>,
++    /// Per pair: cancelled or invalidated and not re-activated yet.
++    revoked: bool,
++    // Inputs needed to issue a new S6 plan for the same scene (re-activation).
++    request: Key,
++    view: View,
++    columns: u32,
++    schedule: upload::Plan,
++    rebuild: Option<Rebuild>,
+ }
+ 
+ struct Inner {
+@@ -187,13 +231,14 @@
+     current: Option<Frame07>,
+     /// Last logged (reason, stamp): transitions only, never per frame.
+     last: Option<(Reason, [u32; 2])>,
++    /// AS point stream kept alive only for re-activation (total*36 bytes).
++    points: Option<(Buffer, usize)>,
+ }
+ 
+ /// One per `Trace`, i.e. per immutable city AS.
+ pub(crate) struct Slot {
+     inner: Mutex<Inner>,
+     mask: u32,
+-    revoked: AtomicBool,
+ }
+ 
+ impl Slot {
+@@ -205,31 +250,38 @@
+     /// `points` is the freshly concatenated shared vertex buffer that the city
+     /// AS is built from next, `total` triangles in AS primitive order.
+     pub(crate) fn build(d: &DeviceRef, points: &BufferRef, total: usize) -> Slot {
+-        let empty = |pairs: Vec<Pair>| {
++        let empty = |pairs: Vec<Pair>, kept: Option<(Buffer, usize)>| {
+             let mask = pairs.iter().fold(0, |a, p| a | p.period);
++            let points = if pairs.is_empty() { None } else { kept };
+             Slot {
+-                inner: Mutex::new(Inner { pairs, inflight: VecDeque::new(), serial: 0, current: None, last: None }),
++                inner: Mutex::new(Inner {
++                    pairs,
++                    inflight: VecDeque::new(),
++                    serial: 0,
++                    current: None,
++                    last: None,
++                    points,
++                }),
+                 mask,
+-                revoked: AtomicBool::new(false),
+             }
+         };
+         let cfg = config();
+         if cfg.mode == core::Mode::Off {
+-            return empty(Vec::new());
++            return empty(Vec::new(), None);
+         }
+         let Some(bytes) = total.checked_mul(36) else {
+-            return empty(Vec::new());
++            return empty(Vec::new(), None);
+         };
+         if total == 0 || points.length() != bytes as u64 || points.contents().is_null() {
+             eprintln!("SkyArc 07 table skipped: point buffer does not match the AS input");
+-            return empty(Vec::new());
++            return empty(Vec::new(), None);
+         }
+         // One scene snapshot from S6 for this Scene::build, shared by day/dusk.
+         let snapshot = match dirty::new_snapshot() {
+             Ok(s) => s,
+             Err(e) => {
+                 eprintln!("SkyArc 07 no snapshot ({e:?}), original hardware RT");
+-                return empty(Vec::new());
++                return empty(Vec::new(), None);
+             }
+         };
+         // SAFETY. Shared storage, written once by `concatenate`, no GPU user yet;
+@@ -252,7 +304,10 @@
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+         }
+-        empty(pairs)
++        // Re-activation needs the same immutable point stream later; the AS
++        // build does not keep it, so retain it only when that switch is on.
++        let kept = cfg.reactivate.then(|| (points.to_owned(), total));
++        empty(pairs, kept)
+     }
+ 
+     /// Periods with an activated pair accepted by S6 (variant libraries gate).
+@@ -260,42 +315,62 @@
+         self.mask
+     }
+ 
+-    /// Map switch, background, device / resource / GPU submission error (S6 R4:
++    /// Map switch, background, device / resource / GPU submission error (S6:
+     /// `tracker.cancel()`). Flags drop to 0 from the next frame; the frame
+-    /// already frozen keeps its value, so no command buffer mixes two
+-    /// decisions. Re-activation needs a new scene build (not in R4).
++    /// already frozen keeps its value. Any running rebuild is cancelled too.
+     pub(crate) fn cancel(&self, why: &str) {
+-        let first = !self.revoked.swap(true, Ordering::AcqRel);
+         let mut s = self.lock();
++        let mut first = false;
+         for p in &mut s.pairs {
++            first |= !p.revoked;
++            p.revoked = true;
+             p.tracker.cancel();
+             p.memo = None;
+         }
+         release(&mut s);
+-        if first && !s.pairs.is_empty() {
+-            eprintln!("SkyArc 07 cancelled ({why}); original hardware RT until the next scene build");
++        if first {
++            let next = if config().reactivate { "re-activation on resume" } else { "until the next scene build" };
++            eprintln!("SkyArc 07 cancelled ({why}); original hardware RT, {next}");
+         }
+     }
+ 
+     /// Inter-frame edit: a confirmed new scene number whose inputs are not
+-    /// complete yet (S6 R4 `invalidate_before`). New bindings of the old scene
+-    /// are refused from the next frame; encoded frames stay physically valid
+-    /// (P2 last-use protection). No caller in 218 (no editor path).
++    /// complete yet (S6 `invalidate_before`). No caller in 218 (no editor).
+     #[allow(dead_code)]
+     pub(crate) fn invalidate_before(&self, snapshot: u32) {
+-        self.revoked.store(true, Ordering::Release);
+         let mut s = self.lock();
+         for p in &mut s.pairs {
+             if let Err(e) = p.tracker.invalidate_before(snapshot) {
+                 eprintln!("SkyArc 07 invalidate_before({snapshot}) refused: {e:?}");
+             }
++            p.revoked = true;
+             p.memo = None;
+         }
+     }
+ 
+-    /// Completion-side reclamation outside frame begin: called from every
+-    /// `Renderer::poll`, so intermittent (map idle) drawing still retires the
+-    /// last committed frames (N07-R3-04).
++    /// Host re-activation after a cancel (R5, default off): a full rebuild of
++    /// the same scene under a new S6 epoch on a background thread. Nothing is
++    /// bound until a frame boundary activates it through S6 publish.
++    pub(crate) fn resume(&self) {
++        if !config().reactivate {
++            return;
++        }
++        let mut s = self.lock();
++        let Some((points, total)) = s.points.clone() else {
++            return;
++        };
++        for p in &mut s.pairs {
++            if !p.revoked || p.rebuild.is_some() {
++                continue;
++            }
++            match start_rebuild(p, &points, total) {
++                Ok(r) => p.rebuild = Some(r),
++                Err(e) => eprintln!("SkyArc 07 re-activation not started: {e}"),
++            }
++        }
++    }
++
++    /// Completion-side reclamation outside frame begin (every Renderer::poll).
+     pub(crate) fn poll(&self) {
+         let mut s = self.lock();
+         release(&mut s);
+@@ -306,6 +381,10 @@
+         let mut guard = self.lock();
+         let s = &mut *guard;
+         release(s);
++        // Frame boundary: a finished re-activation may become live here.
++        for p in &mut s.pairs {
++            settle(p);
++        }
+         if s.pairs.is_empty() {
+             s.current = None;
+             return;
+@@ -313,15 +392,16 @@
+         s.serial += 1;
+         let serial = s.serial;
+         s.inflight.push_back((serial, Some(cmd.to_owned())));
+-        let revoked = self.revoked.load(Ordering::Acquire);
+-        let mode = config().mode;
++        let cfg = config();
+         let Some(i) = core::choose(s.pairs.iter().map(|p| p.sun), *sun) else {
+             s.current = None;
+             return;
+         };
+         let p = &mut s.pairs[i];
+         let route = p.tracker.route(&p.frame);
+-        let frame = match p.solar.acquire(serial, p.frame.acceleration) {
++        let solar = p.solar.clone();
++        let mut sol = lock_solar(&solar);
++        let frame = match sol.acquire(serial, p.frame.acceleration) {
+             Some(b) => {
+                 let real_dir = u32::try_from(b.dir.len() / 4).unwrap_or(0);
+                 let real_pool = u32::try_from(b.pool.len() / 4).unwrap_or(0);
+@@ -344,20 +424,35 @@
+                 } else if let Some(m) = cached {
+                     m.3
+                 } else {
+-                    let r = p
+-                        .tracker
+-                        .checked_binding(&p.frame, b.key, b.cpu, b.dir_words, b.pool_words)
+-                        .filter(|f| core::valid_frame(*f));
++                    let r = if cfg.header {
++                        // Low-cost entry: the 32-word header of the CPU copy
++                        // (capacity_ok guarantees at least HEAD_WORDS words).
++                        let head = &b.cpu.words[..layout::HEAD_WORDS];
++                        p.tracker.checked_binding_header(&p.frame, b.key, head, b.dir_words, b.pool_words)
++                    } else {
++                        p.tracker.checked_binding(&p.frame, b.key, b.cpu, b.dir_words, b.pool_words)
++                    };
++                    let r = r.filter(|f| core::valid_frame(*f));
+                     p.memo = Some((b.ticket, b.dir_words, b.pool_words, r));
+                     r
+                 };
++                // Three passes, one ticket: every bind_rays of this command
++                // buffer binds this frozen value; S6 route_scene re-checks it.
++                let split = if cfg.passes && binding.is_some() {
++                    let r = passes(p, b.ticket, sun, optics);
++                    (r != Route::UseTable).then_some(r)
++                } else {
++                    None
++                };
++                let binding = if split.is_some() { None } else { binding };
+                 let bound = Bound { sun: p.sun, period: p.period, binding };
+-                let control = core::control(mode, revoked, &bound, *sun, optics);
+-                let reason = match (blocked, binding, control.flags) {
+-                    _ if revoked => Reason::Revoked,
+-                    (Some(r), _, _) => r,
+-                    (None, None, _) => Reason::Refused,
+-                    (None, Some(_), 0) => Reason::Gate,
++                let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
++                let reason = match (blocked, split, binding, control.flags) {
++                    _ if p.revoked => Reason::Revoked,
++                    (Some(r), _, _, _) => r,
++                    (None, Some(r), _, _) => Reason::Passes(r),
++                    (None, None, None, _) => Reason::Refused,
++                    (None, None, Some(_), 0) => Reason::Gate,
+                     _ => Reason::Table,
+                 };
+                 Frame07 {
+@@ -376,6 +471,7 @@
+                 stamp: [p.key.snapshot, p.key.epoch],
+             },
+         };
++        drop(sol);
+         let now = (frame.reason, frame.stamp);
+         if s.last != Some(now) {
+             // Transition log only (not per frame, not on the timing path).
+@@ -408,9 +504,10 @@
+ }
+ 
+ /// Map switch / scene rebuild drops the old Trace and its Slot: cancel the S6
+-/// tickets and retire what already finished. Frames still in flight keep their
+-/// DIR/POOL alive through Metal's retained command-buffer references; the P2
+-/// bookkeeping dies with the Solar, so no slot of this pool can be rewritten.
++/// tickets (a running rebuild then stops at its next live check; its thread
++/// owns an Arc of the Solar, so nothing is freed under it) and retire what
++/// already finished. Frames in flight keep DIR/POOL alive through Metal's
++/// retained command-buffer references.
+ impl Drop for Slot {
+     fn drop(&mut self) {
+         let s = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+@@ -422,6 +519,128 @@
+     }
+ }
+ 
++/// Three-pass same-ticket check through S6 `route_scene` (R5, optional).
++fn passes(p: &Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32) -> Route {
++    let gen = light07::FrameGen {
++        sun: [sun[0], sun[1], sun[2]],
++        sun_w: sun[3],
++        optics_x: optics,
++        publisher: p.frame.key.snapshot,
++        accel: p.frame.acceleration,
++        blocks: p.frame.blocks,
++        dir_snapshot: ticket.snapshot,
++        dir_epoch: ticket.epoch,
++        ticket_snapshot: p.key.snapshot,
++        ticket_epoch: p.key.epoch,
++        binding_ok: true,
++    };
++    // Aircraft sunlight, planar reflection, survey / flight: one frozen Frame07.
++    let all = [
++        light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch },
++        light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch },
++        light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch },
++    ];
++    let extra = light07::SceneExtra { lights: p.frame.key.snapshot, passes: &all };
++    p.tracker.route_scene(&p.frame, &gen, &extra)
++}
++
++/// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
++/// this thread, full P2 build on a background thread.
++fn start_rebuild(p: &mut Pair, points: &Buffer, total: usize) -> Result<Rebuild, String> {
++    let plan = Arc::new(
++        if p.columns == 0 {
++            p.tracker.begin(p.request, p.view, Inventory::default(), &[])
++        } else {
++            p.tracker.begin_with_columns(p.request, p.view, Inventory::default(), &[], p.columns)
++        }
++        .map_err(|e| format!("S6 begin {e:?}"))?,
++    );
++    let (resident, backend) = {
++        let sol = lock_solar(&p.solar);
++        (sol.resident(), sol.backend())
++    };
++    let req = match plan.upload(resident) {
++        Ok(r) => r,
++        Err(e) => {
++            let _ = p.tracker.abort(plan.ticket());
++            return Err(format!("S6 upload {e:?}"));
++        }
++    };
++    let solar = p.solar.clone();
++    let pts = points.clone();
++    let schedule = p.schedule;
++    let job_plan = plan.clone();
++    let spawned = std::thread::Builder::new().name("solar07-rebuild".into()).spawn(move || {
++        // SAFETY: the shared AS point buffer is immutable after concatenate and
++        // the AS build, and stays retained by `pts` for this whole closure.
++        let tris = unsafe { std::slice::from_raw_parts(pts.contents().cast::<V>(), total * 3) };
++        let ticket = req.ticket().clone();
++        let live: Live = Arc::new(move || ticket.live());
++        let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
++        let cell: &Mutex<Solar<Mem, Key>> = &solar;
++        match backend {
++            Backend::Whole => {
++                let grant = Grant { key: req.key(), ticket: req.layout_ticket(), base: resident, scope, live };
++                Solar::build_shared(cell, req.view(), tris, &grant, &schedule, &Policy::default())
++            }
++            Backend::Direct => {
++                let grant = DirectGrant { plan: job_plan, base: resident, scope, live };
++                Solar::build_direct_shared(cell, req.view(), tris, &grant, &schedule, &Policy::default())
++            }
++        }
++    });
++    match spawned {
++        Ok(handle) => Ok(Rebuild::Running { plan, handle }),
++        Err(e) => {
++            let _ = p.tracker.abort(plan.ticket());
++            Err(format!("spawn {e}"))
++        }
++    }
++}
++
++/// Frame boundary: activate a finished re-activation through S6 publish.
++fn settle(p: &mut Pair) {
++    let Some(state) = p.rebuild.take() else {
++        return;
++    };
++    let plan = match state {
++        Rebuild::Running { plan, handle } => {
++            if !handle.is_finished() {
++                p.rebuild = Some(Rebuild::Running { plan, handle });
++                return;
++            }
++            match handle.join() {
++                Ok(Outcome::Staged { .. }) => plan,
++                other => {
++                    let _ = p.tracker.abort(plan.ticket());
++                    eprintln!("SkyArc 07 re-activation build failed: {other:?}");
++                    return;
++                }
++            }
++        }
++        Rebuild::Staged { plan } => plan,
++    };
++    let frame = Frame { key: plan.key(), ..p.frame };
++    let solar = p.solar.clone();
++    let mut sol = lock_solar(&solar);
++    let outcome = activate(&mut sol, &mut p.tracker, &plan, &frame);
++    drop(sol);
++    match outcome {
++        Activate::Live { .. } => {
++            p.key = plan.key();
++            p.frame = frame;
++            p.memo = None;
++            p.revoked = false;
++            eprintln!("SkyArc 07 re-activated snapshot={} epoch={}", p.key.snapshot, p.key.epoch);
++        }
++        Activate::RingBusy => p.rebuild = Some(Rebuild::Staged { plan }),
++        other => {
++            let _ = p.tracker.abort(plan.ticket());
++            eprintln!("SkyArc 07 re-activation refused: {other:?}");
++        }
++    }
++}
++
+ /// Release finished frames oldest first; P2 needs an in-order watermark.
+ fn release(s: &mut Inner) {
+     let runs: Vec<Run> = s
+@@ -440,11 +659,16 @@
+     }
+     if let Some(serial) = last {
+         for p in &mut s.pairs {
+-            p.solar.complete(serial);
++            lock_solar(&p.solar).complete(serial);
+         }
+     }
+ }
+ 
++fn allocator(d: &DeviceRef) -> Box<dyn Fn(usize) -> Option<Mem> + Send + Sync> {
++    let device = d.to_owned();
++    Box::new(move |n: usize| super::super::render::shared(&device, n as u64).ok().map(Mem))
++}
++
+ /// SS07 tier "1": day 2048² @ 2 m, low sun 3072×1024 @ 1 m (or S2 dusk_view),
+ /// Kovik centroid.
+ fn build_pair(
+@@ -471,16 +695,40 @@
+     };
+     let flags = FLAG_UPPER | FLAG_LOWER;
+     let columns = cfg.columns.bits(period);
++    // Backend first: it is part of the recipe key. Direct falls back to the
++    // whole-pool backend (still default) if it cannot be constructed.
++    // S3 R5: score_cap reads freshly written pages, so it only works with the
++    // CPU-mirror backend; a copy assembled with it never uses Direct.
++    if cfg.direct && super::S07_SCORE_CAP {
++        eprintln!("SkyArc 07 direct backend refused: assembled with S3 score_cap; whole-pool backend");
++    }
++    let (mut solar, direct): (Solar<Mem, Key>, bool) = if cfg.direct && !super::S07_SCORE_CAP {
++        match Solar::new_direct(allocator(d), PAGE_CAP, flags, columns) {
++            Ok(s) => (s, true),
++            Err(e) => {
++                eprintln!("SkyArc 07 direct backend unavailable ({e:?}), whole-pool backend");
++                (Solar::new(allocator(d), PAGE_CAP, flags, columns).map_err(|e| format!("P2 new {e:?}"))?, false)
++            }
++        }
++    } else {
++        (Solar::new(allocator(d), PAGE_CAP, flags, columns).map_err(|e| format!("P2 new {e:?}"))?, false)
++    };
++    if let Some(s) = shared {
++        solar.share_scratch(s);
++    }
+     let bits = sun.map(f32::to_bits);
+     let request = Key {
+         inputs: Inputs {
+-            // N07-R3-02 / S6 R4: id = period, version = real light generation
+-            // (standalone 218: the scene snapshot). The full three-component sun
+-            // lives in projection.sun; no sun bits or digest go into the version.
++            // id = period, version = real light generation (standalone 218: the
++            // scene snapshot). The full three-component sun is in projection.sun.
+             light: dirty::solar_light(period, sun, u64::from(snapshot)).map_err(|e| format!("S6 light {e:?}"))?,
+             projection: Projection::of(&view).map_err(|e| format!("projection {e:?}"))?,
+             resource: Resource { id: 0x07, version: 1 },
+-            algorithm: ALGORITHM | u64::from(columns) << 8 | u64::from(cfg.fused),
++            algorithm: ALGORITHM
++                | (super::S07_ASSEMBLY & 0xff_ffff) << 16
++                | u64::from(columns) << 8
++                | u64::from(direct) << 1
++                | u64::from(cfg.fused),
+             quality,
+             selection: u64::from(PAGE_CAP) | u64::from(flags) << 32,
+         },
+@@ -491,35 +739,31 @@
+     };
+     let mut tracker = Tracker::default();
+     // 218 has no stable object IDs: always a full build of the final stream.
+-    let plan = if columns == 0 {
+-        tracker.begin(request, view, Inventory::default(), &[])
+-    } else {
+-        tracker.begin_with_columns(request, view, Inventory::default(), &[], columns)
+-    }
+-    .map_err(|e| format!("S6 begin {e:?}"))?;
++    let plan = Arc::new(
++        if columns == 0 {
++            tracker.begin(request, view, Inventory::default(), &[])
++        } else {
++            tracker.begin_with_columns(request, view, Inventory::default(), &[], columns)
++        }
++        .map_err(|e| format!("S6 begin {e:?}"))?,
++    );
+     let key = plan.key();
+-    let device = d.to_owned();
+-    let alloc = Box::new(move |n: usize| super::super::render::shared(&device, n as u64).ok().map(Mem));
+-    let mut solar: Solar<Mem, Key> =
+-        Solar::new(alloc, PAGE_CAP, flags, columns).map_err(|e| format!("P2 new {e:?}"))?;
+-    if let Some(s) = shared {
+-        solar.share_scratch(s);
+-    }
+     let resident = solar.resident();
+     let req = plan.upload(resident).map_err(|e| format!("S6 upload {e:?}"))?;
+     let ticket = req.ticket().clone();
+     let live: Live = Arc::new(move || ticket.live());
+-    let grant = Grant {
+-        key: req.key(),
+-        ticket: req.layout_ticket(),
+-        base: resident,
+-        scope: req.coarse().map_or(Scope::All, Scope::Coarse),
+-        live,
+-    };
++    let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
+     let schedule = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
+-    match solar.build(req.view(), tris, &grant, &schedule, &Policy::default()) {
++    let built = if direct {
++        let grant = DirectGrant { plan: plan.clone(), base: resident, scope, live };
++        solar.build_direct(req.view(), tris, &grant, &schedule, &Policy::default())
++    } else {
++        let grant = Grant { key: req.key(), ticket: req.layout_ticket(), base: resident, scope, live };
++        solar.build(req.view(), tris, &grant, &schedule, &Policy::default())
++    };
++    match built {
+         Outcome::Staged { strips, pages, visits } => {
+-            eprintln!("SkyArc 07 staged strips={strips} pages={pages} visits={visits:?}")
++            eprintln!("SkyArc 07 staged strips={strips} pages={pages} visits={visits:?} direct={direct}")
+         }
+         other => {
+             let _ = tracker.abort(plan.ticket());
+@@ -540,7 +784,7 @@
+         acceleration: snapshot,
+         blocks: snapshot,
+     };
+-    match solar.activate(plan.layout_ticket(), |dir, words| tracker.publish(&plan, &frame, dir, words).is_ok()) {
++    match activate(&mut solar, &mut tracker, &plan, &frame) {
+         Activate::Live { .. } => {}
+         other => {
+             let _ = tracker.abort(plan.ticket());
+@@ -564,5 +808,21 @@
+         };
+         (b.dir.0.clone(), b.pool.0.clone(), (b.ticket, b.dir_words, b.pool_words, Some(f)))
+     };
+-    Ok(Pair { period, sun: bits, key, frame, solar, tracker, dir, pool, memo: Some(memo) })
++    Ok(Pair {
++        period,
++        sun: bits,
++        key,
++        frame,
++        solar: Arc::new(Mutex::new(solar)),
++        tracker,
++        dir,
++        pool,
++        memo: Some(memo),
++        revoked: false,
++        request,
++        view,
++        columns,
++        schedule,
++        rebuild: None,
++    })
+ }
+diff -ru -x t tmp/parent/m2core.rs ./m2core.rs
+--- tmp/parent/m2core.rs	2026-12-20 04:14:07
++++ ./m2core.rs	2026-12-20 04:18:11
+@@ -3,7 +3,7 @@
+ //! (AS snapshot, S6 epoch, real DIR words, real POOL words) comes only from S6
+ //! `Tracker::checked_binding`; M2 adds the per-period, per-frame switch. Every
+ //! float gate is decided on IEEE bit patterns, the same rule the shader uses.
+-//! Static source only in R3: not compiled, tests not run.
++//! Static source only (R3–R5): not compiled, tests not run.
+ 
+ pub const DIR_SLOT: u64 = 8;
+ pub const POOL_SLOT: u64 = 9;
+@@ -172,6 +172,19 @@
+     pub fused: bool,
+     /// S2 `dusk_view` anisotropic low-sun grid.
+     pub aniso: bool,
++    /// R5: P2 mirrorless page writes (`Solar::new_direct`, S3 index_strip_direct
++    /// through S6 SlotLedger); falls back to the whole-pool backend on failure.
++    pub direct: bool,
++    /// R5: low-cost per-frame entry (S6 `checked_binding_header`, 32-word header
++    /// instead of a full CPU DIR validation on a memo miss).
++    pub header: bool,
++    /// R5: host re-activation after a cancel (background / GPU error): keeps the
++    /// AS point stream alive and rebuilds in the background, activation at a
++    /// frame boundary.
++    pub reactivate: bool,
++    /// R5: three-pass same-ticket check through S6 `route_scene` (aircraft
++    /// sunlight, planar reflection, survey / flight bind one frozen frame).
++    pub passes: bool,
+ }
+ /// Environment lookups, injected so the parser stays pure.
+ pub struct Env<'a> {
+@@ -181,6 +194,10 @@
+     pub share: Option<&'a str>,
+     pub fused: Option<&'a str>,
+     pub aniso: Option<&'a str>,
++    pub direct: Option<&'a str>,
++    pub header: Option<&'a str>,
++    pub reactivate: Option<&'a str>,
++    pub passes: Option<&'a str>,
+ }
+ impl Config {
+     pub fn from_args(args: &[String], env: &Env, arm_a: bool) -> Config {
+@@ -203,6 +220,10 @@
+             share: flag(args, "--solar07-share", env.share),
+             fused: flag(args, "--solar07-fused", env.fused),
+             aniso: flag(args, "--solar07-aniso", env.aniso),
++            direct: flag(args, "--solar07-direct", env.direct),
++            header: flag(args, "--solar07-header", env.header),
++            reactivate: flag(args, "--solar07-reactivate", env.reactivate),
++            passes: flag(args, "--solar07-passes", env.passes),
+         }
+     }
+ }
+@@ -344,7 +365,18 @@
+     fn s(v: &[&str]) -> Vec<String> {
+         v.iter().map(|x| x.to_string()).collect()
+     }
+-    const NOENV: Env = Env { mode: None, columns: None, active: None, share: None, fused: None, aniso: None };
++    const NOENV: Env = Env {
++        mode: None,
++        columns: None,
++        active: None,
++        share: None,
++        fused: None,
++        aniso: None,
++        direct: None,
++        header: None,
++        reactivate: None,
++        passes: None,
++    };
+     const DAYSUN: [f32; 4] = [0.3, 0.8, 0.52, 1.0];
+     const DUSKSUN: [f32; 4] = [0.9, 0.1, 0.42, 0.24];
+     const NIGHT: [f32; 4] = [0.9, 0.1, 0.42, 0.0];
+@@ -371,6 +403,10 @@
+         assert_eq!(c.columns, Columns { near: true, aux: false, summary: true });
+         assert_eq!(c.active, Some(DUSK));
+         assert!(c.share && c.fused && c.aniso);
++        assert!(!c.direct && !c.header && !c.reactivate && !c.passes); // R5 switches default off
++        let r5 = s(&["--solar07", "dusk", "--solar07-direct", "--solar07-header", "--solar07-reactivate", "--solar07-passes"]);
++        let c5 = Config::from_args(&r5, &NOENV, true);
++        assert!(c5.direct && c5.header && c5.reactivate && c5.passes);
+         assert_eq!(Config::from_args(&all, &NOENV, false), Config::default());
+         let off = s(&["--solar07-share", "--solar07-fused"]);
+         assert_eq!(Config::from_args(&off, &NOENV, true), Config::default());
+diff -ru -x t tmp/parent/patch.py ./patch.py
+--- tmp/parent/patch.py	2026-12-20 04:14:07
++++ ./patch.py	2026-12-20 04:26:40
+@@ -1,9 +1,15 @@
+-"""07/M2 R4 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R5 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
+ 
++R5 = R4 plus: bit-exact ±0 zero-weight gate (S4 / C02 §1.4); C02 view-distance
++bit gate around the seven-argument call; C03 arm layout (bench219/S07,
++bench219/S07S, solar219/s07_manifest.json) with HOOK_MARKERS; resume hooks for
++host re-activation; new pass-through keys s4_tiered / s5_prune / s2_local_dusk /
++s3_score_cap; assembly bits compiled into solar219::S07_ASSEMBLY (S6 key).
++
+ R4 = R3msl plus: same-round assembly with every payload hashed, links and
+ path escapes refused (N07-R3-01); poll / background / GPU-error / map-switch
+ lifecycle hooks and inter-frame invalidation (N07-R3-04); S4 keys passed to
+@@ -22,7 +28,7 @@
+   * derivatives, discard, night predicates, coplanar ordering, ray kernels:
+     every function outside the changed set byte-identical, token counts kept;
+   * split = pure interface (slots + unused glue, town_sun body unchanged);
+-  * every emitted library frozen in bench219/S07/manifest.json (sha256), and
++  * every emitted library frozen in solar219/s07_manifest.json (sha256), and
+     verify(root) re-checks before packaging.
+ 
+ No top-level side effects.
+@@ -80,11 +86,34 @@
+ TAKEN_GLOBAL = ('M2Control07', 'm2_lookup07', 'dir07', 'pool07', 'k07',
+                 '[[buffer(8)]]', '[[buffer(9)]]', '[[buffer(10)]]')
+ REQUIRED = ('layout.rs', 'upper.rs', 'lower.rs', 'index.rs', 'dirty.rs', 'upload.rs')
+-OPTIONAL = ()
++# C02's own optional modules (shadow07 first: admit07 uses it); declared only if present.
++OPTIONAL = ('shadow07.rs', 'admit07.rs')
++# Assembly keys, bit order for S07_ASSEMBLY (append only).
++ASSEMBLY_KEYS = ('floor', 'outline_fence', 's5_ctx', 's4_wave', 's4_coalesce', 'mono_period', 'zero_mul_guard',
++                 's4_tiered', 's5_prune', 's2_local_dusk', 's3_score_cap')
+ # One same-round tree holding all ten owners, M2 being this directory
+ # (N07-R3-01: round dir, frozen input/ or published copy; never another round).
+ SRC = HERE.parent
+ ORDER = ('C02', 'P1', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'P2')
++# R5: C03 arm convention (flat bench219/<ARM>/<lib>.metal, split arm <ARM>S),
++# manifest outside bench219 so C03's build.rs / check.py only see .metal there.
++ON_ARM = 'bench219/S07'
++SPLIT_ARM = 'bench219/S07S'
++MANIFEST = 'solar219/s07_manifest.json'
++# C03-style idempotence markers ({path from clone root: [marker…]}), each
++# inserted exactly once by plan(); all present = applied, none = clean, else refuse.
++HOOK_MARKERS = {
++    'graphics/src/apple/trace.rs': ['// 07/M2: DIR/POOL pair built from this AS input', 'fn s07_begin(',
++                                    'fn bind_s07(', 'fn s07_abandon(', 'fn s07_poll(', 'fn s07_cancel(',
++                                    'fn s07_invalidate_before(', 'fn s07_resume(', 'fn s07_mask('],
++    'graphics/src/apple/scene.rs': ['accel.s07_begin(&u.sun, u.optics[0], cmd);', 'accel.bind_s07(e);',
++                                    'pub fn s07_abandon(', 'pub fn s07_poll(', 'pub fn s07_cancel(',
++                                    'pub fn s07_resume(', 'super::solar219::LoaderMask::set('],
++    'graphics/src/apple/render.rs': ['scene.s07_abandon(cmd);', 'scene.s07_cancel("background");',
++                                     'scene.s07_cancel("gpu error");', 'scene.s07_resume();'],
++    'graphics/src/apple/pipeline.rs': ['fn compile_s07(', 'super::solar219::pick(super::solar219::Lib::Hardware'],
++    'graphics/src/apple/mod.rs': ['mod solar219;', 'solar219::init(&args'],
++}
+ STAGE = {'P1': ('layout.rs', 'layout219.metal'), 'P2': ('upload.rs',)}
+ 
+ _COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+@@ -214,9 +243,14 @@
+     into the UNCHANGED original return expression, so every path evaluates the
+     same runtime arithmetic. o07 is the original argument expression, once.
+     No early return: derivative and EXIT classes of town_sun are unchanged.
+-    The call and the city_query line are S5 anchors and must stay verbatim."""
++    The call and the city_query line are S5 anchors and must stay verbatim.
++    R5 (C02 §2 / S5): view-distance bit gate outside the seven-argument call:
++    only +0 <= dist_5 <= 3250 (bits <= 0x454b2000, 3250.0f) may use the table;
++    -0, negative, NaN and Inf take the original query (dist > 3250 already
++    returned earlier in town_sun; probes pass +0)."""
+     return ('    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n'
+-            '    const int c07 = m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x);\n'
++            '    const int c07 = (as_type<uint>(dist_5) <= 0x454b2000u) ? '
++            'm2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x) : -1;\n'
+             '    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};\n'
+             '    if (c07 == 2) {\n        _e60.d = 0.58;\n    } else if (c07 != 1) {\n'
+             '        _e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);\n'
+@@ -393,13 +427,27 @@
+     return v
+ 
+ 
+-def module_rs(solar, extra):
++def assembly_bits(keys):
++    """Assembly options actually used, as a bit set for the S6 algorithm key
++    (S2/S4/S5 R5: changing any of them forces a full rebuild)."""
++    keys = keys or {}
++    unknown = set(keys) - set(ASSEMBLY_KEYS)
++    if unknown:
++        raise RuntimeError(f'unknown assembly keys: {sorted(unknown)}')
++    return sum(1 << i for i, k in enumerate(ASSEMBLY_KEYS) if keys.get(k))
++
++
++def module_rs(solar, extra, assembly=0):
+     for f in REQUIRED:
+         if not (solar / f).is_file():
+             raise RuntimeError('missing sibling module ' + f)
+     lines = ['//! 07 solar219, dev copy only. Generated by 07/M2 patch.py from the files present.',
+              '//! Not in the public package. Slots per jobs/07/binding.md: DIR 8, POOL 9, control 10.',
+-             '#![allow(dead_code)]']
++             '#![allow(dead_code)]',
++             '/// Assembly options of this dev copy (bit i = ASSEMBLY_KEYS[i] in M2/patch.py);',
++             '/// part of the S6 algorithm key, so a different assembly never reuses a table.',
++             f'pub(crate) const S07_ASSEMBLY: u64 = {assembly:#x};',
++             f'pub(crate) const S07_SCORE_CAP: bool = {"true" if assembly >> ASSEMBLY_KEYS.index("s3_score_cap") & 1 else "false"};']
+     if (solar / 'light07.rs').is_file():
+         lines.append('pub(crate) mod light07;')
+     elif (solar.parent / 'solar07/light07.rs').is_file():
+@@ -414,7 +462,7 @@
+     return '\n'.join(lines)
+ 
+ 
+-def plan(root, extra=True, work=None):
++def plan(root, extra=True, work=None, assembly=0):
+     r = Path(root).resolve()
+     work = Path(work or D / 'work').resolve()
+     if work not in r.parents:
+@@ -426,8 +474,8 @@
+     for f in ('mod.rs', 'm2.rs', 'm2core.rs'):
+         if (solar / f).exists():
+             raise RuntimeError('already applied: solar219/' + f)
+-    if (a / 'bench219/S07').exists():
+-        raise RuntimeError('already applied: bench219/S07')
++    if (a / ON_ARM).exists() or (a / SPLIT_ARM).exists() or (a / MANIFEST).exists():
++        raise RuntimeError('already applied: 07 arms or manifest present')
+     files = {}
+     t = (a / 'trace.rs').read_text()
+     t = rust_one(t, 'pub(super) struct Trace {\n    rays: Rays,',
+@@ -457,6 +505,8 @@
+             '    #[allow(dead_code)]\n'
+             '    pub(super) fn s07_invalidate_before(&self, snapshot: u32) {\n'
+             '        self.s07.invalidate_before(snapshot);\n    }\n'
++            '    /// 07/M2: foreground again; optional host re-activation (default off).\n'
++            '    pub(super) fn s07_resume(&self) {\n        self.s07.resume();\n    }\n'
+             '    pub(super) fn s07_mask(&self) -> u32 {\n        self.s07.mask()\n    }\n'
+             '    pub fn triangles(&self) -> usize {')
+     files[a / 'trace.rs'] = t
+@@ -501,6 +551,12 @@
+             '            accel.s07_invalidate_before(snapshot);\n'
+             '        }\n'
+             '    }\n'
++            '    /// 07/M2: foreground again; optional host re-activation (default off).\n'
++            '    pub fn s07_resume(&self) {\n'
++            '        if let Some((_, accel)) = self.rt.as_ref() {\n'
++            '            accel.s07_resume();\n'
++            '        }\n'
++            '    }\n'
+             '    pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {\n')
+     s = rust_one(s, '        let raster = Programs::new(d, false)?;\n',
+             '        let _s07_loader = super::solar219::LoaderMask::set(trace.as_ref().map_or(0, |t| t.s07_mask()));\n'
+@@ -517,6 +573,9 @@
+              '                scene.s07_cancel("background");\n'
+              '                scene.s07_poll();\n'
+              '            }\n'
++             '        } else if let Some(scene) = &self.scene {\n'
++             '            // 07/M2 R5: optional host re-activation (no-op unless enabled).\n'
++             '            scene.s07_resume();\n'
+              '        }\n')
+     # N07-R3-04: retire on every poll, also while drawing is paused (map idle).
+     rr = rust_one(rr, '    pub fn poll(&mut self) -> bool {\n        let mut changed = false;\n',
+@@ -538,13 +597,13 @@
+     p = rust_one(p, 'if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { ' + hw + ' }',
+             'if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { '
+             'super::solar219::pick(super::solar219::Lib::Hardware, include_str!("bench219/S07/hardware.metal"), '
+-            'include_str!("bench219/S07/split/hardware.metal"), ' + hw + ') }')
++            'include_str!("bench219/S07S/hardware.metal"), ' + hw + ') }')
+     for lib, enum in (('clear_dusk', 'ClearDusk'), ('daylight', 'Daylight')):
+         orig = f'include_str!(concat!(env!("OUT_DIR"), "/{lib}.metal"))'
+         p = rust_one(p, f'Self::compile(d, true, if super::lab218::arm().terrain() {{ include_str!("bench218/{lib}.metal") }} else {{ {orig} }})',
+                 f'Self::compile_s07(d, true, super::solar219::Lib::{enum}, if super::lab218::arm().terrain() '
+                 f'{{ include_str!("bench218/{lib}.metal") }} else {{ super::solar219::pick(super::solar219::Lib::{enum}, '
+-                f'include_str!("bench219/S07/{lib}.metal"), include_str!("bench219/S07/split/{lib}.metal"), {orig}) }}, {orig})')
++                f'include_str!("bench219/S07/{lib}.metal"), include_str!("bench219/S07S/{lib}.metal"), {orig}) }}, {orig})')
+     p = rust_one(p, '        Self::compile(d, rt, src)\n    }\n',
+             '        Self::compile_s07(d, rt, super::solar219::Lib::Hardware, src, if rt && !super::lab218::arm().terrain() { ' + hw + ' } else { src })\n'
+             '    }\n'
+@@ -562,7 +621,7 @@
+             '        lab218::init(&args, trial.is_some());\n'
+             '        solar219::init(&args, lab218::arm() == lab218::Arm::A);\n')
+     files[a / 'mod.rs'] = m
+-    files[solar / 'mod.rs'] = module_rs(solar, extra)
++    files[solar / 'mod.rs'] = module_rs(solar, extra, assembly)
+     files[solar / 'm2.rs'] = (HERE / 'm2.rs').read_text()
+     files[solar / 'm2core.rs'] = (HERE / 'm2core.rs').read_text()
+     return files
+@@ -573,64 +632,78 @@
+ def apply(root, s4=None, extra=True, work=None, post=None, post_name=None):
+     """work: test-only override of the allowed parent (default D/work).
+     post: optional callable applied to the on variants only (never split /
+-    off / night); assemble() passes S5 `with_floor(…, enabled, outline_fence)`.
+-    Every emitted library is frozen in bench219/S07/manifest.json."""
++    off / night); assemble() passes S5 `with_floor(…)` and/or the zero guard.
++    R5 layout follows C03's arm convention (flat bench219/<ARM>/<lib>.metal,
++    split arm = <ARM>S): ON_ARM and SPLIT_ARM; nothing but .metal inside them.
++    Every emitted library is frozen in solar219/s07_manifest.json."""
+     root = Path(root)
+-    files = plan(root, extra, work)
++    files = plan(root, extra, work, assembly_bits(post_name))
+     a = Path(root).resolve() / 'graphics/src/apple'
+     if s4 is None:
+         s4 = (a / 'solar219/sun219.metal').read_text()
+-    out = a / 'bench219/S07'
+     on = variants(s4, post=post)
+     split = split_variants()
+-    msl = {out / f'{lib}.metal': text for lib, text in on.items()}
+-    msl.update({out / 'split' / f'{lib}.metal': text for lib, text in split.items()})
++    msl = {a / ON_ARM / f'{lib}.metal': text for lib, text in on.items()}
++    msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R4',
++        'job': '07/M2 R5',
+         'note': 'dev copy only; not the public package',
+         'a1_sha256': {lib: _sha_text(src[lib]) for lib in S07_LIBS},
+         's4_sha256': _sha_text(s4),
+         'post': post_name,
+         'm2_sha256': {f: _sha(HERE / f) for f in ('patch.py', 'm2_219.metal', 'm2.rs', 'm2core.rs')},
++        'arms': {'on': ON_ARM, 'split': SPLIT_ARM},
+         'allow_bind': list(BINDINGS),
+         'allow_missing': ['nocturnal', 'night'],
+         'entries': sorted(ENTRIES),
+         'helpers': sorted(HELPERS),
++        'hook_markers': HOOK_MARKERS,
+         'chain': 'daylight == period(hardware), clear_dusk == clear(daylight) (checked)',
+         'libraries': {str(p.relative_to(a)): _sha_text(t) for p, t in sorted(msl.items())},
+         'm1_check': [
+-            'python3 -B <M1>/msl219.py check <D>/baseline/A1 <clone>/graphics/src/apple/bench219/S07 on '
++            f'python3 -B <M1>/msl219.py check <D>/baseline/A1 <clone>/graphics/src/apple/{ON_ARM} on '
+             '--allow-bind buffer(8) --allow-bind buffer(9) --allow-bind buffer(10) '
+             '--allow-missing nocturnal --allow-missing night',
+-            'python3 -B <M1>/msl219.py check <D>/baseline/A1 <clone>/graphics/src/apple/bench219/S07/split split '
++            f'python3 -B <M1>/msl219.py check <D>/baseline/A1 <clone>/graphics/src/apple/{SPLIT_ARM} split '
+             '--allow-bind buffer(8) --allow-bind buffer(9) --allow-bind buffer(10) '
+             '--allow-missing nocturnal --allow-missing night',
+         ],
+     }
+-    (out / 'split').mkdir(parents=True)
++    for arm in (ON_ARM, SPLIT_ARM):
++        (a / arm).mkdir(parents=True)
+     for p, v in {**files, **msl}.items():
+         p.write_text(v)
+-    mf = out / 'manifest.json'
++    mf = a / MANIFEST
+     mf.write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
+     return sorted(str(p.relative_to(Path(root).resolve())) for p in [*files, *msl, mf])
+ 
+ 
+ def verify(root):
+     """Read-only re-check before packaging: every library in the manifest has the
+-    frozen sha256, no unlisted .metal exists, and the chain still holds."""
++    frozen sha256, the two arms hold nothing else, the hook markers are present
++    exactly once, and the chain still holds."""
+     a = Path(root).resolve() / 'graphics/src/apple'
+-    out = a / 'bench219/S07'
+-    m = json.loads((out / 'manifest.json').read_text())
++    m = json.loads((a / MANIFEST).read_text())
+     listed = set(m['libraries'])
+-    present = {str(p.relative_to(a)) for p in out.rglob('*.metal')}
++    present = set()
++    for arm in (ON_ARM, SPLIT_ARM):
++        for p in (a / arm).iterdir():
++            if p.is_symlink() or not p.is_file() or p.suffix != '.metal':
++                raise RuntimeError(f'unexpected entry in {arm}: {p.name}')
++            present.add(str(p.relative_to(a)))
+     if listed != present:
+         raise RuntimeError(f'unlisted or missing libraries: {sorted(listed ^ present)}')
+     for rel, digest in m['libraries'].items():
+         if _sha(a / rel) != digest:
+             raise RuntimeError('frozen sha256 mismatch: ' + rel)
+-    for sub in ('', 'split/'):
+-        chain({lib: (out / f'{sub}{lib}.metal').read_text() for lib in S07_LIBS})
++    for rel, marks in HOOK_MARKERS.items():
++        text = (a.parent.parent.parent / rel).read_text()
++        for mark in marks:
++            if text.count(mark) != 1:
++                raise RuntimeError(f'hook marker {mark!r} not exactly once in {rel}')
++    for arm in (ON_ARM, SPLIT_ARM):
++        chain({lib: (a / arm / f'{lib}.metal').read_text() for lib in S07_LIBS})
+     return m
+ 
+ 
+@@ -733,11 +806,17 @@
+     """M2 switch, default off. Exact rewrite of
+         float T = town_sun(..); float P = V; V = P * T;
+     into
+-        float P = V; float T = (P != 0.0) ? town_sun(..) : 1.0; V = P * T;
+-    town_sun is pure and returns a finite value in [0.06, 1]: for P = ±0 the
+-    result is ±0 * 1 == ±0 * t bit for bit; any other P takes the original call.
+-    The return tree of town_sun is not touched. Identical text in all three
+-    libraries, no period uniform: the chain is preserved."""
++        float P = V;
++        float T = ((as_type<uint>(P) & 0x7fffffffu) == 0u) ? 1.0 : town_sun(..);
++        V = P * T;
++    R5 (S4 R4 / C02 §1.4): the skip test is on IEEE bits, so only exact ±0
++    skips. A float `P != 0.0` is wrong under fast-math: flush-to-zero makes a
++    subnormal compare equal to 0 and would skip the call although the original
++    computes P * t. Subnormal, NaN and ±Inf P take the original call (the
++    original path for every non-finite value). town_sun is pure and returns a
++    finite value in [0.06, 1], so for ±0 the result ±0 * 1 equals ±0 * t bit for
++    bit. The return tree of town_sun is not touched. Identical text in all
++    three libraries, no period uniform: the chain is preserved."""
+     m = mask(text)
+     hits = list(_SITE.finditer(m))
+     if len(hits) != GUARD_SITES:
+@@ -748,7 +827,9 @@
+             raise RuntimeError('zero guard: call site overlaps a comment')
+         i, t, a, p, v = h.group('i', 't', 'a', 'p', 'v')
+         out += [text[last:h.start()],
+-                f'{i}float {p} = {v};\n{i}float {t} = ({p} != 0.0) ? town_sun({a}) : 1.0;\n{i}{v} = {p} * {t};\n']
++                f'{i}float {p} = {v};\n'
++                f'{i}float {t} = ((as_type<uint>({p}) & 0x7fffffffu) == 0u) ? 1.0 : town_sun({a});\n'
++                f'{i}{v} = {p} * {t};\n']
+         last = h.end()
+     s = ''.join(out) + text[last:]
+     if count(s, 'town_sun(') != count(text, 'town_sun(') or count(s, 'm2_lookup07(') != count(text, 'm2_lookup07('):
+@@ -757,16 +838,23 @@
+ 
+ 
+ def assemble(root, src=None, floor=False, outline_fence=False, s5_ctx=False, s4_wave=False,
+-             s4_coalesce=False, mono_period=False, zero_mul_guard=False, extra=True):
++             s4_coalesce=False, mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False,
++             s2_local_dusk=False, s3_score_cap=False, extra=True):
+     """Build the 07 dev copy on a clean D/work clone of src218 (any depth):
+     every owner's apply in ORDER from the same round tree, then M2.
+     Independent, default-off source switches (runtime switches are --solar07-*):
+-      floor / outline_fence / s5_ctx  S5 with_floor (s5_ctx requires floor)
+-      s4_wave | s4_coalesce, mono_period  S4 apply keys (wave and coalesce exclusive)
+-      zero_mul_guard                  M2 zero-weight gate (JM-R3-01)
++      floor / outline_fence / s5_ctx / s5_prune   S5 with_floor (s5_ctx requires floor)
++      s4_tiered | s4_wave | s4_coalesce, mono_period  S4 apply keys (the three
++                                       read paths are mutually exclusive)
++      s2_local_dusk                    S2 apply(local_dusk=…)
++      s3_score_cap                     S3 apply(score_cap=…); excludes the runtime
++                                       direct backend (host falls back to whole pool)
++      zero_mul_guard                   M2 zero-weight gate (bit-exact ±0, JM-R3-01)
++    Every key actually used is recorded in the manifest and compiled into
++    solar219::S07_ASSEMBLY, which enters the S6 algorithm key.
+     Returns the step list with fingerprints."""
+-    if s4_wave and s4_coalesce:
+-        raise RuntimeError('s4_wave and s4_coalesce are mutually exclusive')
++    if sum(map(bool, (s4_wave, s4_coalesce, s4_tiered))) > 1:
++        raise RuntimeError('s4_tiered, s4_wave and s4_coalesce are mutually exclusive')
+     if s5_ctx and not floor:
+         raise RuntimeError('s5_ctx only changes the floor evidence source; enable floor')
+     r = Path(root).resolve()
+@@ -780,7 +868,11 @@
+         if any(a == 'apply' for _, a, _, _ in own):
+             mod = _load(who, src=src)
+             if who == 'S4':
+-                mod.apply(r, coalesce=s4_coalesce, wave=s4_wave, mono_period=mono_period)
++                mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave)
++            elif who == 'S2':
++                mod.apply(r, local_dusk=s2_local_dusk)
++            elif who == 'S3':
++                mod.apply(r, score_cap=s3_score_cap)
+             else:
+                 mod.apply(r)
+             if who == 'S5':
+@@ -793,21 +885,25 @@
+                 dst.parent.mkdir(exist_ok=True)
+                 with dst.open('xb') as f:
+                     f.write(Path(path).read_bytes())
+-    if (floor or outline_fence) and (s5 is None or not hasattr(s5, 'with_floor')):
++    use_s5 = floor or outline_fence or s5_prune
++    if use_s5 and (s5 is None or not hasattr(s5, 'with_floor')):
+         raise RuntimeError('S5 with_floor unavailable')
+ 
+     def post(text):
+-        if floor or outline_fence:
+-            text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx)
++        if use_s5:
++            text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence, s5_ctx=s5_ctx, s5_prune=s5_prune)
+         if zero_mul_guard:
+             text = zero_guard(text)
+         return text
+ 
+     keys = {'floor': floor, 'outline_fence': outline_fence, 's5_ctx': s5_ctx, 's4_wave': s4_wave,
+-            's4_coalesce': s4_coalesce, 'mono_period': mono_period, 'zero_mul_guard': zero_mul_guard}
++            's4_coalesce': s4_coalesce, 'mono_period': mono_period, 'zero_mul_guard': zero_mul_guard,
++            's4_tiered': s4_tiered, 's5_prune': s5_prune, 's2_local_dusk': s2_local_dusk,
++            's3_score_cap': s3_score_cap}
++    assert set(keys) == set(ASSEMBLY_KEYS)
+     _recheck(plan_steps, 'M2')
+-    # S4 text = the file S4's apply just landed (default or experimental), so the
+-    # variants and solar219/sun219.metal never diverge (N07-R3-06).
+-    apply(r, s4=None, extra=extra, post=post if any(keys.values()) else None, post_name=keys)
++    # S4 text = the file S4's apply just landed (default or a variant path), so
++    # the variants and solar219/sun219.metal never diverge (N07-R3-06).
++    apply(r, s4=None, extra=extra, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys)
+     _recheck(plan_steps)
+     return plan_steps
+diff -ru -x t tmp/parent/selftest.py ./selftest.py
+--- tmp/parent/selftest.py	2026-12-20 04:14:07
++++ ./selftest.py	2026-12-20 04:26:45
+@@ -45,6 +45,8 @@
+             assert inverse(m, out, text, mode, s4), (lib, mode)
+             assert out.count('m2_lookup07(') == (1 if mode == 'split' else 2)
+             assert 'ob <= 0x3f000000u' in out and 'optics > 0.5f' not in out   # N07-R2-02
++            if mode != 'split':   # R5 C02 view gate, outside the S5 anchor call
++                assert '(as_type<uint>(dist_5) <= 0x454b2000u) ? m2_lookup07(dir07, pool07, k07, o07,' in out
+             assert '[[buffer(20)]]\n, device const uint* dir07 [[buffer(8)]]' in out  # appended after
+             # Comment protection: a commented call inside a non-caller (city_query)
+             # must not add it to the changed set (would raise "set drifted").
+@@ -88,11 +90,14 @@
+                         ('scene.rs', 'accel.bind_s07(e);'), ('render.rs', 'scene.s07_abandon(cmd);'),
+                         ('render.rs', 'scene.s07_cancel("background");'), ('render.rs', 'scene.s07_cancel("gpu error");'),
+                         ('render.rs', 'scene.s07_poll();'), ('trace.rs', 'fn s07_invalidate_before('),
+-                        ('trace.rs', 'fn s07_abandon('), ('solar219/mod.rs', 'LoaderMask')):
++                        ('trace.rs', 'fn s07_abandon('), ('solar219/mod.rs', 'LoaderMask'),
++                        ('solar219/mod.rs', 'pub(crate) const S07_ASSEMBLY: u64 = 0x0;'),
++                        ('render.rs', 'scene.s07_resume();'), ('trace.rs', 'fn s07_resume(')):
+         assert needle in (a / rel).read_text(), (rel, needle)
+     mf = m.verify(root)                                   # frozen per-library sha256
+     assert len(mf['libraries']) == 6 and mf['allow_bind'] == list(m.BINDINGS)
+-    (a / 'bench219/S07/split/daylight.metal').write_text('tampered')
++    assert (a / m.SPLIT_ARM / 'daylight.metal').is_file() and (a / m.MANIFEST).is_file()
++    (a / m.SPLIT_ARM / 'daylight.metal').write_text('tampered')
+     try:
+         m.verify(root)
+         raise AssertionError('tampered library accepted')
+@@ -116,7 +121,8 @@
+     # JM-R3-01 zero-weight gate: six exact rewrites, chain kept, idempotence refused.
+     g = m.variants(s4, post=m.zero_guard)
+     for k, t in g.items():
+-        assert t.count('!= 0.0) ? town_sun(dir07, pool07, k07, ') == m.GUARD_SITES, k
++        assert t.count('& 0x7fffffffu) == 0u) ? 1.0 : town_sun(dir07, pool07, k07, ') == m.GUARD_SITES, k
++        assert '!= 0.0) ? town_sun' not in t, k   # R5: no float zero test (FTZ)
+         try:
+             m.zero_guard(t)
+             raise AssertionError('double guard accepted')

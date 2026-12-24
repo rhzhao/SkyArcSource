@@ -1,0 +1,1164 @@
+--- a/batch_test.rs
++++ b/batch_test.rs
+@@ -146,7 +146,7 @@
+                 .outside
+         );
+     }
+-    for x in [f32::NAN, f32::INFINITY, 33000.] {
++    for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+         let v = rows(&[([x, 1., 5.], 0); 3], false);
+         assert!(Table::build(page(Source::RidgeTiles, &v, &i, &[0..3])).is_none());
+     }
+@@ -219,3 +219,98 @@
+             .outside
+     );
+ }
++
++#[test]
++fn finite_backdrop_vetoes_only_its_original_draw() {
++    for width in [2, 4] {
++        let mut v = rows(&[([20., 0., 5.], 0), ([-62576., 0., 5.], 0)], false);
++        let ids = [0u16, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++        let i = if width == 2 {
++            idx(&ids)
++        } else {
++            v.resize(65537 * 28, 0);
++            v.copy_within(28..56, 65536 * 28);
++            ids.iter()
++                .flat_map(|&id| (u32::from(id) * 65536).to_le_bytes())
++                .collect()
++        };
++        for source in [Source::RidgeTiles, Source::RidgeScenery, Source::BaseCity] {
++            let mut u = page(source, &v, &i, &[0..6, 6..12, 12..18]);
++            u.key.width = width;
++            let t = Table::build(u).unwrap();
++            let m = |ix, outside| Marker { ix, outside };
++            assert_eq!(
++                t.observe(u, frame(&[true; 3], &[0..18])).unwrap(),
++                [m(0..18, false)]
++            );
++            assert_eq!(
++                t.observe(u, frame(&[true, false, true], &[0..6, 12..18]))
++                    .unwrap(),
++                [m(0..6, true), m(12..18, true)]
++            );
++            assert!(t
++                .observe(u, frame(&[true, false, true], &[0..18]))
++                .is_none());
++            let disjoint = Upload {
++                parents: &[6..9, 12..18],
++                ..u
++            };
++            assert_eq!(
++                Table::build(disjoint)
++                    .unwrap()
++                    .observe(disjoint, frame(&[true; 2], &[6..9, 12..18]))
++                    .unwrap(),
++                [m(6..9, false), m(12..18, true)]
++            );
++        }
++    }
++}
++
++#[test]
++fn finite_bound_is_inclusive_and_never_clamped() {
++    let i = idx(&[0; 3]);
++    for axis in 0..3 {
++        for sign in [-1., 1.] {
++            for value in [
++                32768.,
++                f32::from_bits(32768f32.to_bits() + 1),
++                33000.,
++                f32::MAX,
++            ] {
++                let mut p = [20., 0., 5.];
++                p[axis] = sign * value;
++                let v = rows(&[(p, 0)], true);
++                let u = page(Source::Fine { tile: 0, cut: 3 }, &v, &i, &[0..3]);
++                let mut f = frame(&[true], &[0..3]);
++                // Keep w positive by moving the depth axis off the boundary axis.
++                if axis == 2 {
++                    f.vp[11] = 0.;
++                    f.vp[3] = 1.;
++                    f.vp[0] = 0.;
++                    f.vp[8] = 1.;
++                }
++                assert_eq!(
++                    Table::build(u).unwrap().observe(u, f).unwrap()[0].outside,
++                    value == 32768.
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn overrange_never_masks_malformed_tail() {
++    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
++        let v = rows(&[([-62576., 0., 5.], 0), ([-62576., bad, 5.], 0)], false);
++        for ids in [[1, 0, 0], [0, 0, 1], [0, 0, 2]] {
++            assert!(Table::build(page(Source::RidgeTiles, &v, &idx(&ids), &[0..3])).is_none());
++        }
++        assert!(Table::build(page(
++            Source::RidgeTiles,
++            &v,
++            &idx(&[0, 0, 0, 1, 0, 0]),
++            &[0..3, 3..6]
++        ))
++        .is_none());
++    }
++}
+--- a/batches219.rs
++++ b/batches219.rs
+@@ -135,8 +135,14 @@
+                     Source::Fine { .. } => f32::from_le_bytes(raw[40..44].try_into().ok()?) == 0.,
+                 };
+                 for (j, p) in unpack(raw).into_iter().enumerate() {
+-                    if !(p.abs() <= 32768.) {
++                    if !p.is_finite() {
+                         return None;
++                    }
++                    // Finite backdrop outside the error bound vetoes this parent
++                    // only. Scan every remaining coordinate and reference anyway.
++                    if p.abs() > 32768. {
++                        stable = false;
++                        continue;
+                     }
+                     b[j] = b[j].min(p);
+                     b[j + 3] = b[j + 3].max(p);
+--- a/chain.py
++++ b/chain.py
+@@ -1,28 +1,21 @@
+-"""Read-only, source-level comparison against the exact dev221c assembly."""
+-import hashlib
++"""In-memory R4 review chain only."""
+ import importlib.util
+-import json
+ from pathlib import Path
+ import runpy
+ import patch
+ 
+ D=patch.BASE
+-MIX=D/'work/mix-dev221c'
+-PROOF=D/'packages/dev221c/proof'
+-APPLE=PROOF/'src'/patch.APPLE
+ B=D/'baseline/src218'
+ A=B/patch.APPLE
+ HOST=D/'jobs/01/R3'
+ G1=D/'jobs/02/R3/G1'
+-FROZEN='0bd916d503e48ef5eb2ad9d4164f5606e6b528a26c8319cd251f1edb428a5ca2'
+-
+ def load(path):
+     spec=importlib.util.spec_from_file_location(path.name+'_patch',path/'patch.py')
+     module=importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+ 
+-def before(folder,edge=False):
++def before(folder):
+     # R3 apply does not call apply_hooks: only C03 does that.
+     i2,i1,c03=[load(HOST/x) for x in ('I2','I1','C03')]
+     assert i2.RENDER not in i2.FILES and 'render.rs' not in i1.FILES
+@@ -31,8 +24,6 @@
+     v1=load(folder/'V1')
+     plan=v1.plan(B)
+     src.update({k.name:v for k,v in plan.items()})
+-    if edge:
+-        src['v219.rs']=v1._edges(src['v219.rs'])
+     src['render.rs']=i2.render(src['render.rs'])
+     for n in ('mod.rs','host.rs','render.rs'):
+         src[n]=i1.hooks_source(n,src[n],False)
+@@ -56,71 +47,3 @@
+             n=Path(rel).name
+             src[n]=mapping['transform'](rel,src[n])
+     return src
+-
+-def verify():
+-    meta=json.loads((PROOF/'valid.json').read_text())
+-    mix=json.loads((MIX/'mix.json').read_text())
+-    digest=lambda file:hashlib.sha256(file.read_bytes()).hexdigest()
+-    assert meta['build']==221 and mix['tag']==meta['tag']=='dev221c'
+-    assert FROZEN==meta['source']==mix['manifest']==digest(MIX/'src.sha256')
+-    table={n:h for h,n in (s.split('  ',1) for s in (MIX/'src.sha256').read_text().splitlines())}
+-    for name in ('I2','I1','V1','C03','G1','V3'):
+-        record=mix['patches'][name]
+-        sha=digest(Path(record['path'])/'patch.py')
+-        if sha!=record['patch']:
+-            assert name in ('I2','G1')
+-            print('source-tool drift from dev221c',name,sha)
+-    for k in ('motion','map'):
+-        if digest(HOST/f'I2/{k}_patch.py')!=mix['patches']['I2'][k]:
+-            print('source-tool drift from dev221c',k)
+-    prior=D/'jobs/05/R3'
+-    src=before(prior,True)
+-    v3=load(prior/'V3')
+-    added,changed=v3.prepare(src.__getitem__,False)
+-    actual=finish({**src,**changed,**added})
+-    identical=[]
+-    for name,data in actual.items():
+-        assert digest(APPLE/name)==table[str(patch.APPLE/name)],name
+-        frozen=(APPLE/name).read_text()
+-        if frozen==data:
+-            identical.append(name)
+-        else:
+-            # Limit any acceptance of tool drift to the off-path map module,
+-            # streaming diagnostics, package title and known probe variants.
+-            if name=='render.rs':
+-                anchor='pub(super) mod map_cut219 {'
+-                assert frozen.split(anchor)[0]==data.split(anchor)[0]
+-            elif name=='geometry.rs':
+-                anchor='pub(super) struct Stream'
+-                assert anchor in frozen and frozen.split(anchor)[0]==data.split(anchor)[0]
+-            elif name=='trial.rs':
+-                assert frozen.replace('        buffer219.flush()?;', '        if self.motion219.is_some() { buffer219.flush()?; }\n        drop(buffer219);')==data
+-            elif name=='inputs.rs':
+-                assert frozen.replace("let mut upload = |d:&DeviceRef,name:&'static str","let mut upload = |d:&DeviceRef,name:&str")==data
+-            elif name=='host.rs':
+-                assert frozen.replace('SkyArc 221 · Metal check','SkyArc 218 · Metal check')==data
+-            else:
+-                raise AssertionError(name)
+-            print('derivative difference, actual 221 proof remains authoritative',name)
+-    host=PROOF/'src/platform/Apple/duo-nora.py'
+-    assert digest(host)==table['platform/Apple/duo-nora.py']
+-    print('221c R3 chain byte-identical files',len(identical),sorted(identical))
+-    for name in ('lab218.rs','route/nora.rs','scene.rs','geometry.rs','trial.rs','v219.rs','render.rs','v3.rs','../world.rs','../world/survey.rs'):
+-        f=(APPLE/name).resolve()
+-        assert digest(f)==table[str(f.relative_to(PROOF/'src'))]
+-    assert not (APPLE/'hiz219.rs').exists()
+-    r,t,v,h=[f.read_text() for f in (APPLE/'render.rs',APPLE/'trial.rs',APPLE/'v219.rs',host)]
+-    pos=0
+-    for hook in ['t.observe(', 't.submitting(', 'cmd.commit();', 't.committed219();',
+-                 't.diagnostic_finished(cmd);','probe.finish(', 't.save_photo(', '!receipt.commit()']:
+-        pos=r.index(hook,pos)+len(hook)
+-    assert t.index('Duo capture allocation failed')<t.index('addPresentedHandler')<t.index('addCompletedHandler')<t.index('self.frames.push(Row')
+-    assert 'probe.submissions.len()!=self.frames.len()' in t
+-    assert 'pub(crate) const EDGE_ENABLED: bool = true;' in v and 'Ok(None) => true' in v
+-    assert 'return (Self::A, if old' in (APPLE/'lab218.rs').read_text()
+-    for check in ("app['interrupted'] is False","r['status']=='4'","int(x['candidates'])<=int(x['batches'])",
+-                  'submitted < submit <= start < end', "show in (0,-1) and (mode!='nora' or clock<0)"):
+-        assert check in h
+-    print('221c default A, edge code present, V2 absent. I2 rejects interrupted/GPU failure and invalid counts; fixed captures permit missing present.')
+-if __name__=='__main__':
+-    verify()
+--- a/check.py
++++ b/check.py
+@@ -7,7 +7,8 @@
+ import subprocess
+ import sys
+ import tempfile
+-import zlib
++import pins
++from pins import PEERS
+ 
+ import patch
+ import chain
+@@ -89,9 +90,11 @@
+ 
+ 
+ def verify():
+-    assert __debug__ and sys.dont_write_bytecode
++    if not __debug__ or not sys.dont_write_bytecode:
++        raise RuntimeError('run with python3 -Bu, without optimization')
+     os.environ['TMPDIR'] = str(J / 'tmp')
+     (J/'tmp').mkdir(exist_ok=True)
++    assert (J/'tmp').resolve(strict=True) == J/'tmp'
+     out = Path(tempfile.mkdtemp(prefix='check-', dir=J / 'tmp'))
+     print('artifacts:', out)
+     for label, expected in [('218', '82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6'),
+@@ -116,31 +119,16 @@
+     reject(lambda:patch._coverage(hardware.replace('return sky_fsOutput','metal::discard_fragment(); return sky_fsOutput',1)))
+     reject(lambda:patch._coverage(hardware.replace('struct land_vsOutput {','struct land_vsOutput { float d [[clip_distance]];',1)))
+     manifest=(D/'baseline/218.sha256').read_text()
+-    for file in [A/n for n in ('geometry.rs','inputs.rs','scene.rs','pipeline.rs','render.rs')]+[
+-        B/'crates/sky-world/src/kovik.rs',B/'graphics/assets/atlas148/grade.f32',
+-        B/'graphics/src/world.rs',B/'graphics/src/world/kovik.rs',B/'graphics/src/world/survey.rs']:
+-        assert hashlib.sha256(file.read_bytes()).hexdigest()+'  '+str(file.relative_to(B)) in manifest
++    for file in [A/n for n in ('geometry.rs','inputs.rs','scene.rs','pipeline.rs','render.rs',
++                               'mod.rs','trial.rs','host.rs','notes.rs')]+[B/'crates/sky-world/src/kovik.rs']:
++        assert hashlib.sha256(file.read_bytes()).hexdigest()+'  '+str(file.relative_to(B)) in manifest.splitlines(), file
+     print('218 touched source/fixture hashes OK')
+-    chain.verify()
+-    partners=[J.parent/'V1/patch.py',J.parent/'V1/v219.rs',J.parent/'V1/c04b219.rs',
+-              J.parent/'C04/src/c04b219.rs',J.parent/'V3/patch.py',J.parent/'V3/indirect.rs',
+-              J.parent/'V3/v3.rs',J.parent/'V3/v3_vb.rs',J.parent/'V3/v3_core.rs',
+-              D/'jobs/02/R3/G1/patch.py',*(D/('jobs/01/R3/'+x+'/patch.py') for x in ('I1','I2','C03'))]
+-    partners += [J.parent/'V3/indirect.metal',D/'jobs/01/R3/I2/map_patch.py',
+-                 D/'jobs/01/R3/I2/motion_patch.py',J/'patch.py',*(J/n for n in patch.SOURCES)]
+-    partners += [J.parent/'V3/v3_close.rs',D/'jobs/01/R3/I2/map_cut219.rs',D/'jobs/02/R3/G1/gp219.rs']
+-    partners += [p for p in [J.parent/'V3/minimal-vb.patch'] if p.is_file()]
+-    partners += [D/'jobs/05/R3'/n for n in ['V1/patch.py','V1/v219.rs','V1/c04b219.rs','V3/patch.py','V3/v3.rs','V3/v3_core.rs']]
+-    for line in (J/'interface.sha256').read_text().splitlines():
+-        h,n=line.split()
+-        assert hashlib.sha256((J/n).read_bytes()).hexdigest()==h
+-    inputs={f:hashlib.sha256(f.read_bytes()).hexdigest() for f in partners}
+-    assert inputs[partners[2]]==inputs[partners[3]]
+-    v3 = load('v3_patch', J.parent / 'V3')
++    inputs = pins.verify()
++    v3 = load('v3_patch', PEERS/'V3')
+     files = ['mod.rs','geometry.rs','scene.rs','pipeline.rs','render.rs']
+     def adapter(s):
+         return patch._adapter(*(s[n] for n in files),s['v219.rs'])
+-    src=chain.before(J.parent)
++    src=chain.before(PEERS)
+     original = src.copy()
+     default_add,default_changes=v3.prepare(original.__getitem__,False)
+     default=chain.finish({**original,**default_add,**default_changes})
+@@ -185,9 +173,12 @@
+     for name,data in original.items():
+         (apple/name).write_text(data)
+     deltas=[(out/'minimal.patch',{**edits, **{n:(J/n).read_text() for n in patch.SOURCES}})]
+-    extra=J.parent/'V3/minimal-vb.patch'
+-    if extra.is_file():
+-        deltas.append((extra,{**additions,**combined}))
++    assert (out/'minimal.patch').read_bytes()==(J/'minimal.patch').read_bytes()
++    extra=PEERS/'V3/minimal-vb.patch'
++    deltas.append((extra,{**additions,**combined}))
++    for name,data in {**additions,**combined}.items():
++        assert (PEERS/'V3/full/VB'/patch.APPLE/name).read_bytes()==data.encode(), name
++    print('frozen V3 VB sources byte-exact',len({**additions,**combined}))
+     for delta,expect in deltas:
+         permitted={f'{prefix}/{patch.APPLE}/{n}' for n in expect for prefix in ('a','b')}
+         for line in delta.read_text().splitlines():
+@@ -216,157 +207,22 @@
+     assert 'control[0] = valid ? frame.stamp : uint4(0)' in shader
+     assert '&& !vh_behind(good, good) && !vh_behind(0.5f, bad)' in shader
+     print('MSL structural checks only')
+-    for name in patch.SOURCES:
+-        (out/name).write_bytes((J/name).read_bytes())
+-    rust = src['scene.rs']
+-    subset = rust[rust.index("fn subset<'a>"):rust.index('// Same uniforms, material functions')]
+-    method = rust[rust.index('    #[allow(clippy::too_many_arguments)]\n    fn hiz_observe219'):rust.index('    #[cfg(target_os = "ios")]',rust.index('    fn hiz_observe219'))]
+-    # Type-check the exact injected methods and encoder against already-built
+-    # dependency metadata. The surrounding app is represented by declarations.
+-    check = '''#![allow(dead_code,unused)]
+-use metal::*;
+-extern crate self as sky_world;
+-#[path="__KOVIK__"] pub mod kovik;
+-mod lab218 {#[derive(PartialEq)] pub enum Arm{VO} pub fn arm()->Arm{Arm::VO}
+-pub fn lib_origin(_:u8)->&'static str{"A"} pub fn lib_sha(_:u8)->&'static str{""}
+-pub fn lib_note(_:u8)->&'static str{""} pub fn partial()->&'static str{""}
+-pub struct Stats{pub library:u8}}
+-mod frame {pub struct Uniforms {pub vp:[f32;16],pub origin:[f32;4],pub size:[f32;4]}}
+-mod pipeline {
+-    use metal::*;
+-    pub const COLOR:MTLPixelFormat=MTLPixelFormat::BGRA8Unorm_sRGB;
+-    pub const DEPTH:MTLPixelFormat=MTLPixelFormat::Depth32Float;
+-    type Pipe=RenderPipelineState;
+-    pub struct Programs {pub(super) hiz_depth219:Option<Result<(Pipe,Pipe),String>>}
+-    pub fn build(rt:bool,pipe: impl Fn(&str,&str)->Result<Pipe,String>)->Programs {
+-        Programs{
+-''' + patch.DEPTH_PSOS + '''
+-        }
+-    }
+-}
+-mod render {
+-    use metal::*;
+-    pub fn shared(_: &DeviceRef,_:u64)->Result<Buffer,String>{unimplemented!()}
+-    pub fn buffer(_: &DeviceRef,_:&[u8])->Option<Buffer>{unimplemented!()}
+-    pub fn texture(_: &DeviceRef,_:[u32;2],_:MTLPixelFormat,_:bool)->Option<Texture>{unimplemented!()}
+-}
+-mod hiz219;
+-mod geo_stub {\n    mod v219 {pub fn shore(x:f32,z:f32)->f32 {crate::kovik::stage(x.into(),z.into()).unwrap_or(0.).max(0.) as f32+1.}}
+-    use metal::*; use std::ops::Range;
+-    use glam::Vec3;
+-    pub const DETAIL:f32=6400.;
+-    pub const SLOTS:usize=168;
+-    pub struct Tile {pub center:Vec3, pub id:usize, pub far:Range<u32>}
+-    pub struct Vertex {pub p:[f32;3],pub part:f32,pub paint:[f32;4]}
+-    pub struct Mesh {pub indices:Vec<u32>,pub vertices:Vec<Vertex>,pub scenery:Vec<Tile>}
+-    struct Page;
+-    impl Page {fn hiz_veto219(&self)->impl Iterator<Item=Range<u32>>{std::iter::empty()}}
+-    pub struct Geometry {pub facade:bool,pub scenery:Vec<Tile>,pub tiles:Vec<Tile>,pub cut:u32,pub len:u32,hiz_solid219:super::hiz219::Targets219}
+-    impl Geometry {
+-        pub fn draw(&self,e:&RenderCommandEncoderRef, ix:Range<u32>) {}
+-        pub(super) fn generation219(&self)->u64{7}
+-        pub(super) fn index_bytes219(&self)->u32{4}
+-        pub(super) fn main_index_bytes219(&self)->u32{4}
+-        pub(super) fn cuts219(&self)->Option<()>{Some(())}
+-        fn mask(m: &Mesh, facade: bool,generation219:u64,cuts219:Option<Page>)->super::hiz219::Targets219 {
+-''' + patch.MASK + '''
+-          hiz_solid219
+-        }
+-''' + patch.QUERY + '''
+-    }
+-}
+-mod scene_stub {
+-    use super::{*,geo_stub as geometry,geo_stub::{Tile,Geometry},frame::Uniforms,pipeline::Programs};
+-    use std::ops::Range;
+-    use glam::Vec3;
+-    type Encoder = RenderCommandEncoderRef;
+-    struct Targets {size:[u32;2],mirror:Texture}
+-    struct Stream {active:std::collections::HashMap<usize,Geometry>}
+-    struct Inputs;
+-    impl Inputs {fn bind(&self,e:&Encoder){}}
+-    fn send(e:&Encoder,u:&Uniforms){}
+-    struct Scene {stream:Stream,land:Geometry,opaque:DepthStencilState,city:Vec<Geometry>,
+-                  experiment218:lab218::Stats,inputs:Inputs}
+-''' + subset + '''
+-    impl Scene {
+-        fn bind(&self,e:&Encoder,u:&Uniforms,t:&Targets){}
+-''' + method + '''
+-    }
+-}
+-'''
+-    kovik=str(B/'crates/sky-world/src/kovik.rs')
+-    (out/'static.rs').write_text(check.replace('__KOVIK__',kovik))
+-    dep = next((D/'target').glob('native-*/release/build'))
+-    cmd = [RUST/'rustc','--edition=2021','--crate-type=lib','--emit=metadata','static.rs']
+-    for name in ['metal','bytemuck','glam']:
+-        cmd.extend(['--extern', name+'='+str(sorted((dep/name).glob('*/out/lib*.rmeta'))[0])])
+-    for p in dep.glob('*/*/out'):
+-        cmd.extend(['-L','dependency='+str(p)])
+-    subprocess.run(cmd,cwd=out,check=True)
+-    print('Rust metadata: V2 renderer + geometry + scene methods with stubs OK')
+-    subprocess.run([RUST/'rustc','--edition=2021','--test',J/'cpu_test.rs','-o',out/'cpu'],check=True)
+-    subprocess.run([out/'cpu','--test-threads=1'],check=True)
+-    subprocess.run([RUST/'rustc','--edition=2021','--test',J/'block_test.rs','-o',out/'block_tests'],check=True)
+-    subprocess.run([out/'block_tests','--test-threads=1'],check=True)
+-    subprocess.run([RUST/'rustc','--edition=2021','--test',J/'batch_test.rs','-o',out/'batch_tests'],check=True)
+-    subprocess.run([out/'batch_tests','--test-threads=1'],check=True)
+-    (out/'side219.rs').write_bytes((J/'side219.rs').read_bytes())
+-    (out/'blocks219.rs').write_bytes((J/'blocks219.rs').read_bytes())
+-    packets=['atlas150/01','atlas150/02','atlas154/08']
+-    for name in packets:
+-        packet=B/'graphics/assets'/(name+'.z')
+-        digest=hashlib.sha256(packet.read_bytes()).hexdigest()
+-        assert digest+'  graphics/assets/'+name+'.z' in (D/'baseline/218.sha256').read_text()
+-        data=zlib.decompress(packet.read_bytes())
+-        if name=='atlas150/02':
+-            # Mesh::append_city flushes BEFORE a face when nv>=1_000_000.
+-            import struct
+-            faces,nv,ni=struct.unpack_from('<III',data,8)
+-            start,points,indices,consumed=20,0,0,0
+-            while points<1_000_000:
+-                count,detail,mat=data[start:start+3]
+-                assert count in (3,4) and detail<=3
+-                start+=6+count*12+(12 if 24<=mat<=27 else 0)
+-                points+=count
+-                indices+=3*(count-2)
+-                consumed+=1
+-            assert (points,indices)==(1_000_000,1492548)
+-            data=data[:8]+struct.pack('<III',faces-consumed,nv-points,ni-indices)+data[start:]
+-        (out/(packet.stem+'.bin')).write_bytes(data)
+-    (out/'v219.rs').write_text(src['v219.rs'])
+-    (out/'c04b219.rs').write_bytes((J.parent/'V1/c04b219.rs').read_bytes())
+-    (out/'indirect.rs').write_bytes((J.parent/'V3/indirect.rs').read_bytes())
+-    fixture=(J/'fixture.rs').read_text().replace('__KOVIK__',kovik)
+-    fixture=patch._one(fixture,'// MASK_BODY',patch.MASK)
+-    fixture=patch._one(fixture,'// QUERY_METHOD',patch.QUERY)
+-    (out/'fixture.rs').write_text(fixture)
+-    import archive
+-    (out/'archive.rs').write_bytes((J/'archive.rs').read_bytes())
+-    nora=(A/'route/nora.rs').read_text()
+-    assert hashlib.sha256(nora.encode()).hexdigest()+'  graphics/src/apple/route/nora.rs\n' in manifest
+-    scene=(A/'scene.rs').read_text()
+-    (out/'flight.rs').write_text('pub const DURATION:f32=21.;\n'+nora[nora.index('type Knot ='):nora.index('pub fn fly(')]+scene[scene.index('fn planes('):scene.index('fn send(')])
+-    real=(chain.APPLE/'route/nora.rs').read_text()
+-    assert real[real.index('type Knot ='):real.index('pub fn fly(')]==nora[nora.index('type Knot ='):nora.index('pub fn fly(')]
+-    live=(chain.APPLE/'scene.rs').read_text()
+-    assert live[live.index('fn planes('):live.index('fn send(')]==scene[scene.index('fn planes('):scene.index('fn send(')]
+-    import survey
+-    survey.run(out,RUST,dep)
+-    lib=next((dep/'glam').glob('*/out/libglam-*.rlib'))
+-    cmd=[RUST/'rustc','--edition=2021',out/'fixture.rs','-o',out/'fixture','--extern',f'glam={lib}']
+-    for name in ['serde_json','flate2']:
+-        lib=next((dep/name).glob('*/out/lib'+name+'-*.rlib'))
+-        cmd.extend(['--extern',f'{name}={lib}'])
+-    for path in dep.glob('*/*/out'):
+-        cmd.extend(['-L','dependency='+str(path)])
+-    subprocess.run(cmd,check=True)
+-    archive.extract(D,out)
+-    for name in packets:
+-        subprocess.run([out/'fixture',Path(name).name+'.bin'],cwd=out,check=True)
+-    assert all(digest==hashlib.sha256(f.read_bytes()).hexdigest() for f,digest in inputs.items())
+-    (out/'partners.sha256').write_text(''.join(f'{h}  {p.relative_to(D)}\n' for p,h in inputs.items()))
+-    print('PASS (CPU only)')
+-
++    for local, other in [('ref_indirect.rs','indirect.rs'),('ref_core.rs','v3_core.rs')]:
++        assert (J/local).read_bytes()==(PEERS/'V3'/other).read_bytes()
++    v3vb = additions['v3_vb.rs']
++    assert v3vb.count('.v3_indirect(') == 1
++    assert '.v3_indirect(e, s.first..s.first + s.count, &full, i as u64 * STRIDE)' in v3vb
++    assert 'c.set_buffer(1, Some(&proposed), 0)' in v3vb
++    print('R4 VB-I call uses full only. Proposed is compute output. No VB-P.')
++    for test in [J/'cpu_test.rs',J/'block_test.rs',J/'batch_test.rs',J/'binding_test.rs']:
++        binary = out/test.stem
++        subprocess.run([RUST/'rustc','--edition=2021','--test',test,'-o',binary],cwd=out,check=True)
++        result = subprocess.run([binary,'--test-threads=1'],cwd=out,stdout=subprocess.PIPE,text=True)
++        for line in result.stdout.splitlines():
++            print(line.split('; finished in ')[0])
++        result.check_returncode()
++    assert inputs == pins.verify()
++    print('PASS R5 CPU/static only. No renderer run, VB-P or execution evidence.')
+ 
+ if __name__ == '__main__':
+     verify()
+--- a/partners.sha256
++++ b/partners.sha256
+@@ -14,17 +14,15 @@
+ bbf7c52b041fd545284c53b02d08ef1f5f17acb14b0b0f8670db11247a3a3a95  jobs/05/R4/V3/indirect.metal
+ f9894b82bed2b72cbd0f22533812016d6e76b2800fb234bfe747bbc409ad1378  jobs/01/R3/I2/map_patch.py
+ 0c9c582f0458120800aa70950ca79d96c3a75d9a4b0fabb2af59c3b37622b645  jobs/01/R3/I2/motion_patch.py
+-a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R4/V2/patch.py
+-f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R4/V2/hiz219.rs
+-d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R4/V2/hiz_math.rs
+-e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R4/V2/hiz219.metal
+-b714991a5ec14da0cc445b6a4dd81c2dab2ba04ed29e801cb0a13803774e5c33  jobs/05/R4/V3/v3_close.rs
++a9392b0e9ca6c4b13890be9338dcd37c55ad88be4acb093110ef073f12979728  jobs/05/R5/V2/patch.py
++f6a987e837418253b5a60ca0447b3cd8ac749e33ccfec05676a60b968cf634d7  jobs/05/R5/V2/hiz219.rs
++d409068752bd24148f6e6557f2aa3375bfe3317fdaeabf20a4646bb4d0e6d3d6  jobs/05/R5/V2/hiz_math.rs
++e13e65a9a2c0531db936fe35ad15a8c6f67d06f67d2b13a5e59ad17978dc9c28  jobs/05/R5/V2/hiz219.metal
++29027c5741cede184ea2df1d20c563c65695519b93927274ec36287c627df83e  jobs/05/R4/V3/v3_close.rs
+ 07e5fe398608b2ebed7dd2c4b24be102596d5d09e07d472726ef7df36285e8da  jobs/01/R3/I2/map_cut219.rs
+ 41969639be7c44a736f227f18d391316f3520efc493e30eb02455439eb552479  jobs/02/R3/G1/gp219.rs
+-df8b965184dd9f10da22b3ef49c679d0ee3639e35a9d53e4f6a82880dde95f11  jobs/05/R4/V3/minimal-vb.patch
+-d2845be27f1f1fa314ac166efdb5a33bc04bbbc94b83022ba66dadabef11f735  jobs/05/R3/V1/patch.py
+-b3fb21135577806210d6a83d366532fedb4fcf8b19fbfba60dfe376fd4a68625  jobs/05/R3/V1/v219.rs
+-c91a402e7ae2e3bd0476eaeab7562859e6c3263e9847095beb6bd2d104d0e073  jobs/05/R3/V1/c04b219.rs
+-d76503cf12814f6c37e3a63bc2bdbf4261e54fad3e51141366966bc264cd1ae6  jobs/05/R3/V3/patch.py
+-dccc0428c82f11d9677938f9031bf043d262256bd5ca7ed0feee1df6317e9093  jobs/05/R3/V3/v3.rs
+-2119978fddd8f05a34423e80abde9f87622e705237cde65abbd7f25b4fc3001a  jobs/05/R3/V3/v3_core.rs
++4729b4e1f36eef4cd9c0a4996e457d2e60ca078f8626b27b6e18cd5858da7957  jobs/05/R4/V3/minimal-vb.patch
++4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07  jobs/05/R4/V1/full/graphics/src/apple/c04b219.rs
++5850373da2c6d35374f5f49129f596802fa2950740ff943442fb291932dd36ef  jobs/05/R4/C04/src/c04mirror219.rs
++5850373da2c6d35374f5f49129f596802fa2950740ff943442fb291932dd36ef  jobs/05/R4/V1/mirror/c04mirror219.rs
++d5d5a46cd918482ebab6684d634d892af699189b9ccc7b5691e8e3615db36b0f  jobs/05/R4/V3/full/VB/graphics/src/apple/geometry.rs
+--- a/review-inputs.sha256
++++ b/review-inputs.sha256
+@@ -1,11 +1,6 @@
+-8145b2c1548bb4c89005f5ace111ff1d84d9cbecd2c528cafa996c6e4b6adeb3  jobs/05/R3/N05/report.md
+-85dfbc88a92e6ca8600db0669fa4b15fa7e11aa5aa68ab1340739d966f380f37  jobs/05/R3/J05/report.md
+-1297f60b1f728d14dd78b2280480ea2efc2b40b8584ac8eccaa09d0300626620  reviews/R3/05/input.sha256
+-bb38140b97cd27832bb9a4b446a5451a048042eb8a1d3a5915c8ef5f31fa8d6b  reviews/R3/05/decision.md
++4c3bfda03727aa2d48513fe8eac03e9250c393c4a7b7835aedf0ca712d22d422  jobs/05/R4/N05/report.md
++1008d8826536c1c1c08a7914b16077e7f1c5c200e5417df88556de6ce2f20e2a  jobs/05/R4/J05/report.md
++16d671a17930d69f496d478615f7c25c0344f050cedea7b8b539193e7075414b  reviews/R4/05/input.sha256
++ad3bd8bc25be1304b0c0702223c3a95135eb87ec356b3e4268cd6c0fd4a5b7a1  reviews/R4/05/decision.md
+ 82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  baseline/218.sha256
+ 03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513  baseline/A1.sha256
+-7e78c32dd7c89aafcc6f00d1d737b897a8fd013d42ab1732de8e35692685c880  work/mix-dev221c/mix.json
+-0bd916d503e48ef5eb2ad9d4164f5606e6b528a26c8319cd251f1edb428a5ca2  work/mix-dev221c/src.sha256
+-844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7  packages/dev221c/proof/valid.json
+-8444106611f79e978290f92a2f330b9b78c0d5863a0150f19257c33d96e85c20  jobs/05/R4/V3/v3_merge.rs
+-787cc7be4775c8529e066c86d7432aadeaf149f90331fd652b886b5118698f5c  jobs/05/R4/V3/merge_probe.py
+--- /dev/null
++++ b/pins.py
+@@ -0,0 +1,75 @@
++"""R4 is an immutable reference. Never refresh a pin during acceptance."""
++from hashlib import sha256
++from pathlib import Path
++from patch import BASE as D, HERE as J
++
++ROOT = D / 'reviews/R4/05'
++PEERS = ROOT / 'input'
++REVIEW = '7709364d90e0cbfae232a070b9cb447d7a1966ec5cd49912973c2e385c66b917'
++STALE = {
++    'V3/v3_close.rs': 'b714991a5ec14da0cc445b6a4dd81c2dab2ba04ed29e801cb0a13803774e5c33',
++    'V3/minimal-vb.patch': 'df8b965184dd9f10da22b3ef49c679d0ee3639e35a9d53e4f6a82880dde95f11',
++}
++
++def digest(path):
++    if not path.is_file() or path.resolve(strict=True) != path:
++        raise ValueError(f'missing or linked input {path}')
++    return sha256(path.read_bytes()).hexdigest()
++
++def read(path):
++    result = {}
++    for row in path.read_text().splitlines():
++        h, name = row.split('  ', 1)
++        if name in result or Path(name).is_absolute() or '..' in Path(name).parts or str(Path(name)) != name:
++            raise ValueError(f'duplicate or unsafe pin {name}')
++        result[name] = h
++    return result
++
++def check(base, entries):
++    for n, h in entries.items():
++        if digest(base/n) != h:
++            raise ValueError(f'drift {n}')
++
++def expected():
++    if digest(J/'review-inputs.sha256') != REVIEW:
++        raise ValueError('review root changed')
++    check(D, read(J/'review-inputs.sha256'))
++    table = read(ROOT/'input.sha256')
++    if len(table) != 177:
++        raise ValueError('incomplete R4 review')
++    check(PEERS, table)
++    old = read(PEERS/'V2/partners.sha256')
++    updated, stale = {}, {}
++    for n, h in old.items():
++        if n.startswith('jobs/05/R4/'):
++            k = n.removeprefix('jobs/05/R4/')
++            if h != table[k]:
++                stale[k] = h
++            h = table[k]
++            if k.startswith('V2/'):
++                n = 'jobs/05/R5/' + k
++        elif n.startswith('jobs/05/R3/'):
++            continue  # no 221 package comparison
++        updated[n] = h
++    if stale != STALE:
++        raise ValueError('unexpected change in old cohort')
++    for k in ['V1/full/graphics/src/apple/c04b219.rs','C04/src/c04mirror219.rs',
++              'V1/mirror/c04mirror219.rs','V3/full/VB/graphics/src/apple/geometry.rs']:
++        updated['jobs/05/R4/'+k] = table[k]
++    for copies in [('C04/src/c04b219.rs','V1/c04b219.rs','V1/full/graphics/src/apple/c04b219.rs'),
++                   ('C04/src/c04mirror219.rs','V1/mirror/c04mirror219.rs')]:
++        if len({table[k] for k in copies}) != 1:
++            raise ValueError('mixed C04 sources')
++    for n in ['interface.sha256','minimal.patch']:
++        if digest(J/n) != table['V2/'+n]:
++            raise ValueError(f'changed interface {n}')
++    check(J, read(J/'interface.sha256'))
++    return updated
++
++def verify():
++    entries = expected()
++    if read(J/'partners.sha256') != entries:
++        raise ValueError('partner list differs from pinned cohort')
++    check(D,entries)
++    print('R4 review 177 and partner files',len(entries),'verified; corrected',*STALE)
++    return entries
+--- /dev/null
++++ b/binding219.rs
+@@ -0,0 +1,180 @@
++//! Offline CPU contract. No encoder, submission, visibility result or skip API.
++//! Plan is independently supplied from the original selection and page snapshot.
++//! Capture is synthetic in R5. An R4 CSV lacks the binding trace and cannot
++//! be turned into one by inferring offsets from the planned slot sequence.
++use crate::{
++    hiz_math::{self as hiz, Layout, Query, Row},
++    indirect::{self, Args, STRIDE},
++    v3_core::{self as core, Page, Slot, GROUP},
++};
++use std::ops::Range;
++
++pub struct Plan<'a> {
++    pub stamp: [u32; 4],
++    pub command: u64,
++    pub full_id: u64,
++    pub proposed_id: u64,
++    pub pages: &'a [Page],
++    pub parents: &'a [(usize, usize, Range<u32>)],
++    pub slots: &'a [Slot],
++    pub queries: &'a [Query],
++    pub size: [u32; 2],
++    pub vp: [f32; 16],
++    pub origin: [f32; 4],
++}
++
++#[derive(Clone, Copy)]
++pub struct Bound {
++    pub stamp: [u32; 4],
++    pub command: u64,
++    pub page: usize,
++    pub generation: u64,
++    pub width: u32,
++    pub index_offset: u64,
++    pub first: u32,
++    pub count: u32,
++    pub buffer_id: u64,
++    pub bound_slot: u32,
++    pub byte_offset: u64,
++    pub full: Args,
++    pub proposal_executed: bool,
++}
++
++#[derive(Clone, Copy)]
++pub struct Capture<'a> {
++    pub reduction_control: [u32; 4],
++    pub completed_command: Option<u64>,
++    pub full: Option<&'a [u8]>,
++    pub proposed: Option<&'a [u8]>,
++    pub trace: &'a [Bound],
++    pub rows: &'a [Row],
++    // Each group includes lead, indexed and tail controls.
++    pub clear: &'a [Vec<u64>],
++    pub direct: &'a [Vec<u64>],
++    pub indirect: &'a [Vec<u64>],
++}
++
++#[derive(PartialEq, Eq, Debug)]
++pub struct ReadbackOnly {
++    pub slots: usize,
++    pub zero_proposals: usize,
++}
++
++fn args(bytes: &[u8], at: u64) -> Result<Args, String> {
++    let start = usize::try_from(at).map_err(|_| "offset")?;
++    let end = start.checked_add(STRIDE as usize).ok_or("end")?;
++    let part = bytes.get(start..end).ok_or("truncated indirect command")?;
++    Ok(std::array::from_fn(|i| {
++        u32::from_le_bytes(part[4 * i..4 * i + 4].try_into().unwrap())
++    }))
++}
++
++pub fn audit(p: &Plan<'_>, c: Capture<'_>) -> Result<ReadbackOnly, String> {
++    let n = p.slots.len();
++    // Empty selection requires a separate VA closure. Never issue a VB certificate.
++    if n == 0
++        || n > hiz::MAX_QUERIES
++        || p.queries.len() != n
++        || c.trace.len() != n
++        || c.rows.len() != n
++        || p.stamp.contains(&0)
++        || p.stamp[1] > core::FRAMES
++        || c.reduction_control != p.stamp
++        || p.stamp[0] >= p.stamp[2]
++        || !p.vp.iter().chain(&p.origin).all(|x| x.is_finite())
++        || p.origin[3] != 0.
++        || [p.vp[2], p.vp[6], p.vp[10]] != [0.; 3]
++        || !(0.01..=16.).contains(&p.vp[14])
++        || p.stamp[2] >= p.stamp[3]
++        || p.command == 0
++        || c.completed_command != Some(p.command)
++        || p.full_id == 0
++        || p.proposed_id == 0
++        || p.full_id == p.proposed_id
++        || [c.clear, c.direct, c.indirect]
++            .iter()
++            .any(|v| v.len() != n.div_ceil(GROUP))
++    {
++        return Err("incomplete or stale VB capture".into());
++    }
++    core::coverage(p.pages, p.parents, p.slots)?;
++    indirect::protected_slots(p.slots.iter().zip(p.queries).map(|(s, q)| {
++        let page = p.pages[s.page - 1];
++        (s.page, page.main_width, page.width, q.opaque_static)
++    }))?;
++    let layout = Layout::new(p.size).ok_or("invalid size")?;
++    let full = c.full.ok_or("full null")?;
++    let proposed = c.proposed.ok_or("proposal null")?;
++    let len = n.checked_mul(STRIDE as usize).ok_or("size overflow")?;
++    if full.len() != len
++        || proposed.len() != len
++        || (full.as_ptr() as usize).abs_diff(proposed.as_ptr() as usize) < len
++    {
++        return Err("length or alias".into());
++    }
++    let mut zero_proposals = 0;
++    for (g, chunk) in p.slots.chunks(GROUP).enumerate() {
++        let a = core::controls(&c.clear[g], chunk.len())?;
++        let d = core::controls(&c.direct[g], chunk.len())?;
++        let b = core::controls(&c.indirect[g], chunk.len())?;
++        for (j, s) in chunk.iter().enumerate() {
++            let i = g * GROUP + j;
++            let bound = c.trace[i];
++            let page = p.pages[s.page - 1];
++            let query = p.queries[i];
++            let row = c.rows[i];
++            let expected = indirect::full(s.first, s.count);
++            if bound.stamp != p.stamp
++                || bound.command != p.command
++                || bound.page != s.page
++                || bound.generation != page.generation
++                || query.generation != page.generation
++                || query.bounds.map(f32::to_bits) != s.bounds.map(f32::to_bits)
++                || bound.width != page.width
++                || bound.index_offset != 0
++                || bound.first != s.first
++                || bound.count != s.count
++                || bound.buffer_id != p.full_id
++                || bound.bound_slot as usize != i
++                || bound.byte_offset != i as u64 * STRIDE
++                || bound.proposal_executed
++                || bound.full != expected
++                || d[j] > a[j]
++            {
++                return Err(format!("slot {i} binding or sample mismatch"));
++            }
++            let submitted = args(full, bound.byte_offset)?;
++            let proposal = args(proposed, i as u64 * STRIDE)?;
++            let input = layout.project(&p.vp, &p.origin, query);
++            if !hiz::validate(&row, &input, p.stamp, i as u32) {
++                return Err(format!("slot {i} projection, depth or stamp"));
++            }
++            indirect::verify_short(
++                s.page,
++                query.opaque_static,
++                row.meta,
++                row.z,
++                expected,
++                proposal,
++            )?;
++            indirect::verify(
++                p.stamp,
++                row.stamp,
++                i as u32,
++                row.meta,
++                row.z,
++                query.opaque_static,
++                expected,
++                submitted,
++                proposal,
++                d[j],
++                b[j],
++            )?;
++            zero_proposals += usize::from(proposal[0] == 0);
++        }
++    }
++    Ok(ReadbackOnly {
++        slots: n,
++        zero_proposals,
++    })
++}
+--- /dev/null
++++ b/binding_test.rs
+@@ -0,0 +1,357 @@
++#![allow(dead_code)]
++mod binding219;
++mod hiz_math;
++#[path = "ref_indirect.rs"]
++mod indirect;
++#[path = "ref_core.rs"]
++mod v3_core;
++use binding219::*;
++use hiz_math::{Layout, Query, Row};
++use std::ops::Range;
++use v3_core::{Page, Slot, FROZEN, GROUP};
++
++const STAMP: [u32; 4] = [2, 261, 12, 13];
++const SIZE: [u32; 2] = [64, 64];
++const VP: [f32; 16] = [
++    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 1., 0.,
++];
++const B: [f32; 6] = [-0.1, -0.1, 4., 0.1, 0.1, 5.];
++struct Case {
++    pages: Vec<Page>,
++    parents: Vec<(usize, usize, Range<u32>)>,
++    slots: Vec<Slot>,
++    queries: Vec<Query>,
++    trace: Vec<Bound>,
++    rows: Vec<Row>,
++    full: Vec<u8>,
++    proposed: Vec<u8>,
++    controls: Vec<Vec<u64>>,
++}
++impl Case {
++    fn new(spec: &[(usize, u32, usize)]) -> Self {
++        let pages: Vec<_> = FROZEN
++            .iter()
++            .enumerate()
++            .map(|(i, &(tiles, indices))| Page {
++                tiles,
++                indices,
++                generation: i as u64 + 10,
++                width: 4,
++                main_width: if i == 2 { 2 } else { 4 },
++            })
++            .collect();
++        let mut c = Self {
++            pages,
++            parents: vec![],
++            slots: vec![],
++            queries: vec![],
++            trace: vec![],
++            rows: vec![],
++            full: vec![],
++            proposed: vec![],
++            controls: vec![],
++        };
++        let layout = Layout::new(SIZE).unwrap();
++        for (tile, &(page, start, len)) in spec.iter().enumerate() {
++            let parent = start..start + 3 * len as u32;
++            c.parents.push((page, tile, parent.clone()));
++            for first in parent.clone().step_by(3) {
++                let i = c.trace.len() as u32;
++                let generation = c.pages[page - 1].generation;
++                c.slots.push(Slot {
++                    page,
++                    tile,
++                    parent: parent.clone(),
++                    first,
++                    count: 3,
++                    plane: 0,
++                    bounds: B,
++                });
++                let q = Query {
++                    bounds: B,
++                    opaque_static: page != 3,
++                    generation,
++                };
++                c.queries.push(q);
++                let input = layout.project(&VP, &[0.; 4], q);
++                let row = if page == 3 {
++                    Row {
++                        stamp: STAMP,
++                        meta: [i, 0, 2, 0],
++                        z: [0.; 4],
++                    }
++                } else {
++                    Row {
++                        stamp: STAMP,
++                        meta: [i, 1, 1, input[6]],
++                        z: [f32::from_bits(input[7]), 0.5, 0.5 / 32768., 0.],
++                    }
++                };
++                c.rows.push(row);
++                let full = [3u32, 1, first, 0, 0];
++                c.trace.push(Bound {
++                    stamp: STAMP,
++                    command: 18,
++                    page,
++                    generation,
++                    width: 4,
++                    index_offset: 0,
++                    first,
++                    count: 3,
++                    buffer_id: 7,
++                    bound_slot: i,
++                    byte_offset: 20 * u64::from(i),
++                    full,
++                    proposal_executed: false,
++                });
++                c.full.extend(full.into_iter().flat_map(u32::to_le_bytes));
++                c.proposed.extend(
++                    [if page == 3 { 3 } else { 0 }, 1, first, 0, 0]
++                        .into_iter()
++                        .flat_map(u32::to_le_bytes),
++                );
++            }
++        }
++        for chunk in c.slots.chunks(GROUP) {
++            let mut w = vec![0; chunk.len() + 1];
++            w[0] = 1;
++            w.extend([1, 2]);
++            c.controls.push(w);
++        }
++        c
++    }
++    fn plan(&self) -> Plan<'_> {
++        Plan {
++            stamp: STAMP,
++            command: 18,
++            full_id: 7,
++            proposed_id: 8,
++            pages: &self.pages,
++            parents: &self.parents,
++            slots: &self.slots,
++            queries: &self.queries,
++            size: SIZE,
++            vp: VP,
++            origin: [0.; 4],
++        }
++    }
++    fn capture(&self) -> Capture<'_> {
++        Capture {
++            reduction_control: STAMP,
++            completed_command: Some(18),
++            full: Some(&self.full),
++            proposed: Some(&self.proposed),
++            trace: &self.trace,
++            rows: &self.rows,
++            clear: &self.controls,
++            direct: &self.controls,
++            indirect: &self.controls,
++        }
++    }
++    fn check(&self) -> Result<ReadbackOnly, String> {
++        audit(&self.plan(), self.capture())
++    }
++}
++fn two() -> Case {
++    Case::new(&[(1, 0, 1), (2, 0, 1)])
++}
++
++#[test]
++fn dual_zero_and_identical_arguments_cannot_hide_swaps() {
++    let mut c = two();
++    assert_eq!(
++        c.check().unwrap(),
++        ReadbackOnly {
++            slots: 2,
++            zero_proposals: 2
++        }
++    );
++    assert_eq!(c.trace[0].full, c.trace[1].full);
++    c.trace[0].byte_offset = 20;
++    c.trace[1].byte_offset = 0;
++    assert!(c.check().is_err());
++    c.trace[0].byte_offset = 0;
++    c.trace[1].byte_offset = 20;
++    c.trace.swap(0, 1);
++    assert!(c.check().is_err());
++}
++#[test]
++fn every_binding_field_matters() {
++    for k in 0..14 {
++        let mut c = two();
++        let b = &mut c.trace[0];
++        match k {
++            0 => b.stamp[2] += 1,
++            1 => b.command += 1,
++            2 => b.page = 2,
++            3 => b.generation += 1,
++            4 => b.width = 2,
++            5 => b.index_offset = 4,
++            6 => b.first += 3,
++            7 => b.count += 3,
++            8 => b.buffer_id = 8,
++            9 => b.bound_slot = 1,
++            10 => b.byte_offset = u64::MAX,
++            11 => b.proposal_executed = true,
++            12 => b.byte_offset = 4,
++            _ => b.buffer_id = 0,
++        }
++        assert!(c.check().is_err(), "field {k}");
++    }
++    for k in 0..5 {
++        let mut c = two();
++        c.trace[0].full[k] += 1;
++        assert!(c.check().is_err());
++        let mut c = two();
++        c.full[4 * k] ^= 1;
++        assert!(c.check().is_err());
++        let mut c = two();
++        c.proposed[4 * k] ^= 1;
++        assert!(c.check().is_err());
++    }
++}
++#[test]
++fn require_complete_nonaliased_maps_and_command() {
++    let c = two();
++    let r = c.capture();
++    assert!(audit(
++        &Plan {
++            origin: [0., 0., 0., 1.],
++            ..c.plan()
++        },
++        r
++    )
++    .is_err());
++    assert!(audit(
++        &Plan {
++            vp: [f32::NAN; 16],
++            ..c.plan()
++        },
++        r
++    )
++    .is_err());
++    for changed in [
++        Capture {
++            reduction_control: [0; 4],
++            ..r
++        },
++        Capture {
++            completed_command: None,
++            ..r
++        },
++        Capture {
++            completed_command: Some(17),
++            ..r
++        },
++        Capture { full: None, ..r },
++        Capture {
++            proposed: None,
++            ..r
++        },
++        Capture {
++            full: Some(&c.full[..39]),
++            ..r
++        },
++        Capture {
++            proposed: Some(&c.proposed[..39]),
++            ..r
++        },
++        Capture {
++            full: Some(&[0; 41]),
++            ..r
++        },
++        Capture {
++            trace: &c.trace[..1],
++            ..r
++        },
++        Capture {
++            rows: &c.rows[..1],
++            ..r
++        },
++        Capture { direct: &[], ..r },
++        Capture {
++            indirect: &[vec![1, 0, 0, 1, 0]],
++            ..r
++        },
++        Capture {
++            direct: &[vec![1, 1, 0, 1, 2]],
++            ..r
++        },
++    ] {
++        assert!(audit(&c.plan(), changed).is_err());
++    }
++    assert!(audit(
++        &Plan {
++            proposed_id: 7,
++            ..c.plan()
++        },
++        r
++    )
++    .is_err());
++    let keep = Case::new(&[(3, 44313, 1)]);
++    assert!(audit(
++        &keep.plan(),
++        Capture {
++            proposed: Some(&keep.full),
++            ..keep.capture()
++        }
++    )
++    .is_err());
++    assert!(Case::new(&[]).check().is_err());
++}
++#[test]
++fn generation_shape_and_selection_are_independent() {
++    for k in 0..10 {
++        let mut c = two();
++        match k {
++            0 => c.pages[1].generation = c.pages[0].generation,
++            1 => c.queries[1].generation += 1,
++            2 => c.queries[1].bounds[2] += 1.,
++            3 => c.parents[0].2.end += 3,
++            4 => c.rows[1].stamp[1] += 1,
++            5 => c.slots[0].first = u32::MAX,
++            6 => c.slots[0].page = 0,
++            7 => c.slots[0].count = 0,
++            8 => c.pages[2].main_width = 4,
++            _ => {
++                c.pages.pop();
++            }
++        }
++        assert!(c.check().is_err(), "case {k}");
++    }
++}
++#[test]
++fn odd_short_page_exempt_even_when_aligned_copy_exists() {
++    let mut c = Case::new(&[(3, 44313, 2), (3, 48639, 1)]);
++    assert_eq!(c.check().unwrap().zero_proposals, 0);
++    c.proposed[0] = 0;
++    assert!(c.check().is_err());
++    c.proposed[0] = 3;
++    c.queries[0].opaque_static = true;
++    assert!(c.check().is_err());
++}
++#[test]
++fn hole_tie_and_bias_must_keep_full_count() {
++    for far in [0., two().rows[0].z[0], two().rows[0].z[0] + 1e-7] {
++        let mut c = two();
++        let r = &mut c.rows[0];
++        r.z[1] = far;
++        r.z[2] = (far / 32768.).max(1e-9);
++        assert!(c.check().is_err());
++        c.rows[0].meta[1] = 0;
++        c.rows[0].meta[2] = if far == 0. { 5 } else { 6 };
++        assert!(c.check().is_err());
++        c.proposed[0] = 3;
++        assert_eq!(c.check().unwrap().zero_proposals, 1);
++    }
++}
++#[test]
++fn second_group_cannot_restart_offset_or_borrow_controls() {
++    let mut c = Case::new(&[(1, 0, GROUP + 1)]);
++    assert_eq!(c.check().unwrap().slots, 8190);
++    c.trace[GROUP].byte_offset = 0;
++    assert!(c.check().is_err());
++    c.trace[GROUP].byte_offset = 163780;
++    c.controls[1][2] = 0;
++    assert!(c.check().is_err());
++}

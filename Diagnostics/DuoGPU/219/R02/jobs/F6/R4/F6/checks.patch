@@ -1,0 +1,276 @@
+--- a/check.py
++++ b/check.py
+@@ -174,6 +174,38 @@
+         expect_error(patch.dispatch, reference, pipe + changed, reference)
+     fake = 'let sample = r#"air:pipe("air_vs","air_fs")?"#;'
+     expect_error(patch.dispatch,reference,fake+pipe.replace('air: pipe("air_vs", "air_fs")','air: pipe("air_vs", "rotor_fs")'),reference)
++    inserted = 'fn profile_air() { let x = "air_fs"; } fn compile('
++    char = """let x = '"'; let y = '}';"""
++    assert patch._compact(char,True)=="""letx='"';lety='}';"""
++    probe = 'Programs { air: make219(d,&lib,"air_vs","air_fs",false)?, canopy: produce(d,&lib,"air_vs","canopy_fs",true)?, ..base }'
++    clean = pipe.replace('fn compile(', inserted) + 'diag.air = hash; flags.glass = false;' + char
++    assert patch.dispatch(reference, clean + probe, reference)==1
++    for bad in [probe.replace('false','true'),probe.replace('true','false'),
++                probe.replace('"air_fs"','"skin_fs"'),probe.replace('false','unknown'),
++                'Programs { air: other.skin, ..base }',
++                'Programs { shadow: alpha("shadow_vs","")?, ..base }',
++                'Programs { solar: make(d,&lib,"sky_vs","solar_depth",true)?, ..base }']:
++        expect_error(patch.dispatch,reference,clean+bad,reference)
++    for old,bad in [('Some(self.jet_depth(&u))','Some(&self.shadow)'),
++                    ('&pipes.shadow','&pipes.air'),('if let Some(solar) = &pipes.solar','if let Some(solar) = None'),
++                    ('proxy.draw(e, 0..end);','proxy.draw(e, 0..0);'),
++                    ('u.power[3] < 16.', 'u.power[3] <= 16.'),
++                    ('(5, self.jet_depth(u))','(5, &self.shadow)'),
++                    ('[512, 1536]','[512, 512]')]:
++        assert old in reference
++        expect_error(patch.dispatch,reference.replace(old,bad),pipe,reference)
++    for old,bad in [('"shadow_vs", ""','"shadow_vs", "unused"'),('"shadow_vs", ""','"air_vs", ""'),
++                    ('"sky_vs", "solar_depth"','"sky_vs", "air_fs"'),
++                    ('&shader, vs, fs, false','&shader, vs, fs, true')]:
++        assert old in pipe
++        expect_error(patch.dispatch,reference,pipe.replace(old,bad),reference)
++    for name in patch.SHADOW:
++        body=patch.block(original,name)
++        changed=original.replace(body,body.replace('{','{ ',1))
++        for mode in ('on','split'):
++            expect_error(patch.transform,changed,mode)
++    print('shadow caster/receiver, texture, six MSL dependencies, alpha and Programs literals rejected on drift')
++    print('unrelated diagnostics, chars and adjacent function accepted')
+     extra = '\n// a new external reader\nfloat foreign() { return brdf(extra).x; }\n'
+     assert patch.transform(original+extra, 'split').endswith(extra)
+     expect_error(patch.transform, original+extra, 'on')
+@@ -182,7 +214,7 @@
+ 
+ 
+ def main():
+-    sys.path.insert(0, str(D / 'jobs/MSL/R2/M1'))
++    sys.path.insert(0, str(D / 'jobs/MSL/R3/M1'))
+     import msl219
+     print('M1 sha256', sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals = {n: (BASE / 'A1' / (n + '.metal')).read_bytes().decode() for n in LIBS + ['apple', 'post']}
+@@ -221,8 +253,9 @@
+             'g.climate.x','0.0f').replace('g.atmosphere.x','0.0f')
+         flags = msl219.check_texts(originals, outputs, mode)
+         issues = [f for f in flags if f['level'] != 'INFO']
+-        assert not issues, issues
+-        print('M1', mode, 'FAIL=0 WARN=0')
++        assert len(issues)==int(mode!='off') and all(
++            f['level']=='WARN' and f['lib']=='night' and f['cat']=='链' for f in issues),issues
++        print('M1', mode, 'FAIL=0 WARN=',len(issues), issues)
+         if mode in ('split','on'):
+             print('CPU', mode, flush=True)
+             for policy in ('off','on'):
+--- /dev/null
++++ b/check_chain.py
+@@ -0,0 +1,31 @@
++"""Resolve every M1 night warning directly against the exact two A1 signatures."""
++import json
++from check import HERE, BASE, sha256
++import patch
++
++def audit():
++    for directory in (BASE/'A1', HERE/'libraries/split', HERE/'libraries/on',
++                      HERE/'zero/libraries/split', HERE/'zero/libraries/on',
++                      HERE/'lifetime/libraries/split', HERE/'lifetime/libraries/on',
++                      HERE/'profile/libraries'):
++        a,b=[(directory/(n+'.metal')).read_text() for n in ('hardware','night')]
++        if directory==BASE/'A1':
++            reference=[patch.block(lib,'at_night') for lib in (a,b)]
++        assert [patch.block(lib,'at_night') for lib in (a,b)]==reference
++        entries=patch.ENTRIES+('brdf',)
++        if 'f6_air_fs(' in a:
++            entries+=tuple('f6_'+e for e in patch.ENTRIES)
++        for entry in entries:
++            x,y=patch.block(a,entry),patch.block(b,entry)
++            assert 'at_night()' not in x and 'at_night(g)' not in y
++            assert x.replace('at_night(g)','at_night()')==y,entry
++        print(directory,len(entries),'exact except A1 at_night argument, original predicates retained')
++    for file in sorted((HERE/'evidence').glob('*_*.json')):
++        data=json.loads(file.read_text())
++        assert data['written'] and not data['package']
++        assert data['out_sha256']==data['cand_sha256']
++        assert data['allow_bind']==(['function_constant(0)'] if file.name.startswith('profile') else [])
++        print(file.name,'ordinary mode, exact disk output',sha256(file.read_bytes()).hexdigest())
++
++if __name__=='__main__':
++    audit()
+--- a/check_groups.py
++++ b/check_groups.py
+@@ -45,9 +45,24 @@
+             assert all((b'function_constant(' in data)==(branch=='profile') for data in by_name.values())
+             tables[tag]=dict(sources=inputs,libraries=hashes)
+             instances[tag]=by_name
+-            if branch=='main':
+-                for n, data in by_name.items():
+-                    assert data==(check.D/'reviews/R2/F6/input/F6/libraries'/mode/n).read_bytes()
++            for n, data in by_name.items():
++                old=(check.D/'reviews/R3/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
++                if tag=='main/on':
++                    # Independent reconstruction of R3 from the approved
++                    # statement split. No other changed byte is accepted.
++                    text=data.decode()
++                    sig='at_night()' if n=='night.metal' else 'at_night(g)'
++                    for num,count in [(38,2),(19,1),(438,1),(102,1)]:
++                        pair=f'bool _e{num} = {sig};\n    const bool night = _e{num};'
++                        assert text.count(pair)==count
++                        if num==102:
++                            text=text.replace(pair+'\n    const metal::float4 mapped = tonemap(color * (night ?',f'const metal::float4 mapped = tonemap(color * ({sig} ?')
++                        else:
++                            text=text.replace(pair,'const bool night = '+sig+';')
++                    text=text.replace('const bool noSun = no_direct_sun(g);\n    const bool night = ', 'const bool noSun = no_direct_sun(g), night = ')
++                    assert text.encode()==old
++                else:
++                    assert data==old
+     raw=(json.dumps(tables,sort_keys=True,indent=2)+'\n').encode()
+     path=HERE/'groups.json'
+     if write and not path.exists():
+@@ -55,23 +70,71 @@
+     assert path.read_bytes()==raw
+     lock=group.digest(raw)
+     print('groups.json', lock)
+-    all_ready=set(group.NAMES)
+-    off=group.select(check.BASE,lock,'off',{},generation=2,current=2,ready=set())
+-    for tag,blobs in instances.items():
+-        def pick(b=blobs,d=lock,g=2,r=all_ready):
+-            return group.select(check.BASE,d,tag,b,generation=g,current=2,ready=r)
+-        selected=pick()
+-        assert selected.branch==tag and dict(selected.libraries)==blobs
+-        mixed=dict(blobs)
+-        mixed['daylight.metal']=dict(off.libraries)['daylight.metal']
+-        for bad in [pick(mixed),pick(dict(list(blobs.items())[1:])),pick(d='wrong'),pick(g=1),
+-                    pick(r=all_ready-{'night'}),pick(dict(blobs, extra=b'x'))]:
+-            assert bad.branch=='A' and bad.libraries==off.libraries
+-        print(tag,'reassembled, exact hashes, no mixed libraries, 6 group negatives -> full A')
++    from unittest.mock import patch as mock
++    for platform in ('macos','ios','test'):
++        active=set(group.NAMES[:3] if platform=='macos' else group.NAMES)
++        a1=active|{'apple','post'}
++        snap=group.Snapshot(2,platform,True,1,False,False)
++        def pick(tag='off',b=None,r=(),g=2,d=lock,f=snap,ag=2,ar=a1):
++            return group.select(check.BASE,d,tag,b,generation=g,frame=f,ready=r,
++                                a1_generation=ag,a1_ready=ar)
++        off=pick()
++        orig=dict(off.primary_libraries)
++        assert set(orig)=={n+'.metal' for n in a1} and not off.dedicated_libraries
++        def hold(**kw):
++            try:
++                pick(**kw)
++            except group.HoldPrevious:
++                return
++            raise AssertionError('invalid A1 accepted')
++        for tag in ('off','profile/on','main/on'):
++            hold(tag=tag,ag=1)
++            hold(tag=tag,ar=a1-{'post'})
++            hold(tag=tag,f=snap._replace(platform='unknown'))
++            read=Path.read_bytes
++            for fixed in ('apple.metal','post.metal','A1.sha256'):
++                with mock.object(Path,'read_bytes',lambda p: read(p)+(b'!' if p.name==fixed else b'')):
++                    hold(tag=tag)
++        rt_off=snap._replace(hardware=False)
++        assert set(dict(pick('main/on',f=rt_off,ar=group.FIXED).primary_libraries))=={'apple.metal','post.metal'}
++        hold(f=rt_off,ar={'post'})
++        for tag,blobs in instances.items():
++            profile=tag.startswith('profile/')
++            cabin=tag.startswith('lifetime/')
++            f=snap._replace(camera=7) if cabin else snap
++            air=active-{'night'}
++            ready={(n,i) for n in air for i in range(4)} if profile else active
++            def trial(b=blobs,r=ready,**kw):
++                return pick(tag,b,r,f=kw.pop('f',f),**kw)
++            ok=trial()
++            assert ok.branch==tag and not hasattr(ok,'libraries')
++            assert dict(ok.primary_libraries)==(orig if profile else {n:blobs.get(n,orig[n]) for n in orig})
++            if profile:
++                assert dict(ok.dedicated_libraries)=={n+'.metal':blobs[n+'.metal'] for n in air}
++                assert set(ok.required_constants)==ready
++            else:
++                assert not ok.dedicated_libraries and not ok.required_constants
++            mixed=dict(blobs)
++            mixed['daylight.metal']=orig['daylight.metal']
++            bad=[trial(mixed),trial(dict(list(blobs.items())[1:])),trial(d='wrong'),trial(g=1),
++                 trial(dict(blobs,extra=b'x')),trial(r=[])]
++            bad.extend(trial(r=ready-{k}) for k in ready)
++            with mock.object(Path,'read_bytes',lambda p: read(p)+(b'!' if p==HERE/'patch.py' else b'')):
++                bad.append(trial())
++            if profile:
++                bad.extend([trial(r=active),trial(r=ready|{('night',0)}),
++                            trial(r=list(ready-{('hardware',1)})+[('hardware',True)])])
++            if cabin:
++                bad.extend([trial(f=snap),trial(f=f._replace(quad=True)),trial(f=f._replace(map_or_preview=True))])
++            for fail in bad:
++                assert fail.branch=='A' and fail.primary_libraries==off.primary_libraries
++                assert not fail.dedicated_libraries and not fail.required_constants
++            print(platform,tag,len(ready),'required ready,',len(bad),'whole-group negatives -> A')
++        print(platform,'off, RT disabled, damaged apple/post, manifest, stale/unready A1 -> hold checked')
+     for name in ['scene','pipeline','trace','frame']:
+         rel='graphics/src/apple/'+name+'.rs'
+         print('clone',rel,group.digest((root/rel).read_bytes()))
+-    print('A1, R2 main, M1 disk and regenerated groups match')
++    print('A1, R3 byte match 30/35, main/on 5/35 exact after restoring night locals. All M1 disk and regenerated groups match')
+ 
+ 
+ if __name__=='__main__':
+--- a/check_trials.py
++++ b/check_trials.py
+@@ -5,7 +5,7 @@
+ import patch
+ 
+ def run():
+-    sys.path.insert(0, str(check.D/'jobs/MSL/R2/M1'))
++    sys.path.insert(0, str(check.D/'jobs/MSL/R3/M1'))
+     import msl219,apply219
+     print('M1',check.sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals={n:(check.BASE/'A1'/(n+'.metal')).read_text() for n in check.LIBS+['apple','post']}
+@@ -19,6 +19,12 @@
+             if lib not in check.LIBS:
+                 assert b==a
+                 continue
++            tag='// duo219 F1 on\n'
++            for mode,result in [('split',split),('on',b)]:
++                orthogonal=fn(tag+a,mode)
++                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R4 ')
++                assert orthogonal.count('// duo219 ')==1
++                check.expect_error(fn,tag+tag+a,mode)
+             check.stage_guard(b)
+             assert b.count('tracer.intersect(')==a.count('tracer.intersect(')
+             assert b.count('metal::discard_fragment()')==a.count('metal::discard_fragment()')
+@@ -36,8 +42,12 @@
+             dep='noise' if trial=='zero' else 'night_air_reflection'
+             text=patch.block(a,dep)
+             check.expect_error(fn,a.replace(text,text.replace('{','{ ',1)))
+-            print(trial,lib,check.sha256(b.encode()).hexdigest(), 'isolated, dependencies checked')
++            print(trial,lib,check.sha256(b.encode()).hexdigest(), 'isolated, orthogonal marker and dependencies checked')
+         warnings=[i for i in msl219.check_texts(originals,test,'on') if i['level']!='INFO']
++        chain=[w for w in warnings if w['lib']=='night' and w['level']=='WARN' and w['cat']=='链']
++        assert len(chain)==1, warnings
++        print(chain)
++        warnings.remove(chain[0])
+         if trial=='zero':
+             expected={(n,k) for n in check.LIBS for k in ('air_fs','skin_fs')}
+             assert len(warnings)==len(expected)
+--- /dev/null
++++ b/fixture.py
+@@ -0,0 +1,23 @@
++"""Build a private, source-only 218 fixture. No references to any live clone."""
++from pathlib import Path
++from check import HERE, BASE
++from patch import FIXED, LIBS
++
++def fixture():
++    local = HERE/'tmp/test'
++    root = local/'work/app'
++    def copy(source, target):
++        target.parent.mkdir(exist_ok=True, parents=True)
++        if not target.exists():
++            target.write_bytes(source.read_bytes())
++        assert target.read_bytes()==source.read_bytes()
++    for rel in FIXED + ('graphics/src/apple/scene.rs','graphics/src/apple/pipeline.rs'):
++        copy(BASE/'src218'/rel,root/rel)
++        if rel.endswith(('scene.rs','trace.rs')):
++            copy(BASE/'src218'/rel,local/'baseline/src218'/rel)
++    for rel in ['218.sha256','A1.sha256'] + ['A1/'+n+'.metal' for n in LIBS]:
++        copy(BASE/rel,local/'baseline'/rel)
++    return root
++
++if __name__ == '__main__':
++    print(fixture())

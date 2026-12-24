@@ -1,0 +1,152 @@
+--- A1/hardware.metal
++++ Glass-split/hardware.metal
+@@ -2302,6 +2302,134 @@
+     return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
+ }
+ 
++Bounce f4GlassReturn(
++    metal::float3 p_19,
++    metal::float3 r_2,
++    float hi,
++    bool water,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> ridge_mask
++) {
++    float sun_2 = {};
++    metal::float3 shade = {};
++    metal::float3 h_4 = p_19 + (hi * r_2);
++    float _e7 = bed(h_4.xz, height_tex);
++    metal::float2 step = metal::float2(16.0, 0.0);
++    float _e13 = bed(h_4.xz + step, height_tex);
++    float _e16 = bed(h_4.xz - step, height_tex);
++    float dx = _e13 - _e16;
++    float _e21 = bed(h_4.xz + step.yx, height_tex);
++    float _e25 = bed(h_4.xz - step.yx, height_tex);
++    float dz = _e21 - _e25;
++    metal::float3 n_30 = metal::normalize(metal::float3(-(dx), 32.0, -(dz)));
++    float rock_1 = metal::smoothstep(0.1, 0.58, 1.0 - n_30.y);
++    float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);
++    float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);
++    float variation_1 = _e41 + (0.46 * _e45);
++    float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);
++    metal::float3 _e54 = slope_albedo(h_4.xz, metal::min(970.0, _e7), noise_tex, repeat_samp);
++    metal::float3 albedo_3 = metal::mix(metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1), metal::float3(0.73, 0.81, 0.87), _e50);
++    metal::float4 _e67 = g.sun;
++    float _e70 = sat(metal::dot(n_30, _e67.xyz));
++    bool _e72 = no_direct_sun(g);
++    sun_2 = _e72 ? 0.0 : _e70;
++    bool _e76 = period_has(PERIOD_SUNSET_RIDGES, g);
++    float _e78 = sun_2;
++    if ((water && _e76) && (_e78 > 0.0)) {
++        metal::float2 dim_1 = static_cast<metal::float2>(metal::uint2(ridge_mask.get_width(), ridge_mask.get_height()));
++        metal::float2 uv_11 = ((metal::clamp((h_4.xz / metal::float2(49152.0)) + metal::float2(0.5), metal::float2(0.0), metal::float2(1.0)) * (dim_1 - metal::float2(1.0))) + metal::float2(0.5)) / dim_1;
++        metal::float4 _e108 = ridge_mask.sample(repeat_samp, uv_11, metal::level(0.0));
++        float _e114 = sun_2;
++        sun_2 = _e114 * (1.0 - (0.97 * _e108.x));
++    }
++    metal::float3 _e120 = sunColor(g);
++    float _e121 = sun_2;
++    shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * _e121))) * (0.73 + (0.39 * variation_1));
++    if (_e7 < 0.2) {
++        metal::float3 _e137 = horizon(g);
++        float _e140 = sat(-(r_2.y));
++        shade = metal::mix(metal::float3(0.015, 0.079, 0.109), _e137, 0.29 * metal::pow(1.0 - _e140, 3.0));
++    }
++    float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
++    if (((_e7 > 0.2) && (_e7 < 90.0)) && (urban > 0.0)) {
++        float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
++        float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);
++        float block = _e174 + (0.38 * _e178);
++        metal::float3 paving = metal::mix(metal::float3(0.071, 0.117, 0.104), metal::float3(0.262, 0.269, 0.271), metal::smoothstep(0.24, 0.66, block));
++        metal::float3 _e194 = shade;
++        float _e195 = sun_2;
++        shade = metal::mix(_e194, paving * (0.31 + (0.61 * _e195)), urban);
++    }
++    float _e206 = g.climate.x;
++    float haze_4 = metal::exp(-(hi) * (0.000092 + (0.00024 * _e206)));
++    metal::float3 _e213 = horizon(g);
++    metal::float3 _e214 = shade;
++    return Bounce {hi, {}, metal::mix(_e213, _e214, haze_4), 1.0 - metal::smoothstep(8200.0, 12600.0, hi)};
++}
++
++Bounce f4GlassRay(
++    metal::float3 p_20,
++    metal::float3 r_3,
++    float fp_1,
++    float dist_3,
++    bool water_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    Bounce hit_3 = Bounce {12600.0, {}, metal::float3(0.0), 0.0};
++    float _e14 = g.optics.x;
++    if (_e14 < 0.5) {
++        Bounce _e17 = hit_3;
++        return _e17;
++    }
++    float _e21 = g.canopy_origin.z;
++    if (_e21 < 0.5) {
++        Bounce _e24 = hit_3;
++        Bounce _e25 = flying(p_20, r_3, _e24, g, vehicleColors, nativeVehicle, _buffer_sizes);
++        hit_3 = _e25;
++    }
++    float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
++    if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
++        float _e41 = hit_3.d;
++        float limit_6 = metal::min(reach_5, _e41);
++        CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
++        if (_e43.d < limit_6) {
++            metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++            hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++        }
++    }
++    float _e65 = hit_3.d;
++    if (((r_3.y <= 0.78) && (!(water_1) || (r_3.y > 0.0))) && (_e65 > 6.0)) {
++        float _e70 = hit_3.d;
++        metal::float2 _e72 = reliefHit(p_20, r_3, _e70, 6.0, nativeRelief);
++        if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
++            Bounce _e89 = f4GlassReturn(p_20, r_3, _e72.x, false, g, noise_tex, repeat_samp, height_tex, ridge_mask);
++            hit_3 = _e89;
++        }
++    }
++    float _e95 = g.atmosphere.x;
++    float _e102 = g.atmosphere.x;
++    float extinction_1 = (_e102 > 0.0) ? (3.912 / metal::max(1.0, _e95)) : 0.000035;
++    float _e108 = hit_3.d;
++    float _e112 = hit_3.weight;
++    hit_3.weight = _e112 * metal::exp(-(_e108) * extinction_1);
++    Bounce _e114 = hit_3;
++    return _e114;
++}
++
+ metal::float3 city_reflection(
+     metal::float3 p_30,
+     metal::float3 n_8,
+@@ -2330,7 +2458,7 @@
+         return background;
+     }
+     metal::float3 o_3 = p_30 + (((metal::dot(n_8, ray_6) > 0.0) ? n_8 : -(n_8)) * 0.11);
+-    Bounce _e41 = scene_ray(o_3, ray_6, fp_2, dist_15, false, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    Bounce _e41 = f4GlassRay(o_3, ray_6, fp_2, dist_15, false, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     return metal::mix(background, _e41.rgb, _e41.weight * (1.0 - metal::smoothstep(2350.0, 3200.0, dist_15)));
+ }
+ 
+@@ -9978,3 +10106,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R5 glass split

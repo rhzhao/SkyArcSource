@@ -1,0 +1,169 @@
+--- tmp/parent/patch.py	2026-12-20 08:17:31
++++ patch.py	2026-12-20 08:21:01
+@@ -1,4 +1,4 @@
+-"""07/M2 R21 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R22 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -768,6 +768,7 @@
+             '                before.commit();\n'
+             '                before.wait_until_completed();\n'
+             '            } else {\n'
++            '                self.cancel_uploads(before); // 07/M2 R22: uploads never submitted\n'
+             '                self.s07_abandon(before);\n'
+             '            }\n')
+     s = rust_one(s, '                settle.commit();\n                settle.wait_until_completed();\n',
+@@ -775,6 +776,7 @@
+             '                    settle.commit();\n'
+             '                    settle.wait_until_completed();\n'
+             '                } else {\n'
++            '                    self.cancel_uploads(settle); // 07/M2 R22: uploads never submitted\n'
+             '                    self.s07_abandon(settle);\n'
+             '                }\n')
+     files[a / 'scene.rs'] = s
+@@ -858,7 +860,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R21',
++        'job': '07/M2 R22',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+@@ -1553,6 +1555,9 @@
+               s4_row_mask=s4_row_mask, s5_branch=s5_branch, s4_order=s4_order, s5_live=s5_live,
+               s2_strip_reuse=s2_strip_reuse, s4_shared=s4_shared, s5_lazy=s5_lazy,
+               s4_day_empty=s4_day_empty, s4_dusk_range=s4_dusk_range)
++    # R22 (N07-R14-11): resolve the frozen D first, then pin (pins and all path
++    # checks below use the same D).
++    _use_d(d)
+     # R14: pin every read file by direct path before preflight; recheck below.
+     pinned0, _ = pins(src)
+     problems = preflight(root, src, target=target, pipeline=pipeline, work=work, d=d, s4_lean_page=s4_lean_page, **kw)
+--- tmp/parent/m2.rs	2026-12-20 08:17:31
++++ m2.rs	2026-12-20 08:20:08
+@@ -333,6 +333,9 @@
+     canon: admit07::CanonLight07,
+     /// R20: a re-activation's publish_gate refusal, consumed by the next frame.
+     gate: Option<admit07::PublishGate07>,
++    /// R22: the S6 ticket of the generation P2 holds as live (for P2
++    /// release_revoked_live once it is revoked and drained).
++    live_ticket: Option<dirty::Ticket>,
+     /// R18: this pair's clone of the scene's SceneUse; LAST field, so it
+     /// drops after the Solar Arc and every other resource of the pair.
+     scene_use: Option<dirty::SceneUse>,
+@@ -718,6 +721,15 @@
+             if serial_only && running {
+                 deferred = true;
+                 continue;
++            }
++            // R22: the revoked old live of this pool goes back first (P2
++            // release_revoked_live: revoked, drained, no CPU holder).
++            match release_old_live(p) {
++                Ok(()) => {}
++                Err(retry) => {
++                    deferred |= retry;
++                    continue;
++                }
+             }
+             match start_rebuild(p, stamp, source.clone()) {
+                 Ok(r) => {
+@@ -775,6 +787,14 @@
+                     if started {
+                         more = true;
+                         continue;
++                    }
++                    // R22: the revoked old live of this pool goes back first.
++                    match release_old_live(p) {
++                        Ok(()) => {}
++                        Err(retry) => {
++                            more |= retry;
++                            continue;
++                        }
+                     }
+                     match start_rebuild(p, stamp, source.clone()) {
+                         Ok(r) => {
+@@ -1222,6 +1242,32 @@
+         return admit07::Decision07::Original;
+     }
+     p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
++}
++
++/// R22 (P2 R21 `release_revoked_live`): before a serial re-activation of the
++/// SAME pool, give back the revoked old live generation. P2 releases only if
++/// the live ticket is really revoked (S6: !live && !authorized), the ledger /
++/// pool is in hand (no CPU writer, no lent job) and the contiguous watermark
++/// covers live / prev `last_use`; Whole orphans its pages until the watermark
++/// passes, Direct moves the lease to S6 `retire_after`. Ok(()) = released or
++/// nothing held; Err(true) = not yet (in flight / lent): retry next frame;
++/// Err(false) = refused for good (state unchanged, pair stays on A).
++fn release_old_live(p: &mut Pair) -> Result<(), bool> {
++    let Some(t) = p.live_ticket.as_ref() else {
++        return Ok(());
++    };
++    let r = lock_solar(&p.solar).release_revoked_live(t);
++    match r {
++        Ok(_) => {
++            p.live_ticket = None;
++            Ok(())
++        }
++        Err(upload::Refuse::InFlight { .. }) | Err(upload::Refuse::LedgerLent) => Err(true),
++        Err(e) => {
++            eprintln!("SkyArc 07 old live not released ({e:?}); pair stays on original hardware RT");
++            Err(false)
++        }
++    }
+ }
+ 
+ /// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
+@@ -1442,6 +1488,7 @@
+     match outcome {
+         Activate::Live { .. } => {
+             p.key = plan.key();
++            p.live_ticket = Some(plan.ticket().clone()); // R22
+             p.frame = frame;
+             p.memo = None;
+             // R21 (S6 R20b): Live alone does not restore the pair: the ticket
+@@ -2125,6 +2172,7 @@
+         built_for: None,
+         canon: c,
+         gate: None,
++        live_ticket: Some(plan.ticket().clone()),
+         scene_use: None, // set by Slot::build after the reservation is final
+     })
+ }
+--- tmp/parent/m2core.rs	2026-12-20 08:17:31
++++ m2core.rs	2026-12-20 08:20:49
+@@ -134,10 +134,20 @@
+     Invalid,
+ }
+ fn arg<'a>(args: &'a [String], name: &str, value: bool) -> Arg<'a> {
+-    let mut hits = args.iter().enumerate().filter(|(_, a)| a.as_str() == name);
++    // R22 (N07-R14-04): both `--name value` and `--name=value` are accepted
++    // (the documented form of the valued switches); `--name=` with an empty
++    // value, a flag given a value, or any duplicate is Invalid.
++    fn eq<'b>(a: &'b str, name: &str) -> Option<&'b str> {
++        a.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))
++    }
++    let mut hits = args.iter().enumerate().filter(|(_, a)| a.as_str() == name || eq(a, name).is_some());
+     match (hits.next(), hits.next()) {
+         (None, _) => Arg::Absent,
+         (Some(_), Some(_)) => Arg::Invalid,
++        (Some((_, a)), None) if eq(a, name).is_some() => match eq(a, name) {
++            Some(v) if value && !v.is_empty() => Arg::Present(Some(v)),
++            _ => Arg::Invalid,
++        },
+         (Some((i, _)), None) if value => match args.get(i + 1) {
+             Some(v) if !v.starts_with("--") => Arg::Present(Some(v.as_str())),
+             _ => Arg::Invalid,
+@@ -656,6 +666,9 @@
+         assert_eq!(expect_abi(COL_ROWS | COL_NEAR), ABI_ROWS);
+         assert!(abi_ok(ABI_ROWS, COL_ROWS, true) && !abi_ok(ABI_ROWS, COL_ROWS, false) && !abi_ok(ABI_BASE, COL_ROWS, true));
+         assert_eq!(Config::from_args(&s(&["--solar07", "day", "--solar07-dayproj", "999"]), &NOENV, true).dayproj_mib, 0);
++        // R22: the documented `--name=value` form parses like `--name value`.
++        assert_eq!(Config::from_args(&s(&["--solar07=both", "--solar07-budget-mib=64"]), &NOENV, true).budget_mib, 64);
++        assert!(!Config::from_args(&s(&["--solar07", "day", "--solar07-rows=1"]), &NOENV, true).rows);
+     }
+     #[test]
+     fn capacity() {

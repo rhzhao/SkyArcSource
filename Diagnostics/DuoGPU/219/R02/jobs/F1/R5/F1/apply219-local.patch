@@ -1,0 +1,49 @@
+--- a/evidence/tools/apply219.py
++++ b/evidence/tools/apply219.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""apply219 v3 · 主线程用：对冻结 A1 五库调用某位作者的 transform，先验后写。
++"""F1 R5 本地门禁 · 源自 apply219 v3，非共享 M1 签核：对冻结 A1 五库调用某位作者的 transform，先验后写。
+ 
+     python3 -B apply219.py <作者 patch.py> <split|on> <A1 目录> <输出目录>
+         [--json 报告] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性]… [--package]
+@@ -98,12 +98,20 @@
+     return outs, pre
+ 
+ 
+-def build(transform, a1_dir, mode, allow=(), waive=(), allow_missing=(), allow_bind=()):
++def build(transform, a1_dir, mode, allow=(), waive=(), allow_missing=(), allow_bind=(), *, package=False):
+     """返回 (A1 文本, 输出 {库: 文本}, 发现列表)。"""
+     bases = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.LIBS}
+     frozen = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.FROZEN}
+     outs, pre = contract(transform, bases, frozen, mode, tuple(allow_missing))
+-    return bases, outs, pre + msl219.check_texts(bases, outs, mode, tuple(allow), tuple(waive), tuple(allow_missing), tuple(allow_bind))
++    findings = pre + msl219.check_texts(bases, outs, mode, tuple(allow), tuple(waive), tuple(allow_missing), tuple(allow_bind))
++
++    if package:
++        # Local F1 adapter. Keep M1 R3 check --package authoritative.
++        for f in findings:
++            if f['cat'] == '链' and f['lib'] == 'night' and f['level'] == 'WARN':
++                f['level'], f['cat'] = 'FAIL', '进包'
++                f['msg'] += '。进包前须对 night.metal 做独立复核，本工具无法代签'
++    return bases, outs, findings
+ 
+ 
+ def main(argv):
+@@ -130,13 +138,13 @@
+     if package and (loose or not opts['--json']):
+         print('进包口径不接受放行选项 %s，且必须给 --json 记录冻结指纹。' % loose)
+         return 1
+-    bases, outs, fs = build(load(patch), a1, mode, opts['--allow-ray-kernel'], opts['--waive'], opts['--allow-missing'], opts['--allow-bind'])
++    bases, outs, fs = build(load(patch), a1, mode, opts['--allow-ray-kernel'], opts['--waive'], opts['--allow-missing'], opts['--allow-bind'], package=package)
+     failed = any(f['level'] == 'FAIL' for f in fs)
+-    print(msl219.render(fs, 'apply219 v3 · %s · 模式 %s%s' % (patch, mode, ' · 进包' if package else '')))
++    print(msl219.render(fs, 'F1 R5 local apply219 v3 · %s · 模式 %s%s' % (patch, mode, ' · 进包' if package else '')))
+     print('\n'.join('%s  %s.metal  (A %s)' % (msl219.sha256(outs[l]), l, msl219.A1_SHA[l][:12]) for l in msl219.LIBS if l in outs))
+     for js in opts['--json']:
+         Path(js).write_text(json.dumps({'patch': str(patch), 'patch_sha256': msl219.sha256(msl219.read(patch)), 'mode': mode,
+-                                        'tool': 'apply219 R3', 'package': package, 'allow_bind': opts['--allow-bind'],
++                                        'tool': 'F1 R5 local apply219 R3 adapter', 'package': package, 'allow_bind': opts['--allow-bind'],
+                                         'cand_sha256': {l: msl219.sha256(t) for l, t in outs.items()},
+                                         'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'],
+                                         'allow_ray_kernel': opts['--allow-ray-kernel'],

@@ -1,0 +1,397 @@
+{
+  "sample": "B221-F11-1220042950-a730",
+  "catalog": "c4a4698c8a3fad855029cb76afcfb465315aed8a0ac9b4d71a6ec87b1a0d747b",
+  "code": {
+    "recheck_timing.py": "bf2e2baef7511111aaea15af6f703f17a852ccebaa60d8e94771770ef410c40d",
+    "results_221.py": "945ff5aedc1e6f0cb0f5089a221ddef4d07b1843da1cd3e5e91a928d74e329f0",
+    "control_checks.py": "b1d84451ade9ddfa58bee0e7687fa4a6947b11c64b4c40c57981b78f367f8847"
+  },
+  "missing_bin": "unavailable",
+  "rejected": [
+    {
+      "control": "declared first_visible_from_first_submit_ms",
+      "exception": "ValueError",
+      "reason": "first display"
+    },
+    {
+      "control": "declared first_command_ms",
+      "exception": "ValueError",
+      "reason": "start"
+    },
+    {
+      "control": "declared frames_path",
+      "exception": "ValueError",
+      "reason": "run path"
+    },
+    {
+      "control": "declared arm",
+      "exception": "ValueError",
+      "reason": "run identity"
+    },
+    {
+      "control": "declared trial_plan",
+      "exception": "ValueError",
+      "reason": "plan"
+    },
+    {
+      "control": "declared rt",
+      "exception": "ValueError",
+      "reason": "declared settings"
+    },
+    {
+      "control": "declared heat_run",
+      "exception": "ValueError",
+      "reason": "thermal/power list"
+    },
+    {
+      "control": "declared power_run",
+      "exception": "ValueError",
+      "reason": "thermal/power list"
+    },
+    {
+      "control": "declared missing_callbacks",
+      "exception": "ValueError",
+      "reason": "preroll prefix"
+    },
+    {
+      "control": "declared all_worst",
+      "exception": "ValueError",
+      "reason": "slow interval mismatch"
+    },
+    {
+      "control": "declared all_start",
+      "exception": "ValueError",
+      "reason": "slow interval route mismatch"
+    },
+    {
+      "control": "declared all_frames",
+      "exception": "ValueError",
+      "reason": "all frame count"
+    },
+    {
+      "control": "declared oldtown_fps",
+      "exception": "ValueError",
+      "reason": "oldtown rate"
+    },
+    {
+      "control": "declared dome_gpu_equal",
+      "exception": "ValueError",
+      "reason": "bin equalization"
+    },
+    {
+      "control": "declared port_sample_n",
+      "exception": "ValueError",
+      "reason": "bin counts"
+    },
+    {
+      "control": "declared dome_sample_n",
+      "exception": "ValueError",
+      "reason": "bin counts"
+    },
+    {
+      "control": "declared all_upload_bytes",
+      "exception": "ValueError",
+      "reason": "submission totals"
+    },
+    {
+      "control": "declared all_p95_ms",
+      "exception": "ValueError",
+      "reason": "all percentile 95"
+    },
+    {
+      "control": "declared all_p99_ms",
+      "exception": "ValueError",
+      "reason": "all percentile 99"
+    },
+    {
+      "control": "declared all_longest_ms",
+      "exception": "ValueError",
+      "reason": "all percentile 100"
+    },
+    {
+      "control": "declared all_gpu_ms",
+      "exception": "ValueError",
+      "reason": "telemetry gpu"
+    },
+    {
+      "control": "declared all_cpu_p95",
+      "exception": "ValueError",
+      "reason": "telemetry cpu"
+    },
+    {
+      "control": "declared all_max_footprint",
+      "exception": "ValueError",
+      "reason": "memory"
+    },
+    {
+      "control": "declared valid_flight",
+      "exception": "ValueError",
+      "reason": "exclusion flags"
+    },
+    {
+      "control": "declared seal",
+      "exception": "ValueError",
+      "reason": "library or transport"
+    },
+    {
+      "control": "declared transport",
+      "exception": "ValueError",
+      "reason": "library or transport"
+    },
+    {
+      "control": "declared selected",
+      "exception": "ValueError",
+      "reason": "run identity"
+    },
+    {
+      "control": "declared lib_sha",
+      "exception": "ValueError",
+      "reason": "active library"
+    },
+    {
+      "control": "declared resources",
+      "exception": "ValueError",
+      "reason": "active library"
+    },
+    {
+      "control": "declared receipt",
+      "exception": "ValueError",
+      "reason": "receipt"
+    },
+    {
+      "control": "missing slow-window member",
+      "exception": "ValueError",
+      "reason": "wrong slow second rows"
+    },
+    {
+      "control": "different index run",
+      "exception": "ValueError",
+      "reason": "run reference"
+    },
+    {
+      "control": "raw flight.csv present_s",
+      "exception": "ValueError",
+      "reason": "zero display timestamp outside leading preroll"
+    },
+    {
+      "control": "raw flight.csv quality",
+      "exception": "ValueError",
+      "reason": "timeline"
+    },
+    {
+      "control": "raw flight.csv weather",
+      "exception": "ValueError",
+      "reason": "size or feature"
+    },
+    {
+      "control": "raw flight.csv gpu_end_s",
+      "exception": "ValueError",
+      "reason": "command"
+    },
+    {
+      "control": "raw flight.csv thermal",
+      "exception": "ValueError",
+      "reason": "thermal/power list"
+    },
+    {
+      "control": "raw flight.csv low_power",
+      "exception": "ValueError",
+      "reason": "excluded sample used"
+    },
+    {
+      "control": "raw nora.csv present_seen",
+      "exception": "ValueError",
+      "reason": "command"
+    },
+    {
+      "control": "raw nora.csv serial",
+      "exception": "ValueError",
+      "reason": "timeline"
+    },
+    {
+      "control": "raw nora.csv gear",
+      "exception": "ValueError",
+      "reason": "official pose"
+    },
+    {
+      "control": "raw nora.csv charged_bytes",
+      "exception": "ValueError",
+      "reason": "mixed upload or mirror data"
+    },
+    {
+      "control": "raw nora.csv shot",
+      "exception": "ValueError",
+      "reason": "timeline"
+    },
+    {
+      "control": "raw route218.csv arm",
+      "exception": "ValueError",
+      "reason": "pipeline switch"
+    },
+    {
+      "control": "raw route218.csv library",
+      "exception": "ValueError",
+      "reason": "pipeline switch"
+    },
+    {
+      "control": "raw route218.csv resources",
+      "exception": "ValueError",
+      "reason": "pipeline switch"
+    },
+    {
+      "control": "results model",
+      "exception": "ValueError",
+      "reason": "mixed model"
+    },
+    {
+      "control": "results content",
+      "exception": "ValueError",
+      "reason": "scene"
+    },
+    {
+      "control": "results q",
+      "exception": "ValueError",
+      "reason": "bad group"
+    },
+    {
+      "control": "results p",
+      "exception": "ValueError",
+      "reason": "bad group"
+    },
+    {
+      "control": "results stage",
+      "exception": "ValueError",
+      "reason": "bad group"
+    },
+    {
+      "control": "results rt",
+      "exception": "ValueError",
+      "reason": "RT or FX mismatch"
+    },
+    {
+      "control": "results dimensions",
+      "exception": "ValueError",
+      "reason": "size"
+    },
+    {
+      "control": "results spatial_fx",
+      "exception": "ValueError",
+      "reason": "RT or FX mismatch"
+    },
+    {
+      "control": "results selector_count",
+      "exception": "ValueError",
+      "reason": "wrong runtime selection"
+    },
+    {
+      "control": "results library",
+      "exception": "ValueError",
+      "reason": "wrong runtime selection"
+    },
+    {
+      "control": "results letter",
+      "exception": "ValueError",
+      "reason": "slot"
+    },
+    {
+      "control": "results order",
+      "exception": "ValueError",
+      "reason": "slot"
+    },
+    {
+      "control": "results all_last",
+      "exception": "ValueError",
+      "reason": "clock"
+    },
+    {
+      "control": "results first60_frames",
+      "exception": "ValueError",
+      "reason": "clock"
+    },
+    {
+      "control": "results city_vs_45",
+      "exception": "ValueError",
+      "reason": "target"
+    },
+    {
+      "control": "results slow_vs_30",
+      "exception": "ValueError",
+      "reason": "target"
+    },
+    {
+      "control": "results origin",
+      "exception": "ValueError",
+      "reason": "arm or letter"
+    },
+    {
+      "control": "results selected",
+      "exception": "ValueError",
+      "reason": "arm or letter"
+    },
+    {
+      "control": "results candidate",
+      "exception": "ValueError",
+      "reason": "arm or letter"
+    },
+    {
+      "control": "results slot",
+      "exception": "ValueError",
+      "reason": "slot"
+    },
+    {
+      "control": "results arm",
+      "exception": "ValueError",
+      "reason": "arm or letter"
+    },
+    {
+      "control": "results drift",
+      "exception": "ValueError",
+      "reason": "mixed drift"
+    },
+    {
+      "control": "results missing_callbacks",
+      "exception": "ValueError",
+      "reason": "invalid condition"
+    },
+    {
+      "control": "results block_issues",
+      "exception": "ValueError",
+      "reason": "flags"
+    },
+    {
+      "control": "results heat_run",
+      "exception": "ValueError",
+      "reason": "invalid condition"
+    },
+    {
+      "control": "results trial_plan",
+      "exception": "ValueError",
+      "reason": "mixed trial_plan"
+    },
+    {
+      "control": "results run",
+      "exception": "ValueError",
+      "reason": "reused flight"
+    },
+    {
+      "control": "results east_sample_n",
+      "exception": "ValueError",
+      "reason": "bin coverage"
+    },
+    {
+      "control": "duplicate take",
+      "exception": "ValueError",
+      "reason": "reused flight"
+    },
+    {
+      "control": "missing group member",
+      "exception": "ValueError",
+      "reason": "incomplete fD"
+    },
+    {
+      "control": "misplaced order",
+      "exception": "ValueError",
+      "reason": "slot"
+    }
+  ]
+}

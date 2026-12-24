@@ -1,0 +1,465 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,10 +1,10 @@
+-//! 07/S6 R15. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R16. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+ use super::light07::{self, guard_build, DOMAIN, ORIGIN_LIFT, PAD};
+ use std::sync::{
+-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
++    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+     Arc, OnceLock,
+ };
+ 
+@@ -1170,7 +1170,9 @@
+     ) -> Result<super::admit07::Impact07, Reason> {
+         use super::admit07::{Impact07, Region07};
+         use super::shadow07::{blocks_dirty, town_shadow_bounds};
+-        if self.base != Some(base.key) || motion.iter().any(|p| p.id == 0) {
++        if self.base != Some(base.key) || self.log.base() != Some(base.key.snapshot)
++            || motion.iter().any(|p| p.id == 0)
++        {
+             return Err(Reason::MissingImpact);
+         }
+         // C02 emits at most three records per Move. Allow for Vec growth
+@@ -1976,7 +1978,57 @@
+         if !deps.valid(key, &view) || !paths.permits(key, deps) {
+             return Err(Error::Mismatch);
+         }
++        // Both frozen hosts use this exact empty-inventory route, including
++        // reactivation after cancellation. Never infer an empty local edit
++        // from the absence of an object catalogue.
++        if inventory.objects.is_empty() && motion.is_empty() {
++            return self.host_full(key, view, deps, source.ok_or(Error::Mismatch)?, paths);
++        }
+         self.prepare(key, view, inventory, motion, Some(deps.columns), Some(deps), source, Some(paths), None)
++    }
++
++    /// Precondition: the owner has already advanced the committed snapshot
++    /// fence, even when this attempt may fail admission. Keep the very same
++    /// CanonLight07 that was used to price this direction: the C02 grant
++    /// itself does not carry the fourth component.
++    pub fn begin_host_paths(
++        &mut self,
++        key: Key,
++        view: View,
++        deps: Dependencies,
++        source: AsStamp,
++        paths: PathChoice,
++        canon: &super::admit07::CanonLight07,
++        grant: &super::admit07::BudgetGrant07,
++        admitted: &super::admit07::Ticketed,
++    ) -> Result<Plan, Error> {
++        use super::admit07::{budget_matches_canon, Period};
++        let period = if canon.day() { Period::Day } else { Period::Dusk };
++        if !budget_matches_canon(grant, canon, source.snapshot)
++            || !admitted.view_checked || admitted.period != period as u32
++            || admitted.admit.day != canon.day() || admitted.admit.key_sun != canon.key_sun()
++            || key.inputs.projection.sun != canon.key_sun() || view.s.map(f32::to_bits) != canon.key_sun()
++            || deps.sun_w != canon.uniform().w().to_bits()
++            || key.inputs.light.id != (if canon.day() { 1 } else { 2 })
++            || !deps.valid(key, &view) || !paths.permits(key, deps)
++        {
++            return Err(Error::Mismatch);
++        }
++        self.host_full(key, view, deps, source, paths)
++    }
++
++    fn host_full(
++        &mut self, key: Key, view: View, deps: Dependencies, source: AsStamp, paths: PathChoice,
++    ) -> Result<Plan, Error> {
++        if !source.matches(key) || !light07::sun_gate(f32::from_bits(deps.sun_w))
++            || view.s[1] < super::admit07::ADMIT_MIN_SIN
++        {
++            return Err(Error::Mismatch);
++        }
++        // A forced global permit has no LocalGate and carries no partial
++        // evidence. prepare also matches the original request on reissue.
++        self.prepare(key, view, Inventory::default(), &[], Some(deps.columns), Some(deps),
++            Some(source), Some(paths), Some((0, None)))
+     }
+ 
+     /// Compatibility entry without a stamped C02 log. Full rebuild only.
+@@ -3031,6 +3083,11 @@
+ #[derive(Debug, Default)]
+ struct PoolIdentity {
+     closed: AtomicBool,
++    // Terminal ownership loss differs from an orderly abandon: the latter
++    // remains chargeable and can still retire old readers.
++    lost: AtomicBool,
++    published: AtomicUsize,
++    cap: u32,
+     retired_through: AtomicU64,
+ }
+ 
+@@ -3073,18 +3130,147 @@
+ /// Budget the maximum number of retirees during this admission window.
+ /// This bounds requests, not allocator overhead or storage owned by P2.
+ pub fn direct_bound(page_cap: u32, ring_max: usize, retiring: usize) -> Option<u64> {
+-    direct_bytes(page_cap, ring_max.checked_add(retiring)?.checked_add(1)?)
++    Some(direct_charge(page_cap, ring_max, retiring)?.total_bytes)
+ }
+ 
+ pub fn direct_allocations(page_cap: u32, leases: usize) -> Option<u64> {
+     direct_heap_bytes(page_cap, leases)?;
++    let count = u64::try_from(leases).ok()?;
++    // One Ticket state per lease (including the pending candidate).
++    // A quarantined STAGING job can outlive its replacement request.
++    // No array or bitmap allocation is needed in a zero-page pool.
+     if page_cap == 0 {
+-        Some(1)
++        count.checked_add(2)
+     } else {
+-        4u64.checked_add(u64::try_from(leases).ok()?)
++        count.checked_mul(2)?.checked_add(5)
++    }
++}
++
++/// One accounting window, including the temporary lease checked before a
++/// flip. P2 owns the buffers, its container slack and workspace separately.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DirectCharge {
++    pub total_bytes: u64,
++    pub heap_bytes: u64,
++    pub allocations: u64,
++    pub leases: usize,
++}
++
++impl DirectCharge {
++    pub fn with_meta(self, per_alloc_meta: u64) -> Option<u64> {
++        self.total_bytes.checked_add(self.allocations.checked_mul(per_alloc_meta)?)
++    }
++}
++
++/// A job and its cleanup retry share one Ticket. Allow one more ticket
++/// while the next request awaits admission. They can never hold two
++/// candidate bitmaps at once. The resident shares its directory ticket.
++pub fn direct_charge(page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge> {
++    use std::alloc::Layout;
++    if ring_max == 0 {
++        return None;
++    }
++    let leases = ring_max.checked_add(retiring)?.checked_add(1)?;
++    let (ticket, _) = Layout::new::<[usize; 2]>().extend(Layout::new::<AtomicU8>()).ok()?;
++    let tickets = ticket.pad_to_align().size().checked_mul(leases.checked_add(1)?)?;
++    let heap_bytes = direct_heap_bytes(page_cap, leases)?
++        .checked_add(u64::try_from(tickets).ok()?)?;
++    let total_bytes = heap_bytes.checked_add(payload::<SlotLedger>(1)?)?
++        .checked_add(payload::<DirectOwner>(1)?)?
++        .checked_add(payload::<Ticket>(1)?)?
++        .checked_add(payload::<SlotLease>(leases)?)?;
++    Some(DirectCharge {
++        total_bytes,
++        heap_bytes,
++        allocations: direct_allocations(page_cap, leases)?,
++        leases,
++    })
++}
++
++/// Retained by the owner while the sole ledger is in a worker. No access
++/// to slots, no authorization to bind, no second allocation. One handle
++/// per physical pool, independent of the published light or current Key.
++#[derive(Debug)]
++pub struct DirectOwner(Arc<PoolIdentity>);
++
++impl DirectOwner {
++    pub fn matches(&self, ledger: &SlotLedger) -> bool {
++        Arc::ptr_eq(&self.0, &ledger.identity) && !self.0.lost.load(Ordering::Acquire)
++    }
++
++    /// Under P2's frame lock. Only the frame owner can publish/retire.
++    /// A checked-out writer can fill staged slots but cannot grow storage.
++    pub fn charge(&self, page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge> {
++        let active = self.0.published.load(Ordering::Acquire);
++        if self.0.cap != page_cap || self.0.lost.load(Ordering::Acquire)
++            || active.checked_sub(retiring)? > ring_max
++        {
++            return None;
++        }
++        direct_charge(page_cap, ring_max, retiring)
+     }
+ }
+ 
++/// None means a missing or inconsistent charge. It never means "no cost".
++/// Use only for Direct. A known loan and a dropped ledger are distinct.
++pub fn retained_direct(
++    ledger: Option<&SlotLedger>, owner: Option<&DirectOwner>,
++    page_cap: u32, ring_max: usize, retiring: usize,
++) -> Option<DirectCharge> {
++    let Some(ledger) = ledger else {
++        return owner?.charge(page_cap, ring_max, retiring);
++    };
++    if owner.is_some_and(|o| !o.matches(ledger)) {
++        return None;
++    }
++    let charge = ledger.owner().charge(page_cap, ring_max, retiring)?;
++    let actual = ledger.usage()?;
++    if actual.heap_bytes > charge.heap_bytes || actual.total_bytes > charge.total_bytes {
++        return None;
++    }
++    Some(charge)
++}
++
++/// One physical pool in the owner's inventory. The current and previous
++/// DIR of a shared POOL are one item. A replacement POOL is another.
++pub struct DirectPool<'a> {
++    pub ledger: Option<&'a SlotLedger>,
++    pub owner: Option<&'a DirectOwner>,
++    pub page_cap: u32,
++    pub ring_max: usize,
++    pub retiring: usize,
++}
++
++impl DirectPool<'_> {
++    fn identity(&self) -> Option<&Arc<PoolIdentity>> {
++        self.ledger.map(|l| &l.identity).or_else(|| self.owner.map(|o| &o.0))
++    }
++}
++
++/// The expected count comes from the physical resource registry, including
++/// abandoned pools not yet destroyed. Reject missing and duplicated owners
++/// instead of allowing two references to one pool to hide a missing one.
++pub fn retained_direct_total(
++    pools: &[DirectPool<'_>], expected_pools: usize, per_alloc_meta: u64,
++) -> Option<u64> {
++    if pools.len() != expected_pools {
++        return None;
++    }
++    let mut total = 0u64;
++    for (i, pool) in pools.iter().enumerate() {
++        let identity = pool.identity()?;
++        for other in &pools[..i] {
++            if Arc::ptr_eq(identity, other.identity()?) {
++                return None;
++            }
++        }
++        let charge = retained_direct(pool.ledger, pool.owner, pool.page_cap,
++            pool.ring_max, pool.retiring)?;
++        total = total.checked_add(charge.with_meta(per_alloc_meta)?)?;
++    }
++    Some(total)
++}
++
+ /// Snapshot between mutations under the sole writer. Heap sizes use Vec
+ /// capacity. Inline sizes only cover occupied records, not P2 container
+ /// slack. Abandoned bytes are a subset of total_bytes, never a surcharge.
+@@ -3129,6 +3315,7 @@
+ #[derive(Debug)]
+ pub struct SlotLedger {
+     identity: Arc<PoolIdentity>,
++    lease_limit: usize,
+     leases: usize,
+     // Moved ring -> retiring leases retain their heap charge. Only a
+     // successful retirement frees a bitmap and removes its charge.
+@@ -3160,6 +3347,7 @@
+         // surviving lease pin a new frame without its physical owner.
+         // Never clear, recycle, or synthesize completion here. Submitted
+         // buffers retain their own immutable resources independently.
++        self.identity.lost.store(true, Ordering::Release);
+         self.identity.closed.store(true, Ordering::Release);
+         if let Some(ticket) = &self.job {
+             let _ = ticket.revoke(Revoker::Ledger);
+@@ -3183,6 +3371,15 @@
+     retired: bool,
+ }
+ 
++impl Drop for SlotLease {
++    fn drop(&mut self) {
++        // Never manufacture a completion when a queued lease is lost.
++        if !self.retired {
++            self.identity.lost.store(true, Ordering::Release);
++        }
++    }
++}
++
+ impl SlotLease {
+     pub fn heap_bytes(&self) -> Option<u64> {
+         payload::<u64>(self.held.capacity())
+@@ -3219,7 +3416,8 @@
+     }
+ 
+     pub fn matches_abi(&self, key: Key, ticket: layout::Ticket, abi: u32) -> bool {
+-        !self.retired && !self.identity.closed.load(Ordering::Acquire) && self.ticket.authorized()
++        !self.retired && !self.identity.closed.load(Ordering::Acquire)
++            && !self.identity.lost.load(Ordering::Acquire) && self.ticket.authorized()
+             && layout::abi_agree(&[self.abi, self.header[layout::H_MAGIC], abi]) == Some(abi)
+             && key == self.key && key.snapshot != 0 && key.epoch != 0
+             && self.ticket.layout_ticket() == ticket
+@@ -3269,6 +3467,10 @@
+ }
+ 
+ impl SlotLedger {
++    pub fn owner(&self) -> DirectOwner {
++        DirectOwner(self.identity.clone())
++    }
++
+     /// R14 component only. Use this when summing individually visited leases.
+     pub fn ledger_heap_bytes(&self) -> Option<u64> {
+         ledger_storage(self.slots.capacity(), self.free.capacity(), self.staged.capacity())
+@@ -3281,6 +3483,12 @@
+     }
+ 
+     pub fn usage(&self) -> Option<DirectUsage> {
++        if self.identity.lost.load(Ordering::Acquire)
++            || self.identity.published.load(Ordering::Acquire) != self.leases
++            || self.leases > self.lease_limit
++        {
++            return None;
++        }
+         let closed = self.abandoned();
+         let available = self.free.len().checked_sub(self.remaining)?;
+         let accounted = self.held_pages.checked_add(self.staged.len())?
+@@ -3311,6 +3519,15 @@
+             total_bytes,
+             abandoned_bytes: if closed { total_bytes } else { 0 },
+         })
++    }
++
++    /// Limit the lifetime of a single admission to its prepaid lease
++    /// count. Failed retirements remain charged and can block a new job.
++    pub fn new_bounded(cap: u32, ring_max: usize, retiring_budget: usize) -> Result<Self, Error> {
++        let bound = direct_charge(cap, ring_max, retiring_budget).ok_or(Error::InvalidInput)?;
++        let mut ledger = Self::new(cap)?;
++        ledger.lease_limit = bound.leases - 1;
++        Ok(ledger)
+     }
+ 
+     pub fn new(cap: u32) -> Result<Self, Error> {
+@@ -3320,18 +3537,25 @@
+         let mut slots = reserved(cap as usize)?;
+         slots.resize(cap as usize, Slot::default());
+         let mut free = reserved(cap as usize)?;
++        let staged = reserved::<u32>(cap as usize)?;
++        // The preallocation model is a hard limit on Vec payload, even
++        // if an allocator chooses to return more elements than requested.
++        if [slots.capacity(), free.capacity(), staged.capacity()] != [cap as usize; 3] {
++            return Err(Error::Allocation);
++        }
+         free.extend((0..cap).rev());
+         for (i, &slot) in free.iter().enumerate() {
+             slots[slot as usize].owner = i as u32;
+         }
+         Ok(Self {
+-            identity: Arc::new(PoolIdentity::default()),
++            identity: Arc::new(PoolIdentity { cap, ..PoolIdentity::default() }),
++            lease_limit: usize::MAX,
+             leases: 0,
+             lease_heap: 0,
+             held_pages: 0,
+             slots,
+             free,
+-            staged: reserved(cap as usize)?,
++            staged,
+             job: None,
+             cleanup: None,
+             resident: None,
+@@ -3350,7 +3574,7 @@
+     }
+ 
+     pub fn free_count(&self) -> usize {
+-        if self.abandoned() {
++        if self.abandoned() || self.identity.lost.load(Ordering::Acquire) {
+             return 0;
+         }
+         // Reserved but not yet emitted slots stay on top of the private
+@@ -3429,6 +3653,9 @@
+     }
+ 
+     pub fn begin(&mut self, plan: &Plan) -> Result<(), Error> {
++        if self.identity.lost.load(Ordering::Acquire) || self.leases >= self.lease_limit {
++            return Err(Error::Exhausted);
++        }
+         if self.abandoned() || self.cleanup_pending() || self.job.is_some() || !plan.ticket.live() {
+             return Err(Error::Stale);
+         }
+@@ -3947,7 +4174,7 @@
+     }
+ 
+     fn validated_lease(&self, plan: &Plan, dir: &DirBuf) -> Result<SlotLease, Error> {
+-        if self.leases == usize::MAX {
++        if self.leases >= self.lease_limit || self.identity.lost.load(Ordering::Acquire) {
+             return Err(Error::Exhausted);
+         }
+         if self.failed || self.remaining != 0 || self.cluster.is_some()
+@@ -3984,6 +4211,9 @@
+         })?;
+         // P1 and checked_pages reject duplicates. A stray STAGING page cannot
+         // disappear silently on a partial upload or a changed slot budget.
++        if held.capacity() != self.slots.len().div_ceil(64) {
++            return Err(Error::Allocation);
++        }
+         if fresh != self.staged.len() || named != dir.words[layout::H_PAGES_USED] as usize {
+             return Err(Error::Mismatch);
+         }
+@@ -4015,7 +4245,8 @@
+             held,
+             header,
+             last_use: 0,
+-            retired: false,
++            // Unregistered until all fallible charge checks have passed.
++            retired: true,
+         })
+     }
+ 
+@@ -4075,7 +4306,7 @@
+         // refuse until the lease and all ownership checks are complete.
+         let mut result = Err(Error::Mismatch);
+         let published = tracker.commit(plan, frame, dir, logical_pool_words, true, || {
+-            let lease = match self.validated_lease(plan, dir) {
++            let mut lease = match self.validated_lease(plan, dir) {
+                 Ok(lease) => lease,
+                 Err(error) => {
+                     result = Err(error);
+@@ -4107,6 +4338,8 @@
+             self.fork_epoch = None;
+             self.leases += 1;
+             self.lease_heap = next_heap;
++            lease.retired = false;
++            self.identity.published.store(self.leases, Ordering::Release);
+             self.resident = Some((lease.key, lease.ticket.clone()));
+             result = Ok(lease);
+             true
+@@ -4195,6 +4428,7 @@
+         lease.held = Vec::new();
+         self.lease_heap = next_heap;
+         lease.retired = true;
++        self.identity.published.store(self.leases, Ordering::Release);
+         self.identity.retired_through.store(completed, Ordering::Release);
+         Ok(())
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,9 +1,9 @@
+-"""Stage the sibling S6 R15 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R16 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "7c1bcc83e2f4836051cf73a42b2c2ec01b4fda41f5617477b02c5a76cb20fd86"
++PAYLOAD = "6d029360474ccd98314796578749b9e152f808366d772b7c7a4d88a55cd1e80f"
+ 
+ 
+ def _host(apple: Path):
+@@ -47,7 +47,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R15 snapshot")
++        raise ValueError("S6 must be loaded from the selected R16 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -79,8 +79,8 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R15.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R15 payload drift")
++    if not module.startswith(b"//! 07/S6 R16.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R16 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():

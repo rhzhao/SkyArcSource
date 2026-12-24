@@ -1,0 +1,75 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -4939,11 +4939,11 @@
+         {
+             uint _e50 = j_1;
+             uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+             float _e61 = blocks[index_3 + 2u].w;
+             if (_e61 < 0.0) {
+                 continue;
+             }
++            metal::float4 b_7 = blocks[index_3];
+             metal::float4 halfSize = blocks[index_3 + 1u];
+             metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+             metal::float2 q_16 = p_29.xz - b_7.xz;
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -4935,11 +4935,11 @@
+         {
+             uint _e50 = j_1;
+             uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+             float _e61 = blocks[index_3 + 2u].w;
+             if (_e61 < 0.0) {
+                 continue;
+             }
++            metal::float4 b_7 = blocks[index_3];
+             metal::float4 halfSize = blocks[index_3 + 1u];
+             metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+             metal::float2 q_16 = p_29.xz - b_7.xz;
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -4935,11 +4935,11 @@
+         {
+             uint _e50 = j_1;
+             uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+             float _e61 = blocks[index_3 + 2u].w;
+             if (_e61 < 0.0) {
+                 continue;
+             }
++            metal::float4 b_7 = blocks[index_3];
+             metal::float4 halfSize = blocks[index_3 + 1u];
+             metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+             metal::float2 q_16 = p_29.xz - b_7.xz;
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -4936,11 +4936,11 @@
+         {
+             uint _e50 = j_1;
+             uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+             float _e61 = blocks[index_3 + 2u].w;
+             if (_e61 < 0.0) {
+                 continue;
+             }
++            metal::float4 b_7 = blocks[index_3];
+             metal::float4 halfSize = blocks[index_3 + 1u];
+             metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+             metal::float2 q_16 = p_29.xz - b_7.xz;
+--- a/night.metal
++++ b/night.metal
+@@ -4936,11 +4936,11 @@
+         {
+             uint _e50 = j_1;
+             uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+             float _e61 = blocks[index_3 + 2u].w;
+             if (_e61 < 0.0) {
+                 continue;
+             }
++            metal::float4 b_7 = blocks[index_3];
+             metal::float4 halfSize = blocks[index_3 + 1u];
+             metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+             metal::float2 q_16 = p_29.xz - b_7.xz;

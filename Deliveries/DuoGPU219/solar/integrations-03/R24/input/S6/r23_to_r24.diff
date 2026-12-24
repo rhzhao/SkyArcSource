@@ -1,0 +1,368 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R23. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R24. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -1174,7 +1174,7 @@
+     pub fn matches(self, key: Key) -> bool {
+         self.snapshot != 0 && self.snapshot == key.snapshot
+             && self.city != 0 && self.city == key.city
+-            && self.resource.version != 0 && self.resource == key.inputs.resource
++            && self.resource.id != 0 && self.resource.version != 0 && self.resource == key.inputs.resource
+             && self.byte_len().is_ok()
+     }
+ }
+@@ -1579,6 +1579,9 @@
+ pub struct Plan {
+     impact: Option<super::admit07::Impact07>,
+     ticket: Ticket,
++    // A replacement must enter the same ledger before touching even
++    // private pages. This shares the existing physical identity only.
++    direct_pool: Option<Arc<PoolIdentity>>,
+     path_state: AtomicU8,
+     local: Option<Arc<LocalGate>>,
+     base: Option<Arc<Scene>>,
+@@ -2195,6 +2198,9 @@
+     drain_location: Option<usize>,
+     direct_owner: Option<DirectOwner>,
+     issued: Option<Ticket>,
++    // One-shot right to report a failure of issued. Neither a producer
++    // rejection nor a repeated abort grants this right on its own.
++    fault_pending: bool,
+     withdrawal: Option<Withdrawal>,
+     disabled: bool,
+     published: Option<Arc<Scene>>,
+@@ -2234,16 +2240,71 @@
+ /// A missing stamp is allowed only for an untracked, table-less A frame.
+ /// Err means NoCommit; never translate it into a table miss.
+ pub fn freeze_scene<'a>(
++    current: Option<super::admit07::SceneStamps07>,
++    confirmed: u32,
++    directions: impl IntoIterator<Item = &'a Tracker>,
++) -> Result<Option<super::admit07::SceneStamps07>, Error> {
++    freeze_inputs(current, None, confirmed, directions)
++}
++
++/// The two frozen hosts publish a single immutable AS, blocks and lights
++/// together. The richer stamp comes from the publisher, never the table.
++/// Other publishers must pass their four independent stamps to freeze_scene.
++/// Consume the result under the same Slot lock before any job settlement.
++pub fn freeze_host<'a>(
++    stamp: Option<AsStamp>,
++    confirmed: u32,
++    directions: impl IntoIterator<Item = &'a Tracker>,
++) -> Result<super::admit07::World07, Error> {
++    use super::admit07::{SceneStamps07, World07};
++    let current = stamp.map(|s| SceneStamps07 {
++        publisher: s.snapshot, accel: s.snapshot, blocks: s.snapshot, lights: s.snapshot,
++    });
++    Ok(match freeze_inputs(current, stamp, confirmed, directions)? {
++        Some(now) => World07::Known(now),
++        None => World07::Unknown,
++    })
++}
++
++fn freeze_inputs<'a>(
+     current: Option<super::admit07::SceneStamps07>,
++    source: Option<AsStamp>,
+     confirmed: u32,
+     directions: impl IntoIterator<Item = &'a Tracker>,
+ ) -> Result<Option<super::admit07::SceneStamps07>, Error> {
+     use super::admit07::{frame_scene, FrameScene07};
++    if source.is_some_and(|s| s.snapshot == 0 || s.city == 0 || s.resource.id == 0
++        || s.resource.version == 0 || s.byte_len().is_err())
++    {
++        return Err(Error::InvalidInput);
++    }
+     let mut floor = confirmed;
+     let mut tracked = false;
++    let mut known = source;
+     for t in directions {
+         tracked = true;
+         floor = floor.max(t.scene_floor());
++        // Only compare sources which claim this very snapshot. A pending
++        // newer edit does not advance the publisher, nor does a stale
++        // direction prevent a coherent new world from taking A.
++        let Some(now) = current else { continue };
++        let base = t.published.as_ref().map(|s| (s.key, s.source));
++        let latest = t.latest.map(|k| (k, t.latest_source));
++        for (key, recorded) in [base, latest].into_iter().flatten() {
++            if key.snapshot != now.publisher {
++                continue;
++            }
++            let Some(actual) = recorded else {
++                if source.is_some() || t.latest_paths.is_some() {
++                    return Err(Error::Mismatch);
++                }
++                continue;
++            };
++            if !actual.matches(key) || known.is_some_and(|s| s != actual) {
++                return Err(Error::Mismatch);
++            }
++            known = Some(actual);
++        }
+     }
+     match current {
+         None if tracked || floor != 0 => Err(Error::Mismatch),
+@@ -2273,6 +2334,7 @@
+     /// edit uses begin() which performs its own invalidation.
+     /// No late worker can restore eligibility; resume needs a fresh epoch.
+     pub fn cancel(&mut self) {
++        self.fault_pending = false;
+         self.fork_for = None;
+         Self::revoke(&mut self.owner);
+         Self::revoke(&mut self.previous);
+@@ -2318,7 +2380,7 @@
+         // resume can only build afresh; a withdrawn recipe stays disabled.
+     }
+ 
+-    /// R23. Hold Slot then the corresponding Solar, never wait on a job
++    /// Hold Slot then the corresponding Solar, never wait on a job
+     /// under either lock. The host joins the old writer and returns every
+     /// scratch loan before passing true. A missing live is NOT a receipt
+     /// for earlier ring uses, unpublished work or retiring Direct leases.
+@@ -2370,6 +2432,7 @@
+             return Err(Refuse::Ledger(Error::Stale));
+         }
+         self.drain_location = Some(location);
++        self.fault_pending = false;
+         self.draining = true;
+         if !writers_exited || before.ledger_lent || !before.ledger_known {
+             return Ok(Drain::Waiting);
+@@ -2477,6 +2540,7 @@
+             return Err(Error::Stale);
+         }
+         self.minimum_snapshot = snapshot;
++        self.fault_pending = false;
+         if self.owner.as_ref().is_some_and(|t| t.stamp.snapshot < snapshot) {
+             self.fork_for = self.owner.as_ref()
+                 .filter(|t| t.authorized() && self.published.as_ref().is_some_and(|s|
+@@ -2521,13 +2585,48 @@
+         ticket.reject_build()?;
+         self.owner = None;
+         Ok(())
++    }
++
++    fn latest_attempt(&self, t: &Ticket) -> bool {
++        self.pool.is_some() && self.pool == t.pool && !self.draining && !self.withdrawn()
++            && t.stamp.snapshot >= self.scene_floor()
++            && self.issued.as_ref().is_some_and(|issued| issued.same(t))
++            && self.latest.is_some_and(|key|
++                key.snapshot == t.stamp.snapshot && key.epoch == t.stamp.epoch)
+     }
+ 
++    /// For asynchronous failure attribution only. P2 may already have
++    /// stopped this writer. A cancelled or superseded owner is different.
++    pub fn owns_attempt(&self, t: &Ticket) -> bool {
++        self.latest_attempt(t) && self.owner.as_ref().is_some_and(|p| p.same(t))
++            && matches!(t.state.load(Ordering::Acquire), BUILDING | STAGING | REVOKED)
++    }
++
++    /// Call after joining a genuine failed attempt, before ordinary abort.
++    /// Store the actual ticket with the diagnostic until the next poll.
++    pub fn abort_fault(&mut self, t: &Ticket) -> bool {
++        if !self.owns_attempt(t) || self.abort(t).is_err() {
++            return false;
++        }
++        self.fault_pending = t.revoked() && self.latest_attempt(t);
++        self.fault_pending
++    }
++
++    /// A late callback with the wrong ticket cannot consume another
++    /// attempt's notification. The decision to withdraw belongs under
++    /// this same lock, with a fresh matching external world.
++    pub fn take_fault(&mut self, t: &Ticket) -> bool {
++        if !self.fault_pending || self.owner.is_some() || !t.revoked()
++            || !self.latest_attempt(t)
++        {
++            return false;
++        }
++        self.fault_pending = false;
++        true
++    }
++
+     pub fn current(&self, t: &Ticket) -> bool {
+-        self.pool == t.pool && !self.draining && !self.withdrawn()
+-            && t.stamp.snapshot >= self.minimum_snapshot
+-            && self.owner.as_ref().is_some_and(|p| p.same(t))
+-            && t.live()
++        self.latest_attempt(t) && self.owner.as_ref().is_some_and(|p| p.same(t)) && t.live()
+     }
+ 
+     fn ready(&self) -> bool {
+@@ -2538,13 +2637,17 @@
+     /// An old ticket may still serve its own, fully retained scene while a
+     /// different light is building. Never transplant that ticket to a new AS.
+     pub fn authorized_ticket(&self, key: Key) -> Option<&Ticket> {
+-        if self.withdrawn() || key.snapshot < self.minimum_snapshot
++        if self.withdrawn() || self.draining || self.unpinned || key.snapshot < self.minimum_snapshot
+             || self.published.as_ref()?.key != key
++            || self.direct_owner.as_ref().is_some_and(|o|
++                o.0.closed.load(Ordering::Acquire) || o.0.lost.load(Ordering::Acquire))
+         {
+             return None;
+         }
++        let physical = self.resident_ticket.as_ref()?;
+         self.owner.iter().chain(self.previous.iter()).find(|t| {
+-            t.authorized() && t.stamp.snapshot == key.snapshot && t.stamp.epoch == key.epoch
++            self.pool == t.pool && physical.same(t) && t.authorized()
++                && t.stamp.snapshot == key.snapshot && t.stamp.epoch == key.epoch
+         })
+     }
+ 
+@@ -2800,6 +2903,17 @@
+         }
+         if self.draining {
+             return Err(Error::Stale);
++        }
++        // A tracker cannot migrate between physical backends. Replacement
++        // of an abandoned Direct pool starts a new Pair, even at the same
++        // snapshot and capacity. Do not spend an epoch on such a request.
++        if self.direct_owner.as_ref().is_some_and(|o|
++            o.0.closed.load(Ordering::Acquire) || o.0.lost.load(Ordering::Acquire))
++            || self.latest_deps.is_some_and(|old|
++                deps.map(|d| d.direct) != Some(old.direct))
++            || (self.direct_owner.is_some() && !deps.is_some_and(|d| d.direct))
++        {
++            return Err(Error::Mismatch);
+         }
+         if let Some(choice) = paths {
+             let required = choice.withdrawal_mask();
+@@ -2941,6 +3055,7 @@
+         }
+         let mut plan = Plan {
+             impact,
++            direct_pool: self.direct_owner.as_ref().map(|o| Arc::clone(&o.0)),
+             path_state: AtomicU8::new(UNREPORTED),
+             local: None,
+             ticket: Ticket {
+@@ -3007,6 +3122,7 @@
+             self.pool = std::num::NonZeroU32::new(next.key.epoch).map(PoolId);
+         }
+         plan.ticket.pool = self.pool;
++        self.fault_pending = false;
+         self.issued = Some(plan.ticket.clone());
+         self.fork_for = None;
+         if self.keep_previous && self.owner.as_ref().is_some_and(Ticket::authorized) {
+@@ -4139,10 +4255,11 @@
+     let heap_bytes = direct_heap_bytes(page_cap, leases)?
+         .checked_add(ticket_storage(leases.checked_add(1)?)?)?;
+     let total_bytes = heap_bytes.checked_add(payload::<SlotLedger>(1)?)?
+-        // P2 loan credential plus Tracker's retirement witness. They
+-        // reference the same allocation, as do issued and resident tickets
+-        // for a freshly published generation. Charge inline handles only.
++        // P2 loan credential, Tracker witness and pending plan handles
++        // share one allocation. Include the replacement request while a
++        // discarded plan is still held for cleanup. No extra Arc payload.
+         .checked_add(payload::<DirectOwner>(2)?)?
++        .checked_add(payload::<Option<Arc<PoolIdentity>>>(leases.checked_add(1)?)?)?
+         .checked_add(payload::<Ticket>(2)?)?
+         .checked_add(payload::<SlotLease>(leases)?)?;
+     Some(DirectCharge {
+@@ -4633,7 +4750,9 @@
+     /// Includes leases for a header with no fine pages. An uncleared
+     /// private page can die with its allocation, never on a free list.
+     pub fn drained(&self) -> bool {
+-        self.abandoned() && self.outstanding_leases() == 0 && self.lease_heap == 0
++        self.abandoned() && !self.identity.lost.load(Ordering::Acquire)
++            && self.identity.published.load(Ordering::Acquire) == 0
++            && self.outstanding_leases() == 0 && self.lease_heap == 0
+             && self.held_pages == 0
+             && self.job.is_none() && self.resident.is_none() && self.fork_epoch.is_none()
+             && self.cleanup.is_none() && self.remaining == 0 && self.cluster.is_none()
+@@ -4656,7 +4775,9 @@
+     /// Preflight before P2 gives up a candidate, borrows the workspace or
+     /// mutates the fork. A busy ledger does not cancel its current writer.
+     pub fn can_begin(&self, plan: &Plan) -> Result<(), Error> {
+-        if self.pool.is_some() && self.pool != plan.ticket.pool {
++        if plan.ticket.pool.is_none() || (self.pool.is_some() && self.pool != plan.ticket.pool)
++            || plan.direct_pool.as_ref().is_some_and(|p| !Arc::ptr_eq(p, &self.identity))
++        {
+             return Err(Error::Mismatch);
+         }
+         if self.identity.lost.load(Ordering::Acquire) || self.leases >= self.lease_limit {
+@@ -4701,7 +4822,9 @@
+     }
+ 
+     fn owns(&self, plan: &Plan) -> bool {
+-        self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
++        self.pool == plan.ticket.pool
++            && plan.direct_pool.as_ref().map_or(true, |p| Arc::ptr_eq(p, &self.identity))
++            && self.job.as_ref().is_some_and(|t| t.same(plan.ticket()))
+     }
+ 
+     /// S3 strip entry, including strips with no admitted fine page.
+@@ -5251,10 +5374,13 @@
+     /// A short mapping by itself is retryable. Only the physical owner
+     /// may classify the exact failed private page as unusable for life.
+     pub fn blocked_private(&self) -> Option<(&Ticket, u32)> {
+-        if self.clear_left != 0 {
++        let ticket = self.cleanup.as_ref()?;
++        if self.clear_left != 0 || self.pool != ticket.pool || !ticket.revoked()
++            || self.abandoned() || self.identity.lost.load(Ordering::Acquire)
++        {
+             return None;
+         }
+-        Some((self.cleanup.as_ref()?, *self.staged.last()?))
++        Some((ticket, *self.staged.last()?))
+     }
+ 
+     pub fn quarantine_private(&mut self, ticket: &Ticket, index: u32) -> Result<(), Error> {
+@@ -5490,7 +5616,7 @@
+         ring_last_use: u64,
+         completed: u64,
+     ) -> Result<(), Error> {
+-        if self.pool != lease.ticket.pool
++        if self.pool != lease.ticket.pool || self.identity.published.load(Ordering::Acquire) != self.leases
+             || !Arc::ptr_eq(&self.identity, &lease.identity) || lease.retired
+         {
+             return Err(Error::Stale);
+@@ -5506,7 +5632,8 @@
+         let mut named = 0usize;
+         for i in held_indices(&lease.held) {
+             let slot = self.slots.get(i).ok_or(Error::Mismatch)?;
+-            if slot.code == 0 || slot.refs == 0 || slot.refs as usize > self.leases
++            if slot.code == 0 || slot.code >= layout::CODE_LIMIT
++                || slot.refs == 0 || slot.refs as usize > self.leases
+                 || slot.last_epoch < lease.key.epoch
+             {
+                 return Err(Error::Mismatch);
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R23 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R24 payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "eca6db2c7a7a182095f6710ca427ea1e379347d4939a464809649e9730052d19"
++PAYLOAD = "e88c2a2768034bc493dfe02d8e64fea2cdbaa821ae2fb8be0fa77847f64c5327"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R23 snapshot")
++        raise ValueError("S6 must be loaded from the selected R24 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R23.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R23 payload drift")
++    if not module.startswith(b"//! 07/S6 R24.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R24 payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

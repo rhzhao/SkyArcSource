@@ -1,0 +1,574 @@
+--- a/audit_value.py
++++ b/audit_value.py
+@@ -31,9 +31,19 @@
+                     assert text.count("gp.code = 0x07000000u;")==2
+                     assert text.count("f3_fail(gp, 7u, 10u);")==1+(arm!="off")
+                     assert "gp.firstValue = record.value;" in text and "gp.lastValue = record.value;" in text
+-                    assert "return f3_restore(record.value, gp.raw);" in text
++                    assert "f3_restore(record.value, f3_decode_key(gp.raw, record.source, point))" in text
++                    assert "F3_FAULT" not in text and "F3_KEYED" not in text
++                    if arm in payload.FAULTS:
++                        n = 2 if arm=="late_rgb" else 1
++                        assert text.count("if (gp.n != 1u || gp.first != gp.city)")==1
++                        assert text.count(f"if (gp.n != {n}u || gp.last != gp.city)")==1
++                        assert text.count("gp.cityFlags |= 16u;")==text.count("gp.cityFlags |= 32u;")==1
++                    if arm=="simd_coalesce":
++                        shared = 13 if fault=="forced_share" else 4
++                        assert text.count(f"f3_fail(gp, 8u, {shared}u);")==1
+                     if fault=="forced_share":
+                         assert "if (uniformID && cityID == firstID)" not in text
++                        assert "simd_broadcast_first(leader), source}, 13u)" in text
+                     elif fault is not None:
+                         assert text.count("== 37u ? 63u")== (3 if fault=="late" else 1)
+                     results.append(dict(lib=lib,library=name,target_arm=arm,fault=fault,
+--- a/binding.py
++++ b/binding.py
+@@ -223,6 +223,6 @@
+ 
+ 
+ def verify_fault(*args, **kwargs):
+-    """Only R6 per-read evidence is accepted. Old all-7 attachments are not controls."""
++    """R7 pairs original and keyed captures. The original table alone earns no credit."""
+     from witness import verify_fault as check
+     return check(*args, **kwargs)
+--- a/test_r6.py
++++ b/test_r6.py
+@@ -1,4 +1,4 @@
+-"""R6 offline controls. No frame, device, GPU or timing access."""
++"""R6 regression suite updated for the R7 transcript. No frame, device, GPU or timing access."""
+ from contextlib import contextmanager
+ from copy import deepcopy
+ from dataclasses import asdict, replace
+@@ -44,8 +44,8 @@
+     active = [1,5,6]
+     if arm=="simd_coalesce":
+         group = ((1,),(5,),(6,)) if uniform else ((1,),(5,6))
+-        point[1] = 4
+-        point[5]=point[6]=4 if uniform or fault=="forced_share" else 5
++        point[1] = 13 if fault=="forced_share" else 4
++        point[5]=point[6]=13 if fault=="forced_share" else (4 if uniform else 5)
+     elif arm in ("late_rgb","late_control"):
+         for i in active:
+             point[i] = 1 if arm=="late_rgb" else 3
+@@ -58,13 +58,15 @@
+     for i,site in enumerate((0,1,1,1,1,2,1,3,4,5,6)):
+         n = (2 if arm=="late_rgb" and i in (5,6) else 1) if point[i] else 0
+         first = last = raw[i]
+-        tag = 0xd6000000 | site<<20 | n<<16 | point[i]<<12
++        tag = 0xd7000000 | site<<20 | n<<16 | point[i]<<12
+         if mask[0,i]:
+             tag |= {"first":257,"late":513,"early":769,"leader":1025,"divergent":1281,
+-                    "forced_share":1025}[fault]
++                    "forced_share":3329}[fault]
+             if fault!="late":
++                tag |= 16
+                 first ^= 26
+             if fault!="first":
++                tag |= 32
+                 last ^= 26
+         words[0,i,:6] = (tag,raw[i],first,last,1024 if n else 0,city[0,i,1])
+         words[0,i,6:8] = gp[0,i]
+@@ -84,7 +86,7 @@
+     page = receipt(rec)
+     stamp,image = None,None
+     if keyed:
+-        stamp,image = mirror.build(t,twins(),page,"a"*32,digest(b"same-update"))
++        stamp,image = mirror.build(t,twins(),page,digest(run.encode())[:32],digest(b"same-update"))
+         rec["frames"]["21"]["mirror"] = asdict(stamp)
+         rec["frames"]["21"]["original_sha256"] = t.table
+         rec["frames"]["21"]["binding"]["table"] = stamp.digest
+@@ -129,14 +131,14 @@
+             for a,b in (("page[j], j","page[j ^ 1u], j"),
+                         ("gp.firstValue = record.value;","gp.firstValue = {};"),
+                         ("gp.lastValue = record.value;","gp.lastValue = gp.firstValue;"),
+-                        ("f3_restore(record.value, gp.raw)","f3_restore(record.value, record.source)"),
++                        ("f3_decode_key(gp.raw, record.source, point)","record.source"),
+                         ("gp.stage = point;","gp.stage = 2u;"),
+                         ("raw ^ 123u","raw ^ 124u")):
+                 wrong = patch.one(normal,a,b)
+                 self.assertRaises(ValueError,w.verify_source,src,"late_rgb",wrong,"late",123)
+             simd = w.source(src,"simd_coalesce","forced_share",123)
+             self.assertIn("metal::uint4 leader = {};",simd)
+-            self.assertIn("metal::simd_broadcast_first(leader), source}, 4u",simd)
++            self.assertIn("metal::simd_broadcast_first(leader), source}, 13u",simd)
+             self.assertNotIn("if (uniformID && cityID == firstID)",simd)
+             self.assertRaises(ValueError,w.source,src,"late_rgb","leader")
+             self.assertRaises(ValueError,patch.transform,normal,"off")
+@@ -170,9 +172,17 @@
+                         uniform = fault=="leader"
+                         positive = make_capture(arm,runs,pages,t,uniform=uniform)
+                         control = make_capture(arm,runs,pages,t,fault,uniform=uniform)
+-                        outcome = binding.verify_fault("21",7,arm,runs,pages,t,positive,control,fault,twins())
+-                        self.assertEqual(outcome["rejected_pixels"],1 if fault=="forced_share" else 2)
+-                        self.assertFalse(outcome["release_approved"])
++                        kp = make_capture(arm,runs,pages,t,keyed=True,uniform=uniform)
++                        kc = make_capture(arm,runs,pages,t,fault,keyed=True,uniform=uniform)
++                        outcome = binding.verify_fault("21",7,arm,runs,pages,t,positive,control,fault,twins(),
++                                                       keyed_positive=kp,keyed_control=kc)
++                        n = 1 if fault=="forced_share" else 2
++                        self.assertTrue(outcome["paired"] and outcome["control_verified"])
++                        self.assertEqual(outcome["credited_pixels"],n)
++                        self.assertEqual(outcome["mirror_column_changes"],
++                                         {"first":0 if fault=="late" else n,
++                                          "last":0 if fault=="first" else n})
++                        self.assertFalse(outcome["release_approved"] or outcome["address_proven"])
+ 
+     def test_wrong_cause_or_dropped_hidden_swap(self):
+         arm = "late_rgb"
+@@ -223,7 +233,10 @@
+             self.assertRaises(ValueError,w.verify_mirror,*args,stale,twins())
+             for fault in ("first","late"):
+                 bad = make_capture(arm,runs,pages,t,fault,keyed=True)
+-                self.assertRaisesRegex(ValueError,"mirror wrong row",w.verify_mirror,*args,bad,twins())
++                match = w.verify_mirror(*args,bad,twins())
++                self.assertEqual(match["mirror_changed_pixels"],2)
++                self.assertEqual(match["credited_pixels"],0)
++                self.assertFalse(match["paired"] or match["address_proven"])
+             for how in ("tear","swap"):
+                 def mutate(words,mask):
+                     if how=="tear":
+--- /dev/null
++++ b/test_r7.py
+@@ -0,0 +1,170 @@
++"""R7 CPU mutations. All evidence is synthetic; no MSL execution."""
++from dataclasses import replace
++from hashlib import sha256
++import unittest
++from unittest.mock import patch as mock
++
++import numpy as np
++
++import binding
++import mirror
++import patch
++import payload
++import probe
++import witness as w
++from test_payload import fixture,load_words,twins
++from test_r6 import make_capture,memory,transcript
++
++
++class R7(unittest.TestCase):
++    def test_reported_dest_but_raw_data(self):
++        arm = "late_rgb"
++        with memory(arm) as (runs,pages,t):
++            positive = make_capture(arm,runs,pages,t)
++            keyed = make_capture(arm,runs,pages,t,keyed=True)
++            for fault,col in (("first",8),("late",12)):
++                # Both targeted pixels are twins. After the injection, swapping
++                # just their captured values back simulates {page[raw],j}.
++                def claim_only(words,mask):
++                    words[0,[5,6],col:col+4] = words[0,[6,5],col:col+4]
++                plain = make_capture(arm,runs,pages,t,fault)
++                pretend = make_capture(arm,runs,pages,t,fault,mutate=claim_only)
++                self.assertEqual(plain.data,pretend.data)
++                args = ("21",7,arm,runs,pages,t,positive,pretend,fault,twins())
++                logical = binding.verify_fault(*args)
++                self.assertEqual(logical["logical_pixels"],2)
++                self.assertEqual(logical["credited_pixels"],0)
++                self.assertFalse(logical["address_proven"] or logical["control_verified"])
++                bad = make_capture(arm,runs,pages,t,fault,keyed=True,mutate=claim_only)
++                self.assertRaisesRegex(ValueError,"mirror wrong row",binding.verify_fault,
++                                       *args,keyed_positive=keyed,keyed_control=bad)
++                self.assertRaisesRegex(ValueError,"both keyed runs",binding.verify_fault,
++                                       *args,keyed_control=bad)
++
++    def test_outside_mask_wrong_pixel_torn(self):
++        arm,fault = "late_rgb","late"
++        with memory(arm) as (runs,pages,t):
++            positive = make_capture(arm,runs,pages,t)
++            control = make_capture(arm,runs,pages,t,fault)
++            kp = make_capture(arm,runs,pages,t,keyed=True)
++            args = ("21",7,arm,runs,pages,t,positive,control,fault,twins())
++            for change in ("extra_water","wrong_pixel","torn","inactive","earlier","extra_invalid_w"):
++                def alter(words,mask):
++                    if change=="extra_water":
++                        words[0,7,12:] = words[0,5,12:]
++                    elif change=="wrong_pixel":
++                        words[0,[5,7],12:] = words[0,[7,5],12:]
++                    elif change=="torn":
++                        words[0,6,12:14] ^= 1
++                    elif change=="inactive":
++                        words[0,0,8:12] = words[0,5,8:12]
++                    elif change=="earlier":
++                        words[0,5,8:12] = words[0,5,12:]
++                    else:
++                        words[0,1,8:12] = words[0,6,8:12]
++                bad = make_capture(arm,runs,pages,t,fault,keyed=True,mutate=alter)
++                # Regenerated file header, SHA and CRC pass, then the actual
++                # data check must reject the specific additional fault.
++                with self.subTest(change=change):
++                    reason = {"inactive":"first payload","torn":"unknown|torn"}.get(change,"mirror wrong row")
++                    self.assertRaisesRegex(ValueError,reason,binding.verify_fault,*args,
++                                           keyed_positive=kp,keyed_control=bad)
++            valid = make_capture(arm,runs,pages,t,fault,keyed=True)
++            matched = binding.verify_fault(*args,keyed_positive=kp,keyed_control=valid)
++            self.assertEqual(matched["mirror_column_changes"],{"first":0,"last":2})
++            self.assertEqual(matched["credited_pixels"],2)
++            self.assertFalse(matched["address_proven"] or matched["release_approved"])
++
++    def test_keyed_run_and_stage_identity(self):
++        arm,fault = "simd_coalesce","forced_share"
++        with memory(arm) as (runs,pages,t):
++            p = make_capture(arm,runs,pages,t)
++            n = make_capture(arm,runs,pages,t,fault)
++            kp = make_capture(arm,runs,pages,t,keyed=True)
++            kn = make_capture(arm,runs,pages,t,fault,keyed=True)
++            args = ("21",7,arm,runs,pages,t,p,n,fault,twins())
++            self.assertRaisesRegex(ValueError,"reused mirror",binding.verify_fault,*args,
++                                   keyed_positive=kp,keyed_control=kp)
++            self.assertRaisesRegex(ValueError,"wrong value run",binding.verify_fault,*args,
++                                   keyed_positive=kn,keyed_control=kp)
++            self.assertRaisesRegex(ValueError,"header",binding.verify_fault,*args,keyed_positive=kp,
++                                   keyed_control=replace(kn,data=kn.data.replace(b"F3VALv2",b"F3VALv1",1)))
++            def mislabeled(words,mask):
++                words[0,6,0] ^= (13^4)<<8
++            bad = make_capture(arm,runs,pages,t,fault,keyed=True,mutate=mislabeled)
++            self.assertRaisesRegex(ValueError,"wrong first error",binding.verify_fault,*args,
++                                   keyed_positive=kp,keyed_control=bad)
++
++    def test_exact_private_guards(self):
++        # Both the positive and injected generated sources must contain both
++        # original comparisons. A missing or duplicate anchor must abort.
++        for name in patch._RT:
++            src = (probe.D/"baseline/A1"/(name+".metal")).read_text()
++            for arm,faults in payload.FAULTS.items():
++                base = payload._instrument(payload.P["diagnostic"](src,arm),arm,None)
++                for field,count in (("first",1),("last",2 if arm=="late_rgb" else 1)):
++                    anchor = f"if (gp.n != {count}u || gp.{field} != gp.city)"
++                    self.assertEqual(base.count(anchor),1)
++                    for bad in ("if (false)",anchor+anchor):
++                        broken = patch.one(base,anchor,bad)
++                        with mock.object(payload,"_instrument",return_value=broken):
++                            self.assertRaisesRegex(ValueError,"city guard",w.source,src,arm)
++                for fault in (None,)+faults:
++                    s = w.source(src,arm,fault,123)
++                    self.assertEqual(s.count("if (gp.n != 1u || gp.first != gp.city)"),1)
++                    n = 2 if arm=="late_rgb" else 1
++                    self.assertEqual(s.count(f"if (gp.n != {n}u || gp.last != gp.city)"),1)
++                    self.assertEqual(s.count("gp.cityFlags |= 16u;"),1)
++                    self.assertEqual(s.count("gp.cityFlags |= 32u;"),1)
++                    self.assertEqual(s.count("gp.city != gp.raw || !f3_injected"),2)
++                    self.assertIn(f"point == {w.POINT.get(fault,0)}u",s)
++                    if fault in ("forced_share","leader"):
++                        expected = 13 if fault=="forced_share" else 4
++                        self.assertIn("source}, "+str(expected)+"u)",s)
++                        self.assertEqual(s.count(f"f3_fail(gp, 8u, {expected}u);"),1)
++
++    def test_guard_bits_and_inactive_columns(self):
++        gp,c,t = fixture()
++        for arm,faults in payload.FAULTS.items():
++            planes = gp,c,*load_words(arm)
++            for fault in (None,)+faults:
++                a,m,g = transcript(arm,fault,uniform=fault=="leader")
++                plan = w.Plan(g,m,w.plan_digest(t,arm,"r",fault,g,m))
++                for col in (1,5,6,7):
++                    for bit in (16,32):
++                        b = a.copy()
++                        b[0,col,0] ^= bit
++                        self.assertRaisesRegex(ValueError,"wrong first error",w.check_words,b,t,
++                                               planes,arm,"r",fault,plan,twins())
++        self.assertNotEqual(w.POINT["leader"],w.POINT["forced_share"])
++
++    def test_first_swap_before_rejected_city(self):
++        # Non-accepted glass row is read once. Both stored columns contain
++        # that single observation, with neither accepted-city guard executed.
++        gp,city,t = fixture()
++        arm,fault = "late_rgb","first"
++        raw = t.raw.copy()
++        raw[0,1] = 0x01000025
++        t = replace(t,raw=raw,raw_sha=sha256(raw).hexdigest())
++        loads,reads = load_words(arm)
++        loads[0,1] = (0xa1000025,0xb0000025)
++        reads[0,1,0] = 0xc1000025
++        binding.validate_loads(loads,reads,city,arm,t)
++        rows = twins().rows(t)
++        image = rows ^ mirror.mask(np.arange(len(rows)),123)
++        words,expected,groups = transcript(arm,fault,image=image)
++        expected[0,1] = True
++        words[0,1,:4] = (0xd7111101,37,63,63)
++        words[0,1,8:12] = words[0,1,12:] = image[63]
++        plan = w.Plan(groups,expected,w.plan_digest(t,arm,"r",fault,groups,expected))
++        record = w.check_words(words,t,(gp,city,loads,reads),arm,"r",fault,plan,twins(),image)
++        self.assertEqual(record["mirror_column_changes"],{"first":3,"last":1})
++        self.assertEqual(record["mirror_changed_pixels"],3)
++        self.assertEqual(record["credited_pixels"],0)
++        # Controlled decode must recover the original twin's exact bits.
++        self.assertTrue(np.array_equal(image[63]^mirror.mask(37^26,123),rows[37]))
++        self.assertFalse(np.array_equal(image[63]^mirror.mask(37,123),rows[37]))
++
++
++if __name__=="__main__":
++    unittest.main(verbosity=2)
+--- a/value.metal
++++ b/value.metal
+@@ -9,8 +9,8 @@
+ inline F3ValueOutput f3_output(thread const GP219& gp, float mode, float view) {
+     const bool illegal = mode != 219.0f || view > 0.5f || gp.n > 2u ||
+                          ((gp.code >> 24u) & 7u) == 7u;
+-    const uint tag = 0xd6000000u | (gp.site << 20u) | (gp.n << 16u) |
+-                     (gp.point << 12u) | (gp.stage << 8u) | gp.reason |
++    const uint tag = 0xd7000000u | (gp.site << 20u) | (gp.n << 16u) |
++                     (gp.point << 12u) | (gp.stage << 8u) | gp.reason | gp.cityFlags |
+                      (illegal ? 0x80u : 0u);
+     return F3ValueOutput {
+         metal::uint4(tag, gp.raw, gp.first, gp.last),
+@@ -41,6 +41,17 @@
+         return metal::float4(0.0f);
+     }
+     return as_type<metal::float4>(bits);
++}
++
++// Only a preselected twin injection may use a different decoding key.
++// Capture raw segments before decoding. Never use the reported j as the oracle.
++inline bool f3_injected(uint raw, uint claimed, uint point) {
++    return point != 0u && point == F3_FAULT &&
++           (raw == 37u || raw == 63u) && claimed == (raw ^ 26u);
++}
++
++inline uint f3_decode_key(uint raw, uint claimed, uint point) {
++    return f3_injected(raw, claimed, point) ? (raw ^ 26u) : raw;
+ }
+ 
+ struct F3Load {
+@@ -78,5 +89,5 @@
+     gp.lastValue = record.value;
+     gp.n += 1u;
+     if (reason == 2u) { return metal::float4(0.0f); }
+-    return f3_restore(record.value, gp.raw);
++    return f3_restore(record.value, f3_decode_key(gp.raw, record.source, point));
+ }
+--- a/witness.py
++++ b/witness.py
+@@ -1,4 +1,4 @@
+-"""R6 independent integer MRT source and offline negative controls. No host install."""
++"""R7 independent integer MRT source and offline negative controls. No host install."""
+ from dataclasses import dataclass, asdict
+ from hashlib import sha256
+ from pathlib import Path
+@@ -16,8 +16,33 @@
+ from joint import context, fingerprint, scope
+ 
+ one = payload.one
+-POINT = dict(first=1,late=2,early=3,leader=4,divergent=5,forced_share=4)
+-VALUE_SHA = "e27fedd1c2653743c1f1464f397b69c62b4872eff1b9dbf3c409c66761174d59"
++POINT = dict(first=1,late=2,early=3,leader=4,divergent=5,forced_share=13)
++VALUE_SHA = "9ae172654f66d140df30a5f586d557d8311d1c85d6daa94027bcfe2552408825"
++
++
++def _city_guards(s,arm):
++    """Preserve both actual source/city predicates. Each has one registered site."""
++    if arm not in ("late_rgb","late_control","simd_coalesce"):
++        require("gp.first != gp.city" not in s and "gp.last != gp.city" not in s,
++                "unexpected private guard")
++        return s
++    for field,num,flag,phase in (("first",1,16,11),("last",2 if arm=="late_rgb" else 1,32,12)):
++        mismatch = f"gp.{field} != gp.city"
++        require(s.count(mismatch)==1,"missing or repeated city guard")
++        test = f"if (gp.n != {num}u || {mismatch})"
++        old = test + " { gp.code = 0x07000000u; }"
++        # Persist the rejection for both positive and fault captures. Continue
++        # observing terrain only for the isolated, in-range, registered swap.
++        point = "2u" if num==2 else "gp.point"
++        new = test + " {"+f"""
++                if ({mismatch}) {{ gp.cityFlags |= {flag}u; }}
++                if (gp.n != {num}u || gp.reason != 1u || gp.stage != {point} ||
++                    gp.city != gp.raw || !f3_injected(gp.raw, gp.{field}, {point})) {{
++                    f3_fail(gp, gp.n != {num}u ? 3u : 9u, {phase}u);
++                }}
++            }}"""
++        s = one(s,old,new)
++    return s
+ 
+ 
+ def source(src,arm,fault=None,seed=None):
+@@ -25,18 +50,23 @@
+     require(seed is None or type(seed) is int and 0<=seed<1<<32,"wrong mirror seed")
+     s = payload._instrument(payload.P["diagnostic"](src,arm),arm,fault)
+     code = payload.P["checked"](Path(__file__).with_name("value.metal"),VALUE_SHA)
+-    code = code.replace("F3_SEED",str(seed or 0)+"u").replace("F3_KEYED","false" if seed is None else "true")
+-    s = one(s,"uint bound; float reach; };","uint bound; float reach; uint reason; uint stage; uint point; metal::uint4 firstValue; metal::uint4 lastValue; };")
++    code = one(code,"F3_SEED",str(seed or 0)+"u")
++    code = one(code,"F3_FAULT",str(POINT.get(fault,0))+"u")
++    require(code.count("F3_KEYED")==2,"keyed guard drift")
++    code = code.replace("F3_KEYED","false" if seed is None else "true")
++    shared = 13 if fault=="forced_share" else 4
++    s = one(s,"uint bound; float reach; };","uint bound; float reach; uint reason; uint stage; uint point; uint cityFlags; metal::uint4 firstValue; metal::uint4 lastValue; };")
+     s = one(s,payload._READER,"")
+     s = one(s,payload.block(s,"inline metal::float4 gp219_pack("),code)
++    require(s.count("device type_15 const& surfaceColors")==src.count("device type_15 const& surfaceColors") + (0 if arm=="off" else 1) + int(arm in ("simd_coalesce","late_control","late_rgb")) + int(arm=="late_rgb"),"surface argument drift")
+     s = s.replace("device type_15 const& surfaceColors","device F3Rows const& surfaceColors")
+     s = one(s,"metal::float4 _e4 = surfaceColors[static_cast<uint>(index_2)];",
+             "metal::float4 _e4 = f3_restore(surfaceColors[static_cast<uint>(index_2)], static_cast<uint>(index_2));")
+     if arm=="simd_coalesce":
+         s = one(s,"        metal::float4 leader = {};","        metal::uint4 leader = {};")
+         s = one(s,"            if (!(leader.w < 0.5)) {\n                decoded = f3_decode_oct(leader.w);",
+-                "            const float weight = leaderSource == 0xffffffffu ? 0.0f : f3_restore(leader, gp.raw).w;\n            if (!(weight < 0.5)) {\n                decoded = f3_decode_oct(weight);")
+-        s = one(s,"simd_broadcast_first(leader), source}, 0u)","simd_broadcast_first(leader), source}, 4u)")
++                "            const float weight = leaderSource == 0xffffffffu ? 0.0f : f3_restore(leader, f3_decode_key(gp.raw, leaderSource, "+str(shared)+"u)).w;\n            if (!(weight < 0.5)) {\n                decoded = f3_decode_oct(weight);")
++        s = one(s,"simd_broadcast_first(leader), source}, 0u)","simd_broadcast_first(leader), source}, "+str(shared)+"u)")
+     for index,stage,inject,n in reversed((
+         ("static_cast<uint>(_e39.y)",6,False,1),
+         ("cityID",{"late_rgb":1,"late_control":3,"simd_coalesce":5}.get(arm),fault in ("first","early","divergent"),1),
+@@ -46,10 +76,7 @@
+         old = payload._load(index,inject,int(stage==2))
+         require(s.count(old)==n,"unregistered observation")
+         s = s.replace(old,payload._load(index,inject,stage))
+-    # A planned, in-bounds swap records a first error without erasing later hit data.
+-    # All other GP errors remain sticky and disqualify even a planned swap.
+-    s = s.replace("gp.n != 1u || gp.first != gp.city","gp.n != 1u")
+-    s = s.replace(" || gp.last != gp.city","")
++    s = _city_guards(s,arm)
+     # Preserve first-cause attribution even when a later hit or secondary
+     # error would otherwise overwrite it. Multiple faults still invalidate.
+     s = one(s, "inline void m5_begin(thread GP219& gp, bool water) {", """
+@@ -73,7 +100,7 @@
+         elif "finalKind ==" in previous:
+             why,phase = 7,10
+         elif "localHit.color" in previous:
+-            why,phase = 8,4
++            why,phase = 8,shared
+         elif "if (gp.n !=" in line:
+             why,phase = 3,11 if "m5_keep(" in previous else 12
+         else:
+@@ -106,7 +133,7 @@
+ 
+ 
+ def plan_digest(t,arm,run,fault,groups,expected):
+-    return fingerprint(["F3-plan-v1",scope(t),arm,run,fault,groups,expected.shape,
++    return fingerprint(["F3-plan-v2",scope(t),arm,run,fault,groups,expected.shape,
+                         sha256(expected.tobytes()).hexdigest()])
+ 
+ 
+@@ -131,7 +158,7 @@
+             leader = raw.flat[group[0]]
+             shared = all(raw.flat[i]==leader for i in group)
+             for i in group:
+-                stage.flat[i] = 4 if shared or fault=="forced_share" else 5
++                stage.flat[i] = 13 if fault=="forced_share" else (4 if shared else 5)
+                 if fault=="forced_share" and raw.flat[i]!=leader:
+                     require(pair.flat[i] and leader in (37,63),"forced share outside twin fixture")
+                     mask.flat[i] = True
+@@ -169,8 +196,11 @@
+     last = np.where((count==2)&(fault!="late"),raw,dest)
+     site = (city[...,0]>>24)&7
+     valid = count>0
+-    tag = (np.uint32(0xd6000000) | (site<<20) | (count<<16) | (point<<12) |
++    tag = (np.uint32(0xd7000000) | (site<<20) | (count<<16) | (point<<12) |
+            np.where(expected, (POINT.get(fault,0)<<8)|1,0).astype("<u4"))
++    accepted = city[...,1] != 0
++    tag |= np.where(accepted & (first!=raw),16,0).astype("<u4")
++    tag |= np.where(accepted & (last!=raw),32,0).astype("<u4")
+     def check(actual,reference,reason):
+         bad = actual!=reference
+         if bad.any():
+@@ -178,12 +208,25 @@
+             raise ValueError(f"{reason} at {x},{y}")
+     # Check both loads before interpreting any negative-control event. Integer
+     # witness values retain all four words including signed zero and payload bits.
++    observations = {}
++    changed = np.zeros_like(expected)
+     for col,ids,name in ((8,first,"first"),(12,last,"last")):
+         value = words[...,col:col+4]
+         if image is not None:
+-            # A keyed wrong-row injection MUST fail this check. This function
+-            # never calls that failure a successful plain control.
+-            mirror.reverse(image,value[valid],raw[valid])
++            # Lookup by data, independent of both reported source fields.
++            # Include every read, not just the planned injection pixels.
++            found = mirror.reverse(image,value[valid],ids[valid])
++            delta = np.zeros_like(expected)
++            delta[valid] = found != raw[valid]
++            # One observation is also the last. A first-only swap on a
++            # double-read pixel must leave the second observation unchanged.
++            if name=="first":
++                wanted = expected & (fault!="late")
++            else:
++                wanted = expected & ((count==1) | (fault=="late"))
++            check(delta,wanted,name+" unexpected keyed change set")
++            changed |= delta
++            observations[name] = int(delta.sum())
+         reference = image if image is not None else rows
+         check(value,np.where(valid[...,None],reference[ids],0),name+" payload")
+     check(words[...,0],tag,"wrong first error, stage, count or other fault")
+@@ -193,7 +236,13 @@
+     check(words[...,4],np.where(valid,16*t.triangles,0),"wrong effective bound")
+     check(words[...,5],city[...,1],"wrong accepted distance")
+     check(words[...,6:8],gp,"wrong winner or final distance")
+-    return int(expected.sum())
++    if image is not None:
++        check(changed,expected,"wrong union of keyed changes")
++    return dict(address_proven=False,release_approved=False,diagnostic_only=True,
++                read_point=fault,logical_pixels=int(expected.sum()),
++                mirror_checked=image is not None,mirror_changed_pixels=int(changed.sum()),
++                mirror_column_changes=observations,paired=False,control_verified=False,
++                credited_pixels=0)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -209,7 +258,7 @@
+ def header(t,arm,rec,serial,fault,plan,stamp):
+     h,w = t.raw.shape
+     key = fingerprint(asdict(stamp)) if stamp else "-"
+-    return (f"F3VALv1 {w} {h} {serial} {t.shot} {t.snapshot} {scope(t)} {arm} "
++    return (f"F3VALv2 {w} {h} {serial} {t.shot} {t.snapshot} {scope(t)} {arm} "
+             f"{fault or '-'} {rec['run']} {rec['library_sha256']} {rec['common']['package']} "
+             f"{plan.digest} {key}\n").encode("ascii")
+ 
+@@ -266,17 +315,36 @@
+     return check_words(words,t,planes,arm,run,fault,cap.plan,table,image)
+ 
+ 
+-def verify_fault(shot,snapshot,arm,runs,pages,truth,positive,control,fault,twins):
+-    """Two new, independent plain runs. A keyed rejection cannot substitute for either."""
++def verify_fault(shot,snapshot,arm,runs,pages,truth,positive,control,fault,twins,*,
++                 keyed_positive=None,keyed_control=None):
++    """Credit only exact plain + keyed controls. No physical address claim."""
+     require(fault in payload.FAULTS.get(arm,()) and type(positive) is Capture and type(control) is Capture
+             and positive.stamp is control.stamp is None,"expected separate plain positive and fault")
+     planes = {}
+     binding.verify(shot,snapshot,arm,runs,pages,truth,_retain=planes)
+     used = run_sets(runs,arm)
+     ref = runs[arm][1][1]
+-    check_capture(truth,arm,positive,pages,ref,planes[arm],twins,None,used)
+-    count = check_capture(truth,arm,control,pages,ref,planes[arm],twins,fault,used)
+-    return dict(negative_only=True,release_approved=False,rejected_pixels=count,read_point=fault)
++    def inspect(cap,what):
++        return check_capture(truth,arm,cap,pages,ref,planes[arm],twins,what,used)
++    inspect(positive,None)
++    plain = inspect(control,fault)
++    require(positive.plan.groups==control.plan.groups,"plain active groups changed")
++    if keyed_control is None and keyed_positive is None:
++        return dict(plain,scope="plain guard only, identical material cannot distinguish rows")
++    require(all(type(cap) is Capture and type(cap.stamp) is mirror.Stamp
++                for cap in (keyed_positive,keyed_control)), "both keyed runs required")
++    require(keyed_positive.stamp.nonce!=keyed_control.stamp.nonce and
++            keyed_positive.stamp.seed!=keyed_control.stamp.seed and
++            keyed_positive.stamp.digest!=keyed_control.stamp.digest,"reused mirror")
++    inspect(keyed_positive,None)
++    result = inspect(keyed_control,fault)
++    require(positive.plan.groups==keyed_positive.plan.groups==keyed_control.plan.groups and
++            np.array_equal(control.plan.expected,keyed_control.plan.expected) and
++            result["mirror_changed_pixels"]==plain["logical_pixels"]>0,
++            "different paired schedule or mask")
++    return dict(result,paired=True,control_verified=True,
++                credited_pixels=result["mirror_changed_pixels"],
++                scope="registered keyed diagnostic payload only, ordinary address unobserved")
+ 
+ 
+ def run_sets(runs,arm):
+@@ -285,11 +353,10 @@
+ 
+ 
+ def verify_mirror(shot,snapshot,arm,runs,pages,truth,cap,table):
+-    """Only positives may return. Deliberate keyed address errors must raise."""
++    """A matched injection returns normally. Any error invalidates this replay."""
+     require(type(cap) is Capture and type(cap.stamp) is mirror.Stamp,"missing keyed replay")
+     fault = cap.record.get("fault")
+     planes = {}
+     binding.verify(shot,snapshot,arm,runs,pages,truth,_retain=planes)
+-    check_capture(truth,arm,cap,pages,runs[arm][1][1],planes[arm],table,fault,run_sets(runs,arm))
+-    require(fault is None,"keyed injection escaped reverse lookup")
+-    return dict(diagnostic_only=True,release_approved=False,scope="integer mirror replay")
++    result = check_capture(truth,arm,cap,pages,runs[arm][1][1],planes[arm],table,fault,run_sets(runs,arm))
++    return dict(result,scope="standalone integer mirror, no paired control credit")

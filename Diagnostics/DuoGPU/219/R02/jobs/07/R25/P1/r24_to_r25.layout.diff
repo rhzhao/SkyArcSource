@@ -1,0 +1,191 @@
+--- ../../../../reviews/R24/07/input/P1/layout.rs	2026-12-20 08:59:54
++++ layout.rs	2026-12-20 09:03:44
+@@ -1,5 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R24 (v24).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R25 (v25).
+ //!
++//! R25 on top of R24: no format, addressing, switch or signature change, no
++//! new function. The gate no longer lets through optional metadata that
++//! every reader is bound to refuse. A subnormal value stays a legal depth of
++//! an entry or a cell (writers accept it, as C02 `zok` does), and a table
++//! containing one still passes; but a row mask, a mask-column record or a
++//! near word attached to a subnormal bound, or carrying one, can never be
++//! used by a reader, so `validate_gate` refuses it and the reference writer
++//! no longer writes it. `DirBuf::near` reads as MSL `near219_abi` does.
++//! R25 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R24 on top of R23: no format, addressing, switch or existing signature
+ //! change. One new entry, `DirBuf::verify_claims`: a claim bitmap exported
+ //! by its builder is checked against the SEALED directory it is said to
+@@ -1213,7 +1223,10 @@
+         }
+         let e = self.get(ci);
+         let v = near_decode(*self.words.get(base + ci)?)?;
+-        (e.seal & 3 >= 2 && !e.partial() && v <= e.hi).then_some(v)
++        // R25: a reader, like MSL `near219_abi` (`s219_depth` on both the
++        // bound and the proof): a subnormal on either side is no proof.
++        let readable = !subnormal(e.hi.to_bits()) && !subnormal(v.to_bits());
++        (e.seal & 3 >= 2 && !e.partial() && v <= e.hi && readable).then_some(v)
+     }
+     fn set_near(&mut self, ci: usize, word: u32) {
+         let base = self.words[H_NEAR_BASE] as usize;
+@@ -1413,7 +1426,10 @@
+                 && !(e[0] == INF_BITS && e[1] == NEG_INF_BITS)
+                 && page != 0
+                 && code != 0
+-                && rows != 0xff;
++                && rows != 0xff
++                // R25: every reader refuses a subnormal upper bound before
++                // it looks at the mask, so a mask there can never be used.
++                && !subnormal(e[0]);
+             if rows != 0 && !masked_ok {
+                 return Err(Fault::Check);
+             }
+@@ -1440,7 +1456,15 @@
+             if near != 0 && words[near + ci] != 0 {
+                 // A proof needs a whole built entry and a depth not above its bound.
+                 match near_decode(words[near + ci]) {
+-                    Some(v) if state >= 2 && !partial && v <= hi => {}
++                    // R25: and neither the proof nor the bound it is held
++                    // against may be subnormal. No reader accepts either, so
++                    // such a word is a near proof nobody can use.
++                    Some(v)
++                        if state >= 2
++                            && !partial
++                            && v <= hi
++                            && !subnormal(v.to_bits())
++                            && !subnormal(e[0]) => {}
+                     _ => return Err(Fault::Check),
+                 }
+             }
+@@ -1459,7 +1483,13 @@
+                 } else if state < 2 || partial || (page == 0 && !solo) {
+                     false
+                 } else {
++                    // R25: and no bound of the record, nor the entry's own
++                    // upper bound, is subnormal: the readers call such a
++                    // record bad, so its known-empty bits could never count.
+                     aux_sound(mode, lower, e, a)
++                        && !subnormal(a[0])
++                        && !subnormal(a[1])
++                        && !subnormal(e[0])
+                 };
+                 if !sane {
+                     return Err(Fault::Check);
+@@ -1894,7 +1924,12 @@
+             // written, the rule S4 reads by and S6 accepts in direct mode.
+             // An entry without a page therefore keeps an empty mask: a missing
+             // page stays ambiguous and can never look like an empty row.
+-            if entry.seal & 3 >= 2 && entry.page != 0 {
++            // R25: the optional metadata of an entry (row mask, mask column,
++            // near word) is written only when a reader can use it. A
++            // subnormal bound is a legal value of the entry itself, but every
++            // reader refuses it, so nothing is attached to such an entry.
++            let usable = !subnormal(entry.hi.to_bits());
++            if usable && entry.seal & 3 >= 2 && entry.page != 0 {
+                 // R7: through the checked setter, the same one S3 may use.
+                 let _ = set_rows_checked(dir, ci, empty_rows(valid, &ph), valid, &ph);
+             }
+@@ -1910,7 +1945,11 @@
+                 // R19: in either mode. The readers (S4, `aux_verdict`) refuse
+                 // a record whose two bounds are both zero, so none is written
+                 // and the page answers for such an entry.
+-                && !zero_pair(a0, a1);
++                && !zero_pair(a0, a1)
++                // R25: nor one with a subnormal bound, for the same reason.
++                && usable
++                && !subnormal(a0.to_bits())
++                && !subnormal(a1.to_bits());
+             let aux = if !masked || mode == 0 || (mode == AUX_COVER && mask == 0) {
+                 [0; AUX_WORDS]
+             } else {
+@@ -1924,7 +1963,8 @@
+                 Some(m) if complete && !missed => {
+                     let v = m[(py - pages.y0) as usize * pages.w() + (px - pages.x0) as usize];
+                     // The nearest caster cannot lie beyond the farthest one.
+-                    if v <= entry.hi {
++                    // R25: a subnormal proof is one no reader accepts.
++                    if v <= entry.hi && usable && !subnormal(v.to_bits()) {
+                         near_encode(v)
+                     } else {
+                         0
+@@ -4961,7 +5001,7 @@
+     }
+ }
+ 
+-// R3 to R24: written by hand, never formatted, compiled or run. Only the R1
++// R3 to R25: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -7526,6 +7566,70 @@
+         let mut b = exported;
+         assert_eq!(again.seal_claims(n, &mut b), Ok(paged));
+         assert_eq!((b, again.words == dir.words), ([0u64; 1], true));
++    }
++
++    #[test]
++    fn r25_no_metadata_a_reader_must_refuse() {
++        let (hi, lo) = scene();
++        let tiny = 1u32; // the smallest subnormal bit pattern
++        let (dir, pool, _) = build_with([16, 16], 8, COL_NEAR | COL_AUX_EMPTY, &hi, &lo, None);
++        let n = pool.words.len();
++        let near_at = dir.words[H_NEAR_BASE] as usize + 2;
++        let aux_at = dir.words[H_AUX_BASE] as usize + AUX_WORDS * 2;
++        assert!(dir.words[aux_at..aux_at + AUX_WORDS].iter().any(|x| *x != 0));
++        let forged = |at: usize, word: u32| {
++            let mut d = DirBuf {
++                words: dir.words.clone(),
++            };
++            d.words[at] = word;
++            d.seal_header();
++            d
++        };
++        // A normal near proof passes the gate and is read back.
++        let good = forged(near_at, near_encode(3.0));
++        assert_eq!((good.check(n, S, T, MAGIC), good.near(2)), (Ok(()), Some(3.0)));
++        // A subnormal one is a proof no reader accepts: refused, and not read.
++        let bad = forged(near_at, near_encode(f32::from_bits(tiny)));
++        assert_eq!((bad.check(n, S, T, MAGIC), bad.near(2)), (Err(Fault::Check), None));
++        // A mask record with a subnormal bound: its known-empty bits could never count.
++        assert_eq!(forged(aux_at, tiny).check(n, S, T, MAGIC), Err(Fault::Check));
++
++        // A subnormal coarse upper bound alone is legal input: the table
++        // passes, and a reader simply falls back for that coarse cell.
++        let (rows, rpool, _) = build_with([16, 16], 8, COL_ROWS, &hi, &lo, None);
++        let rn = rpool.words.len();
++        let e = HEAD_WORDS + COARSE_WORDS * 2;
++        let mut d = DirBuf {
++            words: rows.words.clone(),
++        };
++        d.words[e] = tiny;
++        d.seal_header();
++        assert_eq!(d.check(rn, S, T, MAGIC_ROWS), Ok(()));
++        let frame = [7, 1, d.words.len() as u32, rn as u32];
++        let fell_back = query_abi(&d.words, &rpool.words, frame, MAGIC_ROWS, at(1, 9, 0.0), S);
++        assert_eq!(fell_back, 0);
++        // A row mask on such an entry could never be read: refused.
++        d.words[e + 2] |= 1 << ROWS_SHIFT;
++        d.seal_header();
++        assert_eq!(d.check(rn, S, T, MAGIC_ROWS), Err(Fault::Check));
++
++        // The reference writer attaches nothing to an entry no reader can
++        // use: every cell occupied at a subnormal depth, page-less solo mask.
++        let v = view([16, 16]);
++        let (top, none) = (vec![f32::from_bits(tiny); 256], vec![EMPTY[1]; 256]);
++        let mut solo = DirBuf::with_columns(&v, T, 0, 3, COL_AUX_EMPTY | COL_AUX_SOLO).unwrap();
++        let mut empty_pool = PoolBuf::new(0).unwrap();
++        let never = Policy {
++            min_gain: f32::INFINITY,
++        };
++        let mut dirty = Dirty::default();
++        commit_strip(T, v.whole(), &top, &none, &mut solo, &mut empty_pool, &never, &mut dirty)
++            .unwrap();
++        solo.seal_header();
++        let base = solo.words[H_AUX_BASE] as usize;
++        assert!(solo.words[base..].iter().all(|x| *x == 0));
++        assert_eq!(solo.get(0).state(), State::Upper);
++        assert_eq!(solo.check(0, S, T, MAGIC), Ok(()));
+     }
+ 
+     #[test]

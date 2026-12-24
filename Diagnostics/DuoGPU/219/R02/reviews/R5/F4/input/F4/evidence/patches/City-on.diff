@@ -1,0 +1,22 @@
+--- A1/hardware.metal
++++ City-on/hardware.metal
+@@ -2542,6 +2542,13 @@
+     metal::sampler repeat_samp
+ ) {
+     if ((((p_38.x < 530.0) || (p_38.x > 4100.0)) || (p_38.z < -5440.0)) || (p_38.z > 6770.0)) {
++        return c_18;
++    }
++    if (p_38.z >= 463.0) {
++        return c_18;
++    }
++    if (((p_38.y <= 7.0) || (p_38.y >= 78.0)) &&
++        ((metal::abs(p_38.x - 2390.0) > 246.0) || (metal::abs(p_38.z + 3220.0) > 174.0))) {
+         return c_18;
+     }
+     metal::float2 edge_4 = metal::abs((p_38.xz - metal::float2(2170.0, -2410.0)) / metal::float2(1560.0, 2660.0));
+@@ -9978,3 +9985,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R5 City on

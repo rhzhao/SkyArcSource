@@ -1,0 +1,167 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F6 R5. Standalone assembly from a validated aircraft slice. No file writes."""
++"""F6 R6. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+@@ -9,7 +9,7 @@
+ SHADOW = ('shadow_vs', 'solar_depth', 'fuselage_sun', 'sun_visibility', 'town_sun', 'district_shadow')
+ FIXED = ('graphics/shaders/air.wgsl', 'graphics/shaders/deck.wgsl',
+          'graphics/external_aircraft.rs', 'graphics/native_shaders.rs',
+-         'graphics/src/apple/frame.rs', 'graphics/src/apple/trace.rs')
++         'graphics/src/apple/frame.rs', 'graphics/src/apple/inputs.rs', 'graphics/src/apple/trace.rs')
+ FROZEN = ('37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
+           '799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9')
+ _SPECIAL = (('g.sun.w', '0.24f'), ('g.climate.x', '0.0f'), ('g.atmosphere.x', '0.0f'))
+@@ -178,8 +178,8 @@
+ 
+ def marker(src, mode):
+     tags = re.findall(r'^// duo219 .*$', src, re.M)
+-    _require(len(tags) <= 1 and '// F6 R5 ' not in src, 'ambiguous module marker')
+-    return ('// F6 R5 ' if tags else '// duo219 F6 ') + mode + '\n'
++    _require(len(tags) <= 1 and '// F6 R6 ' not in src, 'ambiguous module marker')
++    return ('// F6 R6 ' if tags else '// duo219 F6 ') + mode + '\n'
+ 
+ 
+ def _shader_string(inner):
+@@ -302,6 +302,25 @@
+              and not any(f'"{n}"' in region for n in ENTRIES), 'night_town drift')
+ 
+ 
++def _protected_slots(code):
++    # Only direct integer arguments. Do not evaluate aliases, macros or casts.
++    literal = (r'(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)'
++               r'(?:[ui](?:8|16|32|64|128|size))?')
++    counts = {5: 0, 12: 0}
++    for arg in re.findall(r'set_fragment_texture\(([^,]*),', code):
++        while arg.startswith('(') and arg.endswith(')'):
++            arg = arg[1:-1]
++        match = re.fullmatch(literal, arg)
++        if match:
++            value = match[1].replace('_', '')
++            slot = int(value, 0 if value.startswith(('0x', '0b', '0o')) else 10)
++            if slot in counts:
++                counts[slot] += 1
++        elif arg.endswith('::PAINT_49') or arg == 'PAINT_49':
++            counts[12] += 1
++    return counts
++
++
+ def dispatch(scene, pipeline, reference):
+     """Check every dispatch copy, including the V1 split encoder."""
+     src, ref = map(_compact, (scene, reference))
+@@ -317,9 +336,10 @@
+     for token in ('pass("Articulated aircraft sunlight"', 'jet_depth(', 'landing_depth',
+                   'self.shadow', 'pipes.shadow', 'pipes.solar', 'fnjet_depth('):
+         _require(src.count(token)==ref.count(token), 'extra shadow path: '+token)
+-    for pat in (r'set_fragment_texture\((?:0x0*5|0*5)(?:_?(?:u32|u64|usize))?,',
+-                r'set_fragment_texture\(slot,',r'\(5,self\.jet_depth\('):
++    _require(_protected_slots(src) == _protected_slots(ref), 'depth or paint slot drift')
++    for pat in (r'set_fragment_texture\(slot,', r'\(5,self\.jet_depth\('):
+         _require(len(re.findall(pat,src))==len(re.findall(pat,ref)), 'shadow slot drift')
++    _require(_function(src,'send') == _function(ref,'send'), 'Globals upload drift')
+     for start, stop in [('fnjet_depth(', 'fnbind_rays('),
+                         ('if!map&&direct{lete=pass("Articulated aircraft sunlight"', 'letcell=([(focus.x'),
+                         ('fnbind_rays(', '#[allow(clippy::too_many_arguments)]fntraffic('),
+--- a/groups.json
++++ b/groups.json
+@@ -11,7 +11,7 @@
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+@@ -27,7 +27,7 @@
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+@@ -48,7 +48,7 @@
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+@@ -70,7 +70,7 @@
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+@@ -86,9 +86,10 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "profile/bound.rs": "8e1a3c95af09bac573a108d98d185e4a129e56d7dd9faf424f75f7d7a3df72aa",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "4384b4ca009d9485bbeadd49233e516f0210588d6673f688d7efd522b7d49bb7"
++      "profile/selector.rs": "fb24edf4d73fff606d9b4ef63149f96b2949a6c2d852c372b47b445d63697225"
+     }
+   },
+   "profile/split": {
+@@ -102,9 +103,10 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "profile/bound.rs": "8e1a3c95af09bac573a108d98d185e4a129e56d7dd9faf424f75f7d7a3df72aa",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "4384b4ca009d9485bbeadd49233e516f0210588d6673f688d7efd522b7d49bb7"
++      "profile/selector.rs": "fb24edf4d73fff606d9b4ef63149f96b2949a6c2d852c372b47b445d63697225"
+     }
+   },
+   "rough/on": {
+@@ -118,7 +120,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+@@ -134,7 +136,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+@@ -150,7 +152,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }
+@@ -166,7 +168,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }

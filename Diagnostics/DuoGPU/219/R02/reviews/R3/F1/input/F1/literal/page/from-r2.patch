@@ -1,0 +1,612 @@
+--- a/page_patch.py
++++ b/page_patch.py
+@@ -44,13 +44,34 @@
+ """
+ _VALUES = "s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, "
+ _START = "                                if (s_22.part == 3.5) {\n"
+-_END = "                                } else {\n                                    float _e2577 = n_27.y;"
++_END = "                                } else {\n"
++
++
++def _arm(land):
++    """Cut at the matching outer else. Never infer the end from a temporary."""
++    _, rest = _cut(land, _START)
++    depth = 1
++    for i, line in enumerate(rest.splitlines(keepends=True)):
++        if depth == 1 and line == _END:
++            return "".join(rest.splitlines(keepends=True)[:i])
++        depth += line.count("{") - line.count("}")
++        _check(depth >= 1, "facade block ended without its else")
++    raise ValueError("F1: unclosed 3.5 dispatch")
++
++
+ 
+ _LANG = "// language: metal2.4\n"
+-_NIGHT = "    return true;\n}"
+-_RADIANCE = "    metal::float3 _e3031 = c_23;"
++
++def _anchor(s, pattern):
++    hits = list(re.finditer(pattern, s, re.MULTILINE))
++    _check(len(hits)==1, "non-unique structure " + pattern)
++    return hits[0].group()
++
++
++def _radiance(land):
++    return _anchor(land, r"^    metal::float3 \w+ = c_23;$(?=\n    metal::float3 \w+ = n_27;\n    float \w+ = vis_3;)")
++
+ _FOG_ARGS = ", s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume"
+-_PAVE_ARGS = "s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527"
+ _PAVE_BIND = ("g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, "
+               "nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes")
+ 
+@@ -59,7 +80,6 @@
+     _check(mode in ("split", "on"), "unknown mode")
+     _check("// duo219 " not in src and "f1_forward(" not in src, "already patched")
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+-    return _function(src, "bool at_night").endswith(_NIGHT)
+ 
+ 
+ def _section(s, start, end):
+@@ -89,7 +109,7 @@
+     The caller has a single daytime fog/tonemap. The air, metal, wall, glass,
+     water and window cases must never be passed through ground lighting twice.
+     """
+-    branch = textwrap.dedent(_cut(_cut(land, _START)[1], _END)[0])
++    branch = textwrap.dedent(_arm(land))
+     pattern = (r"(?m)^([ ]+)metal::float3 (_e\d+) = fog\((.+)" + re.escape(_FOG_ARGS) +
+                r"\);\n\1metal::float4 (_e\d+) = tonemap\(\2\);\n\1return \4;")
+     linear, n = re.subn(pattern, r"\1return \3;", branch)
+@@ -101,7 +121,8 @@
+     cases = [_block(linear, test) + "\n" for test in tests]
+     cases[9] = "float _e2559 = n_27.y;\n" + cases[9]
+     number = "float material_1 = metal::rint(s_22.paint.w);\n"
+-    paving = _section(linear, "metal::float3 _e2526 = n_27;\n", tests[8])
++    entry = _anchor(linear, r"^metal::float3 \w+ = n_27;\n(?=float \w+ = vis_3;\nmetal::float3 \w+ = district_paving\()")
++    paving = _section(linear, entry, tests[8])
+     _check("".join(cases[:4]) + number + "".join(cases[4:8]) +
+            paving + "".join(cases[8:]) == linear, "no unaccounted material operations")
+     return cases, number, paving
+@@ -140,7 +161,8 @@
+            prologue.index("sun_visibility("), "derivative and shadow order")
+     # Forwarding jet and contact as parameters preserves the same call to
+     # ground_radiance. Its penumbra and all input reads stay in A1 code.
+-    prologue += _section(land, "    if (landing_1) {\n        float _e3030", _RADIANCE)
++    landing = _anchor(land, r"^    if \(landing_1\) \{\n        float \w+ = gear_contact\(")
++    prologue += _section(land, landing, _radiance(land))
+     tail = _cut(land, "    metal::float3 lit_9 = ")[1].split("\n", 1)[1]
+     args = _VALUES + "base_5, jet_1, contact_1, " + ", ".join(_FORWARD)
+     result = prologue + "    metal::float3 lit_9 = f1_forward(" + args + ");\n" + tail
+@@ -161,10 +183,13 @@
+     body = cases[7] + number
+     hot = cases[6] + cases[2]
+     body += hot
+-    paving = _once(paving, "district_paving(" + _PAVE_ARGS + ", " + _PAVE_BIND + ")",
+-                   "f1_core_paving(s_22.paint, p_72, footprint_1, _e2526, noise_tex, repeat_samp)")
++    n = _anchor(paving, r"^metal::float3 \w+ = n_27;$").split()[1]
++    vis = _anchor(paving, r"^float \w+ = vis_3;$").split()[1]
++    args = "s_22.paint, p_72, footprint_1, " + n
++    paving = _once(paving, "district_paving(" + args + ", light_5 * " + vis + ", " + _PAVE_BIND + ")",
++                   "f1_core_paving(" + args + ", noise_tex, repeat_samp)")
+     body += paving + cases[8]
+-    ground = _section(land, _RADIANCE, "    metal::float3 _e3051 = fog(")
++    ground = _section(land, _radiance(land), _anchor(land, r"^    metal::float3 \w+ = fog\(lit_9,"))
+     result = start + _reindent(body) + ground + "    return lit_9;\n}"
+     return result
+ 
+@@ -172,7 +197,7 @@
+ def _paving(src):
+     """The four approved paving cases plus A1's default grey bond."""
+     a = _function(src, "metal::float3 district_paving")
+-    bond = _section(a, "                                float _e1137 = curb_line(",
++    bond = _section(a, _anchor(a, r"^ {32}float \w+ = curb_line\(metal::fract\(p_42.y"),
+                     "                            }\n")
+     tail = "    metal::float3 _e1156 = c_19;\n    return _e1156;\n}"
+     _check(a.endswith(tail), "paving tail")
+@@ -275,10 +300,6 @@
+     return _once(out, _LANG, _LANG + "// duo219 " + tag + "\n")
+ 
+ 
+-def _marker(src, tag):
+-    return _once(src, _LANG, _LANG + "// duo219 " + tag + " night-original\n")
+-
+-
+ def transform(src: str, mode="on") -> str:
+     """Separate PSO library, never a drop-in replacement for all facade draws.
+ 
+@@ -287,8 +308,7 @@
+     """
+     if mode == "off":
+         return src
+-    if _validate(src, mode):
+-        return _marker(src, "JF1-01 " + mode)
++    _validate(src, mode)
+     land = _function(src, "metal::float4 landscape")
+     if mode == "split":
+         # Pure interface control. Defined after landscape so the A1 call is
+@@ -301,7 +321,7 @@
+         out = _once(out, entry, _once(entry, "= landscape(", "= f1_page_split("))
+         return _once(out, _LANG, _LANG + "// duo219 JF1-01 split\n")
+     common = _compact(land)
+-    # The generic hardware program retains the full dynamic night exit.
++    # Generate the same companion shape everywhere. Night selection MUST use A.
+     # It is source-identical in the daylight chain (at_night becomes false).
+     helpers = [_page_sun(src), _page_night(src)]
+     helpers.extend((_paving(src), _forward(land), common))
+--- a/host.py
++++ b/host.py
+@@ -1,11 +1,18 @@
+-"""C03 proposal only. Pure text transformation with zero writes to public code.
+-
+-Use after V1 and C03, in a package where FS and F are BOTH generated with
+-page_patch.py. The owning assembler decides whether to apply the returned
+-contents. Nothing here changes Arm parsing, probe logic or trial defaults.
++"""JF1-01 dormant owner proposal. Pure assembly on text, no installation.
++
++After C03, optionally after V1. FS and F *both* must come from page_patch.py
++in a separate package. No combination with normal F or JF1-R2-02.
+ """
++import csv
++from hashlib import sha256
+ from pathlib import Path
+ import re
++import textwrap
++
++
++HERE = Path(__file__).resolve().parent
++IDS = {None: 0, "hardware": 1, "daylight": 2, "clear_dusk": 3}
++TARGETS = ("geometry.rs", "scene.rs", "pipeline.rs")
+ 
+ 
+ def _once(s, old, new):
+@@ -14,120 +21,187 @@
+     return s.replace(old, new, 1)
+ 
+ 
+-# Reuse the frozen A library for the entire application. Only create the
+-# second PSO from the companion source. Never expose that library to other
+-# pipeline constructors. Let C03's picked handler record any compile failure.
+-_LIBRARY = r'''        Self::picked(lib, a, |src| {
+-            use super::lab218::{arm, Arm, Lib};
+-            if !matches!(arm(), Arm::FS | Arm::F) || !rt || src == a {
+-                return Self::compile(d, rt, src);
++def _selection(quality, target):
++    if (quality, target) not in [(0,None),(1,"daylight"),(1,"clear_dusk"),(1,"hardware"),(2,"hardware")]:
++        raise ValueError("one validated quality and non-night library, or disabled")
++    result = {}
++    source = f"pub(super) const JF1_QUALITY: u8 = {quality};\nconst JF1_LIB: u8 = {IDS[target]};\n"
++    with (HERE/"page/pairs.csv").open() as f:
++        pairs = {(row["library"],row["mode"]):row for row in csv.DictReader(f)}
++    for mode in ("split","on"):
++        expr, original, companion = '""', "", ""
++        if target is not None:
++            pair = pairs[target,mode]
++            name = target + ".metal"
++            full = (HERE/"page"/mode/name).read_bytes()
++            slim = (HERE/"page/companion"/mode/name).read_bytes()
++            original, companion = [sha256(data).hexdigest() for data in (full,slim)]
++            marker = "// duo219 JF1-01 " + mode
++            if (original != pair["full_sha"] or companion != pair["companion_sha"] or
++                any(data.decode().splitlines()[2] != marker for data in (full,slim))):
++                raise ValueError("bad paired library")
++            filename = f"jf1_{mode}.metal"
++            expr = f'include_str!("{filename}")'
++            result[filename] = slim.decode()
++        source += (f'const JF1_{mode.upper()}: (&str,&str,&str) = '
++                   f'("{original}", "{companion}", {expr});\n')
++    return source, result
++
++
++# C03 Pick, including origin and SHA, survives both fallback and freeze.
++# Unselected and both night libraries record A, with its actual A fingerprint.
++_PICK = r'''        let p = if matches!(lab::arm(), lab::Arm::FS | lab::Arm::F)
++            && (JF1_QUALITY == 0 || lib as u8 != JF1_LIB || matches!(lib, lab::Lib::Nocturnal | lab::Lib::Night))
++        {
++            lab::Pick { note: "", ..lab::fallback(lib, a) }
++        } else {
++            lab::pick(lib, a)
++        };'''
++
++_LIBRARY = r'''        use super::lab218::{arm, Arm, Lib};
++        if !matches!(arm(), Arm::FS | Arm::F) {
++            return Self::picked(lib, a, |p| Self::compile(d, rt, p.src));
++        }
++        // Compile a single two-entry companion first. A failed companion
++        // returns None through the owner's normal fallback and freeze path.
++        let extra = Self::picked(lib, a, |p| {
++            if p.origin == "A" {
++                return Ok(None);
+             }
+-            let mode = match arm() { Arm::FS => "split", Arm::F => "on", _ => unreachable!() };
+-            let marker = format!("// duo219 JF1-01 {mode}");
+-            match lib {
+-                Lib::Hardware | Lib::Daylight | Lib::ClearDusk => {
+-                    if src.lines().nth(2) != Some(marker.as_str()) {
+-                        return Err("JF1-01 expected the paired PSO library".into());
+-                    }
+-                    let mut programs = Self::compile(d, rt, a)?;
+-                    let companion = d.new_library_with_source(src, &CompileOptions::new())?;
+-                    programs.jf1 = Some(make(d, &companion, "facade_vs", "facade_fs", false)?);
+-                    Ok(programs)
++            if !rt || JF1_QUALITY == 0 || lib as u8 != JF1_LIB
++                || !matches!(lib, Lib::Hardware | Lib::Daylight | Lib::ClearDusk)
++            {
++                return Err("JF1-01 invalid companion target".into());
++            }
++            let (tag, (expected, shader_sha, source)) = match (arm(), p.origin) {
++                (Arm::FS, "FS") => ("// duo219 JF1-01 split", JF1_SPLIT),
++                (Arm::F, "F") => ("// duo219 JF1-01 on", JF1_ON),
++                _ => return Err("JF1-01 wrong origin".into()),
++            };
++            if std::ptr::eq(p.src, a) || p.sha != expected || source.is_empty()
++                || p.src.lines().nth(2) != Some(tag) || source.lines().nth(2) != Some(tag)
++            {
++                return Err("JF1-01 missing or mismatched pair".into());
++            }
++            let companion = d.new_library_with_source(source, &CompileOptions::new())?;
++            let pipe = make(d, &companion, "facade_vs", "facade_fs", false)?;
++            Ok(Some((pipe, shader_sha, lib as u8)))
++        })?;
++        let mut programs = Self::compile(d, rt, a)?;
++        programs.jf1 = extra;
++        Ok(programs)'''
++
++_CAPS = '''        let jf1_gen = if facade && super::pipeline::JF1_QUALITY != 0
++            && matches!(super::lab218::arm(), super::lab218::Arm::FS | super::lab218::Arm::F)
++        { jf1_caps::generation() } else { 0 };
++        let jf1 = if jf1_gen != 0 {
++            jf1_caps::Page::build(jf1_gen, &m.vertices, &m.indices, &m.scenery).map(Box::new)
++        } else { None };
++'''
++
++_ACCESS = '''    pub(super) fn invalidate_jf1(&mut self) {
++        self.jf1_gen = 0;
++        self.jf1 = None;
++    }
++    pub(super) fn jf1_flags(&self) -> Option<&[bool]> {
++        if !self.facade { return None; }
++        self.jf1.as_deref()?.flags(self.jf1_gen, &self.scenery, self.len)
++    }
++'''
++
++_SETUP = '''let jf1_core = pipes.jf1.as_ref().filter(|_| {
++    v.quality == super::pipeline::JF1_QUALITY && v.vp.is_finite()
++        && jf1_daylight(time, v, !map, hardware.is_some(), &u)
++});
++let mut jf1_counts = jf1_core.map(|(_, sha, id)| geometry::jf1_caps::Frame {
++    quality: v.quality, library: *id, companion_sha: *sha, ..Default::default()
++});
++'''
++_RUN = '''if m.facade {
++    if let (Some((core, _, _)), Some(counts)) = (jf1_core, jf1_counts.as_mut()) {
++        let mut mode = None;
++        counts.encode(&m.scenery, m.jf1_flags(),
++            |t| visible(&clip, t) && range(t, detail),
++            |short, ix| {
++                if mode != Some(short) {
++                    e.set_render_pipeline_state(if short { core } else { &pipes.facade });
++                    mode = Some(short);
+                 }
+-                Lib::Nocturnal => {
+-                    let skip = format!("{marker} night-original");
+-                    if src.lines().nth(2) != Some(skip.as_str()) {
+-                        return Err("JF1-01 expected original night program".into());
+-                    }
+-                    Self::compile(d, rt, src)
+-                }
+-                _ => Err("JF1-01 bad library id".into()),
+-            }
+-        })'''
+-
+-_CAPS = '''        let jf1 = if facade && matches!(
+-            super::lab218::arm(), super::lab218::Arm::FS | super::lab218::Arm::F
+-        ) {
+-            jf1_caps::Page::build(&m.vertices, &m.indices, &m.scenery)
+-        } else {
+-            None
+-        };
+-'''
+-_ACCESS = '''    pub(super) fn jf1_flags(&self) -> Option<&[bool]> {
+-        let (key, table) = self.jf1.as_deref()?;
+-        if !self.facade || key.contains(&0)
+-            || *key != [self.v.contents() as usize, self.i.contents() as usize]
+-        {
+-            return None;
+-        }
+-        table.flags(&self.scenery, self.len)
+-    }
+-'''
+-# mirror_runs and reflected_runs are generic in the two PSOs and preserve
+-# equal-depth order. The names originate in the baseline mirror use case.
+-# Here they run on the original MAIN cull, main uniform and main encoder.
+-_RUN = '''if let Some(core) = pipes.jf1.as_ref() {
+-    if use_daylight(time, v, !map, hardware.is_some(), &u) && v.vp.is_finite() {
+-        if let Some(flags) = m.jf1_flags() {
+-            reflected_runs(
+-                m, e, &m.scenery, flags, core, &pipes.facade,
+-                |t| visible(&clip, t) && range(t, detail),
+-            );
+-            continue;
+-        }
++                m.draw(e, ix);
++            });
++        continue;
+     }
+ }
+ '''
+ 
+ 
+-def transform(geometry, scene, pipeline):
+-    """Return geometry.rs, scene.rs and pipeline.rs texts. No filesystem I/O."""
+-    if any("jf1" in s for s in (geometry, scene, pipeline)):
++def transform(geometry, scene, pipeline, quality=0, target=None):
++    if any("jf1" in s for s in (geometry,scene,pipeline)):
+         raise ValueError("JF1-01 duplicate")
++    constants, _ = _selection(quality, target)
+     anchor = "pub(super) struct Geometry {\n"
+     geometry = _once(geometry, anchor,
+-                     '#[path = "jf1_caps.rs"]\nmod jf1_caps;\n\n' + anchor +
+-                     '    jf1: Option<Box<([usize; 2], jf1_caps::Page)>>,\n')
+-    # The V1 invalidator runs before an editor can change existing pages.
+-    # A fresh upload is the only way to regain short-PSO eligibility.
++                     '#[path = "jf1_caps.rs"]\npub(super) mod jf1_caps;\n\n' + anchor +
++                     '    jf1_gen: u64,\n    jf1: Option<Box<jf1_caps::Page>>,\n')
+     if "mod v219;" in geometry:
+-        invalidate = "    pub(super) fn invalidate219(&mut self) {\n"
+-        geometry = _once(geometry, invalidate, invalidate + "        self.jf1 = None;\n")
++        inv = "    pub(super) fn invalidate219(&mut self) {\n"
++        geometry = _once(geometry, inv, inv + "        self.invalidate_jf1();\n")
+     anchor = "        let above_water = MirrorFlags::new(&m, facade);\n"
+     geometry = _once(geometry, anchor, anchor + _CAPS)
+     anchor = "        Ok(Self {\n            v,\n            i,"
+-    geometry = _once(geometry, anchor, '''        let jf1 = jf1.map(|table| {
+-            Box::new(([v.contents() as usize, i.contents() as usize], table))
+-        });
+-        Ok(Self {
+-            jf1,
+-            v,
+-            i,''')
++    geometry = _once(geometry, anchor, anchor + "\n            jf1_gen,\n            jf1,")
+     anchor = "    pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {"
+     geometry = _once(geometry, anchor, _ACCESS + anchor)
+-    pipeline = _once(pipeline, "    pub facade: Pipe,\n",
+-                     "    pub facade: Pipe,\n    pub jf1: Option<Pipe>,\n")
+-    anchor = '            facade: pipe("facade_vs", "facade_fs")?,\n'
+-    pipeline = _once(pipeline, anchor, anchor + '            jf1: None,\n')
+-    pipeline = _once(pipeline, "        Self::picked(lib, a, |src| Self::compile(d, rt, src))", _LIBRARY)
+-    # Match only the baseline main draw, not the active V1 or reflection loop.
++    for old, new in [
++        ("type Pipe = RenderPipelineState;\n", "type Pipe = RenderPipelineState;\n" + constants),
++        ("    pub facade: Pipe,\n", "    pub facade: Pipe,\n    pub jf1: Option<(Pipe, &'static str, u8)>,\n"),
++        ('            facade: pipe("facade_vs", "facade_fs")?,\n',
++         '            facade: pipe("facade_vs", "facade_fs")?,\n            jf1: None,\n'),
++        ("mut build: impl FnMut(&str)", "mut build: impl FnMut(super::lab218::Pick)"),
++        ("        let p = lab::pick(lib, a);", _PICK),
++        ("build(p.src)", "build(p)"),
++        ("build(a)?", "build(lab::fallback(lib, a))?"),
++        ("build(f.src)", "build(f)"),
++        ("        Self::picked(lib, a, |src| Self::compile(d, rt, src))", _LIBRARY),
++        ('"/night.metal")), |source| {', '"/night.metal")), |pick| {\n            let source = pick.src;'),
++    ]:
++        pipeline = _once(pipeline, old, new)
++    # Share the baseline predicate. Only the extra draw supports native.
++    original = re.findall(r"(?ms)^fn use_daylight\([^\n]+\n.*?^}",scene)
++    if len(original)!=1:
++        raise ValueError("missing daylight gate")
++    gate = _once(original[0],"fn use_daylight(","fn jf1_daylight(")
++    gate = _once(gate,"v.quality == 1","matches!(v.quality, 1 | 2)")
++    scene = _once(scene,original[0],original[0]+"\n\n"+gate)
++    for old, add in [
++        ("    pub(super) experiment218: super::lab218::Stats,",
++         "    pub(super) jf1_receipt: Option<geometry::jf1_caps::Frame>,"),
++        ("            experiment218: Default::default(),", "            jf1_receipt: None,"),
++        ("        let map = session.is_none();","        self.jf1_receipt = None;"),
++    ]:
++        scene = _once(scene,old,old+"\n"+add)
++    # Match the ordinary main loop, never clipped/dry mirrors or V1 draws.
+     draw = "e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });"
+     subset = "subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));"
+-    lines = re.findall(r"(?m)^( +)" + re.escape(draw) + r"\n\1" + re.escape(subset), scene)
+-    if len(lines) != 1:
++    head = "for m in &self.city {\n"
++    pads = re.findall(r"(?m)^( +)" + re.escape(head) + r"\1    " + re.escape(draw) +
++                      r"\n\1    "+re.escape(subset)+r"\n\1}",scene)
++    if len(pads)!=1:
+         raise ValueError("JF1-01 main draw mismatch")
+-    indent = lines[0]
+-    anchor = indent + draw + "\n" + indent + subset
+-    scene = _once(scene, anchor, "".join(indent + s + "\n" for s in _RUN.splitlines()) + anchor)
+-    return geometry, scene, pipeline
+-
+-
+-def proposal(apple):
+-    """Return proposed sources for C03 review, never write the working copy."""
++    pad,p = pads[0],pads[0]+"    "
++    block = pad+head+p+draw+"\n"+p+subset+"\n"+pad+"}"
++    replacement = (textwrap.indent(_SETUP,pad)+pad+head+textwrap.indent(_RUN,p)
++                   +block[len(pad+head):]+"\n"+pad+"if measured { self.jf1_receipt = jf1_counts; }")
++    scene = _once(scene,block,replacement)
++    return geometry,scene,pipeline
++
++
++def proposal(apple, quality=0, target=None):
++    """C03 returns must be installed atomically by its owner, never by F1."""
+     apple = Path(apple)
+-    files = ("geometry.rs", "scene.rs", "pipeline.rs")
+-    if (apple / "jf1_caps.rs").exists():
++    _, extras = _selection(quality,target)
++    extras["jf1_caps.rs"] = (HERE/"jf1_caps.rs").read_text()
++    if any((apple/name).exists() or (apple/name).is_symlink() for name in extras):
+         raise ValueError("JF1-01 existing helper")
+-    result = dict(zip(files, transform(*[(apple / f).read_text() for f in files])))
+-    result["jf1_caps.rs"] = Path(__file__).with_name("jf1_caps.rs").read_text()
+-    return result
++    texts = transform(*[(apple/name).read_text() for name in TARGETS], quality, target)
++    return {**dict(zip(TARGETS,texts)),**extras}
+--- a/jf1_caps.rs
++++ b/jf1_caps.rs
+@@ -3,7 +3,17 @@
+ use crate::world::{Tile, Vertex};
+ use std::ops::Range;
+ 
++use std::sync::atomic::{AtomicU64, Ordering};
++
++// 0 is permanently invalid. Never wrap the counter or use buffer addresses.
++static NEXT: AtomicU64 = AtomicU64::new(1);
++pub(super) fn generation() -> u64 {
++    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
++        .unwrap_or(0)
++}
++
+ pub(super) struct Page {
++    generation: u64,
+     // Ranges identify exactly what was proved, not merely how many tiles.
+     ranges: Box<[Range<u32>]>,
+     core: Box<[bool]>,
+@@ -27,8 +37,13 @@
+ impl Page {
+     // Build once from the same Mesh that is about to be packed and uploaded.
+     // A malformed range invalidates the table before any draws are encoded.
+-    pub(super) fn build(vertices: &[Vertex], indices: &[u32], tiles: &[Tile]) -> Option<Self> {
+-        if tiles.is_empty() || vertices.is_empty() || indices.is_empty() {
++    pub(super) fn build(
++        generation: u64,
++        vertices: &[Vertex],
++        indices: &[u32],
++        tiles: &[Tile],
++    ) -> Option<Self> {
++        if generation == 0 || tiles.is_empty() || vertices.is_empty() || indices.is_empty() {
+             return None;
+         }
+         let mut ranges = Vec::new();
+@@ -39,11 +54,6 @@
+         for (id, tile) in tiles.iter().enumerate() {
+             let ix = &tile.far;
+             if tile.id != id || ix.start != end || ix.is_empty() || ix.len() % 3 != 0 {
+-                return None;
+-            }
+-            // Do not introduce any odd UInt16 start when splitting a draw.
+-            // Keep the original index representation and reject this page.
+-            if vertices.len() <= 65536 && ix.start % 2 != 0 {
+                 return None;
+             }
+             let data = indices.get(ix.start as usize..ix.end as usize)?;
+@@ -65,14 +75,33 @@
+         if end as usize != indices.len() || !core.contains(&true) {
+             return None;
+         }
++        // Only NEW PSO cuts need alignment. Merge consecutive tiles connected
++        // by odd boundaries into one capability. Visibility gaps already
++        // split A at exactly those offsets and do not change here.
++        if vertices.len() <= 65536 {
++            let mut first = 0;
++            for next in 1..=ranges.len() {
++                if next == ranges.len() || ranges[next].start % 2 == 0 {
++                    let allowed = core[first..next].iter().all(|&ok| ok);
++                    core[first..next].fill(allowed);
++                    first = next;
++                }
++            }
++            if !core.contains(&true) {
++                return None;
++            }
++        }
+         Some(Self {
++            generation,
+             ranges: ranges.into_boxed_slice(),
+             core: core.into_boxed_slice(),
+         })
+     }
+ 
+-    pub(super) fn flags(&self, tiles: &[Tile], count: u32) -> Option<&[bool]> {
+-        (self.ranges.len() == tiles.len()
++    pub(super) fn flags(&self, generation: u64, tiles: &[Tile], count: u32) -> Option<&[bool]> {
++        (self.generation == generation
++            && generation != 0
++            && self.ranges.len() == tiles.len()
+             && self.core.len() == tiles.len()
+             && self.ranges.last()?.end == count
+             && tiles
+@@ -82,3 +111,83 @@
+         .then_some(&self.core)
+     }
+ }
++
++/// CPU submission receipt. Transfer exactly once to the corresponding command.
++/// No claim about fragments surviving depth or actual GPU completion.
++#[derive(Debug, Default)]
++pub(crate) struct Frame {
++    pub quality: u8,
++    pub library: u8,
++    pub companion_sha: &'static str,
++    pub visible_tiles: u64,
++    pub short_tiles: u64,
++    pub visible_triangles: u64,
++    pub short_triangles: u64,
++    pub runs: u64,
++    pub short_runs: u64,
++    pub baseline_runs: u64,
++    pub pages: u64,
++    pub no_table: u64,
++}
++
++impl Frame {
++    pub(crate) fn qualified(&self) -> bool {
++        matches!((self.quality, self.library), (1, 1..=3) | (2, 1))
++            && self.companion_sha.len() == 64
++            && self.short_tiles > 0
++            && self.short_tiles <= self.visible_tiles
++            && self.short_triangles > 0
++            && self.short_triangles <= self.visible_triangles
++            && self.short_runs > 0
++            && self.short_runs <= self.runs
++            && self.baseline_runs > 0
++            && self.baseline_runs <= self.runs
++    }
++
++    pub(crate) fn encode(
++        &mut self,
++        tiles: &[Tile],
++        flags: Option<&[bool]>,
++        mut visible: impl FnMut(&Tile) -> bool,
++        mut draw: impl FnMut(bool, Range<u32>),
++    ) {
++        let flags = flags.filter(|f| f.len() == tiles.len());
++        self.pages += 1;
++        self.no_table += u64::from(flags.is_none());
++        let mut pending: Option<(bool, Range<u32>)> = None;
++        let mut emit = |short: bool, ix: Range<u32>| {
++            let triangles = ix.len() as u64 / 3;
++            draw(short, ix);
++            self.runs += 1;
++            self.short_runs += u64::from(short);
++            self.visible_triangles += triangles;
++            self.short_triangles += if short { triangles } else { 0 };
++        };
++        for (i, tile) in tiles.iter().enumerate() {
++            if tile.far.is_empty() || !visible(tile) {
++                continue;
++            }
++            let short = flags.is_some_and(|f| f[i]);
++            self.visible_tiles += 1;
++            self.short_tiles += u64::from(short);
++            if let Some((mode, range)) = &mut pending {
++                if range.end == tile.far.start {
++                    if *mode == short {
++                        range.end = tile.far.end;
++                        continue;
++                    }
++                } else {
++                    self.baseline_runs += 1;
++                }
++            } else {
++                self.baseline_runs += 1;
++            }
++            if let Some((mode, range)) = pending.replace((short, tile.far.clone())) {
++                emit(mode, range);
++            }
++        }
++        if let Some((mode, range)) = pending {
++            emit(mode, range);
++        }
++    }
++}

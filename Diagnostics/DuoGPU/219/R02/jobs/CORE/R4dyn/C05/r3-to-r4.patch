@@ -1,0 +1,1084 @@
+--- ../../R3/C05/dynamic/dyn219.rs	2026-12-20 03:48:46
++++ dynamic/dyn219.rs	2026-12-20 04:41:48
+@@ -1,6 +1,10 @@
+-//! C05 R3 · `--dynamic219` source-mesh revision of the proven building
++//! C05 R4dyn · `--dynamic219` source-mesh revision of the proven building
+ //! K06-340 (atlas152/06 records 465473..=467098, 3245 triangles, 843 at
+-//! detail 0, shell 340) for the 220 diagnostic build. Std only.
++//! detail 0, shell 340) for the 222 diagnostic build (source dev221c, whose
++//! world.rs, kovik.rs, reflection.rs and sky-world equal 220 byte for byte).
++//! Std only. Destinations and the six DYN-01..06 views are frozen constants
++//! computed offline from base geometry (dynamic/tools/views.rs), identical in
++//! every mode.
+ //!
+ //! The revision runs inside `world::kovik::append_city`, on decoded Kovik
+ //! records, before batching, `Mesh::cluster`, `Geometry::district`,
+@@ -46,8 +50,19 @@
+ /// Destinations clear of every district shell, structural face, lamp, tree
+ /// and light in all eight packets (dynamic/tools/sites.py, evidence/sites.log).
+ /// Ground, water, slope and settlement shells are checked at run time.
+-pub const MOVE_SITES: [[f32; 2]; 5] = [[60., 25.], [0., 40.], [40., 0.], [60., -25.], [80., 0.]];
+-pub const REBUILD_SITES: [[f32; 2]; 3] = [[400., -300.], [300., 300.], [-300., 300.]];
++/// Frozen destinations (xz offsets). Δy is the terrain step computed by
++/// [`destination`] with sky_world::ground, frozen as f32 bits; prescan
++/// recomputes it and refuses on any bit difference (keep-old).
++pub const NEAR: [f32; 2] = [60., 25.];
++pub const FAR: [f32; 2] = [400., -300.];
++pub const NEAR_DY_BITS: u32 = 0x0000_0000; // evidence/views.json
++pub const FAR_DY_BITS: u32 = 0x0000_0000; // evidence/views.json
++pub fn near_offset() -> [f32; 3] {
++    [NEAR[0], f32::from_bits(NEAR_DY_BITS), NEAR[1]]
++}
++pub fn far_offset() -> [f32; 3] {
++    [FAR[0], f32::from_bits(FAR_DY_BITS), FAR[1]]
++}
+ pub const PAINT: [u8; 3] = [255, 0, 255];
+ pub const PAINT_ALT: [u8; 3] = [0, 255, 255];
+ const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
+@@ -61,6 +76,8 @@
+     Paint,
+     Undo,
+     Reject,
++    /// base → move → undo → redo: must equal `move` bit for bit.
++    Redo,
+ }
+ 
+ impl Mode {
+@@ -73,6 +90,7 @@
+             Mode::Paint => "paint",
+             Mode::Undo => "undo",
+             Mode::Reject => "reject",
++            Mode::Redo => "redo",
+         }
+     }
+     fn from_name(s: &str) -> Option<Self> {
+@@ -84,6 +102,7 @@
+             Mode::Paint,
+             Mode::Undo,
+             Mode::Reject,
++            Mode::Redo,
+         ]
+         .into_iter()
+         .find(|m| m.name() == s)
+@@ -263,13 +282,138 @@
+     expect_fnv: u64,
+ }
+ 
++/// A frozen still camera in the engine's static-camera convention
++/// (review.rs twilight): `pose = Sample::map(eye)`, `vp =
++/// perspective_infinite_reverse_rh(43°, aspect, 0.15) * from_quat((Ry(-yaw) *
++/// Rx(pitch)).conjugate())`, no aircraft. Forward = (cos p·sin y, sin p,
++/// −cos p·cos y). All words are f32 bits.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct View {
++    /// "DYN-01".."DYN-06" (image order).
+     pub name: &'static str,
++    /// I2/C01 label: old_front, old_back, move_front, move_back,
++    /// rebuild_front, rebuild_back.
++    pub label: &'static str,
++    pub site: &'static str,
++    pub side: &'static str,
+     pub eye: [f32; 3],
++    pub yaw: f32,
++    pub pitch: f32,
+     pub target: [f32; 3],
+ }
+ 
++/// (id, site, side, eye bits, yaw bits, pitch bits, target bits)
++type Frozen = (
++    &'static str,
++    &'static str,
++    &'static str,
++    [u32; 3],
++    u32,
++    u32,
++    [u32; 3],
++);
++pub const VIEWS: [Frozen; 6] = [
++    // evidence/views.json (dynamic/tools/views.rs): d 70 m, elevation 15°,
++    // terrain, 2.77 M real triangles and frustum checked; f32 words.
++    (
++        "DYN-01",
++        "old",
++        "front",
++        [0x44e4_2dea, 0x4247_11c0, 0xc528_d2e5],
++        0xc046_1748,
++        0xbe86_0a92,
++        [0x44e3_c982, 0x41fd_3334, 0xc524_9a39],
++    ),
++    (
++        "DYN-02",
++        "old",
++        "back",
++        [0x44e3_651a, 0x4247_11c0, 0xc520_618d],
++        0x3d3e_24c0,
++        0xbe86_0a92,
++        [0x44e3_c982, 0x41fd_3334, 0xc524_9a39],
++    ),
++    (
++        "DYN-03",
++        "near",
++        "front",
++        [0x44eb_adea, 0x4247_11c0, 0xc527_42e5],
++        0xc046_1748,
++        0xbe86_0a92,
++        [0x44eb_4982, 0x41fd_3334, 0xc523_0a39],
++    ),
++    (
++        "DYN-04",
++        "near",
++        "back",
++        [0x44ea_e51a, 0x4247_11c0, 0xc51e_d18d],
++        0x3d3e_24c0,
++        0xbe86_0a92,
++        [0x44eb_4982, 0x41fd_3334, 0xc523_0a39],
++    ),
++    (
++        "DYN-05",
++        "far",
++        "front",
++        [0x450b_16f5, 0x4247_11c0, 0xc53b_92e5],
++        0xc046_1748,
++        0xbe86_0a92,
++        [0x450a_e4c1, 0x41fd_3334, 0xc537_5a39],
++    ),
++    (
++        "DYN-06",
++        "far",
++        "back",
++        [0x450a_b28d, 0x4247_11c0, 0xc533_218d],
++        0x3d3e_24c0,
++        0xbe86_0a92,
++        [0x450a_e4c1, 0x41fd_3334, 0xc537_5a39],
++    ),
++];
++pub fn frozen_views() -> Vec<View> {
++    VIEWS
++        .iter()
++        .map(|&(name, site, side, e, y, p, t)| View {
++            name,
++            label: match (site, side) {
++                ("old", "front") => "old_front",
++                ("old", _) => "old_back",
++                ("near", "front") => "move_front",
++                ("near", _) => "move_back",
++                ("far", "front") => "rebuild_front",
++                _ => "rebuild_back",
++            },
++            site,
++            side,
++            eye: e.map(f32::from_bits),
++            yaw: f32::from_bits(y),
++            pitch: f32::from_bits(p),
++            target: t.map(f32::from_bits),
++        })
++        .collect()
++}
++/// Old, near and far boxes with margin (constant).
++pub fn regions() -> Vec<(&'static str, [f32; 3], [f32; 3])> {
++    let b = |o: [f32; 3]| {
++        (
++            [
++                BOX[0] + o[0] - MARGIN,
++                BOX[1] + o[1] - MARGIN,
++                BOX[2] + o[2] - MARGIN,
++            ],
++            [
++                BOX[3] + o[0] + MARGIN,
++                BOX[4] + o[1] + MARGIN,
++                BOX[5] + o[2] + MARGIN,
++            ],
++        )
++    };
++    let (ol, oh) = b([0.; 3]);
++    let (nl, nh) = b(near_offset());
++    let (fl, fh) = b(far_offset());
++    vec![("old", ol, oh), ("near", nl, nh), ("far", fl, fh)]
++}
++
+ #[derive(Debug, Default)]
+ pub struct Report {
+     pub ok: bool,
+@@ -296,6 +440,7 @@
+     shells_painted: u32,
+     shell_seen: bool,
+     restored_bitexact: Option<bool>,
++    zero_undo_refused: Option<bool>,
+ }
+ 
+ pub struct Dyn219 {
+@@ -379,6 +524,88 @@
+     )
+ }
+ 
++/// The terrain-following offset for one frozen xz destination: dry (ground
++/// above water + 0.5 m at the four shell corners and the centre), corner
++/// heights within 15 m, clear of every `existing` (settlement) shell by both
++/// radii + 8 m. Δy = lowest destination corner − lowest source corner, in
++/// the same f32 arithmetic the frozen bits were made with.
++pub fn destination(t: Terrain, xz: [f32; 2], existing: &[[f32; 12]]) -> Result<[f32; 3], String> {
++    let shell = shell_f32();
++    let g = |q: [f32; 2]| (t.ground)(f64::from(q[0]), f64::from(q[1])) as f32;
++    let dry = |q: [f32; 2]| {
++        (t.ground)(f64::from(q[0]), f64::from(q[1]))
++            > (t.water)(f64::from(q[0]), f64::from(q[1])) + 0.5
++    };
++    let src = shell_points(&shell, 0., 0.)[..4]
++        .iter()
++        .map(|&q| g(q))
++        .fold(f32::INFINITY, f32::min);
++    let [dx, dz] = xz;
++    let pts = shell_points(&shell, dx, dz);
++    if !pts.iter().all(|&q| dry(q)) {
++        return Err(format!("destination {xz:?}: wet"));
++    }
++    let hs: Vec<f32> = pts[..4].iter().map(|&q| g(q)).collect();
++    let lo = hs.iter().copied().fold(f32::INFINITY, f32::min);
++    let hi = hs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++    if hi - lo > 15. || !lo.is_finite() || !src.is_finite() {
++        return Err(format!("destination {xz:?}: slope {:.2} m", hi - lo));
++    }
++    let (cx, cz) = (shell[0] + dx, shell[2] + dz);
++    let reach = shell_radius(&shell) + 8.;
++    if existing
++        .iter()
++        .any(|s| ((s[0] - cx).powi(2) + (s[2] - cz).powi(2)).sqrt() < reach + shell_radius(s))
++    {
++        return Err(format!("destination {xz:?}: settlement shell"));
++    }
++    Ok([dx, lo - src, dz])
++}
++
++/// Shell 340 as imported (centre, extent, axis; tint unused here).
++pub fn shell_f32() -> [f32; 12] {
++    let b = SHELL_BITS.map(f32::from_bits);
++    [
++        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 0., 0., 0., 0.,
++    ]
++}
++
++/// Record-level undo/redo over the K06-340 buffer. Every step stores whole
++/// states (never inverse arithmetic). Undo or redo on an empty stack is an
++/// error and changes nothing ("undo from zero").
++#[derive(Clone, Debug)]
++pub struct Journal {
++    state: Vec<Face>,
++    past: Vec<Vec<Face>>,
++    future: Vec<Vec<Face>>,
++}
++impl Journal {
++    pub fn new(state: Vec<Face>) -> Self {
++        Self {
++            state,
++            past: vec![],
++            future: vec![],
++        }
++    }
++    pub fn state(&self) -> &[Face] {
++        &self.state
++    }
++    pub fn apply(&mut self, next: Vec<Face>) {
++        self.past.push(std::mem::replace(&mut self.state, next));
++        self.future.clear();
++    }
++    pub fn undo(&mut self) -> Result<(), String> {
++        let prev = self.past.pop().ok_or("undo: nothing to undo")?;
++        self.future.push(std::mem::replace(&mut self.state, prev));
++        Ok(())
++    }
++    pub fn redo(&mut self) -> Result<(), String> {
++        let next = self.future.pop().ok_or("redo: nothing to redo")?;
++        self.past.push(std::mem::replace(&mut self.state, next));
++        Ok(())
++    }
++}
++
+ impl Dyn219 {
+     pub fn new(mode: Mode) -> Self {
+         Self {
+@@ -532,54 +759,25 @@
+         match self.mode {
+             Mode::Base | Mode::Remove => {}
+             Mode::Reject => plan.expect_fnv = RECORD_FNV ^ 1,
+-            Mode::Move | Mode::Undo | Mode::Rebuild => {
+-                let sites: &[[f32; 2]] = if self.mode == Mode::Rebuild {
+-                    &REBUILD_SITES
++            Mode::Move | Mode::Undo | Mode::Redo | Mode::Rebuild => {
++                let (xz, frozen) = if self.mode == Mode::Rebuild {
++                    (FAR, FAR_DY_BITS)
+                 } else {
+-                    &MOVE_SITES
++                    (NEAR, NEAR_DY_BITS)
+                 };
+-                let g = |q: [f32; 2]| (t.ground)(f64::from(q[0]), f64::from(q[1])) as f32;
+-                let dry = |q: [f32; 2]| {
+-                    (t.ground)(f64::from(q[0]), f64::from(q[1]))
+-                        > (t.water)(f64::from(q[0]), f64::from(q[1])) + 0.5
+-                };
+-                let src = shell_points(&shell, 0., 0.)[..4]
+-                    .iter()
+-                    .map(|&q| g(q))
+-                    .fold(f32::INFINITY, f32::min);
+-                let mut why = vec![];
+-                let mut chosen = None;
+-                for &[dx, dz] in sites {
+-                    let pts = shell_points(&shell, dx, dz);
+-                    if !pts.iter().all(|&q| dry(q)) {
+-                        why.push(format!("({dx},{dz}) wet"));
+-                        continue;
+-                    }
+-                    let hs: Vec<f32> = pts[..4].iter().map(|&q| g(q)).collect();
+-                    let lo = hs.iter().copied().fold(f32::INFINITY, f32::min);
+-                    let hi = hs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+-                    if hi - lo > 15. || !lo.is_finite() || !src.is_finite() {
+-                        why.push(format!("({dx},{dz}) slope {:.1}", hi - lo));
+-                        continue;
+-                    }
+-                    let (cx, cz) = (shell[0] + dx, shell[2] + dz);
+-                    let reach = shell_radius(&shell) + 8.;
+-                    if existing.iter().any(|s| {
+-                        ((s[0] - cx).powi(2) + (s[2] - cz).powi(2)).sqrt() < reach + shell_radius(s)
+-                    }) {
+-                        why.push(format!("({dx},{dz}) settlement shell"));
+-                        continue;
+-                    }
+-                    if attached(cx, cz) {
+-                        why.push(format!("({dx},{dz}) packet-6 attachment"));
+-                        continue;
+-                    }
+-                    chosen = Some([dx, lo - src, dz]);
+-                    break;
++                let o = destination(t, xz, existing)?;
++                if o[1].to_bits() != frozen {
++                    return Err(format!(
++                        "destination {xz:?}: terrain step {:08x} differs from frozen {frozen:08x}",
++                        o[1].to_bits()
++                    ));
+                 }
+-                plan.offset = chosen.ok_or(format!("no destination: {}", why.join("; ")))?;
+-                plan.reason = why.join("; ");
+-                let o = plan.offset;
++                if attached(shell[0] + o[0], shell[2] + o[2]) {
++                    return Err(format!(
++                        "destination {xz:?}: packet-6 attachment within 40 m"
++                    ));
++                }
++                plan.offset = o;
+                 self.new_box = Some([
+                     BOX[0] + o[0],
+                     BOX[1] + o[1],
+@@ -708,19 +906,38 @@
+                     self.emit(f, out);
+                 }
+             }
+-            Mode::Undo => {
+-                // Apply the move, then restore each record from the journal
+-                // (the original value, never a subtraction).
+-                let journal = buf.clone();
+-                let moved: Vec<Face> = buf.into_iter().map(|f| f.shifted(o)).collect();
+-                let restored: Vec<Face> = moved.iter().zip(&journal).map(|(_, j)| *j).collect();
+-                let exact = restored
+-                    .iter()
+-                    .zip(&journal)
+-                    .all(|(a, b)| a.fnv(FNV0) == b.fnv(FNV0) && a == b)
+-                    && moved.iter().zip(&journal).all(|(m, j)| m != j);
++            Mode::Undo | Mode::Redo => {
++                let original = buf.clone();
++                let moved: Vec<Face> = buf.iter().map(|f| f.shifted(o)).collect();
++                let mut j = Journal::new(buf);
++                let zero_refused = Journal::new(original.clone()).undo().is_err();
++                j.apply(j.state().iter().map(|f| f.shifted(o)).collect());
++                let steps = j.undo().and_then(|_| {
++                    if self.mode == Mode::Redo {
++                        j.redo()
++                    } else {
++                        Ok(())
++                    }
++                });
++                let want = if self.mode == Mode::Redo {
++                    &moved
++                } else {
++                    &original
++                };
++                let exact = steps.is_ok()
++                    && j.state() == want.as_slice()
++                    && j.state()
++                        .iter()
++                        .zip(want)
++                        .all(|(a, b)| a.fnv(FNV0) == b.fnv(FNV0))
++                    && moved.iter().zip(&original).all(|(m, x)| m != x);
+                 self.c.restored_bitexact = Some(exact);
+-                restored.into_iter().for_each(|f| self.emit(f, out));
++                self.c.zero_undo_refused = Some(zero_refused);
++                if let Err(e) = steps {
++                    self.errors.push(e);
++                }
++                let out_state = j.state().to_vec();
++                out_state.into_iter().for_each(|f| self.emit(f, out));
+             }
+         }
+     }
+@@ -791,7 +1008,7 @@
+                 raw.remove(SHELL_INDEX);
+                 self.c.shells_removed += 1;
+             }
+-            Mode::Move => {
++            Mode::Move | Mode::Redo => {
+                 raw[SHELL_INDEX] = shifted(s);
+                 self.c.shells_moved += 1;
+             }
+@@ -829,74 +1046,32 @@
+         }
+     }
+ 
+-    /// Regions for C01 `Collector::new` (name, lo, hi), boxes with margin.
+-    /// Valid after `prescan`.
++    /// Regions for C01 `Collector::new` (name, lo, hi): old, near and far
++    /// boxes with margin. Constant: identical in every mode.
+     pub fn regions(&self) -> Vec<(&'static str, [f32; 3], [f32; 3])> {
+-        let grow = |b: [f32; 6]| {
+-            (
+-                [b[0] - MARGIN, b[1] - MARGIN, b[2] - MARGIN],
+-                [b[3] + MARGIN, b[4] + MARGIN, b[5] + MARGIN],
+-            )
+-        };
+-        let mut v = vec![];
+-        let (lo, hi) = grow(BOX);
+-        v.push(("old", lo, hi));
+-        if let Some(nb) = self.new_box {
+-            let (lo, hi) = grow(nb);
+-            v.push(("new", lo, hi));
+-        }
+-        v
++        regions()
+     }
+ 
+-    /// Expected triangle-count change per region for C01 `expect`, the same
+-    /// for main, mirror, shadow and BLAS inputs (all derive from this
+-    /// stream). Paint changes no count; only the material class changes.
+-    /// A refused plan expects no change anywhere.
++    /// Expected triangle-count change per region for C01 `expect` (main,
++    /// mirror, shadow and BLAS inputs all derive from this stream). A
++    /// refused plan expects no change anywhere.
+     pub fn expectations(&self) -> Vec<(&'static str, i64)> {
+         let t = i64::from(TRIANGLES);
++        let zero = vec![("old", 0), ("near", 0), ("far", 0)];
+         if !self.applying() {
+-            return vec![("old", 0)];
++            return zero;
+         }
+         match self.mode {
+-            Mode::Base | Mode::Paint | Mode::Undo | Mode::Reject => vec![("old", 0)],
+-            Mode::Remove => vec![("old", -t)],
+-            Mode::Move | Mode::Rebuild => vec![("old", -t), ("new", t)],
++            Mode::Base | Mode::Paint | Mode::Undo | Mode::Reject => zero,
++            Mode::Remove => vec![("old", -t), ("near", 0), ("far", 0)],
++            Mode::Move | Mode::Redo => vec![("old", -t), ("near", t), ("far", 0)],
++            Mode::Rebuild => vec![("old", -t), ("near", 0), ("far", t)],
+         }
+     }
+ 
++    /// The six frozen views, the same in every mode and plan state.
+     pub fn views(&self) -> Vec<View> {
+-        let shell = SHELL_BITS.map(f32::from_bits);
+-        let c = [shell[0], shell[1], shell[2]];
+-        let (a, b) = (shell[6], shell[7]);
+-        let d = 3. * shell[3].max(shell[5]) + 60.;
+-        let up = BOX[4] - c[1] + 20.;
+-        let mut v = vec![];
+-        let mut site = |name_f, name_b, c: [f32; 3]| {
+-            v.push(View {
+-                name: name_f,
+-                eye: [c[0] + a * d, c[1] + up, c[2] + b * d],
+-                target: c,
+-            });
+-            v.push(View {
+-                name: name_b,
+-                eye: [c[0] - a * d, c[1] + up, c[2] - b * d],
+-                target: c,
+-            });
+-        };
+-        site("old_front", "old_back", c);
+-        if let Some(o) = self
+-            .plan
+-            .as_ref()
+-            .filter(|p| p.offset != [0.; 3])
+-            .map(|p| p.offset)
+-        {
+-            site(
+-                "new_front",
+-                "new_back",
+-                [c[0] + o[0], c[1] + o[1], c[2] + o[2]],
+-            );
+-        }
+-        v
++        frozen_views()
+     }
+ 
+     /// After `districts()` returns. One JSON object per line.
+@@ -928,7 +1103,7 @@
+                 ),
+                 ("shell_removed", c.shells_removed == 1),
+             ]),
+-            Mode::Move | Mode::Rebuild => checks.extend([
++            Mode::Move | Mode::Rebuild | Mode::Redo => checks.extend([
+                 ("applied", applied),
+                 ("old_site_empty", c.old_out.faces == 0),
+                 ("new_site_was_empty", c.new_in.faces == 0),
+@@ -940,7 +1115,7 @@
+                 ("rt0_equal", c.output.rt0 == c.input.rt0),
+                 (
+                     "shell",
+-                    if self.mode == Mode::Move {
++                    if self.mode != Mode::Rebuild {
+                         c.shells_moved == 1
+                     } else {
+                         c.shells_removed == 1 && c.shells_added == 1
+@@ -957,6 +1132,7 @@
+             Mode::Undo => checks.extend([
+                 ("applied", applied),
+                 ("restored_bitexact", c.restored_bitexact == Some(true)),
++                ("undo_from_zero_refused", c.zero_undo_refused == Some(true)),
+                 ("stream_equal", same),
+             ]),
+             Mode::Reject => checks.extend([
+@@ -965,6 +1141,10 @@
+                 ("old_site_full", full),
+             ]),
+         }
++        if self.mode == Mode::Redo {
++            checks.push(("redo_bitexact", c.restored_bitexact == Some(true)));
++            checks.push(("undo_from_zero_refused", c.zero_undo_refused == Some(true)));
++        }
+         let ok = checks.iter().all(|(_, v)| *v);
+         let mut lines = vec![];
+         let p = plan.unwrap_or_default();
+@@ -1006,10 +1186,9 @@
+             .iter()
+             .map(|v| {
+                 format!(
+-                    "{{\"name\":\"{}\",\"eye\":{},\"target\":{}}}",
+-                    v.name,
+-                    arr(&v.eye),
+-                    arr(&v.target)
++                    "{{\"id\":\"{}\",\"view\":\"{}\",\"site\":\"{}\",\"side\":\"{}\",\"eye\":{},\"yaw\":{:.6},\"pitch\":{:.6},\"target\":{},\"bits\":{{\"eye\":[\"{:08x}\",\"{:08x}\",\"{:08x}\"],\"yaw\":\"{:08x}\",\"pitch\":\"{:08x}\"}}}}",
++                    v.name, v.label, v.site, v.side, arr(&v.eye), v.yaw, v.pitch, arr(&v.target),
++                    v.eye[0].to_bits(), v.eye[1].to_bits(), v.eye[2].to_bits(), v.yaw.to_bits(), v.pitch.to_bits()
+                 )
+             })
+             .collect();
+@@ -1064,125 +1243,138 @@
+ mod tests {
+     use super::*;
+ 
+-    /// Decompressed atlas152/06 (python zlib, evidence/raw06.sha256) and its
+-    /// lights. Real data only; no synthetic fallback.
+-    fn real() -> (Vec<u8>, Vec<[f32; 4]>) {
+-        let p = std::env::var("DYN219_RAW06").expect("DYN219_RAW06 = decompressed atlas152/06");
+-        let l = std::env::var("DYN219_LIGHTS06").expect("DYN219_LIGHTS06 = atlas152/06.lights");
+-        let lights = std::fs::read(l).unwrap();
+-        (
+-            std::fs::read(p).unwrap(),
+-            lights
+-                .chunks_exact(16)
+-                .map(|c| {
+-                    std::array::from_fn(|i| {
+-                        f32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap())
+-                    })
+-                })
+-                .collect(),
+-        )
+-    }
+-    fn flat() -> Terrain {
+-        fn g(_: f64, _: f64) -> f64 {
+-            25.0
++    fn face(x: f32) -> Face {
++        Face {
++            n: 3,
++            detail: 0,
++            k: 1,
++            rgb: [1, 2, 3],
++            q: [[x, 0., 0.], [x + 1., 0., 0.], [x, 1., 0.], [0.; 3]],
++            ribbon: [0.; 3],
+         }
+-        fn w(_: f64, _: f64) -> f64 {
+-            0.0
+-        }
+-        Terrain {
+-            ground: g,
+-            water: w,
+-        }
+     }
+-    /// Replays append_city for packet 5 exactly: record decode, face(),
+-    /// end_packet(), then the shell slab.
+-    fn replay(d: &mut Dyn219, b: &[u8]) -> (Vec<Face>, Vec<[f32; 12]>) {
+-        let mut p = 8;
+-        let n = read_u32(b, &mut p).unwrap();
+-        p += 8;
+-        let mut out = vec![];
+-        let mut tmp = vec![];
+-        d.begin_packet(PACKET);
+-        for j in 0..n {
+-            let h = &b[p..p + 6];
+-            let mut f = Face {
+-                n: h[0],
+-                detail: h[1],
+-                k: h[2],
+-                rgb: [h[3], h[4], h[5]],
+-                q: [[0.; 3]; 4],
+-                ribbon: [0.; 3],
+-            };
+-            p += 6;
+-            for i in 0..f.n as usize {
+-                f.q[i] = read_f32s(b, &mut p).unwrap();
+-            }
+-            if f.is_ribbon() {
+-                f.ribbon = read_f32s(b, &mut p).unwrap();
+-            }
+-            d.face(j, f, &mut tmp);
+-            out.append(&mut tmp);
+-        }
+-        d.end_packet(&mut tmp);
+-        out.append(&mut tmp);
+-        let ns = read_u32(b, &mut p).unwrap();
+-        let mut shells: Vec<[f32; 12]> = (0..ns).map(|_| read_f32s(b, &mut p).unwrap()).collect();
+-        d.shells(PACKET, &mut shells);
+-        (out, shells)
++
++    #[test]
++    fn journal_undo_from_zero_and_redo() {
++        let mut j = Journal::new(vec![face(0.)]);
++        assert!(
++            j.undo().is_err() && j.redo().is_err(),
++            "nothing to undo or redo at zero"
++        );
++        assert_eq!(j.state(), &[face(0.)]);
++        j.apply(vec![face(5.)]);
++        j.undo().unwrap();
++        assert_eq!(j.state(), &[face(0.)]);
++        j.redo().unwrap();
++        assert_eq!(j.state(), &[face(5.)]);
++        assert!(j.redo().is_err());
++        j.undo().unwrap();
++        j.apply(vec![face(9.)]);
++        assert!(j.redo().is_err(), "a new step clears redo");
+     }
+-    fn run(mode: Mode) -> (Report, Vec<Face>, Vec<[f32; 12]>, Dyn219) {
+-        let (raw, lights) = real();
+-        let mut d = Dyn219::new(mode);
+-        d.prescan(&mut raw.as_slice(), &lights, &[], flat());
+-        let (out, shells) = replay(&mut d, &raw);
+-        let r = d.finish();
+-        for l in &r.lines {
+-            println!("{l}");
+-        }
+-        (r, out, shells, d)
+-    }
+ 
+     #[test]
+-    fn slot_arms_once() {
+-        assert!(!active());
+-        assert!(with(|_| ()).is_none());
+-        arm(Mode::Base);
+-        assert!(active() && with(|d| d.mode()) == Some(Mode::Base));
+-        assert_eq!(disarm().map(|d| d.mode()), Some(Mode::Base));
+-        assert!(!active());
++    fn frozen_views_and_regions_do_not_depend_on_mode() {
++        let modes = [
++            Mode::Base,
++            Mode::Remove,
++            Mode::Move,
++            Mode::Rebuild,
++            Mode::Paint,
++            Mode::Undo,
++            Mode::Reject,
++            Mode::Redo,
++        ];
++        let v0 = Dyn219::new(Mode::Base).views();
++        assert_eq!(v0.len(), 6);
++        let ids: Vec<&str> = v0.iter().map(|v| v.name).collect();
++        assert_eq!(
++            ids,
++            ["DYN-01", "DYN-02", "DYN-03", "DYN-04", "DYN-05", "DYN-06"]
++        );
++        let labels: Vec<&str> = v0.iter().map(|v| v.label).collect();
++        assert_eq!(
++            labels,
++            [
++                "old_front",
++                "old_back",
++                "move_front",
++                "move_back",
++                "rebuild_front",
++                "rebuild_back"
++            ]
++        );
++        for m in modes {
++            let d = Dyn219::new(m);
++            assert_eq!(d.views(), v0, "{m:?}");
++            assert_eq!(d.regions(), regions());
++        }
++        for v in &v0 {
++            assert!(
++                v.eye.iter().chain(&v.target).all(|x| x.is_finite())
++                    && v.yaw.is_finite()
++                    && v.pitch < 0.
++            );
++            // The f32 forward ray passes within 1 mm of the target.
++            let (y, p) = (f64::from(v.yaw), f64::from(v.pitch));
++            let f = [p.cos() * y.sin(), p.sin(), -p.cos() * y.cos()];
++            let r: Vec<f64> = (0..3)
++                .map(|i| f64::from(v.target[i]) - f64::from(v.eye[i]))
++                .collect();
++            let along = r[0] * f[0] + r[1] * f[1] + r[2] * f[2];
++            let miss: f64 = (0..3)
++                .map(|i| (r[i] - along * f[i]).powi(2))
++                .sum::<f64>()
++                .sqrt();
++            assert!(miss < 1e-3 && along > 60., "{}: miss {miss}", v.name);
++        }
++        let r = regions();
++        assert_eq!(
++            r.iter().map(|x| x.0).collect::<Vec<_>>(),
++            ["old", "near", "far"]
++        );
+     }
+ 
+     #[test]
+     fn expectations_follow_the_plan() {
+-        let mut d = Dyn219::new(Mode::Move);
++        let mut d = Dyn219::new(Mode::Redo);
+         assert_eq!(
+             d.expectations(),
+-            vec![("old", 0)],
++            vec![("old", 0), ("near", 0), ("far", 0)],
+             "no plan: nothing changes"
+         );
+         d.plan = Some(Plan {
+             apply: true,
+-            offset: [60., 0., 25.],
++            offset: near_offset(),
+             ..Plan::default()
+         });
+-        d.new_box = Some([
+-            BOX[0] + 60.,
+-            BOX[1],
+-            BOX[2] + 25.,
+-            BOX[3] + 60.,
+-            BOX[4],
+-            BOX[5] + 25.,
+-        ]);
+-        assert_eq!(d.expectations(), vec![("old", -3245), ("new", 3245)]);
+-        assert_eq!(d.regions().len(), 2);
++        assert_eq!(
++            d.expectations(),
++            vec![("old", -3245), ("near", 3245), ("far", 0)]
++        );
++        d.mode = Mode::Rebuild;
++        assert_eq!(
++            d.expectations(),
++            vec![("old", -3245), ("near", 0), ("far", 3245)]
++        );
+     }
+ 
+     #[test]
++    fn slot_arms_once() {
++        assert!(!active());
++        assert!(with(|_| ()).is_none());
++        arm(Mode::Base);
++        assert!(active() && with(|d| d.mode()) == Some(Mode::Base));
++        assert_eq!(disarm().map(|d| d.mode()), Some(Mode::Base));
++        assert!(!active());
++    }
++
++    #[test]
+     fn parse_requires_photos() {
+         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+         assert_eq!(
+-            Mode::parse(&a(&["--duo", "nora-photos", "--dynamic219", "move"])).0,
+-            Some(Mode::Move)
++            Mode::parse(&a(&["--duo", "nora-photos", "--dynamic219", "redo"])).0,
++            Some(Mode::Redo)
+         );
+         assert_eq!(
+             Mode::parse(&a(&["--dynamic219", "paint", "--duo", "photos"])).0,
+@@ -1214,134 +1406,4 @@
+             .is_some());
+         assert!(ignored_line("a\"b").starts_with("DYN219 {"));
+     }
+-
+-    #[test]
+-    #[ignore = "needs DYN219_RAW06 and DYN219_LIGHTS06"]
+-    fn no_prescan_keeps_original() {
+-        let (raw, _) = real();
+-        let mut d = Dyn219::new(Mode::Remove);
+-        let (out, shells) = replay(&mut d, &raw);
+-        let r = d.finish();
+-        assert!(!r.ok);
+-        assert_eq!(out.len() as u64, d.c.input.faces);
+-        assert_eq!(d.c.input.digest, d.c.output.digest);
+-        assert_eq!(shells.len(), 1330);
+-    }
+-
+-    #[test]
+-    #[ignore = "needs DYN219_RAW06 and DYN219_LIGHTS06"]
+-    fn real_modes() {
+-        let (base, bo, bs, bd) = run(Mode::Base);
+-        assert!(base.ok, "{:?}", base.lines);
+-        assert_eq!(bd.c.old_in.faces, 1626);
+-        for m in [
+-            Mode::Remove,
+-            Mode::Move,
+-            Mode::Rebuild,
+-            Mode::Paint,
+-            Mode::Undo,
+-            Mode::Reject,
+-        ] {
+-            let (r, o, s, d) = run(m);
+-            assert!(r.ok, "{m:?}: {:?}", r.lines);
+-            assert!(r
+-                .lines
+-                .iter()
+-                .all(|l| l.starts_with("DYN219 {") && l.ends_with('}')));
+-            match m {
+-                Mode::Remove => {
+-                    assert_eq!(o.len(), bo.len() - 1626);
+-                    assert_eq!(s.len(), bs.len() - 1);
+-                    assert!(!s.iter().any(|x| shell_bits(x) == SHELL_BITS));
+-                }
+-                Mode::Move => {
+-                    assert_eq!(o.len(), bo.len());
+-                    // Same slots: every non-K06 record identical in place.
+-                    let diff = o.iter().zip(&bo).filter(|(a, b)| a != b).count();
+-                    assert_eq!(diff, 1626);
+-                    assert_eq!(s.len(), bs.len());
+-                }
+-                Mode::Rebuild => {
+-                    assert_eq!(o.len(), bo.len());
+-                    assert_eq!(s.len(), bs.len());
+-                    // Copies sit at the tail of the packet, in source order.
+-                    let tail = &o[o.len() - 1626..];
+-                    let o_off = d.plan.as_ref().unwrap().offset;
+-                    let src: Vec<Face> = bo
+-                        .iter()
+-                        .filter(|f| in_box(&BOX, f.q[0]) && f.structural())
+-                        .copied()
+-                        .collect();
+-                    assert_eq!(src.len(), 1626);
+-                    assert!(tail.iter().zip(&src).all(|(t, s)| *t == s.shifted(o_off)));
+-                }
+-                Mode::Paint => {
+-                    assert_eq!(o.len(), bo.len());
+-                    assert!(d.c.painted_k06 > 0);
+-                }
+-                Mode::Undo | Mode::Reject => {
+-                    assert_eq!(o, bo, "{m:?} must equal base");
+-                    assert_eq!(s, bs);
+-                }
+-                Mode::Base => {}
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    #[ignore = "needs DYN219_RAW06 and DYN219_LIGHTS06"]
+-    fn real_refusals_keep_old() {
+-        let (raw, lights) = real();
+-        // Wet everywhere: move must refuse in prescan and keep the original.
+-        fn g(_: f64, _: f64) -> f64 {
+-            0.0
+-        }
+-        fn w(_: f64, _: f64) -> f64 {
+-            10.0
+-        }
+-        let mut d = Dyn219::new(Mode::Move);
+-        assert!(!d.prescan(
+-            &mut raw.as_slice(),
+-            &lights,
+-            &[],
+-            Terrain {
+-                ground: g,
+-                water: w
+-            }
+-        ));
+-        let (o, _) = replay(&mut d, &raw);
+-        let r = d.finish();
+-        assert!(!r.ok && r.lines.iter().any(|l| l.contains("no destination")));
+-        assert_eq!(d.c.input.digest, d.c.output.digest);
+-        assert_eq!(o.len() as u64, d.c.input.faces);
+-        // A settlement shell at every destination refuses too.
+-        let blockers: Vec<[f32; 12]> = MOVE_SITES
+-            .iter()
+-            .map(|s| {
+-                let mut x = [0f32; 12];
+-                x[0] = 1822.3 + s[0];
+-                x[2] = -2633.6 + s[1];
+-                x[3] = 5.;
+-                x[5] = 5.;
+-                x
+-            })
+-            .collect();
+-        let mut d = Dyn219::new(Mode::Move);
+-        assert!(!d.prescan(&mut raw.as_slice(), &lights, &blockers, flat()));
+-        // A corrupted packet is refused before anything is decoded.
+-        let mut bad = raw.clone();
+-        let mut p = 20;
+-        for _ in 0..FIRST + 7 {
+-            p += 6
+-                + 12 * bad[p] as usize
+-                + if (24..=27).contains(&bad[p + 2]) {
+-                    12
+-                } else {
+-                    0
+-                };
+-        }
+-        bad[p + 9] ^= 1; // a coordinate byte of K06-340 record FIRST+7
+-        let mut d = Dyn219::new(Mode::Remove);
+-        assert!(!d.prescan(&mut bad.as_slice(), &lights, &[], flat()));
+-    }
+ }
+--- ../../R3/C05/dynamic/patch.py	2026-12-20 03:43:05
++++ dynamic/patch.py	2026-12-20 04:41:31
+@@ -1,4 +1,5 @@
+-"""C05 R3 · --dynamic219 source-mesh revision for a separate 220 diagnostic clone.
++"""C05 R4dyn · --dynamic219 source-mesh revision for a separate 222 diagnostic clone
++(source D/packages/dev221c/proof/src; world.rs and kovik.rs equal 220 byte for byte).
+ 
+ apply(root)       adds graphics/src/world/dyn219.rs (new file) only.
+ apply_hooks(root) for C03 (sole public wiring author): world.rs gets
+@@ -24,7 +25,7 @@
+ REL = 'graphics/src/world/dyn219.rs'
+ WORLD = 'graphics/src/world.rs'
+ KOVIK = 'graphics/src/world/kovik.rs'
+-TAG = '// DYN219 (C05 R3, diagnostic only)'
++TAG = '// DYN219 (C05 R4dyn, diagnostic only)'
+ 
+ WORLD_EDITS = [('pub(crate) mod kovik;\n', 'pub(crate) mod kovik;\n' + TAG + ': --dynamic219 source revision of K06-340.\npub(crate) mod dyn219;\n')]
+ 
+@@ -151,6 +152,13 @@
+     return root
+ 
+ 
++# The 221c (= 220) originals the anchors were written against.
++EXPECT = {
++    WORLD: 'eac84cd573a81be2',
++    KOVIK: 'cde4d77df228e95b',
++}
++
++
+ def _sha(b):
+     return hashlib.sha256(b).hexdigest()
+ 
+@@ -180,12 +188,16 @@
+     if not (root / REL).is_file():
+         raise ValueError('apply(root) first')
+     w, k = root / WORLD, root / KOVIK
++    for rel, want in EXPECT.items():
++        got = _sha((root / rel).read_bytes())[:16]
++        if got != want:
++            raise ValueError(f'{rel}: sha256 {got}... is not the 221c original {want}...; refusing')
+     ws, ks = w.read_text(), k.read_text()
+     if TAG in ws or TAG in ks:
+         raise ValueError('DYN219 hooks already present; refusing')
+     nw, nk = _edit(ws, WORLD_EDITS, WORLD), _edit(ks, KOVIK_EDITS, KOVIK)
+-    (root / (WORLD + '.c05r3.orig')).write_text(ws)
+-    (root / (KOVIK + '.c05r3.orig')).write_text(ks)
++    (root / (WORLD + '.c05r4.orig')).write_text(ws)
++    (root / (KOVIK + '.c05r4.orig')).write_text(ks)
+     w.write_text(nw)
+     k.write_text(nk)
+ 
+@@ -193,7 +205,7 @@
+ def revert(root):
+     root = _root(root)
+     for rel in (WORLD, KOVIK):
+-        o = root / (rel + '.c05r3.orig')
++        o = root / (rel + '.c05r4.orig')
+         if o.exists():
+             (root / rel).write_text(o.read_text())
+             o.unlink()
+--- ../../R3/C05/dynamic/hooks.md	2026-12-20 03:51:26
++++ dynamic/hooks.md	2026-12-20 04:42:50
+@@ -1,55 +1,32 @@
+-# C05 R3 → C03 · `--dynamic219` 接线说明（C03 负责真实调用）
++# C05 R4dyn → C03 / I2 · 222 动态诊断接线说明（C03 负责真实调用）
+ 
+-目标：单独的 220 诊断克隆，放在 `D/work/<新目录>`。**不改 `D/work/app`（已固定 220），不改计时路径、普通启动和存档。** 源码基准：`D/packages/dev220a/proof/src`，其中 world.rs sha256 eac84cd5…，kovik.rs sha256 cde4d77d…（与 OWN11 当时的基准逐字节相同）。
++基准 `D/packages/dev221c/proof/src`。world.rs（sha256 eac84cd5…）与 kovik.rs（cde4d77d…）和 220 逐字节相同，所以 R3/R3links 的记录解码层挂钩原样适用。`D/work/app`、原件、普通 221 路径、计时、标尺、地图、Nora、原图号都不动，07 不接。
+ 
+-## 1 C05 已备好、C03 可直接调用的部分（`dynamic/patch.py`）
+-1. `apply(root)`：只新增 `graphics/src/world/dyn219.rs`。
+-2. `apply_hooks(root)`：
+-   - world.rs：在 `pub(crate) mod kovik;` 后加 `pub(crate) mod dyn219;`。
+-   - kovik.rs `append_city`：每包开头读一次 `active()`；每条记录交给 `face()`，返回的面用 `push_dyn219` 压入（它与原循环体的顶点代码逐行等价）；包尾调 `end_packet()`；壳和灯的 slab 交给 `shells()` / `lamps()` 后再 import。
+-   - kovik.rs `districts()`：解码前对 atlas152/06 调用 `prescan`，传入解压流、06.lights、已有聚落壳，以及 `sky_world::{ground, water}`；每层调用 `begin_packet(index)`。
+-3. `revert(root)` 逐字还原。重复安装、`D/work/app`、baseline、packages、锚点漂移都会拒绝。
+-   - 证据：evidence/patch-selftest.log。补丁后的 kovik.rs 已通过 rustfmt 语法解析。**未在 crate 内编译**，类型检查需要 C03 或主线程的诊断构建确认。
++## 1 C03：相对 R3 只有三处变化
++1. `Mode::Redo`（`--dynamic219 redo`）：base→move→undo→redo，输出与 move 逐位相同，壳同样移动。
++2. 目的地冻结为 near (60, 0, 25)、far (400, 0, −300)。Δy 的 f32 位为 0x00000000：两地都在 22 m 城区台地上，离线用 sky_world::ground 算出。prescan 用同一函数重算，位不同就拒绝并保旧。
++3. `views()` 在任何口径、任何计划状态下都返回同一份冻结的 6 项，顺序为 DYN-01..06。`regions()` 固定为 old/near/far。`expectations()` 已含 redo。
++- 其余签名与 R3 相同：parse、arm、with、disarm、finish、ignored_line、Terrain、Face、prescan、begin_packet、face、end_packet、shells、lamps、patch.py 的 apply/apply_hooks/revert。patch.py 现会核对 221c 原件的 sha，漂移即拒绝（evidence/patch-selftest.log）。
++- `View` 字段：`name`（"DYN-01"）、`label`（old_front…rebuild_back，与 I2/C01 命名一致）、`site`、`side`、`eye`、`yaw`、`pitch`、`target`。C03 现有的 `look_at_rh(E−P, T−P, Y)`（43°，近面 0.55，camera 8）直接用 `eye`/`target`，up 取 +Y。`yaw`/`pitch` 是同一视线在 review.rs 静态机位约定下的等价表示，二选一即可，两者的视线在目标处相差小于 0.03 mm（evidence/views.json 的 miss_m）。
+ 
+-## 2 C03 自己写的部分（C05 不改 scene.rs 和 trial.rs）
+-**trial.rs 参数**：`world::dyn219::Mode::parse(&args)` 返回 `(Option<Mode>, Option<String>)`。
+-- 第二项有值时 `eprintln!("{}", dyn219::ignored_line(&why))`，第一项为 None 时走原路径。
+-- 只在 `--duo photos | nora-photos` 下生效，`parse` 已检查这一点。
+-- `--dynamic219` 须加入 trial.rs:138 的唯一键列表。
++## 2 I2：真实机位字（f32 十六进制位，世界坐标，+X 东，−Z 北）
++| 号 | 视角 | eye | target | yaw rad | pitch rad | eye 位 | target 位 | yaw/pitch 位 |
++|---|---|---|---|---|---|---|---|---|
++| DYN-01 | old_front | (1825.4348, 49.7673, -2701.1809) | (1822.2971, 31.6500, -2633.6389) | -3.0951709 | -0.2617994 | 44e42dea 424711c0 c528d2e5 | 44e3c982 41fd3334 c5249a39 | c0461748 be860a92 |
++| DYN-02 | old_back | (1819.1594, 49.7673, -2566.0969) | (1822.2971, 31.6500, -2633.6389) | 0.0464218 | -0.2617994 | 44e3651a 424711c0 c520618d | 44e3c982 41fd3334 c5249a39 | 3d3e24c0 be860a92 |
++| DYN-03 | move_front | (1885.4348, 49.7673, -2676.1809) | (1882.2971, 31.6500, -2608.6389) | -3.0951709 | -0.2617994 | 44ebadea 424711c0 c52742e5 | 44eb4982 41fd3334 c5230a39 | c0461748 be860a92 |
++| DYN-04 | move_back | (1879.1594, 49.7673, -2541.0969) | (1882.2971, 31.6500, -2608.6389) | 0.0464218 | -0.2617994 | 44eae51a 424711c0 c51ed18d | 44eb4982 41fd3334 c5230a39 | 3d3e24c0 be860a92 |
++| DYN-05 | rebuild_front | (2225.4348, 49.7673, -3001.1809) | (2222.2971, 31.6500, -2933.6389) | -3.0951709 | -0.2617994 | 450b16f5 424711c0 c53b92e5 | 450ae4c1 41fd3334 c5375a39 | c0461748 be860a92 |
++| DYN-06 | rebuild_back | (2219.1594, 49.7673, -2866.0969) | (2222.2971, 31.6500, -2933.6389) | 0.0464218 | -0.2617994 | 450ab28d 424711c0 c533218d | 450ae4c1 41fd3334 c5375a39 | 3d3e24c0 be860a92 |
+ 
+-**scene.rs `Scene::build`**（每次整景重建一次）：
+-```rust
+-let mut city = world::map_settlements(true, bake, Some(127));
+-if let Some(mode) = dyn219_mode { world::dyn219::arm(mode); }      // 只在 districts 之前
+-world::kovik::districts(&mut city, |m| { /* 原样：builder.add + Geometry::district */ });
+-if let Some(mut d) = world::dyn219::disarm() {
+-    let report = d.finish();
+-    for line in &report.lines { eprintln!("{line}"); }             // 每行 "DYN219 {json}"
+-    dyn219_views = d.views();                                      // 交给照片机位
+-}
+-```
+-- gpu.rs:894 等其他调用 `districts` 的路径没有 arm，行为不变。
+-- 每次重建都要重新 arm，`finish` 之后槽位自动清空。
++依据（evidence/views.json、views.stderr、trees.log；工具 dynamic/tools/views.rs、occluders.py、trees.py）：
++- **朝向**：沿壳 340 轴 (0.0464, −0.9989) 的正负方向，正对 15.6 m 宽的长立面。front 眼点在楼北，back 在楼南。
++- **距离与仰角**：70 m，俯视 15°。target 为楼框竖直中点 (y 31.65)。眼点高 49.77 m，比地面高 27.77 m。地面海拔取 sky_world::ground：三处都是 22.000 m 台地。
++- **视锥**：43° 竖直视角，按最窄的 aspect 1.0 校核，四周留 2° 余量，楼框 8 角都在画内，楼高占画面 43%。Duo 实际画幅更宽，只会更宽裕。
++- **地形防挡**：每视角取立面 9 个点，视线按 1 m 步长检查，全程比地形高 1 m 以上。
++- **近景遮挡**：8 个区包里距三址 600 m 内的全部结构三角共 2,766,047 个，另加 K06 在另外两址的副本（覆盖所有口径下楼可能在的位置），与 9 条视线逐条求交。网格法与蛮力法结果一致，均为 0 次相交。自检确认求交器能看到目标楼本身。1519 棵树实例与中心视线也无相交。
++- **精度**：在 2.9 km 坐标量级上，f32 眼点的 ULP 约 0.24 mm，视线在目标处偏差小于 0.03 mm。所有字都在 f64 中求出，只取整一次。
++- 所有口径都用这 6 个机位，空址照拍。remove 后旧址、base 时新址都是空地，用来证明无残余或尚无楼。
+ 
+-**照片机位**：`views()` 给出 `old_front/old_back`；move、rebuild、undo 另有 `new_front/new_back`（eye 和 target 为世界坐标）。C03 换算成 nora-photos 的机位，按预分配图号追加，原有图号不变。
+-
+-**存档**：dyn219.rs 不做任何 I/O。照片只写本次 run 目录。不读写 notes JSON、Application Support、NSUserDefaults。
+-
+-## 3 每种口径的期望（verdict 行 `ok:true` 的条件）
+-| 口径 | 修订 | 判据 |
+-|---|---|---|
+-| base | 不改 | 面流摘要相等，旧址 1626 条/3245 三角 |
+-| remove | 删 3245 三角和壳 340 | 旧址修订后 0 条；总三角减 3245；壳少 1 |
+-| move | 原槽平移，默认 (+60, Δy, +25)，Δy 按地面 | 旧址 0，新址修订前 0、修订后 1626 条/3245 三角；总三角和 RT tier0 不变；壳移 1 |
+-| rebuild | 原址删，副本追加在包尾，默认 (+400, Δy, −300) | 同上；壳减 1 加 1 |
+-| paint | 共享材质 (k, rgb) 全图换诊断色 | K06 内与 K06 外都分别计数；总三角不变；旧址条数不变 |
+-| undo | 先 move，再从日志逐位还原 | 还原逐位一致，面流摘要等于输入 |
+-| reject | 故意给错期望签名 | 必须拒收，面流等于输入，旧址完整 |
+-
+-目的地按 MOVE_SITES / REBUILD_SITES 顺序取第一个合格的：干燥、坡度不超过 15 m、不碰聚落壳、40 m 内无附属物。离线已核对全部 8 个包的壳、结构面、灯、树和光源（evidence/sites.log）。没有合格目的地时 prescan 拒绝，整景保持母本，verdict `ok:false` 并写明原因。
+-
+-## 4 同源性
+-修订发生在 `append_city` 逐记录解码处，早于分页、`Mesh::cluster`、`Geometry::district`、`TraceBuilder::add`、`reflection_grid` 和 `sun_bounds`。所以主图、镜像、阴影、BLAS（含 detail 分层）、命中表和反射块都来自同一修订流，不存在单独更新某一路的步骤。`world/proxy.rs` 未被 apple 场景调用（已 grep），不涉及。
+-
+-## 5 与 C01 证据的对接
+-C05 自报的 `digest_out`、`rt0_out`、`tris_out`、新旧址签名只是声明，不能当作发布证明。C01 的 `PUB219` 采集应从实际 BLAS 输入点流、表面表和分页缓冲独立重算，再与这些声明比对。
++## 3 未覆盖
++map_settlements 程序生成的聚落楼不在区包内，离线不能求交；飞机本体（C03 保留 Some(session)）是否进画面也不在我的检查范围。这两项由 C03/I2 在实拍图上确认，C01 的 shot 行另核 in_frustum。

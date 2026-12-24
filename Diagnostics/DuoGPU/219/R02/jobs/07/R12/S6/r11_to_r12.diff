@@ -1,0 +1,270 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R11. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R12. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -2581,6 +2581,19 @@
+     cluster_usage: (u32, u32),
+ }
+ 
++impl Drop for SlotLedger {
++    fn drop(&mut self) {
++        // Losing an exclusive Job must not leave a live writer or let a
++        // surviving lease pin a new frame without its physical owner.
++        // Never clear, recycle, or synthesize completion here. Submitted
++        // buffers retain their own immutable resources independently.
++        self.identity.store(true, Ordering::Release);
++        if let Some(ticket) = &self.job {
++            let _ = ticket.revoke(Revoker::Ledger);
++        }
++    }
++}
++
+ /// Exactly one per published physical ring entry, never cloned. Keep this
+ /// together with its immutable DIR and POOL until retire succeeds.
+ #[must_use]
+@@ -2724,24 +2737,41 @@
+         self.staged.len()
+     }
+ 
++    /// The frame owner may cancel while the ledger is checked out.
++    /// Once it is returned a revoked writer also needs cleanup, even
++    /// when the owner no longer retains a Plan or a pending stage.
+     pub fn cleanup_pending(&self) -> bool {
+-        self.cleanup.is_some()
++        self.cleanup.is_some() || self.job.as_ref().is_some_and(|ticket| {
++            ticket.state.load(Ordering::Acquire) == REVOKED
++        })
+     }
+ 
++    /// Counts physical directory leases, including zero-page directories.
++    /// Never substitute the staged page count or a GPU completion serial.
++    pub fn outstanding_leases(&self) -> usize {
++        self.leases
++    }
++
+     pub fn abandoned(&self) -> bool {
+         self.identity.load(Ordering::Acquire)
+     }
+ 
+-    /// Terminal transition under the frame owner. First stop the writer,
+-    /// cancel its tracker and discard any candidate. Failed clears can
+-    /// remain quarantined forever in this pool. Do not free its backing
+-    /// storage here: the old ring still owes retire() for every lease.
++    /// Terminal transition under the frame owner after cancelling this
++    /// pool's tracker and taking back the exclusive writer. Never use for
++    /// a single unsubmitted frame. Outstanding readers retain their pool;
++    /// the old ring still owes retire() for every published directory.
+     pub fn abandon_pool(&mut self) -> Result<(), Error> {
+-        if self.job.is_some() || self.remaining != 0 || self.cluster.is_some()
+-            || self.resident.as_ref().is_some_and(|(_, t)| t.authorized())
+-        {
++        if self.abandoned() {
++            return Ok(());
++        }
++        if self.resident.as_ref().is_some_and(|(_, t)| {
++            t.state.load(Ordering::Acquire) != REVOKED
++        }) {
+             return Err(Error::Stale);
+         }
++        // No mapping is required. The staged stack stays unreachable
++        // until the whole allocation dies, including partially emitted runs.
++        self.detach_revoked()?;
+         self.identity.store(true, Ordering::Release);
+         self.cleanup = None;
+         self.resident = None;
+@@ -2753,7 +2783,8 @@
+     /// Includes leases for a header with no fine pages. An uncleared
+     /// private page can die with its allocation, never on a free list.
+     pub fn drained(&self) -> bool {
+-        self.abandoned() && self.leases == 0 && self.job.is_none()
++        self.abandoned() && self.outstanding_leases() == 0 && self.job.is_none()
++            && self.cleanup.is_none() && self.remaining == 0 && self.cluster.is_none()
+     }
+ 
+     fn sink_fits(&self, sink: &dyn layout::PageSink) -> bool {
+@@ -3212,8 +3243,31 @@
+             return Err(Error::Stale);
+         }
+         // Local::drop or tracker.abort may already have revoked the ticket.
+-        // Detach the writer and unwind the outstanding reservation ONCE.
+         plan.ticket.revoke(Revoker::Ledger)?;
++        self.retry_cleanup(clear_code)
++    }
++
++    /// Detach at most once, only with the ledger back in the owner's
++    /// hands. A late flush cannot steal a live job. A revoked local fork
++    /// no longer reads the base, even if its private mapping is lost.
++    fn detach_revoked(&mut self) -> Result<(), Error> {
++        let Some(ticket) = &self.job else {
++            if self.remaining != 0 || self.cluster.is_some()
++                || (self.cleanup.is_none() && !self.staged.is_empty())
++                || self.cleanup.as_ref().is_some_and(|t| {
++                    t.state.load(Ordering::Acquire) != REVOKED
++                })
++            {
++                return Err(Error::Mismatch);
++            }
++            return Ok(());
++        };
++        if ticket.state.load(Ordering::Acquire) != REVOKED {
++            return Err(Error::Stale);
++        }
++        if self.cleanup.is_some() {
++            return Err(Error::Mismatch);
++        }
+         self.cleanup = self.job.take();
+         self.failed = true;
+         self.fork_epoch = None;
+@@ -3224,7 +3278,7 @@
+         self.cluster = None;
+         self.cluster_usage = (0, 0);
+         self.search.fill(0);
+-        self.retry_cleanup(clear_code)
++        Ok(())
+     }
+ 
+     /// Owner-only alternative when the plan has already been released.
+@@ -3237,11 +3291,9 @@
+         if self.abandoned() {
+             return Err(Error::Stale);
+         }
+-        let Some(ticket) = &self.cleanup else {
++        self.detach_revoked()?;
++        if self.cleanup.is_none() {
+             return Ok(());
+-        };
+-        if ticket.state.load(Ordering::Acquire) != REVOKED || self.job.is_some() {
+-            return Err(Error::Mismatch);
+         }
+         while let Some(&index) = self.staged.last() {
+             let slot = self.slots.get(index as usize).ok_or(Error::Mismatch)?;
+@@ -3425,14 +3477,31 @@
+     /// completed is a contiguous completion watermark, never the largest
+     /// serial observed out of order. Keep the lease on any refusal.
+     pub fn retire(&mut self, lease: &mut SlotLease, completed: u64) -> Result<(), Error> {
+-        if !Arc::ptr_eq(&self.identity, &lease.identity)
+-            || self.remaining != 0
+-            || lease.retired || lease.ticket.authorized() || completed < lease.last_use
++        self.retire_after(lease, 0, completed)
++    }
++
++    /// Use when handing an unpinned ring entry to the retirement queue.
++    /// The physical binding can outlive its last certified sample. Keep
++    /// the stronger floor across retries, even if the ring is later gone.
++    /// A NoCommit serial only clears through the owner's contiguous queue;
++    /// neither revocation nor abandonment rewinds the last submitted use.
++    pub fn retire_after(
++        &mut self,
++        lease: &mut SlotLease,
++        ring_last_use: u64,
++        completed: u64,
++    ) -> Result<(), Error> {
++        if !Arc::ptr_eq(&self.identity, &lease.identity) || lease.retired {
++            return Err(Error::Stale);
++        }
++        lease.last_use = lease.last_use.max(ring_last_use);
++        if self.remaining != 0 || lease.ticket.state.load(Ordering::Acquire) != REVOKED
++            || completed < lease.last_use
+             || self.fork_epoch == Some(lease.key.epoch)
+         {
+             return Err(Error::Stale);
+         }
+-        // A refused retirement is atomic, including on inconsistent counts.
++        // No reference or lease count changes on a refused retirement.
+         if self.leases == 0 || held_indices(&lease.held).any(|i| self.slots[i].refs == 0) {
+             return Err(Error::Mismatch);
+         }
+--- a/patch.py
++++ b/patch.py
+@@ -1,17 +1,53 @@
+-"""Stage the sibling S6 R11 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R12 payload only. M2 pins this script and its inputs."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "856dda93a15cf4debaac950c3c09b1dd66e7764126faf28fdbc4d46ab218204b"
++PAYLOAD = "b471ea4967ea7203f93150b8f668e7ac4e66e31d51f3d6957a55cbb83d2cb5e8"
+ 
+ 
++def _host(apple: Path):
++    # Choose exactly one frozen host before M2 edits it. Checking each
++    # anchor against either profile independently would admit mixed trees.
++    # R12 M2 BASELINES, in the same order, plus the shared lighting source.
++    names = ("trace.rs", "scene.rs", "render.rs", "pipeline.rs", "mod.rs", "lab218.rs")
++    plain218 = (
++        "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960",
++        "8a3f7a177bdb756bd42ed8cdd4945bd27b75303938ca0fc7313d3ce1910004cc",
++        "0b7255fa869ecfae01d9d0e8aa4b10f0c3a34d09b927949d0a5c24beb9c27479",
++        "59694974d7aad7d2cff0b59e8124dec45a40a9947a896ca172aedefd52bcbbc1",
++        "141b5213a7b386510e00de4c33deb4d40d07b2f7dd8657c53efd283e046d59ae",
++        "49da221aaeacbb80d668cb510f3a73e4f878075751b3cad76b4f4bec47fea572",
++    )
++    dev221c = (
++        "a086da5902ed178e9d55da1ff462b37593f5e714632aa51bc5a98cd8b9ace104",
++        "24cb33e537ec0cff93c900d84b7c685992e0cb2e49dca90c3a2e5b6cf60e5016",
++        "6d2d5ac34bb9e507fb451c28d076edc583367db720f6f832ce41a933dffc9ba5",
++        "e4ebf2512cff8717156d74c5785602e2419a058f5f00b66d02c970ef180ccd8a",
++        "85caa3ac0db5fec4d1164ce9d5a651311896f93e23af6eac326cb08bf2ddbb2f",
++        "2e4160488e4396698e3d4ea601d55a82afcda3c728adcbfdaddfb1ace3632da8",
++    )
++
++    def digest(name):
++        anchor = apple / name
++        if (not anchor.is_file() or anchor.resolve(strict=True) != anchor
++                or anchor.stat().st_nlink != 1):
++            raise ValueError(f"S6 refuses linked or missing host file {name}")
++        return sha256(anchor.read_bytes()).hexdigest()
++
++    if tuple(map(digest, names)) not in (plain218, dev221c):
++        raise ValueError("S6 requires a complete plain218 or dev221c host profile")
++    if digest("lighting.wgsl") != "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0":
++        raise ValueError("S6 lighting source drift")
++
++
+ def apply(root: Path, *, work=None, src=None, d=None):
+     script = Path(__file__).absolute()
+     source = script.with_name("dirty.rs")
+     src = script.parent.parent if src is None else Path(src).absolute()
+-    if script.parent != src / "S6" or ".." in src.parts:
+-        raise ValueError("S6 must be loaded from the selected R11 snapshot")
++    if (script != src / "S6/patch.py" or ".." in src.parts
++            or src.resolve(strict=True) != src):
++        raise ValueError("S6 must be loaded from the selected R12 snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -29,8 +65,8 @@
+     root = Path(root).absolute()
+     if ((work != base and base not in work.parents) or ".." in work.parts or not work.is_dir()
+             or work.resolve(strict=True) != work or work not in root.parents
+-            or ".." in root.parts or "packages" in root.parts
+-            or root == base / "app" or base / "app" in root.parents):
++            or ".." in root.parts or any(p.casefold() == "packages" for p in root.parts)
++            or root.relative_to(base).parts[0].casefold() == "app"):
+         raise ValueError("S6 requires a private clone under D/work")
+     apple = root / "graphics/src/apple"
+     if (root.resolve(strict=True) != root
+@@ -43,15 +79,9 @@
+                 or path.stat().st_nlink != 1):
+             raise ValueError("S6 requires regular local files, without links")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R11.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R11 payload drift")
+-    for name, digest in (
+-        ("trace.rs", "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960"),
+-        ("lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+-    ):
+-        anchor = apple / name
+-        if not anchor.is_file() or anchor.is_symlink() or sha256(anchor.read_bytes()).hexdigest() != digest:
+-            raise ValueError(f"S6: 218 anchor drift in {name}")
++    if not module.startswith(b"//! 07/S6 R12.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R12 payload drift")
++    _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink():
+         raise ValueError("S6 refuses symlink target")

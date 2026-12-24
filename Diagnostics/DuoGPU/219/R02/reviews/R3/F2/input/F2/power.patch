@@ -1,0 +1,55 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2726,7 +2726,7 @@
+     float _e8 = sat(metal::dot(dir_1, _e5.xyz));
+     metal::float3 discPowers = metal::float3(metal::pow(_e8, 23.0), metal::pow(_e8, 162.0), metal::pow(_e8, 920.0));
+     float disc_2 = ((0.454 * discPowers.x) + (0.81 * discPowers.y)) + (1.02 * discPowers.z);
+-    metal::float3 _e25 = f2_sky_core(discPowers, false, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
++    metal::float3 _e25 = f2_sky_core(discPowers, true, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
+     metal::float3 _e26 = sunColor(g);
+     float _e28 = sat(exposure);
+     return metal::max(metal::float3(0.0), _e25 - ((_e26 * disc_2) * (1.0 - _e28)));
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2722,7 +2722,7 @@
+     float _e8 = sat(metal::dot(dir_1, _e5.xyz));
+     metal::float3 discPowers = metal::float3(metal::pow(_e8, 23.0), metal::pow(_e8, 162.0), metal::pow(_e8, 920.0));
+     float disc_2 = ((0.454 * discPowers.x) + (0.81 * discPowers.y)) + (1.02 * discPowers.z);
+-    metal::float3 _e25 = f2_sky_core(discPowers, false, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
++    metal::float3 _e25 = f2_sky_core(discPowers, true, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
+     metal::float3 _e26 = sunColor(g);
+     float _e28 = sat(exposure);
+     return metal::max(metal::float3(0.0), _e25 - ((_e26 * disc_2) * (1.0 - _e28)));
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2722,7 +2722,7 @@
+     float _e8 = sat(metal::dot(dir_1, _e5.xyz));
+     metal::float3 discPowers = metal::float3(metal::pow(_e8, 23.0), metal::pow(_e8, 162.0), metal::pow(_e8, 920.0));
+     float disc_2 = ((0.454 * discPowers.x) + (0.81 * discPowers.y)) + (1.02 * discPowers.z);
+-    metal::float3 _e25 = f2_sky_core(discPowers, false, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
++    metal::float3 _e25 = f2_sky_core(discPowers, true, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
+     metal::float3 _e26 = sunColor(g);
+     float _e28 = sat(exposure);
+     return metal::max(metal::float3(0.0), _e25 - ((_e26 * disc_2) * (1.0 - _e28)));
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2723,7 +2723,7 @@
+     float _e8 = sat(metal::dot(dir_1, _e5.xyz));
+     metal::float3 discPowers = metal::float3(metal::pow(_e8, 23.0), metal::pow(_e8, 162.0), metal::pow(_e8, 920.0));
+     float disc_2 = ((0.454 * discPowers.x) + (0.81 * discPowers.y)) + (1.02 * discPowers.z);
+-    metal::float3 _e25 = f2_sky_core(discPowers, false, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
++    metal::float3 _e25 = f2_sky_core(discPowers, true, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
+     metal::float3 _e26 = sunColor(g);
+     float _e28 = sat(exposure);
+     return metal::max(metal::float3(0.0), _e25 - ((_e26 * disc_2) * (1.0 - _e28)));
+--- a/night.metal
++++ b/night.metal
+@@ -2723,7 +2723,7 @@
+     float _e8 = sat(metal::dot(dir_1, _e5.xyz));
+     metal::float3 discPowers = metal::float3(metal::pow(_e8, 23.0), metal::pow(_e8, 162.0), metal::pow(_e8, 920.0));
+     float disc_2 = ((0.454 * discPowers.x) + (0.81 * discPowers.y)) + (1.02 * discPowers.z);
+-    metal::float3 _e25 = f2_sky_core(discPowers, false, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
++    metal::float3 _e25 = f2_sky_core(discPowers, true, p_40, dir_1, g, noise_tex, repeat_samp, twilight_map);
+     metal::float3 _e26 = sunColor(g);
+     float _e28 = sat(exposure);
+     return metal::max(metal::float3(0.0), _e25 - ((_e26 * disc_2) * (1.0 - _e28)));

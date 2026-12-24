@@ -1,0 +1,360 @@
+--- a/group_gate.py
++++ b/group_gate.py
+@@ -1,5 +1,6 @@
+ """Offline all-or-A verdict. Actual atomic pipeline publication belongs to C03."""
+ from hashlib import sha256
++import json
+ import re
+ import patch
+ 
+@@ -162,7 +163,8 @@
+     if type(registration) is not list or not registration:
+         return False
+     run_id=None
+-    previous=-1
++    previous=None
++    previous_scene=0
+     submissions=set()
+     command_ids=set()
+     for ticket in registration:
+@@ -171,11 +173,12 @@
+         run,frame,sub,scene,commands=(ticket[k] for k in
+             ("run_id","frame_index","submission_id","scene_epoch","commands"))
+         if (not _id(run) or (run_id is not None and run!=run_id) or type(frame) is not int
+-                or frame<=previous or not _id(sub) or sub in submissions
+-                or type(scene) is not int or scene<=0 or type(commands) is not list or not commands):
++                or frame<0 or (previous is not None and frame!=previous+1)
++                or not _id(sub) or sub in submissions or type(scene) is not int
++                or scene<=0 or scene<previous_scene or type(commands) is not list or not commands):
+             return False
+         submissions.add(sub)
+-        run_id,previous=run,frame
++        run_id,previous,previous_scene=run,frame,scene
+         covered=set()
+         for c in commands:
+             if type(c) is not dict or set(c)!={"command_id","passes"}:
+@@ -189,6 +192,20 @@
+         if not {"main","shadow","mirror"}<=covered:
+             return False
+     return True
++
++
++def _sealed(registration, registration_sha256):
++    # The expected digest is mandatory trusted input from the pre-run registrar.
++    # Never accept a digest inside observed or derive the expected value here.
++    if (type(registration_sha256) is not str
++            or not re.fullmatch(r"[0-9a-f]{64}",registration_sha256)):
++        return False
++    try:
++        wire=json.dumps(registration,sort_keys=True,separators=(",",":"),
++                        ensure_ascii=True,allow_nan=False).encode("ascii")
++    except (TypeError, ValueError, OverflowError):
++        return False
++    return sha256(wire).hexdigest()==registration_sha256
+ 
+ 
+ def _bindings(ticket, row, *, epoch, platform, variant, mode, expected_seal, plan, expected):
+@@ -226,8 +243,9 @@
+ 
+ 
+ def decide(requested, expected, observed, *, epoch, platform, variant, mode, expected_seal=None,
+-           source_failures=None, plan=None, scene_epoch=None, required_id=None, registration=None):
+-    """Offline whole-run gate. The collector must supply the full sealed registration.
++           source_failures=None, plan=None, scene_epoch=None, required_id=None, registration=None,
++           registration_sha256=None):
++    """Offline whole-run gate. C03 supplies the pre-run digest independently of the collector.
+     A single unbound status or a partial run can never attest a valid frame.
+     """
+     errors=[]
+@@ -238,6 +256,9 @@
+                     accepted_frames=0 if errors else len(registration),reasons=errors)
+     if not _schedule(registration):
+         errors.append("registration")
++        return verdict()
++    if not _sealed(registration,registration_sha256):
++        errors.append("registration_sha256")
+         return verdict()
+     if (type(observed) is not dict or set(observed)!={"run_id","closed","frames"}
+             or observed["closed"] is not True or not same(registration[0]["run_id"],observed["run_id"])
+--- a/verify.py
++++ b/verify.py
+@@ -607,6 +607,9 @@
+ 
+ def group_tests(expected, variant, mode):
+     bad = good = 0
++    def preregister(rows):
++        # Synthetic registrar freezes the ticket list before constructing readbacks.
++        return hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(",",":")).encode("ascii")).hexdigest()
+     for platform, states in group_gate.STATE.items():
+         plan=dict(period=1,quality=1,weather=0,visibility=0)
+         template = dict(fixed_sha256=group_gate.FROZEN.copy(),
+@@ -634,8 +637,9 @@
+                                cancelled=False,gpu_error=False,late=False) for c in ticket["commands"]]
+             return item
+         ticket=registered(plan,0)
++        ticket_pin=preregister([ticket])
+         obs=sample(plan,ticket)
+-        def test(accept, obj=obs, ref=expected, *, run=None, registration=None, **kw):
++        def test(accept, obj=obs, ref=expected, *, run=None, registration=None, pin=ticket_pin, reason=None, **kw):
+             nonlocal good,bad
+             args = dict(plan=plan,scene_epoch=41, epoch=10, platform=platform, variant=variant, mode=mode, expected_seal="abcdef1234567890", source_failures=[])
+             args.update(kw)
+@@ -643,7 +647,9 @@
+                 registration=[ticket]
+             if run is None:
+                 run=dict(run_id=registration[0]["run_id"],closed=True,frames=[obj])
+-            result = group_gate.decide("F2", ref, run, registration=registration, **args)
++            result = group_gate.decide("F2", ref, run, registration=registration, registration_sha256=pin, **args)
++            if reason:
++                assert result["reasons"]==[reason], result
+             assert result["accepted_frames"]==(len(registration) if accept else 0), result
+             assert result["valid_sample"] == accept and result["group_failed"] != accept
+             assert result["publish"] == ("F2" if accept else "A")
+@@ -686,10 +692,11 @@
+                     cfg=dict(period=period,quality=q,weather=weather,visibility=vis)
+                     k,frame=group_gate.preset(platform,**cfg)
+                     reg=registered(cfg,0)
++                    reg_pin=preregister([reg])
+                     actual=sample(cfg,reg)
+-                    test(not (period==3 and variant in ("entry","fog")),actual,plan=cfg,registration=[reg])
++                    test(not (period==3 and variant in ("entry","fog")),actual,plan=cfg,registration=[reg],pin=reg_pin)
+                     wrong=3 if k==1 else 1
+-                    test(False,dict(actual,lib_id=wrong,active_sha256=expected[group_gate.LIBRARY[wrong]]),plan=cfg,required_id=wrong,registration=[reg])
++                    test(False,dict(actual,lib_id=wrong,active_sha256=expected[group_gate.LIBRARY[wrong]]),plan=cfg,required_id=wrong,registration=[reg],pin=reg_pin)
+         for key,val in (("period",0),("quality",2),("rt",False),("hardware",False),("internal",[1535,1081]),
+                         ("spatial",False),("output",[2853,2006]),("weather",2),("visibility",8000),
+                         ("map_view",True),("flight",False),("mirror",True),("preview",True),
+@@ -700,10 +707,11 @@
+         idx,frame=group_gate.preset(platform,**night_cfg)
+         frame["sun"][3]=boundary.f(1e-7)
+         nt=registered(night_cfg,0)
++        night_pin=preregister([nt])
+         invalid=sample(night_cfg,nt)
+         invalid["frame"]=frame
+         invalid["route"]["frame"]=frame
+-        test(False,invalid,plan=night_cfg,registration=[nt])
++        test(False,invalid,plan=night_cfg,registration=[nt],pin=night_pin)
+         for name in group_gate.SCENE:
+             altered=deepcopy(obs)
+             altered["snapshot"]["versions"][name]=40
+@@ -711,12 +719,14 @@
+         test(False,dict(obs,execution=None))
+         test(False,dict(obs,execution=dict(completed=True,foreground=True,cancelled=False,gpu_error=False)))
+         schedule=[ticket,registered(plan,1)]
++        full_pin=preregister(schedule)
+         run=dict(run_id=ticket["run_id"],closed=True,frames=[obs,sample(plan,schedule[1])])
+-        def batch(ok=False,data=run,reg=schedule,**kw):
+-            test(ok,run=data,registration=reg,**kw)
++        def batch(ok=False,data=run,reg=schedule,pin=full_pin,**kw):
++            test(ok,run=data,registration=reg,pin=pin,**kw)
+         batch(True)
+         single=registered(plan,0,combined=True)
+-        test(True,sample(plan,single),registration=[single])
++        single_pin=preregister([single])
++        test(True,sample(plan,single),registration=[single],pin=single_pin)
+         reverse=deepcopy(run)
+         reverse["frames"][1]["execution"].reverse()
+         batch(True,reverse)  # successful callbacks need not arrive in command order
+@@ -773,9 +783,25 @@
+                 batch(data=data)
+         # A new scene may legitimately publish at a frame boundary, never mid-frame.
+         advanced=[ticket,dict(schedule[1],scene_epoch=42)]
++        advanced_pin=preregister(advanced)
+         data=dict(run,frames=[obs,sample(plan,advanced[1])])
+-        batch(True,data,advanced,scene_epoch=None)
+-        batch(False,run,advanced,scene_epoch=None)
++        batch(True,data,advanced,pin=advanced_pin,scene_epoch=None)
++        batch(False,run,advanced,pin=advanced_pin,scene_epoch=None)
++        # All internal stamps and command completions match. Even a matching
++        # digest cannot authorize a rollback, a gap or a frame renumbering.
++        for invalid_schedule in (advanced+[registered(plan,2)], [ticket,registered(plan,2)]):
++            invalid_pin=preregister(invalid_schedule)
++            stale=dict(run,frames=[sample(plan,t) for t in invalid_schedule])
++            batch(False,stale,invalid_schedule,pin=invalid_pin,scene_epoch=None,reason="registration")
++        # Keep the original registrar's pin. A selected success subset, a
++        # new self-consistent scene or a collector's own digest cannot replace it.
++        for subset in ([ticket],[schedule[1]],advanced):
++            selected=dict(run,frames=[sample(plan,t) for t in subset])
++            batch(False,selected,subset,scene_epoch=None,reason="registration_sha256")
++        for bad_pin in (None,"","0"*64,full_pin.upper(),full_pin+"\n",full_pin.encode(),True):
++            batch(pin=bad_pin,reason="registration_sha256")
++        batch(data=dict(run,registration_sha256=full_pin),pin=None,reason="registration_sha256")
++        batch(data=dict(run,registration_sha256=full_pin),reason="run_incomplete")
+         for name in group_gate.FROZEN:
+             test(False,dict(obs,fixed_sha256=dict(obs["fixed_sha256"],**{name:"0"*64})))
+         for key in ("scene_epoch","atomic","late_rejected","retire_after_last_use","frame","snapshot"):
+@@ -799,7 +825,7 @@
+     assert len({r["change_id"] for r in impacts})==len(impacts)
+     for v in BUILDS:
+         receivers = {r["receiver"] for r in impacts if r["variant"] == v}
+-        assert {"material-3","59 kovik_surface","航站楼 part=8","普通墙窗 part<1.5",
++        assert {"整趟逐帧登记","material-3","59 kovik_surface","航站楼 part=8","普通墙窗 part<1.5",
+                 "低眩光塔","镜面建筑 facet","混合镜像地块","地面投影","街道投影","间接光接收面"} <= receivers
+         if v=="power":
+             assert {"sea_fs","water_radiance"} <= receivers and "standby" not in receivers
+@@ -811,7 +837,7 @@
+                        ("full","dynamic","switch_back","stable","actual_id","map_idle_stopped")) for r in sel)
+     assert "ray_count" not in rows[0]
+     assert all(all(q[k]=="待采" for k in ("shadow_ray_count","glass_ray_count","flight_compare_count","leaf_compare_count","district_compare_count",
+-          "run_id","frame_index","submission_id","required_commands","completed_commands","visibility","footprint","quad_active_mask")) for q in rows)
++          "run_id","frame_index","submission_id","registration_sha256","registered_count","previous_scene_epoch","required_commands","completed_commands","visibility","footprint","quad_active_mask")) for q in rows)
+     for e in fixture["events"]:
+         if e["id"] in ("E07","E10"):
+             assert {"P","Tree","Mirror","Quad47","Quad49","Quad51","Quad52","Quad53"}<=set(e["receivers"])
+--- /dev/null
++++ b/registration_cases.py
+@@ -0,0 +1,87 @@
++"""Independent offline NF2-R6-01 controls. No generator or verify.py test builders."""
++import csv
++import json
++from pathlib import Path
++from copy import deepcopy
++import sys
++import group_gate
++
++# External test vectors from predeclared ASCII JSON, checked with shasum.
++# Only the first list is admissible. The other pins isolate structural errors.
++FULL="0fb399ee1fc0b4900e1bcbc380bb4ac3a5d09548b73ba8215f326a2870a1f480"
++ROLLBACK="ffc3342b70fa3c37dde41008edf157b81afa6185676f3fd57fc6bd97b9002d08"
++GAP="6bcc3a3fbc771b7eeb743ad70c451fb95aebf96d94fee9d9438cb8320661e2f0"
++PLAN=dict(period=1,quality=1,weather=0,visibility=0)
++SEAL="9e00077ab6de831f"
++
++def ticket(i,scene):
++    command=dict(passes=["main","shadow","mirror"],command_id="c"+str(i))
++    return dict(submission_id="s"+str(i),scene_epoch=scene,run_id="pilot",frame_index=i,commands=[command])
++
++def collect(reg,expected):
++    rows=[]
++    for t in reg:
++        identity={k:t[k] for k in ("run_id","frame_index","submission_id","scene_epoch")}
++        binding=dict(identity,epoch=4,arm="F2",platform="ios",variant="entry",mode="on",
++                     seal=SEAL,lib_id=3,active_sha256=expected["clear_dusk.metal"],plan=PLAN.copy())
++        _,frame=group_gate.preset("ios",**PLAN)
++        libs={}
++        for n,name in enumerate(("hardware","daylight","clear_dusk","nocturnal","night"),1):
++            digest=expected[name+".metal"]
++            libs[name+".metal"]=dict(id=n,arm="F2",epoch=4,variant="entry",mode="on",
++                source_sha256=digest,compiled="ok" if n<5 else "fallback_unused",loaded=n<5,
++                origin="F2" if n<5 else "-",sha256=digest if n<5 else "",note="")
++        row=dict(identity,epoch=4,platform="ios",variant="entry",mode="on",seal=SEAL,
++                 requested="F2",actual="F2",lib_id=3,active_sha256=expected["clear_dusk.metal"],
++                 fixed_sha256=group_gate.FROZEN.copy(),fallback="none",partial="",libs=libs,
++                 frame=frame,atomic=True,late_rejected=True,retire_after_last_use=True,
++                 route=dict(binding=deepcopy(binding),frame=deepcopy(frame)),
++                 snapshot=dict(binding=deepcopy(binding),versions=dict.fromkeys(group_gate.SCENE,t["scene_epoch"])),
++                 execution=[dict(deepcopy(c),binding=deepcopy(binding),completed=True,foreground=True,
++                                 cancelled=False,gpu_error=False,late=False) for c in t["commands"]])
++        rows.append(row)
++    return dict(run_id="pilot",closed=True,frames=rows)
++
++def vectors():
++    full=[ticket(7,41),ticket(8,42),ticket(9,42)]
++    yield "presealed_41_42_42",full,FULL,None
++    yield "rollback_matching_pin",full[:2]+[ticket(9,41)],ROLLBACK,"registration"
++    yield "gap_matching_pin",full[::2],GAP,"registration"
++    yield "substitute_pin",full,GAP,"registration_sha256"
++    yield "no_registrar_pin",full,None,"registration_sha256"
++    yield "drop_failed_tail",full[:2],FULL,"registration_sha256"
++    yield "drop_failed_head",full[1:],FULL,"registration_sha256"
++    yield "drop_middle_renumber",full[:1]+[dict(full[-1],frame_index=8)],FULL,"registration_sha256"
++    yield "rewrite_scene_and_callbacks",full[:2]+[ticket(9,43)],FULL,"registration_sha256"
++    changed=deepcopy(full)
++    changed[2]["commands"][0]["command_id"]="replacement"
++    yield "rewrite_command_and_callbacks",changed,FULL,"registration_sha256"
++    yield "failed_tail_intact",full,FULL,"9:completion:c9"
++
++def exercise(decide, *, check=True):
++    out=csv.writer(sys.stdout,lineterminator="\n")
++    out.writerow("case valid_sample accepted_frames publish invalidated_ids reasons".split())
++    expected=group_gate.reference("entry","on")
++    for label,reg,pin,reason in vectors():
++        run=collect(reg,expected)
++        if label=="failed_tail_intact":
++            run["frames"][-1]["execution"][0]["gpu_error"]=True
++        result=decide("F2",expected,run,epoch=4,platform="ios",variant="entry",mode="on",
++                      expected_seal=SEAL,source_failures=[],plan=PLAN.copy(),scene_epoch=None,
++                      registration=reg,registration_sha256=pin)
++        out.writerow([label,result["valid_sample"],result["accepted_frames"],result["publish"],
++                      "|".join(map(str,result["invalidated_ids"])),"|".join(result["reasons"])])
++        if check:
++            assert result["reasons"]==([reason] if reason else []), (label,result)
++            assert result["valid_sample"] is (reason is None)
++            assert result["accepted_frames"]==(0 if reason else 3)
++            assert result["publish"]==("A" if reason else "F2")
++            assert result["invalidated_ids"]==([1,2,3,4,5] if reason else [])
++
++if __name__=="__main__":
++    if not __debug__:
++        raise ValueError("assertions required")
++    for (label, reg, pin, _), name in zip(vectors(), ("sealed","rollback","gap")):
++        independent=json.loads((Path(__file__).parent/"evidence"/(name+".json")).read_bytes())
++        assert group_gate.same(independent,reg) and group_gate._sealed(reg,pin),label
++    exercise(group_gate.decide)
+--- a/replay.sh
++++ b/replay.sh
+@@ -1,9 +1,14 @@
+ #!/bin/bash
+-# Run in a complete R6 directory or in a fresh private copy of verified slim input.
++# Run in a complete R7 directory or in a fresh private copy of verified slim input.
+ set -euo pipefail
+ D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
+-export PYTHONPATH="$D/jobs/MSL/R5/M1" PYTHONDONTWRITEBYTECODE=1
++export PYTHONPATH="$D/jobs/MSL/R6/M1" PYTHONDONTWRITEBYTECODE=1
+ unset PYTHONOPTIMIZE
++# Check the pinned baseline and tool files before importing any module.
++inputs="$PWD/evidence/inputs.sha256"
++(cd "$D" && shasum -a 256 -c "$inputs")
++(cd "$D/baseline/A1" && shasum -a 256 -c ../A1.sha256)
++shasum -a 256 -c evidence/registrar.sha256
+ case "${1:-}" in
+   complete)
+     test -d generated
+@@ -21,8 +26,9 @@
+     ;;
+   *) echo 'use complete or rebuild' >&2; exit 2 ;;
+ esac
++python3 -B registration_cases.py | cmp - evidence/registration.csv
+ python3 -B receipts.py | cmp - evidence/receipts.log
+ python3 -B paths.py | cmp - evidence/paths.csv
+ python3 -B shadow_audit.py | cmp - evidence/shadow.csv
+ python3 -B mixed_quad.py | cmp - evidence/mixed.csv
+-echo 'PASS manifest, evidence, both receipt sets, paths, shadow, mixed'
++echo 'PASS dependencies, manifest, registration, evidence, both receipt sets, paths, shadow, mixed'
+--- a/receipts.py
++++ b/receipts.py
+@@ -1,4 +1,4 @@
+-"""Read-only cross-check against M1 R5's static receipt classifier."""
++"""Read-only cross-check against M1 R6's static receipt classifier."""
+ import hashlib
+ import json
+ from pathlib import Path
+@@ -7,7 +7,8 @@
+ import patch
+ 
+ def main():
+-    import grade   # use the R5 M1 directory on PYTHONPATH
++    import gradelock, receipt_guard
++    grade = gradelock.load()
+     if not __debug__:
+         raise ValueError("assertions required")
+     parent=patch.baseline()
+@@ -21,6 +22,10 @@
+             assert not group_gate.inspect_group(JOB/"generated"/sub/mode,want)
+             for suffix in (".json",".receipt.json"):
+                 r=json.loads((JOB/"evidence"/(name+suffix)).read_text())
++                assert r["tool_build"]=="R6"
++                grade_info=receipt_guard.classify(r, JOB/"evidence"/(name+".json"),grade=grade)
++                assert grade_info["class"]=="同版资料", grade_info
++                assert not any("复读未通过" in item for item in grade_info["why"]),grade_info
+                 level,reasons=grade.receipt_grade(r)
+                 assert level==("受限准入" if policy=="a1" or mode=="split" else "准入"), reasons
+                 assert r["frozen_from"]["kind"]=="apply"
+@@ -32,6 +37,6 @@
+                     assert r["written"] and hashlib.sha256((JOB/Path(r["patch"]).name).read_bytes()).hexdigest()==r["patch_sha256"]
+                 if policy=="a1":
+                     assert (JOB/"generated"/sub/mode/"night.metal").read_bytes()==orig["night.metal"]
+-                print(name+suffix,policy,grade.receipt_grade(r)[0],sum(f["level"]=="WARN" for f in r["findings"]),"WARN")
++                print(name+suffix,policy,grade_info["class"],level,sum(f["level"]=="WARN" for f in r["findings"]),"WARN")
+ if __name__=="__main__":
+     main()

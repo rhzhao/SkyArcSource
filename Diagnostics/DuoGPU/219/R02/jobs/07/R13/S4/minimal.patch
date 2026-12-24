@@ -1,0 +1,135 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R12. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R13. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -228,9 +228,9 @@
+ // summary from the same DIR. No state is inherited from a neighbour.
+ inline int s4_super07(device const uint* dir, uint base, metal::uint2 c,
+-                      uint cw, S4Work07 q, bool day) {
++                      uint cw, float z, bool lower, bool day) {
+     const uint tile = (c.y >> 2u) * ((cw + 3u) >> 2u) + (c.x >> 2u);
+     const uint sub = ((c.y & 3u) << 2u) | (c.x & 3u);
+     const metal::uint4 s = s4_record07(dir, base + 4u * tile);
+-    return s4_tile_proof07(s.z, sub, s.x, s.y, s.w, q.z, q.lower, day);
++    return s4_tile_proof07(s.z, sub, s.x, s.y, s.w, z, lower, day);
+ }
+ 
+@@ -305,4 +305,7 @@
+     }
+     if (s4_row_empty07(rows, q.k)) return 1;
++    // No POOL continuation and no standalone AUX proof. Stop before
++    // retaining either coarse depth or deriving a zero-based slot.
++    if (page == 0u && (!solo || auxBase == 0u)) return 0;
+     q.coarseHiBits = entry.x;
+     q.coarseLoBits = entry.y;
+@@ -310,7 +313,7 @@
+     // SOLO grants access to an independently reduced DIR record, never
+     // to a missing page. Evictions clear both AUX and NEAR before publish.
+-    if ((page != 0u || solo) && auxBase != 0u && q.complete) {
++    if (auxBase != 0u && q.complete) {
+         const int summary = s4_summary07(s4_record07(dir, auxBase + 4u * q.ci), q,
+-                                         state, as_type<float>(entry.x), day);
++                                         q.state, as_type<float>(q.coarseHiBits), day);
+         if (summary == 5) return 0;
+         if (summary != 4) return summary;
+@@ -415,14 +418,26 @@
+ 
+ // S4_BASE_EVAL
++// The base reader consumes stamp, owner and just the selected mask word.
++// No payload offset exists on a mismatch. Zero is outside every payload.
++inline uint s4_base_address07(device const uint* pool, S4Work07 q) {
++    if (!s4_slot07(q.slot, q.pageCap, q.code, q.k)) return 0u;
++    const uint base = q.slot * 132u;
++    if (pool[base] != q.code || pool[base + 1u] != q.ci) return 0u;
++    const uint valid = pool[base + 2u + (q.k >> 5u)];
++    if ((valid & (1u << (q.k & 31u))) == 0u) return 0u;
++    return base + 4u + 2u * q.k;
++}
++
+ // Only valid unresolved pairs on complete pages export a fine candidate.
+ template<typename Evidence>
+ inline int s4_fine07(device const uint* pool, S4Work07 q, thread Evidence& ctx, bool day) {
+-    if (!s4_slot07(q.slot, q.pageCap, q.code, q.k)) return 0;
+-    const uint base = q.slot * 132u;
+-    const metal::uint4 page = s4_record07(pool, base);
+-    if (page.x != q.code || page.y != q.ci) return 0;
+-    if ((page[2u + (q.k >> 5u)] & (1u << (q.k & 31u))) == 0u) return 0;
+-    const metal::uint2 pair = s4_cell07(pool, base + 4u + 2u * q.k, day);
+-    const uint h = pair.x, l = pair.y;
++    uint h, l;
++    {
++        const uint addr = s4_base_address07(pool, q);
++        if (addr == 0u) return 0;
++        const metal::uint2 pair = s4_cell07(pool, addr, day);
++        h = pair.x;
++        l = pair.y;
++    }
+     const uint emptyBits = as_type<uint>(-100000.0f);
+     // A failed lower build (-Inf) is not the finite no-cover sentinel.
+@@ -444,5 +459,5 @@
+                      S4Head07 head, metal::uint2 coarse, S4Work07 q, thread Evidence& ctx, bool day) {
+     if (head.columns.y != 0u) {
+-        const int summary = s4_super07(dir, head.columns.y, coarse, head.grid.x, q, day);
++        const int summary = s4_super07(dir, head.columns.y, coarse, head.grid.x, q.z, q.lower, day);
+         if (summary != 4) return summary;
+     }
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R12 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R13 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -6,5 +6,5 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "06b2a65d2a9051dd3c4c03f26564cfbc2d8eb5e412e784a1b93b52b112049fbc",
++    "lookup07.metal": "c95592689c35ab13ffb41281a6430282f65949aa61641b70fd456defbea86c60",
+     "tiered07.metal": "3ac1eac7a1a5c8510ced8c90376719130224e41be22c60cc947c0912f1df9bf9",
+     "order07.metal": "92de1caaa1e4c6e31e91a707049c0c55454287ba8227a74384b4fc537dfec7d1",
+@@ -52,4 +52,13 @@
+         raise ValueError(f"S4 source anchor drift: {old!r}")
+     return src.replace(old, new)
++
++
++def _group_page(src):
++    """Keep the old four-word reader and its collective boundaries in SIMD drafts."""
++    return _one(src, """    if (pool[base] != q.code || pool[base + 1u] != q.ci) return 0u;
++    const uint valid = pool[base + 2u + (q.k >> 5u)];""",
++                """    const metal::uint4 page = s4_record07(pool, base);
++    if (page.x != q.code || page.y != q.ci) return 0u;
++    const uint valid = page[2u + (q.k >> 5u)];""")
+ 
+ 
+@@ -255,8 +264,7 @@
+     elif tiered or order:
+         src = _tiered(src, order)
+-    elif coalesce:
+-        src = _coalesced(src, fine_rounds)
+-    elif wave:
+-        src = _wave(src)
++    elif coalesce or wave:
++        src = _group_page(src)
++        src = _coalesced(src, fine_rounds) if coalesce else _wave(src)
+     if mono_period and not shared:
+         src = _mono(src, coalesce, tiered, order)
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R12 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
++"""R13 S4 compatibility entry. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "e8667b84ea08211992a6b6a7f8161b18d0b496876e1945597a7452a0e93f2026":
++    if sha256(data).hexdigest() != "3ffbaafb2f333f68355e2b301e2b31442723ef00239def790b77120600aa7a9d":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r12_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r13_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

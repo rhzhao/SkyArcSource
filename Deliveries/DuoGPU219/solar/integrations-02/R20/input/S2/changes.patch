@@ -1,0 +1,275 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R19 S2. Single opaque city-AS face over an expanded closed cell.
++//! R20 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -596,8 +596,8 @@
+     }
+ }
+ 
+-// Ordinary scans use explicit pages. Tight scans instead borrow the
+-// not-yet-written first row of each output page until its resolution.
++// Ordinary wide scans use explicit pages. Tight and compact scans borrow
++// the not-yet-written first row of each output page until its resolution.
+ const INLINE_PAGES: usize = 4;
+ const PAGE_STRIDE: usize = std::mem::size_of::<DuskPage>();
+ const MAX_PAGES: usize = DUSK_PAGE_BUDGET / PAGE_STRIDE;
+@@ -955,7 +955,8 @@
+     fn read(self, src: &[f32]) -> Result<[u32; 2], Fault> {
+         let exact = |v: f32, max: u32| {
+             let n = v as u32;
+-            (n <= max && n as f32 == v).then_some(n).ok_or(Fault::Check)
++            (n <= max && (n as f32).to_bits() == v.to_bits())
++                .then_some(n).ok_or(Fault::Check)
+         };
+         let lane = |n: u32, mask: u32| if n == mask { u32::MAX } else { n };
+         Ok(match self {
+@@ -979,15 +980,16 @@
+ // The upper pass finishes before any output is resolved. A record lives
+ // inside its own 8x8 page, so writing a preceding page or an empty gap
+ // cannot destroy it. Masked scans require a fresh LocalScan bit. Plain
+-// compact scans first invalidate the tag of EVERY page in the strip.
++// compact scans own only [begin, end), including freshly tagged holes.
+ enum PageStore<'a> {
+     Ready(&'a mut [DuskPage]),
+-    Staged(&'a mut [f32], Stage),
++    Staged(&'a mut [f32], &'a mut Stage),
+ }
+ 
+-#[derive(Clone, Copy)]
+ struct Stage {
+     width: usize,
++    begin: usize,
++    end: usize,
+     count: u32,
+     ids: BandIds,
+     masked: bool,
+@@ -998,7 +1000,7 @@
+ #[derive(Clone, Copy)]
+ enum PageInput<'a> {
+     Ready(&'a [DuskPage]),
+-    Staged(Stage),
++    Staged(&'a Stage),
+ }
+ 
+ impl PageInput<'_> {
+@@ -1029,40 +1031,58 @@
+         if width == 0 || count == 0 {
+             return Err(Fault::Size);
+         }
+-        Ok(Self { width, count, ids, masked })
++        match ids {
++            BandIds::Pair12 if count > BandIds::MASK12 => return Err(Fault::Size),
++            BandIds::Pair24 if count > BandIds::MASK24 => return Err(Fault::Size),
++            BandIds::Wide if !masked => return Err(Fault::Check),
++            _ => {}
++        }
++        Ok(Self { width, begin: 0, end: 0, count, ids, masked })
+     }
+ 
+     // Encoding width alone does not authenticate an ordinal. Check the
+     // actual band on both sides of staging, before a later rank can hide it.
+-    fn valid_pair(self, a: u32, b: u32) -> bool {
++    fn valid_pair(&self, a: u32, b: u32) -> bool {
+         a < self.count && (b == u32::MAX || (b < self.count && b != a))
+     }
+ 
+-    fn clear_tags(self, lo: &mut [f32], n: usize) -> Result<(), Fault> {
+-        if self.masked || !self.ids.compact() {
+-            return Err(Fault::Check);
+-        }
+-        // No zeroing of unused lanes. Z_LIMIT itself is outside valid
+-        // depths and distinct from every occupied tag (Z_LIMIT + 1..255).
+-        let stride = self.width.checked_mul(PAGE_CELLS).ok_or(Fault::Size)?;
+-        if stride == 0 || n % self.width != 0 || n.checked_mul(PAGE_CELLS) != Some(lo.len()) {
+-            return Err(Fault::Size);
+-        }
+-        // Consecutive page tags share the first fine row of a coarse row.
+-        for row in lo.chunks_exact_mut(stride) {
+-            for page in row[..self.width * PAGE_SIDE as usize].chunks_exact_mut(PAGE_SIDE as usize) {
+-                page[3] = light07::Z_LIMIT;
+-            }
++    // Faces can arrive on either side of the current range. Only invalidate
++    // the open gap to the new record. Each such hole is tagged at most once.
++    // Neither an earlier record nor the page about to be written is cleared.
++    fn include(&mut self, lo: &mut [f32], k: usize) -> Result<(), Fault> {
++        let next = k.checked_add(1).ok_or(Fault::Size)?;
++        let gap = if self.begin == self.end {
++            self.begin = k;
++            self.end = next;
++            return Ok(());
++        } else if k < self.begin {
++            next..self.begin
++        } else if k >= self.end {
++            self.end..k
++        } else {
++            return Ok(());
++        };
++        for i in gap {
++            let s = lo.get_mut(stage_range(i, self.width)?).ok_or(Fault::Size)?;
++            s[3] = light07::Z_LIMIT;
+         }
++        self.begin = self.begin.min(k);
++        self.end = self.end.max(next);
+         Ok(())
+     }
+ 
+-    fn put(self, lo: &mut [f32], k: usize, page: DuskPage) -> Result<(), Fault> {
+-        let s = lo.get_mut(stage_range(k, self.width)?).ok_or(Fault::Size)?;
++    fn put(&mut self, lo: &mut [f32], k: usize, page: DuskPage) -> Result<(), Fault> {
++        if k >= lo.len() / PAGE_CELLS {
++            return Err(Fault::Size);
++        }
+         // No write may turn an occupied tag back into an untouched page.
+         if page.possible == 0 || !self.valid_pair(page.first.cursor, page.second.cursor) {
+             return Err(Fault::Check);
++        }
++        if !self.masked {
++            self.include(lo, k)?;
+         }
++        let s = lo.get_mut(stage_range(k, self.width)?).ok_or(Fault::Size)?;
+         self.ids.write(&mut s[4..], page.first.cursor, page.second.cursor)?;
+         s[0] = page.first.hi;
+         s[1] = page.second.hi;
+@@ -1071,7 +1091,13 @@
+         Ok(())
+     }
+ 
+-    fn read(self, lo: &[f32], k: usize) -> Result<DuskPage, Fault> {
++    fn read(&self, lo: &[f32], k: usize) -> Result<DuskPage, Fault> {
++        if k >= lo.len() / PAGE_CELLS {
++            return Err(Fault::Size);
++        }
++        if !self.masked && (k < self.begin || k >= self.end) {
++            return Ok(DuskPage::EMPTY);
++        }
+         let s = lo.get(stage_range(k, self.width)?).ok_or(Fault::Size)?;
+         if !self.masked && s[3] == light07::Z_LIMIT {
+             return Ok(DuskPage::EMPTY);
+@@ -1319,13 +1345,9 @@
+     mut all_min: Option<&mut [f32]>, count: &mut u64, mut local: Option<&mut LocalScan<'_>>,
+ ) -> Result<(), Fault> {
+     let grid = rect.pages();
++    // Every path uses floor_run's independent initialized prefix. Finish
++    // its suffix below, even if the entire local projection misses.
+     let mut written = 0;
+-    if local.is_none() {
+-        if let Some(m) = all_min.as_deref_mut() {
+-            m.fill(f32::INFINITY);
+-            written = m.len();
+-        }
+-    }
+     // Keep the original AS id for hot slots. Only a cursor into the exact
+     // borrowed order goes into the transient page record. Never renumber
+     // after clipping a primitive out of this local X run.
+@@ -1635,13 +1657,13 @@
+             marked: 0,
+             hot: std::array::from_fn(|_| None),
+         };
+-        let stage = Stage::new(grid.w(), self.source.len(), ids, true)?;
++        let mut stage = Stage::new(grid.w(), self.source.len(), ids, true)?;
+         {
+-            let mut pages = PageStore::Staged(&mut *self.lo, stage);
++            let mut pages = PageStore::Staged(&mut *self.lo, &mut stage);
+             collect_pages(view, &self.source, self.rect, self.pad, &mut pages, all_min,
+                           &mut self.visits[0], Some(&mut scan))?;
+         }
+-        self.scan_active(view, &scan, stage)
++        self.scan_active(view, &scan, &stage)
+     }
+ 
+     // Only after the complete upper reduction. Visit set bits in linear
+@@ -1649,7 +1671,7 @@
+     // A word can span many rows. Recompute the row at each crossing, even
+     // within a word, and never read an unmarked page from the prior strip.
+     fn scan_active(
+-        &mut self, view: &View, scan: &LocalScan<'_>, stage: Stage,
++        &mut self, view: &View, scan: &LocalScan<'_>, stage: &Stage,
+     ) -> Result<(), Fault> {
+         let grid = self.rect.pages();
+         if scan.marked == 0 {
+@@ -2124,12 +2146,16 @@
+         } else if coding.compact() {
+             // The unmasked path preserves the R17 page order and its
+             // page-count admission limit. No second page array is live.
+-            let stage = Stage::new(rect.pages().w(), dst.source.len(), coding, false)?;
+-            stage.clear_tags(dst.lo, n)?;
++            let grid = rect.pages();
++            let mut stage = Stage::new(grid.w(), dst.source.len(), coding, false)?;
+             collect_pages(view, &dst.source, rect, dst.pad,
+-                          &mut PageStore::Staged(&mut *dst.lo, stage),
++                          &mut PageStore::Staged(&mut *dst.lo, &mut stage),
+                           all_min.as_deref_mut(), &mut dst.visits[0], None)?;
+-            dst.scan(view, PageInput::Staged(stage))?;
++            if stage.begin == stage.end {
++                dst.empty_rows(grid.y0, grid.y1);
++            } else {
++                dst.scan(view, PageInput::Staged(&stage))?;
++            }
+         } else {
+             let pages = scratch.prepare(n)?;
+             collect_pages(view, &dst.source, rect, dst.pad, &mut PageStore::Ready(&mut *pages),
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R19 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R20 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -8,6 +8,7 @@
+ 
+ 
+ def _local(path: Path) -> bytes:
++    _directory(path.parent)
+     info = path.lstat()
+     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+             or path.resolve(strict=True) != path):
+@@ -22,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R19 S2.') or not body.startswith(b"//! R19 S2."):
+-        raise ValueError("S2 requires both R19 sources")
++    if not code.startswith(b'"""R20 S2.') or not body.startswith(b"//! R20 S2."):
++        raise ValueError("S2 requires both R20 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -36,7 +37,7 @@
+ 
+ def _directory(path):
+     p = Path(path).absolute()
+-    if (".." in p.parts or p.is_symlink() or any(q.is_symlink() for q in p.parents)
++    if (".." in p.parts or any(q.is_symlink() for q in reversed(p.parents)) or p.is_symlink()
+             or p.resolve(strict=True) != p or not p.is_dir()):
+         raise ValueError(f"S2 refuses a redirected directory {p}")
+     return p
+@@ -44,6 +45,7 @@
+ 
+ def _clone(root, work, src, d):
+     script = Path(__file__).absolute()
++    _directory(script.parent)
+     if script.is_symlink():
+         raise ValueError("S2 refuses a linked patch module")
+     source = _directory(script.parent.parent if src is None else src)
+@@ -88,7 +90,8 @@
+     reference = _directory(d / profiles[trace])
+     for rel in ("graphics/src/apple/lighting.wgsl", "graphics/shaders/sun.wgsl"):
+         expected = reference / rel
+-        if (expected.resolve(strict=True) != expected or not expected.is_file()
++        _directory(expected.parent)
++        if (expected.is_symlink() or expected.resolve(strict=True) != expected or not expected.is_file()
+                 or _local(root / rel) != expected.read_bytes()):
+             raise ValueError(f"S2 drift in {profiles[trace]} shadow anchor {rel}")
+     return apple
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-8cdff19583be98f0208f184d77fd259d5966c912453a8aaf726e6d881d304195 patch.py
+-1fc0668f74dc7539df861c5ea37c0f5997606fcc53d9e69d7c6f412d1df68cbd lower.rs
++689dc5c2247940fbc786e24429abf14df87851234bf65c085d979ac25556f5fc patch.py
++70209bfb08b461a9755988e25db22e79068ed141b59313c9c3e820b14d815cad lower.rs

@@ -1,0 +1,307 @@
+--- ../../R26/C02/admit07.rs	2026-12-20 09:20:15
++++ admit07.rs	2026-12-20 09:34:57
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1634,11 +1634,13 @@
+     inflight: Option<u32>,
+     /// R26: serial of the last frame credential that ticked (one tick per frame).
+     last_frame: u64,
++    /// R27: this direction's pending recovery intent (kept while waiting).
++    intent: bool,
+ }
+ 
+ impl Backoff07 {
+     pub fn new() -> Backoff07 {
+-        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None, last_frame: 0 }
++        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None, last_frame: 0, intent: false }
+     }
+     /// Call ONLY after S6 returned Ok for invalidate_before / cancel. A refused revoke
+     /// changes nothing. An in-flight build below the new floor is abandoned: its result
+@@ -1654,6 +1656,8 @@
+                 self.inflight = None;
+             }
+         }
++        // R27: a cancel clears the old intent; recovery needs a fresh `want`.
++        self.intent = false;
+     }
+     /// Once per frame.
+     pub fn tick(&mut self) {
+@@ -1682,6 +1686,7 @@
+         }
+         self.last_started = ticket_epoch;
+         self.inflight = Some(ticket_epoch);
++        self.intent = false; // R27: consumed by the started rebuild
+         true
+     }
+     /// The finished build is still the one in flight and was not revoked meanwhile.
+@@ -1701,6 +1706,7 @@
+         } else {
+             self.streak = self.streak.saturating_add(1);
+             self.wait = backoff_frames(self.streak);
++            self.intent = true; // R27: retry after the wait (M2 still checks withdrawal)
+         }
+     }
+ }
+@@ -2104,9 +2110,129 @@
+             return None;
+         }
+         self.epochs[dir]
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R27: explicit budget three states; per-direction recovery intent; library period
++
++/// Why an explicitly given budget is unusable.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BudgetBad07 {
++    Empty,
++    NotDigits,
++    Zero,
++    Overflow,
++    Duplicate,
++    Conflict,
++}
++
++/// N07-R26-03 / N07-R16-04: never fold a bad explicit value into "unset".
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BudgetArg07 {
++    /// Never specified: unlimited (the only path without a limit).
++    Unset,
++    /// Bytes (from 1..=u32::MAX MiB).
++    Valid(u64),
++    /// Explicit but unusable: no admission, A before any Solar allocation.
++    Invalid(BudgetBad07),
++}
++
++/// One raw MiB value: ASCII decimal digits only (no sign, no space, no unit),
++/// 1..=u32::MAX. Leading zeros are accepted ("064" = 64).
++pub fn parse_budget_mib(raw: &str) -> BudgetArg07 {
++    if raw.is_empty() {
++        return BudgetArg07::Invalid(BudgetBad07::Empty);
++    }
++    let mut v: u64 = 0;
++    for b in raw.bytes() {
++        if !b.is_ascii_digit() {
++            return BudgetArg07::Invalid(BudgetBad07::NotDigits);
++        }
++        v = match v.checked_mul(10).and_then(|x| x.checked_add(u64::from(b - b'0'))) {
++            Some(x) if x <= u64::from(u32::MAX) => x,
++            _ => return BudgetArg07::Invalid(BudgetBad07::Overflow),
++        };
++    }
++    if v == 0 {
++        return BudgetArg07::Invalid(BudgetBad07::Zero);
++    }
++    BudgetArg07::Valid(v << 20)
++}
++
++/// Every raw command-line value (both `--x=v` and `--x v` handed over as the raw `v`,
++/// a flag with no value as "") and the environment value. More than one command-line
++/// value: Duplicate. Command line and environment both valid but different: Conflict.
++/// Any invalid present value wins over a valid one.
++pub fn budget_arg(cli: &[&str], env: Option<&str>) -> BudgetArg07 {
++    if cli.len() > 1 {
++        return BudgetArg07::Invalid(BudgetBad07::Duplicate);
++    }
++    let c = cli.first().map(|r| parse_budget_mib(r));
++    let e = env.map(parse_budget_mib);
++    match (c, e) {
++        (None, None) => BudgetArg07::Unset,
++        (Some(x), None) | (None, Some(x)) => x,
++        (Some(BudgetArg07::Invalid(b)), _) | (_, Some(BudgetArg07::Invalid(b))) => BudgetArg07::Invalid(b),
++        (Some(x), Some(y)) if x == y => x,
++        _ => BudgetArg07::Invalid(BudgetBad07::Conflict),
++    }
++}
++
++impl BudgetArg07 {
++    /// `Caps07.budget`: Unset -> true; Valid -> P2's checked grant; Invalid -> false.
++    pub fn admits(&self, granted: bool) -> bool {
++        match self {
++            BudgetArg07::Unset => true,
++            BudgetArg07::Valid(_) => granted,
++            BudgetArg07::Invalid(_) => false,
++        }
++    }
++    /// Invalid -> Some(Budget): the candidate stays off and the reason is logged.
++    pub fn why(&self) -> Option<Why07> {
++        match self {
++            BudgetArg07::Invalid(_) => Some(Why07::Budget),
++            _ => None,
++        }
+     }
+ }
+ 
++impl Backoff07 {
++    /// resume: record this direction's recovery intent (idempotent). Kept through the
++    /// wait, consumed by `on_rebuild_started`, re-armed by a failed rebuild, cleared
++    /// by a cancel (`on_revoke_accepted` / `on_revoke_all`).
++    pub fn want(&mut self) {
++        self.intent = true;
++    }
++    pub fn wants(&self) -> bool {
++        self.intent
++    }
++    /// `step` with the stored intent: consumed once per frame credential.
++    pub fn step_intent(&mut self, c: &FrameCred07, caps: Caps07) -> BackoffOut07 {
++        let w = self.intent;
++        self.step(c, caps, w)
++    }
++}
++
++/// J07-R26-02 (parallel trial, default off): a period-specialised library.
++pub const LIB_PERIOD_BOTH: u32 = 0;
++pub const LIB_PERIOD_DAY: u32 = 1;
++pub const LIB_PERIOD_DUSK: u32 = 2;
++
++/// Some(true) = the library may consult its table for this uniform; Some(false) = the
++/// opposite period: unresolved (0) -> the same library's original query; None = bad
++/// value. The period is the uniform's sun.w bit test (> 0.5 = Day), the same selector
++/// C02 uses for the blocks field, never the library name or sun.y.
++pub fn lib_period_ok(lib_period: u32, sun: UniformSun) -> Option<bool> {
++    let day = sun.bits()[3] > 0x3f00_0000;
++    match lib_period {
++        LIB_PERIOD_BOTH => Some(true),
++        LIB_PERIOD_DAY => Some(day),
++        LIB_PERIOD_DUSK => Some(!day),
++        _ => None,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -3136,5 +3262,57 @@
+         assert_eq!(out, BackoffOut07::Refuse(Refuse07::NoCommit(Reject::SceneStale)));
+         let (o, out) = frame_exit_cred(&frame_cred(known, 6), &FrameFacts07 { drawable: true, ..f }, &x, &mut eb, true, |_| Decision07::Table);
+         assert_eq!((o, out), (Outcome07::Table, BackoffOut07::Request));
++    }
++
++    // R27 (written, not executed)
++    #[test]
++    fn r27_budget_intent_period() {
++        assert_eq!(parse_budget_mib("64"), BudgetArg07::Valid(64 << 20));
++        assert_eq!(parse_budget_mib("064"), BudgetArg07::Valid(64 << 20));
++        assert_eq!(parse_budget_mib(""), BudgetArg07::Invalid(BudgetBad07::Empty));
++        assert_eq!(parse_budget_mib("0"), BudgetArg07::Invalid(BudgetBad07::Zero));
++        assert_eq!(parse_budget_mib("-1"), BudgetArg07::Invalid(BudgetBad07::NotDigits));
++        assert_eq!(parse_budget_mib("64M"), BudgetArg07::Invalid(BudgetBad07::NotDigits));
++        assert_eq!(parse_budget_mib("4294967295"), BudgetArg07::Valid(u64::from(u32::MAX) << 20));
++        assert_eq!(parse_budget_mib("4294967296"), BudgetArg07::Invalid(BudgetBad07::Overflow));
++        assert_eq!(parse_budget_mib("99999999999999999999999"), BudgetArg07::Invalid(BudgetBad07::Overflow));
++        assert_eq!(budget_arg(&[], None), BudgetArg07::Unset);
++        assert_eq!(budget_arg(&["64"], None), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_arg(&[], Some("64")), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_arg(&["64", "64"], None), BudgetArg07::Invalid(BudgetBad07::Duplicate));
++        assert_eq!(budget_arg(&["64"], Some("32")), BudgetArg07::Invalid(BudgetBad07::Conflict));
++        assert_eq!(budget_arg(&["64"], Some("64")), BudgetArg07::Valid(64 << 20));
++        assert_eq!(budget_arg(&["x"], Some("64")), BudgetArg07::Invalid(BudgetBad07::NotDigits));
++        assert_eq!(budget_arg(&["64"], Some("")), BudgetArg07::Invalid(BudgetBad07::Empty));
++        assert!(BudgetArg07::Unset.admits(false));
++        assert!(BudgetArg07::Valid(1 << 20).admits(true) && !BudgetArg07::Valid(1 << 20).admits(false));
++        assert!(!BudgetArg07::Invalid(BudgetBad07::Zero).admits(true));
++        assert_eq!(BudgetArg07::Invalid(BudgetBad07::Zero).why(), Some(Why07::Budget));
++
++        // intent kept through the wait, consumed once, cleared by cancel
++        let known = world_host::<()>(Ok(World07::Known(SceneStamps07::single(5))));
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let mut b = Backoff07::new();
++        assert_eq!(b.step_intent(&frame_cred(known, 1), caps), BackoffOut07::Idle);
++        b.on_revoke_all(); // cancel: wait 2, no intent
++        b.want(); // resume right after
++        assert_eq!(b.step_intent(&frame_cred(known, 2), caps), BackoffOut07::Wait(1));
++        assert!(b.wants());
++        assert_eq!(b.step_intent(&frame_cred(known, 3), caps), BackoffOut07::Request);
++        assert!(b.on_rebuild_started(4));
++        assert!(!b.wants());
++        b.on_rebuild_finished(4, false); // failed: re-armed, waits again
++        assert!(b.wants() && b.waiting());
++        b.on_revoke_all(); // another cancel clears it
++        assert!(!b.wants());
++
++        // library period: sun.w bit test only
++        let day = UniformSun::from_uniform([0.5, 0.7, 0.5, 1.0]);
++        let dusk = UniformSun::from_uniform([0.5, 0.7, 0.5, 0.5]);
++        assert_eq!(lib_period_ok(LIB_PERIOD_BOTH, dusk), Some(true));
++        assert_eq!(lib_period_ok(LIB_PERIOD_DAY, day), Some(true));
++        assert_eq!(lib_period_ok(LIB_PERIOD_DAY, dusk), Some(false));
++        assert_eq!(lib_period_ok(LIB_PERIOD_DUSK, dusk), Some(true));
++        assert_eq!(lib_period_ok(3, day), None);
+     }
+ }
+--- ../../R26/C02/patch.py	2026-12-20 09:20:29
++++ patch.py	2026-12-20 09:35:24
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R26). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R27). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'dcee9edb98653845b40f766e2d4d40c2c42d7f74823a765946e1c9ce3b0ebc9a',
++    'admit07.rs': 'a1b4b949b73f26cb69aadebdc882109a6a880ee8764e2f977c033b625f605ba0',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+@@ -172,14 +172,43 @@
+             '    }\n')
+ 
+ 
+-def site_block(lookup):
++# R27 (J07-R26-02, parallel trial, default off): a period-specialised library consults
++# its table only for its own period; the opposite period yields 0 (unresolved) and the
++# same library's original city_query runs. The period is the uniform sun.w bit test (the
++# C02 blocks selector), never the library name or sun.y. 0 = both (unchanged).
++PERIOD_EXPR = {
++    1: '(as_type<uint>(_e57.w) > 0x3f000000u)',
++    2: '(as_type<uint>(_e57.w) <= 0x3f000000u)',
++}
++
++
++def site_block(lookup, period=0):
+     """R9: the one text M2 embeds in place of its town_block. `lookup` is the S4/M2
+-    lookup call; it must read the already lifted `o07` and must not lift again."""
++    lookup call; it must read the already lifted `o07` and must not lift again.
++    R27: period 1 (Day) / 2 (Dusk) wraps the lookup as `EXPR ? (lookup) : 0`."""
+     if not isinstance(lookup, str) or 'o07' not in lookup or '0.12' in lookup or '\n' in lookup:
+         raise ValueError('C02 site_block: lookup must use o07, must not add 0.12, one line')
++    if period not in (0, 1, 2):
++        raise ValueError('C02 site_block: period must be 0, 1 or 2')
++    if period:
++        lookup = PERIOD_EXPR[period] + ' ? (' + lookup + ') : 0'
+     return SITE_BLOCK.replace('{LOOKUP}', lookup)
+ 
+ 
++def _check_period(name, body):
++    """R27: at most one period guard, exactly in PERIOD_EXPR form, in front of the
++    lookup; any other period test inside town_sun (sun.y, a name) is refused."""
++    n = sum(body.count(e) for e in PERIOD_EXPR.values())
++    if n > 1:
++        raise RuntimeError('C02 check_variants: %s: more than one period guard' % name)
++    if n == 1 and not any((e + ' ? (') in body for e in PERIOD_EXPR.values()):
++        raise RuntimeError('C02 check_variants: %s: period guard not in front of the lookup' % name)
++    stray = len(re.findall(r'0x3f000000u?', body)) - n
++    if stray > 0:
++        raise RuntimeError('C02 check_variants: %s: a period test outside PERIOD_EXPR' % name)
++    return n
++
++
+ _NONCODE = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.DOTALL | re.VERBOSE)
+ 
+ 
+@@ -368,6 +397,7 @@
+         if 's4_slot_address07' in code or re.search(r'\bpool07\b', body):
+             if pool_check is None or not pool_check(lib):
+                 raise RuntimeError('C02 check_variants: %s: POOL not proven by the S5 check' % name)
++        _check_period(name, body)
+         _check_helpers(name, code, body, base, registered)
+         out[name] = kind
+     return out

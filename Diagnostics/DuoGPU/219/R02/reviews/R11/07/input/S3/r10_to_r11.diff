@@ -1,0 +1,384 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,4 @@
+-//! R02 / 07 / R10 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R02 / 07 / R11 / S3. Worker strips and a single writer into an unpublished DIR.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ use super::layout::{
+@@ -58,6 +58,12 @@
+     rect: Rect, grid: [u32; 2], h: usize, l: usize, floor: Option<usize>,
+ ) -> Result<(), Fault> {
+     bounds(rect, grid)?;
++    plane_sizes(rect, h, l, floor)
++}
++
++// The exact dispatcher already checked its immutable rectangles at begin.
++// Only the planes are fresh on every call.
++fn plane_sizes(rect: Rect, h: usize, l: usize, floor: Option<usize>) -> Result<(), Fault> {
+     if h != l || rect.w().checked_mul(rect.h()) != Some(h)
+         || floor.is_some_and(|n| n != h / PAGE_CELLS)
+     {
+@@ -486,16 +492,29 @@
+         bits
+     }
+ 
+-    // Local writes require P1's canonical invalidation, including raw
+-    // tails. vacant() separately rejects a stale high byte in the page.
+-    fn withdrawn(&self, dir: &DirBuf, ci: usize) -> bool {
+-        if dir.get(ci) != Coarse::UNKNOWN || (self.near != 0 && dir.words[self.near + ci] != 0) {
++    // One preflight for a checked, single-row run, before taking a slot.
++    // Inspect the raw four-word records including the row byte that get()
++    // would mask. Both tail columns are contiguous over this same interval.
++    fn withdrawn_run(&self, dir: &DirBuf, p: Rect, cw: u32) -> bool {
++        let first = (p.y0 * cw + p.x0) as usize;
++        let end = first + p.w();
++        let records = &dir.words[HEAD_WORDS + first * layout::COARSE_WORDS
++            ..HEAD_WORDS + end * layout::COARSE_WORDS];
++        let unknown = [UNKNOWN[0].to_bits(), UNKNOWN[1].to_bits(), 0, 0];
++        if records.chunks_exact(layout::COARSE_WORDS).any(|e| e != &unknown[..]) {
+             return false;
+         }
+-        if self.aux != 0 {
+-            let offset = self.aux + AUX_WORDS * ci;
+-            return dir.words[offset..offset + AUX_WORDS].iter().all(|&v| v == 0);
++        let clear = |a: usize, b: usize| dir.words[a..b].iter().all(|&v| v == 0);
++        if self.near != 0 && !clear(self.near + first, self.near + end) {
++            return false;
+         }
++        if self.aux != 0 && !clear(self.aux + first * AUX_WORDS, self.aux + end * AUX_WORDS) {
++            return false;
++        }
++        // The last dirty run in a shared tile restores its summary.
++        if let Some(grid) = self.summary {
++            return clear(grid.offset(p.x0 / 4, p.y0 / 4), grid.offset(p.x1.div_ceil(4), p.y0 / 4));
++        }
+         true
+     }
+ 
+@@ -1207,18 +1226,29 @@
+     Ok(ticket)
+ }
+ 
+-/// Borrow P2's ordered dispatch list. S6 Local checks its actual authority
+-/// against the plan's IDs at write time and requires independent completion.
+-/// Default is an inert placeholder for a full build, even for zero runs.
++/// The interrupted state is also the default and the state during writes.
++/// Only a successful return from S6 may reopen a job or mark it complete.
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
++enum Progress {
++    #[default]
++    Stopped,
++    Open,
++    Complete,
++}
++
++/// Borrow only P2's ordered dispatch list. S6 owns the immutable ID set
++/// and consumes this same value in Local::finish_exact, even for zero runs.
++#[must_use]
+ #[derive(Default)]
+ pub struct Exact<'a> {
+     strips: &'a [Rect],
+     next: usize,
++    remaining_pages: usize,
+     binding: Option<ExactBinding>,
+     claims: Claims,
+     staged: usize,
+     dropped: u32,
+-    failed: bool,
++    progress: Progress,
+ }
+ 
+ struct ExactBinding {
+@@ -1234,6 +1264,14 @@
+     gain: Option<u32>,
+ }
+ 
++impl ExactBinding {
++    fn same_fork(&self, dir: &DirBuf) -> bool {
++        dir.words.len() == self.words
++            && dir.words.as_ptr() as usize == self.directory
++            && dir.words.get(..HEAD_WORDS) == Some(&self.header[..])
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum LocalSource<'a> {
+     Whole(Ticket, usize),
+@@ -1250,8 +1288,14 @@
+         if direct && SCORE_CAP {
+             return Err(Fault::Check);
+         }
++        // The fork still has its resident's sealed usage count until
++        // P2 seals the new header. Never infer occupancy from that count.
++        if dir.words[layout::H_PAGES_USED] > format.cap {
++            return Err(Fault::Pool);
++        }
+         let grid = dir.fine_grid();
+         let mut previous: Option<Rect> = None;
++        let mut remaining_pages = 0usize;
+         for &rect in strips {
+             bounds(rect, grid)?;
+             // A gap is legitimate. Adjacent pieces of one row should
+@@ -1261,6 +1305,8 @@
+             }) {
+                 return Err(Fault::Grid);
+             }
++            remaining_pages = remaining_pages.checked_add(rect.w() / PAGE_SIDE as usize)
++                .ok_or(Fault::Grid)?;
+             previous = Some(rect);
+         }
+         let binding = ExactBinding {
+@@ -1273,23 +1319,48 @@
+             mirror: None,
+             gain: None,
+         };
+-        let claims = if strips.is_empty() || format.cap == 0 {
+-            Claims::default()
++        // Explicit restamp: no allocation and no search for free pages.
++        // For a nonempty list even a zero-capacity table must contain no
++        // surviving references. P1 scans once with a zero-length bitmap.
++        let (claims, progress) = if strips.is_empty() {
++            (Claims::default(), Progress::Complete)
+         } else {
+-            Claims(Some(layout::claimed(&dir.words)?))
++            (Claims(Some(layout::claimed(&dir.words)?)), Progress::Open)
+         };
+-        Ok(Self { strips, binding: Some(binding), claims, ..Self::default() })
++        Ok(Self {
++            strips, remaining_pages, binding: Some(binding), claims, progress, ..Self::default()
++        })
+     }
+ 
+-    /// Only S3's successful writes. P2 must also consume Local::finish
+-    /// on this same unpublished fork, before sealing the header.
+-    pub fn finish(self) -> Result<(), Fault> {
+-        if self.binding.is_none() || self.failed || self.next != self.strips.len() {
+-            return Err(Fault::Snapshot);
++    /// For cancellation or a raster failure outside submit. This also
++    /// invalidates an otherwise complete job before the first seal.
++    pub fn interrupt(&mut self) {
++        self.progress = Progress::Stopped;
++    }
++
++    fn completed(&self) -> Option<&ExactBinding> {
++        if self.progress != Progress::Complete || self.next != self.strips.len()
++            || self.remaining_pages != 0
++        {
++            return None;
+         }
+-        Ok(())
++        self.binding.as_ref()
+     }
+ 
++    /// S6 passes the ORIGINAL run count, not the remaining count. S6
++    /// independently proves live authority over every ID (including none).
++    pub fn matches_local(&self, ticket: Ticket, dir: &DirBuf, direct: bool, runs: usize) -> bool {
++        self.completed().is_some_and(|binding| {
++            self.next == runs && binding.ticket == ticket && binding.direct == direct
++                && binding.same_fork(dir)
++        })
++    }
++
++    /// Called by Local::finish_exact, never a publication grant on its own.
++    pub fn finish(self) -> Result<(), Fault> {
++        self.completed().map(|_| ()).ok_or(Fault::Snapshot)
++    }
++
+     fn submit(
+         &mut self, local: &mut super::dirty::Local, source: LocalSource<'_>,
+         rect: Rect, hi: &[f32], lo: &[f32],
+@@ -1298,24 +1369,25 @@
+     ) -> Result<(), Fault> {
+         // A failed page can already own a staging lease. Never retry it
+         // or continue with a different strip of the damaged candidate.
+-        if self.failed {
++        let open = self.progress == Progress::Open;
++        self.interrupt();
++        if !open {
+             return Err(Fault::Snapshot);
+         }
+-        self.failed = true;
+         let binding = self.binding.as_mut().ok_or(Fault::Snapshot)?;
+         let expected = self.strips.get(self.next) == Some(&rect)
+             && local.ticket() == binding.ticket && local.direct() == binding.direct
+             && binding.direct == matches!(source, LocalSource::Direct(_))
+             && self.staged == dirty.pages.len() && self.dropped == dirty.dropped;
++        // Split field borrows before borrowing Local exclusively. No
++        // reference into Local or into the directory crosses submit.
+         let claims = &mut self.claims;
+         // S6 checks the next authorised run before invoking this closure.
+         // Keep our gate inside it so a mismatch also fails the S6 job.
+         // S6 can still reject a cancelled ticket after the final write.
+         local.submit(dir, rect, |dir| {
+             let gain = policy.min_gain.to_bits();
+-            if !expected || dir.words.len() != binding.words
+-                || dir.words.as_ptr() as usize != binding.directory
+-                || dir.words[..HEAD_WORDS] != binding.header[..]
++            if !expected || !binding.same_fork(dir)
+                 || *binding.gain.get_or_insert(gain) != gain
+             {
+                 return Err(Fault::Snapshot);
+@@ -1333,8 +1405,8 @@
+             if ticket != binding.ticket {
+                 return Err(Fault::Snapshot);
+             }
+-            commit_prepared::<1>(
+-                binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, Some(claims),
++            commit_prepared::<1, true>(
++                binding.format, rect, hi, lo, floor, dir, sink, policy, dirty, claims,
+             )?;
+             if let LocalSource::Direct(plan) = source {
+                 if !plan.ticket().live() {
+@@ -1343,10 +1415,16 @@
+             }
+             Ok(())
+         })?;
++        self.remaining_pages = self.remaining_pages.checked_sub(rect.w() / PAGE_SIDE as usize)
++            .ok_or(Fault::Check)?;
+         self.next += 1;
+         self.staged = dirty.pages.len();
+         self.dropped = dirty.dropped;
+-        self.failed = false;
++        self.progress = match (self.next == self.strips.len(), self.remaining_pages == 0) {
++            (true, true) => Progress::Complete,
++            (false, false) => Progress::Open,
++            _ => return Err(Fault::Check),
++        };
+         Ok(())
+     }
+ }
+@@ -1648,60 +1726,55 @@
+     dir: &mut DirBuf, sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
+     let format = candidate(ticket, dir)?;
+-    commit_prepared::<N>(format, rect, hi, lo, floor, dir, sink, policy, dirty, None)
++    commit_prepared::<N, false>(
++        format, rect, hi, lo, floor, dir, sink, policy, dirty, &mut Claims::default(),
++    )
+ }
+ 
+-fn commit_prepared<const N: usize>(
++fn commit_prepared<const N: usize, const EXACT: bool>(
+     format: Format, rect: Rect, hi: &[f32], lo: &[f32], floor: Option<&[f32]>,
+     dir: &mut DirBuf, mut sink: impl Admission, policy: &Policy, dirty: &mut Dirty,
+-    shared: Option<&mut Claims>,
++    claims: &mut Claims,
+ ) -> Result<(), Fault> {
+-    shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
++    // Exact::begin already checked the ordered list once. The sole
++    // EXACT caller compared this rectangle with the next list entry
++    // inside Local::submit, under the unchanged private header.
++    if EXACT {
++        if N != 1 || claims.0.is_none() || sink.cluster_budget().is_some() {
++            return Err(Fault::Check);
++        }
++        plane_sizes(rect, hi.len(), lo.len(), floor.map(|f| f.len()))?;
++    } else {
++        shape(rect, dir.fine_grid(), hi.len(), lo.len(), floor.map(|f| f.len()))?;
++    }
+     if !fin(policy.min_gain) || policy.min_gain < 0.0 {
+         return Err(Fault::NonFinite);
+     }
+     let p = rect.pages();
+     let cw = dir.coarse_grid()[0];
+-    let exact = shared.is_some();
+-    if exact {
+-        // shape() has checked alignment and bounds. Use P1's exact
+-        // half-open row convention, including the last odd coarse row.
+-        let run = layout::PageRun { cy: p.y0, x0: p.x0, x1: p.x1 };
+-        if N != 1 || run.fine() != rect || sink.cluster_budget().is_some() {
+-            return Err(Fault::Grid);
++    // No partial writes if a destination still carries an old proof.
++    if EXACT {
++        if !format.withdrawn_run(dir, p, cw) {
++            return Err(Fault::Snapshot);
+         }
+-        // S6 withdraws the entire closure first. A record shared with
+-        // another short run remains zero while any member is UNKNOWN.
+-        if let Some(grid) = format.summary {
+-            let start = grid.offset(p.x0 / 4, p.y0 / 4);
+-            let end = grid.offset(p.x1.div_ceil(4), p.y0 / 4);
+-            if dir.words[start..end].iter().any(|&v| v != 0) {
+-                return Err(Fault::Snapshot);
++    } else {
++        for y in p.y0..p.y1 {
++            for x in p.x0..p.x1 {
++                if !vacant(dir, (y * cw + x) as usize) {
++                    return Err(Fault::Snapshot);
++                }
+             }
+         }
+     }
+-    // Reject duplicate/overlapping commits BEFORE touching a prior winner.
+-    // Invalidation detaches old pages while the mirror retirement set
+-    // or direct lease still protects them. Never count them as new slots.
+-    for y in p.y0..p.y1 {
+-        for x in p.x0..p.x1 {
+-            let ci = (y * cw + x) as usize;
+-            if !vacant(dir, ci) || (exact && !format.withdrawn(dir, ci)) {
+-                return Err(Fault::Snapshot);
+-            }
+-        }
+-    }
+     sink.prepare(&format, dirty, p.w() * p.h())?;
+     // A strip can cut a 4x4 group on any edge. Withdraw its whole old
+     // summary before changing even the first member. Failed writes leave
+     // the group cleared, including old extrema from unaffected neighbours.
+-    if !exact {
++    if !EXACT {
+         if let Some(grid) = format.summary {
+             grid.clear(dir, p);
+         }
+     }
+-    let mut local = Claims::default();
+-    let claims = shared.unwrap_or(&mut local);
+     let mut write = || -> Result<(), Fault> {
+         // Raster workers may finish out of order. Only the job owner
+         // commits, in stable strip order, with row-major admission here.
+@@ -1763,7 +1836,7 @@
+         return Err(fault);
+     }
+     if let Some(grid) = format.summary {
+-        grid.rebuild(dir, p, &format, exact);
++        grid.rebuild(dir, p, &format, EXACT);
+     }
+     dirty.coarse = Some(dirty.coarse.map_or(p, |old| old.union(p)));
+     Ok(())
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R10 S3. M2 pins both regular files before loading this assembly step."""
++"""R11 S3. M2 pins both regular files before loading this assembly step."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+@@ -16,8 +16,8 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R10 S3.') or not data.startswith(b"//! R02 / 07 / R10 / S3."):
+-        raise ValueError("S3 requires adjacent R10 sources")
++    if not step.startswith(b'"""R11 S3.') or not data.startswith(b"//! R02 / 07 / R11 / S3."):
++        raise ValueError("S3 requires adjacent R11 sources")
+     return data, (sha256(step).hexdigest(), sha256(data).hexdigest())
+ 
+ 
+@@ -32,7 +32,16 @@
+         raise ValueError("S3 admission switch drift")
+     if score_cap:
+         data = data.replace(switch, b"pub const SCORE_CAP: bool = true;")
+-    base = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02") if d is None else Path(d).absolute()
++    # M2 supplies D explicitly. Standalone assembly may use the enclosing
++    # snapshot, never a fixed installation or a previous round's sources.
++    if d is None:
++        base = next((p for p in Path(__file__).absolute().parent.parents
++                     if (p / "baseline/A1.sha256").is_file()), None)
++    else:
++        base = Path(d).absolute()
++    if (base is None or base.resolve(strict=True) != base
++            or (base / "baseline").is_symlink() or not (base / "baseline/A1.sha256").is_file()):
++        raise ValueError("S3 requires the selected snapshot's baseline root")
+     allowed = base / "work"
+     work = allowed if work is None else Path(work).absolute()
+     root = Path(root).absolute()

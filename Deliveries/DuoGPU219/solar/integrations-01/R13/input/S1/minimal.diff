@@ -1,0 +1,237 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R12. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R13. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -549,8 +549,78 @@
+     next: u32,
+     x0: u16,
+     x1: u16,
++}
++
++// Job-private row bins only. Keep the logical link and traffic cap wide.
++// Each retained face owns at least one link, so the same limit bounds
++// both zero-based indices. The original AS primitive id is never packed.
++enum DayLinks {
++    Wide(DayCache<DayLink>),
++    Compact(DayCache<[u32; 2]>),
+ }
++
++impl DayLinks {
++    const END: u32 = 0x00ff_ffff;
++
++    fn new(columns: u32, max: usize, left: &mut usize) -> Result<Self, Fault> {
++        // Keep the old directory bound even when little scratch remains.
++        let limit = max.min(*left / std::mem::size_of::<DayLink>());
++        if columns <= 256 && max <= Self::END as usize {
++            return Ok(Self::Compact(DayCache::new(limit, left)?));
++        }
++        Ok(Self::Wide(DayCache::new(limit, left)?))
++    }
++
++    fn len(&self) -> usize {
++        match self {
++            Self::Wide(v) => v.len,
++            Self::Compact(v) => v.len,
++        }
++    }
++
++    #[inline]
++    fn encode(r: DayLink) -> Result<[u32; 2], Fault> {
++        if r.x0 >= r.x1 || r.x1 > 256 || r.face >= Self::END
++            || (r.next != NO_LINK && r.next >= Self::END)
++        {
++            return Err(Fault::Check);
++        }
++        // Store the last included column, so [0,256) is exact.
++        let next = if r.next == NO_LINK { Self::END } else { r.next };
++        Ok([r.face | (u32::from(r.x0) << 24), next | (u32::from(r.x1 - 1) << 24)])
++    }
+ 
++    #[inline]
++    fn get(&self, id: u32) -> Result<DayLink, Fault> {
++        let [a, b] = match self {
++            Self::Wide(v) => return v.get(id).copied(),
++            Self::Compact(v) => *v.get(id)?,
++        };
++        let next = b & Self::END;
++        Ok(DayLink {
++            face: a & Self::END,
++            next: if next == Self::END { NO_LINK } else { next },
++            x0: (a >> 24) as u16,
++            x1: (b >> 24) as u16 + 1,
++        })
++    }
++
++    fn replace(&mut self, id: u32, r: DayLink) -> Result<(), Fault> {
++        match self {
++            Self::Wide(v) => *v.get_mut(id)? = r,
++            Self::Compact(v) => *v.get_mut(id)? = Self::encode(r)?,
++        }
++        Ok(())
++    }
++
++    fn push(&mut self, r: DayLink, left: &mut usize) -> Result<u32, Fault> {
++        match self {
++            Self::Wide(v) => v.push(r, left),
++            Self::Compact(v) => v.push(Self::encode(r)?, left),
++        }
++    }
++}
++
+ #[derive(Clone, Copy)]
+ struct DayRow {
+     head: u32,
+@@ -563,26 +633,30 @@
+ 
+     fn append(
+         &mut self,
+-        links: &mut DayCache<DayLink>,
++        links: &mut DayLinks,
+         face: u32,
+         x: u32,
+         left: &mut usize,
+     ) -> Result<(), Fault> {
+         // supported() caps the exclusive end at 2048 coarse cells.
+-        if self.tail != NO_LINK {
+-            let prev = links.get_mut(self.tail)?;
++        let tail = if self.tail != NO_LINK {
++            let mut prev = links.get(self.tail)?;
+             if prev.face == face && u32::from(prev.x1) == x {
+                 prev.x1 = (x + 1) as u16;
+-                return Ok(());
++                return links.replace(self.tail, prev);
+             }
+-        }
++            Some(prev)
++        } else {
++            None
++        };
+         let id = links.push(DayLink {
+             face, next: NO_LINK, x0: x as u16, x1: (x + 1) as u16,
+         }, left)?;
+-        if self.tail == NO_LINK {
+-            self.head = id;
++        if let Some(mut prev) = tail {
++            prev.next = id;
++            links.replace(self.tail, prev)?;
+         } else {
+-            links.get_mut(self.tail)?.next = id;
++            self.head = id;
+         }
+         self.tail = id;
+         self.count += 1;
+@@ -838,7 +912,7 @@
+ }
+ 
+ enum DayOrder {
+-    Chain(DayCache<DayLink>),
++    Chain(DayLinks),
+     Narrow { runs: Vec<DayRun>, shared: DayCache<DayGeometry> },
+ }
+ 
+@@ -852,14 +926,15 @@
+         plan: &mut DayPlan,
+         tiles: &[DayTile],
+         triangles: &DayCache<[Point; 3]>,
+-        links: DayCache<DayLink>,
++        links: DayLinks,
+         budget: usize,
+         left: &mut usize,
+         live: &impl Fn() -> bool,
+     ) -> Result<Self, Fault> {
+         use std::mem::size_of;
+         let mut room = *left;
+-        let Ok(mut runs) = day_storage::<DayRun>(links.len, &mut room) else {
++        let link_count = links.len();
++        let Ok(mut runs) = day_storage::<DayRun>(link_count, &mut room) else {
+             return Ok(Self::Chain(links));
+         };
+         // Direct-mapped hint only. Bound the predecessor array to 8 KiB
+@@ -876,9 +951,9 @@
+         }
+         let raw = size_of::<[Point; 3]>();
+         let delta = size_of::<DayGeometry>().saturating_sub(raw);
+-        let base = links.len.saturating_mul(size_of::<DayRun>() + raw);
++        let base = link_count.saturating_mul(size_of::<DayRun>() + raw);
+         let mut spare = budget.saturating_sub(base);
+-        let limit = (links.len / 2)
++        let limit = (link_count / 2)
+             .min(room / size_of::<DayGeometry>())
+             .min(spare / (2 * delta.max(1)));
+         let Ok(mut shared) = DayCache::<DayGeometry>::new(limit, &mut room) else {
+@@ -917,7 +992,7 @@
+                 if k % 256 == 0 && !live() {
+                     return Err(Fault::Snapshot);
+                 }
+-                let link = *links.get(id)?;
++                let link = links.get(id)?;
+                 let x0 = u32::from(link.x0);
+                 let x1 = u32::from(link.x1);
+                 if x0 < s.x0 || x0 >= x1 || x1 > s.x1
+@@ -963,7 +1038,7 @@
+                         }
+                     }
+                 }
+-                if runs.len() >= links.len {
++                if runs.len() >= link_count {
+                     return Err(Fault::Check);
+                 }
+                 last[slot] = runs.len() as u32;
+@@ -982,7 +1057,7 @@
+     #[inline]
+     fn read(&self, id: u32, tail: u32) -> Result<(DayLink, u32), Fault> {
+         match self {
+-            Self::Chain(links) => Ok((*links.get(id)?, NO_LINK)),
++            Self::Chain(links) => Ok((links.get(id)?, NO_LINK)),
+             Self::Narrow { runs, .. } => {
+                 let r = runs.get(id as usize).ok_or(Fault::Check)?;
+                 let next = if id == tail { NO_LINK } else { id + 1 };
+@@ -1090,7 +1165,7 @@
+         let fetch = std::mem::size_of::<DayLink>() + std::mem::size_of::<[Point; 3]>();
+         let max_links = count.saturating_mul(n).min(MAX_VISITS as usize).min(scratch_bytes / fetch);
+         let mut triangles = DayCache::<[Point; 3]>::new(count.min(max_links), &mut left)?;
+-        let mut links = DayCache::<DayLink>::new(max_links, &mut left)?;
++        let mut links = DayLinks::new(w / PAGE_SIDE, max_links, &mut left)?;
+         let mut fine = 0u64;
+         let rx = light07::PAD / view.dx;
+         let ry = light07::PAD / view.dy;
+@@ -1201,7 +1276,7 @@
+         }
+         // Nothing from the transient AS traversal is visible to a worker
+         // before the final face and every requested boundary have sealed.
+-        let links = if local && DAY_NARROW && plan.segments.len() > 1 && links.len > 1 {
++        let links = if local && DAY_NARROW && plan.segments.len() > 1 && links.len() > 1 {
+             DayOrder::pack(
+                 view, whole, &mut plan, &tiles, &triangles, links, scratch_bytes, &mut left, &live,
+             )?
+--- a/patch.py
++++ b/patch.py
+@@ -1,8 +1,8 @@
+-"""R12 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R13 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "bafc330c9ed63e35d4e79036e2b685f729223ed6e9ac0dc37bb2947b8c2f11e2"
++PAYLOAD_SHA = "cd68bd95a838496bb7947ca6a4b37a3d00dd00032a8f1da0786f8b7bbfc12a56"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -26,10 +26,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R12 S1.') or not src.startswith(b"//! R02 07/S1 R12."):
+-        raise ValueError("S1 requires the R12 pair")
++    if not body.startswith(b'"""R13 S1.') or not src.startswith(b"//! R02 07/S1 R13."):
++        raise ValueError("S1 requires the R13 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R12 patch")
++        raise ValueError("S1 payload differs from this R13 patch")
+     return src, sha256(body).digest()
+ 
+ 

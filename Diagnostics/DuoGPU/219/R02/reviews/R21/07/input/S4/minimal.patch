@@ -1,0 +1,262 @@
+--- a/lookup07.metal
++++ b/lookup07.metal
+@@ -1,3 +1,3 @@
+-// R02 07/S4 R20. The only inputs are the two immutable P1 buffers, lifted
++// R02 07/S4 R21. The only inputs are the two immutable P1 buffers, lifted
+ // origin, exact sun direction and the trusted S6 binding for this frame.
+ // C02 public result: -1 invalid, 0 unresolved, 1 lit, 2 near dark.
+@@ -135,9 +135,13 @@
+ inline void s4_write_min07(thread S07NearMin& dst, uint address, uint bottom,
+                            float hi, float z) {
+-    if (address < 36u) return;
++    if (address < 36u || !s4_depth07(as_type<uint>(hi)) ||
++        !s4_depth07(as_type<uint>(z))) return;
+     if (bottom != 0xff800000u) {
+         if (!s4_depth07(bottom) || as_type<float>(bottom) > hi) return;
+         hi = as_type<float>(bottom);
+     }
++    // A closed interval cannot support S5. Do not even export its address.
++    // The consumer still checks its own cut and the actual allMin word.
++    if (hi <= z + 966.15f) return;
+     dst.ceiling = hi;
+     dst.z = z;
+@@ -310,4 +314,43 @@
+ }
+ 
++// S4_SCALAR_AUX
++// Read each requested word once. A suppressed half is irrelevant to the
++// selected bit and to every whole-mask test in s4_summary07.
++inline int s4_order_aux07(device const uint* a, S4Work07 q, bool day) {
++    const uint side = q.k >> 5u;
++    const uint mask = a[2u + side];
++    if (q.code == 0u && (mask & (1u << (q.k & 31u))) == 0u) return 0;
++    const bool cover = q.state == 3u;
++    if (day && cover && mask != 0u) return 0;
++    const uint first = a[0];
++    const uint second = a[1];
++    // Both halves are significant on Cover. Upper needs the other
++    // half only for a disabled record or a possibly empty dusk mask.
++    const bool both = cover || (mask == 0u && (!day || (first | second) == 0u));
++    const uint other = both ? a[3u - side] : 0u;
++    const uint low = side == 0u ? mask : other;
++    const uint high = side == 0u ? other : mask;
++    return s4_summary07(metal::uint4(first, second, low, high), q, q.state,
++                        as_type<float>(q.coarseHiBits), day);
++}
++
++// J07-R7-02. Called only after an inconclusive but well-formed coarse
++// record. Partial Upper has no finite span and must reach its own cell.
++// A true result rejects the optimization, never the original ray.
++inline bool s4_dead_tail07(thread S4Work07& q) {
++    if (!q.complete) return false;
++    const float hi = as_type<float>(q.coarseHiBits);
++    if (q.state == 2u) {
++        if (hi <= q.z + 966.15f) q.nearBase = 0u;
++        return false;
++    }
++    const float lo = as_type<float>(q.coarseLoBits);
++    if (lo <= q.z + 966.15f) q.nearBase = 0u;
++    // A whole Cover bounds every fine pair. Far Cover still needs
++    // a checked page when an independent all-caster floor could help.
++    return (lo >= q.z + 0.49f && hi <= q.z + 0.67f) ||
++           (lo >= q.z + 965.85f && q.nearBase == 0u);
++}
++
+ // S4_SLOT
+ // Every caller has validated the encoded page/code pair. A zero page
+--- a/tiered07.metal
++++ b/tiered07.metal
+@@ -21,26 +21,4 @@
+ }
+ 
+-// Look at this cell's mask word first. The other half only enters the
+-// shared predicate for disabled records, presence and Cover consistency.
+-inline int s4_tier_aux07(device const uint* dir, uint base, S4Work07 q, bool day) {
+-    const uint row = base + 4u * q.ci;
+-    const uint halfIndex = q.k >> 5u;
+-    const uint mask = dir[row + 2u + halfIndex];
+-    const bool marked = (mask & (1u << (q.k & 31u))) != 0u;
+-    // A page-less unmarked cell has no fine or NEAR continuation.
+-    if (q.code == 0u && !marked) return 0;
+-    if (day && q.state == 3u && mask != 0u) return 0;
+-    const uint a = dir[row];
+-    const uint b = dir[row + 1u];
+-    uint other = 0u;
+-    if ((!day && q.state == 3u) || (mask == 0u && (!day || q.state == 3u || (a | b) == 0u))) {
+-        other = dir[row + 3u - halfIndex];
+-    }
+-    const uint low = halfIndex == 0u ? mask : other;
+-    const uint high = halfIndex == 0u ? other : mask;
+-    return s4_summary07(metal::uint4(a, b, low, high), q, q.state,
+-                        as_type<float>(q.coarseHiBits), day);
+-}
+-
+ // For an ordered pair lo <= hi, either bound in one of these two
+ // intervals rules out BOTH certificates. For hi, lo cannot be larger.
+@@ -126,7 +104,8 @@
+     }
+ 
++    if (s4_dead_tail07(q)) return 0;
+     if (s4_aux_open07(head.columns.x, page, head.columns.z != 0u, q.complete)) {
+         if (page == 0u && day && q.state == 3u) return 0;
+-        const int aux = s4_tier_aux07(dir, head.columns.x, q, day);
++        const int aux = s4_order_aux07(dir + head.columns.x + 4u * q.ci, q, day);
+         if (aux != 4) return s4_confirm07(pool, page, head.columns.z != 0u, q, aux);
+     }
+--- a/order07.metal
++++ b/order07.metal
+@@ -70,39 +70,4 @@
+ }
+ 
+-// A nonzero dusk Cover also has to cover the other 32 cells.
+-inline int s4_order_aux07(device const uint* a, S4Work07 q, bool day) {
+-    const uint side = q.k >> 5u;
+-    const uint mask = a[2u + side];
+-    const bool marked = (mask & (1u << (q.k & 31u))) != 0u;
+-    if (!marked && q.code == 0u) return 0;
+-    if (day && q.state == 3u && mask != 0u) return 0;
+-    const uint first = a[0];
+-    if (!s4_depth07(first)) return 0;
+-    const uint second = a[1];
+-    if (mask == 0u && (!day || q.state == 3u || (first | second) == 0u)) {
+-        const bool anyOther = a[3u - side] != 0u;
+-        if (!anyOther && (first | second) == 0u) return 4;
+-        if (day ? (q.state == 3u && anyOther) : !anyOther) return 0;
+-    }
+-    const float ceiling = as_type<float>(q.coarseHiBits);
+-    const float x = as_type<float>(first);
+-    if (day) {
+-        if (s4_zero_pair07(first, second)) return 0;
+-        if (second == as_type<uint>(-100000.0f) ? q.state == 3u : (!q.lower || !s4_depth07(second))) return 0;
+-        const float y = as_type<float>(second);
+-        if (x > ceiling || y > ceiling) return 0;
+-        if (marked) return 1;
+-        if (x >= q.z + 0.49f && (y <= q.z + 0.67f || x >= q.z + 965.85f)) return 5;
+-    } else {
+-        if (!s4_depth07(second) || s4_zero_pair07(first, second)) return 0;
+-        const float y = as_type<float>(second);
+-        if (x > y || y > ceiling) return 0;
+-        if (q.state == 3u && (first != q.coarseLoBits || second != q.coarseHiBits ||
+-                              mask != 0xffffffffu || a[3u - side] != 0xffffffffu)) return 0;
+-        if (marked && q.lower && x > q.z + 0.67f && y < q.z + 965.85f) return 2;
+-    }
+-    return 4;
+-}
+-
+ // Called only for a validated nonzero page. The page index, stamp,
+ // owner and validity word are dead before the first depth is requested.
+@@ -196,4 +161,5 @@
+     const int stage = s4_order_coarse07(dir, head.columns.z != 0u, q.readRows, day, q, page);
+     if (stage != 4) return stage;
++    if (s4_dead_tail07(q)) return 0;
+     if (s4_aux_open07(head.columns.x, page, head.columns.z != 0u, q.complete)) {
+         const int aux = s4_order_aux07(dir + head.columns.x + 4u * q.ci, q, day);
+--- a/period07.metal
++++ b/period07.metal
+@@ -130,5 +130,5 @@
+ }
+ 
+-// Complete Upper, no floor. An inconclusive cell skips the AUX record.
++// Complete Upper or Cover, no floor. An inconclusive cell skips AUX.
+ // Positive claims are checked against the already fetched pair.
+ inline int s4_lean_page07(device const uint* dir, device const uint* pool,
+@@ -138,4 +138,5 @@
+     const uint empty = as_type<uint>(-100000.0f);
+     const uint first = pool[addr + (day ? 0u : 1u)];
++    if (first == empty && q.state == 3u) return 0;
+     if (first != empty) {
+         if (!s4_depth07(first) || (!day && !q.lower)) return 0;
+--- a/patch.py
++++ b/patch.py
+@@ -1,3 +1,3 @@
+-"""R20 S4. Stage one ABI-aware fragment for M2 and S5."""
++"""R21 S4. Stage one ABI-aware fragment for M2 and S5."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -7,9 +7,9 @@
+ 
+ _DIGESTS = {
+-    "lookup07.metal": "9cb4a447b836f24e8cc1b6b7ed6d0a78fdb1a96295d581d8954af792c754e59b",
+-    "tiered07.metal": "c7de636d3d3c6523d15b3648ee63383d81828954fe3aff5f2269c827b4456e13",
+-    "order07.metal": "475777cea4910df6dd5934da57952f8fff6f42ac915c170320195a860dd44039",
++    "lookup07.metal": "032d934e336085dd25249e5d2c86d2714634d32927ba1a4d4461db9007b9bb56",
++    "tiered07.metal": "5e1d7a54028668b87b9f2ccb2191d26ffb95109d10a0538191e9dffa3533d3a2",
++    "order07.metal": "8a4aca42c0af57834cdc24a434f4d01ded130e900d2f5f1b038584a439051a1d",
+     "shared07.metal": "1985595d4c3e55b92fba0dc941d5a476af6e1a841c60bc89dfc9773819000f22",
+-    "period07.metal": "feea3a96eb7b358160c690737145b642ccd474dd7ff84b9df8e5712960b4c049",
++    "period07.metal": "9e395e9b521e86b6ddc8126d7822969043749d0ef4bb7702f71de04d742efd11",
+     "rows07.metal": "556308acf46d56fe31bc63baf31a6721a3af2572bc44e05a6d6f22a7e611ff3b",
+     "coalesce07.metal": "2d3d25d37fad9b86751df6142876330685fabf82b0bab70ce56d16f2d38a2c03",
+@@ -65,5 +65,5 @@
+     """Keep the common proof rules, projection and public ABI exactly once."""
+     alt = _read("order07.metal" if order else "tiered07.metal")
+-    anchors = ("BASE_READERS", "SHARED_AUX", "SLOT", "BASE_COARSE",
++    anchors = ("BASE_READERS", "SHARED_AUX", "SCALAR_AUX", "SLOT", "BASE_COARSE",
+                "SHARED_PROJECTION", "BASE_EVAL", "SHARED_ABI", "PUBLIC_ABI")
+     offsets = []
+@@ -75,5 +75,5 @@
+     if offsets != sorted(offsets):
+         raise ValueError("S4 tiered section order changed")
+-    readers, aux, slot, coarse, projection, evaluator, abi, public = offsets
++    readers, aux, scalar, slot, coarse, projection, evaluator, abi, public = offsets
+     if shared_reader is not None:
+         # Select the ordered predicates only. Never construct a second
+@@ -84,6 +84,6 @@
+         alt = alt.partition(marker)[0] + shared_reader
+         abi = public
+-    # Ordered reads consume the selected AUX half directly.
+-    return (src[:readers] + src[(slot if order else aux):coarse] + src[projection:evaluator]
++    # One numeric predicate for all AUX readers, including selected halves.
++    return (src[:readers] + src[aux:coarse] + src[projection:evaluator]
+             + alt.rstrip() + "\n\n" + src[abi:])
+ 
+@@ -113,5 +113,5 @@
+         selected = """        const int first = s4_first07(dir, o, ray, frame, day, head, q);
+         if (first != 4) return first;
+-""" + selected + """        if (q.state == 2u && q.complete && page != 0u &&
++""" + selected + """        if (q.complete && page != 0u &&
+             q.nearBase == 0u && head.columns.x != 0u) {
+             return s4_lean_page07(dir, pool, head.columns.x, page, q, day);
+@@ -229,7 +229,7 @@
+     if order:
+         # The two cell readers pass literal periods to s4_finish_cell07.
+-        calls = {"s4_eval07": 0, "s4_order_super07": 1, "s4_order_aux07": 1}
++        calls = {"s4_eval07": 0, "s4_order_super07": 1, "s4_summary07": 1, "s4_order_aux07": 1}
+     elif tiered:
+-        calls.update(s4_tier_super07=1, s4_tier_aux07=1, s4_tier_fine07=1)
++        calls.update(s4_tier_super07=1, s4_order_aux07=1, s4_tier_fine07=1)
+     else:
+         calls.update(s4_coarse07=1, s4_fine07=1, s4_super07=1, s4_cell07=1,
+@@ -283,7 +283,12 @@
+     elif tiered or order:
+         src = _tiered(src, order)
+-    elif coalesce or wave:
+-        src = _group_page(src)
+-        src = _group_reads(src, fine_rounds, wave)
++    else:
++        begin, end = "// S4_SCALAR_AUX\n", "// S4_SLOT\n"
++        if src.count(begin) != 1 or src.count(end) != 1 or src.index(begin) >= src.index(end):
++            raise ValueError("S4 scalar AUX boundary drift")
++        src = src[:src.index(begin)] + src[src.index(end):]
++        if coalesce or wave:
++            src = _group_page(src)
++            src = _group_reads(src, fine_rounds, wave)
+     if mono_period and not shared:
+         src = _mono(src, coalesce, tiered, order)
+--- a/experimental.py
++++ b/experimental.py
+@@ -1,3 +1,3 @@
+-"""R20 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
++"""R21 S4 isolated alternatives. M2 uses patch.apply directly in all modes."""
+ from hashlib import sha256
+ from pathlib import Path
+@@ -61,7 +61,7 @@
+     # Use the actual bytes we pinned, never an import path or stale pyc.
+     data = path.read_bytes()
+-    if sha256(data).hexdigest() != "2f57a66d3e6ff86be009627d4fd5b6643111bee0f5034788710674afeb8c25d5":
++    if sha256(data).hexdigest() != "83b9be936bff00894743e94576d8d93765aec983d8cc2799009ed054254aecd0":
+         raise ValueError("S4 patch drift")
+-    spec = importlib.util.spec_from_file_location("s4_r20_source", path)
++    spec = importlib.util.spec_from_file_location("s4_r21_source", path)
+     source = importlib.util.module_from_spec(spec)
+     exec(compile(data, str(path), "exec"), vars(source))

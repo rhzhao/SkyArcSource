@@ -1,0 +1,168 @@
+--- a/platform/Apple/duo-map-cut.py
++++ b/platform/Apple/duo-map-cut.py
+@@ -35,10 +35,11 @@
+ def parse(text,run,final=True):
+     events=[]
+     errors=[]
+-    if any(k in text for k in ('Duo219 stale','Metal submission error','A1 scene error:',
+-                                 'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
+-                                 'Metal render target allocation failed')):
+-        errors.append('Stale or failed submission')
++    for flag in ('Duo219 stale','Metal submission error','A1 scene error:',
++                 'Terrain worker disconnected','Terrain worker unavailable','DuoMapFile219 error',
++                 'Metal render target allocation failed'):
++        if flag in text:
++            errors.append('Console error: '+flag)
+     # Physical LF only. A CR CR LF anomaly is retained as evidence, never
+     # expanded into a spurious missing event or accepted as a clean run.
+     def fields(items):
+@@ -298,7 +299,7 @@
+                             settle_epoch=last_map['settle_epoch'],settled=True,confirmed=True,
+                             gpu_callbacks=len(callbacks),present_callbacks=len(callbacks),zero_present=0)
+         require(canonical(one('end')['handoff'])==canonical(expected_state),'No terminal presentation proof')
+-        handoff_confirmed=not (zero or gaps or bad or errors)
++        handoff_confirmed=not (zero or gaps or bad)
+     except ERRORS as err:
+         errors.append('Unconfirmed map handoff: '+str(err))
+     notes=rows('notes')
+@@ -316,7 +317,7 @@
+         return next((r.get('cpu_event_ms') for r in notes if r.get('phase')==phase),None)
+     pose={k:maps[0].get(k) for k in ('x','y','z','camera','vp')} if maps else None
+     result=dict(run=meta['run'],build=meta['build'],event_count=len(events),
+-        handoff_confirmed=handoff_confirmed,unit_digest=meta.get('unit_digest'),
++        handoff_confirmed=handoff_confirmed and not errors,unit_digest=meta.get('unit_digest'),
+         end_records=rows('end'),invalid_records=rows('invalid'),period=meta['period'],quality=meta['quality'],
+         map_pose=pose,notes_io=[[r.get('phase'),r.get('bytes')] for r in notes],
+         skip_drawable=sum(r.get('reason')=='drawable' for r in rows('skip')),
+@@ -439,6 +440,8 @@
+                   lines=len(lines),crc32=f'{zlib.crc32(body):08x}',stop=end['stop'],reserved=end['reserved'])
+     require(canonical(marker)==canonical(required),'Invalid map file commitment')
+     console=plain(dest/'launch.log')
++    require(terminal(console.decode(errors='replace'),meta['run'])==end['stop']
++            and meta['console']['end']==end['stop'],'Unbound device stop')
+     wire=[s[len(PREFIX):].removesuffix(b'\r') for s in console.split(b'\n')[:-1] if s.startswith(PREFIX.encode())]
+     require(lines==wire and not console.split(b'\n')[-1].startswith(PREFIX.encode()),'Map file and console differ')
+     return marker
+@@ -476,18 +479,35 @@
+ 
+ 
+ def terminal(text,run):
+-    if '"event":"end"' not in text:
++    """Return only an unambiguous device end, independently of host errors."""
++    if '"end"' not in text:
+         return None
+-    events,errors=parse(text,run,False)
+-    ends=[e for e in events if e['event']=='end']
+-    if not ends:
++    # Only LF commits a record. A second, partial protocol line may be
++    # another end. Never let a prior poll's stop override the final bytes.
++    lines=text.split('\n')
++    if 'DuoMap219' in lines[-1]:
+         return None
+-    end=ends[-1]
+-    if len(ends)!=1 or end is not events[-1] or end.get('reserved')!=end['seq']:
+-        return 'invalid'
+-    stop=end.get('stop')
+-    return stop if isinstance(stop,str) and stop in STOPS and (not errors or
+-                stop in ('timeout','missing','invalid','overflow','unsettled','unconfirmed')) else 'invalid'
++    found=None
++    for line in lines[:-1]:
++        if not line.startswith(PREFIX):
++            if 'DuoMap219' in line:
++                return None
++            continue
++        if found is not None or '\r' in line.removesuffix('\r'):
++            return None
++        try:
++            row=unique(line[len(PREFIX):].encode())
++            if row.get('event')!='end':
++                continue
++            stop=row['stop']
++            if not (row['run']==run and type(row['seq']) is int and 0<=row['seq']<=4096
++                    and type(row['reserved']) is int and row['reserved']==row['seq']
++                    and finite(row['s']) and row['s']>0 and type(stop) is str and stop in STOPS):
++                return None
++            found=stop
++        except ERRORS:
++            return None
++    return found
+ 
+ 
+ def console_ok(meta):
+@@ -504,8 +524,7 @@
+     def observe():
+         text=log.read_bytes().decode(errors='replace')
+         stop=terminal(text,meta['run'])
+-        if stop is not None:
+-            info['end']=stop
++        info['end']=stop
+         return text,stop
+     with log.open('xb') as f:
+         proc=subprocess.Popen(launch_args(device,meta),stdout=f,stderr=subprocess.STDOUT)
+@@ -525,13 +544,17 @@
+                     if stop is None:
+                         raise RuntimeError('Map console exited without end')
+                     break
++                if '"end"' in text:
++                    # Two complete terminal rows cannot become unique by waiting.
++                    seen,_=parse(text,meta['run'],False)
++                    require(sum(e['event']=='end' for e in seen)<2,'Duplicate map end')
+                 if tail is None and '"event":"invalid"' in text:
+                     if any(e['event']=='invalid' for e in parse(text,meta['run'],False)[0]):
+                         tail=now+5
+                 if tail is not None and now>=tail:
+-                    return 'end-timeout'
++                    raise TimeoutError('Missing end after device error')
+                 if now>=overall:
+-                    return 'host-timeout'
++                    raise TimeoutError('Map host timeout')
+                 time.sleep(.25)
+         finally:
+             if info['exit_code'] is None:
+@@ -542,7 +565,9 @@
+                 info['exit_code']=proc.wait(timeout=15)
+     # Never turn a nonzero or unknown exit into a positive verdict. Preserve
+     # the original device stop for the independent file pair, even on failure.
+-    return stop
++    _,final_stop=observe()
++    require(stop is not None and final_stop==stop,'Missing or conflicting final device end')
++    return final_stop
+ 
+ 
+ def replay(dest,meta):
+@@ -553,6 +578,7 @@
+         data=encode(result,tables,lab)
+     except ERRORS as exc:
+         result=dict(run=meta['run'],status='incomplete',flight_eligible=False,errors=[str(exc)],
++                    stop=meta.get('stop'),console=meta.get('console'),handoff_confirmed=False,
+                     log_sha256=hashlib.sha256(text.encode()).hexdigest())
+         events,_=parse(text,meta['run'])
+         tables={'first60.csv':[],'flight.csv':[],'stream.csv':[],'load.csv':[],'startup.csv':[]}
+@@ -581,6 +607,7 @@
+         manifest()
+         meta['stop']=record(device,meta,dest)
+         received=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
++        meta['console']['end']=received
+         require(received is not None and received==meta['stop'],'Missing or inconsistent terminal receipt')
+         manifest()  # Publish the actual end and console state before any copy.
+         pull_pair(device,meta,dest)
+@@ -588,10 +615,16 @@
+         require(helpers['duo']()==(device,udid) and int(helpers['device_build'](device))==meta['build'],
+                 'Device or Build changed')
+     except (*ERRORS,KeyboardInterrupt) as err:
+-        meta.update(stop=(meta.get('console') or {}).get('end') or 'invalid',error=str(err) or type(err).__name__)
++        # A failed copy or a changed logger must never rewrite the device verdict.
++        observed=None
++        try:
++            observed=terminal(plain(dest/'launch.log').decode(errors='replace'),meta['run'])
++        except ERRORS:
++            pass
++        if 'console' in meta:
++            meta['console']['end']=observed
++        meta.update(stop=observed,error=str(err) or type(err).__name__)
+     finally:
+-        if meta['stop']=='pending':
+-            meta['stop']='invalid'
+         try:
+             manifest()
+         except OSError as exc:

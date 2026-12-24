@@ -1,0 +1,224 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -66,7 +66,11 @@
+ #[path = "v219.rs"]
+ pub(super) mod v219;
+ 
++#[path = "jf1_caps.rs"]
++mod jf1_caps;
++
+ pub(super) struct Geometry {
++    jf1: Option<Box<([usize; 2], jf1_caps::Page)>>,
+     pub v: Buffer,
+     i: Buffer,
+     index_type: MTLIndexType,
+@@ -106,6 +110,13 @@
+             && m.scenery.iter().any(|t| t.far.start % 2 != 0);
+         let witness219 = if wide_witness219 { store(d, &m.indices).ok() } else { None };
+         let above_water = MirrorFlags::new(&m, facade);
++        let jf1 = if facade && matches!(
++            super::lab218::arm(), super::lab218::Arm::FS | super::lab218::Arm::F
++        ) {
++            jf1_caps::Page::build(&m.vertices, &m.indices, &m.scenery)
++        } else {
++            None
++        };
+         let cuts219 = if split219 && (!wide_witness219 || witness219.is_some()) {
+             v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, |x,z| {
+                 sky_world::kovik::stage(f64::from(x), f64::from(z)).unwrap_or(0.).max(0.) as f32 + 1.
+@@ -130,7 +141,11 @@
+             let witness = witness219.as_ref().unwrap_or(&i);
+             Box::new(([v.contents() as usize, i.contents() as usize, witness.contents() as usize], table))
+         });
++        let jf1 = jf1.map(|table| {
++            Box::new(([v.contents() as usize, i.contents() as usize], table))
++        });
+         Ok(Self {
++            jf1,
+             v,
+             i,
+             index_type,
+@@ -195,6 +210,7 @@
+     /// index or material. Only a fresh upload can enable culling again.
+     #[allow(dead_code)]
+     pub(super) fn invalidate219(&mut self) {
++        self.jf1 = None;
+         self.generation219 = 0;
+         self.cuts219 = None;
+         self.witness219 = None;
+@@ -218,6 +234,15 @@
+         }
+     }
+ 
++    pub(super) fn jf1_flags(&self) -> Option<&[bool]> {
++        let (key, table) = self.jf1.as_deref()?;
++        if !self.facade || key.contains(&0)
++            || *key != [self.v.contents() as usize, self.i.contents() as usize]
++        {
++            return None;
++        }
++        table.flags(&self.scenery, self.len)
++    }
+     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
+         if ix.is_empty() {
+             return;
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -1298,6 +1298,17 @@
+                 geometry::v219::Frame::default().finish(mode, 0, u32::MAX, 0, 0);
+             }
+             for m in &self.city {
++                if let Some(core) = pipes.jf1.as_ref() {
++                    if use_daylight(time, v, !map, hardware.is_some(), &u) && v.vp.is_finite() {
++                        if let Some(flags) = m.jf1_flags() {
++                            reflected_runs(
++                                m, e, &m.scenery, flags, core, &pipes.facade,
++                                |t| visible(&clip, t) && range(t, detail),
++                            );
++                            continue;
++                        }
++                    }
++                }
+                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+             }
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -134,6 +134,7 @@
+     pub land: Pipe,
+     pub town: Pipe,
+     pub facade: Pipe,
++    pub jf1: Option<Pipe>,
+     pub facade_depth: Pipe,
+     pub facade_mirror: Pipe,
+     pub ridge: Pipe,
+@@ -197,7 +198,33 @@
+     }
+ 
+     fn library(d: &DeviceRef, rt: bool, lib: super::lab218::Lib, a: &'static str) -> Result<Self, String> {
+-        Self::picked(lib, a, |src| Self::compile(d, rt, src))
++        Self::picked(lib, a, |src| {
++            use super::lab218::{arm, Arm, Lib};
++            if !matches!(arm(), Arm::FS | Arm::F) || !rt || src == a {
++                return Self::compile(d, rt, src);
++            }
++            let mode = match arm() { Arm::FS => "split", Arm::F => "on", _ => unreachable!() };
++            let marker = format!("// duo219 JF1-01 {mode}");
++            match lib {
++                Lib::Hardware | Lib::Daylight | Lib::ClearDusk => {
++                    if src.lines().nth(2) != Some(marker.as_str()) {
++                        return Err("JF1-01 expected the paired PSO library".into());
++                    }
++                    let mut programs = Self::compile(d, rt, a)?;
++                    let companion = d.new_library_with_source(src, &CompileOptions::new())?;
++                    programs.jf1 = Some(make(d, &companion, "facade_vs", "facade_fs", false)?);
++                    Ok(programs)
++                }
++                Lib::Nocturnal => {
++                    let skip = format!("{marker} night-original");
++                    if src.lines().nth(2) != Some(skip.as_str()) {
++                        return Err("JF1-01 expected original night program".into());
++                    }
++                    Self::compile(d, rt, src)
++                }
++                _ => Err("JF1-01 bad library id".into()),
++            }
++        })
+     }
+ 
+     #[cfg(all(test, target_os = "macos"))]
+@@ -249,6 +276,7 @@
+             district: pipe("district_vs", "")?,
+             land: pipe("land_vs", "terrain_fs")?,
+             facade: pipe("facade_vs", "facade_fs")?,
++            jf1: None,
+             facade_depth: pipe("facade_depth_vs", "")?,
+             facade_mirror: pipe("facade_vs", "facade_clip_fs")?,
+             town: pipe("settlement_vs", "land_fs")?,
+--- /dev/null
++++ b/graphics/src/apple/jf1_caps.rs
+@@ -0,0 +1,84 @@
++//! Immutable facade-page proof. No screen-space, visibility or lighting cache.
++//! Installed under apple::geometry only if C03 chooses the JF1-01 package.
++use crate::world::{Tile, Vertex};
++use std::ops::Range;
++
++pub(super) struct Page {
++    // Ranges identify exactly what was proved, not merely how many tiles.
++    ranges: Box<[Range<u32>]>,
++    core: Box<[bool]>,
++}
++
++fn opaque(v: &Vertex) -> Option<u8> {
++    // A strict subset of FacadeVertex::supports. Do not rely on lossy float
++    // casts. In particular a fractional mixed-page tag must never pass.
++    let k = v.paint[3] as u8;
++    if v.part != 3.5
++        || v.n != [0.6, -0.8, 0.]
++        || v.paint[3].to_bits() != f32::from(k).to_bits()
++        || !matches!(k, 0 | 33..=35 | 38..=48 | 53 | 61 | 64..=67)
++        || !v.p.iter().chain(&v.paint).all(|x| x.is_finite())
++    {
++        return None;
++    }
++    Some(k)
++}
++
++impl Page {
++    // Build once from the same Mesh that is about to be packed and uploaded.
++    // A malformed range invalidates the table before any draws are encoded.
++    pub(super) fn build(vertices: &[Vertex], indices: &[u32], tiles: &[Tile]) -> Option<Self> {
++        if tiles.is_empty() || vertices.is_empty() || indices.is_empty() {
++            return None;
++        }
++        let mut ranges = Vec::new();
++        let mut core = Vec::new();
++        ranges.try_reserve_exact(tiles.len()).ok()?;
++        core.try_reserve_exact(tiles.len()).ok()?;
++        let mut end = 0;
++        for (id, tile) in tiles.iter().enumerate() {
++            let ix = &tile.far;
++            if tile.id != id || ix.start != end || ix.is_empty() || ix.len() % 3 != 0 {
++                return None;
++            }
++            // Do not introduce any odd UInt16 start when splitting a draw.
++            // Keep the original index representation and reject this page.
++            if vertices.len() <= 65536 && ix.start % 2 != 0 {
++                return None;
++            }
++            let data = indices.get(ix.start as usize..ix.end as usize)?;
++            // Equal material at all three corners matters. E.g. interpolating
++            // a triangle with tags 35 and 38 could select reflective 37.
++            let mut safe = true;
++            for tri in data.chunks_exact(3) {
++                let a = vertices.get(tri[0] as usize)?;
++                let b = vertices.get(tri[1] as usize)?;
++                let c = vertices.get(tri[2] as usize)?;
++                if safe {
++                    safe = opaque(a).is_some_and(|k| opaque(b) == Some(k) && opaque(c) == Some(k));
++                }
++            }
++            ranges.push(ix.clone());
++            core.push(safe);
++            end = ix.end;
++        }
++        if end as usize != indices.len() || !core.contains(&true) {
++            return None;
++        }
++        Some(Self {
++            ranges: ranges.into_boxed_slice(),
++            core: core.into_boxed_slice(),
++        })
++    }
++
++    pub(super) fn flags(&self, tiles: &[Tile], count: u32) -> Option<&[bool]> {
++        (self.ranges.len() == tiles.len()
++            && self.core.len() == tiles.len()
++            && self.ranges.last()?.end == count
++            && tiles
++                .iter()
++                .enumerate()
++                .all(|(i, t)| t.id == i && t.far == self.ranges[i]))
++        .then_some(&self.core)
++    }
++}

@@ -1,0 +1,380 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R24. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R25. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -85,12 +85,20 @@
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+                      zero_mul_guard=False, direct_residual=None, defer_nearest=None,
+                      narrow_proof=None, packed_s5_res=None, site_proof=None,
+-                     s4_ray_proof=None, s4_lazy_head=False, s4_no_tail=False) -> str:
++                     s4_ray_proof=None, s4_lazy_head=False, s4_no_tail=False,
++                     s4_shared=None, s4_lean_page=None) -> str:
+     """Resolve the same request before M2 stages any owner, including all-off."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard, s4_lazy_head, s4_no_tail)
+     if s4_lazy_head and s4_no_tail:
+         raise ValueError("S5: select one S4 header layout")
++    for name, value in (("shared", s4_shared), ("lean_page", s4_lean_page)):
++        if value is not None and type(value) is not bool:
++            raise ValueError("S5: expected a boolean or None for S4 " + name)
++    if (s4_lazy_head or s4_no_tail or s4_lean_page) and s4_shared is False:
++        raise ValueError("S5: alternate headers and lean pages require S4 shared")
++    if s4_no_tail and s4_lean_page:
++        raise ValueError("S5: no_tail cannot read the lean AUX column")
+     if zero_mul_guard:
+         raise ValueError("S5: preserve every caller's original multiply and query")
+     # S4 exposes checked and three-word readers with an explicit version.
+@@ -261,8 +269,11 @@
+     if _digest(frozen / trace) != key:
+         raise ValueError("S5: frozen trace drift")
+     # native_shaders.rs includes the nativeAny/nativeHit bodies separately.
+-    for rel in ("graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
+-                "graphics/src/apple/intersection.metal",
++    for rel in ("graphics/src/apple/scene.rs", "graphics/src/apple/render.rs",
++                "graphics/src/apple/pipeline.rs", "graphics/src/apple/mod.rs",
++                "graphics/src/apple/lab218.rs", "graphics/shaders/city_rays.wgsl",
++                "graphics/shaders/sun.wgsl", "graphics/src/apple/lighting.wgsl",
++                "graphics/src/apple/intersection.metal", "graphics/src/apple/reflected_hit.metal",
+                 "graphics/src/apple/ray.rs", "graphics/native_shaders.rs"):
+         if _digest(root / rel) != _digest(frozen / rel):
+             raise ValueError(f"S5: mixed or changed input: {rel}")
+@@ -276,7 +287,16 @@
+         return target
+     if not stat.S_ISDIR(entry.st_mode):
+         raise ValueError("S5: linked or non-directory solar219")
+-    for name in PAYLOADS:
++    # M2 embeds the result into BOTH arms in this directory. Never follow
++    # an existing arm (even an empty directory or a dangling link). Before
++    # S4 the reader can be absent; after S4 it must be a direct file.
++    try:
++        (target / "sun219.metal").lstat()
++    except FileNotFoundError:
++        pass
++    else:
++        _digest(target / "sun219.metal")
++    for name in (*PAYLOADS, "S07", "S07S", "s07_manifest.json"):
+         try:
+             item = (target / name).lstat()
+         except FileNotFoundError:
+@@ -297,7 +317,7 @@
+     _baseline(root, d)
+ 
+ 
+-def apply(root: Path, *, work=None, src=None, d=None, expected=None):
++def apply(root: Path, *, work=None, src=None, d=None, expected=None, s4_msl_sha256=None):
+     """Stage unique source fragments only. Run after S4 and before S6."""
+     preflight_destination(root, work=work, src=src, d=d)
+     before = source_fingerprints()
+@@ -310,6 +330,9 @@
+     if sha256(text.encode("utf-8")).hexdigest() != before[name] or source_fingerprints() != before:
+         raise ValueError("S5: source changed before staging")
+     target = _destination(_directory(root))
++    if s4_msl_sha256 is not None and (
++            type(s4_msl_sha256) is not str or _digest(target / "sun219.metal") != s4_msl_sha256):
++        raise ValueError("S5: staged S4 does not match the selected reader")
+     # Pin each ancestor without following links. Never reopen the checked
+     # destination via an absolute pathname after creating the directory.
+     with ExitStack() as stack:
+@@ -469,7 +492,7 @@
+     return block
+ 
+ 
+-def _same_library(src, block, a_lib):
++def _same_library(src, block, a_lib, s4_msl_sha256=None):
+     """Undo only M2's fixed splices in memory. Do not guess the period.
+ 
+     Requiring the whole frozen text also pins nativeAny, nativeHit,
+@@ -480,6 +503,17 @@
+     town = _one(src, _HEAD)
+     if not start < _one(src, _LOOKUP) < town or not src[start:town].rstrip().endswith("}"):
+         raise ValueError("S5: unexpected M2 insertion point")
++    if s4_msl_sha256 is not None:
++        if block == _SITE:
++            raise ValueError("S5: pure split has no embedded S4 reader")
++        # M2 joins C02.rstrip, S4.rstrip and its own glue with one LF.
++        # S4's pinned rows07.metal terminates the reader with one LF.
++        footer = "// ---- end light07 v9 ----\n"
++        begin = _one(src, footer) + len(footer)
++        end = _one(src, "// 07/M2 ")
++        if (not start < begin < end < town or type(s4_msl_sha256) is not str or
++                sha256(src[begin:end].encode("utf-8")).hexdigest() != s4_msl_sha256):
++            raise ValueError("S5: embedded S4 differs from the selected reader")
+     work = src[:start] + src[town:]
+     if block != _SITE:
+         work = _edit(work, _mask(work), ((block, _SITE),))
+@@ -490,8 +524,15 @@
+     decl = ("device const uint* dir07,\n    device const uint* pool07,\n"
+             "    constant M2Control07& k07,\n    ")
+     args = "dir07, pool07, k07, "
+-    if work.count(sizes + entry) != 10:
+-        raise ValueError("S5: expected DIR/POOL/control on all ten entries")
++    entries = {"air_fs", "facade_clip_fs", "facade_fs", "land_fs", "mirror_land_fs",
++               "sea_fs", "skin_fs", "terrain_fs", "traffic_fs", "tree_fs"}
++    # Counting ten splices alone would also accept moving a binding from
++    # one entry to a different fragment. Pin each of the actual consumers.
++    masked = _mask(work)
++    bound = [m[1] for m in re.finditer(r"^fragment [\w:<>]+ (\w+)\(\n[^{]*\{", masked, re.M)
++             if sizes + entry in m[0]]
++    if work.count(sizes + entry) != len(entries) or set(bound) != entries:
++        raise ValueError("S5: wrong DIR/POOL/control destinations")
+     work = work.replace(sizes + entry, sizes)
+     for name in ("town_sun", "landscape"):
+         fn = name + "("
+@@ -548,26 +589,28 @@
+             raise ValueError("S5: missing current-page S4 before M2")
+ 
+ 
+-def with_outline(src: str, *, enabled: bool = False) -> str:
++def with_outline(src: str, *, enabled: bool = False, a_lib=None) -> str:
+     """Outline lookup and optional nearest RT. Leave A's query untouched."""
+-    _options("off", enabled)
++    validate_options(outline_fence=enabled)
+     if not enabled:
+         return src
+     code = _mask(src)
+     if _FULL_CALL not in code:
+-        return with_branch(src, branch="full", outline_fence=True)
++        return with_branch(src, branch="full", outline_fence=True, a_lib=a_lib)
+     if "S5SunDistance07" in code and "s5Version07" in code:
+         # Legacy direct callers may still outline a plain near result in a
+         # second step. Do not accept an already outlined or compact site.
+         origin, route, _ = _SITE_BLOCK.split("\n", 2)
+-        _one(code, _residual_site(origin, route, False, True) + _FADE)
++        block = _residual_site(origin, route, False, True)
++        _one(code, block + _FADE)
++        _same_library(src, block, a_lib)
+         _one(code, "const uint s5Version07 = k07.version;")
+         _one(code, "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, s5Version07")
+         _binding(code, True)
+         return _edit(src, code, ((_LOOKUP, _CERT),
+                                  ("inline float s5_far_checked07(", _FAR_RT)))
+     near = _DISTANCE in code
+-    _variant(code, "near" if near else "full")
++    _same_library(src, _variant(code, "near" if near else "full"), a_lib)
+     edits = [(_LOOKUP, _CERT)]
+     if near:
+         edits.append(("inline float s5_distance(", _RT))
+@@ -591,7 +634,7 @@
+     raise ValueError("S5: unrecognized M2 ray path")
+ 
+ 
+-def _frame_checked(code, export, no_tail):
++def _frame_checked(code, export, no_tail, rows):
+     """Only reuse S4's stronger frame gate if it dominates the actual read."""
+     # Match the complete binding and both possible prefixes. Ignore comments
+     # and formatting only. Unknown producers cannot authorize a near arm.
+@@ -612,7 +655,7 @@
+     if reader.count(entry) != 1 or reader.count("inline bool s4_binding07(") != 1:
+         return False
+     prefix, body = reader.split(entry)
+-    if not any(binding % flag in prefix for flag in ("false", "true")):
++    if (binding % ("true" if rows else "false")) not in prefix:
+         return False
+     if body.startswith(gate):
+         return True
+@@ -713,6 +756,18 @@
+ 
+ def _pool_checked(text):
+     """Link slot validation to the cap already checked against frame.w."""
++    page = ("inline bool s4_page07(uint encoded, uint code, uint state, uint cap, bool readRows, "
++            "thread uint& page, thread uint& rows) { page = encoded & 0x00ffffffu; rows = encoded >> 24u; "
++            "if (page > cap || ((page == 0u) != (code == 0u))) return false; "
++            "if (rows == 0u) return true; "
++            "return readRows && rows != 0xffu && state == 2u && page != 0u; }")
++    # AUX can return before the ordinary fine-address path. Its POOL
++    # confirmation must use this same owner, cap and complete-page mask.
++    confirm = ("inline int s4_confirm07(device const uint* pool, uint page, bool solo, S4Work07 q, int claim) { "
++               "if (!q.complete || (claim != 1 && claim != 2)) return 0; "
++               "if (page == 0u) return solo && q.code == 0u ? claim : 0; "
++               "const uint addr = s4_slot_address07(pool, page - 1u, q.pageCap, q.code, q.ci, q.k, true); "
++               "if (addr == 0u) return 0; return s4_claim_pair07(claim, pool[addr], pool[addr + 1u], q); }")
+     slot = ("inline bool s4_slot07(uint slot, uint cap, uint code, uint k) { "
+             "return slot < cap && code != 0u && k < 64u; }")
+     start = ("inline uint s4_slot_address07(device const uint* pool, uint slot, uint cap, "
+@@ -726,7 +781,8 @@
+                "if (complete) { if ((page.z & page.w) != 0xffffffffu) return 0u; "
+                "} else if ((page[2u + (k >> 5u)] & (1u << (k & 31u))) == 0u) return 0u; ")
+     end = "return base + 4u + 2u * k; }"
+-    return (text.count(slot) == 1 and text.count(start) == 1 and
++    return (text.count(page) == 1 and text.count(confirm) == 1 and
++            text.count(slot) == 1 and text.count(start) == 1 and
+             any(start + body + end in text for body in (scalar, grouped)) and
+             text.count("q.pageCap = ") == 1)
+ 
+@@ -830,12 +886,15 @@
+     if "s4_lean_page07(" in body and (
+             "if (q.complete && page != 0u && q.nearBase == 0u && head.columns.x != 0u) { "
+             "return s4_lean_page07(dir, pool, head.columns.x, page, q, day); }" not in body or
++            "inline int s4_lean_page07(device const uint* dir, device const uint* pool, "
++            "uint auxBase, uint page, S4Work07 q, bool day) { "
++            "const uint addr = s4_cell_address07(pool, page, q); if (addr == 0u) return 0;" not in text or
+             body.count("s4_lean_page07(") != 1):
+         return False
+     if no_tail:
+         if any(s in body for s in ("s4_order_super07(", "s4_aux_open07(", "s4_lean_page07(")):
+             return False
+-        if "const bool keep = false;" not in text:
++        if text.count("const bool keep = false;") != 1 or "s4_export07(ctx," in text:
+             return False
+     elif ("inline void s4_export07(thread S07NearMin& dst, S4Fine07 f, float hi) { "
+           "s4_write_min07(dst, f.nearWord, f.span.y, hi, f.z); }") not in text:
+@@ -1160,20 +1219,44 @@
+     if branch == "near":
+         edits.append((_READ_ABI, read))
+     return _edit(src, code, edits)
++
++
++def checked_post(src: str, *, a_lib: str, s4_msl_sha256, **options):
++    """Return one generated library and C02's one-argument POOL predicate.
++
++    The predicate is scoped to this immutable output, not a remembered
++    successful check or a search for a slot helper in some other library.
++    This is source provenance only. M2 must still bind the acquired pair.
++    """
++    if (type(src) is not str or type(a_lib) is not str or
++            sha256(a_lib.encode("utf-8")).hexdigest() not in _SUN_A1):
++        raise ValueError("S5: checked post requires this library's frozen A")
++    if s4_msl_sha256 is None:
++        # M2's S07S comparison has no C02/S4 glue or reachable lookup.
++        if options.get("s5_branch") != "split" or _SITE not in _mask(src):
++            raise ValueError("S5: missing S4 reader identity for the on arm")
++    final = with_floor(src, a_lib=a_lib, s4_msl_sha256=s4_msl_sha256, **options)
+ 
++    def pool_check(lib):
++        return type(lib) is str and lib == final
+ 
++    return final, pool_check
++
++
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,
+                 packed_s5_res=None, site_proof=None, s4_ray_proof=None, s5_ctx=False,
+-                s4_lazy_head=False, s4_no_tail=False, a_lib=None) -> str:
++                s4_lazy_head=False, s4_no_tail=False, a_lib=None,
++                s4_shared=None, s4_lean_page=None, s4_msl_sha256=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+                       direct_residual=direct_residual, defer_nearest=defer_nearest,
+                       narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
+                       s4_ray_proof=s4_ray_proof, s5_ctx=s5_ctx, a_lib=a_lib,
+-                      s4_lazy_head=s4_lazy_head, s4_no_tail=s4_no_tail)
++                      s4_lazy_head=s4_lazy_head, s4_no_tail=s4_no_tail,
++                      s4_shared=s4_shared, s4_lean_page=s4_lean_page, s4_msl_sha256=s4_msl_sha256)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+@@ -1182,7 +1265,8 @@
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+                lazy: bool = False, direct_residual=None, defer_nearest=None,
+                narrow_proof=None, packed_s5_res=None, site_proof=None, s4_ray_proof=None,
+-               s4_lazy_head=False, s4_no_tail=False, a_lib=None) -> str:
++               s4_lazy_head=False, s4_no_tail=False, a_lib=None, zero_mul_guard=False,
++               s4_shared=None, s4_lean_page=None, s4_msl_sha256=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+@@ -1190,26 +1274,40 @@
+                               direct_residual=direct_residual, defer_nearest=defer_nearest,
+                               narrow_proof=narrow_proof, packed_s5_res=packed_s5_res, site_proof=site_proof,
+                               s4_ray_proof=s4_ray_proof, s4_lazy_head=s4_lazy_head,
+-                              s4_no_tail=s4_no_tail)
++                              s4_no_tail=s4_no_tail, zero_mul_guard=zero_mul_guard,
++                              s4_shared=s4_shared, s4_lean_page=s4_lean_page)
+     live = live or s5_scope
+-    if branch == "off":
+-        return src
++    if branch == "off" and not (s4_lazy_head or s4_no_tail or s4_lean_page is True):
++        # Bare A stays byte-identical. A selected reader with S5 off still
++        # has a real M2 site: validate its origin, binding and reader first.
++        if a_lib is None and s4_msl_sha256 is None and s4_shared is None and s4_lean_page is None:
++            return src
++        if type(a_lib) is str and a_lib == src and type(src) is str and s4_msl_sha256 is None:
++            if sha256(src.encode("utf-8")).hexdigest() not in (_NATIVE | _OTHER):
++                raise ValueError("S5: not a frozen unmodified A library")
++            return src
+     code = _mask(src)
+-    if branch == "split" and _SITE in code:
+-        if s4_lazy_head or s4_no_tail:
++    if branch in ("off", "split") and _SITE in code:
++        if s4_lazy_head or s4_no_tail or s4_lean_page is True:
+             raise ValueError("S5: a pure M2 split has no S4 header")
+-        _same_library(src, _variant(code, "split"), a_lib)
++        _same_library(src, _variant(code, "split"), a_lib, s4_msl_sha256)
+         return src
+     original = _variant(code, "on")
+-    _same_library(src, original, a_lib)
++    _same_library(src, original, a_lib, s4_msl_sha256)
+     # Wiring/recipe conflicts are errors. Missing positive evidence on
+     # an otherwise well-formed arm never upgrades an ambiguous site.
+     tail = bool(re.search(r"\bs4_tail07\b", code))
+     closed = bool(re.search(r"\bf\.nearWord\s*=\s*0u\s*;", code))
+     if (tail, closed) != (s4_lazy_head, s4_no_tail):
+         raise ValueError("S5: S4 header does not match this recipe")
+-    if (tail or closed) and "inline int s4_shared_read07(" not in code:
++    shared = "inline int s4_shared_read07(" in code
++    if s4_shared is not None and s4_shared != shared:
++        raise ValueError("S5: S4 shared flag does not match the reader")
++    if (tail or closed) and not shared:
+         raise ValueError("S5: alternate S4 headers require shared")
++    lean = "inline int s4_lean_page07(" in code
++    if (lean and (closed or not shared)) or (s4_lean_page is not None and lean != s4_lean_page):
++        raise ValueError("S5: S4 lean page selection does not match the reader")
+     forced = any((s4_ray_proof, site_proof, packed_s5_res, narrow_proof,
+                   direct_residual, defer_nearest))
+     version_gate = _version_gate(code)
+@@ -1218,14 +1316,22 @@
+         # M2's on-arm retains the pinned origin and domain gate. Both
+         # unresolved (0) and excluded (-1) take this library's A query.
+         return _edit(src, code, ((_CALL, "0"),))
+-    checked = _s4_anchor(code, "inline int sun219_checked_abi(device const uint* dir, "
+-                         "device const uint* pool, metal::float3 o, metal::float3 ray, "
+-                         "metal::uint4 frame, uint version) { uint unused = 0u; "
+-                         "return s4_public07(s4_lookup07(dir, pool, o, ray, frame, unused, version)); }")
+-    if (not _frame_checked(code, checked, closed) or not _ray_checked(code, checked, tail, closed)):
+-        if forced:
++    # Structural and same-library failures above are not recoverable. Once
++    # A is pinned, a missing *local* producer proof only disables this site.
++    try:
++        checked = _s4_anchor(code, "inline int sun219_checked_abi(device const uint* dir, "
++                             "device const uint* pool, metal::float3 o, metal::float3 ray, "
++                             "metal::uint4 frame, uint version) { uint unused = 0u; "
++                             "return s4_public07(s4_lookup07(dir, pool, o, ray, frame, unused, version)); }")
++        rows = "0x07219002u" in version_gate
++        if not _frame_checked(code, checked, closed, rows) or not _ray_checked(code, checked, tail, closed):
+             raise ValueError("S5: missing mandatory S4 path or pool proof")
++    except ValueError:
++        if forced:
++            raise
+         return _edit(src, code, ((_CALL, "0"),))
++    if branch == "off" and not (tail or closed):
++        return src
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+     # R18: the unscoped near path used to call s5_distance even on -1/0.
+     # Generate only the nearest leaf and dispatch at the original site.
+@@ -1266,12 +1372,14 @@
+             field = "        if (!sameField) return 0;\n"
+             start = "        S07NearMin evidence;\n"
+             fragment = _edit(fragment, _mask(fragment), ((field, ""), (start, field + start)))
+-        elif not lazy:
+-            # The compatibility arms also need the period match before
+-            # S4 can return a lit/dark verdict. Leave the C02 gate intact.
+-            pre = "if (day != (as_type<uint>(sunw) > 0x3f000000u)) return 0;\n    "
+-            src = _edit(src, code, ((_READ_ABI, pre + _READ_ABI),))
+-            code = _mask(src)
++    if not lazy:
++        # Both visibility-only and non-lazy near paths must reject a
++        # different blocks field before even an early S4 lit/dark verdict.
++        pre = "if (day != (as_type<uint>(sunw) > 0x3f000000u)) return 0;\n    "
++        src = _edit(src, code, ((_READ_ABI, pre + _READ_ABI),))
++        if branch == "off":
++            return src
++        code = _mask(src)
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+                        s5_compact, live, gate if direct or defer or share_site else None,

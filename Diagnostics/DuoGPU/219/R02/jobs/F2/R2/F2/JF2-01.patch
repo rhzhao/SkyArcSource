@@ -1,0 +1,100 @@
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2743,7 +2743,7 @@
+         metal::float3 rose = metal::float3(0.075, 0.019, 0.027) * metal::exp(-(_e100));
+         metal::float3 glow = (metal::float3(0.55, 0.187, 0.036) * metal::pow(_e20, 6.0)) * metal::exp(-(y_3) * 3.2);
+         metal::float3 _e116 = sunColor(g);
+-        metal::float3 disc = _e116 * (((0.295 * metal::pow(_e20, 23.0)) + (0.65 * metal::pow(_e20, 162.0))) + (1.22 * metal::pow(_e20, 920.0)));
++        metal::float3 disc = _e116 * (((0.295 * discPowers.x) + (0.65 * discPowers.y)) + (1.22 * discPowers.z));
+         return metal::mix(((belt + rose) + glow) + disc, metal::float3(0.155, 0.127, 0.196) + (0.24 * disc), haze_2 * 0.88);
+     }
+     metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
+@@ -2751,7 +2751,7 @@
+     c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
+     metal::float3 _e164 = sunColor(g);
+     metal::float3 _e185 = c_13;
+-    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * discPowers.x)) + (0.81 * discPowers.y)) + (1.02 * discPowers.z)));
+     metal::float3 _e187 = c_13;
+     return _e187;
+ }
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2743,7 +2743,7 @@
+         metal::float3 rose = metal::float3(0.075, 0.019, 0.027) * metal::exp(-(_e100));
+         metal::float3 glow = (metal::float3(0.55, 0.187, 0.036) * metal::pow(_e20, 6.0)) * metal::exp(-(y_3) * 3.2);
+         metal::float3 _e116 = sunColor(g);
+-        metal::float3 disc = _e116 * (((0.295 * metal::pow(_e20, 23.0)) + (0.65 * metal::pow(_e20, 162.0))) + (1.22 * metal::pow(_e20, 920.0)));
++        metal::float3 disc = _e116 * (((0.295 * discPowers.x) + (0.65 * discPowers.y)) + (1.22 * discPowers.z));
+         return metal::mix(((belt + rose) + glow) + disc, metal::float3(0.155, 0.127, 0.196) + (0.24 * disc), haze_2 * 0.88);
+     }
+     metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
+@@ -2751,7 +2751,7 @@
+     c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
+     metal::float3 _e164 = sunColor(g);
+     metal::float3 _e185 = c_13;
+-    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * discPowers.x)) + (0.81 * discPowers.y)) + (1.02 * discPowers.z)));
+     metal::float3 _e187 = c_13;
+     return _e187;
+ }
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2747,7 +2747,7 @@
+         metal::float3 rose = metal::float3(0.075, 0.019, 0.027) * metal::exp(-(_e100));
+         metal::float3 glow = (metal::float3(0.55, 0.187, 0.036) * metal::pow(_e20, 6.0)) * metal::exp(-(y_3) * 3.2);
+         metal::float3 _e116 = sunColor(g);
+-        metal::float3 disc = _e116 * (((0.295 * metal::pow(_e20, 23.0)) + (0.65 * metal::pow(_e20, 162.0))) + (1.22 * metal::pow(_e20, 920.0)));
++        metal::float3 disc = _e116 * (((0.295 * discPowers.x) + (0.65 * discPowers.y)) + (1.22 * discPowers.z));
+         return metal::mix(((belt + rose) + glow) + disc, metal::float3(0.155, 0.127, 0.196) + (0.24 * disc), haze_2 * 0.88);
+     }
+     metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
+@@ -2755,7 +2755,7 @@
+     c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
+     metal::float3 _e164 = sunColor(g);
+     metal::float3 _e185 = c_13;
+-    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * discPowers.x)) + (0.81 * discPowers.y)) + (1.02 * discPowers.z)));
+     metal::float3 _e187 = c_13;
+     return _e187;
+ }
+--- a/night.metal
++++ b/night.metal
+@@ -2744,7 +2744,7 @@
+         metal::float3 rose = metal::float3(0.075, 0.019, 0.027) * metal::exp(-(_e100));
+         metal::float3 glow = (metal::float3(0.55, 0.187, 0.036) * metal::pow(_e20, 6.0)) * metal::exp(-(y_3) * 3.2);
+         metal::float3 _e116 = sunColor(g);
+-        metal::float3 disc = _e116 * (((0.295 * metal::pow(_e20, 23.0)) + (0.65 * metal::pow(_e20, 162.0))) + (1.22 * metal::pow(_e20, 920.0)));
++        metal::float3 disc = _e116 * (((0.295 * discPowers.x) + (0.65 * discPowers.y)) + (1.22 * discPowers.z));
+         return metal::mix(((belt + rose) + glow) + disc, metal::float3(0.155, 0.127, 0.196) + (0.24 * disc), haze_2 * 0.88);
+     }
+     metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
+@@ -2752,7 +2752,7 @@
+     c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
+     metal::float3 _e164 = sunColor(g);
+     metal::float3 _e185 = c_13;
+-    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * discPowers.x)) + (0.81 * discPowers.y)) + (1.02 * discPowers.z)));
+     metal::float3 _e187 = c_13;
+     return _e187;
+ }
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2744,7 +2744,7 @@
+         metal::float3 rose = metal::float3(0.075, 0.019, 0.027) * metal::exp(-(_e100));
+         metal::float3 glow = (metal::float3(0.55, 0.187, 0.036) * metal::pow(_e20, 6.0)) * metal::exp(-(y_3) * 3.2);
+         metal::float3 _e116 = sunColor(g);
+-        metal::float3 disc = _e116 * (((0.295 * metal::pow(_e20, 23.0)) + (0.65 * metal::pow(_e20, 162.0))) + (1.22 * metal::pow(_e20, 920.0)));
++        metal::float3 disc = _e116 * (((0.295 * discPowers.x) + (0.65 * discPowers.y)) + (1.22 * discPowers.z));
+         return metal::mix(((belt + rose) + glow) + disc, metal::float3(0.155, 0.127, 0.196) + (0.24 * disc), haze_2 * 0.88);
+     }
+     metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
+@@ -2752,7 +2752,7 @@
+     c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
+     metal::float3 _e164 = sunColor(g);
+     metal::float3 _e185 = c_13;
+-    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * discPowers.x)) + (0.81 * discPowers.y)) + (1.02 * discPowers.z)));
+     metal::float3 _e187 = c_13;
+     return _e187;
+ }

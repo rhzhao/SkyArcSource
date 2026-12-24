@@ -1,0 +1,24 @@
+--- a/trial.py
++++ b/trial.py
+@@ -29,6 +29,7 @@
+     if mode == 'split':
+         return split
+     result = edit(base, split)
+-    if result == split or result.count('// duo219 F6 split\n') != 1:
++    tag = base.marker(src, 'split')
++    if result == split or result.count(tag) != 1:
+         raise ValueError('missing trial anchor')
+-    return result.replace('// duo219 F6 split\n', '// duo219 F6 '+section+' on\n')
++    return result.replace(tag, base.marker(src, section+' on'), 1)
+--- a/lifetime/patch.py
++++ b/lifetime/patch.py
+@@ -30,7 +30,8 @@
+     # The five display exits and the physical material's brush derivative
+     # remain in place. Only independent read-only material work moves.
+     def span(a,b):
+-        return body[body.index('    '+a):body.index('    '+b)]
++        i = body.index('    '+a)
++        return body[i:body.index('    '+b, i)]
+     half = span('metal::float4 _e14 =','if (((id_8')
+     surface = span('metal::float2 _e273 =','bool _e323 =')
+     direct = span('if (!(_e323))','float _e337 =')

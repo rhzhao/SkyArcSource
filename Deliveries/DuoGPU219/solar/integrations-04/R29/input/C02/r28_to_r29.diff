@@ -1,0 +1,225 @@
+--- ../../R28/C02/admit07.rs	2026-12-20 09:48:36
++++ admit07.rs	2026-12-20 10:04:56
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok; R28: Fail07/RETRY_LIMIT, Backoff07::{on_rebuild_failed,exhausted,withdraw,withdrawn,apply_mask}, FaultSet07, Host07/admits_on).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all; R26: FrameCred07/frame_cred, Refuse07, BackoffOut07, Backoff07::step, frame_exit_cred, Batch07/batch_open; R27: BudgetArg07/parse_budget_mib/budget_arg, Backoff07::{want,wants,step_intent}, lib_period_ok; R28: Fail07/RETRY_LIMIT, Backoff07::{on_rebuild_failed,exhausted,withdraw,withdrawn,apply_mask}, FaultSet07, Host07/admits_on; R29: may_request hard cap, Backoff07::observe, WorldFreeze07::rebuild_gate, issue_gate, FaultFrame07, pre_encode, stagger_pick).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1688,7 +1688,8 @@
+     }
+     /// The wait is over and no rebuild is in flight: a new ticket may be requested.
+     pub fn may_request(&self) -> bool {
+-        self.wait == 0 && self.inflight.is_none()
++        // R29 (N07-R28-04): exhausted / withdrawn is a hard cap for every issue path.
++        self.wait == 0 && self.inflight.is_none() && !self.exhausted && !self.withdrawn
+     }
+     /// S6 issued `ticket_epoch`. Refused (false) while waiting / in flight, for epoch 0,
+     /// below the revoke floor, or not strictly above the last started ticket: an old or
+@@ -2367,10 +2368,116 @@
+         match (host, self) {
+             (Host07::Ios, BudgetArg07::Unset) => false,
+             _ => self.admits(granted),
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R29: hard retry cap on every issue path; one fault merge per frame with a
++// pre-encode recheck; staggered two-direction rebuilds (default off)
++
++impl Backoff07 {
++    /// Record the frozen world without ticking (resume / begin before any issue): a
++    /// different Known world clears exhaustion. Unknown / NoCommit change nothing.
++    pub fn observe(&mut self, wf: &WorldFreeze07) {
++        if let Wf07::Known(w) = wf.state {
++            self.see_world(w);
+         }
++    }
++}
++
++impl WorldFreeze07 {
++    /// `observe` + `may_rebuild` in one call, for resume / restart_deferred.
++    pub fn rebuild_gate(&self, b: &mut Backoff07, caps: Caps07) -> bool {
++        b.observe(self);
++        self.may_rebuild(b, caps)
+     }
+ }
+ 
++/// The one issue gate: this direction's intent, the frame's world, capabilities and
++/// the backoff (`step_intent` == Request), plus the point stream / production scratch
++/// already reserved by M2/S6. False -> no ticket, A.
++pub fn issue_gate(c: &FrameCred07, b: &mut Backoff07, caps: Caps07, stream_reserved: bool) -> bool {
++    matches!(b.step_intent(c, caps), BackoffOut07::Request) && stream_reserved
++}
++
++/// One fault merge per frame credential (N07-R28-03). Generic failures (no verified
++/// bits) never enter: they only fail their own ticket (`on_rebuild_failed`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FaultFrame07 {
++    serial: u64,
++    bits: u32,
++    unattributed: bool,
++    sealed: bool,
++}
++
++impl FaultFrame07 {
++    pub fn open(c: &FrameCred07) -> FaultFrame07 {
++        FaultFrame07 { serial: c.serial, bits: 0, unattributed: false, sealed: false }
++    }
++    /// A real lost bit already verified by S6 against the ticket that produced it.
++    pub fn add(&mut self, bits: u32) -> bool {
++        if self.sealed {
++            return false;
++        }
++        self.bits |= bits;
++        true
++    }
++    /// A real fault whose owner cannot be proven: this whole frame goes to A.
++    pub fn add_unattributed(&mut self) -> bool {
++        if self.sealed {
++            return false;
++        }
++        self.unattributed = true;
++        true
++    }
++    /// Once per frame; later faults wait for the next frame.
++    pub fn seal(&mut self) -> u32 {
++        self.sealed = true;
++        self.bits
++    }
++    /// Only after `seal`, only under the same frame credential: withdraw this direction
++    /// if its attempt uses a merged bit.
++    pub fn apply(&self, c: &FrameCred07, attempt_bits: u32, b: &mut Backoff07) -> bool {
++        self.sealed && c.serial == self.serial && b.apply_mask(attempt_bits, self.bits)
++    }
++    /// An unattributed fault this frame: no table anywhere (A); NoCommit / Abandon kept.
++    pub fn gate(&self, o: Outcome07) -> Outcome07 {
++        match o {
++            Outcome07::Table if self.unattributed => Outcome07::Original(Why07::NoTable),
++            other => other,
++        }
++    }
++}
++
++/// Before the FIRST encode, re-read the cross-Slot withdrawal mask: not yet encoded
++/// and hit -> A for the whole frame; already encoded -> unchanged (one ticket per frame,
++/// never per pass; same rule as `on_revoke`).
++pub fn pre_encode(o: Outcome07, attempt_bits: u32, global_mask: u32, encoded: bool) -> Outcome07 {
++    match o {
++        Outcome07::Table if !encoded && attempt_bits & global_mask != 0 => Outcome07::Original(Why07::NoTable),
++        other => other,
++    }
++}
++
++/// J07-R28-02 (parallel trial, default off): with a budget, at most one direction
++/// rebuilds at a time. Another in flight -> None; both want -> the one not served
++/// last (yield at most once); one wants -> that one. 0 = Day, 1 = Dusk.
++pub fn stagger_pick(wants: [bool; 2], inflight: [bool; 2], last: Option<usize>) -> Option<usize> {
++    if inflight[0] || inflight[1] {
++        return None;
++    }
++    match (wants[0], wants[1]) {
++        (true, true) => Some(match last {
++            Some(0) => 1,
++            _ => 0,
++        }),
++        (true, false) => Some(0),
++        (false, true) => Some(1),
++        (false, false) => None,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -3528,4 +3635,72 @@
+         assert!(!BudgetArg07::Valid(64 << 20).admits_on(Host07::Ios, false));
+         assert!(!BudgetArg07::Invalid(BudgetBad07::Zero).admits_on(Host07::Desktop, true));
+     }
++
++    // R29 (written, not executed)
++    #[test]
++    fn r29_cap_fault_frame_stagger() {
++        let w5 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(5))));
++        let w6 = world_host::<()>(Ok(World07::Known(SceneStamps07::single(6))));
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        // hard cap: after exhaustion no issue path opens in the same world
++        let mut b = Backoff07::new();
++        b.observe(&w5);
++        let mut e = 0u32;
++        for _ in 0..RETRY_LIMIT {
++            while b.waiting() {
++                b.tick();
++            }
++            e += 1;
++            assert!(w5.rebuild_gate(&mut b, caps));
++            assert!(b.on_rebuild_started(e));
++            b.on_rebuild_finished(e, false);
++        }
++        assert!(b.exhausted());
++        while b.waiting() {
++            b.tick();
++        }
++        assert!(!b.may_request());
++        assert!(!w5.may_rebuild(&b, caps));
++        assert!(!w5.rebuild_gate(&mut b, caps));
++        assert!(!b.on_rebuild_started(e + 1)); // no fourth ticket
++        assert!(w6.rebuild_gate(&mut b, caps)); // a new world unlocks
++        // issue gate needs the stream reservation
++        let mut g = Backoff07::new();
++        g.want();
++        assert!(!issue_gate(&frame_cred(w5, 1), &mut g, caps, false));
++        assert!(issue_gate(&frame_cred(w5, 2), &mut g, caps, true));
++
++        // one merge per frame
++        let c = frame_cred(w5, 7);
++        let mut ff = FaultFrame07::open(&c);
++        assert!(ff.add(0b100));
++        let mut day = Backoff07::new();
++        let mut dusk = Backoff07::new();
++        assert!(!ff.apply(&c, 0b100, &mut day)); // not sealed yet
++        assert_eq!(ff.seal(), 0b100);
++        assert!(!ff.add(0b1)); // late fault waits for the next frame
++        assert!(!ff.apply(&frame_cred(w5, 8), 0b100, &mut day)); // other frame
++        assert!(ff.apply(&c, 0b110, &mut day));
++        assert!(!ff.apply(&c, 0b011, &mut dusk));
++        assert!(day.withdrawn() && !dusk.withdrawn());
++        assert_eq!(ff.gate(Outcome07::Table), Outcome07::Table);
++        let mut fu = FaultFrame07::open(&c);
++        assert!(fu.add_unattributed());
++        let _ = fu.seal();
++        assert_eq!(fu.gate(Outcome07::Table), Outcome07::Original(Why07::NoTable));
++        assert_eq!(fu.gate(Outcome07::NoCommit(Reject::SceneStale)), Outcome07::NoCommit(Reject::SceneStale));
++
++        // pre-encode recheck
++        assert_eq!(pre_encode(Outcome07::Table, 0b10, 0b10, false), Outcome07::Original(Why07::NoTable));
++        assert_eq!(pre_encode(Outcome07::Table, 0b10, 0b10, true), Outcome07::Table);
++        assert_eq!(pre_encode(Outcome07::Table, 0b01, 0b10, false), Outcome07::Table);
++
++        // stagger
++        assert_eq!(stagger_pick([true, true], [false, false], None), Some(0));
++        assert_eq!(stagger_pick([true, true], [false, false], Some(0)), Some(1));
++        assert_eq!(stagger_pick([true, true], [false, false], Some(1)), Some(0));
++        assert_eq!(stagger_pick([true, true], [true, false], None), None);
++        assert_eq!(stagger_pick([false, true], [false, false], Some(1)), Some(1));
++        assert_eq!(stagger_pick([false, false], [false, false], None), None);
++    }
+ }
+--- ../../R28/C02/patch.py	2026-12-20 09:48:55
++++ patch.py	2026-12-20 10:05:08
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R28). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R29). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': '6348ba842a90475bb93f20dbefc0c2264c8c98d951e9f067944fb742d3f40a8e',
++    'admit07.rs': 'f6c4a5ad986e50a92155d1a307e1774229bfc72b9cdbe3ca536f37a3e80f832a',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

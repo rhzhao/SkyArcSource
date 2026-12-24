@@ -1,0 +1,445 @@
+--- ../../../../reviews/R13/07/input/P1/layout.rs	2026-12-20 06:33:23
++++ layout.rs	2026-12-20 06:39:12
+@@ -1,4 +1,15 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R13 (v13).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R14 (v14).
++//!
++//! R14 on top of R13: additions only, no existing function body changed, no
++//! format, ABI, addressing, shader or switch change. (A) Checked byte
++//! formulas item by item, to be shared with P2: `DirItems`, `dir_items`,
++//! `dir_items_of` for one DIR; `PoolUse`, `pool_use`, `pool_use_union` for
++//! the three sizes of a pool (pages really named, logical capacity, bound
++//! buffer) and their ratios in thousandths. (B) Twins that allocate nothing:
++//! `claimed_into` with `claim_words`, `each_named`, `DirtyCursor::runs_left`.
++//! (C) One candidate that nothing calls, `invalidate_cursor_with`. The
++//! bad-cell rule and the withdrawal order of R13 are untouched.
++//! R14 was written by hand and has NOT been formatted, compiled or run.
+ //!
+ //! R13 on top of R12: a close-out, no new format, no new switch, no signature
+ //! changed. (A) One withdrawal order everywhere, also for a misshapen entry:
+@@ -3760,7 +3771,349 @@
+         .saturating_add(b.staging_pages as u64 * PAGE_BYTES as u64)
+ }
+ 
+-// R3 to R13: written by hand, never formatted, compiled or run. Only the R1
++// ---- R14: checked itemised bytes, allocation-free twins, one candidate ------
++//
++// Additions only. No function above was changed and none of them calls these.
++// Every byte count is for the fixed 132-word page.
++
++/// One DIR, item by item, in bytes. An absent column is zero.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct DirItems {
++    /// 32-word header.
++    pub head: u64,
++    /// 16 bytes per coarse cell.
++    pub coarse: u64,
++    /// 4 bytes per coarse cell, with `COL_NEAR`.
++    pub near: u64,
++    /// 16 bytes per coarse cell, with either aux mode.
++    pub aux: u64,
++    /// 16 bytes per 4x4 summary tile, with `COL_SUPER`.
++    pub summary: u64,
++}
++impl DirItems {
++    /// The tail columns together. None on overflow.
++    pub fn tail(&self) -> Option<u64> {
++        self.near.checked_add(self.aux)?.checked_add(self.summary)
++    }
++    /// The whole DIR. None on overflow.
++    pub fn total(&self) -> Option<u64> {
++        self.head.checked_add(self.coarse)?.checked_add(self.tail()?)
++    }
++}
++fn items_for(cw: u32, ch: u32, near: bool, aux: bool, summary: bool) -> Option<DirItems> {
++    if cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX {
++        return None;
++    }
++    let cells = (cw as u64).checked_mul(ch as u64)?;
++    let [mw, mh] = super_grid(cw, ch);
++    let tiles = (mw as u64).checked_mul(mh as u64)?;
++    let word = 4u64;
++    Some(DirItems {
++        head: word * HEAD_WORDS as u64,
++        coarse: cells.checked_mul(word * COARSE_WORDS as u64)?,
++        near: if near { cells.checked_mul(word)? } else { 0 },
++        aux: if aux {
++            cells.checked_mul(word * AUX_WORDS as u64)?
++        } else {
++            0
++        },
++        summary: if summary {
++            tiles.checked_mul(word * SUPER_WORDS as u64)?
++        } else {
++            0
++        },
++    })
++}
++/// The items of a DIR for a fine grid (both axes multiples of 8, coarse axes
++/// 1..=2048) and a set of `COL_*` bits. Every product is checked. For a legal
++/// input `total()` equals `dir_bytes(grid) + column_bytes(grid, columns)`.
++/// How many copies exist (ring, staged, mirror) is the owner's multiplier.
++pub fn dir_items(grid: [u32; 2], columns: u32) -> Option<DirItems> {
++    if grid[0] & (PAGE_SIDE - 1) != 0 || grid[1] & (PAGE_SIDE - 1) != 0 {
++        return None;
++    }
++    items_for(
++        grid[0] >> PAGE_SHIFT,
++        grid[1] >> PAGE_SHIFT,
++        columns & COL_NEAR != 0,
++        columns & (COL_AUX_EMPTY | COL_AUX_COVER) != 0,
++        columns & COL_SUPER != 0,
++    )
++}
++/// Words of the tail columns of one DIR for a fine grid and `COL_*` bits: the
++/// number P2's `PeakInput::columns_words` asks for. Checked; None for an
++/// illegal grid. Zero without columns.
++pub fn tail_words(grid: [u32; 2], columns: u32) -> Option<usize> {
++    usize::try_from(dir_items(grid, columns)?.tail()? / 4).ok()
++}
++/// The items of an actual directory, from its header: the grid and which of
++/// the three tail columns exist (a zero base word means absent). Arithmetic
++/// only, no substitute for `validate_abi`. `Fault::Size` for a truncated
++/// header, `Fault::Grid` for an illegal grid.
++pub fn dir_items_of(words: &[u32]) -> Result<DirItems, Fault> {
++    if words.len() < HEAD_WORDS {
++        return Err(Fault::Size);
++    }
++    items_for(
++        words[H_CW],
++        words[H_CH],
++        words[H_NEAR_BASE] != 0,
++        words[H_AUX_BASE] != 0,
++        words[H_SUPER_BASE] != 0,
++    )
++    .ok_or(Fault::Grid)
++}
++
++/// Three different sizes of one pool, counted in pages first.
++/// Active: pages the coarse table really names. Logical capacity: the header
++/// `page_cap`. Bound: the words of the buffer the caller binds. They are
++/// counted from references, not measured, and "active" says a page is named,
++/// not that its write succeeded.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct PoolUse {
++    pub active_pages: u32,
++    pub cap_pages: u32,
++    pub bound_words: u64,
++}
++impl PoolUse {
++    pub fn active_bytes(&self) -> u64 {
++        self.active_pages as u64 * PAGE_BYTES as u64
++    }
++    pub fn logical_bytes(&self) -> u64 {
++        self.cap_pages as u64 * PAGE_BYTES as u64
++    }
++    /// None on overflow.
++    pub fn bound_bytes(&self) -> Option<u64> {
++        self.bound_words.checked_mul(4)
++    }
++    pub fn idle_pages(&self) -> u32 {
++        self.cap_pages.saturating_sub(self.active_pages)
++    }
++    /// Logical capacity over active bytes, in thousandths. None without an
++    /// active page: zero pages are legal and the multiple is then undefined.
++    pub fn capacity_milli(&self) -> Option<u64> {
++        milli(self.logical_bytes(), self.active_bytes())
++    }
++    /// Bound bytes over active bytes, in thousandths. None without an active
++    /// page or on overflow.
++    pub fn bound_milli(&self) -> Option<u64> {
++        milli(self.bound_bytes()?, self.active_bytes())
++    }
++}
++fn milli(amount: u64, active: u64) -> Option<u64> {
++    if active == 0 {
++        return None;
++    }
++    // 128 bits, so the scaling itself cannot overflow.
++    u64::try_from(amount as u128 * 1000 / active as u128).ok()
++}
++/// The coarse table of a directory as one slice. `Fault::Size` when the
++/// header or the table is truncated.
++fn coarse_table(words: &[u32]) -> Result<&[u32], Fault> {
++    if words.len() < HEAD_WORDS {
++        return Err(Fault::Size);
++    }
++    let cells = (words[H_CW] as usize)
++        .checked_mul(words[H_CH] as usize)
++        .ok_or(Fault::Size)?;
++    let end = cells
++        .checked_mul(COARSE_WORDS)
++        .and_then(|n| n.checked_add(HEAD_WORDS))
++        .ok_or(Fault::Size)?;
++    words.get(HEAD_WORDS..end).ok_or(Fault::Size)
++}
++/// The pool as one directory sees it. Passes `slot_bound` first (zero pages
++/// are legal), then counts the entries whose state is not Unknown and whose
++/// page number is not zero; the header's own `H_PAGES_USED` is not trusted.
++/// A page number above the capacity is `Fault::Pool`, never skipped.
++pub fn pool_use(words: &[u32], pool_words: usize) -> Result<PoolUse, Fault> {
++    let cap = slot_bound(words, pool_words)?;
++    let mut active = 0u32;
++    for e in coarse_table(words)?.chunks_exact(COARSE_WORDS) {
++        let page = e[2] & PAGE_MASK;
++        if page > cap {
++            return Err(Fault::Pool);
++        }
++        if page != 0 && e[3] & 3 != 0 {
++            active = active.checked_add(1).ok_or(Fault::Size)?;
++        }
++    }
++    Ok(PoolUse {
++        active_pages: active,
++        cap_pages: cap,
++        bound_words: pool_words as u64,
++    })
++}
++/// Number of `u64` words of a claim bitmap for a capacity.
++pub fn claim_words(cap: u32) -> usize {
++    (cap as usize + 63) / 64
++}
++/// Clears a caller-owned bitmap and sizes it for a capacity, growing its
++/// storage only when it is too small.
++fn reset_bitmap(held: &mut Vec<u64>, cap: u32) -> Result<(), Fault> {
++    let n = claim_words(cap);
++    held.clear();
++    held.try_reserve(n).map_err(|_| Fault::Size)?;
++    held.resize(n, 0);
++    Ok(())
++}
++/// The pool as several generations that share it see it together: a slot
++/// named by more than one directory counts once. All directories must carry
++/// the same capacity (`Fault::Pool` otherwise). `held` is the caller's
++/// scratch bitmap, cleared and sized here, so nothing is allocated when it is
++/// already large enough. `Fault::Size` for no directory at all. Repeated
++/// references inside one directory are not looked for, that is `claimed`.
++pub fn pool_use_union(
++    dirs: &[&[u32]],
++    pool_words: usize,
++    held: &mut Vec<u64>,
++) -> Result<PoolUse, Fault> {
++    let Some(first) = dirs.first() else {
++        return Err(Fault::Size);
++    };
++    let cap = slot_bound(first, pool_words)?;
++    reset_bitmap(held, cap)?;
++    let mut active = 0u32;
++    for words in dirs {
++        if slot_bound(words, pool_words)? != cap {
++            return Err(Fault::Pool);
++        }
++        for e in coarse_table(words)?.chunks_exact(COARSE_WORDS) {
++            let page = e[2] & PAGE_MASK;
++            if page > cap {
++                return Err(Fault::Pool);
++            }
++            if page != 0 && e[3] & 3 != 0 {
++                let slot = page - 1;
++                let (w, bit) = ((slot / 64) as usize, 1u64 << (slot % 64));
++                if held[w] & bit == 0 {
++                    held[w] |= bit;
++                    active += 1;
++                }
++            }
++        }
++    }
++    Ok(PoolUse {
++        active_pages: active,
++        cap_pages: cap,
++        bound_words: pool_words as u64,
++    })
++}
++
++/// `claimed` into a bitmap the caller owns and reuses: the same bits and the
++/// same faults, without a fresh vector per call. On success
++/// `held.len() == claim_words(page_cap)`. On an error the content of `held`
++/// is void.
++pub fn claimed_into(words: &[u32], held: &mut Vec<u64>) -> Result<(), Fault> {
++    let table = coarse_table(words)?;
++    let cap = words[H_PAGE_CAP];
++    if cap >= 1 << 24 {
++        return Err(Fault::Check);
++    }
++    reset_bitmap(held, cap)?;
++    for e in table.chunks_exact(COARSE_WORDS) {
++        let page = e[2] & PAGE_MASK;
++        if page != 0 && !claim(&mut held[..], cap, page - 1) {
++            return Err(Fault::Check);
++        }
++    }
++    Ok(())
++}
++/// `named_slots` without a vector: calls `f` with every named slot in coarse
++/// order and returns how many. The whole table is checked before the first
++/// call, so on an error (`Fault::Pool` for a page number above the capacity,
++/// `Fault::Size` for a truncated table) `f` was never called.
++pub fn each_named(words: &[u32], f: &mut dyn FnMut(u32)) -> Result<u32, Fault> {
++    let table = coarse_table(words)?;
++    let cap = words[H_PAGE_CAP];
++    if cap > SLOT_LIMIT {
++        return Err(Fault::Pool);
++    }
++    if table
++        .chunks_exact(COARSE_WORDS)
++        .any(|e| e[2] & PAGE_MASK > cap)
++    {
++        return Err(Fault::Pool);
++    }
++    let mut n = 0u32;
++    for e in table.chunks_exact(COARSE_WORDS) {
++        let page = e[2] & PAGE_MASK;
++        if page != 0 {
++            f(page - 1);
++            n = n.saturating_add(1);
++        }
++    }
++    Ok(n)
++}
++impl<'a> DirtyCursor<'a> {
++    /// R14: how many maximal runs remain from the cursor's position, what a
++    /// caller would get by taking every `peek` whole. Read-only; lets a list
++    /// of strips be reserved once instead of growing.
++    pub fn runs_left(&self) -> usize {
++        let mut c = DirtyCursor {
++            ids: self.ids,
++            cw: self.cw,
++            ch: self.ch,
++            at: self.at,
++        };
++        let mut n = 0usize;
++        while let Some(run) = c.peek() {
++            c.at += run.len() as usize;
++            n += 1;
++        }
++        n
++    }
++}
++
++/// CANDIDATE, not a replacement for `invalidate_cursor` and called by nothing.
++/// The same checks and the same withdrawal order, but each old slot is handed
++/// to `sink` instead of being pushed to a vector. The sink runs while the
++/// withdrawal is in progress: it must not read or write this directory and
++/// must not fail. Whoever adopts it has to prove that for their sink.
++pub fn invalidate_cursor_with(
++    dir: &mut DirBuf,
++    cursor: &DirtyCursor<'_>,
++    sink: &mut dyn FnMut(u32),
++) -> Result<u32, Fault> {
++    if cursor.grid() != dir.coarse_grid() {
++        return Err(Fault::Grid);
++    }
++    if cursor.consumed() != 0 {
++        return Err(Fault::Check);
++    }
++    // The loop of `retire_sorted`, repeated here so that the function S6
++    // calls today stays byte for byte what it was. Keep the two in step.
++    let cw = dir.words[H_CW];
++    let cap = dir.words[H_PAGE_CAP];
++    let mut last_tile = None;
++    let mut slots = 0u32;
++    for id in cursor.ids() {
++        let ci = *id as usize;
++        let (x, y) = (*id % cw, *id / cw);
++        let tile = (x >> SUPER_SHIFT, y >> SUPER_SHIFT);
++        if last_tile != Some(tile) {
++            let cell = Rect {
++                x0: x,
++                y0: y,
++                x1: x + 1,
++                y1: y + 1,
++            };
++            write_super(dir, cell, true);
++            last_tile = Some(tile);
++        }
++        let page = dir.get(ci).page;
++        dir.set(ci, Coarse::UNKNOWN);
++        dir.set_near(ci, 0);
++        dir.set_aux(ci, [0; AUX_WORDS]);
++        if page != 0 && page <= cap {
++            sink(page - 1);
++            slots += 1;
++        }
++    }
++    Ok(slots)
++}
++
++// R3 to R14: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -5580,6 +5933,74 @@
+     }
+ 
+     #[test]
++    fn r14_items() {
++        let all = COL_NEAR | COL_AUX_COVER | COL_SUPER;
++        let it = dir_items([1024, 1024], all).unwrap();
++        assert_eq!((it.head, it.coarse, it.near), (128, 262_144, 65_536));
++        assert_eq!((it.aux, it.summary), (262_144, 16_384));
++        assert_eq!(it.total(), Some(606_336));
++        assert_eq!(it.total(), Some(dir_bytes([1024, 1024]) + column_bytes([1024, 1024], all)));
++        assert_eq!(dir_items([1024, 1020], 0), None);
++        assert_eq!(dir_items([16, 16], 0).unwrap().tail(), Some(0));
++        assert_eq!(tail_words([1024, 1024], all), Some(86_016));
++        assert_eq!((tail_words([16, 16], 0), tail_words([16, 12], 0)), (Some(0), None));
++        let (hi, lo) = scene();
++        let (dir, pool, _) = build([16, 16], 8, &hi, &lo);
++        assert_eq!(dir_items_of(&dir.words), Ok(dir_items([16, 16], 0).unwrap()));
++
++        // Active, logical and bound are three different numbers.
++        let paged = (0..dir.cells()).filter(|ci| dir.get(*ci).page != 0).count() as u32;
++        assert!(paged != 0);
++        let mut long = pool.words.clone();
++        long.extend_from_slice(&[0; 132]);
++        let u = pool_use(&dir.words, long.len()).unwrap();
++        assert_eq!((u.active_pages, u.cap_pages, u.bound_words), (paged, 8, 9 * 132));
++        assert_eq!((u.active_bytes(), u.logical_bytes()), (paged as u64 * 528, 4224));
++        assert_eq!((u.bound_bytes(), u.idle_pages()), (Some(4752), 8 - paged));
++        assert_eq!(u.capacity_milli(), Some(8000 / paged as u64));
++        assert_eq!(u.bound_milli(), Some(9000 / paged as u64));
++        assert_eq!(pool_use(&dir.words, 8 * 132 - 1), Err(Fault::Pool));
++        // Zero pages: legal, and the multiples are undefined rather than zero.
++        let (zero, _, _) = build([16, 16], 0, &hi, &lo);
++        let z = pool_use(&zero.words, 4).unwrap();
++        assert_eq!((z.active_pages, z.logical_bytes(), z.bound_bytes()), (0, 0, Some(16)));
++        assert_eq!((z.capacity_milli(), z.bound_milli()), (None, None));
++        // Two generations that share their pages count each slot once.
++        let next = dir.fork(8, 2).unwrap();
++        let mut held = Vec::new();
++        let n = pool.words.len();
++        let both = pool_use_union(&[&dir.words[..], &next.words[..]], n, &mut held).unwrap();
++        assert_eq!(both.active_pages, paged);
++        assert_eq!(pool_use_union(&[], 0, &mut held), Err(Fault::Size));
++        let mixed = pool_use_union(&[&dir.words[..], &zero.words[..]], n, &mut held);
++        assert_eq!(mixed, Err(Fault::Pool));
++
++        // The reused bitmap and the visitor equal their allocating originals.
++        assert_eq!((claim_words(0), claim_words(8), claim_words(65)), (0, 1, 2));
++        claimed_into(&dir.words, &mut held).unwrap();
++        assert_eq!(held, claimed(&dir.words).unwrap());
++        let (mut seen, mut list) = (Vec::new(), Vec::new());
++        let count = each_named(&dir.words, &mut |s| seen.push(s)).unwrap();
++        assert_eq!(named_slots(&dir.words, &mut list), Ok(count));
++        assert_eq!(seen, list);
++
++        // Runs left, and the candidate against the function in use.
++        let ids = [0u32, 1, 3];
++        let mut c = DirtyCursor::for_dir(&ids, &dir).unwrap();
++        assert_eq!(c.runs_left(), 2);
++        let run = c.peek().unwrap();
++        c.advance(run).unwrap();
++        assert_eq!((c.runs_left(), c.consumed()), (1, 2));
++        let (mut a, mut b) = (dir.fork(8, 2).unwrap(), dir.fork(8, 2).unwrap());
++        let fresh = c.restart();
++        let (mut r1, mut r2) = (Vec::new(), Vec::new());
++        let n1 = invalidate_cursor(&mut a, &fresh, &mut r1).unwrap();
++        let n2 = invalidate_cursor_with(&mut b, &fresh, &mut |s| r2.push(s)).unwrap();
++        assert_eq!((n1, r1), (n2, r2));
++        assert_eq!(a.words, b.words);
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

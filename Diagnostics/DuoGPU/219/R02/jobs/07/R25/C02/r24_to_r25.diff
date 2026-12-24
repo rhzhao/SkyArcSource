@@ -1,0 +1,256 @@
+--- ../../R24/C02/admit07.rs	2026-12-20 08:51:59
++++ admit07.rs	2026-12-20 09:03:46
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff; R24: WorldFreeze07/world_freeze, PublishIn07/Publish07/publish_frozen, FrameFacts07/Exit07/frame_exit; R25: world_host, WorldFreeze07::{init,publish,exit,no_table,may_rebuild}, Backoff07::on_revoke_all).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1890,8 +1890,78 @@
+     let request_rebuild =
+         wants_rebuild && matches!(wf.state, Wf07::Known(_)) && x.caps.rt && x.caps.abi && b.may_request();
+     Exit07 { outcome, request_rebuild }
++}
++
++// ---------------------------------------------------------------------------
++// R25: thin adapter over S6::freeze_host (Result<World07, Error>); one token for
++// init / publish / exit / backoff. No stamp is built or copied here.
++
++/// `S6::freeze_host(stamp, confirmed, trackers)` verbatim. Priority is S6's own
++/// (InvalidInput, per-tracker source mismatch, missing stamp while tracked / floored,
++/// below the floor, mixed): every Err is whole-frame NoCommit. Ok(Unknown) is A only.
++/// Ok(Known) passes through; the scene_decision re-check is the same rule as S6's last
++/// step (frame_scene), so it cannot reorder anything and is unreachable for S6 output.
++pub fn world_host<E>(r: Result<World07, E>) -> WorldFreeze07 {
++    let state = match r {
++        Err(_) => Wf07::NoCommit(Reject::SceneStale),
++        Ok(World07::Unknown) => Wf07::Unknown,
++        Ok(World07::Known(c)) => match scene_decision(&c) {
++            Decision07::NoCommit(why) => Wf07::NoCommit(why),
++            _ => Wf07::Known(c),
++        },
++    };
++    WorldFreeze07 { state }
++}
++
++impl WorldFreeze07 {
++    /// Initial build / settle-time activation. NoCommit world: not activated, frame not
++    /// committed. Otherwise exactly `init_world` (Unknown -> DropOriginal).
++    pub fn init(&self, pair: &SceneStamps07) -> InitWorld07 {
++        match self.state {
++            Wf07::NoCommit(r) => InitWorld07::NoCommit(r),
++            Wf07::Known(c) => init_world(World07::Known(c), pair),
++            Wf07::Unknown => init_world(World07::Unknown, pair),
++        }
++    }
++    /// = `publish_frozen`.
++    pub fn publish(&self, b: &Backoff07, p: &PublishIn07) -> Publish07 {
++        publish_frozen(self, b, p)
++    }
++    /// = `frame_exit`.
++    pub fn exit(
++        &self,
++        f: &FrameFacts07,
++        x: &Extra07,
++        b: &mut Backoff07,
++        wants_rebuild: bool,
++        consult: impl FnOnce(WorldOk07) -> Decision07,
++    ) -> Exit07 {
++        frame_exit(self, f, x, b, wants_rebuild, consult)
++    }
++    /// No pair at all (M2 `s.pairs.is_empty()`): mixed first, then no drawable, then A.
++    pub fn no_table(&self, drawable: bool) -> Outcome07 {
++        match self.state {
++            Wf07::NoCommit(r) => Outcome07::NoCommit(r),
++            _ if !drawable => Outcome07::Abandon,
++            _ => Outcome07::Original(Why07::NoTable),
++        }
++    }
++    /// resume / deferred restart / first build of a direction: only a Known world,
++    /// RT and ABI present, the backoff over and nothing in flight.
++    pub fn may_rebuild(&self, b: &Backoff07, caps: Caps07) -> bool {
++        matches!(self.state, Wf07::Known(_)) && caps.rt && caps.abi && b.may_request()
++    }
+ }
+ 
++impl Backoff07 {
++    /// M2 `cancel` / an accepted `invalidate_before` (no ticket epoch at hand): every
++    /// ticket up to the last started one is dead, the in-flight build is abandoned.
++    pub fn on_revoke_all(&mut self) {
++        let floor = self.last_started.saturating_add(1);
++        self.on_revoke_accepted(floor);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -2814,5 +2884,43 @@
+         assert!(!e.request_rebuild && rb.waiting());
+         let e = frame_exit(&known, &FrameFacts07 { revoked: true, ..f }, &x, &mut rb, true, |_| Decision07::Table);
+         assert_eq!(e, Exit07 { outcome: Outcome07::Original(Why07::NoTable), request_rebuild: true });
++    }
++    // R25 (written, not executed)
++    #[test]
++    fn r25_world_host_single_token() {
++        let w5 = SceneStamps07::single(5);
++        let known = world_host::<()>(Ok(World07::Known(w5)));
++        let unknown = world_host::<()>(Ok(World07::Unknown));
++        let err = world_host::<u8>(Err(1));
++        assert_eq!(known, world_freeze::<()>(Ok(Some(w5))));
++        assert_eq!(unknown, world_freeze::<()>(Ok(None)));
++        assert_eq!(err.no_commit(), Some(Reject::SceneStale));
++        // init through the same token
++        assert_eq!(known.init(&w5), InitWorld07::Activate);
++        assert_eq!(known.init(&SceneStamps07::single(6)), InitWorld07::DropOriginal(Reject::GenMismatch));
++        assert_eq!(unknown.init(&w5), InitWorld07::DropOriginal(Reject::BindingUnchecked));
++        assert_eq!(err.init(&w5), InitWorld07::NoCommit(Reject::SceneStale));
++        // no table
++        assert_eq!(err.no_table(false), Outcome07::NoCommit(Reject::SceneStale));
++        assert_eq!(known.no_table(false), Outcome07::Abandon);
++        assert_eq!(unknown.no_table(true), Outcome07::Original(Why07::NoTable));
++        // rebuild permission and revoke-all
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let mut b = Backoff07::new();
++        assert!(known.may_rebuild(&b, caps));
++        assert!(!unknown.may_rebuild(&b, caps) && !err.may_rebuild(&b, caps));
++        assert!(!known.may_rebuild(&b, Caps07 { abi: false, ..caps }));
++        assert!(b.on_rebuild_started(9));
++        let pin = PublishIn07 { built_for: Some(w5), ticket_epoch: 9, ticket_current: true, withdrawn: false };
++        assert_eq!(known.publish(&b, &pin), Publish07::Publish);
++        assert_eq!(unknown.publish(&b, &pin), Publish07::Drop(Reject::BindingUnchecked));
++        b.on_revoke_all();
++        assert_eq!(b.inflight(), None);
++        assert_eq!(known.publish(&b, &pin), Publish07::Drop(Reject::GenMismatch));
++        while b.waiting() {
++            b.tick();
++        }
++        assert!(!b.on_rebuild_started(9));
++        assert!(b.on_rebuild_started(10));
+     }
+ }
+--- ../../R24/C02/patch.py	2026-12-20 08:52:14
++++ patch.py	2026-12-20 09:03:46
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R24). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R25). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -12,7 +12,7 @@
+ assembled library (accepts pure A and every S5 variant; rejects double lift, reassigned
+ _e57 / o07, a foreign direction or a missing gate).
+ 
+-check_variants(libs, a_lib) -> dict   (R24: real 218 + every S5 variant, same town_sun query and final expression)
++check_variants(libs, a_lib, sources=None, fingerprints=None, pool_check=None) -> dict   (R24/R25: real 218 + every S5 variant, same town_sun query and final expression)
+ transform(src, mode='on', near=True, fast_ret=False) -> str   (C02 standalone reference)
+ apply(root, *, work=None, src=None, d=None) -> list            (M2 `_owner_kw` contract)
+ """
+@@ -40,7 +40,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'fce29303a8276c4ae4c034b23328226790ca3efbb120e93b1793b4305e3997c4',
++    'admit07.rs': '372ff766d96f586da7f8322f0681bda0a86a3d471928a182f63e760f5f8abd5e',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'
+@@ -279,9 +279,26 @@
+             raise RuntimeError('C02 check_variants: %s: %s with another tMax / tMin / flag' % (where, fn))
+ 
+ 
+-def _check_helpers(name, code, body):
++def _norm(text):
++    return ' '.join(text.split())
++
++
++def _origin(hb, base, registered):
++    """'A' = identical text exists in the frozen baseline (legal, never re-judged);
++    'S' = verbatim from a digest-checked S4 / S5 source; 'new' otherwise."""
++    n = _norm(hb)
++    if n in base:
++        return 'A'
++    if any(n in r for r in registered):
++        return 'S'
++    return 'new'
++
++
++def _check_helpers(name, code, body, base='', registered=()):
+     """Transitively every lib-defined function called from town_sun except A's own
+-    ray functions (city_query, nativeHit) and C02's l07_* (checked by hash)."""
++    ray functions (city_query, nativeHit) and C02's l07_* (checked by hash).
++    R25: baseline-identical helpers are skipped; S4 / S5 registered helpers keep only
++    the ray-limit check; new text gets the ray check and the forbidden list."""
+     seen = set()
+     todo = [body]
+     while todo:
+@@ -292,22 +309,51 @@
+             seen.add(fn)
+             for hb in _fn_bodies(code, fn):
+                 where = '%s:%s' % (name, fn)
++                kind = _origin(hb, base, registered)
++                if kind == 'A':
++                    continue
+                 _check_rays(where, hb)
+-                for pat, what in _FORBIDDEN_IN_HELPER:
+-                    if pat.search(hb):
+-                        raise RuntimeError('C02 check_variants: %s: %s' % (where, what))
++                if kind == 'new':
++                    for pat, what in _FORBIDDEN_IN_HELPER:
++                        if pat.search(hb):
++                            raise RuntimeError('C02 check_variants: %s: %s' % (where, what))
+                 todo.append(hb)
+     return sorted(seen)
+ 
+ 
+-def check_variants(libs, a_lib):
++def _registered(sources, fingerprints):
++    """R25: S4 source_fingerprints() (seven + patch.py) and S5 source_fingerprints()
++    (residual07, enumerate07 + patch.py), merged by M2; every given text must hash to
++    its registered digest. Returns the masked, whitespace-normalised texts."""
++    if not sources:
++        return ()
++    if not isinstance(fingerprints, dict):
++        raise RuntimeError('C02 check_variants: sources need the S4 / S5 fingerprints')
++    out = []
++    for fname in sorted(sources):
++        text = sources[fname]
++        want = fingerprints.get(fname)
++        if want is None or hashlib.sha256(text.encode('utf-8')).hexdigest() != want:
++            raise RuntimeError('C02 check_variants: source not registered or drifted: %s' % fname)
++        out.append(_norm(_mask(text)))
++    return tuple(out)
++
++
++def check_variants(libs, a_lib, sources=None, fingerprints=None, pool_check=None):
+     """R24: the real 218 library and every S5 variant (enumerate07 / residual07 and their
+     assembled forms), each FULLY assembled, against the frozen A1 text. Per library:
+     check_site; the final expression (A's return or the fast_ret switch) exactly once and
+-    only in town_sun; every reachable ray query with A's 1150 / 0.58 / true; no helper
+-    with a second fade, strength or lift. Returns {name: 'A' | 'site'}. Pure, NOT run."""
++    only in town_sun; every reachable ray query with A's 1150 / 0.58 / true; no new
++    helper with a second fade, strength or lift.
++    R25: helpers identical to a_lib are legal baseline text (not re-judged); helpers taken
++    verbatim from digest-checked S4 / S5 sources keep only the ray check; a library that
++    reads POOL (s4_slot_address07 or pool07 in town_sun) needs S5's own check passed in
++    as pool_check(lib) -> bool, else it is refused. Returns {name: 'A' | 'site'}.
++    Pure, NOT run."""
+     if not isinstance(a_lib, str) or not libs:
+         raise RuntimeError('C02 check_variants: a_lib and at least one library are required')
++    base = _norm(_mask(a_lib))
++    registered = _registered(sources, fingerprints)
+     out = {}
+     for name in sorted(libs):
+         lib = libs[name]
+@@ -319,7 +365,10 @@
+         body = _mask(raw)
+         if kind == 'site':
+             _check_rays(name + ':town_sun', body)
+-        _check_helpers(name, code, body)
++        if 's4_slot_address07' in code or re.search(r'\bpool07\b', body):
++            if pool_check is None or not pool_check(lib):
++                raise RuntimeError('C02 check_variants: %s: POOL not proven by the S5 check' % name)
++        _check_helpers(name, code, body, base, registered)
+         out[name] = kind
+     return out
+ 

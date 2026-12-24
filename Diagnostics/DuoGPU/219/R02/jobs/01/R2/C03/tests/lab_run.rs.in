@@ -1,0 +1,45 @@
+pub(super) fn run() {
+    use self::lab218::*;
+    let mode = std::env::args().nth(1).unwrap();
+    let hw = "HW_A"; let dl = "DL_A"; let cd="CD_A"; let nc="NC_A";
+    let args: Vec<String> = match mode.as_str() {
+        "G" => vec!["app".into(),"--experiment219".into(),"G".into()],
+        "VS" => vec!["app".into(),"--experiment219".into(),"VS".into()],
+        "normal" => vec!["app".into(),"--experiment219".into(),"G".into()],
+        "ctrl" => vec!["app".into(),"--experiment219".into(),"G\n\t\u{1}".into(),"--diag219".into(),"load".into()],
+        "recover" => vec!["app".into(),"--meter-recover".into(),"nora".into()],
+        _ => vec!["app".into()],
+    };
+    init(&args, !matches!(mode.as_str(), "normal" | "recover"));
+    let p = pick(Lib::Hardware, hw);
+    println!("pick hw origin={} sha={} note={:?} isA={}", p.origin, &p.sha[..12], p.note, std::ptr::eq(p.src, hw));
+    assert!(freeze(Lib::Hardware, p));
+    let q = pick(Lib::Hardware, hw); assert!(std::ptr::eq(q.src,p.src) && q.origin==p.origin && q.note==p.note);
+    // stale: a different choice for a frozen lib is rejected
+    assert!(!freeze(Lib::Hardware, fallback(Lib::Hardware, hw)) || p.note=="compile" );
+    let d = pick(Lib::Daylight, dl); freeze(Lib::Daylight, d);
+    let c = pick(Lib::ClearDusk, cd); freeze(Lib::ClearDusk, c);
+    let n = pick(Lib::Nocturnal, nc); freeze(Lib::Nocturnal, n);
+    freeze(Lib::Raster, pick(Lib::Raster, "AP"));
+    freeze_resources([1,2,3,4,1]);
+    freeze_resources([1,2,3,4,0]);
+    println!("actual={} requested={} raster={}", actual(), requested(), lib_origin(0));
+    println!("{}", summary());
+    println!("{}", meta_json());
+    let seal1 = seal(); assert_eq!(seal1, seal()); assert_eq!(seal1.len(), 16);
+    println!("partial={:?} actual_for1={} actual_for2={} seal={seal1}", partial(), actual_for(1), actual_for(2));
+    println!("{}", load_json());
+    match mode.as_str() {
+        "ctrl" => { assert!(meta_json().contains("\\u000a") && meta_json().contains("\\u0001")); assert!(diag_on()); assert!(load_json().contains("\"phase\":\"init\"")); assert_eq!(actual(),"A"); }
+        "recover" => { assert!(!diag_on()); assert_eq!(load_json(), "{\"schema\":1,\"enabled\":false,\"phases\":[]}"); }
+        "G" => { assert_eq!(p.origin,"G"); assert_eq!(d.note,"missing"); assert_eq!(actual(),"G*"); assert_eq!(lib_origin(0),"A");
+            assert_eq!(partial(),"missing"); assert_eq!(actual_for(1),"G"); assert_eq!(actual_for(2),"A!missing"); assert_eq!(actual_for(5),"-"); }
+        "VS"|"A" => { assert_eq!(partial(),""); assert_eq!(actual(), if mode=="VS" {"VS"} else {"A"}); assert!(std::ptr::eq(p.src,hw)); }
+        "normal" => { assert_eq!(arm(), Arm::A); assert_eq!(actual(),"A"); assert_eq!(requested(),"G(untrialled)"); }
+        _ => {}
+    }
+    println!("MODE {mode} OK");
+}
+
+}
+fn main(){ apple::run() }

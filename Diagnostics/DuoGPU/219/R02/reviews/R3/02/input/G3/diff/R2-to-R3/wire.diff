@@ -1,0 +1,135 @@
+--- R2/G3/wire.py
++++ R3/G3/wire.py
+@@ -13,11 +13,7 @@
+ import zlib
+ 
+ LABELS=("A-E","G-E","A-C","G-C")
+-REGISTRY={
+-    "G":("g3.json","e90770eedd818dbdb56a882682eab0769c216c924624c4828237d4ffafa41884"),
+-    "GI":("gi.json","67406e9268279472ba5ea6cf12cab04763502311b99ccee8fc6ed6b19a28bab0"),
+-    "GC":("gc.json","b7850a1aa46aefd1239e0fb83e4e3cb159d8ecf4569e8e7b4ef0619fdbf43093"),
+-}
++REGISTRY={"GC3":("gc3.json","0d60f2a8e4e3d47e698d778be1fe552c133e5c49c116b7b3168454dbd926679a")}
+ SIZES={1:(1536,1081),2:(2853,2007)}
+ KINDS=("no_ray","miss","air0","air1","air2","city","terrain")
+ 
+@@ -27,6 +23,7 @@
+ 
+ 
+ def registry(variant):
++    need(variant in REGISTRY,"retired variant")
+     file,sha=REGISTRY[variant]
+     data=Path(__file__).with_name(file).read_bytes()
+     need(hashlib.sha256(data).hexdigest()==sha,"registry drift")
+@@ -39,6 +36,58 @@
+ 
+ def digest(obj):
+     return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
++
++
++def check_sources(state,limits):
++    """Supplement, never replace, G1's full capture and route validation."""
++    src=state["sources"]
++    trace=state["trace"]
++    installed=src["installed"]
++    objects=installed["objects"]
++    need(installed["site"]=="Renderer.pending.try_recv" and type(installed["serial"]) is int
++         and installed["serial"]>trace["generation"] and objects["trace"]==trace and objects["world"]==state["world"],
++         "stale installed world or trace")
++    for name in ("city","aircraft"):
++        need(objects[name]==[list(v) for v in zip(state[name],src["packed"][name])]
++             and len(objects[name])==len(state[name])==len(src["packed"][name]),"stale "+name)
++    need(objects["land"]==[state["land"],src["packed"]["land"]]
++         and trace["proxy"]==state["aircraft"][2] and
++         trace["pages"]==[[False,e] for e in state["city"][1:]+state["city"][:1]]+[[True,state["land"]]],
++         "bad page or proxy provenance")
++    for name in ("water","cars","block_count","lights","trees","sun_channels"):
++        need(objects["assets"][name]==src[name],"upstream asset mismatch "+name)
++    seen=src["bindings"]
++    main,probe=seen["main"],seen["probe"]
++    scratch=state["globals"][:]
++    scratch[119]=struct.unpack("<I",struct.pack("<f",219.))[0]
++    need(main["globals"]==state["globals"] and probe["globals"]==scratch,"probe pose mismatch")
++    need(seen["mirror_readers"]==2 and (seen["mirror"] is not None)==state["planar"],
++         "mirror attachment mismatch")
++    for event in ([probe,seen["mirror"]] if state["planar"] else [probe]):
++        need(all(main[k]==event[k] and main[k] is not None for k in ("attachments","static","ray")),
++             "main and replay bindings disagree")
++    if seen["mirror"] is not None:
++        need(seen["mirror"]["globals"]==state["mirror"]["globals"],"mirror pose mismatch")
++    ray=main["ray"]
++    need((state["period"]<2)==(state["shadow"] is not None),"missing or unexpected direct shadow")
++    need((state["shadow"] is None and seen["shadow_ray"] is None) or
++         (state["shadow"] is not None and ray==seen["shadow_ray"] and
++          state["shadow"]["generation"]==trace["generation"] and state["shadow"]["globals"]==state["globals"]),
++         "shadow binding mismatch")
++    city,terrain,air=limits
++    need(ray["generation"]==trace["generation"] and ray["scene2"]==city and ray["relief5"]==terrain
++         and ray["vehicle6"]==air and ray["vehicle_input"]==trace["vehicle"]
++         and ray["colors3"]==16*city and ray["paint7"]==16*(air+18)
++         and ray["sizes20"]==[16*src["block_count"],16*city,16*(air+18)],
++         "AS or material binding mismatch")
++
++
++def classify(counts,shot,period,nora,allow_empty_night):
++    if sum(counts[k] for k in KINDS[2:])>0:
++        return "DIAGNOSTIC_ONLY"
++    need(allow_empty_night and nora=="0" and period==3 and shot in (46,49)
++         and counts["no_ray"]>0 and counts["miss"]==0,"no winning glass hits")
++    return "EMPTY_NIGHT_CONTROL_ONLY"
+ 
+ 
+ def header(line,side,variant,key,table):
+@@ -80,8 +129,9 @@
+          and len(state["aircraft"])==5 and state["city"]
+          and all(u32seq(r,3) for r in state["aircraft"]+state["city"])
+          and isinstance(state["active"],list) and len(state["uploads"])==2,"missing snapshot evidence")
+-    limits=sum(v[0] for v in trace["city"]),trace["terrain"][0]
+-    need(all(0<n<=1<<24 for n in limits),"AS count outside exact 24-bit ID domain")
++    limits=sum(v[0] for v in trace["city"]),trace["terrain"][0],trace["vehicle_triangles"]
++    need(all(type(n) is int and 0<n<=1<<24 for n in limits),"AS count outside exact 24-bit ID domain")
++    check_sources(state,limits)
+     return (w,h,serial,shot,period,t,nora,lib,res,digest(state),limits)
+ 
+ 
+@@ -105,11 +155,11 @@
+             if not (65536<=tag<16777216 and tag.is_integer()):
+                 raise ValueError("malformed packed surface")
+             if k==5 and (i>=limits[0] or dist>=1100): raise ValueError("city ID or reach invalid")
+-            if k<5 and int(tag)>>16!=2: raise ValueError("invalid air finish")
++            if k<5 and (i>=limits[2] or int(tag)>>16!=2): raise ValueError("invalid air finish")
+     return k
+ 
+ 
+-def compare(streams,sidecars,variant):
++def compare(streams,sidecars,variant,allow_empty_night=False):
+     need(len(streams)==len(sidecars)==4,"need exactly A-E G-E A-C G-C")
+     table=registry(variant)
+     data=[header(f.readline(512),s,variant,key,table) for f,s,key in zip(streams,sidecars,LABELS)]
+@@ -128,21 +178,22 @@
+             except ValueError as exc: raise ValueError(f"at ({x},{y}) {exc}, {words}") from exc
+     need(all(c==s["payload_crc32"] and f.read(5)==struct.pack("<I",c)
+              for c,s,f in zip(crc,sidecars,streams)),"CRC or length mismatch")
+-    need(sum(counts[k] for k in KINDS[2:])>0,"no winning glass hits")
+-    return dict(status="DIAGNOSTIC_ONLY",variant=variant,serial=serial,shot=shot,
++    status=classify(counts,shot,period,nora,allow_empty_night)
++    return dict(status=status,release=False,variant=variant,serial=serial,shot=shot,
+                 period=period,inputs_sha256=state,pixels=dict(counts))
+ 
+ 
+ def main():
+     p=argparse.ArgumentParser(description=__doc__)
+-    p.add_argument("--variant",required=True,choices=REGISTRY)
++    p.add_argument("--variant",default="GC3",choices=REGISTRY)
++    p.add_argument("--allow-empty-night",action="store_true",help="fixed 46/49 no-ray controls only")
+     p.add_argument("paths",nargs=4,type=Path,help="one frame, files in A-E G-E A-C G-C order")
+     args=p.parse_args()
+     with ExitStack() as stack:
+         need(len({p.name for p in args.paths})==1,"different frame names")
+         files=[stack.enter_context(p.open("rb")) for p in args.paths]
+         receipts=[json.loads(p.with_suffix(".gp219.json").read_text()) for p in args.paths]
+-        print(json.dumps(compare(files,receipts,args.variant),indent=2))
++        print(json.dumps(compare(files,receipts,args.variant,args.allow_empty_night),indent=2))
+ 
+ 
+ if __name__=="__main__":

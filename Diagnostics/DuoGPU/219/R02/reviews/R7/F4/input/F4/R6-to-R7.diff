@@ -1,0 +1,112 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F4 R6: independent experiments, each starting from frozen A1."""
++"""F4 R7: independent experiments, each starting from frozen A1."""
+ from pathlib import Path
+ from textwrap import dedent, indent
+ import importlib.util
+@@ -6,7 +6,7 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r6_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r7_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+@@ -205,7 +205,7 @@
+                 raise ValueError(tag)
+         land = c._edit(c._edit(old, branch, call), "    float exposed = 1.0;\n", "")
+         src = c._edit(src, old, body+"\n\n"+land)
+-    return src + f"\n// duo219 F4-R6 {tag} {mode}\n"
++    return src + f"\n// duo219 F4-R7 {tag} {mode}\n"
+ 
+ 
+ def transform(src: str, mode="on") -> str:
+--- a/core.py
++++ b/core.py
+@@ -1,4 +1,4 @@
+-"""Build 218 A1 -> R6 frozen source validation and atomic publication. No global edits."""
++"""Build 218 A1 -> R7 frozen source validation and atomic publication. No global edits."""
+ from hashlib import sha256
+ from pathlib import Path
+ import os
+@@ -127,7 +127,7 @@
+ 
+ # Pins the *entire* policy including empty pack list, mask proof, patch source,
+ # both modes and exactly ten output hashes. Never accept a caller's trial map.
+-STATUS = '414e6f079cdb08280834ac87b6f1d2eb7e2b647298828705dcc746dde14824e4'
++STATUS = '16334967b60da025d7f6771888899c42946d71253447b73f2b0ac4f029889da8'
+ 
+ 
+ def _read(path, expected):
+@@ -139,13 +139,34 @@
+     return raw
+ 
+ 
++def _require_eligible(policy):
++    # Integrity alone does not confer permission to write a bench directory.
++    if not isinstance(policy, dict) or policy.get("default") != "A" or policy.get("exclusive") is not True:
++        raise ValueError("invalid F4 publication policy")
++    for name in ("eligible_for_pack", "offline_only", "quarantined", "retired"):
++        names = policy.get(name)
++        if (not isinstance(names, list) or not all(isinstance(s, str) and s for s in names)
++                or len(set(names)) != len(names)):
++            raise ValueError("invalid F4 policy list: " + name)
++    if "F4" not in policy["eligible_for_pack"]:
++        raise PermissionError("F4 is not eligible for pack; retain A")
++    if any("F4" in policy[k] for k in ("offline_only", "quarantined", "retired")):
++        raise PermissionError("conflicting F4 status; retain A")
++
++
+ def _prepare_f4():
++    policy = json.loads(_read(HERE/"evidence/status.json", STATUS))
++    _require_eligible(policy)
++    return _checked_sources(policy)
++
++
++def _checked_sources(policy):
++    """Read-only regeneration for the audit and any future approved batch."""
+     proof = HERE/"evidence"
+-    policy = json.loads(_read(proof/"status.json", STATUS))
+     _read(HERE/"mask_edges.log", policy["mask_proof_sha256"])
+     source = HERE/"patch.py"
+     code = _read(source, policy["sources"]["patch.py"])
+-    spec = importlib.util.spec_from_file_location("f4_private_r6", source)
++    spec = importlib.util.spec_from_file_location("f4_private_r7", source)
+     module = importlib.util.module_from_spec(spec)
+     # Execute the checked bytes, without loading a different module from sys.path.
+     exec(compile(code, str(source), "exec"), module.__dict__)
+@@ -167,4 +188,4 @@
+     bench = _bench(root)
+     files = _prepare_f4()
+     bench.mkdir(exist_ok=True)
+-    return _stage(bench/"F4-R6", files)
++    return _stage(bench/"F4-R7", files)
+--- a/glass_patch.py
++++ b/glass_patch.py
+@@ -4,7 +4,7 @@
+ 
+ 
+ def _core():
+-    spec = importlib.util.spec_from_file_location("f4_r6_core", Path(__file__).with_name("core.py"))
++    spec = importlib.util.spec_from_file_location("f4_r7_core", Path(__file__).with_name("core.py"))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+     return module
+@@ -68,7 +68,7 @@
+     city = c._func(src, "city_reflection")
+     call = "scene_ray(o_3, ray_6, fp_2, dist_15, false,"
+     city_glass = c._edit(city, call, call.replace("scene_ray(", "f4GlassRay("))
+-    result = c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R6 glass {mode}\n"
++    result = c._edit(src, city, material + "\n\n" + glass_ray + "\n\n" + city_glass) + f"\n// duo219 F4-R7 glass {mode}\n"
+     guard_order(result, material, glass_ray)
+     return result
+ 
+@@ -83,4 +83,4 @@
+ 
+ def apply(root: Path):
+     # Host fast-math address counterexample. Source transforms are for audit only.
+-    raise ValueError("R6 Glass and GlassVolatile quarantined: use A")
++    raise ValueError("R7 Glass and GlassVolatile quarantined: use A")

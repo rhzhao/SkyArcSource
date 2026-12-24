@@ -1,0 +1,8 @@
+    if (!night && (metal::abs(tag - 10.0) < 0.2 || metal::abs(tag - 11.0) < 0.2)) {
+        metal::discard_fragment();
+    }
+    // Mirrors keep the closed aircraft. The pilot sees the correct hood cutout.
+    if (g.seat.w > 0.5 && g.origin.w < 0.5 && (glass || (x < 1.12 &&
+        (z > -5.73 && z < -1.43)))) {
+        metal::discard_fragment();
+    }

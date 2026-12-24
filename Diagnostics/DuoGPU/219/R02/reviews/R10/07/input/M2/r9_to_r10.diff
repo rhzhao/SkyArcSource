@@ -1,0 +1,395 @@
+--- tmp/parent/patch.py	2026-12-20 05:26:15
++++ patch.py	2026-12-20 05:40:54
+@@ -1,9 +1,15 @@
+-"""07/M2 R9 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R10 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+ executed in this round.
+ 
++R10 = R9 plus: explicit work root (assemble/preflight work=, default D/work,
++never created or copied by M2) handed with src and D to every owner apply
++that accepts them; S4 period options s4_day_empty / s4_dusk_range (bits 22,
++23; both need an explicit s4_shared=True). See assembly.md for the minimal
++plain218 / dev221c recipes.
++
+ R9 = R8 plus: ONE assembly entry over ONE same-round frozen tree (sources()
+ manifest recorded); target selector target(root) -> plain218 | c03r3
+ (dev221c C03 R3 layout, pipeline edit taken from bridge_c03.py unchanged);
+@@ -140,7 +146,8 @@
+                  's4_tiered', 's5_prune', 's2_local_dusk', 's3_score_cap', 's5_compact', 's2_page_dusk',
+                  's4_row_mask', 's5_split', 's5_near', 's5_full',  # R7: s5_* = S5 s5_branch one-hot
+                  's4_order', 's5_live', 's2_strip_reuse',  # R8
+-                 's4_shared', 's5_lazy')  # R9
++                 's4_shared', 's5_lazy',  # R9
++                 's4_day_empty', 's4_dusk_range')  # R10 (bits 22, 23: the 24 assembly bits are full)
+ # One same-round tree holding all ten owners, M2 being this directory
+ # (N07-R3-01: round dir, frozen input/ or published copy; never another round).
+ SRC = Path(os.environ.get('SKYARC_S07_SRC') or HERE.parent)  # still must contain this M2 (_source)
+@@ -994,7 +1001,8 @@
+ def _keys(floor=False, outline_fence=False, s5_ctx=False, s4_wave=False, s4_coalesce=False,
+           mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False, s2_local_dusk=False,
+           s3_score_cap=False, s5_compact=False, s2_page_dusk=False, s4_row_mask=False, s5_branch='off',
+-          s4_order=False, s5_live=False, s2_strip_reuse=False, s4_shared=False, s5_lazy=False):
++          s4_order=False, s5_live=False, s2_strip_reuse=False, s4_shared=False, s5_lazy=False,
++          s4_day_empty=False, s4_dusk_range=False):
+     """Assembly key dict (bit order = ASSEMBLY_KEYS). s5_branch -> one-hot."""
+     if s5_branch not in S5_BRANCHES:
+         raise RuntimeError(f's5_branch must be one of {S5_BRANCHES}')
+@@ -1004,7 +1012,8 @@
+          's3_score_cap': s3_score_cap, 's5_compact': s5_compact, 's2_page_dusk': s2_page_dusk,
+          's4_row_mask': s4_row_mask, 's5_split': s5_branch == 'split', 's5_near': s5_branch == 'near',
+          's5_full': s5_branch == 'full', 's4_order': s4_order, 's5_live': s5_live,
+-         's2_strip_reuse': s2_strip_reuse, 's4_shared': s4_shared, 's5_lazy': s5_lazy}
++         's2_strip_reuse': s2_strip_reuse, 's4_shared': s4_shared, 's5_lazy': s5_lazy,
++         's4_day_empty': s4_day_empty, 's4_dusk_range': s4_dusk_range}
+     if any(type(v) is not bool for v in k.values()):
+         raise RuntimeError('assembly keys are booleans (s5_branch a string)')
+     assert set(k) == set(ASSEMBLY_KEYS)
+@@ -1037,18 +1046,43 @@
+     near = k['s5_near'] or (k['floor'] and not (k['s5_split'] or k['s5_full']))
+     if k['s5_lazy'] and not near:
+         out.append('s5_lazy needs the near branch (s5_branch="near" or floor with s5_branch="off") (S5 R9)')
++    # R10: the two S4 period options ride on the shared path only (no implicit change of s4_shared).
++    if (k['s4_day_empty'] or k['s4_dusk_range']) and not k['s4_shared']:
++        out.append('s4_day_empty / s4_dusk_range require an explicit s4_shared=True (S4 R10)')
++    # R10 S5 compatibility table: compact (narrow nearest intersection) and
++    # prune only on the near branch, same near rule as lazy.
++    if k['s5_compact'] and not near:
++        out.append('s5_compact needs the near branch (S5 R10 table)')
++    if k['s5_prune'] and not near:
++        out.append('s5_prune needs the near branch (S5 R10 table)')
+     return out
+ 
+ 
+-def _target_problems(r):
++def _work_root(work=None):
++    """R10: the ONE work root of this assembly (explicit, else D/work). M2 never
++    creates or copies a work tree; it only checks that the target lies below it."""
++    w = Path(work) if work is not None else D / 'work'
++    if w.is_symlink():
++        raise RuntimeError(f'work root is a symlink: {w}')
++    w = w.resolve()
++    if w != (D / 'work').resolve() and (D / 'work').resolve() not in w.parents:
++        raise RuntimeError(f'work root must be D/work or below it: {w}')
++    return w
++
++
++def _target_problems(r, work=None):
+     """Never the public package, never the shared app tree, never a link jump."""
+     out = []
+-    work = (D / 'work').resolve()
+-    if work not in r.parents:
+-        out.append('assemble only into a clone below D/work: ' + str(r))
++    try:
++        w = _work_root(work)
++    except RuntimeError as e:
++        return [str(e)]
++    if w not in r.parents:
++        out.append(f'assemble only into a clone below the work root {w}: {r}')
+     if 'packages' in r.parts or (D / 'packages').resolve() in r.parents:
+         out.append('refusing a target inside packages (07 never enters a package): ' + str(r))
+-    if r == work / 'app' or (work / 'app') in r.parents:
++    app = (D / 'work').resolve() / 'app'
++    if r == app or app in r.parents:
+         out.append('refusing D/work/app (shared tree); clone it first')
+     return out
+ 
+@@ -1121,12 +1155,21 @@
+     return out
+ 
+ 
+-def _work_kw(fn):
+-    """Unified work root (R9): passed only to owner scripts that accept it."""
+-    return {'work': D / 'work'} if 'work' in inspect.signature(fn).parameters else {}
++def _owner_kw(fn, work, src):
++    """R10: the same work root, source tree and D handed explicitly to every
++    owner script whose apply accepts them; nothing is left for an owner to infer."""
++    params = inspect.signature(fn).parameters
++    out = {}
++    if 'work' in params:
++        out['work'] = work
++    if 'src' in params:
++        out['src'] = _source(src)
++    if 'd' in params:
++        out['d'] = D
++    return out
+ 
+ 
+-def preflight(root, src=None, target='auto', pipeline=None, **keys):
++def preflight(root, src=None, target='auto', pipeline=None, work=None, **keys):
+     """Read only. Every reason this assembly could not run cleanly, before
+     anything is written: key conflicts, target outside D/work, in packages or
+     the shared app tree, not a clean 218 / dev221c baseline, missing owners /
+@@ -1144,7 +1187,7 @@
+     if r.is_symlink():
+         problems.append(f'target is a symlink: {r}')
+     r = r.resolve()
+-    problems += _target_problems(r)
++    problems += _target_problems(r, work)
+     try:
+         _resolve_target(r, target, pipeline)
+     except (RuntimeError, OSError) as e:
+@@ -1196,7 +1239,8 @@
+         params = inspect.signature(f).parameters
+         # Keywords are passed only when switched on, so an older owner script
+         # stays assemblable with the key off; on, it must offer the keyword.
+-        extra_kw = {'S4': [('row_mask', k['s4_row_mask']), ('order', k['s4_order']), ('shared', k['s4_shared'])],
++        extra_kw = {'S4': [('row_mask', k['s4_row_mask']), ('order', k['s4_order']), ('shared', k['s4_shared']),
++                           ('day_empty', k['s4_day_empty']), ('dusk_range', k['s4_dusk_range'])],
+                     'S2': [('strip_reuse', k['s2_strip_reuse'])]}.get(who, [])
+         for name in kw + tuple(n for n, on in extra_kw if on):
+             if name not in params:
+@@ -1231,7 +1275,8 @@
+              s4_coalesce=False, mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False,
+              s2_local_dusk=False, s3_score_cap=False, s5_compact=False, s2_page_dusk=False,
+              s4_row_mask=False, s5_branch='off', s4_order=False, s5_live=False, s2_strip_reuse=False,
+-             s4_shared=False, s5_lazy=False, target='auto', extra=True, pipeline=None, markers=None):
++             s4_shared=False, s5_lazy=False, s4_day_empty=False, s4_dusk_range=False,
++             target='auto', work=None, extra=True, pipeline=None, markers=None):
+     """R9 single assembly entry. Builds the 07 dev copy on a clean D/work clone
+     from ONE same-round frozen tree (`src`, default: this snapshot's parent):
+     every owner's apply in ORDER, then M2. `target` = auto | plain218 | c03r3:
+@@ -1251,6 +1296,8 @@
+       s2_strip_reuse                   S2 apply(strip_reuse=…), needs s2_page_dusk
+       s4_shared                        R9 S4 apply(shared=…): one common header/coarse read
+       s5_lazy                          R9 S5 with_floor(lazy=…): allMin read only when needed
++      s4_day_empty / s4_dusk_range     R10 S4 apply(day_empty=…, dusk_range=…); need s4_shared=True
++    work = the work root (explicit; default D/work); src = the same-round frozen tree.
+     Always: C02 site_block is the town_sun embed (unique domain gate, origin
+     lifted once, A return line untouched); owner scripts get work=D/'work'
+     when their apply accepts it. preflight() runs first; any problem raises
+@@ -1261,12 +1308,14 @@
+               s4_tiered=s4_tiered, s5_prune=s5_prune, s2_local_dusk=s2_local_dusk,
+               s3_score_cap=s3_score_cap, s5_compact=s5_compact, s2_page_dusk=s2_page_dusk,
+               s4_row_mask=s4_row_mask, s5_branch=s5_branch, s4_order=s4_order, s5_live=s5_live,
+-              s2_strip_reuse=s2_strip_reuse, s4_shared=s4_shared, s5_lazy=s5_lazy)
+-    problems = preflight(root, src, target=target, pipeline=pipeline, **kw)
++              s2_strip_reuse=s2_strip_reuse, s4_shared=s4_shared, s5_lazy=s5_lazy,
++              s4_day_empty=s4_day_empty, s4_dusk_range=s4_dusk_range)
++    problems = preflight(root, src, target=target, pipeline=pipeline, work=work, **kw)
+     if problems:
+         raise RuntimeError('preflight refused:\n  ' + '\n  '.join(problems))
+     keys = _keys(**kw)
+     r = Path(root).resolve()
++    w = _work_root(work)
+     chosen = _resolve_target(r, target, pipeline)
+     if chosen == 'c03r3' and pipeline is None:
+         b = _bridge()
+@@ -1280,9 +1329,10 @@
+         own = [x for x in plan_steps if x[0] == who]
+         if any(a == 'apply' for _, a, _, _ in own):
+             mod = _load(who, src=src)
+-            wk = _work_kw(mod.apply)
++            wk = _owner_kw(mod.apply, w, src)
+             if who == 'S4':
+-                sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order),
++                sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order), ('day_empty', s4_day_empty),
++                                            ('dusk_range', s4_dusk_range),
+                                             ('shared', s4_shared)) if on}
+                 mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave,
+                           **sk, **wk)
+@@ -1328,7 +1378,7 @@
+     _recheck(plan_steps, 'M2')
+     # S4 text = the file S4's apply just landed (default or a variant path), so
+     # the variants and solar219/sun219.metal never diverge (N07-R3-06).
+-    apply(r, s4=None, extra=extra, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
++    apply(r, s4=None, extra=extra, work=w, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
+           pipeline=pipeline, markers=markers, embed=embed, sources_manifest=manifest_sources,
+           target_name=chosen)
+     _recheck(plan_steps)
+--- tmp/parent/m2.rs	2026-12-20 05:26:15
++++ m2.rs	2026-12-20 05:40:48
+@@ -1,4 +1,4 @@
+-//! 07/M2 R9 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R10 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -23,6 +23,11 @@
+ //! optional). P2 `request_bits` is the only request encoding. The MSL gate is
+ //! C02 `l07_site_open` alone (patch.py embeds C02 `site_block`).
+ //!
++//! R10: first build and re-activation are whole builds only; an S6 local
++//! grant (coarse ids, empty set included) is aborted, because P2 disables
++//! Whole local rebuilds without the S6/P1 cursor seal and 218 has no stable
++//! object IDs. Activation still needs confirm_paths(actual) + Activate::Live.
++//!
+ //! M2 only aggregates; every step belongs to its owner:
+ //!   S6 `new_snapshot` / `Tracker::begin[_with_columns]` (epoch issued by S6,
+ //!   input 0) -> P2 `Solar::build` (S1/S2/S3 strips, budget, bounded scratch;
+@@ -68,7 +73,7 @@
+ /// top 16 bits). R8 (S6 PathChoice::algorithm): assembly options
+ /// `S07_ASSEMBLY` in bits 16..39, columns in 40..47, P2 selected path bits
+ /// (`Paths::bits`) in 0..15; changing any of them forces a full rebuild.
+-const ALGORITHM: u64 = 0x0705 << 48;
++const ALGORITHM: u64 = 0x070A << 48; // R10: recipe 0x0A (S5 compact semantics, S4 period options); no reuse of R9 tables
+ const _: () = assert!(
+     core::COL_NEAR == layout::COL_NEAR
+         && core::COL_AUX_EMPTY == layout::COL_AUX_EMPTY
+@@ -285,10 +290,9 @@
+     /// R8: S6 PathChoice of the ticket (requested record, P2 selected), reused
+     /// verbatim on re-issue; activation needs confirm_paths(actual).
+     paths: dirty::PathChoice,
+-    /// R8: C02 frozen light ticket (made on activation / uniform change).
+-    frozen: Option<admit07::Frozen07>,
+-    /// R8: last refused freeze (uniform bits, optics bits, ticket).
+-    refused: Option<([u32; 4], u32, [u32; 2])>,
++    /// R10: C02 consistent-frame selector (frozen light ticket + refusal
++    /// cache with its route); revoked on cancel, withdrawal and re-activation.
++    selector: admit07::Selector07,
+ }
+ 
+ struct Inner {
+@@ -425,7 +429,7 @@
+                 p.revoked = true;
+                 p.tracker.cancel();
+                 p.memo = None;
+-                p.frozen = None;
++                p.selector.revoke();
+                 hit = true;
+             }
+         }
+@@ -448,6 +452,7 @@
+             p.revoked = true;
+             p.tracker.cancel();
+             p.memo = None;
++            p.selector.revoke();
+         }
+         release(&mut s);
+         if first {
+@@ -467,6 +472,7 @@
+             }
+             p.revoked = true;
+             p.memo = None;
++            p.selector.revoke();
+         }
+     }
+ 
+@@ -691,21 +697,27 @@
+     }
+ }
+ 
+-/// C02 R8/R9 (mandatory since R9): the full check moved to scene configuration and
+-/// light-key changes. `freeze` (= R7 bind_why: scene, blocks directions, ticket
+-/// agreement, main + mirror passes, table) runs when the pair was (re)activated
+-/// or the actual uniform changed; every other frame only `frame_check` on
+-/// integers. A refused freeze is remembered for the same (uniform, optics,
+-/// ticket), so a continuously moving sun costs one full check per new value.
++/// C02 R10 consistent-frame selector (mandatory since R9), called once per
++/// command buffer; the result is frozen for all three passes. `Selector07`
++/// owns the frozen light ticket and the refusal cache (key AND route, so a
++/// HoldPrevious is never turned into Original on the next frame):
++/// scene consistency → integer frame check of the frozen ticket → re-freeze
++/// only on (re)activation or a uniform change.
++/// Routes: Table ⇒ flags may be set; Original ⇒ flags 0 (A, current world);
++/// HoldPrevious ⇒ flags 0 as well. In 218 every stamp below is the one Scene
++/// snapshot, so HoldPrevious (world / AS / blocks / lights disagree) cannot
++/// arise from M2's own inputs; holding the previous whole frame is a host
++/// (218) matter, M2 never reuses a previous table for it.
+ /// Passes: survey / flight and aircraft sunlight are main-view passes, the
+ /// planar reflection is the mirror pass; all three bind this one Frame07.
+ fn admit_frame(p: &mut Pair, ticket: layout::Ticket, sun: &[f32; 4], optics: f32, period: u32) -> light07::Route {
+-    let t = p.admitted;
+     let pass = light07::PassBind { snapshot: ticket.snapshot, epoch: ticket.epoch };
+     let stamps = admit07::Stamps07 {
+         publisher: p.frame.key.snapshot,
+         accel: p.frame.acceleration,
+         blocks: p.frame.blocks,
++        // 218: beacons, car lights, fire, lightning come from this frame's
++        // uniforms or static geometry; no separately uploaded light buffer.
+         lights: p.frame.key.snapshot,
+         dir_snapshot: ticket.snapshot,
+         dir_epoch: ticket.epoch,
+@@ -714,35 +726,13 @@
+         binding_ok: true,
+         pass,
+     };
+-    let uniform = admit07::UniformSun::from_uniform(*sun);
+-    if let Some(fz) = p.frozen.as_ref() {
+-        match admit07::frame_check(fz, uniform, optics, &stamps) {
+-            // Uniform, scene or ticket changed: re-freeze below (never reuse).
+-            light07::Route::Original => {}
+-            r => return r,
+-        }
+-    }
+-    let probe = (uniform.bits(), optics.to_bits(), [ticket.snapshot, ticket.epoch]);
+-    if p.refused == Some(probe) {
+-        return light07::Route::Original;
+-    }
+     let passes = [
+         (light07::PassKind::Main, pass),
+         (light07::PassKind::Mirror, pass),
+         (light07::PassKind::Main, pass),
+     ];
+-    match admit07::freeze(&t, uniform, optics, period, &p.blocks, &stamps, &passes) {
+-        Ok(fz) => {
+-            p.frozen = Some(fz);
+-            p.refused = None;
+-            light07::Route::Table
+-        }
+-        Err((r, _)) => {
+-            p.frozen = None;
+-            p.refused = Some(probe);
+-            r
+-        }
+-    }
++    let uniform = admit07::UniformSun::from_uniform(*sun);
++    p.selector.select(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
+ }
+ 
+ /// Start a re-activation: new S6 plan (same world / snapshot, new epoch) on
+@@ -772,10 +762,14 @@
+             return Err(format!("S6 upload {e:?}"));
+         }
+     };
+-    // S6 R9: live ticket, same base generation and the complete dirty closure.
+-    if !plan.matches_scope(resident, req.coarse()) {
++    // R10: 218 has no stable object IDs, so a re-activation is a whole build
++    // only. A local grant (Some ids, empty set included) would send P2 down its
++    // local path, which without the S6/P1 cursor seal is disabled for Whole;
++    // never mix a local scope with a full point stream. Abort: pair stays A.
++    // (S6 upload already checked matches_scope for this resident.)
++    if req.coarse().is_some() {
+         let _ = p.tracker.abort(plan.ticket());
+-        return Err("S6 matches_scope refused the re-activation grant".into());
++        return Err("S6 issued a local grant; 218 re-activation is whole-build only".into());
+     }
+     let solar = p.solar.clone();
+     let schedule = p.schedule;
+@@ -855,8 +849,7 @@
+             p.memo = None;
+             p.revoked = false;
+             // New ticket: the C02 frozen light ticket is re-made next frame.
+-            p.frozen = None;
+-            p.refused = None;
++            p.selector.revoke();
+             eprintln!("SkyArc 07 re-activated snapshot={} epoch={}", p.key.snapshot, p.key.epoch);
+         }
+         Activate::RingBusy => p.rebuild = Some(Rebuild::Staged { plan }),
+@@ -1093,10 +1086,12 @@
+             return Err(format!("S6 upload {e:?}"));
+         }
+     };
+-    // S6 R9: live ticket, same base generation and the complete dirty closure.
+-    if !plan.matches_scope(resident, req.coarse()) {
++    // R10: first build is a whole build (new Tracker, no resident): a local
++    // grant here is an S6/P2 disagreement, never built (S6 upload already
++    // checked matches_scope).
++    if req.coarse().is_some() {
+         let _ = tracker.abort(plan.ticket());
+-        return Err("S6 matches_scope refused the grant".into());
++        return Err("S6 issued a local grant for a first build".into());
+     }
+     let ticket = req.ticket().clone();
+     let live: Live = Arc::new(move || ticket.live());
+@@ -1207,7 +1202,6 @@
+         attempt: a,
+         fault: None,
+         paths: pc,
+-        frozen: None,
+-        refused: None,
++        selector: admit07::Selector07::new(),
+     })
+ }

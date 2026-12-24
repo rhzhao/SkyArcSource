@@ -1,0 +1,221 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R11/P2/upload.rs	2026-12-20 06:09:03
++++ upload.rs	2026-12-20 06:20:08
+@@ -1,5 +1,13 @@
+-//! 07 / P2 · R11 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R12 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R12 (D/reviews/R11/07/development.md): one read-only report entry
++//! `Solar::health()` (live generation kept on every failure, prev pin,
++//! staged, ledger lent, quarantine / S6 cleanup_pending / abandoned,
++//! retiring leases, direct_blocked) plus `Stats` counters ring_busy,
++//! pool_rejects, late_revoked, verify_refused; `peak_two_generations` adds
++//! the partial S6 id list + exact slice list bound. Payload installer:
++//! patch.py `apply(root, *, work=None, src=None, d=None)`, no baked path.
++//!
+ //! R11 (D/reviews/R10/07/development.md): no empty early success — a full
+ //! build with no strips is rejected; a partial build may be empty only for
+ //! an S6-issued explicitly empty closure (`Local::is_empty`). Empty or not,
+@@ -350,8 +358,44 @@
+     /// R7 S1 DayProjection: builds that used it / fell back to binning.
+     pub projection_used: u64,
+     pub projection_fallbacks: u64,
++    /// R12: `Activate::RingBusy` returns (stage kept, live untouched).
++    pub ring_busy: u64,
++    /// R12: `Outcome::Rejected(Fault::Pool)` returns from `begin*`.
++    pub pool_rejects: u64,
++    /// R12: staged candidates found revoked at activation (late revoke):
++    /// discarded, never activated, live untouched.
++    pub late_revoked: u64,
++    /// R12: S6 verification refused (Whole `verify` / Direct
++    /// `publish_checked`): discarded, live untouched.
++    pub verify_refused: u64,
+ }
+ 
++/// R12: read-only report for M2 / S6 (no state change). Every failure path
++/// of P2 leaves `live_generation` — the last complete table that `acquire`
++/// keeps serving — unchanged; M2 decides HoldPrevious / Whole / new pool.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Health {
++    pub backend: Backend,
++    pub live_generation: Option<u64>,
++    pub live_ticket: Option<Ticket>,
++    /// The previous AS snapshot's generation is still pinned (hot switch).
++    pub prev_pinned: bool,
++    /// A verified, not yet activated candidate (kept across RingBusy).
++    pub staged: bool,
++    /// Direct: the S6 ledger is lent to a running job.
++    pub ledger_lent: bool,
++    /// Direct: plans whose private pages are not all cleared yet (incl.
++    /// the S6 ledger's own pending cleanup).
++    pub quarantined_plans: usize,
++    pub cleanup_pending: bool,
++    /// S6 `abandon_pool` ran: build a new pool + ledger and do a whole build.
++    pub abandoned: bool,
++    /// Direct: S6 leases waiting for the contiguous completion watermark.
++    pub retiring_leases: usize,
++    /// `begin_direct` would return `Rejected(Pool)` right now.
++    pub direct_blocked: bool,
++}
++
+ /// R6: explicit CPU / GPU capacities of one profile (bytes unless noted).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Capacity {
+@@ -1108,6 +1152,9 @@
+         let watermark = self.completed;
+         self.done_ahead.retain(|&s| s > watermark);
+         if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
++            // R12: late revoke of a waiting candidate (e.g. kept across
++            // RingBusy); live untouched, Direct pages via checked discard.
++            self.stats.late_revoked += 1;
+             self.discard();
+         }
+         self.reclaim();
+@@ -1154,6 +1201,7 @@
+         }
+         if !st.live.live() {
+             // N07-R2-03: cancelled grant → no ring slot, no copy, no verify.
++            self.stats.late_revoked += 1;
+             self.discard();
+             return Activate::Refused;
+         }
+@@ -1167,13 +1215,19 @@
+         // (slots returned at once) and never call verify.
+         match self.stage_upload() {
+             Up::Ready => {}
+-            Up::Busy => return Activate::RingBusy,
++            Up::Busy => {
++                self.stats.ring_busy += 1;
++                return Activate::RingBusy;
++            }
+             Up::NoMemory => {
+                 self.discard();
+                 self.stats.no_memory += 1;
+                 return Activate::NoMemory;
+             }
+             Up::Dead | Up::Invalid | Up::Missing => {
++                if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
++                    self.stats.late_revoked += 1;
++                }
+                 self.discard();
+                 return Activate::Refused;
+             }
+@@ -1183,6 +1237,7 @@
+             return Activate::NotStaged;
+         };
+         if !verify(&st.dir, pool_words) {
++            self.stats.verify_refused += 1;
+             self.staged = Some(st);
+             self.discard();
+             return Activate::Refused;
+@@ -1290,6 +1345,28 @@
+             + usize::from(self.ledger.as_ref().is_some_and(|l| l.cleanup_pending()))
+     }
+ 
++    /// R12: the single read-only report entry for M2 / S6 (see `Health`).
++    /// While the ledger is lent, `cleanup_pending` / `abandoned` reflect
++    /// the last state P2 can see (false) and `ledger_lent` is set.
++    pub fn health(&self) -> Health {
++        let pending = self.ledger.as_ref().is_some_and(|l| l.cleanup_pending());
++        let abandoned = self.ledger.as_ref().is_some_and(|l| l.abandoned());
++        let quarantined = self.quarantined_plans();
++        Health {
++            backend: self.backend(),
++            live_generation: self.live_generation(),
++            live_ticket: self.live.map(|i| self.ring[i].ticket),
++            prev_pinned: self.prev.is_some(),
++            staged: self.staged.is_some(),
++            ledger_lent: self.direct && self.ledger.is_none(),
++            quarantined_plans: quarantined,
++            cleanup_pending: pending,
++            abandoned,
++            retiring_leases: self.retiring.len(),
++            direct_blocked: self.direct && (quarantined > 0 || abandoned),
++        }
++    }
++
+     /// Direct: flush queued discards and retire leases whose generations
+     /// retired (S6 decides when shared pages actually return to FREE).
+     fn flush_direct(&mut self) {
+@@ -1577,11 +1654,17 @@
+             0
+         };
+         let gather = threads.saturating_mul(tris).saturating_mul(36);
++        // R12: a partial build's S6 Local id list (4 B per authorised coarse
++        // cell) and the exact slice list (16 B per Rect, ≤ one per cell).
++        // Upper bound over the whole grid; zero-cost for full builds in
++        // practice but kept in the bound (one formula for both paths).
++        let local = (w / 8).saturating_mul(h / 8).saturating_mul(4 + 16);
+         let transient = planes
+             .saturating_add(binning.max(projection))
+             .saturating_add(claimed)
+             .saturating_add(dusk)
+-            .saturating_add(gather);
++            .saturating_add(gather)
++            .saturating_add(local);
+         Peak {
+             gpu,
+             cpu,
+@@ -1885,6 +1968,7 @@
+             // S6: Direct returns no retired slots (the ledger owns them).
+             // `local` is dropped here, which revokes the grant (S6 R10).
+             self.return_scratch(scratch);
++            self.stats.pool_rejects += 1;
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
+         // R11 (R10/07 development: no empty early success). A full build
+@@ -2235,6 +2319,7 @@
+         plan: &Plan,
+     ) -> Result<Job<dirty::Key>, Outcome> {
+         if !self.direct {
++            self.stats.pool_rejects += 1;
+             return Err(Outcome::Rejected(Fault::Pool));
+         }
+         // R11: retry quarantined discards first. S6 accepts no new job on
+@@ -2253,6 +2338,7 @@
+             if pending(self) {
+                 self.flush_direct();
+                 if pending(self) {
++                    self.stats.pool_rejects += 1;
+                     return Err(Outcome::Rejected(Fault::Pool));
+                 }
+             }
+@@ -2334,17 +2420,29 @@
+             || !st.live.live()
+             || st.base_gen != self.live_generation()
+         {
++            if !st.live.live() {
++                self.stats.late_revoked += 1;
++            }
+             return fail(self, tracker, false);
+         }
+         match self.stage_upload() {
+             Up::Ready => {}
+-            Up::Busy => return Activate::RingBusy,
++            Up::Busy => {
++                self.stats.ring_busy += 1;
++                return Activate::RingBusy;
++            }
+             Up::NoMemory => return fail(self, tracker, true),
+-            Up::Dead | Up::Invalid | Up::Missing => return fail(self, tracker, false),
++            Up::Dead | Up::Invalid | Up::Missing => {
++                if self.staged.as_ref().is_some_and(|s| !s.live.live()) {
++                    self.stats.late_revoked += 1;
++                }
++                return fail(self, tracker, false);
++            }
+         }
+         if self.ledger.is_none() {
+             // Ledger checked out by a running job (cannot coexist with a
+             // stage in practice): keep the stage, retry next frame.
++            self.stats.ring_busy += 1;
+             return Activate::RingBusy;
+         }
+         // R8 (S6 begin_paths): confirm the actual path on the same plan
+@@ -2385,6 +2483,7 @@
+                 let _ = tracker.abort(plan.ticket());
+                 let _ = self.discard_plan(plan.clone());
+                 self.stats.discarded += 1;
++                self.stats.verify_refused += 1;
+                 return Activate::Refused;
+             }
+         };

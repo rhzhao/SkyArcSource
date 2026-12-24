@@ -1,0 +1,119 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F6 R6. Standalone assembly from a validated aircraft slice. No file writes."""
++"""F6 R7. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+@@ -178,8 +178,8 @@
+ 
+ def marker(src, mode):
+     tags = re.findall(r'^// duo219 .*$', src, re.M)
+-    _require(len(tags) <= 1 and '// F6 R6 ' not in src, 'ambiguous module marker')
+-    return ('// F6 R6 ' if tags else '// duo219 F6 ') + mode + '\n'
++    _require(len(tags) <= 1 and '// F6 R7 ' not in src, 'ambiguous module marker')
++    return ('// F6 R7 ' if tags else '// duo219 F6 ') + mode + '\n'
+ 
+ 
+ def _shader_string(inner):
+--- a/groups.json
++++ b/groups.json
+@@ -11,7 +11,7 @@
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+@@ -27,7 +27,7 @@
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+@@ -48,7 +48,7 @@
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+@@ -70,7 +70,7 @@
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+@@ -86,10 +86,10 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "profile/bound.rs": "8e1a3c95af09bac573a108d98d185e4a129e56d7dd9faf424f75f7d7a3df72aa",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "fb24edf4d73fff606d9b4ef63149f96b2949a6c2d852c372b47b445d63697225"
++      "profile/selector.rs": "991cef5d29af681b7f1bfd01e78505f234b33f3c8f9b9f1396ab5edbe603ff7a"
+     }
+   },
+   "profile/split": {
+@@ -103,10 +103,10 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "profile/bound.rs": "8e1a3c95af09bac573a108d98d185e4a129e56d7dd9faf424f75f7d7a3df72aa",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "fb24edf4d73fff606d9b4ef63149f96b2949a6c2d852c372b47b445d63697225"
++      "profile/selector.rs": "991cef5d29af681b7f1bfd01e78505f234b33f3c8f9b9f1396ab5edbe603ff7a"
+     }
+   },
+   "rough/on": {
+@@ -120,7 +120,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+@@ -136,7 +136,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+@@ -152,7 +152,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }
+@@ -168,7 +168,7 @@
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+-      "patch.py": "27e3e259f73bae3f7a43733e62e54f9d3f9c35abcff694d7540f53bf97f42a0b",
++      "patch.py": "ff262b6adba6777f90bd3e272a4c1e4e9e10916d935066e78fd458340f7115b4",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }

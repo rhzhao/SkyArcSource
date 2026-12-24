@@ -1,0 +1,360 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/07/R13/P2/upload.rs	2026-12-20 06:28:36
++++ upload.rs	2026-12-20 06:37:44
+@@ -1,5 +1,15 @@
+-//! 07 / P2 · R13 · solar219 staged build, S6-verified activation, reclaim.
++//! 07 / P2 · R14 · solar219 staged build, S6-verified activation, reclaim.
+ //!
++//! R14 (D/reviews/R13/07/development.md, separate low-memory copy):
++//! checked per-owner peak `peak_items(plan, PeakSpec) -> PeakItems` (DIR
++//! CPU/GPU, staged DIR, POOL, Whole mirror / Direct ledger, planes,
++//! bins-or-projection, dusk, gather, claimed, S3 staging, partial local)
++//! and `peak_pair` (shared workspace / point stream counted once); the
++//! binning is released before a projection build and an over-budget
++//! projection before fallback binning (never both); optional
++//! `low_memory_plan` + `Solar::low_memory` and revocable `admit` →
++//! Normal / LowMemory / Whole / Original. R13 entries unchanged.
++//!
+ //! R13 (D/reviews/R12/07/development.md): Direct leases retire through
+ //! S6 R12 `retire_after(lease, ring_last_use, contiguous watermark)`;
+ //! `health()` no longer lets a lent ledger look idle (`ledger_known`,
+@@ -489,6 +499,102 @@
+     pub total: u64,
+ }
+ 
++/// R14: the owners' real items (bytes) for `peak_items`. `None` / 0 means
++/// P2's own conservative bound is used for that item.
++#[derive(Clone, Copy, Debug)]
++pub struct PeakSpec {
++    pub base: PeakInput,
++    /// S6: authorised coarse cells of a partial build (None: whole grid).
++    pub authorised_cells: Option<u64>,
++    /// S1: real DayProjection allocation (None: this Solar's cap).
++    pub projection_bytes: Option<u64>,
++    /// S2: dusk scratch per worker thread (None: lower::DUSK_PAGE_BUDGET).
++    pub dusk_bytes_per_thread: Option<u64>,
++    /// S3: staging beyond the claimed bitmap (0: none).
++    pub s3_staging_bytes: u64,
++    /// S6: SlotLedger resident bytes (Direct; 0 for Whole).
++    pub ledger_bytes: u64,
++}
++
++/// R14: peak by actual allocation owner, one direction, two generations
++/// resident and one build. Mutually exclusive items are not added twice
++/// (`bins_or_projection` = max); the in-flight generation shares `pool_gpu`
++/// (live ∪ prev ∪ new ≤ page_cap) and the DIR ring. `total` excludes the
++/// host's point stream (`peak_pair` adds it once).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct PeakItems {
++    pub dir_gpu: u64,
++    pub dir_cpu: u64,
++    pub staged_dir: u64,
++    pub pool_gpu: u64,
++    pub pool_mirror: u64,
++    pub ledger: u64,
++    pub planes: u64,
++    pub bins: u64,
++    pub projection: u64,
++    pub bins_or_projection: u64,
++    pub dusk: u64,
++    pub gather: u64,
++    pub claimed: u64,
++    pub s3_staging: u64,
++    pub local: u64,
++    pub resident: u64,
++    pub transient: u64,
++    pub total: u64,
++}
++
++/// R14: budget admission (M2 supplies a real budget; never invented).
++/// (No PartialEq: `Plan` has none; match on the variant.)
++#[derive(Clone, Copy, Debug)]
++pub enum Admit {
++    Normal { total: u64 },
++    /// Use this plan (`low_memory_plan`), plus `Solar::low_memory(true)`.
++    LowMemory { plan: Plan, total: u64 },
++    /// Direct is blocked (surrender / quarantine / abandoned) and a Whole
++    /// build of the same profile fits: new Whole Solar + whole build.
++    Whole { total: u64 },
++    /// Nothing fits: original query (A); no ticket is issued.
++    Original { need: u64, budget: u64 },
++}
++
++/// R14: checked sum / product; overflow is a refusal, never a clamp.
++fn ck_add(a: u64, b: u64) -> Result<u64, Fault> {
++    a.checked_add(b).ok_or(Fault::Size)
++}
++fn ck_mul(a: u64, b: u64) -> Result<u64, Fault> {
++    a.checked_mul(b).ok_or(Fault::Size)
++}
++fn ck_sub(a: u64, b: u64) -> Result<u64, Fault> {
++    a.checked_sub(b).ok_or(Fault::Size)
++}
++
++/// R14: the low-memory recipe: one worker, window of one. No Paths bit
++/// changes (no new ticket); output identical, build slower.
++pub fn low_memory_plan(plan: &Plan) -> Plan {
++    Plan {
++        threads: 1,
++        window: 1,
++        ..*plan
++    }
++}
++
++/// R14: both directions. With a shared workspace only the larger transient
++/// is live at a time (the lend is exclusive); the host's point stream is
++/// counted once for the pair.
++pub fn peak_pair(
++    a: &PeakItems,
++    b: &PeakItems,
++    shared_scratch: bool,
++    stream_bytes: u64,
++) -> Result<u64, Fault> {
++    let transient = if shared_scratch {
++        a.transient.max(b.transient)
++    } else {
++        ck_add(a.transient, b.transient)?
++    };
++    ck_add(ck_add(ck_add(a.resident, b.resident)?, transient)?, stream_bytes)
++}
++
+ /// Outcome of moving a stage into a ring slot (N07-R3-04).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Up {
+@@ -681,6 +787,8 @@
+     /// R7 S1 DayProjection request and its scratch budget (default off).
+     day: bool,
+     day_scratch: usize,
++    /// R14 optional low-memory switch (default off; no Paths bit).
++    low_memory: bool,
+     /// R7: serials completed out of order, above the contiguous watermark.
+     done_ahead: std::collections::BTreeSet<u64>,
+     /// R8: 2×2 local page order request (default Row).
+@@ -953,6 +1061,7 @@
+             runs: false,
+             day: false,
+             day_scratch: 0,
++            low_memory: false,
+             done_ahead: std::collections::BTreeSet::new(),
+             order: PageOrder::Row,
+             registered: None,
+@@ -1030,6 +1139,14 @@
+     /// Off (default) keeps every copy, as in R3. GPU bytes never change.
+     pub fn slim_ring(&mut self, on: bool) {
+         self.slim = on;
++    }
++
++    /// R14 optional low-memory recipe switch (default off). When on, the
++    /// workspace keeps no strip planes / gather lists between builds (and
++    /// no binning unless `reuse_bins`). Same output, same Paths bits, no
++    /// new ticket; pair with `low_memory_plan` for a lower build peak.
++    pub fn low_memory(&mut self, on: bool) {
++        self.low_memory = on;
+     }
+ 
+     /// JC-R2-02 trial switch: reuse the previous strip binning when view,
+@@ -1063,8 +1180,13 @@
+     }
+ 
+     /// Return scratch and end the exclusive lend (R8).
+-    fn return_scratch(&mut self, mine: Scratch) {
++    fn return_scratch(&mut self, mut mine: Scratch) {
+         self.stats.scratch_bytes = self.stats.scratch_bytes.max(mine.bytes());
++        // R14 (optional, default off): between builds keep no transient
++        // storage; output and Paths bits unchanged (next build regrows).
++        if self.low_memory {
++            release_transient(&mut mine, self.reuse_bins);
++        }
+         match &self.shared {
+             Some(s) => {
+                 if let Ok(mut g) = s.lock() {
+@@ -1875,7 +1997,122 @@
+             cpu,
+             transient,
+             total: gpu.saturating_add(cpu).saturating_add(transient),
++        }
++    }
++
++    /// R14: checked peak by actual allocation owner (one direction). Same
++    /// terms as `peak_two_generations` (kept unchanged for R13 callers) but
++    /// every product / sum is checked (overflow → `Fault::Size`, never a
++    /// clamp), peers' real items replace P2's bounds when given, the
++    /// binning and the projection are exclusive (R14 frees one before the
++    /// other), and partial builds count the S6 id list + exact slices of
++    /// the authorised cells only.
++    pub fn peak_items(&self, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault> {
++        let [w, h] = spec.base.grid;
++        let (w, h) = (w as u64, h as u64);
++        let cells = ck_mul(w / 8, h / 8)?;
++        let dir = ck_add(
++            ck_add(128, ck_mul(cells, 16)?)?,
++            ck_mul(spec.base.columns_words as u64, 4)?,
++        )?;
++        let cap = self.page_cap as u64;
++        let pool = ck_mul(cap, layout::PAGE_BYTES as u64)?.max(16);
++        let ring = RING_MAX as u64;
++        let cpu_dirs = if self.slim { 3 } else { ring };
++        let dir_gpu = ck_mul(ring, dir)?;
++        let dir_cpu = ck_mul(cpu_dirs, dir)?;
++        let staged_dir = dir;
++        let pool_mirror = if self.direct { 0 } else { pool };
++        let ledger = if self.direct { spec.ledger_bytes } else { 0 };
++        let threads = plan.threads.clamp(1, 64) as u64;
++        let window = (plan.window as u64).max(threads);
++        let rows = plan.strip_rows as u64;
++        let lanes = ck_add(threads, window)?;
++        let mut planes = ck_mul(ck_mul(ck_mul(lanes, w)?, rows)?, 8)?;
++        if self.columns & layout::COL_NEAR != 0 {
++            planes = ck_add(planes, ck_mul(ck_mul(ck_mul(lanes, w / 8)?, rows / 8)?, 4)?)?;
++        }
++        let tris = spec.base.triangles as u64;
++        let bands = spec.base.bands_per_tri.max(1) as u64;
++        let bins = ck_add(ck_mul(tris, 4)?, ck_mul(ck_mul(tris, 4)?, bands)?)?;
++        let projection = if self.day_eligible(plan) {
++            spec.projection_bytes.unwrap_or(self.day_scratch as u64)
++        } else {
++            0
++        };
++        let dusk = if lower::PAGE_DUSK && !plan.fused {
++            let per = spec
++                .dusk_bytes_per_thread
++                .unwrap_or(lower::DUSK_PAGE_BUDGET as u64);
++            ck_mul(threads, per)?
++        } else {
++            0
++        };
++        let gather = ck_mul(ck_mul(threads, tris)?, 36)?;
++        let claimed = ck_mul(cap.div_ceil(64), 8)?;
++        let local = ck_mul(spec.authorised_cells.unwrap_or(cells).min(cells), 20)?;
++        let bins_or_projection = bins.max(projection);
++        let resident = [dir_gpu, dir_cpu, staged_dir, pool, pool_mirror, ledger]
++            .into_iter()
++            .try_fold(0u64, ck_add)?;
++        let transient = [
++            planes,
++            bins_or_projection,
++            dusk,
++            gather,
++            claimed,
++            spec.s3_staging_bytes,
++            local,
++        ]
++        .into_iter()
++        .try_fold(0u64, ck_add)?;
++        Ok(PeakItems {
++            dir_gpu,
++            dir_cpu,
++            staged_dir,
++            pool_gpu: pool,
++            pool_mirror,
++            ledger,
++            planes,
++            bins,
++            projection,
++            bins_or_projection,
++            dusk,
++            gather,
++            claimed,
++            s3_staging: spec.s3_staging_bytes,
++            local,
++            resident,
++            transient,
++            total: ck_add(resident, transient)?,
++        })
++    }
++
++    /// R14: revocable budget admission for M2 (call again on any change;
++    /// nothing is reserved). Order: normal plan → low-memory plan → Whole
++    /// (only if this Direct pool is blocked) → original query (A).
++    pub fn admit(&self, plan: &Plan, spec: &PeakSpec, budget: u64) -> Result<Admit, Fault> {
++        let normal = self.peak_items(plan, spec)?.total;
++        if normal <= budget {
++            return Ok(Admit::Normal { total: normal });
++        }
++        let low = low_memory_plan(plan);
++        let lean = self.peak_items(&low, spec)?.total;
++        if lean <= budget {
++            return Ok(Admit::LowMemory { plan: low, total: lean });
++        }
++        if self.direct && self.health().direct_blocked {
++            // A Whole profile of the same size: mirror added, no ledger.
++            let p = self.peak_items(&low, spec)?;
++            let whole = ck_add(ck_sub(p.total, p.ledger)?, p.pool_gpu)?;
++            if whole <= budget {
++                return Ok(Admit::Whole { total: whole });
++            }
+         }
++        Ok(Admit::Original {
++            need: lean,
++            budget,
++        })
+     }
+ 
+     /// R6: CPU / GPU capacities right now (no GPU readback).
+@@ -2221,6 +2458,12 @@
+         } else {
+             None
+         };
++        // R14: the projection and an old binning never coexist. When this
++        // build uses the S1 projection, release the cached CSR first (the
++        // next binning rebuilds it; `run`'s fallback bins from scratch).
++        if day_bytes.is_some() {
++            release_bins(&mut scratch);
++        }
+         let reuse = self.reuse_bins && scratch.bins.as_ref().is_some_and(|b| b.same(&tag));
+         if reuse && !strips.is_empty() && day_bytes.is_none() {
+             self.stats.bins_reused += 1;
+@@ -3181,14 +3424,26 @@
+                     job.visits = cost;
+                     job.day = Some(cache);
+                 }
+-                Ok(_) | Err(Fault::Budget) => {
++                Ok((cache, _)) => {
++                    // R14: over budget — give the projection's space back
++                    // BEFORE binning (R13 kept the unbound cache alive to
++                    // the end of the block: projection + bins at once).
++                    drop(cache);
+                     if !guard.live() {
+                         return Err(Outcome::Cancelled);
+                     }
+                     job.day_fell_back = true;
+-                    job.scratch.bins = None;
++                    release_bins(&mut job.scratch);
+                     bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
+                 }
++                Err(Fault::Budget) => {
++                    if !guard.live() {
++                        return Err(Outcome::Cancelled);
++                    }
++                    job.day_fell_back = true;
++                    release_bins(&mut job.scratch);
++                    bin(&mut job.scratch, view, tris, plan).map_err(Outcome::Rejected)?;
++                }
+                 Err(f) => {
+                     return Err(if guard.live() {
+                         Outcome::Rejected(f)
+@@ -3475,6 +3730,25 @@
+ 
+ /// Band index lists (CSR) for the strip row bands. Conservative superset:
+ /// projected y range ± PAD ± one cell, x culled with the same margin.
++/// R14: give the binning CSR's storage back (not only its length); the
++/// tag goes with it, so nothing can reuse an emptied binning.
++fn release_bins(s: &mut Scratch) {
++    s.bins = None;
++    s.band = Vec::new();
++    s.start = Vec::new();
++    s.list = Vec::new();
++}
++
++/// R14 low-memory switch: also give back strip planes and gather lists
++/// between builds (and the binning unless its reuse is on).
++fn release_transient(s: &mut Scratch, keep_bins: bool) {
++    s.planes = Vec::new();
++    s.gather = Vec::new();
++    if !keep_bins {
++        release_bins(s);
++    }
++}
++
+ fn bin(s: &mut Scratch, view: &View, tris: &[V], plan: &Plan) -> Result<(), Fault> {
+     let n = tris.len() / 3;
+     let bands = view.grid[1].div_ceil(plan.strip_rows) as usize;

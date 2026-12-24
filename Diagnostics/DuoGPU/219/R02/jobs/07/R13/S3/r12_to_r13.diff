@@ -1,0 +1,281 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,4 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
++//! R13 keeps the R12 assembly marker, signatures and on-device ABI.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -507,24 +508,26 @@
+         &self, dir: &mut DirBuf, ci: usize, page: &Page, e: Coarse, floor: Option<f32>,
+         solo: bool,
+     ) -> Result<(), Fault> {
++        // vacant/withdrawn_run proved zero columns on the entire strip.
++        // Each destination is visited once by this writer. No-proof cases
++        // leave those zeros in place. Score eviction separately clears the
++        // victim, which can already have been written in another strip.
+         if self.near != 0 {
+             // This is an independent proof over ALL outer spans, including
+             // degenerate faces. A complete coarse-only entry can carry it.
+             // Pool exhaustion passes None; no missing page is a witness.
+-            dir.words[self.near + ci] = floor
+-                .filter(|&z| {
+-                    page.empty != u64::MAX && zok(z) && zok(page.min_occupied_hi)
+-                        && z <= page.min_occupied_hi
+-                        && (page.covered == 0
+-                            || (zok(page.min_covered_lo) && z <= page.min_covered_lo))
+-                })
+-                .map_or(0, layout::near_encode);
++            if let Some(z) = floor.filter(|&z| {
++                page.empty != u64::MAX && zok(z) && zok(page.min_occupied_hi)
++                    && z <= page.min_occupied_hi
++                    && (page.covered == 0
++                        || (zok(page.min_covered_lo) && z <= page.min_covered_lo))
++            }) {
++                dir.words[self.near + ci] = layout::near_encode(z);
++            }
+         }
+         if self.aux != 0 {
+             // A solo mask is a deliberate pre-allocation decision based
+             // on 64 validated cells. Exhaustion never grants this bit.
+-            let offset = self.aux + AUX_WORDS * ci;
+-            let out = &mut dir.words[offset..offset + AUX_WORDS];
+             let values = match (self.mode, e.page != 0 || (self.solo && solo)) {
+                 (AUX_EMPTY, true) if zok(page.min_occupied_hi)
+                     && (page.covered == 0 || zok(page.max_lo)) => {
+@@ -540,9 +543,9 @@
+                 _ => None,
+             };
+             if let Some((a, b, bits)) = values {
++                let offset = self.aux + AUX_WORDS * ci;
++                let out = &mut dir.words[offset..offset + AUX_WORDS];
+                 out.copy_from_slice(&[a.to_bits(), b.to_bits(), bits as u32, (bits >> 32) as u32]);
+-            } else {
+-                out.fill(0);
+             }
+         }
+         // Publish to the private DIR only after the slot is stamped.
+@@ -552,10 +555,15 @@
+             if e.state() != State::Upper || e.partial() || e.code() == 0 || e.page > self.cap {
+                 return Err(Fault::Check);
+             }
+-            // Bit 8*y+x in empty means BOTH source sentinels matched.
+-            // P1 sees only cells with that evidence AND actual validity.
+-            // A single missing bit clears the row, even if hi looks empty.
+-            let rows = layout::empty_rows(page.valid & page.empty, &page.hi);
++            // Bit 8*y+x was set only after BOTH sentinels matched. Select
++            // complete bytes without reading the planes a second time here.
++            // Keep P1's independent check against the actual upper plane.
++            let mut rows = 0u8;
++            for (y, byte) in (page.valid & page.empty).to_le_bytes().iter().enumerate() {
++                if *byte == u8::MAX {
++                    rows |= 1u8 << y;
++                }
++            }
+             if rows != 0 && !layout::set_rows_checked(dir, ci, rows, page.valid, &page.hi) {
+                 return Err(Fault::Check);
+             }
+@@ -602,11 +610,12 @@
+                 // Reduce from the updated private DIR, never by merging
+                 // previous extrema. A deletion can lower the maximum or
+                 // remove the only cover. A later strip may touch us again.
+-                let words = self
+-                    .reduce(dir, 4 * x, 4 * y, format, exact)
+-                    .unwrap_or([0; SUPER_WORDS]);
+-                let i = self.offset(x, y);
+-                dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
++                // clear() already withdrew this tile before the writer.
++                // No intermediate path can recreate a partial summary.
++                if let Some(words) = self.reduce(dir, 4 * x, 4 * y, format, exact) {
++                    let i = self.offset(x, y);
++                    dir.words[i..i + SUPER_WORDS].copy_from_slice(&words);
++                }
+             }
+         }
+     }
+@@ -832,11 +841,35 @@
+ // references, rows, stamps, columns and intersecting summaries, never
+ // ownership. The mirror's dirty list or S6 ledger already owns cleanup.
+ fn reject_strip(dir: &mut DirBuf, p: Rect) {
+-    let cw = dir.coarse_grid()[0];
++    // Format::read proved all three offsets and the rectangle is in
++    // coarse coordinates. No read of a suspect page number, no new
++    // retirement vector. Silence each affected tile once, before its
++    // members. A tile shared with another strip stays unproved on error.
++    let [cw, ch] = dir.coarse_grid();
++    let summary = dir.words[H_SUPER_BASE] as usize;
++    if summary != 0 {
++        SummaryGrid::new(summary, cw, ch).clear(dir, p);
++    }
++    clear_rejected_cells(dir, p, cw);
++}
++
++// Also used for writer failures, where SUPER is already clear and has
++// not yet been rebuilt. All columns cover the same half-open row span.
++fn clear_rejected_cells(dir: &mut DirBuf, p: Rect, cw: u32) {
++    let near = dir.words[layout::H_NEAR_BASE] as usize;
++    let aux = dir.words[layout::H_AUX_BASE] as usize;
+     for y in p.y0..p.y1 {
+-        for x in p.x0..p.x1 {
+-            let _ = layout::retire_entry(dir, (y * cw + x) as usize);
++        let start = (y * cw + p.x0) as usize;
++        let end = start + p.w();
++        for ci in start..end {
++            dir.set(ci, Coarse::UNKNOWN);
+         }
++        if near != 0 {
++            dir.words[near + start..near + end].fill(0);
++        }
++        if aux != 0 {
++            dir.words[aux + AUX_WORDS * start..aux + AUX_WORDS * end].fill(0);
++        }
+     }
+ }
+ 
+@@ -899,15 +932,21 @@
+ struct Claims(Option<Vec<u64>>);
+ 
+ impl Claims {
++    // The sole scan site. Exact seeds it after withdrawal, including a
++    // zero-capacity run. A full strip defers it until the first placement.
++    // Some(empty) must never be interpreted as "not scanned".
++    fn ensure(&mut self, dir: &DirBuf) -> Result<&mut [u64], Fault> {
++        if self.0.is_none() {
++            self.0 = Some(layout::claimed(&dir.words)?);
++        }
++        self.0.as_deref_mut().ok_or(Fault::Check)
++    }
++
+     fn add(&mut self, dir: &DirBuf, cap: u32, slot: u32) -> Result<(), Fault> {
+         if slot >= cap {
+             return Err(Fault::Pool);
+         }
+-        if self.0.is_none() {
+-            self.0 = Some(layout::claimed(&dir.words)?);
+-        }
+-        let held = self.0.as_deref_mut().ok_or(Fault::Check)?;
+-        if !layout::claim(held, cap, slot) {
++        if !layout::claim(self.ensure(dir)?, cap, slot) {
+             return Err(Fault::Pool);
+         }
+         Ok(())
+@@ -1142,13 +1181,30 @@
+         claims: &mut Claims,
+     ) -> Placement {
+         let dst = &mut *self.destination;
++        // The ledger owns a FREE -> STAGING transition before invoking
++        // us. Check the private DIR before lending even one writable word.
++        // The claim lives only inside this candidate; it is never a lease.
++        let mut claimed = None;
++        let mut refusal = None;
+         let written = self.ledger.write(self.plan, ci, page.valid, &page.hi, &page.lo, |slot| {
+-            if slot >= format.cap {
++            if let Err(fault) = claims.add(dir, format.cap, slot) {
++                refusal = Some(fault);
+                 return None;
+             }
++            claimed = Some(slot + 1);
+             dst(slot).filter(|slice| slice.len() == PAGE_WORDS)
+-        }).map_err(ledger_fault)?;
+-        direct_result(dir, format.cap, dirty, claims, written)
++        });
++        if let Some(fault) = refusal {
++            return Err(fault);
++        }
++        match (written.map_err(ledger_fault)?, claimed) {
++            (Some(pair), Some(number)) if pair.0 == number => Ok(Some(pair)),
++            (None, None) => {
++                dirty.dropped = dirty.dropped.checked_add(1).ok_or(Fault::Budget)?;
++                Ok(None)
++            }
++            _ => Err(Fault::Pool),
++        }
+     }
+ }
+ 
+@@ -1327,10 +1383,12 @@
+         // Explicit restamp: no allocation and no search for free pages.
+         // For a nonempty list even a zero-capacity table must contain no
+         // surviving references. P1 scans once with a zero-length bitmap.
+-        let (claims, progress) = if strips.is_empty() {
+-            (Claims::default(), Progress::Restamp)
++        let mut claims = Claims::default();
++        let progress = if strips.is_empty() {
++            Progress::Restamp
+         } else {
+-            (Claims(Some(layout::claimed(&dir.words)?)), Progress::Open)
++            claims.ensure(dir)?;
++            Progress::Open
+         };
+         Ok(Self {
+             strips, remaining_pages, binding: Some(binding), claims, progress, ..Self::default()
+@@ -1584,15 +1642,19 @@
+     }
+     // First finish ALL writes and validate the run. No early row hint
+     // can survive a broken promise on page two, three or four.
+-    let mut stamps = [None; RUN_MAX];
+     let contiguous = match batch {
+         Batch::Row => n >= 2 && n <= format.cap as usize && sink.reserve_run(format, n)?,
+         Batch::Cluster { reserved } => reserved,
+     };
+     let mut next = None;
+-    for (i, item) in pending.iter().enumerate() {
+-        let item = item.as_ref().ok_or(Fault::Check)?;
++    for item in pending.iter_mut() {
++        let item = item.as_mut().ok_or(Fault::Check)?;
+         let ci = item.ci;
++        // Freshly reduced, still private. A previous flush may never
++        // supply the address for an exhausted or failed replacement.
++        if item.page.coarse.page != 0 || item.page.coarse.code() != 0 {
++            return Err(Fault::Check);
++        }
+         match sink.place(format, dir, dirty, ci, &item.page, claims)? {
+             Some((number, code)) => {
+                 if number == 0 || number > format.cap || code == 0 || code >= layout::CODE_LIMIT
+@@ -1605,7 +1667,11 @@
+                 if contiguous {
+                     next = Some((ci + 1, number + 1));
+                 }
+-                stamps[i] = Some((number, code));
++                // The pending coarse entry itself can carry the result.
++                // Do not expose any of these words to DIR until the last
++                // promised page and all the physical addresses succeeded.
++                item.page.coarse.page = number;
++                item.page.coarse.seal |= code << 2;
+             }
+             // A broken promise may follow a partial write. Do not retry.
+             None if contiguous || matches!(batch, Batch::Cluster { .. }) => return Err(Fault::Pool),
+@@ -1614,15 +1680,12 @@
+     }
+     // Publish references and row hints only in the private directory.
+     // Ordinary exhaustion retains the coarse bound alone.
+-    for (i, item) in pending.iter_mut().enumerate() {
+-        let item = item.take().ok_or(Fault::Check)?;
+-        let mut e = item.page.coarse;
+-        if let Some((number, code)) = stamps[i] {
+-            e.page = number;
+-            e.seal |= code << 2;
+-        }
++    for slot in pending.iter_mut() {
++        let item = slot.as_ref().ok_or(Fault::Check)?;
++        let e = item.page.coarse;
+         let near = if e.page == 0 { None } else { item.near };
+         format.store(dir, item.ci as usize, &item.page, e, near, false)?;
++        *slot = None;
+     }
+     Ok(())
+ }
+@@ -1847,10 +1910,9 @@
+         Ok(())
+     };
+     if let Err(fault) = write() {
+-        // Failed candidates must be discarded. Zero private entries without
+-        // retiring any slot twice. P2 uses dirty.pages for a mirror or
+-        // the owning S6 job's discard_checked for direct writes.
+-        reject_strip(dir, p);
++        // The writer cannot restore SUPER. Leave it silent and withdraw
++        // just the members. S6/P2 still have the complete cleanup record.
++        clear_rejected_cells(dir, p, cw);
+         return Err(fault);
+     }
+     if let Some(grid) = format.summary {

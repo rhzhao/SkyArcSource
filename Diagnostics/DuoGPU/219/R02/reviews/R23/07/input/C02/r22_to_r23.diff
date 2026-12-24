@@ -1,0 +1,396 @@
+--- ../../R22/C02/admit07.rs	2026-12-20 08:21:08
++++ admit07.rs	2026-12-20 08:36:40
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene; R19: frame_state; R20: World07, frame_state_world; R20b: pub use BlocksDirs; R21: fast-path blocks, blocks_dirs_valid, WorldOk07/frame_gate/decide_world, ImpactAcc07::merge; R22: init_world, publish_world, record_material; R23: SceneStamps07::single, World07::from_snapshot, Outcome07, frame_outcome, Backoff07, publish_backoff).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1469,7 +1469,247 @@
+             self.select_inner(true, t, sun, optics_x, period, blocks, s, passes),
+             Reject::SceneStale,
+         )
++    }
++}
++
++// ---------------------------------------------------------------------------
++// R23: one world mapping, one outcome type, revoke / rebuild backoff
++
++impl SceneStamps07 {
++    /// The 218 mapping (= S6 `Frame::from_core`): ONE snapshot drives all four stamps.
++    /// World (m2.rs:813), init (m2.rs:541) and prebuild (m2.rs:1857) must all use this.
++    pub fn single(snapshot: u32) -> SceneStamps07 {
++        SceneStamps07 { publisher: snapshot, accel: snapshot, blocks: snapshot, lights: snapshot }
++    }
++}
++
++impl World07 {
++    /// No world built yet (None or snapshot 0) is Unknown -> A, never NoCommit: an
++    /// absent world is not a torn one.
++    pub fn from_snapshot(snapshot: Option<u32>) -> World07 {
++        match snapshot {
++            Some(s) if s != 0 => World07::Known(SceneStamps07::single(s)),
++            _ => World07::Unknown,
++        }
++    }
++}
++
++/// The one per-frame result M2 acts on. Only NoCommit and Abandon are not committed;
++/// only Table may set 07 flags; every other "07 unusable" case is Original (A).
++#[must_use = "NoCommit / Abandon must not be committed; only Table may set flags"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Outcome07 {
++    Table,
++    Original(Why07),
++    NoCommit(Reject),
++    Abandon,
++}
++
++impl Outcome07 {
++    pub fn committable(&self) -> bool {
++        !matches!(self, Outcome07::NoCommit(_) | Outcome07::Abandon)
++    }
++    pub fn flags_allowed(&self) -> bool {
++        matches!(self, Outcome07::Table)
++    }
++    /// `why` is reported for Decision07::Original (Decision07 carries no reason).
++    pub fn from_decision(d: Decision07, why: Why07) -> Outcome07 {
++        match d {
++            Decision07::Table => Outcome07::Table,
++            Decision07::Original => Outcome07::Original(why),
++            Decision07::NoCommit(r) => Outcome07::NoCommit(r),
++        }
++    }
++    /// None = Consult: not final, go to the selector.
++    pub fn from_frame(s: FrameState07) -> Option<Outcome07> {
++        match s {
++            FrameState07::Abandon => Some(Outcome07::Abandon),
++            FrameState07::NoCommit(r) => Some(Outcome07::NoCommit(r)),
++            FrameState07::Original(w) => Some(Outcome07::Original(w)),
++            FrameState07::Consult => None,
++        }
++    }
++    /// None = Activate: the pair enters service; the frame is still decided by
++    /// `frame_outcome`. DropOriginal = no table for this world (A).
++    pub fn from_init(i: InitWorld07) -> Option<Outcome07> {
++        match i {
++            InitWorld07::Activate => None,
++            InitWorld07::DropOriginal(_) => Some(Outcome07::Original(Why07::NoTable)),
++            InitWorld07::NoCommit(r) => Some(Outcome07::NoCommit(r)),
++        }
++    }
++    /// None = Publish or KeepOld: the frame is decided as usual (old pair, or new one).
++    pub fn from_publish(g: PublishGate07) -> Option<Outcome07> {
++        match g {
++            PublishGate07::NoCommit(r) => Some(Outcome07::NoCommit(r)),
++            PublishGate07::Publish | PublishGate07::KeepOld(_) => None,
++        }
++    }
++}
++
++/// Facts `FrameInput07` does not carry, recorded by M2 on the CPU.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Extra07 {
++    /// This frame's `init_world` result, if the pair was (re)initialised this frame.
++    pub init: Option<InitWorld07>,
++    pub caps: Caps07,
++    /// `bind_canon(canon, uniform)`; false = relight since the ticket was cut.
++    pub canon_ok: bool,
++}
++
++/// The single frame route. Order (first hit wins), the same total order as `arbitrate`:
++/// no drawable; rebuild NoCommit; mixed world; init NoCommit; revoke before encoding;
++/// init dropped / unknown world; RT off; no ABI / no pair / foreign pair / no live or
++/// old table (NoTable); no budget; blocks direction; relight; then the selector.
++/// A missing table is never an old frame. The light formula itself is not touched:
++/// Original means the byte-identical A query, Table means the certificate.
++pub fn frame_outcome(
++    i: &FrameInput07,
++    x: &Extra07,
++    consult: impl FnOnce(WorldOk07) -> Decision07,
++) -> Outcome07 {
++    match frame_state_world(i) {
++        FrameState07::Abandon => return Outcome07::Abandon,
++        FrameState07::NoCommit(r) => return Outcome07::NoCommit(r),
++        _ => {}
++    }
++    if let Some(InitWorld07::NoCommit(r)) = x.init {
++        return Outcome07::NoCommit(r);
++    }
++    if i.revoked && !i.encoded {
++        return Outcome07::Original(Why07::NoTable);
++    }
++    if let Some(InitWorld07::DropOriginal(_)) = x.init {
++        return Outcome07::Original(Why07::NoTable);
++    }
++    if !x.caps.rt {
++        return Outcome07::Original(Why07::RtOff);
++    }
++    if !x.caps.abi {
++        return Outcome07::Original(Why07::NoTable);
++    }
++    // pair / table checks without the direction, so the order matches `arbitrate`
++    let ok = match frame_gate(&FrameInput07 { dir_ok: true, ..*i }) {
++        Ok(ok) => ok,
++        Err(s) => return Outcome07::from_frame(s).unwrap_or(Outcome07::Original(Why07::NoTable)),
++    };
++    if !x.caps.budget {
++        return Outcome07::Original(Why07::Budget);
++    }
++    if !i.dir_ok {
++        return Outcome07::Original(Why07::BlocksStale);
++    }
++    if !x.canon_ok {
++        return Outcome07::Original(Why07::Relight);
++    }
++    // a selector refusal means the frozen key no longer fits this frame
++    Outcome07::from_decision(consult(ok), Why07::Relight)
++}
++
++/// Longest wait between a revoke (or a failed rebuild) and the next ticket request.
++pub const BACKOFF_MAX_FRAMES: u32 = 64;
++
++fn backoff_frames(streak: u32) -> u32 {
++    if streak == 0 {
++        0
++    } else {
++        (1u32 << streak.min(6)).min(BACKOFF_MAX_FRAMES)
++    }
++}
++
++/// Consecutive revokes and waiting for a rebuild, per direction. C02 never issues
++/// tickets: `floor` is S6's accepted `invalidate_before` epoch (tickets below it are
++/// dead) and every ticket epoch comes from S6. Routing is unaffected: while waiting
++/// or building, the frame is decided by `frame_outcome` (no live pair -> A).
++/// Fixed order: S6 revoke accepted -> on_revoke_accepted + Selector07::revoke ->
++/// tick per frame (A) -> may_request -> canon + prebuild_canon -> S6 issues ticket ->
++/// on_rebuild_started -> build -> tracker.current (S6) -> publish_world ->
++/// publish_backoff -> S6 activate -> on_rebuild_finished.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Backoff07 {
++    streak: u32,
++    wait: u32,
++    floor: u32,
++    last_started: u32,
++    inflight: Option<u32>,
++}
++
++impl Backoff07 {
++    pub fn new() -> Backoff07 {
++        Backoff07 { streak: 0, wait: 0, floor: 0, last_started: 0, inflight: None }
++    }
++    /// Call ONLY after S6 returned Ok for invalidate_before / cancel. A refused revoke
++    /// changes nothing. An in-flight build below the new floor is abandoned: its result
++    /// can never be published.
++    pub fn on_revoke_accepted(&mut self, floor: u32) {
++        if floor > self.floor {
++            self.floor = floor;
++        }
++        self.streak = self.streak.saturating_add(1);
++        self.wait = backoff_frames(self.streak);
++        if let Some(e) = self.inflight {
++            if e < self.floor {
++                self.inflight = None;
++            }
++        }
+     }
++    /// Once per frame.
++    pub fn tick(&mut self) {
++        self.wait = self.wait.saturating_sub(1);
++    }
++    pub fn waiting(&self) -> bool {
++        self.wait > 0
++    }
++    pub fn inflight(&self) -> Option<u32> {
++        self.inflight
++    }
++    /// The wait is over and no rebuild is in flight: a new ticket may be requested.
++    pub fn may_request(&self) -> bool {
++        self.wait == 0 && self.inflight.is_none()
++    }
++    /// S6 issued `ticket_epoch`. Refused (false) while waiting / in flight, for epoch 0,
++    /// below the revoke floor, or not strictly above the last started ticket: an old or
++    /// revoked ticket is never reused.
++    pub fn on_rebuild_started(&mut self, ticket_epoch: u32) -> bool {
++        if !self.may_request()
++            || ticket_epoch == 0
++            || ticket_epoch < self.floor
++            || ticket_epoch <= self.last_started
++        {
++            return false;
++        }
++        self.last_started = ticket_epoch;
++        self.inflight = Some(ticket_epoch);
++        true
++    }
++    /// The finished build is still the one in flight and was not revoked meanwhile.
++    pub fn may_publish(&self, ticket_epoch: u32) -> bool {
++        self.inflight == Some(ticket_epoch) && ticket_epoch >= self.floor
++    }
++    /// `published` = S6 activated it. A superseded build is ignored. A failure (KeepOld,
++    /// S6 refusal) backs off further; success resets the streak.
++    pub fn on_rebuild_finished(&mut self, ticket_epoch: u32, published: bool) {
++        if self.inflight != Some(ticket_epoch) {
++            return;
++        }
++        self.inflight = None;
++        if published {
++            self.streak = 0;
++            self.wait = 0;
++        } else {
++            self.streak = self.streak.saturating_add(1);
++            self.wait = backoff_frames(self.streak);
++        }
++    }
++}
++
++/// `publish_world`, then the backoff: a build revoked or superseded while in flight
++/// keeps the old pair (never published). NoCommit from the world is kept as is.
++pub fn publish_backoff(b: &Backoff07, ticket_epoch: u32, gate: PublishGate07) -> PublishGate07 {
++    match gate {
++        PublishGate07::Publish if !b.may_publish(ticket_epoch) => PublishGate07::KeepOld(Reject::GenMismatch),
++        other => other,
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -2205,6 +2445,122 @@
+         match acc.take(0.0, sun, &d) {
+             Impact07::Regions(r) => assert_eq!(r.len(), 2),
+             other => panic!("{other:?}"),
++        }
++    }
++
++    // R23 (written, not executed)
++    #[test]
++    fn r23_world_outcome_backoff() {
++        let w5 = SceneStamps07::single(5);
++        assert_eq!(w5, SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 });
++        assert_eq!(World07::from_snapshot(None), World07::Unknown);
++        assert_eq!(World07::from_snapshot(Some(0)), World07::Unknown);
++        assert_eq!(World07::from_snapshot(Some(5)), World07::Known(w5));
++
++        let base = FrameInput07 {
++            drawable: true,
++            world: World07::Known(w5),
++            pair: Some(w5),
++            rebuild: Rebuild07::Idle,
++            revoked: false,
++            encoded: false,
++            table_live: true,
++            table_current: true,
++            dir_ok: true,
++        };
++        let caps = Caps07 { rt: true, budget: true, abi: true };
++        let x = Extra07 { init: None, caps, canon_ok: true };
++        let table = |_: WorldOk07| Decision07::Table;
++        assert_eq!(frame_outcome(&base, &x, table), Outcome07::Table);
++        assert_eq!(frame_outcome(&FrameInput07 { drawable: false, ..base }, &x, table), Outcome07::Abandon);
++        let torn = SceneStamps07 { accel: 6, ..w5 };
++        // mixed world wins over everything below, also without RT and without a pair
++        let xr = Extra07 { caps: Caps07 { rt: false, ..caps }, ..x };
++        assert_eq!(
++            frame_outcome(&FrameInput07 { world: World07::Known(torn), pair: None, ..base }, &xr, table),
++            Outcome07::NoCommit(Reject::SceneStale)
++        );
++        let xi = Extra07 { init: Some(InitWorld07::NoCommit(Reject::BlocksStale)), ..x };
++        assert_eq!(frame_outcome(&base, &xi, table), Outcome07::NoCommit(Reject::BlocksStale));
++        let xd = Extra07 { init: Some(InitWorld07::DropOriginal(Reject::GenMismatch)), ..x };
++        assert_eq!(frame_outcome(&base, &xd, table), Outcome07::Original(Why07::NoTable));
++        assert_eq!(frame_outcome(&FrameInput07 { revoked: true, ..base }, &x, table), Outcome07::Original(Why07::NoTable));
++        assert_eq!(frame_outcome(&base, &xr, table), Outcome07::Original(Why07::RtOff));
++        let xa = Extra07 { caps: Caps07 { abi: false, ..caps }, ..x };
++        assert_eq!(frame_outcome(&base, &xa, table), Outcome07::Original(Why07::NoTable));
++        assert_eq!(frame_outcome(&FrameInput07 { pair: None, ..base }, &x, table), Outcome07::Original(Why07::NoTable));
++        assert_eq!(
++            frame_outcome(&FrameInput07 { world: World07::Unknown, ..base }, &x, table),
++            Outcome07::Original(Why07::NoTable)
++        );
++        let xb = Extra07 { caps: Caps07 { budget: false, ..caps }, ..x };
++        assert_eq!(frame_outcome(&base, &xb, table), Outcome07::Original(Why07::Budget));
++        // no table outranks budget, budget outranks direction (arbitrate order)
++        assert_eq!(
++            frame_outcome(&FrameInput07 { table_live: false, dir_ok: false, ..base }, &xb, table),
++            Outcome07::Original(Why07::NoTable)
++        );
++        assert_eq!(frame_outcome(&FrameInput07 { dir_ok: false, ..base }, &xb, table), Outcome07::Original(Why07::Budget));
++        assert_eq!(frame_outcome(&FrameInput07 { dir_ok: false, ..base }, &x, table), Outcome07::Original(Why07::BlocksStale));
++        let xc = Extra07 { canon_ok: false, ..x };
++        assert_eq!(frame_outcome(&base, &xc, table), Outcome07::Original(Why07::Relight));
++        assert_eq!(frame_outcome(&base, &x, |_| Decision07::Original), Outcome07::Original(Why07::Relight));
++        assert!(Outcome07::Original(Why07::NoTable).committable());
++        assert!(!Outcome07::Abandon.committable() && !Outcome07::NoCommit(Reject::SceneStale).committable());
++        assert_eq!(Outcome07::from_publish(PublishGate07::KeepOld(Reject::GenMismatch)), None);
++
++        // backoff: consecutive revokes double the wait, capped at 64
++        let mut b = Backoff07::new();
++        assert!(b.may_request());
++        b.on_revoke_accepted(3);
++        assert!(b.waiting() && !b.may_request());
++        b.tick();
++        b.tick();
++        assert!(b.may_request());
++        b.on_revoke_accepted(3);
++        for _ in 0..3 {
++            b.tick();
+         }
++        assert!(b.waiting());
++        b.tick();
++        assert!(b.may_request());
++        for _ in 0..10 {
++            b.on_revoke_accepted(3);
++        }
++        for _ in 0..63 {
++            b.tick();
++        }
++        assert!(b.waiting());
++        b.tick();
++        assert!(b.may_request());
++        // ticket below the floor, epoch 0, or not strictly newer is refused
++        assert!(!b.on_rebuild_started(2));
++        assert!(!b.on_rebuild_started(0));
++        assert!(b.on_rebuild_started(3));
++        assert!(!b.may_request());
++        assert!(b.may_publish(3));
++        // revoke while building: the in-flight build can never be published
++        b.on_revoke_accepted(4);
++        assert_eq!(b.inflight(), None);
++        assert!(!b.may_publish(3));
++        assert_eq!(publish_backoff(&b, 3, PublishGate07::Publish), PublishGate07::KeepOld(Reject::GenMismatch));
++        b.on_rebuild_finished(3, true); // superseded: ignored
++        assert!(b.waiting());
++        while b.waiting() {
++            b.tick();
++        }
++        assert!(!b.on_rebuild_started(3));
++        assert!(b.on_rebuild_started(4));
++        assert_eq!(publish_backoff(&b, 4, PublishGate07::Publish), PublishGate07::Publish);
++        assert_eq!(
++            publish_backoff(&b, 4, PublishGate07::NoCommit(Reject::SceneStale)),
++            PublishGate07::NoCommit(Reject::SceneStale)
++        );
++        b.on_rebuild_finished(4, true);
++        assert!(b.may_request() && !b.waiting());
++        // failed rebuild backs off
++        assert!(b.on_rebuild_started(5));
++        b.on_rebuild_finished(5, false);
++        assert!(b.waiting());
+     }
+ }
+--- ../../R22/C02/patch.py	2026-12-20 08:21:09
++++ patch.py	2026-12-20 08:36:46
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R22). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R23). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -39,7 +39,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'ecf2cc841882e4021253eb3b248da81e97d410dc9d279c8100451412405739e7',
++    'admit07.rs': '5db3ca96b0fb509a7a80dce8d9c90653f274985e58ae39931284b1b981dac003',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

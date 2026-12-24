@@ -1,0 +1,33 @@
+{
+  "note": "每份日志都与 base.log 比对。verdict 是应得的结论，must 是必须出现的条目（状态, 关键字）。正控 7 份应为 PASS，其余是负控。日志由 demo.rs 生成，不是真机数据。",
+  "cases": {
+    "remove.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/blas"], ["VERIFIED", "frustum/old_front"]]},
+    "move.log": {"verdict": "PASS", "must": [["VERIFIED", "expect/main/near"], ["VERIFIED", "frustum/move_front"]]},
+    "rebuild.log": {"verdict": "PASS", "must": [["VERIFIED", "expect/main/far"], ["VERIFIED", "frustum/rebuild_back"]]},
+    "paint.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/material"], ["INFO", "变化的材质类：200 7"]]},
+    "undo.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/main"]]},
+    "redo.log": {"verdict": "PASS", "like": "move.log", "must": [["VERIFIED", "like"]]},
+    "reject.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/shadow"]]},
+
+    "claimed-only.log": {"verdict": "FAIL", "must": [["FAIL", "只有自报号"], ["UNOBSERVED", "shot/old_front"]]},
+    "stale-blas.log": {"verdict": "FAIL", "must": [["FAIL", "channel/blas"], ["FAIL", "expect/blas/old"]]},
+    "stale-shadow.log": {"verdict": "FAIL", "must": [["FAIL", "channel/shadow"]]},
+    "leak.log": {"verdict": "FAIL", "must": [["FAIL", "区域外的面变了"]]},
+    "wrong-count.log": {"verdict": "FAIL", "must": [["FAIL", "expect/main/old"]]},
+    "undo-residue.log": {"verdict": "FAIL", "must": [["FAIL", "必须逐位相同"]]},
+    "paint-moved.log": {"verdict": "FAIL", "must": [["FAIL", "位置摘要变了"]]},
+    "pose-drift.log": {"verdict": "FAIL", "must": [["FAIL", "pose/move_front"], ["VERIFIED", "pose/old_front"]]},
+    "shadow-not-drawn.log": {"verdict": "FAIL", "must": [["FAIL", "state/shadow/rt/old_front"], ["FAIL", "两条投影路径都没有参与"]]},
+    "late-publish.log": {"verdict": "FAIL", "must": [["FAIL", "pub/old_front"]]},
+    "wrong-destination.log": {"verdict": "FAIL", "must": [["FAIL", "不该变的区域变了"], ["FAIL", "expect/main/near"]]},
+    "redo-differs.log": {"verdict": "FAIL", "like": "move.log", "must": [["FAIL", "like"], ["VERIFIED", "channel/main"]]},
+
+    "no-mirror.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "channel/mirror"], ["VERIFIED", "channel/main"]]},
+    "missing-shot.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "shot/rebuild_back"], ["VERIFIED", "shot/rebuild_front"]]},
+    "lights-unknown.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "state/light/cars/old_front"], ["VERIFIED", "state/light/beacons/old_front"]]},
+    "no-crc.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "crc/old_front"]]},
+    "redo-nolike.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "like"]]},
+    "swapped-views.log": {"verdict": "FAIL", "must": [["FAIL", "shot/old_front 图号 1 的视角名"]]},
+    "c03-states.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "state/shadow/rt/old_front"], ["UNOBSERVED", "state/light/beacons/old_front"], ["UNOBSERVED", "state/light/cars/old_front"], ["VERIFIED", "state/rt/old_front"]]}
+  }
+}

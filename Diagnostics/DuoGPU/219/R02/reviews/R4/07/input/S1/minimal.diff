@@ -1,0 +1,387 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,7 +1,7 @@
+-//! R02 07/S1 R3. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R4. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+-use super::layout::{Coarse, Rect, State, View, PAGE_SIDE, V};
++use super::layout::{Coarse, Rect, State, View, COARSE_AXIS_MAX, PAGE_SIDE, V};
+ use super::light07;
+ 
+ type Point = [f64; 3];
+@@ -119,14 +119,25 @@
+ pub struct BinGrid {
+     view: View,
+     strip_rows: u32,
++    band_bits: u32,
++    x_shift: u32,
+ }
+ 
+ impl BinGrid {
++    // Distinct from zero-filled storage and the unpacked [1,0] sentinel.
++    const MISS: [u16; 2] = [u16::MAX, 0];
++
+     pub fn new(view: &View, strip_rows: u32) -> Option<Self> {
+         if strip_rows == 0 || strip_rows % PAGE_SIDE != 0 || !supported(view) {
+             return None;
+         }
+-        Some(Self { view: *view, strip_rows })
++        // One-based band numbers reserve zero for an invalid endpoint.
++        // At most 2048 bands, so even the largest profile leaves 4 X bits.
++        let bands = view.grid[1].div_ceil(strip_rows);
++        let band_bits = u32::BITS - bands.leading_zeros();
++        let x_bits = u32::BITS - (view.grid[0] - 1).leading_zeros();
++        let x_shift = (x_bits + band_bits).saturating_sub(u16::BITS);
++        Some(Self { view: *view, strip_rows, band_bits, x_shift })
+     }
+ 
+     /// Select the exact current ray, including signed zero. The other
+@@ -138,6 +149,68 @@
+         Self::new(view, strip_rows)
+     }
+ 
++    /// Optional replacement for P2's two u16 band endpoints. Encode the
++    /// inclusive leftmost and rightmost X buckets in their unused high bits.
++    /// Coarsening only admits more faces. No depth or proof is quantized.
++    #[inline]
++    pub fn packed(&self, tri: [V; 3]) -> Option<[u16; 2]> {
++        let b = self.project(tri)?;
++        if b.first == b.end {
++            return Some(Self::MISS);
++        }
++        let endpoint = |x: u16, band: u16| {
++            let bucket = u32::from(x) >> self.x_shift;
++            u16::try_from((bucket << self.band_bits) | u32::from(band)).ok()
++        };
++        Some([endpoint(b.x0, b.first + 1)?, endpoint(b.x1 - 1, b.end)?])
++    }
++
++    #[inline]
++    fn unpack(&self, word: [u16; 2]) -> Option<FaceBin> {
++        if word == Self::MISS {
++            return Some(FaceBin::default());
++        }
++        let mask = (1u32 << self.band_bits) - 1;
++        let [a, b] = word.map(u32::from);
++        let first = (a & mask).checked_sub(1)?;
++        let end = b & mask;
++        let [w, h] = self.view.grid;
++        let x0 = (a >> self.band_bits) << self.x_shift;
++        let last = (b >> self.band_bits) << self.x_shift;
++        if first >= end || end > h.div_ceil(self.strip_rows) || x0 > last || last >= w {
++            return None;
++        }
++        Some(FaceBin {
++            x0: x0 as u16,
++            x1: (last + (1 << self.x_shift)).min(w) as u16,
++            first: first as u16,
++            end: end as u16,
++        })
++    }
++
++    /// Use this in BOTH CSR passes. None rejects the candidate.
++    #[inline]
++    pub fn packed_bands(&self, word: [u16; 2]) -> Option<[u16; 2]> {
++        Some(self.unpack(word)?.bands())
++    }
++
++    /// Use on this band's CSR list before fetching the triangle vertices.
++    /// A wrong band or a malformed record invalidates the whole job.
++    #[inline]
++    pub fn packed_touches_x(&self, word: [u16; 2], rect: Rect) -> Option<bool> {
++        if !valid_rect(&self.view, rect) {
++            return None;
++        }
++        let b = self.unpack(word)?;
++        let band = rect.y0 / self.strip_rows;
++        if band != (rect.y1 - 1) / self.strip_rows
++            || band < u32::from(b.first) || band >= u32::from(b.end)
++        {
++            return None;
++        }
++        Some(b.touches_x(rect))
++    }
++
+     /// Reuse only a private scratch allocation. A failure leaves no face
+     /// ids to consume. The caller must abort on None and recheck the same
+     /// live grant before committing, including after a successful fill.
+@@ -344,7 +417,7 @@
+     let exact = |v: f64| v.is_finite() && f64::from(v as f32) == v;
+     if n == 0
+         || n % PAGE_SIDE != 0
+-        || n / PAGE_SIDE > 2048
++        || n / PAGE_SIDE > COARSE_AXIS_MAX
+         || !(exact(pitch) && exact(offset))
+         || pitch <= 0.0
+         || f64::from(n) * pitch > f64::from(light07::Z_LIMIT)
+@@ -359,12 +432,9 @@
+     let quant = f64::from(n) * pitch * (8.0 * u) / (1.0 - 8.0 * u);
+     let along = dot(axis, sun).abs();
+     let drift = along * f64::from(light07::LIMIT);
+-    let eps = f64::from(light07::DIR_UNIT_EPS);
+-    // Bound every projected input BEFORE clipping, including off-screen
+-    // casters. The FP64 support functions use this same coordinate limit.
+-    (dot(axis, axis) - 1.0).abs() <= 2.0 * eps
+-        && along <= eps
+-        && (dot_bound + offset.abs() + light07::PAD) / pitch <= MAX_COORD
++    // C02 checks all six basis products. This additional bound covers the
++    // actual along-ray drift and every input before clipping to the grid.
++    (dot_bound + offset.abs() + light07::PAD) / pitch <= MAX_COORD
+         && dot_error + quant + drift < light07::PAD
+ }
+ 
+@@ -390,14 +460,98 @@
+     )
+     .is_ok()
+         && light07::guard_build(view.s).is_ok()
+-        && view.d == view.s.map(f64::from)
+-        && view.u == view.uf.map(f64::from)
+-        && view.v == view.vf.map(f64::from)
+-        && dot(view.u, view.v).abs() <= f64::from(light07::DIR_UNIT_EPS)
++        && light07::view_ok(view.s, view.uf, view.vf).is_ok()
++        && view.d.map(f64::to_bits) == view.s.map(f64::from).map(f64::to_bits)
++        && view.u.map(f64::to_bits) == view.uf.map(f64::from).map(f64::to_bits)
++        && view.v.map(f64::to_bits) == view.vf.map(f64::from).map(f64::to_bits)
+         && axis_supported(view.grid[0], view.dx, view.u0, view.u, view.d)
+         && axis_supported(view.grid[1], view.dy, view.v0, view.v, view.d)
+ }
+ 
++#[inline]
++fn valid_rect(view: &View, r: Rect) -> bool {
++    r.x0 < r.x1 && r.y0 < r.y1 && r.x1 <= view.grid[0] && r.y1 <= view.grid[1] && r.aligned()
++}
++
++/// Independent, opt-in daylight upper-only build. Out is the caller's
++/// private page rectangle, never a live DIR. No fine/cover/aux/near claim.
++/// Test one expanded coarse box per touched page and caster. Since it
++/// contains all 64 expanded fine boxes, a disjoint box excludes the whole
++/// page. A hit is only an upper bound; it does not establish coverage.
++pub fn coarse_day(
++    view: &View,
++    tris: &[V],
++    rect: Rect,
++    out: &mut [Coarse],
++    live: impl Fn() -> bool,
++) -> Option<u64> {
++    out.fill(Coarse::UNKNOWN);
++    let result = (|| {
++        if !live() || !supported(view) || light07::day_of(view.s) != Some(true)
++            || !valid_rect(view, rect) || tris.is_empty() || tris.len() % 3 != 0
++        {
++            return None;
++        }
++        let pages = rect.pages();
++        if pages.w().checked_mul(pages.h())? != out.len() {
++            return None;
++        }
++        let rx = light07::PAD / view.dx;
++        let ry = light07::PAD / view.dy;
++        let mut visits = 0u64;
++        for (i, tri) in tris.chunks_exact(3).enumerate() {
++            if i % 1024 == 0 && !live() {
++                return None;
++            }
++            let face = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])?;
++            let Some(span) = face.span(view, rect) else {
++                continue;
++            };
++            let p = span.pages();
++            visits = visits.checked_add((p.w() as u64).checked_mul(p.h() as u64)?)?;
++            if visits > MAX_VISITS {
++                return None;
++            }
++            let top = Upper::from_face(&face);
++            for y in p.y0..p.y1 {
++                if p.h() > 1 && !live() {
++                    return None;
++                }
++                let low = f64::from(y * PAGE_SIDE) - ry;
++                let high = f64::from((y + 1) * PAGE_SIDE) + ry;
++                let base = (y - pages.y0) as usize * pages.w() + (p.x0 - pages.x0) as usize;
++                for (x, dst) in (p.x0..p.x1).zip(&mut out[base..base + p.w()]) {
++                    let a = [f64::from(x * PAGE_SIDE) - rx, low];
++                    let b = [f64::from((x + 1) * PAGE_SIDE) + rx, high];
++                    let Some(z) = top.upper(a, b) else { continue };
++                    if !light07::zok(z) {
++                        return None;
++                    }
++                    if dst.state() == State::Unknown || z.total_cmp(&dst.hi).is_gt() {
++                        *dst = Coarse {
++                            hi: z, lo: light07::UNKNOWN[1], page: 0, seal: State::Upper as u32,
++                        };
++                    }
++                }
++            }
++        }
++        // Only a complete enumeration can turn an untouched entry into
++        // Empty. Nothing from an old page, mask or visibility list survived.
++        for dst in out.iter_mut() {
++            if dst.state() == State::Unknown {
++                *dst = Coarse {
++                    hi: light07::EMPTY[0], lo: light07::EMPTY[1], page: 0, seal: State::Empty as u32,
++                };
++            }
++        }
++        live().then_some(visits)
++    })();
++    if result.is_none() {
++        out.fill(Coarse::UNKNOWN);
++    }
++    result
++}
++
+ /// Build a private strip. The caller must sum the returned counts across
+ /// strips with checked_add and discard the candidate on any failure.
+ pub fn upper(view: &View, tris: &[V], rect: Rect, hi: &mut [f32]) -> Option<u64> {
+@@ -441,11 +595,7 @@
+     mut floor: Option<&mut [f32]>,
+ ) -> Option<u64> {
+     if !supported(view)
+-        || rect.x0 >= rect.x1
+-        || rect.y0 >= rect.y1
+-        || rect.x1 > view.grid[0]
+-        || rect.y1 > view.grid[1]
+-        || !rect.aligned()
++        || !valid_rect(view, rect)
+         || tris.is_empty()
+         || tris.len() % 3 != 0
+         || hi.len() != rect.w().checked_mul(rect.h())?
+@@ -518,16 +668,16 @@
+     p: V,
+     entry: Option<Coarse>,
+ ) -> bool {
+-    day_ready(key, frame) && entry_lit(key, frame, p, entry)
++    light07::route(frame) == light07::Route::Table
++        && day_ready(key, frame)
++        && entry_lit(frame, p, entry)
+ }
+ 
+ #[inline]
+ fn day_ready(key: &light07::LightKey, frame: &light07::FrameGen) -> bool {
+-    frame.binding_ok
+-        && light07::rt_gate(frame.optics_x)
+-        && frame.sun_w.is_normal()
+-        && light07::sun_gate(frame.sun_w)
+-        && light07::guard_build(frame.sun).is_ok()
++    // route / route_scene already checked the actual binding, core, lights
++    // (where provided), ticket, optics and sun.w before profile selection.
++    light07::guard_build(frame.sun).is_ok()
+         && light07::day_of(frame.sun) == Some(true)
+         && key.snapshot == frame.dir_snapshot
+         && key.epoch == frame.dir_epoch
+@@ -536,7 +686,6 @@
+ 
+ #[inline]
+ fn entry_lit(
+-    key: &light07::LightKey,
+     frame: &light07::FrameGen,
+     p: V,
+     entry: Option<Coarse>,
+@@ -546,18 +695,18 @@
+     };
+     // This entry is usable even with a zero-capacity fine pool. Binding
+     // and capacity checks stay with S6, including the real buffer lengths.
+-    if (e.page == 0) != (e.code() == 0) {
++    let state = e.state();
++    if (e.page == 0) != (e.code() == 0) || (state == State::Empty && e.page != 0) {
+         return false;
+     }
+-    let valid = match e.state() {
+-        State::Unknown => false,
+-        State::Empty => e.page == 0 && [e.hi, e.lo] == light07::EMPTY,
+-        // A partially valid page may use (+inf,-inf); its coarse bound
+-        // is unusable. Never use an absent page as an empty-cell signal.
+-        State::Upper => light07::zok(e.hi) && e.lo.to_bits() == light07::UNKNOWN[1].to_bits(),
+-        State::Cover => light07::zok(e.hi) && light07::zok(e.lo) && e.lo <= e.hi,
+-    };
+-    valid && light07::certify(key, frame, p, Some([e.hi, e.lo]), None) == light07::Cert::Lit
++    let o = light07::origin(p);
++    if !o.iter().copied().all(light07::in_domain) {
++        return false;
++    }
++    // Only the explicit Upper state permits -inf in the metadata. Never
++    // send it through a fine-cell classifier or replace it with EMPTY.
++    let z = light07::proj(o, frame.sun);
++    light07::classify_coarse(state as u32, e.hi, e.lo, z) == light07::Cert::Lit
+ }
+ 
+ /// Entry for callers with the full pass list and moving-light generation.
+@@ -578,5 +727,5 @@
+     if scene.passes.is_empty() || !day_ready(key, frame) {
+         return Err(light07::Route::Original);
+     }
+-    Ok(entry_lit(key, frame, p, entry))
++    Ok(entry_lit(frame, p, entry))
+ }
+--- a/patch.py
++++ b/patch.py
+@@ -1,23 +1,39 @@
+-"""Stage R3 S1 from the same snapshot as this script. M2 owns wiring."""
++"""R4 S1. M2 pins both files in the common source snapshot before assembly."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
++PAYLOAD_SHA = "e6c91df731a4177ffbd3f0c4dff844a95ace4237ddd5f76a4a11d0fee490157f"
+ 
++
++def _local_file(path: Path) -> bytes:
++    if (path.resolve(strict=True) != path or not path.is_file()
++            or path.stat().st_nlink != 1):
++        raise ValueError(f"S1 requires an unlinked local file: {path}")
++    return path.read_bytes()
++
++
++def _inputs():
++    script = Path(__file__).absolute()
++    if script.name != "patch.py" or script.parent.name != "S1":
++        raise ValueError("S1 requires its own script and payload")
++    # The parent of S1 may be a round, a frozen input or a delivery copy.
++    body = _local_file(script)
++    src = _local_file(script.with_name("upper.rs"))
++    if not body.startswith(b'"""R4 S1.') or not src.startswith(b"//! R02 07/S1 R4."):
++        raise ValueError("S1 requires the R4 pair")
++    if sha256(src).hexdigest() != PAYLOAD_SHA:
++        raise ValueError("S1 payload differs from this R4 patch")
++    return src, sha256(body).digest()
++
++
+ def apply(root: Path):
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+-    here = Path(__file__).absolute()
+-    source = here.with_name("upper.rs")
+-    if (here.parent.name != "S1" or here.resolve(strict=True) != here
+-            or source.resolve(strict=True) != source or not source.is_file()):
+-        raise ValueError("S1 requires a local, unredirected snapshot")
+-    src = source.read_bytes()
+-    if not src.startswith(b"//! R02 07/S1 R3."):
+-        raise ValueError("S1 requires the R3 source")
+-    root = Path(root).resolve(strict=True)
++    root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+-    if (work not in root.parents or work.resolve(strict=True) != work
+-            or apple.resolve(strict=True) != apple):
++    if (work not in root.parents or root.resolve(strict=True) != root
++            or apple.resolve(strict=True) != apple or not apple.is_dir()):
+         raise ValueError("S1 requires a real 218 clone below R02/work")
++    src, before = _inputs()
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+         ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+@@ -26,10 +42,14 @@
+         if anchor.resolve(strict=True) != anchor or sha256(anchor.read_bytes()).hexdigest() != digest:
+             raise ValueError(f"S1: drift in {rel}")
+     target = apple / "solar219"
++    dest = target / "upper.rs"
++    if target.is_symlink() or dest.is_symlink() or dest.exists():
++        raise ValueError("S1 refuses a redirected or occupied target")
++    if _inputs()[1] != before:
++        raise ValueError("S1 source snapshot changed during preflight")
+     target.mkdir(exist_ok=True)
+-    if target.resolve(strict=True) != target:
++    if target.resolve(strict=True) != target or not target.is_dir():
+         raise ValueError("S1 refuses a redirected solar219 directory")
+-    dest = target / source.name
+     with dest.open("xb") as out:
+         out.write(src)
+     return [dest]

@@ -1,0 +1,1286 @@
+--- /dev/null
++++ b/callbacks.py
+@@ -0,0 +1,70 @@
++"""Read only Build 221c fixed captures with completed group and signed CSV hashes."""
++import csv, hashlib, io, json, zlib
++from collections import Counter
++from pathlib import Path
++from static_check import D, OUT
++
++ROOT=D/'frames/b221/images'
++LOCK='844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7'
++
++def digest(data):return hashlib.sha256(data).hexdigest()
++def raw(p):
++    assert p.resolve(strict=True)==p and p.is_file() and 0<p.stat().st_size<=4194304
++    return p.read_bytes()
++
++def scan():
++    assert digest(raw(D/'packages/dev221c/proof/valid.json'))==LOCK
++    seen=set()
++    for done in sorted(ROOT.glob('*/finished.json')):
++        seals=json.loads(raw(done))['runs']
++        files=sorted(done.parent.glob('*/data/nora.csv'))
++        if not files:continue
++        assert len(seals)==len(set(seals))==len(files),done
++        for csvpath in files:
++            root=csvpath.parents[1]
++            ticket=raw(root/'complete.json')
++            assert digest(ticket) in seals
++            receipt=json.loads(ticket)
++            def signed(name):
++                body=raw(root/name)
++                assert receipt['hashes'][name]==digest(body)
++                return body
++            meta=json.loads(signed('run.json'))
++            app=json.loads(signed('data/nora219.json'))
++            assert meta['lock']==LOCK and meta['build']==221 and app['build']=='221'
++            assert app['mode']==meta['mode'] and app['mode'] in ('nora-stages','nora-photos')
++            assert meta['run']==app['run']==receipt['run'] and meta['run'] not in seen
++            seen.add(meta['run'])
++            assert meta['arm']==app['lab']['actual']==app['lab']['requested']
++            assert app['period']==meta['period'] in (0,1) and app['quality']==meta['quality']
++            assert app['rows']==690 and app['interrupted'] is False
++            body=signed('data/nora.csv')
++            assert app['files_crc32']['nora.csv']==f'{zlib.crc32(body):08x}' and body.endswith(b'\n')
++            rows=list(csv.DictReader(io.StringIO(body.decode()),strict=True))
++            assert len(rows)==690
++            missing=[]; undisplayed=[]
++            for i,r in enumerate(rows,1):
++                assert r['serial']==str(i) and r['present_seen'] in ('1','0') and r['displayed'] in ('1','0')
++                if r['present_seen']!='1':missing.append(i)
++                elif r['displayed']=='0':undisplayed.append(i)
++            yield (str(root.relative_to(ROOT)),meta['run'],meta['arm'],meta['mode'],meta['period'],meta['quality'],
++                   len(rows),len(missing),'|'.join(map(str,missing)),rows[-1]['present_seen'],len(undisplayed),
++                   digest(ticket),digest(body))
++
++def check():
++    out=io.StringIO()
++    writer=csv.writer(out,lineterminator='\n')
++    writer.writerow('folder run arm mode period quality rows missing missing_serials final_seen seen_but_undisplayed receipt_sha256 nora_sha256'.split())
++    by_group=Counter()
++    for row in scan():
++        writer.writerow(row)
++        by_group[row[2],row[4]]+=1
++        if row[7] or row[2] in ('VS','VO'):print(row[0],row[6:11])
++    assert sum(by_group.values())>0
++    for k,n in sorted(by_group.items()): print(k,n,'sealed runs')
++    return out.getvalue()
++
++if __name__=='__main__':
++    if not __debug__:raise SystemExit('requires assertions')
++    path=Path(__file__).with_name('callbacks.csv')
++    assert path.read_text()==check(),'new or changed evidence'
+--- a/check.sh
++++ b/check.sh
+@@ -8,7 +8,7 @@
+   rustc --edition 2021 --test "$name.rs" -o "$TMPDIR/$name-tests"
+   "$TMPDIR/$name-tests" | sed -E 's/; finished in [^ ]+$//'
+ done
+-for name in test_host test_shaders static_check test_aborts test_witness test_mirror test_patch test_lifecycle test_proof test_receipt; do
++for name in test_host test_joint callbacks test_shaders static_check test_aborts test_witness test_mirror test_patch test_lifecycle test_proof test_receipt; do
+   echo "$name"
+   python3 -B "$name.py" 2>&1 | sed -E 's/; finished in [^ ]+$//;s/^(Ran [0-9]+ tests) in [^ ]+$/\1/'
+ done
+--- a/host_hooks.py
++++ b/host_hooks.py
+@@ -1,12 +1,36 @@
+ """Optional I2 handoff. Pure text only; no writes, launch or device access."""
++from hashlib import sha256
++from pathlib import Path
++import inspect
++import runpy
++from types import SimpleNamespace
++
++I2=Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/01/input/I2')
++PINS={
++    'patch.py':'0f2f70fd256e0ed02706b32e532a55fbacd8a882667c44d6eea379a83513b5e3',
++    'ledger_patch.py':'c829709b46cb5990e5ce60b496d8289bf419e8ddd96cf7ac7c936da249f9cc4f',
++    'ledger_guard.py':'4346267252c4870e463addb17fc0ec9cd274060d1d8d027d5123911160b465b8',
++    'duo-nora.py':'08d61f096fc3b4528642db1919589d4d3e4c874003ea90c0d0fd3eb74daa9fd1',
++}
++
++
++def pinned(name):
++    p=I2/name
++    if p.is_symlink() or sha256(p.read_bytes()).hexdigest()!=PINS[name]:
++        raise ValueError('I2 drift '+name)
++    return p
++
++
+ def one(src,anchor,replacement):
+     if src.count(anchor)!=1:
+         raise ValueError('I2 argument forwarding anchor drift')
+     return src.replace(anchor,replacement)
+ 
+ 
+-def forward(nora_source, flight_source):
++def forward(nora_source, flight_source, *, merge=False):
+     """I2 owner may apply to its *already transformed* strings in a diagnostic clone."""
++    if nora_source!=pinned('duo-nora.py').read_text() or type(merge) is not bool:
++        raise ValueError('expected I2 R5 and explicit VM build choice')
+     if '--v3-proof' in nora_source or '--v3-proof' in flight_source:
+         raise ValueError('V3 already forwarded')
+     parse='    opts=parser.parse_args()'
+@@ -17,6 +41,10 @@
+             not opts.v3_proof or opts.mode!='nora-stages' or opts.arm!='VO' or
+             opts.recover_run or opts.offline):
+         parser.error('V3 requires nora-stages VO --v3-proof and a fresh run')""")
++    # VM is a separate source variant. No new app switch.
++    nora_source=one(nora_source,parse,parse+'\n    opts.v3_merge='+str(merge)+' and opts.v3_proof')
++    nora_source=one(nora_source,'            opts.recover_run or opts.offline):',
++                    '            opts.recover_run or opts.offline or (opts.v3_merge and opts.v3_hiz)):')
+     select="        args += ['--experiment219', opts.arm]"
+     flight_source=one(flight_source,select,select+"""
+         if getattr(opts,'v3_proof',False):
+@@ -28,60 +56,91 @@
+     return nora_source,flight_source
+ 
+ 
+-def barrier(lines, mode, run, now, expires=None, exited=False):
+-    """Pure transition on complete log lines. Caller owns the clock and process."""
+-    import math
+-    import re
+-    if not math.isfinite(now) or (expires is not None and
+-            (not math.isfinite(expires) or not 0 < expires-now <= 5)):
+-        raise TimeoutError("V219 terminal marker missing or late")
+-    if not re.fullmatch("[A-Za-z0-9-]{1,48}",run) or mode not in ("nora-stages","nora-photos"):
+-        raise ValueError("invalid fixed V219 request")
+-    if any(s.startswith(("Duo save error","Duo photo error","Duo219 stale","Metal submission error",
+-                         "Metal render target allocation failed","V3 INVALID","V1 invalid",
+-                         "V1 staging rejected","V1 receipt unavailable","V1 plan rejected",
+-                         "Duo capture allocation failed")) for s in lines):
+-        raise RuntimeError("V219 error precedes collection")
+-    starts = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo start")]
+-    done = [(i,s) for i,s in enumerate(lines) if s.startswith("Duo done")]
+-    close = [(i,s) for i,s in enumerate(lines) if s.startswith("V219 closed")]
+-    if (len(starts)>1 or len(done)>1 or len(close)>1 or
+-            starts and not re.fullmatch(fr"Duo start mode={mode} run={run} legs=[1-9][0-9]*", starts[0][1]) or
+-            done and (not starts or starts[0][0]>=done[0][0] or done[0][1]!="Duo done rows=690 interrupted=false") or
+-            close and (not done or done[0][0]>=close[0][0] or close[0][1]!="V219 closed valid=true") or
+-            expires is not None and not done):
+-        raise RuntimeError("V219 conflicting, missing or out-of-order receipt")
+-    if close:
+-        return True, expires
+-    if exited:
+-        raise RuntimeError("console exited before terminal receipt")
+-    return False, now+5 if done and expires is None else expires
++def _embedded_receipt(raw,opts,run,now,expires=None,exited=False):
++    """Embedded beside I2. Treat a public terminal as an exact, ordered verdict."""
++    if not isinstance(raw,bytes) or len(raw)>4194304:
++        raise ValueError('invalid console size')
++    if any(type(getattr(opts,k,False)) is not bool for k in ('v3_proof','v3_hiz','v3_merge')):
++        raise ValueError('bad proof flag')
++    errors=(b'Duo save error',b'Duo photo error',b'Duo219 stale',b'Metal submission error',
++            b'Metal render target allocation failed',b'V3 INVALID',b'V1 invalid',
++            b'V1 staging rejected',b'V1 receipt unavailable',b'V1 plan rejected',
++            b'Duo capture allocation failed')
++    if any(key in raw for key in errors):
++        raise RuntimeError('V219 error precedes collection')
++    try:
++        seal,deadline=_i2_receipt(raw,opts,run,now,expires,exited)
++    except (TypeError,KeyError,AttributeError) as e:
++        raise ValueError('malformed terminal field') from e
++    if seal is not None:
++        state=ledger_state(raw)
++        revision=getattr(opts,'v3_c03_revision',None)
++        if revision is not None and (type(revision) is not int or revision!=(6 if 'unexpected' in state else 5)):
++            raise RuntimeError('wrong C03 terminal revision')
++        if deadline is None:
++            deadline=now+5
++        expected=['V1','V3'] if getattr(opts,'v3_proof',False) else ['V1']
++        if state['expected']!=expected or [p['name'] for p in state['parts']]!=expected:
++            raise RuntimeError('wrong V registration order')
++    return seal,deadline
+ 
+ 
+-def after_flush(flight):
+-    """I2 may apply once, only to a separate text snapshot. Never launches anything."""
+-    import inspect
+-    if 'V219 closed' in flight or 'def barrier(' in flight:
+-        raise ValueError("duplicate close barrier")
+-    start='            deadline = time.monotonic() + 700'
+-    stop="                if any(s.startswith(stop) for s in lines):"
+-    marker=r"""                if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
+-                    break"""
+-    if not flight.index(start)<flight.index(marker)<flight.index(stop)<flight.index("device', 'copy', 'from",flight.index(start)):
+-        raise ValueError("collector copy order drift")
+-    before="""            expires = None
+-            ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')
+-            def checked_barrier(lines,mode,run,now,expires,exited):
+-"""
+-    body=inspect.getsource(barrier).split('\n',1)[1]
+-    before+=''.join('            '+line+'\n' for line in body.splitlines())
+-    flight=one(flight,start,before+start)
+-    read="                lines = log.read_text(errors='replace').splitlines()"
+-    flight=one(flight,read,"""                text = log.read_text(errors='replace')
+-                lines = (text.rpartition('\\n')[0] if ledger else text).splitlines()""")
+-    flight=one(flight,marker,"""                if ledger:
+-                    ready,expires=checked_barrier(lines,opts.mode,run,time.monotonic(),expires,proc.poll() is not None)
+-                    if ready:
+-                        break
+-                elif """+marker.split('if ',1)[1])
+-    return one(flight,stop,"                if not ledger and any(s.startswith(stop) for s in lines):")
++def guard_source():
++    # Give the prefix-only predicate a private name. No caller may collect on V219 alone.
++    source=pinned('ledger_guard.py').read_text()
++    source=one(source,'def barrier(', 'def _v_prefix(')
++    source=one(source,'ready,deadline=barrier(', 'ready,deadline=_v_prefix(')
++    source=one(source,'def ledger_receipt(', 'def _i2_receipt(')
++    # C03 R6 extends schema 2 with an explicit unexpected-part set.
++    key="set(state)!=set('schema valid lock registered expected missing duplicate late parts requested actual seal'.split())"
++    source=one(source,key,"(set(state)-{'unexpected'})!="+key.split("!=",1)[1]+" or state.get('unexpected',[])!=[]")
++    wrapper=one(inspect.getsource(_embedded_receipt),'def _embedded_receipt(', 'def ledger_receipt(')
++    return source+'\n\n'+wrapper
++
++
++def ledger_receipt(raw,opts,run,now,expires=None,exited=False):
++    return guard()['ledger_receipt'](raw,opts,run,now,expires,exited)
++
++
++def guard():
++    scope={}
++    exec(compile(guard_source(),'frozen-I2-plus-V3','exec'),scope)
++    return scope
++
++
++def barrier(text,mode,run,now,expires=None,exited=False,*,arm,proof=False,hiz=False,merge=False,c03=None):
++    """Raw cumulative bytes or text including LF. Numeric steps supplied by caller."""
++    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_hiz=hiz,v3_merge=merge,v3_c03_revision=c03)
++    raw=text.encode() if isinstance(text,str) else text
++    seal,deadline=ledger_receipt(raw,opts,run,now,expires,exited)
++    return seal is not None,deadline
++
++
++def after_flush(flight,*,c03=None):
++    """Single text transformation only. Never calls record, apply or change."""
++    if 'def ledger_receipt(' in flight or 'V219 closed' in flight or 'def barrier(' in flight:
++        raise ValueError('duplicate collector')
++    if c03 is not None and (type(c03) is not int or c03 not in (5,6)):
++        raise ValueError('unsupported C03 revision')
++    pinned('patch.py')
++    guard_text=pinned('ledger_guard.py').read_text()
++    transform=runpy.run_path(str(pinned('ledger_patch.py')))['transform']
++    cooked=one(transform(flight),guard_text,guard_source())
++    cooked=one(cooked,'            expires = None\n','            expires = None\n            previous = b""\n')
++    cooked=one(cooked,'                    snapshot=log.read_bytes()', '''                    snapshot=log.read_bytes()
++                    if not snapshot.startswith(previous):
++                        raise RuntimeError('Ledger truncated or replaced')
++                    previous=snapshot''')
++    # Do not let an absent --arm field or another mode bypass the gate for V3.
++    entry="    ledger = opts.mode in ('nora-stages','nora-photos') and getattr(opts,'arm','') in ('VS','VO')"
++    cooked=one(cooked,entry,entry+'''
++    if getattr(opts,'v3_proof',False) and (not ledger or opts.mode!='nora-stages' or opts.arm!='VO'):
++        raise ValueError('V3 needs fixed VO')
++    ledger_variant(opts)'''+('' if c03 is None else f'\n    if ledger: opts.v3_c03_revision={c03}'))
++    anchors=['seal,expires=ledger_receipt(snapshot','if seal is not None:\n                        break',
++             "device', 'copy', 'from", 'again,_=ledger_receipt(tail','ledger_files(output/',
++             'proc.wait(timeout=15)','final=log.read_bytes()','ledger_receipt(final,']
++    if any(cooked.count(a)!=1 for a in anchors) or [cooked.index(a) for a in anchors]!=sorted(cooked.index(a) for a in anchors):
++        raise ValueError('collector ordering drift')
++    compile(cooked,'offline-flight-text','exec')
++    return cooked
+--- a/package_patch.py
++++ b/package_patch.py
+@@ -1,4 +1,4 @@
+-"""Export only the V3 delta over the frozen, preceding transforms (R5 V1, R3 I2/I1/C03/G1 GC3)."""
++"""Export only the V3 delta over the frozen, preceding transforms (R6 V1, frozen R5 I2/I1/C03, G1 GC3)."""
+ import difflib
+ from pathlib import Path
+ from hashlib import sha256
+@@ -36,21 +36,43 @@
+ def offline_delta():
+     source=sc.PEER/'V3'
+     chunks=[]
+-    for name in sorted(['patch.py','merge_probe.py','host_hooks.py','verify.py','v3.rs','v3_close.rs',
+-                        'tail_io.rs','v3_merge.rs','v3_vb.rs','mirror/mod.rs','mirror/audit.rs',
+-                        'mirror/v1.rs','mirror/indices.rs']):
++    for name in sorted({str(p.relative_to(patch.HERE)) for pattern in
++                        ('*.py','*.rs','*.sh','*.metal','mirror/*.rs') for p in patch.HERE.glob(pattern)}):
+         old=(source/name).read_text() if (source/name).is_file() else ''
+         new=(patch.HERE/name).read_text()
+         assert old.endswith('\n') or not old
+         assert new.endswith('\n')
+         chunks.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),
+                       fromfile='a/'+name if old else '/dev/null',tofile='b/'+name))
+-    out=patch.HERE/'from-r4.patch'
++    out=patch.HERE/'from-r5.patch'
+     out.write_text(''.join(chunks))
+     print(out.name,len(chunks),'lines',sha256(out.read_bytes()).hexdigest())
+ 
++def collector_sources():
++    # Return text only. No recorder code is executed or installed.
++    import host_hooks as hh
++    i2=sc.module(sc.OPS/'I2')
++    files=(i2.NORA,i2.FLIGHT)
++    before={n:i2.transform(n,(sc.D/'baseline/src218'/n).read_text()) for n in files}
++    nora,flight=hh.forward(*(before[n] for n in files))
++    return before,{i2.NORA:nora,i2.FLIGHT:hh.after_flush(flight,c03=5)}
++
++
++def collector_patch():
++    before,after=collector_sources()
++    chunks=[]
++    for n in sorted(after):
++        chunks.extend(difflib.unified_diff(before[n].splitlines(True),after[n].splitlines(True),
++                                          fromfile='a/'+n,tofile='b/'+n))
++        print(n,'before',sha256(before[n].encode()).hexdigest(),'after',sha256(after[n].encode()).hexdigest())
++    out=patch.HERE/'collector.patch'
++    out.write_text(''.join(chunks))
++    print(out.name,len(chunks),'lines',sha256(out.read_bytes()).hexdigest())
++
++
+ if __name__=='__main__':
+     offline_delta()
++    collector_patch()
+     delta(False)
+     delta(True)
+     delta(False,True)
+--- a/patch.py
++++ b/patch.py
+@@ -128,6 +128,9 @@
+             }else{super::v3::abort("no scene at finalization");}
+         }
+         eprintln!("V219 closed valid={valid}");
++        if super::v3::launched() {
++            super::lab218::close_part("V3", valid);
++        }
+     }
+     pub(super) fn abort_v3(&mut self,why:&str) {
+         if super::v3::launched() {
+@@ -225,6 +228,59 @@
+     return src.replace(old, new)
+ 
+ 
++# Immutable I2 R5 finalizer. Only an increased grace may differ.
++_FINISHED="""    pub fn finished(&mut self, now: Instant) -> bool {
++        if self.end.is_none() {
++            if let Some(probe) = &mut self.probe219 { probe.finish_power(); }
++        }
++        if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
++            return false;
++        }
++        super::stages::reset();
++        match self.flush() {
++            Ok(()) => eprintln!(
++                "Duo done rows={} interrupted={}",
++                self.frames.len(),
++                self.interrupted
++            ),
++            Err(e) => eprintln!("Duo save error {e}"),
++        }
++        true
++    }
++"""
++
++
++def check_grace(trial):
++    start=_FINISHED.splitlines(True)[0]
++    end='    fn flush(&self) -> io::Result<()> {'
++    if trial.count(start)!=1 or trial.count(end)!=1:
++        raise ValueError('ambiguous Trial::finished or flush')
++    body=trial[trial.index(start):trial.index(end)]
++    pattern=re.escape(_FINISHED).replace('800',r'([1-9][0-9]{0,19})')
++    match=re.fullmatch(pattern,body)
++    if not match or not 800<=int(match[1])<2**64:
++        raise ValueError('V3 callback grace below 800 ms or Trial::finished order drift')
++    return int(match[1])
++
++
++def joint_hook(mod,render):
++    target="""                if t.finished(now) {
++                    self.trial = None;"""
++    public="                    lab218::trial_closed();"
++    if (target+'\n'+public not in mod or mod.count('lab218::trial_closed(')!=1
++            or mod.count('if t.finished(now)')!=1
++            or any(k in mod+render for k in ('lab218::close_part(', 'lab218::close_part_artifacts(',
++                                             'geometry::v219::finish(', 'V219 closed', 'finalize_v3('))):
++        raise ValueError('C03 finalizer missing, out of order, or V ledger already installed')
++    return one(mod,target,"""                if t.finished(now) {
++                    if matches!(lab218::arm(), lab218::Arm::VS | lab218::Arm::VO) {
++                        let v1_ok = geometry::v219::finish();
++                        lab218::close_part("V1", v1_ok);
++                        self.gpu.finalize_v3(v1_ok);
++                    }
++                    self.trial = None;""")
++
++
+ def hooks(mod, scene, render, vb=False):
+     if 'mod v3;' in mod or 'v3_probe' in scene or 'V3-219' in render:
+         raise ValueError("V3 already installed")
+@@ -238,11 +294,9 @@
+     mod = one(mod,init_lab,init_lab+'\n        let trial=if v3::init(&args,trial.is_some()){trial}else{None};')
+     bg='        if !on {\n            if let Some(t) = self.trial.as_mut() {'
+     mod=one(mod,bg,'        if !on {\n            self.gpu.abort_v3("background");\n            if let Some(t) = self.trial.as_mut() {')
+-    for old,why in [('            let Some(s) = self.session.as_mut() else {\n                self.trial = None;', 'lost session'),
+-                    ('                if t.finished(now) {\n                    self.trial = None;', 'trial ended before seal')]:
+-        mod=one(mod,old,old.replace('self.trial = None;',f'self.gpu.abort_v3("{why}"); self.trial = None;'))
+-    mod=one(mod,'self.gpu.abort_v3("trial ended before seal"); self.trial = None;',
+-            'let v1_ok = matches!(lab218::arm(),lab218::Arm::VO|lab218::Arm::VS) && geometry::v219::finish();\n                    self.gpu.finalize_v3(v1_ok);\n                    self.trial = None;')
++    lost='            let Some(s) = self.session.as_mut() else {\n                self.trial = None;'
++    mod=one(mod,lost,lost.replace('self.trial = None;', 'self.gpu.abort_v3("lost session"); self.trial = None;'))
++    mod=joint_hook(mod,render)
+     field = '    pub(super) experiment218: super::lab218::Stats,'
+     init = '            experiment218: Default::default(),'
+     scene = one(scene, field, field+'\n    pub(super) v3_probe: Option<Box<super::v3::Probe>>,\n    pub(super) v3_active: bool,')
+@@ -275,6 +329,7 @@
+ 
+ def prepare(read,vb=False):
+     """Static assembly only. Refuse stale or mixed C04 and V1 sources."""
++    check_grace(read("trial.rs"))
+     if hashlib.sha256(read("c04b219.rs").encode()).hexdigest()!="4e5e3525748dc59b4c561f5cd835bb6102f1a55d0e7b9ce7566558d88e072d07":
+         raise ValueError("R5 C04 identity mismatch")
+     frozen()
+@@ -449,7 +504,7 @@
+ 
+ 
+ def _target(root):
+-    """R5 override: never emit to a project, work clone, package or older job."""
++    """R6 override: never emit to a project, work clone, package or older job."""
+     root=Path(root).absolute()
+     apple=root/'graphics/src/apple'
+     if (HERE/'tmp' not in root.parents or '..' in root.parts or
+--- a/pin.py
++++ b/pin.py
+@@ -1,61 +1,73 @@
+-"""Read-only during review. Refuse drift in the approved peer set and original reviews."""
++"""Only the V3 directory may receive manifests. Review/peer snapshots are read-only."""
++from hashlib import sha256
+ from pathlib import Path
+-from hashlib import sha256
+-from static_check import J, D, REAL, PEER
+ import sys
++from static_check import J, D, REAL, PEER, OPS
++from host_hooks import PINS
+ 
+ HERE=J/'V3'
+-R4=J.parent/'R4'
+-ops=D/'jobs/01/R3'
+-engine=Path('.')
+-manual=Path('/Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md')
++ENGINE=Path('.')
++MANUAL=Path('/Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md')
+ def digest(p):return sha256(p.read_bytes()).hexdigest()
+ def files(parent,names):return [parent/n for n in names.split()]
+ def manifest(name,paths):
+     path=HERE/name
+     text=''.join(f'{digest(p)}  {p}\n' for p in sorted(set(paths)))
+     if sys.argv[1:]==['--freeze']:
+-        with path.open('x') as stream: stream.write(text)
++        with path.open('x') as stream:stream.write(text)
+     if text!=path.read_text():
+         raise ValueError('drift '+name+' '+str(sorted(set(text.splitlines())-set(path.read_text().splitlines()))))
+     print(name,len(text.splitlines()),'pinned')
++
++def read_list(p):
++    return {n:h for h,n in (line.split(None,1) for line in p.read_text().splitlines())}
++
+ def check():
++    if not __debug__ or not sys.dont_write_bytecode:
++        raise SystemExit('Use python3 -B with assertions')
+     review=PEER.parent
+-    review_files=files(R4,'N05/report.md J05/report.md')+files(review,'decision.md input.sha256')
+-    assert [digest(p) for p in (review_files[0],review_files[1],review_files[3],manual)]==[
+-        '4c3bfda03727aa2d48513fe8eac03e9250c393c4a7b7835aedf0ca712d22d422',
+-        '1008d8826536c1c1c08a7914b16077e7f1c5c200e5417df88556de6ce2f20e2a',
+-        '16d671a17930d69f496d478615f7c25c0344f050cedea7b8b539193e7075414b',
+-        'a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc']
+-    for p in (review_files[0],review_files[1],review_files[3]):
+-        assert digest(p) in review_files[2].read_text()
+-    review_files+=files(engine,'AGENTS.md Architecture/DevelopmentCycle.md Architecture/DynamicWorldCache.md bench/render032/CONTRACT.md')
+-    review_files+=[manual]+files(D/'baseline','218.sha256 A1.sha256')
+-    manifest('review-inputs.sha256',review_files)
+-    frozen={n:h for h,n in (s.split(None,1) for s in (review/'input.sha256').read_text().splitlines())}
+-    for name,sha in frozen.items():
+-        if name.startswith('V3/') or name in ('C04/src/c04b219.rs','V1/c04b219.rs','V2/partners.sha256'):
+-            assert digest(PEER/name)==sha,name
+-    for name in ('v3_close.rs','minimal-vb.patch'):
+-        sha=frozen['V3/'+name]
+-        assert sha not in (PEER/'V2/partners.sha256').read_text()
+-        assert sha+'  jobs/05/R4/V3/'+name in (J/'V2/partners.sha256').read_text()
+-        assert digest(R4/'V3'/name)==sha
+-    peers=files(ops,'I1/patch.py I2/patch.py I2/motion_patch.py I2/duo-nora.py I2/duo-meter-export.py I2/selftest.py C03/patch.py')
++    originals=files(D/'jobs/05/R5','N05/report.md J05/report.md')
++    inputs=originals+[review/'input.sha256',OPS.parent/'input.sha256',MANUAL]+files(D/'baseline','218.sha256 A1.sha256')
++    assert list(map(digest,inputs))==[
++        'd1e6e6fcb925478a5c393b23baf7bd1b43b8e5062de295a59ad2ad576b268dff',
++        '26393c624de87d7795e4cfad50f4d44828269c6ee74f98c138ef000cf776e4f0',
++        'c0a3cb9ddfce2aa13625fe55ba2db627fff36fb510462067daba7a86525344a8',
++        '6e204c3a309c5292fed3a6daa3f993ddda326edd81e981184f1376497808388b',
++        'a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc',
++        '82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6',
++        '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513']
++    assert all(digest(p) in (review/'decision.md').read_text() for p in inputs[:3])
++    inputs+=[review/'decision.md',OPS.parent/'decision.md']
++    inputs+=files(ENGINE,'AGENTS.md Architecture/DevelopmentCycle.md Architecture/DynamicWorldCache.md bench/render032/CONTRACT.md')
++    for folder,n in [(PEER,179),(OPS,154)]:
++        index=read_list(folder.parent/'input.sha256')
++        assert len(index)==n
++        for name,h in index.items():
++            assert digest(folder/name)==h,name
++        print(folder,n,'original inputs checked')
++    frozen=read_list(review/'input.sha256')
++    peers=files(OPS,'I1/patch.py I2/patch.py I2/probe.rs I2/motion_patch.py I2/duo-nora.py I2/duo-meter-export.py I2/selftest.py I2/ledger_guard.py I2/ledger_patch.py C03/patch.py C03/src/lab218_tail.rs')
++    peers+=list((OPS/'C03/src/edits').glob('*'))
++    assert all(digest(OPS/'I2'/name)==sha for name,sha in PINS.items())
+     peers+=files(D/'jobs/02/R3/G1','patch.py gp219.rs')
+-    peers+=files(REAL/'platform/Apple','duo-flight.py duo-nora.py')
+     peers+=files(REAL/'graphics/src','world/survey.rs apple/c04b219.rs')
+-    peers+=files(J,'V1/patch.py V1/v219.rs V1/c04b219.rs V1/mirror/mirror_parent.rs V1/mirror/c04mirror219.rs C04/src/c04b219.rs C04/src/c04mirror219.rs V2/interface.sha256 V2/partners.sha256')
++    peers.append(REAL.parent/'valid.json')
++    peers+=files(J,'V1/patch.py V1/v219.rs V1/c04b219.rs V1/mirror/mirror_parent.rs V1/mirror/c04mirror219.rs C04/src/c04b219.rs C04/src/c04mirror219.rs V2/interface.sha256')
+     peers+=files(J/'V2','patch.py hiz219.rs hiz219.metal hiz_math.rs')
+     for p in files(J,'V1/c04b219.rs C04/src/c04b219.rs'):
+         assert digest(p)==frozen['V1/c04b219.rs']==frozen['C04/src/c04b219.rs']
+-    assert digest(J/'V1/mirror/c04mirror219.rs')==digest(J/'C04/src/c04mirror219.rs')
++    assert digest(J/'V1/mirror/c04mirror219.rs')==digest(J/'C04/src/c04mirror219.rs')==frozen['C04/src/c04mirror219.rs']
+     assert digest(REAL/'graphics/src/apple/c04b219.rs')!=frozen['C04/src/c04b219.rs']
+-    for line in (J/'V2/interface.sha256').read_text().splitlines():
+-        h,n=line.split()
++    for n,h in read_list(J/'V2/interface.sha256').items():
+         assert digest(J/'V2'/n)==frozen['V2/'+n]==h
+-    peers+=files(Path('/Volumes/SkyArcStorage/Diagnostics/Metal217/duo-now/runs/dSta11/data'),'flight.csv nora.csv route218.csv')
++    baseline=read_list(D/'baseline/218.sha256')
++    names='scene geometry render pipeline mod trial host lab218 inputs notes ui trace'
++    for n in ['graphics/src/apple/'+x+'.rs' for x in names.split()]+['platform/Apple/duo-flight.py','platform/Apple/duo-nora.py']:
++        path=D/'baseline/src218'/n
++        assert digest(path)==baseline[n]
++        peers.append(path)
++    peers+=files(Path('/Volumes/SkyArcStorage/Diagnostics/Metal217/duo-now/runs/dSta11/data'),'flight.csv nora.csv route218.csv stages.csv')
++    manifest('review-inputs.sha256',inputs)
+     manifest('partners.sha256',peers)
+-    print('R4 V2 stale pins identified, R5 V2 references the two correct R4 originals')
+-    print('C04 main R4/R5',frozen['C04/src/c04b219.rs'],'mirror R5',digest(J/'V1/mirror/c04mirror219.rs'))
++    print('C04 main',frozen['C04/src/c04b219.rs'],'mirror',frozen['C04/src/c04mirror219.rs'])
+ if __name__=='__main__':check()
+--- a/static_check.py
++++ b/static_check.py
+@@ -10,7 +10,8 @@
+ D=patch.WORK.parent
+ BASE=D/'baseline/src218/graphics/src/apple'
+ J=patch.HERE.parent
+-PEER=D/"reviews/R4/05/input"
++PEER=D/"reviews/R5/05/input"
++OPS=D/"reviews/R5/01/input"
+ OUT=patch.HERE/'tmp'
+ def module(p):
+     spec=importlib.util.spec_from_file_location(p.name,p/'patch.py')
+@@ -19,14 +20,14 @@
+     return m
+ 
+ REAL=D/'packages/dev221c/proof/src'
+-def before(vb,edge=False,peers=J):
++def before(vb,edge=False,peers=J,c03_path=OPS/'C03',gp=True):
+     import hashlib
+-    i2=module(D/'jobs/01/R3/I2')
+-    files={n:(BASE/n).read_text() for n in ('scene.rs','geometry.rs','render.rs','pipeline.rs','mod.rs','trial.rs')}
+-    files['trial.rs']=i2.trial(files['trial.rs'])
+-    files['ui.rs']=module(D/'jobs/01/R3/I1').transform('ui.rs',(BASE/'ui.rs').read_text())
++    i2=module(OPS/'I2')
++    files={n:(BASE/n).read_text() for n in ('scene.rs','geometry.rs','render.rs','pipeline.rs','mod.rs','trial.rs','host.rs','lab218.rs','inputs.rs','notes.rs')}
++    files['trial.rs']=i2.transform(i2.TRIAL,files['trial.rs'])
++    files['ui.rs']=module(OPS/'I1').transform('ui.rs',(BASE/'ui.rs').read_text())
+     assert 'graphics/src/apple/render.rs' not in i2.FILES
+-    i1=module(D/'jobs/01/R3/I1')
++    i1=module(OPS/'I1')
+     v1=module(peers/'V1')
+     for name,sha in v1.INPUTS.items():
+         assert hashlib.sha256((D/'baseline/src218'/name).read_bytes()).hexdigest()==sha,name
+@@ -36,15 +37,20 @@
+     # C03.apply first preflights then invokes I2.apply_hooks and I1.apply_hooks,
+     # only then writes C03's own shared edits. No hook touched render before V1.
+     files['render.rs']=i2.render(files['render.rs'])
+-    for f in ('render.rs','mod.rs'):
++    for f in ('render.rs','mod.rs','host.rs'):
+         files[f]=i1.hooks_source(f,files[f],False)
+-    for f,a,b in module(D/'jobs/01/R3/C03')._edits():
++    c03=module(c03_path)
++    for f,a,b in c03._edits():
+         if Path(f).name in files:
+             files[Path(f).name]=patch.one(files[Path(f).name],a,b)
++    for f,tail in c03._appends():
++        files[Path(f).name]+=tail
++    assert 'pub(super) fn close_part(' in files['lab218.rs']
++    assert 'pub(super) fn trial_closed(' in files['lab218.rs']
+     g1=module(D/'jobs/02/R3/G1')
+     for name,_,_ in g1.host_edits()+g1.installed_edits():
+         if name not in files: files[name]=(BASE/name).read_text()
+-    files=g1.host_sources(files,g3=True,gc3=True)
++    if gp: files=g1.host_sources(files,g3=True,gc3=True)
+     if vb:
+         for line in (J/'V2/interface.sha256').read_text().splitlines():
+             sha,name=line.split()
+@@ -76,9 +82,10 @@
+     except ValueError: pass
+     else: raise AssertionError('duplicate hook')
+     files.update(additions)
+-    motion=runpy.run_path(str(D/'jobs/01/R3/I2/motion_patch.py'))['transform']
++    motion=runpy.run_path(str(OPS/'I2/motion_patch.py'))['transform']
+     expanded=motion(files['trial.rs'])
+     assert motion(expanded,undo=True)==files['trial.rs']
++    assert patch.check_grace(expanded)==800
+     assert ('v3_merge.rs' in files)==merge
+     assert ('v3_vb.rs' in files)==vb
+     assert ('EDGE_ENABLED: bool = true' in files['v219.rs'])==edge
+@@ -115,6 +122,7 @@
+ pub fn lib_origin(_:u8)->&'static str{unimplemented!()}
+ pub fn lib_sha(_:u8)->&'static str{unimplemented!()}
+ pub fn lib_note(_:u8)->&'static str{unimplemented!()}
++pub fn close_part(_:&'static str,_:bool){}
+ pub fn partial()->&'static str{unimplemented!()}
+ pub fn seal()->String{unimplemented!()}
+ #[derive(Copy,Clone)]pub struct Stats{pub library:u8,pub batches:u32,pub rejected:u32,pub triangles:u64,pub selected:u64}}
+--- a/test_host.py
++++ b/test_host.py
+@@ -1,57 +1,132 @@
+-"""Execute only the in-memory console loop against integer steps. No process or clock."""
++"""Exercise emitted guard and console loop only. Integer steps, no process or clock."""
+ from types import SimpleNamespace
+ from textwrap import dedent
++import json
+ import re
+-from host_hooks import after_flush, forward
+-from static_check import REAL
++import runpy
++from host_hooks import after_flush, forward, barrier, I2
++from static_check import D, module
++
++def trace(arm='VO',mode='nora-stages',proof=True,run='fixture',seal='7'*16):
++    names=['V1','V3'] if proof else ['V1']
++    state=dict(schema=2,valid=True,lock='ok',expected=names,registered=len(names),
++               parts=[dict(name=k,ok=True,artifacts=[]) for k in names],missing=[],duplicate=[],late=[],
++               requested=arm,actual=arm,seal=seal)
++    return (f'Duo start mode={mode} run={run} legs=1\n'.encode(),
++            b'Duo done rows=690 interrupted=false\n',b'V219 closed valid=true\n',
++            b'Duo219 closed '+json.dumps(state).encode()+b'\n')
++
++def sources(merge=False):
++    ops=module(I2)
++    def get(name):return ops.transform(name,(D/'baseline/src218'/name).read_text())
++    return forward(get(ops.NORA),get(ops.FLIGHT),merge=merge)
++
++def post_copy(data,snapshot,seal):
++    """Only the emitted re-read blocks and I2 file checks, no copy/launch commands."""
++    text=after_flush(sources()[1])
++    defs=text[text.index('def _v_prefix('):text.index('def record(')]
++    tail=dedent(text[text.index('            if ledger:\n                status='):text.index('        finally:',text.index('            if ledger:\n                status='))])
++    last=dedent(text[text.index('    if ledger:\n        # The logger'):text.index('def main():')])
++    assert all(k not in defs+tail+last for k in ('subprocess','device','proc.wait','proc.terminate'))
++    code=compile(defs+tail+last,'post-copy-only','exec')
++    def replay(t,f,status=0,final_status=0):
++        seq=iter((t,f))
++        env=dict(log=SimpleNamespace(read_bytes=lambda:next(seq)),proc=SimpleNamespace(poll=lambda:status),
++                 time=SimpleNamespace(monotonic=lambda:1),opts=SimpleNamespace(arm='VO',mode='nora-stages',v3_proof=True),
++                 run='fixture',console_status=final_status,ledger=True,output=data.parent,snapshot=snapshot,seal=seal)
++        exec(code,env)
++    replay(snapshot,snapshot+b'detached\n')
++    stale=b'Duo219 stale close_part name=V3 ok=true after close\n'
++    duplicate=snapshot.splitlines(True)[-1]
++    cases=[(snapshot+stale,snapshot+stale),(snapshot,snapshot+stale),(snapshot,snapshot+duplicate),
++           (b'new\n'+snapshot,b'new\n'+snapshot),(snapshot,snapshot[:-1]),(snapshot,snapshot,2),(snapshot,snapshot,0,2)]
++    for case in cases:
++        try:replay(*case)
++        except (RuntimeError,ValueError):pass
++        else:raise AssertionError(case)
++    print('I2 file and final log re-read: 1 pass, 7 stale/replaced/duplicate/error endings rejected')
++
+ 
+ def check():
+-    apple=REAL/'platform/Apple'
+-    nora,flight=forward((apple/'duo-nora.py').read_text(),(apple/'duo-flight.py').read_text())
++    nora,flight=sources()
+     cooked=after_flush(flight)
+     compile(nora,'nora-in-memory','exec')
+     compile(cooked,'flight-in-memory','exec')
+-    try: after_flush(cooked)
+-    except ValueError: pass
+-    else: raise AssertionError('duplicate hook')
+-    text=cooked[cooked.index('            expires = None'):cooked.index('            # Keep the console attached')]
+-    assert 'subprocess' not in text and 'device' not in text and 'open(' not in text
+-    loop=compile(dedent(text),'console-only','exec')
+-    start='Duo start mode=nora-stages run=fixture legs=1\n'
+-    done='Duo done rows=690 interrupted=false\n'
+-    end='V219 closed valid=true\n'
++    vm,other=sources(True)
++    assert 'opts.v3_merge=True and opts.v3_proof' in vm and other==flight
++    compile(vm,'vm-nora','exec')
++    base=runpy.run_path(str(I2/'ledger_patch.py'))['transform']
++    for reject,arg in [(after_flush,cooked),(after_flush,base(flight)),(base,cooked),
++                       (after_flush,flight.replace('deadline = time.monotonic() + 700','deadline = 0'))]:
++        try:reject(arg)
++        except ValueError:pass
++        else:raise AssertionError('duplicate hook or anchor drift')
++    defs=cooked[cooked.index('def _v_prefix('):cooked.index('def record(')]
++    text=cooked[cooked.index('            deadline = time.monotonic() + 700'):cooked.index('            # Keep the console attached')]
++    assert all(k not in text+defs.split('def ledger_files(')[0] for k in ('subprocess','device','open('))
++    loop=compile(defs+dedent(text),'console-only','exec')
++    start,done,v,public=trace()
+     first=start+done
+-    complete=first+end
+-    def run(*states, exit_at=99, arm='VO', mode='nora-stages'):
+-        # Each sleep merely advances a fixture index.
++    both=first+v
++    complete=both+public
++    def run(*states, exit_at=99, status=0, arm='VO', mode='nora-stages',proof=True,steps=None):
+         class Fixture:
+             step=0
+-            def poll(self):return 1 if self.step>=exit_at else None
+-            def read_text(self,**_):return states[min(self.step,len(states)-1)]
+-            def monotonic(self):return self.step
++            def poll(self):return status if self.step>=exit_at else None
++            def read_bytes(self):return states[min(self.step,len(states)-1)]
++            def read_text(self,**_):return self.read_bytes().decode()
++            def monotonic(self):return steps[self.step] if steps else self.step
+             def sleep(self,n):
+-                self.step+=n
++                self.step+=1
+                 assert self.step<=7,'unbounded wait after Duo done'
+         f=Fixture()
+-        exec(loop,dict(opts=SimpleNamespace(arm=arm,mode=mode),run='fixture',log=f,proc=f,
+-                       time=f,re=re,print=lambda *args,**kwargs:None))
++        exec(loop,dict(opts=SimpleNamespace(arm=arm,mode=mode,v3_proof=proof),run='fixture',log=f,proc=f,
++                       ledger=arm in ('VS','VO'),time=f,re=re,print=lambda *args,**kwargs:None))
+         return f.step
+-    assert run(first,first+end[:-1],complete)==2
+-    assert run('',start,first,complete,arm='VS')==3
+-    assert run(complete.replace('stages','photos'),mode='nora-photos')==0
+-    assert run(first,arm='A')==0
+-    for invalid in (start+end,done+end,done+start+end,first+end*2,complete+done,complete+start,
+-                    complete.replace('true','false'),complete.replace('690','689'),
+-                    complete.replace('fixture','wrong'),complete.replace('false','true'),
+-                    complete+'V3 INVALID missing\n', complete+'Metal render target allocation failed\n',
+-                    complete+'V1 staging rejected\n',complete+'Duo save error\n'):
+-        try:run(invalid)
++    assert run(first,first+v[:-1],both,complete[:-1],complete)==4
++    assert run(first[:-1],both,complete,steps=[0,4,4.999])==2
++    assert run(complete.replace(b'\n',b'\r\n'))==0
++    for arm in ('VS','VO'):
++        for mode in ('nora-photos','nora-stages'):
++            assert run(b''.join(trace(arm,mode,False)),arm=arm,mode=mode,proof=False)==0
++    assert run(first,arm='A',proof=False)==0
++    assert barrier(both,'nora-stages','fixture',0,arm='VO',proof=True)==(False,5)
++    assert barrier(complete,'nora-stages','fixture',4,5,arm='VO',proof=True)==(True,5)
++    invalid=[start+v,done+v,done+start+v,first+v*2,complete+done,complete+start,
++             complete.replace(b'true',b'false'),complete.replace(b'690',b'689'),
++             complete.replace(b'fixture',b'wrong'),complete.replace(b'false',b'true'),
++             complete.replace(b'legs=1',b'legs=2'),first+public+v,complete+public,complete+v,
++             complete+b'Duo219 stale close_part name=V3 ok=true after close\n',
++             complete+b'prefix Duo219 stale close_part\n',complete+b'V3 INVALID missing\n',
++             complete+b'Metal render target allocation failed\n',complete+b'V1 staging rejected\n',
++             complete+b'Duo save error\n',complete+b'Duo219 closed ',complete.replace(b'"schema": 2',b'"schema": 2,"schema": 2'),
++             b''.join(trace(proof=False))]
++    state=json.loads(public[14:])
++    newer=both+b'Duo219 closed '+json.dumps(dict(state,unexpected=[])).encode()+b'\n'
++    assert run(newer)==0
++    for rev,good,bad in [(5,complete,newer),(6,newer,complete)]:
++        assert 'opts.v3_c03_revision='+str(rev) in after_flush(flight,c03=rev)
++        assert barrier(good,'nora-stages','fixture',1,arm='VO',proof=True,c03=rev)==(True,6)
++        try:barrier(bad,'nora-stages','fixture',1,arm='VO',proof=True,c03=rev)
+         except RuntimeError:pass
+-        else:raise AssertionError(invalid)
+-    for args,options,cause in [([first],{},TimeoutError),([first]*5+[complete],{},TimeoutError),
+-                                ([first],dict(exit_at=1),RuntimeError),([first,start],{},RuntimeError)]:
++        else:raise AssertionError('wrong C03 revision')
++    print('Explicit C03 R5/R6 pins reject opposite revision')
++    for k,x in [('unexpected',['V1']),('unexpected',None),('unknown',[]),('valid',False),('lock','poisoned'),('schema',1),('schema',2.0),('missing',['V1']),
++                ('duplicate',['V3']),('late',['V1']),('registered',True),('expected',['V1']),
++                ('seal','A'*16),('actual','A'),('requested','VS'),('parts',state['parts'][::-1]),
++                ('parts',[state['parts'][0]]*2),('parts',[state['parts'][0],dict(state['parts'][1],ok=False)])]:
++        invalid.append(both+b'Duo219 closed '+json.dumps(dict(state,**{k:x})).encode()+b'\n')
++    for bad in invalid:
++        try:run(bad)
++        except (ValueError,RuntimeError):pass
++        else:raise AssertionError(bad)
++    delayed=[([first],{},TimeoutError),([both],{},TimeoutError),([first,both,complete],dict(steps=[0,4,5]),TimeoutError),
++             ([first[:-1],both,complete],dict(steps=[0,4,5]),TimeoutError),([both],dict(exit_at=1),RuntimeError),
++             ([complete],dict(exit_at=0,status=2),RuntimeError),([first,start],{},RuntimeError),
++             ([both,complete[:-1]],{},TimeoutError),([both,b'x\n'+complete],{},RuntimeError)]
++    for args,options,cause in delayed:
+         try:run(*args,**options)
+         except cause:pass
+         else:raise AssertionError(args)
+-    print("I2 handoff syntax + console only: 4 positive, 18 rejected; duplicate hook refused")
++    print('R5 I2 + V3 emitted loop: 9 positive,',len(invalid)+len(delayed),'rejections, 4 duplicate/drift guards')
+ if __name__=='__main__':check()
+--- /dev/null
++++ b/test_joint.py
+@@ -0,0 +1,197 @@
++"""CPU only. Execute the actual C03 registry, V3 finalizer and mod.rs join.
++Trial, device, V1 verdict, V3 publish and scene are local stand-ins.
++"""
++import json
++import subprocess
++import static_check as sc
++import patch
++import host_hooks
++
++NEXT=sc.D/'jobs/01/R6/C03'
++
++def section(text,start,stop):
++    i=text.index(start)
++    return text[i:text.index(stop,i)]
++
++def ordered(text,tokens):
++    at=-1
++    for k in tokens:
++        assert text.count(k)==1 and text.index(k)>at,k
++        at=text.index(k)
++
++def order(m,r):
++    one='lab218::close_part("V1", v1_ok);'
++    three='lab218::close_part("V3", valid);'
++    end='lab218::trial_closed();'
++    ordered(m,['if t.finished(now)', 'geometry::v219::finish();',one,'self.gpu.finalize_v3(v1_ok);',end])
++    ordered(r,['fn finalize_v3(', 'probe.publish(v1_ok)', 'V219 closed valid={valid}',three])
++    assert all((m+r).count(k)==1 for k in (one,three,end,'V219 closed valid='))
++    assert m.index(end)<m.index('self.action(Action::Home);',m.index('if t.finished(now)'))
++
++def mutants(b):
++    def reject(**kw):
++        try:patch.prepare({**b,**kw}.__getitem__)
++        except ValueError:return
++        raise AssertionError('accepted altered joint endpoint')
++    gate='Duration::from_millis(800)'
++    t=b['trial.rs']
++    for broken in [t.replace(gate,'Duration::from_millis(799)'),t.replace(gate,'Duration::from_secs(1)'),
++                   t.replace('if now.duration_since','if false && now.duration_since'),
++                   t.replace('match self.flush()','self.flush().unwrap(); match self.flush()'),
++                   t.replace('return false;\n        }\n        super::stages::reset();','return true;\n        }\n        super::stages::reset();')]:
++        assert broken!=t
++        reject(**{'trial.rs':broken})
++    raised=t.replace(gate,'Duration::from_millis(950)')
++    assert patch.check_grace(raised)==950
++    patch.prepare({**b,'trial.rs':raised}.__getitem__)
++    end='lab218::trial_closed();'
++    for x in ('',end+end,'lab218::close_part("V1",true);'+end,'lab218::close_part("V3",true);'+end):
++        reject(**{'mod.rs':b['mod.rs'].replace(end,x)})
++    v1=sc.module(sc.J/'V1')
++    standalone=v1.finish_hook(b['mod.rs'],t)
++    ordered(standalone,['geometry::v219::finish();','lab218::close_part("V1", v1_ok);',
++                        'V219 closed valid={v1_ok}','lab218::trial_closed();'])
++    reject(**{'mod.rs':standalone})
++    print('5 trial and 5 registration mutants refused. 950 ms accepted. V1-alone endpoint ordered.')
++
++def exercise(name,b):
++    a,e=patch.prepare(b.__getitem__)
++    f={**b,**a,**e}
++    m,r,lab=f['mod.rs'],f['render.rs'],f['lab218.rs']
++    order(m,r)
++    init=section(lab,'use std::sync::OnceLock;', '\n#[derive(Debug,Default,Clone,Copy)]')
++    req=section(lab,'pub(super) fn requested()', '\n')
++    escape=section(lab,'fn json_escape(', '// --- opt-in')
++    close=section(lab,'type Artifact =','// --- map settle')
++    joint=section(m,'if t.finished(now) {','                return;')
++    final=section(r,'    pub(super) fn finalize_v3(', '    pub(super) fn abort_v3(')
++    code='''#![allow(unused)]
++mod lab218 {
++mod table {pub const STATE:&str="fixture";}
++fn diag_init(_: &[String]){}
++fn actual()->String{arm().name().to_owned()}
++fn seal()->String{"7777777777777777".into()}
++'''+init+req+escape+close+'''
++}
++fn has(key:&str)->bool{std::env::args().any(|s|s==key)}
++mod geometry {pub mod v219 {pub fn finish()->bool{!crate::has("bad1")}}}
++mod v3 {
++    pub fn launched()->bool{crate::has("--v3-proof") || crate::has("--v3-hiz")}
++    pub fn requested()->bool{launched()&&!crate::has("aborted")}
++    pub fn abort(_:&str){}
++}
++mod render {
++    struct Probe;
++    impl Probe{
++        fn publish(&mut self,v1_ok:bool)->Result<(),String>{
++            if v1_ok&&!crate::has("bad3"){Ok(())}else{Err("bad".into())}
++        }
++        fn fail(&mut self,_:&str){}
++    }
++    struct Scene{v3_probe:Option<Probe>}
++    impl Scene{fn v3_close(&mut self,_:&str){}}
++    pub struct Renderer{scene:Option<Scene>}
++    impl Renderer{
++    pub fn new()->Self{Self{scene:(!crate::has("lost")).then_some(Scene{v3_probe:(!crate::has("absent")).then_some(Probe)})}}
++'''+final+'''
++    }
++}
++enum Action{Home}
++struct Trial;
++impl Trial{
++ fn finished(&self,_:())->bool{
++  eprintln!("Duo start mode=nora-stages run=fixture legs=1");
++  eprintln!("Duo done rows=690 interrupted=false"); true
++ }
++}
++struct App{gpu:render::Renderer,trial:Option<Trial>}
++impl App{
++ fn action(&mut self,_:Action){}
++ fn tick(&mut self){
++ let now=(); let t=self.trial.as_ref().unwrap();
++'''+joint+'''
++ }
++}
++fn main(){
++ lab218::init(&std::env::args().collect::<Vec<_>>(),true);
++ if has("duplicate"){lab218::close_part("V1",true)}
++ if has("extra"){lab218::close_part("X",true)}
++ App{gpu:render::Renderer::new(),trial:Some(Trial)}.tick();
++ if has("late"){lab218::close_part("V3",true)}
++ lab218::trial_closed();
++}
++'''
++    src=sc.OUT/('joint'+name+'.rs')
++    src.write_text(code)
++    exe=src.with_suffix('')
++    subprocess.run(['rustc','--edition','2021',src,'-o',exe],check=True)
++    for arm,proof,case in [('A',False,''),('VS',False,''),('VO',False,''),('VO',True,''),
++                           ('VO',False,'bad1')]+[('VO',True,k) for k in
++                           ('bad1','bad3','aborted','lost','absent','late','duplicate','extra')]:
++        argv=[exe,'--experiment219',arm,case]+(['--v3-proof'] if proof else [])
++        raw=subprocess.run(argv,capture_output=True,check=True).stderr
++        lines=raw.splitlines()
++        public=[x for x in lines if x.startswith(b'Duo219 closed ')]
++        assert len(public)==1
++        state=json.loads(public[0][14:])
++        assert state['schema']==2 and state['actual']==state['requested']==arm
++        if arm=='A':
++            assert b'V219 closed' not in raw and state['valid'] and not state['registered']
++            continue
++        assert raw.index(b'Duo done')<raw.index(b'V219 closed')<raw.index(b'Duo219 closed')
++        if case not in ('duplicate','extra'):
++            assert [p['name'] for p in state['parts']]==(['V1','V3'] if proof else ['V1'])
++        if case in ('bad1','bad3','aborted','lost','absent','duplicate'):assert not state['valid']
++        if case=='extra' and 'unexpected' in state:assert not state['valid'] and state['unexpected']==['X']
++        try:ok=host_hooks.barrier(raw,'nora-stages','fixture',0,arm=arm,proof=proof)[0]
++        except (ValueError,RuntimeError):ok=False
++        assert ok==bool(not case),(name,case,raw)
++        if not case and proof: print(name,public[0].decode())
++    print(name,'actual close registry + joint hooks: A unchanged, VS/VO/VO proof accepted, 9 negatives rejected')
++
++def check():
++    b=sc.before(False)
++    mutants(b)
++    for vb,vm in ((False,False),(True,False),(False,True)):
++        f=sc.plan(vb,vm)
++        order(f['mod.rs'],f['render.rs'])
++    exercise('R5',b)
++
++def compatibility():
++    # Separate probe on newer C03. Do not mutate the frozen input or mix drafts into the overlays.
++    from hashlib import sha256
++    for p in [NEXT/'patch.py',NEXT/'src/lab218_tail.rs',*sorted((NEXT/'src/edits').iterdir())]:
++        print('compat-only',sha256(p.read_bytes()).hexdigest(),str(p.relative_to(sc.D)))
++    b=sc.before(False,c03_path=NEXT,gp=False)
++    exercise('R6',b)
++    for vb in (False,True):
++        pre=sc.before(vb,c03_path=NEXT,gp=False)
++        for transform in ([lambda r:patch.prepare(r,True)] if vb else [patch.prepare,sc.merge_probe.prepare]):
++            _,e=transform(pre.__getitem__)
++            order(e['mod.rs'],e['render.rs'])
++    print('C03 R6 standalone V3 path VA/VM/VB without optional G1: ordered')
++    # G1 still pins the final post initializer. Reproduce the conflict as a
++    # negative control, then move just the two literal zeros in memory to
++    # identify the anchor. No proposed public edit is installed or exported.
++    try:
++        b=sc.before(False,c03_path=NEXT)
++    except ValueError as exc:
++        post='            post: make(d, &post, "vs", "fs", false)?,\n'
++        zeros='            seq219: 0,\n            gen219: 0,\n'
++        if str(exc)!=f"GP219 anchor count 0 for {(post+'        })')!r}":raise
++        print('BLOCKED exact R6 with G1:',exc)
++        b=sc.before(False,c03_path=NEXT,gp=False)
++        b['pipeline.rs']=patch.one(b['pipeline.rs'],post+zeros,zeros+post)
++        b=sc.module(sc.D/'jobs/02/R3/G1').host_sources(b,g3=True,gc3=True)
++        _,e=patch.prepare(b.__getitem__)
++        order(e['mod.rs'],e['render.rs'])
++        print('Counterfactual only: moving two zero initializers before post in RAM restores G1 -> V3 anchors')
++    else:
++        _,e=patch.prepare(b.__getitem__)
++        order(e['mod.rs'],e['render.rs'])
++        print('C03 R6 with G1: ordered')
++
++if __name__=='__main__':
++    import sys
++    if sys.argv[1:]==['--compat']:compatibility()
++    else:check()
+--- a/test_patch.py
++++ b/test_patch.py
+@@ -51,6 +51,14 @@
+ 
+ 
+ if __name__=='__main__':
++    from package_patch import collector_sources
++    before,after=collector_sources()
++    root=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='text-only-'))
++    (root/'platform/Apple').mkdir(parents=True)
++    for n,s in before.items():(root/n).write_text(s)
++    subprocess.run(['patch','-s','-p1','-i',str(patch.HERE/'collector.patch')],cwd=root,check=True,stdin=subprocess.DEVNULL)
++    assert all((root/n).read_text()==s for n,s in after.items())
++    print('Collector text delta matches both I2 host strings. No collector executed.')
+     replay(False)
+     replay(True)
+     replay(False,True)
+@@ -59,7 +67,7 @@
+         except ValueError:pass
+         else:raise AssertionError('write outside scratch')
+     root=Path(tempfile.mkdtemp(dir=sc.OUT,prefix='delta-'))
+-    delta=patch.HERE/'from-r4.patch'
++    delta=patch.HERE/'from-r5.patch'
+     names=[line.split(' b/',1)[1] for line in delta.read_text().splitlines() if line.startswith('+++ b/')]
+     for n in names:
+         src=sc.PEER/'V3'/n
+@@ -67,4 +75,4 @@
+         if src.exists():(root/n).write_bytes(src.read_bytes())
+     subprocess.run(['patch','-s','-p1','-i',str(delta)],cwd=root,check=True,stdin=subprocess.DEVNULL)
+     assert all((root/n).read_bytes()==(patch.HERE/n).read_bytes() for n in names)
+-    print('R4 source delta matches',len(names),'files. All three entry points reject external writes.')
++    print('R5 source delta matches',len(names),'files. All three entry points reject external writes.')
+--- a/test_receipt.py
++++ b/test_receipt.py
+@@ -19,7 +19,7 @@
+ 
+ 
+ def check(vb,merge=False):
+-    i2=static_check.D/'jobs/01/R3/I2'
++    i2=static_check.OPS/'I2'
+     with replace.dict(sys.modules,dict(patch=static_check.module(i2))):
+         fixture=runpy.run_path(str(i2/'selftest.py'))
+     meta,app,tables=fixture['fixture'](mode='nora-stages',period=1,q=1,arm='VO')
+@@ -27,7 +27,7 @@
+     meta['build']=221
+     app.update(build='221',interrupted=False,end_thermal=1,end_battery_state=2,end_low_power=0)
+     lab=app['lab']
+-    lab.update(partial='',seal_version=2,content='1'*16)
++    lab.update(partial='',seal_version=2,content='1'*16,build_scope='legacy',build_manifest='e'*64)
+     lab['seal']=real['generation'](lab)
+     for r,t in zip(tables['flight.csv'],tables['nora.csv']):
+         t.update(displayed=str(int(float(r['present_s'])>0)),in_flight='3')
+@@ -56,17 +56,21 @@
+         write_rows(data/'v3.merge.csv',verify.MERGE,rows)
+     if vb: write_rows(data/'v3.vb.csv',verify.VB,src.vb)
+     (data/'v3.seal').write_text(f'{"VB" if vb else "VM" if merge else "VO"},690,{meta["run"]}\n')
+-    (root/'launch.log').write_text(f'Duo start mode=nora-stages run={meta["run"]} legs=1\nDuo done rows=690 interrupted=false\nV219 closed valid=true\n')
++    from test_host import trace,post_copy
++    (root/'launch.log').write_bytes(b''.join(trace(run=meta['run'],seal=lab['seal'])))
+     receipt={str(p.relative_to(root)):verify.digest(p) for p in root.rglob('*') if p.is_file()}
+     (root/'complete.json').write_text(json.dumps(dict(run=meta['run'],hashes=receipt)))
+     result=verify.verify(root,vb,merge=merge)
+     assert len(result['independent_empty_frames'])==39
++    assert result['terminal_schema']==2 and result['c03_revision']==5
++    assert not any(result[k] for k in ('v_allowed','deadline_proven_by_archived_log','image_equivalence_proven','artifact_binding_proven'))
+     print('synthetic only', 'VB' if vb else 'VM' if merge else 'VA', result['frames'],'frames, 39 legitimate empty frames')
+     if merge or vb:
+         try: verify.verify(root)
+         except ValueError as e: assert 'extraneous' in str(e), e
+         else: raise AssertionError('secondary proof mislabeled VA')
+     if not vb and not merge:
++        post_copy(data,(root/'launch.log').read_bytes(),lab['seal'])
+         test_close(data,root,fixture,meta,app,tables,real)
+         def rejected(reason):
+             try:verify.verify(root)
+@@ -78,10 +82,20 @@
+             console.write_text(text)
+             receipt['launch.log']=verify.digest(console)
+             (root/'complete.json').write_text(json.dumps(dict(run=meta['run'],hashes=receipt)))
++        log(final.replace('"late": []','"unexpected": [], "late": []'))
++        assert verify.verify(root,c03=6)['c03_revision']==6
++        log(final.replace('"late": []','"unexpected": ["X"], "late": []'))
++        rejected('Wrong public close fields')
+         log(final.split('V219')[0])
+         rejected('missing successful V219 closure')
+         log(final.replace('valid=true','valid=false'))
+         rejected('out-of-order receipt')
++        log(final.split('Duo219 closed')[0])
++        rejected('Duo219 public close')
++        log(final.replace(lab['seal'],'b'*16))
++        rejected('seal drift')
++        log(final+'Duo219 stale close_part name=V3 ok=true after close\n')
++        rejected('error precedes collection')
+         log(final[:-1])
+         rejected('missing successful V219 closure')
+         log(final)
+@@ -122,6 +136,12 @@
+         if scenario=="pending" {probe.pending=Some(Ok(()));}
+         if scenario!="no_positive" {probe.evidence.note(247,false,2);}
+         if scenario!="no_candidate" {probe.evidence.note(247,true,0);}
++        if scenario=="callback-0-0" || scenario=="callback--1-0" {
++            let meta=serde_json::from_slice(&std::fs::read("nora219.json").unwrap()).unwrap();
++            let why=close::join(&probe.dir,&meta).unwrap_err();
++            assert_eq!(why,if scenario=="callback-0-0" {"missing presentation callback 1"}
++                        else {"missing final presentation callback 690"});
++        }
+         let result=probe.publish(scenario!="v1failed");
+         if let Err(why)=result {probe.fail(&why);}
+     }
+@@ -143,7 +163,7 @@
+     code=code.replace('mod close {#[path="'+str(static_check.J/'V3/tail_io.rs')+'"] pub(super) mod tail;}','')
+     code=code.replace('mod audit{pub type Evidence=bool;}',
+            '#[path="'+str(static_check.J/'V3/v3_core.rs')+'"] mod audit; #[path="'+str(static_check.J/'V3/v3_close.rs')+'"] mod close;')
+-    # Retain the actual R5 V1 verifier, including its own read/CRC and shape checks.
++    # Retain the actual R6 V1 verifier, including its own read/CRC and shape checks.
+     v1=static_check.plan(False)['v219.rs']
+     consts=''.join(x+'\n' for x in v1.splitlines() if x.startswith(('const FRAMES:', 'const HEADER:')))
+     snapshot=v1[v1.index('use std::os::unix::fs::MetadataExt;'):v1.index('// Close even an empty trial')]
+@@ -192,7 +212,7 @@
+         with replace.dict(tables[key][-1],values):
+             rewrite()
+             try:real['validate'](root)
+-            except ValueError as e:print('221c I2 rejects',case,e)
++            except ValueError as e:print('R5 I2 rejects',case,e)
+             else:raise AssertionError(case)
+             run(case)
+     for at in (0,-1):
+@@ -203,16 +223,17 @@
+                 run(f'callback-{at}-{seen}',seen=='1')
+                 if seen=='0':
+                     try:verify.verify(root)
+-                    except ValueError as e:assert 'presentation callback' in str(e)
++                    except ValueError as e:assert ('final presentation callback 690' if at==-1 else 'presentation callback at [1]') in str(e),e
+                     else:raise AssertionError('absent callback')
+                 else:verify.verify(root)
+     with replace.dict(app,interrupted=True):
+         rewrite()
+         try:real['validate'](root)
+-        except ValueError as e:print('221c I2 rejects interrupted',e)
++        except ValueError as e:print('R5 I2 rejects interrupted',e)
+         else:raise AssertionError('interrupted')
+         run('interrupted')
+     rewrite()
++    print('Independent V3 Rust join distinguishes callback 1 and final callback 690')
+     print('Synthetic V1 + V3 closure rejects absent callbacks, bad CRC, requested, partial, pending and early end. Seen zero only as undisplayed.')
+ 
+ 
+--- a/v3_close.rs
++++ b/v3_close.rs
+@@ -58,13 +58,19 @@
+             number(&f[31])?,
+             number(&f[29])?,
+         );
++        if t[0] == serial && t[20] != "1" {
++            return Err(if i == 689 {
++                "missing final presentation callback 690".to_owned()
++            } else {
++                format!("missing presentation callback {serial}")
++            });
++        }
+         if t[0] != serial
+             || t[1] != f[0]
+             || t[2] != f[4]
+             || t[3..6] != r[3..6]
+             || f[32] != "4"
+             || f[33] != "0"
+-            || t[20] != "1"
+             || !(submit < sub && sub <= start && gpu < start && start < end)
+             || !((show == 0. && t[21] == "0") || (t[21] == "1" && show >= end && show > presented))
+         {
+--- a/verify.py
++++ b/verify.py
+@@ -7,6 +7,7 @@
+ import re
+ import runpy
+ import struct
++from types import SimpleNamespace
+ from contextlib import ExitStack
+ from pathlib import Path
+ 
+@@ -22,14 +23,11 @@
+         if not p.is_file():
+             raise ValueError('invalid I2 validator path')
+         return p.resolve()
+-    for parent in HERE.parents:
+-        if parent.name=='jobs':
+-            p=parent.parent/'packages/dev221c/proof/src/platform/Apple/duo-nora.py'
+-            if p.is_file():
+-                return p
+-    raise ValueError('specify --i2 PATH or V3_I2')
+-I2_SHA='f81ba750c7e517772c2874348963ab57232bdafc346926764ee2da2c5b833399'
+-barrier=runpy.run_path(str(HERE/'host_hooks.py'))['barrier']
++    return HOST['pinned']('duo-nora.py')
++
++
++HOST=runpy.run_path(str(HERE/'host_hooks.py'))
++I2_SHA=HOST['PINS']['duo-nora.py']
+ GROUP = 8189
+ CONTROLS="serial,lane,group,first,len,head,indexed,tail"
+ COUNT = 690
+@@ -245,7 +243,7 @@
+     return sha.hexdigest()
+ 
+ 
+-def verify(run, vb=False, i2=None, *, plan=None, merge=False):
++def verify(run, vb=False, i2=None, *, plan=None, merge=False, c03=None):
+     run=Path(run).absolute()
+     data=run/'data'
+     require(run.resolve(strict=True)==run and data.is_dir() and not data.is_symlink(),'linked run')
+@@ -260,22 +258,31 @@
+     require(all(p.read_bytes().endswith(b'\n') for p in small if p.suffix=='.csv'),'partial row')
+     validator=i2_path(i2)
+     require(digest(validator)==I2_SHA,'unfrozen I2 validator')
+-    meta=json.loads((run/'run.json').read_text())
+-    receipt=json.loads((run/'complete.json').read_text())
++    guard=HOST['guard']()
++    strict=guard['ledger_json']
++    meta=strict((run/'run.json').read_bytes())
++    receipt=strict((run/'complete.json').read_bytes())
+     require(meta['build']>=221 and not meta.get('recovery'),'need fresh callback-aware I2')
+     console=run/'launch.log'
+     require(receipt['hashes'].get('launch.log')==digest(console),'unsealed console')
+-    text=console.read_text()
+-    require(text.endswith('\n') and barrier(text.splitlines(),'nora-stages',meta['run'],0)[0],
+-            'missing successful V219 closure')
+-    lab=json.loads((data/'nora219.json').read_text())['lab']
+-    require(lab['requested']==lab['actual']=='VO' and lab['partial']=='','partial VO')
++    # An archived log proves sequence, not elapsed time. Never infer a deadline pass.
++    raw=console.read_bytes()
++    require(raw.endswith(b'\n'),'missing successful V219 closure')
++    opts=SimpleNamespace(mode='nora-stages',arm='VO',v3_proof=True,v3_hiz=vb,v3_merge=merge,v3_c03_revision=c03)
++    seal,_=guard['ledger_receipt'](raw,opts,meta['run'],0)
++    require(seal is not None,'missing successful V219 closure or Duo219 public close')
++    lab=strict((data/'nora219.json').read_bytes())['lab']
++    require(lab['requested']==lab['actual']=='VO' and lab['partial']=='' and lab['seal']==seal,
++            'partial VO or terminal seal drift')
+     # Pure validation on recorded files only. The diagnostic gate adds stricter callbacks.
+     runpy.run_path(str(validator))['validate'](run, mode='nora-stages',arm='VO')
+     with (data/'nora.csv').open(newline='') as stream:
+         callbacks=list(csv.DictReader(stream))
+-    require(len(callbacks)==COUNT and all(r['present_seen']=='1' and r['serial']==str(i)
+-            for i,r in enumerate(callbacks,1)),'missing presentation callback')
++    require(len(callbacks)==COUNT and all(r['serial']==str(i) for i,r in enumerate(callbacks,1)),
++            'malformed callback ledger')
++    missing=[i for i,r in enumerate(callbacks,1) if r['present_seen']!='1']
++    require(COUNT not in missing,'missing final presentation callback 690')
++    require(not missing,f'missing presentation callback at {missing}')
+     expected={'v3.controls.csv','v3.frames.csv','v3.pages.csv','v3.rows.csv','v3.groups.csv','v3.seal'}
+     if vb:
+         expected.add('v3.vb.csv')
+@@ -286,6 +293,8 @@
+     for name in expected|{'v1.frames.csv'}:
+         require(not (data/name).is_symlink() and digest(data/name)==receipt['hashes'].get('data/'+name),'proof receipt mismatch '+name)
+     require((data/'v3.seal').read_text()==f'{"VB" if vb else "VM" if merge else "VO"},{COUNT},{meta["run"]}\n','wrong seal')
++    state=guard['ledger_state'](raw)
++    guard['ledger_files'](data,opts,meta['run'],seal,state)
+     with ExitStack() as stack:
+         def read(file, header):
+             reader=csv.reader(stack.enter_context((data/file).open(newline='')),strict=True)
+@@ -297,9 +306,11 @@
+                 'route drift')
+         require(all(c['displayed']==str(int(float(f['present_s'])>0)) and float(f['present_s'])>=0
+                 for c,f in zip(callbacks,flight)), 'wrong presentation status')
+-        return scan(route,read('v3.rows.csv',ROWS),read('v3.groups.csv',GROUPS),
++        result=scan(route,read('v3.rows.csv',ROWS),read('v3.groups.csv',GROUPS),
+                     read('v3.vb.csv',VB) if vb else None,meta['period'],meta['quality'],flight,read('v3.pages.csv',PAGES),
+                     read('v3.frames.csv',FRAMES),read('v1.frames.csv',V1),controls=read('v3.controls.csv',CONTROLS),plan=plan,merged=read('v3.merge.csv',MERGE) if merge else None)
++        return dict(result,terminal_schema=state['schema'],c03_revision=6 if 'unexpected' in state else 5,
++                    deadline_proven_by_archived_log=False,artifact_binding_proven=False)
+ 
+ 
+ if __name__=='__main__':
+@@ -308,6 +319,7 @@
+     mode=parser.add_mutually_exclusive_group()
+     mode.add_argument('--vb',action='store_true')
+     mode.add_argument('--merge',action='store_true')
+-    parser.add_argument('--i2',type=Path,help='Path to matching 221c duo-nora.py or its directory')
++    parser.add_argument('--i2',type=Path,help='Path to matching frozen R5 duo-nora.py or its directory')
++    parser.add_argument('--c03',type=int,choices=(5,6),help='Require exact public terminal fields for this revision')
+     args=parser.parse_args()
+-    print(json.dumps(verify(args.run,args.vb,args.i2,merge=args.merge),sort_keys=True))
++    print(json.dumps(verify(args.run,args.vb,args.i2,merge=args.merge,c03=args.c03),sort_keys=True))

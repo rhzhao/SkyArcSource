@@ -1,0 +1,98 @@
+--- ../../R3/P1/layout219.metal	2026-12-20 03:13:43
++++ layout219.metal	2026-12-20 04:07:55
+@@ -1,4 +1,6 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v3, MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v4 (R4), MSL side.
++// R4: shared bit-level sun gate, no rewrite of a fine -inf lower bound,
++// (0, 0) pairs make no claim, aux mode read through `& 3`.
+ // Layout constants, the near-column reader for S5, the two optional column
+ // readers (aux, super) and a step-by-step reference lookup that mirrors
+ // layout.rs `query`. NOT compiled, never run on a GPU. S4 owns the production
+@@ -39,6 +41,18 @@
+ // Finite and |x| < 65536, strictly.
+ inline bool s219_depth(uint bits) { return (bits & 0x7fffffffu) < 0x47800000u; }
+ inline bool s219_finite(uint bits) { return (bits & 0x7fffffffu) < 0x7f800000u; }
++// Both words are zero of either sign: zero fill, never a proof.
++inline bool s219_zero_pair(uint a, uint b) { return ((a | b) & 0x7fffffffu) == 0u; }
++// Shared sun gate (N07-R3-02, the rule C02 fixed for R4): every component is
++// zero of either sign or a normal finite number, and y is a positive normal
++// number. A subnormal may flush to zero under fast-math, so it is refused.
++inline bool s219_comp_ok(uint bits) {
++    const uint m = bits & 0x7fffffffu;
++    return m == 0u || (m >= 0x00800000u && m < 0x7f800000u);
++}
++inline bool s219_sun_ok(metal::uint3 s) {
++    return s219_comp_ok(s.x) && s219_comp_ok(s.z) && s.y >= 0x00800000u && s.y < 0x7f800000u;
++}
+ 
+ // C02 classify on a pair whose members are each EMPTY or a depth.
+ // 0 ambiguous, 1 lit, 2 dark. `cover` false ignores the lower bound.
+@@ -46,7 +60,9 @@
+     if (!(hiBits == S219_EMPTY || s219_depth(hiBits))) return 0;
+     const float hi = as_type<float>(hiBits);
+     if (!cover || loBits == S219_EMPTY) return hi < z + 0.49f ? 1 : 0;
+-    if (!s219_depth(loBits)) return 0;
++    // A lower bound that is neither EMPTY nor a depth (-inf included) is a bad
++    // value: fall back. So is a (0, 0) pair.
++    if (!s219_depth(loBits) || s219_zero_pair(hiBits, loBits)) return 0;
+     const float lo = as_type<float>(loBits);
+     if (lo > hi) return 0;
+     if (hi < z + 0.49f) return 1;
+@@ -90,17 +106,19 @@
+     if (s219_depth(t[0]) && as_type<float>(t[0]) < z + 0.49f) return 1;
+     if (st == 3u && (dir[S219_H_FLAGS] & 1u) != 0u && s219_depth(t[1]) && s219_depth(t[3])) {
+         const float s1 = as_type<float>(t[1]), s3 = as_type<float>(t[3]);
+-        if (s1 <= s3 && s1 > z + 0.67f && s3 < z + 965.85f) return 2;
++        if (!s219_zero_pair(t[1], t[3]) && s1 <= s3 && s1 > z + 0.67f && s3 < z + 965.85f) return 2;
+     }
+     return -2;
+ }
+ 
+ // J07-01 mask column. 1 or 2: the same answer the fine cell would give.
+ // 0: the fine cell cannot certify, skip the page. -2: no claim, read the page.
+-// An entry exists only beside an allocated, fully valid page, so a0 and a1
+-// are always a depth (a1 may be EMPTY in day mode). Anything else: no claim.
++// An entry exists only for a whole entry with 64 valid cells: beside its page,
++// or page-less when header bit 2 of the aux mode permits it (J07-R3-03). a0
++// and a1 are always a depth (a1 may be EMPTY in day mode). Anything else: no
++// claim. The mask kind is the low two bits of the mode.
+ inline int aux219(device const uint* dir, metal::uint4 frame, uint ci, uint k, float z) {
+-    const uint base = dir[S219_H_AUX_BASE], mode = dir[S219_H_AUX_MODE];
++    const uint base = dir[S219_H_AUX_BASE], mode = dir[S219_H_AUX_MODE] & 3u;
+     if (base == 0u || base < dir[S219_H_DIR_WORDS] || base > frame.z || 4u * ci + 4u > frame.z - base) return -2;
+     device const uint* a = dir + base + 4u * ci;
+     if ((a[0] | a[1] | a[2] | a[3]) == 0u) return -2;
+@@ -113,7 +131,7 @@
+     }
+     if (mode == 2u && (dir[S219_H_FLAGS] & 1u) != 0u && bit && s219_depth(a[0]) && s219_depth(a[1])) {
+         const float a0 = as_type<float>(a[0]), a1 = as_type<float>(a[1]);
+-        if (a0 <= a1 && a0 > z + 0.67f && a1 < z + 965.85f) return 2;
++        if (!s219_zero_pair(a[0], a[1]) && a0 <= a1 && a0 > z + 0.67f && a1 < z + 965.85f) return 2;
+     }
+     return -2;
+ }
+@@ -138,9 +156,9 @@
+     //    must match bit for bit, so ray is finite too once this passes.
+     for (uint i = 0u; i < 16u; ++i) if (!s219_finite(dir[i])) return -1;
+     if (metal::any(as_type<metal::uint3>(ray) != metal::uint3(dir[0], dir[1], dir[2]))) return -1;
+-    // Above the horizon: positive, non-zero, finite, tested on the bits.
+-    const uint ry = as_type<uint>(ray.y);
+-    if (ry == 0u || ry >= S219_INF) return -1;
++    // Above the horizon: y a positive NORMAL number, no subnormal component
++    // (a subnormal may flush to zero under fast-math). Tested on the bits.
++    if (!s219_sun_ok(as_type<metal::uint3>(ray))) return -1;
+     if (metal::any((as_type<metal::uint3>(o) & metal::uint3(0x7fffffffu)) >= metal::uint3(0x47000000u))) return -1;
+     const metal::float4 u = as_type<metal::float4>(metal::uint4(dir[4], dir[5], dir[6], dir[7]));
+     const metal::float4 v = as_type<metal::float4>(metal::uint4(dir[8], dir[9], dir[10], dir[11]));
+@@ -180,7 +198,8 @@
+     device const uint* p = pool + (page - 1u) * S219_PAGE_WORDS;
+     const uint bit = (k < 32u ? p[2] >> k : p[3] >> (k - 32u)) & 1u;
+     if (p[0] != code || p[1] != ci || bit == 0u) return 0;
+-    // 6. Fine cell. -inf as a fine lower bound reads as "no cover" (P1 pages never store it).
+-    const uint lo = p[5u + 2u * k];
+-    return s219_classify(p[4u + 2u * k], lo == S219_NEG_INF ? S219_EMPTY : lo, z, lower);
++    // 6. Fine cell. The stored lower bound is passed on unchanged: -inf is a
++    //    failed bound and falls back inside s219_classify (N07-R3-03). Known
++    //    empty is only ever the EMPTY bit pattern under a set valid bit.
++    return s219_classify(p[4u + 2u * k], p[5u + 2u * k], z, lower);
+ }

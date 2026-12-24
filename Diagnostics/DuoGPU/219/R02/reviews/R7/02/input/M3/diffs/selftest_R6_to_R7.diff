@@ -1,0 +1,81 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R6/M3/selftest.py	2026-12-20 09:38:38
++++ selftest.py	2026-12-20 10:07:38
+@@ -1,4 +1,4 @@
+-"""02/M3 R6 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R7 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -675,11 +675,71 @@
+     w = World({"relief": [(up32(6.0), 1)]})
+     ok &= w.reliefHit(6.0, 6.0)[1] >= 0.0
+     print("bias endpoints:", "PASS" if ok else "FAIL")
++    return ok
++
++
++def j02_r6_01_tests():
++    """J02-R6-01 (M3 downstream): reference rule + model invariant that a terrain
++    win after an accepted city has t < 1100 (glass and water both satisfy it in
++    the model; the receiver rule is only for trusted glass D)."""
++    import receiver_check as RC
++    ok = True
++    W = RC.terrain_after_city_ok
++    p1100 = down32(1100.0)
++    cases = [((True, 6, p1100), True), ((True, 6, 1100.0), False), ((True, 6, up32(1100.0)), False),
++             ((True, 6, 6.0), True), ((True, 6, F32(6.0008)), True), ((False, 6, 1200.0), True),
++             ((True, 5, 1200.0), True), ((True, 6, float("nan")), False), ((True, 6, -7.0), False),
++             ((True, 6, down32(6.0)), False)]
++    for args, expect in cases:
++        if W(*args) != expect:
++            print("FAIL receiver rule", args, expect)
++            ok = False
++    rng = random.Random(2610)
++    seen = 0
++    for _ in range(20000):
++        water = rng.random() < 0.5
++        dist = rng.uniform(1.0, 3900.0)
++        base = F32(rng.uniform(6.0, 1100.0))
++        case = dict(city=[(base, 3)], mat={3: 1.0},
++                    relief=[(F32(rng.uniform(6.0, max(base, F32(6.001)))), 1), (F32(rng.uniform(1000.0, 12600.0)), 2)])
++        p, r = (0.0, rng.uniform(-2, 40), 0.0), (0.3, rng.uniform(0.001, 0.78), 0.5)
++        g = dict(optics=1.0, canopy=1.0, atm=0.0, flap=0.0)
++        w = World(case)
++        h = m3_hit(w, p, r, 0.7, dist, water, g)
++        accepted = any(e[0] == "material" for e in w.log) and \
++            any(e[0] == "reflectedHit" for e in w.log) and base < min(mix(500.0, 1100.0, 1.0 - smoothstep(650.0, 2450.0, dist)), 12600.0)
++        if accepted and h[2] == 5:
++            seen += 1
++            if not (h[0] < 1100.0 and W(True, 6, h[0])):
++                print("FAIL model invariant", h, base)
++                ok = False
++    ok &= seen > 0
++    print(f"j02-r6-01: {'PASS' if ok else 'FAIL'} (model terrain-after-city samples={seen})")
+     return ok
+ 
+ 
++def r7_dangling_tests():
++    """N02-R6-03: a diagnostic line may not capture or release a brace-less body."""
++    ok = True
++    orig = "void f(int c, thread int& x) {\n    if (c)\n        x = 1;\n    x = 2;\n}"
++    for label, txt in (("if", orig.replace("    if (c)\n", "    if (c)\n    gp.bits |= 1u;\n", 1)),
++                       ("else", "void f(int c, thread int& x) {\n    if (c) { x = 0; }\n    else\n    gp.bits |= 1u;\n        x = 1;\n}"),
++                       ("for", "void f(int c, thread int& x) {\n    for (int i = 0; i < c; ++i)\n    obs.kind = 1u;\n        x += 1;\n}"),
++                       ("while", "void f(int c, thread int& x) {\n    while (c)\n    gp.bits |= 2u;\n        c = 0;\n}")):
++        base = txt.replace("    gp.bits |= 1u;\n", "").replace("    obs.kind = 1u;\n", "").replace("    gp.bits |= 2u;\n", "")
++        if C._restore(txt) == C._restore(base):
++            print("FAIL dangling accepted:", label)
++            ok = False
++    hw = (A1 / "hardware.metal").read_text()
++    G1 = load("g1r1e", D / "jobs/02/R1/G1/patch.py")
++    head = "__attribute__((noinline)) metal::float2 reflectedHit"
++    ok &= C._restore(P.function(G1.transform(hw, "on"), head)) == C._restore(P.function(hw, head))
++    print("r7 dangling:", "PASS" if ok else "FAIL")
++    return ok
++
++
+ if __name__ == "__main__":
+     r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests(),
+-         r4_checker_tests(), j02_r3_03_eval(), j02_r4_01_tests(), bias_endpoint_tests(), r6_diag_tests()]
++         r4_checker_tests(), j02_r3_03_eval(), j02_r4_01_tests(), bias_endpoint_tests(), r6_diag_tests(), r7_dangling_tests(), j02_r6_01_tests()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)

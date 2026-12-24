@@ -1,0 +1,895 @@
+--- a/api.md
++++ b/api.md
+@@ -1,3 +1,3 @@
+-# 03 / X1 · R6 v6 · 预研接口
++# 03 / X1 · R7 v7 · 预研接口
+ 
+ 仅供[独立报告](report.md)及离线反例复算。支持范围为 Python 标准库标量模型。未创建客户端开关、接包、改动 218 或正式 MetalFX。
+@@ -12,9 +12,10 @@
+ 8. `reconstruct(validLinearInputs) -> LinearOutput -> toneMapAndPost -> BGRA8Unorm_sRGB -> observe/Composite`。先过内部与输出尺寸两道线性化对照。缺输入或安全上限不明即停，回完整原空间设置。
+ 
+-**R6 接口差异**
++**R7 接口差异**
+ 
+-- `motion → compare(rawFootprint, submittedHalfFootprint) → fourPointHistory`。按最终提交的运动重建坐标。两轴任一跨格或任一四点越界均拒历史。
+-- `Chain.submit(..., a_ready, a_commit) → Decision`。a_ready 表示独立资源可用，A 与 T 的总额度另检。a_commit 是模型内的提交确认。当前代完成错误立即锁存 a_pending，跨 fresh 和 hold 保留，成功提交 A 后才解除。a_intents 与 a_frames 分列。A 保留本次快照，独立 finish_a 退休。旧代迟错仅 retired_discard。
+-- [块内写回模型](rank.py)仅在 CPU 比对 L/G 原序及紧排地址。`begin → produce → acquire → consume → release → cancel`。按原行序排槽，完整批头加 u64 帧号，最后读者退出后才可换槽。未证明记录完整性不得消费。新头配旧记录只能由额外独立核对发现，禁止启用。
++- [离线写回](rank.py) 的 `begin(Lease) → (writer,P3,audit)` 预登记原凭据。用 `submit(writer) → produce(writer,...,visible=True) → consume(reader,p,expected) → finish(ticket,error) → retire(writer)`。已提交的 `cancel(writer)` 只隔离，须等写者及两读者全部核销和按序退休。真实完成不明禁止复用。仅模拟，详见 §2.5。
++- 布局 7 以 80 B 小端批头固定六域、实槽、attempt、提交号及版本。48 B 块头以 attempt 作 frameGen。全批身份无法保证单条内容。只用独立原序令牌确认 CPU 结果。[布局 8](xor_cases.py) 限异或反例，禁止与布局 7 混读，禁止以校验相同放行。
++- `motion → compare(raw, submittedHalf, rasterCenter+submittedHalf−jPrev) → fourPointHistory`。第三项以 a−jNow 为当前光栅中心。任一跨格或越界拒历史。SDK 采样域未验，保持 T 关闭。
++- `Chain.submit(snapshot=None)` 仅 hold 并锁存回 A，不改健康实例和在途提交。已提供快照但 Lease 错代仍隔离。a_ready 表示独立资源可用，a_commit 表示模拟确认。当前代完成错误锁存 a_pending，跨 fresh 和 hold 保留，确认提交 A 后解除。A 与 T 共用三份总额度，A 保留快照并独立 finish_a。旧代迟错仅 retired_discard。
+ 
+ **沿用 R5 接口**
+--- a/report.md
++++ b/report.md
+@@ -1,3 +1,3 @@
+-# 03 / X1 · R6 v6 · 射线调度、运动矢量和 MetalFX 降噪超分
++# 03 / X1 · R7 v7 · 射线调度、运动矢量和 MetalFX 降噪超分
+ 
+ **结论**　建议维持 218 原片元硬件求交与现有显示路径。先证明同代命中、原像素回写和整帧收益，再单独判断降噪。若可见问题来自错误遮挡、共面取错楼、时段错配或陈旧倒影，先修确定性错误。没有随机噪声证据，不能预设降噪有益。当前只交[接口草案](api.md)、离线置换、拉取、坏帧及成本模型、静态核查和后续试验规格。无接线、无新开关、无版本消耗、无设备或 GPU 操作，性能、画质和支持性均缺测。文档不改变任何对象、区域、资产或缓存，无重烘焙项。
+@@ -20,9 +20,25 @@
+ 
+ 
+-### R5 逐项答复
++### R6 逐项答复 · R7 收尾
++
++本稿直接以 D/reviews/R6/03/input/X1 为父。冻结清单 SHA-256 为 `0169652078a1333c3870ad18ca1c8bef978d0b8e2a06c974c93611fa9068707f`，14 项均匹配。已读 D/jobs/03/R6 下 N03、J03 两份 report.md 原件，指纹与 decision.md 一致。见[输入指纹](inputs.sha256)、[本轮复算输出](evidence.txt)和 §8。下表只核销离线任务。X1 负责模型与负控，真实可见性、记录完整性和 SDK 采样域仍阻断接入。
++
++| 意见 | 按裁定处理 | CPU 证据及退出条件 |
++|---|---|---|
++| N03-R6-01 · P1 | 本轮改 §2.5。写者与读者同受提交寿命约束，已提交取消立即隔离 | 部分写后取消，双读者完成仍拒下一批。模拟物理迟写只落旧槽，写者 Completed 或 Error 后才可退。完成未知永久隔离，C03 需另证真实回调 |
++| N03-R6-02 · P2 | 本轮改 §2.5。增 80 B 序列化批头，P3 和 audit 各自比较预期字节 | 十域逐一翻转高位、同帧双视图互换整份存储、同后备换命名空间重启均拒。单独错绑结果区仍需独立证明 |
++| N03-R6-03 · P2 | 本轮改 §2.5 和下方旧答复。区分发出写入与存储可见，仅生产者已知的漏写能靠计数拦截 | L/G 各注入静默丢写、错址、封存后覆盖。新头和计数均放行，独立原址对照拒绝。没有逐记录完整性和归属证明则保持 A |
++| N03-R6-04 · P2 | 本轮改 §4.1。加入从光栅中心出发的第三套采样范围 | 静止零运动 x/y 各两种跨格，禁止提前读取的夹具均通过。同格可留。滤波域与相位不明停 T |
++| N03-R6-05 · P3 | 本轮改 §4.2。缺快照只 hold，保留回 A 义务，健康实例不停用 | 两个 T 在途，代号、实例、池、历史、相位不变。两次正常完成后先 A，再 T reset。真实调度未验 |
++| J03-R6-01 | 并行试 §2.5。按实槽、六域、尝试号、提交号、角色预发一次性凭据，汇合后接模型 Chain.finish | 同帧重试、同名迟退、过期取消、伪凭据、逆序双读、2 先于 1 报错、M=1/2/3 含 A 总额三。无法证明封存或退休次序即停 |
++| J03-R6-02 | 仅做 [CPU 反例](xor_cases.py)，不接紧排或 T。成本见 §5.3 | 单条异值在审计前能被拒。双差分抵消、交换与审计后迟写均能漏检。异或相同不能授权读取或发布 |
++
++**影响与复用**　只改本目录的说明、离线模型和证据。保留四份原脚本，复用同一提交内的只读结果和既有 Chain 状态。没有跨帧反射复用、宿主接线、正式 MetalFX 变化或新增运行时常驻。未改对象、贴图、分区和烘焙数据。未来主图、阴影、镜像和 RT 必须满足 §7 同代条件，按变更逐项核销。C01/C05 复核依赖和寿命，C03 另批后核接线与可见性，主线程决定是否进入 §6 的独立实测。任一依据不足继续 218 同画质 A，禁止据模型计收益。
++
++### R5 逐项答复归档
+ 
+ R6 的补丁父本为 D/reviews/R5/03/input/X1。intake 清单 `60b54ef27c3fb9341866246aba65ec46e873b998a725b9e84c04c01350b0a3fc` 共 9 项，含合同、假设和 7 个 X1 文件。已逐项核验。两份 R5 评审原件与 decision.md 指纹一致。责任人 X1，交主线程。只改 CPU 模型与说明，维持 218 同画质 A，默认关闭所有候选。
+ 
+-**冻结差异**　冻结目录没有 evidence.txt、inputs.sha256、作者校验表和上一轮补丁。与 jobs/03/R5/X1 最终交付相比，七份共有文件中 badframes.py 和 report.md 字节不同。独立核验后保留作者终稿中的时钟、回退初稿和 §6 归因表，再相对冻结版完整出差异。评审以冻结版为准，不把后补文件算作当时已验证的证据。见 [输入指纹](inputs.sha256)、[本次输出](evidence.txt) 与 §8。两份原件均保留原样。
++**冻结差异**　冻结目录没有 evidence.txt、inputs.sha256、作者校验表和上一轮补丁。与 jobs/03/R5/X1 最终交付相比，七份共有文件中 badframes.py 和 report.md 字节不同。独立核验后保留作者终稿中的时钟、回退初稿和 §6 归因表，再相对冻结版完整出差异。评审以冻结版为准，不把后补文件算作当时已验证的证据。历史证据见 R6 冻结目录内的 inputs.sha256 及 evidence.txt。两份原件均保留原样。
+ 
+ | 收件 | 裁定与本次处理 | 可复算证据与限制 |
+@@ -33,5 +49,5 @@
+ | N03-R5-04 | 本轮改 §6、§8。补齐 O/J/D/T、L/G/H、所有复算入口、全稿和 R5→R6 补丁 | 本轮重跑 grid.py 的 96 组及 37 项负控，不追认冻结时成绩。由主线程重新冻结复审 |
+ | J03-R5-01 | 并行试 §2.5、§5.3。rank.py 比对 L、G 两种块来源的原址和紧排结果 | 每路 96 组加 7 个边界夹具。验证四字归属令牌、秩和唯一消费，非 RT 实测 |
+-| J03-R5-02 | 并行试 §2.5。同帧双读者、代号、封存和释放，回绕前停 | 旧头、漏写、错批、重复序号均拒。新头配旧记录能骗过帧号，独立对照拒绝，仍阻断接入 |
++| J03-R5-02 | 并行试 §2.5。同帧双读者、代号、封存和释放，回绕前停 | R6 仅以计数拦生产者已知的遗漏，旧头及重复代号可拒，错批仅核宿主对象。新头旧值仍需独立对照 |
+ 
+ ### R4 逐项答复归档
+@@ -247,5 +263,5 @@
+ [rank.py](rank.py) 是独立 CPU 对照。对 §2.4 的 L 和 G 分别比较原像素 BounceMap 与紧排写回。H 不参与。保留 P1、原照明、同代硬件查询规格、12 项绑定、P3 导数、深度、owner64 和等深败者拒绝。仅对非夜间主图建筑 2/3/5/6/7 考察用临时 buffer 替代 texture 15 的结果区。未占宿主槽、未分配任何新常驻，未应用于阴影、镜像、水面、机体、夜间或跨帧历史。
+ 
+-**寻址**　16×16 块 t 有固定 256 个 16 B 结果位。块头小端打包 8 个 u32 掩码、8 个 u8 独占前缀和 1 个完整 u64 frameGen，共 48 B。最大前缀 224，总数 256，计数与地址乘加采用足宽受检整数。原格 i=16·localY+localX，s=i>>5，b=i&31。P2 仅以原行序生成有效集，越界位恒零。槽 j 的写址为 256t+j。G 为空也写零掩码头，L 不派空块。P3 先完成导数与原裁剪，再过深度、owner、站点、发射谓词和本像素 flags.valid，非委托不得探测块头。核对批头和帧号，要求 mask[s] 本位为一，按下式回读。
++**寻址**　16×16 块 t 有固定 256 个 16 B 结果位。块头小端打包 8 个 u32 掩码、8 个 u8 独占前缀和 1 个完整 u64 frameGen，共 48 B。最大前缀 224，总数 256，计数与地址乘加采用足宽受检整数。原格 i=16·localY+localX，s=i>>5，b=i&31。P2 仅以原行序生成有效集，越界位恒零。槽 j 的写址为 256t+j。G 为空也写零掩码头，L 不派空块。P3 先完成导数与原裁剪，再过深度、owner、站点、发射谓词和本像素 flags.valid，非委托不得探测块头。核对批头和块尝试号，要求 mask[s] 本位为一，按下式回读。
+ 
+ ```text
+@@ -258,7 +274,23 @@
+ 每段按低位个数取唯一秩，八段前缀互斥，合并后与原顺序双射。CPU 逐项对照 pull.run 的 (t,slot)→p 表及独立逆序等深参照。P3 与 audit 使用相同不可变结果，审计读取不计入 P3 消费。P2 发射集合、唯一写回和 P3 消费集合必须一一对应，包括“已写但无人读”。任一异常使整帧不可发布，回同快照完整 A，禁止局部补直查。
+ 
+-**寿命与故障**　批头固定命名空间、场景、资源、池、视图和本次帧号。每槽 frameGen 在同一命名空间严格递增，0 禁用，弃交也消耗号。此号独立于 T 成功提交计数，同帧重试必须取新号。达到 u64 上限时禁止回绕，先排空所有槽和读者，再用新命名空间与新后备存储，不在同一旧存储上从 1 重来。CPU 单槽模拟保留残字节，L 未派块不得沿用旧头。失败代先隔离，不准新读者。写完各记录后先核完成数，组内写入可见后再由唯一写者发布头，编码器边界同步后才封存供读。每次读前复核完整 Lease 和持有权，两个读者均释放再关闭。若真实资源或同步不支持就停。不得据反射 weight 自动改变遮罩语义，D/T 仍按原输入单独验证。
+-
+-**负控限制**　旧头、漏块、记录已写而头未写、同低 32 位不同帧、头位缺失、秩越界、伪批头、漏消费、活跃读者覆盖与重试复号均可拦。正常写入不完整时禁止封存。强行在封存后替换一个记录为旧代值，帧号仍能通过，独立原序令牌对照才会拒绝。故块头不能证明每条记录完整。模型的 read 仅为诊断取值，consume 必须通过对照方能接收。没有独立证明时保持 A。未引入逐像素代号、跨帧结果缓存或额外常驻校验表。
++**批身份**　CPU 按拟供设备读取的小端 `<10Q` 序列化每槽 80 B 批头。偏移 0/8/16/24/32/40 为 space、逻辑 frame、scene、resource、pool、view，48/56/64/72 为独占后备编号、attempt、提交号、布局版本 7。块头的 frameGen 等于 attempt。同帧重试允许逻辑帧相同，但每槽 attempt 从 1 严格递增，弃交也消耗，禁止重启旧存储。计数耗尽即停，全部排空后另取新命名空间和新存储。批头、块头及记录须绑定同一不可拆后备。P3 和 audit 从预登记凭据各生成预期字节，对照实际批头，再核块代号和位置。若预期也由错绑区读取，或只有记录地址被换掉，此检查无从证明正确。真实 ABI、独占分配和屏障均未验。
++
++**提交和释放**　[rank.py](rank.py) 用顺序事件模拟同一提交锁。每槽一次登记唯一写者、P3、audit 三个不可复制使用的凭据，核销只认原凭据实例。没有按读者名释放或追加引用的入口。保持已知快照有效至最终完成。生产者只统计已发出数量，所有记录写完、块头发布且写读依赖成立才可封存。模型 visible 只是依赖假设。封存后关闭写权限，读者各持一次引用，可在释放前读取多条。伪造、重复或过期完成均不改当前槽。单命令缓冲可在一次最终回调核销三份，分缓冲须逐份确认。实际调度若不能保证提交集合及依赖完整，禁止拆分。
++
++```text
++begin(key) -> encoded(writer, P3, audit)
++discard before submit -> consume attempt, destroy encoding, idle
++submit(writer) -> submitted -> write records -> publish headers -> visibility -> sealed
++cancel submitted / failure -> quarantine, keep all outstanding references
++finish(exact ticket, Completed or Error) -> clear that bit once
++last completion -> Chain.finish(serial, failed) -> wait for ordered removal -> retire(writer)
++unknown completion -> never reuse
++```
++
++弃交仅在未提交且没有任何存储访问时可直接退回。T 已触及暂存或实例的退役规则仍见 §4.2。已提交取消不能撤回发出的写入。负控在下一次 begin 被拒后直接向隔离存储模拟迟写，待全部完成再更换。新批期间旧写、旧取消和旧同名完成不得改其字节与持有状态。离线 Chain 联合用例固定 M 和提交序，总额三含退休代与 A，回调逆序时即使本槽已完成也不能早退。独立单槽用例没有其他在途前驱。多命令缓冲中介失败须立即阻断后继和发布，模型仅演示本槽隔离和最终汇合，真实跨队列错误传播未验。
++
++**记录完整性**　旧头、漏派非空块、只写记录未写头、低 32 位别名、缺位和越界可由对应检查拒绝。生产者少发时计数能发现。MemoryFault 在存储层静默吞掉一次写入，或把它错投到随后被正常覆盖的地址，发出数量仍相等。封存后覆盖也留下有效新头和旧值。诊断 read 均可取回错误结果，只有 consume 的独立原序四字对照认出错误。没有设备侧逐记录完整性、唯一归属与不可变性证据时，拒绝整帧候选，保留 A。
++
++**异或反例**　独立布局 8 只在 CPU 夹具使用。写前从寄存器对 16 B 四字分别异或。非空未满块放在不可达的第 255 槽，满块借头前 16 B 并将偏移 32 的首前缀标为 1。空块不存校验。按独立 P1 集合和边界核满块资格，还原隐含全一掩码和首前缀零，逐字节核全部掩码、前缀及代号，拒绝旧布局。在假定可见后、消费前按实际连续地址重算。可信参照下，单条变化的异或差正是该条新旧差。两条同差分可抵消，交换保持异或，审计之后的覆盖也不受保护。若寄存器输入本已错误，参照同样错误。独立归属对照仍必需。无法覆盖多错或无法承受独立审计就停止该案。
+ 
+ ## 3　原生缺口、线性化和 SDK 门槛
+@@ -336,6 +368,7 @@
+         prevSample = pixel(pc) - jPrev
+         submittedSample = pixel(nc) + submitted - jPrev
++        rasterSample = pixel(nc) - jNow + submitted - jPrev
+         if maxAbs(submitted-mv)>0.25 or reset or missingHistory: reactive=1
+-        else if eitherStencilOutside or stencil(prevSample)!=stencil(submittedSample): reactive=1
++        else if anyStencilOutside or !sameStencil(prevSample,submittedSample,rasterSample): reactive=1
+         else if !compatible(load4(submittedSample),ID,pc.z/pc.w,near,slope,skyCoverage): reactive=1
+ if skyCoverage: reactive=max(reactive,1-layer.a,cirrus_weight)
+@@ -344,5 +377,5 @@
+ 左上输入像素，x 右、y 下，中心 (x+.5,y+.5)，motionVectorScaleX/Y=1。只以实际光栅覆盖判断当前样本，不能因去抖后 x/y 略越界误删。有限点无对应、非有限、w≤ε 或当前和前一位置任一深度越界均无有效投影，超出纹理边界有有限投影仍保留 mv。遮挡检验用前一帧预测的 pc.z/pc.w 和相同投影约定的反向深度，从前帧连续像素位置计算左上邻点 floor(prevSample−0.5)，按整数地址读 2×2 的 prevDepth 与 prevID，禁止双线性。任一点越界、非有限、缺失、身份或依赖不符、离预测深度超容差均拒历史。天空只接受背景 ID 和零深。有限点用上帧投影近面 n，分别算 d_pred=n/(pc.z/pc.w)、d_i=n/z_i。四点逐个检查 |d_i−d_pred|≤tol，同时 min(d_i)≥d_pred−tol。视距取沿相机前轴的米数，不使用固定的反向 Z 差。无效 near、零深或非有限视距直接拒绝历史。无可信候选仅拒历史。远天分支不做 z=0 有限点逆投影，非天空零深度不伪造天空。
+ 
+-**最终采样范围**　当前未抖动坐标 a 对应 rasterCenter+jNow，上一帧原投影为 b。分别对 b−jPrev 与 a+float2(half2(b−a))−jPrev 求 floor(xy−0.5) 及右、下、右下邻点。任一坐标非有限、越出输入或两轴任一邻点集合不等时，在读取历史前拒绝。通过后仅取最终集合四点，不作并集，额外纹素读取为零。额外支付转换与两轴取整比较。x=100.5 到 1124.375，jPrev=−0.0625 时误差只有 0.125 px，但中心 1124.4375→1124.5625，列集从 {1123,1124} 变为 {1124,1125}，拒绝。横纵双向、同 ID 更近墙、异 ID 和同深跨格都拒。同格且合法的舍入可保留。真实滤波域不明时停止 T。
++**最终采样范围**　当前未抖动坐标 a 对应 rasterCenter+jNow，上一帧原投影为 b。设 h=float2(half2(b−a))，对 b−jPrev、a+h−jPrev 和 a−jNow+h−jPrev 分别求 floor(xy−0.5) 及右、下、右下邻点。任一坐标非有限、越出输入或两轴任一邻点集合不等时，在读取历史前拒绝。通过后仅取最终集合四点，不作并集，额外纹素读取为零。额外支付转换与两轴取整比较。x=100.5 到 1124.375，jPrev=−0.0625 时误差只有 0.125 px，但中心 1124.4375→1124.5625，列集从 {1123,1124} 变为 {1124,1125}，拒绝。横纵双向、同 ID 更近墙、异 ID 和同深跨格都拒。同格且合法的舍入可保留。静止 a=b=800.25、jNow=−0.25、jPrev=0 时，前两式左邻为 799，光栅中心起算为 800，零运动仍须拒。四点只约束引擎输入域，无法确定 SDK 输出域、核宽和相位。三者一致也不证明真实足迹，未另验就停止 T。
+ 
+ **线性容差模型**　tol=max(0.002 m,0.001·d_pred)+s。s 是由预测同一物质面斜率和采样足迹给出的保守距离变化上界，不得从历史遮挡差反推。模型仅接受 0≤s≤0.02·d_pred，无法界定斜率则拒历史。常数均为反例夹具，需用同输入复拍、量化和几何误差另行标定。camera.rs:62 的 n=0.15 m 时 2000 m 与 1500 m 的反向深度仅差 0.000025，固定 0.0001 会放行。新门限在平面为 2 m，拒绝 500 m 同 ID 偏差。0.4 m 的斜面四点为 0.396、0.399、0.401、0.404 m，取独立 s=0.0041 m 时容差 0.0061 m，全部通过。近面取实际前帧值，不跨相机硬编码。测试中 history=None 只用于分离运动算术，真实缺历史按 reset 处理。
+@@ -379,4 +412,5 @@
+ - **内容 reset**。切镜、跳播、时段、锚点、闪电、时钟断链、后台恢复、未知影响范围或 A 间隔置 reset_pending。下次有效 T 在原 Surface、原 scaler 设置 shouldResetHistory=true，不读 prevID、prevDepth 或历史运动。当前引导仍须齐全，运动无对应时写定义良好的零占位并置 reactive=1。提交时才递增 history_epoch，重启相位。旧在途正常结果按序 complete，不允许旧内容恢复为新头部。局部失效须证明接收者完整。地图仍按需补帧停绘。
+ - **资源换代**。I/O 大小、格式或档位变化时 retire(poison=false)。正常在途帧保留完成状态，默认排空再分配。仅非原生且另获峰值核准时 overlap_approved=true 才可双代并存。GPU Error、已触及实例的 encode abort 或 Lease 错代用 poison=true 隔离故障代，不将普通内容 reset 记为故障。隔离槽按 (generation,slot,historySlot,attempt) 登记，未提交编码已销毁且零引用则立即释放，否则最后一条 live 引用完成或报错再从 quarantine 移除。旧代迟错不得使新代失效。
++- **缺快照**。snapshot=None 时不编码，hold 并锁存 a_pending 和 reset_pending。保留健康实例和在途引用，完成照常退休。恢复先提交完整 A，之后 T 从 reset 起步。快照存在但 Lease 无效才走错代隔离。
+ - **完整 A**。所有 T 非提交决定显式返回 fallback=A。T 无能力、槽满、等待排空或弃交时，若同一有效快照、独立 A 资源与显示目标可用，直接从头按原设置走 A。A 不等待 T 的 pool、ring 或事件，不消费任何部分结果，不推进 T 的提交号、相位或前驱。模型的 route=A 表示模拟提交已确认，不代表实际显示。A 也必须服从共同资源与在途上限。a_ready=false、快照错误、时钟非法或无 drawable 时 route=hold，保留上一完整场景，在首次可用机会重取同代快照再走 A，不允许在污染输入上伪造 A。当前代已提交报错返回 discard_fallback_A，首次安全请求强制完整 A。旧代迟错只隔离旧代，不能重新发布过时画面，不能撤销已发 present。stale 和 defer 是回调核销状态，不是新的绘制请求。A 不写 T 历史，切回 T 的首帧强制 reset。
+ 
+@@ -456,7 +490,9 @@
+ | R=P/4，45 帧/s 假设，G/H GB/s | 5.604 | 19.325 |
+ 
+-**紧排差额**　替代 16P 结果区，单槽另计 16(256N−P)+48N B。均衡 172032+313344=485376 B，原生 765648+1082592=1848240 B。m 槽按 m 倍，双代再分开计。仅 16 B 结果本身仍为 32R 读写。G 头写 48N、L 写 48Aₜ。理想读取帧号、掩码与前缀按 16R 估计。若校验完整头，按每读者 48R 计。R=P/4、45 帧/s 单个 P3 读者加 G 写头为 0.9107 / 3.1407 GB/s。验证读者、额外校验和屏障另计。不能以缓存命中抵扣，不能据此确认散写消失或整帧获益。后续只允许 L 原址对 L 紧排、G 原址对 G 紧排，分别固定相位、消费者与提交序，不混换块来源。
+-
+-**硬停止**　先核准每档进程安全驻留上限和预留量。若上限未知，或同包 A 实际驻留 + 去重后的候选额外峰值 + 在途重叠 + 新旧代重建 + scaler 内部历史 + 安全余量 ≥ 核准上限，则禁止进入该档飞行。原生先单独核紧凑池与峰值。无法界定内部历史或退役上界、持续增长、分配失败或内存压力均退出，不靠降分辨率过关。所有数值来自 [离线模型](model.py)，无 DRAM、GPU 或机型成绩。
++**紧排差额**　替代 16P 结果区，单槽另计 16(256N−P)+48N+80 B。均衡 172032+313344+80=485456 B，原生 765648+1082592+80=1848320 B。m 槽按 m 倍，双代再分开计。仅 16 B 结果本身仍为 32R 读写。G 头写 48N、L 写 48Aₜ。理想读取帧号、掩码与前缀按 16R 估计。若校验完整头，按每读者 48R 计。R=P/4、45 帧/s 单个 P3 读者加 G 写头为 0.9107 / 3.1407 GB/s。该数仅含块头。批头每帧写 80 B，照模型逐记录核对每读者再加 80R B。批头若可经证明按批共享，理论下限每读者 80 B。另计凭据状态、完成查表、核销、慢读者占槽、验证读者、额外校验和屏障。不能以缓存命中抵扣，不能据此确认散写消失或整帧获益。后续只允许 L 原址对 L 紧排、G 原址对 G 紧排，分别固定相位、消费者与提交序，不混换块来源。
++
++**异或反例成本**　每非空块各有一次写前和一次审计归约。若已有独立全读审计，校验值额外读写至多 32Aₜ B，均衡和原生全非空时上限 208896 / 721728 B 每帧，满块复用既有头空间。否则另读 16R B，按 R=P/4 和 45 帧/s 为 0.29887 / 1.03067 GB/s，另加头、独立有效集、依赖和失败判定。无新增逐像素槽。未测代价，无法单靠异或保证正确性。
++
++**硬停止**　先核准每档进程安全驻留上限和预留量。若上限未知，或同包 A 实际驻留 + 去重后的候选额外峰值 + 在途重叠 + 新旧代重建 + scaler 内部历史 + 安全余量 ≥ 核准上限，则禁止进入该档飞行。原生先单独核紧凑池与峰值。无法界定内部历史或退役上界、持续增长、分配失败或内存压力均退出，不靠降分辨率过关。容量和流量取自 [离线模型](model.py)、[紧排模型](rank.py) 和 [异或反例](xor_cases.py)，无 DRAM、GPU 或机型成绩。
+ 
+ ## 6　未来独立试验和退出
+@@ -512,5 +548,5 @@
+ ## 8　复算与交接
+ 
+-在当前目录依次执行下列命令。六个脚本只使用 Python 标准库，标准输出依次拼接对应 [evidence.txt](evidence.txt)。模型使用断言，须保留断言检查。
++在当前目录依次执行下列命令。七个脚本只使用 Python 标准库，标准输出依次拼接对应 [evidence.txt](evidence.txt)。模型使用断言，须保留断言检查。
+ 
+ ```sh
+@@ -521,4 +557,5 @@
+ python3 -I -B grid.py
+ python3 -I -B rank.py
++python3 -I -B xor_cases.py
+ ```
+ 
+@@ -527,3 +564,3 @@
+ **责任和边界**　X1 交付预研接口、答复及 CPU 模型。C01/C05 后续复核时钟、高精度原点、地形索引、资源代际与寿命。C03 仅在另批后接线。主线程负责收件、独立复审、设备授权及最终裁定。Standard 同画质动态同代仍以同包 A 为参照。未触碰 218、源码、运行包或 07，未验证机型支持、画质、稳定性、实际带宽、驻留和性能，不计收益。
+ 
+-**独立组装**　api.md、report.md、model.py、pull.py、badframes.py、ballot.py、grid.py、rank.py、evidence.txt、inputs.sha256 共十份核心件。模型只读同目录代码，无外部依赖。另附 [最小补丁](r5-to-r6.patch) 和 [校验表](SHA256SUMS)。以 reviews/R5/03/input/X1 的七份冻结文件在隔离副本执行 patch -p1。未改的四个脚本直接沿用原字节，新增 rank.py 和两份证据文件。严禁写回冻结件、作者旧稿、源码树或锁定包。核对 SHA256SUMS 覆盖十份核心件及补丁，再从独立副本重跑六个入口逐字节比对 evidence.txt。主线程复冻时应收齐上述十二件。未验仍以 §6–7 的停止条件为准。
++**独立组装**　api.md、report.md、上述七个脚本、evidence.txt、inputs.sha256 共十一份核心件。脚本仅读同目录源码。另附 [最小补丁](r6-to-r7.patch) 和 [校验表](SHA256SUMS)，共十三件。全稿直接核对 shasum -a 256 -c SHA256SUMS。差分复现时在独立空目录复制 reviews/R6/03/input/X1 的十份同名核心件，不复制旧校验表和旧补丁。执行 patch -p1 < r6-to-r7.patch，沿用 model.py、pull.py、ballot.py、grid.py 原字节，新增 xor_cases.py。与全稿逐件 cmp，再按上列顺序重跑七入口并逐字节比对 evidence.txt。输入指纹仅用于核对原件。禁止写回冻结件、旧稿、源码树或锁定包。未验项目按 §6–7 退出。
+--- a/badframes.py
++++ b/badframes.py
+@@ -48,10 +48,11 @@
+     outside=not all(0<=x<limit for x,limit in zip(sample,dim))
+     actual=tuple(x+mv-j for x,mv,j in zip(a,half,j_prev))
+-    outside |= not all(0<=x<limit for x,limit in zip(actual,dim))
++    raster=tuple(x-jn+mv-jp for x,jn,mv,jp in zip(a,j_now,half,j_prev))
++    outside |= any(not all(0<=x<limit for x,limit in zip(pos,dim)) for pos in (actual,raster))
+     if history is not None and not outside and not occluded:
+         # Reject before any lookup if the actual half vector moves the stencil.
+         def footprint(pos):
+             return tuple(floor(v-.5) for v in pos)
+-        if footprint(sample)!=footprint(actual):
++        if not footprint(sample)==footprint(actual)==footprint(raster):
+             return half,1.
+         x,y=footprint(actual)
+@@ -218,5 +219,7 @@
+                 assert self.inflight<=3
+             return d
+-        if not valid or snapshot is None:
++        if snapshot is None:
++            return fallback('missing_snapshot')
++        if not valid:
+             self.retire(poison=True)
+             return fallback('lease')
+@@ -460,4 +463,19 @@
+ 
+ def recovery_cases():
++    c=Chain(2)
++    assert c.submit().route==c.submit().route=='T'
++    def state():
++        s=c.s
++        return (s,s.gen,s.scaler,s.head,s.phase,s.prev,s.history_epoch,tuple(s.pool),
++                tuple(map(frozenset,s.ring)),dict(s.live),c.serial,c.attempt)
++    before=state()
++    assert c.submit(snapshot=None)==Decision('hold','missing_snapshot',None,False,'A')
++    assert c.a_pending and not c.a_frames and c.inflight==2 and state()==before
++    assert not c.s.poison and not c.retired and c.reset_pending
++    assert c.finish(1)==c.finish(2)=='complete' and c.s is before[0]
++    assert c.submit().route=='A' and c.finish_a(1)=='complete'
++    assert c.submit().reset and c.s is before[0] and c.finish(3)=='complete'
++    print('PASS missing snapshot holds both healthy submissions, unchanged Surface/scaler/history, A then reset')
++
+     c=Chain(1)
+     assert c.submit().route=='T' and c.a_frames==0
+@@ -521,5 +539,19 @@
+     h={(u,v):(1,.15) for u in (799,800,801) for v in (799,800,801)}
+     c=clip((800.5,800.5))
+-    assert motion(c,c,dim=size,j_now=(.25,-.25),j_prev=(-.25,.25),history=h)==((0.,0.),0.)
++    assert motion(c,c,dim=size,j_now=(.125,-.125),j_prev=(-.25,.25),history=h)==((0.,0.),0.)
++    class NoReads:
++        def get(self,key):
++            raise AssertionError(('history read before jitter guard',key))
++    for axis in (0,1):
++        for v,jitter in ((800.25,-.25),(800.5,.25)):
++            a=[800.5,800.5]
++            a[axis]=v
++            j=[0.,0.]
++            j[axis]=jitter
++            c=clip(a)
++            assert floor(v-.5)!=floor(v-jitter-.5)
++            assert motion(c,c,dim=size,history=h)==((0.,0.),0.)
++            assert motion(c,c,dim=size,j_now=j,history=NoReads())==((0.,0.),1.)
++    print('PASS four static jNow crossings x/y, zero motion, no history fetch, same-stencil jitter accepted')
+     # Same cell, same depth, sub-quarter-pixel rounding is permitted.
+     stable={(i,j):(1,.15) for i in (1124,1125) for j in (800,801)}
+--- a/rank.py
++++ b/rank.py
+@@ -1,3 +1,3 @@
+-"""X1 R6, isolated CPU protocol. No Metal, timing, or cross-frame image reuse."""
++"""X1 R7, isolated CPU protocol. No Metal, timing, or cross-frame image reuse."""
+ from dataclasses import dataclass,replace
+ from pathlib import Path
+@@ -59,37 +59,89 @@
+     return result
+ 
++BATCH='<10Q'
++ABI=7
++assert calcsize(BATCH)==80
++
++@dataclass(frozen=True,eq=False)
++class Ticket:
++    backing:int
++    key:Lease
++    attempt:int
++    serial:int
++    role:str
++
++    def batch(self):
++        k=self.key
++        return pack(BATCH,k.space,k.frame,k.scene,k.resource,k.pool,k.view,
++                    self.backing,self.attempt,self.serial,ABI)
++
+ class Slot:
+-    """Storage persists only to simulate stale bytes. No per-record epoch in the layout."""
+-    def __init__(self,w,h,space=1):
++    """Serial model of a submission lock. Only completion permits reuse."""
++    counter=0
++    def __init__(self,w,h,space=1,chain=None):
+         self.w,self.h=w,h
+         self.n=((w+15)//16)*((h+15)//16)
+         self.space=space
+-        self.last=0
++        self.chain=chain
++        Slot.counter+=1
++        self.backing=Slot.counter
++        self.last=self.attempt=self.serial=0
+         self.headers={}
+         self.data={}
+-        self.readers=set()
+-        self.live=None
+-        self.sealed=False
++        self.batch=b''
++        self.state='idle'
++        self.writer=None
++        self.pending=set()
++        self.failed=False
+ 
+     def begin(self,key):
+-        need(not self.readers and self.live is None,'busy')
+-        need(key.space==self.space and self.last<key.frame<=MAX,'frame reuse')
+-        self.last=key.frame  # consumed even on abort
+-        self.live=key
++        need(self.state=='idle','busy')
++        need(key.space==self.space,'namespace')
++        need(0<key.frame<=MAX and key.frame>=self.last,'frame reuse')
++        serial=(self.chain.serial if self.chain else self.serial)+1
++        need(self.attempt<MAX and serial<=MAX and self.backing<=MAX,'exhausted')
++        need(all(type(x) is int and 0<=x<=MAX for x in vars(key).values()),'lease')
++        self.last=key.frame
++        self.attempt+=1  # never rolled back, including unsubmitted work
++        tokens=tuple(Ticket(self.backing,key,self.attempt,serial,r)
++                     for r in ('writer','P3','audit'))
++        self.writer=tokens[0]
++        self.pending=set(tokens)
++        self.state='encoded'
+         self.failed=False
+-        self.sealed=False
+-
+-    def invalidate(self,key):
+-        need(self.live==key,'batch')
+-        self.sealed=False
++        self.started=False
++        return tokens
++
++    def submit(self,w):
++        need(w is self.writer and self.state=='encoded','ticket')
++        if self.chain:
++            need(self.chain.serial+1==w.serial,'sequence')
++            need(self.chain.submit(snapshot=w.key).route=='T','not committed')
++        self.serial=w.serial
++        self.state='submitted'
++
++    def cancel(self,w):
++        need(w is self.writer and self.state in ('encoded','submitted','sealed'),'ticket')
+         self.failed=True
+-
+-    def cancel(self):
+-        need(not self.readers,'busy')
+-        self.live=None
+-        self.sealed=False
+-
+-    def produce(self,key,mode,flags,results,fault=''):
+-        need(key==self.live and not self.failed and not self.sealed and mode in ('L','G'),'batch')
++        if self.state=='encoded':
++            self.pending.clear()
++            self.writer=None
++            self.state='idle'
++        else:
++            self.state='quarantine'  # cannot revoke an already-issued write
++
++    def writable(self,w):
++        need(w is self.writer and w in self.pending and self.state=='submitted','write')
++
++    def store(self,w,addr,value):
++        self.writable(w)
++        need(0<=addr<256*self.n,'address')
++        self.data[addr]=value
++
++    def produce(self,w,mode,flags,results,fault='',visible=True):
++        self.writable(w)
++        need(mode in ('L','G') and not self.started,'mode')
++        self.started=True
++        self.batch=w.batch()
+         tiles={}
+         for p in flags:
+@@ -101,10 +153,10 @@
+             if not lanes:
+                 need(mode=='G','empty list')
+-                self.headers[t]=encode([],key.frame)
++                self.headers[t]=encode([],w.attempt)
+                 continue
+             if fault=='omit_tile':
+                 continue
+             ordered=sorted(lanes)
+-            written=0  # transient completion reduction; no persistent validity map
++            issued=0
+             for j,i in enumerate(ordered):
+                 p=lanes[i]
+@@ -112,33 +164,49 @@
+                 if fault=='missing_record' and not j:
+                     continue
+-                self.data[t*256+j]=results[p]
+-                written+=1
+-            need(written==len(ordered),'partial block')
++                self.store(w,t*256+j,results[p])
++                issued+=1
++            need(issued==len(ordered),'partial block')
+             if fault!='missing_header':
+-                self.headers[t]=encode(ordered,key.frame)
+-        self.sealed=True
+-
+-    def acquire(self,key,reader):
+-        need(key==self.live and self.sealed and reader not in self.readers,'batch')
+-        self.readers.add(reader)
+-
+-    def read(self,key,reader,p,valid):
+-        need(key==self.live and self.sealed and reader in self.readers,'batch')
++                self.headers[t]=encode(ordered,w.attempt)
++        need(visible,'unsealed')
++        self.state='sealed'
++
++    def read(self,r,p,valid):
++        need(r in self.pending and r.role in ('P3','audit') and self.state=='sealed','reader')
+         need(valid and 0<=p<self.w*self.h,'predicate')
++        need(self.batch==r.batch(),'batch bytes')
+         t,i=index(self.w,p)
+         need(t in self.headers,'no header')
+-        j=rank(self.headers[t],i,key.frame)
++        j=rank(self.headers[t],i,r.attempt)
+         need(t*256+j in self.data,'unwritten')
+         return self.data[t*256+j],(t,j)
+ 
+-    def consume(self,key,reader,p,expected):
+-        # CPU diagnostic oracle only. A header is not a per-record commit bit.
+-        v,addr=self.read(key,reader,p,True)
++    def consume(self,r,p,expected):
++        v,addr=self.read(r,p,True)
+         need(v==expected,'oracle mismatch')
+         return addr
+ 
+-    def release(self,reader):
+-        need(reader in self.readers,'reader')
+-        self.readers.remove(reader)
++    def finish(self,t,error=False):
++        need(t in self.pending and self.state in ('submitted','sealed','quarantine'),'ticket')
++        if error or self.state=='submitted':
++            self.failed=True
++            self.state='quarantine'
++        self.pending.remove(t)
++        if not self.pending:
++            self.state='done'
++            if self.chain:
++                return self.chain.finish(t.serial,self.failed)
++            return 'error' if self.failed else 'complete'
++
++    def retire(self,w):
++        need(w is self.writer and self.state=='done' and not self.pending,'busy')
++        need(not self.chain or w.serial not in self.chain.jobs,'ordered')
++        self.writer=None
++        self.state='idle'
++
++def complete(s,tokens):
++    for t in tokens:
++        s.finish(t)
++    s.retire(tokens[0])
+ 
+ def compare(w,h,draws):
+@@ -155,29 +223,40 @@
+         k=Lease(1,1)
+         slot=Slot(w,h)
+-        slot.begin(k)
+-        slot.produce(k,mode,ids,out)
++        tickets=slot.begin(k)
++        writer,p3,audit=tickets
++        slot.submit(writer)
++        slot.produce(writer,mode,ids,out)
+         if mode=='G':
+             assert len(slot.headers)==slot.n
+-        slot.acquire(k,'P3')
+-        slot.acquire(k,'audit')
+         seen={}
+         for p in sorted(ids,reverse=True):
+-            addr=slot.consume(k,'P3',p,token(win[p]))
++            addr=slot.consume(p3,p,token(win[p]))
+             need(addr not in seen,'writeback')
+             seen[addr]=p
+-            assert slot.consume(k,'audit',p,token(win[p]))==addr
++            assert slot.consume(audit,p,token(win[p]))==addr
+         need(seen==stats['route'] and len(seen)==len(ids),'bijection')
+-        slot.release('P3')
+-        slot.release('audit')
+-        slot.cancel()
++        complete(slot,tickets)
++
++def reject(reason,op):
++    try:
++        op()
++    except Reject as err:
++        assert str(err)==reason,(str(err),reason)
++        return
++    raise AssertionError(reason)
++
++class MemoryFault(Slot):
++    """Inject between issue and memory. The producer's counter is unaffected."""
++    defect=''
++    def store(self,w,addr,value):
++        self.writable(w)
++        if addr==0:
++            if self.defect=='lost':
++                return
++            if self.defect=='misaddress':
++                addr=1
++        super().store(w,addr,value)
+ 
+ def negative_cases():
+-    def reject(reason,op):
+-        try:
+-            op()
+-        except Reject as err:
+-            assert str(err)==reason,(str(err),reason)
+-            return
+-        raise AssertionError(reason)
+     k=Lease(1,1)
+     q=Lease(1,2)
+@@ -185,70 +264,172 @@
+     old={p:(1,p,3,4) for p in ids}
+     new={p:(2,p,3,4) for p in ids}
++    def published(s,key=k,mode='L',out=old,fault=''):
++        tokens=s.begin(key)
++        w=tokens[0]
++        s.submit(w)
++        s.produce(w,mode,ids,out,fault)
++        return tokens
+     for mode in 'LG':
+-        for fault in ('omit_tile','missing_header','missing_record','stale_record'):
+-            s=Slot(16,16)
+-            s.begin(k)
+-            s.produce(k,mode,ids,old)
+-            s.cancel()
+-            s.begin(q)
+-            if fault=='missing_record':
+-                reject('partial block',lambda:s.produce(q,mode,ids,new,fault))
+-                reject('batch',lambda:s.acquire(q,'P3'))
++        for defect in ('omit_tile','missing_header','missing_record','lost','misaddress','overwrite'):
++            s=MemoryFault(16,16)
++            complete(s,published(s,k,mode))
++            tickets=s.begin(q)
++            w,r,a=tickets
++            s.submit(w)
++            s.defect=defect
++            if defect=='missing_record':
++                reject('partial block',lambda:s.produce(w,mode,ids,new,defect))
++                reject('reader',lambda:s.read(r,0,True))
+             else:
+-                s.produce(q,mode,ids,new,fault)
+-                s.acquire(q,'P3')
+-                if fault=='stale_record':
+-                    # Adversarial corruption AFTER publication. Epoch alone cannot tell.
+-                    s.data[0]=old[0]
+-                    value,_=s.read(q,'P3',0,True)
+-                    assert value==old[0]
+-                    reject('oracle mismatch',lambda:s.consume(q,'P3',0,new[0]))
++                s.produce(w,mode,ids,new,defect)
++                if defect in ('omit_tile','missing_header'):
++                    reject('stale header',lambda:s.read(r,0,True))
+                 else:
+-                    reject('stale header',lambda:s.read(q,'P3',0,True))
+-                s.release('P3')
+-            s.cancel()
+-            reject('frame reuse',lambda:s.begin(q))
+-    print('PASS L/G missing block, record without header, incomplete publish, retry reuse rejected')
+-    print('LIMIT fresh header + stale record after publication: header alone accepts; independent oracle rejects')
++                    if defect=='overwrite':
++                        s.data[0]=old[0]
++                    assert s.read(r,0,True)[0]==old[0]
++                    reject('oracle mismatch',lambda:s.consume(a,0,new[0]))
++            s.cancel(w)
++            complete(s,tickets)
++    print('PASS L/G stale tile, unpublished header and producer-known missing record rejected')
++    print('LIMIT L/G silent store loss, misaddress, post-seal overwrite: issued count and fresh header pass; independent oracle rejects')
+     s=Slot(16,16)
+-    s.begin(k)
+-    s.produce(k,'L',ids,old)
+-    s.acquire(k,'P3')
+-    s.acquire(k,'audit')
+-    reject('missing bit',lambda:s.read(k,'P3',1,True))
+-    reject('predicate',lambda:s.read(k,'P3',0,False))
++    t=published(s)
++    w,r,a=t
++    reject('missing bit',lambda:s.read(r,1,True))
++    reject('predicate',lambda:s.read(r,0,False))
+     reject('rank overflow',lambda:rank(encode([255],1)[:39]+bytes([255])+encode([255],1)[40:],255,1))
+-    for name in ('space','scene','resource','pool','frame','view'):
+-        reject('batch',lambda:s.read(replace(k,**{name:99}),'P3',0,True))
+-    actual={s.consume(k,'P3',p,old[p]) for p in ids if p!=2}
++    actual={s.consume(r,p,old[p]) for p in ids if p!=2}
+     reject('bijection',lambda:need(actual=={(0,j) for j in range(len(ids))},'bijection'))
+-    s.invalidate(k)
+-    reject('batch',lambda:s.read(k,'audit',0,True))
+-    reject('batch',lambda:s.acquire(k,'late'))
+-    reject('batch',lambda:s.produce(k,'G',ids,new))
+-    s.release('P3')
+-    reject('busy',s.cancel)
+-    reject('busy',lambda:s.begin(q))
+-    s.release('audit')
+-    s.cancel()
+-    reject('batch',lambda:s.read(k,'audit',0,True))
+-    alias=replace(k,frame=(1<<32)+1)
+-    s.begin(alias)
+-    s.produce(alias,'L',ids,new,'omit_tile')
+-    s.acquire(alias,'P3')
+-    reject('stale header',lambda:s.read(alias,'P3',0,True))
+-    s.release('P3')
+-    s.cancel()
+-    top=replace(k,frame=MAX)
+-    s.begin(top)
+-    s.produce(top,'G',ids,new)
+-    s.cancel()
+-    for v in (0,1,MAX,MAX+1):
++    ref=s.batch
++    for offset in range(0,80,8):
++        b=bytearray(ref)
++        b[offset+7]^=128
++        s.batch=bytes(b)
++        for reader in (r,a):
++            reject('batch bytes',lambda:s.read(reader,0,True))
++    s.batch=ref
++    other=Slot(16,16)
++    u=published(other,replace(k,view=2),out=new)
++    assert s.headers==other.headers and w.serial==u[0].serial
++    def swap():
++        for name in ('batch','headers','data'):
++            x,y=getattr(s,name),getattr(other,name)
++            setattr(s,name,y)
++            setattr(other,name,x)
++    swap()
++    reject('batch bytes',lambda:s.read(r,0,True))
++    reject('batch bytes',lambda:other.read(u[1],0,True))
++    swap()
++    reject('ticket',lambda:s.finish(u[1]))
++    complete(other,u)
++    complete(s,t)
++    reject('namespace',lambda:s.begin(Lease(2,1)))
++    assert s.batch==ref and s.attempt==1
++    s.attempt=1<<32
++    t=published(s,k,fault='omit_tile')
++    reject('stale header',lambda:s.read(t[1],0,True))
++    complete(s,t)
++    s.attempt=MAX-1
++    t=published(s,replace(k,frame=MAX))
++    assert t[0].attempt==MAX and s.consume(t[1],0,old[0])==(0,0)
++    complete(s,t)
++    for v in (0,1,MAX+1):
+         reject('frame reuse',lambda:s.begin(replace(k,frame=v)))
+-    # A new namespace uses fresh, disjoint backing after drain.
++    reject('exhausted',lambda:s.begin(replace(k,frame=MAX)))
+     fresh=Slot(16,16,space=2)
+-    fresh.begin(Lease(2,1))
+-    assert not fresh.headers and not fresh.data
+-    print('PASS wrong bit/predicate/rank, six Lease fields, unconsumed, pinned readers, expired read, u64 wrap blocked')
++    assert not fresh.headers and not fresh.data and fresh.backing!=s.backing
++    complete(fresh,published(fresh,Lease(2,1)))
++    print('PASS bit/predicate/rank/coverage, 10 packed fields x 2 readers, cross-bound views, same-backing namespace restart, u64 exhaustion')
++    s=Slot(16,16)
++    abandoned=s.begin(k)
++    s.cancel(abandoned[0])
++    reject('ticket',lambda:s.finish(abandoned[0]))
++    t=s.begin(k)
++    w,r,a=t
++    assert w.serial==abandoned[0].serial and w.attempt!=abandoned[0].attempt
++    s.submit(w)
++    reject('unsealed',lambda:s.produce(w,'G',ids,old,visible=False))
++    reject('reader',lambda:s.read(r,0,True))
++    s.cancel(w)
++    complete(s,t)
++    def snapshot():
++        return (s.writer,s.state,s.failed,s.pending.copy(),s.batch,dict(s.headers),dict(s.data))
++    for error in (False,True):
++        s=Slot(16,16)
++        w,r,a=s.begin(k)
++        s.submit(w)
++        s.store(w,0,old[0])
++        s.cancel(w)
++        s.finish(a)
++        s.finish(r)
++        reject('busy',lambda:s.begin(q))
++        reject('busy',lambda:s.retire(w))
++        # A queued physical store cannot be recalled. Its target is still isolated.
++        s.data[1]=old[2]
++        assert s.pending=={w} and s.state=='quarantine'
++        reject('busy',lambda:s.begin(q))
++        assert s.finish(w,error)=='error'
++        s.retire(w)
++        t=published(s,q,out=new)
++        assert s.data[1]==new[2]
++        s.finish(t[2])
++        before=snapshot()
++        for expired in (r,a,w,replace(t[1]),replace(t[1],role='late')):
++            reject('ticket',lambda:s.finish(expired,True))
++            assert snapshot()==before
++        reject('ticket',lambda:s.cancel(w))
++        reject('write',lambda:s.store(w,0,old[0]))
++        reject('write',lambda:s.store(t[0],0,old[0]))
++        reject('reader',lambda:s.read(r,0,True))
++        assert snapshot()==before and s.consume(t[1],0,new[0])==(0,0)
++        s.finish(t[0])
++        reject('busy',lambda:s.begin(Lease(1,3)))
++        s.finish(t[1])
++        s.retire(t[0])
++    print('PASS abort + same-frame retry, visibility, late store quarantined through Completed/Error, duplicate F1 P3/audit/cancel cannot change F2')
++    s=Slot(16,16)
++    f1=published(s)
++    complete(s,f1)
++    f2=published(s,q,out=new)
++    s.finish(f2[0])
++    s.finish(f2[2])
++    before=snapshot()
++    reject('ticket',lambda:s.finish(f1[1]))
++    reject('ticket',lambda:s.cancel(f1[0]))
++    reject('busy',lambda:s.begin(Lease(1,3)))
++    assert snapshot()==before and s.pending=={f2[1]}
++    assert s.consume(f2[1],0,new[0])==(0,0)
++    s.finish(f2[1])
++    s.retire(f2[0])
++    print('PASS normal F1 retirement, F2 P3 sole remaining owner survives duplicate same-name callback')
++    Chain=run_path(str(Path(__file__).with_name('badframes.py')))['Chain']
++    for m in (1,2,3):
++        chain=Chain(m)
++        slots=[Slot(16,16,chain=chain) for _ in range(m)]
++        tickets=[published(slot,Lease(1,i+1)) for i,slot in enumerate(slots)]
++        assert chain.inflight==m
++        if m==3:
++            assert chain.submit().route=='hold'
++        else:
++            assert chain.submit(available=False).route=='A' and chain.inflight==m+1
++        for i in reversed(range(m)):
++            slot=slots[i]
++            w,r,a=tickets[i]
++            slot.finish(a)
++            slot.finish(r)
++            result=slot.finish(w,error=(i==min(1,m-1)))
++            if i==min(1,m-1):
++                assert result=='discard_fallback_A'
++            if i:
++                reject('ordered',lambda:slot.retire(w))
++                reject('busy',lambda:slot.begin(q))
++        assert not chain.jobs and chain.a_pending
++        for slot,t in zip(slots,tickets):
++            slot.retire(t[0])
++        if m<3:
++            assert chain.finish_a(1)=='complete'
++        assert chain.inflight==0 and chain.submit().route=='A'
++    print('PASS joined Chain M=1/2/3 incl A, reverse callbacks, error 2 before 1, no slot reuse before ordered retirement')
+ 
+ def cases():
+@@ -273,6 +454,6 @@
+         P=w*h
+         N=((w+15)//16)*((h+15)//16)
+-        extra=16*(256*N-P)+48*N
+-        print(w,h,'padding B',16*(256*N-P),'header B',48*N,'delta B/slot',extra,
++        extra=16*(256*N-P)+48*N+calcsize(BATCH)
++        print(w,h,'padding B',16*(256*N-P),'header B',48*N,'batch B',calcsize(BATCH),'delta B/slot',extra,
+               'full header reads+writes GB/s @45 R=P/4',round((48*N+12*P)*45/1e9,4))
+ 
+--- /dev/null
++++ b/xor_cases.py
+@@ -0,0 +1,105 @@
++"""CPU counterexamples only. No consumer is authorized by a matching XOR."""
++from pathlib import Path
++from runpy import run_path
++from struct import pack,unpack
++
++core=run_path(str(Path(__file__).with_name('rank.py')))
++encode,need,reject=map(core.get,('encode','need','reject'))
++ABI=8
++assert ABI!=core['ABI']
++ATTEMPT=(1<<32)+9
++
++def fold(words):
++    a=b=c=d=0
++    for x,y,z,w in words:
++        a^=x
++        b^=y
++        c^=z
++        d^=w
++    return a,b,c,d
++
++def write(registers):
++    lanes=sorted(registers)
++    parity=fold(registers[i] for i in lanes)  # before any result store
++    header=bytearray(encode(lanes,ATTEMPT))
++    data={j:registers[i] for j,i in enumerate(lanes)}
++    if len(lanes)==256:
++        header[:16]=pack('<4I',*parity)
++        header[32]=1
++    elif lanes:
++        data[255]=parity
++    return ABI,bytes(header),data
++
++def audit(blob,valid,extent=(16,16)):
++    version,header,data=blob
++    need(version==ABI and len(header)==48,'layout')
++    need(all(0<=i%16<extent[0] and 0<=i//16<extent[1] for i in valid),'edge')
++    count=len(valid)
++    need(header[32]==int(count==256),'marker')
++    restored=bytearray(header)
++    if count==256:
++        reference=unpack('<4I',header[:16])
++        restored[:16]=bytes([255])*16
++        restored[32]=0
++    elif count:
++        reference=data.get(255)
++    need(restored==encode(valid,ATTEMPT),'header')
++    if count:
++        need(all(j in data for j in range(count)),'missing')
++        need(fold(data[j] for j in range(count))==reference,'xor')
++    return True
++
++def oracle(data,valid):
++    need(all(data.get(j)==(i,3*i,5*i,7*i) for j,i in enumerate(sorted(valid))),'ownership')
++
++def flip(data,j):
++    a,b,c,d=data[j]
++    data[j]=(a,b,c,d^0x80000000)
++
++def cases():
++    all_lanes=set(range(256))
++    for valid,extent in [(set(),(16,16)),({255},(16,16)),(all_lanes-{0},(16,16)),
++                         (all_lanes,(16,16)),({0,16,32},(1,3))]:
++        regs={i:(i,3*i,5*i,7*i) for i in sorted(valid,reverse=True)}
++        blob=write(regs)
++        version,header,data=blob
++        assert audit(blob,valid,extent)
++        oracle(data,valid)
++        assert len(data)==len(valid)+int(0<len(valid)<256)
++        reject('layout',lambda:audit((core['ABI'],header,data),valid,extent))
++        for pos in (16,33,44):
++            altered=bytearray(header)
++            altered[pos]^=1
++            reject('header',lambda:audit((version,altered,data),valid,extent))
++        if not valid:
++            continue
++        # Correct header and trusted parity, old bytes at one address before audit.
++        flip(data,0)
++        reject('xor',lambda:audit(blob,valid,extent))
++        flip(data,0)
++        assert audit(blob,valid,extent)
++        # A write after that audit cannot be excluded by its earlier result.
++        flip(data,0)
++        reject('ownership',lambda:oracle(data,valid))
++        flip(data,0)
++        if len(valid)>=2:
++            flip(data,0)
++            flip(data,1)
++            assert audit(blob,valid,extent)
++            reject('ownership',lambda:oracle(data,valid))
++            flip(data,0)
++            flip(data,1)
++            data[0],data[1]=data[1],data[0]
++            assert audit(blob,valid,extent)
++            reject('ownership',lambda:oracle(data,valid))
++    full=write({i:(i,3*i,5*i,7*i) for i in all_lanes})
++    reject('marker',lambda:audit(full,{0,16,32},(1,3)))
++    reject('edge',lambda:audit(full,all_lanes,(1,3)))
++    print('PASS XOR CPU only: 0/1(last)/255/256, 17x19 corner, version/mask/prefix/u64, fake full edge, single stale before audit')
++    print('LIMIT equal two-word deltas across records and swaps preserve XOR; post-audit store bypasses prior check; ownership oracle rejects')
++    for w,h in ((1536,1081),(2853,2007)):
++        n=((w+15)//16)*((h+15)//16)
++        print(w,h,'parity B/frame upper',32*n,'additional 16R read GB/s @45 R=P/4',round(4*w*h*45/1e9,5))
++
++if __name__=='__main__':
++    cases()
+--- a/evidence.txt
++++ b/evidence.txt
+@@ -99,6 +99,8 @@
+ PASS two retired generations, early frame-2 error before frame 1
+ PASS quarantine release after final reader, stale lease hold, ordered retirement, error isolates descendants
++PASS missing snapshot holds both healthy submissions, unchanged Surface/scaler/history, A then reset
+ PASS current error survives fresh + four holds, 5 A intents / 1 commit, snapshot pinned, zero history
+ PASS mixed A/T cap 3 incl retired, one freed credit, late old error leaves new chain intact
++PASS four static jNow crossings x/y, zero motion, no history fetch, same-stencil jitter accepted
+ PASS half footprints +/- x/y: 12 crossings incl 1124.4375 to 1124.5625, foreign ID, closer same ID, edge, static jitter
+ PASS ballot: 1056 x (identity, U, C, C_fast) vs Bitonic + stable sort, full inverse, sparse lane 31
+@@ -117,7 +119,14 @@
+ quarter R 1431492.75 A 22554 Ft 5725971 L/G B/frame 435534684 429447825 L-G B/frame 6086859 empty groups G 0 G/H GB/s at 45 19.325
+ PASS compact vs original L/G: 96 layered + 7 targeted fixtures, P3 and audit, mask/prefix inverse
+-PASS L/G missing block, record without header, incomplete publish, retry reuse rejected
+-LIMIT fresh header + stale record after publication: header alone accepts; independent oracle rejects
+-PASS wrong bit/predicate/rank, six Lease fields, unconsumed, pinned readers, expired read, u64 wrap blocked
+-1536 1081 padding B 172032 header B 313344 delta B/slot 485376 full header reads+writes GB/s @45 R=P/4 0.9107
+-2853 2007 padding B 765648 header B 1082592 delta B/slot 1848240 full header reads+writes GB/s @45 R=P/4 3.1407
++PASS L/G stale tile, unpublished header and producer-known missing record rejected
++LIMIT L/G silent store loss, misaddress, post-seal overwrite: issued count and fresh header pass; independent oracle rejects
++PASS bit/predicate/rank/coverage, 10 packed fields x 2 readers, cross-bound views, same-backing namespace restart, u64 exhaustion
++PASS abort + same-frame retry, visibility, late store quarantined through Completed/Error, duplicate F1 P3/audit/cancel cannot change F2
++PASS normal F1 retirement, F2 P3 sole remaining owner survives duplicate same-name callback
++PASS joined Chain M=1/2/3 incl A, reverse callbacks, error 2 before 1, no slot reuse before ordered retirement
++1536 1081 padding B 172032 header B 313344 batch B 80 delta B/slot 485456 full header reads+writes GB/s @45 R=P/4 0.9107
++2853 2007 padding B 765648 header B 1082592 batch B 80 delta B/slot 1848320 full header reads+writes GB/s @45 R=P/4 3.1407
++PASS XOR CPU only: 0/1(last)/255/256, 17x19 corner, version/mask/prefix/u64, fake full edge, single stale before audit
++LIMIT equal two-word deltas across records and swaps preserve XOR; post-audit store bypasses prior check; ownership oracle rejects
++1536 1081 parity B/frame upper 208896 additional 16R read GB/s @45 R=P/4 0.29887
++2853 2007 parity B/frame upper 721728 additional 16R read GB/s @45 R=P/4 1.03067
+--- a/inputs.sha256
++++ b/inputs.sha256
+@@ -1,19 +1,20 @@
+-7444e34306c9f7214f2f08165234ab3e54eff30646e5ca3d7edc7e8166534f06  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/N03/report.md
+-f4cbf6af1193c5a90a1e8746da00593153880f9ffa76b892df79703f1dc75c82  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/J03/report.md
+-048892b2b62de612fdaf15a15be3c757f11b66726ec2683c0a6fd4aa0ed24923  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/decision.md
+-60b54ef27c3fb9341866246aba65ec46e873b998a725b9e84c04c01350b0a3fc  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input.sha256
+-638db28a73be4aa4d9d44ceb875eb69b8238f78a4e6150361067fe816eb07641  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/intake.json
+-b23822b053290c414aafd3813e0f0dd9851ec040f0bd8cf4d66ad081e9a2b587  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/hypotheses.md
+-0f74168b3507bc244129b2929190da09624627c90519bd97c9914485be63c267  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/CONTRACT.md
+-5bb26a101a5edbc852c88c8fd5a5b503e984e5706ef0f9fda60c151dd5bf1ea9  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/api.md
+-5b972b305f3e7aa2a4e4f2f7edd0c92013da972f87cd0b44c32aca2fc0b7767b  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/report.md
+-90623731451fd260c013968623ab947c7dafdde19ac63b9945c0f02d598fca6a  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/model.py
+-adab56235ef6f551036c45d74d5eb8d1bd702c756360a13af74b3e4c3cd9ec66  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/pull.py
+-e82581854ae77f14cbac4f73e489c988b56a8df20bd477e7ad3450f604d0737e  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/badframes.py
+-c2a9eb79de401dda19a5d9b5061df47ea5c33b141fd5c5e3e775446dc4f2d8ca  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/ballot.py
+-54c4e08b4657ded92c008ba8ccad9ea5e007a62fef56d95c7b042a2d2d16fbc5  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R5/03/input/X1/grid.py
+-8948e38efb8bd3fae487055a2722ca955272c8431e527374349c1288b0eed63a  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/SHA256SUMS
+-7eae43109376a93f21728412b1b3d4645018c13ff701cc08cf10840003879a4e  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/badframes.py
+-855b820fc64ef9d3e4e4ea589628eead0d2c300aceb5ed8d01e75bae560e8b8b  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R5/X1/report.md
++e5b17fa44efcab0fafef87fd5d6c328d30767886b4f9ce10a84b902ef382f1fd  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R6/N03/report.md
++6e003a5e2c189ca76cb2d7eebd996ee9ed5e9743f53482e9566e409aac048546  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/03/R6/J03/report.md
++58bacb77a4a9a754ddb7a01233068dd6e1332064067f0918ba9f6d84b3e619af  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/decision.md
++0169652078a1333c3870ad18ca1c8bef978d0b8e2a06c974c93611fa9068707f  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input.sha256
++ad133d139c9bf9d6e6973fcf60068bec16ba44d24fb719230e7af0072f76adb1  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/intake.json
++b23822b053290c414aafd3813e0f0dd9851ec040f0bd8cf4d66ad081e9a2b587  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/hypotheses.md
++0f74168b3507bc244129b2929190da09624627c90519bd97c9914485be63c267  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/CONTRACT.md
++62e4df51dd8c352ccd0e7ffe854dba6312d505a7f531fbaa5580b8b6673d8f10  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/SHA256SUMS
++59d7966c7862fbdd5b83e75570463d13b6553f2c8df141c0174e7783856e5287  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/api.md
++baff43d6c6d6aec2a06c2eafcb28e4a8e093fb0261ac401104836c7d1220d9d5  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/report.md
++90623731451fd260c013968623ab947c7dafdde19ac63b9945c0f02d598fca6a  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/model.py
++adab56235ef6f551036c45d74d5eb8d1bd702c756360a13af74b3e4c3cd9ec66  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/pull.py
++01a4c0f7f5066e754575ebcfbc32c298211112fe08a42cf2186b0dab36003f42  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/badframes.py
++c2a9eb79de401dda19a5d9b5061df47ea5c33b141fd5c5e3e775446dc4f2d8ca  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/ballot.py
++54c4e08b4657ded92c008ba8ccad9ea5e007a62fef56d95c7b042a2d2d16fbc5  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/grid.py
++d77abcb5afe11e9117ab33ca7e0ba1f228229085bae7bea661dbee40a0fb55ff  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/rank.py
++7668329c9b4d65baa27ff3d4f3a7388aa65f79a9768b4dd34ea97071f9e70ea6  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/evidence.txt
++7be4b182e9d760a3ec948792d17c855146bcb7394ee1164a7150be9125229df5  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/reviews/R6/03/input/X1/inputs.sha256
+ a96c3ab48f0bf623e505c67e048fff59d921f4fda1ed9034c4a769d864e385cc  /Volumes/SkyArcStorage/SideChat/2026-12-20-Duo-GPU/SkyArc-Duo-A20Pro-9h.md
+ 82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6  /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/218.sha256

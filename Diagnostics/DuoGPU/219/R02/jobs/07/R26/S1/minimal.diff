@@ -1,0 +1,477 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R25. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R26. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1286,6 +1286,16 @@
+     }
+ }
+ 
++// Only the private reverse scatter can seal an in-place cursor. The
++// header stamp checks accounting consistency, never authorizes an upload.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct PackedScatter {
++    ticket: Ticket,
++    basis: dirty::Projection,
++    rows: u32,
++    faces: usize,
++}
++
+ /// Per-job observations of band, start, list and the live scatter cursor.
+ /// All four elements are four bytes. Observe before first growth, after
+ /// each resize/reserve, at fill creation and after every release. During
+@@ -1297,13 +1307,26 @@
+     held: u64,
+     peak: u64,
+     seen: bool,
+-    // Raw snapshots around an opaque bin() cannot witness a dead cursor.
+-    // Direct captures are for the owners of the complete allocation path.
+-    observed_storage: bool,
++    packed: Option<PackedScatter>,
++    projection_csr: Option<u64>,
++    started_bins: bool,
++    refused: bool,
+ }
+ 
+ impl DayCsrCharge {
++    // Capacity-only reports are for the actual live temporary cursor.
++    // They cannot open a loan, attest its return or stand in for captures.
+     pub fn observe(&mut self, capacities: [usize; 3], fill_capacity: usize) -> Result<(), Fault> {
++        if !self.seen || self.packed.is_some() || self.slots[3] != 0
++            || self.slots[..3] != capacities || fill_capacity == 0
++        {
++            self.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
++        self.record(capacities, fill_capacity)
++    }
++
++    fn record(&mut self, capacities: [usize; 3], fill_capacity: usize) -> Result<(), Fault> {
+         if self.peak == u64::MAX {
+             return Err(Fault::Size);
+         }
+@@ -1328,11 +1351,19 @@
+                 during = during.checked_add(bytes(old)?).ok_or(Fault::Size)?;
+             }
+         }
+-        self.slots = next;
+-        if fill_capacity != 0 {
+-            self.scatter = [band, start, fill_capacity];
+-            self.observed_storage = true;
++        if self.seen && next != self.slots {
++            self.scatter = [0; 3];
++            self.packed = None;
++            if next.iter().zip(&self.slots).any(|(n, o)| n > o) {
++                self.started_bins = true;
++                // No end-of-projection event is implied by a later growth.
++                // Without a disjoint retry on a new ticket, charge overlap.
++                if let Some(bytes) = &mut self.projection_csr {
++                    *bytes = (*bytes).max(during);
++                }
++            }
+         }
++        self.slots = next;
+         self.held = held;
+         self.peak = prior_peak.max(during);
+         self.seen = true;
+@@ -1345,27 +1376,55 @@
+     pub fn capture(
+         &mut self, band: &Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
+     ) -> Result<(), Fault> {
+-        self.observe([band.capacity(), start.capacity(), list.capacity()], 0)?;
+-        self.observed_storage = true;
++        let caps = [band.capacity(), start.capacity(), list.capacity()];
++        let fill = self.slots[3];
++        if self.packed.is_some() || fill != 0 && self.slots[..3] != caps {
++            self.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
++        self.record(caps, 0)?;
++        // Only after the cursor has gone can we bind its capacity to
++        // actual output lengths. Spare capacity is not a face count.
++        if fill != 0 && !band.is_empty() && start.len() >= 2
++            && start.first() == Some(&0) && start.last().copied().map(|v| v as usize) == Some(list.len())
++            && fill >= start.len() - 1
++        {
++            self.scatter = [band.len(), start.len(), fill];
++        } else if self.scatter[..2] != [band.len(), start.len()] {
++            self.scatter = [0; 3];
++        }
+         Ok(())
+     }
+ 
++    /// Call at the phase boundary, immediately before build_recorded.
++    /// Releasing the projection at end() does not prove this boundary.
++    #[allow(clippy::ptr_arg)]
++    pub fn capture_projection(
++        &mut self, band: &Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
++    ) -> Result<u64, Fault> {
++        if self.projection_csr.is_some() || self.slots[3] != 0 {
++            self.peak = u64::MAX;
++            return Err(Fault::Check);
++        }
++        self.capture(band, start, list)?;
++        self.projection_csr = Some(self.held);
++        Ok(self.held)
++    }
++
+     /// No sample is distinct from a proven loan of three vacant vectors.
+     /// The peak already includes the still-held capacity.
+     pub fn finish(self) -> Result<[u64; 2], Fault> {
+         if self.peak == u64::MAX {
+             return Err(Fault::Size);
+         }
+-        if !self.seen || self.slots[3] != 0 || self.held > self.peak
+-            || self.peak != 0 && !self.observed_storage
+-        {
++        if !self.seen || self.slots[3] != 0 || self.held > self.peak {
+             return Err(Fault::Check);
+         }
+         Ok([self.peak, self.held])
+     }
+ 
+     pub fn peak(&self) -> u64 {
+-        if self.seen && (self.peak == 0 || self.observed_storage) { self.peak } else { u64::MAX }
++        if self.seen { self.peak } else { u64::MAX }
+     }
+     pub fn held(&self) -> u64 {
+         if self.seen && self.peak != u64::MAX { self.held } else { u64::MAX }
+@@ -1373,7 +1432,7 @@
+ 
+     // A reserve can coexist with the old allocation. Preflight is only
+     // an admission check. The measured charge comes from capture/observe.
+-    fn admit(&self, current: usize, required: usize, limit: u64) -> Result<(), Fault> {
++    fn admit(&mut self, current: usize, required: usize, limit: u64) -> Result<(), Fault> {
+         let extra = if required > current {
+             u64::try_from(required).ok().and_then(|n| n.checked_mul(4)).ok_or(Fault::Size)?
+         } else {
+@@ -1382,7 +1441,10 @@
+         if !self.seen || self.slots[3] != 0 {
+             return Err(Fault::Check);
+         }
+-        if self.peak > limit || self.held.checked_add(extra).ok_or(Fault::Size)? > limit {
++        if self.peak > limit {
++            self.refused = true;
++        }
++        if self.refused || self.held.checked_add(extra).ok_or(Fault::Size)? > limit {
+             return Err(Fault::Budget);
+         }
+         Ok(())
+@@ -1396,6 +1458,7 @@
+         count: usize, limit: u64,
+     ) -> Result<(), Fault> {
+         self.capture(band, start, list)?;
++        self.started_bins = true;
+         self.scatter = [0; 3];
+         if count == 0 || count > u32::MAX as usize {
+             return Err(Fault::Size);
+@@ -1415,11 +1478,14 @@
+         &mut self, band: &Vec<[u16; 2]>, start: &mut Vec<u32>, list: &mut Vec<u32>,
+         bands: usize, limit: u64, live: impl Fn() -> bool,
+     ) -> Result<(), Fault> {
+-        if !self.seen || self.slots != [band.capacity(), start.capacity(), list.capacity(), 0] {
++        if !self.seen || self.packed.is_some()
++            || self.slots != [band.capacity(), start.capacity(), list.capacity(), 0]
++        {
+             // A final sample cannot recover a missed band growth.
+             self.peak = u64::MAX;
+             return Err(Fault::Check);
+         }
++        self.started_bins = true;
+         self.scatter = [0; 3];
+         let mut work = CsrWrite {
+             bill: self, band, start, list, fill: Vec::new(), complete: false,
+@@ -1461,12 +1527,14 @@
+         if !self.complete {
+             self.start.clear();
+             self.list.clear();
+-            self.bill.scatter = [0; 3];
+         }
+         drop(std::mem::take(&mut self.fill));
+         // observe poisons the bill on arithmetic failure. Never replace
+         // it with a successful zero receipt during error handling.
+         let _ = self.bill.capture(self.band, self.start, self.list);
++        if !self.complete {
++            self.bill.scatter = [0; 3];
++        }
+     }
+ }
+ 
+@@ -1527,6 +1595,7 @@
+         self.bill.observe([self.band.capacity(), self.start.capacity(), self.list.capacity()],
+             self.fill.capacity())?;
+         if self.bill.peak > limit {
++            self.bill.refused = true;
+             return Err(Fault::Budget);
+         }
+         self.fill.extend_from_slice(&self.start[..bands]);
+@@ -1590,13 +1659,22 @@
+         let projected = self.peak.max(self.retained.checked_add(masks).ok_or(Fault::Size)?);
+         let retained = if released { 0 } else { self.retained };
+         let held = csr_held.checked_add(retained).ok_or(Fault::Size)?;
+-        let overlap = if retained == 0 { concurrent_csr } else { concurrent_csr.max(csr_held) };
++        // A final zero or a dropped projection cannot prove the bins
++        // were absent at peak. Missing phase sample => charge both peaks.
++        let required = if *self == Self::default() && workers == 0 {
++            0
++        } else {
++            csr.projection_csr.unwrap_or(csr_peak)
++        };
++        let overlap = concurrent_csr.max(required).max(if released { 0 } else { csr_held });
+         let peak = csr_peak.max(overlap.checked_add(projected).ok_or(Fault::Size)?);
+         Ok(DayReceipt {
+             projection_reserved: self.reserved, projection_peak: self.peak,
+             projection_held: retained, projection_transient: self.peak.saturating_sub(retained),
+             csr_peak, csr_held, peak, held,
+-            over: self.split(false).is_err() || workers > 64 || workers != 0 && self.retained == 0
++            over: csr.refused || concurrent_csr < required || self.split(false).is_err()
++                || csr.started_bins && csr.packed.is_none() && csr.scatter == [0; 3]
++                || workers > 64 || workers != 0 && self.retained == 0
+                 || concurrent_csr > csr_peak || retained != 0 && concurrent_csr < csr_held,
+         })
+     }
+@@ -2293,7 +2371,9 @@
+         view: &View, tris: &'a [V], strip_rows: u32, ticket: Ticket,
+         scratch_bytes: usize, bill: &mut DayCsrCharge, live: impl Fn() -> bool,
+     ) -> Option<Self> {
+-        if bill.held != 0 || bill.peak == u64::MAX {
++        if bill.held != 0 || bill.peak == u64::MAX || bill.refused
++            || bill.packed.is_some() || bill.projection_csr.is_some()
++        {
+             return None;
+         }
+         struct PackedTrial<'b> {
+@@ -2304,16 +2384,19 @@
+         impl Drop for PackedTrial<'_> {
+             fn drop(&mut self) {
+                 self.bill.peak = self.bill.peak.max(u64::try_from(self.budget.peak).unwrap_or(u64::MAX));
++                self.bill.refused |= self.budget.peak > self.budget.limit;
+                 if !self.issued {
+                     // All private allocations were declared after this guard.
+-                    let _ = self.bill.observe([0; 3], 0);
++                    self.bill.packed = None;
++                    if self.bill.seen || self.budget.peak != 0 {
++                        let _ = self.bill.record([0; 3], 0);
++                    }
+                 }
+             }
+         }
+-        bill.observe([0; 3], 0).ok()?;
+-        // Private allocations below all pass through the budget counter,
+-        // including a refused allocation before the third column exists.
+-        bill.observed_storage = true;
++        // No private vectors exist yet. This is a build attempt, not a
++        // clean restamp, even if the very first reserve fails.
++        bill.started_bins = true;
+         bill.scatter = [0; 3];
+         let mut trial = PackedTrial {
+             budget: DayBudget { limit: scratch_bytes, peak: 0 }, bill, issued: false,
+@@ -2324,6 +2407,7 @@
+             return None;
+         }
+         let grid = BinGrid::new(view, strip_rows)?;
++        let basis = dirty::Projection::of(view).ok()?;
+         let bands = view.grid[1].div_ceil(strip_rows) as usize;
+         let count = tris.len() / 3;
+         // Use the same fallible capacity accounting as DayProjection.
+@@ -2332,9 +2416,9 @@
+             return None;
+         }
+         let mut offsets = day_storage::<u32>(bands + 1, &mut trial.budget).ok()?;
+-        trial.bill.observe([0, offsets.capacity(), 0], 0).ok()?;
++        trial.bill.record([0, offsets.capacity(), 0], 0).ok()?;
+         let mut words = day_storage::<[u16; 2]>(count, &mut trial.budget).ok()?;
+-        trial.bill.observe([words.capacity(), offsets.capacity(), 0], 0).ok()?;
++        trial.bill.record([words.capacity(), offsets.capacity(), 0], 0).ok()?;
+         offsets.resize(bands + 1, 0u32);
+         let limit = trial.budget.remaining() / std::mem::size_of::<u32>();
+         let mut refs = 0usize;
+@@ -2373,6 +2457,7 @@
+         let mut ids = day_storage::<u32>(refs, &mut trial.budget).ok()?;
+         trial.bill.capture(&words, &offsets, &ids).ok()?;
+         ids.resize(refs, u32::MAX);
++        let mut remaining = refs;
+         for (i, &word) in words.iter().enumerate().rev() {
+             if i % 256 == 0 && !live() {
+                 return None;
+@@ -2381,10 +2466,15 @@
+             for band in first..=last {
+                 let cursor = &mut offsets[usize::from(band)];
+                 *cursor = cursor.checked_sub(1)?;
+-                *ids.get_mut(*cursor as usize)? = i as u32;
++                let id = ids.get_mut(*cursor as usize)?;
++                if *id != u32::MAX {
++                    return None;
++                }
++                *id = i as u32;
++                remaining = remaining.checked_sub(1)?;
+             }
+         }
+-        if offsets[0] != 0 || offsets[bands] as usize != refs
++        if remaining != 0 || words.len() != count || offsets[0] != 0 || offsets[bands] as usize != refs
+             || offsets.windows(2).any(|pair| pair[0] > pair[1]) || !live()
+         {
+             return None;
+@@ -2392,18 +2482,25 @@
+         if trial.bill.held != u64::try_from(trial.budget.peak).ok()? {
+             return None;
+         }
++        // The inclusive ends have all become starts in the same allocation.
++        // Zero references after projecting every face is also valid.
++        trial.bill.packed = Some(PackedScatter { ticket, basis, rows: strip_rows, faces: count });
+         trial.issued = true;
+         Some(Self { ticket, grid, tris, words, offsets, ids })
+     }
+ 
+     /// End the private packed loan before retrying the ordinary route.
+     pub fn release(self, bill: &mut DayCsrCharge) -> Result<(), Fault> {
+-        if bill.slots != [self.words.capacity(), self.offsets.capacity(), self.ids.capacity(), 0] {
++        if bill.slots != [self.words.capacity(), self.offsets.capacity(), self.ids.capacity(), 0]
++            || !bill.packed.is_some_and(|seal| seal.ticket == self.ticket
++                && seal.faces == self.words.len() && seal.rows == self.grid.strip_rows
++                && dirty::Projection::of(&self.grid.view).ok() == Some(seal.basis))
++        {
+             bill.peak = u64::MAX;
+             return Err(Fault::Check);
+         }
+         drop(self);
+-        bill.observe([0; 3], 0)
++        bill.record([0; 3], 0)
+     }
+ 
+     /// Worker path. A successful empty range proves absence even when this
+@@ -2892,6 +2989,8 @@
+     gather_free: bool,
+     bins: u64,
+     scatter: [usize; 3],
++    packed: Option<PackedScatter>,
++    restamp: bool,
+     projection: Option<u64>,
+     exclusive: u64,
+ }
+@@ -2899,7 +2998,30 @@
+ impl FrozenDay {
+     pub fn gather_free(&self) -> bool { self.gather_free && self.ticket.live() }
+     pub fn exclusive_bound(&self) -> u64 { self.exclusive }
++    pub fn csr_bound(&self) -> u64 { self.bins }
++    pub fn matches_ticket(&self, ticket: &dirty::Ticket) -> bool {
++        self.ticket.same(ticket) && self.ticket.live()
++    }
+ 
++    fn accepts_bins(&self, csr: &DayCsrCharge) -> bool {
++        if csr.projection_csr.is_some() {
++            return false;
++        }
++        if self.restamp {
++            // Only S6's exact empty edit can succeed without a build.
++            // Unmodified nonempty scratch is still charged in full.
++            return !csr.started_bins && csr.packed.is_none() && csr.scatter == [0; 3];
++        }
++        let [faces, starts, bands] = self.scatter;
++        if let Some(seal) = csr.packed {
++            return self.packed == Some(seal) && csr.scatter == [0; 3]
++                && csr.slots[0] >= faces && csr.slots[1] >= starts;
++        }
++        // Ordinary CSR always owns a separate, observed cursor, even
++        // when every projected face missed and the list is empty.
++        csr.scatter[..2] == [faces, starts] && csr.scatter[2] >= bands
++    }
++
+     /// Consume even for a cancelled job. Keep the numbers on refusal.
+     /// A dead grant, missing attempt or a changed route cannot certify fit.
+     pub fn finish(
+@@ -2912,12 +3034,10 @@
+             || match self.projection {
+                 Some(allowed) => charge.reserved != allowed || charge.peak > allowed
+                     || charge.budget_refused || charge.retained == 0 || workers == 0
+-                    || concurrent_csr != 0 || csr.held != 0,
+-                // Without a projection P2 passes the measured CSR peak
+-                // as the overlap. Both that and zero give the same bill.
++                    || concurrent_csr != 0 || csr.held != 0 || csr.packed.is_some()
++                    || csr.scatter != [0; 3] || csr.projection_csr.unwrap_or(csr.peak) != 0,
+                 None => *charge != ProjectionCharge::default() || workers != 0
+-                    || csr.peak == 0
+-                    || csr.scatter.iter().zip(self.scatter).any(|(&got, need)| got < need),
++                    || !self.accepts_bins(csr),
+             };
+         Ok(r)
+     }
+@@ -2951,10 +3071,11 @@
+     let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
+     let view = req.view();
+     let rows = schedule.strip_rows;
++    let restamp = req.coarse().is_some_and(|ids| ids.is_empty());
+     if !req.ticket().same(plan.ticket()) || req.key() != key || !req.live()
+         || !actual.matches(key) || actual.vertex_count().ok() != Some(points.len())
+         || !plan.matches_scope(plan.base_key(), req.coarse())
+-        || req.coarse().is_some_and(|ids| ids.is_empty())
++        || restamp && (plan.all() || projection.is_some())
+         || req.bin_key(points.len(), rows).is_none()
+         || !supported(view) || light07::day_of(view.s) != Some(true)
+         || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
+@@ -2974,8 +3095,13 @@
+     {
+         return Err(Fault::Check);
+     }
+-    // A stamp matching only the snapshot is insufficient for a discount.
+-    plan.with_as_chunks(actual, points, 1024, |_, _| Ok(())).map_err(|_| Fault::Snapshot)?;
++    // A clean restamp authenticates the source and scope but never reads
++    // geometry or earns a gather discount. All real builds need every face.
++    if restamp {
++        plan.with_as_points(actual, points, |_| ()).map_err(|_| Fault::Snapshot)?;
++    } else {
++        plan.with_as_chunks(actual, points, 1024, |_, _| Ok(())).map_err(|_| Fault::Snapshot)?;
++    }
+     let workers = schedule.threads.clamp(1, 64);
+     let bins = day_csr_bound(view.grid, actual.triangles, rows)?;
+     let bands = view.grid[1].div_ceil(rows) as usize;
+@@ -2989,11 +3115,15 @@
+         flags, full: plan.all(), fused: schedule.fused,
+         quad_off: path.quad == super::upload::Quad::Off, projection: path.day_projection,
+     };
+-    let gather_free = !path.reuse_bins && super::upload::gather_free_route(&ask, true)
++    let gather_free = !restamp && !path.reuse_bins && super::upload::gather_free_route(&ask, true)
+         && super::index::indexed_ok(Some(true), ask.full, flags, ask.fused, ask.quad_off, ask.projection);
++    let packed = (plan.all() && flags == FLAG_UPPER && !path.fused
++        && !path.reuse_bins && projection.is_none()).then_some(PackedScatter {
++            ticket: req.layout_ticket(), basis: key.inputs.projection, rows, faces: actual.triangles,
++        });
+     Ok(FrozenDay {
+         ticket: plan.ticket().clone(), workers, gather_free, bins, projection, exclusive,
+-        scatter: [actual.triangles, bands + 1, bands],
++        scatter: [actual.triangles, bands + 1, bands], packed, restamp,
+     })
+ }
+ 
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R25 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R26 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "1ea493dcb3caad734d8c46a08b3c77845127929655801633348362adfa08beeb"
++PAYLOAD_SHA = "9f718816aa8bec6882ef6b1efbd1ea043a6a030388c348a28537a52b9a7f8965"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R25 S1.') or not src.startswith(b"//! R02 07/S1 R25."):
+-        raise ValueError("S1 requires the R25 pair")
++    if not body.startswith(b'"""R26 S1.') or not src.startswith(b"//! R02 07/S1 R26."):
++        raise ValueError("S1 requires the R26 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R25 patch")
++        raise ValueError("S1 payload differs from this R26 patch")
+     return src, sha256(body).digest()
+ 
+ 

@@ -1,0 +1,19 @@
+{
+  "note": "每份日志都与 base.log 比对。日志由 demo.rs 驱动 dry222a 锁定的采集模块生成：每页两栋楼（删楼后页界会滑动）、每页一张顶点颜色表、光追输入每栋只留一个面、期望面数对四条几何通道传同一个值。玩具城市，不是真机数据。",
+  "cases": {
+    "remove.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/main"], ["INFO", "页数变化"], ["VERIFIED", "expect/blas/old 全档期望 -2 面，这条通道保留的档位里数得 -1 面"]]},
+    "move.log": {"verdict": "PASS", "must": [["VERIFIED", "expect/main/near"], ["VERIFIED", "expect/shadow/near"]]},
+    "rebuild.log": {"verdict": "PASS", "must": [["VERIFIED", "expect/main/far"], ["VERIFIED", "channel/blas"]]},
+    "paint.log": {"verdict": "PASS", "must": [["VERIFIED", "paint/vertex"], ["VERIFIED", "paint/surfaces"], ["VERIFIED", "channel/blas"]]},
+    "undo.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/material"]]},
+    "redo.log": {"verdict": "PASS", "like": "move.log", "must": [["VERIFIED", "like"]]},
+    "reject.log": {"verdict": "PASS", "must": [["VERIFIED", "channel/shadow"]]},
+    "stale-vertex-paint.log": {"verdict": "FAIL", "must": [["FAIL", "paint/vertex"], ["VERIFIED", "paint/surfaces"]]},
+    "stale-surfaces.log": {"verdict": "FAIL", "must": [["FAIL", "paint/surfaces"], ["VERIFIED", "paint/vertex"]]},
+    "blas-stale.log": {"verdict": "FAIL", "must": [["FAIL", "channel/blas"], ["FAIL", "expect/blas/old"], ["VERIFIED", "channel/main"]]},
+    "leak.log": {"verdict": "FAIL", "must": [["FAIL", "归并后区域外的面变了"]]},
+    "wrong-count.log": {"verdict": "FAIL", "must": [["FAIL", "expect/main/old"]]},
+    "pose-drift.log": {"verdict": "FAIL", "must": [["FAIL", "pose/move_front"]]},
+    "lights-unknown.log": {"verdict": "INCOMPLETE", "must": [["UNOBSERVED", "state/light/cars/old_front"]]}
+  }
+}

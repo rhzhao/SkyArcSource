@@ -1,0 +1,35 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R6/M3/check_msl.py	2026-12-20 09:38:07
++++ check_msl.py	2026-12-20 10:06:02
+@@ -1,4 +1,4 @@
+-"""02/M3 R6 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
++"""02/M3 R7 static checker for transformed A1 MSL (usable by G3/F3/F5/M1).
+ 
+ python3 -B check_msl.py ORIG NEW [--allow name,name] [--add name,name] [--m3]
+ 
+@@ -177,10 +177,26 @@
+     return True
+ 
+ 
++_OPEN_CTRL = re.compile(r"^(else|do)$|^(if|for|while)\s*\(.*\)$|^else\s+if\s*\(.*\)$")
++
++
+ def _restore(text: str) -> str:
++    """Drop approved diagnostic lines. N02-R6-03: a line may only be dropped if
++    the previous kept code line is a complete statement or brace (ends with
++    ';', '{' or '}') and is not a brace-less control head (if/else/for/while/do);
++    otherwise the diagnostic would capture or release a control body, so the
++    line is kept and verbatim restoration fails."""
+     out = []
+     for line in text.split("\n"):
+         if _diag_only(line):
++            prev = out[-1].strip() if out else ""
++            is_param = bool(_DIAG_PARAM.match(_strip(line).strip()))
++            if is_param:
++                if not prev.endswith(("(", ",")):        # parameter lists only
++                    out.append(_strip(line).rstrip())
++                continue
++            if prev and (not prev.endswith((";", "{", "}")) or _OPEN_CTRL.match(prev)):
++                out.append(_strip(line).rstrip())   # refuse to strip: forces a mismatch
+             continue
+         c = _strip(line).rstrip()
+         if c.strip():

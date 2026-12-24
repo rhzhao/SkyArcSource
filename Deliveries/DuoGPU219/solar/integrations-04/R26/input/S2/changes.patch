@@ -1,0 +1,234 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R25 S2. Single opaque city-AS face over an expanded closed cell.
++//! R26 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -816,6 +816,11 @@
+ const ONE_SHOT: bool = PAGE_DUSK && !STRIP_REUSE;
+ const WORKER: usize = std::mem::size_of::<DuskWorker<'static>>()
+     + if ONE_SHOT { std::mem::size_of::<std::cell::Cell<Option<u64>>>() } else { 0 };
++
++/// Also charge this object on other routes if the closure constructs it.
++pub const fn dusk_worker_base() -> u64 {
++    WORKER as u64
++}
+ // The stage descriptor and the collection OR resolution view are only
+ // needed on ranked strips. Neither view owns another array.
+ const PAGE_VIEW: usize = {
+@@ -831,7 +836,7 @@
+ const RANKED: usize = std::mem::size_of::<FaceSlot<'static>>() + PAGE_STRIDE + PAGE_VIEW
+     + std::mem::size_of::<BandFold>();
+ const STAGING: usize = std::mem::size_of::<Stage>();
+-const RESOLVE: usize = SINGLE + RANKED + STAGING
++const RESOLVE: usize = SINGLE + RANKED
+     + if ONE_SHOT { std::mem::size_of::<OneShotScratch>() } else { 0 };
+ 
+ fn scan_bytes(pages: usize) -> Result<usize, Fault> {
+@@ -853,11 +858,19 @@
+         .checked_mul((grid[1].min(strip_rows) / PAGE_SIDE) as usize).ok_or(Fault::Size)?;
+     let heap = dusk_peak_bytes_checked(pages)?;
+     let scan = scan_bytes(pages.min(MAX_WORDS * 64))?;
+-    let extra = if SHORT_SCRATCH {
+-        heap.max(scan)
++    // Wide unmasked strips use the heap or inline pages, never a Stage.
++    // A compact strip always drops the wide heap first. Only the legacy
++    // masked wide path can carry the previous heap into a staged call.
++    let staged = if scan != 0 || BandIds::for_len(Some(2)).compact() {
++        STAGING.checked_add(scan).ok_or(Fault::Size)?
+     } else {
+-        heap.checked_add(scan).ok_or(Fault::Size)?
++        0
+     };
++    let extra = if scan != 0 && !SHORT_SCRATCH {
++        heap.checked_add(staged).ok_or(Fault::Size)?
++    } else {
++        heap.max(staged)
++    };
+     let bytes = WORKER.checked_add(RESOLVE).and_then(|n| n.checked_add(extra))
+         .ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+@@ -871,9 +884,23 @@
+         && (flags == FLAG_UPPER || flags == (FLAG_UPPER | FLAG_LOWER))
+ }
+ 
++/// P2 PeakSpec unit price. The caller chooses this independently for
++/// each actual schedule. A true argument commits the dusk job to Indexed
++/// or rejection. It is never authority to discard the gather reservation.
++pub fn dusk_tier_bytes_per_thread(
++    grid: [u32; 2], rows: u32, triangles: usize, dusk_indexed: bool,
++) -> Result<u64, Fault> {
++    if dusk_indexed {
++        dusk_indexed_bytes_per_thread(grid, rows, triangles)
++    } else {
++        dusk_bytes_per_thread(grid, rows)
++    }
++}
++
+ /// Before binning, an authenticated band cannot contain more entries
+-/// than the original AS face count. In particular, a compact cursor
+-/// cannot spill into the wide heap even in the longest shadow band.
++/// than the original AS face count. A compact cursor cannot spill into
++/// the wide heap even in the longest shadow band. Once the full band
++/// exceeds the mask ceiling, smaller tails need their own price.
+ pub fn dusk_indexed_bytes_per_thread(
+     grid: [u32; 2], rows: u32, triangles: usize,
+ ) -> Result<u64, Fault> {
+@@ -888,14 +915,22 @@
+         return dusk_bytes_per_thread(grid, rows);
+     }
+     check_bands(grid, rows)?;
+-    let rect = Rect { x0: 0, y0: 0, x1: grid[0], y1: grid[1].min(rows) };
+-    let pages = rect.pages().w().checked_mul(rect.pages().h()).ok_or(Fault::Size)?;
+-    let work = BandWork::select(coding, triangles, rect, pages)?;
+-    let mut extra = work.payload(pages)?;
+-    // A large unmasked maximum can still have a smaller masked tail
+-    // or an authorised one-row edit. Singletons never enter that path.
+-    if matches!(work, BandWork::Staged) && TIGHT_DUSK && pages > MAX_WORDS * 64 {
+-        extra = extra.checked_add(scan_bytes(MAX_WORDS * 64)?).ok_or(Fault::Size)?;
++    // strip_index permits exactly full-width bands, their one residual
++    // tail, or a single coarse row of an exact run. On that row, every
++    // shorter width is cheaper or equal: inline, then monotone mask
++    // classes (COARSE_AXIS_MAX <= MAX_WORDS * 64). No fictitious
++    // intermediate height can push a tiny tail into the largest class.
++    const _: () = assert!(COARSE_AXIS_MAX as usize <= MAX_WORDS * 64);
++    let heights = [grid[1].min(rows), grid[1] % rows, PAGE_SIDE];
++    let mut extra = 0;
++    for (i, &height) in heights.iter().enumerate() {
++        if height == 0 || heights[..i].contains(&height) {
++            continue;
++        }
++        let rect = Rect { x0: 0, y0: 0, x1: grid[0], y1: height };
++        let pages = rect.pages().w().checked_mul(rect.pages().h()).ok_or(Fault::Size)?;
++        let work = BandWork::select(coding, triangles, rect, pages)?;
++        extra = extra.max(work.payload(pages)?);
+     }
+     u64::try_from(WORKER.checked_add(extra).ok_or(Fault::Size)?).map_err(|_| Fault::Size)
+ }
+@@ -1035,15 +1070,60 @@
+                     slot.set(Some(prior.max(both)));
+                 }
+             });
++        }
++    }
++}
++
++/// A single attempt, borrowed outside thread::scope. Its owning Job sees
++/// the high-water even if an error skips the post-join success path. Only
++/// finish, never the presence of an amount, can certify the worker count.
++pub struct DuskBatch<'a> {
++    output: &'a mut u64,
++    total: AtomicU64,
++    exited: AtomicU64,
++}
++
++impl<'a> DuskBatch<'a> {
++    pub fn new(output: &'a mut u64) -> Self {
++        Self { output, total: AtomicU64::new(0), exited: AtomicU64::new(0) }
++    }
++
++    pub fn worker(&self) -> DuskWorker<'_> {
++        let mut worker = DuskScratch::tracked(&self.total);
++        worker.exited = Some(&self.exited);
++        worker
++    }
++
++    /// The limit is the admitted job total, including idle workers.
++    /// An explicit zero-strip grant spawns no workers. The host still
++    /// checks the live plan, direction, source and other budget items.
++    pub fn finish(self, workers: usize, limit: u64) -> Result<u64, Fault> {
++        let exited = self.exited.load(Ordering::Acquire);
++        let peak = self.total.load(Ordering::Acquire);
++        if workers > 64 || exited != workers as u64 || *self.output != 0
++            || (workers == 0 && peak != 0) || peak < exited.saturating_mul(dusk_worker_base())
++        {
++            return Err(Fault::Check);
+         }
++        if peak == u64::MAX || limit == u64::MAX || peak > limit {
++            return Err(Fault::Budget);
++        }
++        Ok(peak)
+     }
+ }
+ 
++impl Drop for DuskBatch<'_> {
++    fn drop(&mut self) {
++        *self.output = (*self.output).max(self.total.load(Ordering::Acquire));
++    }
++}
++
+ /// Create and drop inside P2's worker closure. Only the job counter crosses
+ /// threads. No atomic updates per strip, and no TLS access on Indexed.
+ pub struct DuskWorker<'a> {
+     scratch: DuskScratch,
+     total: &'a AtomicU64,
++    exited: Option<&'a AtomicU64>,
+     local: std::marker::PhantomData<*mut ()>,
+ }
+ 
+@@ -1084,6 +1164,10 @@
+         self.scratch.reset();
+         let _ = self.total.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+             |sum| Some(sum.saturating_add(amount)));
++        if let Some(exited) = self.exited {
++            let _ = exited.fetch_update(Ordering::AcqRel, Ordering::Acquire,
++                |n| Some(n.saturating_add(1)));
++        }
+     }
+ }
+ 
+@@ -1393,7 +1477,9 @@
+                 slot.set(Some(if slot.get().is_some() { u64::MAX } else { 0 }));
+             });
+         }
+-        DuskWorker { scratch: Self::default(), total, local: std::marker::PhantomData }
++        DuskWorker {
++            scratch: Self::default(), total, exited: None, local: std::marker::PhantomData,
++        }
+     }
+ 
+     /// Current retained page allocation only. Never use as a high-water mark.
+@@ -1404,13 +1490,13 @@
+     /// One worker over the entire attempt, including authenticated empty
+     /// bands and early exits. Only a new worker starts a new receipt.
+     pub fn peak_bytes(&self) -> u64 {
+-        let live = (WORKER as u64).saturating_add(self.bytes() as u64);
++        let live = dusk_worker_base().saturating_add(self.bytes() as u64);
+         self.peak.max(live)
+     }
+ 
+     fn observe(&mut self, payload: usize, heap: usize) -> Result<(), Fault> {
+         let extra = payload.checked_add(heap).and_then(|v| u64::try_from(v).ok());
+-        record_peak(&mut self.peak, WORKER as u64, extra).map(|_| ())
++        record_peak(&mut self.peak, dusk_worker_base(), extra).map(|_| ())
+     }
+ 
+     fn clear_strip(&mut self) {
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R25 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R26 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ import os
+ import stat
+@@ -23,8 +23,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R25 S2.') or not body.startswith(b"//! R25 S2."):
+-        raise ValueError("S2 requires both R25 sources")
++    if not code.startswith(b'"""R26 S2.') or not body.startswith(b"//! R26 S2."):
++        raise ValueError("S2 requires both R26 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-0516b68bf3be6669d95732723d3989b6bb6ededaa354cf7b6fc22317dc47b90c patch.py
+-5439536d4b0e1380268aa92787022cc9d605011ccdb446161ff8c7f85894008c lower.rs
++e358e5c57ccac7d07aa3f1d9dff13273546df06c7a894e2fc5ebbf3cb9b3870d patch.py
++ceda27642ab35fcaf818d721d9ab7405449ba4e303b952bacafbe9abe2b32712 lower.rs

@@ -1,0 +1,452 @@
+--- a/dirty.rs
++++ b/dirty.rs
+@@ -1,4 +1,4 @@
+-//! 07/S6 R20. One owner per sun/profile. Only the frame owner mutates Tracker.
++//! 07/S6 R20b. One owner per sun/profile. Only the frame owner mutates Tracker.
+ //! Workers read a Plan, rebuild complete columns from the final city AS stream,
+ //! and upload privately. A ticket is not permission to modify a live buffer.
+ use super::layout::{self, DirBuf, Footprint, Rect, View, PAGE_SIDE};
+@@ -127,7 +127,25 @@
+ // A Direct writer has taken this build capability. There is no transition
+ // back to BUILDING: an abandoned candidate always needs a fresh epoch.
+ const STAGING: u8 = 3;
++// The frame owner has closed producer access but has not made the
++// directory observable. This state grants neither writes nor reads.
++const FINALIZING: u8 = 4;
+ 
++/// The process flag word is monotone and must outlive every Slot. Copies
++/// travel with existing tickets, including a previous generation or a job
++/// detached from the Slot which originally issued it.
++#[derive(Clone, Copy, Debug)]
++struct Withdrawal {
++    flags: &'static AtomicU32,
++    mask: u32,
++}
++
++impl Withdrawal {
++    fn blocked(self) -> bool {
++        self.flags.load(Ordering::Acquire) & self.mask != 0
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum Revoker {
+     Owner,
+@@ -141,6 +159,7 @@
+ pub struct Ticket {
+     state: Arc<AtomicU8>,
+     stamp: layout::Ticket,
++    withdrawal: Option<Withdrawal>,
+ }
+ 
+ impl Ticket {
+@@ -148,8 +167,12 @@
+         self.stamp
+     }
+ 
++    fn permitted(&self) -> bool {
++        !self.withdrawal.is_some_and(Withdrawal::blocked)
++    }
++
+     pub fn live(&self) -> bool {
+-        matches!(self.state.load(Ordering::Acquire), BUILDING | STAGING)
++        matches!(self.state.load(Ordering::Acquire), BUILDING | STAGING) && self.permitted()
+     }
+ 
+     /// Build-side stop condition. Also true once published: a worker
+@@ -159,7 +182,7 @@
+     }
+ 
+     pub fn authorized(&self) -> bool {
+-        self.state.load(Ordering::Acquire) == PUBLISHED
++        self.state.load(Ordering::Acquire) == PUBLISHED && self.permitted()
+     }
+ 
+     pub fn same(&self, other: &Ticket) -> bool {
+@@ -580,7 +603,7 @@
+ 
+     fn check(&self, dir: &DirBuf) -> Result<(), layout::Fault> {
+         let state = if self.direct { STAGING } else { BUILDING };
+-        if self.ticket.state.load(Ordering::Acquire) != state
++        if self.ticket.state.load(Ordering::Acquire) != state || !self.ticket.permitted()
+             || !self.gate.bound(dir, self.direct)
+             || dir.words.get(..layout::HEAD_WORDS) != Some(&self.header[..])
+         {
+@@ -725,7 +748,7 @@
+     ids: &[u32],
+     direct: bool,
+ ) -> Result<(Local, Vec<Rect>, Vec<u32>), Error> {
+-    if plan.ticket.state.load(Ordering::Acquire) != BUILDING {
++    if plan.ticket.state.load(Ordering::Acquire) != BUILDING || !plan.ticket.permitted() {
+         return Err(Error::Stale);
+     }
+     let gate = plan.local.as_ref().ok_or(Error::Mismatch)?;
+@@ -855,6 +878,23 @@
+ const CLOSED: u8 = 3;
+ 
+ impl PathChoice {
++    /// Translate P2's selected paths to M2's process-wide feature bits.
++    /// The layouts differ (notably Direct and Cluster2x2). Requested bits
++    /// are only provenance and cannot stand in for an actual dependency.
++    pub fn withdrawal_mask(self) -> u32 {
++        use super::m2core::{F_DAYPROJ, F_DIRECT, F_QUAD2, F_ROWS, F_RUNS};
++        let mut mask = 0;
++        for (path, feature) in [
++            (PATH_ROWS, F_ROWS), (PATH_RUNS, F_RUNS), (PATH_DAY, F_DAYPROJ),
++            (PATH_DIRECT, F_DIRECT), (PATH_CLUSTER, F_QUAD2),
++        ] {
++            if self.selected & path != 0 {
++                mask |= feature;
++            }
++        }
++        mask
++    }
++
+     /// Automatic, forced lean and forced regular have different recipes.
+     /// Call this before truncating either generated assembly or mode.
+     pub fn algorithm_r20_code(
+@@ -898,7 +938,8 @@
+     pub fn algorithm(self, recipe: u64, columns: u32) -> Result<u64, Error> {
+         let p = self.selected;
+         if recipe & !RECIPE_MASK != 0 || columns > 0xff || p & !PATH_KNOWN != 0
+-            || p & PATH_QUAD == PATH_QUAD
++            || p & PATH_QUAD != 0
++            || p & (PATH_RUNS | PATH_CLUSTER) == (PATH_RUNS | PATH_CLUSTER)
+             || (p & PATH_ROWS != 0) != (columns & layout::COL_ROWS != 0)
+         {
+             return Err(Error::Mismatch);
+@@ -1038,9 +1079,13 @@
+         for chunk in points.chunks(triangles_per_chunk * 3) {
+             self.require_source(actual)?;
+             if chunk.iter().flatten().any(|v| !v.is_finite()) {
++                let _ = self.ticket.revoke(Revoker::Producer);
+                 return Err(Error::InvalidInput);
+             }
+-            visit(first, chunk)?;
++            if let Err(error) = visit(first, chunk) {
++                let _ = self.ticket.revoke(Revoker::Producer);
++                return Err(error);
++            }
+             first += chunk.len() / 3;
+         }
+         self.require_source(actual)
+@@ -1886,6 +1931,8 @@
+ /// Keep the prior immutable scene alive on the renderer until its GPU fence.
+ #[derive(Default)]
+ pub struct Tracker {
++    withdrawal: Option<Withdrawal>,
++    disabled: bool,
+     published: Option<Arc<Scene>>,
+     published_header: Option<[u32; layout::HEAD_WORDS]>,
+     published_words: usize,
+@@ -1957,6 +2004,35 @@
+         self.fork_for = None;
+         Self::revoke(&mut self.owner);
+         Self::revoke(&mut self.previous);
++    }
++
++    /// Register the host's actual dependency mask once, before issuance.
++    /// Never retrofit a monitor onto a tracker whose tickets have escaped.
++    /// The host serializes frame freeze and final activation with withdrawal.
++    pub fn watch_withdrawal(
++        &mut self, flags: &'static AtomicU32, mask: u32,
++    ) -> Result<(), Error> {
++        if self.latest.is_some() || self.withdrawal.is_some() || self.disabled {
++            return Err(Error::Stale);
++        }
++        self.withdrawal = Some(Withdrawal { flags, mask });
++        if self.withdrawn() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
++        Ok(())
++    }
++
++    pub fn withdrawn(&self) -> bool {
++        self.disabled || self.withdrawal.is_some_and(Withdrawal::blocked)
++    }
++
++    /// Permanent for this recipe, including after a previous cancel or
++    /// while a replacement is running. A new recipe needs a new owner.
++    /// Do not discard the published snapshot floor or mark old uses done.
++    pub fn withdraw(&mut self) {
++        self.disabled = true;
++        self.cancel();
+     }
+ 
+     /// Freeze the maximum over all directions under the Slot lock, before
+@@ -2009,15 +2085,27 @@
+     pub fn abort(&mut self, ticket: &Ticket) -> Result<(), Error> {
+         // Direct cleanup may already have stopped the worker. Only remove
+         // that exact owner and never tear down an authorized generation.
+-        if ticket.authorized() || !self.owner.as_ref().is_some_and(|t| t.same(ticket)) {
++        let state = ticket.state.load(Ordering::Acquire);
++        if self.owner.is_none() && state == REVOKED && self.latest.is_some_and(|key| {
++            key.snapshot == ticket.stamp.snapshot && key.epoch == ticket.stamp.epoch
++        }) {
++            // Same globally unique epoch, already cancelled. Acknowledge
++            // only; never use this as a receipt for pages or worker exit.
++            return Ok(());
++        }
++        if state == PUBLISHED || !self.owner.as_ref().is_some_and(|t| t.same(ticket)) {
+             return Err(Error::Stale);
+         }
+-        Self::revoke(&mut self.owner);
++        if self.withdrawn() {
++            self.withdraw();
++        } else {
++            Self::revoke(&mut self.owner);
++        }
+         Ok(())
+     }
+ 
+     pub fn current(&self, t: &Ticket) -> bool {
+-        t.stamp.snapshot >= self.minimum_snapshot
++        !self.withdrawn() && t.stamp.snapshot >= self.minimum_snapshot
+             && self.owner.as_ref().is_some_and(|p| p.same(t))
+             && t.live()
+     }
+@@ -2030,7 +2118,9 @@
+     /// An old ticket may still serve its own, fully retained scene while a
+     /// different light is building. Never transplant that ticket to a new AS.
+     pub fn authorized_ticket(&self, key: Key) -> Option<&Ticket> {
+-        if key.snapshot < self.minimum_snapshot || self.published.as_ref()?.key != key {
++        if self.withdrawn() || key.snapshot < self.minimum_snapshot
++            || self.published.as_ref()?.key != key
++        {
+             return None;
+         }
+         self.owner.iter().chain(self.previous.iter()).find(|t| {
+@@ -2282,6 +2372,27 @@
+         paths: Option<PathChoice>,
+         edit: Option<(usize, Option<StableBatch<'_>>)>,
+     ) -> Result<Plan, Error> {
++        if self.withdrawn() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
++        if let Some(choice) = paths {
++            let required = choice.withdrawal_mask();
++            // A background retry can outlive the old Slot. Even a valid
++            // initial recipe cannot be reissued from an unobserved owner:
++            // cancellation and permanent withdrawal would be indistinguishable.
++            // Keep synchronous first-build compatibility for existing hosts.
++            let missing = match self.withdrawal {
++                Some(watch) => watch.mask & required != required,
++                None => self.latest.is_some() && required != 0,
++            };
++            if missing {
++                return Err(Error::Mismatch);
++            }
++        } else if self.withdrawal.is_some() || self.latest_paths.is_some() {
++            // No reissue through a legacy entry which omits path evidence.
++            return Err(Error::Mismatch);
++        }
+         let mut budget = edit.as_ref().map(|(bytes, _)| *bytes);
+         let batch = edit.and_then(|(_, batch)| batch);
+         if source.is_some_and(|s| !s.matches(key)) {
+@@ -2395,6 +2506,7 @@
+             ticket: Ticket {
+                 state: Arc::new(AtomicU8::new(BUILDING)),
+                 stamp: layout::Ticket { snapshot: key.snapshot, epoch: 0 },
++                withdrawal: self.withdrawal,
+             },
+             base: self.published.clone(),
+             next: Arc::new(Scene {
+@@ -2442,6 +2554,10 @@
+             }));
+         }
+         // Plan is still private: no worker can observe the unissued key.
++        if self.withdrawn() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
+         let next = Arc::get_mut(&mut plan.next).ok_or(Error::Mismatch)?;
+         next.key.epoch = issue(&LAST_EPOCH)?;
+         plan.ticket.stamp.epoch = next.key.epoch;
+@@ -2469,7 +2585,14 @@
+         dir: &DirBuf,
+         pool_words: usize,
+     ) -> Result<(), Error> {
+-        self.publish_with(plan, frame, dir, pool_words, || true)
++        // Whole has not flipped its ring yet. A just-withdrawn physical
++        // success is not permission to complete the host-side swap.
++        self.publish_with(plan, frame, dir, pool_words, || true)?;
++        if !plan.ticket.authorized() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
++        Ok(())
+     }
+ 
+     /// An alternative atomic frame-boundary swap. All allocation, GPU copies
+@@ -2497,6 +2620,10 @@
+         direct: bool,
+         activate: impl FnOnce() -> bool,
+     ) -> Result<(), Error> {
++        if self.withdrawn() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
+         if !self.current(plan.ticket()) || self.latest != Some(plan.key()) {
+             return Err(Error::Stale);
+         }
+@@ -2542,15 +2669,43 @@
+             Self::revoke(&mut self.owner);
+             return Err(Error::Mismatch);
+         }
+-        if !plan.close_paths(header[layout::H_FLAGS]) || !activate() {
++        // A stale worker cannot race the final owner check with a
++        // producer revoke. Only the exclusive owner can leave FINALIZING.
++        if !plan.close_paths(header[layout::H_FLAGS]) {
+             Self::revoke(&mut self.owner);
+             return Err(Error::Mismatch);
+         }
+-        Self::revoke(&mut self.previous);
+-        self.published_header = Some(header);
+-        self.published_words = dir.words.len();
+-        self.published = Some(plan.next.clone());
+-        plan.ticket.state.store(PUBLISHED, Ordering::Release);
++        if plan.ticket.state.compare_exchange(
++            expected_state, FINALIZING, Ordering::AcqRel, Ordering::Acquire,
++        ).is_err() {
++            Self::revoke(&mut self.owner);
++            return Err(Error::Stale);
++        }
++        if self.withdrawn() {
++            self.withdraw();
++            return Err(Error::Stale);
++        }
++        if !activate() {
++            if self.withdrawn() {
++                self.withdraw();
++            } else {
++                Self::revoke(&mut self.owner);
++            }
++            return Err(Error::Mismatch);
++        }
++        // From here the physical flip is irrevocable. If another Slot
++        // disabled this recipe during the flip, keep its lease for normal
++        // retirement without ever granting a new frame a usable ticket.
++        if self.withdrawn() {
++            self.withdraw();
++        } else {
++            Self::revoke(&mut self.previous);
++            self.published_header = Some(header);
++            self.published_words = dir.words.len();
++            self.published = Some(plan.next.clone());
++            // Ticket::authorized checks the global word again on every use.
++            plan.ticket.state.store(PUBLISHED, Ordering::Release);
++        }
+         Ok(())
+     }
+ 
+@@ -2878,7 +3033,8 @@
+                 return false;
+             }
+             let cell = dir.get(ci);
+-            cell.page == 0 || cell.partial() || cell.state() != layout::State::Upper
++            dir.rows(ci) == 0xff || cell.page == 0 || cell.partial()
++                || cell.state() != layout::State::Upper
+         })
+     {
+         return Err(Error::Mismatch);
+@@ -3165,7 +3321,7 @@
+         if cap.checked_mul(layout::PAGE_WORDS) != Some(logical_pool_words) {
+             return Err(Error::Mismatch);
+         }
+-        self.checked_pages(dir, |_, _, _| Ok(()))
++        self.checked_pages(dir, false, |_, _, _| Ok(()))
+     }
+ 
+     // Internal only. Call either after held_slots' full directory checks or
+@@ -3173,6 +3329,7 @@
+     fn checked_pages(
+         &self,
+         dir: &DirBuf,
++        finalizing: bool,
+         mut visit: impl FnMut(u32, usize, u32) -> Result<(), Error>,
+     ) -> Result<Vec<u64>, Error> {
+         let cap = dir.words[layout::H_PAGE_CAP] as usize;
+@@ -3185,7 +3342,12 @@
+             }
+             visit(ci, slot, code)?;
+         }
+-        if !self.ticket.live() {
++        let valid = if finalizing {
++            self.ticket.state.load(Ordering::Acquire) == FINALIZING && self.ticket.permitted()
++        } else {
++            self.ticket.live()
++        };
++        if !valid {
+             return Err(Error::Stale);
+         }
+         Ok(held)
+@@ -4023,7 +4185,9 @@
+             self.check_writer(plan)?;
+             return Ok(false);
+         }
+-        if !self.owns(plan) || !plan.ticket.live() {
++        if !self.owns(plan) || !plan.ticket.live() || self.abandoned()
++            || self.identity.lost.load(Ordering::Acquire) || self.cleanup_pending()
++        {
+             return Err(Error::Stale);
+         }
+         if self.failed || self.remaining != 0 || self.cluster.is_some() || cis.len() > 4 {
+@@ -4519,7 +4683,7 @@
+         }
+         let mut fresh = 0usize;
+         let mut named = 0usize;
+-        let held = plan.checked_pages(dir, |ci, index, code| {
++        let held = plan.checked_pages(dir, true, |ci, index, code| {
+             let slot = self.slots[index];
+             named += 1;
+             if slot.owner & layout::PAGE_MASK != ci || code == 0
+@@ -4652,6 +4816,11 @@
+                 result = Err(Error::Exhausted);
+                 return false;
+             };
++            // Last fallible point before committing the first physical ref.
++            if !lease.ticket.permitted() || self.identity.lost.load(Ordering::Acquire) {
++                result = Err(Error::Stale);
++                return false;
++            }
+             for i in held_indices(&lease.held) {
+                 let slot = &mut self.slots[i];
+                 // Limit subsequent forks to the bits actually published.
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,11 @@
+-"""Stage the sibling S6 R20 payload only. M2 pins this script and its inputs."""
++"""Stage the sibling S6 R20b payload only. M2 pins this script and its inputs."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+-PAYLOAD = "20366570d1e8b84640421fc63123c001d1bedcf0ad8df83f77f4d54276151cb0"
++PAYLOAD = "c317a5649a45b0f93a7592f8d1179dca24794b0f1be6c2b4f4e5264e53124cef"
+ 
+ 
+ def _single(path: Path):
+@@ -56,7 +56,7 @@
+     src = script.parent.parent if src is None else Path(src).absolute()
+     if (script != src / "S6/patch.py" or ".." in src.parts
+             or src.resolve(strict=True) != src):
+-        raise ValueError("S6 must be loaded from the selected R20 snapshot")
++        raise ValueError("S6 must be loaded from the selected R20b snapshot")
+     # A standalone frozen copy may have a different parent. Never find
+     # payloads by walking up the tree. Only the baseline identifies D.
+     if d is None:
+@@ -84,8 +84,8 @@
+     if root == src or root in src.parents or src in root.parents:
+         raise ValueError("S6 requires its own snapshot directory")
+     module = source.read_bytes()
+-    if not module.startswith(b"//! 07/S6 R20.") or sha256(module).hexdigest() != PAYLOAD:
+-        raise ValueError("S6 R20 payload drift")
++    if not module.startswith(b"//! 07/S6 R20b.") or sha256(module).hexdigest() != PAYLOAD:
++        raise ValueError("S6 R20b payload drift")
+     _host(apple)
+     target = apple / "solar219"
+     if target.is_symlink() or (target.exists() and (

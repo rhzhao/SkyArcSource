@@ -1,0 +1,39 @@
+--- a/platform/Apple/duo-flight.py
++++ b/platform/Apple/duo-flight.py
+@@ -275,16 +275,18 @@
+     for name in targets:
+         p=data/name
+         check(p.is_file() and p.stat().st_nlink==1 and p.stat().st_size>0)
+-    if state is not None:
+-        check(state['seal']==seal)
+-        for name,item in ledger_artifacts(state,opts).items():
+-            path=data/name
+-            check(path.stat().st_size==item['bytes'])
+-            crc=0
+-            with path.open('rb') as f:
+-                for chunk in iter(lambda:f.read(262144),b''):
+-                    crc=zlib.crc32(chunk,crc)
+-            check(item['crc32']==f'{crc:08x}')
++    check(type(state) is dict)
++    expected=['V1','V3'] if getattr(opts,'v3_proof',False) else ['V1']
++    check(state['seal']==seal and [p['name'] for p in state['parts']]==expected
++          and all(p['artifacts'] for p in state['parts']))
++    for name,item in ledger_artifacts(state,opts).items():
++        path=data/name
++        check(path.stat().st_size==item['bytes'])
++        crc=0
++        with path.open('rb') as f:
++            for chunk in iter(lambda:f.read(262144),b''):
++                crc=zlib.crc32(chunk,crc)
++        check(item['crc32']==f'{crc:08x}')
+     def plain(name):
+         p=data/name
+         check(p.is_file() and not p.is_symlink() and p.stat().st_size>0)
+@@ -340,6 +342,7 @@
+     ledger_variant(opts)
+     if getattr(opts,'v3_proof',False) and (opts.mode!='nora-stages' or not ledger or opts.arm!='VO'):
+         raise ValueError('Proof requires fixed VO stages')
++    if ledger: opts.v3_c03_revision=6
+     if hasattr(opts,'arm'):
+         args += ['--experiment219', opts.arm]
+     if getattr(opts,'motion219',None):

@@ -1,0 +1,108 @@
+--- a/split/hardware.metal
++++ b/on/hardware.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R6 material on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -5123,6 +5123,9 @@
+         metal::float4 _e89 = hills(s_22, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);
+         return _e89;
+     }
++    bool f1_terminal = (s_22.part == 3.5) && (g.origin.w == 0.0) && (g.optics.x == 1.0) &&
++        ((s_22.paint.w == 51.0) || (s_22.paint.w == 52.0) ||
++         (s_22.paint.w == 47.0) || (s_22.paint.w == 53.0) || (s_22.paint.w == 49.0));
+     bool _e90 = no_direct_sun(g);
+     float _e99 = n_27.y;
+     float _e108 = g.flap.w;
+@@ -5169,9 +5172,12 @@
+         }
+     }
+     c_23 = s_22.paint.xyz;
+-    float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
+-    float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
+-    float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    float light_5 = 1.0;
++    if (!f1_terminal || _e90) {
++        float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
++        float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++        light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    }
+     if (s_22.part == 7.0) {
+         float _e242 = g.eye.w;
+         metal::float3 _e263 = packet(p_72.xz, _e242, metal::float4(0.106, 0.069, 0.043, 0.026), metal::float4(0.198, 0.276, 0.236, 0.406), metal::float4(-0.144, -0.118, -0.279, 0.082), metal::float4(3.24, 1.36, 4.91, 0.77));
+--- a/split/daylight.metal
++++ b/on/daylight.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R6 material on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -5119,6 +5119,9 @@
+         metal::float4 _e89 = hills(s_22, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);
+         return _e89;
+     }
++    bool f1_terminal = (s_22.part == 3.5) && (g.origin.w == 0.0) && (g.optics.x == 1.0) &&
++        ((s_22.paint.w == 51.0) || (s_22.paint.w == 52.0) ||
++         (s_22.paint.w == 47.0) || (s_22.paint.w == 53.0) || (s_22.paint.w == 49.0));
+     bool _e90 = no_direct_sun(g);
+     float _e99 = n_27.y;
+     float _e108 = g.flap.w;
+@@ -5165,9 +5168,12 @@
+         }
+     }
+     c_23 = s_22.paint.xyz;
+-    float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
+-    float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
+-    float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    float light_5 = 1.0;
++    if (!f1_terminal || _e90) {
++        float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
++        float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++        light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    }
+     if (s_22.part == 7.0) {
+         float _e242 = g.eye.w;
+         metal::float3 _e263 = packet(p_72.xz, _e242, metal::float4(0.106, 0.069, 0.043, 0.026), metal::float4(0.198, 0.276, 0.236, 0.406), metal::float4(-0.144, -0.118, -0.279, 0.082), metal::float4(3.24, 1.36, 4.91, 0.77));
+--- a/split/clear_dusk.metal
++++ b/on/clear_dusk.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 F1 split
++// duo219 F1 R6 material on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -5119,6 +5119,9 @@
+         metal::float4 _e89 = hills(s_22, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);
+         return _e89;
+     }
++    bool f1_terminal = (s_22.part == 3.5) && (g.origin.w == 0.0) && (g.optics.x == 1.0) &&
++        ((s_22.paint.w == 51.0) || (s_22.paint.w == 52.0) ||
++         (s_22.paint.w == 47.0) || (s_22.paint.w == 53.0) || (s_22.paint.w == 49.0));
+     bool _e90 = no_direct_sun(g);
+     float _e99 = n_27.y;
+     float _e108 = g.flap.w;
+@@ -5165,9 +5168,12 @@
+         }
+     }
+     c_23 = s_22.paint.xyz;
+-    float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
+-    float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
+-    float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    float light_5 = 1.0;
++    if (!f1_terminal || _e90) {
++        float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
++        float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++        light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    }
+     if (s_22.part == 7.0) {
+         float _e242 = g.eye.w;
+         metal::float3 _e263 = packet(p_72.xz, _e242, metal::float4(0.106, 0.069, 0.043, 0.026), metal::float4(0.198, 0.276, 0.236, 0.406), metal::float4(-0.144, -0.118, -0.279, 0.082), metal::float4(3.24, 1.36, 4.91, 0.77));

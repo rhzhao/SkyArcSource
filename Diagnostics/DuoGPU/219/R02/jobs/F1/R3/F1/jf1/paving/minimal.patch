@@ -1,0 +1,100 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R3 facade-only projection. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R3 JF1-R2-02 paving. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """
+@@ -107,27 +107,50 @@
+     return function, common
+ 
+ 
+-def _project(common):
+-    """The only caller sets part to 3.5. Keep prologue and tail verbatim."""
+-    start = "    if (s_22.part == 7.0) {\n"
+-    end = "    if (landing_1) {\n        float "
+-    left, rest = _cut(common, start)
+-    dispatch, right = _cut(rest, end)
+-    tests = re.findall(r"(?m)^ +if \(s_22\.part ([^)]*)\) \{", dispatch)
+-    _check(tests[:7] == ["< 0.5", ">= 90.0", "== 88.0", "== 87.0",
+-                         "== 86.0", "== 85.0", "== 3.5"], "part path")
+-    invoke = _arm(dispatch)
+-    _check(len(invoke.splitlines()) == 3 and invoke.count("f1_forward(") == 1,
+-           "forward dispatch")
+-    # Drop only the five declarations used exclusively by eliminated arms.
+-    for name in ("foam_1", "froth_color", "surface", "exposed", "reflectedSky"):
+-        left, n = re.subn(r"(?m)^    (?:float|metal::float3) " + name + r" = [^;]+;\n", "", left)
+-        _check(n == 1 and not re.search(r"\b"+name+r"\b", left+invoke+right), "live local " + name)
+-    return left + textwrap.indent(textwrap.dedent(invoke), "    ") + end + right
++def _guard(body, begin, end, condition, targets):
++    """Guard assignments only. Leave the multiply, mix and add trees intact."""
++    first = re.findall(r"(?m)^( +)float " + begin + r" = ", body)
++    _check(len(first) == 1, "guard site " + begin)
++    pad = first[0]
++    head = pad + "float " + begin + " = "
++    left, rest = _cut(body, head)
++    tail = pad + end
++    mid, right = _cut(rest, tail)
++    chunk = head + mid
++    init = ""
++    for name, fallback in targets:
++        init += pad + "float " + name + " = " + fallback + ";\n"
++        chunk = _once(chunk, "float " + name + " = ", name + " = ")
++    return (left + init + pad + "if (!(" + condition + ")) {\n" +
++            textwrap.indent(chunk, "    ") + pad + "}\n" + tail + right)
++
++
++def _paving(src, fs, common):
++    t = _function(src, "metal::float3 district_paving")
++    t = _once(t, " district_paving(", " f1_paving(")
++    # Match the entire weight in the original return expression. No shorter
++    # fade range, no changes to reflection, window, park, joint or lamp math.
++    rows = [
++        ("_e34", "metal::float3 _e35 =", "1.0 - metal::smoothstep(0.15, 1.6, fp_6)"),
++        ("_e100", "return _e88", "1.0 - metal::smoothstep(0.1, 0.65, fp_6)"),
++        ("_e116", "float grain_2 =", "metal::smoothstep(0.026, 0.15, fp_6)"),
++        ("_e157", "float _e161 =", "1.0 - metal::smoothstep(0.25, 1.0, fp_6)"),
++        ("_e1137", "float _e1141 =", "1.0 - metal::abs(n_12.y)"),
++    ]
++    for variable, end, expression in rows:
++        name = "f1_weight" + variable
++        grain = variable == "_e116"
++        t = _once(t, expression if grain else "("+expression+")", name)
++        pos = "float " + variable + " ="
++        pad = re.findall(r"(?m)^( +)" + pos, t)[0]
++        t = _once(t, pos, "float " + name + " = " + expression + ";\n" + pad + pos)
++        test = name + (" == 1.0" if grain else " == 0.0")
++        t = _guard(t, variable, end, test, [(variable, "0.5" if grain else "0.0")])
++    return t, _once(fs, "= district_paving(", "= f1_paving("), common
+ 
+ 
+ def _literal(src: str, mode="on") -> str:
+-    """Preserve FS bytes or project its only reachable geometry arm."""
++    """Preserve FS bytes or apply the isolated paving edit."""
+     if mode == "off":
+         return src
+     _check(mode in ("split", "on"), "unknown mode")
+@@ -135,9 +158,11 @@
+     _check(hashlib.sha256(src.encode("utf-8")).hexdigest() in _A1, "wrong A1 input")
+     original = _function(src, "metal::float4 landscape")
+     forward, common = _split(original)
++    helper = ""
+     if mode == "on":
+-        common = _project(common)
+-    functions = _RESULT + forward
++        helper, forward, common = _paving(src, forward, common)
++        helper += "\n\n"
++    functions = _RESULT + helper + forward
+     _check("[[" not in functions and "metal::fwidth(" not in functions and
+            "metal::dfd" not in functions, "new binding or derivative")
+     out = _once(src, original, functions + "\n" + common + "\n\n" + original)
+@@ -147,7 +172,7 @@
+     _check(out.count("= landscape(") == 4 and out.count("= f1_landscape(") == 1,
+            "view isolation")
+     lang = "// language: metal2.4\n"
+-    return _once(out, lang, lang + "// duo219 F1 " + ("R3 part " if mode == "on" else "") + mode + "\n")
++    return _once(out, lang, lang + "// duo219 F1 " + ("R3 JF1-02 paving " if mode == "on" else "") + mode + "\n")
+ 
+ 
+ # The original night library alone takes no Globals argument. Use the

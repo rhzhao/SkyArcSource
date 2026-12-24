@@ -1,0 +1,268 @@
+--- ../../../../reviews/R19/07/input/P1/layout.rs	2026-12-20 07:46:34
++++ layout.rs	2026-12-20 07:54:16
+@@ -1,5 +1,17 @@
+-//! SkyArc 219 · 07 · P1 · sun-space index layout, R19 (v19).
++//! SkyArc 219 · 07 · P1 · sun-space index layout, R20 (v20).
+ //!
++//! R20 on top of R19: the R5 and R6 review items of this station, no format,
++//! addressing, switch or public signature change and nothing added for row
++//! compaction. (A) N07-R6-06: a row mask is legal only on a whole Upper
++//! entry that names its page and carries its stamp, the rule S3 writes by
++//! and S4 and S6 read by; `validate_gate`, `set_rows`, `query_abi` and MSL
++//! `rows219` now agree, so a page-less, partial or Cover entry is never lit
++//! by a mask. (B) N07-R5-06: every commit checks the shape of the directory
++//! first (`dir_shape`) and answers `Fault::Grid` for a truncated one instead
++//! of panicking. (C) `DirBuf::precheck`, every read-only check in one call,
++//! for a step that must change nothing (the frame-serial-0 CPU precheck).
++//! R20 was written by hand and has NOT been formatted, compiled or run.
++//!
+ //! R19 on top of R18: the R4 review item N07-R4-05, no format, ABI,
+ //! addressing, switch or public signature change. The reference lookup
+ //! (`query_abi`, MSL `sun219_ref_abi`) now reads the mask column only for a
+@@ -1127,7 +1139,14 @@
+             return false;
+         }
+         let e = &mut self.words[HEAD_WORDS + COARSE_WORDS * ci..][..COARSE_WORDS];
+-        if e[3] & 3 < 2 {
++        // R20 (N07-R6-06): a non-zero mask only on a whole Upper entry that
++        // names its page and carries its stamp. An empty mask may still be
++        // written on any built entry, which only clears.
++        let whole_paged_upper = e[3] & 3 == 2
++            && !(e[0] == INF_BITS && e[1] == NEG_INF_BITS)
++            && e[2] & PAGE_MASK != 0
++            && e[3] >> 2 != 0;
++        if e[3] & 3 < 2 || (rows != 0 && !whole_paged_upper) {
+             return false;
+         }
+         e[2] = (e[2] & PAGE_MASK) | (rows as u32) << ROWS_SHIFT;
+@@ -1322,7 +1341,16 @@
+             let rows = e[2] >> ROWS_SHIFT;
+             // Base ABI: the high byte is zero. Row ABI: a mask only on a built
+             // non-empty entry, and never all eight rows (that is an empty entry).
+-            if rows != 0 && (abi != MAGIC_ROWS || state < 2 || rows == 0xff) {
++            // R20 (N07-R6-06): and only on a whole Upper entry that names its
++            // page, the rule S3 writes by and S4 and S6 read by. A page-less,
++            // partial or Cover entry with a mask is refused.
++            let masked_ok = abi == MAGIC_ROWS
++                && state == 2
++                && !(e[0] == INF_BITS && e[1] == NEG_INF_BITS)
++                && page != 0
++                && code != 0
++                && rows != 0xff;
++            if rows != 0 && !masked_ok {
+                 return Err(Fault::Check);
+             }
+             let (hi, lo) = (fl(e[0]), fl(e[1]));
+@@ -1555,6 +1583,8 @@
+     policy: &Policy,
+     dirty: &mut Dirty,
+ ) -> Result<(), Fault> {
++    // R20 (N07-R5-06): a truncated directory is an error, never a panic.
++    dir_shape(dir)?;
+     // The original mirror path, unchanged in behaviour: pages go into
+     // `PoolBuf.words` and the slots written are listed in `dirty.pages`.
+     let cap = dir.words[H_PAGE_CAP];
+@@ -1648,6 +1678,8 @@
+     dirty: &mut Dirty,
+     whole: bool,
+ ) -> Result<(), Fault> {
++    // R20 (N07-R5-06): before the first header word is read.
++    dir_shape(dir)?;
+     if !ticket.live() || ticket != dir.ticket() {
+         return Err(Fault::Snapshot);
+     }
+@@ -3783,8 +3815,16 @@
+         if rows != 0 {
+             return 0;
+         }
+-    } else if rows == 0xff {
+-        // All eight rows would be an empty entry, never a mask: malformed.
++    } else if rows != 0
++        && (rows == 0xff
++            || state != 2
++            || partial
++            || e[2] & PAGE_MASK == 0
++            || e[3] >> 2 == 0)
++    {
++        // All eight rows would be an empty entry, never a mask. R20
++        // (N07-R6-06): nor is a mask on a page-less, partial or Cover entry.
++        // Malformed either way: the original query, never lit by the mask.
+         return 0;
+     } else if (rows >> (fy & 7)) & 1 == 1 {
+         return 1;
+@@ -4615,7 +4655,85 @@
+     }
+ }
+ 
+-// R3 to R19: written by hand, never formatted, compiled or run. Only the R1
++// ---- R20: a commit never panics on a short table; a read-only whole gate ----
++
++/// R20 (N07-R5-06): `DirBuf::words` is a public vector, so every commit first
++/// makes sure it is a complete directory: a whole header, a legal grid, the
++/// coarse table where the header says, each tail column that exists exactly
++/// behind the previous one, and a total length that is their sum. Anything
++/// else is `Fault::Grid` and nothing was read beyond the header or written.
++fn dir_shape(dir: &DirBuf) -> Result<(), Fault> {
++    let w = &dir.words;
++    if w.len() < HEAD_WORDS {
++        return Err(Fault::Grid);
++    }
++    let (cw, ch) = (w[H_CW], w[H_CH]);
++    if cw == 0 || ch == 0 || cw > COARSE_AXIS_MAX || ch > COARSE_AXIS_MAX {
++        return Err(Fault::Grid);
++    }
++    let cells = cw as usize * ch as usize;
++    let mut next = HEAD_WORDS + COARSE_WORDS * cells;
++    if w[H_DIR_WORDS] as usize != next {
++        return Err(Fault::Grid);
++    }
++    let near = w[H_NEAR_BASE] as usize;
++    if near != 0 {
++        if near != next {
++            return Err(Fault::Grid);
++        }
++        next += cells;
++    }
++    let aux = w[H_AUX_BASE] as usize;
++    if aux != 0 {
++        if aux != next {
++            return Err(Fault::Grid);
++        }
++        next += AUX_WORDS * cells;
++    }
++    let sup = w[H_SUPER_BASE] as usize;
++    if sup != 0 {
++        if sup != next {
++            return Err(Fault::Grid);
++        }
++        let [mw, mh] = super_grid(cw, ch);
++        next += SUPER_WORDS * mw as usize * mh as usize;
++    }
++    if w.len() != next {
++        return Err(Fault::Grid);
++    }
++    Ok(())
++}
++impl DirBuf {
++    /// R20: every read-only check in one call, for a step that must not
++    /// change anything, such as the CPU-only precheck of a first build under
++    /// frame serial 0. `validate_abi` against the pool words of `frame`, then
++    /// `frame_fits_abi` (`Fault::Size` when it does not fit), then, when a
++    /// CPU mirror of the pool is given (whole-pool mode), `pages_intact`.
++    /// It takes `&self`: no header is sealed, no bitmap consumed, no word
++    /// written. It certifies nothing: whether the table may be bound, shown
++    /// or counted towards a watermark is decided elsewhere. `ticket` is the
++    /// S6 ticket and must be live as always; the frame serial is not a
++    /// ticket and is not seen here.
++    pub fn precheck(
++        &self,
++        pool: Option<&[u32]>,
++        frame: [u32; 4],
++        sun: V,
++        ticket: Ticket,
++        abi: u32,
++    ) -> Result<(), Fault> {
++        DirBuf::validate_abi(&self.words, frame[3] as usize, sun, ticket, abi)?;
++        if !frame_fits_abi(&self.words, frame, abi) {
++            return Err(Fault::Size);
++        }
++        if let Some(mirror) = pool {
++            pages_intact(&self.words, mirror)?;
++        }
++        Ok(())
++    }
++}
++
++// R3 to R20: written by hand, never formatted, compiled or run. Only the R1
+ // file ever ran tests (its own nine). Treat everything below as unverified.
+ #[cfg(test)]
+ mod tests {
+@@ -5695,14 +5813,17 @@
+         let q = |d: &DirBuf, x, y| query_abi(&d.words, &lpool.words, f0, MAGIC_ROWS, at(x, y, 0.0), S);
+         assert_eq!((q(&lean, 1, 8), q(&lean, 6, 13), q(&lean, 1, 9), q(&lean, 5, 9)), (0, 0, 0, 0));
+         assert_eq!(DirBuf::validate_abi(&lean.words, 0, S, T, MAGIC_ROWS), Ok(()));
+-        // The layout itself permits a mask on a page-less built entry (a
+-        // stricter writer or reader may refuse it). The reference reader then
+-        // lights exactly the masked rows and nothing else.
++        // R20 (N07-R6-06): a mask is legal only on a whole Upper entry that
++        // names its page. The setter refuses a page-less entry, and a mask
++        // forced onto one is refused by validation and lights nothing.
++        // (Up to R19 the layout permitted it and the reader lit those rows.)
+         let mut kept = DirBuf { words: lean.words.clone() };
+-        assert!(kept.set_rows(2, 0b0110_0001));
++        assert!(!kept.set_rows(2, 0b0110_0001));
++        kept.words[HEAD_WORDS + COARSE_WORDS * 2 + 2] |= 0b0110_0001 << ROWS_SHIFT;
+         kept.seal_header();
+-        assert_eq!(DirBuf::validate_abi(&kept.words, 0, S, T, MAGIC_ROWS), Ok(()));
+-        assert_eq!((q(&kept, 1, 8), q(&kept, 6, 13), q(&kept, 3, 14)), (1, 1, 1));
++        let refused = DirBuf::validate_abi(&kept.words, 0, S, T, MAGIC_ROWS);
++        assert_eq!(refused, Err(Fault::Check));
++        assert_eq!((q(&kept, 1, 8), q(&kept, 6, 13), q(&kept, 3, 14)), (0, 0, 0));
+         assert_eq!((q(&kept, 1, 9), q(&kept, 5, 9), q(&kept, 1, 10)), (0, 0, 0));
+         // With an unknown cell and no page the whole entry is unknown: no mask.
+         let (dark, _) = make(&hi, 0, COL_ROWS);
+@@ -6846,6 +6967,64 @@
+     }
+ 
+     #[test]
++    fn r20_rows_rule_precheck_and_short_tables() {
++        let (hi, lo) = scene();
++        let (rows, pool, _) = build_with([16, 16], 8, COL_ROWS, &hi, &lo, None);
++        let n = pool.words.len();
++        let frame = [7, 1, rows.words.len() as u32, n as u32];
++        // Entry 2 is a whole Upper entry beside its page, entry 1 a page-less Cover entry.
++        assert_eq!((rows.get(2).state(), rows.get(2).page != 0), (State::Upper, true));
++        assert_eq!((rows.get(1).state(), rows.get(1).page), (State::Cover, 0));
++        let forged = |ci: usize| {
++            let mut d = DirBuf {
++                words: rows.words.clone(),
++            };
++            d.words[HEAD_WORDS + COARSE_WORDS * ci + 2] |= 1 << ROWS_SHIFT;
++            d.seal_header();
++            d
++        };
++        // A mask is legal beside the page of the whole Upper entry only.
++        assert_eq!(forged(2).check(n, S, T, MAGIC_ROWS), Ok(()));
++        assert_eq!(forged(1).check(n, S, T, MAGIC_ROWS), Err(Fault::Check));
++        let mut d = DirBuf {
++            words: rows.words.clone(),
++        };
++        assert!(d.set_rows(2, 1) && !d.set_rows(1, 1) && d.set_rows(1, 0));
++        // Row 0 of entry 2 is lit by its bit; a bit on the Cover entry lights nothing.
++        let q = |t: &DirBuf, o: V| query_abi(&t.words, &pool.words, frame, MAGIC_ROWS, o, S);
++        assert_eq!(q(&forged(2), at(1, 8, 0.0)), 1);
++        assert_eq!(q(&forged(1), at(9, 0, 8.0)), 0);
++
++        // The read-only whole gate: nothing is written, nothing is certified.
++        let before = rows.words.clone();
++        assert_eq!(rows.precheck(Some(&pool.words), frame, S, T, MAGIC_ROWS), Ok(()));
++        assert_eq!(rows.precheck(None, frame, S, T, MAGIC_ROWS), Ok(()));
++        assert_eq!(rows.words, before);
++        assert_eq!(rows.precheck(None, frame, S, T, MAGIC), Err(Fault::Magic));
++        let short_pool = [7, 1, frame[2], frame[3] - 1];
++        assert_eq!(rows.precheck(None, short_pool, S, T, MAGIC_ROWS), Err(Fault::Pool));
++        let short_dir = [7, 1, frame[2] - 1, frame[3]];
++        assert_eq!(rows.precheck(None, short_dir, S, T, MAGIC_ROWS), Err(Fault::Size));
++        let mut torn = pool.words.clone();
++        let slot = (rows.get(2).page - 1) as usize;
++        torn[slot * PAGE_WORDS + P_CODE] ^= 1;
++        assert_eq!(rows.precheck(Some(&torn), frame, S, T, MAGIC_ROWS), Err(Fault::Pool));
++
++        // A truncated directory is an error for every commit, not a panic.
++        let v = view([16, 16]);
++        for keep in [0, 20, HEAD_WORDS, HEAD_WORDS + 5, rows.words.len() - 1] {
++            let mut cut = DirBuf {
++                words: rows.words[..keep].to_vec(),
++            };
++            let mut p = PoolBuf::new(8).unwrap();
++            let mut dirty = Dirty::default();
++            let policy = Policy::default();
++            let got = commit_strip(T, v.whole(), &hi, &lo, &mut cut, &mut p, &policy, &mut dirty);
++            assert_eq!(got, Err(Fault::Grid));
++        }
++    }
++
++    #[test]
+     fn frame_lengths() {
+         let (hi, lo) = scene();
+         // Zero fine pages: logical pool of 0 words, a 16-byte placeholder bound.

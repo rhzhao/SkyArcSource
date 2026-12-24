@@ -1,0 +1,625 @@
+--- tmp/parent/patch.py	2026-12-20 06:57:24
++++ patch.py	2026-12-20 07:03:57
+@@ -1,4 +1,4 @@
+-"""07/M2 R15 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R16 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -856,7 +856,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R15',
++        'job': '07/M2 R16',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+--- tmp/parent/m2.rs	2026-12-20 06:57:24
++++ m2.rs	2026-12-20 07:04:07
+@@ -64,7 +64,7 @@
+ use metal::{Buffer, BufferRef, CommandBuffer, CommandBufferRef, DeviceRef, MTLCommandBufferStatus};
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+ 
+ /// P1 suggested cap per profile (8.25 MiB); pages beyond it keep coarse bounds only.
+@@ -321,6 +321,8 @@
+     /// R13: scene stamps the running re-activation was started for (C02
+     /// publish_gate input); None = no rebuild started.
+     built_for: Option<admit07::SceneStamps07>,
++    /// R16: the canonical light this pair was admitted and issued for (C02).
++    canon: admit07::CanonLight07,
+ }
+ 
+ struct Inner {
+@@ -343,8 +345,14 @@
+ pub(crate) struct Slot {
+     inner: Mutex<Inner>,
+     mask: u32,
++    /// R16: admitted pair bytes charged to LIVE_BYTES until Drop (0 = none).
++    charged: u64,
+ }
+ 
++/// R16: admitted bytes of all live Slots (an old Scene's pools stay alive
++/// until its last reference ends); later admissions charge them in full.
++static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
++
+ /// 218 preset gain and TimeOfDay index for a table period (use_daylight).
+ fn preset(period: u32) -> (f32, u32) {
+     if period == DAY {
+@@ -379,6 +387,7 @@
+                     source: None,
+                 }),
+                 mask,
++                charged: 0,
+             }
+         };
+         let cfg = config();
+@@ -421,39 +430,41 @@
+             .filter(|&p| cfg.mode.periods() & p != 0)
+             .map(|p| (p, if p == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk }.sun().to_array()))
+             .collect();
+-        // R15 joint day + dusk admission BEFORE any Solar or ticket (optional;
+-        // no built-in limit). None = no admission (budget switch absent).
++        // R16 joint day + dusk admission through P2 only (candidate_split +
++        // admit_pair_pools), BEFORE any Solar or ticket. Optional; no built-in
++        // limit. Older live Slots' admitted bytes are charged as retained_old.
+         let budget = (cfg.budget_mib != 0).then(|| Budget {
+             limit: u64::from(cfg.budget_mib) << 20,
+             stream: bytes as u64,
+             share: cfg.share,
++            retained_old: LIVE_BYTES.load(Ordering::Acquire),
+         });
+-        let starts = match budget {
++        let plan = match budget {
+             Some(b) => admit_pair(&dirs, &cfg, total, b),
+-            None => vec![Some(0); dirs.len()],
++            None => vec![None; dirs.len()],
+         };
+-        // Reservation of the direction(s) already decided, for the other's re-admission.
+-        let mut held = upload::PeakItems::default();
+-        let mut planned_other = upload::PeakItems::default();
+-        if let (Some(b), Some(Some(oi))) = (budget, starts.get(1)) {
+-            let (p, sun) = dirs[1];
+-            let a = core::ladder(cfg, p, super::S07_ROW_MASK, !super::S07_SCORE_CAP)[*oi];
+-            if let Ok(rs) = attempt_reserves(p, sun, a, &cfg, total) {
+-                if let Some(r) = rs.iter().copied().find(|r| upload::peak_pair(&r.items, &held, b.share, b.stream).is_ok_and(|t| t <= b.limit)) {
+-                    planned_other = r.items;
+-                }
+-            }
+-        }
++        // What each direction holds once built (for the other's re-admission).
++        let mut held: Vec<Option<Reserve>> = vec![None; dirs.len()];
++        let mut admitted_total = 0u64;
+         for (k, &(period, sun)) in dirs.iter().enumerate() {
+             let time = if period == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk };
+-            let Some(start_rung) = starts.get(k).copied().flatten() else {
+-                eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
+-                continue;
++            let admit = match budget {
++                None => None,
++                Some(b) => {
++                    let Some((start, first)) = plan.get(k).copied().flatten() else {
++                        eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
++                        continue;
++                    };
++                    // The other direction: held if already built, else its plan
++                    // (the current direction is built first, so it reserves next
++                    // to the other's planned recipe; the other then must fit
++                    // beside what the current really holds).
++                    let j = 1 - k.min(1);
++                    let built = held.get(j).copied().flatten();
++                    let other = if dirs.len() < 2 { None } else { built.or(plan.get(j).copied().flatten().map(|(_, r)| r)) };
++                    Some(Admit { budget: b, other, start, first, need_both: built.is_some() })
++                }
+             };
+-            // The current direction reserves alongside the other's planned
+-            // recipe; the other then fits beside what the current really holds.
+-            let other = if k == 0 { planned_other } else { held };
+-            let admit = budget.map(|b| (b, other, start_rung));
+             let start = std::time::Instant::now();
+             match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit) {
+                 // R13 C02 init_decision: the initialisation uses the frame-start
+@@ -462,24 +473,42 @@
+                 Ok((mut p, reserve)) => {
+                     if admit07::init_decision(&scene_stamps(&p.frame)).committable() {
+                         eprintln!(
+-                            "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} reserve={:?}",
++                            "SkyArc 07 {time:?} active snapshot={snapshot} in {:?} attempt={:?} low={:?}",
+                             start.elapsed(),
+                             p.attempt,
+-                            reserve.map(|r| (r.items.total, r.low))
++                            reserve.map(|r| r.low)
+                         );
+-                        if let Some(r) = reserve {
+-                            held = r.items;
+-                        }
++                        held[k] = reserve;
+                         pairs.push(p);
+                     } else {
+                         p.tracker.cancel();
+                         eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
+                     }
+                 }
++                // R16: a failed direction only drops itself; the other keeps its
++                // admission (the current direction is never given up for it).
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+         }
+-        empty(pairs, Some(stamp))
++        // R16: charge this Slot's admitted pair total to later builds until Drop.
++        if let Some(b) = budget {
++            let d_split = |p: u32| dirs.iter().position(|x| x.0 == p).and_then(|k| held[k]).map(|r| r.held());
++            let zero = upload::PeakSplit::default();
++            if held.iter().any(Option::is_some) {
++                admitted_total = upload::pair_total(
++                    &d_split(DAY).unwrap_or(zero),
++                    &d_split(DUSK).unwrap_or(zero),
++                    b.share,
++                    0, // the point stream belongs to the AS, not to this Slot
++                    0,
++                )
++                .unwrap_or(u64::MAX);
++                LIVE_BYTES.fetch_add(admitted_total.min(u64::MAX / 4), Ordering::AcqRel);
++            }
++        }
++        let mut slot = empty(pairs, Some(stamp));
++        slot.charged = admitted_total.min(u64::MAX / 4);
++        slot
+     }
+ 
+     /// R6: register a same-source producer of the actual AS point stream for
+@@ -829,6 +858,12 @@
+         }
+         release(s);
+         s.current = None;
++        // R16: conservative — the charge is released when this Slot (and its
++        // Solars) is dropped; frames still in flight keep DIR/POOL alive through
++        // Metal references, which later admissions cannot see (documented gap).
++        if self.charged != 0 {
++            LIVE_BYTES.fetch_sub(self.charged.min(LIVE_BYTES.load(Ordering::Acquire)), Ordering::AcqRel);
++        }
+     }
+ }
+ 
+@@ -887,6 +922,11 @@
+         (light07::PassKind::Main, pass),
+     ];
+     let uniform = admit07::UniformSun::from_uniform(*sun);
++    // R16 C02: after binding, the frame uniform must still be the canonical
++    // light the ticket was admitted for; otherwise the original query.
++    if !admit07::bind_canon(&p.canon, uniform) {
++        return admit07::Decision07::Original;
++    }
+     p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes)
+ }
+ 
+@@ -1083,25 +1123,55 @@
+     }
+ }
+ 
+-/// R15 budget of one Slot::build (`--solar07-budget-mib`; never defaulted).
++/// R15/R16 budget of one Slot::build (`--solar07-budget-mib`; never defaulted).
+ #[derive(Clone, Copy, Debug)]
+ struct Budget {
+     limit: u64,
+-    /// The final AS point stream, owned by the host, counted once (P2 peak_pair).
++    /// The final AS point stream, owned by the host, charged once by P2.
+     stream: u64,
+     share: bool,
++    /// R16: bytes still held by older live Slots (their pools are not freed
++    /// until their last reference ends) — charged in full, never as zero.
++    retained_old: u64,
+ }
+-/// R15: one direction's admitted reservation for one ladder attempt.
++/// R16: one direction's admitted split for one ladder attempt (P2 PeakSplit,
++/// normal and low-memory), and which of the two P2 admitted.
+ #[derive(Clone, Copy, Debug)]
+ struct Reserve {
+-    items: upload::PeakItems,
+-    /// P2 low_memory_plan + Solar::low_memory(true) were needed to fit.
++    normal: upload::PeakSplit,
++    low_split: upload::PeakSplit,
++    /// P2 low_memory_plan + Solar::low_memory(true) were admitted.
+     low: bool,
+ }
++impl Reserve {
++    fn held(&self) -> upload::PeakSplit {
++        if self.low { self.low_split } else { self.normal }
++    }
++}
++/// R16: what Slot::build hands build_pair for one direction under a budget.
++#[derive(Clone, Copy, Debug)]
++struct Admit {
++    budget: Budget,
++    /// The other direction: its held split if built, its planned split if not
++    /// yet built, None if it runs A.
++    other: Option<Reserve>,
++    /// First admitted rung and P2's admission for it.
++    start: usize,
++    first: Reserve,
++    /// The other direction is already built: a recipe change must fit BOTH.
++    need_both: bool,
++}
+ 
++/// R16 conservative allocation overheads handed to P2: every GPU and CPU
++/// allocation is rounded up to, and charged one extra, 16 KiB VM page (the
++/// Apple-silicon page size). This is an upper bound by construction, not a
++/// measurement; P2 rejects a non-power-of-two alignment itself.
++const OVERHEADS: upload::Overheads = upload::Overheads { gpu_align: 16 * 1024, per_alloc_meta: 16 * 1024 };
++
+ /// R15: PeakSpec of one attempt from the owners' own no-allocation bounds;
+ /// any bound an owner cannot give makes the attempt unprovable (refused while
+-/// a budget is set, never estimated by M2).
++/// a budget is set, never estimated by M2). R16: the Direct ledger uses S6
++/// `direct_bound` with P2's exported RING_CAPACITY (no guessed ring size).
+ fn attempt_spec(
+     period: u32,
+     view: &View,
+@@ -1111,9 +1181,7 @@
+     plan: &upload::Plan,
+ ) -> Result<upload::PeakSpec, String> {
+     let columns = core::attempt_columns(*cfg, period, a);
+-    // P1: checked tail-column words of this grid and column set.
+     let columns_words = layout::tail_words(view.grid, columns).ok_or("P1 tail_words refused the grid")?;
+-    // S1: whole-build projection bound (218/221c: authorised cells None).
+     let projection_bytes = if a.dayproj_mib != 0 {
+         Some(
+             super::upper::projection_bound(view.grid, triangles, None, (a.dayproj_mib as usize) << 20)
+@@ -1122,20 +1190,15 @@
+     } else {
+         None // P2 counts a disabled projection as zero
+     };
+-    // S2: per-thread dusk scratch for this grid and strip height.
+     let dusk = super::lower::dusk_bytes_per_thread(view.grid, plan.strip_rows)
+         .map_err(|e| format!("S2 dusk_bytes_per_thread {e:?}"))?;
+-    // S3: staging beyond the claimed bitmap (P2 counts claimed itself).
+     let s3 = super::index::s3_staging_bytes(PAGE_CAP, a.direct, a.runs || a.quad2, false)
+         .map_err(|e| format!("S3 s3_staging_bytes {e:?}"))?;
+-    // S6: Direct ledger + leases for one build need S6 direct_bound(cap,
+-    // ring_max, retiring); P2 keeps RING_MAX private, so the ring size is not
+-    // available here and is NOT guessed: a Direct attempt is unprovable under a
+-    // budget (the ladder then tries Whole). Whole has no ledger.
+-    if a.direct {
+-        return Err("Direct ledger bound needs P2 RING_MAX exported (pending); not estimated".into());
+-    }
+-    let ledger = 0;
++    let ledger = if a.direct {
++        dirty::direct_bound(PAGE_CAP, upload::RING_CAPACITY, 0).ok_or("S6 direct_bound refused (no bound)")?
++    } else {
++        0
++    };
+     let rows = plan.strip_rows.max(1);
+     Ok(upload::PeakSpec {
+         base: upload::PeakInput {
+@@ -1152,81 +1215,134 @@
+     })
+ }
+ 
+-/// R15: the two reservation candidates of one attempt, normal plan first,
+-/// then P2's low-memory plan (same Paths bits, same ticket recipe), computed
+-/// from the shape only (P2 peak_items_for: no Solar, no allocation).
+-fn attempt_reserves(period: u32, sun: V, a: core::Attempt, cfg: &Config, triangles: usize) -> Result<[Reserve; 2], String> {
++/// R16: P2 `candidate_split` (no Solar, no allocation; P2 holds the ring
++/// capacity and the P1 bound items) for one attempt, normal and low-memory.
++fn attempt_splits(period: u32, sun: V, a: core::Attempt, cfg: &Config, triangles: usize) -> Result<Reserve, String> {
+     let (view, _) = period_view(period, sun, cfg)?;
+-    let columns = core::attempt_columns(*cfg, period, a);
+     let shape = upload::Shape {
+         page_cap: PAGE_CAP,
+         flags: if a.dayproj_mib != 0 { FLAG_UPPER } else { FLAG_UPPER | FLAG_LOWER },
+-        columns,
++        columns: core::attempt_columns(*cfg, period, a),
+         direct: a.direct,
+         slim: false,
+     };
+     let normal = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
+     let low = upload::low_memory_plan(&normal);
+-    let n = upload::peak_items_for(&shape, &normal, &attempt_spec(period, &view, a, cfg, triangles, &normal)?)
+-        .map_err(|e| format!("P2 peak_items_for {e:?}"))?;
+-    let l = upload::peak_items_for(&shape, &low, &attempt_spec(period, &view, a, cfg, triangles, &low)?)
+-        .map_err(|e| format!("P2 peak_items_for(low) {e:?}"))?;
+-    Ok([Reserve { items: n, low: false }, Reserve { items: l, low: true }])
++    let batched = a.runs || a.quad2;
++    let split = |plan: &upload::Plan, low_memory: bool| -> Result<upload::PeakSplit, String> {
++        let spec = attempt_spec(period, &view, a, cfg, triangles, plan)?;
++        let opts = upload::SplitOpts { low_memory, batched, dusk_indexed: false };
++        upload::candidate_split(&shape, plan, &spec, &OVERHEADS, &opts).map_err(|e| format!("P2 candidate_split {e:?}"))
++    };
++    Ok(Reserve { normal: split(&normal, false)?, low_split: split(&low, true)?, low: false })
+ }
+ 
+-/// R15: first candidate of `rs` whose pair total with `other` fits the budget.
+-fn fitting(rs: &[Reserve; 2], other: &upload::PeakItems, b: Budget) -> Option<Reserve> {
+-    rs.iter()
+-        .copied()
+-        .find(|r| upload::peak_pair(&r.items, other, b.share, b.stream).is_ok_and(|t| t <= b.limit))
++fn direction(period: u32) -> upload::Direction {
++    if period == DAY { upload::Direction::Day } else { upload::Direction::Dusk }
+ }
+ 
+-/// R15 joint admission, before any allocation or ticket. `dirs[0]` is the
+-/// current direction (active, else S6 profile order), `dirs[1]` the other.
+-/// Order: current at its best rung while the other walks down its ladder;
+-/// then the other is dropped and the current walks down alone; nothing fits
+-/// ⇒ no table at all (A). Returns, per direction, the first admitted rung.
+-fn admit_pair(dirs: &[(u32, V)], cfg: &Config, triangles: usize, b: Budget) -> Vec<Option<usize>> {
+-    let zero = upload::PeakItems::default();
++/// R16: P2 `admit_pair_pools` for `cur` (this direction) against `oth` (the
++/// other direction's held or planned split; None = the other runs A). No pool
++/// exists yet inside this Slot (pools None); older Slots are `retained_old`.
++fn admit_with(cur_period: u32, cur: &Reserve, oth: Option<&Reserve>, b: Budget) -> Result<upload::PairAdmit, String> {
++    let zero = upload::PeakSplit::default();
++    let (o_n, o_l) = oth.map_or((zero, zero), |o| (o.held(), o.held()));
++    let (day, day_low, dusk, dusk_low) = if cur_period == DAY {
++        (cur.normal, cur.low_split, o_n, o_l)
++    } else {
++        (o_n, o_l, cur.normal, cur.low_split)
++    };
++    let p = upload::PairInput {
++        day,
++        dusk,
++        day_low,
++        dusk_low,
++        shared_scratch: b.share,
++        stream_bytes: b.stream,
++        retained_old: b.retained_old,
++    };
++    upload::admit_pair_pools(&p, None, None, direction(cur_period), b.limit).map_err(|e| format!("P2 admit_pair_pools {e:?}"))
++}
++
++/// The low flag P2 chose for direction `period` in an admission.
++fn low_of(adm: &upload::PairAdmit, period: u32) -> Option<bool> {
++    match *adm {
++        upload::PairAdmit::Both { day_low, dusk_low, .. } => Some(if period == DAY { day_low } else { dusk_low }),
++        upload::PairAdmit::Only { dir, low, .. } if dir == direction(period) => Some(low),
++        _ => None,
++    }
++}
++
++/// R16 joint admission, before any allocation or ticket, through P2 only.
++/// `dirs[0]` = current direction (active, else S6 profile order). Current at
++/// its best rung while the other walks down; P2 `Only{current}` is kept as the
++/// fallback while looking for `Both`; then the current walks down alone.
++/// Returns per direction the admitted (rung, Reserve with P2's low choice).
++fn admit_pair(dirs: &[(u32, V)], cfg: &Config, triangles: usize, b: Budget) -> Vec<Option<(usize, Reserve)>> {
+     let ladders: Vec<Vec<core::Attempt>> = dirs
+         .iter()
+         .map(|&(p, _)| core::ladder(*cfg, p, super::S07_ROW_MASK, !super::S07_SCORE_CAP))
+         .collect();
+-    let res = |k: usize, i: usize| -> Option<[Reserve; 2]> {
++    let res = |k: usize, i: usize| -> Option<Reserve> {
+         let (p, sun) = dirs[k];
+-        match attempt_reserves(p, sun, ladders[k][i], cfg, triangles) {
+-            Ok(r) => Some(r),
+-            Err(e) => {
+-                eprintln!("SkyArc 07 budget: attempt {:?} not provable: {e}", ladders[k][i]);
+-                None
+-            }
+-        }
++        attempt_splits(p, sun, ladders[k][i], cfg, triangles)
++            .map_err(|e| eprintln!("SkyArc 07 budget: attempt {:?} not provable: {e}", ladders[k][i]))
++            .ok()
+     };
+     let mut out = vec![None; dirs.len()];
+     if dirs.is_empty() {
+         return out;
+     }
++    let cur_p = dirs[0].0;
++    let mut fallback: Option<(usize, Reserve)> = None;
+     if dirs.len() > 1 {
+         if let Some(c0) = res(0, 0) {
+             for oi in 0..ladders[1].len() {
+-                if let Some(o) = res(1, oi) {
+-                    for ov in o {
+-                        if fitting(&c0, &ov.items, b).is_some() {
+-                            out[0] = Some(0);
+-                            out[1] = Some(oi);
+-                            return out;
++                let Some(o) = res(1, oi) else { continue };
++                let oth_p = dirs[1].0;
++                // Evaluate with the other's normal split; P2 itself tries its low split.
++                let p = upload::PairInput {
++                    day: if cur_p == DAY { c0.normal } else { o.normal },
++                    dusk: if cur_p == DAY { o.normal } else { c0.normal },
++                    day_low: if cur_p == DAY { c0.low_split } else { o.low_split },
++                    dusk_low: if cur_p == DAY { o.low_split } else { c0.low_split },
++                    shared_scratch: b.share,
++                    stream_bytes: b.stream,
++                    retained_old: b.retained_old,
++                };
++                match upload::admit_pair_pools(&p, None, None, direction(cur_p), b.limit) {
++                    Ok(adm @ upload::PairAdmit::Both { .. }) => {
++                        out[0] = Some((0, Reserve { low: low_of(&adm, cur_p).unwrap_or(false), ..c0 }));
++                        out[1] = Some((oi, Reserve { low: low_of(&adm, oth_p).unwrap_or(false), ..o }));
++                        return out;
++                    }
++                    Ok(adm @ upload::PairAdmit::Only { .. }) => {
++                        if fallback.is_none() {
++                            if let Some(l) = low_of(&adm, cur_p) {
++                                fallback = Some((0, Reserve { low: l, ..c0 }));
++                            }
+                         }
+                     }
++                    Ok(upload::PairAdmit::Original { .. }) => {}
++                    Err(e) => eprintln!("SkyArc 07 budget: P2 admit_pair_pools {e:?}"),
+                 }
+             }
+         }
+     }
++    if fallback.is_some() {
++        out[0] = fallback;
++        return out;
++    }
+     for ci in 0..ladders[0].len() {
+-        if let Some(c) = res(0, ci) {
+-            if fitting(&c, &zero, b).is_some() {
+-                out[0] = Some(ci);
+-                return out;
++        let Some(c) = res(0, ci) else { continue };
++        match admit_with(cur_p, &c, None, b) {
++            Ok(adm) => {
++                if let Some(l) = low_of(&adm, cur_p) {
++                    out[0] = Some((ci, Reserve { low: l, ..c }));
++                    return out;
++                }
+             }
++            Err(e) => eprintln!("SkyArc 07 budget: {e}"),
+         }
+     }
+     out
+@@ -1249,7 +1365,7 @@
+     stamp: dirty::AsStamp,
+     cfg: &Config,
+     shared: Option<Arc<Mutex<SharedScratch>>>,
+-    admit: Option<(Budget, upload::PeakItems, usize)>,
++    admit: Option<Admit>,
+ ) -> Result<(Pair, Option<Reserve>), String> {
+     if core::period_of(sun) != Some(period) {
+         return Err("preset sun disagrees with the shader period selector".into());
+@@ -1275,25 +1391,34 @@
+     }
+     let mut last = String::from("no attempt");
+     for (i, a) in core::ladder(*cfg, period, super::S07_ROW_MASK, !capped).into_iter().enumerate() {
+-        // R15: with a budget, start at the admitted rung; every later rung is
+-        // re-admitted against the other direction's reservation (rungs are
+-        // not assumed to shrink: Whole has a CPU mirror Direct does not).
++        // R16: with a budget, the admitted rung uses P2's admission as made;
++        // ANY other rung (a recipe change) is re-admitted through P2 against the
++        // other direction's held / planned split, and gets a new Solar and a new
++        // ticket. `need_both`: the other direction is already built and must stay.
+         let reserve = match admit {
+             None => None,
+-            Some((_, _, start)) if i < start => continue,
+-            Some((b, other, _)) => match attempt_reserves(period, sun, a, cfg, tris.len() / 3) {
+-                Ok(rs) => match fitting(&rs, &other, b) {
+-                    Some(r) => Some(r),
+-                    None => {
+-                        eprintln!("SkyArc 07 attempt {a:?} over budget, next recipe");
++            Some(ad) if i < ad.start => continue,
++            Some(ad) if i == ad.start => Some(ad.first),
++            Some(ad) => {
++                let cand = match attempt_splits(period, sun, a, cfg, tris.len() / 3) {
++                    Ok(c) => c,
++                    Err(e) => {
++                        eprintln!("SkyArc 07 attempt {a:?} not provable under budget: {e}");
+                         continue;
+                     }
+-                },
+-                Err(e) => {
+-                    eprintln!("SkyArc 07 attempt {a:?} not provable under budget: {e}");
+-                    continue;
++                };
++                match admit_with(period, &cand, ad.other.as_ref(), ad.budget) {
++                    Ok(adm @ upload::PairAdmit::Both { .. }) => Some(Reserve { low: low_of(&adm, period).unwrap_or(false), ..cand }),
++                    Ok(adm @ upload::PairAdmit::Only { .. }) if !ad.need_both => match low_of(&adm, period) {
++                        Some(l) => Some(Reserve { low: l, ..cand }),
++                        None => continue,
++                    },
++                    other => {
++                        eprintln!("SkyArc 07 attempt {a:?} not admitted with the other direction: {other:?}");
++                        continue;
++                    }
+                 }
+-            },
++            }
+         };
+         match try_pair(d, tris, period, sun, snapshot, stamp, cfg, shared.clone(), a, blocks, reserve) {
+             Ok(p) => return Ok((p, reserve)),
+@@ -1333,31 +1458,35 @@
+     if dirty::abi_for_columns(columns) != abi {
+         return Err(format!("ABI disagreement columns={columns:#x}"));
+     }
+-    // R15 C02 prebuild, BEFORE the big allocation (Solar::new) and before any
+-    // S6 ticket: one source for direction / intensity (the uploaded uniform),
+-    // period, projection domain and generations. Build(t) only may continue;
+-    // Original = this direction has no table (frames use A: original library
+-    // when no pair at all, flags 0 original query otherwise) — a missing table
+-    // is never treated as "keep the previous frame"; NoCommit = generations
+-    // disagree, nothing is built and the reason is logged.
+-    let caps = admit07::Caps07 {
+-        rt: true, // Slot::build only runs for a trace with a city AS (hardware RT)
+-        budget: cfg.budget_mib == 0 || reserve.is_some(),
+-        abi: core::abi_ok(abi, columns, super::S07_ROW_MASK),
+-    };
++    // R16 C02 canonical light, built ONCE from the uploaded uniform of this
++    // direction (preset sun + real gain), BEFORE the big allocation and any S6
++    // ticket. The budget grant carries the same canonical key (c.grant) and
++    // the real period; prebuild_canon accepts it only for that same sun /
++    // direction / AS generation, then issues from c.uniform(). Build(t) only
++    // continues; Original = no table for this direction (A: original library
++    // with no pair at all, flags 0 original query otherwise) — never "keep the
++    // previous frame"; NoCommit = generations disagree, nothing is built.
++    let c = admit07::canon(admit07::UniformSun::from_uniform([sun[0], sun[1], sun[2], gain]))
++        .map_err(|why| format!("C02 canon: original path ({why:?})"))?;
++    if c.day() != (period == DAY) {
++        return Err("C02 canon direction disagrees with the real period".into());
++    }
++    let grant = c.grant(snapshot, cfg.budget_mib == 0 || reserve.is_some());
+     let scene = admit07::SceneStamps07 { publisher: snapshot, accel: snapshot, blocks: snapshot, lights: snapshot };
+-    let admitted = match admit07::prebuild(
+-        admit07::UniformSun::from_uniform([sun[0], sun[1], sun[2], gain]),
++    let admitted = match admit07::prebuild_canon(
++        &c,
+         time,
+         admit07::MIN_STABLE,
+         (view.s, view.uf, view.vf),
+         &blocks,
+         &scene,
+-        caps,
++        true, // Slot::build only runs for a trace with a city AS (hardware RT)
++        core::abi_ok(abi, columns, super::S07_ROW_MASK),
++        &grant,
+     ) {
+         admit07::Prebuild07::Build(t) => t,
+-        admit07::Prebuild07::Original(why) => return Err(format!("C02 prebuild: original path ({why:?})")),
+-        admit07::Prebuild07::NoCommit(why) => return Err(format!("C02 prebuild: NoCommit, mixed generations ({why:?})")),
++        admit07::Prebuild07::Original(why) => return Err(format!("C02 prebuild_canon: original path ({why:?})")),
++        admit07::Prebuild07::NoCommit(why) => return Err(format!("C02 prebuild_canon: NoCommit, mixed generations ({why:?})")),
+     };
+     let mut solar: Solar<Mem, Key> = if a.direct {
+         Solar::new_direct(allocator(d), PAGE_CAP, flags, columns).map_err(|e| format!("P2 new_direct {e:?}"))?
+@@ -1379,7 +1508,7 @@
+     let schedule = upload::Plan { fused: cfg.fused, ..upload::Plan::default() };
+     // R15: the R14 single-direction peak_two_generations admission is gone.
+     // Admission happens in Slot::build BEFORE any Solar (big allocation) or S6
+-    // ticket exists (both directions together, P2 peak_items_for + peak_pair);
++    // ticket exists (both directions together, P2 candidate_split + admit_pair_pools);
+     // here the admitted reservation only selects P2's low-memory plan.
+     let schedule = match reserve {
+         Some(r) if r.low => {
+@@ -1506,17 +1635,15 @@
+                 let _ = tracker.abort(plan.ticket());
+                 return Err(format!("S6 confirm_paths {e:?} actual={actual:#x} selected={:#x}", pc.selected));
+             }
+-            // R15 post-build accounting (P2 "建后补计"): the real Solar's
+-            // checked items for the same spec must stay within what this
+-            // direction was admitted for; otherwise the candidate never activates.
+-            if let Some(r) = reserve {
+-                let real = attempt_spec(period, &view, a, cfg, tris.len() / 3, &schedule)
+-                    .and_then(|spec| solar.peak_items(&schedule, &spec).map_err(|e| format!("P2 peak_items {e:?}")));
+-                match real {
+-                    Ok(it) if it.total <= r.items.total => {}
++            // R16 post-build accounting through P2's own record of this build
++            // (`last_charge`: reserved vs actual projection / scratch, `over`).
++            // No record, or over the admission, and the candidate never activates.
++            if reserve.is_some() {
++                match solar.last_charge() {
++                    Some(c) if !c.over => {}
+                     other => {
+                         let _ = tracker.abort(plan.ticket());
+-                        return Err(format!("budget post-build accounting refused: {other:?} > reserved {}", r.items.total));
++                        return Err(format!("budget post-build accounting refused: {other:?}"));
+                     }
+                 }
+             }
+@@ -1597,5 +1724,6 @@
+         paths: pc,
+         selector: admit07::Selector07::new(),
+         built_for: None,
++        canon: c,
+     })
+ }

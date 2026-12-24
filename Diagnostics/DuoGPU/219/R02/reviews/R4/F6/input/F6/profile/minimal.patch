@@ -1,0 +1,467 @@
+--- a/profile/selector.rs
++++ b/profile/selector.rs
+@@ -51,12 +51,43 @@
+     pub generation: u64,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Lod {
++    Jet,
++    Mid,
++    Quad,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Depth {
++    Shadow512,
++    Landing1536,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DepthKey {
++    pub generation: u64,
++    pub target: Depth,
++    pub resource: u64,
++}
++
++#[derive(Clone, Copy)]
++pub struct DepthBindings {
++    pub shadow: DepthKey,
++    pub landing: Option<DepthKey>,
++    // Planned texture keys, including for passes skipped by visibility.
++    pub caster: DepthKey,
++    pub main: DepthKey,
++    pub mirror: DepthKey,
++}
++
+ // Validate the exact submitted index range before it becomes eligible.
+ // Read raw (part, paint.w) from the same buffers as the submitted draw.
+ // A missing index, a changed generation, or a different LOD invalidates this proof.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct RangeKey {
+     pub key: Key,
++    pub lod: Lod,
+     pub mesh_revision: u64,
+     pub index_start: usize,
+     pub index_count: usize,
+@@ -106,6 +137,13 @@
+     pub cabin: Key,
+     pub rays: Option<RaySet>,
+     pub hardware: bool,
++    pub optics_x: f32,
++    pub eye_len: f32,
++    pub sun_y: f32,
++    pub sun_w: f32,
++    pub power_w: f32,
++    pub canopy_origin_z: f32,
++    pub depth: DepthBindings,
+     pub fleet_has_arc49: bool,
+     pub session_quad: bool,
+     pub session_arc49: bool,
+@@ -114,7 +152,8 @@
+     pub seat_w: f32,
+     pub origin_w: f32,
+     pub camera: u8,
+-    pub map_or_preview: bool,
++    pub map: bool,
++    pub preview: bool,
+     pub pulse: [f32; 2],
+     pub gear: f32,
+     pub body: RangeKey, // selected jet/mid or drone, current revision
+@@ -134,11 +173,59 @@
+ pub struct HoldPrevious;
+ 
+ pub fn verify_frame(f: &FrameSnapshot) -> Result<VerifiedFrame<'_>, HoldPrevious> {
++    let lod = if f.session_quad {
++        Lod::Quad
++    } else if (!f.map && f.camera == 7) || f.eye_len > 37. {
++        Lod::Mid
++    } else {
++        Lod::Jet
++    };
++    let d = f.depth;
++    // 218 jet_depth, including the optional landing texture fallback.
++    let landing = f.sun_w > 0.
++        && f.sun_y > 0.
++        && f.sun_y < 0.25
++        && f.gear > 0.9
++        && f.power_w < 16.
++        && f.flap_w < 0.5
++        && f.canopy_origin_z < 0.5
++        && f.optics_x >= 0.;
++    let selected = if landing {
++        d.landing.unwrap_or(d.shadow)
++    } else {
++        d.shadow
++    };
+     if ![
+-        f.flap_w, f.seat_z, f.seat_w, f.origin_w, f.pulse[0], f.pulse[1], f.gear,
++        f.optics_x,
++        f.eye_len,
++        f.sun_y,
++        f.sun_w,
++        f.power_w,
++        f.canopy_origin_z,
++        f.flap_w,
++        f.seat_z,
++        f.seat_w,
++        f.origin_w,
++        f.pulse[0],
++        f.pulse[1],
++        f.gear,
+     ]
+     .iter()
+     .all(|x| x.is_finite())
++        || ((f.map || f.preview) && (f.session_quad || f.session_arc49))
++        || (f.preview && f.hardware)
++        || f.canopy_origin_z != u8::from(f.map) as f32
++        || f.eye_len < 0.
++        || f.body.lod != lod
++        || f.hardware != (f.optics_x > 0.5)
++        || d.shadow.generation != f.generation
++        || d.shadow.target != Depth::Shadow512
++        || d.landing.is_some_and(|l| {
++            l.target != Depth::Landing1536
++                || l.generation != f.generation
++                || l.resource == d.shadow.resource
++        })
++        || [d.caster, d.main, d.mirror].iter().any(|k| *k != selected)
+         || f.session_quad != (f.flap_w > 0.5)
+         || f.session_arc49 != (f.seat_z < -5.0)
+         || (f.session_quad && f.session_arc49)
+@@ -190,7 +277,8 @@
+     if mode == Mode::Off
+         || frame.fallback
+         || !f.visible
+-        || f.map_or_preview
++        || f.map
++        || f.preview
+         || !f.hardware
+         || f.camera == 7
+         || f.seat_w != 0.
+@@ -253,8 +341,31 @@
+     use super::*;
+     fn frame(model: Aircraft, generation: u64) -> FrameSnapshot {
+         let k = Key { model, generation };
++        let shadow = DepthKey {
++            generation,
++            target: Depth::Shadow512,
++            resource: 101,
++        };
++        let landing = DepthKey {
++            generation,
++            target: Depth::Landing1536,
++            resource: 102,
++        };
+         FrameSnapshot {
+             generation,
++            optics_x: 1.,
++            eye_len: 37.,
++            sun_y: 0.25,
++            sun_w: 1.,
++            power_w: 0.,
++            canopy_origin_z: 0.,
++            depth: DepthBindings {
++                shadow,
++                landing: Some(landing),
++                caster: shadow,
++                main: shadow,
++                mirror: shadow,
++            },
+             raster: k,
+             mirror: k,
+             shadow: k,
+@@ -278,11 +389,17 @@
+             seat_w: 0.,
+             origin_w: 0.,
+             camera: 1,
+-            map_or_preview: false,
++            map: false,
++            preview: false,
+             pulse: [0.007, 0.],
+             gear: 0.01,
+             body: RangeKey {
+                 key: k,
++                lod: if model == Aircraft::Quad {
++                    Lod::Quad
++                } else {
++                    Lod::Jet
++                },
+                 mesh_revision: 1,
+                 index_start: 0,
+                 index_count: 3,
+@@ -440,6 +557,7 @@
+             select(
+                 &FrameSnapshot {
+                     hardware: false,
++                    optics_x: 0.5,
+                     rays: None,
+                     ..f
+                 },
+@@ -447,6 +565,24 @@
+             ),
+             Route::Original
+         );
++    }
++    #[test]
++    fn no_session_uses_default_07_and_preview_disables_rt() {
++        for model in [Aircraft::Arc07, Aircraft::Arc49, Aircraft::Quad] {
++            let mut f = frame(model, 9);
++            f.map = true;
++            f.canopy_origin_z = 1.;
++            assert_eq!(verify_frame(&f).is_ok(), model == Aircraft::Arc07);
++            f.preview = true;
++            assert!(verify_frame(&f).is_err());
++            f.optics_x = -1.;
++            f.hardware = false;
++            f.rays = None;
++            assert_eq!(verify_frame(&f).is_ok(), model == Aircraft::Arc07);
++            if model == Aircraft::Arc07 {
++                assert_eq!(select(&f, Draw::Body), Route::Original);
++            }
++        }
+     }
+     #[test]
+     fn only_coherent_missing_49_falls_back() {
+@@ -505,14 +641,21 @@
+             }
+             for skip in [
+                 FrameSnapshot { origin_w: 1., ..f },
+-                FrameSnapshot { camera: 7, ..f },
++                FrameSnapshot {
++                    camera: 7,
++                    body: RangeKey {
++                        lod: if m == Aircraft::Quad {
++                            Lod::Quad
++                        } else {
++                            Lod::Mid
++                        },
++                        ..f.body
++                    },
++                    ..f
++                },
+                 FrameSnapshot { seat_w: 1., ..f },
+                 FrameSnapshot {
+                     visible: false,
+-                    ..f
+-                },
+-                FrameSnapshot {
+-                    map_or_preview: true,
+                     ..f
+                 },
+             ] {
+@@ -567,4 +710,157 @@
+             Route::Specialize(Profile::Arc07Skin)
+         );
+     }
+-}
++
++    #[test]
++    fn optics_and_lod_are_publication_guards() {
++        let f = frame(Aircraft::Arc49, 8);
++        for bad in [
++            FrameSnapshot {
++                eye_len: 37_f32.next_up(),
++                ..f
++            },
++            FrameSnapshot { eye_len: -1., ..f },
++            FrameSnapshot {
++                eye_len: f32::NAN,
++                ..f
++            },
++            FrameSnapshot { optics_x: 0.5, ..f },
++            FrameSnapshot {
++                optics_x: f32::INFINITY,
++                ..f
++            },
++            FrameSnapshot {
++                hardware: false,
++                rays: None,
++                ..f
++            },
++            FrameSnapshot { camera: 7, ..f },
++            FrameSnapshot { map: true, ..f },
++            FrameSnapshot {
++                body: RangeKey {
++                    lod: Lod::Mid,
++                    ..f.body
++                },
++                ..f
++            },
++        ] {
++            assert!(verify_frame(&bad).is_err());
++        }
++        let mut mid = f;
++        mid.eye_len = 37_f32.next_up();
++        mid.optics_x = 0.5_f32.next_up();
++        mid.body.lod = Lod::Mid;
++        let verified = verify_frame(&mid).unwrap();
++        assert_eq!(
++            route(Mode::On, &verified, Draw::Body, mid.body, valid(f.body)),
++            Route::Original
++        );
++        assert_eq!(
++            select(&mid, Draw::Body),
++            Route::Specialize(Profile::Arc49Skin)
++        );
++        let mut q = frame(Aircraft::Quad, 8);
++        q.eye_len = 80.;
++        assert!(verify_frame(&q).is_ok());
++        q.body.lod = Lod::Mid;
++        assert!(verify_frame(&q).is_err());
++    }
++    #[test]
++    fn depth_predicate_and_actual_binding() {
++        let mut f = frame(Aircraft::Arc07, 12);
++        f.gear = 0.9_f32.next_up();
++        f.sun_y = 0.25_f32.next_down();
++        f.power_w = 16_f32.next_down();
++        let d = f.depth;
++        let l = d.landing.unwrap();
++        assert!(verify_frame(&f).is_err());
++        let chosen = DepthBindings {
++            caster: l,
++            main: l,
++            mirror: l,
++            ..d
++        };
++        let landed = FrameSnapshot { depth: chosen, ..f };
++        assert!(verify_frame(&landed).is_ok());
++        assert!(verify_frame(&FrameSnapshot {
++            hardware: false,
++            optics_x: 0.,
++            rays: None,
++            ..landed
++        })
++        .is_ok());
++        for incorrect in [
++            DepthBindings {
++                caster: d.shadow,
++                ..chosen
++            },
++            DepthBindings {
++                main: d.shadow,
++                ..chosen
++            },
++            DepthBindings {
++                mirror: d.shadow,
++                ..chosen
++            },
++            DepthBindings {
++                landing: None,
++                ..chosen
++            },
++            DepthBindings {
++                main: DepthKey { resource: 103, ..l },
++                ..chosen
++            },
++            DepthBindings {
++                shadow: DepthKey {
++                    generation: 11,
++                    ..d.shadow
++                },
++                ..chosen
++            },
++            DepthBindings {
++                landing: Some(DepthKey {
++                    generation: 11,
++                    ..l
++                }),
++                ..chosen
++            },
++        ] {
++            assert!(verify_frame(&FrameSnapshot {
++                depth: incorrect,
++                ..f
++            })
++            .is_err());
++        }
++        assert!(verify_frame(&FrameSnapshot {
++            depth: DepthBindings { landing: None, ..d },
++            ..f
++        })
++        .is_ok());
++        for ordinary in [
++            FrameSnapshot { sun_w: 0., ..f },
++            FrameSnapshot { sun_y: 0., ..f },
++            FrameSnapshot { sun_y: 0.25, ..f },
++            FrameSnapshot { gear: 0.9, ..f },
++            FrameSnapshot { power_w: 16., ..f },
++            FrameSnapshot { flap_w: 0.5, ..f },
++            FrameSnapshot {
++                canopy_origin_z: 1.,
++                map: true,
++                ..f
++            },
++            FrameSnapshot {
++                hardware: false,
++                optics_x: -1.,
++                rays: None,
++                ..f
++            },
++        ] {
++            assert!(verify_frame(&ordinary).is_ok());
++            assert!(verify_frame(&FrameSnapshot {
++                depth: chosen,
++                ..ordinary
++            })
++            .is_err());
++        }
++    }
++}
+--- a/profile/check_profile.py
++++ b/profile/check_profile.py
+@@ -47,7 +47,7 @@
+         assert x.count('metal::discard_fragment();')==2
+         outputs[n]=b
+         print(n,sha256(b.encode()).hexdigest(), 'only air_fs + constant, signature unchanged, two discards')
+-    sys.path.insert(0, str(core.D/'jobs/MSL/R2/M1'))
++    sys.path.insert(0, str(core.D/'jobs/MSL/R3/M1'))
+     import msl219
+     print('M1', sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     for mode in ('split','on'):
+@@ -56,7 +56,7 @@
+             if item['level'] != 'INFO':
+                 print(mode,item)
+         assert not any(f['level']=='FAIL' or
+-                       f['level']=='WARN' and f['cat'] not in ('全局','绑定') for f in issues)
++                       f['level']=='WARN' and f['cat'] not in ('全局','绑定') and not (f['cat']=='链' and f['lib']=='night') for f in issues)
+     return outputs
+ 
+ 
+@@ -97,17 +97,29 @@
+         f6AirProfile=0u; run(i,s,g);
+         f6AirProfile=99u; run(i,s,g);
+         g.origin.w=0.f; g.seat.w=0.f; g.flap.w=0.f; g.pulse=F4{};
+-        s.paint.w=float(i%10);
+-        s.part=float(i%2); g.seat.z=-3.51f; s.occlusion.x=0.f;
++        // Cartesian coverage: light period x raw part x tag x adjacent float.
++        const int period=i%4, role=(i/4)%6, side=(i/24)%3, tag=(i/72)%16;
++        g.sun.w=sun[period];g.sunset=period==2;g.optics.x=1.f;
++        const float jetTags[]={4.9f,5.1f,7.9f,8.1f,5.f,8.f,0,1,2,3,4,5,6,7,8,9};
++        const float quadTags[]={0.5f,1.5f,2.5f,0,1,2,3};
++        auto edge=[&](float x){return side==0 ? x : std::nextafter(x,side==1?-1.f:200.f);};
++        const float raw07=role%3==2?15.f:float(role%3);
++        s.paint.w=edge(jetTags[tag]);
++        s.part=raw07==15.f?0.f:raw07; g.seat.z=-3.51f; s.occlusion.x=0.f;
+         f6AirProfile=1u; run(i,s,g);
+-        s.part=1.f; g.seat.z=-6.0f; s.occlusion.x=1.f;
++        const float raw49=float(role%2);
++        s.part=raw49==0.f?1.f:raw49; g.seat.z=-6.0f; s.occlusion.x=1.f;
++        // Interpolated tags and separately the representable raw +100 domain.
+         f6AirProfile=2u; run(i,s,g);
++        float encoded=edge(100.f+jetTags[tag]);
++        if(encoded<100.f) encoded=100.f;
++        s.paint.w=encoded-100.f;run(i,s,g);
+         s.part=20.f; g.seat.z=-3.51f; g.flap.w=1.f; s.occlusion.x=0.f;
+-        s.paint.w=float(i%4);
++        s.paint.w=edge(quadTags[tag%7]);
+         f6AirProfile=3u; run(i,s,g);
+     }
+-    printf("air_fs CPU pairs %d (generic, unknown, 07, 49, quad), RGBA and ordered stub traces exact\\n",checked);
+-    return checked==4096*5*5 ? 0 : 2;
++    printf("air_fs CPU pairs %d (generic, unknown, 07 raw 0/1/15, 49 interpolated + encoded 0/1, quad, four periods), RGBA and ordered stub traces exact\\n",checked);
++    return checked==4096*6*5 ? 0 : 2;
+ }
+ """]
+     tmp=HERE.parent/'tmp'

@@ -1,0 +1,217 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R15. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R16. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -49,7 +49,7 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if not text.startswith("// 07/S5 R12."):
++    if not text.startswith("// 07/S5 R16."):
+         raise ValueError("S5: mixed payload revisions")
+     # M2's clear pass counts literal occurrences, including comments.
+     if any(field in text for field in ("g.sun.w", "g.climate.x", "g.atmosphere.x")):
+@@ -64,10 +64,25 @@
+         raise ValueError("S5: expected boolean switches")
+ 
+ 
++def _reader(branch, floor, ctx, minimum):
++    # S4 exposes checked and three-word readers with an explicit version.
++    # The old context reader hardcodes the base version, even in a row build.
++    if ctx:
++        raise ValueError("S5: s5_ctx has no versioned S4 reader")
++    if floor or minimum:
++        if branch not in ("off", "near"):
++            raise ValueError("S5: floor/s5_min conflicts with full or split")
++        return "near"
++    return branch
++
++
+ def msl(*, s5_ctx=False, s5_prune=False, s5_compact=False, s5_min=False,
+         branch="near", live=False, lazy=False) -> str:
+-    """Emit only the requested M2 helper. Legacy reader keys have one ABI."""
++    """Emit only the requested M2 helper. s5_min selects the three-word ABI."""
+     _options(branch, s5_ctx, s5_prune, s5_compact, s5_min, live, lazy)
++    branch = _reader(branch, False, s5_ctx, s5_min)
++    if live and branch == "split":
++        raise ValueError("S5: pure split cannot isolate lookup")
+     if (s5_prune or lazy or s5_compact) and branch != "near":
+         raise ValueError("S5: prune, lazy and compact need a NEAR reader")
+     if branch in ("off", "split"):
+@@ -75,7 +90,7 @@
+     src = _fragment("residual07.metal")
+     marker = "// S5_NEAR_BEGIN\n"
+     dispatch = "// S5_DISPATCH_BEGIN\n"
+-    guard = "        // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
++    guard = "        // S5_PRUNE if (ceiling <= cut) return 0;\n"
+     if any(src.count(key) != 1 for key in (marker, dispatch)):
+         raise ValueError("S5: residual boundary changed")
+     full, near = src.split(marker)
+@@ -106,7 +121,9 @@
+     """Compatibility only. Bare A1 never acquires an S5 experiment."""
+     if mode == "off":
+         return src
+-    if mode not in ("split", "on", "enumerate"):
++    if mode == "enumerate":
++        raise ValueError("S5: candidate enumeration is disabled")
++    if mode not in ("split", "on"):
+         raise ValueError(f"S5: unknown mode {mode!r}")
+     digest = sha256(src.encode("utf-8")).hexdigest()
+     if digest in _OTHER:
+@@ -215,7 +232,7 @@
+ _READ_ABI = "return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _READ_MIN_ABI = "return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version);"
+ _READ_LAZY = ("return s5_lookup_min07(dir07, pool07, o, ray, k07.frame, k07.version, "
+-              "(as_type<uint>(ray.y) > 0x3f000000u) == (as_type<uint>(sunw) > 0x3f000000u));")
++              "day == (as_type<uint>(sunw) > 0x3f000000u));")
+ _ORIGINAL = ("_e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
+              "surfaceColors, _buffer_sizes);")
+ # The exact, gated M2 ternary is required by _variant. A rejected lane
+@@ -385,13 +402,8 @@
+     return _edit(src, code, edits)
+ 
+ 
+-def _fenced_lookup(code, fragment, read):
+-    """Finish the ray check inside the outlined lookup, after the last load.
+-
+-    _variant pins the single g.sun assignment and the complete gated call.
+-    Also require the M2 body to pass its values unchanged. Only then is
+-    ray == g.sun.xyz true by construction, including signed zero.
+-    """
++def _shared_guards(code, fragment, lazy):
++    """Only specialize the anchored, version-gated M2 call, never bare msl()."""
+     start = code.index("{", _one(code, _LOOKUP)) + 1
+     end = code.index("}", start)
+     body = " ".join(code[start:end].split())
+@@ -403,6 +415,41 @@
+     if not any(body == " ".join(filter(None, (day, p, flags, v, _READ_ABI)))
+                for p in periods for v in versions):
+         raise ValueError("S5: unrecognized M2 ray path")
++    # Both M2 forms already reject unknown versions. S4 still checks the
++    # actual DIR binding and the frame lengths before accessing a record.
++    edits = [("    if (version != 0x07219001u && version != 0x07219002u) return -1;\n", "")]
++    if "s4_finish_min07" in code:
++        # R16: pin the entire producer chain, not just the helper name.
++        # Older readers without this finish keep the local range checks.
++        public = _s4_anchor(code, "inline int s4_public07(int c) { "
++                            "return c == 0 || c == 1 || c == 2 ? c : -1; }")
++        finish = _s4_anchor(code, "inline int s4_finish_min07(int result, uint words, "
++                            "thread S07NearMin& dst) { const int c = s4_public07(result); "
++                            "if (c != 0 || dst.address < 36u || dst.address >= words) "
++                            "dst = S07NearMin{}; return c; }")
++        export = _s4_anchor(code, "inline int sun219_residual_min_abi(device const uint* dir, "
++                            "device const uint* pool, metal::float3 o, metal::float3 ray, "
++                            "metal::uint4 frame, uint version, thread S07NearMin& outMin) { "
++                            "outMin = S07NearMin{}; const int result = s4_lookup07(dir, pool, "
++                            "o, ray, frame, outMin, version); "
++                            "return s4_finish_min07(result, frame.z, outMin); }")
++        if not public < finish < export < start:
++            raise ValueError("S5: S4 evidence checks must precede the lookup")
++        edits.extend((
++            ("S07NearMin evidence = {};", "S07NearMin evidence;"),
++            ("if (c != 0) return (c == 1 || c == 2) ? c : -1;", "if (c != 0) return c;"),
++            ("if (address < 36u || address >= frame.z) return 0;", "if (address == 0u) return 0;"),
++        ))
++    if lazy:
++        # A 3 can only come from allMin after the sameField gate. The
++        # caller and the check use the same immutable sun and direction.
++        _one(_mask(fragment), "if (!sameField) return 0;")
++        edits.append(("        ((bits.y > 0x3f000000u) != (power > 0x3f000000u)) ||\n", ""))
++    return _edit(fragment, _mask(fragment), edits)
++
++
++def _fenced_lookup(fragment, read):
++    """Only after _variant and _shared_guards pin the seven unchanged arguments."""
+     if read not in (_READ_MIN_ABI, _READ_LAZY):
+         raise ValueError("S5: expected one residual reader")
+     fragment = _edit(fragment, _mask(fragment), (
+@@ -468,7 +515,7 @@
+         if branch != "near":
+             raise ValueError("S5: residual dispatch requires near")
+         if outline:
+-            fragment, read = _fenced_lookup(code, fragment, read)
++            fragment, read = _fenced_lookup(fragment, read)
+         return _edit(src, code, (
+             (_LOOKUP, header + fragment + "\n" + _CERT),
+             (_READ_ABI, read),
+@@ -539,6 +586,8 @@
+     read = _READ_LAZY if lazy else _READ_MIN_ABI
+     fragment = msl(branch=branch, s5_prune=s5_prune, live=live, lazy=lazy,
+                    s5_compact=s5_compact)
++    if branch == "near":
++        fragment = _shared_guards(code, fragment, lazy)
+     if live or s5_compact:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+                        s5_compact, live)
+@@ -562,12 +611,7 @@
+     """Compact isolates nearest RT. Lazy gates allMin. Live isolates lookup."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact, s5_min,
+              live, s5_scope, lazy)
+-    if s5_branch == "split" and (enabled or s5_ctx or s5_compact or s5_min):
+-        raise ValueError("S5: pure split cannot request a reader")
+-    if s5_ctx and not enabled:
+-        raise ValueError("S5: context compatibility requires floor")
+-    if s5_branch == "off" and enabled:
+-        s5_branch = "near"
++    s5_branch = _reader(s5_branch, enabled, s5_ctx, s5_min)
+     return with_branch(src, branch=s5_branch, outline_fence=outline_fence,
+                        s5_prune=s5_prune, live=live or s5_scope, lazy=lazy,
+                        s5_compact=s5_compact)
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,4 +1,4 @@
+-// 07/S5 R12. The fallback is the one original city_query in town_sun.
++// 07/S5 R16. The fallback is the one original city_query in town_sun.
+ // A helper may decline a certificate, never rerun the lookup or fallback.
+ 
+ // S5_NEAR_BEGIN
+@@ -18,7 +18,7 @@
+         ((bits.y > 0x3f000000u) != (power > 0x3f000000u)) ||
+         (mag.x != 0u && mag.x < 0x00800000u) ||
+         (mag.z != 0u && mag.z < 0x00800000u) ||
+-        metal::any(mag >= metal::uint3(0x40000000u)) ||
++        metal::any(mag.xz >= metal::uint2(0x40000000u)) ||
+         metal::any(bits != as_type<metal::uint3>(sun.xyz)) ||
+         metal::any((as_type<metal::uint3>(o) & mask) >= metal::uint3(0x47000000u)))
+         return false;
+@@ -36,7 +36,8 @@
+ inline int s5_min_at07(device const uint* value, float cut, float ceiling) {
+     const uint word = *value;
+     const uint bits = word ^ 0xff800000u;
+-    if (word == 0u || !s5_depth07(bits)) return 0;
++    // A missing word (0) decodes to 0xff800000 (-inf), rejected here too.
++    if (!s5_depth07(bits)) return 0;
+     const float allMin = as_type<float>(bits);
+     return allMin > cut && allMin <= ceiling ? 3 : 0;
+ }
+@@ -54,17 +55,17 @@
+     {
+         S07NearMin evidence = {};
+         const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);
+-        if (c == 1 || c == 2) return c;
+-        if (c != 0) return -1;
+-        if (evidence.address < 36u || evidence.address >= frame.z) return 0;
+-        // S5_LAZY if (!sameField) return 0;
+-        if (!s5_depth07(as_type<uint>(evidence.ceiling)) ||
+-            !s5_depth07(as_type<uint>(evidence.z))) return 0;
+-        cut = evidence.z + 966.15f;
+-        // An empty interval rejects this optimization, never the ray.
+-        // S5_PRUNE if (evidence.ceiling <= cut) return 0;
++        if (c != 0) return (c == 1 || c == 2) ? c : -1;
+         address = evidence.address;
++        if (address < 36u || address >= frame.z) return 0;
++        // S5_LAZY if (!sameField) return 0;
+         ceiling = evidence.ceiling;
++        const float z = evidence.z;
++        if (!s5_depth07(as_type<uint>(ceiling)) ||
++            !s5_depth07(as_type<uint>(z))) return 0;
++        cut = z + 966.15f;
++        // An empty interval rejects this optimization, never the ray.
++        // S5_PRUNE if (ceiling <= cut) return 0;
+     }
+     return s5_min_at07(dir + address, cut, ceiling);
+ }

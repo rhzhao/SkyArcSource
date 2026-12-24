@@ -1,0 +1,169 @@
+//! C05 R4 · direct joint test: this round's static Publisher with C01's
+//! actual budget219.rs (R3, the newest C01 file; no R4 yet). CPU only.
+//!   rustc --edition 2021 --test static/joint_test.rs -o tmp/joint && tmp/joint --nocapture
+#[path = "../../../R3/C01/budget219.rs"]
+#[allow(dead_code)]
+mod c01;
+#[path = "src/c05_world.rs"]
+#[allow(dead_code)]
+mod c05;
+
+use c01::{Bind, Class, How, Ledger, Limits, Outcome, Owner, Snap, Track, Verdict};
+use c05::{Delta, Fail, Part, Pressure, Publisher, Snapshot, ALL_PARTS};
+use std::collections::BTreeMap;
+
+fn ledger() -> Ledger {
+    Ledger::new(Limits {
+        normal: false,
+        arm: "A",
+        variant: false,
+        peak: 1 << 40,
+        shed_to: 1 << 39,
+        owners: vec![(Owner("scene"), 1 << 40)],
+        in_flight: 3,
+        touch_reclaim: true,
+        cooldown: 1,
+    })
+}
+fn snap(s: &Snapshot) -> Snap {
+    let (gen, vv, parts) = s.mirror();
+    Snap { gen, vv, parts }
+}
+fn build(p: &mut Publisher, d: Delta, rev: u64) -> Snapshot {
+    p.target(d, rev, &[]).unwrap();
+    let (g, vv) = p.building().unwrap();
+    for part in p.needed() {
+        p.deliver(g, part, vv).unwrap();
+    }
+    p.commit().unwrap()
+}
+/// Admit a Snapshot lease for every part version new in `s`.
+fn admit_new(l: &mut Ledger, s: &Snapshot, leases: &mut BTreeMap<(u8, u64), c01::Lease>) {
+    for &(part, g) in &s.parts {
+        let key = (part as u8, g.0);
+        if !leases.contains_key(&key) {
+            let lease = l
+                .admit(
+                    Owner("scene"),
+                    Class::Snapshot,
+                    1024,
+                    Bind::part(key.0, key.1),
+                    Track::Touch,
+                )
+                .unwrap();
+            leases.insert(key, lease);
+        }
+    }
+}
+/// One frame on `s`: begin, touch every part lease, submit, end.
+fn frame(
+    l: &mut Ledger,
+    s: &Snapshot,
+    probation: bool,
+    leases: &BTreeMap<(u8, u64), c01::Lease>,
+    out: Outcome,
+) -> Verdict {
+    let t = l.begin_frame(&snap(s), probation).unwrap();
+    for &(part, g) in &s.parts {
+        l.touch(&t, leases[&(part as u8, g.0)].id()).unwrap();
+    }
+    let p = l.submit(t).unwrap();
+    l.end(p, out).unwrap()
+}
+fn retire(l: &mut Ledger, p: &mut Publisher) -> usize {
+    let mut n = 0;
+    for r in p.take_retired() {
+        n += l.retire_part(r.part as u8, r.gen.0).len();
+    }
+    n
+}
+
+#[test]
+fn publish_confirm_pressure_forfeit_and_rollback() {
+    let mut l = ledger();
+    let mut p = Publisher::new(&ALL_PARTS, false).unwrap();
+    let mut leases = BTreeMap::new();
+    // s1: first commit, confirmed by a completed probation frame.
+    let s1 = build(&mut p, Delta::ALL, 1);
+    admit_new(&mut l, &s1, &mut leases);
+    l.advance_with(&snap(&s1), How::Publish, vec![]).unwrap();
+    assert_eq!(
+        frame(&mut l, &s1, true, &leases, Outcome::Completed),
+        Verdict::Confirmed
+    );
+    p.confirm(s1.gen).unwrap();
+    assert_eq!(retire(&mut l, &mut p), 0);
+    // s2: geometry edit; pressure L1 during probation (C06-R3-01 order).
+    let s2 = build(&mut p, Delta::GEOM, 2);
+    admit_new(&mut l, &s2, &mut leases);
+    l.advance_with(&snap(&s2), How::Publish, vec![]).unwrap();
+    let handed = p.pressure(Pressure::L1);
+    // Counterexample (C06-R3-01): retiring BEFORE forfeit_rollback hands
+    // the items to a ledger that still protects them as "good": silently 0.
+    let mut probe = 0;
+    for r in &handed {
+        probe += l.retire_part(r.part as u8, r.gen.0).len();
+    }
+    assert_eq!(probe, 0, "wrong order loses the retire silently (C01 side)");
+    // Fixed order: pressure -> forfeit_rollback -> retire_part.
+    l.forfeit_rollback();
+    let mut retired = 0;
+    for r in p.take_retired() {
+        retired += l.retire_part(r.part as u8, r.gen.0).len();
+    }
+    assert_eq!(retired, 7, "every s1 lease retired through retire_part");
+    let v = frame(&mut l, &s2, false, &leases, Outcome::Completed);
+    println!("s2 frame after forfeit: {v:?}");
+    p.confirm(s2.gen).unwrap();
+    let freed = l.collect();
+    println!("collected after s2 frames: {}", freed.len());
+    assert_eq!(
+        freed.len(),
+        7,
+        "s1 leases physically released once frames completed"
+    );
+    // s3: light edit; the probation frame fails on the GPU -> rollback.
+    let s3 = build(&mut p, Delta::LIGHT, 3);
+    admit_new(&mut l, &s3, &mut leases);
+    l.advance_with(&snap(&s3), How::Publish, vec![]).unwrap();
+    assert_eq!(
+        frame(&mut l, &s3, true, &leases, Outcome::GpuError),
+        Verdict::Rollback
+    );
+    assert!(p.fail(s3.gen, Fail::Retry).is_err());
+    let fb = p.rollback_to_lkg().unwrap();
+    assert_eq!(fb.snapshot.parts, s2.parts, "LKG parts, zero rebuild");
+    l.advance_with(&snap(&fb.snapshot), How::Rollback, vec![])
+        .unwrap();
+    let n = retire(&mut l, &mut p);
+    assert_eq!(n, 2, "only s3's fresh Shadow/Lighting leases retired");
+    let v = frame(&mut l, &fb.snapshot, false, &leases, Outcome::Completed);
+    println!("rollback frame: {v:?}");
+    let freed = l.collect();
+    assert_eq!(freed.len(), 2);
+    // Part-group change refused mid-build, accepted after; RT lease retired.
+    p.target(Delta::GEOM, 4, &[]).unwrap();
+    assert!(p.drop_parts(&[Part::Rt]).is_err());
+    let (g, _) = p.building().unwrap();
+    p.fail(g, Fail::Revert).unwrap();
+    let d = p.drop_parts(&[Part::Rt]).unwrap().unwrap();
+    l.advance_with(&snap(&d), How::Publish, vec![]).unwrap();
+    assert_eq!(
+        retire(&mut l, &mut p),
+        0,
+        "nothing retired before the drop is confirmed"
+    );
+    assert_eq!(
+        frame(&mut l, &d, true, &leases, Outcome::Completed),
+        Verdict::Confirmed
+    );
+    p.confirm(d.gen).unwrap();
+    assert_eq!(
+        retire(&mut l, &mut p),
+        2,
+        "Rt and GlassMask leases, C01 good has moved"
+    );
+    frame(&mut l, &d, false, &leases, Outcome::Completed);
+    assert_eq!(l.collect().len(), 2);
+    println!("joint: ok");
+}

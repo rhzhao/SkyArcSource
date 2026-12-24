@@ -1,0 +1,1120 @@
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/check.py ./check.py
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/check.py	2026-12-20 02:14:34
++++ ./check.py	2026-12-20 02:44:06
+@@ -1,6 +1,6 @@
+ """C03 · Duo 219 packaging checks. Read-only; prints JSON, exit 1 on failure.
+ 
+-    python3 -B check.py src ROOT            # patched work clone, before build
++    python3 -B check.py src ROOT [--d D]     # patched work clone, before build
+     python3 -B check.py app EXECUTABLE [--root ROOT] [--off]
+                                             # built Mach-O (or .app dir) after build
+ 
+@@ -20,7 +20,19 @@
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-D = HERE.parents[3]  # .../R02
++
++
++def _find_d() -> pathlib.Path:
++    """D from --d, else the nearest parent holding baseline/A1.sha256 (N01-R1-11)."""
++    if "--d" in sys.argv:
++        return pathlib.Path(sys.argv[sys.argv.index("--d") + 1]).resolve()
++    for p in HERE.parents:
++        if (p / "baseline/A1.sha256").is_file():
++            return p
++    raise SystemExit("cannot locate D (pass --d D)")
++
++
++D = _find_d()
+ A1 = D / "baseline" / "A1"
+ A1_SUM = D / "baseline" / "A1.sha256"
+ A1_SUM_SHA = "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513"
+@@ -33,25 +45,64 @@
+     return hashlib.sha256(b).hexdigest()
+ 
+ 
++def normalize(src: str) -> str:
++    """Mirror of lab219_build::normalize: drop // and /* */ comments (strings
++    kept) and join whitespace before '('."""
++    o, i, n = [], 0, len(src)
++    while i < n:
++        c = src[i]
++        if c == '"':
++            j = i + 1
++            while j < n and src[j] != '"':
++                j += 2 if src[j] == "\\" else 1
++            j = min(j + 1, n)
++            o.append(src[i:j]); i = j
++        elif src.startswith("//", i):
++            while i < n and src[i] != "\n":
++                i += 1
++        elif src.startswith("/*", i):
++            k = src.find("*/", i + 2)
++            i = n if k < 0 else k + 2
++            o.append(" ")
++        else:
++            o.append(c); i += 1
++    return re.sub(r"\s+\(", "(", "".join(o))
++
++
+ def entries(src: str) -> list[str]:
++    words = normalize(src).split()
+     out = set()
+-    for line in src.splitlines():
+-        for p in ("vertex ", "fragment ", "kernel "):
+-            if line.startswith(p):
+-                head = line[len(p):].split("(")[0].split()
+-                if head:
+-                    out.add(head[-1])
++    for k, w in enumerate(words):
++        kw = w.lstrip("[];}")
++        if kw not in ("vertex", "fragment", "kernel"):
++            continue
++        if k:
++            p = words[k - 1]
++            if not (p.endswith(";") or p.endswith("}") or p.endswith("]]") or p.startswith("#") or p.endswith("{")):
++                continue
++        for w2 in words[k + 1:k + 6]:
++            if "(" in w2:
++                name = re.split(r"[^A-Za-z0-9_]", w2.split("(", 1)[0])[-1]
++                if name:
++                    out.add(name)
++                break
+     return sorted(out)
+ 
+ 
++ORDER = "distance == closest && candidate < index"
++
++
+ def validate(v: bytes, a: str) -> tuple[bool, str]:
+     """Python mirror of lab219_build::validate."""
+     try:
+-        s = v.decode("utf-8")
++        raw = v.decode("utf-8")
+     except UnicodeDecodeError:
+         return False, "not utf-8"
+-    if not s.strip():
++    if not raw.strip():
+         return False, "empty"
++    s, an = normalize(raw), normalize(a)
++    if not s.strip():
++        return False, "only comments"
+     if "flight_hit(" in s or "relief_hit(" in s:
+         return False, "software tracing"
+     if "commit_triangle_intersection(" in s:
+@@ -60,18 +111,22 @@
+         return False, "no metal_raytracing"
+     for n in ("nativeScene", "nativeRelief", "nativeVehicle"):
+         k = f"primitive_acceleration_structure {n}"
+-        if k in a and k not in s:
++        if k in an and k not in s:
+             return False, f"missing {n}"
+-    have = set(entries(s))
++    if ORDER in an and ORDER not in s:
++        return False, "missing equal-distance id order"
++    have = set(entries(raw))
+     for e in entries(a):
+         if e not in have:
+             return False, f"missing entry {e}"
+     warn = []
+     for pat in ("tracer.intersect(", "opaque.intersect(", "intersection_query<triangle_data>",
+                 "accept_any_intersection(true)", "forced_opacity::non_opaque"):
+-        x, y = a.count(pat), s.count(pat)
++        x, y, r = an.count(pat), s.count(pat), raw.count(pat)
+         if x != y:
+             warn.append(f"warn:{pat.rstrip('(')}={y}/A{x}")
++        if r != y:
++            warn.append(f"warn:{pat.rstrip('(')}-in-comments={r - y}")
+     return True, " ".join(warn)
+ 
+ 
+@@ -111,7 +166,7 @@
+                 res[x.name] = {"state": "reject", "why": "unknown arm directory"}
+             elif x.is_dir():
+                 for f in sorted(x.iterdir()):
+-                    if not f.name.startswith(".") and f.stem not in LIBS:
++                    if not f.name.startswith(".") and f.name not in {f"{l}.metal" for l in LIBS}:
+                         res[f"{x.name}/{f.name}"] = {"state": "reject", "why": "unknown file"}
+     return res
+ 
+@@ -127,6 +182,8 @@
+         (lab, 'v.as_str() == "--experiment219"', 1), (lab, "// 219 (C03) · library choice", 1),
+         (lab, '"/lab219_table.rs"', 1), (lab, "VS,\n    VO,\n    V,\n    G,", 1),
+         (pipe, "fn picked<T>(", 1), (pipe, "Self::library(d, ", 5), (pipe, "Lib::Night", 1),
++        (pipe, "if lab::freeze(lib, used)", 1), (lab, "fn partial()", 1), (lab, "fn seal()", 1),
++        (lab, "fn json_escape(", 1), (scene, 'super::lab218::mark("scene_build_start"', 1),
+         (scene, "super::lab218::log_rt(d, ray::support(d))", 1),
+         (scene, "super::lab218::freeze_resources([", 1),
+         (build, "mod lab219_build;", 1), (build, "lab219_build::generate();", 1),
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/patch.py ./patch.py
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/patch.py	2026-12-20 02:11:39
++++ ./patch.py	2026-12-20 02:43:22
+@@ -1,13 +1,14 @@
+-"""C03 · Duo 219 R1 public wiring patch.
++"""C03 · Duo 219 R2 public wiring patch (full draft; independent of R1).
+ 
+-    apply(root: pathlib.Path, hooks: bool = True) -> list[str]
+-    revert(root: pathlib.Path) -> list[str]
++    apply(root, hooks="R2" | {"I2": path, "I1": path} | None) -> list[str]
++    revert(root) -> list[str]
+ 
+-`root` is a clone of D/baseline/src218 under D/work/. Composition order is
+-I2.apply -> I1.apply -> V1.apply -> C03.apply. With hooks=True, C03.apply first
+-calls I2 then I1 `apply_hooks(root)` (once each), then makes its own edits.
+-Every anchor must match exactly once or nothing is written. No top-level side
+-effects; no bytecode is written.
++`root` is a clone of D/baseline/src218 strictly below D/work/. Composition
++order is I2.apply -> I1.apply -> V1.apply -> C03.apply. C03.apply calls the
++same-round (or explicitly given) I2 then I1 `apply_hooks(root)` once each,
++skipping one whose marker is already present, and undoes I2's hooks if I1's
++fail. R1 hooks are never read implicitly. Every anchor must match exactly once
++or nothing is written. No top-level side effects; no bytecode is written.
+ """
+ from __future__ import annotations
+ 
+@@ -17,7 +18,12 @@
+ import sys
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+-JOBS = HERE.parent  # D/jobs/01/R1
++ROUND = HERE.parent  # D/jobs/01/R2
++D = HERE.parents[3]  # .../R02
++HOOK_MARK = {  # file, marker that proves the hooks are in
++    "I2": ("graphics/src/apple/render.rs", "// I2-219 submission"),
++    "I1": ("graphics/src/apple/mod.rs", "mod meter;"),
++}
+ SRC = HERE / "src"
+ EDITS = SRC / "edits"
+ TAIL_MARK = "// 219 (C03) · library choice, frozen fingerprints and device RT log."
+@@ -58,6 +64,12 @@
+             "        ]);\n"
+             "        Ok(Self {\n",
+         ),
++        (
++            "graphics/src/apple/scene.rs",
++            "        let start = Instant::now();\n        let bake = Bake::Survey;\n",
++            "        let start = Instant::now();\n        super::lab218::mark(\"scene_build_start\", \"\");\n"
++            "        let bake = Bake::Survey;\n",
++        ),
+         ("graphics/build.rs", "mod cloud_map;\n", "mod cloud_map;\nmod lab219_build;\n"),
+         (
+             "graphics/build.rs",
+@@ -94,19 +106,61 @@
+         sys.dont_write_bytecode = old
+ 
+ 
+-def _hooks(root: pathlib.Path, log: list[str]) -> None:
+-    for who in ("I2", "I1"):
+-        p = JOBS / who / "patch.py"
++def _hook_paths(hooks) -> dict[str, pathlib.Path]:
++    if hooks == "R2":
++        return {w: ROUND / w / "patch.py" for w in ("I2", "I1")}
++    if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
++        return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
++    raise RuntimeError('hooks must be "R2", {"I2": path, "I1": path} or None')
++
++
++def _hooks(root: pathlib.Path, hooks, log: list[str]) -> list:
++    """Applies I2 then I1 hooks. Returns modules applied in this call."""
++    paths = _hook_paths(hooks)
++    for who, p in paths.items():
+         if not p.is_file():
+-            raise RuntimeError(f"{who}/patch.py missing: run with hooks=False only if the main thread waives {who}")
+-        mod = _load(p, f"c03_hooks_{who.lower()}")
++            raise RuntimeError(f"{who} hooks {p} missing (R1 is never used implicitly)")
++        if "/R1/" in p.as_posix() and hooks == "R2":
++            raise RuntimeError(f"{who} hooks resolve into R1: {p}")
++    done = []
++    for who, p in paths.items():
++        rel, mark = HOOK_MARK[who]
++        if mark in _read(root / rel):
++            log.append(f"hooks {who} already present ({mark!r}), skipped")
++            continue
++        mod = _load(p, f"c03_hooks_{who.lower()}_{hashlib.sha256(str(p).encode()).hexdigest()[:8]}")
+         fn = getattr(mod, "apply_hooks", None)
+         if fn is None:
+-            raise RuntimeError(f"{who}/patch.py has no apply_hooks(root)")
+-        fn(root)
+-        log.append(f"hooks {who} applied")
++            raise RuntimeError(f"{who}: {p} has no apply_hooks(root)")
++        try:
++            fn(root)
++        except Exception as e:
++            for m in reversed(done):  # atomic: undo hooks applied in this call
++                undo = getattr(m, "revert_hooks", None)
++                if undo is None:
++                    raise RuntimeError(f"{who} hooks failed ({e}); earlier hooks cannot be reverted, re-clone root") from e
++                undo(root)
++            raise RuntimeError(f"{who} hooks failed, earlier hooks reverted: {e}") from e
++        if mark not in _read(root / rel):
++            raise RuntimeError(f"{who} apply_hooks returned but marker {mark!r} is absent")
++        done.append(mod)
++        log.append(f"hooks {who} applied {p} sha256={hashlib.sha256(p.read_bytes()).hexdigest()}")
++    return done
+ 
+ 
++def _guard(root: pathlib.Path) -> None:
++    """root must be a real directory strictly below D/work (N01-R1-05)."""
++    work = D / "work"
++    r = pathlib.Path(root).absolute()
++    if r.resolve() != r or work.resolve() != work or work not in r.parents:
++        raise RuntimeError(f"{root}: expected a non-linked clone below {work}")
++
++
++def _private(p: pathlib.Path) -> None:
++    if p.is_symlink() or p.resolve() != p or (p.exists() and p.stat().st_nlink != 1):
++        raise RuntimeError(f"{p}: not a private clone file (link)")
++
++
+ def _plan(root: pathlib.Path, forward: bool) -> dict[pathlib.Path, str]:
+     files: dict[pathlib.Path, str] = {}
+ 
+@@ -139,21 +193,25 @@
+     return files
+ 
+ 
+-def apply(root: pathlib.Path, hooks: bool = True) -> list[str]:
+-    root = pathlib.Path(root).resolve()
++def apply(root: pathlib.Path, hooks="R2") -> list[str]:
++    root = pathlib.Path(root).absolute()
++    _guard(root)
+     if not (root / "graphics/src/apple/lab218.rs").is_file():
+         raise RuntimeError(f"{root} is not a src218 clone")
+-    if "D/baseline" in str(root) or "/baseline/" in str(root):
+-        raise RuntimeError("refusing to patch the read-only baseline")
+     for rel, _ in _creates():
+         if rel.endswith(".rs") and (root / rel).exists():
+             raise RuntimeError(f"{rel} exists (already applied?)")
+     log: list[str] = []
+-    # Validate C03 anchors before touching anything, then run hooks, then re-plan.
+-    _plan(root, True)
+-    if hooks:
+-        _hooks(root, log)
+-    files = _plan(root, True)
++    # Validate C03 anchors before touching anything, then hooks, then re-plan.
++    for p in _plan(root, True):
++        _private(p)
++    applied = _hooks(root, hooks, log) if hooks is not None else []
++    try:
++        files = _plan(root, True)
++    except Exception:
++        for m in reversed(applied):
++            getattr(m, "revert_hooks", lambda r: None)(root)
++        raise
+     for p, t in files.items():
+         p.write_text(t, encoding="utf-8")
+         log.append(f"edit {p.relative_to(root)}")
+@@ -163,13 +221,17 @@
+         if not p.exists():
+             p.write_text(body, encoding="utf-8")
+             log.append(f"create {rel}")
++    log.append(f"c03 fingerprint {fingerprint()}")
+     return log
+ 
+ 
+ def revert(root: pathlib.Path) -> list[str]:
+     """Undo C03 edits only (I1/I2 hooks are theirs to revert)."""
+-    root = pathlib.Path(root).resolve()
++    root = pathlib.Path(root).absolute()
++    _guard(root)
+     files = _plan(root, False)
++    for p in files:
++        _private(p)
+     for rel, body in _creates():
+         p = root / rel
+         if p.exists() and _read(p) != body:
+@@ -190,7 +252,7 @@
+ 
+ 
+ def fingerprint() -> str:
+-    """sha256 over this patch and its sources, for iterations.csv."""
++    """sha256 over this patch and its sources (tests excluded), for iterations.csv."""
+     h = hashlib.sha256()
+     for p in sorted([HERE / "patch.py", *SRC.rglob("*")]):
+         if p.is_file():
+@@ -202,7 +264,7 @@
+     sys.dont_write_bytecode = True
+     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+     if cmd == "apply" and len(sys.argv) >= 3:
+-        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks="--no-hooks" not in sys.argv)))
++        print("\n".join(apply(pathlib.Path(sys.argv[2]), hooks=None if "--no-hooks" in sys.argv else "R2")))
+     elif cmd == "revert" and len(sys.argv) == 3:
+         print("\n".join(revert(pathlib.Path(sys.argv[2]))))
+     elif cmd == "fingerprint":
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/r1-to-r2.diff ./r1-to-r2.diff
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/r1-to-r2.diff	1969-12-31 16:00:00
++++ ./r1-to-r2.diff	2026-12-20 02:44:15
+@@ -0,0 +1,286 @@
++diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/check.py ./check.py
++--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/check.py	2026-12-20 02:14:34
+++++ ./check.py	2026-12-20 02:44:06
++@@ -1,6 +1,6 @@
++ """C03 · Duo 219 packaging checks. Read-only; prints JSON, exit 1 on failure.
++ 
++-    python3 -B check.py src ROOT            # patched work clone, before build
+++    python3 -B check.py src ROOT [--d D]     # patched work clone, before build
++     python3 -B check.py app EXECUTABLE [--root ROOT] [--off]
++                                             # built Mach-O (or .app dir) after build
++ 
++@@ -20,7 +20,19 @@
++ import sys
++ 
++ HERE = pathlib.Path(__file__).resolve().parent
++-D = HERE.parents[3]  # .../R02
+++
+++
+++def _find_d() -> pathlib.Path:
+++    """D from --d, else the nearest parent holding baseline/A1.sha256 (N01-R1-11)."""
+++    if "--d" in sys.argv:
+++        return pathlib.Path(sys.argv[sys.argv.index("--d") + 1]).resolve()
+++    for p in HERE.parents:
+++        if (p / "baseline/A1.sha256").is_file():
+++            return p
+++    raise SystemExit("cannot locate D (pass --d D)")
+++
+++
+++D = _find_d()
++ A1 = D / "baseline" / "A1"
++ A1_SUM = D / "baseline" / "A1.sha256"
++ A1_SUM_SHA = "03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513"
++@@ -33,25 +45,64 @@
++     return hashlib.sha256(b).hexdigest()
++ 
++ 
+++def normalize(src: str) -> str:
+++    """Mirror of lab219_build::normalize: drop // and /* */ comments (strings
+++    kept) and join whitespace before '('."""
+++    o, i, n = [], 0, len(src)
+++    while i < n:
+++        c = src[i]
+++        if c == '"':
+++            j = i + 1
+++            while j < n and src[j] != '"':
+++                j += 2 if src[j] == "\\" else 1
+++            j = min(j + 1, n)
+++            o.append(src[i:j]); i = j
+++        elif src.startswith("//", i):
+++            while i < n and src[i] != "\n":
+++                i += 1
+++        elif src.startswith("/*", i):
+++            k = src.find("*/", i + 2)
+++            i = n if k < 0 else k + 2
+++            o.append(" ")
+++        else:
+++            o.append(c); i += 1
+++    return re.sub(r"\s+\(", "(", "".join(o))
+++
+++
++ def entries(src: str) -> list[str]:
+++    words = normalize(src).split()
++     out = set()
++-    for line in src.splitlines():
++-        for p in ("vertex ", "fragment ", "kernel "):
++-            if line.startswith(p):
++-                head = line[len(p):].split("(")[0].split()
++-                if head:
++-                    out.add(head[-1])
+++    for k, w in enumerate(words):
+++        kw = w.lstrip("[];}")
+++        if kw not in ("vertex", "fragment", "kernel"):
+++            continue
+++        if k:
+++            p = words[k - 1]
+++            if not (p.endswith(";") or p.endswith("}") or p.endswith("]]") or p.startswith("#") or p.endswith("{")):
+++                continue
+++        for w2 in words[k + 1:k + 6]:
+++            if "(" in w2:
+++                name = re.split(r"[^A-Za-z0-9_]", w2.split("(", 1)[0])[-1]
+++                if name:
+++                    out.add(name)
+++                break
++     return sorted(out)
++ 
++ 
+++ORDER = "distance == closest && candidate < index"
+++
+++
++ def validate(v: bytes, a: str) -> tuple[bool, str]:
++     """Python mirror of lab219_build::validate."""
++     try:
++-        s = v.decode("utf-8")
+++        raw = v.decode("utf-8")
++     except UnicodeDecodeError:
++         return False, "not utf-8"
++-    if not s.strip():
+++    if not raw.strip():
++         return False, "empty"
+++    s, an = normalize(raw), normalize(a)
+++    if not s.strip():
+++        return False, "only comments"
++     if "flight_hit(" in s or "relief_hit(" in s:
++         return False, "software tracing"
++     if "commit_triangle_intersection(" in s:
++@@ -60,18 +111,22 @@
++         return False, "no metal_raytracing"
++     for n in ("nativeScene", "nativeRelief", "nativeVehicle"):
++         k = f"primitive_acceleration_structure {n}"
++-        if k in a and k not in s:
+++        if k in an and k not in s:
++             return False, f"missing {n}"
++-    have = set(entries(s))
+++    if ORDER in an and ORDER not in s:
+++        return False, "missing equal-distance id order"
+++    have = set(entries(raw))
++     for e in entries(a):
++         if e not in have:
++             return False, f"missing entry {e}"
++     warn = []
++     for pat in ("tracer.intersect(", "opaque.intersect(", "intersection_query<triangle_data>",
++                 "accept_any_intersection(true)", "forced_opacity::non_opaque"):
++-        x, y = a.count(pat), s.count(pat)
+++        x, y, r = an.count(pat), s.count(pat), raw.count(pat)
++         if x != y:
++             warn.append(f"warn:{pat.rstrip('(')}={y}/A{x}")
+++        if r != y:
+++            warn.append(f"warn:{pat.rstrip('(')}-in-comments={r - y}")
++     return True, " ".join(warn)
++ 
++ 
++@@ -111,7 +166,7 @@
++                 res[x.name] = {"state": "reject", "why": "unknown arm directory"}
++             elif x.is_dir():
++                 for f in sorted(x.iterdir()):
++-                    if not f.name.startswith(".") and f.stem not in LIBS:
+++                    if not f.name.startswith(".") and f.name not in {f"{l}.metal" for l in LIBS}:
++                         res[f"{x.name}/{f.name}"] = {"state": "reject", "why": "unknown file"}
++     return res
++ 
++@@ -127,6 +182,8 @@
++         (lab, 'v.as_str() == "--experiment219"', 1), (lab, "// 219 (C03) · library choice", 1),
++         (lab, '"/lab219_table.rs"', 1), (lab, "VS,\n    VO,\n    V,\n    G,", 1),
++         (pipe, "fn picked<T>(", 1), (pipe, "Self::library(d, ", 5), (pipe, "Lib::Night", 1),
+++        (pipe, "if lab::freeze(lib, used)", 1), (lab, "fn partial()", 1), (lab, "fn seal()", 1),
+++        (lab, "fn json_escape(", 1), (scene, 'super::lab218::mark("scene_build_start"', 1),
++         (scene, "super::lab218::log_rt(d, ray::support(d))", 1),
++         (scene, "super::lab218::freeze_resources([", 1),
++         (build, "mod lab219_build;", 1), (build, "lab219_build::generate();", 1),
++diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/patch.py ./patch.py
++--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/patch.py	2026-12-20 02:11:39
+++++ ./patch.py	2026-12-20 02:43:22
++@@ -1,13 +1,14 @@
++-"""C03 · Duo 219 R1 public wiring patch.
+++"""C03 · Duo 219 R2 public wiring patch (full draft; independent of R1).
++ 
++-    apply(root: pathlib.Path, hooks: bool = True) -> list[str]
++-    revert(root: pathlib.Path) -> list[str]
+++    apply(root, hooks="R2" | {"I2": path, "I1": path} | None) -> list[str]
+++    revert(root) -> list[str]
++ 
++-`root` is a clone of D/baseline/src218 under D/work/. Composition order is
++-I2.apply -> I1.apply -> V1.apply -> C03.apply. With hooks=True, C03.apply first
++-calls I2 then I1 `apply_hooks(root)` (once each), then makes its own edits.
++-Every anchor must match exactly once or nothing is written. No top-level side
++-effects; no bytecode is written.
+++`root` is a clone of D/baseline/src218 strictly below D/work/. Composition
+++order is I2.apply -> I1.apply -> V1.apply -> C03.apply. C03.apply calls the
+++same-round (or explicitly given) I2 then I1 `apply_hooks(root)` once each,
+++skipping one whose marker is already present, and undoes I2's hooks if I1's
+++fail. R1 hooks are never read implicitly. Every anchor must match exactly once
+++or nothing is written. No top-level side effects; no bytecode is written.
++ """
++ from __future__ import annotations
++ 
++@@ -17,7 +18,12 @@
++ import sys
++ 
++ HERE = pathlib.Path(__file__).resolve().parent
++-JOBS = HERE.parent  # D/jobs/01/R1
+++ROUND = HERE.parent  # D/jobs/01/R2
+++D = HERE.parents[3]  # .../R02
+++HOOK_MARK = {  # file, marker that proves the hooks are in
+++    "I2": ("graphics/src/apple/render.rs", "// I2-219 submission"),
+++    "I1": ("graphics/src/apple/mod.rs", "mod meter;"),
+++}
++ SRC = HERE / "src"
++ EDITS = SRC / "edits"
++ TAIL_MARK = "// 219 (C03) · library choice, frozen fingerprints and device RT log."
++@@ -58,6 +64,12 @@
++             "        ]);\n"
++             "        Ok(Self {\n",
++         ),
+++        (
+++            "graphics/src/apple/scene.rs",
+++            "        let start = Instant::now();\n        let bake = Bake::Survey;\n",
+++            "        let start = Instant::now();\n        super::lab218::mark(\"scene_build_start\", \"\");\n"
+++            "        let bake = Bake::Survey;\n",
+++        ),
++         ("graphics/build.rs", "mod cloud_map;\n", "mod cloud_map;\nmod lab219_build;\n"),
++         (
++             "graphics/build.rs",
++@@ -94,19 +106,61 @@
++         sys.dont_write_bytecode = old
++ 
++ 
++-def _hooks(root: pathlib.Path, log: list[str]) -> None:
++-    for who in ("I2", "I1"):
++-        p = JOBS / who / "patch.py"
+++def _hook_paths(hooks) -> dict[str, pathlib.Path]:
+++    if hooks == "R2":
+++        return {w: ROUND / w / "patch.py" for w in ("I2", "I1")}
+++    if isinstance(hooks, dict) and set(hooks) == {"I2", "I1"}:
+++        return {w: pathlib.Path(hooks[w]).resolve() for w in ("I2", "I1")}
+++    raise RuntimeError('hooks must be "R2", {"I2": path, "I1": path} or None')
+++
+++
+++def _hooks(root: pathlib.Path, hooks, log: list[str]) -> list:
+++    """Applies I2 then I1 hooks. Returns modules applied in this call."""
+++    paths = _hook_paths(hooks)
+++    for who, p in paths.items():
++         if not p.is_file():
++-            raise RuntimeError(f"{who}/patch.py missing: run with hooks=False only if the main thread waives {who}")
++-        mod = _load(p, f"c03_hooks_{who.lower()}")
+++            raise RuntimeError(f"{who} hooks {p} missing (R1 is never used implicitly)")
+++        if "/R1/" in p.as_posix() and hooks == "R2":
+++            raise RuntimeError(f"{who} hooks resolve into R1: {p}")
+++    done = []
+++    for who, p in paths.items():
+++        rel, mark = HOOK_MARK[who]
+++        if mark in _read(root / rel):
+++            log.append(f"hooks {who} already present ({mark!r}), skipped")
+++            continue
+++        mod = _load(p, f"c03_hooks_{who.lower()}_{hashlib.sha256(str(p).encode()).hexdigest()[:8]}")
++         fn = getattr(mod, "apply_hooks", None)
++         if fn is None:
++-            raise RuntimeError(f"{who}/patch.py has no apply_hooks(root)")
++-        fn(root)
++-        log.append(f"hooks {who} applied")
+++            raise RuntimeError(f"{who}: {p} has no apply_hooks(root)")
+++        try:
+++            fn(root)
+++        except Exception as e:
+++            for m in reversed(done):  # atomic: undo hooks applied in this call
+++                undo = getattr(m, "revert_hooks", None)
+++                if undo is None:
+++                    raise RuntimeError(f"{who} hooks failed ({e}); earlier hooks cannot be reverted, re-clone root") from e
+++                undo(root)
+++            raise RuntimeError(f"{who} hooks failed, earlier hooks reverted: {e}") from e
+++        if mark not in _read(root / rel):
+++            raise RuntimeError(f"{who} apply_hooks returned but marker {mark!r} is absent")
+++        done.append(mod)
+++        log.append(f"hooks {who} applied {p} sha256={hashlib.sha256(p.read_bytes()).hexdigest()}")
+++    return done
++ 
++ 
+++def _guard(root: pathlib.Path) -> None:
+++    """root must be a real directory strictly below D/work (N01-R1-05)."""
+++    work = D / "work"
+++    r = pathlib.Path(root).absolute()
+++    if r.resolve() != r or work.resolve() != work or work not in r.parents:
+++        raise RuntimeError(f"{root}: expected a non-linked clone below {work}")
+++
+++
+++def _private(p: pathlib.Path) -> None:
+++    if p.is_symlink() or p.resolve() != p or (p.exists() and p.stat().st_nlink != 1):
+++        raise RuntimeError(f"{p}: not a private clone file (link)")
+++
+++
++ def _plan(root: pathlib.Path, forward: bool) -> dict[pathlib.Path, str]:
++     files: dict[pathlib.Path, str] = {}
++ 
++@@ -139,21 +193,25 @@
++     return files
++ 
++ 
++-def apply(root: pathlib.Path, hooks: bool = True) -> list[str]:
++-    root = pathlib.Path(root).resolve()
+++def apply(root: pathlib.Path, hooks="R2") -> list[str]:
+++    root = pathlib.Path(root).absolute()
+++    _guard(root)
++     if not (root / "graphics/src/apple/lab218.rs").is_file():
++         raise RuntimeError(f"{root} is not a src218 clone")
++-    if "D/baseline" in str(root) or "/baseline/" in str(root):
++-        raise RuntimeError("refusing to patch the read-only baseline")
++     for rel,diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/edits/10_lab_head.new ./src/edits/10_lab_head.new
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/edits/10_lab_head.new	2026-12-20 02:13:38
++++ ./src/edits/10_lab_head.new	2026-12-20 02:42:44
+@@ -61,12 +61,15 @@
+ static REQUESTED: OnceLock<String> = OnceLock::new();
+ static TRIAL: OnceLock<bool> = OnceLock::new();
+ static RT_OFF: OnceLock<bool> = OnceLock::new();
++static RECOVER: OnceLock<bool> = OnceLock::new();
+ pub(super) fn init(args:&[String], trial:bool) {
+     let (arm, raw) = Arm::from_args(args, trial);
+     let arm = *ACTIVE.get_or_init(|| arm);
+     REQUESTED.get_or_init(|| raw);
+     TRIAL.get_or_init(|| trial);
+     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
++    RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
++    diag_init(args);
+     if trial {
+         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
+             requested(), arm.library_dir().unwrap_or("A"), table::STATE);
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/edits/20_pipe_libs.new ./src/edits/20_pipe_libs.new
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/edits/20_pipe_libs.new	2026-12-20 02:10:43
++++ ./src/edits/20_pipe_libs.new	2026-12-20 02:41:41
+@@ -16,19 +16,26 @@
+         mut build: impl FnMut(&str) -> Result<T, String>,
+     ) -> Result<T, String> {
+         use super::lab218 as lab;
++        let clock = lab::diag_clock();
+         let p = lab::pick(lib, a);
+-        match build(p.src) {
+-            Ok(t) if lab::freeze(lib, p) => Ok(t),
+-            // A different choice froze first: drop this one, use the snapshot.
+-            Ok(_) => build(lab::pick(lib, a).src),
++        let (t, used) = match build(p.src) {
++            Ok(t) => (t, p),
+             Err(e) if p.origin != "A" => {
+                 eprintln!("Duo219 {lib:?} {} compile failed, using A: {e}", p.origin);
+-                let t = build(a)?;
+-                lab::freeze(lib, lab::fallback(lib, a));
+-                Ok(t)
++                (build(a)?, lab::fallback(lib, a))
+             }
+-            Err(e) => Err(e),
+-        }
++            Err(e) => return Err(e),
++        };
++        // A different record froze first (another thread or an earlier
++        // fallback): discard this build and compile the frozen source, so a
++        // library never has two generations in one process (N01-R1-11).
++        let t = if lab::freeze(lib, used) { t } else {
++            let f = lab::pick(lib, a);
++            lab::diag_lib(lib, f.origin, "refrozen", clock);
++            return build(f.src);
++        };
++        lab::diag_lib(lib, used.origin, used.note, clock);
++        Ok(t)
+     }
+ 
+     fn library(d: &DeviceRef, rt: bool, lib: super::lab218::Lib, a: &'static str) -> Result<Self, String> {
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab218_head.rs ./src/lab218_head.rs
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab218_head.rs	2026-12-20 02:13:38
++++ ./src/lab218_head.rs	2026-12-20 02:41:31
+@@ -61,12 +61,15 @@
+ static REQUESTED: OnceLock<String> = OnceLock::new();
+ static TRIAL: OnceLock<bool> = OnceLock::new();
+ static RT_OFF: OnceLock<bool> = OnceLock::new();
++static RECOVER: OnceLock<bool> = OnceLock::new();
+ pub(super) fn init(args:&[String], trial:bool) {
+     let (arm, raw) = Arm::from_args(args, trial);
+     let arm = *ACTIVE.get_or_init(|| arm);
+     REQUESTED.get_or_init(|| raw);
+     TRIAL.get_or_init(|| trial);
+     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
++    RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
++    diag_init(args);
+     if trial {
+         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
+             requested(), arm.library_dir().unwrap_or("A"), table::STATE);
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab218_tail.rs ./src/lab218_tail.rs
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab218_tail.rs	2026-12-20 02:13:23
++++ ./src/lab218_tail.rs	2026-12-20 02:41:31
+@@ -23,8 +23,9 @@
+     pub note: &'static str,
+ }
+ impl Pick {
++    /// Content identity (build-time sha), not string addresses (N01-R1-11).
+     fn same(&self, o: &Pick) -> bool {
+-        std::ptr::eq(self.src, o.src) && self.origin == o.origin && self.note == o.note
++        self.sha == o.sha && self.origin == o.origin && self.note == o.note
+     }
+ }
+ static FROZEN: [OnceLock<Pick>; 6] =
+@@ -71,6 +72,53 @@
+ pub(super) fn lib_origin(id: u8) -> &'static str {
+     FROZEN.get(id as usize).and_then(OnceLock::get).map_or("-", |p| p.origin)
+ }
++pub(super) fn lib_note(id: u8) -> &'static str {
++    FROZEN.get(id as usize).and_then(OnceLock::get).map_or("", |p| p.note)
++}
++/// One library: its origin, "A!missing" / "A!compile" for a fallback, "-" if not loaded.
++pub(super) fn actual_for(id: u8) -> &'static str {
++    match FROZEN.get(id as usize).and_then(OnceLock::get) {
++        None => "-",
++        Some(p) if p.note == "missing" => "A!missing",
++        Some(p) if p.note == "compile" => "A!compile",
++        Some(p) => p.origin,
++    }
++}
++/// Why loaded RT libraries differ from the arm: "" none, "missing" only
++/// deliberately absent variants, "compile" if any variant failed to compile.
++pub(super) fn partial() -> &'static str {
++    let want = arm().library_dir().unwrap_or("A");
++    let off: Vec<&Pick> = FROZEN[1..].iter().filter_map(OnceLock::get).filter(|p| p.origin != want).collect();
++    if off.iter().any(|p| p.note == "compile") {
++        "compile"
++    } else if off.is_empty() {
++        ""
++    } else {
++        "missing"
++    }
++}
++fn fnv(h: &mut u64, s: &str) {
++    for b in s.bytes().chain([0xff]) {
++        *h ^= u64::from(b);
++        *h = h.wrapping_mul(0x100000001b3);
++    }
++}
++/// Generation seal for recovery checks: identical before and after a meter
++/// run only if no library or resource record changed.
++pub(super) fn seal() -> String {
++    let mut h: u64 = 0xcbf29ce484222325;
++    fnv(&mut h, requested());
++    fnv(&mut h, &actual());
++    for id in 0..6u8 {
++        fnv(&mut h, lib_origin(id));
++        fnv(&mut h, lib_sha(id));
++        fnv(&mut h, lib_note(id));
++    }
++    fnv(&mut h, resources());
++    format!("{h:016x}")
++}
++/// Unconditional summary line (meter recovery runs with TRIAL=false).
++pub(super) fn announce() { eprintln!("{}", summary()); }
+ /// Arm in effect: the arm name when every loaded RT library came from the
+ /// expected source, "A" when a library arm runs none of its variants, and
+ /// "<arm>*" when only some libraries were swapped.
+@@ -104,7 +152,8 @@
+     if *f != fp {
+         eprintln!("Duo219 stale resources rejected={fp} frozen={f}");
+     }
+-    if TRIAL.get().copied().unwrap_or(false) {
++    mark("scene_build_end", &format!("res={}", resources()));
++    if TRIAL.get().copied().unwrap_or(false) || RECOVER.get().copied().unwrap_or(false) {
+         eprintln!("{}", summary());
+     }
+ }
+@@ -138,6 +187,7 @@
+         )
+     });
+     eprintln!("SkyArc219 device {caps}");
++    mark("rt_gate", if gate.is_ok() { "ok" } else { "off" });
+     gate.is_ok()
+ }
+ pub(super) fn rt_caps() -> &'static str { RT_CAPS.get().map_or("", String::as_str) }
+@@ -158,7 +208,7 @@
+ }
+ #[allow(dead_code)] // read by I1/I2 hooks
+ pub(super) fn meta_json() -> String {
+-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
++    let esc = json_escape;
+     let mut libs = String::new();
+     for id in 0..6u8 {
+         let p = FROZEN[id as usize].get();
+@@ -166,6 +216,54 @@
+         libs += &format!("\"{}\":{{\"id\":{id},\"loaded\":{},\"origin\":\"{}\",\"sha256\":\"{}\",\"note\":\"{}\"}}",
+             LIB_NAMES[id as usize], p.is_some(), lib_origin(id), lib_sha(id), p.map_or("", |p| p.note));
+     }
+-    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"rt\":\"{}\"}}",
+-        esc(requested()), esc(&actual()), table::A_SHA[6], resources(), table::STATE, esc(rt_caps()))
++    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"partial\":\"{}\",\"seal\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"rt\":\"{}\"}}",
++        esc(requested()), esc(&actual()), partial(), seal(), table::A_SHA[6], resources(), table::STATE, esc(rt_caps()))
++}
++
++/// Full JSON string escape, control characters as \u00XX (N01-R1-11).
++fn json_escape(s: &str) -> String {
++    let mut o = String::with_capacity(s.len());
++    for c in s.chars() {
++        match c {
++            '"' => o.push_str("\\\""),
++            '\\' => o.push_str("\\\\"),
++            c if (c as u32) < 0x20 || c == '\u{7f}' => o.push_str(&format!("\\u{:04x}", c as u32)),
++            c => o.push(c),
++        }
++    }
++    o
++}
++
++// --- opt-in load diagnostics (`--diag219 load`) ------------------------------
++// Off by default: no clock reads, no allocation, no output.
++static DIAG: OnceLock<std::time::Instant> = OnceLock::new();
++static LOAD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++fn diag_init(args: &[String]) {
++    if args.windows(2).any(|w| w[0] == "--diag219" && w[1] == "load") {
++        DIAG.get_or_init(std::time::Instant::now);
++        mark("init", "");
++    }
++}
++pub(super) fn diag_on() -> bool { DIAG.get().is_some() }
++pub(super) fn mark(phase: &str, extra: &str) {
++    let Some(t0) = DIAG.get() else { return };
++    let ms = t0.elapsed().as_secs_f64() * 1e3;
++    let line = format!("{{\"phase\":\"{}\",\"ms\":{ms:.3},\"extra\":\"{}\"}}", json_escape(phase), json_escape(extra));
++    eprintln!("Duo219 load phase={phase} ms={ms:.3} {extra}");
++    if let Ok(mut v) = LOAD.lock() { v.push(line); }
++}
++/// Starts a library compile timer only when diagnostics are on.
++pub(super) fn diag_clock() -> Option<std::time::Instant> {
++    diag_on().then(std::time::Instant::now)
++}
++pub(super) fn diag_lib(lib: Lib, origin: &str, note: &str, t: Option<std::time::Instant>) {
++    if let Some(t) = t {
++        mark(&format!("lib_{}", LIB_NAMES[lib as usize]),
++            &format!("origin={origin} note={note} compile_ms={:.3}", t.elapsed().as_secs_f64() * 1e3));
++    }
++}
++#[allow(dead_code)] // read by I2 exports when present
++pub(super) fn load_json() -> String {
++    let v = LOAD.lock().map(|v| v.join(",")).unwrap_or_default();
++    format!("{{\"schema\":1,\"enabled\":{},\"phases\":[{v}]}}", diag_on())
+ }
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab219_build.rs ./src/lab219_build.rs
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/src/lab219_build.rs	2026-12-20 02:09:32
++++ ./src/lab219_build.rs	2026-12-20 02:42:02
+@@ -31,6 +31,20 @@
+     println!("cargo:rerun-if-changed=lab219_build.rs");
+     println!("cargo:rerun-if-env-changed=SKYARC_EXPERIMENT219");
+     println!("cargo:rerun-if-changed=src/apple/bench219");
++    // N01-R1-02: directory mtimes do not change on in-place edits, so list
++    // every arm directory and every file explicitly.
++    let dir = std::path::Path::new("src/apple/bench219");
++    for arm in ARMS {
++        let a = dir.join(arm);
++        if a.is_dir() {
++            println!("cargo:rerun-if-changed={}", a.display());
++            if let Ok(rd) = fs::read_dir(&a) {
++                for e in rd.flatten() {
++                    println!("cargo:rerun-if-changed={}", e.path().display());
++                }
++            }
++        }
++    }
+     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+     let off = matches!(
+@@ -144,31 +158,104 @@
+     (t, man)
+ }
+ 
+-/// Lines that start an MSL entry point in the naga output: `vertex T name(`.
+-pub fn entries(src: &str) -> Vec<&str> {
+-    let mut v: Vec<&str> = src
+-        .lines()
+-        .filter_map(|l| {
+-            let rest = l
+-                .strip_prefix("vertex ")
+-                .or_else(|| l.strip_prefix("fragment "))
+-                .or_else(|| l.strip_prefix("kernel "))?;
+-            let name = rest.split('(').next()?.split_whitespace().last()?;
+-            Some(name)
+-        })
+-        .collect();
++/// Removes `//` and `/* */` comments (string literals kept), then joins
++/// whitespace before `(` so `name (` and `name(` compare equal.
++pub fn normalize(src: &str) -> String {
++    let b = src.as_bytes();
++    let mut o = String::with_capacity(src.len());
++    let mut i = 0;
++    while i < b.len() {
++        if b[i] == b'"' {
++            let s = i;
++            i += 1;
++            while i < b.len() && b[i] != b'"' {
++                i += if b[i] == b'\\' { 2 } else { 1 };
++            }
++            i = (i + 1).min(b.len());
++            o.push_str(&src[s..i]);
++        } else if b[i..].starts_with(b"//") {
++            while i < b.len() && b[i] != b'\n' {
++                i += 1;
++            }
++        } else if b[i..].starts_with(b"/*") {
++            i += 2;
++            while i < b.len() && !b[i..].starts_with(b"*/") {
++                i += 1;
++            }
++            i = (i + 2).min(b.len());
++            o.push(' ');
++        } else {
++            let ch = src[i..].chars().next().unwrap();
++            o.push(ch);
++            i += ch.len_utf8();
++        }
++    }
++    let mut n = String::with_capacity(o.len());
++    let mut pending = String::new();
++    for ch in o.chars() {
++        if ch.is_whitespace() {
++            pending.push(ch);
++        } else {
++            if ch != '(' {
++                n.push_str(&pending);
++            }
++            pending.clear();
++            n.push(ch);
++        }
++    }
++    n.push_str(&pending);
++    n
++}
++
++/// MSL entry points on normalized text: `[[attr]]* (vertex|fragment|kernel) T name(`,
++/// allowing leading whitespace, attributes and signatures across lines.
++pub fn entries(src: &str) -> Vec<String> {
++    let t = normalize(src);
++    let words: Vec<&str> = t.split(|c: char| c.is_whitespace()).filter(|w| !w.is_empty()).collect();
++    let mut v = Vec::new();
++    for (k, w) in words.iter().enumerate() {
++        let kw = w.trim_start_matches(|c: char| c == ']' || c == '[' || c == ';' || c == '}');
++        if !matches!(kw, "vertex" | "fragment" | "kernel") {
++            continue;
++        }
++        // Statement start: previous token ends a statement/attribute, or none.
++        let prev_ok = k == 0 || {
++            let p = words[k - 1];
++            p.ends_with(';') || p.ends_with('}') || p.ends_with("]]") || p.starts_with('#') || p.ends_with('{')
++        };
++        if !prev_ok {
++            continue;
++        }
++        for w2 in &words[k + 1..(k + 6).min(words.len())] {
++            if let Some((name, _)) = w2.split_once('(') {
++                let name = name.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
++                if !name.is_empty() {
++                    v.push(name.to_string());
++                }
++                break;
++            }
++        }
++    }
+     v.sort_unstable();
+     v.dedup();
+     v
+ }
+ 
+-/// Hard rejects: binding-visible structure the app relies on. Soft warnings
+-/// (count changes the variant author must explain) are returned as text.
++const ORDER: &str = "distance == closest && candidate < index";
++
++/// Hard rejects: binding-visible structure the app relies on, judged on
++/// comment-free text. Soft warnings (count changes the author must explain)
++/// are returned as text.
+ pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
+-    let v = std::str::from_utf8(bytes).map_err(|_| "not utf-8".to_string())?;
+-    if v.trim().is_empty() {
++    let raw = std::str::from_utf8(bytes).map_err(|_| "not utf-8".to_string())?;
++    if raw.trim().is_empty() {
+         return Err("empty".into());
+     }
++    let v = normalize(raw);
++    let an = normalize(a);
++    if v.trim().is_empty() {
++        return Err("only comments".into());
++    }
+     if v.contains("flight_hit(") || v.contains("relief_hit(") {
+         return Err("software tracing".into());
+     }
+@@ -180,11 +267,14 @@
+     }
+     for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
+         let s = format!("primitive_acceleration_structure {name}");
+-        if a.contains(&s) && !v.contains(&s) {
++        if an.contains(&s) && !v.contains(&s) {
+             return Err(format!("missing {name}"));
+         }
+     }
+-    let have = entries(v);
++    if an.contains(ORDER) && !v.contains(ORDER) {
++        return Err("missing equal-distance id order".into());
++    }
++    let have = entries(raw);
+     for e in entries(a) {
+         if have.binary_search(&e).is_err() {
+             return Err(format!("missing entry {e}"));
+@@ -198,9 +288,13 @@
+         "accept_any_intersection(true)",
+         "forced_opacity::non_opaque",
+     ] {
+-        let (x, y) = (a.matches(pat).count(), v.matches(pat).count());
++        let (x, y) = (an.matches(pat).count(), v.matches(pat).count());
+         if x != y {
+             let _ = write!(warn, " warn:{}={y}/A{x}", pat.trim_end_matches('('));
++        }
++        let r = raw.matches(pat).count();
++        if r != y {
++            let _ = write!(warn, " warn:{}-in-comments={}", pat.trim_end_matches('('), r as i64 - y as i64);
+         }
+     }
+     Ok(warn)
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/lab_run.rs.in ./tests/lab_run.rs.in
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/lab_run.rs.in	2026-12-20 02:15:52
++++ ./tests/lab_run.rs.in	2026-12-20 02:42:34
+@@ -6,9 +6,11 @@
+         "G" => vec!["app".into(),"--experiment219".into(),"G".into()],
+         "VS" => vec!["app".into(),"--experiment219".into(),"VS".into()],
+         "normal" => vec!["app".into(),"--experiment219".into(),"G".into()],
++        "ctrl" => vec!["app".into(),"--experiment219".into(),"G\n\t\u{1}".into(),"--diag219".into(),"load".into()],
++        "recover" => vec!["app".into(),"--meter-recover".into(),"nora".into()],
+         _ => vec!["app".into()],
+     };
+-    init(&args, mode != "normal");
++    init(&args, !matches!(mode.as_str(), "normal" | "recover"));
+     let p = pick(Lib::Hardware, hw);
+     println!("pick hw origin={} sha={} note={:?} isA={}", p.origin, &p.sha[..12], p.note, std::ptr::eq(p.src, hw));
+     assert!(freeze(Lib::Hardware, p));
+@@ -24,9 +26,15 @@
+     println!("actual={} requested={} raster={}", actual(), requested(), lib_origin(0));
+     println!("{}", summary());
+     println!("{}", meta_json());
++    let seal1 = seal(); assert_eq!(seal1, seal()); assert_eq!(seal1.len(), 16);
++    println!("partial={:?} actual_for1={} actual_for2={} seal={seal1}", partial(), actual_for(1), actual_for(2));
++    println!("{}", load_json());
+     match mode.as_str() {
+-        "G" => { assert_eq!(p.origin,"G"); assert_eq!(d.note,"missing"); assert_eq!(actual(),"G*"); assert_eq!(lib_origin(0),"A"); }
+-        "VS"|"A" => { assert_eq!(actual(), if mode=="VS" {"VS"} else {"A"}); assert!(std::ptr::eq(p.src,hw)); }
++        "ctrl" => { assert!(meta_json().contains("\\u000a") && meta_json().contains("\\u0001")); assert!(diag_on()); assert!(load_json().contains("\"phase\":\"init\"")); assert_eq!(actual(),"A"); }
++        "recover" => { assert!(!diag_on()); assert_eq!(load_json(), "{\"schema\":1,\"enabled\":false,\"phases\":[]}"); }
++        "G" => { assert_eq!(p.origin,"G"); assert_eq!(d.note,"missing"); assert_eq!(actual(),"G*"); assert_eq!(lib_origin(0),"A");
++            assert_eq!(partial(),"missing"); assert_eq!(actual_for(1),"G"); assert_eq!(actual_for(2),"A!missing"); assert_eq!(actual_for(5),"-"); }
++        "VS"|"A" => { assert_eq!(partial(),""); assert_eq!(actual(), if mode=="VS" {"VS"} else {"A"}); assert!(std::ptr::eq(p.src,hw)); }
+         "normal" => { assert_eq!(arm(), Arm::A); assert_eq!(actual(),"A"); assert_eq!(requested(),"G(untrialled)"); }
+         _ => {}
+     }
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/run.sh ./tests/run.sh
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/run.sh	2026-12-20 02:15:52
++++ ./tests/run.sh	2026-12-20 02:42:34
+@@ -4,8 +4,8 @@
+ H=${0:A:h}; C=${H:h}; U=$C/tmp/ut; mkdir -p $U; export TMPDIR=$C/tmp PYTHONDONTWRITEBYTECODE=1
+ R=/Volumes/SkyArcStorage/Library/render013/rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+ cd $U
+-$R --edition 2021 -O $H/t_build.rs -o t_build && ./t_build | tail -1      # writes out/ and table.rs
++$R --edition 2021 -O $H/t_build.rs -o t_build && ./t_build | tail -2      # writes out/ and table.rs
+ python3 -B $H/mk_lab_harness.py && cp $H/t_lab.rs .
+ OUT_DIR=$U/out $R --edition 2021 t_lab.rs -o t_lab
+-for m in G VS A normal; do ./t_lab $m | grep MODE; done
++for m in G VS A normal ctrl recover; do ./t_lab $m > $m.log 2>&1; grep MODE $m.log; grep '^{"schema":1,"requested"' $m.log | python3 -c 'import json,sys; [json.loads(l) for l in sys.stdin]; print("  json ok")'; done
+ OUT_DIR=$U/out $R --edition 2021 --test t_lab.rs -o t_lab_test && ./t_lab_test | tail -1
+diff -ruN --exclude tmp --exclude api.md --exclude report.md --exclude t_lab.rs /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/t_build.rs ./tests/t_build.rs
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/01/R1/C03/tests/t_build.rs	2026-12-20 02:15:52
++++ ./tests/t_build.rs	2026-12-20 02:42:18
+@@ -29,7 +29,7 @@
+     assert!(m.contains("accept G hardware") && m.contains("same-as-A"));
+     assert!(m.contains("reject G daylight missing entry terrain_fs"));
+     assert!(m.contains("reject G clear_dusk empty"));
+-    assert!(m.contains("accept G nocturnal") && m.contains("warn:tracer.intersect=6/A5"));
++    assert!(m.contains("accept G nocturnal") && m.contains("tracer.intersect-in-comments=1"));
+     assert!(m.contains("reject G night missing nativeRelief"));
+     assert!(m.contains("reject G extra.metal unknown file"));
+     assert!(m.contains("reject FS hardware software tracing"));
+@@ -39,6 +39,19 @@
+     assert!(m2.starts_with("state off") && !t2.contains("include_str!"));
+     let (t3, _) = b::build(d, out, false, false);
+     assert!(t3.contains("\"native-off\"") && !t3.contains("include_str!"));
++    // N01-R1-11 counter-examples
++    let ok = |v: String| b::validate(v.as_bytes(), &hw);
++    assert!(ok(hw.clone() + "\n// commit_triangle_intersection( is banned\n/* flight_hit( */\n").is_ok(), "comment must not reject");
++    assert_eq!(ok(hw.clone() + "\nvoid x(){ commit_triangle_intersection (); }\n"), Err("commit_triangle_intersection".to_string()));
++    let ml = hw.replacen("fragment tree_fsOutput tree_fs(", "  [[early_fragment_tests]]\n  fragment\n  tree_fsOutput\n  tree_fs (", 1);
++    assert_ne!(ml, hw);
++    assert!(ok(ml).is_ok(), "multi-line entry must pass");
++    assert_eq!(ok(hw.replace("distance == closest && candidate < index", "distance <= closest")), Err("missing equal-distance id order".to_string()));
++    assert_eq!(ok(hw.replace("terrain_fs(", "terrain_fs_off(") + "\n// fragment X terrain_fs(\n"), Err("missing entry terrain_fs".to_string()));
++    let w = ok(hw.clone() + "\n// tracer.intersect(\n").unwrap();
++    assert!(w.contains("tracer.intersect-in-comments=1") && !w.contains("=6/A5"), "{w}");
++    for f in b::LIBS { let a = fs::read_to_string(out.join(format!("{}.metal", f.0))).unwrap(); assert_eq!(b::entries(&a).len(), 53, "{}", f.0); }
++    println!("N01 counter-examples OK");
+     fs::write("table.rs", &t).unwrap();
+     println!("BUILD OK");
+ }

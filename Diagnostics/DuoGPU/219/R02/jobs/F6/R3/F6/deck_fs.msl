@@ -1,0 +1,79 @@
+    const float part = s.part;
+    const metal::float3 p = s.local;
+    const metal::float3 n = metal::normalize(s.n);
+    const metal::float3 eye = metal::normalize(g.eye.xyz - s.p);
+    if (part >= 11.0 && part <= 13.0 && p.z > -0.613) {
+        const metal::float2 uv = (p.xy - metal::float2((part - 12.0) * 0.338, -0.297)) / metal::float2(0.125);
+        const float bezel = metal::smoothstep(0.82, 1.0, metal::max(metal::abs(uv.x), metal::abs(uv.y)));
+        const float coat = (0.12 + bezel) * (0.06 + 0.84 * metal::pow(1.0 - sat(metal::dot(n, eye)), 3.0));
+        const metal::float3 sky = metal::min(skyBase(metal::reflect(-eye, n), g, noise_tex, repeat_samp, twilight_map), metal::float3(1.0));
+        const metal::float3 screen = display(uv, part, g, repeat_samp, height_tex, letters);
+        const float lens = 1.0 - 0.14 * bezel - 0.06 * metal::dot(uv, uv);
+        const metal::float3 edge = metal::float3(0.014, 0.074, 0.077) * g.page.w * bezel * (0.43 + 0.49 * uv.y);
+        return tonemap(screen * 1.32 * g.page.w * lens + coat * sky * 0.53 + edge);
+    }
+    if (part == 25.0 || part == 26.0) {
+        const bool right = part == 26.0;
+        const metal::float2 uv = (p.xy - metal::float2(right ? 0.224 : -0.224, -0.548)) / metal::float2(0.052);
+        const metal::float3 coat = skyBase(metal::reflect(-eye, n), g, noise_tex, repeat_samp, twilight_map)
+            * 0.053 * (1.0 + 0.42 * uv.y);
+        return tonemap(standby(uv, right, g, repeat_samp, letters) + coat);
+    }
+    if (part == 15.0) return tonemap(s.paint.xyz * 1.53 * g.page.w);
+    if (part >= 19.0 && part <= 21.0) {
+        const bool moving = g.controls.w > 0.016 && g.controls.w < 0.985;
+        const float wheel = metal::float3(g.flap.z, g.system.xz)[static_cast<uint>(part - 19.0)];
+        const metal::float3 state = g.controls.w >= 0.985
+            ? mint * (0.77 + 0.76 * sat(wheel * 7.0)) : metal::float3(0.034, 0.07, 0.072);
+        return tonemap((moving ? amber * (0.62 + 0.42 * metal::sin(g.eye.w * 15.0)) : state) * g.page.w);
+    }
+    if (part == 22.0) {
+        const metal::float3 lamp = g.panel.w > 1.0 ? metal::float3(1.52, 0.68704, 0.05624) : metal::float3(0.08, 0.05, 0.025);
+        return tonemap(lamp * g.page.w);
+    }
+
+    // Only the remaining physical materials need a sun half vector.
+    const float nh = sat(metal::dot(n, metal::normalize(g.sun.xyz + eye)));
+    const float up = sat(metal::dot(n, g.body[1].xyz));
+    const float rough = s.paint.w;
+    const metal::float2 brush = metal::float2(p.x + p.z * 0.44, p.y + p.z * 0.76);
+    const float grain = 1.0 - metal::smoothstep(0.0005, 0.0032, metal::length(metal::fwidth(brush)));
+    const metal::float2 wave = rotate(brush, 0.72) * 1580.0;
+    const float threads = metal::cos(wave.x) * metal::sin(wave.y);
+    const float weave = 1.0 - metal::smoothstep(0.064, 0.19, metal::abs(rough - 0.56));
+    const float metallic = 0.67 + 0.32 * (1.0 - metal::smoothstep(0.24, 0.63, rough));
+    const float fibre = 0.91 + 0.17 * noise(brush * 422.0, noise_tex, repeat_samp) + weave * threads * 0.185 * grain;
+    const float striation = 1.0 + grain * 0.23 * metallic * (noise(brush * metal::float2(23.0, 700.0), noise_tex, repeat_samp) - 0.5);
+    const bool noSun = no_direct_sun(g);
+    float reach = 0.0;
+    if (!noSun) reach = deck_light(p, g);
+    const float sun = sat(metal::dot(n, g.sun.xyz)) * reach;
+    const float rim = metal::pow(1.0 - sat(metal::dot(n, eye)), 3.0);
+    const metal::float3 r = metal::reflect(-eye, n);
+    metal::float3 environment = skyBase(r, g, noise_tex, repeat_samp, twilight_map);
+    const float lacquer = metallic * (0.31 + 0.69 * rim);
+    const metal::float3 weights = metal::float3(0.21, 0.72, 0.07);
+    const metal::float3 steel = metal::mix(metal::float3(metal::dot(s.paint.xyz, weights)), s.paint.xyz, 0.17);
+    const metal::float3 solar = sunColor(g);
+    metal::float3 c = steel * fibre * striation * (metal::float3(0.168, 0.212, 0.25) * (0.74 + 0.76 * up)
+        + solar * (0.4 + 0.54 * up) * sun);
+    c += metal::float3(0.016, 0.026, 0.033) * rim
+        + solar * reach * metal::pow(nh, metal::mix(36.0, 192.0, metallic)) * (0.038 + 0.29 * metallic);
+    const bool night = at_night(g);
+    if (g.optics.x > 0.5 && rough < 0.51 && metal::dot(r, g.body[1].xyz) > 0.14 && (rim > 0.08 || rough < 0.34)) {
+        const metal::float3 origin = g.origin.xyz + s.p + 0.12 * n;
+        if (night) {
+            environment += night_air_reflection(origin, n, r, 0.34, g, noise_tex, repeat_samp, height_tex,
+                twilight_map, nativeScene, surfaceColors, blocks, _buffer_sizes) * 0.85;
+        } else {
+            const CityHit hit = city_ray(origin, r, 620.0, g, nativeScene, surfaceColors, _buffer_sizes);
+            if (hit.d < 620.0) {
+                const float incident = 0.16 + (noSun ? 0.0 : 0.69 * sat(metal::dot(hit.face, g.sun.xyz)));
+                environment = metal::mix(environment, hit.color.xyz * incident, 1.0 - metal::smoothstep(410.0, 620.0, hit.d));
+            }
+        }
+    }
+    const metal::float3 brushed = metal::mix(metal::float3(metal::dot(environment, weights)), environment, 0.34);
+    c += metal::min(brushed, metal::float3(1.4)) * (lacquer * 0.48 + 0.009 * weave) * (1.0 - 0.85 * rough) * striation;
+    c += metal::float3(0.009, 0.021, 0.019) * g.page.w * sat(1.0 - metal::abs(p.z + 0.56) * 5.0) * sat(-p.y * 4.0);
+    return tonemap(c * (night ? metal::float3(0.21, 0.31, 0.49) : metal::float3(1.0)));

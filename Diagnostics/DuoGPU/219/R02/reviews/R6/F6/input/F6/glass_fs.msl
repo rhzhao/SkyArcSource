@@ -1,0 +1,49 @@
+    const metal::float3 delta = s.p - g.eye.xyz;
+    const metal::float4x4 inverseBody = metal::transpose(g.body);
+    const metal::float3 ray = (inverseBody * metal::float4(delta, 0.0)).xyz;
+    const metal::float2 plane = ray.xy * (0.767 / metal::max(0.0001, -ray.z));
+    const metal::float2 q = plane / metal::float2(0.158, 0.106);
+    const metal::float2 up = metal::float2(g.body[0].y, g.body[1].y);
+    const float across = metal::dot(plane, metal::float2(up.y, -up.x)) / metal::max(0.0001, metal::length(up)) / 0.158;
+    const metal::float3 outlook = metal::normalize(delta);
+    const float elevation = metal::asin(metal::clamp(outlook.y, -1.0, 1.0));
+    const float stripe = metal::abs(metal::fract(elevation / 0.08726646 + 0.5) - 0.5);
+    const float bars = metal::abs(across) > 0.14 && metal::abs(across) < 0.32
+        ? 0.86 * (1.0 - metal::smoothstep(0.009, 0.035, stripe)) : 0.0;
+    const float horizontal = line2_(q, metal::float2(-0.046, 0.0), metal::float2(0.046, 0.0), 0.012);
+    const float vertical = line2_(q, metal::float2(0.0, -0.056), metal::float2(0.0, 0.056), 0.014);
+    const float crosshair = metal::max(horizontal, vertical);
+    const metal::float3 speed = (inverseBody * metal::float4(g.direction.xyz, 0.0)).xyz;
+    const metal::float2 fpv = (plane - speed.xy * (0.767 / metal::max(0.05, -speed.z))) / metal::float2(0.106);
+    const float a = line2_(metal::abs(fpv), metal::float2(0.061, 0.0), metal::float2(0.174, 0.0), 0.017);
+    const float b = line2_(fpv, metal::float2(0.0, 0.06), metal::float2(0.0, 0.115), 0.017);
+    const float path = metal::max(metal::max(a, b), 1.0 - metal::smoothstep(0.008, 0.019, metal::abs(metal::length(fpv) - 0.069)));
+    const float sym = metal::max(crosshair, speed.z < -0.25 && g.panel.x > 4.0 ? path : 0.0);
+    const float left = readout((q - metal::float2(-0.647, 0.3)) / metal::float2(0.098, 0.149), g.panel.x, 3);
+    const float right = readout((q - metal::float2(0.647, 0.3)) / metal::float2(0.085, 0.116), g.flight.y, 4);
+    const float top = readout((q - metal::float2(0.0, 0.76)) / metal::float2(0.087, 0.124), g.panel.y, 3);
+    const float x = metal::abs(q.x);
+    const float tick = x > 0.83 && x < 0.91 && metal::abs(q.y) < 0.57
+        && metal::abs(metal::fract(q.y * 7.0) - 0.5) < 0.086 ? 0.79 : 0.0;
+    const float aoa = readout((q - metal::float2(-0.648, -0.335)) / metal::float2(0.082, 0.106), g.aero.y * 57.295779513082322865, 2);
+    const float load = readout((q - metal::float2(0.646, -0.335)) / metal::float2(0.082, 0.106), g.engine.w * 10.0, 2);
+    const float signs = ((g.aero.y < 0.0 && metal::abs(q.x + 0.771) < 0.029 && metal::abs(q.y + 0.335) < 0.009)
+        || (g.engine.w < 0.0 && metal::abs(q.x - 0.52) < 0.029 && metal::abs(q.y + 0.335) < 0.009)) ? 0.8 : 0.0;
+    const float labelA = label4_((q - metal::float2(-0.64, -0.495)) / metal::float2(0.551),
+        metal::uint4(32u, 65u, 79u, 65u), repeat_samp, letters);
+    const float labelG = label4_((q - metal::float2(0.64, -0.495)) / metal::float2(0.551),
+        metal::uint4(32u, 71u, 32u, 32u), repeat_samp, letters);
+    const float decimal = 1.0 - metal::smoothstep(0.012, 0.022, metal::length((q - metal::float2(0.646, -0.39)) * metal::float2(1.46, 1.0)));
+    const float telemetry = metal::max(metal::max(aoa, load), metal::max(signs, metal::max(metal::max(labelA, labelG), decimal)));
+    const float d = metal::max(telemetry, metal::max(tick, metal::max(metal::max(metal::max(bars, sym), metal::max(left, right)), top)));
+    const float rim = sat(0.6 - metal::abs(s.paint.x + s.paint.y * 0.36 + 0.53));
+    const float shade = metal::max(metal::smoothstep(0.18, 0.28, x) * metal::smoothstep(0.17, 0.25, q.y)
+        * (1.0 - metal::smoothstep(0.39, 0.49, q.y)), metal::smoothstep(0.54, 0.65, q.y) * (1.0 - metal::smoothstep(0.86, 0.946, q.y)));
+    const float edge = metal::smoothstep(0.957, 0.997, metal::max(metal::abs(s.paint.x), metal::abs(s.paint.y)));
+    const metal::float3 tint = metal::mix(metal::float3(0.005, 0.041, 0.061), metal::float3(0.216, 0.486, 0.513), edge * 0.49);
+    const float sky = sat(0.83 + outlook.y * 0.74) * (0.37 + 0.63 * g.sun.w);
+    const float surround = metal::abs(x - 0.637);
+    const float backing = (1.0 - metal::smoothstep(0.147, 0.207, surround)) * (1.0 - metal::smoothstep(0.122, 0.19, metal::abs(q.y + 0.343)));
+    const float opacity = 0.112 + 0.078 * rim + metal::max(backing * 0.76, shade) * (0.27 + 0.26 * sky) + edge * 0.18;
+    const metal::float3 projector = metal::float3(0.055, 1.0, 0.39) * g.page.w * (1.0 + 0.115 * sky);
+    return metal::float4(tint * opacity + projector * d, opacity + (1.0 - opacity) * d * 0.94);

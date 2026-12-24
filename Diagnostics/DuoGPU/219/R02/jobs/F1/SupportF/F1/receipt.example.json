@@ -1,0 +1,26 @@
+{
+  "slot": "V1",
+  "kind": "source",
+  "variable": "dispatch",
+  "parent": "FS",
+  "parent_manifest_sha256": "d5eb7ebd2b49170f8c9e80f64e75ec150ebcf6fa472c2d98ebddde6e3f8ab669",
+  "reference_package_sha256": "844f4640fe1f8c8aa91bfbfe6081225b98e3ccc662a2c36fd8e116057e1cd4b7",
+  "inputs": {
+    "hardware": "f6c37875103bc97e81e5528bc6e6ce967927fc2fd5559ccb203fcdf5ad2426b6",
+    "daylight": "7ab76702dddc9dacf2d41ad5768e2f76ca90e5e633ba250b68277d03414c941a",
+    "clear_dusk": "5a5789053a5f4871e38eb5249c1358c01fe5d81275417d2ea66e9c3350abd57e",
+    "nocturnal": "e43a971f29f8a4fb326932745b1884830737b3d78c469d7dad62303d68d4763a",
+    "night": "13e6adecfcc6af3bfa14810bae2373dbdfb2182f88499708ecb6fea8e2fcf9e9"
+  },
+  "outputs": {
+    "hardware": "ef3cc693be908776666f5eb0326b8b585c0fecb8c795acb8d9ef1f7203ce5f08",
+    "daylight": "0ccf92cc732d317c814e8aed4068c2c338552824c24dad56356d882f448a326e",
+    "clear_dusk": "7b8f823af79e0eddd6c501c56a0b0c64d1682a56f1638908291f35a2f58a25c3",
+    "nocturnal": "ebdf68131182a3b5faac37f5439bd35260b7d8d2e8e0f275ae81f22697ee36b6",
+    "night": "edcaabb7926e4b53872cac990c69e7d8ba478adf83d9cc7416c1f9c13f4f3fee"
+  },
+  "state": "synthetic_example_only",
+  "default": "A",
+  "submission_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

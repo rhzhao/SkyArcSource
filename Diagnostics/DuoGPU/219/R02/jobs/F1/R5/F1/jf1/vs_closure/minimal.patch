@@ -1,0 +1,8 @@
+--- a/jf1/vs_closure/patch.py
++++ b/jf1/vs_closure/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 219 R02 / F1 R4 independent JF1-R3-01 vertex control. One frozen 218 A1 source in, one MSL source out.
++"""Build 219 R02 / F1 R5 independent JF1-R3-01 vertex control. One frozen 218 A1 source in, one MSL source out.
+ 
+ No reads or writes on import or transform. The host owns packaging and fallback.
+ """

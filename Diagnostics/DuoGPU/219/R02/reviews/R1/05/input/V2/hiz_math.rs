@@ -1,0 +1,190 @@
+//! CPU half of the VO observation protocol. No dependency on the renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct Query {
+    pub bounds: [f32; 6],
+    pub opaque_static: bool,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Row {
+    pub stamp: [u32; 4],
+    pub meta: [u32; 4],
+    pub z: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<Row>() == 48);
+
+pub const CANDIDATE: u32 = 1;
+const UNTRUSTED: u32 = 2;
+const CLIPPED: u32 = 3;
+const EDGE: u32 = 4;
+const HOLE: u32 = 5;
+const NOT_SEPARATED: u32 = 6;
+pub const MAX_QUERIES: usize = 262_144;
+const MAX_DIM: u32 = 8192;
+
+pub fn solid(part: f32, material: f32) -> bool {
+    part == 3.5 && material.fract() == 0. && matches!(material as i32, 33..=35 | 38..=45 | 60 | 64)
+}
+
+pub fn trusted(mask: &[bool], first: u32, count: u32) -> bool {
+    if first % 3 != 0 || count % 3 != 0 || count == 0 {
+        return false;
+    }
+    first
+        .checked_add(count)
+        .and_then(|end| mask.get((first / 3) as usize..(end / 3) as usize))
+        .is_some_and(|triangles| triangles.iter().all(|&ok| ok))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Level {
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+}
+
+pub struct Layout {
+    pub size: [u32; 2],
+    pub levels: Vec<Level>,
+    pub words: u32,
+}
+
+impl Layout {
+    pub fn new(size: [u32; 2]) -> Option<Self> {
+        let [mut width, mut height] = size;
+        // Bound temporary allocations, 32-bit device addressing and shifts.
+        if !size.iter().all(|n| (1..=MAX_DIM).contains(n)) || width * height > 8_388_608 {
+            return None;
+        }
+        let mut levels = Vec::new();
+        let mut words = 0;
+        loop {
+            width = width.div_ceil(2);
+            height = height.div_ceil(2);
+            levels.push(Level {
+                width,
+                height,
+                offset: words,
+            });
+            words += width * height;
+            if width <= 4 && height <= 4 {
+                break;
+            }
+        }
+        Some(Self {
+            size,
+            levels,
+            words,
+        })
+    }
+
+    // Two uint4s per input. Inclusive tile rectangle then base, stride,
+    // log2(block side), nearest depth bits. A zero shift means retain.
+    pub fn project(&self, vp: &[f32; 16], origin: &[f32; 4], q: Query) -> [u32; 8] {
+        let keep = |reason| [0, 0, 0, 0, 0, 0, 0, reason];
+        let b = q.bounds;
+        if !q.opaque_static
+            || (0..3).any(|i| b[i] > b[i + 3])
+            || b.iter()
+                .chain(&origin[..3])
+                .any(|x| !x.is_finite() || x.abs() >= 65536.)
+            || vp.iter().any(|x| !x.is_finite() || x.abs() >= 65536.)
+        {
+            return keep(UNTRUSTED);
+        }
+
+        // For positive w, bounds on each linear-fractional coordinate follow
+        // from the corners. Bound the *absolute* sum of products, including
+        // both sides of world - origin, not the nearly cancelled result.
+        // A single uniform error box encloses every point of the AABB.
+        let o = origin.map(f64::from);
+        let scale = |i: usize| f64::from(b[i].abs().max(b[i + 3].abs())) + o[i].abs();
+        let m = vp.map(f64::from);
+        let error: [f64; 4] = std::array::from_fn(|r| {
+            let mag = m[r].abs() * scale(0)
+                + m[4 + r].abs() * scale(1)
+                + m[8 + r].abs() * scale(2)
+                + m[12 + r].abs();
+            32. * f64::from(f32::EPSILON) * mag + 1e-12
+        });
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        let mut nearest = 0_f64;
+        for bits in 0..8 {
+            let p = |i: usize| f64::from(b[i + 3 * ((bits >> i) & 1)]) - o[i];
+            let c: [f64; 4] = std::array::from_fn(|r| {
+                m[r] * p(0) + m[4 + r] * p(1) + m[8 + r] * p(2) + m[12 + r]
+            });
+            let w0 = c[3] - error[3];
+            let w1 = c[3] + error[3];
+            // Metal clip volume, including the reverse-Z near plane z = w.
+            if w0 <= 1e-4 || c[2] - error[2] <= 0. || c[2] + error[2] >= w0 {
+                return keep(CLIPPED);
+            }
+            nearest = nearest.max((c[2] + error[2]) / w0);
+            for axis in 0..2 {
+                let a = if axis == 0 { c[axis] } else { -c[axis] };
+                let l = a - error[axis];
+                let h = a + error[axis];
+                lo[axis] = lo[axis].min((l / w0).min(l / w1));
+                hi[axis] = hi[axis].max((h / w0).max(h / w1));
+            }
+        }
+        let mut rect = [0; 4];
+        for i in 0..2 {
+            let dim = f64::from(self.size[i]);
+            let low = ((lo[i] + 1.) * 0.5 * dim).floor() - 2.;
+            let high = ((hi[i] + 1.) * 0.5 * dim).ceil() + 2.;
+            if low <= 0. || high >= dim {
+                return keep(EDGE);
+            }
+            rect[i] = low as u32;
+            rect[i + 2] = high as u32;
+        }
+        let bits = (nearest as f32).to_bits() + 1; // round out even if cast rounded down
+        if f32::from_bits(bits) >= 1. {
+            return keep(CLIPPED);
+        }
+        for (index, layer) in self.levels.iter().enumerate() {
+            let shift = index as u32 + 1;
+            let [x, y, r, s] = rect.map(|p| p >> shift);
+            if r - x <= 3 && s - y <= 3 {
+                return [x, y, r, s, layer.offset, layer.width, shift, bits];
+            }
+        }
+        keep(EDGE)
+    }
+}
+
+// Re-evaluate the strict comparison on CPU. This checks transport and
+// arithmetic, not raster coverage. V3's independent winner test is mandatory.
+pub fn validate(row: &Row, input: &[u32; 8], stamp: [u32; 4], slot: u32) -> bool {
+    let [id, candidate, reason, shift] = row.meta;
+    if row.stamp != stamp || id != slot || shift != input[6] {
+        return false;
+    }
+    if shift == 0 {
+        return candidate == 0
+            && reason == input[7]
+            && matches!(reason, UNTRUSTED | CLIPPED | EDGE)
+            && row.z == [0.; 4];
+    }
+    let [near, far, bias, padding] = row.z;
+    if near.to_bits() != input[7]
+        || !(near > 0. && near < 1.)
+        || !(0.0..=1.).contains(&far)
+        || padding != 0.
+        || bias != (far / 32768.).max(1e-9)
+    {
+        return false;
+    }
+    let expected = if far == 0. {
+        HOLE
+    } else if far > near + bias {
+        CANDIDATE
+    } else {
+        NOT_SEPARATED
+    };
+    candidate == u32::from(expected == CANDIDATE) && reason == expected
+}

@@ -1,0 +1,1103 @@
+--- a/assemble.py
++++ b/assemble.py
+@@ -11,7 +11,7 @@
+ 
+ ROOT = Path(__file__).resolve().parent
+ D = ROOT.parents[3]
+-P = D / "reviews/R4/F1/input/F1"
++P = D / "reviews/R5/F1/input/F1"
+ BASE = D / "baseline/A1"
+ C03 = D/"reviews/R3/01/input/C03/src"
+ KEYS = ("bed","wall","paving","contact","corner")
+@@ -97,59 +97,106 @@
+     write(ROOT/name,''.join(result))
+ 
+ 
++
++NEW = ('material','zero')
++MODES = ('off','split','on')
++PARENT = '16c905a8ede963f37004f1a8e7a684eb5a271e2d77aa2a015c77f03b6022b572'
++
++def all_packages():
++    yield from packages()
++    for k in NEW:
++        path=ROOT/'jf1'/k
++        yield k,module(path/'patch.py'),path
++
++def rejected(fn,*args):
++    try:
++        fn(*args)
++    except ValueError:
++        return
++    raise AssertionError("accepted wrong selector context")
++
+ def main():
+-    assert ROOT == D/'jobs/F1/R5/F1' and __debug__
+-    assert digest((P.parents[1]/'input.sha256').read_bytes())=='1e8a3cf9519290909d8979f5a62c510ba5c2a1ff54f20d80b7914b117ba691ad'
++    assert ROOT==D/'jobs/F1/R6/F1' and __debug__
++    assert digest((P.parents[1]/'input.sha256').read_bytes())=='d7db78123d1df86f18832bed6618c6446b681b4c93099870a607d930a9e81cd6'
++    assert digest((P/'manifest.sha256').read_bytes())==PARENT
++    parent={s[66:]:s[:64] for s in (P/'manifest.sha256').read_text().splitlines()}
++    assert digest((BASE.parent/'A1.sha256').read_bytes())=='03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513'
++    frozen={s[66:]:s[:64] for s in (BASE.parent/'A1.sha256').read_text().splitlines()}
++    base={}
++    for name,fp in frozen.items():
++        raw=(BASE/name).read_bytes()
++        assert digest(raw)==fp
++        base[name[:-6]]=raw.decode()
++    manifest,selection,replay_rows=[],[],[]
++    for family,mod,root in all_packages():
++        patchpath=ROOT/'page_patch.py' if family=='page' else root/'patch.py'
++        sel=patchpath.relative_to(ROOT)
++        psha=digest(patchpath.read_bytes())
++        retain=family not in NEW
++        if retain:
++            assert psha==parent[str(sel)]
++        for frozen_name in ('apple','post'):
++            for mode in MODES[1:]:
++                rejected(mod.transform,base[frozen_name],mode)
++        changes=[]
++        for lib in LIBS:
++            src=base[lib]
++            name=lib+'.metal'
++            out={mode:mod.transform(src,mode) for mode in MODES}
++            assert src==out['off'] and mod.transform(src)==out['on']
++            rejected(mod.transform,src,'bad')
++            for m in MODES[1:]:
++                rejected(mod.transform,src+'\n',m)
++            night_only=not retain and lib in LIBS[3:]
++            if night_only:
++                assert set(out.values())=={src}
++            else:
++                assert len(set(out.values()))==3
++                for mode in MODES[1:]:
++                    for other in MODES[1:]:
++                        rejected(mod.transform,out[mode],other)
++            if family=='material' and not night_only:
++                assert out['split']==(P/'split'/name).read_text()
++            for mode,text in out.items():
++                path=root/mode/name
++                rel=str(path.relative_to(ROOT))
++                fp=digest(text)
++                resolved='off' if night_only else mode
++                if retain:
++                    ref=rel
++                    assert fp==parent[ref]
++                else:
++                    ref=('off' if resolved=='off' else 'split')+'/'+name
++                    assert (fp==parent[ref])==(resolved=='off' or (family=='material' and mode=='split'))
++                assert 'f1_at_night(' not in text
++                write(path,text)
++                manifest.append(fp+'  '+rel+'\n')
++                selection.append((family,sel,psha,mode,lib,rel,fp,len(text.encode()),'A','offline_only',
++                                  resolved,'R5' if retain else 'R6'))
++                replay_rows.append((family,mode,lib,ref,parent[ref],fp,int(fp==parent[ref]),resolved))
++            d=diff(out['split'],out['on'],'split','on',name)
++            assert replay(out['split'],d)==out['on']
++            changes.append(d)
++        for lib in reversed(LIBS):
++            for mode in reversed(MODES):
++                assert mod.transform(base[lib],mode)==(root/mode/(lib+'.metal')).read_text()
++        write(root/'delta.diff',''.join(changes))
++        if retain:
++            assert digest(''.join(changes))==parent[str((root/'delta.diff').relative_to(ROOT))]
++        else:
++            patchfile(str(root.relative_to(ROOT)/'minimal.patch'),[str(sel)])
++        print(family,'15 standalone outputs, reverse replay, split-to-on patch,',
++              'R5 bytes unchanged' if retain else 'two night libraries forced off')
++    assert len(selection)==150
++    assert ''.join(manifest[:120])==(P/'sources.sha256').read_text()
+     assert (ROOT/'jf1_patch.py').read_bytes()==(ROOT/'jf1/bed/patch.py').read_bytes()
+-    pre = {k:(BASE/(k+'.metal')).read_text() for k in LIBS}
+-    manifest, selection, changes = [],[],[]
+-    for label,mod,root in packages():
+-        selector = Path(mod.__file__)
+-        patches=[]
+-        for lib,src in pre.items():
+-            name = lib+'.metal'
+-            data = {mode:mod.transform(src,mode) for mode in ('off','split','on')}
+-            assert data['off']==src and data['split']!=src and data['on']==mod.transform(src)!=data['split']
+-            if label not in ('page','vs_closure'):
+-                assert data['split']==(P/'split'/name).read_text()
+-            for mode,text in data.items():
+-                assert 'f1_at_night(' not in text
+-                dest=root/mode/name
+-                write(dest,text)
+-                rel=dest.relative_to(ROOT)
+-                previous=(P/rel).read_text()
+-                marker=int(mode=='on' and label not in ('page','vs_closure'))
+-                if marker:
+-                    assert previous.count('// duo219 F1 R3 ')==1
+-                    assert previous.replace('// duo219 F1 R3 ','// duo219 F1 R5 ')==text
+-                else:
+-                    assert previous==text
+-                assert '// duo219 F1 R3 ' not in text
+-                changes.append((label,mode,lib,digest(previous),digest(text),marker))
+-                manifest.append(digest(text)+'  '+str(rel)+'\n')
+-                selection.append((label,selector.relative_to(ROOT),digest(selector.read_bytes()),mode,lib,
+-                                  rel,digest(text),len(text.encode()),'A','offline_only'))
+-            delta=diff(data['split'],data['on'],'split','on',name)
+-            assert replay(data['split'],delta)==data['on']
+-            patches.append(delta)
+-        for lib in reversed(LIBS):
+-            for mode in ('on','split','off'):
+-                assert mod.transform(pre[lib],mode)==(root/mode/(lib+'.metal')).read_text()
+-        write(root/'delta.diff',''.join(patches))
+-        if label not in ('F','page'):
+-            patchfile(str(root.relative_to(ROOT)/'minimal.patch'),[str(selector.relative_to(ROOT))])
+-        print(label,'15 complete sources, modes, reverse order, replay')
+-    assert sum(row[-1] for row in changes)==30 and len(changes)==120 and len(selection)==120
+-    write(ROOT/'selection.csv',table('family selector selector_sha mode library path source_sha bytes default gate',selection))
+-    write(ROOT/'evidence/replay.csv',table('family mode library R4_sha R5_sha marker_only',changes))
++    write(ROOT/'selection.csv',table('family selector selector_sha mode library path source_sha bytes default gate effective_mode revision',selection))
++    write(ROOT/'evidence/replay.csv',table('family mode lib R5_reference R5_sha R6_sha identical effective_mode',replay_rows))
+     write(ROOT/'sources.sha256',''.join(manifest))
+-    patchfile('minimal.patch',['patch.py','page_patch.py','jf1_patch.py']+
+-              ['jf1/'+k+'/patch.py' for k in KEYS+('vs_closure',)])
+-    print('120 sources, 30 release-marker changes, 90 byte-identical, 0 instruction edits')
+-
++    patchfile('minimal.patch',[f'jf1/{k}/patch.py' for k in NEW])
++    print('PASS 120 retained and 30 new full texts, 2 isolated keys, 8 night activation requests resolved off')
+ 
+ if __name__=='__main__':
+-    if not __debug__:
+-        raise SystemExit('enable assertions')
++    if not __debug__: raise SystemExit('enable assertions')
+     main()
+ 
+--- a/host_check.py
++++ b/host_check.py
+@@ -22,7 +22,7 @@
+ 
+ a1=pinned(BASE.parent/'A1.sha256','03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513')
+ src=pinned(BASE.parent/'218.sha256','82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6')
+-prev=pinned(P/'manifest.sha256','6830e61ef762cc8eea05e129bd571a03f4fabfad825c5ed2b78c4156456d47af')
++prev=pinned(P/'manifest.sha256','16c905a8ede963f37004f1a8e7a684eb5a271e2d77aa2a015c77f03b6022b572')
+ 
+ def read(p):
+     v=p.read_bytes()
+--- a/package_check.py
++++ b/package_check.py
+@@ -4,12 +4,12 @@
+ import subprocess
+ import sys
+ import tempfile
+-from assemble import ROOT, BASE, LIBS, write, table, digest
++from assemble import NEW, ROOT, BASE, LIBS, write, table, digest
+ 
+ def main():
+     dest = ROOT/'evidence/m1'
+     index = list(csv.DictReader(open(ROOT/'selection.csv')))
+-    seen,rows,dual = {},[],[]
++    seen,rows,dual,extra = {},[],[],[]
+     output=ROOT/'tmp'
+     output.mkdir(exist_ok=True)
+     work = tempfile.mkdtemp(dir=output,prefix='gate-')
+@@ -56,7 +56,18 @@
+             def findings(data):
+                 return sorted((x['level'],x['cat'],x['lib'],x['where'],x['msg'])
+                               for x in data['findings'] if x['level'] in ('FAIL','WARN'))
+-            assert findings(apply)==findings(result),(label,mode,'different package decisions')
++            notes=findings(apply)
++            if label in NEW:
++                # These keys explicitly refuse both night variants. The writer
++                # has two additional contract failures for identity sources.
++                # Retain them, then compare every common failure/warning.
++                for lib in LIBS[3:]:
++                    item=('FAIL','契约',lib,lib,mode+' 模式输出等于原文，没有变量可测')
++                    assert notes.count(item)==1
++                    extra.append((label,mode,*item))
++                    notes.remove(item)
++                assert seen[key][1]>0 and proc.returncode==1
++            assert notes==findings(result),(label,mode,'different package findings')
+             assert proc.returncode==int(seen[key][1]>0)==int(not apply['written'])
+             assert not any(apply[k] for k in ('waive','allow_missing','allow_ray_kernel','allow_bind'))
+             if proc.returncode:
+@@ -67,7 +78,9 @@
+         rows.append((label,mode,*seen[key]))
+     write(dest/'gates.csv',table('family mode identical_group failures warnings reasons',rows))
+     write(dest/'dual.csv',table('family mode check_group local_apply_exit M1_check_exit wrote_offline warnings',dual))
+-    print('Local apply and original M1 check identical for',len(dual),'active groups;',sum(r[3] for r in dual),'blocked')
++    assert len(extra)==8 and len(dual)==20 and sum(r[3] for r in dual)==17
++    write(dest/'identity_rejections.csv',table('family mode level category lib where msg',extra))
++    print('Both tools agree on admission for',len(dual),'active groups,',sum(r[3] for r in dual),'blocked,',len(extra),'additional identity rejections in apply')
+     return int(any(row[3] for row in rows))
+ 
+ if __name__=='__main__':
+--- /dev/null
++++ b/proof6.py
+@@ -0,0 +1,374 @@
++"""F1 R6 local, CPU only. Replay actual source against A1 and R5 FS.
++No claim that a change in syntactic paths predicts AIR, coverage or time.
++"""
++import csv
++import itertools
++import math
++from collections import Counter
++from pathlib import Path
++import re
++import struct
++from textwrap import dedent,indent
++
++from assemble import BASE, LIBS, NEW, P, ROOT, digest, table, write
++from companion import m
++from patch import _function
++from flow_check import Flow
++from verify import around, cases
++import guard
++
++IDS=(51,52,47,53,49)
++SHA='// duo219 F1 '
++CL='inline metal::float4 f1_landscape'
++FW='inline F1Surface f1_forward'
++SUN='float f1_town_sun'
++PROFILES=('flight_sun','crown_sun','district_shadow','town_sun','building_eclipse','fbm','sun_visibility')
++PRE='    bool _e90 = no_direct_sun(g);\n'
++FLAG='    bool f1_terminal = '
++PROBE='    float _e226 = fbm('
++LAST='    if (s_22.part == 7.0) {'
++SPECIAL='f1_town_sun(vis_3, _e128, _e131, p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes)'
++ORIGINAL='town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes)'
++GATE='    if ((as_type<uint>(f1_vis)'
++FADE='    return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d)))'
++arguments='    float f1_vis, float f1_plane, float f1_crown,\n'
++
++def require(ok,why):
++    if not ok:
++        raise ValueError(why)
++
++def segment(text,a,b):
++    require(text.count(a)==text.count(b)==1 and text.index(a)<text.index(b),'anchors')
++    return text[text.index(a):text.index(b)]
++
++def proof_material(fs,text):
++    old=_function(fs,CL)
++    new=_function(text,CL)
++    forward=_function(fs,FW)
++    require(_function(text,FW)==forward, 'forward')
++    exits=segment(forward,'    metal::float3 finish =','    float material_1 =')
++    require(tuple(map(int,re.findall(r's_22\.paint\.w == (\d+)\.0',exits)))==IDS and
++            exits.count('return F1Surface {')==4 and exits.count(', true };')==4 and
++            not re.search(r'\b(light_5|vis_3|jet_1)\b',exits),'terminal consumers')
++    # Build an independent exact predicate from the four original exits.
++    actual=segment(new,FLAG,PRE)
++    terms=' || '.join('(s_22.paint.w == %d.0)'%i for i in IDS)
++    expected=FLAG+'(s_22.part == 3.5) && (g.origin.w == 0.0) && (g.optics.x == 1.0) && ('+terms+');'
++    require(' '.join(actual.split())==expected.strip(),'classification')
++    # Neither incoming comparisons nor any RT call can be wrapped in a branch.
++    require(segment(new,PRE,'    c_23 = s_22.paint.xyz;\n')==
++            segment(old,PRE,'    c_23 = s_22.paint.xyz;\n'),'visibility')
++    start='    float light_5 = 1.0;\n'
++    branch=segment(new,start,LAST)
++    require(branch.startswith(start+'    if (!f1_terminal || _e90) {\n') and branch.endswith('    }\n'),
++            'guard')
++    original=segment(old,PROBE,LAST)
++    actual_body=indent(dedent(''.join(branch.splitlines(True)[2:-1])),'    ')
++    require(actual_body.replace('    light_5 =','    float light_5 =')==original,'live light')
++    restored=text.replace(actual,'').replace(branch,original).replace(SHA+'R6 material on\n',SHA+'split\n')
++    require(restored==fs,'material round trip')
++
++def fbits(x):
++    return struct.unpack('<I',struct.pack('<f',x))[0]
++
++def fval(bits):
++    return struct.unpack('<f',struct.pack('<I',bits))[0]
++
++def fl(x):
++    return fval(fbits(x))
++
++# Parse the comparisons in the actual compiled-input string, not constants
++# imported from the generator. Match even the argument order and fallback.
++def rules(helper):
++    zone=segment(helper,GATE,FADE)
++    raw=' '.join(zone.split())
++    suffix=' && (g.origin.w == 0.0) && (g.optics.x == 1.0)) { return 1.0; }'
++    require(raw.startswith('if (') and raw.endswith(suffix),'view or fallback')
++    clauses=raw[4:-len(suffix)].split(' && ')
++    got=[]
++    for clause in clauses:
++        match=re.fullmatch(r'\(as_type<uint>\(([\w.]+)\) (==|>=|<=) (0x[\da-f]+|\d+)u\)',clause)
++        require(match is not None,'bit test')
++        name,op,x=match.groups()
++        got.append((name,op,int(x,0)))
++    want=[('f1_vis','==',fbits(0.)),('f1_plane','==',fbits(0.)),
++          ('f1_crown','>=',fbits(1/8)),('f1_crown','<=',fbits(1.)),
++          ('dist_5','<=',fbits(2240.)),('_e60.d','>=',fbits(.58)),('_e60.d','<=',fbits(960.))]
++    require(got==want,'bit bounds')
++    return got
++
++def proof_zero(a,fs,text,mode):
++    old=_function(a,'float town_sun')
++    helper=_function(text,SUN)
++    raw=helper.replace('float f1_town_sun(\n'+arguments,'float town_sun(\n')
++    require(raw.count('= city_query(')==1,'one city query')
++    checks=None
++    if mode=='on':
++        require(GATE in raw,'bit test')
++        require(raw.index('= city_query(') < raw.index(GATE) < raw.index(FADE),'query first')
++        checks=rules(raw)
++        raw=raw.replace(segment(raw,GATE,FADE),'')
++    require(raw==old,'town unchanged')
++    main=_function(text,CL)
++    require(main.count(SPECIAL)==1 and main.replace(SPECIAL,ORIGINAL)==_function(fs,CL),'town call')
++    require(main.count('float _e176 = '+SPECIAL+';\n                float _e177 = vis_3;\n'
++                       '                vis_3 = _e177 * _e176;')==1 and
++            len(re.findall(r'\b_e176\b',main))==2,'one product')
++    clean=text.replace(helper+'\n\n','').replace(SPECIAL,ORIGINAL)
++    require(clean.replace(SHA+'R6 zero '+mode+'\n',SHA+'split\n')==fs,'zero round trip')
++    return checks
++
++def accepts(r,values):
++    for field,op,val in r:
++        x=values[field]
++        if not {'==':x==val,'<=':x<=val,'>=':x>=val}[op]:
++            return False
++    return True
++
++def checked_zero(rule):
++    # Independent numerical check over boundary bit patterns. The domain
++    # proof uses monotonicity of unsigned binary32 only for positive values.
++    lo=fl(fl(.84)*1150.)
++    assert 960.<lo<1150. and 2240.<2250.<3250.
++    assert 0.<fl(1.-fl(.94))<1.
++    def fade(a,b,x):
++        t=min(1.,max(0.,fl(fl(x-a)/fl(b-a))))
++        return fl(fl(t*t)*fl(3.-fl(2.*t)))
++    def town(dist,hit):
++        s=fade(lo,1150.,hit)
++        t=fade(2250.,3250.,dist)
++        return fl(1.-fl(fl(fl(.94)*fl(1.-s))*fl(1.-t)))
++    names=('f1_vis','f1_plane','f1_crown','dist_5','_e60.d')
++    variants=[
++        [0,0x80000000,1,0x80000001,fbits(-1.),fbits(1.),0x7f800000,0x7fc00001],
++        [0,0x80000000,1,fbits(.5),0xff800000,0x7fc00011],
++        [0,fbits(.125)-1,fbits(.125),fbits(.18),fbits(1.),fbits(1.)+1,0x7f800000,0xffc00000],
++        [0,0x80000000,1,fbits(2240.)-1,fbits(2240.),fbits(2240.)+1,fbits(2250.),fbits(3250.),0x7f800000,0x7fc00001],
++        [0,fbits(.58)-1,fbits(.58),fbits(11.),fbits(960.)-1,fbits(960.),fbits(960.)+1,
++         fbits(lo),fbits(1150.),0x7f800000,0x7fc00001,0x80000000]]
++    n=active=0
++    for parts in itertools.product(*variants):
++        vals=dict(zip(names,parts))
++        passed=accepts(rule,vals)
++        v,plane,crown,dist,hit=map(fval,parts)
++        expected=(parts[0]==parts[1]==0 and .125<=crown<=1. and math.copysign(1.,dist)>0
++                  and 0.<=dist<=2240. and fl(.58)<=hit<=960.)
++        assert passed==expected
++        n+=1
++        if passed:
++            active+=1
++            assert all(map(math.isfinite,(v,plane,crown,dist,hit)))
++            factor=town(dist,hit)
++            assert fbits(plane*crown)==fbits(v)==fbits(v*factor)==fbits(v*1.)==0
++            assert factor==fl(1.-fl(.94))
++    # Denormal input can produce a rounded zero without a zero flight factor.
++    assert fbits(fl(fval(1)*.125))==0 and fbits(fval(1))!=0
++    assert math.isnan(0.*math.inf) and math.isnan(0.*math.nan)
++    assert fbits(-0.)!=0
++    # Same bit test on the actual vis argument is deliberately insufficient.
++    cases_out=[]
++    safe=[0,0,fbits(.18),fbits(740.),fbits(1.)]
++    for i,candidates in enumerate(variants):
++        for b in candidates:
++            point=list(safe)
++            point[i]=b
++            ok=accepts(rule,dict(zip(names,point)))
++            cases_out.append((names[i],f'{b:08x}',repr(fval(b)),int(ok),'original query','neutral factor' if ok else 'original fade'))
++    write(ROOT/'evidence/zero_edges.csv',table('changed bits binary32 admitted query factor',cases_out))
++    print('PASS zero product bit-domain controls',n,'activated',active,'edge',lo,'positive factor',fl(1.-fl(.94)))
++
++
++def negative_controls(fs,base,mat,z):
++    out=[]
++    def mutate(k,t,fn,src,dst,expected):
++        before=_function(t,fn)
++        assert before.count(src)==1,(fn,src,before.count(src))
++        after=before.replace(src,dst)
++        bad=t.replace(before,after,1)
++        try:
++            if k=='material':
++                proof_material(fs,bad)
++            else:
++                proof_zero(base,fs,bad,'on')
++        except ValueError as err:
++            assert str(err)==expected,(src,err,expected)
++            out.append((k,fn,src,dst,str(err)))
++            return
++        raise AssertionError('missed mutation '+dst)
++    for src,dst,reason in [
++        ('(s_22.paint.w == 51.0) ||','(s_22.paint.w == 50.0) ||','classification'),
++        ('(s_22.paint.w == 53.0) ||','(metal::rint(s_22.paint.w) == 53.0) ||','classification'),
++        ('(g.origin.w == 0.0)','(g.origin.w <= 1.0)','classification'),
++        ('(g.optics.x == 1.0)','true','classification'),
++        ('if (!f1_terminal || _e90)','if (!f1_terminal)','guard'),
++        ('if (!(_e90))','if (!(_e90) && !f1_terminal)','visibility'),
++        ('if (_e173 < 0.5)','if (_e173 < 0.5 && vis_3 > 0.0)','visibility'),
++        ('(0.1 * _e226)','(0.1001 * _e226)','live light'),
++        ('metal::fwidth(s_22.local)','metal::fwidth(s_22.p)','material round trip'),
++    ]:
++        mutate('material',mat,CL,src,dst,reason)
++    mutate('material',mat,FW,'_e2234 = c_23;', '_e2234 = c_23 * light_5;', 'forward')
++    for src,dst,reason in [
++        ('as_type<uint>(f1_vis) == 0u','f1_vis == 0.0','bit test'),
++        ('as_type<uint>(f1_plane) == 0u','as_type<uint>(f1_plane) <= 1u','bit bounds'),
++        ('0x44700000u','0x7f800000u','bit bounds'),
++        ('0x450c0000u','0x7fc00000u','bit bounds'),
++        ('0x3f147ae1u','0u','bit bounds'),
++        ('0x3e000000u','0u','bit bounds'),
++        ('0x3f800000u','0x7fffffffu','bit bounds'),
++        ('(g.origin.w == 0.0)','true','view or fallback'),
++        ('0.12, 0.0), _e57.xyz','0.11, 0.0), _e57.xyz','town unchanged'),
++        ('1150.0, true, g,','1150.0, false, g,','town unchanged'),
++    ]:
++        mutate('zero',z,SUN,src,dst,reason)
++    mutate('zero',z,CL,'vis_3 = _e177 * _e176;', 'vis_3 = _e176;', 'town call')
++    helper=_function(z,SUN)
++    block=segment(helper,GATE,FADE)
++    bypass=helper.replace(block,'').replace('    CityHit _e60 =',block+'    CityHit _e60 =')
++    try:
++        proof_zero(base,fs,z.replace(helper,bypass),'on')
++    except ValueError as ex:
++        assert str(ex)=='query first'
++        out.append(('zero',SUN,'after query','before query',str(ex)))
++    else:
++        raise AssertionError('early city skip')
++    write(ROOT/'evidence/mutations.csv',table('key owner original mutant guard',out))
++    print('PASS',len(out),'scoped R6 mutations')
++
++class CheckedTown(Flow):
++    """The checked shadow leaf differs only in the proven +0 case.
++    Normalize the scalar product after the separate bit-domain proof."""
++    def value(self,t,env):
++        if isinstance(t,tuple) and t[0]=='f1_town_sun':
++            assert t[1:4]==('vis_3','_e128','_e131') and len(t)==11
++            assert tuple(t[4:])==('p_72','dist_16','g','nativeScene','surfaceColors','blocks','_buffer_sizes')
++            return super().value(('town_sun',*t[4:]),env)
++        return super().value(t,env)
++
++def exercise(lib,a,fs,mat,zs,zo):
++    day=lib in LIBS[:3]
++    streams=[Flow(a,'a')]
++    if day:
++        streams.extend((Flow(fs,'split'),Flow(mat,'on'),CheckedTown(zs,'split'),CheckedTown(zo,'on')))
++    trials=list(cases(lib))
++    if day:
++        for tag in IDS:
++            for x,mirror,rt,gain,shadow in itertools.product(around(float(tag)),(True,False),(0.,1.),(.24,1.),(False,True)):
++                trials.append(dict(raw=x,mirror=mirror,rt=rt,gain=gain,blocked=shadow))
++            if lib=='hardware':
++                for g,s in ((0.,False),(0.,True),(-1.,False)):
++                    trials.append(dict(raw=float(tag),override=(g,s)))
++    counts=Counter()
++    sample=[]
++    for args in trials:
++        raw=args['raw']
++        value,seq=streams[0].shade(**args)
++        counts['total']+=1
++        if not day:
++            assert a==fs==mat==zs==zo
++            counts['night_A']+=1
++            continue
++        enabled=raw in IDS and not args.get('mirror') and args.get('rt',1.)==1.
++        if lib=='hardware':
++            gain=args.get('override',(0. if args.get('no_sun') or args.get('night') else args.get('gain',.24),))[0]
++            enabled=enabled and gain>0.
++        counts['cut']+=int(enabled)
++        if enabled:
++            counts['k'+str(int(raw))]+=1
++        if args.get('mirror'): counts['mirror']+=1
++        if args.get('blocked'): counts['shadow_fixture']+=1
++        if 'town_sun' in [op[0] for op in seq]: counts['town_call']+=1
++        for i,flow in enumerate(streams[1:]):
++            got,calls=flow.shade(**args)
++            assert got==value,(lib,i,args,'expression tree')
++            expected=seq
++            if enabled and i==1:
++                # Only the consecutive common prologue pair may disappear.
++                j=next(q for q,op in enumerate(seq) if op[0]=='fbm')
++                assert seq[j+1][0]=='sun_visibility'
++                expected=seq[:j]+seq[j+2:]
++            assert expected==calls,(lib,i,args,'effect order')
++            assert calls[:2]==seq[:2] and calls[-2:]==seq[-2:]
++        if enabled and int(raw) not in {v[1] for v in sample}:
++            sample.append((lib,int(raw),' '.join(x[0] for x in seq),
++                           ' '.join(x[0] for x in streams[2].samples)))
++    if day:
++        assert len(sample)==5
++    return (lib,*[counts[k] for k in ['total','cut','mirror','shadow_fixture','town_call','night_A']+
++                                     ['k'+str(n) for n in IDS]]),sample
++
++def main():
++    assert __debug__
++    profiles=[]
++    checks=[]
++    transitions=[]
++    callpaths=[]
++    for lib in LIBS:
++        name=lib+'.metal'
++        base=(BASE/name).read_text()
++        a=m.Analysis(base)
++        fs=(ROOT/'jf1/material/split'/name).read_text()
++        mat=(ROOT/'jf1/material/on'/name).read_text()
++        zs=(ROOT/'jf1/zero/split'/name).read_text()
++        zo=(ROOT/'jf1/zero/on'/name).read_text()
++        if lib in LIBS[:3]:
++            assert fs==(P/'split'/name).read_text()
++            proof_material(fs,mat)
++            proof_zero(base,fs,zs,'split')
++            rule=proof_zero(base,fs,zo,'on')
++            if lib=='hardware':
++                checked_zero(rule)
++                negative_controls(fs,base,mat,zo)
++        else:
++            assert fs==mat==zs==zo==base
++        for fn in PROFILES:
++            items=a.profile(fn)
++            if fn in ('fbm','sun_visibility'):
++                assert all(t=='tex' and op=='noise_tex.sample~level' for t,op,_ in items)
++                assert sum(items.values())==(1 if fn=='fbm' else 3)
++            if fn in ('crown_sun','flight_sun','district_shadow'):
++                assert any(k[0]=='deriv' for k in items)
++            if fn in ('town_sun','building_eclipse'):
++                assert any(k[0]=='ray' for k in items)
++            for (kind,op,mask),n in sorted(items.items()):
++                profiles.append((lib,fn,kind,op,mask,n,'terminal-only cut' if fn in PROFILES[-2:] else 'keep'))
++        for family,mode,s in (('material','split',fs),('material','on',mat),('zero','split',zs),('zero','on',zo)):
++            b=m.Analysis(s)
++            guard.guard(a,b)
++            assert a.unit.entries().keys()==b.unit.entries().keys()
++            assert len(a.unit.entries())==53
++            assert re.findall(r'\[\[[^]]+\]\]',base)==re.findall(r'\[\[[^]]+\]\]',s)
++            assert all(a.unit.fns[k].text==b.unit.fns[k].text for k in a.unit.fns if k!='facade_fs')
++            assert a.profile('facade_vs')==b.profile('facade_vs')
++            before,after=a.profile('facade_fs'),b.profile('facade_fs')
++            extra,lost=after-before,before-after
++            if lib in LIBS[:3] and family=='material' and mode=='on':
++                assert extra==Counter({('tex','noise_tex.sample~level',5):3})
++                assert lost==Counter({('tex','noise_tex.sample~level',4):3})
++            else:
++                assert not extra and not lost
++            true_mode=mode if lib in LIBS[:3] else 'off'
++            callpaths.append((family,mode,lib,true_mode,digest(s),len(guard.reachable(b)),
++                              len(guard.reachable(b,'facade_vs')),sum(extra.values()),0,0))
++        row,samples=exercise(lib,base,fs,mat,zs,zo)
++        checks.append(row)
++        transitions+=samples
++        print('PASS',row)
++    for family in NEW:
++        for mode in ('split','on'):
++            d=ROOT/'jf1'/family/mode
++            data=[(d/(lib+'.metal')).read_text() for lib in LIBS]
++            assert m.specialize(data[0],'daylight')==data[1]
++            assert m.specialize(data[1],'clear_dusk')==data[2]
++            assert m.specialize(data[0],'nocturnal')!=data[3]
++    write(ROOT/'evidence/effects.csv',table('library root effect operation control_mask static_paths disposition',profiles))
++    write(ROOT/'evidence/active_closures.csv',table('key requested library effective sha fragment_functions vertex_functions explicit_control_changes derivative_changes ray_changes',callpaths))
++    write(ROOT/'evidence/traces.csv',table('library tag original_calls retained_calls',transitions))
++    write(ROOT/'evidence/symbolic.csv',table('library cases material_cut mirrors synthetic_blocked town_calls night_identity k51 k52 k47 k53 k49',checks))
++    print('PASS',sum(x[1] for x in checks),'cases,',sum(x[2] for x in checks),'synthetic terminal paths. No measured coverage.')
++    print('PASS 4 hardware/daylight/clear_dusk chains. Night inputs both A. No package admission.')
++
++if __name__=='__main__':
++    if not __debug__: raise SystemExit('enable assertions')
++    main()
++
+--- /dev/null
++++ b/replay_readonly.py
+@@ -0,0 +1,79 @@
++"""Portable R6 reader. Only uses the delivered selectors and the five root off texts."""
++from pathlib import Path
++from hashlib import sha256
++from importlib.util import module_from_spec, spec_from_file_location
++import csv
++import difflib
++import sys
++
++HERE=Path(__file__).resolve().parent
++LIBS=('hardware','daylight','clear_dusk','nocturnal','night')
++NEW=('material','zero')
++FAMILIES=('F','page','bed','wall','paving','contact','corner','vs_closure',*NEW)
++MODES=('off','split','on')
++
++def read_table(name):
++    with (HERE/name).open(newline='') as f:
++        return list(csv.DictReader(f))
++
++def fingerprint(b):
++    return sha256(b).hexdigest()
++
++def exact(path):
++    b=path.read_bytes()
++    assert b.endswith(b'\n') and b'\r' not in b
++    return b.decode('utf-8')
++
++def unified(a,b,before,after):
++    return ''.join(difflib.unified_diff(a.splitlines(True),b.splitlines(True),before,after,n=3))
++
++def check():
++    if not __debug__ or not sys.dont_write_bytecode:
++        raise SystemExit('use python3 -B replay_readonly.py without -O')
++    rows=read_table('selection.csv')
++    expected={(f,m,l) for f in FAMILIES for m in MODES for l in LIBS}
++    assert len(rows)==len(expected) and {(r['family'],r['mode'],r['library']) for r in rows}==expected
++    sources=exact(HERE/'sources.sha256')
++    assert fingerprint(sources.encode())=='0fe94936ecb50f8f540cfe1301541c75f86d062362b97b33cc743d6cbe1c4f5e'
++    assert sources==''.join(r['source_sha']+'  '+r['path']+'\n' for r in rows)
++    base={lib:exact(HERE/'off'/(lib+'.metal')) for lib in LIBS}
++    combined=''
++    for f in FAMILIES:
++        directory=HERE if f=='F' else HERE/'page' if f=='page' else HERE/'jf1'/f
++        file=HERE/'page_patch.py' if f=='page' else directory/'patch.py'
++        spec=spec_from_file_location('selector',file)
++        mod=module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        tmp={}
++        for r in reversed(rows):
++            if r['family']!=f:
++                continue
++            lib,mode=r['library'],r['mode']
++            assert r['default']=='A' and r['gate']=='offline_only'
++            assert HERE/r['selector']==file and r['selector_sha']==fingerprint(file.read_bytes())
++            assert HERE/r['path']==directory/mode/(lib+'.metal')
++            value=mod.transform(base[lib],mode)
++            raw=value.encode()
++            assert raw==(HERE/r['path']).read_bytes()
++            assert fingerprint(raw)==r['source_sha'] and len(raw)==int(r['bytes'])
++            back=mode=='off' or (f in NEW and lib in LIBS[3:])
++            assert r['effective_mode']==('off' if back else mode)
++            assert (value==base[lib])==back
++            tmp[lib,mode]=value
++        delta=''.join(unified(tmp[lib,'split'],tmp[lib,'on'],'a/split/'+lib+'.metal','b/on/'+lib+'.metal') for lib in LIBS)
++        assert delta==exact(directory/'delta.diff')
++        if f in NEW:
++            patch=unified('',exact(file),'/dev/null','b/'+file.relative_to(HERE).as_posix())
++            assert patch==exact(directory/'minimal.patch')
++            combined+=patch
++    assert combined==exact(HERE/'minimal.patch')
++    pairs=read_table('page/pairs.csv')
++    assert len(pairs)==6 and {(x['library'],x['mode']) for x in pairs}=={(l,m) for l in LIBS[:3] for m in MODES[1:]}
++    for x in pairs:
++        for name,folder in [('full',HERE/'page'),('companion',HERE/'page/companion')]:
++            raw=(folder/x['mode']/(x['library']+'.metal')).read_bytes()
++            assert fingerprint(raw)==x[name+'_sha'] and len(raw)==int(x[name+'_bytes'])
++    print('PASS 150 exact outputs, 10 split/on diffs, 2 standalone patches + combined patch, 6 companion pairs. No admission.')
++
++if __name__=='__main__':
++    check()
+--- a/handoff.py
++++ b/handoff.py
+@@ -1,4 +1,4 @@
+-"""F1 R5. Pinned source handoff, static inventory and CPU evidence only."""
++"""F1 R6. Pinned source handoff, static inventory and CPU evidence only."""
+ import ast
+ import csv
+ import re
+@@ -21,76 +21,7 @@
+     assert text_hash(path)==sha
+     return {s.split('  ',1)[1]:s[:64] for s in path.read_text().splitlines()}
+ 
+-PARENT=index(P/'manifest.sha256','6830e61ef762cc8eea05e129bd571a03f4fabfad825c5ed2b78c4156456d47af')
+-
+-def provenance():
+-    r2dir=D/'reviews/R2/F1'
+-    r3dir=D/'reviews/R3/F1'
+-    r2ref=index(r2dir/'input.sha256','d5eb7ebd2b49170f8c9e80f64e75ec150ebcf6fa472c2d98ebddde6e3f8ab669')
+-    r3ref=index(r3dir/'input.sha256','b0a217e74348e9cbe42fd5f7cda892624cabb732d20bf5e0649ddb4601c40f8f')
+-    rows=[]
+-    replay=records(ROOT/'evidence/replay.csv')
+-    selection=records(ROOT/'selection.csv')
+-    assert len(replay)==len(selection)==120
+-    for row,generated in zip(replay,selection):
+-        rel=generated['path']
+-        assert text_hash(ROOT/rel)==generated['source_sha']==row['R5_sha']
+-        assert text_hash(P/rel)==PARENT[rel]==row['R4_sha']
+-        assert (row['R4_sha']!=row['R5_sha'])==(row['marker_only']=='1')
+-        assert text_hash(ROOT/generated['selector'])==generated['selector_sha']
+-    for mode in ('off','split','on'):
+-        for lib in LIBS:
+-            rel=mode+'/'+lib+'.metal'
+-            r2=text_hash(r2dir/'input/F1'/rel)
+-            r3=text_hash(r3dir/'input/F1'/rel)
+-            r4,r5=text_hash(P/rel),text_hash(ROOT/rel)
+-            assert r2==r2ref['F1/'+rel]==text_hash(r3dir/'input/F1/control'/rel)
+-            assert r3==r3ref['F1/'+rel]
+-            assert (r2==r5)==(mode!='on') and (r3==r5)==(mode=='off')
+-            assert (r4==r5)==(mode!='on')
+-            rows.append((mode,lib,r2,r3,r4,r5,r2==r5,r3==r5,r4==r5))
+-    write(ROOT/'evidence/lineage.csv',table('mode lib frozen_R2 frozen_R3 frozen_R4 R5 R5_eq_R2 R5_eq_R3 R5_eq_R4',rows))
+-    ref={**functions(ROOT/'patch.py'),**functions(ROOT/'edits.py')}
+-    for k in KEYS:
+-        fs=functions(ROOT/'jf1'/k/'patch.py')
+-        assert '_'+k in fs and all(ref[n]==v for n,v in fs.items() if n!='transform')
+-    assert text_hash(ROOT/'jf1_patch.py')==text_hash(ROOT/'jf1/bed/patch.py')
+-    companions=[]
+-    for mode in ('split','on'):
+-        for lib in LIBS[:3]:
+-            rel='page/companion/'+mode+'/'+lib+'.metal'
+-            cur=(ROOT/rel).read_text()
+-            assert PARENT[rel]==text_hash(P/rel)==text_hash(ROOT/rel)
+-            assert 'f1_at_night(' not in cur
+-            companions.append((rel,PARENT[rel],digest(cur)))
+-    write(ROOT/'evidence/companion_replay.csv',table('path frozen_R4 R5',companions))
+-    print('PASS 120 full sources checked against R4 and R5, 6 byte-identical companions')
+-    print('PASS 15 historical F rows: FS matches R2 and R4, F differs from R2/R3, R4 marker only')
+-    print('PASS exact repeated helper source comparison incl bed alias')
+-    tools=[]
+-    for name in ('msl219.py','apply219.py'):
+-        rel='evidence/tools/'+name
+-        a,b=text_hash(P/rel),text_hash(ROOT/rel)
+-        assert a==PARENT[rel] and (a==b)==(name=='msl219.py')
+-        tools.append((name,a,b,a==b))
+-    write(ROOT/'evidence/tool_sources.csv',table('name R4 R5 identical',tools))
+-    rows=records(ROOT/'evidence/m1/gates.csv')
+-    dual=records(ROOT/'evidence/m1/dual.csv')
+-    assert len(rows)==24 and sum(int(x['failures']) for x in rows)==13
+-    assert len(dual)==16 and len({r['identical_group'] for r in rows})==12
+-    results={(r['family'],r['mode']):r for r in dual}
+-    for r in rows:
+-        failed=r['failures']=='1'
+-        assert failed==(r['mode']!='off' and r['family']!='vs_closure' and
+-                        not (r['family']=='page' and r['mode']=='split'))
+-        if failed:
+-            assert r['reasons'].startswith('night ') and '进包前须对 night.metal' in r['reasons']
+-        if r['mode']!='off':
+-            q=results.pop((r['family'],r['mode']))
+-            assert q['local_apply_exit']==q['M1_check_exit']==r['failures']
+-            assert q['wrote_offline']==str(not failed) and q['warnings']==r['warnings']
+-    assert not results and len({r['identical_group'] for r in rows if r['failures']=='1'})==8
+-    print('BLOCK 13/16 active groups (8 distinct) with M1 failures. Both gates agree, no waiver')
++PARENT=index(P/'manifest.sha256','16c905a8ede963f37004f1a8e7a684eb5a271e2d77aa2a015c77f03b6022b572')
+ 
+ def page_totals(tiles,tri):
+     out=[]
+@@ -162,103 +93,244 @@
+     assert [sum(int(x['beyond']) for x in old if x['period']==p and x['arm']==arm)
+             for arm in ('FS','F') for p in ('0','1')]==[0,0,205,14]
+     assert max(int(x['peak']) for x in old)==5
+-    print('R4 inherited evidence only: 18 source streams, 1784 lamps,',lamp_count,
++    print('R5 inherited evidence only: 18 source streams, 1784 lamps,',lamp_count,
+           'lamp-cell memberships, 103 beacons, 1110 fixture sites, 22 planes, 3360 placed k4 vertices')
+     print('219 historical FS 0/0, F 205/14 outside A, peak 5, no new images')
+ 
+ 
++
++from assemble import NEW, BASE
++from pathlib import Path
++
++def provenance():
++    src=records(ROOT/'selection.csv')
++    assert len(src)==150
++    changes=Counter()
++    replay=records(ROOT/'evidence/replay.csv')
++    assert len(src)==len(replay)
++    for x,y in zip(src,replay):
++        assert text_hash(ROOT/x['path'])==x['source_sha']==y['R6_sha']
++        r=y['R5_reference']
++        assert text_hash(P/r)==PARENT[r]==y['R5_sha']
++        assert (y['identical']=='1')==(x['source_sha']==y['R5_sha'])
++        assert x['selector_sha']==text_hash(ROOT/x['selector'])
++        if x['family'] not in NEW:
++            assert y['identical']=='1' and x['path']==r and x['revision']=='R5'
++        elif y['identical']=='0':
++            changes[x['family'],x['mode']]+=1
++    assert changes=={('material','on'):3,('zero','split'):3,('zero','on'):3}
++    ref={**functions(ROOT/'patch.py'),**functions(ROOT/'edits.py')}
++    for key in KEYS+NEW:
++        funcs=functions(ROOT/'jf1'/key/'patch.py')
++        if key in KEYS:
++            assert '_'+key in funcs
++        for name,body in funcs.items():
++            if name!='transform' and not (key in NEW and name=='_adapt'):
++                assert body==ref[name],(key,name)
++    assert text_hash(ROOT/'jf1_patch.py')==text_hash(ROOT/'jf1/bed/patch.py')
++    for name in ('callers.csv','lineage.csv'):
++        rel='evidence/'+name
++        assert PARENT[rel]==text_hash(P/rel)==text_hash(ROOT/'history/R5'/rel)
++        write(ROOT/rel,(P/rel).read_text())
++    for f in (ROOT/'history/R5').rglob('*'):
++        if f.is_file():
++            assert text_hash(f)==PARENT[str(f.relative_to(ROOT/'history/R5'))]
++    pairs=[]
++    for x in records(P/'evidence/companion_replay.csv'):
++        rel=x['path']
++        assert PARENT[rel]==text_hash(P/rel)==text_hash(ROOT/rel)==x['R5']
++        pairs.append((rel,x['R5'],text_hash(ROOT/rel)))
++    assert len(pairs)==6
++    write(ROOT/'evidence/companion_replay.csv',table('path frozen_R5 R6',pairs))
++    print('PASS 120 R5 full, 6 companions and selected R5 records verbatim. 30 isolated sources, 9 changes vs matched A or FS')
++
++def material():
++    root=ROOT/'evidence/inherited'
++    faces=records(root/'face_inventory.csv')
++    fused=records(root/'fused_inventory.csv')
++    emission=records(root/'emissive.csv')
++    tags=(47,49,51,52,53)
++    cols=('faces','triangles','gate_count','dome_count')
++    def totals(rows):
++        return tuple(sum(int(r[c]) for r in rows) for c in cols)
++    assert totals(faces)==(4271111,8366240,319345,18401)
++    src=sorted({r['source'] for r in faces},key=lambda x:Path(x).name)
++    assert len(src)==8
++    em=Counter((r['source'],int(r['k'])) for r in emission if r['index_type']=='face' and r['part']=='3.5')
++    by_region=[]
++    summary=[]
++    for k in tags:
++        subset=[r for r in faces if int(r['k'])==k]
++        for f in src:
++            data=[r for r in subset if r['source']==f]
++            assert len(data)<=1
++            row=data[0] if data else {}
++            assert totals(data)[0]==em[(f,k)]
++            by_region.append((f,k,*totals(data),em[(f,k)],*(row.get(n,'') for n in
++                               ('witness_0','gate_witness_0','dome_witness_0'))))
++        vertices=sum(int(r['vertices']) for r in fused if float(r['k'])==k)
++        lit=sum(1 for r in emission if r['index_type']=='vertex' and float(r['k'])==k)
++        assert all(r['source_part'] in ('3.51','3.52') for r in fused if float(r['k'])==k)
++        summary.append((k,*totals(subset),vertices,lit))
++    assert summary==[(47,4260,8520,172,20,9336,9336),(49,0,0,0,0,5540,0),
++                     (51,0,0,0,0,0,0),(52,480,960,0,0,0,0),(53,0,0,0,0,5792,5792)]
++    write(ROOT/'evidence/material_by_region.csv',table('source k faces triangles gate dome emissive_faces witness_0 gate_0 dome_0',by_region))
++    write(ROOT/'evidence/material_inventory.csv',table('k faces triangles gate dome excluded_fused_vertices excluded_emissive_vertices',summary))
++    print('PASS 8 regions x 5 IDs, 4740/4271111 faces, 20/18401 dome, exclude fused 3.51/3.52')
++
++
++def costs():
++    costs=records(P/'costs.csv')
++    assert len(costs)==120
++    old={(r['family'],r['mode'],r['lib']):r for r in costs}
++    active={(x['key'],x['requested'],x['library']):x for x in records(ROOT/'evidence/active_closures.csv')}
++    risks={
++        'material':('三项入口条件与五次材料比较。布尔值跨求交存活','主图3.5有直射且五个精确标签。仅显式噪声与云量','低覆盖或原编译已下沉，分歧和寄存器风险'),
++        'zero':('额外函数及三个标量，位域七项并核对视图','原求交后双正零和有限近距。仅两项衰减','全阴影组稀少，保留全部光追，比较可能更贵')}
++    new=[]
++    for row in records(ROOT/'selection.csv'):
++        f,mode,lib=[row[k] for k in ('family','mode','library')]
++        if f not in NEW:
++            assert old[f,mode,lib]['source_bytes']==row['bytes']
++            continue
++        if row['effective_mode']=='off':
++            a=old['F','off',lib]
++            fs,vs=a['fs_functions'],a['vs_functions']
++            notes=('A原始加载','A原文','无新键')
++        else:
++            cl=active[f,mode,lib]
++            assert cl['sha']==row['source_sha']
++            fs,vs=cl['fragment_functions'],cl['vertex_functions']
++            notes=risks[f] if mode=='on' else ('保留抽取与完整前向','FS原式' if f=='material' else '同签名的原求交与原衰减','抽取本身可能改变编译')
++        new.append((f,mode,lib,row['bytes'],fs,vs,*notes,'未测','未测','未测','整臂A'))
++    assert len(new)==30
++    write(ROOT/'costs.csv',table(' '.join(costs[0]),[tuple(x.values()) for x in costs]+new))
++    root=D/'baseline'
++    base=index(root/'218.sha256','82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6')
++    verified=[]
++    for name in ('pipeline','scene','frame'):
++        rel='graphics/src/apple/'+name+'.rs'
++        path=root/'src218'/rel
++        assert text_hash(path)==base[rel]
++        verified.append((str(path),base[rel]))
++    write(ROOT/'evidence/loader.csv',table('src218 sha256',verified))
++    code=Path(verified[0][0]).read_text()
++    scene=Path(verified[1][0]).read_text()
++    assert 'd.new_render_pipeline_state(&p)' in code
++    start=code.index('fn compile(d:')
++    compile_fn=code[start:code.index('\n    }',start)]
++    entries=re.findall(r'^            (\w+): (.+),$',compile_fn,re.M)
++    assert len(entries)==34 and len(dict(entries))==34 and compile_fn.count('new_library_with_source')==2
++    assert [k for k,v in entries if 'rt.then' in v]==['solar']
++    assert dict(entries)['facade']=='pipe("facade_vs", "facade_fs")?'
++    assert 'make(d, &shader, "settlement_vs", "land_fs", false)' in code
++    baseline=('apple','hardware','nocturnal','night','daylight','clear_dusk')
++    calls=('new(d, false)','new(d, true)','nocturnal(d)','night_town(d)','daylight(d)','clear_dusk(d)')
++    preconditions=('raster','trace','rt and mobile','nocturnal failed','rt','daylight ready')
++    start=scene.index('let raster = Programs::new(d, false)')
++    order=[scene.index('Programs::'+x,start) for x in calls]
++    assert order==sorted(order)
++    # Source-level calls on each successful path, not simultaneously live library counts.
++    post=(BASE/'post.metal').stat().st_size
++    cold=[]
++    for name,call,condition,offset in zip(baseline,calls,preconditions,order):
++        size=(BASE/(name+'.metal')).stat().st_size
++        fallback=name=='night'
++        fields=(name,scene[:offset].count('\n')+1,call,condition,size,0 if fallback else post,
++                1 if fallback else 2,1 if fallback else len(entries)-int(name=='apple'))
++        deltas=[]
++        for family in NEW:
++            for mode in ('split','on'):
++                deltas.append((ROOT/'jf1'/family/mode/(name+'.metal')).stat().st_size-size if name!='apple' else 0)
++        cold.append((*fields,*deltas,'未测','未测','未测','未测'))
++    write(ROOT/'evidence/cold_start.csv',table('lib scene_line constructor conditional A_bytes post_bytes library_calls_if_success make_calls_if_success material_split_delta_B material_on_delta_B zero_split_delta_B zero_on_delta_B compile_ms first_display_ms peak_resident_B final_drain_ms',cold))
++    print('PASS 150 costs, 6 loader attempts by condition, successful RT Programs has 34 make calls including post. All actual costs unmeasured.')
++
++def coverage():
++    rows=[]
++    for quality in ('balanced','native'):
++        for period in ('clear_dusk','daylight'):
++            for idx in range(258,288):
++                rows.append((quality,period,idx,60+idx,str(idx)+'/30',*(['NA']*11)))
++    write(ROOT/'evidence/coverage_pending.csv',table('quality period formal_index0 stages_index0 nominal_s actual_library primary_fragments tag47 tag49 tag51 tag52 tag53 terminal_cuts town_products zero_gate_pass zero_gate_full_SIMD',rows))
++    print('PENDING 120 pose slots, no actual counts, no performance data')
++
++
++
++def backface():
++    out=[]
++    for lib in LIBS[:3]:
++        text=(ROOT/'off'/(lib+'.metal')).read_text()
++        clauses=['float visibility_2 = _e9 ? 0.0 : sunlit;',
++                 'float _e13 = sat(n_3.y);',
++                 'float skyVis = visibility_2 * (jet + penumbra);',
++                 'ambient = _e253 * (1.0 - ((0.26 * (1.0 - _e241)) * (0.46 + (0.54 * _e13))));',
++                 'ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex)',
++                 'land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex)']
++        line=[]
++        for c in clauses:
++            assert text.count(c)==1,(lib,c)
++            line.append(text[:text.index(c)].count('\n')+1)
++        assert line==sorted(line)
++        # A counterexample at one ambient multiplier, not a simulated pixel.
++        for sunlit in (.06,1.):
++            gain=1.-.26*(1.-sunlit)*.46
++            assert abs(gain-(.887576 if sunlit<1 else 1.))<1e-12
++            out.append((lib,'38..45 or 64',line[-1],line[3],0,0,1,0,sunlit,gain,'deny'))
++    write(ROOT/'evidence/backface.csv',table('lib wall_line_material wall_line ambient_line incidence normal_y jet penumbra sunlit ambient_multiplier backface_shortcut',out))
++    print('PASS back-facing wall counterexample at skyVis ambient term, 3 libraries')
++
+ def boundaries():
+-    # Count actual callers, not occurrences in declarations or comments.
+-    from companion import m
+-    import guard
+-    counts={}
+-    callers=[]
+-    for lib in LIBS:
+-        a=m.Analysis((ROOT/'off'/(lib+'.metal')).read_text())
+-        counts[lib]=len(guard.reachable(a)),len(guard.reachable(a,'facade_vs'))
+-        for fn in ('unpack_survey','place'):
+-            owners=sorted(name for name,body in a.bodies.items() if any(f==fn for f,_,_ in body.calls))
+-            assert owners==(['facade_vs','ridge_vs','settlement_vs'] if fn=='unpack_survey'
+-                            else ['facade_vs','settlement_vs']),owners
+-            callers.append((lib,fn,len(owners),' '.join(owners)))
+-    write(ROOT/'evidence/callers.csv',table('library callee count A1_callers',callers))
+-    risks={
+-        'F':('加载完整前向函数和原资源','主图及干镜的3.5片元，仍含阴影和玻璃光追','原标签已是常量，外层选择可能已折叠'),
+-        'page':('加载至多3个伴随源，逐页建表并预检','独立主图，按全部可见模拟为22至117段','不透明命中不足或切换和绘制段增加，任一页不明即撤回'),
+-        'bed':('三个变体函数与两个跨函数值','遮挡和地面辐照同次调用的同一点','高度与就绪位跨光追延寿，绿穹顶遮挡可能让复用稀少'),
+-        'wall':('墙体权重及额外守卫','墙体和屋脊精确零权端点','细节可见时分歧，前移权重有融合及舍入风险'),
+-        'paving':('五个权重及分支','地砖及灰缝的严格零或一端点','非端点收益为空，近水平法线及混合端点待验'),
+-        'contact':('专用接触路径和循环','路面接触只消费可见度','市场遮阳屏幕盒后判，可能多算OBB距离'),
+-        'corner':('地高选择函数和额外依赖','格内两个公共角加按对角线选出的第三角','地址选择阻塞读取，边界舍入及缓存命中待验'),
+-        'vs_closure':('顶点直线路径与保留的资源形参','主图和干湿镜所有紧凑门面顶点','原始常量可能已折叠，七输出原样，未证明插值减少'),
+-    }
+-    counts_active={(x['family'],x['mode'],x['lib']):x for x in records(ROOT/'evidence/closures.csv')}
+-    rows=[]
+-    for r in records(ROOT/'selection.csv'):
+-        name,mode,lib=r['family'],r['mode'],r['library']
+-        if mode=='off':
+-            fs,vs=counts[lib]
+-        else:
+-            x=counts_active[name,mode,lib]
+-            assert x['sha']==r['source_sha']
+-            fs,vs=x['fragment_functions'],x['vertex_functions']
+-        rows.append((name,mode,lib,r['bytes'],fs,vs,*risks[name],'未测','未测','未测','独立撤回至A'))
+-    assert len(rows)==120
+-    write(ROOT/'costs.csv',table('family mode lib source_bytes fs_functions vs_functions family_startup_risk family_active_region family_counterexample first_second_cost compiled_registers net_saving fallback',rows))
+-    print('PASS independent cost ledger, A1 unpack_survey has 3 callers, place has 2 in each library')
++    dual=records(ROOT/'evidence/m1/dual.csv')
++    assert len(dual)==20 and sum(x['M1_check_exit']=='1' for x in dual)==17
++    assert all(x['M1_check_exit']==x['local_apply_exit'] for x in dual)
++    assert all(x['wrote_offline']=='False' and x['local_apply_exit']=='1' for x in dual if x['family'] in NEW)
++    assert len(records(ROOT/'evidence/m1/identity_rejections.csv'))==8
++    tools=[]
++    for rel in ('evidence/tools/msl219.py','evidence/tools/apply219.py','host.py','jf1_caps.rs','jf1_route.rs',
++                'route_check.rs','caps_check.rs','guard.py','check_period.py','check_keys.py','verify.py','vertex_check.py'):
++        assert text_hash(ROOT/rel)==PARENT[rel]
++        tools.append((rel,PARENT[rel],text_hash(ROOT/rel)))
++    write(ROOT/'evidence/tool_sources.csv',table('path R5 R6',tools))
++    print('PASS strict admission remains blocked for 17 of 20 groups, all four new groups refused')
+ 
+ def impact():
+-    old=records(P/'impact.csv')
+-    assert len(old)==40
+-    for r in old:
+-        r['change']=r['change'].replace('-R4-','-R5-')
+-        if r['change']=='JF1-D07':
+-            r['evidence']='jf1_caps.rs + evidence/host.log + route_check.rs'
+-            r['owner']='F1/C03/C05/主线程'
+-        if r['change']=='JF1-01':
+-            r['evidence']='page/pairs.csv + jf1_route.rs + evidence/guarded_picked.rs'
+-            r['pending']='实际PSO、C03回调与C05多页发布均未接线'
+-    result=[list(r.values()) for r in old]
+-    result.extend([
+-        ('NF1-R4-01','启动选库和逐帧主图','六种普通库及三种伴随来源','地图切回和昼夜共同冻结',
+-         '普通只读A，伴随来源另存，主图只在实际选中且时段允许时请求','场景资源就绪后固化，改库需重启，逐帧不写进程记录',
+-         'jf1_route.rs + evidence/guarded_picked.rs + evidence/host.log','真实标签和回读、干湿镜、切档、可选库故障','F1/C03/I2'),
+-        ('NF1-R4-02','紧凑页和接收面','22页有序发布及14项依赖','漏绘或迟到回写',
+-         '任一页缺失错序跨代撤回整臂，零资格页与隐藏页独立计数','编辑撤销旧快照，原页保留至命令终态，重新核对全部发布',
+-         'jf1_caps.rs + evidence/page_totals.csv + route_check.rs','真实上传绑定、完整命令回执和并发销毁','F1/C05/C03'),
+-        ('NF1-R4-03','顶点和片元开销','八套五库的首秒和实际覆盖','寄存器活跃期及尾帧',
+-         '只保留离线稿，按键分开登记','源码与编译配置或映射改变即废弃旧性能数据',
+-         'costs.csv + evidence/callers.csv + evidence/closures.csv','AIR、寄存器、溢出、启动及同包收益','F1/M1/M5/主线程'),
+-        ('NF1-R4-04','时段及顶点入口','五库主函数与六份伴随来源','导数与夜间照明',
+-         '按闭包和函数位置拒绝漂移，两个本地入口强制夜库门禁','每次换源或改工具重做两种入口对照，未授权不得豁免',
+-         'evidence/negative_controls.csv + evidence/m1/dual.csv + evidence/night_review.csv','M1公共工具与独立夜库复核','F1/M1/M4'),
+-        ('NF1-R4-05','版本与归因','30份仅改标记，90份复用，6份伴随复用','同文误认同图',
+-         '保留八套模板与SSA锚点，指纹逐键核对','改生成器重算发布指纹，编译器和组合切换须另立稿',
+-         'evidence/replay.csv + evidence/lineage.csv + evidence/companion_replay.csv','新编译源的同图和组合影响','F1/主线程'),
+-    ])
+-    lights=records(P/'lighting.csv')
+-    assert len(lights)==20
+-    for r in lights:
+-        r['verification']=r['verification'].replace('R3冻结清单沿用','R4继承原料').replace('R4运行时未验','R5运行时未验')
+-        assert 'R5运行时未验' in r['verification']
+-    write(ROOT/'lighting.csv',table(' '.join(lights[0]),[list(r.values()) for r in lights]))
+-    for row in result:
+-        assert len(row)==len(old[0])
++    base=records(P/'impact.csv')
++    assert len(base)==45 and base[-1]['change']=='NF1-R4-05'
++    base[-1]['evidence']=base[-1]['evidence'].replace('evidence/replay.csv','history/R5/evidence/replay.csv')
++    extra=[
++        ('JF1-R4-01a','主图3.5五种精确标签','47与52共4740面，49/51/53仍保留','分类不早退，隐式比较和命中不变','只略过非返回依赖的显式噪声和云量','每帧按当前插值、法线、视图、阳光重判，编辑使所有引用和接收体失效','evidence/material_inventory.csv + evidence/material_by_region.csv + evidence/traces.csv','实际像素覆盖、边界、发射、负收益','F1/M5/Q'),
++        ('JF1-R4-01b','干湿镜、混合页、夜路、远近过渡','主图以外及非目标分支','保留足迹、翻面、光追、低频细节和雾','禁用整段前置返回，镜面用本视图输入','水线、投影、材质、太阳和遮挡变时同帧更新，无外部缓存','evidence/effects.csv + evidence/active_closures.csv','镜面差异、AIR 和同图','F1/M1/Q'),
++        ('JF1-R4-02','首秒与退出','218场景加载器，普通A管线','同步库和管线调用按成功路径分列','暂缓异步切入，默认A','只有实选、编译回执、世界及全资源同代且上传清空才可另行评估','evidence/loader.csv + evidence/cold_start.csv + evidence/host.log','加载、首显、峰值、切换、排空时间全部缺测','C03/C05/I2/主线程'),
++        ('JF1-R4-03a','主图城市阴影乘积','双正零及有限近距','保留本次查询和重试，限定正有限因子','只改求交后的两项衰减，任一不符沿原式','按当帧飞机树影、街区及AS重算，不缓存命中或遮挡','evidence/zero_edges.csv + evidence/mutations.csv + jf1/zero/delta.diff','零占比、整组命中、快算和净收益','F1/M1/M5'),
++        ('JF1-R4-03b','背光墙体、穹顶和玻璃','38至45及64、54至60、32及37及63','即使入射为零环境项可变','不设背光白名单','保留各面各视图原始法线、扰动、高光与局部遮挡依赖','evidence/backface.csv + off/daylight.metal','不接受几何法线推定的漏光风险','F1/Q'),
++        ('F1-R6-门禁','两套新键的日昏三库和两夜库','四个激活组合','两夜库逐字A，严格特化不通过','拒绝接线，回退整组A','换源或工具需独立重审，不复用旧时段或旧包许可','evidence/m1/dual.csv + evidence/m1/identity_rejections.csv + evidence/tool_sources.csv','夜库、同图和发布未授权','F1/M1/M4/主线程')]
++    fields=' '.join(base[0])
++    out=[tuple(x.values()) for x in base]+extra
++    lighting=(P/'lighting.csv').read_text().replace('R5运行时未验','R6运行时未验')
++    write(ROOT/'lighting.csv',lighting)
++    assert len(records(ROOT/'lighting.csv'))==20
++    for row in out:
++        assert len(row)==len(base[0])
+         for name in row[6].split(' + '):
+             assert (ROOT/name).is_file(),name
+-    write(ROOT/'impact.csv',table(' '.join(old[0]),result))
+-    print('PASS 45 evidence and action rows including D01-D07 and NF1-R4-01..05, 20 lighting families; runtime pending')
+-
+-if __name__=='__main__':
+-    if not __debug__: raise SystemExit('enable assertions')
++    write(ROOT/'impact.csv',table(fields,out))
++    print('PASS',len(out),'impact and invalidation rows, 20 light families')
++
++def main():
++    if not __debug__:
++        raise SystemExit('enable assertions')
+     provenance()
+     inventory()
++    material()
++    costs()
++    coverage()
++    backface()
+     boundaries()
+     impact()
+-    patchfile('apply219-local.patch',['evidence/tools/apply219.py'])
+-    patchfile('host.patch',['host.py','jf1_caps.rs','jf1_route.rs'])
+-    patchfile('static.patch',['guard.py','verify.py','flow_check.py','companion.py','check_period.py','host_check.py',
+-                              'caps_check.rs','route_check.rs','vertex_check.py','edits.py','package_check.py',
+-                              'assemble.py','handoff.py'])
+-    print('PASS host, local apply and static textual replay against frozen R4')
+-
++    patchfile('static.patch',['assemble.py','host_check.py','package_check.py','proof6.py','replay_readonly.py','handoff.py'])
++    print('PASS static.patch replayed in memory. No host integration.')
++
++if __name__=='__main__':
++    main()
++

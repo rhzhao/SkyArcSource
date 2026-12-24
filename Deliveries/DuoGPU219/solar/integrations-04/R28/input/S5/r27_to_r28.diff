@@ -1,0 +1,185 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R27. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R28. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ make_post() binds one reader and checks each final library after embedding.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -13,11 +13,12 @@
+ 
+ # Pinned by R02/baseline/A1.sha256. Includes the global ABI, all six ray
+ # kernels, the exact period specialization and the unmodified fade expression.
+-_SUN_A1 = frozenset({
+-    "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
+-    "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
+-    "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
+-})
++_SUN_BY_NAME = {
++    "hardware": "20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9",
++    "daylight": "390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d",
++    "clear_dusk": "ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877",
++}
++_SUN_A1 = frozenset(_SUN_BY_NAME.values())
+ _NATIVE = _SUN_A1 | frozenset({
+     "89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896",
+     "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+@@ -1437,6 +1438,44 @@
+     return texts, hashes
+ 
+ 
++def _final_path(final, bare, period):
++    """Classify actual output, never infer a successful proof from options."""
++    if bare:
++        return "original"
++    code = _mask(final)
++    head = _one(code, _HEAD)
++    town = code[head:_one(code, _FADE) + len(_FADE)]
++    if _CALL not in town:
++        _one(town, _SITE_BLOCK.replace(_CALL, "0") + _FADE)
++        return "original"
++    _one(town, _CALL)
++    _one(town, _period_site(period) if period else _C02_SITE + " ? (" + _CALL + ") : -1")
++    if town.count(_ORIGINAL) + town.count(_FULL_CALL) != 1:
++        raise ValueError("S5: missing the original fallback in town_sun")
++    # Both flags may be withdrawn after construction. Even outlined readers
++    # must return unresolved before loading a version, frame or table word.
++    lookup = " ".join(code[_one(code[:head], "m2_lookup07("):head].split())
++    day = "const bool day = as_type<uint>(ray.y) > 0x3f000000u;"
++    flags = "if ((k07.flags & (day ? 1u : 2u)) == 0u) return -1;"
++    prefix = " ".join(filter(None, (day, _PERIOD_RAY.get(period), flags)))
++    if not lookup.partition("{ ")[2].startswith(prefix + " "):
++        raise ValueError("S5: final lookup lost the per-direction shutdown")
++    # A fenced reader can assign proof07 instead of returning it directly.
++    # The shared, tagged consumer has no s5_lookup_min07 wrapper at all.
++    residual = lookup.count("s5_lookup_min07(") + lookup.count("s5_consume_tag07(")
++    near = residual == 1
++    if (lookup.count("return sun219_checked_abi(") + residual != 1 or
++            code.count("s5_far_checked07(") != (2 if near else 0) or
++            code.count("s5_exact_id07(") != (2 if near else 0)):
++        raise ValueError("S5: residual read and nearest leaf disagree")
++    if near:
++        _one(code[:head], "nativeHit(o, ray, 1150.0, 0.58, nativeScene)")
++    return "near" if near else "visibility"
++
++
++_PATHS = {"split": "original", "off": "visibility", "full": "visibility", "near": "near"}
++
++
+ def make_post(*, s4, c02, s4_options, s5_options, manifest_sources, reader=None, period=0):
+     """Return M2.variants' per-library callback, including S5-off and either head."""
+     x4, x5 = dict(s4_options), dict(s5_options)
+@@ -1475,7 +1514,23 @@
+                all(value is False for key, value in selected.items()
+                    if key not in ("fine_rounds", "lean_page")))
+ 
++    root = _source("patch.py").parent.parent
++    pins = dict(fingerprints)
++    for owner, name in (("C02", "patch.py"), ("C02", "light07.metal"),
++                        ("M2", "patch.py"), ("M2", "m2_219.metal")):
++        pins[owner + "/" + name] = manifest_sources[owner][name]
++    outputs, paths = {}, {}
++    closed = False
++
+     def post(text, a_lib=None):
++        nonlocal closed
++        if closed:
++            raise ValueError("S5: failed or consumed library batch")
++        closed = True
++        original = sha256(a_lib.encode()).hexdigest() if type(a_lib) is str else None
++        name = next((n for n, h in _SUN_BY_NAME.items() if h == original), None)
++        if name is None or name in outputs:
++            raise ValueError("S5: unrecognized or repeated original library")
+         bare = type(text) is str and text == a_lib
+         if bare and not bare_ok:
+             raise ValueError("S5: missing M2 site for the selected reader")
+@@ -1492,15 +1547,87 @@
+             consumed = True
+             return True
+ 
+-        result = check({"on": final}, a_lib, sources=sources,
++        result = check({name: final}, a_lib, sources=sources,
+                        fingerprints=fingerprints, pool_check=exact_pool)
+-        if result != {"on": "A" if bare else "site"} or consumed != (not bare):
++        if result != {name: "A" if bare else "site"} or consumed != (not bare):
+             raise ValueError("S5: C02 did not attest this final library")
++        paths[name] = _final_path(final, bare, period)
++        outputs[name] = sha256(final.encode()).hexdigest()
++        closed = False
+         return final
+ 
++    def finish(libraries):
++        """Only S4 closes the on arm. No partial or downgraded runtime key."""
++        nonlocal closed
++        if closed:
++            raise ValueError("S5: batch already consumed or invalid")
++        closed = True
++        if (outputs.keys() != _SUN_BY_NAME.keys() or libraries.keys() != outputs.keys() or
++                any(type(libraries[n]) is not str or sha256(libraries[n].encode()).hexdigest() != h
++                    for n, h in outputs.items())):
++            raise ValueError("S5: missing, swapped or post-edited sun library")
++        if set(paths.values()) != {_PATHS[branch]}:
++            raise ValueError("S5: actual site differs from the request, select split or A")
++        if any(_digest(root / key) != h for key, h in pins.items()):
++            raise ValueError("S5: source changed before final receipt")
++        return {"libraries": dict(outputs), "a1_sha256": dict(_SUN_BY_NAME),
++                "paths": dict(paths), "s5_branch": branch, "period": period,
++                "msl_sha256": digest, "recipe_sha256": record["recipe_sha256"],
++                "m2_sha256": pins["M2/patch.py"]}
++
++    post.finish = finish
+     return post
+ 
+ 
++def checked_split(split, *, a_libs, on_receipt, chain):
++    """Check M2's separate S07S arm against the originals of a closed batch."""
++    r = on_receipt
++    if type(r) is not dict or type(r.get("s5")) is not dict:
++        raise ValueError("S5: incomplete terminal reader receipt")
++    inner = r["s5"]
++    branch = r.get("s5_branch")
++    exact = {"period": 0, "header_code": 0}
++    if (any(type(r.get(k)) is not int or r[k] != value for k, value in exact.items()) or
++            type(r.get("lean_code")) is not int or r["lean_code"] not in (0, 1, 2) or
++            type(r.get("version_tag")) is not int or r["version_tag"] != 0x0710 + r["lean_code"] or
++            type(r.get("assembly")) is not int or not 0 <= r["assembly"] <= 0xff_ffff or
++            type(r.get("row_mask")) is not bool or r["row_mask"] != bool(r["assembly"] & (1 << 13)) or
++            r.get("issuable") is False or type(branch) is not str or branch not in _PATHS):
++        raise ValueError("S5: expected a regular dual-direction assembly")
++    for key in ("libraries", "a1_sha256", "paths", "s5_branch", "period", "msl_sha256", "recipe_sha256"):
++        if key not in r or type(inner.get(key)) is not type(r[key]) or inner[key] != r[key]:
++            raise ValueError("S5: inconsistent final receipt for " + key)
++    if (r["a1_sha256"] != _SUN_BY_NAME or type(r["libraries"]) is not dict or
++            r["libraries"].keys() != _SUN_BY_NAME.keys() or
++            r["paths"] != {n: _PATHS[branch] for n in _SUN_BY_NAME} or
++            r.get("depth_sha256") != _DEPTH_SHA or split.keys() != _SUN_BY_NAME.keys()):
++        raise ValueError("S5: mismatched originals, paths, depth or split inventory")
++    for digest in (r["recipe_sha256"], r["msl_sha256"], *r["libraries"].values()):
++        if type(digest) is not str or not re.fullmatch("[0-9a-f]{64}", digest):
++            raise ValueError("S5: incomplete reader digest")
++    root = _source("patch.py").parent.parent
++    script = root / "M2" / "patch.py"
++    if (getattr(chain, "__name__", None) != "chain" or
++            Path(chain.__code__.co_filename).absolute() != script or
++            _digest(script) != inner.get("m2_sha256") or
++            _digest(root / "M2" / "m2_219.metal") != r.get("glue_sha256") or
++            _digest(root / "C02" / "light07.metal") != r.get("c02_header_sha256")):
++        raise ValueError("S5: changed M2 chain, glue or C02 header")
++    texts = dict(split)
++    hashes = {}
++    for name, expected in _SUN_BY_NAME.items():
++        original = a_libs.get(name)
++        if type(original) is not str or sha256(original.encode()).hexdigest() != expected:
++            raise ValueError("S5: wrong S07S original for " + name)
++        text = texts[name]
++        final, accepts = checked_post(text, a_lib=original, s4_msl_sha256=None, s5_branch="split")
++        if final != text or not accepts(text):
++            raise ValueError("S5: changed S07S output for " + name)
++        hashes[name] = sha256(text.encode()).hexdigest()
++    chain(texts)
++    return hashes
++
++
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+                 direct_residual=None, defer_nearest=None, narrow_proof=None,

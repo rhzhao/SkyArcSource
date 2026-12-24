@@ -1,0 +1,1128 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R1. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R2. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+@@ -15,11 +15,6 @@
+ }
+ FILES = ('meter.rs', 'meter/plan.rs', 'meter/platform.rs', 'meter/verify.rs', 'meter/report.rs',
+          'meter/worker.rs', 'meter/panel.rs', 'meter/meter.metal', 'meter/sha.in')
+-I2 = '''        // I2-219 submission
+-        if let Some(t) = trial.as_mut() {
+-            t.submitting(&self.submitted);
+-        }
+-'''
+ EDITS = {
+     'ui.rs': (
+         ('// ------------------------------------------------------------------ menu ----',
+@@ -42,10 +37,9 @@
+     // Top-right status.'''),
+     ),
+     'mod.rs': (
+-        ('mod trial;\nmod ui;', '''mod trial;
++        ('mod trial;', '''mod trial;
+ #[cfg(target_os = "ios")]
+-mod meter;
+-mod ui;'''),
++mod meter;'''),
+         ('enum Action {\n    Home,', '''enum Action {
+     #[cfg(target_os = "ios")]
+     Meter(meter::Button),
+@@ -105,6 +99,11 @@
+     fn resumed'''),
+     ),
+     'render.rs': (
++        ('    pub fn ready(&self) -> bool {', '''    #[cfg(target_os = "ios")]
++    pub(super) fn meter_streaming(&self) -> bool {
++        self.scene.as_ref().is_some_and(|scene| scene.streaming())
++    }
++    pub fn ready(&self) -> bool {'''),
+         ('        mut trial: Option<&mut super::trial::Trial>,\n    ) -> bool {',
+          '''        mut trial: Option<&mut super::trial::Trial>,
+         #[cfg(target_os = "ios")] meter_notice: Option<&super::meter::Notice>,
+@@ -135,10 +134,25 @@
+     return text
+ 
+ def frozen(name, text):
+-    if name == 'render.rs' and text.count(I2) == 1:
+-        text = text.replace(I2, '')
++    """Require the pinned baseline for UI and offline provenance checks."""
+     if sha(text.encode()) != PIN[name]:
+-        raise ValueError('I1 requires frozen 218 source' + (' or I2 hook' if name == 'render.rs' else '') + ': ' + name)
++        raise ValueError('I1 requires frozen 218 source: '+name)
++
++def hooks_source(name, text, undo):
++    # V1 and I2 may own adjacent changes. Only exact, unique, reversible
++    # anchors are ours. Reject a partial installation before writing anything.
++    counts = [text.count(new) for _, new in EDITS[name]]
++    if all(count == 1 for count in counts):
++        before = transform(name, text, True)
++        if transform(name, before) != text:
++            raise ValueError('I1 inconsistent hooks: '+name)
++        return before if undo else text
++    if any(counts) or undo:
++        raise ValueError('I1 incomplete hooks: '+name)
++    after = transform(name, text)
++    if transform(name, after, True) != text:
++        raise ValueError('I1 non-reversible hooks: '+name)
++    return after
+ 
+ def payload():
+     parts = {n:(HERE/n).read_bytes() for n in FILES}
+@@ -151,7 +165,9 @@
+     return parts
+ 
+ def private(root):
+-    root = Path(root).resolve(strict=True)
++    root = Path(root).absolute()
++    if root.resolve(strict=True) != root:
++        raise ValueError('I1 requires a direct clone path')
+     work = D/'work'
+     if work not in root.parents or work.resolve() != work:
+         raise ValueError('I1 only edits clones below D/work')
+@@ -176,9 +192,13 @@
+     for name in (('mod.rs','host.rs','render.rs') if hooks else ('ui.rs',)):
+         path = apple/name
+         old = path.read_bytes().decode()
+-        new = transform(name,old,undo)
+-        frozen(name,new if undo else old)
+-        changes[path] = new.encode()
++        if hooks:
++            new = hooks_source(name, old, undo)
++        else:
++            new = transform(name, old, undo)
++            frozen(name, new if undo else old)
++        if new != old:
++            changes[path] = new.encode()
+     if not hooks and undo and 'mod meter;' in (apple/'mod.rs').read_text():
+         raise ValueError('undo I1 hooks before removing the module')
+     if not hooks and not undo:
+@@ -189,13 +209,34 @@
+         if staging.exists() or staging.is_symlink():
+             raise ValueError('I1 staging collision: ' + str(staging))
+     tmp = {}
+-    for path, data in changes.items():
+-        staging = path.with_name(path.name+'.i1-new')
+-        with staging.open('xb') as f:
+-            f.write(data)
+-        tmp[path] = staging
+-    for path, staging in tmp.items():
+-        os.replace(staging,path)
++    originals = {p: p.read_bytes() if p.exists() else None for p in changes}
++    replaced = []
++    try:
++        for path, data in changes.items():
++            staging = path.with_name(path.name+'.i1-new')
++            with staging.open('xb') as f:
++                tmp[path] = staging
++                f.write(data)
++        for path, staging in tmp.items():
++            os.replace(staging, path)
++            replaced.append(path)
++    except BaseException:
++        for path in reversed(replaced):
++            # Never overwrite another writer's change on rollback.
++            if path.is_symlink() or path.read_bytes() != changes[path]:
++                raise ValueError('I1 concurrent change, rollback blocked: '+str(path))
++            if originals[path] is None:
++                path.unlink()
++            else:
++                staging = tmp[path]
++                with staging.open('xb') as f:
++                    f.write(originals[path])
++                os.replace(staging, path)
++        raise
++    finally:
++        for staging in tmp.values():
++            if staging.exists() and not staging.is_symlink():
++                staging.unlink()
+     if not hooks and undo:
+         for name in sources:
+             (apple/name).unlink()  # only exact I1 payload, only explicit rollback
+--- a/meter.rs
++++ b/meter.rs
+@@ -95,10 +95,51 @@
+     recovery_blocked: std::cell::Cell<bool>,
+     gate: Arc<Control>,
+     worker: Option<JoinHandle<Report>>,
++    resolved: bool,
++}
++impl Task {
++    // Called on paths without a report from the worker. A panic cannot be
++    // certified as zero submissions, even after draining a retained command.
++    fn terminal(&self, error: &str, stop: Option<&'static str>, panic: bool) -> Report {
++        if panic {
++            self.gate.drain_after_panic();
++        }
++        let mut r = Report::new(&self.req);
++        r.gpu = if panic {
++            "worker interrupted"
++        } else {
++            "not started"
++        }
++        .into();
++        r.retirement_unknown = panic;
++        r.finish(Err(error.into()), stop);
++        r.log_retired();
++        if self.req.automatic {
++            r.export()
++        }
++        r
++    }
++    fn join(&mut self) -> Report {
++        match self.worker.take().expect("meter handle").join() {
++            Ok(r) => r,
++            Err(_) => self.terminal("worker panic", None, true),
++        }
++    }
+ }
+ impl Drop for Task {
+     fn drop(&mut self) {
+-        self.gate.cancel("closed")
++        if self.resolved {
++            return;
++        }
++        self.gate.cancel("closed");
++        // Host::exiting drains the display queue only. Never detach a worker
++        // still consuming its private command, or still publishing an export.
++        let r = if self.worker.is_some() {
++            self.join()
++        } else {
++            self.terminal("cancelled", self.gate.stopped(), false)
++        };
++        r.log();
+     }
+ }
+ 
+@@ -121,6 +162,7 @@
+             recovery_blocked: std::cell::Cell::new(false),
+             gate: Arc::default(),
+             worker: None,
++            resolved: false,
+         });
+     }
+     fn view(&self) -> Page {
+@@ -311,63 +353,68 @@
+             }
+             return false;
+         };
+-        let result = if let Some(worker) = t.worker.as_ref() {
++        let report = if let Some(worker) = t.worker.as_ref() {
+             if !worker.is_finished() {
+                 return true;
+             }
+-            t.worker
+-                .take()
+-                .expect("finished meter")
+-                .join()
+-                .map_err(|_| "worker panic".to_string())
++            t.join()
+         } else if let Some(reason) = t.gate.stopped() {
+-            // A stop during scene loading must not wait for or start a GPU job.
+-            let mut r = Report::new(&t.req);
+-            r.gpu = "not started".into();
+-            r.finish(Err("cancelled".into()), Some(reason));
+-            if t.req.automatic {
+-                r.export()
+-            }
+-            Ok(r)
++            t.terminal("cancelled", Some(reason), false)
+         } else if self.gpu.failed {
+-            Err("scene unavailable".to_string())
++            t.terminal("scene unavailable", None, false)
+         } else {
+-            if self.dirty || self.redraw || !self.gpu.ready() {
++            // Let the existing static-scene pump consume all terrain jobs.
++            // Do not introduce another advance or force a preview frame.
++            if self.dirty || self.redraw || !self.gpu.ready() || self.gpu.meter_streaming() {
+                 return false;
+             }
+-            // Menu only. Retire its last draw once before isolating the meter.
+             self.gpu.drain();
+-            let rt = self.rt && self.ui.quality != 0;
+-            let gate = t.gate.clone();
+-            let req = t.req.clone();
+-            match std::thread::Builder::new()
+-                .name("SkyArc GPU meter".into())
+-                .spawn(move || worker::run(&req, &gate, rt))
+-            {
+-                Ok(handle) => {
+-                    t.worker = Some(handle);
+-                    return true;
++            if self.gpu.poll() {
++                self.dirty = true;
++                return false;
++            }
++            let rt = self.gpu.supports_rt() && self.rt && self.ui.quality != 0;
++            eprintln!(
++                "Duo meter isolated run={} streaming=false main_drained=true rt={rt}",
++                t.req.run
++            );
++            if !rt && t.req.recovery.is_some() {
++                t.terminal("RT OFF: recovery unavailable", None, false)
++            } else {
++                let gate = t.gate.clone();
++                let req = t.req.clone();
++                match std::thread::Builder::new()
++                    .name("SkyArc GPU meter".into())
++                    .spawn(move || worker::run(&req, &gate, rt))
++                {
++                    Ok(handle) => {
++                        t.worker = Some(handle);
++                        return true;
++                    }
++                    Err(e) => t.terminal(&e.to_string(), None, false),
+                 }
+-                Err(e) => Err(e.to_string()),
+-            }
+-        };
+-        let report = result.unwrap_or_else(|e| {
+-            let mut r = Report::new(&t.req);
+-            r.finish(Err(e), None);
+-            if t.req.automatic {
+-                r.export()
+-            }
+-            r
+-        });
++            }
++        };
++        t.resolved = true;
+         report.log();
+-        let recovery = if !t.recovery_blocked.get()
++        let recovery = if t.req.recovery.is_some()
++            && !t.recovery_blocked.get()
+             && report.saved
+-            && report.expected()
+-            && report.live == 0
+-            && report.submitted == report.completed
++            && report.recovery_safe()
++            && self.active
++            && self.rt
++            && self.ui.quality != 0
++            && self.gpu.supports_rt()
++            && !self.gpu.meter_streaming()
++            && super::lab218::seal() == report.seal_after
+         {
+             t.req.recovery.take()
+         } else {
++            if t.req.recovery.is_some() {
++                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
++                    report.run, report.saved, report.recovery_safe(), t.recovery_blocked.get(),
++                    self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
++            }
+             None
+         };
+         m.task = None;
+@@ -379,6 +426,7 @@
+             .unwrap_or(0);
+         m.report = Some(report);
+         if let Some(args) = recovery {
++            eprintln!("{}", super::lab218::summary());
+             if let Some(trial) = trial::Trial::new(&args) {
+                 self.meter = None;
+                 self.meter_refresh();
+--- a/meter/plan.rs
++++ b/meter/plan.rs
+@@ -276,6 +276,12 @@
+ pub fn drift(before: &[f64], after: &[f64]) -> bool {
+     match (stats(before).0, stats(after).0) {
+         (Some(a), Some(b)) => (a - b).abs() > 0.05f64.max(0.20 * a),
+-        _ => true,
+-    }
+-}
++        _ => false,
++    }
++}
++
++// MTLCommandBuffer.h: NotPermitted = 7. Internal = 1 is a real fault,
++// even during backgrounding. Never relabel device loss or an unrelated error.
++pub fn background_abort(stop: Option<&str>, code: isize) -> bool {
++    stop == Some("background") && code == 7
++}
+--- a/meter/platform.rs
++++ b/meter/platform.rs
+@@ -62,3 +62,19 @@
+     };
+     (build, os, machine())
+ }
++
++// Match I2's TASK_VM_INFO_REV3 prefix. Called at the two meter boundaries
++// only. This includes the whole process (and the retained report itself).
++pub fn footprint() -> Option<u64> {
++    extern "C" {
++        static mach_task_self_: u32;
++        fn task_info(task: u32, flavor: u32, out: *mut i32, count: *mut u32) -> i32;
++    }
++    let mut words = [0u64; 42];
++    let mut count = (words.len() * 2) as u32;
++    // SAFETY: mach/task_info.h uses natural_t counts (84 32-bit words).
++    // The aligned, writable array lives throughout the synchronous call.
++    // Only consume phys_footprint when the returned prefix contains it.
++    let result = unsafe { task_info(mach_task_self_, 22, words.as_mut_ptr().cast(), &mut count) };
++    (result == 0 && count >= 38 && words[18] > 0).then_some(words[18])
++}
+--- a/meter/report.rs
++++ b/meter/report.rs
+@@ -1,4 +1,4 @@
+-//! Export exactly one independent record per run. checks.json is the commit marker.
++//! Publish one complete directory per run with an exclusive Darwin rename.
+ use super::plan::{drift, stats, Job, Mode, Request};
+ use super::platform;
+ pub use super::platform::heat;
+@@ -23,6 +23,10 @@
+     pub thermal1: isize,
+     pub peak_bytes: u64,
+     pub drift: bool,
++    pub thermal_drift: bool,
++    pub control_drift: bool,
++    pub control_skipped: bool,
++    pub drift_incomplete: bool,
+     pub checks: usize,
+     pub control_before_ms: Option<f64>,
+     pub control_after_ms: Option<f64>,
+@@ -44,19 +48,27 @@
+             thermal1: h,
+             peak_bytes: 0,
+             drift: false,
++            thermal_drift: false,
++            control_drift: false,
++            control_skipped: false,
++            drift_incomplete: true,
+             checks: 0,
+             control_before_ms: None,
+             control_after_ms: None,
+             missed_timestamps: 0,
+         }
+     }
+-    pub fn summarize(&mut self, times: &[f64], before: &[f64], after: &[f64]) {
++    pub fn summarize(&mut self, times: &[f64], before: &[f64], after: &[f64], cancelled: bool) {
+         self.thermal1 = heat();
+         self.valid = times.len();
+         (self.gpu_median_ms, self.gpu_p95_ms) = stats(times);
+         self.control_before_ms = stats(before).0;
+         self.control_after_ms = stats(after).0;
+-        self.drift |= self.thermal0 != self.thermal1 || drift(before, after);
++        self.thermal_drift |= self.thermal0 != self.thermal1;
++        self.drift_incomplete = before.len() != 3 || after.len() != 3;
++        self.control_skipped = cancelled || self.drift_incomplete;
++        self.control_drift = !self.control_skipped && drift(before, after);
++        self.drift = self.thermal_drift || self.control_drift;
+     }
+ }
+ 
+@@ -73,8 +85,15 @@
+     pub rt_reason: String,
+     pub library_sha256: &'static str,
+     pub app_libraries: Value,
++    pub seal_before: String,
++    pub seal_after: String,
++    pub metadata_stable: bool,
++    pub metal_error: Option<(isize, isize, u64)>,
++    pub retirement_unknown: bool,
+     pub thermal0: isize,
+     pub thermal1: isize,
++    pub footprint_before: Option<u64>,
++    pub footprint_after: Option<u64>,
+     pub initial_bytes: u64,
+     pub peak_bytes: u64,
+     pub retired_bytes: u64,
+@@ -111,8 +130,15 @@
+             library_sha256: super::SHAS[0],
+             app_libraries: serde_json::from_str(&super::super::lab218::meta_json())
+                 .unwrap_or(Value::Null),
++            seal_before: super::super::lab218::seal(),
++            seal_after: String::new(),
++            metadata_stable: false,
++            metal_error: None,
++            retirement_unknown: false,
+             thermal0,
+             thermal1: thermal0,
++            footprint_before: platform::footprint(),
++            footprint_after: None,
+             initial_bytes: 0,
+             peak_bytes: 0,
+             retired_bytes: 0,
+@@ -138,14 +164,66 @@
+     pub fn drift(&self) -> bool {
+         self.thermal0 != self.thermal1 || self.tests.iter().any(|r| r.drift)
+     }
++    fn drift_reasons(&self) -> Vec<String> {
++        let mut reasons = vec![];
++        if self.thermal0 != self.thermal1 {
++            reasons.push("thermal:run".into());
++        }
++        for r in &self.tests {
++            if r.thermal_drift {
++                reasons.push(format!("thermal:{}:{}", r.test, r.n));
++            }
++            if r.control_drift {
++                reasons.push(format!("writes:{}:{}", r.test, r.n));
++            }
++        }
++        reasons
++    }
++    pub fn retired(&self) -> bool {
++        !self.retirement_unknown && self.live == 0 && self.submitted == self.completed
++    }
++    pub fn recovery_safe(&self) -> bool {
++        self.expected()
++            && self.retired()
++            && self.submitted > 0
++            && self.rt
++            && self.metal_error.is_none()
++            && self.metadata_stable
++            && self.seal_before == self.seal_after
++            && self.app_libraries["requested"] == "A"
++            && self.app_libraries["actual"] == "A"
++            && self.app_libraries["partial"] == ""
++    }
++    pub fn log_retired(&self) {
++        eprintln!("Duo meter retired run={} created={} live={} submitted={} completed={} initial_bytes={} peak_bytes={} retired_bytes={} confirmed={} seal_before={} seal_after={} stable={} metal_error={:?}",
++            self.run,self.created,self.live,self.submitted,self.completed,self.initial_bytes,self.peak_bytes,self.retired_bytes,
++            self.retired(),self.seal_before,self.seal_after,self.metadata_stable,self.metal_error);
++    }
+     pub fn finish(&mut self, result: Result<(), String>, stop: Option<&'static str>) {
++        self.status = "failed";
++        self.footprint_after = platform::footprint();
+         self.thermal1 = heat();
+-        let failure = result.err().filter(|r| r != "cancelled");
+-        if self.live != 0 {
++        self.seal_after = super::super::lab218::seal();
++        self.metadata_stable = !self.seal_before.is_empty()
++            && self.seal_before == self.seal_after
++            && self.app_libraries["seal"] == self.seal_before
++            && self.app_libraries["resources"]
++                .as_str()
++                .is_some_and(|s| !s.is_empty())
++            && serde_json::from_str::<Value>(&super::super::lab218::meta_json())
++                .is_ok_and(|after| after == self.app_libraries);
++        let failure = result.err().filter(|r| r != "cancelled" || stop.is_none());
++        if self.retirement_unknown {
++            self.reason = "worker panic: retirement unconfirmed".into();
++            self.errors += 1;
++        } else if self.live != 0 {
+             self.reason = "meter resource leak".into();
+             self.errors += 1;
+         } else if self.completed != self.submitted {
+             self.reason = "callback count mismatch".into();
++            self.errors += 1;
++        } else if self.submitted > 0 && !self.metadata_stable {
++            self.reason = "invalid or changed app library / resource snapshot".into();
+             self.errors += 1;
+         } else if let Some(e) = failure {
+             self.reason = e;
+@@ -156,6 +234,7 @@
+         } else if self.errors != 0
+             || !self.rt
+             || self.valid() == 0
++            || self.tests.iter().any(|r| r.drift_incomplete)
+             || self.injected
+             || self.build.is_empty()
+             || self.model == "unknown"
+@@ -212,8 +291,12 @@
+             path.parent()
+                 .ok_or_else(|| io::Error::other("missing parent"))?,
+         )?;
+-        // Reserve once. Never merge an existing export, even when the label matches.
+-        fs::create_dir(&path)?;
++        if path.try_exists()? {
++            return Err(io::Error::new(
++                io::ErrorKind::AlreadyExists,
++                "meter run exists",
++            ));
++        }
+         let mut csv=String::from("run,mode,test,n,loops,valid,gpu_median_ms,gpu_p95_ms,hits,errors,thermal0,thermal1,peak_bytes,cancelled,drift,checks,control_before_ms,control_after_ms,missed_timestamps\n");
+         let ms = |x: Option<f64>| x.map(|v| format!("{v:.9}")).unwrap_or_default();
+         for r in &self.tests {
+@@ -251,6 +334,8 @@
+             ("thermal1", json!(self.thermal1)),
+             ("peak_bytes", json!(self.peak_bytes)),
+             ("initial_bytes", json!(self.initial_bytes)),
++            ("phys_footprint_before", json!(self.footprint_before)),
++            ("phys_footprint_after", json!(self.footprint_after)) ,
+             ("retired_bytes", json!(self.retired_bytes)),
+             (
+                 "memory_scope",
+@@ -258,6 +343,7 @@
+             ),
+             ("compile_ms", json!(self.compile_ms)),
+             ("warmup_ms", json!(self.warmup_ms)),
++            ("warmup_scope", json!("reference_warmup + warmup commit-to-callback wall time, no CPU poison or inspection")),
+             ("setup_ms", json!(self.setup_ms)),
+             ("rt", json!(self.rt)),
+             ("rt_reason", json!(self.rt_reason)),
+@@ -271,7 +357,27 @@
+         checks["errors"] = json!(self.errors);
+         checks["valid"] = json!(self.valid());
+         checks["drift"] = json!(self.drift());
+-        checks["drift_rule"]=json!("thermal change, incomplete pair or |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
++        checks["drift_rule"]=json!("thermal change or complete 3+3 pair with |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
++        checks["drift_reasons"] = json!(self.drift_reasons());
++        checks["drift_incomplete"] =
++            json!(self.tests.is_empty() || self.tests.iter().any(|r| r.drift_incomplete));
++        checks["retired"] = json!(self.retired());
++        checks["recovery_seal"] = json!({
++            "seal":[self.seal_before,self.seal_after],
++            "thermal":[self.thermal0,self.thermal1],
++            "metal_allocated_bytes":[self.initial_bytes,self.retired_bytes],
++            "process_phys_footprint_bytes":[self.footprint_before,self.footprint_after],
++            "submitted":self.submitted,"completed":self.completed,"live":self.live,
++            "retired":self.retired(),"metadata_stable":self.metadata_stable
++        });
++        checks["live"] = json!(self.live);
++        checks["seal_before"] = json!(self.seal_before);
++        checks["seal_after"] = json!(self.seal_after);
++        checks["metadata_stable"] = json!(self.metadata_stable);
++        checks["recovery_safe"] = json!(self.recovery_safe());
++        checks["metal_error"] = json!(self
++            .metal_error
++            .map(|(status, code, command)| json!({"status":status,"code":code,"command":command})));
+         checks["resources"] = json!({"created":self.created,"live":self.live,"peak":self.peak_objects,
+             "scope":"Rust owned queue, library, PSOs, buffers, textures and BLAS"});
+         checks["submitted"] = json!(self.submitted);
+@@ -279,10 +385,11 @@
+         checks["injected"] = json!(self.injected);
+         checks["tests"] = json!(self.tests);
+         checks["samples"] = json!(self.samples);
+-        publish(&path, "meter.csv", csv.as_bytes())?;
+-        publish(&path, "device.json", &serde_json::to_vec_pretty(&device)?)?;
+-        publish(&path, "checks.json", &serde_json::to_vec_pretty(&checks)?)?;
+-        Ok(())
++        stage(&path, |dir| {
++            publish(dir, "meter.csv", csv.as_bytes())?;
++            publish(dir, "device.json", &serde_json::to_vec_pretty(&device)?)?;
++            publish(dir, "checks.json", &serde_json::to_vec_pretty(&checks)?)
++        })
+     }
+ }
+ pub fn directory(run: &str) -> io::Result<PathBuf> {
+@@ -292,14 +399,56 @@
+             .join(run),
+     )
+ }
++fn stage(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
++    use std::{
++        ffi::CString,
++        os::unix::ffi::OsStrExt,
++        sync::atomic::{AtomicU64, Ordering},
++    };
++    static COUNTER: AtomicU64 = AtomicU64::new(0);
++    // Same APFS parent, unique private staging name. Never reopen or remove a
++    // directory belonging to an older run, even after an interrupted process.
++    let dir = loop {
++        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
++        let candidate = path.with_file_name(format!(".i1-{}-{id}", std::process::id()));
++        match fs::create_dir(&candidate) {
++            Ok(()) => break candidate,
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    };
++    let result = write(&dir).and_then(|()| {
++        extern "C" {
++            fn renamex_np(
++                from: *const std::ffi::c_char,
++                to: *const std::ffi::c_char,
++                flags: u32,
++            ) -> i32;
++        }
++        const RENAME_EXCL: u32 = 0x00000004; // Darwin sys/stdio.h, iOS 10+
++        let from = CString::new(dir.as_os_str().as_bytes())?;
++        let to = CString::new(path.as_os_str().as_bytes())?;
++        // SAFETY: both C strings are owned, NUL terminated and live across
++        // this call. EXCL atomically rejects an existing directory or symlink.
++        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
++            Ok(())
++        } else {
++            Err(io::Error::last_os_error())
++        }
++    });
++    if result.is_err() {
++        for name in ["meter.csv", "device.json", "checks.json"] {
++            let _ = fs::remove_file(dir.join(name));
++        }
++        let _ = fs::remove_dir(&dir);
++    }
++    result
++}
+ fn publish(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+-    let tmp = dir.join(format!(".{name}.partial"));
+     let mut file = fs::OpenOptions::new()
+         .write(true)
+         .create_new(true)
+-        .open(&tmp)?;
++        .open(dir.join(name))?;
+     file.write_all(bytes)?;
+-    file.sync_all()?;
+-    drop(file);
+-    fs::rename(tmp, dir.join(name))
+-}
++    file.sync_all()
++}
+--- a/meter/worker.rs
++++ b/meter/worker.rs
+@@ -42,18 +42,27 @@
+     pub(super) fn cancel(&self, reason: &'static str) {
+         // Serialize with commit, including a BLAS build. No next command
+         // can slip in after cancellation. Wait only for scheduling on suspend.
+-        let last = {
++        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
++        if life.closed {
++            return;
++        }
++        life.stop.get_or_insert(reason);
++        if reason == "background" {
++            // Do not retain a second command beyond worker retirement. The
++            // callback only sends a receipt, it never acquires this lock.
++            if let Some(cmd) = life.pending.as_ref() {
++                cmd.wait_until_scheduled()
++            }
++        }
++    }
++    pub(super) fn drain_after_panic(&self) {
++        let pending = {
+             let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+-            if life.closed {
+-                return;
+-            }
+-            life.stop.get_or_insert(reason);
+-            life.pending.clone()
++            life.closed = true;
++            life.pending.take()
+         };
+-        if reason == "background" {
+-            if let Some(cmd) = last {
+-                cmd.wait_until_scheduled()
+-            }
++        if let Some(cmd) = pending {
++            cmd.wait_until_completed()
+         }
+     }
+     pub(super) fn stopped(&self) -> Option<&'static str> {
+@@ -114,16 +123,22 @@
+         // Never inspect output until the completion handler has signalled.
+         // Even on a missing callback, retain all resources until GPU retirement.
+         let receipt = rx.recv_timeout(Duration::from_secs(30));
+-        if receipt.is_err() {
+-            cmd.wait_until_completed()
+-        }
+         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
++        // The receipt can race the tail of the handler itself. Wait for it
++        // to return, even after a lost receipt, before releasing attachments.
++        cmd.wait_until_completed();
+         let h1 = heat();
+         self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+         let (start, end, status, code) =
+             receipt.map_err(|_| "missing Metal completion callback")?;
+         report.completed += 1;
+         if status != MTLCommandBufferStatus::Completed as isize {
++            report.metal_error = Some((status, code, report.submitted));
++            if status == MTLCommandBufferStatus::Error as isize
++                && super::plan::background_abort(self.stopped(), code)
++            {
++                return Err("cancelled".into());
++            }
+             return Err(format!(
+                 "Metal status={status} code={code} command={}",
+                 report.submitted
+@@ -206,6 +221,7 @@
+     pipes: HashMap<&'static str, Owned<ComputePipelineState>>,
+     original: Option<Owned<AccelerationStructure>>,
+     layers: Option<(Owned<AccelerationStructure>, Board)>,
++    alu_reference: Vec<Word>,
+ }
+ impl Gpu<'_> {
+     fn build(&self, board: &Board, r: &mut Report) -> Result<Owned<AccelerationStructure>, String> {
+@@ -326,7 +342,6 @@
+             dst: None,
+             src: None,
+             tex: None,
+-            alu: Vec::new(),
+             rays: Vec::new(),
+             last: None,
+         };
+@@ -345,20 +360,12 @@
+                 let out =
+                     unsafe { std::slice::from_raw_parts_mut(src.contents().cast::<Word>(), job.n) };
+                 for (i, v) in out.iter_mut().enumerate() {
++                    if i % (1 << 16) == 0 {
++                        self.gate.check()?;
++                    }
+                     *v = verify::source(i)
+                 }
+                 b.src = Some(src);
+-                if job.kind == Kind::Alu {
+-                    b.alu
+-                        .try_reserve_exact(job.n)
+-                        .map_err(|_| "CPU ALU reference allocation")?;
+-                    for i in 0..job.n {
+-                        if i % 4096 == 0 {
+-                            self.gate.check()?
+-                        }
+-                        b.alu.push(verify::alu(i))
+-                    }
+-                }
+             }
+             Kind::Texlin | Kind::Texrand => {
+                 let td = TextureDescriptor::new();
+@@ -405,7 +412,6 @@
+     dst: Option<Owned<Buffer>>,
+     src: Option<Owned<Buffer>>,
+     tex: Option<Owned<Texture>>,
+-    alu: Vec<Word>,
+     rays: Vec<[f32; 4]>,
+     last: Option<String>,
+ }
+@@ -419,7 +425,7 @@
+             verify::poison(self.job, out);
+         }
+     }
+-    fn inspect(&mut self, grid: Option<&Board>, inject: bool) -> Check {
++    fn inspect(&mut self, alu: &[Word], grid: Option<&Board>, inject: bool) -> Check {
+         let out = match &self.dst {
+             None => &[][..],
+             Some(dst) => unsafe {
+@@ -429,7 +435,7 @@
+         let mut check = verify::verify(
+             self.job,
+             out,
+-            &self.alu,
++            alu,
+             grid.map(|b| (self.rays.as_slice(), b)),
+             inject,
+         );
+@@ -441,7 +447,7 @@
+         }
+         check
+     }
+-    fn inputs(&self) -> Result<(), String> {
++    fn inputs(&self, gate: &Control) -> Result<(), String> {
+         // Recreate the seed independently, including for the 64 MiB working set.
+         if let Some(src) = &self.src {
+             if !self.rays.is_empty() {
+@@ -455,18 +461,22 @@
+                 let data = unsafe {
+                     std::slice::from_raw_parts(src.contents().cast::<Word>(), self.job.n)
+                 };
+-                if data
+-                    .iter()
+-                    .enumerate()
+-                    .any(|(i, v)| *v != verify::source(i))
+-                {
+-                    return Err("buffer input mutated".into());
++                for (page, chunk) in data.chunks(1 << 16).enumerate() {
++                    gate.check()?;
++                    if chunk
++                        .iter()
++                        .enumerate()
++                        .any(|(i, v)| *v != verify::source((page << 16) + i))
++                    {
++                        return Err("buffer input mutated".into());
++                    }
+                 }
+             }
+         }
+         if let Some(t) = &self.tex {
+             let mut chunk = vec![[0u32; 4]; 1 << 16];
+             for i in (0..self.job.n).step_by(chunk.len()) {
++                gate.check()?;
+                 t.get_bytes(
+                     chunk.as_mut_ptr().cast(),
+                     16384,
+@@ -504,6 +514,9 @@
+         let first = job.label == "writes" && role == "sample" && ordinal == 0;
+         let cancel = first && r.mode == Mode::Cancel;
+         let stamp = self.gate.submit(cb, r, cancel)?;
++        if matches!(role, "warmup" | "reference_warmup") {
++            r.warmup_ms += stamp.wall_ms;
++        }
+         let start = stamp.start;
+         let end = stamp.end;
+         let ms = (start.is_finite()
+@@ -515,17 +528,23 @@
+         let allocated = self.d.current_allocated_size();
+         row.peak_bytes = row.peak_bytes.max(allocated);
+         r.peak_bytes = r.peak_bytes.max(allocated);
+-        row.drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
++        row.thermal_drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
+         if self.gate.check().is_err() {
+             r.samples.push(
+                 json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
+                 "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
+-                "start":start,"end":end,"thermal0":stamp.h0,"thermal1":stamp.h1}),
++                "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,
++                "wall_ms":stamp.wall_ms,"thermal0":stamp.h0,"thermal1":stamp.h1,
++                "allocated":allocated,"loops":job.loops()}),
+             );
+             return Err("cancelled".into());
+         }
+         let inject = first && r.mode == Mode::Fail;
+-        let check = b.inspect(self.layers.as_ref().map(|pair| &pair.1), inject);
++        let check = b.inspect(
++            &self.alu_reference,
++            self.layers.as_ref().map(|pair| &pair.1),
++            inject,
++        );
+         r.injected |= inject;
+         if !control {
+             row.hits = check.hits;
+@@ -576,10 +595,7 @@
+             let mut b = self.prepare(job)?;
+             row.peak_bytes = self.d.current_allocated_size();
+             r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
+-            let start = Instant::now();
+-            let warm = autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0));
+-            r.warmup_ms += milliseconds(start);
+-            warm?;
++            autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
+             for (role, pair) in [("before", &mut before), ("after", &mut after)] {
+                 for i in 0..3 {
+                     if let Some(ms) =
+@@ -602,13 +618,14 @@
+                 }
+             }
+             self.gate.check()?;
+-            b.inputs()?;
++            b.inputs(self.gate)?;
+             if job.measured() && job.kind != Kind::Empty && times.len() != job.repeats(r.mode) {
+                 return Err("missing timed samples".into());
+             }
+             Ok(())
+         })();
+-        row.summarize(&times, &before, &after);
++        let stopped = self.gate.stopped().is_some();
++        row.summarize(&times, &before, &after, stopped);
+         if let Err(e) = &outcome {
+             if e != "cancelled" {
+                 row.errors = row.errors.max(1)
+@@ -645,6 +662,7 @@
+         pipes: HashMap::new(),
+         original: None,
+         layers: None,
++        alu_reference: Vec::new(),
+     };
+     let start = Instant::now();
+     let compiled = autoreleasepool(|| gpu.compile(&jobs, r.rt));
+@@ -659,18 +677,31 @@
+             gpu.layers = Some((accel, board));
+         }
+     }
++    // Generate the same full-lane FMA oracle before any reference or sample.
++    // Keep just one copy, owned by this run and released with its queue.
++    if let Some(job) = jobs.iter().find(|job| job.kind == Kind::Alu) {
++        gpu.alu_reference
++            .try_reserve_exact(job.n)
++            .map_err(|_| "CPU ALU reference allocation")?;
++        for i in 0..job.n {
++            if i % 4096 == 0 {
++                gate.check()?;
++            }
++            gpu.alu_reference.push(verify::alu(i));
++        }
++    }
+     let mut reference = gpu.prepare(REFERENCE)?;
+     r.setup_ms = milliseconds(start);
+     // Warm the independent writes reference before the first bracket.
+     let mut initial = Row::new(REFERENCE);
+-    let warm = Instant::now();
+-    let outcome =
+-        autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0));
+-    r.warmup_ms += milliseconds(warm);
+-    outcome?;
++    autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0))?;
+     for job in jobs {
+         gate.check()?;
+         autoreleasepool(|| gpu.block(job, &mut reference, r))?;
++        if job.kind == Kind::Alu {
++            // Discard the CPU oracle before any larger memory working set.
++            gpu.alu_reference = Vec::new();
++        }
+     }
+     if !r.rt {
+         return Err(format!("RT OFF: {}", r.rt_reason));
+@@ -719,8 +750,7 @@
+         r.peak_objects = ledger.peak.get();
+         let stop = gate.close();
+         r.finish(result, stop);
+-        eprintln!("Duo meter retired run={} created={} live={} submitted={} completed={} initial_bytes={} peak_bytes={} retired_bytes={}",
+-            r.run,r.created,r.live,r.submitted,r.completed,r.initial_bytes,r.peak_bytes,r.retired_bytes);
++        r.log_retired();
+         if req.automatic {
+             r.export()
+         }
+--- /dev/null
++++ b/slope.py
+@@ -0,0 +1,170 @@
++#!/usr/bin/env python3
++"""Offline, per-run diagnostics. Reads completed exports, writes JSON to stdout."""
++import argparse
++import csv
++import hashlib
++import io
++import json
++import math
++from pathlib import Path
++from statistics import median
++from itertools import combinations
++
++N = 262144
++MEMORY = ("contiguous", "scattered", "texlin", "texrand")
++RT_SHA = "1fcbc5edfc0687d00037e55df8a1db4f0c6ba343b37ef73f2c70fa12097cb7be"
++
++
++def require(ok, message):
++    if not ok:
++        raise ValueError(message)
++
++
++def finite(value):
++    return type(value) in (float, int) and math.isfinite(value) and value >= 0
++
++
++def close(a, b):
++    return finite(a) and finite(b) and math.isclose(a, b, abs_tol=1e-9)
++
++
++def load(path):
++    raw = {name: (path / name).read_bytes() for name in ("checks.json", "device.json", "meter.csv")}
++    c = json.loads(raw["checks.json"])
++    d = json.loads(raw["device.json"])
++    rows = list(csv.DictReader(io.StringIO(raw["meter.csv"].decode()), strict=True))
++    keys = ("schema", "build", "run", "status", "mode", "library_sha256", "cancelled")
++    require(all(c[k] == d[k] for k in keys) and c["schema"] == 1, "mixed identity")
++    require(len(rows) == len(c["tests"]), "CSV length mismatch")
++    for row, test in zip(rows, c["tests"]):
++        for k, v in row.items():
++            expected = c[k] if k in ("run", "mode", "cancelled") else test[k]
++            if k.endswith("_ms") and expected is not None:
++                require(close(float(v), expected), "CSV time mismatch")
++            else:
++                text = "" if expected is None else str(expected)
++                require(v == (text.lower() if type(expected) is bool else text), "CSV mismatch " + k)
++    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
++    return analyse(c, d, hashes)
++
++
++def analyse(c, d, hashes):
++    out = {k: c[k] for k in ("run", "build", "mode", "status", "valid", "drift", "submitted", "completed")}
++    out.update(sha256=hashes, blocks=[], slopes=[], contrasts=[], live=c["resources"]["live"],
++               use="diagnosis only", incomplete=False)
++    ok = c["status"] == "passed"
++    if ok:
++        require(c["mode"] in ("quick", "full") and c["library_sha256"] == RT_SHA and d["rt"]
++                and c["errors"] == 0 and not c["cancelled"] and not c["injected"]
++                and c["submitted"] == c["completed"] > 0 and out["live"] == 0, "invalid passing run")
++        if int(c["build"]) >= 220:
++            require(c["retired"] and c["metadata_stable"] and c["recovery_safe"]
++                    and c["seal_before"] == c["seal_after"] == d["app_libraries"]["seal"],
++                    "uncertified snapshot")
++    samples = {}
++    for item in c["samples"]:
++        key = (item["block"], item["block_n"])
++        if item["role"] != "reference_warmup":
++            samples.setdefault(key, []).append(item)
++    values = {}
++    changed = d["thermal0"] != d["thermal1"]
++    for row in c["tests"]:
++        test, n = key = (row["test"], row["n"])
++        require(key not in values, "duplicate block")
++        group = samples.pop(key, [])
++        pairs = []
++        for role in ("before", "after"):
++            controls = [s for s in group if s["role"] == role]
++            complete = [s["ordinal"] for s in controls] == [0, 1, 2] and all(
++                s["test"] == "writes" and s["n"] == N and s.get("errors") == 0
++                and not s.get("cancelled") and finite(s["gpu_ms"]) for s in controls)
++            m = median(s["gpu_ms"] for s in controls) if complete else None
++            if complete:
++                require(close(m, row["control_" + role + "_ms"]), "wrong reference median")
++            pairs.append(m)
++        a, b = pairs
++        incomplete = None in pairs
++        thermal = row["thermal0"] != row["thermal1"] or any(
++            s.get("thermal0", row["thermal0"]) != row["thermal0"]
++            or s.get("thermal1", row["thermal0"]) != row["thermal0"] for s in group)
++        drift = not incomplete and not row.get("control_skipped") and abs(b - a) > max(.05, .20 * a)
++        changed |= thermal or drift
++        out["incomplete"] |= incomplete
++        block = dict(test=test, n=n, before_ms=a, after_ms=b, thermal=thermal,
++                     writes_drift=drift, incomplete=incomplete, recorded_drift=row["drift"])
++        out["blocks"].append(block)
++        values[key] = block
++        if not ok:
++            continue
++        require(not incomplete and not row["errors"] and row["drift"] == (thermal or drift),
++                "incomplete or inconsistent passing block")
++        check = test.startswith("checkTrace")
++        count = 2 if check else 16 if test == "repeatWrites" else 8 if c["mode"] == "full" else 4
++        order = ([("warmup", 0)] + [("before", i) for i in range(3)]
++                 + [("check" if check else "sample", i) for i in range(count)]
++                 + [("after", i) for i in range(3)])
++        require(order == [(s["role"], s["ordinal"]) for s in group], "wrong sample order")
++        require(all(not s.get("errors") and not s.get("cancelled")
++                    and ((s["test"], s["n"]) == key or s["role"] in ("before", "after"))
++                    and (not s["valid"] or s["role"] == "sample") for s in group), "bad sample")
++        points = [(s["ordinal"], s["gpu_ms"]) for s in group if s["valid"]]
++        require(len(points) == row["valid"] and all(finite(ms) for _, ms in points), "bad times")
++        if check:
++            require(not points and row["checks"] == 2, "missing boundary checks")
++            continue
++        require(test == "empty" or len(points) == count, "missing measurements")
++        if points:
++            m = median(ms for _, ms in points)
++            require(close(m, row["gpu_median_ms"]), "wrong sample median")
++            block["median_ms"] = m
++        if len(points) > 1:
++            # Theil-Sen within a fixed workload. Keep real ordinal gaps.
++            block["ms_per_ordinal"] = median((y1 - y0) / (x1 - x0)
++                                              for (x0, y0), (x1, y1) in combinations(points, 2))
++    out["incomplete"] |= not out["blocks"]
++    out["thermal_changed_run"] = d["thermal0"] != d["thermal1"]
++    out["observed_drift"] = changed
++    if not ok:
++        out["use"] = "outcome only, no slope"
++        return out
++    require(not samples and c["valid"] == sum(t["valid"] for t in c["tests"])
++            and changed == c["drift"], "inconsistent run")
++    if changed:
++        out["use"] = "drift, independent repeat needed"
++    full = c["mode"] == "full"
++    sizes = [1, 4, 64] if full else [4]
++    require(len(values) == (26 if full else 12), "bad workload count")
++    def compare(lo, hi, units, delta, kind):
++        left, right = values[lo], values[hi]
++        diff = right["median_ms"] - left["median_ms"]
++        out[kind].append(dict(lo=list(lo), hi=list(hi), delta_ms=diff, units=units,
++                               value=diff / delta, signed_nonpositive=diff <= 0,
++                               drift_endpoint=left["recorded_drift"] or right["recorded_drift"]))
++    for name in MEMORY:
++        for a, b in zip(sizes, sizes[1:]):
++            compare((name, a << 16), (name, b << 16), "ms/source_MiB", b - a, "slopes")
++    for w in sizes:
++        for lo, hi in (("contiguous", "scattered"), ("texlin", "texrand")):
++            compare((lo, w << 16), (hi, w << 16), "ms", 1, "contrasts")
++    for variant in (("Coherent", "Spread") if full else ("Coherent",)):
++        compare(("closest" + variant, N), ("narrow" + variant, N), "ms", 1, "contrasts")
++    compare(("contiguous", N), ("alu", N), "ms", 1, "contrasts")
++    return out
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("exports", nargs="+", type=Path, help="directories containing the three files")
++    args = ap.parse_args()
++    runs = [load(p) for p in args.exports]
++    require(len({r["run"] for r in runs}) == len(runs), "duplicate run")
++    print(json.dumps(dict(schema=1, runs=runs, scope=[
++        "Each run stands alone. No FPS correction or ranking.",
++        "Ordinal slopes are median pairwise differences within one measured block.",
++        "Working-set slopes include dispatch size and equal-sized writeback.",
++        "Contrasts include setup arithmetic. Pure ALU, RT per-ray slopes and overlap are unidentifiable."
++    ]), allow_nan=False, indent=2))
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,207 @@
+--- R17/C02/api.md	2026-12-20 07:09:01
++++ R18/C02/api.md	2026-12-20 07:24:28
+@@ -1,41 +1,42 @@
+-# 07 C02 · R17 api.md（07:21 前发布，按 reviews/R16/07/development.md）
++# 07 C02 · R18 api.md（07:37 前公开，按 reviews/R17/07/development.md）
+ 
+-父本 `reviews/R16/07/input/C02`，与 jobs/07/R16/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R16 稿不改。
+-**旧路径保留**：全部既有签名不变；本版只新增 S6 生产者真正会调用的一个入口，不再提无调用的抽象。
++父本 `reviews/R17/07/input/C02`，与 jobs/07/R17/C02 逐字节相同（cmp 已核）。Neon 排队，未代签。只手写和静读，未编译。R17 稿不改，旧接口全部保留。
+ 不变文件：light07.rs、light07.metal、shadow07.rs、selftest.py、blockguard07.py、PROPOSAL-blocks768.md。
+ 
+-## 1. 跨区旧址、新址与依赖域合并（admit07.rs 新增，对齐 S6 R16 `StableBatch::impact`）
++## 1. M2 R17 整帧选择中实际可达的分歧（静读 m2.rs:636–790、930、m2core.rs:490）
++| # | 实况 | 可达后果 | 处理 |
++|---|---|---|---|
++| a | `scene_decision(&scene_stamps(&p.frame))` 用的是**所选 pair 自己的**帧戳。它在构造时就自洽，从不与当前世界、AS、blocks 比较 | 将来出现动态生产者时，旧世界的表配新世界照样放行。218 换场景会 drop Slot，所以当前不触发 | 新增 `frame_scene(current, pair)`：pair ≠ current → 只能回原（flags=0），不许用表 |
++| b | `s.pairs.is_empty()` 时直接 `return`，**不做任何场景判定** | 无表时，A 本身混代也不会被隔离 | `frame_scene(Some(current), None)`：current 不一致 → NoCommit；一致 → 只回原 |
++| c | `lights` 恒等于 publisher | 多光源代号检查形同虚设；218 没有独立光源缓冲，因此成立 | 保留；有独立光源缓冲时必须传它自己的代号（R10 起的边界） |
++| d | 单向撤回后 `choose(sun).unwrap_or(0)` 回落到另一方向的 pair | 该 pair 票键 ≠ 当前 uniform，`bind_canon` 为假 → Original，flags=0；撤回的 pair 自身是 `Reason::Revoked` | 无分歧，不改 |
++| e | 无 drawable：`abandon` 只在 `NotEnqueued` 时把该 serial 记为完成；`committable()` 对 07 从未见过的 command buffer 返回 true | 前后帧各自独立判定，选择器冻结不等于提交 | 无分歧，不改 |
++
++## 2. 新增（admit07.rs）：当前世界与 pair 的整帧场景判定
+ ```rust
+-impl ImpactAcc07 {
+-    /// 一个对象 ID 在本次提交中的净变化：旧址（首次出现前）、新址（最终）、全部运动段盒。
+-    pub fn record(&mut self, old: Option<[f32; 6]>, new: Option<[f32; 6]>, path: &[[f32; 6]]);
+-    /// 依赖域中的光键变化：新旧上传方向位不同即记 Relight（take → Whole）。
+-    pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]);
+-}
++#[must_use] pub enum FrameScene07 { NoCommit(Reject), OriginalOnly(Reject), MayUseTable }
++pub fn frame_scene(current: Option<&SceneStamps07>, pair: Option<&SceneStamps07>) -> FrameScene07;
+ ```
+-- 写入格式与 S6 `edit_stream` 消费的多重集一一对应：`old` → `Remove{old}`，`new` → `Add{new}`，每段 `path` → `Add{seg}`。`old == new` 且无路径时什么都不记（S6 同样跳过）。跨区瞬移 = 旧址加新址两盒；连续运动另记每段完整运动盒；删除 = 只有旧址；新建 = 只有新址；撤销按 ID 求净变化后再记（新旧相同且无路径即相互抵消）。
+-- 依赖域 = (floor、blocks 两方向、太阳光键、base 代)。floor 与两方向由 S6 `ImpactDomain` 自行核对；光键变化用 `record_relight` 记录；base 代用 R16 `bind_base` 绑定。任一不一致 → `take` 返回 Whole → S6 整建。
+-- 218/221 没有稳定 ID，只整建，不调用本入口。
+-
+-## 2. 投影截断与长影边界（不改代码，明确出处）
+-| 项 | 定义 | 出处 |
++| current | pair | 结果 |
+ |---|---|---|
+-| town_sun 投影截断 | 接收点水平距离 ≤ `min((top−floor+0.12)·cot a, 1150·cos a)`，因为城市阴影射线限长 1150 m（t∈[0.58,1150]） | shadow07 `town_reach`/`town_shadow_bounds` |
+-| 通用长影 | 太阳正弦 < 0.0523（约 3°）→ None/WHOLE（C05 规则），只用于非 town_sun 的阴影路径 | shadow07 `shadow_reach`/`shadow_bounds` |
+-| blocks 投影截断 | 沿预设方向 step 0..=18（每步 64 m，共 1152 m），格号钳位在 0..767；网格外的投影者不进入 blocks | shadow07 `blocks_dirty`（照 218 trace.rs:283） |
+-| 发票下限 | y < 0.0523 不发票（走 A）；0.0523 ≤ y < 0.17 标记 low_sun | admit07 `preflight` |
+-| blocks 例外 1 | 街区头 `.x/.y/.w` 与尾部记录与光向无关 | shadow07 `DirFreeComponent`（`blocks_component_direction_free`） |
+-| blocks 例外 2 | 距边 20 格内的街区头 `.z` 恒为 `4095 | 4095<<12` | shadow07 `GuardCell`（`blocks_cell_direction_free`） |
+-| 街区头格号 768 | 只在提案中处理，默认关，不改 A | blockguard07.py |
++| None | None | `OriginalOnly(BindingUnchecked)`：没有 07 信息，A 照 218 原样，可提交 |
++| None | Some(p) | 与 R17 相同：`scene_decision(p)` 为 NoCommit → NoCommit，否则 `MayUseTable`（兼容现状） |
++| Some(c) 不一致 | 任意 | `NoCommit`（世界本身混代，保留旧帧；无表时同样适用） |
++| Some(c) 一致 | None | `OriginalOnly(BindingUnchecked)`：无表启动，A 同代，可提交 |
++| Some(c) 一致 | Some(p) ≠ c | `OriginalOnly(GenMismatch)`：pair 属于别的世界，只能 flags=0 回原 |
++| Some(c) 一致 | Some(p) == c | `MayUseTable`，之后照常 `bind_canon` 与 `Selector07::decide` |
++M2 调用点：`begin` 的 `if s.pairs.is_empty()` 之前取当前世界四个戳（若宿主可得）；`scene_decision(&scene_stamps(&p.frame))` 处改为 `frame_scene(current.as_ref(), Some(&scene_stamps(&p.frame)))`。`OriginalOnly` → flags=0（A），`NoCommit` → 沿用 M2 已有的不提交路径。
+ 
+-## 3. 不确定状态只能回原或停帧：M2 复用现有 API 的调用点（M2 R16 m2.rs 行号）
+-| 状态 | 现有 API | 结果 | M2 调用点 |
+-|---|---|---|---|
+-| 世界/AS/blocks/光源代不齐（含多光源代号不一致） | `scene_decision` | NoCommit | m2.rs:665（已接） |
+-| 换光（uniform 与规范键不同） | `bind_canon` | Original | m2.rs:927（已接） |
+-| 冻结票失配、pass 分裂、RT 关等 | `Selector07::decide` | Original 或 NoCommit | m2.rs:930（已接） |
+-| 预算未准入或准入方向/代不符 | `prebuild_canon` / `budget_matches_canon` | Original，不建表 | 发票前（m2.rs:1469 起 canon 之后）；运行中准入失效即不绑定表 → 帧首无表 → Original |
+-| 撤票 | `on_revoke(decided, encoded)` | 未编码：Table → Original；已编码：保持 | 撤票事件处理处，在 `Selector07::revoke()` 之前调用 |
+-| 发布前世界变化 | `publish_gate` | KeepOld 或 NoCommit | m2.rs:1051（已接） |
+-| 无任何 07 资源 | `arbitrate` 的 `scene: None` 分支 | Original（无表启动） | 无 Pair 时直接走 A，不能停帧 |
+-不会产生 Table 以外的"不确定放行"：以上每条要么回原，要么停帧（NoCommit）。
++## 3. 交 S6：移动 → 删除 → 撤销 → 改光（同一对象 X，稳定 ID 路径）
++`record(old, new, path)` 按"本次提交的净变化"写入（旧址 → Remove，新址 → Add，每段运动盒 → Add）：
++
++| 场景 | 本次提交 base → next | `record` 调用 | 记录盒 | `take` 结果 | S6 更新 |
++|---|---|---|---|---|---|
++| 四步各自提交 ① 移动 A→B（运动段 S） | A → B | `record(Some(A), Some(B), &[S])` | A、B、S | Regions(3) | 局部重建三区；旧对服务在途帧 |
++| ② 删除 | B → 无 | `record(Some(B), None, &[])` | B | Regions(1) | 局部重建 B（显露的后楼由完整点流重算） |
++| ③ 撤销删除 | 无 → B | `record(None, Some(B), &[])` | B | Regions(1) | 局部重建 B |
++| ④ 改光 | 光键变化 | `record_relight(k0, k1)` | Relight | Whole | 整建新票；新帧在新表发布前走 Original |
++| 四步同一提交 | A → B，含 S，并改光 | `record(Some(A), Some(B), &[S])` + `record_relight` | A、B、S、Relight | **Whole**（改光优先） | 整建 |
++| 移动+删除+撤销同一提交（不改光） | A → B（净变化），S | `record(Some(A), Some(B), &[S])` | A、B、S | Regions(3) | 与 ① 相同 |
++| 移动+删除同一提交 | A → 无，S | `record(Some(A), None, &[S])` | A、S | Regions(2) | B 从未发布，不需要区域 |
++- 任一盒无效、base 混代（`bind_base` 失败）、改光 → Whole。218/221 没有稳定 ID，一律整建。
+--- R17/C02/admit07.rs	2026-12-20 07:09:36
++++ R18/C02/admit07.rs	2026-12-20 07:25:05
+@@ -1,4 +1,4 @@
+-//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight).
++//! 07 C02 · one entry for the pre-ticket check and the actual binding (R02 R6-R14; R10: Selector07; R11: Decision07::NoCommit, scene_decision, same_source; R12: init_decision, publish_gate; R14: prebuild, impact; R15: arbitrate, prebuild_dir, on_revoke, ImpactAcc07; R16: canon, prebuild_canon, bind_canon, ImpactAcc07::bind_base; R17: ImpactAcc07::record, record_relight; R18: frame_scene).
+ //! R7: a missing blocks record is refused at issue (BlocksUnknown) and at bind
+ //! (Original); `M2_CONTRACT` hands M2 the gate, the formula lines and the multi-light rules.
+ //! Host-side pure functions. std + sibling `light07` + `shadow07` only.
+@@ -1128,8 +1128,47 @@
+ /// After binding: this frame's uniform is still the same canonical light.
+ pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool {
+     c.matches(u)
++}
++
++// ---------------------------------------------------------------------------
++// R18: whole-frame scene decision against the CURRENT world, with or without a pair
++
++#[must_use = "NoCommit blocks the frame; OriginalOnly forbids the table (flags 0)"]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrameScene07 {
++    /// The current world itself mixes generations: do not commit (keep the old frame).
++    NoCommit(Reject),
++    /// Committable A: no 07 information, no pair, or a pair of another world.
++    OriginalOnly(Reject),
++    /// The pair belongs to the current, consistent world: continue with bind_canon /
++    /// Selector07::decide.
++    MayUseTable,
+ }
+ 
++/// `current`: the world's four stamps as the host knows them this frame (None if the
++/// host cannot tell). `pair`: the selected pair's own stamps (None if no pair exists).
++/// Closes M2 R17 gaps: a self-consistent pair of an older world is never used as a
++/// table, and a mixed world is isolated even when no table exists.
++pub fn frame_scene(current: Option<&SceneStamps07>, pair: Option<&SceneStamps07>) -> FrameScene07 {
++    match (current, pair) {
++        (None, None) => FrameScene07::OriginalOnly(Reject::BindingUnchecked),
++        (None, Some(p)) => match scene_decision(p) {
++            Decision07::NoCommit(why) => FrameScene07::NoCommit(why),
++            _ => FrameScene07::MayUseTable, // R17-compatible: pair stamps only
++        },
++        (Some(c), pair) => {
++            if let Decision07::NoCommit(why) = scene_decision(c) {
++                return FrameScene07::NoCommit(why);
++            }
++            match pair {
++                None => FrameScene07::OriginalOnly(Reject::BindingUnchecked),
++                Some(p) if p != c => FrameScene07::OriginalOnly(Reject::GenMismatch),
++                Some(_) => FrameScene07::MayUseTable,
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Written for the next compile round; NOT executed in R5-R16.
+@@ -1626,5 +1665,54 @@
+         assert_eq!(acc.len(), 5);
+         acc.record_relight(k, DUSK.map(f32::to_bits));
+         assert_eq!(acc.take(0.0, sun, &dirs), Impact07::Whole(Reject::KeyMismatch));
++    }
++
++    #[test]
++    fn r18_frame_scene_and_s6_sequence() {
++        let w5 = SceneStamps07 { publisher: 5, accel: 5, blocks: 5, lights: 5 };
++        let w6 = SceneStamps07 { publisher: 6, accel: 6, blocks: 6, lights: 6 };
++        let torn = SceneStamps07 { blocks: 4, ..w5 };
++        assert_eq!(frame_scene(None, None), FrameScene07::OriginalOnly(Reject::BindingUnchecked));
++        assert_eq!(frame_scene(None, Some(&w5)), FrameScene07::MayUseTable); // R17-compatible
++        assert_eq!(frame_scene(None, Some(&torn)), FrameScene07::NoCommit(Reject::BlocksStale));
++        assert_eq!(frame_scene(Some(&torn), None), FrameScene07::NoCommit(Reject::BlocksStale)); // no table, mixed A
++        assert_eq!(frame_scene(Some(&w5), None), FrameScene07::OriginalOnly(Reject::BindingUnchecked));
++        assert_eq!(frame_scene(Some(&w6), Some(&w5)), FrameScene07::OriginalOnly(Reject::GenMismatch)); // old pair
++        assert_eq!(frame_scene(Some(&w5), Some(&w5)), FrameScene07::MayUseTable);
++
++        // S6 table: move -> delete -> undo -> relight
++        let up = [0.0f32, 1.0, 0.0];
++        let dirs = blocks_dirs_typed(
++            BlocksDayDir::from_sun_bounds_input(up).unwrap(),
++            BlocksDuskDir::from_sun_bounds_input(DUSK).unwrap(),
++        );
++        let sun = [0.70710677f32, 0.70710677, 0.0];
++        let a = [0.0, 0.0, 0.0, 10.0, 50.0, 10.0];
++        let b = [100.0, 0.0, 0.0, 110.0, 50.0, 10.0];
++        let s = [0.0, 0.0, 0.0, 110.0, 50.0, 10.0];
++        let n = |acc: &ImpactAcc07| match acc.take(0.0, sun, &dirs) {
++            Impact07::Regions(r) => r.len(),
++            Impact07::Nothing => 0,
++            Impact07::Whole(_) => usize::MAX,
++        };
++        let mut c1 = ImpactAcc07::new();
++        c1.record(Some(a), Some(b), &[s]); // 1: move
++        assert_eq!(n(&c1), 3);
++        let mut c2 = ImpactAcc07::new();
++        c2.record(Some(b), None, &[]); // 2: delete
++        assert_eq!(n(&c2), 1);
++        let mut c3 = ImpactAcc07::new();
++        c3.record(None, Some(b), &[]); // 3: undo delete
++        assert_eq!(n(&c3), 1);
++        let mut c4 = ImpactAcc07::new();
++        c4.record_relight(up.map(f32::to_bits), DUSK.map(f32::to_bits)); // 4: relight
++        assert_eq!(n(&c4), usize::MAX);
++        let mut all = ImpactAcc07::new(); // all four in one commit
++        all.record(Some(a), Some(b), &[s]);
++        all.record_relight(up.map(f32::to_bits), DUSK.map(f32::to_bits));
++        assert_eq!(n(&all), usize::MAX);
++        let mut md = ImpactAcc07::new(); // move + delete in one commit: B never published
++        md.record(Some(a), None, &[s]);
++        assert_eq!(n(&md), 2);
+     }
+ }
+--- R17/C02/patch.py	2026-12-20 07:09:36
++++ R18/C02/patch.py	2026-12-20 07:25:05
+@@ -1,4 +1,4 @@
+-"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R17). No top-level side effects.
++"""07 C02 light semantics v9 + shadow07 + admit07 (R02 R18). No top-level side effects.
+ No hard-coded D: D is the explicit `d` argument, else discovered ONLY among this file's
+ ancestors (a frozen tree holding baseline/A1.sha256), else refused. Payloads are read
+ ONLY from this file's own directory (the same-round source; `src` must point to the
+@@ -26,7 +26,7 @@
+     'light07.rs': '94049dae46c7619ff01dda60a35449af4db4659f5f3bbec34bd71372d9a52a20',
+     'light07.metal': '6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23',
+     'shadow07.rs': '79ddeb3671b196ee0172445c8232c81d4a089d7dfa680577158609f337f96a17',
+-    'admit07.rs': 'f1710027b504717ee56ccd080c4edf4f126fe379bba277b462ee0213eab95696',
++    'admit07.rs': 'b9bd22b826d917c0347927a228f1d83762e62bf1353becd437348bd388657ab4',
+ }
+ SHIPPED = ('light07.rs', 'shadow07.rs', 'admit07.rs', 'light07.metal')
+ FAST_RET = '    return l07_direct_fast(c07, _e60.d, dist_5);\n'

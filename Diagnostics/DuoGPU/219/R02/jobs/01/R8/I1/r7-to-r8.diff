@@ -1,0 +1,48 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""I1 R7. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
++"""I1 R8. C03 calls apply_hooks after I2.apply_hooks. No actions on import."""
+ from pathlib import Path
+ import hashlib
+ import json
+--- a/meter.rs
++++ b/meter.rs
+@@ -419,6 +419,13 @@
+             return;
+         }
+         if b == Developer && self.meter.is_none() {
++            // A diagnostic process can return to the home screen. The CLI
++            // allow-list does not cover this manual route. Inspect argv only
++            // on an actual tap, never in flight or in the frame loop.
++            if std::env::args_os().any(|a| a == "--diag219" || a == "--map-cut219") {
++                eprintln!("Duo meter rejected diagnostic launch");
++                return;
++            }
+             self.meter = Some(Box::new(Panel {
+                 developer: true,
+                 ..Default::default()
+@@ -538,7 +545,14 @@
+         };
+         t.resolved = true;
+         report.log();
++        // A matching library seal cannot identify a particular meter run.
++        // Require the joined report to belong to this automatic request.
++        let task_match = t.req.automatic
++            && !t.req.dvfs_guard
++            && t.req.mode == report.mode
++            && t.req.run == report.run;
+         let recovery = if t.req.recovery.is_some()
++            && task_match
+             && !t.recovery_blocked.get()
+             && report.saved
+             && report.handoff_safe()
+@@ -551,7 +565,7 @@
+             t.req.recovery.take()
+         } else {
+             if t.req.recovery.is_some() {
+-                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
++                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={} task_match={task_match}",
+                     report.run, report.saved, report.handoff_safe(), t.recovery_blocked.get(),
+                     self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
+             }

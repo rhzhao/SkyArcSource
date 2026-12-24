@@ -1,0 +1,304 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R2. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R3. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{Coarse, Rect, State, View, PAGE_SIDE, V};
+@@ -55,6 +55,151 @@
+ #[inline]
+ fn slack(x: f64, y: f64) -> f64 {
+     32.0 * f64::EPSILON * MAX_COORD * (1.0 + x.abs() + y.abs())
++}
++
++// One set of vertex checks for the optional bin pass and both rasterizers.
++// Check all three vertices before any min/max, including out-of-grid faces.
++#[inline]
++fn project_points(view: &View, tri: [V; 3]) -> Option<[Point; 3]> {
++    if !tri.iter().flatten().all(|x| x.abs() <= light07::DOMAIN) {
++        return None;
++    }
++    Some(tri.map(|p| view.project(p)))
++}
++
++#[inline]
++fn bounds(tri: &[Point; 3]) -> Option<(Point, Point)> {
++    // Reserve enough room for both outward roundings. The predecessor of
++    // Z_LIMIT is the largest representable legal magnitude.
++    let limit = f64::from(f32::from_bits(light07::Z_LIMIT.to_bits() - 1));
++    if !tri.iter().all(|p| {
++        p[0].abs() <= MAX_COORD && p[1].abs() <= MAX_COORD
++            && p[2].abs() + light07::PAD <= limit
++    }) {
++        return None;
++    }
++    let [a, b, c] = *tri;
++    let min = [0, 1, 2].map(|i| a[i].min(b[i]).min(c[i]));
++    let max = [0, 1, 2].map(|i| a[i].max(b[i]).max(c[i]));
++    Some((min, max))
++}
++
++/// JC-R2-02. One entry per original AS face, indexed by P2's CSR face id.
++/// Both intervals are half open internally. The all-zero value misses.
++/// Refill the storage on every job, even on a same-size period switch.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct FaceBin {
++    x0: u16,
++    x1: u16,
++    first: u16,
++    end: u16,
++}
++
++impl FaceBin {
++    /// P2 uses an inclusive interval and [1, 0] for no band.
++    #[inline]
++    pub fn bands(self) -> [u16; 2] {
++        if self.first < self.end {
++            [self.first, self.end - 1]
++        } else {
++            [1, 0]
++        }
++    }
++
++    /// Only for strips in bands(). The caller uses the same list for
++    /// upper, allMin and lower, including triangles without a witness.
++    #[inline]
++    pub fn touches_x(self, rect: Rect) -> bool {
++        rect.x0 < rect.x1 && u32::from(self.x0) < rect.x1 && rect.x0 < u32::from(self.x1)
++    }
++}
++
++/// A worker-local projection for one granted View. No table, ticket
++/// issuance, previous-period fallback or persistent geometry cache.
++pub struct BinGrid {
++    view: View,
++    strip_rows: u32,
++}
++
++impl BinGrid {
++    pub fn new(view: &View, strip_rows: u32) -> Option<Self> {
++        if strip_rows == 0 || strip_rows % PAGE_SIDE != 0 || !supported(view) {
++            return None;
++        }
++        Some(Self { view: *view, strip_rows })
++    }
++
++    /// Select the exact current ray, including signed zero. The other
++    /// period can still be built explicitly with its own grant and new().
++    pub fn active(view: &View, strip_rows: u32, sun: V) -> Option<Self> {
++        if view.s.map(f32::to_bits) != sun.map(f32::to_bits) {
++            return None;
++        }
++        Self::new(view, strip_rows)
++    }
++
++    /// Reuse only a private scratch allocation. A failure leaves no face
++    /// ids to consume. The caller must abort on None and recheck the same
++    /// live grant before committing, including after a successful fill.
++    pub fn fill(
++        &self,
++        tris: &[V],
++        bins: &mut Vec<FaceBin>,
++        live: impl Fn() -> bool,
++    ) -> Option<()> {
++        bins.clear();
++        if !live() || tris.is_empty() || tris.len() % 3 != 0 {
++            return None;
++        }
++        let count = tris.len() / 3;
++        if count > u32::MAX as usize {
++            return None;
++        }
++        bins.try_reserve_exact(count).ok()?;
++        for (i, tri) in tris.chunks_exact(3).enumerate() {
++            if i % 1024 == 0 && !live() {
++                bins.clear();
++                return None;
++            }
++            let Some(bin) = self.project([tri[0], tri[1], tri[2]]) else {
++                bins.clear();
++                return None;
++            };
++            bins.push(bin);
++        }
++        if !live() {
++            bins.clear();
++            return None;
++        }
++        Some(())
++    }
++
++    /// None rejects the whole job. Only a successful empty FaceBin may be
++    /// omitted. P2 can retain X alongside the row bands for dirty runs.
++    #[inline]
++    pub fn project(&self, tri: [V; 3]) -> Option<FaceBin> {
++        let v = &self.view;
++        let (lo, hi) = bounds(&project_points(v, tri)?)?;
++        let axis = |k: usize, pitch: f64| {
++            let pad = light07::PAD / pitch + 1.0;
++            let start = (lo[k] - pad).floor().max(0.0) as u32;
++            let stop = ((hi[k] + pad).floor() + 1.0).clamp(0.0, f64::from(v.grid[k])) as u32;
++            (start, stop)
++        };
++        let (x0, x1) = axis(0, v.dx);
++        let (y0, y1) = axis(1, v.dy);
++        if x0 >= x1 || y0 >= y1 {
++            return Some(FaceBin::default());
++        }
++        // supported bounds each clipped axis by 16384. Divide after
++        // clipping, retaining the final, possibly incomplete row band.
++        Some(FaceBin {
++            x0: x0 as u16,
++            x1: x1 as u16,
++            first: (y0 / self.strip_rows) as u16,
++            end: ((y1 - 1) / self.strip_rows + 1) as u16,
++        })
++    }
+ }
+ 
+ /// Stack-only shared setup for one triangle. Use the same View throughout
+@@ -74,25 +219,13 @@
+     /// A bad primitive rejects the strip even if it appears off-grid.
+     #[inline]
+     pub fn project(view: &View, tri: [V; 3]) -> Option<Self> {
+-        if !tri.iter().flatten().all(|v| v.abs() <= light07::DOMAIN) {
+-            return None;
+-        }
+-        Self::new(tri.map(|p| view.project(p)))
++        Self::new(project_points(view, tri)?)
+     }
+ 
+     #[inline]
+     pub fn new(tri: [Point; 3]) -> Option<Self> {
+-        if !tri.iter().all(|p| {
+-            p[0].abs() <= MAX_COORD
+-                && p[1].abs() <= MAX_COORD
+-                && p[2].abs() + light07::PAD
+-                    <= f64::from(f32::from_bits(light07::Z_LIMIT.to_bits() - 1))
+-        }) {
+-            return None;
+-        }
++        let (min, max) = bounds(&tri)?;
+         let [a, b, c] = tri;
+-        let min = [0, 1, 2].map(|i| a[i].min(b[i]).min(c[i]));
+-        let max = [0, 1, 2].map(|i| a[i].max(b[i]).max(c[i]));
+         let scale = 1.0_f64.max(-min[0]).max(-min[1]).max(max[0]).max(max[1]);
+         let [u, v, w] = [0, 1, 2].map(|i| b[i] - a[i]);
+         let [r, s, t] = [0, 1, 2].map(|i| c[i] - a[i]);
+@@ -385,13 +518,35 @@
+     p: V,
+     entry: Option<Coarse>,
+ ) -> bool {
++    day_ready(key, frame) && entry_lit(key, frame, p, entry)
++}
++
++#[inline]
++fn day_ready(key: &light07::LightKey, frame: &light07::FrameGen) -> bool {
++    frame.binding_ok
++        && light07::rt_gate(frame.optics_x)
++        && frame.sun_w.is_normal()
++        && light07::sun_gate(frame.sun_w)
++        && light07::guard_build(frame.sun).is_ok()
++        && light07::day_of(frame.sun) == Some(true)
++        && key.snapshot == frame.dir_snapshot
++        && key.epoch == frame.dir_epoch
++        && key.sun == frame.sun.map(f32::to_bits)
++}
++
++#[inline]
++fn entry_lit(
++    key: &light07::LightKey,
++    frame: &light07::FrameGen,
++    p: V,
++    entry: Option<Coarse>,
++) -> bool {
+     let Some(e) = entry else {
+         return false;
+     };
+-    if light07::guard_build(frame.sun).is_err()
+-        || frame.sun[1] <= 0.5
+-        || (e.page == 0) != (e.code() == 0)
+-    {
++    // This entry is usable even with a zero-capacity fine pool. Binding
++    // and capacity checks stay with S6, including the real buffer lengths.
++    if (e.page == 0) != (e.code() == 0) {
+         return false;
+     }
+     let valid = match e.state() {
+@@ -399,8 +554,29 @@
+         State::Empty => e.page == 0 && [e.hi, e.lo] == light07::EMPTY,
+         // A partially valid page may use (+inf,-inf); its coarse bound
+         // is unusable. Never use an absent page as an empty-cell signal.
+-        State::Upper => light07::zok(e.hi) && e.lo.to_bits() == f32::NEG_INFINITY.to_bits(),
++        State::Upper => light07::zok(e.hi) && e.lo.to_bits() == light07::UNKNOWN[1].to_bits(),
+         State::Cover => light07::zok(e.hi) && light07::zok(e.lo) && e.lo <= e.hi,
+     };
+     valid && light07::certify(key, frame, p, Some([e.hi, e.lo]), None) == light07::Cert::Lit
+ }
++
++/// Entry for callers with the full pass list and moving-light generation.
++/// Keep HoldPrevious distinct from an ordinary lookup miss, even if there
++/// is no usable entry. S6 still owns the seven-part grant and DIR checks.
++pub fn scene_lit(
++    key: &light07::LightKey,
++    frame: &light07::FrameGen,
++    scene: &light07::SceneExtra<'_>,
++    p: V,
++    entry: Option<Coarse>,
++) -> Result<bool, light07::Route> {
++    let route = light07::route_scene(frame, scene);
++    if route != light07::Route::Table {
++        return Err(route);
++    }
++    // A real receiver is being queried, so it must have a recorded pass.
++    if scene.passes.is_empty() || !day_ready(key, frame) {
++        return Err(light07::Route::Original);
++    }
++    Ok(entry_lit(key, frame, p, entry))
++}
+--- a/patch.py
++++ b/patch.py
+@@ -1,26 +1,35 @@
+-"""Stage the standalone R2 S1 source in a disposable 218 clone. M2 owns wiring."""
++"""Stage R3 S1 from the same snapshot as this script. M2 owns wiring."""
+ from hashlib import sha256
+ from pathlib import Path
+ 
+ 
+ def apply(root: Path):
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
++    here = Path(__file__).absolute()
++    source = here.with_name("upper.rs")
++    if (here.parent.name != "S1" or here.resolve(strict=True) != here
++            or source.resolve(strict=True) != source or not source.is_file()):
++        raise ValueError("S1 requires a local, unredirected snapshot")
++    src = source.read_bytes()
++    if not src.startswith(b"//! R02 07/S1 R3."):
++        raise ValueError("S1 requires the R3 source")
+     root = Path(root).resolve(strict=True)
+     apple = root / "graphics/src/apple"
+-    if work not in root.parents or apple.resolve(strict=True) != apple:
++    if (work not in root.parents or work.resolve(strict=True) != work
++            or apple.resolve(strict=True) != apple):
+         raise ValueError("S1 requires a real 218 clone below R02/work")
+     for rel, digest in (
+         ("graphics/shaders/sun.wgsl", "b6b85bfe0ab2b42fab8ce400a4c1fca6f87a91bb91fa0b08f10db320b6ddf57d"),
+         ("graphics/src/apple/lighting.wgsl", "df4962c6efa251dc68b1f395abfcb56395bb3657740acd1b1367cc8d04d337a0"),
+     ):
+-        if sha256((root / rel).read_bytes()).hexdigest() != digest:
++        anchor = root / rel
++        if anchor.resolve(strict=True) != anchor or sha256(anchor.read_bytes()).hexdigest() != digest:
+             raise ValueError(f"S1: drift in {rel}")
+     target = apple / "solar219"
+     target.mkdir(exist_ok=True)
+     if target.resolve(strict=True) != target:
+         raise ValueError("S1 refuses a redirected solar219 directory")
+-    name = "upper.rs"
+-    src = Path(__file__).with_name(name).read_bytes()
+-    with (target / name).open("xb") as out:
++    dest = target / source.name
++    with dest.open("xb") as out:
+         out.write(src)
+-    return [target / name]
++    return [dest]

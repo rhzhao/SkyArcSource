@@ -1,0 +1,974 @@
+--- R3/M1/msl219.py	2026-12-20 03:47:40
++++ R4/M1/msl219.py	2026-12-20 07:37:15
+@@ -372,7 +372,8 @@
+ 
+ PERIOD_FNS = ('no_direct_sun', 'at_night', 'period_has')
+ FROZEN_UNIFORMS = (('g.sun.w', '0.24f'), ('g.climate.x', '0.0f'), ('g.atmosphere.x', '0.0f'))
+-CHAIN = (('daylight', 'hardware'), ('nocturnal', 'hardware'), ('clear_dusk', 'daylight'))
++CHAIN = (('daylight', 'hardware'), ('nocturnal', 'hardware'), ('clear_dusk', 'daylight'), ('night', 'hardware'))
++_WB = r'(?<![\w.:>])%s(?![\w.])'
+ 
+ 
+ def _set_bool_body(msl, name, body, expect=None):
+@@ -397,11 +398,29 @@
+     if lib == 'clear_dusk':
+         for field, value in FROZEN_UNIFORMS:
+             code = strip_comments(src)       # 只替换代码里的词边界匹配，注释不动
+-            hits = [h.start() for h in re.finditer(r'(?<![\w.])%s(?!\w)' % re.escape(field), code)]
++            hits = [h.start() for h in re.finditer(_WB % re.escape(field), code)]
+             if len(hits) != code.count(field):
+                 raise Drift('%s 有 %d 处非词边界匹配，拒绝特化' % (field, code.count(field) - len(hits)))
+             for h in reversed(hits):
+                 src = src[:h] + value + src[h + len(field):]
++        return src
++    if lib == 'night':
++        # A1 实测：night 只比 hardware 少 at_night 的形参和函数体，其余全是 at_night(g) → at_night()
++        marker = '\nbool at_night(\n'
++        if src.count(marker) != 1:
++            raise Drift('at_night 定义命中 %d 次' % src.count(marker))
++        i = src.index(marker) + len(marker)
++        j = src.index(') {\n', i)
++        k = src.index('\n}\n', j)
++        if src[i:j] != '    constant Globals& g\n' or '{' in src[j + 4:k] or '}' in src[j + 4:k]:
++            raise Drift('at_night 不是可特化的原形')
++        src = src[:i] + ') {\n    return true;' + src[k:]
++        code = strip_comments(src)
++        hits = [h.start() for h in re.finditer(r'(?<![\w.:>])at_night\(g\)', code)]
++        if len(hits) != code.count('at_night(g)'):
++            raise Drift('at_night(g) 有非词边界匹配，拒绝特化')
++        for h in reversed(hits):
++            src = src[:h] + 'at_night()' + src[h + len('at_night(g)'):]
+         return src
+     if lib not in ('daylight', 'nocturnal'):
+         raise Drift('%s 不在单母本特化链内' % lib)
+@@ -414,7 +433,7 @@
+ 
+ 
+ def _uniform_count(text, field):
+-    return len(re.findall(r'(?<![\w.])%s(?!\w)' % re.escape(field), strip_comments(text)))
++    return len(re.findall(_WB % re.escape(field), strip_comments(text)))
+ 
+ 
+ def split_clone(ed, fn, caller, suffix='_duo219', expect=None):
+@@ -423,7 +442,7 @@
+     return ed.redirect(caller, fn, fn + suffix, expect)
+ 
+ 
+-def make_transform(tag, split, on, selfcheck=True, allow_ray_kernel=(), waive=()):
++def make_transform(tag, split, on, selfcheck=True, allow_ray_kernel=(), waive=(), clear_base=None):
+     """生成符合 CONTRACT 的 transform(src, mode='on') -> str。
+ 
+     split/on 是 callable(Editor, lib) -> None。off 返回原文对象本身；
+@@ -442,7 +461,7 @@
+         if out.count(MARK) != 1:
+             raise Drift('标记数量异常')
+         if selfcheck:
+-            bad = [f for f in check(src, out, mode, lib, allow_ray_kernel, waive) if f['level'] == 'FAIL']
++            bad = [f for f in check(src, out, mode, lib, allow_ray_kernel, waive, (), clear_base) if f['level'] == 'FAIL']
+             if bad:
+                 raise Drift('%s/%s/%s 合规检查未过：%s' % (tag, mode, lib, bad[0]['msg']))
+         return out
+@@ -459,7 +478,52 @@
+     r'|(\w+)\s*\.\s*(sample_compare|sample|read|gather_compare|gather|calculate_clamped_lod|calculate_unclamped_lod)\s*\('
+     r'|(\w+)\s*\.\s*(intersect|reset|next)\s*\('
+     r'|\b(discard_fragment)\s*\(')
+-_LAMBDA = re.compile(r'\[[^\[\]]*\]\s*(?:\([^()]*\)\s*)?(?:mutable\s*)?(?:->[^{;]+)?\{')
++def _balanced(t, i, a, b):
++    depth = 0
++    for k in range(i, len(t)):
++        if t[k] == a:
++            depth += 1
++        elif t[k] == b:
++            depth -= 1
++            if depth == 0:
++                return k
++    return -1
++
++
++def _has_lambda(t):
++    """平衡扫描：[捕获] 可选 (形参) 可选 mutable/constexpr/noexcept/const 可选 -> 类型，后面紧跟 {。"""
++    for m0 in re.finditer(r'\[', t):
++        i = m0.start()
++        before = t[:i].rstrip()[-1:]
++        if before.isalnum() or before in '_])' or t[i:i + 2] == '[[' or t[i - 1:i] == '[':
++            continue
++        k = _balanced(t, i, '[', ']')
++        if k < 0:
++            continue
++        rest = t[k + 1:]
++        j = len(rest) - len(rest.lstrip())
++        if rest[j:j + 1] == '(':
++            e = _balanced(rest, j, '(', ')')
++            if e < 0:
++                continue
++            j = e + 1
++        while True:
++            sp = re.match(r'\s*(mutable|constexpr|noexcept|const)\b', rest[j:])
++            if not sp:
++                break
++            j += sp.end()
++            tail = rest[j:]
++            if tail.lstrip()[:1] == '(':
++                e = _balanced(rest, j + len(tail) - len(tail.lstrip()), '(', ')')
++                j = e + 1 if e >= 0 else j
++        arrow = re.match(r'\s*->[^{;]*', rest[j:])
++        if arrow:
++            j += arrow.end()
++        if rest[j:].lstrip()[:1] == '{':
++            return True
++    return False
++
++
+ _EXITS = re.compile(r'\b(return|discard_fragment)\b')
+ _LEVEL = re.compile(r'(metal\s*::\s*)?level\s*\(')
+ _GRAD = re.compile(r'(metal\s*::\s*)?gradient\w*\s*\(')
+@@ -503,10 +567,8 @@
+             if e.group(1) == 'discard_fragment' or self._local(e.start()):
+                 self._exit = t.find(';', e.start()) + 1 or len(t)
+                 break
+-        for lm in _LAMBDA.finditer(t):
+-            before = t[:lm.start()].rstrip()[-1:]
+-            if not (before.isalnum() or before in '_])'):
+-                raise Drift('%s 内出现 lambda，拒绝解析' % fn.name)
++        if _has_lambda(t):
++            raise Drift('%s 内出现 lambda，拒绝解析' % fn.name)
+         self.ops, self.calls = [], []
+         for m in _OPS.finditer(t):
+             if m.group(1):
+@@ -562,7 +624,8 @@
+ 
+     def callee_exit(self, may_discard):
+         """被调函数可能 discard 时，调用语句之后的位置一律算早退后。"""
+-        cuts = [self.t.find(';', pos) + 1 or len(self.t) for name, _, pos in self.calls if name in may_discard]
++        t = self.t      # 同一语句内求值顺序不定，控制头里也没有分号，所以从调用所在语句的起点算起
++        cuts = [max(t.rfind(';', 0, pos), t.rfind('{', 0, pos), t.rfind('}', 0, pos)) + 1 for name, _, pos in self.calls if name in may_discard]
+         if cuts and min(cuts) < self._exit:
+             self._exit = min(cuts)
+             self.ops = [(c, k, self.flags(pos), pos) for c, k, _, pos in self.ops]
+@@ -655,6 +718,17 @@
+ )
+ 
+ 
++_EQ_NOWRITE = r'(?!(?:r|params|query|hit|closest|index|distance|candidate)\b)[A-Za-z_]\w*\.\w+'
++_EQ_COND = r'(?:[^;{}=!<>?]|[=!<>]=|[<>])*'
++_EQ_OK = (   # 复查区段里骨架之外允许出现的语句：占位、两条固定声明、对其他对象成员的旁路写入（可带无赋值的 if）
++    r'§',
++    r'intersection_params params',
++    r'params\.assume_geometry_type\(geometry_type::triangle\)',
++    r'intersection_query<triangle_data> query',
++    r'(?:if \(' + _EQ_COND + r'\) )?' + _EQ_NOWRITE + r' (?:\|=|\+=|=) [^;{}=?]*',
++)
++
++
+ def _statements(code):
+     return {norm(x) for x in re.split(r'[;{}]', code) if x.strip()}
+ 
+@@ -785,6 +859,10 @@
+             add('FAIL', '时段', field, 'clear_dusk 出现 %d 处动态读取，A 为 %d（应折为 %s）' % (y, x, value), True)
+         elif lib != 'clear_dusk' and y < x:
+             add('FAIL', '时段', field, '引用 %d → %d，疑似混入 clear_dusk 特化片段或删掉了读取' % (x, y), True)
++    if lib != 'clear_dusk':
++        x, y = len(re.findall(r'(?<![\w.])0\.24f', mask(base))), len(re.findall(r'(?<![\w.])0\.24f', mask(cand)))
++        if y > x:
++            add('WARN', '时段', '0.24f', '%s 的 0.24f 字面量 %d → %d，克隆会抬高，手写新增须说明不是折叠后的 g.sun.w' % (lib, x, y))
+     if lib != 'clear_dusk' and clear_base is not None:
+         # 计数可以被冗余读取补平，所以再按语句查：候选里新出现、本库 A 没有、却只在 clear_dusk A 原文里有的语句
+         mine = _statements(mask(base))
+@@ -830,6 +908,19 @@
+             for var in ('closest', 'index'):
+                 if len(re.findall(r'(?<![\w.])%s\s*[-+*/|&^]?=(?!=)' % var, code)) != 2:
+                     add('FAIL', '同距', opq[0], '%s 的赋值不是恰好 2 处（初值、更新）' % var)
++            # 从首次求交之后到最终返回：把骨架各段换成占位，剩下的语句只许是白名单里的旁路写入
++            region, at = code[spans[0]:], 0
++            for rx in _EQSEQ:
++                hit = re.search(rx, region[at:])
++                a, b = at + hit.start(), at + hit.end()
++                region = region[:a] + '§;' + region[b:]
++                at = a + 2
++            region = region[:region.rindex('}')]            # 去掉函数自身的右花括号
++            if region.count('{') != 0 or region.count('}') != 1:
++                add('FAIL', '同距', opq[0], '复查区段出现骨架之外的花括号（条件或循环包住了复查步骤）')
++            for st in (norm(x) for x in re.split(r'[;{}]', region)):
++                if st and not any(re.fullmatch(w, st) for w in _EQ_OK):
++                    add('FAIL', '同距', opq[0], '复查区段出现不允许的语句：%s' % st[:70])
+     bare = strip_comments(cand)
+     for needle, want in _C03:
+         raw, code = cand.count(needle), bare.count(needle)
+@@ -871,9 +962,18 @@
+     return out
+ 
+ 
+-def check_texts(bases, cands, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=()):
+-    """内存版整组检查。bases/cands 为 {库名: 文本}。缺库默认 FAIL。"""
++def check_texts(bases, cands, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=(), package=False, night_a1=False):
++    """内存版整组检查，也是进包口径的唯一判定处。bases/cands 为 {库名: 文本}。
++
++    package=True：不接受任何放行，不接受 off，五库齐全，所有 FAIL 不可豁免。
++    night_a1=True：night 走原文回退，候选的 night 必须逐字节等于 A1 原文，不参与链和形状比较。
++    """
+     out, shapes = [], {}
++    if package:
++        loose = {k: v for k, v in (('allow_ray_kernel', allow_ray_kernel), ('waive', waive), ('allow_missing', allow_missing), ('allow_bind', allow_bind)) if v}
++        if loose or mode == 'off':
++            out.append({'level': 'FAIL', 'cat': '进包', 'lib': '*', 'where': '*', 'msg': '进包口径不接受放行选项 %s，也不接受 off 模式' % (loose or '')})
++        allow_ray_kernel = waive = allow_missing = allow_bind = ()
+ 
+     def add(level, cat, lib, msg, waivable=False):
+         if level == 'FAIL' and waivable and (cat in waive or '%s:%s' % (cat, lib) in waive):
+@@ -901,10 +1001,18 @@
+         for f in res:
+             if f['cat'] == '形状':
+                 shapes[lib] = f['msg']
++    if night_a1:
++        if cands.get('night') != bases.get('night'):
++            add('FAIL', '链', 'night', 'night 原文回退要求候选 night 逐字节等于 A1 原文')
++        else:
++            add('INFO', '链', 'night', 'night 保持 A1 原文（原文回退）。夜间城镇回退 PSO 用 A，结论不覆盖 night')
++        shapes.pop('night', None)
+     if len(set(shapes.values())) > 1:
+         add('FAIL', '形状', '*', '各库改动的函数集合不一致：' + json.dumps(shapes, ensure_ascii=False), True)
+     if mode != 'off':
+         for lib, up in CHAIN:        # 单母本链：候选各库之间仍须满足 A 的特化等式
++            if lib == 'night' and night_a1:
++                continue
+             if lib in cands and up in cands:
+                 try:
+                     same = specialize(cands[up], lib) == cands[lib]
+@@ -915,41 +1023,6 @@
+                     add('INFO', '链', lib, '等于 特化(%s)，逐字节' % up)
+                 else:
+                     add('FAIL', '链', lib, why + '。五库不再是同一份母本的时段特化', True)
+-        if 'night' in cands and 'hardware' in cands and 'night' in bases and 'hardware' in bases:
+-            # night 由 WGSL 另行编译，不在特化链内。改为逐函数对链：凡 A 中两库文本相同的函数，候选里也必须相同
+-            try:
+-                ah, an = Unit(bases['hardware']), Unit(bases['night'])
+-                ch, cn = Unit(cands['hardware']), Unit(cands['night'])
+-            except Drift as e:
+-                add('FAIL', '链', 'night', 'night 对链时解析失败：%s' % e)
+-            else:
+-                code = lambda u, n: norm(u.fns[n].code) if n in u.fns else None
+-                bad, loose, stm = [], [], None
+-                for n in sorted(set(ch.fns) | set(cn.fns)):
+-                    touched = code(ch, n) != code(ah, n) or code(cn, n) != code(an, n)
+-                    if not touched:
+-                        continue
+-                    if n in ah.fns and code(ah, n) != code(an, n):
+-                        loose.append(n)          # A 里两库本来就不同，无法逐字对链
+-                    elif code(ch, n) != code(cn, n):
+-                        if n in ah.fns or n not in ch.fns or n not in cn.fns:
+-                            bad.append(n)
+-                            continue
+-                        # 新增函数在两库不同：只有当各自多出的语句都能在本库 A 原文里找到，
+-                        # 才认作“克隆了本库特有的函数”，否则算断链
+-                        if stm is None:
+-                            stm = (_statements(ah.m), _statements(an.m))
+-                        sh, sn = _statements(ch.fns[n].code), _statements(cn.fns[n].code)
+-                        if (sh - sn) <= stm[0] and (sn - sh) <= stm[1]:
+-                            loose.append(n)
+-                        else:
+-                            bad.append(n)
+-                if bad:
+-                    add('FAIL', '链', 'night', 'night 与 hardware 在这些函数上应相同却不同：%s' % bad[:8])
+-                else:
+-                    add('INFO', '链', 'night', 'night 逐函数对链成立（A 中两库相同的函数，候选里仍相同）')
+-                if loose:
+-                    add('WARN', '链', 'night', '这些被改函数在 A 的 night 与 hardware 本就不同，无法对链，须人工复核：%s' % loose[:8])
+     for lib in FROZEN:
+         if lib in cands and sha256(cands[lib]) != A1_SHA[lib]:
+             add('FAIL', '原文', lib, 'apple/post 不得改动')
+@@ -982,7 +1055,7 @@
+     return out
+ 
+ 
+-def check_set(a1_dir, cand_dir, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=(), frozen=None, shas=None):
++def check_set(a1_dir, cand_dir, mode='on', allow_ray_kernel=(), waive=(), allow_missing=(), allow_bind=(), frozen=None, shas=None, package=False, night_a1=False):
+     """五库整组检查：逐库合规、时段链、改动形状、apple/post 未动、目录无杂项。"""
+     a1_dir, cand_dir = Path(a1_dir), Path(cand_dir)
+     bases, cands, pre = {}, {}, []
+@@ -1004,7 +1077,7 @@
+         shas.update({l: sha256(t) for l, t in cands.items() if l in LIBS})
+     if frozen is not None:
+         pre += check_frozen(cands, frozen)
+-    return pre + check_texts(bases, cands, mode, allow_ray_kernel, waive, allow_missing, allow_bind)
++    return pre + check_texts(bases, cands, mode, allow_ray_kernel, waive, allow_missing, allow_bind, package, night_a1)
+ 
+ 
+ def render(findings, title=''):
+@@ -1103,7 +1176,7 @@
+ def main(argv):
+     if len(argv) < 2:
+         print('用法: msl219.py selftest A1目录 | roundtrip 文件… | inventory 文件 [函数…] | '
+-              'check A1目录 候选目录 [split|on|off] [--json 路径] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性] [--frozen 指纹文件] [--package]… | specialize A1目录 | derive 某臂hardware.metal 空输出目录 --verify 逐库产物目录')
++              'check A1目录 候选目录 [split|on|off] [--json 路径] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性] [--frozen 指纹文件] [--package] [--night-a1]… | specialize A1目录 | derive 某臂hardware.metal 空输出目录 --verify 逐库产物目录')
+         return 2
+     cmd, args = argv[1], argv[2:]
+     if cmd == 'selftest':
+@@ -1120,10 +1193,12 @@
+         return 0
+     if cmd == 'check':
+         opts = {'--allow-ray-kernel': [], '--waive': [], '--allow-missing': [], '--allow-bind': [], '--json': [], '--frozen': []}
+-        rest, i, package = [], 0, False
++        rest, i, package, night_a1 = [], 0, False, False
+         while i < len(args):
+             if args[i] == '--package':
+                 package, i = True, i + 1
++            elif args[i] == '--night-a1':
++                night_a1, i = True, i + 1
+             elif args[i] in opts:
+                 opts[args[i]].append(args[i + 1])
+                 i += 2
+@@ -1133,24 +1208,16 @@
+         if len(rest) < 2 or (len(rest) > 2 and rest[2] not in ('split', 'on', 'off')):
+             return 2
+         mode = rest[2] if len(rest) > 2 else 'on'
+-        loose = [k for k in ('--allow-ray-kernel', '--waive', '--allow-missing', '--allow-bind') if opts[k]]
+         shas, pre = {}, []
+-        if package and loose:
+-            pre.append({'level': 'FAIL', 'cat': '进包', 'lib': '*', 'where': '*', 'msg': '进包检查不接受任何放行选项：%s' % loose})
+         if package and not opts['--frozen']:
+             pre.append({'level': 'FAIL', 'cat': '进包', 'lib': '*', 'where': '*', 'msg': '进包检查必须给 --frozen 冻结指纹'})
+         frozen = load_frozen(opts['--frozen'][0]) if opts['--frozen'] else None
+         fs = pre + check_set(rest[0], rest[1], mode, tuple(opts['--allow-ray-kernel']), tuple(opts['--waive']),
+-                             tuple(opts['--allow-missing']), tuple(opts['--allow-bind']), frozen, shas)
+-        if package:                   # 进包口径：night 无法机检的函数不能只留一条告警
+-            for f in fs:
+-                if f['cat'] == '链' and f['lib'] == 'night' and f['level'] == 'WARN':
+-                    f['level'], f['cat'] = 'FAIL', '进包'
+-                    f['msg'] += '。进包前须对 night.metal 做独立复核，本工具无法代签'
++                             tuple(opts['--allow-missing']), tuple(opts['--allow-bind']), frozen, shas, package, night_a1)
+         print(render(fs, 'msl219 check · 模式 %s%s · %s' % (mode, ' · 进包' if package else '', rest[1])))
+         print('\n'.join('%s  %s.metal' % (v, k) for k, v in shas.items()))
+         for js in opts['--json']:
+-            Path(js).write_text(json.dumps({'tool': 'msl219 R3', 'mode': mode, 'package': package, 'cand_dir': str(rest[1]),
++            Path(js).write_text(json.dumps({'tool': 'msl219 R4', 'mode': mode, 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'cand_dir': str(rest[1]),
+                                             'cand_sha256': shas, 'frozen': frozen, 'waive': opts['--waive'],
+                                             'allow_missing': opts['--allow-missing'], 'allow_bind': opts['--allow-bind'],
+                                             'allow_ray_kernel': opts['--allow-ray-kernel'], 'findings': fs, 'blind': BLIND},
+--- R3/M1/apply219.py	2026-12-20 03:38:49
++++ R4/M1/apply219.py	2026-12-20 07:37:33
+@@ -1,9 +1,12 @@
+ #!/usr/bin/env python3
+-"""apply219 v3 · 主线程用：对冻结 A1 五库调用某位作者的 transform，先验后写。
++"""apply219 v4 · 主线程用：对冻结 A1 五库调用某位作者的 transform，先验后写。
+ 
+     python3 -B apply219.py <作者 patch.py> <split|on> <A1 目录> <输出目录>
+-        [--json 报告] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性]… [--package]
++        [--json 报告] [--allow-ray-kernel 名字] [--waive 类别[:位置]] [--allow-missing 库] [--allow-bind 属性]… [--package] [--night-a1]
+ 
++--night-a1 是 night 的原文回退：不采用补丁对 night 的改写，写出的 night.metal 就是 A1 原文，
++并在报告里记 night_policy=a1。不带它时 night 必须逐字节等于 特化(候选 hardware, night)。
++
+ --package 是进包口径：不接受任何放行选项，必须给 --json，五库产物指纹写进报告的
+ cand_sha256 作为冻结值，之后用 msl219.py check … --package --frozen <该报告> 复核。
+ 
+@@ -98,20 +101,24 @@
+     return outs, pre
+ 
+ 
+-def build(transform, a1_dir, mode, allow=(), waive=(), allow_missing=(), allow_bind=()):
++def build(transform, a1_dir, mode, allow=(), waive=(), allow_missing=(), allow_bind=(), package=False, night_a1=False):
+     """返回 (A1 文本, 输出 {库: 文本}, 发现列表)。"""
+     bases = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.LIBS}
+     frozen = {l: msl219.read(Path(a1_dir) / (l + '.metal')) for l in msl219.FROZEN}
+     outs, pre = contract(transform, bases, frozen, mode, tuple(allow_missing))
+-    return bases, outs, pre + msl219.check_texts(bases, outs, mode, tuple(allow), tuple(waive), tuple(allow_missing), tuple(allow_bind))
++    if night_a1 and 'night' in outs:
++        outs['night'] = bases['night']
++    return bases, outs, pre + msl219.check_texts(bases, outs, mode, tuple(allow), tuple(waive), tuple(allow_missing), tuple(allow_bind), package, night_a1)
+ 
+ 
+ def main(argv):
+     opts = {'--allow-ray-kernel': [], '--waive': [], '--allow-missing': [], '--allow-bind': [], '--json': []}
+-    rest, i, package = [], 1, False
++    rest, i, package, night_a1 = [], 1, False, False
+     while i < len(argv):
+         if argv[i] == '--package':
+             package, i = True, i + 1
++        elif argv[i] == '--night-a1':
++            night_a1, i = True, i + 1
+         elif argv[i] in opts:
+             opts[argv[i]].append(argv[i + 1])
+             i += 2
+@@ -126,17 +133,16 @@
+     if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
+         print('输出目录 %s 已存在且非空，拒绝写入。' % outdir)
+         return 1
+-    loose = [k for k in ('--allow-ray-kernel', '--waive', '--allow-missing', '--allow-bind') if opts[k]]
+-    if package and (loose or not opts['--json']):
+-        print('进包口径不接受放行选项 %s，且必须给 --json 记录冻结指纹。' % loose)
++    if package and not opts['--json']:
++        print('进包口径必须给 --json 记录冻结指纹。')
+         return 1
+-    bases, outs, fs = build(load(patch), a1, mode, opts['--allow-ray-kernel'], opts['--waive'], opts['--allow-missing'], opts['--allow-bind'])
++    bases, outs, fs = build(load(patch), a1, mode, opts['--allow-ray-kernel'], opts['--waive'], opts['--allow-missing'], opts['--allow-bind'], package, night_a1)
+     failed = any(f['level'] == 'FAIL' for f in fs)
+-    print(msl219.render(fs, 'apply219 v3 · %s · 模式 %s%s' % (patch, mode, ' · 进包' if package else '')))
++    print(msl219.render(fs, 'apply219 v4 · %s · 模式 %s%s' % (patch, mode, ' · 进包' if package else '')))
+     print('\n'.join('%s  %s.metal  (A %s)' % (msl219.sha256(outs[l]), l, msl219.A1_SHA[l][:12]) for l in msl219.LIBS if l in outs))
+     for js in opts['--json']:
+         Path(js).write_text(json.dumps({'patch': str(patch), 'patch_sha256': msl219.sha256(msl219.read(patch)), 'mode': mode,
+-                                        'tool': 'apply219 R3', 'package': package, 'allow_bind': opts['--allow-bind'],
++                                        'tool': 'apply219 R4', 'package': package, 'night_policy': 'a1' if night_a1 else 'chain', 'allow_bind': opts['--allow-bind'],
+                                         'cand_sha256': {l: msl219.sha256(t) for l, t in outs.items()},
+                                         'waive': opts['--waive'], 'allow_missing': opts['--allow-missing'],
+                                         'allow_ray_kernel': opts['--allow-ray-kernel'],
+--- R3/M1/intake.py	2026-12-20 03:44:05
++++ R4/M1/intake.py	2026-12-20 07:41:00
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""intake · M1 R3 收件验证器（取代 R2 的 frames_index.py）。只读，不依赖构建号。
++"""intake · M1 R4 收件验证器。只读，不依赖构建号，不改任何判分工具或被读目录。
+ 
+     python3 -B intake.py --out <目录> --baseline-src <src218> --a1 <A1 目录>
+         --images <运行批次目录>…            每个目录下的 <批次>/<运行>/run.json，或直接是运行目录
+@@ -11,10 +11,16 @@
+ 
+ 每个运行逐字段给出三种状态之一：
+     已证  本工具自己读到并核对过，写明依据
+-    缺失  没有可核对的材料，写明缺什么。缺失不是通过
++    缺证  没有可核对的材料，写明缺什么。缺证不是通过
+     违例  读到了，且与规则或其他记录矛盾
+-不在本工具能力内的字段（逐像素、命中、相机、同代快照、编译）恒为缺失并单列。
+-退出码：有违例 1，否则 0。0 只表示没有读到矛盾，不表示证据齐全。
++不在本工具能力内的字段（逐像素、命中、相机、同代快照、编译）恒为缺证并单列。
++每个运行另给一个证据等级（见 grade.py 的收据分级）：
++    拒收        有违例
++    缺证        有字段缺证
++    A 基线记录  不换库的臂，记录齐全
++    诊断取证    记录齐全，库的 M1 收据为诊断级或该臂本身是诊断臂。不得作为准入依据
++    准入级记录  记录齐全，库的 M1 收据为准入级。只覆盖静态规则和运行记录，不含任何实测
++退出码：有拒收 1，否则 0。0 只表示没有读到矛盾，不表示证据齐全。
+ """
+ import csv
+ import hashlib
+@@ -26,6 +32,7 @@
+ 
+ sys.dont_write_bytecode = True
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
++import grade  # noqa: E402
+ import msl219  # noqa: E402
+ 
+ LIB_ID = {0: 'raster', 1: 'hardware', 2: 'daylight', 3: 'clear_dusk', 4: 'nocturnal', 5: 'night'}
+@@ -102,8 +109,8 @@
+         with open(route, newline='') as fh:
+             rows = list(csv.DictReader(fh))
+     if not rows:
+-        for f in ('选臂', '单一库', '选库规则', '库来源', '库源文', 'M1 静审'):
+-            run.put(f, '缺失', '没有 data/route218.csv 记录')
++        for f in ('选臂', '单一库', '跨表序号', '选库规则', '库来源', '库源文', 'M1 静审'):
++            run.put(f, '缺证', '没有 data/route218.csv 记录')
+         sha = lid = None
+     else:
+         keys = Counter((r['library'], r['library_sha256'], r.get('library_origin', ''), r['requested'], r['actual'],
+@@ -114,6 +121,11 @@
+             run.put('单一库', '已证', '%d 行全部为 library=%d %s… resources=%s' % (n, lid, sha[:12], res))
+         else:
+             run.put('单一库', '违例', '%d 行里出现 %d 种库或选择组合' % (len(rows), len(keys)))
++        serials = [r['serial'] for r in rows]
++        if serials == [str(k) for k in range(1, len(rows) + 1)]:
++            run.put('跨表序号', '已证', 'route 的 serial 为 1..%d，唯一且连续' % len(rows))
++        else:
++            run.put('跨表序号', '缺证', 'route 的 serial 不是唯一连续的 1..%d，逐帧记录无法可靠对行' % len(rows))
+         if req == act == arm == rarm:
+             run.put('选臂', '已证', 'route 的 requested、actual、arm 与 run.json 都是 %s' % arm)
+         else:
+@@ -122,15 +134,15 @@
+         libs = ((nora or {}).get('lab') or {}).get('libs') or {}
+         noct = libs.get('nocturnal', {}).get('loaded') if libs else None
+         if build not in ctx['rule_ok']:
+-            run.put('选库规则', '缺失', '没有构建 %s 的 scene.rs，无法确认选库规则与 218 相同' % build)
++            run.put('选库规则', '缺证', '没有构建 %s 的 scene.rs，无法确认选库规则与 218 相同' % build)
+         elif not ctx['rule_ok'][build]:
+-            run.put('选库规则', '缺失', '构建 %s 的 scene.rs 选库代码与 218 不同，规则需重写' % build)
++            run.put('选库规则', '缺证', '构建 %s 的 scene.rs 选库代码与 218 不同，规则需重写' % build)
+         elif meta.get('mode') not in ('nora-photos', 'photos', 'nora', 'route', 'timed', 'flight'):
+-            run.put('选库规则', '缺失', '模式 %s 是否属于飞行选库路径未核对' % meta.get('mode'))
++            run.put('选库规则', '缺证', '模式 %s 是否属于飞行选库路径未核对' % meta.get('mode'))
+         else:
+             want, why = expected_library(period, quality, weather, noct)
+             if not want:
+-                run.put('选库规则', '缺失', why)
++                run.put('选库规则', '缺证', why)
+             elif lid in want:
+                 run.put('选库规则', '已证', '时段 %s 画质 %s 天气 %s：%s，实际 %d' % (period, quality, weather, why, lid))
+             else:
+@@ -152,25 +164,30 @@
+             run.put('库源文', '已证', '指纹对到 %s/%s.metal（本工具重算）' % src)
+         else:
+             claim = [name for name, shas in ctx['claims'] if sha in shas]
+-            run.put('库源文', '缺失', '没有见到这份库的源文' + ('；指纹只出现在登记表 %s，属对方自报' % claim[0] if claim else '，指纹未知'))
+-        rec = ctx['receipts'].get(sha)
++            run.put('库源文', '缺证', '没有见到这份库的源文' + ('；指纹只出现在登记表 %s，属对方自报' % claim[0] if claim else '，指纹未知'))
++        rec = ctx['receipts'].get((LIB_ID.get(lid), sha))
++        run.receipt_grade = None
+         if src and src[0] == 'A':
+             run.put('M1 静审', '已证', 'A 原文，无需检查')
+-        elif rec:
+-            fails = sum(f['level'] == 'FAIL' for f in rec['findings'])
+-            warns = sum(f['level'] == 'WARN' for f in rec['findings'])
+-            loose = [k for k in ('waive', 'allow_missing', 'allow_bind', 'allow_ray_kernel') if rec.get(k)]
+-            run.put('M1 静审', '违例' if fails else '已证', '%s：FAIL %d · WARN %d，模式 %s，放行选项 %s。只是静态结论' % (
+-                rec['_file'], fails, warns, rec.get('mode'), {k: rec[k] for k in loose} or '无'))
++        elif not rec:
++            run.put('M1 静审', '缺证', '没有按（库名, 指纹）绑定到 %s 槽位的 M1 R4 收据' % LIB_ID.get(lid))
+         else:
+-            run.put('M1 静审', '缺失', '没有按该库指纹绑定的 M1 收据（需要 msl219.py check --json 的 cand_sha256）')
++            g, why = grade.receipt_grade(rec)
++            warns = sum(f['level'] == 'WARN' for f in rec['findings'])
++            if g == '无效':
++                run.put('M1 静审', '缺证', '%s 不可分级：%s' % (rec['_file'], '；'.join(why)))
++            elif arm != 'GP' and g != '准入':
++                run.put('M1 静审', '缺证', '%s 是诊断级收据（%s）。正式臂需要准入级' % (rec['_file'], '；'.join(why)))
++            else:
++                run.receipt_grade = g
++                run.put('M1 静审', '已证', '%s：%s级，0 FAIL · WARN %d，模式 %s。只是静态结论' % (rec['_file'], g, warns, rec.get('mode')))
+     # ---- 平面
+     if meta.get('plane') is None:
+         run.put('诊断平面', '已证', '非诊断运行，无平面')
+     elif not meta.get('plane_sha'):
+-        run.put('诊断平面', '缺失', 'run.json 有 plane=%s 但没有 plane_sha' % meta['plane'])
++        run.put('诊断平面', '缺证', 'run.json 有 plane=%s 但没有 plane_sha' % meta['plane'])
+     elif not sha:
+-        run.put('诊断平面', '缺失', '有 plane_sha 但没有 route 可对')
++        run.put('诊断平面', '缺证', '有 plane_sha 但没有 route 可对')
+     elif meta['plane_sha'] != sha or meta.get('library_sha256') not in (None, sha):
+         run.put('诊断平面', '违例', 'plane_sha %s…、run.json library_sha256 %s…、route %s… 三者不一致' % (
+             meta['plane_sha'][:12], str(meta.get('library_sha256'))[:12], sha[:12]))
+@@ -179,22 +196,38 @@
+             meta['plane'], '' if meta.get('library_sha256') else '（run.json 未写 library_sha256）'))
+     # ---- 启动日志
+     log = run.path / 'launch.log'
+-    line = re.search(r'^Duo\d+ requested=.*$', log.read_text(errors='replace'), re.M) if log.is_file() else None
+-    if not line:
+-        run.put('启动日志', '缺失', '没有 launch.log 或其中没有 Duo… requested= 行')
++    lines = re.findall(r'^Duo\d+ requested=.*$', log.read_text(errors='replace'), re.M) if log.is_file() else []
++    if len(lines) != 1:
++        run.put('启动日志', '缺证', '没有 launch.log，或其中 Duo… requested= 行有 %d 条（应恰好 1 条）' % len(lines))
++    elif sha is None:
++        run.put('启动日志', '缺证', '有启动行但没有 route 可对')
+     else:
+-        loaded = dict((n, (o, s)) for n, o, s in re.findall(r'\b(hardware|daylight|clear_dusk|nocturnal|night)=([^:\s]+):(\S+)', line.group(0)))
+-        name = LIB_ID.get(lid) if lid is not None else None
+-        if sha is None:
+-            run.put('启动日志', '缺失', '有启动行但没有 route 可对')
+-        elif loaded.get(name, (None, None))[1] == sha:
+-            run.put('启动日志', '已证', '启动时加载的 %s 指纹等于 route；night=%s:%s' % ((name,) + loaded.get('night', ('?', '?'))))
++        line = lines[0]
++        kv = dict(re.findall(r'\b(apple|post|res)=(\S+)', line))
++        head = re.match(r'Duo\d+ requested=(\S+) actual=(\S+)', line)     # rt=[…] 里还有一个 requested=，只认行首这一对
++        kv['requested'], kv['actual'] = head.groups() if head else (None, None)
++        loaded = dict((n, (o, s)) for n, o, s in re.findall(r'\b(hardware|daylight|clear_dusk|nocturnal|night)=([^:\s]+):(\S+)', line))
++        name, bad = LIB_ID.get(lid), []
++        if kv.get('requested') != arm or kv.get('actual') != arm:
++            bad.append('requested=%s actual=%s，臂是 %s' % (kv.get('requested'), kv.get('actual'), arm))
++        if loaded.get(name, (None, None))[1] != sha:
++            bad.append('启动时加载的 %s 指纹与 route 不同' % name)
++        if kv.get('apple') != msl219.A1_SHA['apple'] or kv.get('post') != msl219.A1_SHA['post']:
++            bad.append('apple 或 post 不是 A1 原文')
++        if kv.get('res') != res:
++            bad.append('res=%s 与 route 的 resources=%s 不同' % (kv.get('res'), res))
++        want = 'A' if arm in HOST_ARMS else arm
++        off = sorted(n for n, (o, s) in loaded.items() if s != '-' and o != want)
++        if off:
++            bad.append('这些库的来源不是 %s：%s' % (want, off))
++        if bad:
++            run.put('启动日志', '缺证', '启动行与其他记录跨表不符：' + '；'.join(bad))
+         else:
+-            run.put('启动日志', '违例', '启动时加载的 %s 指纹与 route 不同' % name)
++            run.put('启动日志', '已证', '唯一启动行；requested、actual、所选库指纹、apple、post、res、各库来源与 route 一致；night=%s:%s' % loaded.get('night', ('?', '?')))
+     # ---- 飞行状态
+     flight = run.path / 'data' / 'flight.csv'
+     if not flight.is_file():
+-        run.put('飞行状态', '缺失', '没有 data/flight.csv')
++        run.put('飞行状态', '缺证', '没有 data/flight.csv')
+     else:
+         with open(flight, newline='') as fh:
+             fr = list(csv.DictReader(fh))
+@@ -204,14 +237,14 @@
+         if bad:
+             run.put('飞行状态', '违例', '%d 行里这些列不恒等于预期：%s' % (len(fr), bad))
+         elif absent or not fr:
+-            run.put('飞行状态', '缺失', '缺列 %s 或无数据行' % absent)
++            run.put('飞行状态', '缺证', '缺列 %s 或无数据行' % absent)
+         elif rows and len(fr) != len(rows):
+             run.put('飞行状态', '违例', 'flight %d 行，route %d 行' % (len(fr), len(rows)))
+         else:
+             run.put('飞行状态', '已证', '%d 行 low_power、interrupted 全 0，画质、时段、天气恒定且与 run.json 一致' % len(fr))
+     # ---- 结束状态
+     if nora is None:
+-        run.put('结束状态', '缺失', '没有 data/nora219.json 或 photos219.json')
++        run.put('结束状态', '缺证', '没有 data/nora219.json 或 photos219.json')
+     else:
+         lab = nora.get('lab') or {}
+         bad = [k for k, v in (('interrupted', nora.get('interrupted')), ('recovery', nora.get('recovery')), ('run.recovery', meta.get('recovery')),
+@@ -227,50 +260,75 @@
+     # ---- 文件指纹与逐帧
+     comp = run.js('complete.json')
+     frames = []
++    data = run.path / 'data'
++    files = sorted(f for f in data.rglob('*') if f.is_file()) if data.is_dir() else []
+     if not comp or 'hashes' not in comp:
+-        run.put('文件指纹', '缺失', '没有 complete.json 的 hashes')
++        run.put('文件指纹', '缺证', '没有 complete.json 的 hashes')
+     elif ctx['no_hash']:
+-        run.put('文件指纹', '缺失', '按 --no-hash 未重算')
++        run.put('文件指纹', '缺证', '按 --no-hash 未重算')
+     else:
+         bad = [rel for rel, want in comp['hashes'].items() if not (run.path / rel).is_file() or sha_file(run.path / rel) != want]
+-        run.put('文件指纹', '违例' if bad else '已证', ('%d 个文件与 complete.json 不符：%s' % (len(bad), bad[:3])) if bad
+-                else '%d 个文件重算后与 complete.json 一致' % len(comp['hashes']))
++        loose = [str(f.relative_to(run.path)) for f in files if str(f.relative_to(run.path)) not in comp['hashes']]
++        if bad:
++            run.put('文件指纹', '违例', '%d 个文件与 complete.json 不符：%s' % (len(bad), bad[:3]))
++        elif loose:
++            run.put('文件指纹', '缺证', 'data 下有 %d 个文件不在 complete.json 封签内：%s' % (len(loose), loose[:3]))
++        else:
++            run.put('文件指纹', '已证', '%d 个文件重算后与 complete.json 一致，data 下没有封签外的文件' % len(comp['hashes']))
+     by_serial = {r['serial']: r for r in rows}
+-    data = run.path / 'data'
+-    for f in sorted(data.rglob('*')) if data.is_dir() else []:
++    sealed = bool(comp) and run.fields['文件指纹']['state'] == '已证'
++    for f in files:
+         if f.suffix not in ('.png', '.gp219'):
+             continue
+         rel = str(f.relative_to(run.path))
+-        fr = {'file': rel, '已证': [], '缺失': list(OUT_OF_SCOPE), '违例': []}
+-        if comp and rel in comp.get('hashes', {}) and run.fields['文件指纹']['state'] == '已证':
+-            fr['已证'].append('文件指纹')
+-        else:
+-            fr['缺失'].append('文件指纹')
++        fr = {'file': rel, '已证': [], '缺证': list(OUT_OF_SCOPE), '违例': []}
++        fr['已证' if sealed and rel in comp.get('hashes', {}) else '缺证'].append('文件指纹')
+         side = Path(str(f) + '.json')
+-        if f.suffix == '.gp219' and side.is_file():
+-            try:
+-                g = json.loads(side.read_text(encoding='utf-8'))
+-            except ValueError:
+-                g = {}
+-            r = by_serial.get(str(g.get('serial')))
+-            checks = (('运行编号', g.get('run') == meta.get('run')), ('平面', g.get('plane') == meta.get('plane')),
+-                      ('库指纹对 route 同序号行', bool(r) and g.get('library_sha256') == r['library_sha256']))
+-            for name, ok in checks:
+-                fr['已证' if ok else '违例'].append(name)
+-            fr['缺失'].append('town_sha256、same_command、seal 的含义由 M5 核对')
++        if f.suffix == '.gp219':
++            g = None
++            if side.is_file():
++                try:
++                    g = json.loads(side.read_text(encoding='utf-8'))
++                except ValueError:
++                    g = None
++            if g is None:
++                fr['缺证'].append('GP 元数据（没有可读的同名 .gp219.json）')
++                fr['blocked'] = True
++            else:
++                r = by_serial.get(str(g.get('serial')))
++                for name, ok in (('运行编号', g.get('run') == meta.get('run')), ('平面', g.get('plane') == meta.get('plane')),
++                                 ('库指纹对 route 同序号行', bool(r) and g.get('library_sha256') == r['library_sha256'])):
++                    if ok:
++                        fr['已证'].append(name)
++                    else:
++                        fr['缺证'].append('跨表不符：' + name)
++                        fr['blocked'] = True
++                fr['缺证'].append('town_sha256、same_command、seal 的含义由 M5 核对')
+         else:
+-            fr['缺失'].append('该帧对应的 route 序号（图片没有随附记录）')
++            fr['缺证'].append('该帧对应的 route 序号（图片没有随附记录）')
+         frames.append(fr)
+-    bad = [f['file'] for f in frames if f['违例']]
++    blocked = [f['file'] for f in frames if f.pop('blocked', False)]
++    ngp = sum(f['file'].endswith('.gp219') for f in frames)
+     if not frames:
+-        run.put('帧文件', '缺失', 'data 下没有 png 或 gp219')
++        run.put('帧文件', '缺证', 'data 下没有 png 或 gp219')
++    elif blocked:
++        run.put('帧文件', '缺证', '%d 个 gp219 里有 %d 个缺 GP 元数据或与 route 跨表不符：%s' % (ngp, len(blocked), blocked[:3]))
+     else:
+-        run.put('帧文件', '违例' if bad else '已证', '%d 张 png、%d 个 gp219%s' % (
+-            sum(f['file'].endswith('.png') for f in frames), sum(f['file'].endswith('.gp219') for f in frames),
+-            '，其中 %d 个随附记录与运行不符' % len(bad) if bad else '，gp219 随附记录的运行编号、平面、库指纹与 route 一致'))
++        run.put('帧文件', '已证', '%d 张 png、%d 个 gp219%s' % (sum(f['file'].endswith('.png') for f in frames), ngp,
++                '，每个 gp219 都有元数据且运行编号、平面、库指纹与 route 同序号行一致' if ngp else '（没有 gp219）'))
+     run.frames = frames
+     states = Counter(v['state'] for v in run.fields.values())
+-    run.status = '有违例' if states['违例'] else '字段不全' if states['缺失'] else '所列字段已证'
++    run.status = '有违例' if states['违例'] else '字段不全' if states['缺证'] else '所列字段已证'
++    if states['违例']:
++        run.grade = '拒收'
++    elif states['缺证']:
++        run.grade = '缺证'
++    elif arm in HOST_ARMS:
++        run.grade = 'A 基线记录'
++    elif arm == 'GP' or getattr(run, 'receipt_grade', None) != '准入':
++        run.grade = '诊断取证'
++    else:
++        run.grade = '准入级记录'
+ 
+ 
+ def main(argv):
+@@ -311,8 +369,8 @@
+     for p in opt['--m1']:
+         j = json.loads(Path(p).read_text(encoding='utf-8'))
+         j['_file'] = Path(p).name
+-        for sha in (j.get('cand_sha256') or {}).values():
+-            ctx['receipts'][sha] = j
++        for lib, sha in (j.get('cand_sha256') or {}).items():
++            ctx['receipts'][(lib, sha)] = j
+     pairs = []
+     for p in opt['--pair']:
+         j = json.loads(Path(p).read_text(encoding='utf-8'))
+@@ -326,15 +384,15 @@
+             r = Run(d)
+             examine(r, ctx)
+             runs.append(r)
+-    names = ['选臂', '单一库', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
+-    md = ['# 收件验证 · M1 R3', '', '每格是 已证 / 缺失 / 违例。缺失不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺失：' + '、'.join(OUT_OF_SCOPE) + '。',
+-          '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 小结 |', '|---|---|---|---|---|' + '---|' * (len(names) + 1)]
++    names = ['选臂', '单一库', '跨表序号', '选库规则', '库来源', '库源文', 'M1 静审', '诊断平面', '启动日志', '飞行状态', '结束状态', '文件指纹', '帧文件']
++    md = ['# 收件验证 · M1 R4', '', '每格是 已证 / 缺证 / 违例。缺证不是通过。下列字段本工具一律无法证明，对每个运行、每一帧都算缺证：' + '、'.join(OUT_OF_SCOPE) + '。',
++          '', '| 运行 | 构建 | 臂 | 平面 | 时段/画质 | ' + ' | '.join(names) + ' | 证据等级 |', '|---|---|---|---|---|' + '---|' * (len(names) + 1)]
+     for r in runs:
+         h = r.head
+         md.append('| %s | %s | %s | %s | %s/%s | %s | %s |' % (
+             '/'.join(r.path.parts[-2:]), h['build'], h['arm'], h['plane'] or '—', h['period'], h['quality'],
+-            ' | '.join(r.fields.get(n, {'state': '缺失'})['state'] for n in names), r.status))
+-    md += ['', '## 缺失与违例明细', '']
++            ' | '.join(r.fields.get(n, {'state': '缺证'})['state'] for n in names), r.grade))
++    md += ['', '## 缺证与违例明细', '']
+     for r in runs:
+         for n in names:
+             f = r.fields.get(n)
+@@ -352,20 +410,20 @@
+                 notes.append('运行 %s 不在本次收件范围' % x.get('run'))
+             elif r.head['plane'] != x.get('plane'):
+                 notes.append('运行 %s 平面 %s，报告写 %s' % (x.get('run'), r.head['plane'], x.get('plane')))
+-            elif r.status == '有违例':
+-                notes.append('运行 %s 在本工具有违例' % x.get('run'))
++            elif r.grade in ('拒收', '缺证'):
++                notes.append('运行 %s 在本工具为 %s' % (x.get('run'), r.grade))
+         rec = {'file': str(p), 'self_status': j.get('status'), 'release_approved': j.get('release_approved'), 'review': j.get('review'),
+                'reject': j.get('reject'), 'runs': len(j.get('runs', [])), 'frames': len(j.get('frames', {})), 'notes': notes}
+         pair_out.append(rec)
+         md.append('- `%s`：自报 status=%s，release_approved=%s，review=%s，reject=%s；%d 个运行、%d 帧。本工具核对运行编号与平面：%s' % (
+             p, rec['self_status'], rec['release_approved'], rec['review'], rec['reject'], rec['runs'], rec['frames'], notes or '一致'))
+-    c = Counter(r.status for r in runs)
++    c = Counter(r.grade for r in runs)
+     md += ['', '共 %d 个运行：%s。' % (len(runs), '，'.join('%s %d' % kv for kv in sorted(c.items())))]
+     (out / 'intake.md').write_text('\n'.join(md) + '\n', encoding='utf-8')
+-    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R3', 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
+-        'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
++    (out / 'intake.json').write_text(json.dumps({'tool': 'intake R4', 'out_of_scope': OUT_OF_SCOPE, 'rule_checked_builds': ctx['rule_ok'], 'pairs': pair_out,
++        'runs': [{'dir': str(r.path), **r.head, 'status': r.status, 'grade': r.grade, 'fields': r.fields, 'frames': r.frames} for r in runs]}, ensure_ascii=False, indent=1), encoding='utf-8')
+     print(md[-1])
+-    return 1 if c['有违例'] else 0
++    return 1 if c['拒收'] else 0
+ 
+ 
+ if __name__ == '__main__':
+--- R3/M1/negctl.py	2026-12-20 03:50:07
++++ R4/M1/negctl.py	2026-12-20 07:43:36
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""negctl · M1 R3 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05 的反例和裁定口径，要求工具拦下。
++"""negctl · M1 R4 负控自测。逐条复现 M4-R1-01..07、M4-R2-01..05、M4-R3-01..04 的反例和裁定口径，要求工具拦下。
+ 
+     python3 -B negctl.py [A1 目录]
+ 
+@@ -17,6 +17,7 @@
+ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE))
+ import apply219  # noqa: E402
++import grade  # noqa: E402
+ import msl219 as m  # noqa: E402
+ import template_patch  # noqa: E402
+ 
+@@ -273,7 +274,7 @@
+     # ---- 裁定：进包冻结指纹、严格口径、派生须逐字复原
+     run = lambda *a: subprocess.run([sys.executable, '-B', str(HERE / 'msl219.py')] + [str(x) for x in a], capture_output=True, text=True)
+     r = run('check', A1, td / 'o', 'split', '--package', '--frozen', td / 'r.json')
+-    expect('裁定', '进包口径：改动了 night 无法对链的函数（landscape）即拒', r.returncode == 1 and '进包' in r.stdout)
++    expect('JM-R3-03', 'night 入链后，改 landscape 的补丁只要五库同源即可过进包检查', r.returncode == 0, r.stdout[-160:].replace('\n', ' '))
+     r = subprocess.run([sys.executable, '-B', str(HERE / 'apply219.py'), str(HERE / 'repro/chain_patch.py'), 'split', str(A1), str(td / 'p'),
+                         '--package', '--waive', '导数', '--json', str(td / 'p0.json')], capture_output=True, text=True)
+     expect('裁定', 'apply219 进包口径不接受放行选项', r.returncode == 1 and not (td / 'p').exists())
+@@ -323,18 +324,159 @@
+         sha_ge, a1c = '2c4561ad86460189c06eab1c457f593c379d7e9b09b6d23344d2ad3e0e41241a', m.A1_SHA['clear_dusk']
+         f = stage('ok', lambda d: None)
+         expect('收件', '未改动的真实记录：选库规则、库来源、飞行状态已证，库源文缺失（没给源文）',
+-               [f[k]['state'] for k in ('选库规则', '库来源', '飞行状态', '库源文')] == ['已证', '已证', '已证', '缺失'], str({k: v['state'] for k, v in f.items()}))
++               [f[k]['state'] for k in ('选库规则', '库来源', '飞行状态', '库源文')] == ['已证', '已证', '已证', '缺证'], str({k: v['state'] for k, v in f.items()}))
+         f = stage('wronglib', sub('data/route218.csv', ',GP,3,', ',GP,2,'))
+         expect('收件', '晴黄昏 q1 却记 library=2：选库规则违例', f['选库规则']['state'] == '违例')
+         f = stage('fallback', lambda d: (sub('data/route218.csv', sha_ge, a1c)(d), sub('data/route218.csv', 'b7223c8befd5f07a,GP', 'b7223c8befd5f07a,A')(d)))
+         expect('收件', '换库的臂静默回 A：库来源违例', f['库来源']['state'] == '违例')
+         f = stage('b221', lambda d: (sub('run.json', '"build": 220', '"build": 221')(d), sub('data/nora219.json', '"build": "220"', '"build": "221"')(d)))
+         expect('收件', '构建 221 但没给该构建的 proof/src：选库规则、库源文只能记缺失，不得记已证',
+-               f['选库规则']['state'] == '缺失' and f['库源文']['state'] == '缺失', str({k: v['state'] for k, v in f.items()}))
++               f['选库规则']['state'] == '缺证' and f['库源文']['state'] == '缺证', str({k: v['state'] for k, v in f.items()}))
+         f = stage('nolog', lambda d: (d / 'launch.log').unlink())
+-        expect('收件', '缺 launch.log：启动日志缺失', f['启动日志']['state'] == '缺失')
++        expect('收件', '缺 launch.log：启动日志缺失', f['启动日志']['state'] == '缺证')
+         f = stage('lowpower', lambda d: (d / 'data/flight.csv').write_text(re.sub(r'(?m)^(\d+(?:,[^,\n]*){17}),0,', r'\1,1,', (d / 'data/flight.csv').read_text(), count=3)))
+         expect('收件', '飞行记录出现 low_power=1：飞行状态违例', f['飞行状态']['state'] == '违例', f['飞行状态']['text'][:80])
++
++# ============================================================ R4：M4-R3-01..04、分级、night 策略
++expect('JM-R3-03', '特化(A1 hardware, night) 逐字节等于 A1 night', m.specialize(H, 'night') == SRC['night'])
++try:
++    m.specialize(H.replace('bool _e0 = at_night(g);', 'bool _e0 = my_at_night(g);', 1), 'night')
++    expect('JM-R3-03', 'at_night(g) 非词边界匹配应拒绝特化', False)
++except m.Drift:
++    expect('JM-R3-03', 'at_night(g) 非词边界匹配应拒绝特化', True)
++for bad_src in ('float x = ptr->g.sun.w;', 'float x = ns::g.sun.w;', 'float x = g.sun.w.x;'):
++    try:
++        m.specialize(bad_src, 'clear_dusk')
++        expect('M4-R3-04', '特化拒绝 %s' % bad_src, False)
++    except m.Drift:
++        expect('M4-R3-04', '特化拒绝 %s' % bad_src, True)
++
++
++def night_skips(src, mode='on'):
++    if mode == 'off':
++        return src
++    if mode not in ('split', 'on'):
++        raise m.Drift('mode')
++    if m.require_a1(src) == 'night':
++        return marked(src)
++    return template_patch.transform(src, mode)
++
++
++_, outs, fs = apply219.build(night_skips, A1, 'split', package=True)
++expect('M4-R3-01', '进包口径在 apply219.build 内直接判：night 没跟着改即 FAIL', '链' in cats(fs) or '形状' in cats(fs), str(cats(fs)))
++_, outs, fs = apply219.build(night_skips, A1, 'split', waive=('链', '形状'), package=True)
++expect('M4-R3-01', '进包口径下带豁免：豁免不生效且本身报 FAIL 进包', {'进包', '链'} <= set(cats(fs)), str(cats(fs)))
++_, outs, fs = apply219.build(template_patch.transform, A1, 'split', package=True, night_a1=True)
++expect('JM-R3-03', 'night 原文回退：写出的 night 就是 A1 原文，进包口径 0 FAIL', not cats(fs) and outs['night'] == SRC['night'], str(cats(fs)))
++fs = m.check_texts(bases, {l: (template_patch.transform(SRC[l], 'split') if l != 'night' else SRC['night']) for l in m.LIBS}, 'split', package=True)
++expect('JM-R3-03', 'night 是 A1 原文但没有显式声明原文回退：FAIL 链', '链' in cats(fs), str(cats(fs)))
++fs = m.check_texts(bases, {l: marked(SRC[l]) for l in m.LIBS}, 'off', package=True)
++expect('M4-R3-01', '进包口径拒绝 off 模式', '进包' in cats(fs))
++with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
++    td = Path(td)
++    (td / 'np.py').write_text('import sys\nsys.path.insert(0, %r)\nimport negctl_night\ntransform = negctl_night.transform\n' % str(td))
++    (td / 'negctl_night.py').write_text(
++        'import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\nimport msl219 as m\nimport template_patch\n\n\n'
++        'def transform(src, mode="on"):\n    if mode == "off":\n        return src\n    if mode not in ("split", "on"):\n        raise m.Drift("mode")\n'
++        '    if m.require_a1(src) == "night":\n        e = m.Editor(src)\n        e.mark("x")\n        return e.src\n    return template_patch.transform(src, mode)\n' % str(HERE))
++    r = subprocess.run([sys.executable, '-B', str(HERE / 'apply219.py'), str(td / 'np.py'), 'split', str(A1), str(td / 'o'), '--package', '--json', str(td / 'r.json')],
++                       capture_output=True, text=True)
++    expect('M4-R3-01', 'apply219 --package 命令行：night 断链时退出码 1 且不写文件', r.returncode == 1 and not (td / 'o').exists(), 'exit=%d' % r.returncode)
++
++# ---- M4-R3-02：豁免 reflectedHit 后的复查控制流
++K = ('reflectedHit',)
++c = H.replace('    query.reset(r, nativeScene, params);', '    if (false) {\n    query.reset(r, nativeScene, params);').replace(
++    '    return metal::float2(closest, float(index));', '    }\n    return metal::float2(closest, float(index));')
++caught('M4-R3-02', '把 reset 与候选遍历包进 if (false) { }', marked(c), '同距', allow_ray_kernel=K)
++c = H.replace('    while (query.next()) {\n', '    while (query.next()) {\n        break;\n')
++expect('M4-R3-02', '反例构造有效（插入了 break）', c != H)
++caught('M4-R3-02', '候选遍历开头插入 break', marked(c), '同距', allow_ray_kernel=K)
++c = H.replace('    query.reset(r, nativeScene, params);', '    r.max_distance = r.min_distance;\n    query.reset(r, nativeScene, params);')
++caught('M4-R3-02', 'reset 前把复查区间清空', marked(c), '同距', allow_ray_kernel=K)
++c = H.replace('        uint candidate = query.get_candidate_primitive_id();', '        uint candidate = query.get_candidate_primitive_id();\n        distance = closest + 1.0f;')
++expect('M4-R3-02', '反例构造有效（改写了 distance）', c != H)
++caught('M4-R3-02', '取到候选后改写 distance', marked(c), '同距', allow_ray_kernel=K)
++c = H.replace('    query.reset(r, nativeScene, params);', '    if (rayBias_3 > 9.0f) query.reset(r, nativeScene, params);')
++caught('M4-R3-02', '无花括号 if 守住 reset', marked(c), '同距', allow_ray_kernel=K)
++gp = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/packages/dev221c/proof/src/graphics/src/apple/bench219/GP/hardware.metal')
++if gp.is_file():
++    fs = m.check(H, m.read(gp), 'on', 'hardware', allow_ray_kernel=K, clear_base=SRC['clear_dusk'])
++    expect('M4-R3-02', '正控：221 包内 GP 探针库（只加旁路写入）仍 0 FAIL', not cats(fs), str(cats(fs)))
+ 
++# ---- M4-R3-03：控制头里的早退调用、带 decltype/noexcept 的 lambda
++cutfn = 'inline bool m4_cut(float v) { if (v < 0.0) { discard_fragment(); } return false; }\n\n'
++c = edit(lambda ed: (ed.insert_before('district_normal', cutfn), ed.replace_body('district_normal', '\n    if (m4_cut(p_36.y)) {}\n' + ed.body('district_normal'))))
++caught('M4-R3-03', '早退函数写在 if 控制头里，其后才求导', c, '导数')
++c = edit(lambda ed: (ed.insert_before('district_normal', cutfn),
++                     ed.anchor('metal::float3 _e3 = metal::dfdy(p_36);', 'metal::float3 _e3 = (m4_cut(p_36.y), metal::dfdy(p_36));', within='district_normal')))
++caught('M4-R3-03', '早退调用与求导在同一条语句', c, '导数')
++for lam in ('auto m4_dx = [&](decltype(p_36) v) { return metal::dfdx(v); };', 'auto m4_dx = [&](auto v) noexcept { return metal::dfdx(v); };',
++            'auto m4_dx = [q = raw[0]](auto v) constexpr -> metal::float3 { return metal::dfdx(v); };'):
++    c = edit(prepend('district_normal', '    ' + lam + '\n'))
++    caught('M4-R3-03', 'lambda 变体 ' + lam[13:44], c, '解析')
++
++# ---- 分级
++good = {'tool': 'msl219 R4', 'mode': 'on', 'package': True, 'cand_sha256': {l: '0' * 64 for l in m.LIBS},
++        'findings': [{'level': 'INFO', 'cat': '形状', 'lib': l} for l in m.LIBS] + [{'level': 'INFO', 'cat': '链', 'lib': l} for l in ('daylight', 'nocturnal', 'clear_dusk', 'night')]}
++expect('M4-R3-08', '分级：进包、零放行、结构完整 → 准入', grade.receipt_grade(good)[0] == '准入')
++expect('M4-R3-08', '分级：只放行 reflectedHit → 诊断', grade.receipt_grade(dict(good, package=False, allow_ray_kernel=['reflectedHit']))[0] == '诊断')
++expect('M4-R3-08', '分级：非进包但零放行 → 诊断，不是准入', grade.receipt_grade(dict(good, package=False))[0] == '诊断')
++for name, bad_r in (('带 waive', dict(good, waive=['导数'])), ('放行其他求交核', dict(good, package=False, allow_ray_kernel=['reliefHit'])),
++                    ('findings 只剩一条 INFO', dict(good, findings=[{'level': 'INFO'}])), ('含 FAIL', dict(good, findings=good['findings'] + [{'level': 'FAIL'}])),
++                    ('缺一个库的指纹', dict(good, cand_sha256={l: '0' * 64 for l in m.LIBS[:4]})), ('R3 工具的收据', dict(good, tool='msl219 R3')), ('off 模式', dict(good, mode='off'))):
++    expect('M4-R3-08', '分级：%s → 无效' % name, grade.receipt_grade(bad_r)[0] == '无效')
++
++# ---- 收件验证器 R4 负控
++real = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b220/images/epGE/01-GP-d1q1')
++if not (real / 'run.json').is_file():
++    expect('收件', '真实 220 运行不在，R4 收件负控无法执行', False)
++else:
++    import shutil
++    with tempfile.TemporaryDirectory(dir=str(HERE / 'tmp')) as td:
++        td = Path(td)
++
++        def stage4(name, mutate, extra=()):
++            d = td / name / 'run'
++            (d / 'data' / 'GP-East').mkdir(parents=True)
++            for rel in ('run.json', 'launch.log', 'complete.json', 'data/route218.csv', 'data/flight.csv', 'data/nora219.json',
++                        'data/GP-East/frame-0550.gp219.json'):
++                shutil.copyfile(real / rel, d / rel)
++            (d / 'data/GP-East/frame-0550.gp219').write_bytes(b'x')
++            mutate(d)
++            o = td / (name + '-out')
++            subprocess.run([sys.executable, '-B', str(HERE / 'intake.py'), '--out', str(o), '--no-hash', '--a1', str(A1), '--baseline-src', str(A1.parent / 'src218'),
++                            '--images', str(td / name), '--proof', '220=' + str(A1.parent.parent / 'packages/dev220a/proof/src')] + list(extra), capture_output=True, text=True)
++            return json.loads((o / 'intake.json').read_text())['runs'][0]
++
++        def text_sub(rel, a, b, count=1):
++            def f(d):
++                t = (d / rel).read_text()
++                assert a in t, a
++                (d / rel).write_text(t.replace(a, b, count))
++            return f
++        r0 = stage4('base', lambda d: None)
++        expect('M4-R3-04', '正控：真实记录的启动日志、跨表序号、帧文件为已证', [r0['fields'][k]['state'] for k in ('启动日志', '跨表序号', '帧文件')] == ['已证'] * 3,
++               str({k: v['state'] for k, v in r0['fields'].items()}))
++        r1 = stage4('noside', lambda d: (d / 'data/GP-East/frame-0550.gp219.json').unlink())
++        expect('M4-R3-04', '缺 .gp219.json：帧文件缺证，等级不是已证类', r1['fields']['帧文件']['state'] == '缺证' and r1['grade'] == '缺证')
++        r1 = stage4('badside', text_sub('data/GP-East/frame-0550.gp219.json', '"plane":"G-E"', '"plane":"A-E"'))
++        expect('M4-R3-04', 'gp219 元数据平面与运行不符：帧文件缺证', r1['fields']['帧文件']['state'] == '缺证', r1['fields']['帧文件']['text'][:60])
++        r1 = stage4('twolines', lambda d: (d / 'launch.log').write_text((d / 'launch.log').read_text() + [x for x in (d / 'launch.log').read_text().splitlines() if x.startswith('Duo219 requested=')][0] + '\n'))
++        expect('M4-R3-04', '启动行重复：启动日志缺证', r1['fields']['启动日志']['state'] == '缺证')
++        r1 = stage4('badpost', text_sub('launch.log', 'post=7995', 'post=0000'))
++        expect('M4-R3-04', '启动行的 post 指纹不是 A1：启动日志缺证', r1['fields']['启动日志']['state'] == '缺证')
++        r1 = stage4('dupserial', text_sub('data/route218.csv', '\n2,GP,', '\n1,GP,'))
++        expect('M4-R3-04', 'route 序号重复：跨表序号缺证', r1['fields']['跨表序号']['state'] == '缺证')
++        sha_ge = '2c4561ad86460189c06eab1c457f593c379d7e9b09b6d23344d2ad3e0e41241a'
++        (td / 'wrongslot.json').write_text(json.dumps(dict(good, package=False, cand_sha256=dict({l: '0' * 64 for l in m.LIBS}, daylight=sha_ge))))
++        (td / 'rightslot.json').write_text(json.dumps(dict(good, package=False, cand_sha256=dict({l: '0' * 64 for l in m.LIBS}, clear_dusk=sha_ge))))
++        libdir = td / 'libs' / 'G-E'
++        libdir.mkdir(parents=True)
++        r1 = stage4('slot', lambda d: None, ['--m1', str(td / 'wrongslot.json')])
++        expect('M4-R3-04', '收据里指纹登记在别的库槽位：M1 静审缺证', r1['fields']['M1 静审']['state'] == '缺证')
++        r1 = stage4('slotok', lambda d: None, ['--m1', str(td / 'rightslot.json')])
++        expect('M4-R3-04', '收据槽位对上且为诊断级、臂为 GP：M1 静审已证（诊断级），等级至多诊断取证',
++               r1['fields']['M1 静审']['state'] == '已证' and '诊断' in r1['fields']['M1 静审']['text'] and r1['grade'] in ('缺证', '诊断取证'), r1['grade'])
++
+ print('负控与正控共 %d 项，%d 项符合预期' % (len(RESULTS), sum(RESULTS)))
+ sys.exit(0 if all(RESULTS) else 1)
+--- R3/M1/run_checks.sh	2026-12-20 03:47:40
++++ R4/M1/run_checks.sh	2026-12-20 07:49:42
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# 重跑 M1 R3 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
++# 重跑 M1 R4 的负控、自测、单母本链和两个最小复现。只写本目录的 evidence/ 和 tmp/。
+ set -uo pipefail
+ cd "$(dirname "$0")"
+ M="$PWD"
+@@ -8,7 +8,7 @@
+ run="tmp/run-$(date +%Y%m%d-%H%M%S)"
+ python3 -B negctl.py "$A" > evidence/negctl.log 2>&1; echo "negctl exit=$? (应为 0) $(tail -1 evidence/negctl.log)"
+ python3 -B msl219.py selftest "$A" > evidence/selftest.log 2>&1; echo "selftest exit=$? (应为 0)"
+-python3 -B msl219.py specialize "$A" > evidence/specialize.log 2>&1; echo "specialize exit=$? (应为 0，三条链逐字节复现 A1)"
++python3 -B msl219.py specialize "$A" > evidence/specialize.log 2>&1; echo "specialize exit=$? (应为 0，四条链逐字节复现 A1)"
+ python3 -B apply219.py template_patch.py split "$A" "$run/split" --json evidence/demo-split.json > evidence/demo-split.log 2>&1; echo "demo-split exit=$? (应为 0，写出五库)"
+ python3 -B apply219.py repro/bad_patch.py on "$A" "$run/bad" --json evidence/demo-bad.json > evidence/demo-bad.log 2>&1; echo "demo-bad exit=$? (应为 1，不写文件)"
+ test ! -e "$run/bad" && echo "bad 未落盘"

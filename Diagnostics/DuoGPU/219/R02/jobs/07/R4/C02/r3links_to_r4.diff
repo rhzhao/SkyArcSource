@@ -1,0 +1,791 @@
+--- R3links/C02/light07.rs	2026-12-20 03:35:46
++++ R4/C02/light07.rs	2026-12-20 04:05:38
+@@ -1,9 +1,14 @@
+-//! 07 C02 light semantics v3 (R02 R3). Pure, std only, no GPU. NOT compiled or run in R3
+-//! (static round): every test below is written, none executed this round.
+-//! Shared boundary set for S1 S2 S3 S4 S5 P1. Mirror of light07.metal v3.
+-//! v3 freezes the R2 names/signatures (S1 S2 S3 S6 use them) and only adds:
++//! 07 C02 light semantics v4 (R02 R4). Pure, std only, no GPU. NOT compiled or run in R3/R4
++//! (static rounds): every test below is written, none executed.
++//! Shared boundary set for S1 S2 S3 S4 S5 S6 P1. Mirror of light07.metal v4.
++//! v3 froze the R2 names/signatures (S1 S2 S3 S6 use them) and added:
+ //! depth_ok / hi_ok / lo_class (strict |x|<65536, bad lo -> AMBIG), scene-first routing
+ //! (blocks before table, N07-R2-07), route_scene (moving lights + per-pass coherence).
++//! v4 (signatures unchanged, verdicts tightened): normal-positive bit gates for sun.y /
++//! sun.w and below-horizon -> None (N07-R3-02); fine-cell lo = -inf always falls back and
++//! known-empty only from the EMPTY pair or coarse state metadata (N07-R3-03); one
++//! orthonormality tolerance and the signed-zero / zero-pair convention (N07-R3-06);
++//! zero-weight multiply gate semantics (JM-R3-01).
+ //! Certificates only choose the hit distance fed into the byte-identical original
+ //! town_sun() return expression. Any doubt -> original city_query (or HoldPrevious).
+ //! C02 issues no tickets and owns no epoch counter: snapshot/epoch come from S6.
+@@ -29,6 +34,13 @@
+ pub const EXP_MASK: u32 = 0x7f80_0000;
+ pub const ABS_MASK: u32 = 0x7fff_ffff;
+ pub const RT_ON: f32 = 0.5;
++/// v4: one orthonormality tolerance for every view/projection check (P1 S1 S6), equal
++/// to DIR_UNIT_EPS which S1's PAD error budget is derived from.
++pub const ORTHO_EPS: f32 = 4e-6;
++/// Smallest positive normal f32, as bits.
++pub const NORMAL_MIN_BITS: u32 = 0x0080_0000;
++/// 0.5f as bits (day selector, RT gate).
++pub const HALF_BITS: u32 = 0x3f00_0000;
+ /// Hit distance substituted for DARK: any value <= FADE_NEAR gives the original result.
+ pub const DARK_D: f32 = T_MIN;
+ pub const UNKNOWN: [f32; 2] = [f32::INFINITY, f32::NEG_INFINITY];
+@@ -72,6 +84,11 @@
+     SceneStale,
+     LightsStale,
+     PassSplit,
++    // v4 additions (append-only)
++    SunSubnormal,
++    ViewNotOrthonormal,
++    ZeroPair,
++    CoarseMeta,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -111,19 +128,37 @@
+     hi.to_bits() == EMPTY[0].to_bits() || depth_ok(hi)
+ }
+ 
++/// v4: positive, normal, finite (rejects ±0, subnormal, negative, Inf, NaN). Bits only.
++#[inline]
++pub fn normal_pos(x: f32) -> bool {
++    let b = x.to_bits();
++    b >= NORMAL_MIN_BITS && b < EXP_MASK
++}
++/// v4: a direction component is ±0 or a normal finite value (subnormals rejected: FTZ).
++#[inline]
++pub fn comp_ok(x: f32) -> bool {
++    let a = x.to_bits() & ABS_MASK;
++    a == 0 || (a >= NORMAL_MIN_BITS && a < EXP_MASK)
++}
++/// v4: both components ±0 = zero-fill poison (S3/S4 convention). Single ±0 depths are legal.
++#[inline]
++pub fn zero_pair(hi: f32, lo: f32) -> bool {
++    (hi.to_bits() | lo.to_bits()) & ABS_MASK == 0
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum LoClass {
+-    /// bit-exact EMPTY or -inf: no full-cover proof, only LIT possible (P1: -inf == EMPTY).
++    /// v4: bit-exact EMPTY only: no full-cover proof, only LIT possible.
+     NoProof,
+     /// a depth: LIT or DARK possible, must satisfy lo <= hi.
+     Proof,
+-    /// NaN, +inf, or |lo| >= 65536 that is not a sentinel: whole cell AMBIG.
++    /// -inf (failed lower bound, N07-R3-03), NaN, +inf, or |lo| >= 65536 that is not
++    /// EMPTY: whole cell AMBIG. -inf is meaningful only in coarse state metadata.
+     Bad,
+ }
+ #[inline]
+ pub fn lo_class(lo: f32) -> LoClass {
+-    let b = lo.to_bits();
+-    if b == EMPTY[1].to_bits() || b == f32::NEG_INFINITY.to_bits() {
++    if lo.to_bits() == EMPTY[1].to_bits() {
+         LoClass::NoProof
+     } else if depth_ok(lo) {
+         LoClass::Proof
+@@ -132,7 +167,8 @@
+     }
+ }
+ 
+-/// Three-state test. Float comparisons run only on operands already proven finite.
++/// Fine-cell / generic three-state test, identical to P1 `classify` and S4 `s4_fine07`.
++/// Float comparisons run only on operands already proven finite.
+ #[inline]
+ pub fn classify(range: [f32; 2], z: f32) -> Cert {
+     classify_why(range, z).unwrap_or(Cert::Ambig)
+@@ -143,9 +179,24 @@
+     if !depth_ok(z) {
+         return Err(Reject::ZOutOfRange);
+     }
+-    if !hi_ok(hi) {
++    // known-empty only as the exact EMPTY pair
++    if hi.to_bits() == EMPTY[0].to_bits() {
++        return if lo.to_bits() == EMPTY[1].to_bits() {
++            if hi < z + LIT_MARGIN {
++                Ok(Cert::Lit)
++            } else {
++                Err(Reject::NoProof)
++            }
++        } else {
++            Err(Reject::RangeInverted)
++        };
++    }
++    if !depth_ok(hi) {
+         return Err(Reject::HiNonFinite);
+     }
++    if zero_pair(hi, lo) {
++        return Err(Reject::ZeroPair);
++    }
+     let proof = match lo_class(lo) {
+         LoClass::Bad => return Err(Reject::LoBad),
+         LoClass::NoProof => false,
+@@ -163,6 +214,91 @@
+     Err(Reject::NoProof)
+ }
+ 
++/// P1 coarse seal state (low 2 bits). Only here may -inf be read as "no cover proof",
++/// and known-empty is accepted only from the Empty state metadata.
++#[repr(u32)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CoarseState {
++    Unknown = 0,
++    Empty = 1,
++    Upper = 2,
++    Cover = 3,
++}
++impl CoarseState {
++    pub fn from_bits(s: u32) -> CoarseState {
++        match s {
++            1 => CoarseState::Empty,
++            2 => CoarseState::Upper,
++            3 => CoarseState::Cover,
++            _ => CoarseState::Unknown,
++        }
++    }
++}
++
++/// Coarse entry test driven by independent state metadata (N07-R3-03).
++pub fn classify_coarse(state: u32, hi: f32, lo: f32, z: f32) -> Cert {
++    classify_coarse_why(state, hi, lo, z).unwrap_or(Cert::Ambig)
++}
++pub fn classify_coarse_why(state: u32, hi: f32, lo: f32, z: f32) -> Result<Cert, Reject> {
++    if !depth_ok(z) {
++        return Err(Reject::ZOutOfRange);
++    }
++    let (hb, lb) = (hi.to_bits(), lo.to_bits());
++    match CoarseState::from_bits(state) {
++        CoarseState::Unknown => Err(Reject::NoProof),
++        CoarseState::Empty => {
++            if hb == EMPTY[0].to_bits() && lb == EMPTY[1].to_bits() && hi < z + LIT_MARGIN {
++                Ok(Cert::Lit)
++            } else {
++                Err(Reject::CoarseMeta)
++            }
++        }
++        CoarseState::Upper => {
++            if !depth_ok(hi) || lb != f32::NEG_INFINITY.to_bits() {
++                return Err(Reject::CoarseMeta); // includes the partial (+inf, -inf) entry
++            }
++            if hi < z + LIT_MARGIN {
++                Ok(Cert::Lit)
++            } else {
++                Err(Reject::NoProof)
++            }
++        }
++        CoarseState::Cover => {
++            if !depth_ok(hi) || !depth_ok(lo) {
++                return Err(Reject::CoarseMeta);
++            }
++            classify_why([hi, lo], z)
++        }
++    }
++}
++
++/// v4: the view (s, u, v) handed to any table builder or checker is orthonormal within
++/// ORTHO_EPS on all six products, computed in f64 from the f32 components.
++pub fn view_ok(s: [f32; 3], u: [f32; 3], v: [f32; 3]) -> Result<(), Reject> {
++    if !s.iter().chain(u.iter()).chain(v.iter()).all(|x| comp_ok(*x)) {
++        return Err(Reject::SunNonFinite);
++    }
++    let d = |a: [f32; 3], b: [f32; 3]| {
++        f64::from(a[0]) * f64::from(b[0]) + f64::from(a[1]) * f64::from(b[1]) + f64::from(a[2]) * f64::from(b[2])
++    };
++    let e = f64::from(ORTHO_EPS);
++    let unit = [d(s, s), d(u, u), d(v, v)].iter().all(|n| (n - 1.0).abs() <= e);
++    let ortho = [d(u, v), d(u, s), d(v, s)].iter().all(|p| p.abs() <= e);
++    if unit && ortho {
++        Ok(())
++    } else {
++        Err(Reject::ViewNotOrthonormal)
++    }
++}
++
++/// v4 (JM-R3-01): a call site `w * town_sun(..)` may skip town_sun only when w is exactly
++/// ±0 (not subnormal). The multiply must be kept with 1.0 substituted: w*1.0 == w
++/// bit-exactly (sign included) and equals w*town_sun because town_sun is in [0.06, 1].
++#[inline]
++pub fn zero_weight_ok(w: f32) -> bool {
++    w.to_bits() & ABS_MASK == 0
++}
++
+ /// NearOnly needs a COMPLETE lower bound over every caster in the column (allMin).
+ #[inline]
+ pub fn near_only(all_min: f32, z: f32) -> bool {
+@@ -193,20 +329,23 @@
+     fin(optics_x) && optics_x > RT_ON
+ }
+ /// Mirrors no_direct_sun (sun.w <= 0). Night/twilight never certify.
++/// v4: positive normal finite on bits (subnormal w, which FTZ may flush, is rejected).
+ #[inline]
+ pub fn sun_gate(sun_w: f32) -> bool {
+-    fin(sun_w) && sun_w > 0.0
++    normal_pos(sun_w)
+ }
+-/// All three components finite (bits). Check before reading s.y for the day/dusk pick.
++/// v4: components ±0 or normal finite, and s.y positive normal (above the horizon).
++/// Check before reading s.y for the day/dusk pick.
+ #[inline]
+ pub fn sun_ok(s: [f32; 3]) -> bool {
+-    s.iter().all(|x| fin(*x))
++    s.iter().all(|x| comp_ok(*x)) && normal_pos(s[1])
+ }
+-/// Day profile selector of the shader (`ray.y > 0.5`), only on a finite vector.
++/// Day profile selector of the shader (`ray.y > 0.5`), integer compare on a vector that
++/// passed `sun_ok`. Below/at the horizon or subnormal -> None (never "dusk").
+ #[inline]
+ pub fn day_of(s: [f32; 3]) -> Option<bool> {
+     if sun_ok(s) {
+-        Some(s[1] > 0.5)
++        Some(s[1].to_bits() > HALF_BITS)
+     } else {
+         None
+     }
+@@ -218,16 +357,20 @@
+ }
+ 
+ /// Build-side guard on the light direction.
++/// v4 order: non-finite -> subnormal -> horizon (sun.y positive normal) -> unit length.
+ pub fn guard_build(sun: [f32; 3]) -> Result<(), Reject> {
+     if !sun.iter().all(|x| fin(*x)) {
+         return Err(Reject::SunNonFinite);
+     }
++    if !sun.iter().all(|x| comp_ok(*x)) {
++        return Err(Reject::SunSubnormal);
++    }
++    if !normal_pos(sun[1]) {
++        return Err(Reject::SunBelowHorizon); // ±0 or negative (subnormals caught above)
++    }
+     let n2 = (sun[0] as f64).powi(2) + (sun[1] as f64).powi(2) + (sun[2] as f64).powi(2);
+     if ((n2 - 1.0).abs() as f32) > DIR_UNIT_EPS {
+         return Err(Reject::SunNotUnit);
+-    }
+-    if !(sun[1] > 0.0) {
+-        return Err(Reject::SunBelowHorizon);
+     }
+     Ok(())
+ }
+@@ -651,7 +794,7 @@
+         assert_eq!(classify(EMPTY, z), Cert::Lit);
+         assert_eq!(classify(UNKNOWN, z), Cert::Ambig);
+         assert_eq!(classify([z + 50.0, f32::NEG_INFINITY], z), Cert::Ambig); // P1 no-proof lo
+-        assert_eq!(classify([z + 0.1, f32::NEG_INFINITY], z), Cert::Lit); // lo -inf legal
++        assert_eq!(classify([z + 0.1, f32::NEG_INFINITY], z), Cert::Ambig); // v4: fine lo -inf falls back
+         assert_eq!(classify([f32::NAN, f32::NAN], z), Cert::Ambig);
+         assert_eq!(classify([z + 50.0, f32::NAN], z), Cert::Ambig);
+         assert_eq!(classify([z + 0.1, f32::NAN], z), Cert::Ambig); // v3: bad lo -> whole cell AMBIG
+@@ -670,7 +813,7 @@
+     #[test]
+     fn near_only_semantics() {
+         let z = 10.0;
+-        let far = [z + 1100.0, f32::NEG_INFINITY];
++        let far = [z + 1100.0, EMPTY[1]]; // v4: EMPTY lo = no cover proof (-inf now falls back)
+         assert_eq!(classify_ext(far, Some(z + 966.2), z), Cert::NearOnly);
+         assert_eq!(classify_ext(far, Some(z + NEAR_FREE), z), Cert::Ambig); // equality
+         assert_eq!(classify_ext(far, None, z), Cert::Ambig);
+@@ -744,12 +887,60 @@
+         assert!(passes_coherent(&[]) && !passes_coherent(&[PassBind { snapshot: 0, epoch: 1 }]));
+         assert_eq!(day_of([0.0, 0.6, 0.8]), Some(true));
+         assert_eq!(day_of([f32::NAN, 0.6, 0.8]), None);
+-        assert_eq!(lo_class(f32::NEG_INFINITY), LoClass::NoProof);
++        assert_eq!(lo_class(f32::NEG_INFINITY), LoClass::Bad); // v4
++        assert_eq!(lo_class(EMPTY[1]), LoClass::NoProof);
+         assert_eq!(lo_class(f32::NAN), LoClass::Bad);
+         assert!(depth_ok(65535.996) && !depth_ok(65536.0) && hi_ok(EMPTY[0]) && !hi_ok(-70000.0));
+     }
+ 
+     #[test]
++    fn v4_gates_coarse_zero_view() {
++        let sub = f32::from_bits(1);
++        // N07-R3-02: normal-positive gates, below horizon is never dusk
++        assert!(normal_pos(1.0) && normal_pos(f32::MIN_POSITIVE) && !normal_pos(sub));
++        assert!(!normal_pos(0.0) && !normal_pos(-0.0) && !normal_pos(-1.0) && !normal_pos(f32::INFINITY));
++        assert!(comp_ok(0.0) && comp_ok(-0.0) && comp_ok(-0.5) && !comp_ok(sub) && !comp_ok(-sub));
++        assert!(!sun_gate(sub) && !sun_gate(0.0) && sun_gate(0.24));
++        assert_eq!(day_of([0.0, -0.5, 0.866]), None);
++        assert_eq!(day_of([0.0, sub, 1.0]), None);
++        assert_eq!(day_of([0.0, 0.0, 1.0]), None);
++        assert_eq!(day_of([-0.41345, 0.14561, -0.89881]), Some(false));
++        assert_eq!(day_of([0.0, 0.5, 0.866]), Some(false)); // exactly 0.5 is dusk, as in the shader
++        assert_eq!(day_of([sub, 0.6, 0.8]), None);
++        assert_eq!(guard_build([sub, 0.6, 0.8]), Err(Reject::SunSubnormal));
++        assert_eq!(guard_build([0.0, -0.6, 0.8]), Err(Reject::SunBelowHorizon));
++        // N07-R3-03: fine vs coarse
++        let z = 100.0;
++        assert_eq!(classify([EMPTY[0], f32::NEG_INFINITY], z), Cert::Ambig);
++        assert_eq!(classify_coarse(1, EMPTY[0], EMPTY[1], z), Cert::Lit);
++        assert_eq!(classify_coarse(1, z + 0.1, EMPTY[1], z), Cert::Ambig); // Empty meta needs the pair
++        assert_eq!(classify_coarse(2, z + 0.1, f32::NEG_INFINITY, z), Cert::Lit);
++        assert_eq!(classify_coarse(2, z + 0.1, EMPTY[1], z), Cert::Ambig); // Upper needs -inf lo
++        assert_eq!(classify_coarse(2, f32::INFINITY, f32::NEG_INFINITY, z), Cert::Ambig); // partial
++        assert_eq!(classify_coarse(2, EMPTY[0], f32::NEG_INFINITY, z), Cert::Ambig);
++        assert_eq!(classify_coarse(3, z + 50.0, z + 0.68, z), Cert::Dark);
++        assert_eq!(classify_coarse(3, z + 50.0, f32::NEG_INFINITY, z), Cert::Ambig);
++        assert_eq!(classify_coarse(3, z + 0.1, EMPTY[1], z), Cert::Ambig); // Cover needs a real lo
++        assert_eq!(classify_coarse(0, z + 0.1, EMPTY[1], z), Cert::Ambig);
++        assert_eq!(classify_coarse(7, EMPTY[0], EMPTY[1], z), Cert::Ambig);
++        // N07-R3-06: signed zero
++        assert_eq!(classify([0.0, 0.0], 10.0), Cert::Ambig);
++        assert_eq!(classify([-0.0, 0.0], 10.0), Cert::Ambig);
++        assert_eq!(classify([0.0, EMPTY[1]], 10.0), Cert::Lit); // single zero depth is legal
++        assert_eq!(classify([50.0, -0.0], 10.0), Cert::Ambig); // lo -0 is a legal depth; -0 < 10.67
++        assert_eq!(classify([50.0, -0.0], -1.0), Cert::Dark); // -0 > -0.33 under IEEE (-0 == +0)
++        assert_eq!(classify([-0.0, -5.0], 10.0), Cert::Lit);
++        // orthonormal view
++        assert_eq!(view_ok([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), Ok(()));
++        assert_eq!(view_ok([0.0, 1.0, 0.0], [1.0, 0.00001, 0.0], [0.0, 0.0, 1.0]), Err(Reject::ViewNotOrthonormal));
++        assert_eq!(view_ok([0.0, 1.0, 0.0], [1.0, 0.000003, 0.0], [0.0, 0.0, 1.0]), Ok(()));
++        assert_eq!(view_ok([0.0, sub, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), Err(Reject::SunNonFinite));
++        // JM-R3-01 zero weight
++        assert!(zero_weight_ok(0.0) && zero_weight_ok(-0.0) && !zero_weight_ok(sub) && !zero_weight_ok(1e-3));
++        assert_eq!((-0.0f32 * 1.0).to_bits(), (-0.0f32 * 0.06).to_bits());
++    }
++
++    #[test]
+     fn certify_key_and_domain() {
+         let f = frame();
+         let k = LightKey::of(SUN, 5, 9).unwrap();
+--- R3links/C02/light07.metal	2026-12-20 03:35:46
++++ R4/C02/light07.metal	2026-12-20 04:06:03
+@@ -1,18 +1,22 @@
+-// ---- 07 C02 light07 semantics v3 (mirror of light07.rs v3; keep in lock step) ----
+-// NOT compiled in R3 (static round). Certificates only choose the hit distance fed
++// ---- 07 C02 light07 semantics v4 (mirror of light07.rs v4; keep in lock step) ----
++// NOT compiled in R3/R4 (static rounds). Certificates only choose the hit distance fed
+ // into the byte-identical original town_sun return expression.
+ // -1 outside, 0 ambiguous -> original city_query; 1 lit (d=1150); 2 dark (d=0.58);
+ // 3 near-only (one nativeHit, same d as original). Every validity test is integer
+-// work on IEEE bits first, so fast-math (nnan/ninf) cannot certify a bad operand;
++// work on IEEE bits first, so fast-math (nnan/ninf/FTZ) cannot certify a bad operand;
+ // float compares run only on operands already proven to be finite depths.
++// v4: normal-positive sun.y / sun.w gates, below horizon never "dusk" (N07-R3-02);
++// fine-cell lo = -inf always falls back, coarse -inf only via state metadata
++// (N07-R3-03); zero-pair poison (N07-R3-06); zero-weight gate helper (JM-R3-01).
+ #ifndef L07_SEMANTICS
+-#define L07_SEMANTICS 3
++#define L07_SEMANTICS 4
+ #define L07_LIT_MARGIN 0.49f
+ #define L07_DARK_NEAR 0.67f
+ #define L07_DARK_FAR 965.85f
+ #define L07_NEAR_FREE 966.15f
+ #define L07_EXP_MASK 0x7f800000u
+ #define L07_ABS_MASK 0x7fffffffu
++#define L07_NORMAL_MIN_BITS 0x00800000u
+ #define L07_Z_LIMIT_BITS 0x47800000u   // 65536.0f, strict <
+ #define L07_DOMAIN_BITS 0x47000000u    // 32768.0f, strict <
+ #define L07_EMPTY_BITS 0xc7c35000u     // -100000.0f
+@@ -24,40 +28,73 @@
+ inline bool l07_depth_ok(float x) { return (as_type<uint>(x) & L07_ABS_MASK) < L07_Z_LIMIT_BITS; }
+ inline bool l07_zok(float z) { return l07_depth_ok(z); }
+ inline bool l07_hi_ok(float hi) { return as_type<uint>(hi) == L07_EMPTY_BITS || l07_depth_ok(hi); }
++// Positive, normal, finite.
++inline bool l07_normal_pos(float x) {
++    const uint b = as_type<uint>(x);
++    return b >= L07_NORMAL_MIN_BITS && b < L07_EXP_MASK;
++}
++// ±0 or normal finite (subnormal rejected: FTZ).
++inline bool l07_comp_ok(float x) {
++    const uint a = as_type<uint>(x) & L07_ABS_MASK;
++    return a == 0u || (a >= L07_NORMAL_MIN_BITS && a < L07_EXP_MASK);
++}
++inline bool l07_zero_pair(uint hiBits, uint loBits) { return ((hiBits | loBits) & L07_ABS_MASK) == 0u; }
+ inline bool l07_in_domain(metal::float3 o) {
+     const metal::uint3 b = as_type<metal::uint3>(o) & metal::uint3(L07_ABS_MASK);
+     return metal::all(b < metal::uint3(L07_DOMAIN_BITS));
+ }
++// Components ±0/normal finite and s.y positive normal (above the horizon).
+ inline bool l07_sun_ok(metal::float3 s) {
+-    const metal::uint3 b = as_type<metal::uint3>(s) & metal::uint3(L07_EXP_MASK);
+-    return metal::all(b != metal::uint3(L07_EXP_MASK));
++    return l07_comp_ok(s.x) && l07_comp_ok(s.z) && l07_normal_pos(s.y);
+ }
+-// Day selector (`ray.y > 0.5`) only after the vector is proven finite. -1 = bad.
+-inline int l07_day(metal::float3 s) { return l07_sun_ok(s) ? (s.y > 0.5f ? 1 : 0) : -1; }
++// Day selector (`ray.y > 0.5`), integer only. -1 = bad / at or below horizon.
++inline int l07_day(metal::float3 s) {
++    if (!l07_sun_ok(s)) return -1;
++    return as_type<uint>(s.y) > L07_HALF_BITS ? 1 : 0;
++}
+ // Positive, finite and > 0.5, pure integer compare on bits (no float semantics).
+ inline bool l07_rt_gate_bits(float optics) {
+     const uint b = as_type<uint>(optics);
+     return b > L07_HALF_BITS && b < L07_EXP_MASK;
+ }
+ inline bool l07_rt_on(float optics) { return l07_rt_gate_bits(optics); }
++// sun.w gate (no_direct_sun mirror): positive normal finite.
++inline bool l07_sun_w_on(float w) { return l07_normal_pos(w); }
+ 
+-// 0 ambiguous, 1 lit, 2 dark.
++// Fine-cell / generic: 0 ambiguous, 1 lit, 2 dark. Same as P1 classify / S4 s4_fine07.
+ inline int l07_classify(float hi, float lo, float z) {
+-    if (!l07_depth_ok(z) || !l07_hi_ok(hi)) return 0;
+-    const uint lb = as_type<uint>(lo);
+-    const bool noProof = lb == L07_EMPTY_BITS || lb == L07_NEG_INF_BITS;
++    if (!l07_depth_ok(z)) return 0;
++    const uint hb = as_type<uint>(hi), lb = as_type<uint>(lo);
++    if (hb == L07_EMPTY_BITS) return lb == L07_EMPTY_BITS ? 1 : 0;   // known-empty pair only
++    if (!l07_depth_ok(hi) || l07_zero_pair(hb, lb)) return 0;
++    const bool noProof = lb == L07_EMPTY_BITS;
+     const bool proof = !noProof && l07_depth_ok(lo);
+-    if (!noProof && !proof) return 0;            // bad lo -> whole cell ambiguous
++    if (!noProof && !proof) return 0;            // -inf, NaN, Inf, out of range -> fall back
+     if (proof && !(lo <= hi)) return 0;          // inverted
+     if (hi < z + L07_LIT_MARGIN) return 1;
+     if (proof && lo > z + L07_DARK_NEAR && hi < z + L07_DARK_FAR) return 2;
+     return 0;
+ }
++// Coarse entry by P1 seal state (low 2 bits): 1 Empty, 2 Upper (lo = -inf), 3 Cover.
++inline int l07_classify_coarse(uint state, float hi, float lo, float z) {
++    if (!l07_depth_ok(z)) return 0;
++    const uint hb = as_type<uint>(hi), lb = as_type<uint>(lo);
++    if (state == 1u) return (hb == L07_EMPTY_BITS && lb == L07_EMPTY_BITS) ? 1 : 0;
++    if (state == 2u) {
++        if (!l07_depth_ok(hi) || lb != L07_NEG_INF_BITS) return 0;
++        return hi < z + L07_LIT_MARGIN ? 1 : 0;
++    }
++    if (state == 3u) {
++        if (!l07_depth_ok(hi) || !l07_depth_ok(lo)) return 0;
++        return l07_classify(hi, lo, z);
++    }
++    return 0;
++}
+ // + 3 near-only: complete allMin (optional plane; a page is not required) <= hi.
+ inline int l07_classify_ext(float hi, float lo, float allMin, bool hasAllMin, float z) {
+     const int c = l07_classify(hi, lo, z);
+     if (c != 0 || !hasAllMin) return c;
+-    if (!l07_depth_ok(z) || !l07_hi_ok(hi) || !l07_depth_ok(allMin)) return 0;
++    if (!l07_depth_ok(z) || !l07_depth_ok(hi) || !l07_depth_ok(allMin)) return 0;
+     if (allMin <= hi && allMin > z + L07_NEAR_FREE) return 3;
+     return 0;
+ }
+@@ -67,8 +104,11 @@
+ inline bool l07_key_match(metal::float3 headSun, metal::float3 sun) {
+     return metal::all(as_type<metal::uint3>(headSun) == as_type<metal::uint3>(sun));
+ }
++// JM-R3-01: `w * town_sun(..)` may skip town_sun only when w is exactly ±0; keep the
++// multiply with 1.0 substituted so the sign of zero is preserved.
++inline bool l07_zero_weight(float w) { return (as_type<uint>(w) & L07_ABS_MASK) == 0u; }
+ #ifndef L07_CERT
+ #define L07_CERT(o, s) (-1)
+ #endif
+ #endif
+-// ---- end light07 v3 ----
++// ---- end light07 v4 ----
+--- R3links/C02/patch.py	2026-12-20 03:37:57
++++ R4/C02/patch.py	2026-12-20 04:06:46
+@@ -1,27 +1,37 @@
+-"""07 C02 light semantics v3 + shadow07 (R02 R3links). No top-level side effects. Standalone: reads
+-only light07.metal / light07.rs from this file's own directory (no cross-directory
+-reads). NOT executed in R3 (static round).
++"""07 C02 light semantics v4 + shadow07 (R02 R4). No top-level side effects.
++Standalone and relocatable: works unchanged from jobs/07/R4/C02, a frozen review
++input/C02, or a published copy, because it reads ONLY its own directory's payload files
++and verifies each by sha256 first (never a previous round, never a sibling directory).
++NOT executed in R3/R4 (static rounds).
+ 
+ transform(src, mode='on', near=True) -> str
+   off   : returns src unchanged (identity, same object).
+-  split : inserts light07.metal v2 before town_sun and restructures the single native
++  split : inserts light07.metal v4 before town_sun and restructures the single native
+           shadow city_query site with cert fixed to -1 (pure interface; always original).
+   on    : same, cert = L07_CERT(o07, _e57.xyz). Default macro (-1) keeps it image-identical
+           until M2 defines L07_CERT (S4 sun219_checked on slots 8/9/10, binding.md).
+   near  : False drops the NEAR_ONLY branch (code 3 then takes the original query);
+           independent off switch for the S5 nearest-only path.
+ Applies to hardware/daylight/clear_dusk/nocturnal/night; apple/post returned unchanged.
+-No binding change. Anchor drift or double application raises.
++No binding change. Anchor drift, payload mismatch or double application raises.
+ 
+-apply(root) : adds solar219/light07.rs, solar219/shadow07.rs (pure sun-shadow direction /
+-  long-shadow functions, uses only `super::light07`) and solar219/light07.metal as NEW files in a
+-  disposable clone under D/work. No wiring (M2 aggregates, C03 wires). (N07-04 path)
++apply(root) : adds solar219/light07.rs, solar219/shadow07.rs and solar219/light07.metal
++  as NEW files in a disposable clone anywhere under D/work. Refuses symlinked payloads,
++  symlinked or escaping targets. No wiring (M2 aggregates, C03 wires).
+ """
++import hashlib
+ from pathlib import Path
+ 
+ D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+ HERE = Path(__file__).resolve().parent
+ 
++# sha256 of the payload files that must sit next to this script (N07-R3-01).
++PAYLOAD = {
++    'light07.rs': 'dc794c0478a0b055b4ed959cbd681e64806017f7ea73e8a96abca7fe9bd59afa',
++    'light07.metal': '65a5e992a3cca970436c99cb2643e48ed6cbe5d3daa9eb7b6769f4eeea7c2429',
++    'shadow07.rs': 'd8d18026936e6a381a863e706ba7a12a1b96f0cf652b390bb70bc589e202e0f9',
++}
++
+ SITE = ('    CityHit _e60 = city_query(p_24 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, '
+         'nativeScene, surfaceColors, _buffer_sizes);\n')
+ RET = ('    return 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * '
+@@ -40,14 +50,28 @@
+     return s.replace(old, new)
+ 
+ 
++def payload(name):
++    """Read one payload file from this directory after link and hash checks."""
++    if name not in PAYLOAD:
++        raise RuntimeError('C02 unknown payload %r' % name)
++    p = HERE / name
++    if p.is_symlink() or not p.is_file() or p.resolve().parent != HERE:
++        raise RuntimeError('C02 payload must be a regular file in %s: %s' % (HERE, name))
++    data = p.read_bytes()
++    if hashlib.sha256(data).hexdigest() != PAYLOAD[name]:
++        raise RuntimeError('C02 payload hash mismatch: %s' % name)
++    return data.decode('utf-8')
++
++
+ def gate(cert, near=True):
+     nearest = ('    } else if (c07 == 3) {\n'
+                '        metal::float2 h07 = nativeHit(o07, _e57.xyz, 1150.0, 0.58, nativeScene);\n'
+                '        _e60 = CityHit {h07.x, ' + MISS + ';\n') if near else ''
+     return ('    metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);\n'
+-            '    // C02 v3: sun.w>0 is guaranteed by no_direct_sun above; RT gate on IEEE bits\n'
+-            '    // (positive, finite, > 0.5) and the sun vector proven finite before use.\n'
+-            '    int c07 = (l07_rt_gate_bits(g.optics.x) && l07_sun_ok(_e57.xyz)) ? (' + cert + ') : -1;\n'
++            '    // C02 v4: bit gates only. RT positive finite > 0.5; sun.w positive normal\n'
++            '    // (no_direct_sun above, subnormal w excluded); sun.xz ±0/normal, sun.y positive normal.\n'
++            '    int c07 = (l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz))'
++            ' ? (' + cert + ') : -1;\n'
+             '    CityHit _e60;\n'
+             '    if (c07 == 1) {\n'
+             '        _e60 = CityHit {1150.0, ' + MISS + ';\n'
+@@ -64,8 +88,7 @@
+         return src
+     if mode not in ('split', 'on'):
+         raise ValueError(mode)
+-    applied = 'l07_' in src or 'L07_' in src
+-    if applied:
++    if 'l07_' in src or 'L07_' in src:
+         raise RuntimeError('C02 already applied')
+     if SITE not in src:
+         return src  # apple / post: no native shadow site
+@@ -77,7 +100,7 @@
+         raise RuntimeError('C02 no_direct_sun early-out must precede the site')
+     if src.index(NATIVE_HIT) > src.index(HEAD):
+         raise RuntimeError('C02 nativeHit must be declared before town_sun')
+-    header = (HERE / 'light07.metal').read_text()
++    header = payload('light07.metal')
+     s = _one(src, HEAD, header + HEAD)
+     s = _one(s, SITE, gate('-1' if mode == 'split' else 'L07_CERT(o07, _e57.xyz)', bool(near)))
+     assert s.count(RET) == 1
+@@ -87,20 +110,29 @@
+ 
+ 
+ def apply(root):
+-    r = Path(root).resolve()
++    raw = Path(root)
++    if raw.is_symlink():
++        raise RuntimeError('C02 root must not be a symlink: %s' % raw)
++    r = raw.resolve()
+     work = (D / 'work').resolve()
+     if work not in r.parents:
+         raise RuntimeError('C02 apply only on a disposable clone under D/work: %s' % r)
+     a = r / 'graphics/src/apple'
+-    if not a.is_dir():
+-        raise RuntimeError('not a SkyArc source clone')
++    if a.is_symlink() or not a.is_dir() or a.resolve() != a:
++        raise RuntimeError('not a SkyArc source clone (or symlinked): %s' % a)
++    folder = a / 'solar219'
++    if folder.is_symlink():
++        raise RuntimeError('C02 solar219 must not be a symlink')
++    data = {name: payload(name) for name in ('light07.rs', 'shadow07.rs', 'light07.metal')}
+     out = []
+-    for name in ('light07.rs', 'shadow07.rs', 'light07.metal'):
+-        dst = a / 'solar219' / name
+-        if dst.exists():
++    for name in data:
++        dst = folder / name
++        if dst.exists() or dst.is_symlink():
+             raise RuntimeError('C02 already applied: %s' % dst)
+         out.append(dst)
+-    (a / 'solar219').mkdir(exist_ok=True)
++    folder.mkdir(exist_ok=True)
++    if folder.resolve() != folder or r not in folder.resolve().parents:
++        raise RuntimeError('C02 target escapes root: %s' % folder)
+     for dst in out:
+-        dst.write_text((HERE / dst.name).read_text())
++        dst.write_text(data[dst.name])
+     return out
+--- R3links/C02/selftest.py	2026-12-20 03:35:46
++++ R4/C02/selftest.py	2026-12-20 04:07:01
+@@ -1,4 +1,4 @@
+-"""C02 v3 minimal offline repro. Written only; NOT run in R3 (static round).
++"""C02 v4 minimal offline repro. Written only; NOT run in R3/R4 (static rounds).
+ PYTHONDONTWRITEBYTECODE=1 python3 -I -B selftest.py <A1 dir> <out dir>"""
+ import sys
+ import importlib.util
+@@ -7,9 +7,11 @@
+ 
+ def main(a1, out):
+     here = Path(__file__).resolve().parent
+-    spec = importlib.util.spec_from_file_location('c02patch3', here / 'patch.py')
++    spec = importlib.util.spec_from_file_location('c02patch4', here / 'patch.py')
+     m = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(m)
++    for name in m.PAYLOAD:
++        m.payload(name)  # hash and link checks of every payload next to the script
+     out.mkdir(parents=True, exist_ok=True)
+     for n in sorted(set(m.NATIVE) | {'apple', 'post'}):
+         s = (a1 / f'{n}.metal').read_text()
+@@ -21,7 +23,8 @@
+             assert (t != s) == native, n
+             if native:
+                 assert t.count(m.RET) == 1 and t.count('c07 == 3') == 1
+-                assert 'l07_rt_gate_bits(g.optics.x) && l07_sun_ok(_e57.xyz)' in t and 'L07_SEMANTICS 3' in t
++                assert 'l07_rt_gate_bits(g.optics.x) && l07_sun_w_on(g.sun.w) && l07_sun_ok(_e57.xyz)' in t
++                assert 'L07_SEMANTICS 4' in t and 'l07_classify_coarse' in t
+                 assert ('L07_CERT(o07' in t) == (mode == 'on')
+                 assert 'l07_cert_ss07' not in t
+                 # the only new intersector call is inside the existing nativeHit helper
+@@ -43,7 +46,12 @@
+         raise AssertionError('apply outside D/work accepted')
+     except RuntimeError:
+         pass
+-    print('C02 v3 selftest ok')
++    try:
++        m.payload('../R3/C02/light07.rs')
++        raise AssertionError('foreign payload accepted')
++    except RuntimeError:
++        pass
++    print('C02 v4 selftest ok')
+ 
+ 
+ if __name__ == '__main__':
+--- R3links/C02/api.md	2026-12-20 03:38:32
++++ R4/C02/api.md	2026-12-20 04:03:31
+@@ -1,76 +1,67 @@
+-# 07 C02 · R3links api.md — 太阳影方向依赖、长影退守，以及与 C05 兼容的纯函数接口
++# 07 C02 光照语义 · api.md v4（R02 R4 共用接口，04:22 前同步）
+ 
+-作者 C02。只做静态编码，未编译、未执行。R1/R2/R3 稿保持原样。
+-本目录是独立全量稿：`light07.rs`、`light07.metal`、`selftest.py` 与 R3 逐字节相同；`patch.py` 只给 `apply` 增加一个新文件；**新增 `shadow07.rs`**。
+-R3 冻结的接口（api.md v3 §0）全部不变，本稿只做增量。
++作者 C02。母本 218/A1 不变；R1/R2/R3/R3links 的 C02 稿保持原样。本目录是**可替代的独立全稿**：
++`light07.rs`、`light07.metal`、`shadow07.rs`、`patch.py`、`selftest.py`。所有文件只读同目录，不读上一轮。
++依据：reviews/R3/07/decision.md，以及 N07 R3（180f8a96…）、J07 R3（60cd1630…）原件。**全程静态**，没有编译、执行或测试。
++分工：语义由 C02、P1、S6 确定，主接线归 P2 和 M2。
+ 
+-## 1. 文件与组装
++## 0. 冻结承诺
+ 
+-| 文件 | 落点（apply） | 依赖 |
+-|---|---|---|
+-| light07.rs | `graphics/src/apple/solar219/light07.rs` | std |
+-| **shadow07.rs** | `graphics/src/apple/solar219/shadow07.rs` | std 加 `super::light07`（`fin`、`conservative_up/down`、`guard_build`、`sun_gate`、`rt_gate`、`Route`、`Reject`、`LIMIT`、`ORIGIN_LIFT`） |
+-| light07.metal | `graphics/src/apple/solar219/light07.metal` | — |
++R3 与 R3links 的公开**名字和签名全部保留**（api v3 §0 与 R3links api §2–3）。v4 只追加新名字，并收紧四处既有函数的**判定**（签名不变），详见 §1：
++`guard_build`、`sun_gate`、`day_of`、`classify`（`lo=-inf` 改为回退，`±0` 零对回退）。对合法输入、按 218 预设生成的数据，结论不变。
+ 
+-M2 在 `mod.rs` 中增加一行 `mod shadow07;`（只有 M2 写 mod.rs）。shadow07 不碰着色器，也不改任何像素路径。
++v4 新增：
++- Rust：`ORTHO_EPS`、`NORMAL_MIN_BITS`、`HALF_BITS`、`normal_pos`、`comp_ok`、`view_ok`、`zero_pair`、`classify_coarse`、`CoarseState`、`zero_weight_ok`，以及 `Reject::{SunSubnormal, SunBelowHorizon（已有）, ViewNotOrthonormal, ZeroPair, CoarseMeta}`（只在末尾追加）。
++- MSL：`l07_normal_pos`、`l07_comp_ok`、`l07_zero_pair`、`l07_classify_coarse`、`l07_zero_weight`；`l07_day`、`l07_sun_ok`、`l07_classify` 收紧。
+ 
+-## 2. 与 C05 同名同义（可直接替换或对照 C05 R2 `c05_world.rs`）
++## 1. v4 语义修订
+ 
+-```rust
+-pub const LOW_SUN_SIN: f32 = 0.0523;  pub const SOFT: f32 = 8.0;  pub const WHOLE: [f32; 6];   // = C05
+-pub fn shadow_reach(h: f32, sun: [f32; 3]) -> Option<f32>;            // None = 用 WHOLE；Some(0) = 太阳在地平线或以下
+-pub fn shadow_bounds(b: [f32; 6], floor: f32, sun: [f32; 3]) -> Option<[f32; 6]>;
+-pub type C05Mirror = (u64, [u64; 3], [u64; 8]);                     // = Snapshot::mirror()
+-pub const P_GEOMETRY..P_RESERVED = 0..7;  pub const V_GEOM, V_LIGHT, V_RESIDENT = 0, 1, 2;
+-```
+-差异（均为更保守的方向）：
+-- 太阳方向先按最大分量缩放再归一化（`sun_dir`），修正 C06-R2-09 中 `[1e30,1e30,0]` 平方溢出导致零影长的问题。
+-- 计算用 f64，结果向外取整（`conservative_up/down`）。任何非有限中间量都返回 None，即 WHOLE。
++### 1.1 光向与强度位级门禁（N07-R3-02，C02 与 P1 统一）
++- `normal_pos(x)` := `0x00800000 <= bits(x) < 0x7f800000`，即正、正规、有限。拒收 ±0、次正规、负数、Inf、NaN，与 M2、S2–S6 一致。
++- `comp_ok(x)` := `bits(x) & 0x7fffffff == 0`（±0）或 `0x00800000 <= bits(x) & 0x7fffffff < 0x7f800000`（正规有限）。次正规分量一律拒收，因为在 FTZ 下会被刷成 0。
++- `guard_build(s)`：三分量 `comp_ok`，`s.y` 为 `normal_pos`，单位长度误差 ≤ `DIR_UNIT_EPS`。次正规返回 `SunSubnormal`，地平线及以下返回 `SunBelowHorizon`。
++- `sun_gate(w)` := `normal_pos(w)`（替代 v3 的 `fin && > 0`）。
++- `day_of(s)`：`s` 非 `comp_ok` 或 `s.y` 非 `normal_pos` 时返回 **None**（地平线以下不再判为黄昏），否则 `Some(bits(s.y) > 0x3f000000)`，纯整数比较。
++- MSL `l07_day(s)` 返回 -1/0/1，语义同上，全程整数。`l07_sun_ok(s)` = 三分量 `comp_ok` 且 `y` 为 `normal_pos`。`l07_rt_gate_bits` 不变（本身已要求正规且 >0.5）。
+ 
+-## 3. 07 专用纯函数
++### 1.2 细格与粗格元数据分开（N07-R3-03；decision「细格无穷无条件回退，已知空只认独立元数据」）
++**细格 / 通用 `classify(range, z)`**，与 P1 `classify`、S4 `s4_fine07` 逐条一致：
++1. `z` 非深度 → AMBIG
++2. `hi == EMPTY` 位：仅当 `lo == EMPTY` 位时判 LIT（已知空的哨兵对），否则 AMBIG
++3. `hi` 非深度 → AMBIG；`zero_pair(hi, lo)`（两者都是 ±0）→ AMBIG
++4. `lo == EMPTY` 位 → 只测 LIT
++5. `lo` 为深度 → 须 `lo <= hi`，测 LIT 和 DARK
++6. 其他情况，**包括 `lo == -inf`**、NaN、±Inf、超域 → AMBIG（`LoBad`）
+ 
+-```rust
+-pub fn sun_dir(sun: [f32; 3]) -> Option<[f32; 3]>;
+-pub enum Relit { Same, Whole }
+-pub fn relight_scope(old: [f32; 3], new: [f32; 3]) -> Relit;          // 上传的 g.sun.xyz 逐位相同才是 Same
+-pub fn town_reach(h: f32, sun: [f32; 3]) -> Option<f32>;              // min(h·cot a, 1150·cos a)，h 含 0.12 上移
+-pub fn town_shadow_bounds(b: [f32; 6], floor: f32, sun: [f32; 3]) -> Option<[f32; 6]>;
+-pub struct BlocksDirs { pub day: [u32; 3], pub dusk: [u32; 3] }
+-pub fn blocks_field_day(sun_w: f32) -> Option<bool>;                  // g.sun.w > 0.5 读日字段
+-pub fn blocks_dir_ok(b: &BlocksDirs, sun: [f32; 3], sun_w: f32) -> bool;
+-pub struct CellRect { x0, z0, x1, z1 }                               // 768² 网格，闭区间
+-pub fn blocks_dirty(b: [f32; 6], dir: [f32; 3]) -> Option<CellRect>;
+-pub struct C05Observed { sun, sun_w, optics_x, accel, accel_geom, blocks, blocks_geom, blocks_light, blocks_dirs,
+-                         lights, lights_light, table_part, dir_snapshot, dir_epoch, ticket_snapshot, ticket_epoch, binding_ok }
+-pub fn narrow(g: u64) -> Option<u32>;
+-pub fn route_c05_why(m: &C05Mirror, o: &C05Observed) -> Result<(), (Route, Reject)>;
+-pub fn route_c05(m: &C05Mirror, o: &C05Observed) -> Route;
+-```
++`LoClass::NoProof` 现在只对应 `EMPTY` 位。`-inf` 归入 `Bad`，不再视为"无覆盖"。
+ 
+-### 3.1 长影退守（两类影响分开）
+-- **通用阴影路径**（阴影贴图、树影、地形等，即 C05 的 `Effect::Shadow`）：继续用 C05 规则。太阳正弦低于 0.0523（约 3°）时 None，影响范围为 WHOLE；地平线以下为 Some(0)，C05 再按局部光源处理成 WHOLE。
+-- **town_sun 城市射线**（07 表、blocks 早退、直射系数）：射线长度不超过 1150 m，因此接收点距投影者的水平距离 ≤ `min((top−floor+0.12)·cot a, 1150·cos a)`。掠射太阳下这个界也有限，**不需要 WHOLE**。
+-  `sun.y ≤ 0` 而强度为正（218 没有这种时段）时返回 None，即 WHOLE。C05 只应把 `town_shadow_bounds` 用于这一效果，**不能**拿它收窄通用阴影。
++**粗格 `classify_coarse(state, hi, lo, z)`**：只有这里能用独立的 `state` 元数据解释 `-inf`。
+ 
+-### 3.2 太阳影方向依赖
+-- 07 表：`LightKey` 逐位比较太阳方向（light07）。任何改动都使整表失效，`relight_scope` 返回 Whole。
+-- **blocks（218 `trace.rs:283 sun_bounds`）**：街区上限只沿 Day 和 Dusk 两个固定方向投影（`step 0..=18`，每步 64 m，覆盖 1152 m）。town_sun 按 `g.sun.w > 0.5` 选择字段。
+-  所以 blocks 早退只对**建表所用方向**成立。Relight 换到任意新方向时，必须在同一 Shadow 部件版本里按新方向重建 blocks，否则 `route_c05` 返回 HoldPrevious：此时原管线本身也会漏影，不能当作 A。`sun_w ≤ 0` 时 town_sun 先早退，blocks 不被读取，不做要求。
+-- 编辑的 blocks 脏格：`blocks_dirty(旧盒) ∪ blocks_dirty(新盒)`。计算方法照搬 sun_bounds：盒体加 0.125 m，沿 `-round(dir.xz·step)` 平移，step 取 0..=18，再外扩 2 格（1 格膨胀 + 1 格取整余量）；日、昏两个方向各算一次再取并集。
+-  删除会降低 `tops`，必须用完整的当前点流对这些格重新计算，不能做减法。距地图边缘 20 格内恒为 4095，标脏也无害。
++| state（P1 seal 低 2 位） | 要求 | 结果 |
++|---|---|---|
++| 0 Unknown | — | AMBIG |
++| 1 Empty | `hi`、`lo` 都是 EMPTY 位 | LIT（已知空**只认**这条元数据）；否则 AMBIG（`CoarseMeta`） |
++| 2 Upper | `hi` 为深度（非 EMPTY），`lo` 为 `-inf` 位 | 只测 LIT；`hi=+inf, lo=-inf` 的 partial 自然判 AMBIG |
++| 3 Cover | `hi`、`lo` 都是深度，`lo <= hi`，非零对 | 测 LIT 和 DARK |
++| 其他值 | — | AMBIG |
+ 
+-### 3.3 与 C05 发布的路由（`route_c05`）
+-判定顺序：场景（HoldPrevious）→ 直射/RT（Original）→ 表（Original）。
+-1. `gen≠0`；Geometry/Rt/Shadow/Lighting 都非零；所有 `parts[i] ≤ gen`；`parts[7]==0`。否则 HoldPrevious（C06-R2-07 一类的漂移）。
+-2. 实际绑定 = 已提交部件，且由已提交的域版本构建：`accel==parts[Rt]` 且 `accel_geom==vv.geom`；`blocks==parts[Shadow]` 且 `blocks_geom/light==vv.geom/light`；`lights==parts[Lighting]` 且 `lights_light==vv.light`。否则 HoldPrevious。
+-   这一步能拦住 C06-R2-01 的撕裂：新几何域配继承来的旧 Rt，即使 C05 已经提交，也会被识别。
+-3. `blocks_dir_ok`，否则 HoldPrevious。
+-4. `sun_gate`、`rt_gate`、`guard_build`，否则 Original。
+-5. 07 表：`table_part==parts[Shadow]`（07 方向表归 Shadow 部件），`dir_snapshot==ticket_snapshot==narrow(parts[Rt])`，`dir_epoch==ticket_epoch≠0`，`binding_ok`。否则 Original。
++### 1.3 正交与符号零统一（N07-R3-06，C02 定）
++- **`ORTHO_EPS = 4e-6`**（等于 `DIR_UNIT_EPS`，也是 S1 PAD 误差预算所用的值）。`view_ok(s, u, v)` 在 f64 中检查 `||s|²−1|`、`||u|²−1|`、`||v|²−1|`、`|u·v|`、`|u·s|`、`|v·s|`，六项都须 ≤ 4e-6，分量都须 `comp_ok`。
++  P1（原 1e-5）、S1（4e-6）、S6（原 1e-6）统一转调或照抄。两套预设的实算误差都 < 3e-7，不受影响。
++- **符号零**：单个深度 `+0`、`-0` 合法，比较按 IEEE（`-0 == +0`）。**零对**（`hi`、`lo` 都是 ±0）视为零填毒值，判 AMBIG，与 S3、S4 一致。真实 S1/S2 输出满足 `hi ≥ lo + 0.10`，不会产生零对。
++  光向分量允许 ±0（`comp_ok`），但 `s.y` 不允许。
+ 
+-JC-01 部件继承下仍然成立：Relight 后 Rt 继承旧 gen，Shadow/Lighting 换新 gen，07 表按 AS gen 加太阳 bits 定位，不要求 `gen == parts[Rt]`。
++### 1.4 零权乘门（JM-R3-01，S4/S5/M2 的语义依据）
++调用点 `w * town_sun(...)` 只有在 `zero_weight_ok(w)` := `bits(w) & 0x7fffffff == 0`（恰为 ±0，不含次正规）时，才可以跳过 town_sun（blocks、07 查表、RT）。
++跳过时**保留乘法**，用 `1.0` 代替 town_sun 的值：`w * 1.0 == w`，包括符号位；`town_sun ∈ [0.06, 1]` 为有限正数，所以与 `w * town_sun` 逐位相等。不得直接写字面 0（会丢掉 `-0` 的符号）。
++次正规 `w` 不跳过（FTZ 下行为不确定）。`part == 4.0` 这类死路径属于调用方的数据流证明，由 M1/M2 审计，C02 不背书。这个门须能独立关闭，默认关。
++原 FP32 返回树不变（d 替换）。S4→S5 共享的原始查表结果只能来自**同一片元、同一 frame** 的已验头与粗项。
+ 
+-## 4. 待接 C01/C05 公共授权接口（decision：C02 待接）
+-- 07 DIR/POOL 资源在 C01 Ledger 中按 `Bind::part(Part::Shadow, gen_shadow).and(Bind::part(Part::Rt, gen_rt))` 准入，正好占两个槽，不触发 JC 指出的第三项被覆盖问题。
+-- C05 Publisher 的 `frame()` mirror 是 `route_c05` 的唯一场景来源。`C05Observed` 由 M2/S6 在帧首按实际绑定记录，全帧一份（N07-R2-08）。
+-- C05 `Edit::Relight`：建议改用 `shadow07::sun_dir` 归一化；`geometry_impacts` 的 Shadow 项可以额外给出一条 07 专用影响（`town_shadow_bounds`）和 blocks 脏格（`blocks_dirty`）。这些由 C05 决定是否采纳，C02 不改 C05 的稿。
++## 2. 其余语义不变
++- 路由：场景先于表（v3）；`route_scene`；`route_c05`（R3links）。
++- NearOnly：完整 allMin，`allMin ≤ hi`，`allMin > z + 966.15`；`page == 0` 的完整粗格同样适用（摘要 × NEAR 交互归 S4）。
++- 长影：通用阴影用 C05 规则（约 3° 以下为 WHOLE），town_sun 效果封顶 1150 m；blocks 只对建表所用方向成立（shadow07）。
++- 着色器接入：`transform(src, off|split|on, near)`，返回式逐字节不变，`L07_CERT` 默认为 -1。
++
++## 3. 组装
++`apply(root)`：root 须在 `D/work` 之下（任意深度）；只新增 `solar219/light07.rs`、`shadow07.rs`、`light07.metal`；拒绝符号链接与路径逃逸（目标文件或其父目录是符号链接、或解析后不在 root 内，均拒收）。只读本目录文件。

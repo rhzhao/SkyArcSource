@@ -1,0 +1,1054 @@
+--- a/profile/selector.rs
++++ b/profile/selector.rs
+@@ -81,28 +81,61 @@
+     pub mirror: DepthKey,
+ }
+ 
+-// Validate the exact submitted index range before it becomes eligible.
+-// Read raw (part, paint.w) from the same buffers as the submitted draw.
+-// A missing index, a changed generation, or a different LOD invalidates this proof.
++// Storage identity includes allocation lifetime: numeric addresses alone can
++// be recycled. Any in-place edit must advance the appropriate revision.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Storage {
++    pub id: u64,
++    pub incarnation: u64,
++    pub revision: u64,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Slice {
++    pub vertices: Storage,
++    pub indices: Storage,
++    pub layout: u64,
++    pub vertex_base: usize,
++    pub index_base: usize,
++    pub decode: u64,
++    pub articulate: u64,
++}
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct RangeKey {
+     pub key: Key,
+     pub lod: Lod,
+-    pub mesh_revision: u64,
++    pub slice: Slice,
+     pub index_start: usize,
+     pub index_count: usize,
+ }
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Proof(RangeKey);
+-
+-pub fn certify(range: RangeKey, indices: &[u32], vertices: &[(f32, f32)]) -> Option<Proof> {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct MeshFacts {
++    model: Aircraft,
++    lod: Lod,
++    slice: Slice,
++    start: usize,
++    count: usize,
++}
++impl RangeKey {
++    fn geometry(self) -> MeshFacts {
++        MeshFacts {
++            model: self.key.model,
++            lod: self.lod,
++            slice: self.slice,
++            start: self.index_start,
++            count: self.index_count,
++        }
++    }
++}
++// Call only with immutable, revisioned storage. Offsets are in elements,
++// not bytes. Certification records classification only, never frame authority.
++pub fn certify(range: RangeKey, indices: &[u32], vertices: &[(f32, f32)]) -> Option<MeshFacts> {
+     if range.index_count == 0 || range.index_count % 3 != 0 {
+         return None;
+     }
+-    let end = range.index_start.checked_add(range.index_count)?;
+-    for &index in indices.get(range.index_start..end)? {
+-        let &(part, w) = vertices.get(index as usize)?;
++    let first = range.slice.index_base.checked_add(range.index_start)?;
++    let end = first.checked_add(range.index_count)?;
++    for &index in indices.get(first..end)? {
++        let &(part, w) = vertices.get(range.slice.vertex_base.checked_add(index as usize)?)?;
+         if !part.is_finite() || !w.is_finite() {
+             return None;
+         }
+@@ -115,7 +148,7 @@
+             return None;
+         }
+     }
+-    Some(Proof(range))
++    Some(range.geometry())
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -166,13 +199,44 @@
+ // Neither the per-draw caller nor a late job can manufacture this token.
+ pub struct VerifiedFrame<'a> {
+     snapshot: &'a FrameSnapshot,
+-    fallback: bool,
+-}
+-
++    mode: Mode,
++}
++impl VerifiedFrame<'_> {
++    pub fn original_only(&self) -> bool {
++        self.mode == Mode::Off
++    }
++}
+ #[derive(Debug, PartialEq, Eq)]
+ pub struct HoldPrevious;
+ 
+-pub fn verify_frame(f: &FrameSnapshot) -> Result<VerifiedFrame<'_>, HoldPrevious> {
++// A1 availability depends only on actual resource coherence. Do not duplicate
++// F6 model, quality, LOD or camera policy here.
++pub fn verify_resources(f: &FrameSnapshot) -> Result<(), HoldPrevious> {
++    let d = f.depth;
++    if f.raster.generation != f.generation
++        || [f.shadow, f.mirror, f.cabin, f.body.key]
++            .iter()
++            .any(|k| *k != f.raster)
++        || f.hardware != f.rays.is_some()
++        || f.rays
++            .is_some_and(|r| [r.vehicle, r.paint, r.sizes].iter().any(|k| *k != f.raster))
++        || d.shadow.generation != f.generation
++        || d.shadow.target != Depth::Shadow512
++        || d.landing.is_some_and(|l| {
++            l.target != Depth::Landing1536
++                || l.generation != f.generation
++                || l.resource == d.shadow.resource
++        })
++        || (d.caster != d.shadow && Some(d.caster) != d.landing)
++        || d.main != d.caster
++        || d.mirror != d.caster
++    {
++        return Err(HoldPrevious);
++    }
++    Ok(())
++}
++
++fn verify_model(f: &FrameSnapshot) -> bool {
+     let lod = if f.session_quad {
+         Lod::Quad
+     } else if (!f.map && f.camera == 7) || f.eye_len > 37. {
+@@ -218,24 +282,12 @@
+         || f.eye_len < 0.
+         || f.body.lod != lod
+         || f.hardware != (f.optics_x > 0.5)
+-        || d.shadow.generation != f.generation
+-        || d.shadow.target != Depth::Shadow512
+-        || d.landing.is_some_and(|l| {
+-            l.target != Depth::Landing1536
+-                || l.generation != f.generation
+-                || l.resource == d.shadow.resource
+-        })
+-        || [d.caster, d.main, d.mirror].iter().any(|k| *k != selected)
++        || d.caster != selected
+         || f.session_quad != (f.flap_w > 0.5)
+         || f.session_arc49 != (f.seat_z < -5.0)
+         || (f.session_quad && f.session_arc49)
+-        || f.raster.generation != f.generation
+-        || [f.shadow, f.mirror, f.cabin, f.body.key]
+-            .iter()
+-            .any(|k| *k != f.raster)
+-        || f.hardware != f.rays.is_some()
+     {
+-        return Err(HoldPrevious);
++        return false;
+     }
+     let resolve = |has_arc49| {
+         if f.session_quad {
+@@ -246,36 +298,52 @@
+             Aircraft::Arc07
+         }
+     };
+-    if f.raster.model != resolve(f.fleet_has_arc49) {
+-        return Err(HoldPrevious);
+-    }
+-    if let Some(rt) = f.rays {
+-        if resolve(rt.has_arc49) != f.raster.model
+-            || [rt.vehicle, rt.paint, rt.sizes]
+-                .iter()
+-                .any(|k| *k != f.raster)
+-        {
+-            return Err(HoldPrevious);
+-        }
+-    }
+-    // Original fleet[0] / jets[0] fallback, only when both selected 07.
+-    Ok(VerifiedFrame {
+-        snapshot: f,
+-        fallback: f.session_arc49 && !f.fleet_has_arc49,
+-    })
++    f.raster.model == resolve(f.fleet_has_arc49)
++        && f.rays
++            .is_none_or(|rt| resolve(rt.has_arc49) == f.raster.model)
++        && !(f.session_arc49 && !f.fleet_has_arc49)
++}
++
++pub fn verify_frame(mode: Mode, f: &FrameSnapshot) -> Result<VerifiedFrame<'_>, HoldPrevious> {
++    verify_resources(f)?;
++    // Off must never enter the candidate policy. A policy mismatch makes all
++    // draws original for this frame, without holding a valid A1 snapshot.
++    let mode = if mode != Mode::Off && verify_model(f) {
++        mode
++    } else {
++        Mode::Off
++    };
++    Ok(VerifiedFrame { snapshot: f, mode })
++}
++
++// A proof borrows this exact publication plan. A late token cannot be reused
++// on a second plan, even when the geometry and resource generation match.
++#[derive(Clone, Copy)]
++pub struct Proof<'a> {
++    frame: &'a VerifiedFrame<'a>,
++    actual: RangeKey,
++}
++pub fn issue<'a>(
++    frame: &'a VerifiedFrame<'a>,
++    actual: RangeKey,
++    facts: Option<MeshFacts>,
++) -> Option<Proof<'a>> {
++    if frame.original_only() || frame.snapshot.body != actual || facts != Some(actual.geometry()) {
++        return None;
++    }
++    Some(Proof { frame, actual })
+ }
+ 
+ pub fn route(
+-    mode: Mode,
+     frame: &VerifiedFrame<'_>,
+     draw: Draw,
+     actual: RangeKey,
+-    proof: Option<Proof>,
++    proof: Option<Proof<'_>>,
+ ) -> Route {
++    let mode = frame.mode;
+     use Route::*;
+     let f = frame.snapshot;
+     if mode == Mode::Off
+-        || frame.fallback
+         || !f.visible
+         || f.map
+         || f.preview
+@@ -285,7 +353,7 @@
+         || f.origin_w != 0.
+         || actual != f.body
+         || actual.index_start != 0
+-        || proof != Some(Proof(actual))
++        || !proof.is_some_and(|p| p.actual == actual && std::ptr::eq(p.frame, frame))
+         || f.cut > f.len
+         || actual.index_count > f.len
+     {
+@@ -400,7 +468,23 @@
+                 } else {
+                     Lod::Jet
+                 },
+-                mesh_revision: 1,
++                slice: Slice {
++                    vertices: Storage {
++                        id: 1,
++                        incarnation: 1,
++                        revision: 1,
++                    },
++                    indices: Storage {
++                        id: 2,
++                        incarnation: 1,
++                        revision: 1,
++                    },
++                    layout: 44,
++                    vertex_base: 0,
++                    index_base: 0,
++                    decode: 218,
++                    articulate: 218,
++                },
+                 index_start: 0,
+                 index_count: 3,
+             },
+@@ -410,7 +494,7 @@
+             visible: true,
+         }
+     }
+-    fn valid(range: RangeKey) -> Option<Proof> {
++    fn valid(range: RangeKey) -> Option<MeshFacts> {
+         let v = match range.key.model {
+             Aircraft::Arc07 => (15., 1.),
+             Aircraft::Arc49 => (0., 108.),
+@@ -419,13 +503,32 @@
+         certify(range, &[0; 9], &[v])
+     }
+     fn select(f: &FrameSnapshot, draw: Draw) -> Route {
+-        route(
+-            Mode::On,
+-            &verify_frame(f).unwrap(),
+-            draw,
+-            f.body,
+-            valid(f.body),
+-        )
++        choose(f, draw, Mode::On)
++    }
++    fn choose(f: &FrameSnapshot, draw: Draw, mode: Mode) -> Route {
++        let vf = verify_frame(mode, f).unwrap();
++        route(&vf, draw, f.body, issue(&vf, f.body, valid(f.body)))
++    }
++    fn original(f: &FrameSnapshot) {
++        for mode in [Mode::Off, Mode::Split, Mode::On] {
++            let vf = verify_frame(mode, f).unwrap();
++            assert!(vf.original_only());
++            assert!(issue(&vf, f.body, valid(f.body)).is_none());
++            for draw in [
++                Draw::Body,
++                Draw::QuadBody,
++                Draw::Gear,
++                Draw::Outfit,
++                Draw::Cockpit,
++                Draw::Canopy,
++                Draw::Rotor,
++                Draw::Mirror,
++                Draw::Shadow,
++                Draw::Other,
++            ] {
++                assert_eq!(route(&vf, draw, f.body, None), Route::Original);
++            }
++        }
+     }
+     #[test]
+     fn exact_subrange_and_invalid_data() {
+@@ -480,19 +583,25 @@
+                 ),
+                 None
+             );
+-            let vf = verify_frame(&f).unwrap();
++            let vf = verify_frame(Mode::On, &f).unwrap();
+             for p in [
+                 None,
+                 valid(offset),
+                 valid(RangeKey {
+-                    mesh_revision: 2,
++                    slice: Slice {
++                        layout: 48,
++                        ..key.slice
++                    },
+                     ..key
+                 }),
+             ] {
+-                assert_eq!(route(Mode::On, &vf, Draw::Body, key, p), Route::Original);
++                assert_eq!(
++                    route(&vf, Draw::Body, key, issue(&vf, key, p)),
++                    Route::Original
++                );
+             }
+             assert_eq!(
+-                route(Mode::On, &vf, Draw::Body, offset, valid(offset)),
++                route(&vf, Draw::Body, offset, issue(&vf, offset, valid(offset))),
+                 Route::Original
+             );
+         }
+@@ -531,6 +640,12 @@
+                 rays: Some(RaySet { sizes: old, ..rt }),
+                 ..f
+             },
++        ] {
++            for mode in [Mode::Off, Mode::Split, Mode::On] {
++                assert!(matches!(verify_frame(mode, &bad), Err(HoldPrevious)));
++            }
++        }
++        for bad in [
+             FrameSnapshot {
+                 flap_w: 0.50001,
+                 ..f
+@@ -551,7 +666,7 @@
+                 ..f
+             },
+         ] {
+-            assert!(matches!(verify_frame(&bad), Err(HoldPrevious)));
++            original(&bad);
+         }
+         assert_eq!(
+             select(
+@@ -572,13 +687,21 @@
+             let mut f = frame(model, 9);
+             f.map = true;
+             f.canopy_origin_z = 1.;
+-            assert_eq!(verify_frame(&f).is_ok(), model == Aircraft::Arc07);
++            if model != Aircraft::Arc07 {
++                original(&f);
++            } else {
++                assert!(!verify_frame(Mode::On, &f).unwrap().original_only());
++            }
+             f.preview = true;
+-            assert!(verify_frame(&f).is_err());
++            original(&f);
+             f.optics_x = -1.;
+             f.hardware = false;
+             f.rays = None;
+-            assert_eq!(verify_frame(&f).is_ok(), model == Aircraft::Arc07);
++            if model != Aircraft::Arc07 {
++                original(&f);
++            } else {
++                assert!(!verify_frame(Mode::On, &f).unwrap().original_only());
++            }
+             if model == Aircraft::Arc07 {
+                 assert_eq!(select(&f, Draw::Body), Route::Original);
+             }
+@@ -589,13 +712,13 @@
+         let mut f = frame(Aircraft::Arc07, 11);
+         f.session_arc49 = true;
+         f.seat_z = -6.0;
+-        assert!(verify_frame(&f).is_err());
++        original(&f);
+         f.fleet_has_arc49 = false;
+-        assert!(verify_frame(&f).is_err());
++        original(&f);
+         f.rays.as_mut().unwrap().has_arc49 = false;
+         assert_eq!(select(&f, Draw::Body), Route::Original);
+         f.rays.as_mut().unwrap().paint.model = Aircraft::Arc49;
+-        assert!(verify_frame(&f).is_err());
++        assert!(verify_resources(&f).is_err());
+     }
+     #[test]
+     fn model_switch_thresholds_and_host_lookup() {
+@@ -612,8 +735,7 @@
+             if m == Aircraft::Quad {
+                 f.cut = 3;
+             }
+-            let vf = verify_frame(&f).unwrap();
+-            let choose = |mode| route(mode, &vf, draw, f.body, valid(f.body));
++            let choose = |mode| choose(&f, draw, mode);
+             assert_eq!(choose(Mode::Off).lookup(), Lookup::A1Original);
+             assert_eq!(
+                 choose(Mode::Split).lookup(),
+@@ -744,15 +866,20 @@
+                 ..f
+             },
+         ] {
+-            assert!(verify_frame(&bad).is_err());
++            original(&bad);
+         }
+         let mut mid = f;
+         mid.eye_len = 37_f32.next_up();
+         mid.optics_x = 0.5_f32.next_up();
+         mid.body.lod = Lod::Mid;
+-        let verified = verify_frame(&mid).unwrap();
++        let verified = verify_frame(Mode::On, &mid).unwrap();
+         assert_eq!(
+-            route(Mode::On, &verified, Draw::Body, mid.body, valid(f.body)),
++            route(
++                &verified,
++                Draw::Body,
++                mid.body,
++                issue(&verified, mid.body, valid(f.body))
++            ),
+             Route::Original
+         );
+         assert_eq!(
+@@ -761,9 +888,9 @@
+         );
+         let mut q = frame(Aircraft::Quad, 8);
+         q.eye_len = 80.;
+-        assert!(verify_frame(&q).is_ok());
++        assert!(!verify_frame(Mode::On, &q).unwrap().original_only());
+         q.body.lod = Lod::Mid;
+-        assert!(verify_frame(&q).is_err());
++        original(&q);
+     }
+     #[test]
+     fn depth_predicate_and_actual_binding() {
+@@ -773,7 +900,7 @@
+         f.power_w = 16_f32.next_down();
+         let d = f.depth;
+         let l = d.landing.unwrap();
+-        assert!(verify_frame(&f).is_err());
++        original(&f);
+         let chosen = DepthBindings {
+             caster: l,
+             main: l,
+@@ -781,13 +908,16 @@
+             ..d
+         };
+         let landed = FrameSnapshot { depth: chosen, ..f };
+-        assert!(verify_frame(&landed).is_ok());
+-        assert!(verify_frame(&FrameSnapshot {
+-            hardware: false,
+-            optics_x: 0.,
+-            rays: None,
+-            ..landed
+-        })
++        assert!(!verify_frame(Mode::On, &landed).unwrap().original_only());
++        assert!(verify_frame(
++            Mode::On,
++            &FrameSnapshot {
++                hardware: false,
++                optics_x: 0.,
++                rays: None,
++                ..landed
++            }
++        )
+         .is_ok());
+         for incorrect in [
+             DepthBindings {
+@@ -825,16 +955,22 @@
+                 ..chosen
+             },
+         ] {
+-            assert!(verify_frame(&FrameSnapshot {
+-                depth: incorrect,
+-                ..f
+-            })
++            assert!(verify_frame(
++                Mode::On,
++                &FrameSnapshot {
++                    depth: incorrect,
++                    ..f
++                }
++            )
+             .is_err());
+         }
+-        assert!(verify_frame(&FrameSnapshot {
+-            depth: DepthBindings { landing: None, ..d },
+-            ..f
+-        })
++        assert!(verify_frame(
++            Mode::On,
++            &FrameSnapshot {
++                depth: DepthBindings { landing: None, ..d },
++                ..f
++            }
++        )
+         .is_ok());
+         for ordinary in [
+             FrameSnapshot { sun_w: 0., ..f },
+@@ -855,12 +991,100 @@
+                 ..f
+             },
+         ] {
+-            assert!(verify_frame(&ordinary).is_ok());
+-            assert!(verify_frame(&FrameSnapshot {
++            assert!(!verify_frame(Mode::On, &ordinary).unwrap().original_only());
++            original(&FrameSnapshot {
+                 depth: chosen,
+                 ..ordinary
+-            })
+-            .is_err());
+-        }
+-    }
+-}
++            });
++        }
++    }
++
++    #[test]
++    fn immutable_mesh_and_frame_authority() {
++        let a = frame(Aircraft::Arc07, 1);
++        let mesh = valid(a.body).unwrap();
++        let first = verify_frame(Mode::On, &a).unwrap();
++        let old = issue(&first, a.body, Some(mesh)).unwrap();
++        let v = a.body.slice.vertices;
++        let i = a.body.slice.indices;
++        let k = a.body.slice;
++        let next = frame(Aircraft::Arc07, 2);
++        let current = verify_frame(Mode::On, &next).unwrap();
++        let live = issue(&current, next.body, Some(mesh)).unwrap();
++        assert_eq!(
++            route(&current, Draw::Body, next.body, Some(old)),
++            Route::Original
++        );
++        assert_eq!(
++            route(&current, Draw::Body, next.body, Some(live)),
++            Route::Specialize(Profile::Arc07Skin)
++        );
++        let duplicate = verify_frame(Mode::On, &next).unwrap();
++        assert_eq!(
++            route(&duplicate, Draw::Body, next.body, Some(live)),
++            Route::Original
++        );
++        for slice in [
++            Slice {
++                vertices: Storage { revision: 2, ..v },
++                ..k
++            },
++            Slice {
++                indices: Storage { revision: 2, ..i },
++                ..k
++            },
++            Slice {
++                vertices: Storage {
++                    incarnation: 2,
++                    ..v
++                },
++                ..k
++            },
++            Slice {
++                indices: Storage {
++                    incarnation: 2,
++                    ..i
++                },
++                ..k
++            },
++            Slice {
++                vertices: Storage { id: 99, ..v },
++                ..k
++            },
++            Slice {
++                indices: Storage { id: 98, ..i },
++                ..k
++            },
++            Slice { layout: 48, ..k },
++            Slice {
++                vertex_base: 1,
++                ..k
++            },
++            Slice { index_base: 1, ..k },
++            Slice { decode: 219, ..k },
++            Slice {
++                articulate: 219,
++                ..k
++            },
++        ] {
++            let mut changed = next;
++            changed.body.slice = slice;
++            let plan = verify_frame(Mode::On, &changed).unwrap();
++            assert!(issue(&plan, changed.body, Some(mesh)).is_none());
++        }
++        for (start, count) in [(1, 3), (0, 6)] {
++            let mut changed = next;
++            changed.body.index_start = start;
++            changed.body.index_count = count;
++            let plan = verify_frame(Mode::On, &changed).unwrap();
++            assert!(issue(&plan, changed.body, Some(mesh)).is_none());
++        }
++        let mut offset = a.body;
++        offset.slice.index_base = 1;
++        offset.slice.vertex_base = 1;
++        assert!(certify(offset, &[99, 0, 0, 0], &[(2., 1.), (15., 1.)]).is_some());
++        assert!(certify(offset, &[99, 0, 1, 0], &[(2., 1.), (15., 1.)]).is_none());
++        offset.slice.vertex_base = usize::MAX;
++        assert!(certify(offset, &[99, 1, 1, 1], &[(0., 1.)]).is_none());
++    }
++}
+--- a/profile/check_profile.py
++++ b/profile/check_profile.py
+@@ -47,7 +47,7 @@
+         assert x.count('metal::discard_fragment();')==2
+         outputs[n]=b
+         print(n,sha256(b.encode()).hexdigest(), 'only air_fs + constant, signature unchanged, two discards')
+-    sys.path.insert(0, str(core.D/'jobs/MSL/R3/M1'))
++    sys.path.insert(0, str(core.D/'jobs/MSL/R4/M1'))
+     import msl219
+     print('M1', sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     for mode in ('split','on'):
+@@ -56,7 +56,7 @@
+             if item['level'] != 'INFO':
+                 print(mode,item)
+         assert not any(f['level']=='FAIL' or
+-                       f['level']=='WARN' and f['cat'] not in ('全局','绑定') and not (f['cat']=='链' and f['lib']=='night') for f in issues)
++                       f['level']=='WARN' and f['cat'] not in ('全局','绑定') for f in issues)
+     return outputs
+ 
+ 
+@@ -138,12 +138,3 @@
+     for policy in ('off','on'):
+         print('CPU -ffp-contract='+policy,flush=True)
+         exercise(originals,outputs,policy)
+-    if '--write' in sys.argv:
+-        target=HERE/'libraries'
+-        target.mkdir(exist_ok=True)
+-        for n,src in outputs.items():
+-            path=target/(n+'.metal')
+-            if path.exists():
+-                assert path.read_bytes()==src.encode()
+-            else:
+-                path.write_bytes(src.encode())
+--- a/profile/proof.py
++++ b/profile/proof.py
+@@ -55,7 +55,7 @@
+     quad = read('src/world/quad.rs')
+     assert b'const BODY: f32 = 20.;' in quad and b'm.cut = m.indices.len() as u32;' in quad
+     assert b'21.,' in quad.split(b'm.cut =')[1]
+-    print('quad generator source anchors only, runtime validation required for every selected body vertex')
++    print('generator anchors checked here; actual CPU index ranges in asset_test.py; real GPU bindings unverified')
+ 
+ 
+ if __name__=='__main__':
+--- /dev/null
++++ b/profile/asset_test.py
+@@ -0,0 +1,42 @@
++"""Build only the frozen mesh decoder/generator, selector and test harness."""
++import os
++from pathlib import Path
++from hashlib import sha256
++import subprocess
++from proof import BASE
++
++HERE=Path(__file__).resolve().parent
++
++def run():
++    temp=HERE.parent/'tmp'
++    manifest=(BASE/'218.sha256').read_bytes()
++    assert sha256(manifest).hexdigest()=='82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6'
++    hashes={n:h for h,n in (line.split('  ',1) for line in manifest.decode().splitlines())}
++    def read(path):
++        rel='graphics/'+path
++        data=(BASE/'src218'/rel).read_bytes()
++        assert sha256(data).hexdigest()==hashes[rel]
++        print(rel,hashes[rel],flush=True)
++        return data
++    for mesh in ('arc09','arc09-lod1','arc49','arc49-lod1','outfit','arc49-outfit'):
++        read('assets/'+mesh+'.mesh')
++    world=read('src/world.rs').decode()
++    quad=read('src/world/quad.rs').decode()
++    decoder=world[world.index('pub fn decode('):world.index('pub mod water;')]
++    faces=world[world.index('impl Mesh {\n    pub(crate) fn face'):world.index('    // Sort static landmarks')]+'}\n'
++    outfit=world[world.index('fn outfit07()'):world.index('/// Complete the trimmed')]
++    outfit=outfit.replace('decode(include_bytes!("../assets/outfit.mesh"))','load("outfit")')
++    quad=quad.replace('use glam::vec3 as v;', 'use super::v;')
++    selector=(HERE/'selector.rs').read_text().rstrip()
++    # Append a test inside the private test module. Production logic is unchanged.
++    assert selector.endswith('}')
++    unit=selector[:-1]+'\n'+(HERE/'asset_cases.rs').read_text()+'\n'+decoder+faces+outfit+'\nmod quad {\n'+quad+'\n}\n}\n'
++    source=temp/'mesh_fixture.rs'
++    source.write_text(unit)
++    rustc=Path('/Volumes/SkyArcStorage/Library/SkyArc/Rust/rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc')
++    subprocess.run([rustc,'--edition','2021','--test',source,'-o',temp/'mesh_fixture'],check=True)
++    subprocess.run([temp/'mesh_fixture','--nocapture','--exact','tests::asset_switch'],
++                   env=dict(os.environ,F6_MESH=str(BASE/'src218/graphics/assets')),check=True)
++
++if __name__=='__main__':
++    run()
+--- /dev/null
++++ b/profile/asset_cases.rs
+@@ -0,0 +1,333 @@
++// CPU-only adaptation of glam and bytemuck for the frozen world code.
++// Only exact part, paint.w, cut, glass_start, and index topology are asserted.
++use std::ops::{Add, Mul, Neg, Range, Sub};
++#[derive(Clone, Copy)]
++pub(crate) struct Vec3 {
++    x: f32,
++    y: f32,
++    z: f32,
++}
++const fn v(x: f32, y: f32, z: f32) -> Vec3 {
++    Vec3 { x, y, z }
++}
++impl Vec3 {
++    const X: Self = v(1., 0., 0.);
++    const Y: Self = v(0., 1., 0.);
++    const Z: Self = v(0., 0., 1.);
++    const NEG_Z: Self = v(0., 0., -1.);
++    fn new(x: f32, y: f32, z: f32) -> Self {
++        v(x, y, z)
++    }
++    fn cross(self, r: Self) -> Self {
++        v(
++            self.y * r.z - self.z * r.y,
++            self.z * r.x - self.x * r.z,
++            self.x * r.y - self.y * r.x,
++        )
++    }
++    fn normalize(self) -> Self {
++        self * (self.x * self.x + self.y * self.y + self.z * self.z)
++            .sqrt()
++            .recip()
++    }
++    fn normalize_or_zero(self) -> Self {
++        let n = self.normalize();
++        if n.to_array().into_iter().all(f32::is_finite) {
++            n
++        } else {
++            v(0., 0., 0.)
++        }
++    }
++    fn lerp(self, b: Self, u: f32) -> Self {
++        self + (b - self) * u
++    }
++    fn to_array(self) -> [f32; 3] {
++        [self.x, self.y, self.z]
++    }
++}
++impl Add for Vec3 {
++    type Output = Self;
++    fn add(self, b: Self) -> Self {
++        v(self.x + b.x, self.y + b.y, self.z + b.z)
++    }
++}
++impl Sub for Vec3 {
++    type Output = Self;
++    fn sub(self, b: Self) -> Self {
++        v(self.x - b.x, self.y - b.y, self.z - b.z)
++    }
++}
++impl Neg for Vec3 {
++    type Output = Self;
++    fn neg(self) -> Self {
++        self * -1.
++    }
++}
++impl Mul<f32> for Vec3 {
++    type Output = Self;
++    fn mul(self, b: f32) -> Self {
++        v(self.x * b, self.y * b, self.z * b)
++    }
++}
++
++struct Vertex {
++    p: [f32; 3],
++    n: [f32; 3],
++    paint: [f32; 4],
++    part: f32,
++}
++#[derive(Default)]
++pub(crate) struct Mesh {
++    vertices: Vec<Vertex>,
++    indices: Vec<u32>,
++    cut: u32,
++    glass_start: u32,
++}
++mod bytemuck {
++    use super::Vertex;
++    pub fn pod_read_unaligned(bytes: &[u8]) -> Vertex {
++        let f = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
++        Vertex {
++            p: [f(0), f(1), f(2)],
++            n: [f(3), f(4), f(5)],
++            paint: [f(6), f(7), f(8), f(9)],
++            part: f(10),
++        }
++    }
++}
++fn load(name: &str) -> Mesh {
++    let folder = std::path::PathBuf::from(std::env::var_os("F6_MESH").unwrap());
++    decode(&std::fs::read(folder.join(format!("{name}.mesh"))).unwrap())
++}
++fn nozzle(mesh: &Mesh, indices: &[u32]) -> [usize; 3] {
++    let mut counts = [0; 3];
++    for tri in indices.chunks_exact(3) {
++        let vertices = tri.iter().map(|&i| &mesh.vertices[i as usize]);
++        if vertices.clone().all(|v| v.part == 9.) {
++            counts[0] += 1;
++            for (j, tag) in [(1, 9.), (2, 12.)] {
++                if vertices.clone().all(|v| v.paint[3] == tag) {
++                    counts[j] += 1;
++                }
++            }
++        }
++    }
++    counts
++}
++
++#[test]
++fn asset_switch() {
++    use Aircraft::*;
++    let mut facts = Vec::new();
++    let mut plans = Vec::new();
++    for (index, (model, lod, name)) in [
++        (Arc07, Lod::Jet, "arc09"),
++        (Arc49, Lod::Jet, "arc49"),
++        (Quad, Lod::Quad, "Q4"),
++        (Arc07, Lod::Mid, "arc09-lod1"),
++        (Arc49, Lod::Mid, "arc49-lod1"),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let m = if model == Quad {
++            quad::model()
++        } else {
++            load(name)
++        };
++        let mut f = frame(model, 1);
++        f.eye_len = if lod == Lod::Mid {
++            37_f32.next_up()
++        } else {
++            37.
++        };
++        f.body.lod = lod;
++        f.body.slice.vertices.id = 100 + index as u64;
++        f.body.slice.indices.id = 200 + index as u64;
++        f.len = m.indices.len();
++        f.glass_start = m.glass_start as usize;
++        f.cut = m.cut as usize;
++        f.body.index_count = if model == Quad { f.cut } else { f.glass_start };
++        let raw: Vec<_> = m
++            .vertices
++            .iter()
++            .map(|v| {
++                assert!(v.p.iter().chain(&v.n).all(|v| v.is_finite()));
++                (v.part, v.paint[3])
++            })
++            .collect();
++        let class = certify(f.body, &m.indices, &raw).expect("full real draw range");
++        assert!(f.body.index_count > 0 && f.body.index_count <= f.cut && f.cut <= f.len);
++        println!(
++            "{name} vertices={} indices={} cut={} certified={}",
++            raw.len(),
++            f.len,
++            f.cut,
++            f.body.index_count
++        );
++        if model == Quad {
++            assert!(f.len > f.cut);
++            assert!(m.indices[f.cut..].iter().all(|&i| raw[i as usize].0 == 21.));
++            assert!(certify(
++                RangeKey {
++                    index_count: f.len,
++                    ..f.body
++                },
++                &m.indices,
++                &raw
++            )
++            .is_none());
++        } else {
++            let outfit = if model == Arc07 {
++                outfit07()
++            } else {
++                load("arc49-outfit")
++            };
++            println!(
++                "{name} triangles [part9, pure9, pure12] body={:?} gear={:?} outfit={:?}",
++                nozzle(&m, &m.indices[..f.glass_start]),
++                nozzle(&m, &m.indices[f.cut..]),
++                nozzle(&outfit, &outfit.indices)
++            );
++        }
++        // Keep the original immutable asset intact. Mutate only a local copy.
++        let mut bad_idx = m.indices.clone();
++        bad_idx[0] = raw.len() as u32;
++        let mut replacement = f;
++        replacement.body.slice.indices.revision += 1;
++        assert!(certify(replacement.body, &bad_idx, &raw).is_none());
++        assert!(issue(
++            &verify_frame(Mode::On, &replacement).unwrap(),
++            replacement.body,
++            Some(class)
++        )
++        .is_none());
++        let mut bad_v = raw.clone();
++        bad_v[m.indices[0] as usize].1 = if model == Arc49 { 0. } else { 100. };
++        replacement = f;
++        replacement.body.slice.vertices.revision += 1;
++        assert!(certify(replacement.body, &m.indices, &bad_v).is_none());
++        assert!(issue(
++            &verify_frame(Mode::On, &replacement).unwrap(),
++            replacement.body,
++            Some(class)
++        )
++        .is_none());
++        facts.push(class);
++        plans.push(f);
++    }
++    // Keep all submitted plans alive. Each frame has its own generation.
++    let mut sequence = Vec::new();
++    for (i, id) in [0, 1, 2, 0, 3, 4, 2, 3].into_iter().enumerate() {
++        let geo = plans[id];
++        let mut f = frame(geo.raster.model, 100 + i as u64);
++        f.eye_len = geo.eye_len;
++        f.body = RangeKey {
++            key: f.raster,
++            ..geo.body
++        };
++        f.glass_start = geo.glass_start;
++        f.cut = geo.cut;
++        f.len = geo.len;
++        sequence.push((id, f));
++    }
++    let verified: Vec<_> = sequence
++        .iter()
++        .map(|(_, f)| verify_frame(Mode::On, f).unwrap())
++        .collect();
++    let mut previous = Vec::new();
++    for ((id, f), vf) in sequence.iter().zip(&verified) {
++        let (draw, profile) = match f.raster.model {
++            Arc07 => (Draw::Body, Profile::Arc07Skin),
++            Arc49 => (Draw::Body, Profile::Arc49Skin),
++            Quad => (Draw::QuadBody, Profile::QuadBody),
++        };
++        let token = issue(vf, f.body, Some(facts[*id])).unwrap();
++        for old in &previous {
++            assert_eq!(route(vf, draw, f.body, Some(*old)), Route::Original);
++        }
++        for (i, fact) in facts.iter().enumerate() {
++            assert_eq!(issue(vf, f.body, Some(*fact)).is_some(), i == *id);
++        }
++        assert_eq!(
++            route(vf, draw, f.body, Some(token)),
++            Route::Specialize(profile)
++        );
++        for excluded in [
++            Draw::Shadow,
++            Draw::Mirror,
++            Draw::Gear,
++            Draw::Cockpit,
++            Draw::Rotor,
++            Draw::Outfit,
++        ] {
++            assert_eq!(route(vf, excluded, f.body, Some(token)), Route::Original);
++        }
++        println!(
++            "generation {} {:?} {:?} {:?} rejected {} earlier permits",
++            f.generation,
++            f.raster.model,
++            f.body.lod,
++            profile,
++            previous.len()
++        );
++        previous.push(token);
++    }
++    assert_eq!(previous.len(), 8);
++    // Additional policy matrix. These are independent routing inputs, not
++    // evidence that all corresponding device passes are drawn.
++    let mut cases = 0;
++    for (period, w) in [
++        ("day", 1.),
++        ("dusk", 0.24),
++        ("afterglow", 0.),
++        ("night", 0.),
++    ] {
++        for (id, f) in &sequence {
++            for (view, shock) in [("main", false), ("main", true), ("mirror", false)] {
++                let mut s = frame(f.raster.model, 200 + cases as u64);
++                s.eye_len = f.eye_len;
++                s.body = RangeKey {
++                    key: s.raster,
++                    ..f.body
++                };
++                s.glass_start = f.glass_start;
++                s.cut = f.cut;
++                s.len = f.len;
++                s.sun_w = w;
++                let draw = if s.session_quad {
++                    Draw::QuadBody
++                } else {
++                    Draw::Body
++                };
++                s.origin_w = if view == "mirror" { 1. } else { 0. };
++                s.pulse[0] = if shock { 0.007_f32.next_up() } else { 0.007 };
++                let plan = verify_frame(Mode::On, &s).unwrap();
++                let token = issue(&plan, s.body, Some(facts[*id])).unwrap();
++                let expected = match (view, shock, s.raster.model) {
++                    ("mirror", _, _) => Route::Original,
++                    (_, _, Quad) => Route::Specialize(Profile::QuadBody),
++                    (_, true, _) => Route::Original,
++                    (_, _, Arc07) => Route::Specialize(Profile::Arc07Skin),
++                    (_, _, Arc49) => Route::Specialize(Profile::Arc49Skin),
++                };
++                let entry = if view == "mirror" {
++                    "original proxy"
++                } else if shock && !s.session_quad {
++                    "skin_fs"
++                } else {
++                    "air_fs"
++                };
++                let role = if view == "mirror" { Draw::Mirror } else { draw };
++                assert_eq!(route(&plan, role, s.body, Some(token)), expected);
++                assert_eq!(s.raster.generation, s.generation);
++                println!(
++                    "matrix {period} {view} gen={} model={:?} entry={entry} route={expected:?}",
++                    s.generation, s.raster.model
++                );
++                cases += 1;
++            }
++        }
++    }
++    assert_eq!(cases, 96);
++}

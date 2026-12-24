@@ -1,0 +1,218 @@
+--- tmp/parent/patch.py	2026-12-20 10:15:33
++++ patch.py	2026-12-20 10:20:54
+@@ -1,4 +1,4 @@
+-"""07/M2 R29 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R30 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -905,7 +905,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R29',
++        'job': '07/M2 R30',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         's4_header': s4_header,  # R25: 0 regular, 1 lazy_head, 2 no_tail (independent version key)
+@@ -1644,6 +1644,14 @@
+                 problems.append('zero_mul_guard cannot be combined with the S5 checked_post final-library callback')
+             use = (k['floor'] or k['outline_fence'] or k['s5_prune'] or k['s5_split'] or k['s5_near']
+                    or k['s5_full'] or k['s5_live'] or k['s5_lazy'])
++            # R30 (N07-R29-03, decision "不齐即拒"): any S5 option rewrites the on
++            # libraries, and the S4 reader_post / final receipt + S5 finish /
++            # checked_split joint signature over the FINAL three libraries is not
++            # wired in M2, so the aggregate cannot be proven equal to the request:
++            # refused before any write. Default (S5 all off) still goes through
++            # checked_post + C02 check_variants. Independent heads stay refused.
++            if use:
++                problems.append('S5 options refused: S4/S5 three-library final signature not wired in M2')
+             wf = getattr(mod, 'with_floor', None)
+             if use and not callable(wf):
+                 problems.append('S5 with_floor unavailable')
+--- tmp/parent/m2.rs	2026-12-20 10:15:33
++++ m2.rs	2026-12-20 10:20:54
+@@ -1,4 +1,4 @@
+-//! 07/M2 R29 host side of the solar219 certificate. Dev copy only, never the
++//! 07/M2 R30 host side of the solar219 certificate. Dev copy only, never the
+ //! public package. Static source: not compiled, not run.
+ //!
+ //! R7: MAGIC_ROWS end to end (`--solar07-rows` -> COL_ROWS in the S6 versioned
+@@ -465,6 +465,16 @@
+             eprintln!("SkyArc 07 iOS requires --solar07-budget-mib: original hardware RT");
+             return empty(Vec::new(), None);
+         }
++        // R30 (N07-R29-02, decision "缺证不启用"): P2 BuildCharge carries no
++        // original-ticket identity yet, so a receipt of a late old ticket or of
++        // the next ticket on the same Solar could stand in for this one; the
++        // S6 arm_stage_budget / check_stage_charge migration is not wired. Until
++        // both exist, a budgeted build is not enabled: A before any Solar. (On
++        // iOS, where a budget is mandatory, 07 therefore stays A.)
++        if cfg.budget_mib != 0 {
++            eprintln!("SkyArc 07 budgeted build disabled: receipt not ticket-bound (P2/S6 not wired); original hardware RT");
++            return empty(Vec::new(), None);
++        }
+         let Some(bytes) = total.checked_mul(36) else {
+             return empty(Vec::new(), None);
+         };
+@@ -1645,8 +1655,8 @@
+ 
+ /// R20b (N07-R8-02): which withdrawable feature a P2 PathMismatch is about
+ /// (P2 Paths bit order: 0 direct, 1 rows, 2 runs, 3 day_projection, 11 cluster).
+-/// A feature the attempt did not request is never blamed; anything else falls
+-/// back to the ladder order.
++/// A feature the attempt did not request is never blamed; R30: anything else
++/// blames nothing (no ladder guess).
+ fn mismatch_feature(requested: u32, actual: u32, a: core::Attempt) -> Option<u32> {
+     let lost = requested & !actual;
+     if lost & (1 << 3) != 0 && a.dayproj_mib != 0 {
+@@ -1660,7 +1670,10 @@
+     } else if lost & (1 << 1) != 0 && a.rows {
+         Some(core::F_ROWS)
+     } else {
+-        core::next_withdraw(a)
++        // R30 (N07-R29-01): lost == 0 (actual ⊇ requested), or only bits that
++        // are not withdrawable features: nothing is blamed (None ⇒ plain abort
++        // of this ticket). Never the ladder order.
++        None
+     }
+ }
+ 
+@@ -1700,11 +1713,10 @@
+             if let Ok(Ok(Outcome::PathMismatch { requested, actual })) = &other {
+                 bit = mismatch_feature(*requested, *actual, p.attempt);
+             }
+-            // R12: P2 Rejected(Pool) on Direct: Direct is withdrawn (next scene
+-            // build uses a new Whole Solar); in-flight pages are never reused.
+-            if p.attempt.direct && matches!(other, Ok(Ok(Outcome::Rejected(layout::Fault::Pool)))) {
+-                bit = Some(core::F_DIRECT);
+-            }
++            // R30 (N07-R29-01): P2 Rejected(Pool) is also the pool-level surrender
++            // state; it does not prove that Direct itself was lost (S6
++            // collect_path_fault, not wired). No bit: only this ticket is aborted
++            // (the pair stays A; a short mapping or bad slot is never a Direct fault).
+             // R25: only a genuine fault of the attempt this Tracker still owns
+             // is recorded (with its ticket); otherwise a plain abort.
+             abort_with_fault(p, plan.ticket(), bit);
+@@ -2123,7 +2135,10 @@
+         // to exclusive; a legal CSR must not eat the plane / build allowance.
+         ("scratch_actual", c.scratch_actual, sum(&[held.workspace, held.exclusive, held.build])),
+         // R29 (N07-R28-01): the transient total may not borrow resident slack.
+-        ("total_peak", c.total_peak, sum(&[held.workspace, held.exclusive, held.build])),
++        // R30 (N07-R29-04): only the items total_peak really measures (day peak,
++        // dusk peak, planes, gather); unmeasured build items (claimed, work,
++        // local, plain workers) can no longer absorb an overrun.
++        ("total_peak", c.total_peak, sum(&[held.exclusive, held.items.dusk, held.items.planes, held.items.gather])),
+     ];
+     for (name, got, bound) in checks {
+         if got > bound {
+@@ -2155,8 +2170,8 @@
+ /// Solar lock. Both directions: the approved planes / gather split (workers
+ /// gate each growth against it). Dusk: the approved dusk worker and CSR
+ /// limits. Day: the S1 FrozenDay must first be admitted against this ticket's
+-/// independently held split (`admitted` = admitted_with_plain(.., 0): P2 has
+-/// no separate plain-worker item, so a missing allowance refuses) and only
++/// independently held split (S1 `admitted` passes held.items.plain_workers,
++/// P2 R28 plain-worker item — R30 nit fix of the R29 comment) and only
+ /// the admitted plan is armed. Any refusal ⇒ Err, nothing armed survives.
+ fn arm_ticket_limits(
+     sol: &mut Solar<Mem, Key>,
+--- tmp/parent/m2core.rs	2026-12-20 10:15:33
++++ m2core.rs	2026-12-20 10:20:33
+@@ -163,18 +163,34 @@
+         Arg::Absent => env.and_then(&parse).unwrap_or_default(),
+     }
+ }
+-/// R27 (N07-R26-03): the budget's third state. Argument first (any malformed,
+-/// valueless or duplicated `--solar07-budget-mib` is invalid), else the
+-/// environment value if one is set; only "never specified" is not invalid.
+-fn budget_bad(args: &[String], env: Option<&str>) -> bool {
+-    let ok = |s: &str| s.parse::<u32>().ok().filter(|m| *m > 0).is_some();
+-    match arg(args, "--solar07-budget-mib", true) {
+-        // R29 (N07-R28-05): command line and environment both set but different
+-        // is a conflict (never "the argument wins silently").
+-        Arg::Present(Some(v)) => !ok(v) || env.is_some_and(|e| e != v),
+-        Arg::Invalid | Arg::Present(None) => true,
+-        Arg::Absent => env.is_some_and(|e| !ok(e)),
++/// R30 (N07-R29-05): the budget is parsed in ONE place, C02 `budget_arg`
++/// (Unset / Valid(bytes) / Invalid: garbage, zero, overflow, duplicate,
++/// conflict between command line and environment). M2 only collects the
++/// command-line values (`--name value` and `--name=value`); a valueless flag
++/// is itself invalid. Returns (MiB, invalid).
++fn budget_c02(args: &[String], env: Option<&str>) -> (u32, bool) {
++    use super::admit07::{budget_arg, BudgetArg07};
++    const NAME: &str = "--solar07-budget-mib";
++    let mut cli: Vec<&str> = Vec::new();
++    let mut valueless = false;
++    for (i, a) in args.iter().enumerate() {
++        if let Some(v) = a.strip_prefix(NAME).and_then(|r| r.strip_prefix('=')) {
++            cli.push(v);
++        } else if a == NAME {
++            match args.get(i + 1) {
++                Some(v) if !v.starts_with("--") => cli.push(v.as_str()),
++                _ => valueless = true,
++            }
++        }
++    }
++    if valueless {
++        return (0, true);
+     }
++    match budget_arg(&cli, env) {
++        BudgetArg07::Unset => (0, false),
++        BudgetArg07::Valid(bytes) => (u32::try_from(bytes >> 20).unwrap_or(0), false),
++        BudgetArg07::Invalid(_) => (0, true),
++    }
+ }
+ fn flag(args: &[String], name: &str, env: Option<&str>) -> bool {
+     match arg(args, name, false) {
+@@ -400,8 +416,8 @@
+                 s.parse::<u32>().ok().filter(|m| (1..=DAYPROJ_MAX_MIB).contains(m))
+             }),
+             quad2: flag(args, "--solar07-quad2", env.quad2),
+-            budget_mib: pick(args, "--solar07-budget-mib", env.budget, |s| s.parse::<u32>().ok().filter(|m| *m > 0)),
+-            budget_bad: budget_bad(args, env.budget),
++            budget_mib: budget_c02(args, env.budget).0, // R30: C02 budget_arg only
++            budget_bad: budget_c02(args, env.budget).1,
+         }
+     }
+ }
+--- tmp/parent/assembly.md	2026-12-20 10:15:33
++++ assembly.md	2026-12-20 10:20:54
+@@ -1,4 +1,4 @@
+-# 07 R29 · 唯一装配说明与保守基本配方（两基线：plain218 = src218 ／ c03r3 = dev221c）
++# 07 R30 · 唯一装配说明与保守基本配方（两基线：plain218 = src218 ／ c03r3 = dev221c）
+ 
+ 只用于研发副本；07 不进计时包、不进公共包；默认 A。本轮**未实际装配**，以下是装配合同与静态核对结果。
+ 
+@@ -87,7 +87,7 @@
+ 
+ `Slot::release` 只对队首连续 `Done`（Completed / Error / 明确放弃）调用 P2 `Solar::complete(serial)`；有未提交洞即停，不释放任何可能仍被绑定的页。
+ 
+-## 8. 预检次序（R29，全部在任何岗位写入之前）
++## 8. 预检次序（R30，全部在任何岗位写入之前）
+ 
+ 1. 冻结 D（`d=` 或祖先 `baseline/A1.sha256`）→ 2. `pins`：十岗载荷直接路径、非链接、`st_nlink == 1`、sha256 → 3. 目标：`work` 之下、非 `packages`/`app`/母本、无链接路径、六宿主文件整套指纹（`BASELINES`）且无硬链接 → 4. 键冲突 `_conflicts`（S4 互斥、S5 near 依赖、`s5_ctx` 恒拒、`floor+full` 拒）→ 5. 各岗 `apply` 必含 `work/src/d` → 6. S4：`validate_options`（十键，`lean_page` 原值；R25：`s4_lazy_head`/`s4_no_tail` 先经 `_head_problems` 严格预检——严格 bool、互斥、须 `s4_shared`；no_tail 禁 `lean_page=True`、floor、near、prune、compact、lazy；且 S6 无登记的独立版本键，开启即拒。同值传 S4（无前缀）与 S5（`s4_` 前缀），开启而对方缺键即拒）→ 有 `reader_manifest` 时核对 `header_code==S07_HEADER`、`lean_code==S07_LEAN_PAGE` → `preflight_destination`；S5：`validate_options`（同值的 `s4_lazy_head`/`s4_no_tail`）后 `preflight_destination` → 7. C02 嵌入口 `site_block/m2_embed/check_site`。装配时 S5 post 逐库传 `a_lib=src[lib]`，C02 `check_site(t, a_lib=src[lib])` 也逐库调用，只接受 `'site'`，或 S5 后处理之后与同库 A1 逐字相同的 `'A'`。任一不过 ⇒ 零写入；写入后任何失败 ⇒ 六宿主文件逐字节回写、删除新建 `solar219/`。
+ 
+@@ -98,9 +98,9 @@
+ - 恢复：撤票对经 S6 `drain_revoked` 持续排空（每帧/每次 poll），仅 `Reissue` 后才可重发；共享工作区下两向串行。
+ - 旧版"lean_page=False 拒绝""单方向 peak_two_generations""quality 位放 lean"等表述均已作废。
+ 
+-## 10. 本轮无改文件（R29）
++## 10. 本轮无改文件（R30）
+ 
+-`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与父本逐字节相同（R29 cmp）；m2core.rs 本轮改（预算冲突）。
++`m2_219.metal`、`bridge_c03.py`、`c03_bridge.md`、`c03_handover.md` 与父本逐字节相同（R30 cmp）；m2core.rs 本轮改（预算改由 C02 解析）。
+ 
+ ## 11. R26 增量
+ 
+@@ -137,3 +137,10 @@
+ - **一帧一次收件**：settle 不再 join；通用失败（确认失败、激活被拒）只撤本票，不猜位。
+ - **预算**：命令行与环境同时给值但不一致 ⇒ 坏值，回 A。iOS 开启 07 但未设预算 ⇒ Solar 之前回 A。
+ - **终库**：zero_mul_guard 与 S5 checked_post 同开 ⇒ 预检拒绝；非 split 请求的库返回 A ⇒ 拒装。三库联签（S4 reader_post/终结收据、S5 finish/checked_split）未接。
++
++## 15. R30 收尾状态（保守）
++
++- **预算路径整体不启用**：P2 回执没有原票标识，S6 `arm_stage_budget`/`check_stage_charge` 也未接，所以任何 `--solar07-budget-mib`（含 iOS 的强制预算）都在 Solar 之前回 A。预算解析只走 C02 `budget_arg`，坏值与冲突同样回 A。
++- **S5 选项装配不启用**：三库联签未接，任一 S5 选项在预检时拒装。默认（S5 全关）照常。
++- **故障不猜位**：PathMismatch 只撤 3/11/2/0/1 中真实缺失的那一位；超集、非撤项位、Rejected(Pool) 只撤本票。
++- **可用的生产形态**：无预算、S5 全关的桌面 `--solar07 day|dusk|both`，日、昏各自首建；无预算重建失败 3 次即停。

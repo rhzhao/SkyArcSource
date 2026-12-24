@@ -1,0 +1,56 @@
+--- A1/hardware.metal
++++ Far-on/hardware.metal
+@@ -4152,6 +4152,34 @@
+     return metal::float3(0.29, 0.28, 0.26) * _e75;
+ }
+ 
++inline bool f4Paving(
++    thread metal::float3& paved,
++    metal::float3 p_58,
++    float fp_13,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    if (((((p_58.x < 512.0) || (p_58.x > 4550.0)) || (p_58.z < -5600.0)) || (p_58.z > -510.0)) || (p_58.y < 1.0)) {
++        return false;
++    }
++    metal::float2 grid = (p_58.xz + metal::float2(2048.0, 7168.0)) / metal::float2(64.0);
++    metal::uint2 cell_6 = static_cast<metal::uint2>(grid);
++    metal::uint2 sub = static_cast<metal::uint2>(metal::fract(grid) * 6.0);
++    uint bit_1 = sub.x + (6u * sub.y);
++    float _e44 = g.canopy_origin.x;
++    metal::float4 _e55 = blocks[((static_cast<uint>(_e44) - 16384u) + cell_6.x) + (128u * cell_6.y)];
++    metal::float2 flags = _e55.zw;
++    if ((static_cast<uint>((bit_1 >= 18u) ? flags.y : flags.x) & (1u << (bit_1 % 18u))) == 0u) {
++        return false;
++    }
++    float _e75 = slab_finish(p_58.xz, fp_13, noise_tex, repeat_samp);
++    paved = metal::float3(0.29, 0.28, 0.26) * _e75;
++    return true;
++}
++
+ float digit(
+     metal::float2 q_6,
+     uint n_25
+@@ -4670,9 +4698,9 @@
+         metal::float4 _e58 = tonemap(_e57);
+         return _e58;
+     }
+-    metal::float3 _e59 = ridge_color(p_70, n_32, g, noise_tex, repeat_samp);
+-    metal::float3 _e60 = city_floor(_e59, p_70, footprint, g, noise_tex, repeat_samp, blocks, _buffer_sizes);
+-    rock = _e60;
++    if (!f4Paving(rock, p_70, footprint, g, noise_tex, repeat_samp, blocks, _buffer_sizes)) {
++        rock = ridge_color(p_70, n_32, g, noise_tex, repeat_samp);
++    }
+     if (airport_1) {
+         metal::float3 _e62 = rock;
+         metal::float4 _e67 = g.eye;
+@@ -9978,3 +10006,5 @@
+     metal::float4 _e5 = landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return terrain_fsOutput { _e5 };
+ }
++
++// duo219 F4-R5 Far on

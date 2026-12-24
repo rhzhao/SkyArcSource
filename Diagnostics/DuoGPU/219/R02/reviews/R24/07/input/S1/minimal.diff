@@ -1,0 +1,530 @@
+--- a/upper.rs
++++ b/upper.rs
+@@ -1,4 +1,4 @@
+-//! R02 07/S1 R23. Conservative city caster depth in the SS07 sun basis.
++//! R02 07/S1 R24. Conservative city caster depth in the SS07 sun basis.
+ //! Cell coordinates are in fine cells, depth in metres. Both levels use
+ //! the very same projected vertices (including off-screen geometry).
+ use super::layout::{
+@@ -1272,6 +1272,83 @@
+     pub budget_refused: bool,
+ }
+ 
++// Keep the counter outside the fallible arena. The budget is copied out
++// even on unwinding; retained is set only after the cache is accepted.
++struct ProjectionTrial<'a> {
++    budget: DayBudget,
++    out: &'a mut ProjectionCharge,
++}
++
++impl Drop for ProjectionTrial<'_> {
++    fn drop(&mut self) {
++        self.out.reserved = u64::try_from(self.budget.limit).unwrap_or(u64::MAX);
++        self.out.peak = u64::try_from(self.budget.peak).unwrap_or(u64::MAX);
++    }
++}
++
++/// Per-job observations of band, start, list and the live scatter cursor.
++/// All four elements are four bytes. Observe before first growth, after
++/// each resize/reserve, at fill creation and after every release. A moved
++/// allocation may coexist with its predecessor even if Vec grew in place.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct DayCsrCharge {
++    slots: [usize; 4],
++    scatter: [usize; 3],
++    held: u64,
++    peak: u64,
++    seen: bool,
++}
++
++impl DayCsrCharge {
++    pub fn observe(&mut self, capacities: [usize; 3], fill_capacity: usize) -> Result<(), Fault> {
++        if self.peak == u64::MAX {
++            return Err(Fault::Size);
++        }
++        let [band, start, list] = capacities;
++        let next = [band, start, list, fill_capacity];
++        let mut held = 0u64;
++        let mut during = 0u64;
++        // Sticky refusal even if conversion or addition below fails.
++        let prior_peak = std::mem::replace(&mut self.peak, u64::MAX);
++        for (&old, &new) in self.slots.iter().zip(&next) {
++            let bytes = |n: usize| u64::try_from(n).ok().and_then(|v| v.checked_mul(4)).ok_or(Fault::Size);
++            let current = bytes(new)?;
++            held = held.checked_add(current).ok_or(Fault::Size)?;
++            during = during.checked_add(current).ok_or(Fault::Size)?;
++            if old != new {
++                during = during.checked_add(bytes(old)?).ok_or(Fault::Size)?;
++            }
++        }
++        self.slots = next;
++        if fill_capacity != 0 {
++            self.scatter = [band, start, fill_capacity];
++        }
++        self.held = held;
++        self.peak = prior_peak.max(during);
++        self.seen = true;
++        Ok(())
++    }
++
++    pub fn peak(&self) -> u64 { self.peak }
++    pub fn held(&self) -> u64 { self.held }
++}
++
++/// Only the mutually scheduled CSR and projection payloads. This is not
++/// a publication grant, a complete scratch bill or a new reservation.
++#[must_use]
++#[derive(Clone, Copy, Debug)]
++pub struct DayReceipt {
++    pub projection_reserved: u64,
++    pub projection_peak: u64,
++    pub projection_held: u64,
++    pub projection_transient: u64,
++    pub csr_peak: u64,
++    pub csr_held: u64,
++    pub peak: u64,
++    pub held: u64,
++    pub over: bool,
++}
++
+ // During selection, an unproven phase boundary means overlap. After the
+ // job the owner can replace it with the actual still-borrowed capacities.
+ fn day_overlap(csr_peak: u64, concurrent_csr: u64, projected: u64) -> Result<u64, Fault> {
+@@ -1282,6 +1359,31 @@
+ }
+ 
+ impl ProjectionCharge {
++    /// Read on every exit, including before day_fell_back can be set.
++    /// released only affects current ownership, never historical charge.
++    pub fn receipt(
++        &self, csr: &DayCsrCharge, concurrent_csr: u64, workers: usize, released: bool,
++    ) -> Result<DayReceipt, Fault> {
++        if csr.peak == u64::MAX {
++            return Err(Fault::Size);
++        }
++        let masks = u64::try_from(workers).ok()
++            .and_then(|n| n.checked_mul(DAY_ROW_BYTES as u64)).ok_or(Fault::Size)?;
++        let projected = self.peak.max(self.retained.checked_add(masks).ok_or(Fault::Size)?);
++        let retained = if released { 0 } else { self.retained };
++        let held = csr.held.checked_add(retained).ok_or(Fault::Size)?;
++        let overlap = if retained == 0 { concurrent_csr } else { concurrent_csr.max(csr.held) };
++        let peak = csr.peak.max(overlap.checked_add(projected).ok_or(Fault::Size)?);
++        Ok(DayReceipt {
++            projection_reserved: self.reserved, projection_peak: self.peak,
++            projection_held: retained, projection_transient: self.peak.saturating_sub(retained),
++            csr_peak: csr.peak, csr_held: csr.held, peak, held,
++            over: !csr.seen || self.split(false).is_err() || workers > 64 || workers != 0 && self.retained == 0
++                || concurrent_csr > csr.peak || retained != 0 && concurrent_csr < csr.held
++                || csr.slots[3] != 0,
++        })
++    }
++
+     /// Post-build only. csr_peak includes the temporary scatter cursors.
+     /// concurrent_csr is the largest CSR allocation still held during
+     /// projection or its workers. Without a drop receipt use csr_peak.
+@@ -1454,12 +1556,12 @@
+         live: impl Fn() -> bool,
+     ) -> Result<(Self, [u64; 2]), Fault> {
+         *charge = ProjectionCharge::default();
+-        let mut budget = DayBudget::default();
+-        let result = Self::build_scoped(view, tris, ticket, scratch_bytes, strips, &mut budget, live);
++        let result = {
++            let mut trial = ProjectionTrial { budget: DayBudget::default(), out: &mut *charge };
++            Self::build_scoped(view, tris, ticket, scratch_bytes, strips, &mut trial.budget, live)
++        };
+         // All private storage on an error has now been released. Preserve
+         // its actual peak before the caller can enter the ordinary CSR path.
+-        charge.reserved = u64::try_from(budget.limit).map_err(|_| Fault::Size)?;
+-        charge.peak = u64::try_from(budget.peak).map_err(|_| Fault::Size)?;
+         if charge.peak > charge.reserved {
+             return Err(Fault::Check);
+         }
+@@ -2128,6 +2230,64 @@
+             return Err(Fault::Snapshot);
+         }
+         Ok((dir, dirty, total))
++    }
++}
++
++/// Read-only face stream for either full-direction reducer. Borrow the
++/// producer's actual post-fit vertices, never a visible list or a digest.
++/// The accessors alone are not completeness evidence. A successful visit
++/// is required before even one empty or covered cell can be consumed.
++pub struct FrozenFaces<'a> {
++    plan: &'a dirty::Plan,
++    req: &'a dirty::Upload,
++    actual: dirty::AsStamp,
++    points: &'a [V],
++}
++
++impl<'a> FrozenFaces<'a> {
++    pub fn new(
++        plan: &'a dirty::Plan, req: &'a dirty::Upload, actual: dirty::AsStamp,
++        points: &'a [V], rows: u32,
++    ) -> Result<Self, Fault> {
++        if !plan.all() || !req.live() || !plan.ticket().same(req.ticket())
++            || req.key() != plan.key() || req.coarse().is_some()
++            || !actual.matches(plan.key()) || actual.vertex_count().ok() != Some(points.len())
++            || req.bin_key(points.len(), rows).is_none()
++            || dirty::Projection::of(req.view()).ok() != Some(plan.key().inputs.projection)
++        {
++            return Err(Fault::Snapshot);
++        }
++        plan.with_as_points(actual, points, |_| ()).map_err(|_| Fault::Snapshot)?;
++        Ok(Self { plan, req, actual, points })
++    }
++
++    pub fn points(&self) -> &'a [V] { self.points }
++    pub fn view(&self) -> &'a View { self.req.view() }
++
++    pub fn visit(
++        &self, faces_per_chunk: usize, mut visit: impl FnMut(usize, &[V]) -> Result<(), Fault>,
++    ) -> Result<(), Fault> {
++        let mut next = 0usize;
++        let mut fault = None;
++        let result = self.plan.with_as_chunks(self.actual, self.points, faces_per_chunk, |first, chunk| {
++            let n = (self.actual.triangles - next).min(faces_per_chunk);
++            if first != next || n == 0 || chunk.len() != n * 3
++                || !std::ptr::eq(chunk, &self.points[next * 3..(next + n) * 3])
++            {
++                return Err(dirty::Error::Mismatch);
++            }
++            visit(first, chunk).map_err(|f| {
++                fault = Some(f);
++                dirty::Error::InvalidInput
++            })?;
++            next += n;
++            Ok(())
++        });
++        result.map_err(|_| fault.unwrap_or(Fault::Snapshot))?;
++        if next != self.actual.triangles || !self.req.live() {
++            return Err(Fault::Snapshot);
++        }
++        Ok(())
+     }
+ }
+ 
+@@ -2135,7 +2295,7 @@
+ // ladder may select this by downgrading a projection in place.
+ const DAY_COARSE_ONLY: bool = false;
+ 
+-/// Private ceiling words plus one output row. No AS copy, page pool,
++/// Private ceiling words, one output row and the Writer partition. No AS copy, page pool,
+ /// CSR, activation, retained DIR or upload charge belongs to this amount.
+ pub fn coarse_only_bound(grid: [u32; 2]) -> Result<usize, Fault> {
+     if grid.iter().any(|&n| n == 0 || n % PAGE_SIDE != 0 || n / PAGE_SIDE > COARSE_AXIS_MAX) {
+@@ -2144,7 +2304,9 @@
+     let [w, h] = grid.map(|n| (n / PAGE_SIDE) as usize);
+     let cells = w.checked_mul(h).ok_or(Fault::Size)?;
+     let row = storage_bytes::<Coarse>(w)?;
+-    storage_bytes::<f32>(cells)?.checked_add(row).ok_or(Fault::Size)
++    let schedule = storage_bytes::<Rect>(h)?;
++    storage_bytes::<f32>(cells)?.checked_add(row)
++        .and_then(|v| v.checked_add(schedule)).ok_or(Fault::Size)
+ }
+ 
+ /// One global reduction, no per-strip replay. Each nonempty face interval
+@@ -2200,6 +2362,18 @@
+     plan: &dirty::Plan, actual: dirty::AsStamp, tris: &[V], pool: &PoolBuf,
+     scratch_bytes: usize, visit_limit: u64, live: impl Fn() -> bool,
+ ) -> Result<(DirBuf, Dirty, [u64; 2]), Fault> {
++    let mut peak = 0;
++    build_coarse_only_charged(plan, actual, tris, pool, scratch_bytes, visit_limit, &mut peak, live)
++}
++
++/// peak belongs to this trial, not to the projection/CSR receipt.
++/// All upper allocations stay live until the last strip is submitted.
++#[allow(clippy::too_many_arguments)]
++pub fn build_coarse_only_charged(
++    plan: &dirty::Plan, actual: dirty::AsStamp, tris: &[V], pool: &PoolBuf,
++    scratch_bytes: usize, visit_limit: u64, peak: &mut u64, live: impl Fn() -> bool,
++) -> Result<(DirBuf, Dirty, [u64; 2]), Fault> {
++    *peak = 0;
+     if !DAY_COARSE_ONLY {
+         return Err(Fault::Check);
+     }
+@@ -2212,13 +2386,10 @@
+         return Err(Fault::Check);
+     }
+     let req = plan.upload_with_columns(None, 0).map_err(|_| Fault::Snapshot)?;
+-    let view = req.view();
++    let faces = FrozenFaces::new(plan, &req, actual, tris, PAGE_SIDE)?;
++    let view = faces.view();
+     let alive = || req.live() && live();
+-    if !alive() || req.coarse().is_some() || req.bin_key(tris.len(), PAGE_SIDE).is_none()
+-        || !actual.matches(key) || actual.vertex_count().ok() != Some(tris.len())
+-        || light07::day_of(view.s) != Some(true)
+-        || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
+-    {
++    if !alive() || light07::day_of(view.s) != Some(true) {
+         return Err(Fault::Snapshot);
+     }
+     let grid = BinGrid::new(view, PAGE_SIDE).ok_or(Fault::Grid)?;
+@@ -2233,30 +2404,44 @@
+     let [w, h] = view.grid;
+     let cw = (w / PAGE_SIDE) as usize;
+     let cells = cw * (h / PAGE_SIDE) as usize;
+-    let mut budget = DayBudget { limit: need, peak: 0 };
+-    let mut hi = day_storage::<f32>(cells, &mut budget)?;
++    let guard = plan.build_guard().map_err(|_| Fault::Snapshot)?;
++    struct Trial<'a> {
++        budget: DayBudget,
++        peak: &'a mut u64,
++    }
++    impl Drop for Trial<'_> {
++        fn drop(&mut self) {
++            *self.peak = u64::try_from(self.budget.peak).unwrap_or(u64::MAX);
++        }
++    }
++    let mut trial = Trial { budget: DayBudget { limit: need, peak: 0 }, peak };
++    let mut hi = day_storage::<f32>(cells, &mut trial.budget)?;
+     hi.resize(cells, f32::NEG_INFINITY);
+-    let mut row = day_storage::<Coarse>(cw, &mut budget)?;
+-    row.resize(cw, Coarse::UNKNOWN);
+-    let mut fault = None;
+-    plan.with_as_chunks(actual, tris, 1024, |_, points| {
++    faces.visit(2048, |_, points| {
+         if !alive() {
+-            return Err(dirty::Error::Stale);
++            return Err(Fault::Snapshot);
+         }
+-        reduce_coarse_chunk(&grid, points, &mut hi, &mut remaining, &alive).map_err(|f| {
+-            fault = Some(f);
+-            dirty::Error::InvalidInput
+-        })
+-    }).map_err(|_| fault.unwrap_or(Fault::Snapshot))?;
++        reduce_coarse_chunk(&grid, points, &mut hi, &mut remaining, &alive)
++    })?;
+     if !alive() {
+         return Err(Fault::Snapshot);
+     }
+     let mut visits = [0, 0];
+     super::index::charge(&mut visits, [limit - remaining, 0])?;
++    let mut row = day_storage::<Coarse>(cw, &mut trial.budget)?;
++    row.resize(cw, Coarse::UNKNOWN);
++    let mut strips = day_storage::<Rect>((h / PAGE_SIDE) as usize, &mut trial.budget)?;
++    for y in 0..h / PAGE_SIDE {
++        let y0 = y * PAGE_SIDE;
++        strips.push(Rect { x0: 0, x1: w, y0, y1: y0 + PAGE_SIDE });
++    }
+     let (mut dir, mut dirty) = plan.directory(None, 0, FLAG_UPPER).map_err(|_| Fault::Snapshot)?;
++    let ticket = plan.layout_ticket();
++    let mut writer = super::index::Writer::begin(ticket, &mut dir, &strips, false)?;
++    writer.bind_target(plan, None)?;
+     // Only now, after the last chunk and the source recheck, can the
+     // untouched private sentinel become a canonical empty certificate.
+-    for (y, depths) in hi.chunks_exact(cw).enumerate() {
++    for (&rect, depths) in strips.iter().zip(hi.chunks_exact(cw)) {
+         if !alive() {
+             return Err(Fault::Snapshot);
+         }
+@@ -2267,17 +2452,17 @@
+                 Coarse { hi: z, lo: light07::UNKNOWN[1], page: 0, seal: State::Upper as u32 }
+             };
+         }
+-        let y0 = y as u32 * PAGE_SIDE;
+-        let rect = Rect { x0: 0, x1: w, y0, y1: y0 + PAGE_SIDE };
+-        super::index::index_coarse_day(plan.layout_ticket(), rect, &row, &mut dir, pool, &mut dirty)?;
++        writer.coarse_day(rect, &row, pool, &mut dirty)?;
+     }
++    let seal = writer.finish()?;
+     drop(hi);
+     drop(row);
+-    dir.seal_header();
+-    dir.check(pool.words.len(), view.s, plan.layout_ticket(), plan.abi())?;
++    drop(strips);
++    seal.validate(&mut dir, pool.words.len(), view.s, ticket, plan.abi())?;
+     if !alive() {
+         return Err(Fault::Snapshot);
+     }
++    guard.handoff();
+     Ok((dir, dirty, visits))
+ }
+ 
+@@ -2429,6 +2614,118 @@
+     Ok([retained, 4 * b])
+ }
+ 
++/// A single direction's immutable post-selection bill. No points, pointers
++/// or reusable geometry here. P2 keeps its actual source and plan alive.
++#[must_use]
++pub struct FrozenDay {
++    ticket: dirty::Ticket,
++    workers: usize,
++    gather_free: bool,
++    bins: u64,
++    scatter: [usize; 3],
++    projection: Option<u64>,
++    exclusive: u64,
++}
++
++impl FrozenDay {
++    pub fn gather_free(&self) -> bool { self.gather_free && self.ticket.live() }
++    pub fn exclusive_bound(&self) -> u64 { self.exclusive }
++
++    /// Consume even for a cancelled job. Keep the numbers on refusal.
++    /// A dead grant, missing attempt or a changed route cannot certify fit.
++    pub fn finish(
++        self, charge: &ProjectionCharge, csr: &DayCsrCharge,
++        concurrent_csr: u64, workers: usize, released: bool,
++    ) -> Result<DayReceipt, Fault> {
++        let mut r = charge.receipt(csr, concurrent_csr, workers, released)?;
++        r.over |= !self.ticket.live() || workers > self.workers || !csr.seen
++            || r.csr_peak > self.bins || r.peak > self.exclusive
++            || match self.projection {
++                Some(allowed) => charge.reserved != allowed || charge.peak > allowed
++                    || charge.budget_refused || charge.retained == 0 || workers == 0
++                    || concurrent_csr != 0 || csr.held != 0,
++                None => *charge != ProjectionCharge::default() || workers != 0
++                    || concurrent_csr != 0 || csr.peak == 0
++                    || csr.scatter.iter().zip(self.scatter).any(|(&got, need)| got < need),
++            };
++        Ok(r)
++    }
++}
++
++/// Post-ticket, before checkout allocations. On old/reused storage P2
++/// must separately admit retained capacities and any growth overlap.
++pub fn freeze_day(
++    plan: &dirty::Plan, req: &dirty::Upload, actual: dirty::AsStamp,
++    points: &[V], schedule: &super::upload::Plan, flags: u32, scratch_bytes: usize,
++) -> Result<FrozenDay, Fault> {
++    let path = plan.paths().ok_or(Fault::Snapshot)?;
++    let selected = super::upload::Paths::from_bits(path.selected).ok_or(Fault::Check)?;
++    let projection = if selected.day_projection {
++        let grant = req.coarse().map(|ids| u64::try_from(ids.len()).map_err(|_| Fault::Size))
++            .transpose()?;
++        Some(projection_bound(req.view().grid, actual.triangles, grant, scratch_bytes)?)
++    } else {
++        None
++    };
++    freeze_day_bound(plan, req, actual, points, schedule, flags, projection)
++}
++
++fn freeze_day_bound(
++    plan: &dirty::Plan, req: &dirty::Upload, actual: dirty::AsStamp,
++    points: &[V], schedule: &super::upload::Plan, flags: u32, projection: Option<u64>,
++) -> Result<FrozenDay, Fault> {
++    let key = plan.key();
++    let path = super::upload::Paths::from_bits(plan.paths().ok_or(Fault::Snapshot)?.selected)
++        .ok_or(Fault::Check)?;
++    let columns = ((key.inputs.algorithm >> 40) & 0xff) as u32;
++    let view = req.view();
++    let rows = schedule.strip_rows;
++    if !req.ticket().same(plan.ticket()) || req.key() != key || !req.live()
++        || !actual.matches(key) || actual.vertex_count().ok() != Some(points.len())
++        || !plan.matches_scope(plan.base_key(), req.coarse())
++        || req.coarse().is_some_and(|ids| ids.is_empty())
++        || req.bin_key(points.len(), rows).is_none()
++        || !supported(view) || light07::day_of(view.s) != Some(true)
++        || dirty::Projection::of(view).ok() != Some(key.inputs.projection)
++    {
++        return Err(Fault::Snapshot);
++    }
++    if (flags != FLAG_UPPER && flags != (FLAG_UPPER | FLAG_LOWER))
++        || key.inputs.selection >> 32 != u64::from(flags)
++        || path.fused != schedule.fused || path.merge_gap != schedule.merge_gap.is_some()
++        || path.rows != (columns & super::layout::COL_ROWS != 0)
++        || path.quad != super::upload::Quad::Off || path.runs && path.cluster
++        || !plan.all() && (path.runs || path.cluster || path.merge_gap)
++        || !plan.matches_backend(columns, path.direct, path.runs)
++        || path.day_projection != projection.is_some()
++        || path.day_projection && (flags != FLAG_UPPER || path.fused
++            || columns & super::layout::COL_NEAR != 0 || projection == Some(0))
++    {
++        return Err(Fault::Check);
++    }
++    // A stamp matching only the snapshot is insufficient for a discount.
++    plan.with_as_chunks(actual, points, 1024, |_, _| Ok(())).map_err(|_| Fault::Snapshot)?;
++    let workers = schedule.threads.clamp(1, 64);
++    let bins = day_csr_bound(view.grid, actual.triangles, rows)?;
++    let bands = view.grid[1].div_ceil(rows) as usize;
++    let projected = match projection {
++        Some(n) => n.checked_add((workers * DAY_ROW_BYTES) as u64).ok_or(Fault::Size)?,
++        None => 0,
++    };
++    let overlap = if path.share || path.reuse_bins { bins } else { 0 };
++    let exclusive = day_overlap(bins, overlap, projected)?;
++    let ask = super::upload::RouteAsk {
++        flags, full: plan.all(), fused: schedule.fused,
++        quad_off: path.quad == super::upload::Quad::Off, projection: path.day_projection,
++    };
++    let gather_free = !path.reuse_bins && super::upload::gather_free_route(&ask, true)
++        && super::index::indexed_ok(Some(true), ask.full, flags, ask.fused, ask.quad_off, ask.projection);
++    Ok(FrozenDay {
++        ticket: plan.ticket().clone(), workers, gather_free, bins, projection, exclusive,
++        scatter: [actual.triangles, bands + 1, bands],
++    })
++}
++
+ /// Post-selection only, on the full-build M2 selection format. A nonempty
+ /// or lent workspace needs separate admission, not a zero-gather discount.
+ /// Return a replacement P2 split, never an incremental charge on top of it.
+@@ -2461,15 +2758,15 @@
+     {
+         return Err(Fault::Snapshot);
+     }
+-    let bins = day_csr_bound(view.grid, n, rows)?;
+     let base = super::upload::PeakInput {
+         grid: view.grid, triangles: n, bands_per_tri: view.grid[1].div_ceil(rows) as usize,
+         columns_words: super::layout::tail_words(view.grid, shape.columns).ok_or(Fault::Size)?,
+     };
+     let spec = solar.peer_spec(schedule, base, None, false)?;
++    let frozen = freeze_day_bound(plan, &request, actual, points, schedule, shape.flags,
++        spec.projection_bytes)?;
+     let locked_gather_free = solar.gather_free_for(schedule, &spec, true)
+-        && super::index::indexed_ok(Some(true), plan.all(), shape.flags, schedule.fused,
+-            selected.quad == super::upload::Quad::Off, selected.day_projection);
++        && frozen.gather_free();
+     let mut split = solar.peak_split(schedule, &spec, overheads)?;
+     let items = &mut split.items;
+     let threads = schedule.threads.clamp(1, 64) as u64;
+@@ -2504,17 +2801,14 @@
+     split.build = split.build.checked_sub(items.dusk).ok_or(Fault::Check)?
+         .checked_add(workers).ok_or(Fault::Size)?;
+     items.dusk = workers;
+-    let active = if selected.day_projection { threads * DAY_ROW_BYTES as u64 } else { 0 };
+     // Retain P2's own plane/window, writer, ledger and lifetime split.
+     // candidate_split may zero gather after constructing the raw totals.
+     // Reconstruct those totals once, using the final columns only.
+-    items.bins = bins;
++    items.bins = frozen.bins;
+     // An empty private workspace and P2's release_bins before projection
+     // give a phase boundary. A shared workspace observation is not a loan
+     // receipt. Reserve both payloads until its owner can prove exclusion.
+-    let concurrent = if selected.share { bins } else { 0 };
+-    items.bins_or_projection = day_overlap(bins, concurrent,
+-        items.projection.checked_add(active).ok_or(Fault::Size)?)?;
++    items.bins_or_projection = frozen.exclusive_bound();
+     split.exclusive = items.bins_or_projection;
+     items.transient = [items.planes, items.bins_or_projection, items.dusk, items.gather,
+         items.claimed, items.s3_staging, items.local].into_iter()
+--- a/patch.py
++++ b/patch.py
+@@ -1,10 +1,10 @@
+-"""R23 S1. M2 pins both files in the common source snapshot before assembly."""
++"""R24 S1. M2 pins both files in the common source snapshot before assembly."""
+ import os
+ import stat
+ from hashlib import sha256
+ from pathlib import Path
+ 
+-PAYLOAD_SHA = "f597e5beb90944b0852a935bfd10581796fa3ba7c2ef444637205009fa634ffe"
++PAYLOAD_SHA = "df6b8ef2a69824f746c82bddae97c22bc3312f61be8efcad76cfe505157196ae"
+ MANIFEST_SHA = "82ac9e581b7e26817cf97defc218535d2905c419b7d584cdf926d14b0005a7c6"
+ PROFILES = {
+     "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960": "baseline/src218",
+@@ -40,10 +40,10 @@
+     # The parent of S1 may be a round, a frozen input or a delivery copy.
+     body = _local_file(script)
+     src = _local_file(source / "S1/upper.rs")
+-    if not body.startswith(b'"""R23 S1.') or not src.startswith(b"//! R02 07/S1 R23."):
+-        raise ValueError("S1 requires the R23 pair")
++    if not body.startswith(b'"""R24 S1.') or not src.startswith(b"//! R02 07/S1 R24."):
++        raise ValueError("S1 requires the R24 pair")
+     if sha256(src).hexdigest() != PAYLOAD_SHA:
+-        raise ValueError("S1 payload differs from this R23 patch")
++        raise ValueError("S1 payload differs from this R24 patch")
+     return src, sha256(body).digest()
+ 
+ 

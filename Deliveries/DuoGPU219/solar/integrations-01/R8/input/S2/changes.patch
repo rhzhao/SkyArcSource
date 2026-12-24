@@ -1,0 +1,463 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R7 S2. Single opaque city-AS face over an expanded closed cell.
++//! R8 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -7,12 +7,17 @@
+ // One preflight for separate and fused paths. It applies P1 STEP_MIN/MAX,
+ // the per-axis FP32 error budget and the same uploaded basis for both planes.
+ use super::upper::{supported, BinGrid, FaceBin, ProjectedFace, Upper, MAX_VISITS};
++use std::cell::OnceCell;
+ 
+ const MAX_COORD: f64 = 1_048_576.0;
+ /// Split path only. Include changes in the owner's selection key.
+ pub const LOCAL_DUSK: bool = false;
+ /// Select raster_dusk instead of both split passes. No change to the ABI.
+ pub const PAGE_DUSK: bool = false;
++/// Reuse only immutable face setup, in a single worker's dusk strip.
++pub const STRIP_REUSE: bool = false;
++/// Upper bound on the private page vector's payload per active worker.
++pub const DUSK_PAGE_BUDGET: usize = 2 * 1024 * 1024;
+ 
+ type Point = [f64; 3];
+ 
+@@ -96,7 +101,7 @@
+     edge_guard: f64,
+ }
+ 
+-/// Prepare only for the current page. None inside Lower means a valid AS
++/// Prepare only for the current projection. None inside Lower means a valid AS
+ /// triangle which must still participate in S1 but cannot witness a shadow.
+ pub struct Lower(Option<Cover>);
+ 
+@@ -165,25 +170,29 @@
+     /// Call after supported(view), rect validation and ProjectedFace::project.
+     #[inline]
+     pub fn span(&self, view: &View, rect: Rect) -> Option<Rect> {
++        self.inset(view, rect, [PAD / view.dx, PAD / view.dy])
++    }
++
++    #[inline]
++    fn inset(&self, view: &View, rect: Rect, pad: [f64; 2]) -> Option<Rect> {
+         let f = self.0.as_ref()?;
+         // The world-space normal must also be stable. With cell-space
+         // z slopes gx,gy the metric slopes are gx/dx,gy/dy respectively.
+         if !f.stable(view) {
+             return None;
+         }
+-        let axis = |k: usize, pitch: f64, start: u32, end: u32| {
+-            let pad = PAD / pitch;
+-            let left = (f.min[k] + pad).ceil();
+-            let right = (f.max[k] - pad).floor();
++        let axis = |k: usize, start: u32, end: u32| {
++            let left = (f.min[k] + pad[k]).ceil();
++            let right = (f.max[k] - pad[k]).floor();
+             // x - pad >= min and x + 1 + pad <= max. Equality at
+             // an actual edge still fails the subsequent strict edge test.
+             (start.max(left as u32), end.min(right as u32))
+         };
+-        let (y0, y1) = axis(1, view.dy, rect.y0, rect.y1);
++        let (y0, y1) = axis(1, rect.y0, rect.y1);
+         if y0 >= y1 {
+             return None;
+         }
+-        let (x0, x1) = axis(0, view.dx, rect.x0, rect.x1);
++        let (x0, x1) = axis(0, rect.x0, rect.x1);
+         (x0 < x1).then_some(Rect { x0, y0, x1, y1 })
+     }
+ 
+@@ -492,7 +501,7 @@
+ }
+ 
+ // Two explicit contenders and a conservative ceiling for the rest.
+-// Source indices live only during this call, never in a DIR or a cache.
++// Source indices address only the immutable gather of this invocation.
+ #[derive(Clone, Copy)]
+ struct Lead {
+     id: u32,
+@@ -501,12 +510,6 @@
+ 
+ impl Lead {
+     const NONE: Self = Self { id: u32::MAX, hi: light07::EMPTY[0] };
+-
+-    fn project(self, view: &View, tris: &[V]) -> Result<ProjectedFace, Fault> {
+-        let i = self.id as usize * 3; // from this very slice's chunks_exact
+-        ProjectedFace::project(view, [tris[i], tris[i + 1], tris[i + 2]])
+-            .ok_or(Fault::NonFinite)
+-    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -535,21 +538,36 @@
+     }
+ }
+ 
+-// Union of closed outer Y intervals across ALL eight columns of a page.
+-// The inclusive S1 span already counts contact at an integral boundary.
+-// Widen for a last-bit disagreement between subtract-then-round in span
+-// and add-then-compare at the neighbouring cell's actual support corner.
+-fn possible_rows(face: &ProjectedFace, span: Rect, py: u32, pad_y: f64) -> u8 {
++// supported(view) bounds the FP32 query error separately in metres on
++// each axis. Convert the full allowance to cells independently. The extra
++// FP64 margin covers division and endpoint rounding at |xy| <= MAX_COORD.
++// Even two such margins at STEP_MAX are inside S6's extra 1e-6 metres.
++const CELL_ROUND: f64 = 8.0 * f64::EPSILON * (MAX_COORD + 1.0);
++
++fn dusk_pad(view: &View) -> [f64; 2] {
++    [view.dx, view.dy].map(|pitch| PAD / pitch + CELL_ROUND)
++}
++
++// Same inclusive contact rule as S1::span. Widen the broad phase once
++// more for the opposite evaluation order (face - pad versus cell + pad).
++// Apply this before clipping to pages, including the first/last X page.
++fn dusk_span(face: &ProjectedFace, rect: Rect, pad: [f64; 2]) -> Option<Rect> {
++    let axis = |k: usize, start: u32, end: u32| {
++        let lo = (face.min[k] - pad[k] - CELL_ROUND).ceil() - 1.0;
++        let hi = (face.max[k] + pad[k] + CELL_ROUND).floor() + 1.0;
++        (start.max(lo as u32), end.min(hi as u32))
++    };
++    let (x0, x1) = axis(0, rect.x0, rect.x1);
++    let (y0, y1) = axis(1, rect.y0, rect.y1);
++    (x0 < x1 && y0 < y1).then_some(Rect { x0, y0, x1, y1 })
++}
++
++// Union of the expanded closed Y intervals across ALL eight columns.
++fn possible_rows(span: Rect, py: u32) -> u8 {
+     let base = py * PAGE_SIDE;
+     let end = base + PAGE_SIDE;
+-    let mut first = span.y0.max(base);
+-    let mut last = span.y1.min(end);
+-    if first > base && f64::from(first) + pad_y >= face.min[1] {
+-        first -= 1;
+-    }
+-    if last < end && f64::from(last) - pad_y <= face.max[1] {
+-        last += 1;
+-    }
++    let first = span.y0.max(base);
++    let last = span.y1.min(end);
+     // span.pages() guarantees base <= first < last <= end. A full
+     // width of eight requires the ninth bit for this half-open mask.
+     ((1_u16 << (last - base)) - (1_u16 << (first - base))) as u8
+@@ -588,7 +606,7 @@
+     for (id, tri) in tris.chunks_exact(3).enumerate() {
+         let p = ProjectedFace::project(view, [tri[0], tri[1], tri[2]])
+             .ok_or(Fault::NonFinite)?;
+-        let Some(span) = p.span(view, rect) else { continue };
++        let Some(span) = dusk_span(&p, rect, pad) else { continue };
+         let region = span.pages();
+         charge_visits(count, region.w() as u64 * region.h() as u64)?;
+         let min = storage_lo(p.all_min());
+@@ -599,7 +617,7 @@
+         let mut roof = None;
+         for y in region.y0..region.y1 {
+             let row = (y - grid.y0) as usize * grid.w();
+-            let possible = possible_rows(&p, span, y, pad[1]);
++            let possible = possible_rows(span, y);
+             for x in region.x0..region.x1 {
+                 let k = row + (x - grid.x0) as usize;
+                 if let Some(m) = all_min.as_deref_mut() {
+@@ -633,6 +651,70 @@
+     // comparisons to certify an actual receiver.
+     let z = ((hi - light07::DARK_FAR) + (lo - light07::DARK_NEAR)) * 0.5;
+     light07::classify_coarse(State::Cover as u32, hi, lo, z) == Cert::Dark
++}
++
++// Two slots per scan band. Bind the source slice, projection and clip at
++// construction: an equal local id from another gather must never hit here.
++// Nothing page-dependent (ceilings, row masks, edge decisions) is cached.
++struct FaceSlot<'a> {
++    view: &'a View,
++    tris: &'a [V],
++    rect: Rect,
++    pad: [f64; 2],
++    id: u32,
++    projected: OnceCell<Result<ProjectedFace, Fault>>,
++    candidate: OnceCell<Option<(Cover, Rect)>>,
++    roof: OnceCell<Upper>,
++}
++
++impl<'a> FaceSlot<'a> {
++    fn new(view: &'a View, tris: &'a [V], rect: Rect, pad: [f64; 2]) -> Self {
++        Self {
++            view, tris, rect, pad, id: u32::MAX,
++            projected: OnceCell::new(), candidate: OnceCell::new(), roof: OnceCell::new(),
++        }
++    }
++
++    fn select(&mut self, id: u32) {
++        if !STRIP_REUSE || self.id != id {
++            self.id = id;
++            self.projected = OnceCell::new();
++            self.candidate = OnceCell::new();
++            self.roof = OnceCell::new();
++        }
++    }
++
++    fn face(&self) -> Result<&ProjectedFace, Fault> {
++        self.projected.get_or_init(|| {
++            // The id was assigned by collect_pages on this exact slice.
++            if self.id as usize >= self.tris.len() / 3 {
++                return Err(Fault::Check);
++            }
++            let i = self.id as usize * 3;
++            let t = &self.tris[i..i + 3];
++            ProjectedFace::project(self.view, [t[0], t[1], t[2]]).ok_or(Fault::NonFinite)
++        }).as_ref().map_err(|&e| e)
++    }
++
++    fn candidate(&self) -> Result<Option<&(Cover, Rect)>, Fault> {
++        if let Some(cached) = self.candidate.get() {
++            return Ok(cached.as_ref());
++        }
++        let face = self.face()?;
++        Ok(self.candidate.get_or_init(|| {
++            let lower = Lower::from_face(face);
++            let inner = lower.inset(self.view, self.rect, self.pad)?;
++            Some((lower.0?, inner))
++        }).as_ref())
++    }
++
++    fn roof(&self) -> Result<&Upper, Fault> {
++        if let Some(roof) = self.roof.get() {
++            return Ok(roof);
++        }
++        let face = self.face()?;
++        Ok(self.roof.get_or_init(|| Upper::from_face(face)))
++    }
+ }
+ 
+ struct Strip<'a> {
+@@ -684,7 +766,36 @@
+         Ok(())
+     }
+ 
+-    fn page(&mut self, view: &View, tris: &[V], r: Rect, page: DuskPage) -> Result<(), Fault> {
++    // With reuse, walk columns down/up alternately in globally aligned
++    // pairs of page rows. Consecutive pages in a band share an edge and
++    // each 2x2 group is consecutive, even for clipped dirty rectangles.
++    // Without reuse, visit one row at a time and reset setup per page.
++    fn scan(&mut self, view: &View, tris: &[V], pages: &[DuskPage]) -> Result<(), Fault> {
++        let grid = self.rect.pages();
++        let mut y = grid.y0;
++        while y < grid.y1 {
++            let pair = STRIP_REUSE && (y & 1) == 0 && y + 1 < grid.y1;
++            let mut slots = std::array::from_fn(|_| FaceSlot::new(view, tris, self.rect, self.pad));
++            let row = (y - grid.y0) as usize * grid.w();
++            for x in grid.x0..grid.x1 {
++                let k = row + (x - grid.x0) as usize;
++                let down = !pair || ((x - grid.x0) & 1) == 0;
++                if down {
++                    self.page(&mut slots, page_rect(x, y), pages[k])?;
++                }
++                if pair {
++                    self.page(&mut slots, page_rect(x, y + 1), pages[k + grid.w()])?;
++                }
++                if !down {
++                    self.page(&mut slots, page_rect(x, y), pages[k])?;
++                }
++            }
++            y += if pair { 2 } else { 1 };
++        }
++        Ok(())
++    }
++
++    fn page(&mut self, slots: &mut [FaceSlot<'_>; 2], r: Rect, page: DuskPage) -> Result<(), Fault> {
+         if page.first.id == u32::MAX {
+             if page.possible != 0 || page.second.id != u32::MAX || page.rest != light07::EMPTY[0] {
+                 return Err(Fault::Check);
+@@ -695,23 +806,31 @@
+         if page.possible == 0 {
+             return Err(Fault::Check);
+         }
++        // Either rank can survive in either slot. Swap indices, never
++        // move planes or carry a previous page's rank or depth forward.
++        let flip = STRIP_REUSE && (slots[1].id == page.first.id
++            || (page.second.id != u32::MAX && slots[0].id == page.second.id));
++        let first = usize::from(flip);
++        slots[first].select(page.first.id);
++        slots[1 - first].select(page.second.id);
+         // Use at most one lower witness for the entire page, including
+         // its children. S3 cannot promote a mosaic of different blockers.
+-        for (lead, rival) in [(page.first, page.second), (page.second, page.first)] {
++        for (i, lead, rival) in [(first, page.first, page.second),
++                                 (1 - first, page.second, page.first)] {
+             if lead.id == u32::MAX || lead.hi <= page.rest {
+                 break;
+             }
+-            let p = lead.project(view, tris)?;
+-            let lower = Lower::from_face(&p);
+-            let Some(inner) = lower.span(view, r) else { continue };
+-            let mut witness = Witness {
+-                inner,
+-                cover: lower.0.ok_or(Fault::Check)?,
+-                owner: &p,
+-                rival,
+-                view,
+-                tris,
+-                roofs: None,
++            let Some((cover, inner)) = slots[i].candidate()? else { continue };
++            // Intersect the strip-wide inset with this page BEFORE
++            // choosing the owner. A miss must still try the second face.
++            if r.x1 <= inner.x0 || r.y1 <= inner.y0 || r.x0 >= inner.x1 || r.y0 >= inner.y1 {
++                continue;
++            }
++            let witness = Witness {
++                inner: *inner,
++                cover,
++                owner: &slots[i],
++                rival: &slots[1 - i],
+                 rest: page.rest,
+             };
+             return self.runs(r, page.possible, |dst, band| {
+@@ -726,32 +845,15 @@
+     }
+ }
+ 
+-struct Witness<'a> {
++struct Witness<'a, 'src> {
+     inner: Rect,
+-    cover: Cover,
+-    owner: &'a ProjectedFace,
+-    rival: Lead,
+-    view: &'a View,
+-    tris: &'a [V],
+-    roofs: Option<(Upper, Option<Upper>)>,
++    cover: &'a Cover,
++    owner: &'a FaceSlot<'src>,
++    rival: &'a FaceSlot<'src>,
+     rest: f32,
+ }
+ 
+-impl Witness<'_> {
+-    // A resolved root uses the first pass's two ceilings directly.
+-    // Only an actual split needs the projection of the rival again.
+-    fn roofs(&mut self) -> Result<&(Upper, Option<Upper>), Fault> {
+-        if self.roofs.is_none() {
+-            let other = if self.rival.hi > self.rest {
+-                Some(Upper::from_face(&self.rival.project(self.view, self.tris)?))
+-            } else {
+-                None
+-            };
+-            self.roofs = Some((Upper::from_face(self.owner), other));
+-        }
+-        self.roofs.as_ref().ok_or(Fault::Check)
+-    }
+-
++impl Witness<'_, '_> {
+     // A child inherits every strict edge already proved on its parent.
+     // A negative maximum rules out all descendants. Never use a clipped
+     // box to prove coverage, even for a boundary sliver.
+@@ -772,7 +874,7 @@
+     }
+ 
+     fn resolve(
+-        &mut self, dst: &mut Strip<'_>, r: Rect, owner: f32, rival: f32, active: u8,
++        &self, dst: &mut Strip<'_>, r: Rect, owner: f32, rival: f32, active: u8,
+     ) -> Result<(), Fault> {
+         charge_visits(&mut dst.visits[1], 1)?;
+         let foreign = self.rest.max(rival);
+@@ -836,18 +938,18 @@
+             let mid = (r.y0 + r.y1) / 2;
+             [Rect { y1: mid, ..r }, Rect { y0: mid, ..r }]
+         };
+-        let rest = self.rest;
++        // No competitor plane is needed if its inherited ceiling is
++        // already covered by rest. Never tighten rest on that basis.
++        let roof = self.owner.roof()?;
++        let competitor = if rival > self.rest { Some(self.rival.roof()?) } else { None };
+         for child in children {
+             let (a, b) = support(child, dst.pad);
+             charge_visits(&mut dst.visits[0], 1)?;
+-            let (roof, competitor) = self.roofs()?;
+             let local = owner.min(roof_at(roof, a, b)?);
+             let mut other = rival;
+             if let Some(roof) = competitor {
+-                if rival > rest {
+-                    charge_visits(&mut dst.visits[0], 1)?;
+-                    other = rival.min(roof_at(roof, a, b)?);
+-                }
++                charge_visits(&mut dst.visits[0], 1)?;
++                other = rival.min(roof_at(roof, a, b)?);
+             }
+             self.resolve(dst, child, local, other, bits)?;
+         }
+@@ -882,7 +984,7 @@
+             return Err(Fault::Size);
+         }
+         // Per worker, no unbounded per-face or page-by-face lists.
+-        let limit = (2 * 1024 * 1024) / std::mem::size_of::<DuskPage>();
++        let limit = DUSK_PAGE_BUDGET / std::mem::size_of::<DuskPage>();
+         if n > limit {
+             return Err(Fault::Budget);
+         }
+@@ -894,17 +996,11 @@
+         pages.resize(n, DuskPage::EMPTY);
+         let mut dst = Strip {
+             rect, hi: &mut *hi, lo: &mut *lo, visits: [0; 2],
+-            pad: [PAD / view.dx, PAD / view.dy], pitch: [view.dx, view.dy],
++            pad: dusk_pad(view), pitch: [view.dx, view.dy],
+         };
+         collect_pages(view, tris, rect, dst.pad, &mut pages, all_min.as_deref_mut(),
+                       &mut dst.visits[0])?;
+-        for y in grid.y0..grid.y1 {
+-            let row = (y - grid.y0) as usize * grid.w();
+-            for x in grid.x0..grid.x1 {
+-                let k = row + (x - grid.x0) as usize;
+-                dst.page(view, tris, page_rect(x, y), pages[k])?;
+-            }
+-        }
++        dst.scan(view, tris, &pages)?;
+         Ok(dst.visits)
+     })();
+     if result.is_err() {
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R7 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R8 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -18,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R7 S2.') or not body.startswith(b"//! R7 S2."):
+-        raise ValueError("S2 requires both R7 sources")
++    if not code.startswith(b'"""R8 S2.') or not body.startswith(b"//! R8 S2."):
++        raise ValueError("S2 requires both R8 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -30,7 +30,10 @@
+     return body
+ 
+ 
+-def apply(root: Path, *, local_dusk: bool = False, page_dusk: bool = False):
++def apply(root: Path, *, local_dusk: bool = False, page_dusk: bool = False,
++          strip_reuse: bool = False):
++    if strip_reuse and not page_dusk:
++        raise ValueError("S2 strip_reuse requires page_dusk")
+     work = Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/work")
+     root = Path(root).absolute()
+     apple = root / "graphics/src/apple"
+@@ -50,7 +53,8 @@
+         raise ValueError("S2 requires an unoccupied, local destination")
+     if _snapshot() != body:
+         raise ValueError("S2 changed during assembly")
+-    for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk)):
++    for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk),
++                          (b"STRIP_REUSE", strip_reuse)):
+         marker = b"pub const " + name + b": bool = false;"
+         if type(enabled) is not bool or body.count(marker) != 1:
+             raise ValueError("S2 requires unique default-off dusk selectors")
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-9ae04dfbdfa9e5cec2bb0ebfd33df9e148a918b4d51f8cb14dc7618422c707b1 patch.py
+-9a2bbb3aafd1e171dcfb75d06a5267b1b7d5e0759f1830406232747fa6455887 lower.rs
++e75de79e38531e1b54dd5496d3d9d568111fb1b5b5193822687097f4f57992df patch.py
++2b39eb1a85d56da3f11d8f9b7bb0cb34d53ebb6908e5e2f665f65381532fbabd lower.rs

@@ -1,0 +1,284 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,11 +1,14 @@
+-"""07/S5 R18. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R19. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ M2 calls with_floor() after embedding. with_branch() uses the same transform.
+ Bare A1 and the archived candidate experiment have no injection path.
+ """
++from contextlib import ExitStack
+ from hashlib import sha256
+ from pathlib import Path
++import os
+ import re
++import stat
+ 
+ # Pinned by R02/baseline/A1.sha256. Includes the global ABI, all six ray
+ # kernels, the exact period specialization and the unmodified fade expression.
+@@ -35,8 +38,10 @@
+     if here.name != "patch.py" or here.parent.name != "S5" or name not in ("patch.py", *PAYLOADS):
+         raise ValueError("S5: invalid source location")
+     src = here.with_name(name)
+-    if (here.resolve(strict=True) != here or src.resolve(strict=True) != src or
+-            not src.is_file() or here.stat().st_nlink != 1 or src.stat().st_nlink != 1):
++    if (here.is_symlink() or src.is_symlink() or
++            here.resolve(strict=True) != here or src.resolve(strict=True) != src or
++            not here.is_file() or not src.is_file() or
++            here.stat().st_nlink != 1 or src.stat().st_nlink != 1):
+         raise ValueError("S5: unexpected link in snapshot")
+     return src
+ 
+@@ -67,7 +72,8 @@
+ def validate_options(*, enabled=False, outline_fence=False, s5_ctx=False,
+                      s5_prune=False, s5_compact=False, s5_min=False,
+                      s5_branch="off", live=False, s5_scope=False, lazy=False,
+-                     zero_mul_guard=False, direct_residual=None, defer_nearest=None) -> str:
++                     zero_mul_guard=False, direct_residual=None, defer_nearest=None,
++                     narrow_proof=None) -> str:
+     """Resolve an S5 request without source I/O. M2 owns the zero-guard edit."""
+     _options(s5_branch, enabled, outline_fence, s5_ctx, s5_prune, s5_compact,
+              s5_min, live, s5_scope, lazy, zero_mul_guard)
+@@ -95,6 +101,10 @@
+         raise ValueError("S5: defer_nearest must be None or a boolean")
+     if defer_nearest and (branch != "near" or live or s5_scope or s5_compact):
+         raise ValueError("S5: defer_nearest requires near without live or compact")
++    if narrow_proof is not None and type(narrow_proof) is not bool:
++        raise ValueError("S5: narrow_proof must be None or a boolean")
++    if narrow_proof and not ((live or s5_scope) and s5_compact and outline_fence and lazy):
++        raise ValueError("S5: narrow_proof needs live + compact + outline + lazy on near")
+     return branch
+ 
+ 
+@@ -159,7 +169,8 @@
+ 
+ def _directory(path):
+     path = Path(path).absolute()
+-    if path.resolve(strict=True) != path or not path.is_dir():
++    if (path.is_symlink() or any(p.is_symlink() for p in path.parents) or
++            path.resolve(strict=True) != path or not path.is_dir()):
+         raise ValueError("S5: expected a direct directory")
+     return path
+ 
+@@ -222,29 +233,69 @@
+             raise ValueError(f"S5: mixed or changed input: {rel}")
+ 
+ 
+-def apply(root: Path, *, work=None, src=None, d=None, expected=None):
+-    """Stage unique source fragments only. Run after S4 and before S6."""
++def _destination(root):
++    target = _directory(root / "graphics/src/apple") / "solar219"
++    try:
++        entry = target.lstat()
++    except FileNotFoundError:
++        return target
++    if not stat.S_ISDIR(entry.st_mode):
++        raise ValueError("S5: linked or non-directory solar219")
++    for name in PAYLOADS:
++        try:
++            item = (target / name).lstat()
++        except FileNotFoundError:
++            continue
++        if stat.S_ISLNK(item.st_mode) or item.st_nlink != 1:
++            raise ValueError(f"S5: linked destination: {name}")
++        raise ValueError(f"S5: destination already exists: {name}")
++    return target
++
++
++def preflight_destination(root: Path, *, work=None, src=None, d=None) -> None:
++    """Read only. Valid both before the first owner and after S4."""
+     root, d = _clone(root, work, src, d)
++    _destination(root)
++    for name in PAYLOADS:
++        _source(name)
+     _baseline(root, d)
+-    target = root / "graphics/src/apple/solar219"
+-    if target.resolve() != target or not target.parent.is_dir():
+-        raise ValueError("S5: unexpected destination")
++
++
++def apply(root: Path, *, work=None, src=None, d=None, expected=None):
++    """Stage unique source fragments only. Run after S4 and before S6."""
++    preflight_destination(root, work=work, src=src, d=d)
+     before = source_fingerprints()
+     if expected is not None and before != expected:
+         raise ValueError("S5: frozen source mismatch")
+     # Keep both payloads under the frozen fingerprint. The isolated arm
+     # cannot enter a research clone via this staging path.
+-    fragments = {target / "residual07.metal": _fragment("residual07.metal")}
+-    if (any(sha256(text.encode("utf-8")).hexdigest() != before[p.name]
+-            for p, text in fragments.items()) or source_fingerprints() != before):
++    name = "residual07.metal"
++    text = _fragment(name)
++    if sha256(text.encode("utf-8")).hexdigest() != before[name] or source_fingerprints() != before:
+         raise ValueError("S5: source changed before staging")
+-    if any((target / name).exists() or (target / name).is_symlink() for name in PAYLOADS):
+-        raise ValueError("S5: refusing duplicate or partial staging")
+-    target.mkdir(exist_ok=True)
+-    for path, text in fragments.items():
+-        with path.open("x", encoding="utf-8") as output:
++    target = _destination(_directory(root))
++    # Pin each ancestor without following links. Never reopen the checked
++    # destination via an absolute pathname after creating the directory.
++    with ExitStack() as stack:
++        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++        parent = os.open(target.anchor, directory)
++        stack.callback(os.close, parent)
++        for component in target.parent.parts[1:]:
++            parent = os.open(component, directory, dir_fd=parent)
++            stack.callback(os.close, parent)
++        try:
++            os.mkdir(target.name, dir_fd=parent)
++        except FileExistsError:
++            pass
++        parent = os.open(target.name, directory, dir_fd=parent)
++        stack.callback(os.close, parent)
++        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
++        with os.fdopen(os.open(name, flags, 0o666, dir_fd=parent), "w", encoding="utf-8") as output:
++            created = os.fstat(output.fileno())
++            if not stat.S_ISREG(created.st_mode) or created.st_nlink != 1:
++                raise ValueError("S5: unsafe output inode")
+             output.write(text)
+-    return list(fragments)
++    return [target / name]
+ 
+ 
+ # M2 has already checked the frozen A1 digest and rewritten the call graph.
+@@ -526,24 +577,63 @@
+     return _edit(fragment, _mask(fragment), edits)
+ 
+ 
+-def _fenced_lookup(fragment, read):
++def _pin_narrow_site(src, code):
++    """Require the C02 v9 header M2 actually embedded, not a similarly named gate."""
++    start = _one(src, "// ---- 07 C02 light07 semantics v9 ")
++    footer = "// ---- end light07 v9 ----"
++    end = _one(src, footer) + len(footer)
++    site = _one(code, "inline bool l07_site_open(")
++    if not start < site < end < _one(code, "inline int sun219_checked_abi("):
++        raise ValueError("S5: misplaced C02 gate")
++    # M2 normalizes the header's terminal newline at the splice.
++    header = src[start:end].encode("utf-8")
++    digest = "6f59d1288ad6197235ee3489964bae950474a61263ace81297bc40c7cf353c23"
++    if all(sha256(text).hexdigest() != digest for text in (header + b"\n", header)):
++        raise ValueError("S5: unknown C02 domain contract")
++    # _variant requires the exact _e57 = g.sun and gated seven-argument call.
++    # _shared_guards has already pinned the public S4 result and its exporter.
++    _one(code, "inline int s4_finish_min07(")
++    _s4_anchor(code, "metal::any(sun != metal::uint3(dir[0], dir[1], dir[2]))")
++    _s4_anchor(code, "if (dir[16] != frame.x || dir[17] != frame.y ||")
++
++
++def _fenced_lookup(fragment, read, narrow):
+     """Only after _variant and _shared_guards pin the seven unchanged arguments."""
+     if read not in (_READ_MIN_ABI, _READ_LAZY):
+         raise ValueError("S5: expected one residual reader")
+-    fragment = _edit(fragment, _mask(fragment), (
+-        ("inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {",
+-         "inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, float sunw, float rt) {"),
+-        ("    const uint optics = as_type<uint>(g.optics.x);\n"
+-         "    const metal::float4 sun = g.sun;\n"
+-         "    const uint power = as_type<uint>(sun.w);",
+-         "    const uint optics = as_type<uint>(rt);\n"
+-         "    const uint power = as_type<uint>(sunw);"),
+-        ("        metal::any(bits != as_type<metal::uint3>(sun.xyz)) ||\n", ""),
+-    ))
++    signature = "inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, constant Globals& g) {"
++    inputs = ("    const uint optics = as_type<uint>(g.optics.x);\n"
++              "    const metal::float4 sun = g.sun;\n"
++              "    const uint power = as_type<uint>(sun.w);")
++    identity = "        metal::any(bits != as_type<metal::uint3>(sun.xyz)) ||\n"
++    if narrow:
++        # Only lazy's sameField gate can release the power argument. C02
++        # already checked origin, optics and power on this very invocation.
++        if read != _READ_LAZY:
++            raise ValueError("S5: missing same-field admission")
++        edits = (
++            (signature, "inline bool s5_ray_ok(metal::float3 ray) {"),
++            (inputs + "\n"
++             "    if (optics <= 0x3f000000u || optics >= 0x7f800000u ||\n"
++             "        power < 0x00800000u || power >= 0x7f800000u) return false;\n", ""),
++            ("        metal::any(mag.xz >= metal::uint2(0x40000000u)) ||\n" + identity +
++             "        metal::any((as_type<metal::uint3>(o) & mask) >= metal::uint3(0x47000000u)))",
++             "        metal::any(mag.xz >= metal::uint2(0x40000000u)))"),
++        )
++        args = "ray"
++    else:
++        edits = (
++            (signature, "inline bool s5_ray_ok(metal::float3 o, metal::float3 ray, float sunw, float rt) {"),
++            (inputs, "    const uint optics = as_type<uint>(rt);\n"
++                     "    const uint power = as_type<uint>(sunw);"),
++            (identity, ""),
++        )
++        args = "o, ray, sunw, optics"
++    fragment = _edit(fragment, _mask(fragment), edits)
+     # Neither the S4 record nor the allMin address crosses this call.
+     tail = ("const int proof07 = " + read[len("return "):] + "\n"
+             "    if (proof07 != 3) return proof07;\n"
+-            "    return s5_ray_ok(o, ray, sunw, optics) ? 3 : 0;")
++            "    return s5_ray_ok(" + args + ") ? 3 : 0;")
+     return fragment, tail
+ 
+ 
+@@ -577,7 +667,8 @@
+             "    }\n")
+ 
+ 
+-def _scoped(src, code, original, branch, fragment, outline, read, compact, live, gate):
++def _scoped(src, code, original, branch, fragment, outline, read, compact, live, gate,
++            narrow_proof):
+     """Consume the return value of the lookup in a switch.
+ 
+     Keep the actual M2/C02 predicate and all seven arguments verbatim.
+@@ -598,7 +689,10 @@
+         fenced = compact and outline
+         edits = []
+         if fenced:
+-            fragment, read = _fenced_lookup(fragment, read)
++            narrow = read == _READ_LAZY and narrow_proof is not False
++            if narrow:
++                _pin_narrow_site(src, code)
++            fragment, read = _fenced_lookup(fragment, read, narrow)
+         if gate is not None:
+             # R17 live + outline and R18 deferred near: load after the flags
+             # gate, use it for both admission and the one selected S4 read.
+@@ -646,23 +740,26 @@
+ 
+ def with_branch(src: str, *, branch="off", outline_fence=False, s5_prune=False,
+                 live=False, s5_scope=False, lazy=False, s5_compact=False,
+-                direct_residual=None, defer_nearest=None) -> str:
++                direct_residual=None, defer_nearest=None, narrow_proof=None) -> str:
+     """One M2 post-transform. Split preserves the original town_sun computation."""
+     return with_floor(src, s5_branch=branch, outline_fence=outline_fence, s5_prune=s5_prune,
+                       live=live, s5_scope=s5_scope, lazy=lazy, s5_compact=s5_compact,
+-                      direct_residual=direct_residual, defer_nearest=defer_nearest)
++                      direct_residual=direct_residual, defer_nearest=defer_nearest,
++                      narrow_proof=narrow_proof)
+ 
+ 
+ def with_floor(src: str, *, enabled: bool = False, outline_fence: bool = False,
+                s5_ctx: bool = False, s5_prune: bool = False,
+                s5_compact: bool = False, s5_min: bool = False,
+                s5_branch: str = "off", live: bool = False, s5_scope: bool = False,
+-               lazy: bool = False, direct_residual=None, defer_nearest=None) -> str:
++               lazy: bool = False, direct_residual=None, defer_nearest=None,
++               narrow_proof=None) -> str:
+     """Use exactly the same option resolution as M2 preflight."""
+     branch = validate_options(enabled=enabled, outline_fence=outline_fence, s5_ctx=s5_ctx,
+                               s5_prune=s5_prune, s5_compact=s5_compact, s5_min=s5_min,
+                               s5_branch=s5_branch, live=live, s5_scope=s5_scope, lazy=lazy,
+-                              direct_residual=direct_residual, defer_nearest=defer_nearest)
++                              direct_residual=direct_residual, defer_nearest=defer_nearest,
++                              narrow_proof=narrow_proof)
+     live = live or s5_scope
+     if branch == "off":
+         return src
+@@ -687,7 +784,7 @@
+         fragment = _shared_guards(code, fragment, lazy, defer)
+     if live or s5_compact or defer:
+         return _scoped(src, code, original, branch, fragment, outline_fence, read,
+-                       s5_compact, live, gate if direct or defer else None)
++                       s5_compact, live, gate if direct or defer else None, narrow_proof)
+     # Apply attributes at the original splice. Never rediscover a transformed
+     # call or rename M2's seven-argument function in the post callback.
+     if outline_fence and branch == "near":

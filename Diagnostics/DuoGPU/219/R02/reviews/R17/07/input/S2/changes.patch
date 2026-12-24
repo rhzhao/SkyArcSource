@@ -1,0 +1,247 @@
+--- a/lower.rs
++++ b/lower.rs
+@@ -1,4 +1,4 @@
+-//! R16 S2. Single opaque city-AS face over an expanded closed cell.
++//! R17 S2. Single opaque city-AS face over an expanded closed cell.
+ //! Completed empty rows travel in the original pair of fine planes.
+ //! Either S3 or raster_dusk must include EVERY possible hit in S1's upper.
+ use super::dirty::Upload;
+@@ -21,6 +21,9 @@
+ pub const STRIP_REUSE: bool = false;
+ /// No new assembly bit. Turning LOCAL_DUSK off restores R9 page order.
+ pub const TIGHT_DUSK: bool = LOCAL_DUSK && PAGE_DUSK && STRIP_REUSE;
++// Local assembly rollback only. No change to the submitted table or ticket.
++pub const LEGACY_DUSK_SCRATCH: bool = false;
++const SHORT_SCRATCH: bool = TIGHT_DUSK && !LEGACY_DUSK_SCRATCH;
+ /// Upper bound on the private page vector's payload per active worker.
+ pub const DUSK_PAGE_BUDGET: usize = 2 * 1024 * 1024;
+ 
+@@ -630,6 +633,10 @@
+         1 => 2,
+         2..=4 => 5,
+         5..=16 => 17,
++        // One summary word plus exactly 24 / 48 occupancy words for
++        // 64 fine rows of the anisotropic / isotropic dusk layout.
++        17..=24 if SHORT_SCRATCH => 25,
++        25..=48 if SHORT_SCRATCH => 49,
+         17..=128 => 130,
+         _ => FULL_MASK,
+     }
+@@ -644,11 +651,44 @@
+     Ok(())
+ }
+ 
+-/// Check a whole P2 CSR once before launching indexed workers. P2 owns
+-/// the projection/epoch proof for band, including off-grid faces [1, 0].
+-/// Membership and strict order give a subset of the required (band, id)
+-/// pairs without duplicates. Equal cardinality then rules out omissions,
+-/// including an incorrect empty band. No per-band counts or copies.
++// The standard 64-row jobs use 16 or 32 bands. Replay P2's scatter
++// against its immutable result, without reprojecting any point. The
++// caller has already checked the offset partition and face count.
++const REPLAY_BANDS: usize = 32;
++
++#[inline(never)]
++fn replay_bands(band: &[[u16; 2]], start: &[u32], list: &[u32]) -> Result<(), Fault> {
++    let count = start.len() - 1;
++    let mut cursors = [0u32; REPLAY_BANDS];
++    let next = &mut cursors[..count];
++    next.copy_from_slice(&start[..count]);
++    let ends = &start[1..];
++    for (id, &[lo, hi]) in band.iter().enumerate() {
++        if [lo, hi] == [1, 0] {
++            continue;
++        }
++        if lo > hi || usize::from(hi) >= count {
++            return Err(Fault::Check);
++        }
++        for row in usize::from(lo)..=usize::from(hi) {
++            let at = next[row];
++            // Check the end of THIS row before looking at the next id.
++            // A matching id at the start of the next row is not evidence.
++            if at >= ends[row] || list.get(at as usize).copied() != Some(id as u32) {
++                return Err(Fault::Check);
++            }
++            next[row] = at + 1; // at < ends[row] <= u32::MAX
++        }
++    }
++    if &*next != ends {
++        return Err(Fault::Check);
++    }
++    Ok(())
++}
++
++/// Shared day/dusk gate called once by the owner of the job borrow.
++/// P2 must pin the exact original stream, view, row height and snapshot
++/// behind band. These intervals alone cannot authenticate their source.
+ pub fn check_dusk_csr(
+     grid: [u32; 2], strip_rows: u32, vertices: usize,
+     band: &[[u16; 2]], start: &[u32], list: &[u32],
+@@ -661,6 +701,17 @@
+     {
+         return Err(Fault::Size);
+     }
++    // Validate the complete partition first, including repeated offsets
++    // in a run of empty bands. Each face can occur at most once per row.
++    if start.windows(2).any(|p| p[1] < p[0] || (p[1] - p[0]) as usize > band.len()) {
++        return Err(Fault::Check);
++    }
++    if count <= REPLAY_BANDS {
++        return replay_bands(band, start, list);
++    }
++    // Many narrow bands: retain the R16 constant-space proof. Strict
++    // order plus membership gives a duplicate-free subset. Equal size
++    // proves equality, including rows with no expected members.
+     let mut expected = 0usize;
+     for &[lo, hi] in band {
+         if [lo, hi] == [1, 0] {
+@@ -702,11 +753,21 @@
+     {
+         return Err(Fault::Grid);
+     }
++    // P2 issues complete full-width strips (the tail can be shorter).
++    // S6 local repairs are exactly one page row high. Do not silently
++    // accept an arbitrary sub-rectangle just because its band is empty.
++    let row = rect.y0 / strip_rows;
++    let first = row * strip_rows;
++    let last = first + (grid[1] - first).min(strip_rows);
++    let whole = rect.x0 == 0 && rect.x1 == grid[0] && rect.y0 == first && rect.y1 == last;
++    if !whole && rect.y1 - rect.y0 != PAGE_SIDE {
++        return Err(Fault::Grid);
++    }
+     let count = grid[1].div_ceil(strip_rows) as usize;
+     if start.len() != count + 1 || start[0] != 0 || start[count] as usize != list.len() {
+         return Err(Fault::Size);
+     }
+-    let i = (rect.y0 / strip_rows) as usize;
++    let i = row as usize;
+     if (i > 0 && start[i - 1] > start[i])
+         || (i + 1 < count && start[i + 1] > start[i + 2])
+     {
+@@ -732,7 +793,8 @@
+ }
+ 
+ /// Preflight one non-fused dusk page worker, before bins or strips exist.
+-/// A large ordinary strip may leave heap capacity live for a smaller run.
++/// Short scratch releases ordinary storage before the masked stack frame.
++/// Legacy scratch can retain it for a smaller run.
+ /// X and Y are layout axes, never sorted by pitch or physical distance.
+ pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault> {
+     check_bands(grid, strip_rows)?;
+@@ -740,8 +802,13 @@
+         .checked_mul((grid[1].min(strip_rows) / PAGE_SIDE) as usize).ok_or(Fault::Size)?;
+     let heap = dusk_peak_bytes_checked(pages)?;
+     let scan = scan_bytes(pages.min(MAX_WORDS * 64))?;
+-    let bytes = WORKER.checked_add(RESOLVE).and_then(|n| n.checked_add(heap))
+-        .and_then(|n| n.checked_add(scan)).ok_or(Fault::Size)?;
++    let extra = if SHORT_SCRATCH {
++        heap.max(scan)
++    } else {
++        heap.checked_add(scan).ok_or(Fault::Size)?
++    };
++    let bytes = WORKER.checked_add(RESOLVE).and_then(|n| n.checked_add(extra))
++        .ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
+@@ -781,12 +848,20 @@
+         }
+     }
+     let slots = RESOLVE.checked_mul(active.min(workers)).ok_or(Fault::Size)?;
+-    let mut bytes = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
++    let fixed = WORKER.checked_mul(workers).and_then(|n| n.checked_add(slots))
+         .ok_or(Fault::Size)?;
++    let mut extra = 0usize;
+     for (sum, largest) in [heap, scan] {
+         let cap = largest.checked_mul(workers).ok_or(Fault::Size)?;
+-        bytes = bytes.checked_add(sum.min(cap)).ok_or(Fault::Size)?;
++        extra = extra.checked_add(sum.min(cap)).ok_or(Fault::Size)?;
+     }
++    // Different workers can use different paths simultaneously. Bound
++    // each by the larger class, not max(total_heap, total_scan).
++    if SHORT_SCRATCH {
++        let cap = heap.1.max(scan.1).checked_mul(workers).ok_or(Fault::Size)?;
++        extra = extra.min(cap);
++    }
++    let bytes = fixed.checked_add(extra).ok_or(Fault::Size)?;
+     u64::try_from(bytes).map_err(|_| Fault::Size)
+ }
+ 
+@@ -1726,7 +1801,7 @@
+ /// Borrow a complete, ordered, nonempty P2 band (see dusk_band)
+ /// of original triangle ids and the immutable AS stream directly. Only
+ /// the owner can establish band completeness and the live ticket. Empty
+-/// authorised bands must take P2::empty_planes, not this entry.
++/// authorised bands are resolved by S3 Indexed::raster_strip.
+ pub fn raster_dusk_indexed(
+     view: &View, tris: &[V], ids: &[u32], rect: Rect,
+     hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+@@ -1764,11 +1839,19 @@
+             pad: dusk_pad(view), pitch: [view.dx, view.dy],
+         };
+         if storage != 0 {
++            // No page or cursor is borrowed here. End ownership of any
++            // retained wide-strip vector BEFORE entering tight (noinline).
++            // clear() alone would keep both payloads live on this worker.
++            if SHORT_SCRATCH && scratch.pages.capacity() != 0 {
++                scratch.pages = Vec::new();
++            }
+             let floor = all_min.as_deref_mut();
+             match storage {
+                 2 => dst.tight::<2>(view, floor)?,
+                 5 => dst.tight::<5>(view, floor)?,
+                 17 => dst.tight::<17>(view, floor)?,
++                25 => dst.tight::<25>(view, floor)?,
++                49 => dst.tight::<49>(view, floor)?,
+                 130 => dst.tight::<130>(view, floor)?,
+                 FULL_MASK => dst.tight::<FULL_MASK>(view, floor)?,
+                 _ => return Err(Fault::Size),
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R16 S2. Install only the pinned lower.rs adjacent to this module."""
++"""R17 S2. Install only the pinned lower.rs adjacent to this module."""
+ 
+ from hashlib import sha256
+ from pathlib import Path
+@@ -18,8 +18,8 @@
+     payload = script.with_name("lower.rs")
+     code = _local(script)
+     body = _local(payload)
+-    if not code.startswith(b'"""R16 S2.') or not body.startswith(b"//! R16 S2."):
+-        raise ValueError("S2 requires both R16 sources")
++    if not code.startswith(b'"""R17 S2.') or not body.startswith(b"//! R17 S2."):
++        raise ValueError("S2 requires both R17 sources")
+     # M2 pins the manifest as well as both sources before loading the module.
+     # Do not search peer trees, even if one file is absent from this snapshot.
+     manifest = _local(script.with_name("sources.sha256")).decode("ascii").splitlines()
+@@ -88,9 +88,11 @@
+ 
+ 
+ def apply(root: Path, *, work=None, src=None, d=None, local_dusk: bool = False, page_dusk: bool = False,
+-          strip_reuse: bool = False):
++          strip_reuse: bool = False, legacy_dusk_scratch: bool = False):
+     if strip_reuse and not page_dusk:
+         raise ValueError("S2 strip_reuse requires page_dusk")
++    if legacy_dusk_scratch and not (local_dusk and page_dusk and strip_reuse):
++        raise ValueError("S2 legacy_dusk_scratch applies only to the tight dusk path")
+     d, root = _clone(root, work, src, d)
+     snapshot = _snapshot()
+     body = snapshot[1]
+@@ -102,7 +104,8 @@
+     if _snapshot() != snapshot:
+         raise ValueError("S2 changed during assembly")
+     for name, enabled in ((b"LOCAL_DUSK", local_dusk), (b"PAGE_DUSK", page_dusk),
+-                          (b"STRIP_REUSE", strip_reuse)):
++                          (b"STRIP_REUSE", strip_reuse),
++                          (b"LEGACY_DUSK_SCRATCH", legacy_dusk_scratch)):
+         marker = b"pub const " + name + b": bool = false;"
+         if type(enabled) is not bool or body.count(marker) != 1:
+             raise ValueError("S2 requires unique default-off dusk selectors")
+--- a/sources.sha256
++++ b/sources.sha256
+@@ -1,2 +1,2 @@
+-205b092a62d6a279225e8636a15079a11b42cd87cd30cacd2c45c5851b2fce67 patch.py
+-8f60c5ab889d4e4a93101519ec7ca8f3e4e307b13caea171c1a34f7bb90c98bd lower.rs
++439774d8eba7b1efb38427b7bc6756333455ed116d65425636245b0182b9aaa2 patch.py
++bd3c8787606a4207411727ac1003b1aa14bbe5d185ff2b9f50e936798e3b66e7 lower.rs

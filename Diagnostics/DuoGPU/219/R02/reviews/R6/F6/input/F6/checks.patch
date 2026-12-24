@@ -1,0 +1,167 @@
+--- a/assemble.sh
++++ b/assemble.sh
+@@ -4,7 +4,7 @@
+ export TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
+ mkdir -p "$TMPDIR" evidence
+ D=/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02
+-M=$D/jobs/MSL/R4/M1
++M=$D/jobs/MSL/R5/M1
+ A=$D/baseline/A1
+ for branch in main zero lifetime profile rough; do
+ dir="$PWD"; flags=(); modes=(split on)
+--- a/check.py
++++ b/check.py
+@@ -9,7 +9,7 @@
+ import patch
+ 
+ HERE = Path(__file__).resolve().parent
+-D = next(p for p in HERE.parents if (p/'baseline/A1.sha256').is_file())
++D = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02')
+ BASE = D / 'baseline'
+ LIBS = ['hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night']
+ 
+@@ -218,6 +218,20 @@
+     draw=reference[reference.index('let aircraft = !map'):reference.index('let detail = if v.preview')]
+     assert patch.dispatch(reference+draw,pipe,reference)==2
+     expect_error(patch.dispatch,reference+draw+extras[4],pipe,reference)
++    anchor = 'self.bind(e, &rev, t);'
++    assert reference.count(anchor)==1
++    protected = ['0b101','0o5u64','0x_0_5_u64','00_5usize','(0b_0101_u32)',
++                 '12','012u64','0xC','0x_0c_u64','0b11_00','0o14u64','slot::PAINT_49']
++    unrelated = ['0b100','0o15u64','0x1_5','1_20u64']
++    for copies, src in enumerate([reference,reference+draw],1):
++        def override(arg):
++            return src.replace(anchor,anchor+' e.set_fragment_texture('+arg+', None);')
++        for arg in protected:
++            expect_error(patch.dispatch,override(arg),pipe,reference)
++        for arg in unrelated:
++            assert patch.dispatch(override(arg),pipe,reference)==copies
++        print('dispatch copies',copies,'rejected',protected,'accepted',unrelated)
++    expect_error(patch.dispatch,reference.replace('e.set_fragment_bytes(1,','e.set_fragment_bytes(2,'),pipe,reference)
+     print('extra caster/depth/slot copies rejected, shared shadow + two body dispatches accepted')
+     for name in patch.SHADOW:
+         body=patch.block(original,name)
+@@ -234,7 +248,7 @@
+ 
+ 
+ def main():
+-    sys.path.insert(0, str(D / 'jobs/MSL/R4/M1'))
++    sys.path.insert(0, str(D / 'jobs/MSL/R5/M1'))
+     import msl219
+     print('M1 sha256', sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals = {n: (BASE / 'A1' / (n + '.metal')).read_bytes().decode() for n in LIBS + ['apple', 'post']}
+@@ -254,7 +268,7 @@
+         digest, name = line.split('  ', 1)
+         if name in ('graphics/external_aircraft.rs','graphics/native_shaders.rs','graphics/shaders/air.wgsl',
+                     'graphics/shaders/deck.wgsl','graphics/src/apple/frame.rs','graphics/src/apple/scene.rs',
+-                    'graphics/src/apple/trace.rs','graphics/src/apple/pipeline.rs'):
++                    'graphics/src/apple/inputs.rs','graphics/src/apple/trace.rs','graphics/src/apple/pipeline.rs'):
+             assert sha256((BASE / 'src218' / name).read_bytes()).hexdigest() == digest
+             print('verified', name, digest)
+     rejection_checks(originals['hardware'], (BASE/'src218/graphics/src/apple/scene.rs').read_text())
+@@ -273,9 +287,7 @@
+             'g.climate.x','0.0f').replace('g.atmosphere.x','0.0f')
+         flags = msl219.check_texts(originals, outputs, mode)
+         issues = [f for f in flags if f['level'] != 'INFO']
+-        assert len(issues)==(0 if mode=='off' else len(LIBS)) and all(
+-            f['level']=='WARN' and f['cat']=='丢弃' and f['where']=='canopy_fs'
+-            and '静态路径 1 → 1' in f['msg'] for f in issues),issues
++        assert not issues, issues
+         print('M1', mode, 'FAIL=0 WARN=',len(issues), issues)
+         if mode in ('split','on'):
+             print('CPU', mode, flush=True)
+--- a/check_groups.py
++++ b/check_groups.py
+@@ -28,6 +28,8 @@
+             sources.extend(sorted(p.name for p in HERE.glob('*.msl')))
+         else:
+             sources.extend([branch+'/patch.py','profile/selector.rs' if branch=='profile' else 'trial.py'])
++        if branch=='profile':
++            sources.append('profile/bound.rs')
+         inputs={n:group.digest((HERE/n).read_bytes()) for n in sources}
+         assembled=code.apply(root)
+         for mode in ('split','on'):
+@@ -47,27 +49,9 @@
+             assert all((b'function_constant(' in data)==(branch=='profile' and n!='night.metal') for n,data in by_name.items())
+             tables[tag]=dict(sources=inputs,libraries=hashes)
+             instances[tag]=by_name
+-            if branch!='rough':
+-                for n, data in by_name.items():
+-                    if n=='night.metal':
+-                        continue
+-                    old=(check.D/'reviews/R4/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
+-                    if branch=='profile':
+-                        assert data==old
+-                        continue
+-                    text=data.decode()
+-                    if branch=='main' and mode=='on':
+-                        surface='s'
+-                    else:
+-                        surface='s_2'
+-                    for x in ('x','y'):
+-                        ident='f6_d'+x
+-                        expr='metal::dfd'+x+'(s_2.p)'
+-                        text=text.replace('\n    const metal::float3 '+ident+' = '+expr+';','')
+-                        text=text.replace(',\n    const metal::float3 '+ident,'')
+-                        text=text.replace(', '+ident,'')
+-                        text=text.replace(ident,'metal::dfd'+x+'('+surface+'.p)')
+-                    assert text.encode()==old,(branch,mode,n)
++            for n,data in by_name.items():
++                old=(check.D/'reviews/R5/F6/input/F6'/dest.relative_to(HERE)/n).read_bytes()
++                assert data==old,(branch,mode,n)
+     raw=(json.dumps(tables,sort_keys=True,indent=2)+'\n').encode()
+     path=HERE/'groups.json'
+     if write and not path.exists():
+@@ -134,6 +118,8 @@
+             with mock.object(Path,'read_bytes',lambda p: read(p)+(b'!' if p==HERE/'patch.py' else b'')):
+                 bad.append(trial())
+             if profile:
++                with mock.object(Path,'read_bytes',lambda p: read(p)+(b'!' if p==HERE/'profile/bound.rs' else b'')):
++                    bad.append(trial())
+                 bad.extend([trial(r=active),trial(r=ready|{('night',0)}),
+                             trial(r=list(ready-{('hardware',values[0])})+[('hardware',bool(values[0]))])])
+                 if tag=='profile/split':
+@@ -148,10 +134,10 @@
+                 assert not fail.dedicated_libraries and not fail.required_constants
+             print(platform,tag,len(ready),'required ready,',len(bad),'whole-group negatives -> A, night original / candidate optional, constants',values if profile else ())
+         print(platform,'off, RT disabled, damaged apple/post, manifest, stale/unready A1 -> hold checked')
+-    for name in ['scene','pipeline','trace','frame']:
++    for name in ['scene','pipeline','trace','frame','inputs']:
+         rel='graphics/src/apple/'+name+'.rs'
+         print('clone',rel,group.digest((root/rel).read_bytes()))
+-    print('A1, R4 four active sources per existing set identical after restoring two derivative locals; all night=A1. All M1 disk and regenerated groups match')
++    print('A1, R5 all 45 files byte-identical; all night=A1. All M1 disk and regenerated groups match')
+ 
+ 
+ if __name__=='__main__':
+--- a/check_trials.py
++++ b/check_trials.py
+@@ -5,7 +5,7 @@
+ import patch
+ 
+ def run():
+-    sys.path.insert(0, str(check.D/'jobs/MSL/R4/M1'))
++    sys.path.insert(0, str(check.D/'jobs/MSL/R5/M1'))
+     import msl219,apply219
+     print('M1',check.sha256(Path(msl219.__file__).read_bytes()).hexdigest())
+     originals={n:(check.BASE/'A1'/(n+'.metal')).read_text() for n in check.LIBS+['apple','post']}
+@@ -22,7 +22,7 @@
+             tag='// duo219 F1 on\n'
+             for mode,result in [('split',split),('on',b)]:
+                 orthogonal=fn(tag+a,mode)
+-                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R5 ')
++                assert orthogonal==tag+result.replace('// duo219 F6 ','// F6 R6 ')
+                 assert orthogonal.count('// duo219 ')==1
+                 check.expect_error(fn,tag+tag+a,mode)
+             check.stage_guard(b)
+@@ -44,10 +44,6 @@
+             check.expect_error(fn,a.replace(text,text.replace('{','{ ',1)))
+             print(trial,lib,check.sha256(b.encode()).hexdigest(), 'isolated, orthogonal marker and dependencies checked')
+         warnings=[i for i in msl219.check_texts(originals,test,'on') if i['level']!='INFO']
+-        canopy=[w for w in warnings if w['level']=='WARN' and w['cat']=='丢弃'
+-                and w['where']=='canopy_fs' and '静态路径 1 → 1' in w['msg']]
+-        assert len(canopy)==len(check.LIBS), warnings
+-        warnings=[w for w in warnings if w not in canopy]
+         if trial!='lifetime':
+             expected={(n,k) for n in check.LIBS for k in ('air_fs','skin_fs')}
+             assert len(warnings)==len(expected)

@@ -1,0 +1,187 @@
+--- a/index.rs
++++ b/index.rs
+@@ -1,5 +1,5 @@
+ //! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.
+-//! R27 bounds private allocations and uses P1's readable depth domain at every proof.
++//! R28 requires the caller's worker for every metered dusk page raster.
+ //! P2 owns the job and leases. Direct jobs use S6's ledger as their only slot list.
+ //! No GPU reads, publication, release, or independently generated epoch here.
+ //! Both frozen hosts initialise via Scope::All, regardless of the backend.
+@@ -30,9 +30,10 @@
+         .and_then(|n| u64::try_from(n).ok()).ok_or(Fault::Size)
+ }
+ 
+-/// Actual backing bytes of all returned (or still idle) worker vectors.
+-/// A snapshot, not a high-water mark. Do not mix the CSR columns, the
+-/// outer Vec descriptors, worker fixed costs or the writer into this sum.
++/// Actual backing bytes [planes, gathered points] of this loan. Sample
++/// with all columns present, including idle ones, before checkout/retire
++/// and after join. A snapshot cannot replace growth records in between.
++/// Keep CSR, outer descriptors, fixed worker costs and writer separate.
+ pub fn worker_payload_bytes(
+     planes: &[(Vec<f32>, Vec<f32>, Vec<f32>)], gather: &[Vec<V>],
+ ) -> Result<[u64; 2], Fault> {
+@@ -58,9 +59,8 @@
+ pub fn prepare_worker_column<T>(
+     column: &mut Vec<T>, need: usize, limit: u64, peak: &mut u64,
+ ) -> Result<(), Fault> {
+-    let old = payload::<T>(column.capacity())?;
+-    *peak = (*peak).max(old);
+-    if *peak > limit || payload::<T>(need)? > limit {
++    *peak = (*peak).max(payload::<T>(column.capacity())?);
++    if *peak == u64::MAX || *peak > limit || payload::<T>(need)? > limit {
+         return Err(Fault::Budget);
+     }
+     column.clear();
+@@ -68,9 +68,11 @@
+         // Drop before reserve. Unlike realloc there is no interval
+         // with both the previous and replacement allocations live.
+         *column = Vec::new();
+-        column.try_reserve_exact(need).map_err(|_| Fault::Budget)?;
++        let reserved = column.try_reserve_exact(need);
++        // Record the actual capacity before either error exit. Never
++        // let a failed reservation be reported as a successful zero.
+         *peak = (*peak).max(payload::<T>(column.capacity())?);
+-        if *peak > limit || column.capacity() < need {
++        if reserved.is_err() || *peak > limit || column.capacity() < need {
+             return Err(Fault::Budget);
+         }
+     }
+@@ -392,28 +394,46 @@
+     Ok(())
+ }
+ 
++/// Gathered, nonempty input. P2 keeps one charged worker for its entire
++/// loop, including exits on invalid input, cancellation and empty bands.
++/// STRIP_REUSE only controls retention and indexed eligibility.
++#[allow(clippy::too_many_arguments)]
++pub fn raster_strip_with_worker(
++    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
++    all_min: Option<&mut [f32]>, fused: bool, scratch: &mut lower::DuskScratch,
++) -> Result<[u64; 2], Fault> {
++    let result = raster(view, tris, rect, hi, lo, all_min, fused, Some(&mut *scratch));
++    if result.is_err() {
++        // reset records the current high-water before dropping pages.
++        scratch.reset();
++    }
++    result
++}
++
++/// Compatibility calls have no worker loan. They remain valid for
++/// ordinary split and fused paths, and refuse a metered page request.
+ pub fn raster_strip(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+ ) -> Result<[u64; 2], Fault> {
+-    raster(view, tris, rect, hi, lo, None, false)
++    raster(view, tris, rect, hi, lo, None, false, None)
+ }
+ 
+ pub fn raster_strip_with_min(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: &mut [f32],
+ ) -> Result<[u64; 2], Fault> {
+-    raster(view, tris, rect, hi, lo, Some(all_min), false)
++    raster(view, tris, rect, hi, lo, Some(all_min), false, None)
+ }
+ 
+ pub fn raster_strip_fused(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+ ) -> Result<[u64; 2], Fault> {
+-    raster(view, tris, rect, hi, lo, None, true)
++    raster(view, tris, rect, hi, lo, None, true, None)
+ }
+ 
+ pub fn raster_strip_fused_with_min(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: &mut [f32],
+ ) -> Result<[u64; 2], Fault> {
+-    raster(view, tris, rect, hi, lo, Some(all_min), true)
++    raster(view, tris, rect, hi, lo, Some(all_min), true, None)
+ }
+ 
+ fn reject_planes(hi: &mut [f32], lo: &mut [f32], floor: Option<&mut [f32]>) {
+@@ -588,7 +608,7 @@
+                 return Err(Fault::Grid);
+             }
+         } else {
+-            if !lower::PAGE_DUSK || !lower::STRIP_REUSE {
++            if !lower::dusk_metered(day, false) || !lower::STRIP_REUSE {
+                 return Err(Fault::Check);
+             }
+             // Structural guard, including empty bands. Active-light
+@@ -696,7 +716,8 @@
+     hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+     scratch: &mut lower::DuskScratch,
+ ) -> Result<[u64; 2], Fault> {
+-    if !lower::PAGE_DUSK || !lower::STRIP_REUSE || ids.is_empty() {
++    let metered = day_of(view.s).is_some_and(|day| lower::dusk_metered(day, false));
++    if !metered || !lower::STRIP_REUSE || ids.is_empty() {
+         scratch.reset();
+         reject_planes(hi, lo, all_min);
+         return Err(if ids.is_empty() { Fault::Size } else { Fault::Check });
+@@ -710,22 +731,28 @@
+ 
+ // Both algorithms have one failure contract. Only a successful complete
+ // reduction can turn the local EMPTY identity into a geometric empty cell.
++#[allow(clippy::too_many_arguments)]
+ fn raster(
+     view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+     mut floor: Option<&mut [f32]>, fused: bool,
++    scratch: Option<&mut lower::DuskScratch>,
+ ) -> Result<[u64; 2], Fault> {
+     let result = (|| {
+         shape(rect, view.grid, hi.len(), lo.len(), floor.as_ref().map(|f| f.len()))?;
+         if tris.is_empty() || tris.len() % 3 != 0 {
+             return Err(Fault::Size);
+         }
+-        if day_of(view.s).is_none() || view_ok(view.s, view.uf, view.vf).is_err()
+-            || !upper::supported(view)
+-        {
++        let day = day_of(view.s).ok_or(Fault::Sun)?;
++        if view_ok(view.s, view.uf, view.vf).is_err() || !upper::supported(view) {
+             return Err(Fault::Grid);
+         }
+-        if !fused && lower::PAGE_DUSK && day_of(view.s) == Some(false) {
+-            return lower::raster_dusk(view, tris, rect, hi, lo, floor.as_deref_mut());
++        if lower::dusk_metered(day, fused) {
++            // Even one-shot pages need the original worker's high-water.
++            // No implicit allocation, no unmetered retry as a split strip.
++            let worker = scratch.ok_or(Fault::Budget)?;
++            return lower::raster_dusk_with_scratch(
++                view, tris, rect, hi, lo, floor.as_deref_mut(), worker,
++            );
+         }
+         hi.fill(EMPTY[0]);
+         lo.fill(EMPTY[1]);
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""R12 S3. R27 pins the source payload before applying any selection."""
++"""R12 S3. R28 pins the source payload before applying any selection."""
+ from contextlib import ExitStack
+ from hashlib import sha256
+ import os
+@@ -6,7 +6,7 @@
+ from stat import S_ISDIR, S_ISLNK, S_ISREG
+ 
+ 
+-INDEX_SHA256 = "69f67115c4214d445c8162a1f313d1fb435095587b8bdb50e6c11aef0cdea679"
++INDEX_SHA256 = "19d41c208c0c6557209c6e82e8dfa9e0c02a9bcc298bdab8c889e8303b175e26"
+ 
+ 
+ def _chain(path: Path, *, optional=False):
+@@ -48,12 +48,12 @@
+         raise ValueError("S3 requires its own patch.py and index.rs")
+     source = script.with_name("index.rs")
+     step, data = _read(script), _read(source)
+-    if not step.startswith(b'"""R12 S3. R27 ') or not data.startswith(
+-            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R27 "):
+-        raise ValueError("S3 requires adjacent R27 sources")
++    if not step.startswith(b'"""R12 S3. R28 ') or not data.startswith(
++            b"//! R02 / 07 / R12 / S3. Worker strips and a single writer into an unpublished DIR.\n//! R28 "):
++        raise ValueError("S3 requires adjacent R28 sources")
+     digest = sha256(data).hexdigest()
+     if digest != INDEX_SHA256:
+-        raise ValueError("S3 index.rs differs from the R27 payload")
++        raise ValueError("S3 index.rs differs from the R28 payload")
+     return data, (sha256(step).hexdigest(), digest)
+ 
+ 

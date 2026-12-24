@@ -1,0 +1,313 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""07/S5 R10. M2 is the only aggregator. No global mutation or host wiring.
++"""07/S5 R11. M2 is the only aggregator. No global mutation or host wiring.
+ 
+ with_branch() is M2's post-transform. with_floor() retains its R6 keys.
+ Bare A1 and the archived candidate experiment have no injection path.
+@@ -50,7 +50,7 @@
+ 
+ def _fragment(name: str) -> str:
+     text = _source(name).read_text(encoding="utf-8")
+-    if "S5 R10" not in text.partition("\n")[0]:
++    if "S5 R11." not in text.partition("\n")[0]:
+         raise ValueError("S5: mixed payload revisions")
+     return text
+ 
+@@ -72,18 +72,16 @@
+         return ""
+     src = _fragment("residual07.metal")
+     marker = "// S5_NEAR_BEGIN\n"
+-    wide = "// S5_WIDE_BEGIN\n"
+     dispatch = "// S5_DISPATCH_BEGIN\n"
+-    guard = "    // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
+-    if any(src.count(key) != 1 for key in (marker, wide, dispatch)):
++    guard = "        // S5_PRUNE if (evidence.ceiling <= cut) return 0;\n"
++    if any(src.count(key) != 1 for key in (marker, dispatch)):
+         raise ValueError("S5: residual boundary changed")
+     full, near = src.split(marker)
+     near, legacy = near.split(dispatch)
+     if branch == "full":
+         return full
+-    near, wide_body = near.split(wide)
+     leaf = "inline float s5_far_checked07("
+-    field = "    // S5_LAZY if (!sameField) return 0;\n"
++    field = "        // S5_LAZY if (!sameField) return 0;\n"
+     reader = "inline int s5_min_at07("
+     if any(near.count(key) != 1 for key in (guard, field, reader, leaf, "/*S5_GAIN*/")):
+         raise ValueError("S5: negative guard changed")
+@@ -94,7 +92,7 @@
+         near = near.replace(reader, "__attribute__((noinline)) int s5_min_at07(")
+     if s5_compact:
+         return full + near.replace(leaf, "__attribute__((noinline)) float s5_far_checked07(")
+-    return full + near + wide_body + ("" if live else legacy)
++    return full + near + ("" if live else legacy)
+ 
+ 
+ def enumeration_msl() -> str:
+@@ -202,12 +200,12 @@
+              "surfaceColors, _buffer_sizes);")
+ # The exact, gated M2 ternary is required by _variant. A rejected lane
+ # cannot yield verdict 3, including -0, a negative distance or a bad float.
+-_DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene, "
+-             "surfaceColors, _buffer_sizes);")
++_FULL_CALL = ("_e60.d = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, "
++              "surfaceColors, _buffer_sizes).d;")
++_DISTANCE = ("_e60.d = s5_distance(o07, _e57.xyz, c07, g, nativeScene);\n"
++             "        if (_e60.d < 0.0f) {\n            " + _FULL_CALL + "\n        }")
+ _RT = "__attribute__((noinline)) float s07_residual_rt_outlined("
+ _CERT = "__attribute__((noinline)) int s07_certify_outlined("
+-_FULL_CALL = ("_e60.d = s5_full_query07(o07, _e57.xyz, g, nativeScene, "
+-              "surfaceColors, _buffer_sizes);")
+ _C02_SITE = "l07_site_open(o07, _e57, g.optics.x, dist_5)"
+ _SITE_BLOCK = ("    const metal::float3 o07 = l07_origin(p_24);\n"
+                "    const int c07 = " + _C02_SITE + " ? (" + _CALL + ") : -1;\n"
+@@ -251,7 +249,7 @@
+ 
+ 
+ def _variant(code, state):
+-    """Match the R9 C02 site embedded by M2, before RT edits or outlining."""
++    """Match the C02 site embedded by M2, before RT edits or outlining."""
+     near = state == "near"
+     attached = near or state == "full"
+     call = _DISTANCE if near else _FULL_CALL if attached else _ORIGINAL
+@@ -263,8 +261,6 @@
+                 raise ValueError("S5: C02 site must precede town_sun")
+         block = _SITE_BLOCK.replace(_ORIGINAL, call)
+     anchors = ["CityHit city_query(\n", "struct M2Control07 {"]
+-    if attached:
+-        anchors.append("inline float s5_full_query07(")
+     if near:
+         anchors.extend(("inline int s5_lookup_min07(", "inline float s5_distance("))
+     anchors.append(_LOOKUP)
+@@ -272,15 +268,16 @@
+         residual = _READ_LAZY if _READ_LAZY in code else _READ_MIN_ABI
+         anchors.append(residual if near else _READ_ABI)
+     anchors.extend((_HEAD, "if (p_24.y >= (static_cast<float>(packed_1) - 8.0))",
+-                    block + _FADE))
++                    "    metal::float4 _e57 = g.sun;\n" + block + _FADE))
+     offsets = [_one(code, a) for a in anchors]
+     if offsets != sorted(offsets):
+         raise ValueError("S5: M2 call order changed")
+     counts = {"s07_certify_outlined(": 0, "s07_residual_rt_outlined(": 0,
+               "s5_try_enumerate(": 0, "s5_enumerated_distance(": 0,
+-              "s5_full_query07(": 3 if near else 2 if attached else 0,
++              "s5_full_query07(": 0, "s5_closest07(": 0,
+               "s5_far_checked07(": 2 if near else 0,
+-              "s5_closest07(": 2 if near else 0, "S5SunDistance07": 0,
++              "s5_ray_ok(": 2 if near else 0, "s5_depth07(": 4 if near else 0,
++              "S5SunDistance07": 0,
+               "s5_min_at07(": 2 if near else 0,
+               "s5_lookup_min07(": 2 if near else 0, "s5_distance(": 2 if near else 0,
+               "m2_lookup07(": 1 if state == "split" else 2}
+@@ -308,24 +305,22 @@
+ 
+ 
+ def with_outline(src: str, *, enabled: bool = False) -> str:
+-    """Outline the certificate and distance boundaries exactly once."""
++    """Outline lookup and optional nearest RT. Leave A's query untouched."""
+     _options("off", enabled)
+     if not enabled:
+         return src
+     code = _mask(src)
+-    if _DISTANCE in code:
+-        state, call, symbol = "near", _DISTANCE, "s5_distance("
+-    elif _FULL_CALL in code:
+-        state, call, symbol = "full", _FULL_CALL, "s5_full_query07("
+-    else:
++    if _FULL_CALL not in code:
+         return with_branch(src, branch="full", outline_fence=True)
+-    _variant(code, state)
+-    return _edit(src, code, (
+-        (_LOOKUP, _CERT),
+-        (_CALL, _CALL.replace("m2_lookup07(", "s07_certify_outlined(")),
+-        ("inline float " + symbol, _RT),
+-        (call, call.replace(symbol, "s07_residual_rt_outlined(")),
+-    ))
++    near = _DISTANCE in code
++    _variant(code, "near" if near else "full")
++    edits = [(_LOOKUP, _CERT),
++             (_CALL, _CALL.replace("m2_lookup07(", "s07_certify_outlined("))]
++    if near:
++        outlined = _DISTANCE.replace("s5_distance(", "s07_residual_rt_outlined(")
++        edits.append(("inline float s5_distance(", _RT))
++        edits.append((_DISTANCE, outlined))
++    return _edit(src, code, edits)
+ 
+ 
+ def _scoped(src, code, original, branch, fragment, outline, read, compact, live):
+@@ -340,37 +335,34 @@
+     if not route.startswith(prefix) or not route.endswith(" ? (" + _CALL + ") : -1;"):
+         raise ValueError("S5: unexpected lookup expression")
+     condition = route[len(prefix):-1]
+-    result = ("    S5SunDistance07 _e60;\n"
+-              "    {\n    " + origin + "\n"
++    # In live mode o07 belongs to the ray, outside the short table scope.
++    # The only table-dependent output is one distance or the retry sentinel.
++    opening = origin + "\n    {\n" if live else "    {\n    " + origin + "\n"
++    result = ("    S5SunDistance07 _e60;\n" + opening +
+               "        switch (" + condition + ") {\n"
+               "            case 1: _e60.d = 1150.0; break;\n"
+               "            case 2: _e60.d = 0.58; break;\n")
+-    if compact:
+-        # The negative sentinel is private to this scope. Neither a bad
+-        # native result nor a rejected lane can feed it to smoothstep.
++    if branch == "near":
+         result += ("            case 3:\n"
+                    "                _e60.d = s5_ray_ok(o07, _e57.xyz, g)\n"
+                    "                    ? s5_far_checked07(o07, _e57.xyz, nativeScene) : -1.0f;\n"
+-                   "                break;\n"
+-                   "            default: _e60.d = -1.0f; break;\n"
+-                   "        }\n"
+-                   "        if (_e60.d < 0.0f) {\n"
+-                   "            " + _FULL_CALL + "\n"
+-                   "        }\n")
+-    else:
+-        if branch == "near":
+-            closest = _FULL_CALL.replace("s5_full_query07(", "s5_closest07(")
+-            result += "            case 3: " + closest + " break;\n"
+-        result += ("            default: " + _FULL_CALL + " break;\n"
+-                   "        }\n")
+-    result += "    }\n"
++                   "                break;\n")
++    result += ("            default: _e60.d = -1.0f; break;\n"
++               "        }\n")
++    # A rejected site, ambiguous cell, bad code or contradictory native
++    # result reaches the original query once. Full never accepts code 3.
++    if live:
++        result += "    }\n"
++    indent = "    " if live else "        "
++    result += (indent + "if (_e60.d < 0.0f) {\n" +
++               indent + "    " + _FULL_CALL + "\n" +
++               indent + "}\n")
++    if not live:
++        result += "    }\n"
+ 
+-    if outline:
+-        functions = ["inline float s5_full_query07("]
+-        if branch == "near" and not compact:
+-            functions.append("inline float s5_closest07(")
++    if outline and branch == "near" and not compact:
+         fragment = _edit(fragment, _mask(fragment), [
+-            (fn, fn.replace("inline ", "__attribute__((noinline)) ")) for fn in functions
++            ("inline float s5_far_checked07(", "__attribute__((noinline)) float s5_far_checked07(")
+         ])
+     isolate = "__attribute__((noinline)) int m2_lookup07(" if live or outline else _LOOKUP
+     header = "struct S5SunDistance07 { float d; };\n"
+@@ -399,7 +391,10 @@
+         return src
+     original = _variant(code, "on")
+     if branch == "split":
+-        return _edit(src, code, ((original + _FADE, _SITE + _FADE),))
++        # M2's on-arm still has C02's domain contract. An admitted lane
++        # is unresolved (0), an excluded one invalid (-1). Both run A.
++        # The independent, ungated split library was handled above.
++        return _edit(src, code, ((_CALL, "0"),))
+     if branch == "near":
+         _binding(code, True)
+     if lazy and "float sunw," not in code[_one(code, _LOOKUP):_one(code, _READ_ABI)].partition(")")[0]:
+--- a/residual07.metal
++++ b/residual07.metal
+@@ -1,14 +1,5 @@
+-// 07/S5 R10. Insert after city_query and S4. The reference and fallback
+-// both execute the original opaque any-hit, then closest-hit if needed.
+-// No certificate, table contents or unverified query API enter this call.
+-inline float s5_full_query07(
+-    metal::float3 o, metal::float3 ray, constant Globals& g,
+-    metal::raytracing::primitive_acceleration_structure nativeScene,
+-    device type_15 const& surfaceColors,
+-    constant _mslBufferSizes& _buffer_sizes
+-) {
+-    return city_query(o, ray, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes).d;
+-}
++// 07/S5 R11. The fallback is the one original city_query in town_sun.
++// A helper may decline a certificate, never rerun the lookup or fallback.
+ 
+ // S5_NEAR_BEGIN
+ // M2 independently gates ALL table queries, even when S5 is absent.
+@@ -35,7 +26,9 @@
+ }
+ 
+ inline bool s5_depth07(uint bits) {
+-    return (bits & 0x7fffffffu) < 0x47800000u;
++    const uint mag = bits & 0x7fffffffu;
++    // Neither a flushed allMin nor a flushed ceiling can prove separation.
++    return mag == 0u || (mag >= 0x00800000u && mag < 0x47800000u);
+ }
+ 
+ // Lazy assembly isolates this single word load. No POOL, page, frame,
+@@ -56,20 +49,24 @@
+                            uint version/*S5_GAIN*/) {
+     if (version != 0x07219001u && version != 0x07219002u) return -1;
+     if (frame.x == 0u || frame.y == 0u || frame.z < 32u || frame.w < 4u) return -1;
+-    S07NearMin evidence = {};
+-    const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);
+-    if (c == 1 || c == 2) return c;
+-    if (c != 0) return -1;
+-    if (evidence.address < 36u || evidence.address >= frame.z) return 0;
+-    // S5_LAZY if (!sameField) return 0;
+-    if (!s5_depth07(as_type<uint>(evidence.ceiling)) ||
+-        !s5_depth07(as_type<uint>(evidence.z))) return 0;
+-
+-    const float cut = evidence.z + 966.15f;
+-    // For ceiling <= cut there is no value in (cut, ceiling]. This can
+-    // only reject an optimization, never prove a miss or a near blocker.
+-    // S5_PRUNE if (evidence.ceiling <= cut) return 0;
+-    return s5_min_at07(dir + evidence.address, cut, evidence.ceiling);
++    uint address;
++    float ceiling, cut;
++    {
++        S07NearMin evidence = {};
++        const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);
++        if (c == 1 || c == 2) return c;
++        if (c != 0) return -1;
++        if (evidence.address < 36u || evidence.address >= frame.z) return 0;
++        // S5_LAZY if (!sameField) return 0;
++        if (!s5_depth07(as_type<uint>(evidence.ceiling)) ||
++            !s5_depth07(as_type<uint>(evidence.z))) return 0;
++        cut = evidence.z + 966.15f;
++        // An empty interval rejects this optimization, never the ray.
++        // S5_PRUNE if (evidence.ceiling <= cut) return 0;
++        address = evidence.address;
++        ceiling = evidence.ceiling;
++    }
++    return s5_min_at07(dir + address, cut, ceiling);
+ }
+ 
+ // Only for verdict 3 and an admitted ray. No bound or page is an RT
+@@ -92,30 +89,13 @@
+     return -1.0f;
+ }
+ 
+-// S5_WIDE_BEGIN
+-inline float s5_closest07(
+-    metal::float3 o, metal::float3 ray, constant Globals& g,
+-    metal::raytracing::primitive_acceleration_structure nativeScene,
+-    device type_15 const& surfaceColors,
+-    constant _mslBufferSizes& _buffer_sizes
+-) {
+-    if (s5_ray_ok(o, ray, g)) {
+-        const float d = s5_far_checked07(o, ray, nativeScene);
+-        if (d >= 0.0f) return d;
+-    }
+-    return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
+-}
+-
+ // S5_DISPATCH_BEGIN
+-// Unscoped comparison only. Both variants share the two RT implementations.
++// Unscoped comparison only. A negative result requests the original call.
+ inline float s5_distance(
+     metal::float3 o, metal::float3 ray, int cert,
+     constant Globals& g,
+-    metal::raytracing::primitive_acceleration_structure nativeScene,
+-    device type_15 const& surfaceColors,
+-    constant _mslBufferSizes& _buffer_sizes
++    metal::raytracing::primitive_acceleration_structure nativeScene
+ ) {
+-    if (cert == 3)
+-        return s5_closest07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
+-    return s5_full_query07(o, ray, g, nativeScene, surfaceColors, _buffer_sizes);
++    if (cert != 3 || !s5_ray_ok(o, ray, g)) return -1.0f;
++    return s5_far_checked07(o, ray, nativeScene);
+ }

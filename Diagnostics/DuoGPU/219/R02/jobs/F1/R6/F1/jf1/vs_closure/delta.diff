@@ -1,0 +1,150 @@
+--- a/split/hardware.metal
++++ b/on/hardware.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 JF1-R3-01 vs_closure split
++// duo219 JF1-R3-01 vs_closure on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -9352,10 +9352,15 @@
+     device type_15 const& blocks,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    Survey packed_2 = Survey {a_2.p, metal::int4(a_2.normal_material.xyz, 127), a_2.u, {}, a_2.vw, static_cast<float>(a_2.normal_material.w)};
+-    MeshIn _e12 = unpack_survey(packed_2);
+-    Surface _e13 = place(_e12, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    return _e13;
++    metal::int3 n_31 = a_2.normal_material.xyz;
++    metal::float3 normal_3 = metal::all(n_31 == metal::int3(0)) ? metal::float3(0.6, -0.8, 0.0) : (static_cast<metal::float3>(n_31) / metal::float3(127.0));
++    metal::float4 payload = metal::float4(a_2.u, static_cast<metal::float2>(a_2.vw) / metal::float2(1024.0), static_cast<float>(a_2.normal_material.w));
++    metal::float4 _e384 = g.origin;
++    metal::float3 p_71 = a_2.p - _e384.xyz;
++    metal::float4 _e390 = g.eye;
++    metal::float3 local_6 = p_71 - _e390.xyz;
++    metal::float4x4 _e427 = g.vp;
++    return Surface {_e427 * metal::float4(p_71, 1.0), p_71, normal_3, payload, local_6, 3.5, metal::float2(0.0, 0.0)};
+ }
+ 
+ vertex facade_vsOutput facade_vs(
+--- a/split/daylight.metal
++++ b/on/daylight.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 JF1-R3-01 vs_closure split
++// duo219 JF1-R3-01 vs_closure on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -9348,10 +9348,15 @@
+     device type_15 const& blocks,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    Survey packed_2 = Survey {a_2.p, metal::int4(a_2.normal_material.xyz, 127), a_2.u, {}, a_2.vw, static_cast<float>(a_2.normal_material.w)};
+-    MeshIn _e12 = unpack_survey(packed_2);
+-    Surface _e13 = place(_e12, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    return _e13;
++    metal::int3 n_31 = a_2.normal_material.xyz;
++    metal::float3 normal_3 = metal::all(n_31 == metal::int3(0)) ? metal::float3(0.6, -0.8, 0.0) : (static_cast<metal::float3>(n_31) / metal::float3(127.0));
++    metal::float4 payload = metal::float4(a_2.u, static_cast<metal::float2>(a_2.vw) / metal::float2(1024.0), static_cast<float>(a_2.normal_material.w));
++    metal::float4 _e384 = g.origin;
++    metal::float3 p_71 = a_2.p - _e384.xyz;
++    metal::float4 _e390 = g.eye;
++    metal::float3 local_6 = p_71 - _e390.xyz;
++    metal::float4x4 _e427 = g.vp;
++    return Surface {_e427 * metal::float4(p_71, 1.0), p_71, normal_3, payload, local_6, 3.5, metal::float2(0.0, 0.0)};
+ }
+ 
+ vertex facade_vsOutput facade_vs(
+--- a/split/clear_dusk.metal
++++ b/on/clear_dusk.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 JF1-R3-01 vs_closure split
++// duo219 JF1-R3-01 vs_closure on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -9348,10 +9348,15 @@
+     device type_15 const& blocks,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    Survey packed_2 = Survey {a_2.p, metal::int4(a_2.normal_material.xyz, 127), a_2.u, {}, a_2.vw, static_cast<float>(a_2.normal_material.w)};
+-    MeshIn _e12 = unpack_survey(packed_2);
+-    Surface _e13 = place(_e12, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    return _e13;
++    metal::int3 n_31 = a_2.normal_material.xyz;
++    metal::float3 normal_3 = metal::all(n_31 == metal::int3(0)) ? metal::float3(0.6, -0.8, 0.0) : (static_cast<metal::float3>(n_31) / metal::float3(127.0));
++    metal::float4 payload = metal::float4(a_2.u, static_cast<metal::float2>(a_2.vw) / metal::float2(1024.0), static_cast<float>(a_2.normal_material.w));
++    metal::float4 _e384 = g.origin;
++    metal::float3 p_71 = a_2.p - _e384.xyz;
++    metal::float4 _e390 = g.eye;
++    metal::float3 local_6 = p_71 - _e390.xyz;
++    metal::float4x4 _e427 = g.vp;
++    return Surface {_e427 * metal::float4(p_71, 1.0), p_71, normal_3, payload, local_6, 3.5, metal::float2(0.0, 0.0)};
+ }
+ 
+ vertex facade_vsOutput facade_vs(
+--- a/split/nocturnal.metal
++++ b/on/nocturnal.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 JF1-R3-01 vs_closure split
++// duo219 JF1-R3-01 vs_closure on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -9349,10 +9349,15 @@
+     device type_15 const& blocks,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    Survey packed_2 = Survey {a_2.p, metal::int4(a_2.normal_material.xyz, 127), a_2.u, {}, a_2.vw, static_cast<float>(a_2.normal_material.w)};
+-    MeshIn _e12 = unpack_survey(packed_2);
+-    Surface _e13 = place(_e12, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    return _e13;
++    metal::int3 n_31 = a_2.normal_material.xyz;
++    metal::float3 normal_3 = metal::all(n_31 == metal::int3(0)) ? metal::float3(0.6, -0.8, 0.0) : (static_cast<metal::float3>(n_31) / metal::float3(127.0));
++    metal::float4 payload = metal::float4(a_2.u, static_cast<metal::float2>(a_2.vw) / metal::float2(1024.0), static_cast<float>(a_2.normal_material.w));
++    metal::float4 _e384 = g.origin;
++    metal::float3 p_71 = a_2.p - _e384.xyz;
++    metal::float4 _e390 = g.eye;
++    metal::float3 local_6 = p_71 - _e390.xyz;
++    metal::float4x4 _e427 = g.vp;
++    return Surface {_e427 * metal::float4(p_71, 1.0), p_71, normal_3, payload, local_6, 3.5, metal::float2(0.0, 0.0)};
+ }
+ 
+ vertex facade_vsOutput facade_vs(
+--- a/split/night.metal
++++ b/on/night.metal
+@@ -1,6 +1,6 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+-// duo219 JF1-R3-01 vs_closure split
++// duo219 JF1-R3-01 vs_closure on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -9349,10 +9349,15 @@
+     device type_15 const& blocks,
+     constant _mslBufferSizes& _buffer_sizes
+ ) {
+-    Survey packed_2 = Survey {a_2.p, metal::int4(a_2.normal_material.xyz, 127), a_2.u, {}, a_2.vw, static_cast<float>(a_2.normal_material.w)};
+-    MeshIn _e12 = unpack_survey(packed_2);
+-    Surface _e13 = place(_e12, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    return _e13;
++    metal::int3 n_31 = a_2.normal_material.xyz;
++    metal::float3 normal_3 = metal::all(n_31 == metal::int3(0)) ? metal::float3(0.6, -0.8, 0.0) : (static_cast<metal::float3>(n_31) / metal::float3(127.0));
++    metal::float4 payload = metal::float4(a_2.u, static_cast<metal::float2>(a_2.vw) / metal::float2(1024.0), static_cast<float>(a_2.normal_material.w));
++    metal::float4 _e384 = g.origin;
++    metal::float3 p_71 = a_2.p - _e384.xyz;
++    metal::float4 _e390 = g.eye;
++    metal::float3 local_6 = p_71 - _e390.xyz;
++    metal::float4x4 _e427 = g.vp;
++    return Surface {_e427 * metal::float4(p_71, 1.0), p_71, normal_3, payload, local_6, 3.5, metal::float2(0.0, 0.0)};
+ }
+ 
+ vertex facade_vsOutput facade_vs(

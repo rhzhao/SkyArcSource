@@ -1,0 +1,120 @@
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2922,19 +2922,18 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     bool _e18 = no_direct_sun(g);
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+         noise_tex, repeat_samp, height_tex, twilight_map);
++    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+     metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+         g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+         nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = f2_fresnel(_e169);
+-    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+         exposure_2, horizon.blend, _e166, fresnel, gloss_1);
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2922,19 +2922,18 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     bool _e18 = no_direct_sun(g);
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+         noise_tex, repeat_samp, height_tex, twilight_map);
++    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+     metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+         g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+         nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = f2_fresnel(_e169);
+-    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+         exposure_2, horizon.blend, _e166, fresnel, gloss_1);
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2926,19 +2926,18 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     bool _e18 = no_direct_sun(g);
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+         noise_tex, repeat_samp, height_tex, twilight_map);
++    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+     metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+         g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+         nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = f2_fresnel(_e169);
+-    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+         exposure_2, horizon.blend, _e166, fresnel, gloss_1);
+--- a/night.metal
++++ b/night.metal
+@@ -2923,19 +2923,18 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     bool _e18 = no_direct_sun(g);
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+         noise_tex, repeat_samp, height_tex, twilight_map);
++    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+     metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+         g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+         nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = f2_fresnel(_e169);
+-    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+         exposure_2, horizon.blend, _e166, fresnel, gloss_1);
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2923,19 +2923,18 @@
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+     metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
++    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     bool _e18 = no_direct_sun(g);
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+         noise_tex, repeat_samp, height_tex, twilight_map);
++    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+     metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+         g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+         nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = f2_fresnel(_e169);
+-    metal::float4 _e180 = g.sun;
+-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+         exposure_2, horizon.blend, _e166, fresnel, gloss_1);

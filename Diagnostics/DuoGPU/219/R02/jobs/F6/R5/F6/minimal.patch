@@ -1,0 +1,311 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F6 R4. Standalone assembly from a validated aircraft slice. No file writes."""
++"""F6 R5. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+@@ -137,6 +137,18 @@
+              'helper type or packed access: ' + name)
+     _require(body.count('metal::discard_fragment(') == {'air_fs': 2, 'canopy_fs': 1}.get(name, 0),
+              'unexpected discard count: ' + name)
++    if name == 'air_fs':
++        # The helper can discard. Keep the original unconditional position
++        # derivatives in the stage and pass their results by value.
++        for axis in ('x','y'):
++            intrinsic=f'metal::dfd{axis}('
++            expr=intrinsic+('s' if mode=='on' else arg)+'.p)'
++            _require(body.count(intrinsic)==body.count(expr)==1, 'derivative drift')
++            ident='f6_d'+axis
++            init+=f'\n    const metal::float3 {ident} = {intrinsic}{arg}.p);'
++            params.append('const metal::float3 '+ident)
++            args.append(ident)
++            body=body.replace(expr,ident)
+     declaration = ',\n    '.join(params)
+     helper = f'inline metal::float4 f6_{name}(\n    {declaration}\n) {{\n{body}\n}}'
+     call = f'f6_{name}(' + ', '.join(args) + ')'
+@@ -166,8 +178,8 @@
+ 
+ def marker(src, mode):
+     tags = re.findall(r'^// duo219 .*$', src, re.M)
+-    _require(len(tags) <= 1 and '// F6 R4 ' not in src, 'ambiguous module marker')
+-    return ('// F6 R4 ' if tags else '// duo219 F6 ') + mode + '\n'
++    _require(len(tags) <= 1 and '// F6 R5 ' not in src, 'ambiguous module marker')
++    return ('// F6 R5 ' if tags else '// duo219 F6 ') + mode + '\n'
+ 
+ 
+ def _shader_string(inner):
+@@ -300,6 +312,14 @@
+     _require(copies > 0 and all(src.count(p) == copies for p in
+              (start, draw, '&pipes.skin', 'letshock_visible=', 'plane.outfit.draw(')),
+              'cabin/ordinary/shock dispatch drift')
++    # V1 may copy the main draw, but the caster and bind definitions are
++    # shared. Reject extra readers/writers outside the validated spans.
++    for token in ('pass("Articulated aircraft sunlight"', 'jet_depth(', 'landing_depth',
++                  'self.shadow', 'pipes.shadow', 'pipes.solar', 'fnjet_depth('):
++        _require(src.count(token)==ref.count(token), 'extra shadow path: '+token)
++    for pat in (r'set_fragment_texture\((?:0x0*5|0*5)(?:_?(?:u32|u64|usize))?,',
++                r'set_fragment_texture\(slot,',r'\(5,self\.jet_depth\('):
++        _require(len(re.findall(pat,src))==len(re.findall(pat,ref)), 'shadow slot drift')
+     for start, stop in [('fnjet_depth(', 'fnbind_rays('),
+                         ('if!map&&direct{lete=pass("Articulated aircraft sunlight"', 'letcell=([(focus.x'),
+                         ('fnbind_rays(', '#[allow(clippy::too_many_arguments)]fntraffic('),
+@@ -357,7 +377,7 @@
+     pipeline = 'graphics/src/apple/pipeline.rs'
+     dispatch((root/scene).read_text(), (root/pipeline).read_text(), checked(base/'src218', scene).decode())
+     sources = {f: checked(base/'A1', f, 'A1').decode() for f in (n+'.metal' for n in LIBS)}
+-    return {m: {n: edit(t,m) for n,t in sources.items()} for m in ('split', 'on')}
++    return {m: {n: t if n=="night.metal" else edit(t,m) for n,t in sources.items()} for m in ('split', 'on')}
+ 
+ 
+ def apply(root: Path):
+--- a/group.py
++++ b/group.py
+@@ -94,17 +94,23 @@
+         for path, expected in target['sources'].items():
+             if digest((root/path).read_bytes())!=expected:
+                 raise ValueError('source drift: '+path)
+-        checked=_verify(candidates,target['libraries'],NAMES)
++        # night_town always uses A1. Only consume this platform's flying libraries.
++        dedicated=tuple(n for n in active if n!='night')
++        if set(candidates)-{n+'.metal' for n in NAMES}:
++            raise ValueError('unknown file')
++        required_files={n+'.metal' for n in dedicated}
++        checked=_verify({k:candidates[k] for k in required_files},
++                        {k:target['libraries'][k] for k in required_files},dedicated)
+         if branch.startswith('profile/'):
+-            dedicated=tuple(n for n in active if n!='night')
+-            keys=tuple((n,i) for n in dedicated for i in range(4))
++            values=(0,) if branch=='profile/split' else (1,2,3)
++            keys=tuple((n,i) for n in dedicated for i in values)
+             # Reject bool/float masquerading as UInt, including True == 1.
+             supplied=tuple(ready)
+             if (any(type(k) is not tuple or len(k)!=2 or type(k[1]) is not int for k in supplied)
+                     or set(supplied)!=set(keys)):
+                 raise ValueError('missing or wrong air_fs specialization')
+             return Selection(branch,'complete',primary,_subset(checked,dedicated),keys)
+-        if set(ready)!=set(active):
++        if set(ready)!=set(dedicated):
+             raise ValueError('not all pipelines ready')
+         return Selection(branch,'complete',_subset({**originals,**checked},required))
+     except (OSError, KeyError, TypeError, ValueError) as e:
+--- a/groups.json
++++ b/groups.json
+@@ -1,43 +1,43 @@
+ {
+   "lifetime/on": {
+     "libraries": {
+-      "clear_dusk.metal": "d051dee63c6e7e3fcc701b28a3131848833e95e6548aec6e1fa46f3c4c9838b3",
+-      "daylight.metal": "a9de193fadd1a9976490842c55cda502eb1d2e4170426351139aadd2e536d013",
+-      "hardware.metal": "b9d0c1d27ad6da1527c5dcf558f09ded33c14b3ccff8ac73244ca555990d9d5a",
+-      "night.metal": "65b287cf152361ef27336196ce14c250294ce771e110721cc9f5b15a7061f911",
+-      "nocturnal.metal": "f42d5d30c342c8b02b38d1b9ebc45870d42df5819c4ea214c4d2eecd673843df"
++      "clear_dusk.metal": "2f96d7a9c91fd2ae073b9425e5e46d0319a9fe86804fbf60b981722af05591a4",
++      "daylight.metal": "b02a6ec3d51f698441bd5c81ae85dbe38b86468178b7b8c59d7ddd4a9d90ab92",
++      "hardware.metal": "ac54ddd004b9cdf8d92388a88634165862f4f17f55a9860f26369f8915e3e299",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "900efb0cf2afd93095b82dd8d11836b3614535358bf1f39a2022cd817f63116f"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+   "lifetime/split": {
+     "libraries": {
+-      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
+-      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
+-      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
+-      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
+-      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++      "clear_dusk.metal": "9ae4b8bed43eb623aa3c8135c7272f5231f1df31bc28c5d3756f3e4e129fa472",
++      "daylight.metal": "36c298b2a251f54a0571eae0aabc8c9455ec58caf19c5c5537c67568ee7381e5",
++      "hardware.metal": "f94434fdf70f8f0aee0617a08d45b51042ab56a256b6a250ecaab5bd8bc5386f",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "9c6190468e8e1e33eff4c524382f9b1863fc0d66b7afb795d209357755f1e94e"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
+       "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+   "main/on": {
+     "libraries": {
+-      "clear_dusk.metal": "fe1c3fbb6260bd9445e54285117d66a4a656de012f30c21ebbacda251556b477",
+-      "daylight.metal": "07173a3e415a95e87f8335c9da69f76db4e822eb4025fc446a0d90f6c8fb3530",
+-      "hardware.metal": "c41d57fc7f4798f8e79716d83bff811302669c46ebeaeb9c7be6dbbeb0e1899f",
+-      "night.metal": "70ce8f5cabc8d6e25aefa23fe48e92481b0098fb8713071f674523473cccc039",
+-      "nocturnal.metal": "40fd11dbff23cd587e63e108b21fdc62b80afb16e5f9c4c55d994ddd88e1d493"
++      "clear_dusk.metal": "886bae66473be3a20b1895f2301b98b348836ad2c72c7ef566b51344d1c62b73",
++      "daylight.metal": "2b61c37a9a3baf9fc270e1ef37654795eb5034e96d86b6f9a35bd0edc35cd60f",
++      "hardware.metal": "87bd5585c2a81bb78039e853d463128e04e0dd118629aab74edfa8f482044bfa",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "a0c9826df437b93ea99c2082ff87fbe5b94c7b98445b1577f1f204e716debac7"
+     },
+     "sources": {
+       "air_fs.msl": "d3c8ea1acf9789bda755f817d840c1e701b29a108f1867a9dacc98ec462ed634",
+@@ -47,19 +47,19 @@
+       "deck_fs.msl": "ef8f3f8a8e86e67b8abfa18f0a41376697f2d74aeae0456bd7dc08dcc423bff4",
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+   },
+   "main/split": {
+     "libraries": {
+-      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
+-      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
+-      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
+-      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
+-      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++      "clear_dusk.metal": "9ae4b8bed43eb623aa3c8135c7272f5231f1df31bc28c5d3756f3e4e129fa472",
++      "daylight.metal": "36c298b2a251f54a0571eae0aabc8c9455ec58caf19c5c5537c67568ee7381e5",
++      "hardware.metal": "f94434fdf70f8f0aee0617a08d45b51042ab56a256b6a250ecaab5bd8bc5386f",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "9c6190468e8e1e33eff4c524382f9b1863fc0d66b7afb795d209357755f1e94e"
+     },
+     "sources": {
+       "air_fs.msl": "d3c8ea1acf9789bda755f817d840c1e701b29a108f1867a9dacc98ec462ed634",
+@@ -69,8 +69,8 @@
+       "deck_fs.msl": "ef8f3f8a8e86e67b8abfa18f0a41376697f2d74aeae0456bd7dc08dcc423bff4",
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+@@ -80,15 +80,15 @@
+       "clear_dusk.metal": "58c47dfcda05dfd0fe1a2026a0aebe29eb36f3a6d53d56470a2d469bd86e80dc",
+       "daylight.metal": "63d9c1d25725074db44ae08c858b498fa99b154e0fce7a628c44ad833c9503ea",
+       "hardware.metal": "b67b536f7edb4e8ec1573fbc5d14c633a3b34dd2bb5541504756bf5cfae765b2",
+-      "night.metal": "bfdb5ebd3a915605d9c2dd9e1503b2a8138893c1e06850901d8393cdb7ae586d",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+       "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "b4129cadfffa946a56c81a3214a5059cdabacf1ee765dabbe5c3f3143ac71868"
++      "profile/selector.rs": "4384b4ca009d9485bbeadd49233e516f0210588d6673f688d7efd522b7d49bb7"
+     }
+   },
+   "profile/split": {
+@@ -96,45 +96,77 @@
+       "clear_dusk.metal": "58c47dfcda05dfd0fe1a2026a0aebe29eb36f3a6d53d56470a2d469bd86e80dc",
+       "daylight.metal": "63d9c1d25725074db44ae08c858b498fa99b154e0fce7a628c44ad833c9503ea",
+       "hardware.metal": "b67b536f7edb4e8ec1573fbc5d14c633a3b34dd2bb5541504756bf5cfae765b2",
+-      "night.metal": "bfdb5ebd3a915605d9c2dd9e1503b2a8138893c1e06850901d8393cdb7ae586d",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+       "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "b4129cadfffa946a56c81a3214a5059cdabacf1ee765dabbe5c3f3143ac71868"
++      "profile/selector.rs": "4384b4ca009d9485bbeadd49233e516f0210588d6673f688d7efd522b7d49bb7"
++    }
++  },
++  "rough/on": {
++    "libraries": {
++      "clear_dusk.metal": "28df5f6bd29d4c0c0f1594f85792cd388dd7fea3fec81ae8e33cb44d2ea67d1c",
++      "daylight.metal": "316fc0344d3947c76b1ce807a60f2919fe147f7184d92234c7f841dee761282b",
++      "hardware.metal": "d3ab4282d1860a03281ec70daf701219553411e2147432042643958455156461",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "6fa638dd642f26626cd762ffcd35b549df22c426a9b48f1782434b53698f3fdd"
++    },
++    "sources": {
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
++    }
++  },
++  "rough/split": {
++    "libraries": {
++      "clear_dusk.metal": "9ae4b8bed43eb623aa3c8135c7272f5231f1df31bc28c5d3756f3e4e129fa472",
++      "daylight.metal": "36c298b2a251f54a0571eae0aabc8c9455ec58caf19c5c5537c67568ee7381e5",
++      "hardware.metal": "f94434fdf70f8f0aee0617a08d45b51042ab56a256b6a250ecaab5bd8bc5386f",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "9c6190468e8e1e33eff4c524382f9b1863fc0d66b7afb795d209357755f1e94e"
++    },
++    "sources": {
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
++      "rough/patch.py": "19a87c74e33b03d81442187538cd7e84cda48d9372a5e943ce47ee9b55168188",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+   "zero/on": {
+     "libraries": {
+-      "clear_dusk.metal": "5cd05a477047cc364c8becf9c0e5706add9fcba35ea48bffcbce0c01bb5a5e33",
+-      "daylight.metal": "7650ee3d3a91f6a2a3c262942bb10ec5113062bee7600c9c590829b724f3ed12",
+-      "hardware.metal": "519e9dd7430d451b1f683c06ed40f96aabbe96f9b05ba0b05d5c1e34684ad22f",
+-      "night.metal": "a3b422a8608a59809e7267b13e82a56d8755e0bf43575f32930a2436606aeb9f",
+-      "nocturnal.metal": "4982ab30f1e8775c6a3434c9779841b6994c7db31146d57a5481d49a630b5d2a"
++      "clear_dusk.metal": "e9099d89117a887e693ddb3e1ea9b47c3f5086dd6aa8da13811f9937292544a9",
++      "daylight.metal": "fa15b0117e8c6e007785a5f8fe7498077efe8f7b5e330180d54d8d075b1eaf8f",
++      "hardware.metal": "b3e087f6eb24e4696bbf0784f6b94d89cde4da1f01e15a46a30eb98e28745a29",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "e7ca671611d9b22ff3d5e72870c8b6eee8c3b4769f2f6b548acf27c0a299ea14"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }
+   },
+   "zero/split": {
+     "libraries": {
+-      "clear_dusk.metal": "c7d5502507c44e589691e0de3cbf23ad253d5ae86fb9304147bb8980e99c60f6",
+-      "daylight.metal": "9e14a82a98dd62eae309ddb6465b6694009ca7243478c6285433dd015a771adb",
+-      "hardware.metal": "95f96a7182612dfa9cbf154029d799a4cf704734831899ac02720bf3699d9fc4",
+-      "night.metal": "d59737392b4b2dfd3bfb375d67486f51386a712c5cb977d47d84925891a5ccfe",
+-      "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
++      "clear_dusk.metal": "9ae4b8bed43eb623aa3c8135c7272f5231f1df31bc28c5d3756f3e4e129fa472",
++      "daylight.metal": "36c298b2a251f54a0571eae0aabc8c9455ec58caf19c5c5537c67568ee7381e5",
++      "hardware.metal": "f94434fdf70f8f0aee0617a08d45b51042ab56a256b6a250ecaab5bd8bc5386f",
++      "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
++      "nocturnal.metal": "9c6190468e8e1e33eff4c524382f9b1863fc0d66b7afb795d209357755f1e94e"
+     },
+     "sources": {
+       "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+-      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
+-      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "group.py": "bcf1e390d0ccf5195a072e6d1902e006b61e4fe2f87abe9280188388b6b0bcfc",
++      "patch.py": "b15cf0d963385fcabed909a35d4efdebcf8603bf58f59e28bea057c957e4c387",
+       "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }

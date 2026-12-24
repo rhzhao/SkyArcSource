@@ -1,0 +1,87 @@
+--- ../../../../reviews/R18/07/input/P1/layout219.metal	2026-12-20 07:33:38
++++ layout219.metal	2026-12-20 07:38:43
+@@ -1,4 +1,9 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v7 (R7), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v19 (R19), MSL side.
++// R19 (N07-R4-05): no format change. `sun219_ref_abi` reads the mask column
++// only for a whole entry beside its page (or page-less under the solo
++// modifier), never for a partial entry; `aux219` takes the coarse entry and
++// applies the record checks of S4 s4_summary07 (depths, range against the
++// coarse upper bound, cover-entry rules); a bad record answers 0.
+ // R7: no new format. Every entry has an explicit-ABI form (sun219_ref_abi,
+ // near219_abi); the bare entries (sun219_ref, near219) accept the base ABI
+ // only. super219, aux219 and rows219 are helpers called after that check.
+@@ -145,24 +150,43 @@
+ // J07-01 mask column. 1 or 2: the same answer the fine cell would give.
+ // 0: the fine cell cannot certify, skip the page. -2: no claim, read the page.
+ // An entry exists only for a whole entry with 64 valid cells: beside its page,
+-// or page-less when header bit 2 of the aux mode permits it (J07-R3-03). a0
+-// and a1 are always a depth (a1 may be EMPTY in day mode). Anything else: no
+-// claim. The mask kind is the low two bits of the mode.
+-inline int aux219(device const uint* dir, metal::uint4 frame, uint ci, uint k, float z) {
++// or page-less when header bit 2 of the aux mode permits it (J07-R3-03). The
++// mask kind is the low two bits of the mode.
++// R19 (N07-R4-05): the caller passes the coarse entry of this cell (hiBits,
++// loBits, state) and calls only for a WHOLE entry (state 2 or 3, not partial,
++// hiBits a depth) that may read the column. A record that is not all zero and
++// fails a check is a bad record: 0, the original query, no page read. The
++// checks are those of S4 s4_summary07 and of layout.rs aux_verdict, one for
++// one. Returning 1 here is "known empty, proven by this metadata alone".
++inline int aux219(device const uint* dir, metal::uint4 frame, uint ci, uint k, float z,
++                  uint hiBits, uint loBits, uint state) {
+     const uint base = dir[S219_H_AUX_BASE], mode = dir[S219_H_AUX_MODE] & 3u;
+     if (base == 0u || base < dir[S219_H_DIR_WORDS] || base > frame.z || 4u * ci + 4u > frame.z - base) return -2;
+     device const uint* a = dir + base + 4u * ci;
+     if ((a[0] | a[1] | a[2] | a[3]) == 0u) return -2;
+     const bool bit = ((k < 32u ? a[2] >> k : a[3] >> (k - 32u)) & 1u) != 0u;
++    const bool lower = (dir[S219_H_FLAGS] & 1u) != 0u;
++    const bool coverEntry = state == 3u;
++    // The upper bound of a whole entry: no value of its page lies above it.
++    const float ceiling = as_type<float>(hiBits);
+     if (mode == 1u) {
+-        if (!s219_depth(a[0]) || !(a[1] == S219_EMPTY || s219_depth(a[1]))) return -2;
+-        if (bit) return 1;
++        // a0: least upper bound of an occupied cell. a1: greatest lower bound,
++        // or EMPTY when no cell has one, which a cover entry cannot say.
++        if (!s219_depth(a[0]) || s219_zero_pair(a[0], a[1])) return 0;
++        if (a[1] == S219_EMPTY ? coverEntry : (!lower || !s219_depth(a[1]))) return 0;
+         const float a0 = as_type<float>(a[0]), a1 = as_type<float>(a[1]);
++        if (a0 > ceiling || a1 > ceiling || (coverEntry && (a[2] | a[3]) != 0u)) return 0;
++        if (bit) return 1;
+         return (a0 >= z + 0.49f && (a1 <= z + 0.67f || a0 >= z + 965.85f)) ? 0 : -2;
+     }
+-    if (mode == 2u && (dir[S219_H_FLAGS] & 1u) != 0u && bit && s219_depth(a[0]) && s219_depth(a[1])) {
++    if (mode == 2u) {
++        // a0: least lower bound of a covered cell. a1: their greatest upper
++        // bound. A cover entry covers all 64 cells with its own two bounds.
++        if ((a[2] | a[3]) == 0u || !s219_depth(a[0]) || !s219_depth(a[1]) || s219_zero_pair(a[0], a[1])) return 0;
+         const float a0 = as_type<float>(a[0]), a1 = as_type<float>(a[1]);
+-        if (!s219_zero_pair(a[0], a[1]) && a0 <= a1 && a0 > z + 0.67f && a1 < z + 965.85f) return 2;
++        if (a0 > a1 || a1 > ceiling) return 0;
++        if (coverEntry && (a[0] != loBits || a[1] != hiBits || a[2] != 0xffffffffu || a[3] != 0xffffffffu)) return 0;
++        if (bit && lower && a0 > z + 0.67f && a1 < z + 965.85f) return 2;
+     }
+     return -2;
+ }
+@@ -233,11 +257,17 @@
+     const int r = rows219(e[2], abi, f.y);
+     if (r != -2) return r;
+     const uint k = (f.y & 7u) * 8u + (f.x & 7u);
+-    const int m = aux219(dir, frame, ci, k, z);
+-    if (m != -2) return m;
+-    // The page number is the low 24 bits only. Offset, capacity, stamp and
+-    // owner are all checked before the fine cell is read.
++    // The page number is the low 24 bits only.
+     const uint page = e[2] & S219_PAGE_MASK, code = seal >> 2u;
++    // 5b. R19 (N07-R4-05): the mask column is read only for a whole entry, and
++    //     only beside its page or, page-less, under the solo modifier (bit 2 of
++    //     the aux mode) with no stamp. A partial entry never reads it.
++    const bool solo = (dir[S219_H_AUX_MODE] & 4u) != 0u;
++    if (!partial && (page != 0u || (solo && code == 0u))) {
++        const int m = aux219(dir, frame, ci, k, z, e[0], e[1], state);
++        if (m != -2) return m;
++    }
++    // Offset, capacity, stamp and owner are all checked before the fine cell is read.
+     if (page == 0u || page > dir[S219_H_PAGE_CAP] || code == 0u) return 0;
+     device const uint* p = pool + (page - 1u) * S219_PAGE_WORDS;
+     const uint bit = (k < 32u ? p[2] >> k : p[3] >> (k - 32u)) & 1u;

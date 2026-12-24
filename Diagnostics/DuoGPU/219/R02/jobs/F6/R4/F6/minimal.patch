@@ -1,0 +1,607 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""F6 R3. Standalone assembly from a validated aircraft slice. No file writes."""
++"""F6 R4. Standalone assembly from a validated aircraft slice. No file writes."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+@@ -6,6 +6,7 @@
+ 
+ ENTRIES = ('air_fs', 'skin_fs', 'canopy_fs', 'rotor_fs', 'deck_fs', 'glass_fs', 'windscreen_fs')
+ LIBS = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
++SHADOW = ('shadow_vs', 'solar_depth', 'fuselage_sun', 'sun_visibility', 'town_sun', 'district_shadow')
+ FIXED = ('graphics/shaders/air.wgsl', 'graphics/shaders/deck.wgsl',
+          'graphics/external_aircraft.rs', 'graphics/native_shaders.rs',
+          'graphics/src/apple/frame.rs', 'graphics/src/apple/trace.rs')
+@@ -50,8 +51,8 @@
+ 
+ def aircraft(src):
+     masked = _mask(src)
+-    data = {n: block(src, n, masked) for n in ENTRIES + ('brdf', 'at_night', 'no_direct_sun', 'air_vs', 'articulate')}
+-    for n in ('Surface','air_vsInput','air_vsOutput') + tuple(e + t for e in ENTRIES for t in ('Input', 'Output')):
++    data = {n: block(src, n, masked) for n in ENTRIES + SHADOW + ('brdf', 'at_night', 'no_direct_sun', 'air_vs', 'articulate')}
++    for n in ('Surface','air_vsInput','air_vsOutput') + tuple(e + t for e in ENTRIES + SHADOW[:2] for t in ('Input', 'Output')):
+         data[n] = block(src, n, masked, True)
+     return data
+ 
+@@ -160,9 +161,17 @@
+         src = src.replace(original, _entry(original, name, variant, mode), 1)
+     anchor = '// language: metal2.4\n'
+     _require(src.count(anchor) == 1, 'language marker drift')
+-    # Keep the single M1 unit marker when another, disjoint module owns it.
+-    marker = '// F6 R3 ' if '// duo219 ' in src else '// duo219 F6 '
+-    return src.replace(anchor, anchor + marker + mode + '\n')
++    return src.replace(anchor, anchor + marker(src, mode))
++
++
++def marker(src, mode):
++    tags = re.findall(r'^// duo219 .*$', src, re.M)
++    _require(len(tags) <= 1 and '// F6 R4 ' not in src, 'ambiguous module marker')
++    return ('// F6 R4 ' if tags else '// duo219 F6 ') + mode + '\n'
++
++
++def _shader_string(inner):
++    return '"'+inner+'"' if re.fullmatch(r'\w+_(?:vs|fs)|solar_depth|', inner) else '"~"'
+ 
+ 
+ def _compact(rust, shader_tokens=False):
+@@ -194,38 +203,91 @@
+             text = rust[token.start():pos]
+             if shader_tokens:
+                 inner = rust[token.end():close]
+-                text = '"'+inner+'"' if re.fullmatch(r'\w+_(?:vs|fs)', inner) else '""'
++                text = _shader_string(inner)
+             out.append(text)
+         else:
+             _require(value != '"', 'unterminated string')
+-            if shader_tokens and '"' in value and not re.fullmatch(r'"\w+_(?:vs|fs)"', value):
+-                value = '""'
++            if shader_tokens and value.startswith(('"','b"','c"')):
++                value = _shader_string(value[value.index('"')+1:-1])
+             out.append(value)
+     return ''.join(out)
+ 
+ 
++def _balanced(code, opening, left, right):
++    depth = 0
++    for i in range(opening, len(code)):
++        depth += (code[i] == left) - (code[i] == right)
++        if depth == 0:
++            return i+1
++    raise ValueError('F6 unclosed Rust '+left)
++
++
++def _function(pipes, name):
++    match = _one('fn'+name+r'\([^{};]*\{', pipes, name)
++    i = match.end()-1
++    return pipes[i:_balanced(pipes,i,'{','}')]
++
++
+ def _pipeline_pairs(pipes):
++    # Shader string payloads cannot contain delimiters at this point.
++    pipes = re.sub(r"""b?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])'""", "'~'", pipes)
+     pairs = {'air': 'air', 'skin': 'air', 'canopy': 'air', 'rotor': 'air',
+-             'deck': 'deck', 'glass': 'glass', 'windscreen': 'windscreen'}
+-    # Preserve the exact A defaults. Additional constructors can be renamed,
+-    # take more arguments or use a different receiver. The entry pair and
+-    # its alpha semantics remain fixed. Only inspect shader assignments.
++             'deck': 'deck', 'glass': 'glass', 'windscreen': 'windscreen',
++             'shadow':'shadow', 'solar':'sky'}
++    compile_body = _function(pipes,'compile')
++    for style,flag in [('pipe','false'),('alpha','true')]:
++        _require(compile_body.count(f'let{style}=|vs,fs|make(d,&shader,vs,fs,{flag});')==1,
++                 'blend constructor drift: '+style)
++    # A Programs literal cannot silently swap an opaque field for an alias.
++    # Limit Self to the actual Programs impl, so unrelated impls are ignored.
++    owners = [(m.end(), _balanced(pipes,m.end()-1,'{','}'))
++              for m in re.finditer(r'implPrograms\{',pipes)]
++    literals = []
++    for m in re.finditer(r'(Programs|Self)\{',pipes):
++        if pipes[:m.start()].endswith(('impl','struct')):
++            continue
++        if m[1]=='Self' and not any(a<=m.start()<b for a,b in owners):
++            continue
++        literals.append((m.end()-1,_balanced(pipes,m.end()-1,'{','}')))
+     for fs, vs in pairs.items():
+-        style = 'pipe' if fs in ('air', 'skin', 'deck') else 'alpha'
+-        pair = f'"{vs}_vs","{fs}_fs"'
+-        _require(pipes.count(f'{fs}:{style}({pair})?') == 1, 'pipeline drift: ' + fs)
+-        for rhs in re.findall(r'\.' + fs + r'=(?!=)([^;]+);', pipes):
+-            _require(rhs.count(pair) == 1, 'alternate entry drift: ' + fs)
+-            tail = rhs.split(pair)[1]
+-            alpha = re.match(r',(true|false)(?=[,)])', tail)
+-            if alpha:
+-                _require((alpha[1] == 'true') == (style == 'alpha'), 'alternate alpha: ' + fs)
++        blend = fs in ('canopy','rotor','glass','windscreen')
++        style = 'alpha' if blend else 'pipe'
++        frag = {'shadow':'','solar':'solar_depth'}.get(fs,fs+'_fs')
++        pair = f'"{vs}_vs","{frag}"'
++        default = f'{style}({pair})'
++        if fs=='solar':
++            default = 'rt.then(||'+default+').transpose()'
++        _require(compile_body.count(f'{fs}:{default}?')==1, 'pipeline drift: '+fs)
++        # Check both assignments and struct fields, without claiming that
++        # every unrelated field named "air" is a pipeline. Calls must expose
++        # the actual VS/FS pair and a literal blend argument or known closure.
++        for m in re.finditer(r'(?:\.'+fs+r'=(?!=)|[,{]'+fs+r':(?!:))',pipes):
++            tail=pipes[m.end():]
++            call=re.match(r'(?:(?:rt\.then\(\|\||Some\())?([\w:]+)\(',tail)
++            literal = any(a<=m.start()<b for a,b in literals)
++            if not call:
++                _require(not literal, 'unresolved Programs field: '+fs)
++                continue
++            i=call.end()-1
++            args=tail[i+1:_balanced(tail,i,'(',')')-1]
++            if not literal and not re.search(r'"\w+_(?:vs|fs)"|"solar_depth"',args) and not re.search(r'(?:make\w*|pipe|alpha)$',call[1]):
++                continue
++            _require(args.count(pair)==1, 'alternate entry drift: '+fs)
++            if call[1] in ('alpha','pipe'):
++                _require(call[1]==style and args==pair,'alternate blend: '+fs)
+             else:
+-                _require(rhs.startswith(style+'(') and tail.startswith(')'), 'unknown blend: ' + fs)
+-    # Reject wrong vertex roles even if a foreign constructor uses a new field.
++                flag=re.match(r',(true|false)(?:,|$)',args.split(pair)[1])
++                _require(flag and (flag[1]=='true')==blend,'alternate alpha: '+fs)
+     for vs, fs in re.findall(r'"(\w+)_vs","(\w+)_fs"', pipes):
+         if fs in pairs:
+             _require(pairs[fs] == vs, 'vertex mismatch: ' + fs)
++    region = _function(pipes,'night_town')
++    if 'Self::night_pair219(' in region:
++        region += _function(pipes,'night_pair219')
++    towns = re.findall(r'"(\w+_vs)","(\w+_fs)",(true|false)', region)
++    _require(towns and len(towns)==region.count('"settlement_vs"') and
++             all(t==('settlement_vs','land_fs','false') for t in towns)
++             and not any(f'"{n}"' in region for n in ENTRIES), 'night_town drift')
+ 
+ 
+ def dispatch(scene, pipeline, reference):
+@@ -238,14 +300,18 @@
+     _require(copies > 0 and all(src.count(p) == copies for p in
+              (start, draw, '&pipes.skin', 'letshock_visible=', 'plane.outfit.draw(')),
+              'cabin/ordinary/shock dispatch drift')
+-    for start, stop in [('fnbind_rays(', '#[allow(clippy::too_many_arguments)]fntraffic('),
++    for start, stop in [('fnjet_depth(', 'fnbind_rays('),
++                        ('if!map&&direct{lete=pass("Articulated aircraft sunlight"', 'letcell=([(focus.x'),
++                        ('fnbind_rays(', '#[allow(clippy::too_many_arguments)]fntraffic('),
+                         ('letquad=session.is_some_and(Session::is_quad);', 'self.effects.prepare('),
+                         ('letproxy=ifquad{', 'letmist=if'),
+                         ('ifaircraft&&!cabin{', 'self.effects.eddies(')]:
+         first = ref.index(start)
+         expected = ref[first:ref.index(stop, first)]
+         _require(src.count(expected) == 1, 'scene dispatch drift: ' + start)
+-    for token in ('letrev=u.mirror();', 'self.bind(e,&rev,t);',
++    for token in ('shadow:texture(d,[512;2],DEPTH,false).ok_or("jet depth")?',
++                  'landing_depth:texture(d,[512,1536],DEPTH,false)',
++                  'letrev=u.mirror();', 'self.bind(e,&rev,t);',
+                   'if!map&&(hardware.is_none()||night)&&sides.iter().all(|p|p.w>=-15.){e.set_render_pipeline_state(&pipes.air);proxy.draw(e,0..end);}',
+                   'triangle(e,&pipes.windscreen,6*56*20);triangle(e,&pipes.glass,6);',
+                   'world::skin_finish(v.paint[3])<9.75'):
+@@ -253,10 +319,6 @@
+     _pipeline_pairs(pipes)
+     _require('ifmatches!(fs,"plume_fs"|"glass_fs"|"windscreen_fs"){One}else{SourceAlpha}' in pipes,
+              'premultiplied overlay drift')
+-    region = pipes.partition('fnnight_town(')[2].partition('fncompile(')[0]
+-    towns = re.findall(r'"(\w+_vs)","(\w+_fs)",(true|false)', region)
+-    _require(towns and len(towns) == region.count('"settlement_vs"') and all(t == ('settlement_vs', 'land_fs', 'false') for t in towns)
+-             and not any(f'"{n}"' in region for n in ENTRIES), 'night_town drift')
+     return copies
+ 
+ 
+--- a/anchors.json
++++ b/anchors.json
+@@ -19,7 +19,15 @@
+     "air_vs": "0efc81165b0ad9b4cf6983b5dd593a200c8311af5ed17162bec1b72a2a1879c9",
+     "articulate": "c7a57ab06426642e72b7350d47be23312c34947ad5860abbedba43b1abd1171b",
+     "air_vsInput": "1fc91a4fa0672fc6263b59111f1937a1d2b10a35a837eeac8a3c59ca22923f15",
+-    "air_vsOutput": "11f81302ea96801eb73038d7e36785dfa6759a2bbd12890d8160a32c8019ccc1"
++    "air_vsOutput": "11f81302ea96801eb73038d7e36785dfa6759a2bbd12890d8160a32c8019ccc1",
++    "district_shadow": "153dfe495dd15a9603352f58e4ed3374288cd98c8ebb1a0fe5460ef0db3ae1f2",
++    "fuselage_sun": "b3673b57c464c9d9021f00e426afff4576c89c00227d399f0230220b7746dd32",
++    "shadow_vs": "6ee43cd79297fa77516a694a0679e6e6fdb8d8e0d3d589a0434d01ebedeca479",
++    "shadow_vsInput": "b2fcacf91a6ad229fe4a457fa14ce709d0a5bc8f232db71570ac117cba8bf383",
++    "shadow_vsOutput": "149bd89b2cce021e514c967b48956e81fa3de866cc6c68baec0e53d08ad24bf9",
++    "solar_depth": "be8e0125254d2a6c955ee78b7c53aca1de5a533181f3b90b2b18af585a39120a",
++    "solar_depthInput": "1f69a10c1290188a4dcc9cacd5e4051cf6b4831bcbdf776ceed15362508b442b",
++    "solar_depthOutput": "200d86daeb6ab9bf0c1d71e351bf3af6336f53f222b21b8e0cd8967760459021"
+   },
+   "hardware": {
+     "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
+@@ -30,7 +38,9 @@
+     "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
+     "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
+     "at_night": "dd66fdf1a6ada7a82747773b54711ee664a70419c1f1e209274c92f26b673c75",
+-    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7",
++    "sun_visibility": "140c0ee6afd9d5b88b4530cb70d6c4a47ff31f871a91438d9b695f7a655a97fd",
++    "town_sun": "8dae4c18bb40ce6b62bb8e15b7b4235f6b2833e79114787437e8163e375bcc4b"
+   },
+   "daylight": {
+     "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
+@@ -41,7 +51,9 @@
+     "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
+     "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
+     "at_night": "014e45d86c567aaa42e1e9bcc76bcdec2b58c4351f8de17fb7a093c831d4c85c",
+-    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5"
++    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5",
++    "sun_visibility": "140c0ee6afd9d5b88b4530cb70d6c4a47ff31f871a91438d9b695f7a655a97fd",
++    "town_sun": "8dae4c18bb40ce6b62bb8e15b7b4235f6b2833e79114787437e8163e375bcc4b"
+   },
+   "clear_dusk": {
+     "air_fs": "2bc002c7cbf9e793315374addd2d6204c9ba254fe8290e0ac7c817f90926ebcc",
+@@ -52,7 +64,9 @@
+     "glass_fs": "600c757196c15f65f8c53005ed5f415b3ef20d6525b068afe6e7f41fd181653e",
+     "windscreen_fs": "ae76082bb70a6df91af7b980cd6f6e00379dd49129bf2dd5c725f540d2cd57ae",
+     "at_night": "014e45d86c567aaa42e1e9bcc76bcdec2b58c4351f8de17fb7a093c831d4c85c",
+-    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5"
++    "no_direct_sun": "b6c7a4803e45448bb96f59f1cd7c931fdf22ac54358e98ae4390cd2d393a73b5",
++    "sun_visibility": "f910caf440eb20a6fb4778761057cf2de3356cc43993f1fe00f880533b31aa2d",
++    "town_sun": "8a5f5bf23f3e29196f28b16185e291d9e84102a2e961eaf1c0a6106d64d02cd2"
+   },
+   "nocturnal": {
+     "air_fs": "28f39e868fc1e851f13533bc59874beabf617cd1ebe5c9cb287f227d2dd354cf",
+@@ -63,7 +77,9 @@
+     "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
+     "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
+     "at_night": "6fe607aa19110fd24114b4d0e2a980889e2afba1d39e388f0819237d78465abc",
+-    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7",
++    "sun_visibility": "140c0ee6afd9d5b88b4530cb70d6c4a47ff31f871a91438d9b695f7a655a97fd",
++    "town_sun": "8dae4c18bb40ce6b62bb8e15b7b4235f6b2833e79114787437e8163e375bcc4b"
+   },
+   "night": {
+     "air_fs": "52cc3ce7931c29d5cfc23b6259fe89cb9ebd206b9086c05b73cbd9ac44ce617a",
+@@ -74,6 +90,8 @@
+     "glass_fs": "0587935dcfcf85aab2b37009d2c1fcf9a4c3ea4ac20486acff8c47e0ef01a2d2",
+     "windscreen_fs": "6b6760cbd887af45e9213e09080ab1158c4b3da4d8fa902088e8a5750e684627",
+     "at_night": "196db6c8e0019dd71feb8c9dda9fab97ce2f246358c9cbdc50e79cde0540ebcc",
+-    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7"
++    "no_direct_sun": "4e4c613753a985431b2f36adb66ce961d9644206630f1340db3af63dde7d8ec7",
++    "sun_visibility": "140c0ee6afd9d5b88b4530cb70d6c4a47ff31f871a91438d9b695f7a655a97fd",
++    "town_sun": "8dae4c18bb40ce6b62bb8e15b7b4235f6b2833e79114787437e8163e375bcc4b"
+   }
+ }
+--- a/air_fs.msl
++++ b/air_fs.msl
+@@ -5,7 +5,9 @@
+     const metal::float3 face = metal::length(s.n) > 0.1
+         ? metal::normalize(s.n) : metal::normalize(metal::cross(dx, dy));
+     const metal::float3 n = metal::dot(face, v) > 0.0 ? face : -face;
+-    const bool noSun = no_direct_sun(g), night = at_night(g);
++    const bool noSun = no_direct_sun(g);
++    bool _e38 = at_night(g);
++    const bool night = _e38;
+     const metal::float3 l = g.sun.xyz;
+     const float nl = (noSun && !night) ? 0.0 : sat(metal::dot(n, l));
+     float sunMask = 1.0, vis = 0.0;
+--- a/canopy_fs.msl
++++ b/canopy_fs.msl
+@@ -4,7 +4,8 @@
+     if (nv <= 0.0) metal::discard_fragment();
+     const float grazing = metal::pow(1.0 - nv, 3.0);
+     const metal::float3 r = metal::reflect(-view, n);
+-    const bool night = at_night(g);
++    bool _e19 = at_night(g);
++    const bool night = _e19;
+     if (night) {
+         const metal::float3 reflected = night_air_reflection(s.p + g.origin.xyz, n, r, 0.0, g,
+             noise_tex, repeat_samp, height_tex, twilight_map, nativeScene, surfaceColors, blocks, _buffer_sizes);
+--- a/deck_fs.msl
++++ b/deck_fs.msl
+@@ -59,7 +59,8 @@
+         + solar * (0.4 + 0.54 * up) * sun);
+     c += metal::float3(0.016, 0.026, 0.033) * rim
+         + solar * reach * metal::pow(nh, metal::mix(36.0, 192.0, metallic)) * (0.038 + 0.29 * metallic);
+-    const bool night = at_night(g);
++    bool _e438 = at_night(g);
++    const bool night = _e438;
+     if (g.optics.x > 0.5 && rough < 0.51 && metal::dot(r, g.body[1].xyz) > 0.14 && (rim > 0.08 || rough < 0.34)) {
+         const metal::float3 origin = g.origin.xyz + s.p + 0.12 * n;
+         if (night) {
+--- a/rotor_fs.msl
++++ b/rotor_fs.msl
+@@ -11,5 +11,7 @@
+     const float stripe = metal::smoothstep(1.09, 1.115, radius) * (1.0 - metal::smoothstep(1.15, 1.18, radius));
+     const metal::float3 color = metal::mix(metal::float3(0.018, 0.024, 0.031), metal::float3(0.87, 0.34, 0.027), stripe);
+     const float alpha = disk * (0.058 + 0.34 * sweep + 0.11 * (1.0 - metal::smoothstep(0.12, 0.38, radius)));
+-    const metal::float4 mapped = tonemap(color * (at_night(g) ? 0.04 : 0.52 + 0.45 * g.sun.w));
++    bool _e102 = at_night(g);
++    const bool night = _e102;
++    const metal::float4 mapped = tonemap(color * (night ? 0.04 : 0.52 + 0.45 * g.sun.w));
+     return metal::float4(mapped.xyz, alpha);
+--- a/group.py
++++ b/group.py
+@@ -1,65 +1,111 @@
+-"""Offline, fail-closed preflight for one complete F6 set. No file writes."""
++"""Offline preflight. The caller still owns the atomic publication barrier."""
+ from hashlib import sha256
+ import json
+ from pathlib import Path
+ from typing import NamedTuple
+ 
+ NAMES = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
++FIXED = ('apple','post')
+ A1 = '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513'
++
++
++class HoldPrevious(ValueError):
++    """No same-generation fallback. Do not start encoding."""
+ 
+ 
+ class Selection(NamedTuple):
+     branch: str
+     reason: str
+-    libraries: tuple  # immutable (filename, bytes) pairs
++    primary_libraries: tuple  # immutable (filename, bytes), safe for normal lookups
++    dedicated_libraries: tuple = ()  # only air_fs, with explicit function constants
++    required_constants: tuple = ()  # (library stem, UInt at index 0)
++
++
++class Snapshot(NamedTuple):
++    generation: int
++    platform: str
++    hardware: bool
++    camera: int
++    quad: bool
++    map_or_preview: bool
+ 
+ 
+ def digest(data):
+     return sha256(data).hexdigest()
+ 
+ 
+-def _verify(blobs, hashes):
+-    names = {n+'.metal' for n in NAMES}
++def _verify(blobs, hashes, stems):
++    names = {n+'.metal' for n in stems}
+     if set(blobs)!=names or set(hashes)!=names:
+         raise ValueError('incomplete or mixed group')
+-    ready = []
++    checked = {}
+     for k in sorted(names):
+         data = bytes(blobs[k])
+         if digest(data)!=hashes[k]:
+             raise ValueError('wrong library: '+k)
+-        ready.append((k,data))
+-    return tuple(ready)
++        checked[k]=data
++    return checked
+ 
+ 
+-def select(baseline, lock_digest, branch, candidates, *, generation, current, ready):
+-    """C03 must also guard generation at publication. Neither mode compiles PSOs.
++def _subset(checked, stems):
++    return tuple((n+'.metal',checked[n+'.metal']) for n in sorted(stems))
+ 
+-    ready is the complete set of successful PSO/reflection checks including the
+-    requested function constants. Pass an empty set on any failure. 'current'
+-    comes from the immutable frame snapshot, never the async task.
++
++def select(baseline, lock_digest, branch, candidates, *, generation, frame,
++           ready, a1_generation, a1_ready):
++    """Use one verified, immutable snapshot. A1 readiness is independent of
++    candidate readiness. Each receipt is scoped to the corresponding approved
++    generation and byte hashes. The caller supplies only reflected, ready PSOs.
++    A failed A1 must never become the fallback for a failed candidate.
+     """
+-    base=Path(baseline)
+-    manifest=(base/'A1.sha256').read_bytes()
+-    if digest(manifest)!=A1:
+-        raise ValueError('A1 manifest drift: hold previous complete frame')
+-    hashes={name:h for h,name in (x.split('  ',1) for x in manifest.decode().splitlines())}
+-    originals={n+'.metal':(base/'A1'/(n+'.metal')).read_bytes() for n in NAMES}
+-    original=_verify(originals,{k:hashes[k] for k in originals})
+-    if branch=='off':
+-        return Selection('A','off',original)
+     try:
++        if (type(frame.generation) is not int or frame.generation<0 or
++                type(a1_generation) is not int or a1_generation!=frame.generation):
++            raise ValueError('stale A1')
++        active={'macos':NAMES[:3], 'ios':NAMES, 'test':NAMES}[frame.platform] if frame.hardware else ()
++        if frame.platform not in ('macos','ios','test'):
++            raise ValueError('unknown platform')
++        required=active+FIXED
++        if set(a1_ready)!=set(required):
++            raise ValueError('incomplete A1')
++        base=Path(baseline)
++        manifest=(base/'A1.sha256').read_bytes()
++        if digest(manifest)!=A1:
++            raise ValueError('A1 manifest drift')
++        hashes={name:h for h,name in (x.split('  ',1) for x in manifest.decode().splitlines())}
++        originals=_verify({k:(base/'A1'/k).read_bytes() for k in hashes},hashes,NAMES+FIXED)
++        primary=_subset(originals,required)
++    except (OSError, KeyError, TypeError, ValueError) as e:
++        raise HoldPrevious(str(e)) from e
++    if branch=='off' or not frame.hardware:
++        return Selection('A','off' if branch=='off' else 'RT disabled',primary)
++    try:
++        if type(generation) is not int or generation!=frame.generation:
++            raise ValueError('stale candidate')
++        if type(branch) is not str:
++            raise ValueError('invalid branch')
++        if branch.startswith('lifetime/') and (frame.camera!=7 or frame.quad or frame.map_or_preview):
++            raise ValueError('cockpit only')
+         root=Path(__file__).resolve().parent
+         raw=(root/'groups.json').read_bytes()
+         if digest(raw)!=lock_digest:
+             raise ValueError('release manifest drift')
+         target=json.loads(raw)[branch]
+-        if generation!=current:
+-            raise ValueError('stale candidate')
+-        if set(ready)!=set(NAMES):
+-            raise ValueError('not all pipelines ready')
+         for path, expected in target['sources'].items():
+             if digest((root/path).read_bytes())!=expected:
+                 raise ValueError('source drift: '+path)
+-        return Selection(branch,'complete',_verify(candidates,target['libraries']))
++        checked=_verify(candidates,target['libraries'],NAMES)
++        if branch.startswith('profile/'):
++            dedicated=tuple(n for n in active if n!='night')
++            keys=tuple((n,i) for n in dedicated for i in range(4))
++            # Reject bool/float masquerading as UInt, including True == 1.
++            supplied=tuple(ready)
++            if (any(type(k) is not tuple or len(k)!=2 or type(k[1]) is not int for k in supplied)
++                    or set(supplied)!=set(keys)):
++                raise ValueError('missing or wrong air_fs specialization')
++            return Selection(branch,'complete',primary,_subset(checked,dedicated),keys)
++        if set(ready)!=set(active):
++            raise ValueError('not all pipelines ready')
++        return Selection(branch,'complete',_subset({**originals,**checked},required))
+     except (OSError, KeyError, TypeError, ValueError) as e:
+-        return Selection('A',str(e),original)
++        return Selection('A',str(e),primary)
+--- a/groups.json
++++ b/groups.json
+@@ -8,11 +8,11 @@
+       "nocturnal.metal": "f42d5d30c342c8b02b38d1b9ebc45870d42df5819c4ea214c4d2eecd673843df"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "lifetime/patch.py": "dfd67be770be573c66f1a08871cc0c641ee389c14bce9e14098261dc7a95b9a8",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8"
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+   "lifetime/split": {
+@@ -24,32 +24,32 @@
+       "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "lifetime/patch.py": "dfd67be770be573c66f1a08871cc0c641ee389c14bce9e14098261dc7a95b9a8",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8"
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "lifetime/patch.py": "e2d0ba9b3301f0350068b07601aba94c7132b7e7cef0bb7aae4b7b5a3fcceab0",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8"
+     }
+   },
+   "main/on": {
+     "libraries": {
+-      "clear_dusk.metal": "6d41bae953cb8e82ef1f10b471902efb6a440310489ab8a25f0faf438944faae",
+-      "daylight.metal": "7d905ce48127e250b89ddcc8c4e7643d74ce4efb2575c94f17bf81509ee007dd",
+-      "hardware.metal": "75789f5ae32d026f73780f2bc2607ed71696fc31c3f61a61be15ca44848a1762",
+-      "night.metal": "5051299680762e4ec512402c0ed7fa2698bcc9420123e73f5028dec428bc97f4",
+-      "nocturnal.metal": "09141aa7a3c2d7fc69750c357442c1a335fa536140b7e73ac6aabd28c513d375"
++      "clear_dusk.metal": "fe1c3fbb6260bd9445e54285117d66a4a656de012f30c21ebbacda251556b477",
++      "daylight.metal": "07173a3e415a95e87f8335c9da69f76db4e822eb4025fc446a0d90f6c8fb3530",
++      "hardware.metal": "c41d57fc7f4798f8e79716d83bff811302669c46ebeaeb9c7be6dbbeb0e1899f",
++      "night.metal": "70ce8f5cabc8d6e25aefa23fe48e92481b0098fb8713071f674523473cccc039",
++      "nocturnal.metal": "40fd11dbff23cd587e63e108b21fdc62b80afb16e5f9c4c55d994ddd88e1d493"
+     },
+     "sources": {
+-      "air_fs.msl": "1582e9401c218bdc8533065e4ad893c65b4e3d758312e0fdd790ea0c9b437c95",
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "air_fs.msl": "d3c8ea1acf9789bda755f817d840c1e701b29a108f1867a9dacc98ec462ed634",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "brdf.msl": "17eec1a8e65c54484886ea8d27305fa77a987567572c153eb9d97c9c300c9bc1",
+-      "canopy_fs.msl": "ff76828f4618b1f25081a1e7a760f452b12f7dac5f628879031fecc610f16d1a",
+-      "deck_fs.msl": "7d6e0412df112f67e4a4c92d81ea0e187719e608e174a699cdbb68ed48d20627",
++      "canopy_fs.msl": "9b0c3ea4ae134d7be420bec92e636a42e928a05a033543281405266017da4b93",
++      "deck_fs.msl": "ef8f3f8a8e86e67b8abfa18f0a41376697f2d74aeae0456bd7dc08dcc423bff4",
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "rotor_fs.msl": "d25771f6a245d0dc0b64d0dee7c24c3b6a74ac5d50029a8a053d4886107c302d",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+   },
+@@ -62,16 +62,16 @@
+       "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
+     },
+     "sources": {
+-      "air_fs.msl": "1582e9401c218bdc8533065e4ad893c65b4e3d758312e0fdd790ea0c9b437c95",
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
++      "air_fs.msl": "d3c8ea1acf9789bda755f817d840c1e701b29a108f1867a9dacc98ec462ed634",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
+       "brdf.msl": "17eec1a8e65c54484886ea8d27305fa77a987567572c153eb9d97c9c300c9bc1",
+-      "canopy_fs.msl": "ff76828f4618b1f25081a1e7a760f452b12f7dac5f628879031fecc610f16d1a",
+-      "deck_fs.msl": "7d6e0412df112f67e4a4c92d81ea0e187719e608e174a699cdbb68ed48d20627",
++      "canopy_fs.msl": "9b0c3ea4ae134d7be420bec92e636a42e928a05a033543281405266017da4b93",
++      "deck_fs.msl": "ef8f3f8a8e86e67b8abfa18f0a41376697f2d74aeae0456bd7dc08dcc423bff4",
+       "discard.msl": "b779192726d19e0710b1dce79ba5025d89cda210f9e4615c15fcd02b9f34c7ff",
+       "glass_fs.msl": "eb8ad16425ba6fee3e26fdeb76779c4003b4f8560d284874d9806959bd8f0311",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "rotor_fs.msl": "d25771f6a245d0dc0b64d0dee7c24c3b6a74ac5d50029a8a053d4886107c302d",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "rotor_fs.msl": "9e03fb9e5bd709ed9f8695f4676f949ca91e901dcf14b693251e1a5d9177a82f",
+       "windscreen_fs.msl": "41288fcfef8894671f0d97f63bc3692155e9078d5a6d81009df79c4665847711"
+     }
+   },
+@@ -84,11 +84,11 @@
+       "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "0ef9dcffa9a1dd310be6b5a093ff10e760a394eaa8d40d7d01e0c2ba72a9a32f"
++      "profile/selector.rs": "b4129cadfffa946a56c81a3214a5059cdabacf1ee765dabbe5c3f3143ac71868"
+     }
+   },
+   "profile/split": {
+@@ -100,11 +100,11 @@
+       "nocturnal.metal": "ce1b396c2a86fdb7c7498401ab7960cf190108c6694fcc2a3a820b78e32ac850"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
+       "profile/patch.py": "79507de92d50e1640b6fb9cae14cc9d80f8d0e6ca72fb76ce9dc5694089067a2",
+-      "profile/selector.rs": "0ef9dcffa9a1dd310be6b5a093ff10e760a394eaa8d40d7d01e0c2ba72a9a32f"
++      "profile/selector.rs": "b4129cadfffa946a56c81a3214a5059cdabacf1ee765dabbe5c3f3143ac71868"
+     }
+   },
+   "zero/on": {
+@@ -116,10 +116,10 @@
+       "nocturnal.metal": "4982ab30f1e8775c6a3434c9779841b6994c7db31146d57a5481d49a630b5d2a"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }
+   },
+@@ -132,10 +132,10 @@
+       "nocturnal.metal": "7f40be9b45927e3b814e7d3de65a13c036a5f2afa836e0063ddb0be0fc060568"
+     },
+     "sources": {
+-      "anchors.json": "a0e924b7e9006f74591bdc1b250df88aa6ca7b6cfc0d0857a0dfaca915b58829",
+-      "group.py": "af783aec27ce3b27cfe82c5a70ee5c5211bb10c5c93b0b9079c125614c799406",
+-      "patch.py": "f5ba9bee89499d12611c67a738b2fd887dc1f5e8cb2c56a26bd97760f724a830",
+-      "trial.py": "d97992accbae2cbe70983b7d0fc51150b7c730827fb6549141ae2dd225ab14d8",
++      "anchors.json": "f79c2b33575a7d106cfd854106fa4cd5a2510bc3c98cd51de9982491f8ea9346",
++      "group.py": "e7ad704f085a1fbdc60ed3aca395e2e5a1576abf23d2afbad8b0a8bec385dd04",
++      "patch.py": "6c100cb7f9b6d56192f42d6f582a99a6f4e02c423d37cf35458ed546e86c3369",
++      "trial.py": "33cf9e38498bf463b2f98bf30a3b7326712951528d338dd098187bda274849d8",
+       "zero/patch.py": "e53190e0acb5e2418dcad3e9d2bacb6405eaadbe328ed69a1c791bfbaa1be3e9"
+     }
+   }

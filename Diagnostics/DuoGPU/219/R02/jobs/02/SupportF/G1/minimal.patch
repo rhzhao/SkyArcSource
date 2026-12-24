@@ -1,0 +1,425 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -4909,6 +4909,73 @@
+     bool complete;
+ };
+ 
++metal::float3 g1_f1_street_contact(
++    metal::float3 p_29,
++    float dist_7,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float visibility = 1.0;
++    float paved = 0.0;
++    float planted = 0.0;
++    uint j_1 = 0u;
++    if (((dist_7 > 2400.0) || (p_29.y > 126.0)) || metal::any(metal::abs(p_29.xz) >= metal::float2(24576.0))) {
++        return metal::float3(1.0, 0.0, 0.0);
++    }
++    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
++    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
++    bool loop_init_6 = true;
++    while(true) {
++        if (!loop_init_6) {
++            uint _e183 = j_1;
++            j_1 = _e183 + 1u;
++        }
++        loop_init_6 = false;
++        uint _e43 = j_1;
++        if (_e43 < static_cast<uint>(h_6.y)) {
++        } else {
++            break;
++        }
++        {
++            uint _e50 = j_1;
++            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
++            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++            metal::float4 b_7 = blocks[index_3];
++            metal::float4 halfSize = blocks[index_3 + 1u];
++            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
++            metal::float2 q_16 = p_29.xz - b_7.xz;
++            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
++            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
++            float above_1 = (p_29.y - b_7.y) - halfSize.y;
++            float below = (b_7.y - halfSize.y) - p_29.y;
++            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
++            float edge_3 = metal::max(gap.x, gap.y);
++            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
++            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
++            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
++            float _e144 = paved;
++            paved = metal::max(_e144, path_1);
++            float width_1 = 2.46 + (key * 0.97);
++            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
++            float _e156 = planted;
++            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
++            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
++            float _e169 = visibility;
++            float _e174 = sat(metal::length(gap) / reach_8);
++            float _e177 = sq(1.0 - _e174);
++            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
++        }
++        LOOP_IS_BOUNDED
++    }
++    float _e185 = visibility;
++    float _e186 = paved;
++    float _e187 = planted;
++    return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -5052,7 +5119,7 @@
+     metal::float3 _e2529 = district_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     c_23 = _e2529;
+     if ((((s_22.paint.w >= 24.0) && (s_22.paint.w <= 28.0)) || (s_22.paint.w == 46.0)) || (s_22.paint.w == 48.0)) {
+-        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2549 = g1_f1_street_contact(p_72, dist_16, blocks, _buffer_sizes);
+         metal::float3 _e2551 = c_23;
+         c_23 = _e2551 * _e2549.x;
+     }
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -4905,6 +4905,73 @@
+     bool complete;
+ };
+ 
++metal::float3 g1_f1_street_contact(
++    metal::float3 p_29,
++    float dist_7,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float visibility = 1.0;
++    float paved = 0.0;
++    float planted = 0.0;
++    uint j_1 = 0u;
++    if (((dist_7 > 2400.0) || (p_29.y > 126.0)) || metal::any(metal::abs(p_29.xz) >= metal::float2(24576.0))) {
++        return metal::float3(1.0, 0.0, 0.0);
++    }
++    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
++    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
++    bool loop_init_6 = true;
++    while(true) {
++        if (!loop_init_6) {
++            uint _e183 = j_1;
++            j_1 = _e183 + 1u;
++        }
++        loop_init_6 = false;
++        uint _e43 = j_1;
++        if (_e43 < static_cast<uint>(h_6.y)) {
++        } else {
++            break;
++        }
++        {
++            uint _e50 = j_1;
++            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
++            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++            metal::float4 b_7 = blocks[index_3];
++            metal::float4 halfSize = blocks[index_3 + 1u];
++            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
++            metal::float2 q_16 = p_29.xz - b_7.xz;
++            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
++            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
++            float above_1 = (p_29.y - b_7.y) - halfSize.y;
++            float below = (b_7.y - halfSize.y) - p_29.y;
++            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
++            float edge_3 = metal::max(gap.x, gap.y);
++            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
++            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
++            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
++            float _e144 = paved;
++            paved = metal::max(_e144, path_1);
++            float width_1 = 2.46 + (key * 0.97);
++            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
++            float _e156 = planted;
++            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
++            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
++            float _e169 = visibility;
++            float _e174 = sat(metal::length(gap) / reach_8);
++            float _e177 = sq(1.0 - _e174);
++            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
++        }
++        LOOP_IS_BOUNDED
++    }
++    float _e185 = visibility;
++    float _e186 = paved;
++    float _e187 = planted;
++    return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -5048,7 +5115,7 @@
+     metal::float3 _e2529 = district_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     c_23 = _e2529;
+     if ((((s_22.paint.w >= 24.0) && (s_22.paint.w <= 28.0)) || (s_22.paint.w == 46.0)) || (s_22.paint.w == 48.0)) {
+-        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2549 = g1_f1_street_contact(p_72, dist_16, blocks, _buffer_sizes);
+         metal::float3 _e2551 = c_23;
+         c_23 = _e2551 * _e2549.x;
+     }
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -4905,6 +4905,73 @@
+     bool complete;
+ };
+ 
++metal::float3 g1_f1_street_contact(
++    metal::float3 p_29,
++    float dist_7,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float visibility = 1.0;
++    float paved = 0.0;
++    float planted = 0.0;
++    uint j_1 = 0u;
++    if (((dist_7 > 2400.0) || (p_29.y > 126.0)) || metal::any(metal::abs(p_29.xz) >= metal::float2(24576.0))) {
++        return metal::float3(1.0, 0.0, 0.0);
++    }
++    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
++    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
++    bool loop_init_6 = true;
++    while(true) {
++        if (!loop_init_6) {
++            uint _e183 = j_1;
++            j_1 = _e183 + 1u;
++        }
++        loop_init_6 = false;
++        uint _e43 = j_1;
++        if (_e43 < static_cast<uint>(h_6.y)) {
++        } else {
++            break;
++        }
++        {
++            uint _e50 = j_1;
++            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
++            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++            metal::float4 b_7 = blocks[index_3];
++            metal::float4 halfSize = blocks[index_3 + 1u];
++            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
++            metal::float2 q_16 = p_29.xz - b_7.xz;
++            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
++            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
++            float above_1 = (p_29.y - b_7.y) - halfSize.y;
++            float below = (b_7.y - halfSize.y) - p_29.y;
++            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
++            float edge_3 = metal::max(gap.x, gap.y);
++            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
++            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
++            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
++            float _e144 = paved;
++            paved = metal::max(_e144, path_1);
++            float width_1 = 2.46 + (key * 0.97);
++            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
++            float _e156 = planted;
++            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
++            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
++            float _e169 = visibility;
++            float _e174 = sat(metal::length(gap) / reach_8);
++            float _e177 = sq(1.0 - _e174);
++            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
++        }
++        LOOP_IS_BOUNDED
++    }
++    float _e185 = visibility;
++    float _e186 = paved;
++    float _e187 = planted;
++    return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -5048,7 +5115,7 @@
+     metal::float3 _e2529 = district_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     c_23 = _e2529;
+     if ((((s_22.paint.w >= 24.0) && (s_22.paint.w <= 28.0)) || (s_22.paint.w == 46.0)) || (s_22.paint.w == 48.0)) {
+-        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2549 = g1_f1_street_contact(p_72, dist_16, blocks, _buffer_sizes);
+         metal::float3 _e2551 = c_23;
+         c_23 = _e2551 * _e2549.x;
+     }
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -4906,6 +4906,73 @@
+     bool complete;
+ };
+ 
++metal::float3 g1_f1_street_contact(
++    metal::float3 p_29,
++    float dist_7,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float visibility = 1.0;
++    float paved = 0.0;
++    float planted = 0.0;
++    uint j_1 = 0u;
++    if (((dist_7 > 2400.0) || (p_29.y > 126.0)) || metal::any(metal::abs(p_29.xz) >= metal::float2(24576.0))) {
++        return metal::float3(1.0, 0.0, 0.0);
++    }
++    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
++    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
++    bool loop_init_6 = true;
++    while(true) {
++        if (!loop_init_6) {
++            uint _e183 = j_1;
++            j_1 = _e183 + 1u;
++        }
++        loop_init_6 = false;
++        uint _e43 = j_1;
++        if (_e43 < static_cast<uint>(h_6.y)) {
++        } else {
++            break;
++        }
++        {
++            uint _e50 = j_1;
++            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
++            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++            metal::float4 b_7 = blocks[index_3];
++            metal::float4 halfSize = blocks[index_3 + 1u];
++            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
++            metal::float2 q_16 = p_29.xz - b_7.xz;
++            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
++            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
++            float above_1 = (p_29.y - b_7.y) - halfSize.y;
++            float below = (b_7.y - halfSize.y) - p_29.y;
++            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
++            float edge_3 = metal::max(gap.x, gap.y);
++            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
++            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
++            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
++            float _e144 = paved;
++            paved = metal::max(_e144, path_1);
++            float width_1 = 2.46 + (key * 0.97);
++            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
++            float _e156 = planted;
++            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
++            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
++            float _e169 = visibility;
++            float _e174 = sat(metal::length(gap) / reach_8);
++            float _e177 = sq(1.0 - _e174);
++            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
++        }
++        LOOP_IS_BOUNDED
++    }
++    float _e185 = visibility;
++    float _e186 = paved;
++    float _e187 = planted;
++    return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -5049,7 +5116,7 @@
+     metal::float3 _e2529 = district_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     c_23 = _e2529;
+     if ((((s_22.paint.w >= 24.0) && (s_22.paint.w <= 28.0)) || (s_22.paint.w == 46.0)) || (s_22.paint.w == 48.0)) {
+-        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2549 = g1_f1_street_contact(p_72, dist_16, blocks, _buffer_sizes);
+         metal::float3 _e2551 = c_23;
+         c_23 = _e2551 * _e2549.x;
+     }
+--- a/night.metal
++++ b/night.metal
+@@ -4906,6 +4906,73 @@
+     bool complete;
+ };
+ 
++metal::float3 g1_f1_street_contact(
++    metal::float3 p_29,
++    float dist_7,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    float visibility = 1.0;
++    float paved = 0.0;
++    float planted = 0.0;
++    uint j_1 = 0u;
++    if (((dist_7 > 2400.0) || (p_29.y > 126.0)) || metal::any(metal::abs(p_29.xz) >= metal::float2(24576.0))) {
++        return metal::float3(1.0, 0.0, 0.0);
++    }
++    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
++    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
++    bool loop_init_6 = true;
++    while(true) {
++        if (!loop_init_6) {
++            uint _e183 = j_1;
++            j_1 = _e183 + 1u;
++        }
++        loop_init_6 = false;
++        uint _e43 = j_1;
++        if (_e43 < static_cast<uint>(h_6.y)) {
++        } else {
++            break;
++        }
++        {
++            uint _e50 = j_1;
++            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
++            float _e61 = blocks[index_3 + 2u].w;
++            if (_e61 < 0.0) {
++                continue;
++            }
++            metal::float4 b_7 = blocks[index_3];
++            metal::float4 halfSize = blocks[index_3 + 1u];
++            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
++            metal::float2 q_16 = p_29.xz - b_7.xz;
++            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
++            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
++            float above_1 = (p_29.y - b_7.y) - halfSize.y;
++            float below = (b_7.y - halfSize.y) - p_29.y;
++            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
++            float edge_3 = metal::max(gap.x, gap.y);
++            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
++            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
++            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
++            float _e144 = paved;
++            paved = metal::max(_e144, path_1);
++            float width_1 = 2.46 + (key * 0.97);
++            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
++            float _e156 = planted;
++            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
++            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
++            float _e169 = visibility;
++            float _e174 = sat(metal::length(gap) / reach_8);
++            float _e177 = sq(1.0 - _e174);
++            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
++        }
++        LOOP_IS_BOUNDED
++    }
++    float _e185 = visibility;
++    float _e186 = paved;
++    float _e187 = planted;
++    return metal::mix(metal::float3(_e185, _e186, _e187), metal::float3(1.0, 0.0, 0.0), metal::smoothstep(1480.0, 2400.0, dist_7));
++}
++
+ inline F1Surface f1_forward(
+     Surface s_22,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+@@ -5049,7 +5116,7 @@
+     metal::float3 _e2529 = district_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     c_23 = _e2529;
+     if ((((s_22.paint.w >= 24.0) && (s_22.paint.w <= 28.0)) || (s_22.paint.w == 46.0)) || (s_22.paint.w == 48.0)) {
+-        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2549 = g1_f1_street_contact(p_72, dist_16, blocks, _buffer_sizes);
+         metal::float3 _e2551 = c_23;
+         c_23 = _e2551 * _e2549.x;
+     }

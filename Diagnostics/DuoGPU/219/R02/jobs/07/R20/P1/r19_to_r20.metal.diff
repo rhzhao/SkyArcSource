@@ -1,0 +1,37 @@
+--- ../../../../reviews/R19/07/input/P1/layout219.metal	2026-12-20 07:46:34
++++ layout219.metal	2026-12-20 07:52:55
+@@ -1,4 +1,6 @@
+-// SkyArc 219 · 07 · P1 · sun-space index layout v19 (R19), MSL side.
++// SkyArc 219 · 07 · P1 · sun-space index layout v20 (R20), MSL side.
++// R20 (N07-R6-06): no format change. `rows219` accepts a row mask only on a
++// whole Upper entry that names its page; anywhere else a mask answers 0.
+ // R19 (N07-R4-05): no format change. `sun219_ref_abi` reads the mask column
+ // only for a whole entry beside its page (or page-less under the solo
+ // modifier), never for a partial entry; `aux219` takes the coarse entry and
+@@ -119,10 +121,14 @@
+ // -2: no claim, carry on with the mask column and the page.
+ // Call it only for a built, non-empty entry (state >= 2), after its coarse
+ // bounds failed to decide. It reads nothing.
+-inline int rows219(uint e2, uint abi, uint fy) {
++// R20 (N07-R6-06): a mask is legal only on a whole Upper entry that names its
++// page and carries its stamp (`paged`). On a page-less, partial or Cover
++// entry it is malformed: 0, never lit by the mask.
++inline int rows219(uint e2, uint abi, uint fy, uint state, bool partial, bool paged) {
+     const uint rows = e2 >> S219_ROWS_SHIFT;
+     if (abi != S219_MAGIC_ROWS) return rows != 0u ? 0 : -2;
+-    if (rows == 0xffu) return 0;                 // all eight rows is an empty entry, not a mask
++    if (rows == 0u) return -2;
++    if (rows == 0xffu || state != 2u || partial || !paged) return 0;
+     return ((rows >> (fy & 7u)) & 1u) != 0u ? 1 : -2;
+ }
+ 
+@@ -254,7 +260,8 @@
+     //     byte is malformed, fall back. Row ABI: bit (f.y & 7) set means the
+     //     whole row is known empty, which is what any of its cells would say.
+     //     A zero bit claims nothing. A missing page is never an empty row.
+-    const int r = rows219(e[2], abi, f.y);
++    const int r = rows219(e[2], abi, f.y, state, partial,
++                          (e[2] & S219_PAGE_MASK) != 0u && (seal >> 2u) != 0u);
+     if (r != -2) return r;
+     const uint k = (f.y & 7u) * 8u + (f.x & 7u);
+     // The page number is the low 24 bits only.

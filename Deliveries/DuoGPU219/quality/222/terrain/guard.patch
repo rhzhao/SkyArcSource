@@ -1,0 +1,54 @@
+--- a/graphics/src/world/kovik.rs
++++ b/graphics/src/world/kovik.rs
+@@ -597,7 +597,7 @@
+             .map(|s| [s.center.x, s.center.y, s.center.z, s.extent.x, s.extent.y, s.extent.z, s.axis.x, s.axis.y, 0., 0., 0., 0.])
+             .collect();
+         let six: Vec<[f32; 4]> = layers[5].1.chunks_exact(16).map(bytemuck::pod_read_unaligned::<[f32; 4]>).collect();
+-        let terrain = super::dyn219::Terrain { ground: sky_world::ground, water: sky_world::water };
++        let terrain = super::dyn219::Terrain { ground: sky_world::relief::surface, water: sky_world::water };
+         super::dyn219::with(|d| d.prescan(&mut ZlibDecoder::new(layers[5].0), &six, &existing, terrain));
+     }
+     for (index, (bytes, lights)) in layers.into_iter().enumerate() {
+--- a/graphics/src/world/dyn219.rs
++++ b/graphics/src/world/dyn219.rs
+@@ -51,7 +51,7 @@
+ /// and light in all eight packets (dynamic/tools/sites.py, evidence/sites.log).
+ /// Ground, water, slope and settlement shells are checked at run time.
+ /// Frozen destinations (xz offsets). Δy is the terrain step computed by
+-/// [`destination`] with sky_world::ground, frozen as f32 bits; prescan
++/// [`destination`] from the original survey (222). Keep frozen bits; prescan
+ /// recomputes it and refuses on any bit difference (keep-old).
+ pub const NEAR: [f32; 2] = [60., 25.];
+ pub const FAR: [f32; 2] = [400., -300.];
+@@ -265,7 +265,7 @@
+     }
+ }
+ 
+-/// Run-time terrain queries, passed by the caller (sky_world::ground,
++/// Run-time terrain queries, passed by the caller (sky_world::relief::surface,
+ /// sky_world::water). The module never calls them outside `prescan`.
+ #[derive(Clone, Copy)]
+ pub struct Terrain {
+@@ -536,13 +536,21 @@
+         (t.ground)(f64::from(q[0]), f64::from(q[1]))
+             > (t.water)(f64::from(q[0]), f64::from(q[1])) + 0.5
+     };
++    if !xz.iter().all(|d| d.is_finite())
++        || !shell_points(&shell, 0., 0.)[..4].iter().all(|&q| g(q).is_finite())
++    {
++        return Err("source terrain or offset invalid".into());
++    }
+     let src = shell_points(&shell, 0., 0.)[..4]
+         .iter()
+         .map(|&q| g(q))
+         .fold(f32::INFINITY, f32::min);
+     let [dx, dz] = xz;
+     let pts = shell_points(&shell, dx, dz);
+-    if !pts.iter().all(|&q| dry(q)) {
++    if !pts.iter().all(|&q| {
++        q.iter().all(|n| n.is_finite()) && g(q).is_finite()
++            && (t.water)(f64::from(q[0]), f64::from(q[1])).is_finite() && dry(q)
++    }) {
+         return Err(format!("destination {xz:?}: wet"));
+     }
+     let hs: Vec<f32> = pts[..4].iter().map(|&q| g(q)).collect();

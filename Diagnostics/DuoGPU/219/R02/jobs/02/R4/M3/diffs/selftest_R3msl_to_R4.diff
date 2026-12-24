@@ -1,0 +1,213 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/02/R3msl/M3/selftest.py	2026-12-20 03:41:47
++++ selftest.py	2026-12-20 07:36:22
+@@ -1,4 +1,4 @@
+-"""02/M3 R3msl CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
++"""02/M3 R4 CPU self-test. python3 -B selftest.py  (exit 0 = all pass)
+ 
+ 1. Reference model A (scene_ray shade-in-place, aircraft shaded per improving
+    part) vs M3 R2 (pick {d,id,kind}, shade once). All distances, gates and
+@@ -395,54 +395,39 @@
+ 
+ 
+ def diag_tests():
+-    """Independent A plane (N02-R2-04): manifest-locked, retired parents refused."""
++    """N02-R3-04: commit replaced (duplicate rule kept), no aircraft re-pick,
++    GC3-only, retired parents and their manifests refused."""
+     ok = True
+-    G3dir = D / "jobs/02/R2/G3"
+-    sys.path.insert(0, str(G3dir))
+-    GI = load("gi_inplace", G3dir / "inplace.py")
+-    G3 = load("g3r2", G3dir / "patch.py")
+-    add = ("M3SceneHit", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray", "m3_air_test", "m3_flying",
+-           "m3_land", "m3_a_observe")
+-    s = (A1 / "hardware.metal").read_text()
+-    for pay in ("M5-ID", "G3-MAT"):
+-        gi = GI.diagnostic(s, "A", pay)
+-        o = DG.m3_plane(gi, s, pay, G3dir / "gi.json")
+-        errs, _ = C.check(gi, o, ("city_reflection",), add, False)
+-        ok &= not errs
+-        ok &= o.count("m3_a_observe(obs, _e41.d,") == 1 and DG.M3_MARK in o
+-        obs = P.function(o, "void m3_a_observe")
+-        # UB guard: no table read with an unproven aircraft / city ID.
+-        ok &= "(p.id >= 0.0f) && (p.id < 16777216.0f)" in obs and "inRange ? material(" in obs
+-        ok &= obs.index("bool ok =") < obs.index("vehiclePaint(")
+-        fake = HERE / "tmp" / "fake_parent.json"
+-        fake.write_text('{"A-E": {"1": "%s"}, "A-C": {"1": "%s"}}' % (sha256(gi.encode()).hexdigest(), sha256(gi.encode()).hexdigest()))
+-        ok &= raises(lambda: DG.m3_plane(gi, s, pay, fake), "GI plane mixed into another parent")
+-        g = G3.diagnostic(s, "A", pay)
+-        ok &= raises(lambda: DG.m3_plane(g, s, pay, G3dir / "gi.json"), "old G with GI manifest")
+-        ok &= raises(lambda: DG.m3_plane(o, s, pay, G3dir / "gi.json"), "double apply")
+-    ok &= raises(lambda: DG.m3_plane(GI.diagnostic(s, "A", "M5-ID"), s, "G3-MAT", G3dir / "gi.json"), "payload mismatch")
+-    # New parent GC3 (02/R3/G3): manifest-locked, committed via the parent's g3_commit.
+     N3 = D / "jobs/02/R3/G3"
+-    if (N3 / "probe.py").exists() and (N3 / "gc3.json").exists():
+-        sys.path.insert(0, str(N3))
+-        PR = load("gc3probe", N3 / "probe.py")
+-        man = json.loads((N3 / "gc3.json").read_text())
+-        add3 = add[:-1] + ("m3_a_candidate",)
+-        for idx, name in enumerate(P.NAMES, 1):
+-            src = (A1 / name).read_text()
+-            for pay, key in (("M5-ID", "A-E"), ("G3-MAT", "A-C")):
+-                g = PR.diagnostic(src, "A", pay)
+-                ok &= sha256(g.encode()).hexdigest() == man[key][str(idx)]
+-                o = DG.m3_plane(g, src, pay, N3 / "gc3.json")
+-                ok &= not C.check(g, o, ("city_reflection",), add3, False)[0]
+-                cand = P.function(o, "G3Candidate m3_a_candidate")
+-                ok &= "inRange ? material(" in cand and cand.index("bool ok =") < cand.index("vehiclePaint(")
+-                ok &= P.function(o, "metal::float3 city_reflection").count("g3_commit(obs, m3_a_candidate(") == 1
+-        gi = GI.diagnostic(s, "A", "M5-ID")
+-        ok &= raises(lambda: DG.m3_plane(gi, s, "M5-ID", N3 / "gc3.json"), "GI plane under GC3 manifest")
+-        print("diag GC3: 5 libs x 2 planes checked")
+-    else:
+-        print("diag GC3: parent probe not present (not checked)")
++    sys.path.insert(0, str(N3))
++    PR = load("gc3probe", N3 / "probe.py")
++    GI = load("gi_inplace", D / "jobs/02/R2/G3/inplace.py")
++    G3 = load("g3r2", D / "jobs/02/R2/G3/patch.py")
++    man = json.loads((N3 / "gc3.json").read_text())
++    add = ("M3SceneHit", "m3_scene_hit", "m3_scene_shade", "m3_scene_ray", "m3_land", "m3_a_candidate")
++    for idx, name in enumerate(P.NAMES, 1):
++        src = (A1 / name).read_text()
++        for pay, key in (("M5-ID", "A-E"), ("G3-MAT", "A-C")):
++            g = PR.diagnostic(src, "A", pay)
++            ok &= sha256(g.encode()).hexdigest() == man[key][str(idx)]
++            o = DG.m3_plane(g, src, pay, N3 / "gc3.json")
++            ok &= not C.check(g, o, ("city_reflection",), add, False)[0]
++            entry = P.function(o, "metal::float3 city_reflection")
++            ok &= entry.count("g3_commit(") == 1 and "obs = G3Observation" not in entry
++            ok &= "g3_commit(obs, m3_a_candidate(winner, " in entry
++            ok &= "m3_flying" not in o and "m3_air_test" not in o
++            cand = P.function(o, "G3Candidate m3_a_candidate")
++            ok &= "vehiclePaint(" not in cand and "inRange ? material(" in cand
++            ok &= "as_type<uint>(parent.distance) == as_type<uint>(h.d)" in cand
++    s = (A1 / "hardware.metal").read_text()
++    gi = GI.diagnostic(s, "A", "M5-ID")
++    ok &= raises(lambda: DG.m3_plane(gi, s, "M5-ID", D / "jobs/02/R2/G3/gi.json"), "GI with own manifest (no old entry)")
++    ok &= raises(lambda: DG.m3_plane(gi, s, "M5-ID", N3 / "gc3.json"), "GI under GC3")
++    ok &= raises(lambda: DG.m3_plane(G3.diagnostic(s, "A", "M5-ID"), s, "M5-ID", D / "jobs/02/R2/G3/g3.json"), "old G")
++    g = PR.diagnostic(s, "A", "M5-ID")
++    o = DG.m3_plane(g, s, "M5-ID", N3 / "gc3.json")
++    ok &= raises(lambda: DG.m3_plane(o, s, "M5-ID", N3 / "gc3.json"), "double apply")
++    ok &= raises(lambda: DG.m3_plane(g, s, "G3-MAT", N3 / "gc3.json"), "payload mismatch")
+     print("diag:", "PASS" if ok else "FAIL")
+     return bool(ok)
+ 
+@@ -481,6 +466,109 @@
+     return bool(ok)
+ 
+ 
++def r4_checker_tests():
++    """N02-R3-02 / -03 / -06 reviewer counterexamples, exact reasons asserted."""
++    ok = True
++    hw = (A1 / "hardware.metal").read_text()
++    rh = P.function(hw, "__attribute__((noinline)) metal::float2 reflectedHit")
++    body = rh
++    for rule in ("    r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);",
++                 "    r.max_distance = metal::min(r.max_distance, hit.distance + 0.002f);",
++                 "    params.force_opacity(forced_opacity::non_opaque);"):
++        body = body.replace(rule, "//" + rule, 1)
++    body = body.replace("        if (distance < closest || (distance == closest && candidate < index)) {",
++                        "        if (true) { // (distance < closest || (distance == closest && candidate < index))", 1)
++    body = body.replace("    auto hit = opaque.intersect(r, nativeScene);\n",
++                        "    auto hit = opaque.intersect(r, nativeScene);\n    return metal::float2(hit.distance, float(hit.primitive_id));\n", 1)
++    disguise = hw.replace(rh, body, 1)
++    early = hw.replace(rh, rh.replace("    r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);",
++                                      "    return metal::float2(hit.distance, float(hit.primitive_id));\n    r.min_distance = metal::max(rayBias_3, hit.distance - 0.002f);", 1), 1)
++    for label, txt in (("comment disguise + early return", disguise), ("early return only", early)):
++        errs, _ = C.check(hw, txt, ("reflectedHit",), (), False)
++        need = ("returns (expected 2", "verbatim restoration")
++        if not all(any(n in e for e in errs) for n in need):
++            print("FAIL N02-R3-02", label, errs)
++            ok = False
++    evil = hw + "\nvoid evil_write(device float const* p) { const auto w = const_cast<device float*>(p); w[0] = 1.0f; }\n"
++    errs, _ = C.check(hw, evil, (), ("evil_write",), False)
++    ok &= any("writable device" in e for e in errs) or print("FAIL cast new", errs)
++    cr = P.function(hw, "metal::float3 city_reflection")
++    mod = hw.replace(cr, cr.replace("    metal::float3 o_3 =", "    device float* w = const_cast<device float*>(&surfaceColors[0].x); w[0] = 0.0f;\n    metal::float3 o_3 =", 1), 1)
++    errs, _ = C.check(hw, mod, ("city_reflection",), (), False)
++    ok &= any("adds writable device" in e for e in errs) or print("FAIL cast allowed", errs)
++    reinterp = hw + "\nfloat r4(device float const* p) { return reinterpret_cast<device float*>(const_cast<device float*>(p))[0]; }\n"
++    ok &= any("writable device" in e for e in C.check(hw, reinterp, (), ("r4",), False)[0])
++    blk = P.block(hw, valid_fn="foo")
++    fn = P.function(hw, "Bounce scene_ray")
++    at = hw.index(fn) + len(fn) + 1
++    hf = hw[:at] + "\n" + blk + hw[at:]
++    errs, _ = C.check(hw, hf, (), (), True, "foo")
++    ok &= any("not listed in --add" in e for e in errs) and any("not defined exactly once" in e for e in errs)
++    # order: block placed after water_radiance is refused
++    on = P.transform(hw, "on")
++    b0, b1 = on.index(P.BEGIN), on.index(P.END) + len(P.END) + 1
++    block_txt = on[b0 - 1:b1]
++    moved = on[:b0 - 1] + on[b1:]
++    w = moved.index("\nmetal::float3 city_reflection(\n")
++    moved = moved[:w] + block_txt + moved[w:]
++    errs, _ = C.check(hw, moved, ("water_radiance",), (), True)
++    ok &= any("not between scene_ray and water_radiance" in e or "used before the block" in e for e in errs) or print("FAIL order", errs)
++    ok &= not C.check(hw, on, ("water_radiance",), (), True)[0]
++    print("r4 checker:", "PASS" if ok else "FAIL")
++    return bool(ok)
++
++
++def j02_r3_03_eval():
++    """J02-R3-03 (deferred): evaluate only, on the CPU model. Sub-mechanism A
++    (d < limit before the validity read) and B (carry the raw material from
++    the hit stage, no second read). Not implemented in MSL."""
++    rng = random.Random(2203)
++    diffs, reads_a, reads_m3, reads_rmd, n = 0, 0, 0, 0, 20000
++    for _ in range(n):
++        base = F32(rng.uniform(0.0, 1300.0))
++        c = dict(water=rng.random() < 0.5, dist=rng.uniform(1.0, 3900.0), canopy=1.0 if rng.random() < 0.3 else 0.0,
++                 r=(rng.uniform(-1, 1), rng.uniform(-0.3, 0.9), rng.uniform(-1, 1)),
++                 p=(0.0, rng.uniform(-2, 40), rng.uniform(-9000, 9000)),
++                 air={0: rng.uniform(0, 60)} if rng.random() < 0.3 else {},
++                 city=[(rng.choice([base, up32(base), rng.uniform(0, 1300)]), rng.randrange(40)) for _ in range(rng.randrange(0, 4))],
++                 mat={i: rng.choice([1.0, 1.0, 0.0]) for i in range(40)},
++                 relief=[(rng.choice([rng.uniform(0, 13000), 6.0, base]), rng.randrange(9)) for _ in range(rng.randrange(0, 3))])
++        g = dict(optics=1.0, canopy=c["canopy"], atm=0.0, flap=0.0)
++        wa, wm = World(c), World(c)
++        a = scene_ray_A(wa, c["p"], c["r"], 0.7, c["dist"], c["water"], g)
++        h = m3_hit(wm, c["p"], c["r"], 0.7, c["dist"], c["water"], g)
++        m3_shade(wm, c["p"], c["r"], 0.7, c["dist"], c["water"], g, h)
++        reads_a += sum(1 for e in wa.log if e[0] == "material")
++        reads_m3 += sum(1 for e in wm.log if e[0] == "material")
++        # RMD: validity read only when d < limit; winner reuses the carried value.
++        wr = World(c)
++        hh = (12600.0, -1.0, 0)
++        if g["canopy"] < 0.5:
++            for part in range(3):
++                q = wr.air_test(part, hh[0], 0.0)
++                if q is not None:
++                    hh = (q[0], -1.0, 1)
++        reach = mix(500.0, 1100.0, 1.0 - smoothstep(650.0, 2450.0, c["dist"]))
++        if (not c["water"]) or abs(c["p"][2]) < 7750.0:
++            limit = min(reach, hh[0])
++            q = wr.reflectedHit(limit, 0.11)
++            if not (q[1] < 0.0) and q[0] < limit and not (wr.material_w(q[1]) < 0.5):
++                hh = (q[0], q[1], 4)
++        if (c["r"][1] <= 0.78) and ((not c["water"]) or c["r"][1] > 0.0) and hh[0] > 6.0:
++            t = wr.reliefHit(hh[0], 6.0)
++            if t[1] >= 0.0 and shore(c["p"], t[0], c["r"], c["water"]):
++                hh = (t[0], t[1], 5)
++        reads_rmd += sum(1 for e in wr.log if e[0] == "material")
++        if (hh[0], hh[1] if hh[2] in (4, 5) else -1.0, hh[2]) != (h[0], h[1] if h[2] in (4, 5) else -1.0, h[2]):
++            diffs += 1
++        rq = [e for e in wr.log if e[0] != "material"]
++        aq = [e for e in wa.log if e[0] != "material"]
++        if rq != aq:
++            diffs += 1
++    print(f"J02-R3-03 eval (CPU model only): winner/order diffs={diffs}/{n}, material reads A={reads_a} M3={reads_m3} RMD={reads_rmd}")
++    return diffs == 0
++
++
+ def msl_rule_tests():
+     """MSL R2 public rules adapted to M3 (M4-R2-03/04, frozen production, derivatives)."""
+     ok = True
+@@ -537,6 +625,7 @@
+ 
+ 
+ if __name__ == "__main__":
+-    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests()]
++    r = [model_tests(), guard_tests(), checker_negatives(), diag_tests(), api_tests(), msl_rule_tests(),
++         r4_checker_tests(), j02_r3_03_eval()]
+     print("ALL PASS" if all(r) else "SOME FAIL")
+     sys.exit(0 if all(r) else 1)
