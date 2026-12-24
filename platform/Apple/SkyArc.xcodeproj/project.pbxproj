@@ -33,7 +33,7 @@
 		A92000000000000000000003 = {
 			isa = PBXGroup;
 			path = FlightLab;
-			children = (A92000000000000000000010, A92000000000000000000011, A92000000000000000000012, A92000000000000000000016, );
+			children = (A92000000000000000000010, A92000000000000000000011, A92000000000000000000012, A92000000000000000000016, A92000000000000000000017, );
 			sourceTree = "<group>";
 		};
 		A92000000000000000000004 = {
@@ -82,7 +82,9 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		A92000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Immersive.swift"; sourceTree = "<group>"; };
+		A92000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TouchControls.swift"; sourceTree = "<group>"; };
+        A92000000000000000000024 = {isa = PBXBuildFile; fileRef = A92000000000000000000017; };
+        A92000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Immersive.swift"; sourceTree = "<group>"; };
         A92000000000000000000022 = {isa = PBXBuildFile; fileRef = A92000000000000000000016; };
         A92000000000000000000010 = {
 			isa = PBXFileReference;
@@ -149,7 +151,7 @@
 		A92000000000000000000031 = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (A92000000000000000000020, A92000000000000000000021, A92000000000000000000022, );
+			files = (A92000000000000000000020, A92000000000000000000021, A92000000000000000000022, A92000000000000000000024, );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A92000000000000000000032 = {

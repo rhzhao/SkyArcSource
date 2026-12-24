@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SkyArc · iPhone Duo 触控试飞</title>
+<style>
+:root{color-scheme:dark;font:16px/1.66 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;--sea:#77f4da;--soft:#b5c8d4}
+*{box-sizing:border-box}
+body{margin:0;background:#09131e;color:#f1f6fb}
+main{max-width:1180px;margin:auto;padding:clamp(20px,5vw,60px) max(18px,env(safe-area-inset-left)) 60px}
+header{padding-bottom:1.6rem;border-bottom:1px solid #2d424e}
+small,b{color:var(--sea);font:600 .83rem/1 ui-monospace,monospace;letter-spacing:.08em}
+h1{line-height:1.15;font-size:clamp(1.85rem,4vw,3rem);margin:.55em 0 .35em;letter-spacing:-.03em}
+h2{font-size:1.15rem;margin:.8rem 0}
+b{display:inline-block;padding-right:.7rem}
+p{color:var(--soft);margin:.6rem 0}
+a{color:var(--sea);text-underline-offset:.27em;text-decoration-thickness:1px}
+a:focus-visible{outline:2px solid white;outline-offset:4px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:1.6rem 2.1rem;margin:1rem 0 2rem}
+figure{min-width:0;margin:0}
+figure:last-child{grid-column:1/-1;width:min(100%,810px);justify-self:center}
+figure p,figcaption a{font-size:.9rem}
+figcaption{display:flex;align-items:baseline;justify-content:space-between}
+figcaption a{text-decoration:none}
+img{background:black;display:block;width:100%;height:auto;border-radius:17px}
+footer{border-top:1px solid #2d424e;padding-top:.6rem}
+nav{display:flex;gap:.65rem 1.6rem;flex-wrap:wrap}
+@media(max-width:760px){section{grid-template-columns:1fr;gap:.9rem}}
+</style>
+<main>
+<header>
+  <small>SKYARC &nbsp; / &nbsp; iOS 27.2 &nbsp; · &nbsp; 模拟器</small>
+  <h1>iPhone Duo 触控试飞</h1>
+  <p>轻点摇杆中心继续回放，拖动摇杆接管。松手回中，油门保留。要加大摇杆或换手，打开右上角的「… → 触控」。</p>
+</header>
+<section aria-label="五张模拟器截图">
+  <figure id="shot-291">
+    <figcaption><h2><b>291</b>合盖外屏</h2>
+      <a href="291-duo-outer.png" download>下载原图 <span>↓</span></a></figcaption>
+    <a href="291-duo-outer.png"><img src="291-duo-outer.png" alt="291 合盖外屏" width="2034" height="1398"></a>
+    <p>左上角的场景按钮避开摄像头。下方保留左手油门和右手摇杆。</p>
+  </figure>
+  <figure id="shot-292">
+    <figcaption><h2><b>292</b>展开内屏</h2>
+      <a href="292-duo-inner.png" download>下载原图 <span>↓</span></a></figcaption>
+    <a href="292-duo-inner.png"><img src="292-duo-inner.png" alt="292 展开内屏" width="2853" height="2007"></a>
+    <p>与外屏停在同一帧。摇杆从 111 点放大到 148 点，三块仪表留在中央。</p>
+  </figure>
+  <figure id="shot-293">
+    <figcaption><h2><b>293</b>仪表近景</h2>
+      <a href="293-duo-cockpit.png" download>下载原图 <span>↓</span></a></figcaption>
+    <a href="293-duo-cockpit.png"><img src="293-duo-cockpit.png" alt="293 仪表近景" width="2853" height="2007"></a>
+    <p>在座舱点表盘图标，查看海岸线黄昏时的仪表。拖动空白处可以环视。</p>
+  </figure>
+  <figure id="shot-294">
+    <figcaption><h2><b>294</b>左手摇杆</h2>
+      <a href="294-duo-left.png" download>下载原图 <span>↓</span></a></figcaption>
+    <a href="294-duo-left.png"><img src="294-duo-left.png" alt="294 左手摇杆" width="2853" height="2007"></a>
+    <p>右上角「… → 触控」切换左右手。摇杆和方向舵一起到左侧，推力和刹车移到右侧。</p>
+  </figure>
+  <figure id="shot-295">
+    <figcaption><h2><b>295</b>半展开</h2>
+      <a href="295-duo-half.png" download>下载原图 <span>↓</span></a></figcaption>
+    <a href="295-duo-half.png"><img src="295-duo-half.png" alt="295 半展开" width="2853" height="2007"></a>
+    <p>外景的马赫数、速度和高度移到折痕左侧。截图来自模拟器的显示缓冲区，不包含实体铰链。</p>
+  </figure>
+</section>
+<footer>
+  <h2>测试记录</h2>
+  <p>内外屏各回放 121 帧，核对仪表、接管、起落架和场景切换。暂停期间，67 次显示回调只绘制 4 帧，含一次仪表操作和两次画质变化。数据来自模拟器，真机触感和持续帧率仍需在手机上验证。</p>
+  <nav><a href="outer.csv">外屏回放</a><a href="inner.csv">内屏回放</a><a href="outer-idle.csv">外屏暂停</a><a href="inner-idle.csv">内屏暂停</a></nav>
+</footer>
+</main>
+</html>

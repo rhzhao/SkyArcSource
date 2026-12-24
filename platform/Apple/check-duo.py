@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Offline target selection and touch math. No phone is contacted."""
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+from unittest.mock import patch
+import contextlib
+import io
+
+here=Path(__file__).resolve().parent
+select=runpy.run_path(str(here/"install-duo.py"))["select_device"]
+def sample(product,name,reality="physical",title="iPhone Duo"):
+    return dict(identifier="connection", properties={
+        "hardware":dict(reality=reality, productType=product,marketingName=name,udid="sample-id"),
+        "state":dict(name=title)})
+duo=sample("iPhone19,4","iPhone Duo",title="Phone")
+air=sample("iPhone18,4","iPhone Air")
+sim=sample("iPhone19,4","iPhone Duo","simulated")
+for devices in ([],[air],[sim],[sim,air],[duo,duo],[sample("iPhone19,4","iPhone Air")]):
+    try:
+        select(devices)
+        raise AssertionError("wrong target accepted")
+    except RuntimeError:
+        pass
+assert select([air,duo,sim])==("connection","sample-id")
+print("PASS • Duo only, refuse simulators, Air, multiple matches and name lookalikes")
+with tempfile.TemporaryDirectory() as temp:
+    exe=Path(temp)/"checks"
+    subprocess.run(["xcrun","swiftc",here/"FlightLab/TouchControls.swift",
+                    here/"TouchChecks.swift","-o",exe],check=True)
+    subprocess.run([exe],check=True)
+
+
+def exercise_driver(results):
+    # Reuse the simulator recording to check the bridge without a device.
+    module = runpy.run_path(str(here / "install-duo.py"))
+    verify = module["verify"]
+    with tempfile.TemporaryDirectory() as tmp:
+        verify.__globals__["OUTPUT"] = Path(tmp)
+        rows = results.read_text().splitlines()[1:]
+
+        def invoke(argv, **kwargs):
+            if "copy" in argv:
+                dest = Path(argv[argv.index("--destination") + 1])
+                dest.write_text("\n".join(rows).replace(",", " ") + "\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with contextlib.redirect_stdout(io.StringIO()), patch("subprocess.run", side_effect=invoke) as m, patch("time.sleep"):
+            verify("mock-duo")
+
+        calls = [c.args[0] for c in m.call_args_list]
+        assert len(calls) == 3 and calls[0][-4:-1] == ["--", "--verify", "--id"]
+        assert all(argv[argv.index("--device") + 1] == "mock-duo" for argv in calls)
+        assert calls[-1][-1] == "org.skyarc.flightlab"
+        assert "appDataContainer" in calls[1]
+        assert (Path(tmp) / "device-flight.csv").read_bytes() == results.read_bytes()
+
+
+for screen in ("outer", "inner"):
+    exercise_driver(here.parents[1] / "reports" / "duo" / (screen + ".csv"))
+print("PASS • mocked device launches and read-back with both 121-frame simulator recordings")

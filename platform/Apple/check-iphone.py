@@ -33,7 +33,11 @@ def validate(out):
     assert [i for i in range(1,68) if rows[i][0]]==[1,29,42,55]
     assert {rows[i][4] for i in range(2,69)}=={488}
     assert rows[40][5]==4
-    assert [rows[i][1] for i in (2,42,55)]==[1536,2112,1248]
+    # The Duo outer screen is 2034 pixels across, below the fine cap.
+    # Only the 3D layer is scaled. Verify against the active native display.
+    native=int(os.environ.get("SKYARC_SCREEN_WIDTH","2112"))
+    assert [rows[i][1] for i in (2,42,55)]==[min(native,cap) for cap in (1536,2112,1248)]
+    assert all(r[1]>r[2]>0 and r[1]%2==r[2]%2==0 for r in rows.values())
     assert rows[80][4]>488 and all(rows[i][0] for i in range(68,81))
     print("Pause: four draws over 67 callbacks including tap and two resolution changes, resume passed.")
 
@@ -53,6 +57,8 @@ if __name__=="__main__":
                 log=launch("--capture","--fine","--preset",scene,"--seek",tick,*flags)
                 assert log==f"{tick} {cam} {scene}",(name,log)
                 time.sleep(1.4)
-                run("io",dev,"screenshot","--type=png",args.output/f"{name}.png")
+                screen=os.environ.get("SKYARC_DISPLAY")
+                display=[f"--display={screen}"] if screen else []
+                run("io",dev,"screenshot",*display,"--type=png",args.output/f"{name}.png")
     finally:
         run("terminate",dev,bundle)
