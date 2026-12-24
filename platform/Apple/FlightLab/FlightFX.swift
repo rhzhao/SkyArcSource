@@ -44,13 +44,21 @@
       self.display = display
     }
 
+    // Unchanged contract for Atlas: any outcome other than a presentation is false.
     func submit(_ f: ArcFXFrame, _ layer: CAMetalLayer) -> Bool {
+      present(f, layer) == .presented
+    }
+
+    enum Outcome { case presented, noDrawable, failed }
+    // A missing drawable is transient (timeout, all drawables in flight,
+    // backgrounding). Callers may drop that frame and keep the scaler.
+    func present(_ f: ArcFXFrame, _ layer: CAMetalLayer) -> Outcome {
       guard let q = f.queue, let c = f.color,
         let queue = Unmanaged<AnyObject>.fromOpaque(q).takeUnretainedValue() as? MTLCommandQueue,
         let color = Unmanaged<AnyObject>.fromOpaque(c).takeUnretainedValue() as? MTLTexture,
         let cmd = queue.makeCommandBuffer()
-      else { return false }
-      guard let drawable = layer.nextDrawable() else { return false }
+      else { return .failed }
+      guard let drawable = layer.nextDrawable() else { return .noDrawable }
       spatial.colorTexture = color
       spatial.outputTexture = target
       spatial.encode(commandBuffer: cmd)
@@ -58,7 +66,7 @@
       p.colorAttachments[0].texture = drawable.texture
       p.colorAttachments[0].loadAction = .dontCare
       p.colorAttachments[0].storeAction = .store
-      guard let enc = cmd.makeRenderCommandEncoder(descriptor: p) else { return false }
+      guard let enc = cmd.makeRenderCommandEncoder(descriptor: p) else { return .failed }
       enc.setRenderPipelineState(display)
       enc.setFragmentTexture(target, index: 0)
       enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -71,7 +79,7 @@
         }
       }
       cmd.commit()
-      return true
+      return .presented
     }
 
     private static let shader = """
@@ -98,5 +106,7 @@
     init?(device: MTLDevice, input: CGSize, output: CGSize, format: MTLPixelFormat) { return nil }
     var failed: Bool { true }
     func submit(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Bool { false }
+    enum Outcome { case presented, noDrawable, failed }
+    func present(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Outcome { .failed }
   }
 #endif

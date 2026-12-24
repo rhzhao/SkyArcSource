@@ -164,6 +164,34 @@ enum DetailLevel: String, CaseIterable {
   }
   @Published var loadingPeriod: String?
   @Published var error = ""
+  // Bumped by retry(). The viewport closes the failed game and opens a new one.
+  @Published private(set) var attempt = 0
+  private var launch = ArcInput()
+  private var requestedPeriod: UInt32 = 0
+  #if targetEnvironment(simulator)
+    var fault = SimulatorFault(ProcessInfo.processInfo.arguments)
+  #endif
+  // Rebuild from the launch request, then restore the route, period,
+  // visibility and weather the player last had. The flight itself restarts.
+  func retry() {
+    let last = info
+    input = launch
+    brake = false
+    air = false
+    pausedStill = false
+    if last.status != 0 && last.preset != 0 {
+      input.preset = last.preset
+      setRange((last.pressed >> 9) & 3, save: false)
+      let weather = (last.pressed >> 6) & 3
+      if weather != 0 && weather <= 2 { action(32768 << weather) }
+    }
+    if requestedPeriod != 0 { input.period = requestedPeriod }
+    loadingPeriod = last.status != 0
+      ? (requestedPeriod != 0 ? FlightChoice.names[Int(requestedPeriod) - 1] : "飞行场景") : nil
+    error = ""
+    attempt += 1
+    NSLog("SkyArc flight retry %d", attempt)
+  }
   @Published var quality = DetailLevel.saved(UserDefaults.standard.string(forKey: "skyarc.detail")) {
     didSet {
       #if targetEnvironment(simulator)
@@ -245,6 +273,7 @@ enum DetailLevel: String, CaseIterable {
     if args.contains("--freeze") { action(2) }
     if let time = FlightChoice.launchTime(args) { setTime(time) }
     if args.contains("--console") { action(512) }
+    launch = input
   }
   func setRange(_ level: UInt32, save: Bool = true) {
     input.flags = (input.flags & ~(3 << 25)) | (1 << 27) | ((level & 3) << 25)
@@ -252,6 +281,7 @@ enum DetailLevel: String, CaseIterable {
   }
   func setTime(_ index: Int) {
     input.period = UInt32(index + 1)
+    requestedPeriod = input.period
   }
   func selectStation(_ id: UInt32) {
     // Mirror mobile.rs. Replace both parts even when two taps land in one frame.

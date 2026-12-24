@@ -4,6 +4,7 @@
 mod immersive;
 use crate::{
     gpu::{Gpu, Renderer, Settings, TimeOfDay},
+    preparation::Job,
     session::{Session, DEMOS},
 };
 use sky_sim::{Event, PilotInput, Profile};
@@ -372,7 +373,7 @@ fn period(input: ArcInput, fallback: TimeOfDay) -> TimeOfDay {
 }
 
 fn prepare(gpu: &Gpu, size: [u32; 2], time: TimeOfDay, drone: bool)
-    -> std::io::Result<std::sync::mpsc::Receiver<Renderer>> {
+    -> std::io::Result<Job<Renderer>> {
     let offline = Gpu {
         device: gpu.device.clone(),
         queue: gpu.queue.clone(),
@@ -381,16 +382,16 @@ fn prepare(gpu: &Gpu, size: [u32; 2], time: TimeOfDay, drone: bool)
         config: None,
         surface: None,
     };
-    let (tx, pending) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("skyarc-prepare".to_owned())
-        .spawn(move || {
-            let _ = offline.device.poll(wgpu::Maintain::Wait);
-            let renderer = Renderer::for_vehicle(&offline, size, 1, time, drone);
-            let _ = offline.device.poll(wgpu::Maintain::Wait);
-            let _ = tx.send(renderer);
-        })?;
-    Ok(pending)
+    Job::spawn(
+        offline,
+        // Let the previous period's frames retire before allocating again.
+        |gpu| { let _ = gpu.device.poll(wgpu::Maintain::Wait); },
+        move |gpu| {
+            let renderer = Renderer::for_vehicle(gpu, size, 1, time, drone);
+            let _ = gpu.device.poll(wgpu::Maintain::Wait);
+            renderer
+        },
+    )
 }
 
 struct Opening {
@@ -400,7 +401,8 @@ struct Opening {
     resume: Option<(Session, Settings)>,
     gpu: Option<Gpu>,
     size: [u32; 2],
-    pending: std::sync::mpsc::Receiver<Renderer>,
+    // Dropping the host cancels this without waiting for the worker.
+    pending: Job<Renderer>,
     game: Option<Game>,
 }
 impl Opening {
@@ -424,7 +426,7 @@ impl Opening {
         if self.game.is_some() {
             return 1;
         }
-        match self.pending.try_recv() {
+        match self.pending.poll() {
             Ok(renderer) => {
                 let (session, opt) = self.resume.take().unwrap_or_else(|| (
                     if self.drone { Session::quadcopter(self.demo) } else { start_scene(self.demo) },
@@ -530,7 +532,9 @@ unsafe fn draw_impl(p: *mut c_void, i: ArcInput, _fx: *mut c_void) -> ArcInfo {
 pub unsafe extern "C" fn arcgame_close(p: *mut c_void) {
     if !p.is_null() {
         // SAFETY: handle comes from arcgame_open and is consumed exactly once.
-        drop(unsafe { Box::from_raw(p.cast::<Opening>()) });
+        let opening = unsafe { Box::from_raw(p.cast::<Opening>()) };
+        // Releasing a failed device may panic. Never unwind into Swift.
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(opening)));
     }
 }
 

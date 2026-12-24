@@ -9,6 +9,7 @@ pub mod hud;
 mod mobile;
 pub mod panel;
 mod post;
+mod preparation;
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 mod probes;
 pub mod session;

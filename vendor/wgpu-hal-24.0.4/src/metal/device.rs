@@ -1471,8 +1471,16 @@ impl crate::Device for super::Device {
 
         let start = time::Instant::now();
         loop {
-            if let metal::MTLCommandBufferStatus::Completed = cmd_buf.status() {
-                return Ok(true);
+            match cmd_buf.status() {
+                metal::MTLCommandBufferStatus::Completed => return Ok(true),
+                // SkyArc: Error is also final, e.g. work rejected in the background.
+                // The fence means retired, not successful. The completion handler
+                // already advances completed_value for errors in the same way.
+                metal::MTLCommandBufferStatus::Error => {
+                    log::error!("Metal command buffer failed before fence value {wait_value}");
+                    return Ok(true);
+                }
+                _ => {}
             }
             if start.elapsed().as_millis() >= timeout_ms as u128 {
                 return Ok(false);
