@@ -10,12 +10,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("arc");
-    for path in [
-        "tests/observations.c",
-        "native",
-        "../../vendor/agy",
-        "../../vendor/web-simd",
-    ] {
+    for path in ["native", "../../vendor/agy", "../../vendor/web-simd"] {
         println!("cargo:rerun-if-changed={path}");
     }
     // Preserve the Web provenance files verbatim and apply the local game changes
@@ -54,7 +49,6 @@ fn main() {
         .include(dir.join("include"))
         .include("native")
         .file("native/airmass.c")
-        .file("tests/observations.c")
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .opt_level(3)
