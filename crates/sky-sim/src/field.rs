@@ -23,7 +23,7 @@ const SPAN: f64 = 2.5;
 /// 1.5 m, bounds snapped outward to 6 m cells) and placements from
 /// graphics/src/world/{airfield,airfield/concourse,fleet}.rs with about
 /// 2 m margin. Parked liners and the satellite piers are in `obstructed`.
-const OBSTACLES: [[f32; 4]; 31] = [
+const OBSTACLES: [[f32; 4]; 25] = [
     // East landside strip: fire station and freight halls, regional piers
     // with their parked jets and bridges, tower, exhibit liner and kerbs.
     [1302., 1410., 5232., 5340.],
@@ -51,14 +51,8 @@ const OBSTACLES: [[f32; 4]; 31] = [
     [694., 710., 6082., 6098.],
     [694., 710., 6286., 6302.],
     [627., 649., 5124., 5174.],
-    // Bulk storage, maintenance hangars with plant rooms, fuel court.
+    // Bulk storage and fuel court.
     [581., 641., 5349., 5421.],
-    [529., 621., 4956., 5093.],
-    [529., 621., 5116., 5253.],
-    [503., 595., 6576., 6713.],
-    [503., 595., 6736., 6873.],
-    [503., 595., 6896., 7033.],
-    [503., 595., 7056., 7193.],
     [539., 671., 7245., 7467.],
 ];
 /// Staggered gates of the two east satellites and the west service bays
@@ -85,6 +79,11 @@ pub fn obstructed(x: f64, z: f64) -> bool {
         || GATES.iter().any(|&g| liner(1348., g, 23.))
         // Service masts and tug trains stand west of each bay's liner.
         || BAYS.iter().any(|&b| liner(630., b, 11.) || inside([578., 621., b - 21., b + 21.]))
+        // 86 × 124 m halls plus the attached plant rooms and door trim.
+        || sky_world::MAINTENANCE_HANGARS.iter().any(|&[cx, cz]| {
+            let (u, v) = (f64::from(cx), f64::from(cz));
+            inside([u - 45., u + 47., v - 64., v + 73.])
+        })
         || OBSTACLES.iter().any(|b| inside(b.map(f64::from)))
 }
 
@@ -135,9 +134,31 @@ pub fn steer(yaw: f64, s: &[f32; 76]) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const LEVEL: Quat = [0., 0., 0., 1.];
+    #[test]
+    fn maintenance_halls_and_door_aprons() {
+        for [cx, cz] in sky_world::MAINTENANCE_HANGARS {
+            let (x, z) = (f64::from(cx), f64::from(cz));
+            for dx in [-42., 0., 42.] {
+                assert!(!rollable(x + dx, z, LEVEL), "{x} {z} {dx}");
+            }
+            assert!(!rollable(x - 13., z + 66., LEVEL));
+            assert!(rollable(x + 56., z, LEVEL), "{x} {z}");
+        }
+        assert!(!rollable(510., 5180., LEVEL));
+        assert!(rollable(610., 5180., LEVEL));
+    }
+
+    pub(crate) fn wheel_or_centre_blocked(x: f64, z: f64, q: Quat) -> bool {
+        obstructed(x, z)
+            || WHEELS.iter().any(|&w| {
+                let [dx, _, dz] = rotate(q, w);
+                obstructed(x + dx, z + dz)
+            })
+    }
+
     #[test]
     fn paved_and_infield_are_rollable() {
         // Runway centre, parallel runway, taxi lane, open apron between two

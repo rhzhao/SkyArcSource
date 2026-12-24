@@ -298,12 +298,9 @@ impl Mesh {
         let glass = [0.048, 0.088, 0.112, 0.];
         // Clear-span sheds, clerestory glazing, independently tracked doors,
         // attached plant rooms and marked aprons. Doors face the taxiway.
-        for (i, z) in [5020., 5180., 6640., 6800., 6960., 7120.]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, [x, z]) in sky_world::MAINTENANCE_HANGARS.into_iter().enumerate() {
             let start = self.indices.len();
-            let p = Vec3::new(if z < 5100. { 574. } else { 548. }, 24.07, z);
+            let p = Vec3::new(x, 24.07, z);
             let tint = if i % 3 == 1 {
                 [0.48, 0.136, 0.045, 0.]
             } else {

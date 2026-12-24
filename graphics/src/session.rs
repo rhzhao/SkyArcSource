@@ -450,9 +450,8 @@ impl Sample {
             let stroke = (ground + radius * vertical_radius - hub.y) / up.y;
             // Bound the adjustment to normal oleo travel. A terrain step
             // under an airborne aircraft must never retract the gear.
-            if (stroke - gear[i]).abs() < 0.12 {
-                gear[i] = stroke.max(free);
-            }
+            let weight = ((0.14 - (stroke - gear[i]).abs()) / 0.04).clamp(0., 1.);
+            gear[i] += (stroke.max(free) - gear[i]) * weight * weight * (3. - 2. * weight);
         }
         gear
     }
@@ -887,4 +886,5 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "apple-native", target_os = "macos"))]
 include!("../../bench/render024/roll.rs");

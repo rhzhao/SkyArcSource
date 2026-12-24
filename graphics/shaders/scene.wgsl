@@ -585,7 +585,9 @@ fn night_scene(s:Surface,p:vec3f,n:vec3f,fp:f32)->vec3f{
     let dz=p.z-(row+64.*clamp(round((p.z-row)/64.),0.,last));
     let dx=p.x-select(602.,1357.,east);
     let pool=exp2(-.0016*dx*dx-.0031*dz*dz)*(1.-smoothstep(2.,10.,p.y-24.));
-    lit=ambient*.64+vec3f(.017,.012,.007)+vec3f(.127,.076,.033)*pool;
+    var sky=ambient*.64;
+    if s.part==1. && n.y>.9 { sky*=gear_contact(s.p); }
+    lit=sky+vec3f(.017,.012,.007)+vec3f(.127,.076,.033)*pool;
  }
  if !airport && (s.part==3.5 || s.part==1.) {
    let wall=abs(n.y)<.7 && !glass;

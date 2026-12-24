@@ -53,7 +53,7 @@ fn review_canopy_transitions() {
                 };
                 for j in 0..2 {
                     objc::rc::autoreleasepool(|| {
-                        if j == 1 {
+                        if true {
                             scene.invalidate_shadows();
                         }
                         let cmd = q.new_command_buffer();

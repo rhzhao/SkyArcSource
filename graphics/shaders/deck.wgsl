@@ -232,8 +232,8 @@ fn standby(p:vec2f,right:bool)->vec3f{
  if id==15.{return tonemap(s.paint.rgb*1.53*g.page.w);}
  if id>=19.&&id<=21.{
     let moving=g.controls.w>.016 && g.controls.w<.985;
-    // The nose annunciator reads actual compression before mesh alignment.
-    let wheel=select(g.gear[u32(id-19.)],g.flap.z,id==19.);
+    // All three annunciators use actual compression before mesh alignment.
+    let wheel=vec3f(g.flap.z,g.system.xz)[u32(id-19.)];
     let state=select(vec3f(.034,.07,.072),mint*(.77+.76*sat(wheel*7.)),g.controls.w>=.985);
     return tonemap(select(state,amber*(.62+.42*sin(g.eye.w*15.)),moving)*g.page.w);
  }

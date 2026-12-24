@@ -1483,7 +1483,7 @@ impl Renderer {
         }
         let u = Uniforms {
             page: settings.panel.pack(),
-            system: [f.state[16], f.state[50], f.state[53], f.state[54]],
+            system: [s.wheel[1], f.state[50], s.wheel[2], f.state[54]],
             tanks: f.state[66..70].try_into().unwrap(),
             pulse: [mist.strength, mist.shed, mist.breakup, mist.phase],
             aero: [mist.wing, f.state[18], f.state[19], s.v.y],

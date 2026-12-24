@@ -121,6 +121,17 @@ pub enum Pavement {
 // intermediate crossover and radius for the taxiway fillets (metres).
 pub const PARALLEL: [f32; 4] = [300., 1538., 780., 32.];
 
+/// West hangar centres in draw order (x,z). Ground contact uses the
+/// same placements as the buildings and their attached plant rooms.
+pub const MAINTENANCE_HANGARS: [[f32; 2]; 6] = [
+    [574., 5020.],
+    [548., 5180.],
+    [548., 6640.],
+    [548., 6800.],
+    [548., 6960.],
+    [548., 7120.],
+];
+
 pub fn pavement(x: f32, z: f32) -> Pavement {
     let [cx, cz, w, d] = FIELD[0];
     let [t, r, ..] = FIELD[1];

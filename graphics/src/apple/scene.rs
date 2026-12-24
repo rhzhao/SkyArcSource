@@ -819,8 +819,8 @@ impl Scene {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
-        // One submitted initialization per scene. No second stream advance,
-        // simulation tick, drawable, presentation or pass counter sample.
+        // Initialize once per scene. No second stream advance, simulation
+        // tick, drawable, presentation or pass counter sample.
         if let Some(queue) = self.first_city.take() {
             let started = Instant::now();
             let before = queue.new_command_buffer();
@@ -846,10 +846,28 @@ impl Scene {
             {
                 let u = frame::make(v.vp, v.eye, &v.pose, session, t.size, view_time(v), 0, v.camera);
                 self.prime_first(before, t, v, &u);
+                // Exercise the real pipelines too, with the same first-frame
+                // snapshot. The clipped raster draws alone miss RT first use.
+                self.encode_snapshot(d, before, t, v, session, false);
             }
             before.commit();
             before.wait_until_completed();
             let status = before.status();
+            #[cfg(target_os = "macos")]
+            let status = if status == MTLCommandBufferStatus::Completed {
+                // On M5 Pro a single pass can shift the transient to the
+                // second sample. Finish the second submission before using
+                // its uploads and shadow keys on the presentation queue.
+                self.invalidate_shadows();
+                let settle = queue.new_command_buffer();
+                settle.set_label("Stabilize first Mac scene");
+                self.encode_snapshot(d, settle, t, v, session, false);
+                settle.commit();
+                settle.wait_until_completed();
+                settle.status()
+            } else {
+                status
+            };
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();

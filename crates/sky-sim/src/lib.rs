@@ -299,11 +299,8 @@ impl Flight {
         // carry no step in yaw command. Full ground shaping on the wheels,
         // full air authority from about 6 m. Replay profiles keep the switch.
         let pedal = if self.live_contact() {
-            let ground = if was_ground {
-                1.
-            } else {
-                smooth(0.80, 0.96, f64::from(self.state[13])) * (1. - smooth(0.5, 6., above - 2.))
-            };
+            let extension = smooth(0.80, 0.96, f64::from(self.state[13]));
+            let ground = extension * (1. - smooth(0.5, 6., above - 2.));
             yaw + ground * (field::steer(yaw, &self.state) - yaw)
         } else {
             yaw

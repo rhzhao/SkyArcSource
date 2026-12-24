@@ -57,6 +57,7 @@ struct Outcome {
     /// Lowest centre-of-mass height above the contact surface while grounded.
     low: f64,
     touched: bool,
+    obstacle: bool,
     last: [f32; 3],
     speed: f64,
 }
@@ -93,6 +94,7 @@ fn run(c: Case, ticks: u32, mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput
         ticks: 0,
         low: f64::INFINITY,
         touched: false,
+        obstacle: false,
         last: [c.x, 0., c.z],
         speed: c.speed.into(),
     };
@@ -112,6 +114,11 @@ fn run(c: Case, ticks: u32, mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput
         }
         out.end = f.end;
         if f.end != End::Flying {
+            out.obstacle = f.end == End::Ground
+                && state[27] != 0.
+                && crate::field::tests::wheel_or_centre_blocked(
+                    state[0].into(), state[2].into(), crate::orientation(&state),
+                );
             break;
         }
     }
@@ -475,6 +482,7 @@ fn approach_start_accepts_any_heading() {
 
 #[test]
 fn pedal_held_before_contact_through_braking_and_bounces() {
+    let mut counts = [0usize; 2];
     for mode in [Profile::Sim, Profile::Arcade] {
         for (x, z) in [(1160., 7200.), (1010., 7200.), (1276., 7200.)] {
             for (speed, sink, clearance) in [(49., 2.5, 0.4), (70., 3., 0.4), (49., 0.3, 1.5)] {
@@ -500,15 +508,8 @@ fn pedal_held_before_contact_through_braking_and_bounces() {
                             });
                             // Drifting off the east taxi lane onto the apron may
                             // reach the fire station; that must be a real footprint.
-                            let blocked = o.end == End::Ground
-                                && (-2..=2).any(|i| {
-                                    (-2..=2).any(|j| {
-                                        crate::field::obstructed(
-                                            f64::from(o.last[0]) + 3. * f64::from(i),
-                                            f64::from(o.last[2]) + 3. * f64::from(j),
-                                        )
-                                    })
-                                });
+                            let blocked = o.obstacle;
+                            counts[usize::from(blocked)] += 1;
                             assert!(o.touched && (safe(&o) || blocked), "{mode:?} x={x} v={speed} sink={sink} wx={weather} side={side} brake={brake} t={} at {:?} end={:?}", o.ticks, o.last, o.end);
                             if brake && !blocked {
                                 assert_eq!(o.end, End::Landed);
@@ -519,4 +520,6 @@ fn pedal_held_before_contact_through_braking_and_bounces() {
             }
         }
     }
+    eprintln!("full pedal: clear={} obstacle={}", counts[0], counts[1]);
+    assert_eq!(counts.iter().sum::<usize>(), 144);
 }
