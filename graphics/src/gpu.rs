@@ -5,6 +5,7 @@ mod cloud_bench;
 mod crowns;
 mod flight_rays;
 mod mixsets;
+mod mixsets_diag;
 mod pages;
 mod stream;
 mod surf;
@@ -360,7 +361,7 @@ impl MirrorPipelines {
         flags: &[bool],
         visible: impl FnMut(&Tile) -> bool,
     ) {
-        self.draw_with(None, pass, tiles, flags, &[], visible);
+        self.draw_with(None, pass, tiles, flags, &[], visible, |_, _, _, _, _| {});
     }
     fn draw_with(
         &self,
@@ -370,15 +371,19 @@ impl MirrorPipelines {
         flags: &[bool],
         pure35: &[bool],
         visible: impl FnMut(&Tile) -> bool,
+        mut on_draw: impl FnMut(bool, bool, &w::RenderPipeline, bool, &Range<u32>),
     ) {
         let mut mode = None;
         mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
             let key = (dry, pure && pure35_pipe.is_some());
-            if mode != Some(key) {
-                let pipes = if key.1 { pure35_pipe.unwrap() } else { self };
-                pass.set_pipeline(if dry { &pipes.opaque } else { &pipes.clipped });
+            let pipes = if key.1 { pure35_pipe.unwrap() } else { self };
+            let chosen = if dry { &pipes.opaque } else { &pipes.clipped };
+            let changed = mode != Some(key);
+            if changed {
+                pass.set_pipeline(chosen);
                 mode = Some(key);
             }
+            on_draw(dry, key.1, chosen, changed, &ix);
             pass.draw_indexed(ix, 0, 0..1);
         });
     }
@@ -672,6 +677,7 @@ pub struct Renderer {
     land_pipe: w::RenderPipeline,
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
+    mixsets_diag: Option<std::cell::RefCell<mixsets_diag::Diag>>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -1289,6 +1295,14 @@ impl Renderer {
                     sea,
                 )
             });
+        let mixsets_diag = mixsets_diag::Diag::from_env(
+            samples,
+            night_only,
+            &city_pipelines,
+            city_pure35.as_ref(),
+            &places,
+        )
+        .map(std::cell::RefCell::new);
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
@@ -1362,6 +1376,7 @@ impl Renderer {
             land_pipe,
             city: city_pipelines,
             city_pure35,
+            mixsets_diag,
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
@@ -1618,6 +1633,22 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let mut diag_ref = self.mixsets_diag.as_ref().map(|d| d.borrow_mut());
+        if let Some(diag) = diag_ref.as_deref_mut() {
+            let dr = if preview {
+                (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.)
+            } else {
+                1.
+            };
+            diag.begin_frame(
+                settings.time_of_day,
+                map,
+                preview,
+                dr,
+                settings.economy,
+                rays,
+            );
+        }
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -1937,6 +1968,7 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
+            let mut mirror_page = 0usize;
             for page in &self.places {
                 page.bind(&mut r);
                 let pure = if !page.facade {
@@ -1944,6 +1976,9 @@ impl Renderer {
                 } else {
                     None
                 };
+                if let Some(diag) = diag_ref.as_deref_mut() {
+                    diag.begin_page(mixsets_diag::PassKind::Mirror, mirror_page, page.facade);
+                }
                 self.city[page.facade as usize].mirror.draw_with(
                     pure,
                     &mut r,
@@ -1951,7 +1986,28 @@ impl Renderer {
                     &page.above_water.scenery,
                     &page.pure35,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+                    |dry, used_pure, pipe, changed, ix| {
+                        if let Some(diag) = diag_ref.as_deref_mut() {
+                            diag.record_mirror_draw(
+                                mirror_page,
+                                page.facade,
+                                dry,
+                                used_pure,
+                                pipe,
+                                changed,
+                                ix.clone(),
+                            );
+                        }
+                    },
                 );
+                if let Some(diag) = diag_ref.as_deref_mut() {
+                    diag.verify_mirror_page(
+                        mirror_page,
+                        page,
+                        |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+                    );
+                }
+                mirror_page += 1;
             }
             self.land.bind(&mut r);
             for (tiles, flags) in [
@@ -2020,42 +2076,86 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+        let mut main_page = 0usize;
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
+            if let Some(diag) = diag_ref.as_deref_mut() {
+                diag.begin_page(mixsets_diag::PassKind::Main, main_page, page.facade);
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
                 None
             } {
                 let mut bound_pure = false;
+                let mut first_draw = true;
                 mixsets::runs(
                     &page.scenery,
                     &page.pure35,
                     |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                     |is_pure, ix| {
-                        if is_pure != bound_pure {
-                            p.set_pipeline(if is_pure {
-                                &pure.main
-                            } else {
-                                &self.city[0].main
-                            });
+                        let switched = is_pure != bound_pure;
+                        let chosen = if is_pure {
+                            &pure.main
+                        } else {
+                            &self.city[0].main
+                        };
+                        if switched {
+                            p.set_pipeline(chosen);
                             bound_pure = is_pure;
                         }
+                        if let Some(diag) = diag_ref.as_deref_mut() {
+                            diag.record_main_draw(
+                                main_page,
+                                page.facade,
+                                is_pure,
+                                chosen,
+                                switched || first_draw,
+                                switched,
+                                ix.clone(),
+                            );
+                        }
+                        first_draw = false;
                         submitted += ix.len() as u64;
                         p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             } else {
+                let mut first_draw = true;
+                let chosen = &self.city[page.facade as usize].main;
                 runs(
                     &page.scenery,
                     |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                     |ix| {
+                        if let Some(diag) = diag_ref.as_deref_mut() {
+                            diag.record_main_draw(
+                                main_page,
+                                page.facade,
+                                false,
+                                chosen,
+                                first_draw,
+                                false,
+                                ix.clone(),
+                            );
+                        }
+                        first_draw = false;
                         submitted += ix.len() as u64;
                         p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             }
+            if let Some(diag) = diag_ref.as_deref_mut() {
+                diag.verify_main_page(
+                    main_page,
+                    page,
+                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                );
+            }
+            main_page += 1;
+        }
+        if let Some(diag) = diag_ref.as_deref_mut() {
+            diag.end_frame();
         }
 
         if let Some(traffic) = &self.traffic {
