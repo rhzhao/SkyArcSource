@@ -495,7 +495,7 @@ impl Probe {
         self.rows.flush().map_err(io)?;
         if serial == FRAMES {
             if !self.evidence.complete() {
-                return Err("no V-A port candidate or visible geometry".into());
+                return Err("no V-A port candidate or positive port geometry control".into());
             }
             let mut file = File::create_new(self.dir.join("v3.seal")).map_err(io)?;
             let mode = "VO";

@@ -250,14 +250,25 @@ impl Notes {
             return notes;
         };
         let file = folder.join("MapNotes.json");
-        let loaded = std::fs::create_dir_all(&folder)
+        use super::render::map_cut219 as cut;
+        let loaded = (if cut::read_only() { Ok(()) } else { std::fs::create_dir_all(&folder) })
             .map_err(|_| ())
             .and_then(|_| {
                 if !file.exists() {
+                    if let Some(t)=cut::begin() {cut::event(cut::Event::Notes{
+                        phase:"absent",start_s:t,bytes:0,ok:true});}
                     return Ok(None);
                 }
-                let data = std::fs::read(&file).map_err(|_| ())?;
-                let book: Book = serde_json::from_slice(&data).map_err(|_| ())?;
+                let start=cut::begin();
+                let data=std::fs::read(&file);
+                if let Some(t)=start {cut::event(cut::Event::Notes{phase:"read",start_s:t,
+                    bytes:data.as_ref().map_or(0,Vec::len),ok:data.is_ok()});}
+                let data=data.map_err(|_| ())?;
+                let start=cut::begin();
+                let book=serde_json::from_slice::<Book>(&data);
+                if let Some(t)=start {cut::event(cut::Event::Notes{phase:"decode",start_s:t,
+                    bytes:data.len(),ok:book.is_ok()});}
+                let book=book.map_err(|_| ())?;
                 if book.valid() {
                     Ok(Some(book))
                 } else {
@@ -276,7 +287,10 @@ impl Notes {
                 notes.say("无法读取原标注，已保护原文件。请导出本次修改后再退出。");
             }
         }
-        notes.file = Some(file);
+        if cut::read_only() {
+            if notes.protected { cut::invalid("notes unavailable"); }
+            notes.protected=true;
+        } else {notes.file=Some(file);}
         notes
     }
 
@@ -405,6 +419,7 @@ impl Notes {
     /// Offers the whole book as pretty, key-sorted JSON through the system
     /// share sheet (iOS) or save panel (macOS).
     pub(super) fn export(&mut self) {
+        if super::render::map_cut219::read_only() {return;}
         // serde_json's default map is ordered, so routing through Value sorts keys.
         let json = serde_json::to_value(&self.book).and_then(|v| serde_json::to_string_pretty(&v));
         let Ok(json) = json else {

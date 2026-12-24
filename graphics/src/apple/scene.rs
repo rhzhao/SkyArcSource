@@ -167,6 +167,8 @@ pub(super) struct Scene {
     pub(super) experiment218: super::lab218::Stats,
     pub(super) v3_probe: Option<Box<super::v3::Probe>>,
     pub(super) v3_active: bool,
+    pub(super) receipt219: Option<geometry::v219::Receipt>,
+    edges219: geometry::v219::Edges,
     pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
@@ -185,6 +187,8 @@ pub(super) struct Scene {
     gp219_night: Option<RenderPipelineState>,
     gp219_leaf: Option<Box<serde_json::Value>>,
     gp219_world: [u32; 5],
+    gp219_sources: Option<Box<serde_json::Value>>,
+    gp219_installed: Option<Box<serde_json::Value>>,
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
@@ -507,12 +511,14 @@ impl Scene {
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
         super::lab218::mark("scene_build_start", "");
+        super::lab218::digest_begin();
         let bake = Bake::Survey;
         let can_trace = super::lab218::log_rt(d, ray::support(d));
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
         world::kovik::districts(&mut city, |m| {
+            super::lab218::digest_mesh(1, &m);
             if let Some(b) = builder.as_mut() {
                 b.add(&m, false)
             }
@@ -529,10 +535,12 @@ impl Scene {
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
+        super::lab218::digest_mesh(2, &city);
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
+        super::lab218::digest_mesh(3, &terrain);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
             b.sun_bounds(&mut blocks);
@@ -614,6 +622,19 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let gp219_sources=super::gp219::active().then(|| {
+            use super::gp219::crc;
+            let models=crate::traffic::for_map(true).models.iter().map(|m|
+                [m.vertices.len() as u64,crc(m.vertices) as u64,
+                 m.triangles.len() as u64,crc(m.triangles) as u64]).collect::<Vec<_>>();
+            Box::new(serde_json::json!({
+                "water":[water.len(),indices.len(),crc(&indices) as usize],
+                "cars":models,"block_count":block_count,
+                "lights":beacons.as_ref().map_or(0,|b|b.length()),
+                "trees":avenues.as_ref().map_or(0,|b|b.length()),
+                "sun_channels":suns.map(|v| v.to_array().map(f32::to_bits))
+            }))
+        });
         let raster = Programs::new(d, false)?;
         let rt = trace
             .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
@@ -704,6 +725,8 @@ impl Scene {
             experiment218: Default::default(),
             v3_probe: None,
             v3_active: false,
+            receipt219: None,
+            edges219: geometry::v219::Edges::new(matches!(super::lab218::arm(), super::lab218::Arm::V)),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
@@ -718,6 +741,8 @@ impl Scene {
             #[cfg(any(target_os = "ios", test))]
             gp219_night,
             gp219_world,
+            gp219_sources,
+            gp219_installed: None,
             gp219_leaf: None,
             inputs,
             block_count,
@@ -796,19 +821,24 @@ impl Scene {
     }
     fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
-        self.inputs.bind(e);
-        for (slot, t) in [
+        let gp=targets.gp219.as_ref().filter(|x| x.requested.get());
+        let samples=self.inputs.gp219_bind(e,gp.is_some());
+        let textures=[
             (5, self.jet_depth(u)),
             (6, &targets.cloud),
             (7, &self.district),
             (9, &self.foliage),
             (10, targets.shock.as_ref().unwrap_or(&targets.cloud)),
-        ] {
-            e.set_fragment_texture(slot, Some(t));
+        ];
+        for (slot,t) in textures { e.set_fragment_texture(slot,Some(t)); }
+        let sizes=self.bind_rays(e,u);
+        if let Some(gp)=gp {
+            let rays=self.rt.as_ref().filter(|_|u.optics[0]>0.5)
+                .and_then(|(_,r)|r.gp219_binding(u.flap[3]>0.5,u.seat[2]< -5.0,sizes));
+            gp.bind(u,samples,&textures,rays);
         }
-        self.bind_rays(e, u);
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> [u32;3] {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
@@ -819,6 +849,7 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+        sizes
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -947,6 +978,31 @@ impl Scene {
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
+    // This receipt is made at the pending-channel hand-off. It identifies
+    // this immutable Scene only. Streamed pages and per-command products
+    // have a separate observation at consumption, never a fake shared ID.
+    fn gp219_static(&self) -> Option<serde_json::Value> {
+        let jet=self.fleet.first()?;
+        let trace=self.rt.as_ref()?.1.gp219_stamp.as_deref()?;
+        let city=self.city.iter().map(|m|(m.gp219_input,m.gp219_packed)).collect::<Vec<_>>();
+        let assets=self.gp219_sources.as_deref()?;
+        let images=self.inputs.gp219_uploaded()?;
+        let fleet=[&jet.jet,&jet.mid,&jet.proxy,&jet.outfit,&jet.deck]
+            .map(|m| (m.gp219_input,m.gp219_packed));
+        Some(serde_json::json!({
+            "trace":trace,"world":self.gp219_world,"city":city,
+            "land":[self.land.gp219_input,self.land.gp219_packed],"aircraft":fleet,
+            "assets":assets,
+            "images":images
+        }))
+    }
+    pub(super) fn gp219_install(&mut self) {
+        let Ok(lab)=serde_json::from_str::<serde_json::Value>(&super::lab218::meta_json()) else {return;};
+        self.gp219_installed=self.gp219_static().map(|objects|Box::new(serde_json::json!({
+            "content":lab["content"],"resources":lab["resources"],
+            "site":"Renderer.pending.try_recv","serial":super::gp219::generation(),"objects":objects
+        })));
+    }
     fn gp219_leaf_inputs(&self, key: &LeafKey) -> Option<Box<serde_json::Value>> {
         let mut casters = Vec::new();
         for tile in &self.land.tiles {
@@ -962,6 +1018,11 @@ impl Scene {
 
     fn gp219_snapshot(&self, u: &Uniforms, v: &View, mixed: bool) -> Option<serde_json::Value> {
         let trace = self.rt.as_ref()?.1.gp219_stamp.as_deref()?;
+        let mut sources = self.gp219_sources.as_deref()?.clone();
+        let installed=self.gp219_installed.as_deref()?;
+        if installed["serial"].as_u64().unwrap_or(0)==0 ||
+            installed["objects"]!=self.gp219_static()? {return None;}
+        sources["installed"]=installed.clone();
         let jet = self.fleet.first()?;
         if u.direction[3] != 0. || u.flap[3] > 0.5 || u.seat[2] < -5.0 || u.optics[0] <= 0.5 {
             return None;
@@ -969,6 +1030,19 @@ impl Scene {
         let mut active = self.stream.active.iter().map(|(key, m)| (*key, m.gp219_input)).collect::<Vec<_>>();
         active.sort_unstable_by_key(|p| p.0);
         let city = self.city.iter().map(|m| m.gp219_input).collect::<Vec<_>>();
+        let mut pages=self.city.iter().skip(1).map(|m|(false,m.gp219_input)).collect::<Vec<_>>();
+        pages.push((false,self.city.first()?.gp219_input));
+        pages.push((true,self.land.gp219_input));
+        if trace["pages"]!=serde_json::json!(pages) ||
+            trace["proxy"]!=serde_json::json!(jet.proxy.gp219_input) {return None;}
+        let mut resident=self.stream.active.iter().map(|(k,m)| (*k,m.gp219_packed)).collect::<Vec<_>>();
+        resident.sort_unstable_by_key(|p|p.0);
+        sources["packed"]=serde_json::json!({
+            "city":self.city.iter().map(|m|m.gp219_packed).collect::<Vec<_>>(),
+            "land":self.land.gp219_packed,"active":resident,
+            "aircraft":[jet.jet.gp219_packed,jet.mid.gp219_packed,jet.proxy.gp219_packed,
+                        jet.outfit.gp219_packed,jet.deck.gp219_packed]
+        });
         let globals: &[u32] = bytemuck::cast_slice(std::slice::from_ref(u));
         let lib = self.experiment218.library;
         let time = view_time(v);
@@ -988,7 +1062,7 @@ impl Scene {
             Some(current)
         } else { None };
         Some(serde_json::json!({
-            "foliage": leaves,
+            "sources":sources, "foliage": leaves,
             "selection": [daylight, clear, nocturnal, mixed],
             "trace": trace, "world": self.gp219_world, "city": city, "land": self.land.gp219_input,
             "active": active, "aircraft": [jet.jet.gp219_input, jet.mid.gp219_input, jet.proxy.gp219_input,
@@ -1101,8 +1175,11 @@ impl Scene {
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass("Condensation", Some(layer), None);
+            if let Some(gp)=&t.gp219 {gp.produced(cmd,10,layer);}
             send(e, &u);
-            self.inputs.bind(e);
+            if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+                    gp.producer(10,&u,self.inputs.gp219_bind(e,true));
+                } else { self.inputs.bind(e); }
             let [x, y, w, h] = layer_crop(bounds, t.size);
             e.set_scissor_rect(MTLScissorRect {
                 x: x.into(),
@@ -1114,8 +1191,11 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Cloud volume", Some(&t.cloud), None);
+        if let Some(gp)=&t.gp219 {gp.produced(cmd,6,&t.cloud);}
         send(e, &u);
-        self.inputs.bind(e);
+        if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+                    gp.producer(6,&u,self.inputs.gp219_bind(e,true));
+                } else { self.inputs.bind(e); }
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
         let gp219_pass = t.gp219.as_ref().filter(|gp| measured && gp.requested.get());
@@ -1128,10 +1208,14 @@ impl Scene {
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
             if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                gp.produced(cmd,5,self.jet_depth(&u));
                 gp.observe_pass(cmd, trace, &u, false);
             }
             if let Some(solar) = &pipes.solar {
-                self.bind_rays(e, &u);
+                let sizes=self.bind_rays(e,&u);
+                if let (Some(gp),Some((_,trace)))=(gp219_pass,hardware) {
+                    gp.shadow_binding.set(trace.gp219_binding(u.flap[3]>0.5,u.seat[2]< -5.0,sizes));
+                }
                 triangle(e, solar, 3);
             } else {
                 e.set_render_pipeline_state(&pipes.shadow);
@@ -1178,7 +1262,9 @@ impl Scene {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
-                self.inputs.bind(e);
+                if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+                    gp.producer(9,&u,self.inputs.gp219_bind(e,true));
+                } else { self.inputs.bind(e); }
                 e.set_render_pipeline_state(&pipes.foliage);
                 if let Some(a) = &self.avenues {
                     e.set_vertex_buffer(0, Some(a), 0);
@@ -1191,6 +1277,7 @@ impl Scene {
                 }
                 e.end_encoding();
                 if t.gp219.is_some() {
+                    if let Some(gp)=&t.gp219 {gp.produced(cmd,9,&self.foliage);}
                     self.gp219_leaf = self.gp219_leaf_inputs(&key);
                 }
                 self.leaves = Some(key);
@@ -1224,6 +1311,7 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                gp.produced(cmd,8,&t.mirror);
                 gp.observe_pass(cmd, trace, &rev, true);
             }
             e.set_depth_stencil_state(&self.opaque);
@@ -1310,6 +1398,7 @@ impl Scene {
 
                 self.bind(e, &u, t);
                 e.set_fragment_texture(8, Some(&t.mirror));
+        if let Some(gp)=&t.gp219 {gp.mirror_reader(&t.mirror);}
                 e.set_depth_stencil_state(&self.opaque);
                 let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
                 let body = if quad {
@@ -1397,11 +1486,16 @@ impl Scene {
                     true
                 });
                 e.set_render_pipeline_state(&pipes.land);
-                for (_, m) in &fine {
+                if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+            gp.fine(serde_json::json!(fine.iter().map(|(tile,m)|
+                (tile.id,m.gp219_input,m.gp219_packed,m.cut)).collect::<Vec<_>>()), self.grid.length());
+        }
+        for (_, m) in &fine {
                     m.draw(e, 0..m.cut);
                 }
                 e.set_render_pipeline_state(&pipes.sea);
                 for i in sea {
+            if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {gp.sea(&i);}
                     e.draw_indexed_primitives(
                         TRI,
                         i.len() as u64,
@@ -1488,6 +1582,7 @@ impl Scene {
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
+        if let Some(gp)=&t.gp219 {gp.mirror_reader(&t.mirror);}
         e.set_depth_stencil_state(&self.opaque);
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
@@ -1542,59 +1637,69 @@ impl Scene {
         if v3_tap { geometry::v219::v3_begin(); super::v3::begin_calls(); }
         // V219 city begin
         use super::lab218::Arm;
-        use geometry::v219::{Mode as CityMode, View as CityView};
+        use geometry::v219::{self, Mode as CityMode};
         let mode219 = match super::lab218::arm() {
             Arm::VS => Some(CityMode::Split),
             Arm::VO => Some(CityMode::Observe),
             Arm::V => Some(CityMode::Cull),
             _ => None,
         };
-        let requested219 = mode219.filter(|_| measured && !v.preview && !v.map && !map);
-        // All-or-nothing before the first draw. An invalid late page
-        // must not leave an earlier page culled or submitted twice.
-        let plan219 = requested219.and_then(|mode| {
-            if mode == CityMode::Cull && !geometry::v219::EDGE_ENABLED { return None; }
-            let view = CityView::new(&u.vp, &u.origin)?;
-            let mut any = false;
-            for m in &self.city {
-                if m.facade {
-                    m.cuts219()?;
-                    any = true;
-                } else if m.generation219() != 0 {
-                    return None;
-                }
-            }
-            any.then_some((mode, view))
-        });
-        if let Some((mode, view)) = plan219 {
-            let mut audit = geometry::v219::Frame::default();
-            let stats = &mut self.experiment218;
-            for (page, m) in self.city.iter().enumerate() {
-                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+        let mut edges219 = false;
+        if let Some(mode) = mode219.filter(|_| measured && !v.preview && !v.map && !map) {
+            let cull = mode == CityMode::Cull;
+            let mut audit = v219::Frame::default();
+            let plan219 = (|| {
+                if self.city.len() != v219::PAGES { return None; }
+                let view = v219::View::new(&u.vp, &u.origin)?;
                 let selected = |t: &Tile| visible(&clip, t) && range(t, detail);
-                if let Some(table) = m.cuts219() {
-                    let c = table.submit(page, &m.scenery, mode, &view, selected, &mut audit, |ix| m.draw(e, ix));
-                    stats.batches += c.batches;
-                    stats.rejected += c.rejected;
-                    stats.selected += c.selected;
-                    stats.triangles += c.triangles;
-                    if mode == CityMode::Cull {
+                if cull { self.edges219.begin()?; }
+                let mut counts = v219::Counts::default();
+                let mut generations = [0u64; v219::PAGES];
+                for (page, m) in self.city.iter().enumerate() {
+                    let width = m.main_index_bytes219();
+                    if !v219::layout(page, m.scenery.len(), m.len, width, m.index_bytes219(), mode)
+                        || m.facade != (page != 0) { return None; }
+                    let generation = m.generation219();
+                    if page == 0 {
+                        if generation != 0 { return None; }
+                        if !cull { audit.check(0, width, 0, &m.scenery, selected, None)?; }
                         continue;
                     }
-                } else {
-                    audit.check(page, m.main_index_bytes219(), 0, &m.scenery, selected, None);
+                    let table = m.cuts219()?;
+                    if generations[..page].contains(&generation) { return None; }
+                    generations[page] = generation;
+                    let c = if cull {
+                        self.edges219.plan(page, table, &m.scenery, &view, selected)?
+                    } else {
+                        table.audit(page, &m.scenery, mode, &view, selected, &mut audit)?
+                    };
+                    counts.add(c)?;
                 }
-                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+                let ok = if cull { self.edges219.complete(&counts) } else { audit.valid(&counts) };
+                ok.then_some(counts)
+            })();
+            edges219 = cull && plan219.is_some();
+            let counts = plan219.unwrap_or(v219::Counts { rejected: u32::MAX, ..Default::default() });
+            let stats = &mut self.experiment218;
+            stats.batches = counts.batches;
+            stats.rejected = counts.rejected;
+            stats.selected = counts.selected;
+            stats.triangles = counts.triangles;
+            if !cull {
+                self.receipt219 = Some(v219::Receipt::new(audit, counts, mode));
             }
-            if !audit.finish(mode, stats.batches, stats.rejected, stats.selected, stats.triangles) {
-                stats.batches = 0;
-                stats.rejected = u32::MAX;
+        }
+        // All pages, even the last one, must pass before the first city draw.
+        // The original base survey always uses its own LOD and source buffer.
+        if edges219 {
+            let base = &self.city[0];
+            e.set_render_pipeline_state(town);
+            subset(base, e, &base.scenery, |t| visible(&clip, t) && range(t, detail));
+            for (m, draws) in self.city[1..].iter().zip(self.edges219.pages()) {
+                e.set_render_pipeline_state(&pipes.facade);
+                for ix in draws { m.draw(e, ix.clone()); }
             }
         } else {
-            if let Some(mode) = requested219 {
-                self.experiment218.rejected = u32::MAX;
-                geometry::v219::Frame::default().finish(mode, 0, u32::MAX, 0, 0);
-            }
             for m in &self.city {
                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
@@ -1641,11 +1746,16 @@ impl Scene {
             true
         });
         e.set_render_pipeline_state(&pipes.land);
+        if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+            gp.fine(serde_json::json!(fine.iter().map(|(tile,m)|
+                (tile.id,m.gp219_input,m.gp219_packed,m.cut)).collect::<Vec<_>>()), self.grid.length());
+        }
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
         e.set_render_pipeline_state(&pipes.sea);
         for i in sea {
+            if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {gp.sea(&i);}
             e.draw_indexed_primitives(
                 TRI,
                 i.len() as u64,

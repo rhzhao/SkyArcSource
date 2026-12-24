@@ -38,7 +38,7 @@ pub(crate) enum Mode {
     Cull,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub batches: u32,
     pub rejected: u32,
@@ -51,8 +51,9 @@ pub(crate) struct Counts {
 #[allow(dead_code)]
 #[path = "c04b219.rs"]
 mod c04b219;
+pub(crate) use c04b219::shore;
 
-pub(crate) const EDGE_ENABLED: bool = false;
+pub(crate) const EDGE_ENABLED: bool = true;
 const WORLD: f32 = 32768.;
 type Box3 = [f32; 6];
 
@@ -138,7 +139,9 @@ impl Page {
             segments.try_reserve(runs.len()).ok()?;
             let begin = segments.len();
             for r in runs {
-                if r.ix.start != at
+                if r.class.odd
+                    || r.ix.start != at
+                    || r.ix.start % 3 != 0
                     || r.ix.is_empty()
                     || r.ix.end > ix.end
                     || r.ix.end % 3 != 0
@@ -204,72 +207,106 @@ impl Page {
                 .all(|(p, t)| p.ix == t.far && p.id == t.id && p.gate == gate(t))
     }
 
+    // The parent and run partitions were validated at upload and are
+    // private. Each callback describes exactly one nonempty A submission.
+    fn groups(
+        &self,
+        tiles: &[Tile],
+        mut selected: impl FnMut(&Tile) -> bool,
+        mut group: impl FnMut(Range<u32>, &[Segment]) -> Option<()>,
+    ) -> Option<()> {
+        if self.parents.len() != tiles.len() {
+            return None;
+        }
+        let mut first = None;
+        let mut flush = |a: usize, b: usize| {
+            let start = self.parents.get(a)?;
+            let last = self.parents.get(b.checked_sub(1)?)?;
+            let seq = self.segments.get(start.runs.start..last.runs.end)?;
+            let orig = start.ix.start..last.ix.end;
+            if orig.is_empty()
+                || seq.first()?.ix.start != orig.start
+                || seq.last()?.ix.end != orig.end
+                || orig.start % 3 != 0
+                || orig.end % 3 != 0
+            {
+                return None;
+            }
+            group(orig, seq)
+        };
+        for (i, t) in tiles.iter().enumerate() {
+            if selected(t) {
+                first.get_or_insert(i);
+            } else if let Some(a) = first.take() {
+                flush(a, i)?;
+            }
+        }
+        if let Some(a) = first {
+            flush(a, tiles.len())?;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn side(&self, s: &Segment, view: &View) -> u8 {
+        if self.unaligned_parent || s.retain {
+            0
+        } else {
+            view.outside(&s.bounds)
+        }
+    }
+
+    // VO and V use the very same edge proof. Never inspect an interior
+    // gap for omission, even at a boundary between adjacent parents.
+    fn retained(&self, runs: &[Segment], view: &View) -> Range<usize> {
+        let left = runs.iter().take_while(|s| self.side(s, view) != 0).count();
+        let right = runs.len()
+            - runs[left..]
+                .iter()
+                .rev()
+                .take_while(|s| self.side(s, view) != 0)
+                .count();
+        left..right
+    }
+
     pub(crate) fn visit(
         &self,
         page: usize,
         tiles: &[Tile],
         view: Option<&View>,
-        mut selected: impl FnMut(&Tile) -> bool,
+        selected: impl FnMut(&Tile) -> bool,
         mut emit: impl FnMut(Range<u32>, Record),
-    ) {
-        let mut output = |s: &Segment, plane| {
-            let tile = s.tile as usize;
-            emit(
-                self.parents[tile].ix.clone(),
-                Record {
-                    page,
-                    tile,
-                    first: s.ix.start,
-                    count: s.ix.end - s.ix.start,
-                    bounds: s.bounds,
-                    plane,
-                },
-            );
-        };
-        // Work on the same maximal adjacent ranges as the original subset().
-        // A parent boundary inside such a range is not a free draw boundary.
-        let mut flush = |group: &[Segment]| {
-            let Some(view) = view else {
-                for s in group {
-                    output(s, 0);
-                }
-                return;
-            };
-            // Keep every interior hole, even a wholly invisible parent
-            // between two kept parents. One A draw yields at most one draw.
-            let side = |s: &Segment| {
-                if s.retain || self.unaligned_parent {
+    ) -> bool {
+        self.groups(tiles, selected, |_, seq| {
+            let keep = view.map_or(0..seq.len(), |v| self.retained(seq, v));
+            for (i, s) in seq.iter().enumerate() {
+                let tile = s.tile as usize;
+                let parent = self.parents.get(tile)?;
+                let plane = if keep.contains(&i) {
                     0
                 } else {
-                    view.outside(&s.bounds)
-                }
-            };
-            let left = group.iter().take_while(|s| side(s) != 0).count();
-            let right = group.len()
-                - group[left..]
-                    .iter()
-                    .rev()
-                    .take_while(|s| side(s) != 0)
-                    .count();
-            for (i, s) in group.iter().enumerate() {
-                output(s, if i < left || i >= right { side(s) } else { 0 });
+                    self.side(s, view?)
+                };
+                emit(
+                    parent.ix.clone(),
+                    Record {
+                        page,
+                        tile,
+                        first: s.ix.start,
+                        count: s.ix.end.checked_sub(s.ix.start)?,
+                        bounds: s.bounds,
+                        plane,
+                    },
+                );
             }
-        };
-        let mut start = 0;
-        for (p, t) in self.parents.iter().zip(tiles) {
-            if !selected(t) {
-                if start < p.runs.start {
-                    flush(&self.segments[start..p.runs.start]);
-                }
-                start = p.runs.end;
-            }
-        }
-        if start < self.segments.len() {
-            flush(&self.segments[start..]);
-        }
+            Some(())
+        })
+        .is_some()
     }
 
-    pub(crate) fn submit(
+    // Controls only. Compare every logical parent before independently
+    // comparing the coalesced V1 A submission sequence. No GPU calls here.
+    pub(crate) fn audit(
         &self,
         page: usize,
         tiles: &[Tile],
@@ -277,83 +314,236 @@ impl Page {
         view: &View,
         selected: impl Fn(&Tile) -> bool + Copy,
         frame: &mut Frame,
-        mut draw: impl FnMut(Range<u32>),
-    ) -> Counts {
+    ) -> Option<Counts> {
+        if mode == Mode::Cull {
+            return None;
+        }
         let mut stats = Counts::default();
         let mut parents = tiles.iter().enumerate().filter(|(_, t)| selected(t));
-        let mut cursor = None;
-        let mut logical = Vec::new();
-        let mut kept = Vec::new();
-        self.visit(
+        let mut cursor: Option<(usize, u32, u32)> = None;
+        let mut merged: Vec<Range<u32>> = Vec::new();
+        merged.try_reserve_exact(tiles.len()).ok()?;
+        let mut record = |parent: Range<u32>, r: Record| {
+            let (tile, first, end) = match cursor {
+                Some(pos) => pos,
+                None => {
+                    let (i, t) = parents.next()?;
+                    (i, t.far.start, t.far.end)
+                }
+            };
+            let last = first.checked_add(r.count)?;
+            if (r.page, r.tile, r.first) != (page, tile, first)
+                || parent != tiles.get(tile)?.far
+                || r.count == 0
+                || r.count % 3 != 0
+                || first % 3 != 0
+                || last > end
+                || r.plane > 4
+                || (r.plane != 0 && (mode == Mode::Split || self.unaligned_parent))
+            {
+                return None;
+            }
+            cursor = (last < end).then_some((tile, last, end));
+            match merged.last_mut() {
+                Some(prev) if prev.end == first => prev.end = last,
+                _ => merged.push(first..last),
+            }
+            stats.batches = stats.batches.checked_add(1)?;
+            stats.selected += u64::from(r.count / 3);
+            if r.plane != 0 {
+                stats.rejected += 1;
+                stats.triangles += u64::from(r.count / 3);
+            }
+            if mode == Mode::Observe {
+                observe(r);
+            }
+            Some(())
+        };
+        let mut valid = true;
+        let complete = self.visit(
             page,
             tiles,
-            (mode != Mode::Split).then_some(view),
+            (mode == Mode::Observe).then_some(view),
             selected,
-            |parent, r| {
-                // These assertions are live in release. Validate every parent
-                // before coalescing. Contiguous parents could hide a bad cut.
-                let (tile, first, end) = *cursor.get_or_insert_with(|| {
-                    let (tile, t) = parents.next().expect("V1 extra selected parent");
-                    assert_eq!(parent, t.far, "V1 parent range");
-                    (tile, t.far.start, t.far.end)
-                });
-                assert_eq!(
-                    (r.page, r.tile, r.first),
-                    (page, tile, first),
-                    "V1 segment order"
-                );
-                let last = first.checked_add(r.count).expect("V1 index overflow");
-                assert!(
-                    r.count > 0 && r.count % 3 == 0 && last <= end && parent == tiles[tile].far
-                );
-                cursor = (last < end).then_some((tile, last, end));
-                merge(&mut logical, first..last);
-                stats.batches += 1;
-                stats.selected += u64::from(r.count / 3);
-                if r.plane != 0 {
-                    stats.rejected += 1;
-                    stats.triangles += u64::from(r.count / 3);
-                } else if mode == Mode::Cull {
-                    merge(&mut kept, first..last);
-                }
-                if mode == Mode::Observe {
-                    observe(r);
+            |p, r| {
+                if valid {
+                    valid = record(p, r).is_some();
                 }
             },
         );
-        assert!(
-            cursor.is_none() && parents.next().is_none(),
-            "V1 missing parent or tail"
-        );
+        if !complete || !valid || cursor.is_some() || parents.next().is_some() {
+            return None;
+        }
         frame.check(
             page,
             self.width,
             self.generation,
             tiles,
             selected,
-            Some(&logical),
-        );
-        if mode == Mode::Cull {
-            // Even a future change to visit() cannot introduce a new draw
-            // boundary inside an A interval or bridge a selection hole.
-            let mut originals = logical.iter();
-            for ix in kept {
-                let src = originals.find(|a| a.end > ix.start).expect("V1 extra draw");
-                assert!(src.start <= ix.start && ix.end <= src.end && !ix.is_empty());
-                assert!(self.width == 4 || ix.start == src.start || ix.start % 2 == 0);
-                draw(ix);
-            }
-        }
-        // VS and VO never submit a logical run. The scene calls the exact
-        // unmodified A subset with the same mesh, buffers and predicate.
-        stats
+            Some(&merged),
+        )?;
+        Some(stats)
     }
 }
 
-fn merge(seq: &mut Vec<Range<u32>>, ix: Range<u32>) {
-    match seq.last_mut() {
-        Some(prev) if prev.end == ix.start => prev.end = ix.end,
-        _ => seq.push(ix),
+impl Counts {
+    pub(crate) fn add(&mut self, rhs: Counts) -> Option<()> {
+        self.batches = self.batches.checked_add(rhs.batches)?;
+        self.rejected = self.rejected.checked_add(rhs.rejected)?;
+        self.selected = self.selected.checked_add(rhs.selected)?;
+        self.triangles = self.triangles.checked_add(rhs.triangles)?;
+        Some(())
+    }
+    fn valid(&self, compact_parents: usize) -> bool {
+        if compact_parents == 0 {
+            (self.batches, self.rejected, self.selected, self.triangles) == (0, 0, 0, 0)
+        } else {
+            self.batches as usize >= compact_parents
+                && self.selected >= u64::from(self.batches)
+                && self.rejected <= self.batches
+                && self.triangles <= self.selected
+                && self.triangles >= u64::from(self.rejected)
+                && (self.rejected == 0) == (self.triangles == 0)
+        }
+    }
+}
+
+// This diagnostic is tied to the complete 218 packet inventory. An edit
+// changing the page shape returns to A until recertified. Values are
+// (parents, index elements), in the exact upload order used by V3.
+pub const FROZEN: &[(usize, u32)] = &[
+    (39, 594294),
+    (21, 1492548),
+    (19, 59772),
+    (19, 372507),
+    (12, 1499892),
+    (36, 1493970),
+    (15, 1497126),
+    (18, 1497288),
+    (20, 1497768),
+    (42, 429333),
+    (13, 454611),
+    (18, 1496943),
+    (21, 1497147),
+    (6, 1497219),
+    (21, 1496796),
+    (9, 1497534),
+    (6, 1498164),
+    (26, 1428537),
+    (32, 1492560),
+    (14, 1489896),
+    (4, 412869),
+    (44, 401946),
+];
+pub(crate) const PAGES: usize = 23;
+pub(crate) fn layout(
+    page: usize,
+    parents: usize,
+    indices: u32,
+    width: u32,
+    witness: u32,
+    mode: Mode,
+) -> bool {
+    let expected = if page == 3 { 2 } else { 4 };
+    width == expected
+        && witness == if mode == Mode::Observe { 4 } else { expected }
+        && (page == 0 || FROZEN.get(page - 1) == Some(&(parents, indices)))
+}
+
+// A scratch list of at most one kept range per original submission.
+// Capacity is reserved once when the V scene is built. Never reused as
+// visibility evidence. No diagnostic digests or second gate pass on V.
+#[derive(Default)]
+pub(crate) struct Edges {
+    draws: Vec<Range<u32>>,
+    ends: [usize; PAGES],
+    page: usize,
+    compact_parents: usize,
+}
+impl Edges {
+    pub(crate) fn new(enabled: bool) -> Self {
+        let mut result = Self::default();
+        if enabled && EDGE_ENABLED {
+            let capacity = FROZEN.iter().map(|p| p.0).sum::<usize>();
+            // Any failure leaves capacity at zero. begin() will reject.
+            let _ = result.draws.try_reserve_exact(capacity);
+        }
+        result
+    }
+    pub(crate) fn begin(&mut self) -> Option<()> {
+        self.draws.clear();
+        self.ends[0] = 0;
+        self.page = 0;
+        self.compact_parents = 0;
+        (EDGE_ENABLED && self.draws.capacity() > 0).then_some(())
+    }
+    pub(crate) fn plan(
+        &mut self,
+        page: usize,
+        table: &Page,
+        tiles: &[Tile],
+        view: &View,
+        mut selected: impl FnMut(&Tile) -> bool,
+    ) -> Option<Counts> {
+        if page != self.page + 1 || page >= PAGES {
+            return None;
+        }
+        let mut counts = Counts::default();
+        let mut parents = 0;
+        let base = self.draws.len();
+        table.groups(
+            tiles,
+            |t| {
+                let yes = selected(t);
+                parents += usize::from(yes);
+                yes
+            },
+            |src, seq| {
+                let keep = table.retained(seq, view);
+                let runs = seq.get(keep)?;
+                let mut retained = 0;
+                if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+                    let ix = first.ix.start..last.ix.end;
+                    if ix.is_empty()
+                        || ix.start < src.start
+                        || ix.end > src.end
+                        || ix.start % 3 != 0
+                        || ix.end % 3 != 0
+                        || table.unaligned_parent && ix != src
+                        || table.width == 2 && ix.start != src.start && ix.start % 2 != 0
+                        || self.draws.len() == self.draws.capacity()
+                        || self.draws.len() > base && self.draws.last()?.end >= ix.start
+                    {
+                        return None;
+                    }
+                    retained = ix.end - ix.start;
+                    self.draws.push(ix);
+                } else if table.unaligned_parent {
+                    return None;
+                }
+                let total = src.end - src.start;
+                counts.add(Counts {
+                    batches: u32::try_from(seq.len()).ok()?,
+                    rejected: u32::try_from(seq.len() - runs.len()).ok()?,
+                    selected: u64::from(total / 3),
+                    triangles: u64::from((total - retained) / 3),
+                })
+            },
+        )?;
+        if !counts.valid(parents) {
+            return None;
+        }
+        self.compact_parents += parents;
+        self.ends[page] = self.draws.len();
+        self.page = page;
+        Some(counts)
+    }
+    pub(crate) fn complete(&self, counts: &Counts) -> bool {
+        self.page + 1 == PAGES && counts.valid(self.compact_parents)
+    }
+    pub(crate) fn pages(&self) -> impl Iterator<Item = &[Range<u32>]> {
+        // Private offsets are written only from draws.len() in order.
+        self.ends.windows(2).map(|r| &self.draws[r[0]..r[1]])
     }
 }
 
@@ -386,12 +576,20 @@ impl Frame {
         tiles: &[Tile],
         selected: impl Fn(&Tile) -> bool,
         planned: Option<&[Range<u32>]>,
-    ) {
-        assert_eq!(page, self.pages, "V1 page order");
+    ) -> Option<()> {
+        if page != self.pages
+            || page >= PAGES
+            || !matches!(width, 2 | 4)
+            || (page == 0) != planned.is_none()
+            || (page == 0) != (generation == 0)
+        {
+            return None;
+        }
         self.pages += 1;
         self.compact += usize::from(planned.is_some());
         self.identity = fold(self.identity, [page as u64, generation, u64::from(width)]);
         let mut expected = Vec::new();
+        expected.try_reserve_exact(tiles.len()).ok()?;
         // Independent transcription of 218 subset(). Empty draw is a no-op.
         let mut ix = 0..0;
         for (i, t) in tiles.iter().enumerate().filter(|(_, t)| selected(t)) {
@@ -420,11 +618,9 @@ impl Frame {
             expected.push(ix);
         }
         let merged = planned.unwrap_or(&expected);
-        assert_eq!(
-            merged,
-            expected.as_slice(),
-            "V1 A submission sequence on page {page}"
-        );
+        if merged != expected.as_slice() {
+            return None;
+        }
         let digest = |mut h: u64, seq: &[Range<u32>]| {
             h = fold(h, [page as u64, u64::from(width), seq.len() as u64]);
             for r in seq {
@@ -435,88 +631,153 @@ impl Frame {
         self.draws += expected.len();
         self.original = digest(self.original, &expected);
         self.merged = digest(self.merged, merged);
+        Some(())
     }
 
-    pub(crate) fn finish(
-        &self,
-        mode: Mode,
-        batches: u32,
-        rejected: u32,
-        selected: u64,
-        omitted: u64,
-    ) -> bool {
-        use std::io::Write;
-        use std::sync::{Mutex, OnceLock};
-        static LOG: OnceLock<Mutex<Result<Option<(std::fs::File, u64)>, String>>> = OnceLock::new();
-        // The last 39 frozen Nora poses legitimately see no district.
-        // A missing table must not pass by also reporting zero slots.
-        let covered = if self.compact_parents == 0 {
-            self.pages == 23
-                && self.compact == 22
-                && (batches, rejected, selected, omitted) == (0, 0, 0, 0)
-        } else {
-            batches as usize >= self.compact_parents && selected >= u64::from(batches)
-        };
-        let ok =
-            covered && rejected <= batches && omitted <= selected && self.original == self.merged;
-        if mode == Mode::Cull {
-            return ok;
+    pub(crate) fn valid(&self, counts: &Counts) -> bool {
+        self.pages == PAGES
+            && self.compact == FROZEN.len()
+            && counts.valid(self.compact_parents)
+            && self.original == self.merged
+    }
+}
+
+// Scene hands off ownership to one invocation of render(). A failed
+// drawable, pause or early return drops that local without a serial.
+pub(crate) struct Receipt {
+    frame: Frame,
+    counts: Counts,
+    mode: Mode,
+}
+impl Receipt {
+    pub(crate) fn new(frame: Frame, counts: Counts, mode: Mode) -> Self {
+        Self {
+            frame,
+            counts,
+            mode,
         }
-        let state = LOG.get_or_init(|| Mutex::new(open_log().map_err(|err| err.to_string())));
+    }
+    pub(crate) fn commit(self) -> bool {
+        use std::sync::{Mutex, OnceLock};
+        static LOG: OnceLock<Mutex<Result<Option<Log>, String>>> = OnceLock::new();
+        let state = LOG.get_or_init(|| Mutex::new(open_log().map_err(|e| e.to_string())));
         let Ok(mut lock) = state.lock() else {
             return false;
         };
         match &mut *lock {
-            Ok(None) => ok,
-            Err(err) => {
-                eprintln!("V1 summary unavailable {err}");
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!("V1 receipt unavailable {e}");
                 false
             }
-            Ok(Some((f, serial))) => {
-                // A frozen Nora receipt requires the base and every district,
-                // even when the remaining pages still produce real batches.
-                let ok = ok && self.pages == 23 && self.compact == 22;
-                *serial += 1;
-                let name = if mode == Mode::Split { "VS" } else { "VO" };
-                let row=format!("{serial},{name},{},{},{},{},{batches},{rejected},{selected},{omitted},{:016x},{:016x},{:016x},{:016x},{}\n",
-                    self.pages,self.compact,self.parents,self.draws,self.identity,self.parent_hash,self.original,self.merged,u8::from(ok));
-                if let Err(err) = f.write_all(row.as_bytes()) {
-                    *lock = Err(err.to_string());
-                    return false;
+            Ok(Some(log)) => match log.write(self) {
+                Ok(valid) => valid,
+                Err(e) => {
+                    eprintln!("V1 receipt write failed {e}");
+                    *lock = Err(e.to_string());
+                    false
                 }
-                ok
-            }
+            },
         }
     }
 }
 
-// Sidecar only for deterministic photos/stages. No I/O on ordinary flights,
-// no append to old runs, and no change to the shared trial/receipt schema.
-fn open_log() -> std::io::Result<Option<(std::fs::File, u64)>> {
-    use std::io::{Error, ErrorKind, Write};
-    let args: Vec<_> = std::env::args().collect();
-    let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
-    if !matches!(value("--duo"), Some("nora-photos" | "nora-stages")) {
+struct Log {
+    file: std::fs::File,
+    serial: u32,
+}
+impl Log {
+    fn write(&mut self, receipt: Receipt) -> std::io::Result<bool> {
+        use std::io::Write;
+        let Receipt {
+            frame: f,
+            counts: c,
+            mode,
+        } = receipt;
+        let name = match mode {
+            Mode::Split => "VS",
+            Mode::Observe => "VO",
+            Mode::Cull => return Err(std::io::Error::other("V1 no V ledger")),
+        };
+        if self.serial >= 690 {
+            return Err(std::io::Error::other("V1 extra submission"));
+        }
+        let serial = self.serial + 1;
+        let valid = f.valid(&c);
+        let row = format!(
+            "{serial},{name},{},{},{},{},{},{},{},{},{:016x},{:016x},{:016x},{:016x},{}\n",
+            f.pages,
+            f.compact,
+            f.parents,
+            f.draws,
+            c.batches,
+            c.rejected,
+            c.selected,
+            c.triangles,
+            f.identity,
+            f.parent_hash,
+            f.original,
+            f.merged,
+            u8::from(valid)
+        );
+        self.file.write_all(row.as_bytes())?;
+        self.serial = serial;
+        Ok(valid)
+    }
+}
+
+fn run_label(args: &[String]) -> std::io::Result<Option<&str>> {
+    use std::io::{Error, ErrorKind};
+    let bad = || {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "V1 needs unique --duo and explicit --run for fixed VS/VO",
+        )
+    };
+    let unique = |key: &str| {
+        let mut flags = args.iter().enumerate().filter(|(_, s)| s.as_str() == key);
+        let Some((i, _)) = flags.next() else {
+            return Ok(None);
+        };
+        if flags.next().is_some() {
+            return Err(bad());
+        }
+        args.get(i + 1)
+            .map(String::as_str)
+            .filter(|s| !s.starts_with("--"))
+            .map(Some)
+            .ok_or_else(bad)
+    };
+    if !matches!(unique("--duo")?, Some("nora-photos" | "nora-stages")) {
         return Ok(None);
     }
-    let bad = || Error::new(ErrorKind::InvalidInput, "V1 invalid run directory");
-    let run = value("--run")
+    // R2 I2 generates a private unique label if omitted. Never guess it
+    // from the directory list or reuse the old 218 fallback directory.
+    let label = unique("--run")?
         .filter(|s| {
             !s.is_empty()
                 && s.len() <= 48
                 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
         .ok_or_else(bad)?;
+    Ok(Some(label))
+}
+fn open_log() -> std::io::Result<Option<Log>> {
+    use std::io::{Error, ErrorKind, Write};
+    let args: Vec<_> = std::env::args().collect();
+    let Some(run) = run_label(&args)? else {
+        return Ok(None);
+    };
+    let bad = || Error::new(ErrorKind::InvalidInput, "V1 invalid run directory");
     let home = std::env::var_os("HOME").ok_or_else(bad)?;
-    let dir = std::path::PathBuf::from(home)
-        .join("Documents/SkyTrials")
-        .join(run);
-    if dir.is_symlink() || !dir.is_dir() {
+    let root = std::path::PathBuf::from(home).join("Documents/SkyTrials");
+    let dir = root.join(run);
+    if root.is_symlink() || dir.is_symlink() || !dir.is_dir() {
         return Err(bad());
     }
-    let mut f = std::fs::File::create_new(dir.join("v1.frames.csv"))?;
-    writeln!(f,"serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid")?;
-    Ok(Some((f, 0)))
+    let mut file = std::fs::File::create_new(dir.join("v1.frames.csv"))?;
+    writeln!(file,"serial,arm,pages,compact,parents,draws,batches,candidates,tris,candidate_tris,uploads,parent_hash,a_hash,merged_hash,valid")?;
+    Ok(Some(Log { file, serial: 0 }))
 }
 
 // Work in homogeneous clip space, directly from the actual bound uniforms.

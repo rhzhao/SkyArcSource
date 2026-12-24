@@ -27,6 +27,7 @@ pub struct Request {
     pub run: String,
     pub mode: Mode,
     pub automatic: bool,
+    pub dvfs_guard: bool,
     pub recovery: Option<Vec<String>>,
 }
 
@@ -65,6 +66,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                 | "--run"
                 | "--meter"
                 | "--meter-recover"
+                | "--meter-dvfs-guard"
                 | "--quality"
                 | "--only-period"
                 | "--experiment219"
@@ -130,7 +132,13 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         }
         _ => return Err("recovery requires nora, RT and run length <=43".into()),
     };
+    let dvfs_guard = match option(args, "--meter-dvfs-guard")?.unwrap_or("off") {
+        "off" => false,
+        "on" if matches!(mode, Mode::Quick | Mode::Full) && recovery.is_none() => true,
+        _ => return Err("guard requires independent quick or full".into()),
+    };
     Ok(Request {
+        dvfs_guard,
         run,
         mode,
         automatic: true,
@@ -282,6 +290,53 @@ pub fn drift(before: &[f64], after: &[f64]) -> bool {
 
 // MTLCommandBuffer.h: NotPermitted = 7. Internal = 1 is a real fault,
 // even during backgrounding. Never relabel device loss or an unrelated error.
-pub fn background_abort(stop: Option<&str>, code: isize) -> bool {
-    stop == Some("background") && code == 7
+pub fn background_abort(backgrounded: bool, code: isize) -> bool {
+    backgrounded && code == 7
+}
+
+pub const MAX_SETTLE: usize = 4;
+pub const IDLE_MS: f64 = 5.0;
+pub fn settled(previous: f64, current: f64) -> bool {
+    previous > 0. && current > 0. && (current - previous).abs() < 0.1 * previous
+}
+
+// Descriptive signatures only. There is no observation of clock frequency.
+pub fn drift_class(
+    thermal: bool,
+    skipped: bool,
+    changed: bool,
+    before: Option<f64>,
+    after: Option<f64>,
+    gap: Option<f64>,
+    times: &[f64],
+) -> &'static str {
+    if thermal {
+        return "thermal_tier";
+    }
+    if skipped {
+        return "incomplete";
+    }
+    if !changed {
+        return "none";
+    }
+    let (Some(a), Some(b)) = (before, after) else {
+        return "incomplete";
+    };
+    if a.min(b) > 0. && a.max(b) / a.min(b) >= 1.8 && gap.is_some_and(|g| g > IDLE_MS) {
+        return "dvfs_idle_step";
+    }
+    // Require a monotone trend as well as a matching median pairwise slope.
+    // For complete measured blocks the sample ordinals are contiguous.
+    if times.len() >= 3 && times.windows(2).all(|w| (w[1] - w[0]) * (b - a) >= 0.) {
+        let mut slopes = Vec::new();
+        for i in 0..times.len() {
+            for j in i + 1..times.len() {
+                slopes.push((times[j] - times[i]) / (j - i) as f64);
+            }
+        }
+        if stats(&slopes).0.is_some_and(|s| s * (b - a) > 0.) {
+            return "subtier_power_ramp";
+        }
+    }
+    "unclassified"
 }

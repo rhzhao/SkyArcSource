@@ -60,7 +60,7 @@ pub struct Page {
 }
 
 // Independent reconstruction of the 218 subset calls, including the base
-// survey page. Compare with V1's release assertions and frame sidecar offline.
+// survey page. Compare with the real draw sequence and V1 frame ledger.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub pages: usize,
@@ -284,16 +284,16 @@ pub fn port(serial: u32) -> bool {
 
 #[derive(Default)]
 pub struct Evidence {
-    visible: bool,
+    port_visible: bool,
     port_candidate: bool,
 }
 impl Evidence {
     pub fn note(&mut self, serial: u32, proposal: bool, samples: u64) {
-        self.visible |= samples > 0;
+        self.port_visible |= port(serial) && samples > 0;
         self.port_candidate |= port(serial) && proposal;
     }
     pub fn complete(&self) -> bool {
-        self.visible && self.port_candidate
+        self.port_visible && self.port_candidate
     }
 }
 
@@ -466,6 +466,8 @@ mod tests {
         assert!(e.complete());
         let mut no_visible = Evidence::default();
         no_visible.note(247, true, 0);
+        no_visible.note(246, false, 8);
+        no_visible.note(277, false, 8);
         assert!(!no_visible.complete());
     }
     #[test]

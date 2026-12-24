@@ -91,6 +91,57 @@ def passed_samples(checks,seen):
                     'Unreproducible sample summary')
 
 
+def check_drift_v3(device,checks):
+    guard=checks['dvfs_guard']
+    probes=checks['settle_samples']
+    require(checks['drift_version']==3 and type(guard) is bool and isinstance(probes,list)
+            and (guard or not probes) and (not guard or (checks['mode'] in ('quick','full')
+            and checks['recovery_requested'] is False)),'Invalid DVFS guard')
+    base=device['thermal0']
+    excursion=base!=device['thermal1']
+    for r in checks['tests']+checks['samples']+probes:
+        require(all(type(r[k]) is int and r[k] in range(4) for k in ('thermal0','thermal1')),
+                'Invalid thermal sample')
+        excursion |= r['thermal0']!=base or r['thermal1']!=base
+    require(not excursion or checks['drift'],'Unreported thermal excursion')
+    require(not any(s['role']=='dvfs_settle' for s in checks['samples']),'Settle in measured sequence')
+    all_samples=checks['samples']+probes
+    for group in (checks['samples'],probes):
+        seq=[s['command'] for s in group]
+        require(seq==sorted(seq) and all(type(i) is int and 1<=i<=checks['submitted'] for i in seq),
+                'Wrong submission order')
+    require(len(set(s['command'] for s in all_samples))==len(all_samples),'Repeated meter command')
+    counts={}
+    prev=None
+    for item in sorted(all_samples,key=lambda s:s['command']):
+        if item['role']=='dvfs_settle':
+            key=item['block'],item['block_n']
+            ordinal=counts.get(key,0)
+            require(prev and (prev['block'],prev['block_n'])==key
+                    and prev['role']==('warmup' if not ordinal else 'dvfs_settle')
+                    and item['command']==prev['command']+1 and item['ordinal']==ordinal<4
+                    and item['valid'] is False and (item['test'],item['n'])==('writes',262144),
+                    'Invalid settle probe placement or identity')
+            counts[key]=ordinal+1
+        elif prev and prev['role']=='dvfs_settle':
+            require(item['role']=='before' and item['ordinal']==0
+                    and (item['block'],item['block_n'])==(prev['block'],prev['block_n']),
+                    'Settle outside control bracket')
+        prev=item
+    if checks['status']=='passed':
+        require(prev and prev['role']!='dvfs_settle' and not any(s.get('cancelled') or s['errors'] for s in probes),
+                'Unfinished or failed guard')
+    seal=checks['recovery_seal']
+    lab=device['app_libraries']
+    require(seal['seal']==[checks['seal_before'],checks['seal_after']] and
+            seal['content']==lab['content'] and seal['seal_version']==lab['seal_version']==2
+            and checks['content_bound'] is bool(re.fullmatch('[0-9a-f]{16}',lab['content']))
+            and (not checks['recovery_requested'] or checks['content_bound'] is True),
+            'Inconsistent content handoff')
+    return (device['rt'] is True and checks['backgrounded'] is False and checks['missing_callback'] is None
+            and checks['metal_error'] is None and checks['metadata_stable'] is True)
+
+
 def validate(dest,run=None,build=None,mode=None):
     dest=Path(dest)
     device,checks=(json.loads((dest/f).read_text()) for f in FILES[1:])
@@ -159,12 +210,16 @@ def validate(dest,run=None,build=None,mode=None):
                   and bool(re.fullmatch('[a-f0-9]{16}',checks['seal_before'])))
         if status=='passed':
             require(not checks['drift_incomplete'],'Incomplete passing drift block')
+    if 'drift_version' in checks or int(checks['build'])>=221:
+        safe=check_drift_v3(device,checks)
+        complete=complete and safe
     expected=complete and (status=='passed' or
               (checks['mode']=='cancel' and status=='cancelled' and checks['reason']=='auto-cancel') or
               (checks['mode']=='fail' and status=='failed' and checks['injected'] is True
                and checks['errors']==1 and checks['reason'].startswith('injected')))
     return dict(run=checks['run'],build=checks['build'],mode=checks['mode'],status=status,
-                expected=expected,drift_incomplete=checks.get('drift_incomplete'),
+                expected=expected,dvfs_guard=checks.get('dvfs_guard'),settle_count=len(checks.get('settle_samples',[])),
+                drift_incomplete=checks.get('drift_incomplete'),
                 drift_reasons=checks.get('drift_reasons'),valid=valid,errors=checks['errors'],drift=checks['drift'],
                 submitted=checks['submitted'],completed=checks['completed'],reason=checks['reason'],
                 sha256={k:hashlib.sha256((dest/k).read_bytes()).hexdigest() for k in FILES})

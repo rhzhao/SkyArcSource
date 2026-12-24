@@ -210,7 +210,13 @@ pub fn normalize(src: &str) -> String {
 /// MSL entry points on normalized text: `[[attr]]* (vertex|fragment|kernel) T name(`,
 /// allowing leading whitespace, attributes and signatures across lines.
 pub fn entries(src: &str) -> Vec<String> {
-    let t = normalize(src);
+    // N01-R2-07: preprocessor lines and [[...]] attributes (which may hold
+    // parentheses) are not part of a declaration's token stream.
+    let t = strip_attributes(&normalize(src)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n"));
     let words: Vec<&str> = t.split(|c: char| c.is_whitespace()).filter(|w| !w.is_empty()).collect();
     let mut v = Vec::new();
     for (k, w) in words.iter().enumerate() {
@@ -241,7 +247,34 @@ pub fn entries(src: &str) -> Vec<String> {
     v
 }
 
-const ORDER: &str = "distance == closest && candidate < index";
+/// Removes every `[[ ... ]]` span (attributes never nest in MSL).
+pub fn strip_attributes(t: &str) -> String {
+    let mut o = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(i) = rest.find("[[") {
+        o.push_str(&rest[..i]);
+        match rest[i..].find("]]") {
+            Some(j) => {
+                o.push(' ');
+                rest = &rest[i + j + 2..];
+            }
+            None => {
+                rest = &rest[i..];
+                break;
+            }
+        }
+    }
+    o.push_str(rest);
+    o
+}
+
+/// Whitespace-free form for token-level comparisons.
+pub fn squash(t: &str) -> String {
+    t.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Equal-distance lower-id order, compared without whitespace (N01-R2-07).
+const ORDER: &str = "distance==closest&&candidate<index";
 
 /// Hard rejects: binding-visible structure the app relies on, judged on
 /// comment-free text. Soft warnings (count changes the author must explain)
@@ -271,7 +304,7 @@ pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
             return Err(format!("missing {name}"));
         }
     }
-    if an.contains(ORDER) && !v.contains(ORDER) {
+    if squash(&an).contains(ORDER) && !squash(&v).contains(ORDER) {
         return Err("missing equal-distance id order".into());
     }
     let have = entries(raw);

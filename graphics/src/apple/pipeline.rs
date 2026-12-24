@@ -189,6 +189,7 @@ impl Programs {
             Ok(t) => (t, p),
             Err(e) if p.origin != "A" => {
                 eprintln!("Duo219 {lib:?} {} compile failed, using A: {e}", p.origin);
+                lab::compile_error(lib, &e);
                 (build(a)?, lab::fallback(lib, a))
             }
             Err(e) => return Err(e),

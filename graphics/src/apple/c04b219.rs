@@ -1,4 +1,4 @@
-//! 219 · C04 R2 · building boundary runs for V-A (V1), an independent
+//! 219 · C04 R3 · building boundary runs for V-A (V1), an independent
 //! read-only sample interface for V1/V3, occluder eligibility for V-B (V2)
 //! and a bypass-only occluder quad extractor (J05-01). Pure CPU, no Metal,
 //! no previous-frame or background state.
@@ -40,8 +40,21 @@ pub(crate) type Box3 = [f32; 6];
 /// Static world bound used by v219.rs (keeps f32 subtraction error bounded).
 const WORLD: f32 = 32768.;
 
-/// world::survey::static_dry: y > 1.0 is dry. Default water line.
+/// world::survey::static_dry: y > 1.0 is dry. Kept for A/B census only.
 pub(crate) const SEA: fn(f32, f32) -> f32 = |_, _| 1.0;
+
+/// R3 unified water line (decision R2/05, N05-R2-04): the more
+/// conservative line V1 already uses. Never below the sea line 1.0.
+pub(crate) fn shore_line(stage: Option<f64>) -> f32 {
+    (stage.unwrap_or(0.).max(0.) as f32 + 1.).max(1.)
+}
+
+/// The single water line for V1, V2, V3 and the census: city lakes and
+/// river from sky_world::kovik::stage (the same lattice world/kovik.rs
+/// water() meshes), plus 1 m, never below the sea line.
+pub(crate) fn shore(x: f32, z: f32) -> f32 {
+    shore_line(sky_world::kovik::stage(f64::from(x), f64::from(z)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub(crate) struct Class {
@@ -51,8 +64,11 @@ pub(crate) struct Class {
     pub water: bool,
     /// Contains a road / crossing UV ribbon face (24..=28), coplanar with terrain.
     pub ribbon: bool,
-    /// Contains a ground plate face (46, 48, 50, 65..=67).
+    /// Contains a ground plate face (46, 48, 50..=52, 65..=67).
     pub ground: bool,
+    /// Contains a face whose vertices disagree on, or lack, an integer
+    /// material (N05-R2-06). Never an occluder.
+    pub odd: bool,
 }
 
 impl Class {
@@ -66,7 +82,7 @@ impl Class {
     /// Can the whole run serve as an occluder? Necessary, not sufficient:
     /// the user must still prove opacity and depth writes.
     pub(crate) fn may_occlude(self) -> bool {
-        !self.wet && !self.water && !self.ribbon && !self.ground
+        !self.wet && !self.water && !self.ribbon && !self.ground && !self.odd
     }
     /// R2 policy for an actual skip (Arm::V): wet and water runs are always
     /// drawn until V3 has a shoreline witness. Frustum proofs are unchanged.
@@ -179,7 +195,12 @@ impl Table {
             && self.first.len() == tiles.len() + 1
     }
     pub(crate) fn parents(&self) -> usize {
-        self.first.len() - 1
+        self.first.len().saturating_sub(1)
+    }
+    /// Layout part of `matches` (ranges and reach), generation not checked.
+    pub(crate) fn matches_layout(&self, tiles: &[Tile]) -> bool {
+        Key::of(tiles, self.key.len, self.key.generation).is_some_and(|k| k == self.key)
+            && self.first.len() == tiles.len() + 1
     }
     /// Runs of one parent in original order. Read only.
     pub(crate) fn get(&self, parent: usize) -> Option<&[Run]> {
@@ -273,12 +294,17 @@ fn material(v: &Vertex) -> Option<u32> {
 }
 
 fn class_of(points: &[Vertex], wet_line: &impl Fn(f32, f32) -> f32) -> Class {
+    // Every corner must carry the same integer material (N05-R2-06).
     let k = material(&points[0]);
+    let odd = k.is_none() || points.iter().any(|v| material(v) != k);
     Class {
         wet: points.iter().any(|v| v.p[1] <= wet_line(v.p[0], v.p[2])),
-        water: k == Some(31),
-        ribbon: matches!(k, Some(24..=28)),
-        ground: matches!(k, Some(46 | 48 | 50 | 65..=67)),
+        water: points.iter().any(|v| material(v) == Some(31)),
+        ribbon: points.iter().any(|v| matches!(material(v), Some(24..=28))),
+        ground: points
+            .iter()
+            .any(|v| matches!(material(v), Some(46 | 48 | 50..=52 | 65..=67))),
+        odd,
     }
 }
 
@@ -374,6 +400,7 @@ fn buildings(
         r.class.water |= class.water;
         r.class.ribbon |= class.ribbon;
         r.class.ground |= class.ground;
+        r.class.odd |= class.odd;
         for v in points {
             grow(&mut r.bounds, v.p);
             corners.insert(key(v.p));
@@ -472,6 +499,7 @@ pub(crate) fn runs(
                 a.class.water |= b.class.water;
                 a.class.ribbon |= b.class.ribbon;
                 a.class.ground |= b.class.ground;
+                a.class.odd |= b.class.odd;
                 continue;
             }
         }
@@ -492,6 +520,7 @@ pub(crate) fn runs(
             a.buildings += t.buildings;
             a.class.ribbon |= t.class.ribbon;
             a.class.ground |= t.class.ground;
+            a.class.odd |= t.class.odd;
         }
     }
     (check(&out, &parent) && out.iter().all(|r| !short || r.ix.start % 2 == 0)).then_some(out)
@@ -607,6 +636,16 @@ pub(crate) fn vs_draws(
     if selected.windows(2).any(|w| w[0] >= w[1]) {
         return Err("selection out of order");
     }
+    // N05-R2-04: reject before any indexing.
+    if selected
+        .iter()
+        .any(|&i| i >= tiles.len() || i >= table.parents())
+    {
+        return Err("missing tile");
+    }
+    if !table.matches_layout(tiles) {
+        return Err("table does not match tiles");
+    }
     let a = a_draws(selected.iter().map(|&i| &tiles[i]));
     let mut rebuilt: Vec<Range<u32>> = Vec::new();
     for &i in selected {
@@ -671,11 +710,18 @@ pub(crate) fn trim_draws(
 }
 
 /// Hard assertion for V: `out` is A with some draws removed and the rest
-/// shortened at either end only; same order, never more draws than A.
+/// shortened at either end only; same order, never more draws than A;
+/// every bound on a triangle boundary (N05-R2-06).
 pub(crate) fn trimmed_from(a: &[Range<u32>], out: &[Range<u32>]) -> bool {
+    trimmed_from_aligned(a, out, false)
+}
+
+/// As `trimmed_from`, and for a 16-bit page every start is even (Metal
+/// index buffer offset alignment).
+pub(crate) fn trimmed_from_aligned(a: &[Range<u32>], out: &[Range<u32>], short: bool) -> bool {
     let mut j = 0;
     for d in out {
-        if d.is_empty() || (d.end - d.start) % 3 != 0 {
+        if d.is_empty() || d.start % 3 != 0 || d.end % 3 != 0 || short && d.start % 2 != 0 {
             return false;
         }
         while j < a.len() && !(a[j].start <= d.start && d.end <= a[j].end) {
@@ -1161,6 +1207,37 @@ mod tests {
         assert!(trimmed_from(&a, &pre));
         assert!(!trimmed_from(&a, &[0..300, 600..n]), "a split is rejected");
         assert!(!trimmed_from(&[0..600], &[0..1200]));
+    }
+
+    #[test]
+    fn r3_guards_bounds_alignment_and_three_vertex_material() {
+        let (vs, ix) = street(20, 11., 3., 1.);
+        let n = ix.len() as u32;
+        let tiles = vec![tile(0..300), tile(300..n)];
+        let t = table(&vs, &ix, &tiles, DEFAULT, 1, SEA).unwrap();
+        assert_eq!(vs_draws(&t, &tiles, &[2]), Err("missing tile"));
+        assert!(vs_draws(&t, &tiles[..1], &[0]).is_err());
+        assert!(trim_draws(&t, &tiles, &[5], |_, _, _| true).is_err());
+        assert!(!trimmed_from(&[0..6], &[1..4]));
+        assert!(trimmed_from(&[0..12], &[3..9]));
+        assert!(!trimmed_from_aligned(&[0..12], &[3..9], true));
+        assert!(trimmed_from_aligned(&[0..12], &[6..12], true));
+        // One corner with another material: odd, never an occluder.
+        let mut bad = vs.clone();
+        bad[1].paint[3] = 2.;
+        let r = runs(&bad, &ix, 0..30, false, ONE, &SEA).unwrap();
+        assert!(r[0].class.odd && !r[0].class.may_occlude());
+        bad[1].paint[3] = 1.5;
+        let r = runs(&bad, &ix, 0..30, false, ONE, &SEA).unwrap();
+        assert!(r[0].class.odd);
+        // 51 and 52 are ground plates.
+        let (g, gi) = street(1, 20., 5., 52.);
+        let r = runs(&g, &gi, all(&gi), false, ONE, &SEA).unwrap();
+        assert!(r[0].class.ground && !r[0].class.may_occlude());
+        // Water line: never below the sea line, stage + 1 above it.
+        assert_eq!(shore_line(None), 1.);
+        assert_eq!(shore_line(Some(-3.)), 1.);
+        assert_eq!(shore_line(Some(19.6)), 20.6);
     }
 
     #[test]

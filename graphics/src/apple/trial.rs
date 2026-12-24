@@ -43,9 +43,9 @@ struct Row {
 // I2 motion219: inclusive, zero-based, excluding the fixed lead.
 fn parse_motion219(args: &[String], mode: &str) -> Result<Option<(usize, usize)>, ()> {
     let mut flags = args.iter().enumerate().filter(|(_, a)|
-        a.as_str() == "--motion219" || a.starts_with("--motion219="));
+        matches!(a.as_str(),"--motion219"|"--motion") || a.starts_with("--motion219=") || a.starts_with("--motion="));
     let Some((pos, key)) = flags.next() else { return Ok(None) };
-    if key != "--motion219" || flags.next().is_some() || mode != "nora-photos"
+    if !matches!(key.as_str(),"--motion219"|"--motion") || flags.next().is_some() || mode != "nora-photos"
         || args.iter().any(|a| a.starts_with("--gp219") || matches!(a.as_str(),
             "--meter-recover" | "--v3-proof" | "--v3-hiz" | "--map-cut219"))
         || args.windows(2).any(|p| p[0] == "--experiment219" &&
@@ -125,7 +125,7 @@ impl Trial {
             || args.iter().filter(|a| a.as_str() == "--duo").count() != 1
             || args.iter().any(|a| matches!(a.as_str(), "--rt-off" | "--meter" | "--verify" | "--verify-tour" |
                 "--map" | "--drone" | "--arc49" | "--full-mirror" | "--mist-test" | "--photo-weather" |
-                "--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz"))) {
+                "--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz" | "--dynamic219"))) {
             eprintln!("Duo save error GP219 requires an RT photo trial");
             return None;
         }
@@ -506,12 +506,8 @@ impl Trial {
             }
         });
         let gpu = stamp.clone();
-        let live = self.probe219.as_ref().map(|p| Arc::clone(&p.live));
         let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
             let obj = raw.cast::<Object>();
-            if let Some(counter) = &live {
-                counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
             let times = unsafe {
                 (
                     msg_send![obj, GPUStartTime],
@@ -645,8 +641,9 @@ impl Trial {
         } else {
             dir.join(format!("{:02}.png",self.id))
         };
+        let mut buffer219 = io::BufWriter::new(fs::File::create(&dest)?);
         let mut png = png::Encoder::new(
-            io::BufWriter::new(fs::File::create(&dest)?),
+            &mut buffer219,
             w as u32,
             h as u32,
         );
@@ -656,6 +653,7 @@ impl Trial {
         let mut writer = png.write_header()?;
         writer.write_image_data(&bytes)?;
         writer.finish()?;
+        buffer219.flush()?;
         if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
             // The numbered PNG is final. Copy encoded bytes, never the texture again.
             fs::copy(&dest, motion_path(i))?;
@@ -710,11 +708,12 @@ impl Trial {
             if probe.submissions.len()!=self.frames.len() {
                 return Err(io::Error::other("Nora submission count mismatch"));
             }
-            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen")?;
+            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen,displayed")?;
             for ((line,sub),stamp) in self.telemetry.iter().zip(&probe.submissions).zip(&stamps) {
                 let seen=stamp.present.is_some();
-                writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{}",sub.time,sub.in_flight,
-                    sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8)?;
+                let displayed=stamp.present.is_some_and(|t| t>0.);
+                writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{},{}",sub.time,sub.in_flight,
+                    sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8,displayed as u8)?;
             }
             out.flush()?;
         }
@@ -839,7 +838,6 @@ struct Probe219 {
     restore: bool,
     vm: (u64, u64),
     power: (isize, isize, i8),
-    live: Arc<std::sync::atomic::AtomicUsize>,
     pending: Option<(f64, usize)>,
     checked: Option<Instant>,
     submissions: Vec<Submission219>,
@@ -919,7 +917,6 @@ impl Probe219 {
             restore,
             vm: (0, 0),
             power: (0, -1, -1),
-            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending: None,
             checked: None,
             submissions: Vec::with_capacity(3000),
@@ -1012,6 +1009,14 @@ impl Probe219 {
             "seal_before",
             "seal_after",
             "recovery_safe",
+            "drift_version",
+            "dvfs_guard",
+            "content_bound",
+            "backgrounded",
+            "missing_callback",
+            "metal_error",
+            "metadata_stable",
+            "recovery_requested",
         ] {
             handoff[k] = checks[k].clone();
         }
@@ -1062,15 +1067,13 @@ impl Probe219 {
 }
 
 impl Trial {
-    pub(super) fn submitting(&mut self, _pending: &std::collections::VecDeque<CommandBuffer>) {
+    pub(super) fn submitting(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
         if let Some(probe) = &mut self.probe219 {
             // An allocation failure exits observe before creating a row or handler.
             if self.frames.len() == probe.submissions.len() + 1 && probe.pending.is_none() {
-                let live = probe
-                    .live
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                probe.pending = Some((unsafe { CACurrentMediaTime() }, live));
+                // The renderer retires this queue in order before checking IN_FLIGHT.
+                // Callback scheduling is independent of command retirement.
+                probe.pending = Some((unsafe { CACurrentMediaTime() }, pending.len() + 1));
             }
         }
     }

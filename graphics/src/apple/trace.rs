@@ -79,6 +79,7 @@ impl Store {
 }
 
 pub(super) struct TraceBuilder {
+    gp219_pages: Vec<(bool,[u32;3])>,
     classes: [Store; CLASSES],
     terrain: Vec<[f32; 3]>,
     indices: Vec<u32>,
@@ -90,6 +91,7 @@ pub(super) struct TraceBuilder {
 impl TraceBuilder {
     pub fn new(d: &DeviceRef) -> Self {
         Self {
+            gp219_pages: Vec::new(),
             classes: Default::default(),
             terrain: Vec::new(),
             indices: Vec::new(),
@@ -210,6 +212,17 @@ impl Trace {
         plane.rays.bind(enc, 6);
         enc.set_fragment_buffer(7, Some(&plane.paint), 0);
     }
+    pub(super) fn gp219_binding(&self, quad:bool,arc49:bool,sizes:[u32;3]) -> Option<serde_json::Value> {
+        if quad || arc49 {return None;}
+        let stamp=self.gp219_stamp.as_ref()?;
+        let plane=self.vehicle(quad,arc49);
+        Some(serde_json::json!({
+            "generation":stamp["generation"], "sizes20":sizes,
+            "scene2":self.rays.triangles(),"colors3":self.surfaces.length(),
+            "relief5":self.terrain.triangles(),"vehicle6":plane.rays.triangles(),
+            "paint7":plane.paint.length(),"vehicle_input":plane.gp219_input
+        }))
+    }
     pub fn triangles(&self) -> usize {
         self.rays.triangles() + self.terrain.triangles()
     }
@@ -233,6 +246,7 @@ impl TraceBuilder {
     /// and the remaining settlement mesh (`terrain = false`); then the base
     /// terrain from `world::terrain_for` (`terrain = true`).
     pub fn add(&mut self, m: &crate::world::Mesh, terrain: bool) {
+        if super::gp219::active() {self.gp219_pages.push((terrain,super::gp219::mesh(m)));}
         if terrain {
             self.add_terrain(m);
         } else {
@@ -574,6 +588,10 @@ impl TraceBuilder {
         let drone = Vehicle::new(d, q, gate, drone)?;
         let gp219_stamp = gp219_stamp.map(|mut stamp| {
             stamp["vehicle"] = serde_json::json!(jets[0].gp219_input);
+            stamp["vehicle_triangles"]=serde_json::json!(jets[0].rays.triangles());
+            stamp["proxy"]=serde_json::json!(super::gp219::mesh(&proxies[0]));
+            stamp["pages"]=serde_json::json!(self.gp219_pages);
+            stamp["indexed"]=serde_json::json!(self.cap>=7_500_000);
             Box::new(stamp)
         });
         Ok(Trace {
@@ -796,6 +814,7 @@ fn octahedral_normals_preserve_plane_and_finish() {
 #[test]
 fn sun_corridors_cover_real_hits_even_without_reflection_shells() {
     let mut b = TraceBuilder {
+        gp219_pages: Vec::new(),
         classes: Default::default(),
         terrain: vec![],
         indices: vec![],
@@ -854,6 +873,7 @@ fn mobile_shells_survive_later_pages_and_keep_surface_order() {
         far: 0..page.indices.len() as u32,
     });
     let mut b = TraceBuilder {
+        gp219_pages: Vec::new(),
         classes: Default::default(),
         terrain: vec![],
         indices: vec![],

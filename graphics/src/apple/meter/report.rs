@@ -23,6 +23,13 @@ pub struct Row {
     pub thermal1: isize,
     pub peak_bytes: u64,
     pub drift: bool,
+    pub run_thermal_drift: bool,
+    pub drift_class: &'static str,
+    pub gpu_duty: Option<f64>,
+    pub max_gap_ms: Option<f64>,
+    pub post_warmup_cpu_ms: Option<f64>,
+    pub settle_trigger_ms: Option<f64>,
+    pub pstate_unsettled: bool,
     pub thermal_drift: bool,
     pub control_drift: bool,
     pub control_skipped: bool,
@@ -48,6 +55,13 @@ impl Row {
             thermal1: h,
             peak_bytes: 0,
             drift: false,
+            run_thermal_drift: false,
+            drift_class: "incomplete",
+            gpu_duty: None,
+            max_gap_ms: None,
+            post_warmup_cpu_ms: None,
+            settle_trigger_ms: None,
+            pstate_unsettled: false,
             thermal_drift: false,
             control_drift: false,
             control_skipped: false,
@@ -69,6 +83,71 @@ impl Row {
         self.control_skipped = cancelled || self.drift_incomplete;
         self.control_drift = !self.control_skipped && drift(before, after);
         self.drift = self.thermal_drift || self.control_drift;
+    }
+}
+
+fn thermal_changed(s: &Value, baseline: isize) -> bool {
+    ["thermal0", "thermal1"]
+        .iter()
+        .any(|&k| s[k].as_i64().is_some_and(|t| t != baseline as i64))
+}
+
+impl Row {
+    fn diagnose(&mut self, base: isize, samples: &[Value], controls: &[Value]) {
+        let mut group: Vec<_> = samples
+            .iter()
+            .chain(controls)
+            .filter(|s| {
+                s["block"] == self.test && s["block_n"] == self.n && s["role"] != "reference_warmup"
+            })
+            .collect();
+        group.sort_by_key(|s| s["command"].as_u64());
+        self.run_thermal_drift = self.thermal0 != base
+            || self.thermal1 != base
+            || group.iter().any(|s| thermal_changed(s, base));
+        self.max_gap_ms = group
+            .iter()
+            .filter_map(|s| s["gpu_gap_ms"].as_f64())
+            .reduce(f64::max);
+        // Never bridge missing/overlapping stamps, or infer a duty cycle
+        // from endpoints when a command in between was not observed.
+        self.gpu_duty = (|| {
+            if self.drift_incomplete {
+                return None;
+            }
+            let first = group.first()?["gpu_start"].as_f64()?;
+            let last = group.last()?["gpu_end"].as_f64()?;
+            if first <= 0. || last <= first {
+                return None;
+            }
+            let mut sum = 0.;
+            for (i, s) in group.iter().enumerate() {
+                if i > 0 && s["gpu_gap_ms"].is_null() {
+                    return None;
+                }
+                sum += s["gpu_ms"].as_f64()?;
+            }
+            let duty = sum / ((last - first) * 1000.);
+            (0.0..=1.0000001).contains(&duty).then_some(duty.min(1.))
+        })();
+        let times: Vec<_> = group
+            .iter()
+            .filter(|s| s["valid"] == true && s["role"] == "sample")
+            .filter_map(|s| s["gpu_ms"].as_f64())
+            .collect();
+        self.drift_class = super::plan::drift_class(
+            self.run_thermal_drift || self.thermal_drift,
+            self.control_skipped,
+            self.control_drift,
+            self.control_before_ms,
+            self.control_after_ms,
+            self.max_gap_ms,
+            if self.missed_timestamps == 0 {
+                &times
+            } else {
+                &[]
+            },
+        );
     }
 }
 
@@ -101,6 +180,12 @@ pub struct Report {
     pub warmup_ms: f64,
     pub setup_ms: f64,
     pub samples: Vec<Value>,
+    pub settle_samples: Vec<Value>,
+    pub dvfs_guard: bool,
+    pub backgrounded: bool,
+    pub missing_callback: Option<(isize, isize, u64)>,
+    pub recovery_requested: bool,
+    last_stamp: Option<(u64, f64)>,
     pub tests: Vec<Row>,
     pub errors: u64,
     pub submitted: u64,
@@ -146,6 +231,12 @@ impl Report {
             warmup_ms: 0.,
             setup_ms: 0.,
             samples: vec![],
+            settle_samples: vec![],
+            dvfs_guard: req.dvfs_guard,
+            backgrounded: false,
+            missing_callback: None,
+            recovery_requested: req.recovery.is_some(),
+            last_stamp: None,
             tests: vec![],
             errors: 0,
             submitted: 0,
@@ -161,15 +252,60 @@ impl Report {
     pub fn valid(&self) -> usize {
         self.tests.iter().map(|r| r.valid).sum()
     }
+    pub fn missing_receipt(&mut self, status: isize, code: isize, gpu_error: bool) {
+        let record = (status, code, self.submitted);
+        self.missing_callback = Some(record);
+        if gpu_error {
+            self.metal_error = Some(record);
+        }
+    }
+    pub fn record_sample(&mut self, mut sample: Value) {
+        let start = sample["gpu_start"].as_f64().unwrap_or(0.);
+        let end = sample["gpu_end"].as_f64().unwrap_or(0.);
+        let stamp_valid = start > 0. && end >= start && !sample["gpu_ms"].is_null();
+        let gap = self.last_stamp.and_then(|(cmd, prev)| {
+            (stamp_valid && cmd + 1 == self.submitted && start >= prev)
+                .then_some((start - prev) * 1000.)
+        });
+        self.last_stamp = stamp_valid.then_some((self.submitted, end));
+        sample["command"] = json!(self.submitted);
+        sample["gpu_gap_ms"] = json!(gap);
+        if sample["role"] == "dvfs_settle" {
+            self.settle_samples.push(sample);
+        } else {
+            self.samples.push(sample);
+        }
+    }
     pub fn drift(&self) -> bool {
-        self.thermal0 != self.thermal1 || self.tests.iter().any(|r| r.drift)
+        self.thermal0 != self.thermal1
+            || self.tests.iter().any(|r| {
+                r.drift
+                    || r.run_thermal_drift
+                    || r.thermal0 != self.thermal0
+                    || r.thermal1 != self.thermal0
+            })
+            || self
+                .samples
+                .iter()
+                .chain(&self.settle_samples)
+                .any(|s| thermal_changed(s, self.thermal0))
     }
     fn drift_reasons(&self) -> Vec<String> {
         let mut reasons = vec![];
         if self.thermal0 != self.thermal1 {
             reasons.push("thermal:run".into());
         }
+        if self
+            .samples
+            .iter()
+            .any(|s| s["role"] == "reference_warmup" && thermal_changed(s, self.thermal0))
+        {
+            reasons.push("thermal:reference_warmup".into());
+        }
         for r in &self.tests {
+            if r.run_thermal_drift || r.thermal0 != self.thermal0 || r.thermal1 != self.thermal0 {
+                reasons.push(format!("thermal:run:{}:{}", r.test, r.n));
+            }
             if r.thermal_drift {
                 reasons.push(format!("thermal:{}:{}", r.test, r.n));
             }
@@ -178,6 +314,23 @@ impl Report {
             }
         }
         reasons
+    }
+    pub fn content_bound(&self) -> bool {
+        self.app_libraries["seal_version"] == 2
+            && self.app_libraries["content"].as_str().is_some_and(|s| {
+                s.len() == 16
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    }
+    pub fn handoff_safe(&self) -> bool {
+        self.recovery_requested
+            && !self.dvfs_guard
+            && self.content_bound()
+            && self.recovery_safe()
+            && self.seal_after == super::super::lab218::seal()
+            && serde_json::from_str::<Value>(&super::super::lab218::meta_json())
+                .is_ok_and(|current| current == self.app_libraries)
     }
     pub fn retired(&self) -> bool {
         !self.retirement_unknown && self.live == 0 && self.submitted == self.completed
@@ -204,7 +357,11 @@ impl Report {
         self.footprint_after = platform::footprint();
         self.thermal1 = heat();
         self.seal_after = super::super::lab218::seal();
-        self.metadata_stable = !self.seal_before.is_empty()
+        for row in &mut self.tests {
+            row.diagnose(self.thermal0, &self.samples, &self.settle_samples);
+        }
+        self.metadata_stable = (!self.recovery_requested || self.content_bound())
+            && !self.seal_before.is_empty()
             && self.seal_before == self.seal_after
             && self.app_libraries["seal"] == self.seal_before
             && self.app_libraries["resources"]
@@ -220,7 +377,12 @@ impl Report {
             self.reason = "meter resource leak".into();
             self.errors += 1;
         } else if self.completed != self.submitted {
-            self.reason = "callback count mismatch".into();
+            self.reason = if self.missing_callback.is_some() {
+                "missing Metal completion callback"
+            } else {
+                "callback count mismatch"
+            }
+            .into();
             self.errors += 1;
         } else if self.submitted > 0 && !self.metadata_stable {
             self.reason = "invalid or changed app library / resource snapshot".into();
@@ -249,6 +411,13 @@ impl Report {
         }
     }
     pub fn expected(&self) -> bool {
+        if !self.rt
+            || self.backgrounded
+            || self.metal_error.is_some()
+            || self.missing_callback.is_some()
+        {
+            return false;
+        }
         match self.mode {
             Mode::Fail => {
                 self.status == "failed"
@@ -343,7 +512,7 @@ impl Report {
             ),
             ("compile_ms", json!(self.compile_ms)),
             ("warmup_ms", json!(self.warmup_ms)),
-            ("warmup_scope", json!("reference_warmup + warmup commit-to-callback wall time, no CPU poison or inspection")),
+            ("warmup_scope", json!("reference_warmup + warmup commit-to-completion and callback wall time, no CPU poison or inspection")),
             ("setup_ms", json!(self.setup_ms)),
             ("rt", json!(self.rt)),
             ("rt_reason", json!(self.rt_reason)),
@@ -357,6 +526,15 @@ impl Report {
         checks["errors"] = json!(self.errors);
         checks["valid"] = json!(self.valid());
         checks["drift"] = json!(self.drift());
+        checks["drift_version"] = json!(3);
+        checks["dvfs_guard"] = json!(self.dvfs_guard);
+        checks["settle_samples"] = json!(self.settle_samples);
+        checks["backgrounded"] = json!(self.backgrounded);
+        checks["missing_callback"] = json!(self
+            .missing_callback
+            .map(|(status, code, command)| json!({"status":status,"code":code,"command":command})));
+        checks["recovery_requested"] = json!(self.recovery_requested);
+        checks["content_bound"] = json!(self.content_bound());
         checks["drift_rule"]=json!("thermal change or complete 3+3 pair with |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
         checks["drift_reasons"] = json!(self.drift_reasons());
         checks["drift_incomplete"] =
@@ -364,6 +542,7 @@ impl Report {
         checks["retired"] = json!(self.retired());
         checks["recovery_seal"] = json!({
             "seal":[self.seal_before,self.seal_after],
+            "content":self.app_libraries["content"],"seal_version":self.app_libraries["seal_version"],
             "thermal":[self.thermal0,self.thermal1],
             "metal_allocated_bytes":[self.initial_bytes,self.retired_bytes],
             "process_phys_footprint_bytes":[self.footprint_before,self.footprint_after],

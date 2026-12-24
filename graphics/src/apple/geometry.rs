@@ -2,7 +2,7 @@
 //! layouts, level of detail and budget as the Dev renderer. One worker expands
 //! immutable survey data into foreground tiles. Only the caller of
 //! [`Stream::advance`] touches the device.
-use super::render::buffer;
+use super::render::{buffer,map_cut219};
 use crate::world::{self, Mesh, Tile, Vertex, TILE_COUNT};
 use bytemuck::Pod;
 use glam::Vec3;
@@ -39,6 +39,7 @@ fn pack<S, T: Pod>(
     d: &DeviceRef,
     input: &[S],
     convert: impl Fn(&S) -> T,
+    gp219_out: &mut u32,
 ) -> Result<Buffer, String> {
     let bytes = input
         .len()
@@ -46,6 +47,7 @@ fn pack<S, T: Pod>(
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or("survey size overflow")?;
     if bytes == 0 {
+        *gp219_out=super::gp219::crc(&[0u32]);
         return store(d, &[0_u32]);
     }
     let dst = super::render::shared(d, bytes as u64)?;
@@ -55,11 +57,15 @@ fn pack<S, T: Pod>(
     }
     // SAFETY: one private-to-the-CPU writer, exactly input.len() elements.
     // write_unaligned does not read uninitialized memory or assume alignment.
+    let mut digest=super::gp219::active().then(flate2::Crc::new);
     for (i, v) in input.iter().enumerate() {
+        let packed=convert(v);
+        if let Some(crc)=&mut digest {crc.update(bytemuck::bytes_of(&packed));}
         unsafe {
-            ptr.add(i).write_unaligned(convert(v));
+            ptr.add(i).write_unaligned(packed);
         }
     }
+    if let Some(crc)=digest {*gp219_out=crc.sum();}
     Ok(dst)
 }
 
@@ -68,6 +74,7 @@ pub(super) mod v219;
 
 pub(super) struct Geometry {
     pub(super) gp219_input: [u32; 3],
+    pub(super) gp219_packed: [u64; 6],
     pub v: Buffer,
     i: Buffer,
     index_type: MTLIndexType,
@@ -109,23 +116,24 @@ impl Geometry {
         let witness219 = if wide_witness219 { store(d, &m.indices).ok() } else { None };
         let above_water = MirrorFlags::new(&m, facade);
         let cuts219 = if split219 && (!wide_witness219 || witness219.is_some()) {
-            v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, |x,z| {
-                sky_world::kovik::stage(f64::from(x), f64::from(z)).unwrap_or(0.).max(0.) as f32 + 1.
-            })
+            v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, v219::shore)
         } else {
             None
         };
+        let (mut gp_v,mut gp_i)=(0u32,0u32);
         let v = if facade {
-            pack(d, &m.vertices, FacadeVertex::encode)?
+            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            pack(d, &m.vertices, SurveyVertex::quantize)?
+            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v)?
         } else {
+            gp_v=if m.vertices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[0]};
             store(d, &m.vertices)?
         };
         drop(m.vertices);
         let (i, index_type) = if count <= 65536 {
-            (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
+            (pack(d,&m.indices,|&i| i as u16,&mut gp_i)?, MTLIndexType::UInt16)
         } else {
+            gp_i=if m.indices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[1]};
             (store(d, &m.indices)?, MTLIndexType::UInt32)
         };
         let cuts219 = cuts219.map(|table| {
@@ -134,6 +142,8 @@ impl Geometry {
         });
         Ok(Self {
             gp219_input,
+            gp219_packed: [v.length(),gp_v as u64,i.length(),gp_i as u64,
+                if index_type==MTLIndexType::UInt16 {2} else {4},facade as u64],
             v,
             i,
             index_type,
@@ -174,7 +184,8 @@ impl Geometry {
     pub(super) fn witness_draw219(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
         let (ty, buf) = self.witness_indices219();
         let offset = u64::from(ix.start) * u64::from(self.index_bytes219());
-        assert!(!ix.is_empty() && ix.end <= self.len && offset % 4 == 0);
+        if ix.is_empty() || ix.start % 3 != 0 || ix.end % 3 != 0
+            || ix.end > self.len || offset % 4 != 0 { return; }
         enc.set_vertex_buffer(0, Some(&self.v), 0);
         enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
     }
@@ -214,8 +225,7 @@ impl Geometry {
         emit: impl FnMut(Range<u32>, v219::Record),
     ) -> bool {
         if let (Some(table), Some(view)) = (self.cuts219(), v219::View::new(vp, origin)) {
-            table.visit(page, &self.scenery, Some(&view), selected, emit);
-            true
+            table.visit(page, &self.scenery, Some(&view), selected, emit)
         } else {
             false
         }
@@ -320,7 +330,12 @@ impl Stream {
             .name("skyarc-terrain".into())
             .spawn(move || {
                 while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
+                    let started=map_cut219::begin();
+                    let tile=world::detailed_map(id,bake,ATLAS);
+                    if let Some(t)=started {
+                        map_cut219::event(map_cut219::Event::Expand{tile:id,start_s:t,charged_bytes:cost(&tile)});
+                    }
+                    if tx.send((id, tile)).is_err() {
                         break;
                     }
                 }
@@ -352,6 +367,7 @@ impl Stream {
         {
             return;
         }
+        let upload_start=map_cut219::begin();
         match Geometry::upload(d, m) {
             Ok(g) => {
                 self.bytes += size;
@@ -366,18 +382,32 @@ impl Stream {
                 self.limit = self.bytes;
             }
         }
+        if let Some(t)=upload_start {
+            map_cut219::event(map_cut219::Event::Upload{tile:id,start_s:t,charged_bytes:size,
+                ok:self.active.contains_key(&id)});
+        }
     }
     /// Plan residency around `p` moving at `v`, and take finished tiles.
     /// `settle` returns only once every tile that fits the budget is resident.
     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
+        let map_start=map_cut219::begin();
         self.uploaded = (0, 0);
         if self.stopped {
+            if map_start.is_some(){map_cut219::invalid("terrain stopped");}
             return;
         }
         self.step(d, tiles, p, v, settle);
         // Each further pass knows more tile costs, or has a smaller limit.
         while settle && self.pending() {
             self.step(d, tiles, p, v, true);
+        }
+        if let Some(t)=map_start {
+            let missing=map_cut219::Missing::collect(self.candidates.iter().filter_map(|(id,_)|
+                (!self.active.contains_key(id)).then_some(*id)));
+            map_cut219::event(map_cut219::Event::Stream{start_s:t,jobs:self.jobs.len(),
+                missing,active:self.active.len(),wanted:self.candidates.len(),pending:self.pending(),
+                uploads:self.uploaded.0,charged_bytes:self.uploaded.1,resident_bytes:self.bytes,
+                settle,stopped:self.stopped});
         }
     }
     fn stop(&mut self) {
@@ -451,6 +481,7 @@ impl Stream {
                     Err(TrySendError::Disconnected(_)) => return self.stop(),
                 }
                 self.jobs.insert(id);
+                if map_cut219::begin().is_some(){map_cut219::event(map_cut219::Event::Request{tile:id});}
             }
         }
         self.candidates = wanted;

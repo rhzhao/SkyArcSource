@@ -17,18 +17,20 @@ use std::{
     ffi::c_void,
     ops::Deref,
     rc::Rc,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
 #[derive(Default)]
 struct Life {
     stop: Option<&'static str>,
+    backgrounded: bool,
+    scheduling: bool,
     pending: Option<CommandBuffer>,
     closed: bool,
 }
 #[derive(Default)]
-pub(super) struct Control(Mutex<Life>);
+pub(super) struct Control(Mutex<Life>, Condvar);
 
 struct Stamp {
     start: f64,
@@ -47,13 +49,26 @@ impl Control {
             return;
         }
         life.stop.get_or_insert(reason);
-        if reason == "background" {
-            // Do not retain a second command beyond worker retirement. The
-            // callback only sends a receipt, it never acquires this lock.
-            if let Some(cmd) = life.pending.as_ref() {
-                cmd.wait_until_scheduled()
-            }
+        if reason != "background" || life.backgrounded {
+            return;
         }
+        // Suspension is independent of whichever event stopped the run first.
+        life.backgrounded = true;
+        let Some(cmd) = life.pending.clone() else {
+            return;
+        };
+        life.scheduling = true;
+        drop(life);
+        cmd.wait_until_scheduled();
+        drop(cmd);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).scheduling = false;
+        self.1.notify_all();
+    }
+    pub(super) fn backgrounded(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .backgrounded
     }
     pub(super) fn drain_after_panic(&self) {
         let pending = {
@@ -78,6 +93,12 @@ impl Control {
     fn close(&self) -> Option<&'static str> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         state.closed = true;
+        // Do not certify retirement while a suspension call still owns its
+        // temporary command reference. No lock is held while it schedules.
+        let state = self
+            .1
+            .wait_while(state, |life| life.scheduling)
+            .unwrap_or_else(|p| p.into_inner());
         state.stop
     }
     fn submit(
@@ -120,22 +141,36 @@ impl Control {
         if cancel {
             self.cancel("auto-cancel")
         }
-        // Never inspect output until the completion handler has signalled.
-        // Even on a missing callback, retain all resources until GPU retirement.
-        let receipt = rx.recv_timeout(Duration::from_secs(30));
-        let wall_ms = start.elapsed().as_secs_f64() * 1e3;
-        // The receipt can race the tail of the handler itself. Wait for it
-        // to return, even after a lost receipt, before releasing attachments.
+        // The worker always waits for hardware retirement before releasing
+        // attachments. A missing handler cannot add a 30 s wait on exit.
         cmd.wait_until_completed();
+        let receipt = rx.recv_timeout(Duration::from_millis(250));
+        let wall_ms = start.elapsed().as_secs_f64() * 1e3;
         let h1 = heat();
         self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
-        let (start, end, status, code) =
-            receipt.map_err(|_| "missing Metal completion callback")?;
+        let (start, end, status, code) = match receipt {
+            Ok(value) => value,
+            Err(_) => {
+                let status = cmd.status() as isize;
+                let error: *mut Object = unsafe { msg_send![cmd, error] };
+                let code: isize = if error.is_null() {
+                    0
+                } else {
+                    unsafe { msg_send![error, code] }
+                };
+                report.missing_receipt(
+                    status,
+                    code,
+                    status != MTLCommandBufferStatus::Completed as isize,
+                );
+                return Err("missing Metal completion callback".into());
+            }
+        };
         report.completed += 1;
         if status != MTLCommandBufferStatus::Completed as isize {
             report.metal_error = Some((status, code, report.submitted));
             if status == MTLCommandBufferStatus::Error as isize
-                && super::plan::background_abort(self.stopped(), code)
+                && super::plan::background_abort(self.backgrounded(), code)
             {
                 return Err("cancelled".into());
             }
@@ -510,10 +545,11 @@ impl Gpu<'_> {
         let job = b.job;
         let cb = command(&self.q)?;
         self.encode(cb, b)?;
-        let control = matches!(role, "before" | "after");
+        let control = matches!(role, "before" | "after" | "dvfs_settle");
         let first = job.label == "writes" && role == "sample" && ordinal == 0;
         let cancel = first && r.mode == Mode::Cancel;
         let stamp = self.gate.submit(cb, r, cancel)?;
+        let retired = (r.dvfs_guard && role == "warmup").then(Instant::now);
         if matches!(role, "warmup" | "reference_warmup") {
             r.warmup_ms += stamp.wall_ms;
         }
@@ -530,7 +566,7 @@ impl Gpu<'_> {
         r.peak_bytes = r.peak_bytes.max(allocated);
         row.thermal_drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
         if self.gate.check().is_err() {
-            r.samples.push(
+            r.record_sample(
                 json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
                 "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
                 "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,
@@ -568,7 +604,23 @@ impl Gpu<'_> {
                 "closest_high":c.high,"errors":c.errors
             })).collect::<Vec<_>>());
         }
-        r.samples.push(data);
+        r.record_sample(data);
+        if let Some(completed) = retired {
+            // The completed warmup gives the last measured inter-command
+            // gap. CPU work since its retirement is a second, conservative
+            // lower bound on idle time before the next real submission.
+            let gap = r
+                .samples
+                .last()
+                .and_then(|s| s["gpu_gap_ms"].as_f64())
+                .unwrap_or_default();
+            let cpu_ms = milliseconds(completed);
+            row.post_warmup_cpu_ms = Some(cpu_ms);
+            let trigger = gap.max(cpu_ms);
+            if trigger > super::plan::IDLE_MS {
+                row.settle_trigger_ms = Some(trigger);
+            }
+        }
         if check.errors != 0 {
             let why = if inject { "injected" } else { "verification" };
             return Err(format!(
@@ -596,6 +648,30 @@ impl Gpu<'_> {
             row.peak_bytes = self.d.current_allocated_size();
             r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
             autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
+            if r.dvfs_guard && row.settle_trigger_ms.is_some() {
+                row.pstate_unsettled = true;
+                let mut previous: Option<(f64, i64)> = None;
+                for i in 0..super::plan::MAX_SETTLE {
+                    let ms =
+                        autoreleasepool(|| self.sample(reference, &mut row, r, "dvfs_settle", i))?
+                            .ok_or("missing settle timestamp")?;
+                    let sample = r.settle_samples.last().ok_or("missing settle receipt")?;
+                    let h = sample["thermal1"]
+                        .as_i64()
+                        .ok_or("missing settle thermal")?;
+                    if sample["thermal0"].as_i64() == Some(h) {
+                        if previous
+                            .is_some_and(|(prev, heat)| heat == h && super::plan::settled(prev, ms))
+                        {
+                            row.pstate_unsettled = false;
+                            break;
+                        }
+                        previous = Some((ms, h));
+                    } else {
+                        previous = None;
+                    }
+                }
+            }
             for (role, pair) in [("before", &mut before), ("after", &mut after)] {
                 for i in 0..3 {
                     if let Some(ms) =
@@ -703,9 +779,6 @@ fn execute(
             gpu.alu_reference = Vec::new();
         }
     }
-    if !r.rt {
-        return Err(format!("RT OFF: {}", r.rt_reason));
-    }
     if matches!(r.mode, Mode::Fail | Mode::Cancel) {
         return Err("negative control did not trigger".into());
     }
@@ -716,12 +789,13 @@ pub(super) fn run(req: &Request, gate: &Control, rt_enabled: bool) -> Report {
     autoreleasepool(|| {
         let mut r = Report::new(req);
         let ledger = Rc::new(Ledger::default());
-        let result = if let Some(d) = Device::system_default() {
+        let device = Device::system_default();
+        let result = if let Some(d) = device.as_ref() {
             r.gpu = d.name().to_owned();
             r.initial_bytes = d.current_allocated_size();
             r.peak_bytes = r.initial_bytes;
             r.rt_reason = if rt_enabled {
-                ray::support(&d).err().unwrap_or_default()
+                ray::support(d).err().unwrap_or_default()
             } else {
                 "RT disabled or power-saving quality".into()
             };
@@ -737,11 +811,11 @@ pub(super) fn run(req: &Request, gate: &Control, rt_enabled: bool) -> Report {
                 r.library_sha256,
                 r.initial_bytes
             );
-            let result = autoreleasepool(|| execute(&d, gate, &ledger, &mut r));
-            // No queue, resource, pipeline, autoreleased command or retained
-            // in-flight command is owned by the worker after this point.
-            r.retired_bytes = d.current_allocated_size();
-            result
+            if r.rt {
+                autoreleasepool(|| execute(d, gate, &ledger, &mut r))
+            } else {
+                Err(format!("RT OFF: {}", r.rt_reason))
+            }
         } else {
             Err("no Metal device".into())
         };
@@ -749,6 +823,11 @@ pub(super) fn run(req: &Request, gate: &Control, rt_enabled: bool) -> Report {
         r.live = ledger.live.get();
         r.peak_objects = ledger.peak.get();
         let stop = gate.close();
+        if let Some(d) = device {
+            // Includes the last temporary reference used by suspension.
+            r.retired_bytes = d.current_allocated_size();
+        }
+        r.backgrounded = gate.backgrounded();
         r.finish(result, stop);
         r.log_retired();
         if req.automatic {

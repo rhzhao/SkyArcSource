@@ -49,25 +49,80 @@ pub(super) struct Page {
 // Only created for --meter menu. A dismissed or superseded request can
 // never publish a late screenshot signal. A submitted drawable is not proof.
 #[derive(Default)]
-pub(super) struct Notice(Arc<AtomicU64>);
+pub(super) struct Notice {
+    state: Arc<AtomicU64>,
+    retry_ticks: std::cell::Cell<u8>,
+}
 impl Notice {
-    fn waiting(&self) -> bool {
-        self.0.load(Ordering::Acquire) % 2 == 0
+    // Low two bits: 0 ready to request, 1 attached, 2 confirmed, 3 backoff.
+    // Reuse the upper bits only while the same page and epoch are current.
+    fn request(&self) -> bool {
+        let value = self.state.load(Ordering::Acquire);
+        match value & 3 {
+            0 => true,
+            3 if value != u64::MAX => {
+                let ticks = self.retry_ticks.get();
+                if ticks < 15 {
+                    self.retry_ticks.set(ticks + 1);
+                    return false;
+                }
+                self.retry_ticks.set(0);
+                self.state
+                    .compare_exchange(value, value + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            }
+            _ => false,
+        }
+    }
+    fn invalidate(&self) {
+        self.retry_ticks.set(0);
+        let mut v = self.state.load(Ordering::Acquire);
+        while v & 3 != 2 && v != u64::MAX {
+            match self.state.compare_exchange_weak(
+                v,
+                (v & !3) + 4,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => v = current,
+            }
+        }
+    }
+    fn unsubmitted(&self) {
+        let v = self.state.load(Ordering::Acquire);
+        if v & 3 == 0 {
+            let _ = self
+                .state
+                .compare_exchange(v, v + 3, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    fn begin(&self) -> Option<u64> {
+        let v = self.state.load(Ordering::Acquire);
+        if v & 3 != 0 {
+            return None;
+        }
+        self.state
+            .compare_exchange(v, v + 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| v + 1)
     }
     fn presented(state: &AtomicU64, epoch: u64, t: f64) -> bool {
-        epoch % 2 == 0
-            && t.is_finite()
-            && t > 0.
+        let valid = t.is_finite() && t > 0.;
+        epoch & 3 == 1
             && state
-                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    epoch,
+                    if valid { epoch + 1 } else { epoch + 2 },
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
+            && valid
     }
     pub(super) fn attach(&self, drawable: &metal::MetalDrawableRef, out: [u32; 2]) {
-        let epoch = self.0.load(Ordering::Acquire);
-        if epoch % 2 != 0 {
-            return;
-        }
-        let state = self.0.clone();
+        let Some(epoch) = self.begin() else { return };
+        let state = self.state.clone();
         let handler = RcBlock::new(move |raw: *mut std::ffi::c_void| {
             let obj = raw.cast::<Object>();
             let t: f64 = unsafe { msg_send![obj, presentedTime] };
@@ -86,7 +141,7 @@ impl Notice {
 }
 impl Drop for Notice {
     fn drop(&mut self) {
-        self.0.store(u64::MAX, Ordering::Release)
+        self.state.store(u64::MAX, Ordering::Release)
     }
 }
 
@@ -112,6 +167,10 @@ impl Task {
         }
         .into();
         r.retirement_unknown = panic;
+        r.backgrounded = self.gate.backgrounded();
+        if error.starts_with("RT OFF") {
+            r.rt_reason = error.into();
+        }
         r.finish(Err(error.into()), stop);
         r.log_retired();
         if self.req.automatic {
@@ -132,14 +191,25 @@ impl Drop for Task {
             return;
         }
         self.gate.cancel("closed");
-        // Host::exiting drains the display queue only. Never detach a worker
-        // still consuming its private command, or still publishing an export.
-        let r = if self.worker.is_some() {
-            self.join()
-        } else {
-            self.terminal("cancelled", self.gate.stopped(), false)
+        // Never join an unfinished thread on UIKit's exit path. The system
+        // queue takes the sole join handle and owns it through file export.
+        // No UI state or reference to Client is captured.
+        let mut exit = Task {
+            req: self.req.clone(),
+            recovery_blocked: std::cell::Cell::new(true),
+            gate: self.gate.clone(),
+            worker: self.worker.take(),
+            resolved: true,
         };
-        r.log();
+        eprintln!("Duo meter exit queued run={}", exit.req.run);
+        platform::retire(move || {
+            let r = if exit.worker.is_some() {
+                exit.join()
+            } else {
+                exit.terminal("cancelled", exit.gate.stopped(), false)
+            };
+            r.log();
+        });
     }
 }
 
@@ -178,6 +248,14 @@ impl Panel {
             p.detail = "停止后等待最后一次提交完成".into();
             p.footer = t.req.run.clone();
         } else if let Some(r) = &self.report {
+            if r.reason.starts_with("RT OFF") {
+                p.status = "光线追踪已关闭".into();
+                p.sub = "本次未启动标尺".into();
+                p.metric = "需要硬件光线追踪".into();
+                p.detail = "请返回首页选择均衡或原生画质，并开启光追".into();
+                p.footer = r.run.clone();
+                return p;
+            }
             let status = match r.status {
                 "passed" => "已通过",
                 "cancelled" => "已停止",
@@ -247,12 +325,8 @@ impl Client {
                 task.recovery_blocked.set(true);
                 task.gate.cancel(reason);
             }
-            if reason == "background" {
-                if let Some(notice) = m.notice.as_ref() {
-                    // Even epochs are waiting. Odd epochs already presented.
-                    // Invalidate only the prior epoch's outstanding callbacks.
-                    notice.0.fetch_add(2, Ordering::AcqRel);
-                }
+            if let Some(notice) = m.notice.as_ref() {
+                notice.invalidate();
             }
         }
     }
@@ -294,6 +368,9 @@ impl Client {
         {
             return;
         }
+        if b == Developer && self.ui.loading {
+            return;
+        }
         if b == Developer && self.meter.is_none() {
             self.meter = Some(Box::new(Panel {
                 developer: true,
@@ -321,6 +398,7 @@ impl Client {
                     mode: if b == Full { Mode::Full } else { Mode::Quick },
                     run: plan::unique(),
                     automatic: false,
+                    dvfs_guard: false,
                     recovery: None,
                 });
             }
@@ -348,8 +426,16 @@ impl Client {
             return false;
         };
         let Some(t) = m.task.as_mut() else {
-            if m.notice.as_ref().is_some_and(Notice::waiting) && self.gpu.ready() {
-                self.redraw = true
+            if let Some(notice) = m.notice.as_ref().filter(|_| self.gpu.ready()) {
+                if self.redraw && !self.dirty {
+                    // The previous draw did not submit. Do not turn a lost
+                    // drawable into a forced series of 3D home frames.
+                    notice.unsubmitted();
+                    self.redraw = false;
+                }
+                if notice.request() {
+                    self.redraw = true;
+                }
             }
             return false;
         };
@@ -378,8 +464,8 @@ impl Client {
                 "Duo meter isolated run={} streaming=false main_drained=true rt={rt}",
                 t.req.run
             );
-            if !rt && t.req.recovery.is_some() {
-                t.terminal("RT OFF: recovery unavailable", None, false)
+            if !rt {
+                t.terminal("RT OFF: meter unavailable", None, false)
             } else {
                 let gate = t.gate.clone();
                 let req = t.req.clone();
@@ -400,19 +486,18 @@ impl Client {
         let recovery = if t.req.recovery.is_some()
             && !t.recovery_blocked.get()
             && report.saved
-            && report.recovery_safe()
+            && report.handoff_safe()
             && self.active
             && self.rt
             && self.ui.quality != 0
             && self.gpu.supports_rt()
             && !self.gpu.meter_streaming()
-            && super::lab218::seal() == report.seal_after
         {
             t.req.recovery.take()
         } else {
             if t.req.recovery.is_some() {
                 eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
-                    report.run, report.saved, report.recovery_safe(), t.recovery_blocked.get(),
+                    report.run, report.saved, report.handoff_safe(), t.recovery_blocked.get(),
                     self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
             }
             None
@@ -426,7 +511,7 @@ impl Client {
             .unwrap_or(0);
         m.report = Some(report);
         if let Some(args) = recovery {
-            eprintln!("{}", super::lab218::summary());
+            super::lab218::announce();
             if let Some(trial) = trial::Trial::new(&args) {
                 self.meter = None;
                 self.meter_refresh();

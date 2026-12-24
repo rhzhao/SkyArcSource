@@ -55,7 +55,7 @@ pub(super) fn control_default(hand: bool, change: Option<bool>) -> bool {
     autoreleasepool(|| unsafe {
         let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
         let key: Id = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
-        if let Some(value) = change {
+        if let Some(value) = change.filter(|_| !super::render::map_cut219::read_only()) {
             let flag: BOOL = if value { YES } else { NO };
             let _: () = msg_send![defaults, setBool: flag forKey: key];
             return value;
@@ -317,7 +317,7 @@ fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
         return Window::default_attributes()
-            .with_title("SkyArc 220 · Metal check")
+            .with_title("SkyArc 221 · Metal check")
             .with_resizable(false)
             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
     }
@@ -483,6 +483,7 @@ impl Host {
                     c.dirty = true;
                 }
             }
+            super::render::map_cut219::before_tick(c);
             c.tick(w, h, scale);
         }
     }
@@ -587,6 +588,7 @@ impl ApplicationHandler for Host {
 
     /// On iOS this precedes the background, where Metal work is refused.
     fn suspended(&mut self, _: &ActiveEventLoop) {
+        super::render::map_cut219::invalid("suspended");
         autoreleasepool(|| {
             self.running = false;
             self.lifecycle();
@@ -616,6 +618,7 @@ impl ApplicationHandler for Host {
                 self.focused = on;
                 self.lifecycle();
             }
+            _ if super::render::map_cut219::read_only() => {}
             WindowEvent::Touch(t) => {
                 let Some(stage) = &self.stage else { return };
                 let p = t.location.to_logical::<f32>(stage.window.scale_factor());

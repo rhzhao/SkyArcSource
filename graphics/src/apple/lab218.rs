@@ -257,6 +257,14 @@ impl Pick {
         self.sha == o.sha && self.origin == o.origin && self.note == o.note
     }
 }
+/// First compile error of a rejected variant, per library (M4-R2-06..08 triage).
+static ERRORS: [OnceLock<String>; 6] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+pub(super) fn compile_error(lib: Lib, e: &str) {
+    let mut t: String = e.chars().take(240).collect();
+    if t.len() < e.len() { t.push('…'); }
+    let _ = ERRORS[lib as usize].set(t);
+}
 static FROZEN: [OnceLock<Pick>; 6] =
     [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
@@ -301,9 +309,11 @@ pub(super) fn lib_sha(id: u8) -> &'static str {
 pub(super) fn lib_origin(id: u8) -> &'static str {
     FROZEN.get(id as usize).and_then(OnceLock::get).map_or("-", |p| p.origin)
 }
+#[allow(dead_code)] // read by I1/I2 and recovery paths when present
 pub(super) fn lib_note(id: u8) -> &'static str {
     FROZEN.get(id as usize).and_then(OnceLock::get).map_or("", |p| p.note)
 }
+#[allow(dead_code)] // read by I1/I2 and recovery paths when present
 /// One library: its origin, "A!missing" / "A!compile" for a fallback, "-" if not loaded.
 pub(super) fn actual_for(id: u8) -> &'static str {
     match FROZEN.get(id as usize).and_then(OnceLock::get) {
@@ -332,8 +342,13 @@ fn fnv(h: &mut u64, s: &str) {
         *h = h.wrapping_mul(0x100000001b3);
     }
 }
-/// Generation seal for recovery checks: identical before and after a meter
-/// run only if no library or resource record changed.
+/// Generation seal v2 for recovery checks: identical before and after a
+/// meter run only if no library, resource or content record changed.
+/// FNV-1a 64 over each field's UTF-8 bytes followed by 0xff, in order:
+/// requested, actual, then for id 0..=5 origin, sha256, note, then resources,
+/// then content only when content() is non-empty. With no content (normal
+/// launch) v2 equals v1 byte for byte.
+pub(super) const SEAL_VERSION: u32 = 2;
 pub(super) fn seal() -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     fnv(&mut h, requested());
@@ -344,8 +359,12 @@ pub(super) fn seal() -> String {
         fnv(&mut h, lib_note(id));
     }
     fnv(&mut h, resources());
+    if !content().is_empty() {
+        fnv(&mut h, content());
+    }
     format!("{h:016x}")
 }
+#[allow(dead_code)] // read by I1/I2 and recovery paths when present
 /// Unconditional summary line (meter recovery runs with TRIAL=false).
 pub(super) fn announce() { eprintln!("{}", summary()); }
 /// Arm in effect: the arm name when every loaded RT library came from the
@@ -381,7 +400,8 @@ pub(super) fn freeze_resources(counts: [u64; 5]) {
     if *f != fp {
         eprintln!("Duo219 stale resources rejected={fp} frozen={f}");
     }
-    mark("scene_build_end", &format!("res={}", resources()));
+    freeze_content();
+    mark("scene_build_end", &format!("res={} content={}", resources(), content()));
     if TRIAL.get().copied().unwrap_or(false) || RECOVER.get().copied().unwrap_or(false) {
         eprintln!("{}", summary());
     }
@@ -442,11 +462,12 @@ pub(super) fn meta_json() -> String {
     for id in 0..6u8 {
         let p = FROZEN[id as usize].get();
         if !libs.is_empty() { libs.push(','); }
-        libs += &format!("\"{}\":{{\"id\":{id},\"loaded\":{},\"origin\":\"{}\",\"sha256\":\"{}\",\"note\":\"{}\"}}",
-            LIB_NAMES[id as usize], p.is_some(), lib_origin(id), lib_sha(id), p.map_or("", |p| p.note));
+        libs += &format!("\"{}\":{{\"id\":{id},\"loaded\":{},\"origin\":\"{}\",\"sha256\":\"{}\",\"note\":\"{}\",\"error\":\"{}\"}}",
+            LIB_NAMES[id as usize], p.is_some(), lib_origin(id), lib_sha(id), p.map_or("", |p| p.note),
+            esc(ERRORS[id as usize].get().map_or("", String::as_str)));
     }
-    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"partial\":\"{}\",\"seal\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"rt\":\"{}\"}}",
-        esc(requested()), esc(&actual()), partial(), seal(), table::A_SHA[6], resources(), table::STATE, esc(rt_caps()))
+    format!("{{\"schema\":1,\"requested\":\"{}\",\"actual\":\"{}\",\"partial\":\"{}\",\"seal\":\"{}\",\"seal_version\":{},\"content\":\"{}\",\"libs\":{{{libs}}},\"post\":\"{}\",\"resources\":\"{}\",\"table\":\"{}\",\"rt\":\"{}\"}}",
+        esc(requested()), esc(&actual()), partial(), seal(), SEAL_VERSION, content(), table::A_SHA[6], resources(), table::STATE, esc(rt_caps()))
 }
 
 /// Full JSON string escape, control characters as \u00XX (N01-R1-11).
@@ -496,3 +517,67 @@ pub(super) fn load_json() -> String {
     let v = LOAD.lock().map(|v| v.join(",")).unwrap_or_default();
     format!("{{\"schema\":1,\"enabled\":{},\"phases\":[{v}]}}", diag_on())
 }
+
+// --- content seal (J01-R2-02) --------------------------------------------------
+// Counts alone miss in-place geometry/material/id swaps. In trial, recovery
+// and --diag219 launches every CPU source mesh is hashed once on the loader
+// thread before upload; the same meshes feed main, shadow, mirror and BLAS.
+// Normal launches skip it entirely (no clock read, no hashing).
+static CONTENT_ON: OnceLock<bool> = OnceLock::new();
+static DIGEST: std::sync::Mutex<(u64, u64, u32)> = std::sync::Mutex::new((0, 0, 0)); // hash, bytes, meshes
+static CONTENT: OnceLock<String> = OnceLock::new();
+fn content_on() -> bool {
+    *CONTENT_ON.get_or_init(|| {
+        TRIAL.get().copied().unwrap_or(false) || RECOVER.get().copied().unwrap_or(false) || diag_on()
+    })
+}
+fn mix(h: u64, w: u64) -> u64 {
+    let x = (h ^ w).wrapping_mul(0x9e3779b97f4a7c15);
+    x ^ (x >> 29)
+}
+pub(super) fn digest_bytes(mut h: u64, b: &[u8]) -> u64 {
+    let mut c = b.chunks_exact(8);
+    for w in &mut c {
+        h = mix(h, u64::from_le_bytes(w.try_into().unwrap()));
+    }
+    let mut tail = [0u8; 8];
+    tail[..c.remainder().len()].copy_from_slice(c.remainder());
+    mix(mix(h, u64::from_le_bytes(tail)), b.len() as u64)
+}
+pub(super) fn digest_begin() {
+    if content_on() {
+        if let Ok(mut d) = DIGEST.lock() { *d = (0x243f6a8885a308d3, 0, 0); }
+    }
+}
+/// `tag` separates roles (1 district page, 2 city, 3 terrain).
+pub(super) fn digest_mesh(tag: u8, m: &crate::world::Mesh) {
+    if !content_on() { return; }
+    let parts: [&[u8]; 4] = [
+        bytemuck::cast_slice(&m.vertices),
+        bytemuck::cast_slice(&m.indices),
+        bytemuck::cast_slice(&m.lights),
+        bytemuck::cast_slice(&m.street_trees),
+    ];
+    if let Ok(mut d) = DIGEST.lock() {
+        let mut h = mix(d.0, u64::from(tag));
+        for b in parts {
+            h = digest_bytes(h, b);
+            d.1 += b.len() as u64;
+        }
+        d.0 = h;
+        d.2 += 1;
+    }
+}
+/// Called by freeze_resources: freezes the digest of this build.
+fn freeze_content() {
+    if !content_on() { return; }
+    let (h, bytes, n) = DIGEST.lock().map(|d| *d).unwrap_or_default();
+    let v = format!("{h:016x}");
+    let f = CONTENT.get_or_init(|| v.clone());
+    if *f != v {
+        eprintln!("Duo219 stale content rejected={v} frozen={f}");
+    }
+    mark("content_digest", &format!("meshes={n} bytes={bytes} content={v}"));
+}
+/// 16 hex of every source mesh, "" when not computed (normal launch).
+pub(super) fn content() -> &'static str { CONTENT.get().map_or("", String::as_str) }

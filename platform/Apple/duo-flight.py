@@ -118,6 +118,10 @@ def record(device, output, run, opts):
             '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
     if hasattr(opts,'arm'):
         args += ['--experiment219', opts.arm]
+    if getattr(opts,'motion219',None):
+        if opts.mode!='nora-photos' or opts.arm=='GP':
+            raise ValueError('Motion requires non-GP Nora photos')
+        args += ['--motion219',opts.motion219]
     if opts.photo_weather:
         args += ['--photo-weather', str(opts.photo_weather)]
     if opts.full_mirror:
