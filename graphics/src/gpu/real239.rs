@@ -44,7 +44,7 @@ fn route(){
     let name=param("LAB_PERIOD","day");
     let period=match name.as_str(){"day"=>TimeOfDay::Day,"dusk"=>TimeOfDay::Dusk,"night"=>TimeOfDay::Night,_=>panic!()};
     let mut log=std::fs::File::create(root.join("frames.csv")).unwrap();
-    writeln!(log,"period,case,arm,rep,frame,gpu_ms,encode_ms,wall_ms,stream_ms,crown_ms,filter_ms,main_tri,mirror_tri,near,uploads,evictions,resident,peak,limit,fallback").unwrap();
+    writeln!(log,"period,case,arm,rep,frame,gpu_ms,encode_ms,wall_ms,stream_ms,crown_ms,filter_ms,main_tri,mirror_tri,near,uploads,evictions,resident,peak,limit,fallback,charged").unwrap();
     autoreleasepool(|| {
         let gpu=pollster::block_on(Gpu::open(None,size));
         assert_eq!(gpu.format, OUTPUT);
@@ -102,8 +102,8 @@ fn route(){
                     assert!(completed(&submitted));
                     let ms=gpu_ms(&submitted);assert!(ms.is_finite());
                     if k>=lead {
-                       let row=renderer.stats().split(',').map(|x|x.split('=').nth(1).unwrap().to_owned()).collect::<Vec<_>>().join(",");
-                       let j=k-lead;
+                       let mut row=renderer.stats().split(',').map(|x|x.split('=').nth(1).unwrap().to_owned()).collect::<Vec<_>>().join(",");
+                       if row.split(',').count()==7 {row.push(',');} let j=k-lead;
                        writeln!(log,"{},{},{},{rep},{j},{ms:.6},{encode:.6},{wall:.6},{:.6},{:.6},{:.6},{},{},{}",name,f[0],a,STREAM.get(),CROWN.get(),FILTER.get(),MAIN.get()/3,MIRROR.get()/3,row).unwrap();
                        if photo {let dest=root.join("images").join(format!("{name}-a{a}-r{rep}"));std::fs::create_dir_all(&dest).unwrap();super::benchmark::save(&gpu,&target,&dest.join(format!("{}-{j:03}.png",f[0])));}
                     }
