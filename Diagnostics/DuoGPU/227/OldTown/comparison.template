@@ -1,0 +1,46 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Arc07 · 老城材质</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--alt:var(--chart-2,#139b83);--base:color-mix(in srgb,var(--foreground,CanvasText) 44%,transparent);--fs:var(--chart-1,#537ec7);--hair:var(--border,color-mix(in srgb,CanvasText 16%,transparent));--sub:var(--muted-foreground,GrayText)}
+body{margin:0;color:var(--foreground,CanvasText);font:14px/1.55 var(--font-sans,system-ui);font-variant-numeric:tabular-nums}
+main{max-width:810px;margin:0 auto;padding-block:10px}
+h2,h3,p{margin:0}h2{font-weight:660;font-size:19px;letter-spacing:.01em}h3{font-size:14px;font-weight:620}small,.muted{font-size:12px;color:var(--sub)}
+header,.row,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:8px}header,.line{flex-wrap:wrap}
+nav{gap:2px;border:1px solid var(--hair);padding:2px;border-radius:9px}button{background:transparent;color:inherit;font:inherit;cursor:pointer;font-size:12px;line-height:1.7;border:0;border-radius:6px;padding:2px 9px}button[aria-pressed=true]{background:color-mix(in srgb,var(--foreground,CanvasText) 12%,transparent);font-weight:700}button:hover{background:color-mix(in srgb,var(--alt) 16%,transparent)}
+section{padding-block:14px;border-bottom:1px solid var(--hair)}section:last-child{border:0}.line{margin-bottom:9px}.pill{font-size:12px;color:var(--sub)}.bar{display:grid;align-items:center;grid-template-columns:26px minmax(0,1fr) 56px;height:24px;gap:8px}.bar i{width:var(--length);height:10px;border-radius:2px;background:var(--color)}.bar strong{text-align:right;font-weight:560}.bars{margin-bottom:7px}
+table{width:100%;border-collapse:collapse;font-size:13px}th{font-weight:500;color:var(--sub);font-size:12px}th,td{text-align:right;padding:5px 0}td:first-child,th:first-child{text-align:left}tr+tr{border-top:1px solid var(--hair)}th::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;background:var(--dot,transparent)}th:first-child:before,th:last-child:before{display:none}
+#legs{line-height:1.55;padding-top:3px}#warning{margin-top:6px}
+@media(max-width:460px){th,td{font-size:12px}.line{gap:6px}button{padding-inline:7px}.row{gap:4px}}
+</style></head><body><main>
+<header><h2>Arc07 · 老城材质</h2><span class="pill">iPhone Duo　/　225　/　均衡　/　硬件光追</span></header>
+<section><div class="line"><h3>01–02　固定回放 · 老城 GPU 耗时</h3><nav id="period" aria-label="时段"></nav></div>
+<div class="bars" id="bars" aria-live="polite"></div><p id="saved" class="muted"></p>
+</section>
+<section><div class="line"><h3>03　白天实飞 · 上屏表现</h3><nav id="cuts" aria-label="航程起点"></nav></div>
+<table><thead><tr><th>指标</th><th style="--dot:var(--base)">A 原版</th><th style="--dot:var(--alt)">F 提前分类</th><th>F − A</th></tr></thead><tbody id="flights"></tbody></table>
+<p id="legs" class="muted"></p></section>
+<section><p id="judge"></p><p id="warning" class="muted"></p></section></main>
+<script>
+const d=DATA_HERE;
+const el=id=>document.getElementById(id);
+const num=(v,p=2)=>Number(v).toFixed(p);
+const sign=(v,p=2)=>(v>0?'+':'')+num(v,p);
+function choose(id,list,start,render){
+ const parent=el(id);
+ list.forEach(([key,label])=>{const btn=document.createElement('button');btn.textContent=label;
+ btn.onclick=()=>{for(const other of parent.children)other.setAttribute('aria-pressed',other===btn?'true':'false');render(key)};
+ parent.appendChild(btn);if(key===start)btn.click();else btn.setAttribute('aria-pressed','false')});
+}
+choose('period',[[0,'白天'],[1,'黄昏']],0,p=>{
+ const data=d.fixed.filter(x=>+x.period===p),v=data.map(r=>+r.town);
+ el('bars').innerHTML=data.map((r,i)=>'<div class="bar"><span>'+r.arm+'</span><i style="--length:'+num(v[i]*100/65)+'%;--color:var(--'+['base','fs','alt'][i]+')"></i><strong>'+num(v[i])+'</strong></div>').join('');
+ el('saved').textContent='单位 ms，越短越好。拆函数 FS 省 '+num(v[0]-v[1])+'，F 再提前分类省 '+num(v[1]-v[2])+'。每条取 65 帧中位数，五个机位三版同图。';
+});
+choose('cuts',[[0,'全程'],[500,'去 0.5 秒'],[1000,'去 1 秒'],[2000,'去 2 秒']],1000,c=>{
+ const w=d.cuts[c],z=d.zones;
+ el('flights').innerHTML=[[w.fps,'航程 FPS'],[w.p99_ms,'P99 帧时 · ms'],[w.worst,'最慢整秒 · 帧',1],[z.town_fps,'老城 FPS'],[z.town_gpu,'老城 GPU · ms']].map(([v,k,p=2])=>'<tr><td>'+k+'</td><td>'+num(v.A,p)+'</td><td>'+num(v.F,p)+'</td><td>'+sign(v.diff,p)+'</td></tr>').join('');
+ el('legs').textContent='逐趟 FPS　'+w.fps.values.map((x,i)=>'AFFA'[i]+' '+num(x)).join('　')+'。老城固定取 7.37–9.60 秒。';
+});
+el('judge').textContent=d.comparable?'一组初筛，保留原版 A。老城仍未达到 45 FPS，缺同码对照与反序复核。':'本组存在条件变化，只列观测值。保留原版 A。';
+const warnings=[...d.issues,...d.pre.inner,...d.post.inner,...d.cross_drift];
+el('warning').textContent='实飞各版本取两趟均值，预滚另计。'+(warnings.length?'告警项为 '+warnings.map(k=>({writes:'写入',texrand:'随机纹理读取'}[k]||k)).join('、')+'。':'组前后标尺未报警。')+'原版全程 P99 波动 11%，慢帧改善待核。';
+</script></body></html>
