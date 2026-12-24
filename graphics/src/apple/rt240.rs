@@ -2,13 +2,12 @@
 use super::{phase242, pick240::Pick};
 use std::{cell::Cell, sync::{OnceLock, atomic::{AtomicBool, Ordering}}};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm { A, S, M, SM, SR, K, KR }
+enum Arm { A, S, M, SM, SR }
 #[derive(Clone, Copy, Debug)]
 struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8 }
 const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0};
 // Launch name, what the arm does to shadows and mirrors, material library. S is the held tree shadow.
-const ARMS: [(&str, Arm, Pick); 13] = [
-    ("K",Arm::K,Pick::A), ("KR",Arm::KR,Pick::A),
+const ARMS: [(&str, Arm, Pick); 11] = [
     ("A",Arm::A,Pick::A), ("S",Arm::S,Pick::A), ("M",Arm::M,Pick::A), ("SM",Arm::SM,Pick::A), ("SR",Arm::SR,Pick::A),
     ("F",Arm::A,Pick::F), ("D",Arm::A,Pick::D), ("FD",Arm::A,Pick::Fd),
     ("SF",Arm::S,Pick::F), ("SD",Arm::S,Pick::D), ("SFD",Arm::S,Pick::Fd),
@@ -78,11 +77,8 @@ pub(super) fn frame(n:usize){
 pub(super) fn candidate()->bool{cfg().drawn(SIDE.load(Ordering::Relaxed))}
 /// The library this frame should use.
 pub(super) fn asked()->Pick{if candidate() {library()} else {Pick::A}}
-/// K: low plants and their shadows share one conservative hub (falls back to A, never S).
-/// KR: K with forced shadow redraw every frame.
-pub(super) fn shared_low()->bool{matches!(cfg().arm,Arm::K|Arm::KR)}
 pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM)}
-pub(super) fn force()->bool{matches!(cfg().arm,Arm::SR|Arm::KR)}
+pub(super) fn force()->bool{cfg().arm==Arm::SR}
 pub(super) fn mirror()->bool{matches!(cfg().arm,Arm::M|Arm::SM)}
 pub(super) fn route()->u8{cfg().route}
 pub(super) fn burst()->usize{cfg().burst as usize}

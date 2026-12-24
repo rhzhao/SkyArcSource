@@ -174,16 +174,6 @@ impl Programs {
 
     // The daylight and clear dusk libraries are chosen in pick240.rs.
 
-    /// Plants and foliage sunlight of arm K/KR, see leaf_shared.rs. All other passes keep A.
-    pub(super) fn shared_low(d: &DeviceRef) -> Result<[Pipe; 2], String> {
-        let source = include_str!(concat!(env!("OUT_DIR"), "/daylight_shared.metal"));
-        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
-        Ok([
-            make(d, &shader, "grove_vs", "tree_fs", false)?,
-            make(d, &shader, "leaf_vs", "leaf_fs", false)?,
-        ])
-    }
-
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
         Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))

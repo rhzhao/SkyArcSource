@@ -426,30 +426,6 @@ fn source240(source: &str, split: bool, bound: bool) -> String {
     out.push_str(&common);
     out
 }
-/// Daylight text for arm K/KR (leaf_shared.rs): grove_vs and leaf_vs thin plants below 4 m
-/// using one identical conservative test from the shared hub + margin in g.leaf_center.w.
-/// Plants >= 4 m, all other passes, and daylight.metal (arm A) are untouched.
-fn shared_low(source: &str) -> String {
-    let mut out = source.to_string();
-    for (old, new) in [
-        (
-            "@vertex fn grove_vs(",
-            "fn low_gone(p:vec3f,h:f32,variant:f32,hub:vec3f)->bool{\n return h<4. && distance(p,hub)>grove_reach(h,variant)+g.leaf_center.w;\n}\n@vertex fn grove_vs(",
-        ),
-        (
-            "    if d2>reach*reach || (close &&",
-            "    if (h>=4. && d2>reach*reach) || low_gone(v.p,h,v.c.z,g.leaf_center.xyz) || (close &&",
-        ),
-        (
-            "if v.n.x<4. && distance(v.p,hub)>grove_reach(v.n.x,v.c.z) {",
-            "if low_gone(v.p,v.n.x,v.c.z,hub) {",
-        ),
-    ] {
-        assert_eq!(out.matches(old).count(), 1, "shared_low anchor: {old}");
-        out = out.replacen(old, new, 1);
-    }
-    out
-}
 /// The constants `generate` freezes for a clear dusk, applied to a candidate.
 fn clear_dusk240(day: &str) -> String {
     let mut clear = day.to_string();
@@ -527,8 +503,6 @@ pub(super) fn generate() {
             fs::write(dir.join("clear_dusk.metal"), clear).unwrap();
             fs::write(dir.join("daylight.metal"), day).unwrap();
             fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
-            let low = period_library(compile(&shared_low(&source), true), false);
-            fs::write(dir.join("daylight_shared.metal"), low).unwrap();
             // The first line tells pick240.rs which text it has compiled.
             for (tag, split, bound) in [("f", true, false), ("d", false, true), ("fd", true, true)] {
                 let day = period_library(compile(&source240(&source, split, bound), true), false);
