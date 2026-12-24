@@ -651,10 +651,11 @@ mod tests {
         }
         assert!(m.mass_fuel.fuel_starved);
         let mass = m.body.mass_kg;
+        let cg_y = m.body.center_of_mass_body.y;
         set_payload(&mut m, f32::INFINITY);
         assert_eq!(m.mass_fuel.payload_mass_kg, 0.0);
         set_payload(&mut m, 1000.0);
         assert!((m.body.mass_kg - mass - 1000.0).abs() < 0.01);
-        assert!(m.body.center_of_mass_body.y < 0.0);
+        assert!(m.body.center_of_mass_body.y < cg_y);
     }
 }
