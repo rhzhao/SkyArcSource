@@ -28,7 +28,33 @@ const DESKTOP_CAP: usize = 10_000_000;
 /// Detail classes, coarse first: always-visible shells, then Kovik detail
 /// tags 3 (10 km reach), 2 (5 km), 1 (2.5 km, finest). Finest goes first
 /// when over budget.
-const CLASSES: usize = 4;
+// On constrained devices insert a separate priority tier between the
+// 10 km shells and ordinary 5 km detail. Never split a tier at a page edge.
+const CLASSES: usize = 5 + cfg!(all(test, target_os = "macos")) as usize;
+
+#[cfg(all(test, target_os = "macos"))]
+fn fine_tier(class: usize, tier: usize, v: &Vertex) -> usize {
+    if class == 3 && v.part == 3.5 && matches!(v.paint[3], 6. | 14. | 43.) {
+        3
+    } else {
+        tier + usize::from(tier >= 3)
+    }
+}
+
+fn trace_tier(class: usize, cap: usize, v: &Vertex) -> usize {
+    if class < 2 || cap >= 7_500_000 {
+        return class;
+    }
+    // Survey roof membranes, masonry and timber cladding carry the
+    // residential silhouette. Preserve both sides of the timber grain.
+    if class == 2
+        && (3.495..3.535).contains(&v.part)
+        && matches!(v.paint[3], 6. | 35. | 39. | 43. | 44.)
+    {
+        return 2;
+    }
+    class + 1
+}
 /// Device bytes per triangle: soup 36 + surface 16 + structure/scratch.
 const BYTES_PER_TRIANGLE: u64 = 36 + 16 + 112;
 
@@ -199,6 +225,8 @@ impl TraceBuilder {
             .filter(|r| r.2 != 0)
             .collect();
         ranges.sort_unstable_by_key(|r| r.0);
+        #[cfg(all(test, target_os = "macos"))]
+        let extra = self.cap == MOBILE_CAP && std::env::var_os("SKYARC_FINE_CASTERS").is_some();
         let mut cursor = 0;
         for (n, tri) in m.indices.chunks_exact(3).enumerate() {
             let first = (n * 3) as u32;
@@ -213,6 +241,13 @@ impl TraceBuilder {
                 continue;
             }
             let Some(v) = corners(m, tri) else { continue };
+            let tier = trace_tier(class, self.cap, &v[0]);
+            #[cfg(all(test, target_os = "macos"))]
+            let tier = if extra { fine_tier(class, tier, &v[0]) } else { tier };
+            let class = tier;
+            if class >= self.open {
+                continue;
+            }
             let Some(p) = solid(&v) else { continue };
             let Some(surface) = building_surface(&v, p) else {
                 continue;
@@ -278,15 +313,11 @@ impl TraceBuilder {
         for (i, block) in blocks.iter_mut().take(tops.len()).enumerate() {
             let x = i as i32 % N;
             let z = i as i32 / N;
-            let original = block[3] as u32;
+            // The reflection grid omits some real blockers. Its w cannot
+            // tighten a bound derived from the hardware triangle stream.
+            // Near the map boundary an off-grid caster may be within reach.
             let guard = x.min(z).min(N - 1 - x).min(N - 1 - z) < 20;
-            let cap = |h: u16| {
-                if guard {
-                    original
-                } else {
-                    original.min(h as u32)
-                }
-            };
+            let cap = |h: u16| if guard { 4095 } else { u32::from(h) };
             block[2] = (cap(day[i]) | (cap(dusk[i]) << 12)) as f32;
             debug_assert!((0.0..=4095.).contains(&block[3]) && block[3].fract() == 0.);
         }
@@ -702,7 +733,7 @@ fn octahedral_normals_preserve_plane_and_finish() {
 }
 
 #[test]
-fn sun_corridors_preserve_edge_cells_and_real_hits() {
+fn sun_corridors_cover_real_hits_even_without_reflection_shells() {
     let mut b = TraceBuilder {
         classes: Default::default(),
         terrain: vec![],
@@ -713,7 +744,7 @@ fn sun_corridors_preserve_edge_cells_and_real_hits() {
     use crate::period::TimeOfDay;
     let target = Vec3::new(127.95, 183., -3200.03);
     b.classes[1].push([target, target + Vec3::X, target + Vec3::Z], [0.; 4]);
-    let mut headers = vec![[0., 0., 0., 345.]; 768 * 768];
+    let mut headers = vec![[0., 0., 0., 0.]; 768 * 768];
     b.sun_bounds(&mut headers);
     for time in [TimeOfDay::Day, TimeOfDay::Dusk] {
         let sun = time.sun();
@@ -728,16 +759,64 @@ fn sun_corridors_preserve_edge_cells_and_real_hits() {
                 TimeOfDay::Dusk => separate >> 12,
                 _ => packed >> 12,
             };
-            assert_eq!(packed & 4095, 345);
+            assert_eq!(packed, 0);
             if p.y >= -8. {
                 assert!(p.y < ceiling as f32 - 8.);
             }
         }
     }
-    assert_eq!(headers[0][2] as u32, 345 * 4097);
-    for header in &headers {
-        assert!(header[2] as u32 & 4095 <= 345 && header[2] as u32 >> 12 <= 345);
+    assert_eq!(headers[0][2] as u32, 0xff_ffff);
+    assert_eq!(headers[384 * 768 + 384][2], 0.);
+    assert!(headers.iter().all(|h| h[3] == 0.));
+}
+
+#[test]
+fn mobile_shells_survive_later_pages_and_keep_surface_order() {
+    use crate::world::Tile;
+    let mut page = Mesh::default();
+    for k in [0., 33., 43., 6., 35., 39., 44., 31., 46.] {
+        for p in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+            page.indices.push(page.vertices.len() as u32);
+            page.vertices.push(Vertex {
+                p: (p + k * Vec3::Z).to_array(),
+                part: 3.5,
+                paint: [0.3, 0.4, 0.5, k],
+                n: Vec3::Z.to_array(),
+            });
+        }
     }
-    assert_eq!(headers[384 * 768 + 384][3], 345.);
-    assert!(headers.iter().all(|h| h[3] == 345.));
+    page.scenery.push(Tile {
+        center: Vec3::ZERO,
+        radius: 100.,
+        reach: 5000.,
+        id: 0,
+        far: 0..page.indices.len() as u32,
+    });
+    let mut b = TraceBuilder {
+        classes: Default::default(),
+        terrain: vec![],
+        indices: vec![],
+        open: CLASSES,
+        cap: MOBILE_CAP,
+    };
+    b.add(&page, false);
+    assert_eq!(b.classes[2].len(), 5);
+    assert_eq!(b.classes[3].len(), 2);
+    b.fit(2_000_005);
+    b.add(&page, false);
+    assert_eq!(b.buildings(), 10);
+    for (p, s) in b.classes[2]
+        .points
+        .chunks_exact(3)
+        .zip(&b.classes[2].surfaces)
+    {
+        assert_eq!(p[0][2] as u32 + 2, (s[3] as u32) >> 16);
+    }
+    b.fit(2_000_009);
+    assert_eq!(b.buildings(), 0);
+    let v = &page.vertices[6];
+    assert_eq!(trace_tier(2, DESKTOP_CAP, v), 2);
+    assert_eq!(trace_tier(2, DESKTOP_CAP, &page.vertices[0]), 2);
+    assert_eq!(trace_tier(3, MOBILE_CAP, v), 4);
+    assert_eq!(trace_tier(1, MOBILE_CAP, v), 1);
 }

@@ -59,7 +59,7 @@ fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
     let closest=nativeHit(p,ray,limit,.58);
     return CityHit(closest.x,vec3f(0.),vec4f(0.));
  }
- let h=nativeHit(p,ray,limit,.11);
+ let h=reflectedHit(p,ray,limit,.11);
  if h.y<0.{return miss;}
  let tint=material(h.y);
  if tint.w<.5{return miss;}

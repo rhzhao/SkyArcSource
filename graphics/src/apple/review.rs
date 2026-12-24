@@ -581,6 +581,24 @@ fn shader_cycle() {
             "one sweep per process to match terrain history"
         );
     }
+    let daylight = env::var_os("SKYARC_D_BASE").is_some();
+    // Compare the former opaque lookup to the current resolver, using the
+    // shipping specialization for this period on both sides of every pair.
+    let paired = env::var_os("SKYARC_REFLECTION_PAIR").is_some();
+    if paired {
+        assert!(!daylight && mode == "time");
+        assert!(variants.chars().all(|c| "NT".contains(c)));
+    }
+    if daylight {
+        assert!(ids.iter().all(|&n| n <= 28));
+        assert!(variants.chars().all(|c| "ABC".contains(c)));
+        let compiled = include_str!(concat!(std::env!("OUT_DIR"), "/daylight.metal"));
+        let base = fs::read_to_string(root.join("D.metal")).unwrap();
+        let candidate = fs::read_to_string(root.join("B.metal")).unwrap();
+        assert!(base == compiled || candidate == compiled);
+        assert_eq!(candidate, base.replace("    float _e3 = g.sun.w;\n    return _e3 <= 0.0;",
+                                           "    return false;"));
+    }
     let reps = if mode == "time" { 4 } else { 1 };
     let frames = if mode == "time" {
         12
@@ -607,10 +625,16 @@ fn shader_cycle() {
         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
         assert!(scene.supports_rt());
         scene.use_reference();
+        if daylight {
+            let src = fs::read_to_string(root.join("D.metal")).unwrap();
+            let mut d_base = Programs::experiment(&d, &src).unwrap();
+            scene.swap_experiment(&mut d_base);
+        }
         let t = Targets::new(&d, [1536, 1081]).unwrap();
         if counters {
             setup_passes(&d);
         }
+        let mut previous = None;
         for period in 0..4 {
             let selected = ids
                 .iter()
@@ -620,9 +644,28 @@ fn shader_cycle() {
             if selected.is_empty() {
                 continue;
             }
+            if paired {
+                let src = fs::read_to_string(root.join(format!("T{period}.metal"))).unwrap();
+                assert!(!src.contains("intersection_query<"));
+                let actual = fs::read_to_string(root.join(format!("N{period}.metal"))).unwrap();
+                let expected = match period {
+                    0 | 1 => include_str!(concat!(std::env!("OUT_DIR"), "/daylight.metal")),
+                    2 => include_str!(concat!(std::env!("OUT_DIR"), "/hardware.metal")),
+                    _ => include_str!(concat!(std::env!("OUT_DIR"), "/nocturnal.metal")),
+                };
+                assert_eq!(actual, expected);
+                if let Some(mut original) = previous.take() {
+                    scene.swap_experiment(&mut original);
+                }
+                let mut old = Programs::experiment(&d, &src).unwrap();
+                scene.swap_experiment(&mut old);
+                previous = Some(old);
+            }
             for candidate in variants.chars() {
                 assert!("ANTCBHXZY".contains(candidate));
-                let name = if "NT".contains(candidate) {
+                let name = if daylight && candidate == 'A' {
+                    "D".to_string()
+                } else if "NT".contains(candidate) {
                     format!("{candidate}{period}")
                 } else {
                     candidate.to_string()

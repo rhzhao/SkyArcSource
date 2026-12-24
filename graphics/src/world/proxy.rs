@@ -1096,6 +1096,13 @@ pub struct Aabb {
     pub min: [f32; 3],
     pub max: [f32; 3],
 }
+// Unknown directions must never trim the set of affected receivers or
+// contribute a frame of evidence towards a cheaper traced representation.
+fn valid_sun(sun: [f32; 3]) -> bool {
+    let norm2 = sun.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    (norm2 - 1.).abs() <= 8. * f64::from(f32::EPSILON) && sun[1].abs() <= 1.
+}
+
 impl Aabb {
     pub fn of(points: &[[f32; 3]]) -> Self {
         let mut b = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
@@ -1125,8 +1132,11 @@ impl Aabb {
     /// `floor_y` (lowest possible receiver), plus a filter margin.
     pub fn shadow(self, sun: [f32; 3], floor_y: f32, margin: f32) -> Aabb {
         let sy = sun[1];
-        if !(sy > 1e-3) {
-            // Sun at or below horizon: treat as unbounded on xz.
+        if !valid_sun(sun) {
+            return Aabb { min: [f32::NEG_INFINITY; 3], max: [f32::INFINITY; 3] };
+        }
+        if sy <= 1e-3 {
+            // Near the horizon the footprint can be arbitrarily long.
             return Aabb { min: [f32::NEG_INFINITY, floor_y, f32::NEG_INFINITY], max: [f32::INFINITY, self.max[1], f32::INFINITY] };
         }
         let drop = (self.max[1] - floor_y).max(0.);
@@ -1171,7 +1181,7 @@ pub enum Change {
     /// Opaque albedo only. Coverage and per-face boundaries are unchanged.
     Tint(u64),
     /// General material edits can change opacity, cutouts and surface groups.
-    Material(u64),
+    Material { id: u64, reflective: bool },
     Sun([f32; 3]),
 }
 
@@ -1335,12 +1345,13 @@ impl Registry {
                 e.states.clear();
                 (Some(id), Some(old), Some(bounds))
             }
-            Change::Material(id) => {
+            Change::Material { id, reflective } => {
                 // A changed cutout can alter silhouettes and the underlying
                 // acceleration geometry, even when bounds themselves are fixed.
                 let Some(e) = self.objects.get_mut(&id) else { return imp };
                 imp.old_revision.insert(id, e.revision);
                 e.revision += 1;
+                e.obj.reflective = reflective;
                 e.proxy = None;
                 e.states.clear();
                 imp.invalidated.push(id);
@@ -1404,8 +1415,8 @@ impl Registry {
         if let (Some(src), Some(_)) = (src, swept) {
             // A previous Sun transition already invalidated any old direct
             // shadows. Never extrapolate a below-horizon shadow to infinity.
-            // Unknown/eccentric positive directions remain conservative.
-            let casts = !(sun[1] <= 0.);
+            // Only a known, valid direction can prove there is no direct sun.
+            let casts = !valid_sun(sun) || sun[1] > 0.;
             if let Some(o) = old.filter(|_| casts) {
                 let vol = o.shadow(sun, r.floor_y, r.shadow_margin_m);
                 self.shadow_receivers(&mut imp, src, vol, Reason::InOldShadow(src));
@@ -1513,6 +1524,9 @@ impl Registry {
         mut evidence: impl FnMut(Observation) -> Option<Evidence>,
     ) -> Snapshot {
         self.snapshot += 1;
+        // 1 / sin(elevation) assumes a unit sun. Reject non-unit vectors
+        // before all visibility decisions. Keep the authored snapshot intact.
+        let direction_ok = valid_sun(self.sun);
         let mut seam_ok: HashMap<u64, bool> = HashMap::new();
         for e in self.objects.values() {
             if let Some(g) = e.obj.seam_group {
@@ -1530,6 +1544,10 @@ impl Registry {
             let proxy = e.proxy.clone();
             let mut tiers = Effect::SELECTABLE.map(|eff| (eff, Tier::Full));
             for (eff, tier) in tiers.iter_mut() {
+                if eff.traced() && !direction_ok {
+                    e.states.remove(&(view_id, *eff));
+                    continue;
+                }
                 let h = e.states.entry((view_id, *eff)).or_default();
                 let key = Observation {
                     object: id, revision: rev, change: self.change, view_id, effect: *eff, frame,
@@ -1544,8 +1562,6 @@ impl Registry {
             }
             // A below-horizon sun does not launch shadow rays. An inactive
             // channel must not force the two remaining consumers back to Full.
-            let direction_ok = self.sun.iter().all(|x| x.is_finite())
-                && self.sun.iter().any(|v| *v != 0.) && self.sun[1].abs() <= 1.;
             let traced_full = !direction_ok || tiers.iter().any(|(eff, t)| {
                 eff.traced() && (*eff != Effect::Shadow || self.sun[1] > 0.) && *t != Tier::Proxy
             });

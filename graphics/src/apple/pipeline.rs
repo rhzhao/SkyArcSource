@@ -165,7 +165,6 @@ impl Programs {
         Self::compile(d, rt, src)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
         assert_eq!(src.matches("tracer.intersect(").count(), 5);
         Self::compile(d, true, src)
@@ -267,7 +266,16 @@ fn native_programs_never_trace_in_software() {
         assert_eq!(function.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim(), "return false;");
     }
     for source in [hardware, daylight, nocturnal, night] {
+        let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;
+        let body = direct.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0;
+        assert_eq!(body.trim() == "return false;", source == daylight);
         assert_eq!(source.matches("tracer.intersect(").count(), 5);
+        // The extra opaque lookup and its narrow query are reflection-only.
+        assert_eq!(source.matches("opaque.intersect(").count(), 1);
+        assert_eq!(source.matches("intersection_query<triangle_data>").count(), 1);
+        assert!(source.contains("forced_opacity::non_opaque"));
+        assert!(source.contains("distance == closest && candidate < index"));
+        assert!(!source.contains("commit_triangle_intersection("));
         assert_eq!(source.matches("accept_any_intersection(true)").count(), 2);
         for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
             assert!(source.contains(&format!("primitive_acceleration_structure {name}")));
@@ -275,6 +283,7 @@ fn native_programs_never_trace_in_software() {
         }
     }
     assert!(!raster.contains("metal_raytracing"));
+    assert!(!raster.contains("intersection_query<"));
     for source in [hardware, daylight, nocturnal, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
     }

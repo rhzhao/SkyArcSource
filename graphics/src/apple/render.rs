@@ -426,6 +426,10 @@ impl Renderer {
             match self.pending.try_recv() {
                 Ok(s) => {
                     self.scene = Some(s);
+                    #[cfg(target_os = "ios")]
+                    if let Some(scene) = &mut self.scene {
+                        scene.display_queue(&self.q);
+                    }
                     changed = true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {

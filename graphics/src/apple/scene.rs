@@ -124,6 +124,14 @@ fn night_town_requires_a_matching_main_flight_frame() {
     assert!(!use_night_town(night, 1, true, true, &frame));
 }
 
+pub(super) fn lab_arm() -> u8 {
+    static ARM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ARM.get_or_init(|| {
+        let mut args = std::env::args().skip_while(|x| x != "--flight-arm");
+        args.nth(1).map_or(0,|x| x.parse::<u8>().unwrap())
+    })
+}
+pub(super) static OBS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 struct Cars {
     v: Buffer,
     i: Buffer,
@@ -152,8 +160,11 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    // Held only until the first draw. iOS uses its presentation queue.
+    first_city: Option<CommandQueue>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
+    test_d: Option<Programs>,
     daylight: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     nocturnal: Option<Programs>,
@@ -234,11 +245,12 @@ impl Targets {
         })
     }
 }
-fn pass<'a>(
+fn begin_pass<'a>(
     cmd: &'a CommandBufferRef,
     name: &str,
     color: Option<&TextureRef>,
     depth: Option<&TextureRef>,
+    measured: bool,
 ) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
@@ -262,12 +274,22 @@ fn pass<'a>(
             MTLStoreAction::Store
         });
     }
-    #[cfg(all(test, target_os = "macos"))]
-    super::review::observe(pass, name);
-    super::stages::attach(pass, name);
+    if measured {
+        #[cfg(all(test, target_os = "macos"))]
+        super::review::observe(pass, name);
+        super::stages::attach(pass, name);
+    }
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);
     e
+}
+fn view_time(v: &View) -> TimeOfDay {
+    [
+        TimeOfDay::Day,
+        TimeOfDay::Dusk,
+        TimeOfDay::Sunset,
+        TimeOfDay::Night,
+    ][v.period as usize]
 }
 fn planes(vp: Mat4) -> [Vec4; 4] {
     let m = vp.transpose();
@@ -343,6 +365,72 @@ fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
     Geometry::upload(d, m)
 }
 impl Scene {
+    #[cfg(target_os = "ios")]
+    pub(super) fn display_queue(&mut self, queue: &CommandQueueRef) {
+        self.first_city = Some(queue.to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    // Submit both city layouts with the real projection and viewport. Clearing
+    // textures alone, or using a different viewport, leaves first-draw outliers.
+    // Scissor the fragments only. The real passes clear these private targets.
+    pub(super) fn prime_first(
+        &self,
+        cmd: &CommandBufferRef,
+        t: &Targets,
+        v: &View,
+        data: &Uniforms,
+    ) {
+        let pipes = &self.raster;
+        for depth in [&self.shadow, &self.district, &self.foliage] {
+            begin_pass(cmd, "Discarded depth", None, Some(depth), false).end_encoding();
+        }
+        for rgb in [&t.mirror, &t.cloud] {
+            begin_pass(cmd, "Discarded target", Some(rgb), None, false).end_encoding();
+        }
+        if let Some(layer) = &t.shock {
+            begin_pass(cmd, "Condensation", Some(layer), None, false).end_encoding();
+        }
+        let mut u = *data;
+        u.optics[0] = 0.;
+        u.canopy_origin[0] = self.block_count as f32;
+        let clip = planes(v.vp);
+        let rect = MTLScissorRect {
+            x: 32.min(t.image.width().saturating_sub(8)),
+            y: 32.min(t.image.height().saturating_sub(8)),
+            width: 8.min(t.image.width()),
+            height: 8.min(t.image.height()),
+        };
+        let e = begin_pass(
+            cmd,
+            "City initialization",
+            Some(&t.image),
+            Some(&t.depth),
+            false,
+        );
+        e.set_scissor_rect(rect);
+
+        e.set_depth_stencil_state(&self.opaque);
+        self.bind(e, &u, t);
+        e.set_fragment_texture(8, Some(&t.mirror));
+        for m in &self.city {
+            let which = if m.facade { &pipes.facade } else { &pipes.town };
+            e.set_render_pipeline_state(which);
+
+            for tile in &m.scenery {
+                let c = tile.center - v.pose.p;
+                if !clip.iter().all(|a| a.dot(c.extend(1.)) >= -tile.radius) {
+                    continue;
+                }
+                let range = tile.far.clone();
+                if range.is_empty() {
+                    continue;
+                }
+                m.draw(e, range);
+            }
+        }
+        e.end_encoding();
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn use_reference(&mut self) {
         self.daylight = None;
@@ -531,6 +619,7 @@ impl Scene {
             rects: Vec::new(),
             raster,
             rt,
+            test_d: daylight.as_ref().map(|_|Programs::experiment(d,include_str!("candidate.metal")).unwrap()),
             daylight,
             #[cfg(any(target_os = "ios", test))]
             nocturnal,
@@ -568,6 +657,7 @@ impl Scene {
             district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
             cell: None,
             leaves: None,
+            first_city: Some(q.to_owned()),
         })
     }
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
@@ -689,22 +779,67 @@ impl Scene {
         session: Option<&Session>,
         settle: bool,
     ) {
-        let time = [
-            TimeOfDay::Day,
-            TimeOfDay::Dusk,
-            TimeOfDay::Sunset,
-            TimeOfDay::Night,
-        ][v.period as usize];
+        let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
+        self.stream.advance(d, &self.land.tiles, focus, drift, settle);
+        self.settle_at = self.stream.pending().then_some((focus, drift));
+        // One submitted initialization per scene. No second stream advance,
+        // simulation tick, drawable, presentation or pass counter sample.
+        if let Some(queue) = self.first_city.take() {
+            let started = Instant::now();
+            let before = queue.new_command_buffer();
+            before.set_label("Initialize scene");
+            // A scissored raster draw leaves first-use differences on A20 Pro.
+            // Use exactly the upcoming frame's pipelines, including D/N.
+            #[cfg(target_os = "ios")]
+            {
+                for depth in [&self.shadow, &self.district, &self.foliage] {
+                    begin_pass(before, "Initialize depth", None, Some(depth), false).end_encoding();
+                }
+                begin_pass(before, "Initialize reflection", Some(&t.mirror), None, false).end_encoding();
+                if let Some(layer) = &t.shock {
+                    begin_pass(before, "Condensation", Some(layer), None, false).end_encoding();
+                }
+                self.encode_snapshot(d, before, t, v, session, false);
+            }
+            // On Mac the two raster layouts need a separate, clipped draw.
+            // Priming with the full RT pass alone reproduced the outliers.
+            #[cfg(target_os = "macos")]
+            {
+                let u = frame::make(v.vp, v.eye, &v.pose, session, t.size, view_time(v), 0, v.camera);
+                self.prime_first(before, t, v, &u);
+            }
+            before.commit();
+            before.wait_until_completed();
+            let status = before.status();
+            eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
+            if status != MTLCommandBufferStatus::Completed {
+                self.invalidate_shadows();
+                eprintln!("Scene initialization failed, rebuilding shadows");
+            }
+        }
+        self.encode_snapshot(d, cmd, t, v, session, true);
+    }
+
+    fn encode_snapshot(
+        &mut self,
+        d: &DeviceRef,
+        cmd: &CommandBufferRef,
+        t: &Targets,
+        v: &View,
+        session: Option<&Session>,
+        measured: bool,
+    ) {
+        let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
+            begin_pass(cmd, name, color, depth, measured)
+        };
+        let time = view_time(v);
         let night = time == TimeOfDay::Night;
         let direct = time.direct_sun();
         let map = session.is_none();
         let s = v.pose;
         let eye = v.eye;
         let absolute = s.p + eye;
-        let (focus, drift) = s.streaming_focus(v.camera, eye);
-        self.stream
-            .advance(d, &self.land.tiles, focus, drift, settle);
-        self.settle_at = self.stream.pending().then_some((focus, drift));
+        let (focus, _) = s.streaming_focus(v.camera, eye);
         let quad = session.is_some_and(Session::is_quad);
         let cabin = !quad && !map && v.camera == 7;
         self.effects
@@ -726,7 +861,14 @@ impl Scene {
         }
         u.canopy_origin[0] = self.block_count as f32;
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
-        let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
+        let arm = lab_arm();
+        let eligible = specialized && time==TimeOfDay::Dusk;
+        let pipes = if eligible && (arm&2)!=0 { self.test_d.as_ref().unwrap() }
+            else { self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes) };
+        if eligible && (arm&1)!=0 {
+            u.leaf_center = frame::dusk_center(time.sun(),absolute);
+        }
+        OBS.store(u8::from(eligible),std::sync::atomic::Ordering::Relaxed);
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
         #[cfg(any(target_os = "ios", test))]
@@ -775,7 +917,7 @@ impl Scene {
                 && mist.is_some()
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
-            let e = pass(cmd, "Condensation", Some(layer), None);
+            let e = pass("Condensation", Some(layer), None);
             send(e, &u);
             self.inputs.bind(e);
             let [x, y, w, h] = layer_crop(bounds, t.size);
@@ -788,14 +930,13 @@ impl Scene {
             triangle(e, &pipes.shock, 3);
             e.end_encoding();
         }
-        let e = pass(cmd, "Cloud volume", Some(&t.cloud), None);
+        let e = pass("Cloud volume", Some(&t.cloud), None);
         send(e, &u);
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
         if !map && direct {
             let e = pass(
-                cmd,
                 "Articulated aircraft sunlight",
                 None,
                 Some(&self.shadow),
@@ -813,7 +954,7 @@ impl Scene {
         }
         let cell = ([(focus.x / 192.).round(), (focus.z / 192.).round()], time);
         if hardware.is_none() && direct && self.cell != Some(cell) {
-            let e = pass(cmd, "District depth", None, Some(&self.district));
+            let e = pass("District depth", None, Some(&self.district));
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
 
@@ -840,13 +981,14 @@ impl Scene {
             };
             for tile in &self.land.tiles {
                 if tile.center.distance_squared(absolute) <= (tile.radius + 1250.).powi(2)
-                    && self.stream.active.contains_key(&tile.id)
+                    && self.stream.active.get(&tile.id).is_some_and(|g| arm&1==0 || g.tail!=0)
                 {
                     key.mark(tile.id);
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
-                let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
+                OBS.fetch_or(2,std::sync::atomic::Ordering::Relaxed);
+                let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
                 self.inputs.bind(e);
@@ -871,7 +1013,6 @@ impl Scene {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
             let e = pass(
-                cmd,
                 "Planar reflection",
                 Some(&t.mirror),
                 Some(&t.mirror_depth),
@@ -938,7 +1079,7 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        let e = pass(cmd, "Survey and flight", Some(&t.image), Some(&t.depth));
+        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
@@ -1103,7 +1244,7 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
-        let e = pass(cmd, "Edge AA and grade", Some(&t.color), None);
+        let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);

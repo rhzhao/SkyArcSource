@@ -28,6 +28,7 @@ struct Row {
 }
 pub(super) struct Trial {
     pub photos: bool,
+    photo_weather: u8,
     pub diagnostic: bool,
     pub full_mirror: bool,
     pub mist_test: super::scene::MistTest,
@@ -69,6 +70,11 @@ impl Trial {
             return None;
         }
         let photos = mode == "photos";
+        let photo_weather = match arg("--photo-weather") {
+            None => 0,
+            Some(s) if photos => s.parse::<u8>().ok().filter(|&n| n <= 2)?,
+            _ => return None,
+        };
         let mut order: Vec<_> = (0..4 * LEGS.len())
             .filter(|i| match mode {
                 "city" => matches!(i % LEGS.len(), 5 | 6),
@@ -109,6 +115,7 @@ impl Trial {
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
             photos,
+            photo_weather,
             diagnostic: mode == "stages",
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
             mist_test: match arg("--mist-test") {
@@ -176,6 +183,9 @@ impl Trial {
                 let cut = self.id + 1 != id || warm > 0. || self.id == 0;
                 if cut || self.photos || self.diagnostic {
                     *s = Session::new(10, true);
+                    if self.photos {
+                        s.set_weather(self.photo_weather);
+                    }
                 }
                 self.id = id;
                 eprintln!(
@@ -279,6 +289,8 @@ impl Trial {
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
+        let flags=super::scene::OBS.load(std::sync::atomic::Ordering::Relaxed);
+        let prefix=format!("{prefix},{},{},{}",super::scene::lab_arm(),flags&1,(flags>>1)&1);
         self.frames.push(Row { prefix, stamp });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
@@ -379,18 +391,19 @@ impl Trial {
     }
     fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(file)?);
-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
+        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,arm,specialized,leaf_redraw,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
         for r in rows {
             let s = *r.stamp.lock().unwrap();
             let (a, b, code) = s.gpu.unwrap_or_default();
             writeln!(
                 out,
-                "{},{:.8},{a:.8},{b:.8},{code},{},{},{}",
+                "{},{:.8},{a:.8},{b:.8},{code},{},{},{},{}",
                 r.prefix,
                 s.present.unwrap_or(-1.),
                 self.interrupted as u8,
                 self.mist_test as u8,
-                self.full_mirror as u8
+                self.full_mirror as u8,
+                self.photo_weather
             )?;
         }
         out.flush()

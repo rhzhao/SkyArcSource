@@ -35,9 +35,14 @@ fn review_conditions() {
             scene.use_reference();
             scene.swap_experiment(&mut test);
         }
-        let targets = Targets::new(&d, [1536, 1081]).unwrap();
+        let mut targets = Targets::new(&d, [1536, 1081]).unwrap();
         let mut seq = 0;
         for shot in shots.split(',') {
+            // Invalidate all render targets across a view change, retaining
+            // the scene and the city's one-time preparation state.
+            if seq > 0 && env::var_os("SKYARC_REPLACE_TARGETS").is_some() {
+                targets = Targets::new(&d, targets.size).unwrap();
+            }
             let leg = shot.parse::<usize>().unwrap() - 1;
             assert!(leg < 14);
             let tm = route::LEGS[leg].photo;
@@ -107,7 +112,11 @@ fn review_conditions() {
                                         return;
                                     }
                                     let cmd = q.new_command_buffer();
-                                    if mode != "empty" {
+                                    if mode == "town-all" {
+                                        assert!(period == 0 && rt);
+                                        let setup = Targets::new(&d, targets.size).unwrap();
+                                        scene.prime_first(cmd, &setup, &v, &u);
+                                    } else if mode != "empty" {
                                         let mut prime = View { ..v };
                                         let size = match mode.as_str() {
                                             "small" => [128, 90],
@@ -231,6 +240,56 @@ fn compare_night_libraries() {
                         });
                     }
                 }
+            }
+        }
+    });
+}
+
+// L01..08 remain independent of the 56 flight route IDs.
+#[test]
+#[ignore = "fixed landing light and gear contact captures"]
+fn review_airport() {
+    let dst = std::path::PathBuf::from(std::env::var_os("SKYARC_LANDING").unwrap());
+    std::fs::create_dir(&dst).unwrap();
+    let quality: u8 = std::env::var("SKYARC_LANDING_QUALITY").unwrap_or_else(|_|"1".into()).parse().unwrap();
+    let rt = quality != 0 && std::env::var_os("SKYARC_RASTER").is_none();
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        assert!(!rt || scene.supports_rt());
+        let targets = Targets::new(&d, [1536,1081]).unwrap();
+        let flight = Session::new(14,true);
+        let side = Vec3::new(-22.,3.2,-3.);
+        let rear = Vec3::new(-12.,13.,24.);
+        for (i,(period,x,eye)) in [(1,1160.,side),(1,1160.,rear),(0,1160.,side),
+            (1,1276.,side),(1,1233.,side),(3,1160.,side),(2,1160.,side),(1,1160.,side)].into_iter().enumerate() {
+            let mut pose = flight.sample();
+            let agl = if i==7 {5.} else {1.84};
+            pose.p = Vec3::new(x,sky_world::relief::surface(x as f64,6370.) as f32+agl,6370.);
+            pose.q=Quat::from_rotation_x(if i==7 {0.08} else {0.});
+            pose.v = Vec3::new(0.,0.,-49.);
+            pose.power[0]=49.;
+            pose.power[3]=agl;
+            pose.act[3]=1.;
+            pose.wheel= if i==7 {[0.;4]} else {[0.26,0.16,0.16,0.]};
+            let vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),1536./1081.,0.55)
+                * Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y);
+            let v=View{eye,vp,pose,camera:0,period,quality,preview:false,map:false,rays:rt};
+            for frame in 0..3 {
+                objc::rc::autoreleasepool(||{
+                    if frame==2 {scene.invalidate_shadows();}
+                    let cmd=q.new_command_buffer();
+                    scene.encode(&d,cmd,&targets,&v,Some(&flight),true);
+                    assert!(!scene.streaming());
+                    let read=SampledFrame::take(&d,cmd,&targets,&dst,i as u32+1,frame);
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                    let old_path = read.path.clone();
+                    read.save();
+                    std::fs::rename(old_path,dst.join(format!("L{:02}-{frame}.bgra",i+1))).unwrap();
+                });
             }
         }
     });

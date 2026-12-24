@@ -1,6 +1,6 @@
 [package]
 name = "sky-arc"
-version = "0.10.20"
+version = "0.10.24"
 edition = "2021"
 publish = false
 

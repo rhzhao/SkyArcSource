@@ -43,6 +43,7 @@ fn scene(rt: bool) -> String {
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
  fn vehiclePaint(index:f32)->vec4f{return vehicleColors[18u+u32(index)];}
  fn vehicleBox(i:u32)->vec4f{return vehicleColors[i];}
+ fn reflectedHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeScene.xy;}
  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{
    return nativeScene.xy;
  }
@@ -51,6 +52,7 @@ fn scene(rt: bool) -> String {
     } else {
         source.push_str(r#"
  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+ fn reflectedHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn material(index:f32)->vec4f{return vec4f(0.);}
  fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
@@ -279,13 +281,14 @@ fn compile(source: &str, rt: bool) -> String {
     if rt {
         for (symbol, query) in [
             ("nativeScene", "nativeHit"),
+            ("nativeScene", "reflectedHit"),
             ("nativeRelief", "reliefHit"),
             ("nativeVehicle", "airHit"),
             ("nativeScene", "nativeAny"),
             ("nativeRelief", "reliefAny"),
         ] {
             let ty = format!("constant metal::float4& {symbol}");
-            if !query.ends_with("Any") {
+            if !query.ends_with("Any") && query != "reflectedHit" {
                 assert!(out.contains(&ty), "native argument {symbol} was removed");
             }
             out = out.replace(
@@ -308,7 +311,11 @@ fn compile(source: &str, rt: bool) -> String {
                 .collect::<Vec<_>>();
             assert_eq!(args.len(), 5);
             assert_eq!(args[4], symbol);
-            let mut implementation = include_str!("src/apple/intersection.metal").to_string();
+            let mut implementation = if query == "reflectedHit" {
+                include_str!("src/apple/reflected_hit.metal")
+            } else {
+                include_str!("src/apple/intersection.metal")
+            }.to_string();
             if query.ends_with("Any") {
                 implementation = implementation.replace(
                     "auto hit = tracer.intersect",
@@ -328,6 +335,10 @@ fn compile(source: &str, rt: bool) -> String {
                 implementation = implementation.replace(key, value);
             }
             out.replace_range(body..end, &implementation);
+            if query == "reflectedHit" {
+                let head = out[..start].rfind('\n').unwrap() + 1;
+                out.insert_str(head, "__attribute__((noinline)) ");
+            }
         }
         out.insert_str(0, "#include <metal_raytracing>\n");
     }
@@ -339,6 +350,17 @@ fn compile(source: &str, rt: bool) -> String {
 // Keep every entry point, argument, hardware intersection and sampling site.
 // An emitter change that affects the function boundary must fail the build.
 fn period_library(mut msl: String, night: bool) -> String {
+    // use_daylight checks positive gain for both the view and its mirror.
+    // Keep twilight, night and the generic fallback on their original path.
+    if !night {
+        let marker = "\nbool no_direct_sun(\n";
+        assert_eq!(msl.matches(marker).count(), 1);
+        let i = msl.find(marker).unwrap();
+        let start = i + msl[i..].find(") {\n").unwrap() + 4;
+        let end = start + msl[start..].find("\n}\n").unwrap();
+        assert_eq!(&msl[start..end], "    float _e3 = g.sun.w;\n    return _e3 <= 0.0;");
+        msl.replace_range(start..end, "    return false;");
+    }
     for name in ["at_night", "period_has"] {
         let marker = format!("\nbool {name}(\n");
         assert_eq!(msl.matches(&marker).count(), 1, "expected unique {name}");
@@ -358,6 +380,7 @@ pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/lighting.wgsl");
     println!("cargo:rerun-if-changed=src/apple/condensation.wgsl");
     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
+    println!("cargo:rerun-if-changed=src/apple/reflected_hit.metal");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {
         let source = scene(rt);

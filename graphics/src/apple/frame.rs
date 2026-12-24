@@ -221,6 +221,13 @@ fn leaf_center(sun: Vec3, eye: Vec3) -> [f32; 4] {
     [snap(right), snap(up), snap(sun), 0.]
 }
 
+pub(super) fn dusk_center(sun: Vec3, eye: Vec3) -> [f32; 4] {
+    let right = sun.cross(Vec3::Y).normalize();
+    let up = right.cross(sun);
+    let snap = |a: Vec3| (a.dot(eye) / 120.).round_ties_even() * 120.;
+    [snap(right), snap(up), snap(sun), 0.]
+}
+
 impl Uniforms {
     /// Planar sea reflection camera (Dev `rev`): reflect about the sea
     /// plane y = -origin.y in local space and flag `origin.w` = 1.

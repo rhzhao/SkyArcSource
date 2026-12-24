@@ -68,7 +68,7 @@ pub(super) struct Geometry {
     i: Buffer,
     index_type: MTLIndexType,
     /// Records from `glass_start` to the end: the tree instances of a near tile.
-    tail: u32,
+    pub(super) tail: u32,
     pub len: u32,
     pub cut: u32,
     pub glass_start: u32,
