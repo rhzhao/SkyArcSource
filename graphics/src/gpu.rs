@@ -19,6 +19,7 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
+mod terrain;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -855,7 +856,7 @@ impl Renderer {
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene_source()),
+            source: w::ShaderSource::Wgsl(terrain::variant(scene_source())),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
