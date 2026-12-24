@@ -427,6 +427,8 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
+    /// What a streamed tile was charged on admission, returned on eviction.
+    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -451,7 +453,8 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = m.vertices.len() <= 65536;
+        // Index 65535 is Metal's 16-bit restart marker.
+        let small = m.vertices.len() < 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -474,6 +477,7 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
+            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
