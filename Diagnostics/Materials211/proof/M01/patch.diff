@@ -1,0 +1,118 @@
+--- a/shaders/district.wgsl
++++ b/shaders/district.wgsl
+@@ -185,34 +185,45 @@
+    let band=1.-smoothstep(w-aa,w+aa,panes);
+    let fade=smoothstep(.75,3.8,fp);
+    let mask=mix(band.x*band.y,w.x*w.y*4.,fade);
+-   let dir=reflect(normalize(p-g.origin.xyz-g.eye.xyz),n);
++   // M01: A. Same view ray, exposure and reflected sky as before.
++   let view=normalize(p-g.origin.xyz-g.eye.xyz);
++   let dir=reflect(view,n);
+    let exposure=select(sat(dot(n,g.sun.xyz))*light,0.,no_direct_sun());
+-   let sky=window_sky(p,dir,exposure);
+-   let room=mix(noise(floor(cells)),.5,fade);
+-   let room_cluster=noise(floor(cells*vec2f(.25,.5))+vec2f(k,12.));
+-   let level=noise(vec2f(floor(cells.y),k*7.14));
+-   let lamps=smoothstep(.589,.78,.68*room+.23*room_cluster+.21*level);
+-   let lit=(1.-g.sun.w)*mix(lamps,.166,fade);
+-   let shade=mix(vec3f(1.,.436,.153),vec3f(.7,.844,1.),smoothstep(.39,.87,room_cluster+.11*level));
+-   let horizonFade=smoothstep(17.,102.,p.y);
+-   let view=normalize(p-g.origin.xyz-g.eye.xyz);
+-   let grazing=pow(1.-sat(abs(dot(n,view))),3.);
+-   let coating=mix(vec3f(.025,.082,.113),vec3f(.052,.068,.072),.26+.46*level);
+-   var glass=(coating+c*.083)*(.48+.77*exposure)+sky*(.101+.113*room+.24*grazing+.058*horizonFade)+shade*lit*1.41;
+-   if a.w-k>.3125 {
+-      // Low-glare tower at distances where the Blender veneer is culled.
+-      glass=(coating+c*.083)*(.52+.53*exposure)+sky*.072+shade*lit*1.41;
+-   }else if g.optics.x>.5 && mask>.025 && k!=3. {
+-      let film=facade_glass(p,n,coating,light,fp,false);
+-      glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;
++   // M01: A. Glazing only where a pane covers the pixel. Outside it the
++   // original mix(wall,glass,0) returned wall unchanged.
++   var glass=vec3f(0.);
++   if mask>0. {
++      let sky=window_sky(p,dir,exposure);
++      let room=mix(noise(floor(cells)),.5,fade);
++      let room_cluster=noise(floor(cells*vec2f(.25,.5))+vec2f(k,12.));
++      let level=noise(vec2f(floor(cells.y),k*7.14));
++      let lamps=smoothstep(.589,.78,.68*room+.23*room_cluster+.21*level);
++      let lit=(1.-g.sun.w)*mix(lamps,.166,fade);
++      let shade=mix(vec3f(1.,.436,.153),vec3f(.7,.844,1.),smoothstep(.39,.87,room_cluster+.11*level));
++      let coating=mix(vec3f(.025,.082,.113),vec3f(.052,.068,.072),.26+.46*level);
++      if a.w-k>.3125 {
++         // Low-glare tower at distances where the Blender veneer is culled.
++         glass=(coating+c*.083)*(.52+.53*exposure)+sky*.072+shade*lit*1.41;
++      }else{
++         let horizonFade=smoothstep(17.,102.,p.y);
++         let grazing=pow(1.-sat(abs(dot(n,view))),3.);
++         glass=(coating+c*.083)*(.48+.77*exposure)+sky*(.101+.113*room+.24*grazing+.058*horizonFade)+shade*lit*1.41;
++         if g.optics.x>.5 && mask>.025 && k!=3. {
++            let film=facade_glass_sky(p,n,coating,light,fp,false,view,dir,sky);
++            glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;
++         }
++      }
+    }
+    let sill=curb_line(panes.y-w.y,.025,fp/pitch.y);
+    let mullion=curb_line(panes.x,.012,fp/pitch.x);
+    let frame=select(vec3f(.203,.217,.231),vec3f(.424,.399,.342),k==4.);
+    // A window reflects incoming radiance, even on the shaded side.
+    let d=length(p-g.origin.xyz-g.eye.xyz);
+-   let wall=land_radiance(c,p,n,d,light,3.5,vec3f(0.));
+-   let frameLit=land_radiance(frame,p,n,d,light,3.5,vec3f(0.));
++   // M01: A. abs(n.y)<.58 keeps ground_radiance off its wet branch, so it
++   // is albedo*transfer here. One evaluation serves wall and frame.
++   let transfer=land_radiance(vec3f(1.),p,n,d,light,3.5,vec3f(0.));
++   let wall=c*transfer;
++   let frameLit=frame*transfer;
+    let surface=mix(wall,glass,mask*(1.-.26*mullion))*(1.-.22*sill);
+    let frontage=mix(surface,frameLit,ribs*select(.44,.19,k==3.))*(1.-.27*floor_bands);
+    let lobby=(1.-smoothstep(25.,38.,p.y))*mask*near*noise(floor(cells)+.91);
+@@ -270,10 +281,16 @@
+ fn facade_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool)->vec3f{
+  let eyeRay=normalize(p-g.origin.xyz-g.eye.xyz);
+  let ray=reflect(eyeRay,n);
++ let exposure=select(light*sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
++ return facade_glass_sky(p,n,tint,light,fp,framed,eyeRay,ray,window_sky(p,ray,exposure));
++}
++// M01: B. Callers that already hold window_sky(p,reflect(eyeRay,n),exposure)
++// for the same light pass it in instead of evaluating the sky twice.
++fn facade_glass_sky(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool,eyeRay:vec3f,ray:vec3f,sky:vec3f)->vec3f{
+  // Twilight: reflections stay, the sunlit-pane and gloss terms go to zero.
+  let nosun=no_direct_sun();
+  let exposure=select(light*sat(dot(n,g.sun.xyz)),0.,nosun);
+- var environment=window_sky(p,ray,exposure);
++ var environment=sky;
+  if g.optics.x>.5 && ray.y>.025 && !afterglow() {
+     let cloud=mass(wind_coord(p+ray*max(1.,(2450.-p.y)/ray.y)));
+     environment=mix(environment,vec3f(.69,.74,.79)*(.44+.56*g.sun.w),.64*smoothstep(.43,.68,cloud+.035*g.climate.x));
+@@ -434,6 +451,8 @@
+  let lintel=1.-smoothstep(.01,.043+min(.2,fp*.25),abs(fract(uv.y)-.168));
+  let finish=albedo*(.92+.16*noise(vec2f(u,p.y)*.28))*(1.-.24*lintel*(1.-blur));
+  let plaster=land_radiance(mix(finish,frames,casing),p,n,d,sun,3.5,albedo);
++ // M01: C. mix(plaster,x,0)==plaster. Openings only where a pane covers.
++ if mask<=0. {return plaster;}
+  let cell=mix(noise(floor(uv)+floor(p.xz*.021)),.5,blur);
+  let facing=select(sat(dot(n,g.sun.xyz))*sun,0.,no_direct_sun());
+  let aperture=vec3f(.02,.044,.066)*(.56+cell)*(1.+facing*.35);
+--- a/shaders/scene.wgsl
++++ b/shaders/scene.wgsl
+@@ -906,13 +906,14 @@
+     // Facade metals and shadow-box liners have no masonry joints.
+     if s.paint.w==33. || s.paint.w==34. || s.paint.w==35. {
+        let metal=s.paint.w==33.;
+-       let view=normalize(s.p-g.eye.xyz);
+-       let ray=reflect(view,n);
+-       let facing=sat(abs(dot(view,n)));
+-       let glint=pow(sat(dot(ray,g.sun.xyz)),68.)*sat(dot(n,g.sun.xyz));
+-       let rim=.046+.34*pow(1.-facing,4.);
+        var finish=land_radiance(c,p,n,dist,light*vis,s.part,c);
+        if metal {
++          // M01: D. Sheen terms are only read by the anodized metal.
++          let view=normalize(s.p-g.eye.xyz);
++          let ray=reflect(view,n);
++          let facing=sat(abs(dot(view,n)));
++          let glint=pow(sat(dot(ray,g.sun.xyz)),68.)*sat(dot(n,g.sun.xyz));
++          let rim=.046+.34*pow(1.-facing,4.);
+           finish+=mix(vec3f(.076,.066,.054),vec3f(.38,.46,.52),sat(ray.y+.28))*rim*g.sun.w;
+           finish+=sunColor()*glint*light*vis*.44;
+        }else if s.paint.w==35. {

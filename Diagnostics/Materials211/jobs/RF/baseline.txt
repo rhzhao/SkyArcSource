@@ -1,0 +1,23 @@
+PASS baseline/hardware.metal 与 A1.sha256 一致
+PASS baseline/clear_dusk.metal 与 A1.sha256 一致
+PASS baseline/daylight.metal 与 A1.sha256 一致
+PASS baseline/nocturnal.metal 与 A1.sha256 一致
+PASS baseline/night.metal 与 A1.sha256 一致
+PASS baseline/apple.metal 与 A1.sha256 一致
+INFO P 窗口 sha256[:16] {'hardware': 'd29cbe917e58e68c', 'clear_dusk': 'd29cbe917e58e68c', 'daylight': 'd29cbe917e58e68c', 'nocturnal': 'd29cbe917e58e68c', 'night': 'd29cbe917e58e68c', 'apple': '0e745e569bf8cd1f'}
+PASS P: 四份 + night 的目标窗口逐字相同（时段专用化未触及）
+PASS P: 窗口哈希等于冻结值 d29cbe917e58e68c
+WARN P: apple.metal 窗口文本不同（仅 Naga 后缀编号），按 Contract 不在语言组范围，关 RT 走原路径
+PASS P: 窗口不读 Globals，时段常量替换计数（35/40/7）不受影响
+PASS P: 窗口内无直接采样、求交、导数调用
+INFO P noise( 次数 2，行数 54
+INFO Q 窗口 sha256[:16] {'hardware': 'a88bc14ff1ee250b', 'clear_dusk': 'a88bc14ff1ee250b', 'daylight': 'a88bc14ff1ee250b', 'nocturnal': 'a88bc14ff1ee250b', 'night': 'a88bc14ff1ee250b', 'apple': '3e3b350574d6216b'}
+PASS Q: 四份 + night 的目标窗口逐字相同（时段专用化未触及）
+PASS Q: 窗口哈希等于冻结值 a88bc14ff1ee250b
+WARN Q: apple.metal 窗口文本不同（仅 Naga 后缀编号），按 Contract 不在语言组范围，关 RT 走原路径
+PASS Q: 窗口不读 Globals，时段常量替换计数（35/40/7）不受影响
+PASS Q: 窗口内无直接采样、求交、导数调用
+INFO Q noise( 次数 0，行数 28
+PASS hardware: tracer.intersect( = 5（pipeline.rs experiment 断言值）
+
+OK

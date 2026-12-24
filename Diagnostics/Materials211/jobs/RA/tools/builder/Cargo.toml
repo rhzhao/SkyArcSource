@@ -1,0 +1,11 @@
+[package]
+name = "skyarc-rgpu-builder"
+version = "0.1.0"
+edition = "2021"
+publish = false
+rust-version = "1.71"
+
+[dependencies]
+spirv-builder = { version = "=0.9.0", default-features = false, features = ["use-compiled-tools"] }
+
+[workspace]

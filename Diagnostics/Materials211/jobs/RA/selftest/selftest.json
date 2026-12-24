@@ -1,0 +1,85 @@
+{
+ "patch_sha256": "9960866e0447937ce4d5671ce95cb71834010446829cab097c14ebf971d10024",
+ "libraries": [
+  {
+   "file": "hardware",
+   "base_sha256": "1cf32329f9cda9cad883d45da8cf4d395f7c929e8099f37ae606826f42719387",
+   "out_sha256": "67a7397f95127bd54582f21fcfbc31591c02d2a2c911ecf711366f30da40bbea",
+   "lines": [
+    9929,
+    9932
+   ]
+  },
+  {
+   "file": "daylight",
+   "base_sha256": "c2b4cb72448e607d9aa495769c74f1c705d56e8b4221978c3e6f0a35eb4a2a05",
+   "out_sha256": "13549f8e24fc348eacea4c0d129b2425e385b5b9e4ce8281031a451eed64d5d2",
+   "lines": [
+    9925,
+    9928
+   ]
+  },
+  {
+   "file": "clear_dusk",
+   "base_sha256": "69e78a256c5280455d1f309557a0332e5d3aa24627668ec4f3538728a6e23037",
+   "out_sha256": "ff427c2a4a37e45dc261fb8edf3b3d48e3afa787d0fc98c6fc025ef8de1d2ce4",
+   "lines": [
+    9925,
+    9928
+   ]
+  },
+  {
+   "file": "nocturnal",
+   "base_sha256": "ab8ec61feba6c5f01d302c5ce4bcfa311906afedf168ddc336bab218842c0d16",
+   "out_sha256": "f9ef125e0e44f49f75d7e19869d69402164a396fdc6490750e40602e77be40b1",
+   "lines": [
+    9926,
+    9929
+   ]
+  },
+  {
+   "file": "night",
+   "base_sha256": "6fef908477f14ff439837d12c0d1a03d200db008177f99eec09c7656601839f8",
+   "out_sha256": "7b5485ebb017d1d36468aad7a1a90265a44e2675311fea3effaf600fa349322e",
+   "lines": [
+    9926,
+    9929
+   ]
+  },
+  {
+   "file": "apple",
+   "base_sha256": "8eee73d7067e64429596f9dbb52f869eff4ca81b4e45befb0a7d6b41c437c639",
+   "out_sha256": "7dc39db37000822d7d7197dca09e265cf68df85e1030c9fc24cc49f931a81cf4",
+   "lines": [
+    9597,
+    9600
+   ]
+  }
+ ],
+ "cpu_equivalence": {
+  "fp_contract_off": {
+   "pane_values": 68,
+   "pane_mismatch": 0,
+   "tail_values": 10200000,
+   "tail_mismatch": 459170,
+   "tail_max_ulp": 33634,
+   "tail_max_abs": 5.364e-07
+  },
+  "fp_contract_fast": {
+   "pane_values": 68,
+   "pane_mismatch": 0,
+   "tail_values": 10200000,
+   "tail_mismatch": 0,
+   "tail_max_ulp": 0,
+   "tail_max_abs": 0.0
+  },
+  "orig_with_fma_fp_contract_off": {
+   "pane_values": 68,
+   "pane_mismatch": 0,
+   "tail_values": 10200000,
+   "tail_mismatch": 0,
+   "tail_max_ulp": 0,
+   "tail_max_abs": 0.0
+  }
+ }
+}

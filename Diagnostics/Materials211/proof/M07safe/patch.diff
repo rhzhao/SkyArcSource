@@ -1,0 +1,222 @@
+--- a/shaders/vapour.wgsl
++++ b/shaders/vapour.wgsl
+@@ -1,40 +1,60 @@
+ // Integrate in the aircraft frame. The opaque pass stops at the actual
+ // visible skin, the sky pass tests the back of the local bounding box.
+-fn condensate(p:vec3f)->f32 {
+- let pulse=g.pulse;
+- let z=p.z;let x=abs(p.x);let t=g.eye.w;
+- // Skip the three 3-D noise lookups outside the exact support of
+- // the wing volume. A single welded pulse still needs the larger box.
++// M07: everything that depends only on the frame uniforms is folded once
++// per ray into Vapour. Supports, thresholds, the welded-pulse box, octave
++// weights, step counts and every phase keep their original values.
++struct Vapour {
++ pulse:vec4f, t:f32, drift:f32,
++ live:bool, shock:bool, wake_on:bool, cone_on:bool, wing_on:bool,
++ wing:f32, top:f32, tilt:f32, slip:f32, skew:f32, sweep_t:f32,
++ chord_hi:f32, base_lo:f32, base_hi:f32,
++ fan_lo:f32, fan_hi:f32, lift0:f32,
++ pz3:f32, pz83:f32,
++ advance:f32, pad:f32, front0:f32, lobe_gain:f32, smear:f32,
++ c1:f32, s1:f32, c2:f32, s2:f32,
++}
++fn vapour_frame()->Vapour {
++ let pulse=g.pulse;let t=g.eye.w;
++ let wing=sat(g.aero.x);
++ let shock=pulse.x+pulse.y>.005;
++ let advance=1.55*pulse.z-.68*pulse.x+.38*sin(t*9.+pulse.w);
++ let phi1=pulse.w+t*3.;let phi2=t*3.2;
++ return Vapour(pulse,t,t*10.,
++   wing>.006 || shock,shock,shock && pulse.y>0.,shock && pulse.x>0.,wing>.006,
++   wing,select(-1.,1.,g.engine.w>=0.),clamp(g.aero.y,-.28,.28),clamp(g.aero.z,-.14,.14),
++   clamp(g.aero.z*1.4+g.controls.y*.17,-.26,.26),t*5.7,
++   .632+.57*wing,-.59-.81*wing,.89+2.12*wing,
++   .22+.19*wing,.5+.57*wing,.146+.09*wing,
++   3.*pulse.z,.83*pulse.z,
++   advance,.64*(.48+pulse.z)+.555*(1.58+2.48*pulse.z),-2.94+advance,.48+pulse.z,1.58+2.48*pulse.z,
++   cos(phi1),sin(phi1),cos(phi2),sin(phi2));
++}
++fn condensate_at(p:vec3f,f:Vapour)->f32 {
++ let pulse=f.pulse;
++ let z=p.z;let x=abs(p.x);let t=f.t;
+  let u=sat((x-1.15)/6.54);
+  let lip=-4.6+u*6.92;
+  let chord=(z-lip)/(7.87-6.41*u);
+- if pulse.x+pulse.y<=.005 && (x<=.72 || x>8.30 || chord< -.13 || chord>1.31) {
+-    return 0.;
+- }
+  // The octave weights bound |vapor| by (.61+.32+.18)/2 = .555.
+  // Test the supports BEFORE the dependent noise reads and the angular lobes.
+- // Keep the box, lattice, jitter, accumulated positions and fragment depth.
+- let wing=sat(g.aero.x);
+- let top=select(-1.,1.,g.engine.w>=0.);
+- let base=(p.y-(.39-.59*u))*top;
+- let wingHere=wing>.006 && x>1.03 && x<8.21 && chord> -.35 && chord<.632+.57*wing
+-             && base> -.59-.81*wing && base<.89+2.12*wing;
+- let yy=p.y+(z-1.)*clamp(g.aero.y,-.28,.28);
+- let slip=clamp(g.aero.z,-.14,.14);
+- let r=length(vec2f(p.x-z*slip,yy*1.18));
+- let plume=z-4.5-3.*pulse.z;
+- let shock=pulse.x+pulse.y>.005;
+- let wake=shock && pulse.y>0. && plume> -2.01 && plume<6.01 &&
+-          abs(r-5.14-.38*plume-.83*pulse.z)<3.47;
++ // Without a shock, the welded-pulse box only adds chord >= -.13 to the
++ // wing support (its x and upper chord limits are already looser).
++ let wing=f.wing;
++ let base=(p.y-(.39-.59*u))*f.top;
++ let wingHere=f.wing_on && x>1.03 && x<8.21 && chord> -.35 && chord<f.chord_hi
++             && base>f.base_lo && base<f.base_hi && (f.shock || !(chord< -.13));
++ let yy=p.y+(z-1.)*f.tilt;
++ let r=length(vec2f(p.x-z*f.slip,yy*1.18));
++ let plume=z-4.5-f.pz3;
++ let ring=r-5.14-.38*plume-f.pz83;
++ let wake=f.wake_on && plume> -2.01 && plume<6.01 && abs(ring)<3.47;
+  // The angle term in front lies between .94*r and 1.32*r, and
+  // |lobe| <= .64. The remaining offsets depend only on the frame.
+- let advance=1.55*pulse.z-.68*pulse.x+.38*sin(t*9.+pulse.w);
+- let pad=.64*(.48+pulse.z)+.555*(1.58+2.48*pulse.z);
+- let dz=z+2.94-advance;
+- let cone=shock && pulse.x>0. && z<11.61 && r>.67 && r<10.40 &&
+-          dz>.94*r-pad-.22 && dz<1.32*r+pad+2.42;
++ let dz=z+2.94-f.advance;
++ let cone=f.cone_on && z<11.61 && r>.67 && r<10.40 &&
++          dz>.94*r-f.pad-.22 && dz<1.32*r+f.pad+2.42;
+  if !wingHere && !wake && !cone {return 0.;}
+- let a=vec3f(p.xy,z-t*10.);
++ let a=vec3f(p.xy,z-f.drift);
+  let ripple=noise3(a*.53+pulse.w);
+  let grit=noise3(a*1.39+ripple);
+  let curl=noise3(a*3.81+grit);
+@@ -45,10 +65,10 @@
+     // away in uneven lobes. Avoid a permanent solid cone at high Mach.
+     let theta=atan2(yy,p.x+.00001);
+     let lobe=.41*cos(theta*3.+pulse.w+t*3.)+.23*sin(theta*7.-t*3.2);
++    let sweep2=sq(abs(cos(theta)));
+     if cone {
+-    let sweep=abs(cos(theta));
+-    let front=-2.94+advance+r*(1.32-.38*sq(sweep))+lobe*(.48+pulse.z);
+-    let delta=z-front+vapor*(1.58+2.48*pulse.z);
++    let front=f.front0+r*(1.32-.38*sweep2)+lobe*f.lobe_gain;
++    let delta=z-front+vapor*f.smear;
+     let rim=1.-smoothstep(5.6,8.36,r+vapor*2.5+lobe);
+     let hole=smoothstep(.68,1.68,r);
+     let inner=smoothstep(-.21,.38,delta)*(1.-smoothstep(.54,2.96+vapor,delta));
+@@ -57,7 +77,7 @@
+     d+=pulse.x*hole*rim*inner*cut*cap*(.48+vapor*.93);
+     }
+     if wake {
+-    let shell=abs(r-5.14-.38*plume-.83*pulse.z-1.6*vapor-lobe);
++    let shell=abs(ring-1.6*vapor-lobe);
+     d+=pulse.y*smoothstep(-2.,1.,plume)*(1.-smoothstep(1.,6.,plume))*(1.-smoothstep(.14,1.93,shell))*smoothstep(-.035,.29,vapor)*.35;
+     }
+  }
+@@ -66,17 +86,18 @@
+     // Two shoulder arches open into short, swept fans. The lateral
+     // displacement separates left and right without moving the solid wing.
+     let side=select(-1.,1.,p.x>0.);
+-    let phase=side*1.73+z*1.29-t*5.7;
+-    let skew=side*clamp(g.aero.z*1.4+g.controls.y*.17,-.26,.26);
+-    let q=chord+.035*sin(phase)+vapor*.17;
++    let phase=side*1.73+z*1.29-f.sweep_t;
++    let wave=sin(phase);
++    let skew=side*f.skew;
++    let q=chord+.035*wave+vapor*.17;
+     let span=smoothstep(1.04,1.97,x)*(1.-smoothstep(5.33,7.73,x+vapor*.84));
+-    let fan=smoothstep(-.067,.125,q)*(1.-smoothstep(.22+.19*wing,.5+.57*wing,q));
++    let fan=smoothstep(-.067,.125,q)*(1.-smoothstep(f.fan_lo,f.fan_hi,q));
+     let rise=smoothstep(-.03,.35,q);
+     let dx=x-(2.12+1.55*rise+.38*q+skew);
+     let arch=exp(-.43*dx*dx);
+     let thickness=.14+(.33+.57*arch)*wing;
+-    let lift=.146+.09*wing+rise*wing*(.29+.84*arch);
+-    let center=lift+vapor*(.21+.69*rise)+.092*sin(phase)*rise;
++    let lift=f.lift0+rise*wing*(.29+.84*arch);
++    let center=lift+vapor*(.21+.69*rise)+.092*wave*rise;
+     let falloff=1.-smoothstep(.057,thickness,abs(base-center));
+     let fringe=smoothstep(-.15,.17,vapor+.19-.42*q+.17*arch-.095*u);
+     let striae=.5+.5*cos((base-lift)*6.+u*8.+vapor*5.);
+@@ -85,6 +106,7 @@
+  }
+  return max(0.,d);
+ }
++fn condensate(p:vec3f)->f32 {return condensate_at(p,vapour_frame());}
+ struct MistPixel { @location(0) color:vec4f, @builtin(frag_depth) z:f32 }
+ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
+  let basis=transpose(g.body);
+@@ -102,33 +124,40 @@
+  let start=max(max(lo.x,lo.y),max(lo.z,0.));
+  let end=min(min(hi.x,hi.y),min(hi.z,stop));
+  if start>=end {return MistPixel(vec4f(0.),0.);}
++ let night=at_night();
++ var remain=1.;var col=vec3f(0.);
++ let f=vapour_frame();
++ // With no wing lift and no shock every sample is exactly zero.
++ if f.live {
+  let steps=select(42,i32(clamp(ceil((end-start)*2.6),9.,38.)),wing_only);
+  let dt=(end-start)/f32(steps);
+  let offset=.18+.64*textureSampleLevel(noise_tex,repeat_samp,(floor(px)+.5)/256.,0.).r;
+  var p=eye+v*(start+dt*offset);
+- var remain=1.;var col=vec3f(0.);
+  let to_sun=(basis*vec4f(g.sun.xyz,0.)).xyz;
+- let night=at_night();
+  // Twilight: no solar glare or rim. The vapour stays visible, lit by the
+  // twilight sky through horizon() instead of the zero sun colour.
+  let dim=no_direct_sun() && !night;
+- let glare=select(pow(sat(dot(rd,g.sun.xyz)),5.),0.,dim);
++ var glare=0.;var sun=vec3f(0.);
++ if dim {sun=horizon()*2.;} else {glare=pow(sat(dot(rd,g.sun.xyz)),5.);sun=sunColor();}
+  let moist=1.+.127*g.climate.x;
+- let sun=select(sunColor(),horizon()*2.,dim);
++ let glow=.42*glare;
++ let bright=vec3f(1.37,1.45,1.52)*sun;
++ let rim=sun*(.24+.37*glare);
+  for (var i=0;i<steps;i++){
+-    let d=condensate(p);
++    let d=condensate_at(p,f);
+     if d>.003{
+        // Rim scatter follows the actual direction of the sun. Dense
+        // pockets under a lifting surface dim before the thin outer strands.
+ 
+        let extinction=1.-exp(-d*dt*1.15*moist);
+        if !night {
+-       let face=select(dot(normalize(vec3f(p.xy,.34)),to_sun),0.,dim);
++       var face=0.;
++       if !dim {face=dot(normalize(vec3f(p.xy,.34)),to_sun);}
+        let silhouette=smoothstep(.04,.31,d)*(1.-smoothstep(.32,.79,d));
+        let selfShade=select(0.,.105*sat(d)*sat(1.2-p.y*.53),wing_only);
+-       let light=sat(.36+p.y*.043+.42*glare+.197*(1.-d)+.162*face-selfShade);
+-       let c=mix(vec3f(.261,.343,.46),vec3f(1.37,1.45,1.52)*sun,light)
+-           +sun*(.24+.37*glare)*silhouette*sat(face);
++       let light=sat(.36+p.y*.043+glow+.197*(1.-d)+.162*face-selfShade);
++       let c=mix(vec3f(.261,.343,.46),bright,light)
++           +rim*silhouette*sat(face);
+        col+=c*remain*extinction;
+        }
+        remain*=1.-extinction;
+@@ -136,8 +165,9 @@
+     p+=dt*v;
+     if remain<.025{break;}
+  }
++ }
+  let clip=g.vp*vec4f(g.eye.xyz+rd*end,1.);
+- return MistPixel(vec4f(select(col/max(.00001,1.-remain),NIGHT_CLOUD*(.85+.45*remain),at_night()),1.-remain),sat(clip.z/clip.w));
++ return MistPixel(vec4f(select(col/max(.00001,1.-remain),NIGHT_CLOUD*(.85+.45*remain),night),1.-remain),sat(clip.z/clip.w));
+ }
+ @fragment fn mist_fs(input:Quad)->MistPixel{
+  let fog=mist_volume(ray_direction(input.uv),1e4,input.clip.xy);
+--- a/src/apple/condensation.wgsl
++++ b/src/apple/condensation.wgsl
+@@ -26,9 +26,9 @@
+  // Rays that leave the fog before reaching the nose used to accumulate
+  // it twice, once in air_fs and again through free space. Keep the blend
+  // behind the entire aircraft; air_fs already integrates the full segment.
+- let ext_a=(vec3f(-10.,-8.5,-10.6)-eye)*inv;
+- let extra=max(ext_a,b);
+- let depth_stop=min(min(extra.x,extra.y),min(extra.z,1e4));
++ // M07: the extended box differs from a only in z, so max(ext_a,b).xy is
++ // exactly hi.xy. Same IEEE operations, two lanes fewer.
++ let depth_stop=min(min(hi.x,hi.y),min(max((-10.6-eye.z)*inv.z,b.z),1e4));
+  let pad=.51/vec2f(textureDimensions(shock_layer));
+  let uv=clamp(input.clip.xy/g.size.xy,pad,vec2f(1.)-pad);
+  let c=textureSampleLevel(shock_layer,repeat_samp,uv,0.);

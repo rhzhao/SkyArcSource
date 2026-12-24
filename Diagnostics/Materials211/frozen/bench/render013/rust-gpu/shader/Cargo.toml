@@ -1,0 +1,16 @@
+# Rust-GPU 组 · P 立面窗格最小样本（独立 crate，不属于 Dev workspace）
+# 移植 graphics/shaders/district.wgsl 第 184–187 行 aa/band/fade/mask。
+[workspace]
+
+[package]
+name = "skyarc-p-facade-shader"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.71"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+spirv-std = "=0.9.0"

@@ -1,0 +1,73 @@
+"""Install the isolated test harness in D/lab *only*, using D/frozen."""
+from pathlib import Path
+import os, shutil, importlib.util, sys
+here = Path(__file__).resolve().parent
+D = Path(os.environ['D']).resolve()
+assert D == Path('/Volumes/SkyArcStorage/Diagnostics/Materials211')
+lab = D/'lab'
+src, dst = D/'frozen/graphics', lab/'graphics'
+assert not lab.is_symlink() and dst.resolve() == dst and dst != src
+def once(text, before, after):
+    assert text.count(before)==1, before
+    return text.replace(before, after)
+def modify(path, fn):
+    (dst/path).write_text(fn((src/path).read_text()))
+def scene(s):
+    anchor = '    pub(super) fn swap_experiment'
+    s = once(s,anchor,'''    pub(super) fn exchange211(&mut self, variant: &str, p: &mut Programs) {
+        let active = match variant {
+            "daylight" => self.daylight.as_mut().unwrap(),
+            "clear_dusk" => self.clear_dusk.as_mut().unwrap(),
+            "nocturnal" => self.nocturnal.as_mut().unwrap(),
+            "hardware" => &mut self.rt.as_mut().unwrap().0,
+            _ => unreachable!(),
+        };
+        std::mem::swap(active, p);
+    }
+    #[cfg(all(test, target_os = "macos"))]
+'''+anchor)
+    end = 'let pipes = self.nocturnal.as_ref().filter(|_| eligible_night).unwrap_or(pipes);'
+    return once(s,end,end+'''
+        #[cfg(all(test, target_os = "macos"))]
+        crate::apple::review::ACTIVE211.with(|x| {
+            let expected = x.get();
+            if !expected.is_empty() {
+                let actual = if std::ptr::eq(&self.rt.as_ref().unwrap().0, pipes) { "hardware" }
+                else if self.daylight.as_ref().is_some_and(|p| std::ptr::eq(p,pipes)) { "daylight" }
+                else if self.clear_dusk.as_ref().is_some_and(|p| std::ptr::eq(p,pipes)) { "clear_dusk" }
+                else if self.nocturnal.as_ref().is_some_and(|p| std::ptr::eq(p,pipes)) { "nocturnal" }
+                else { "unknown" };
+                assert_eq!(expected,actual);
+            }
+        });''')
+modify('src/apple/scene.rs',scene)
+modify('src/apple/geometry.rs',lambda s:s)
+modify('Cargo.toml',lambda s:once(s,'"wgsl-in","spv-out"','"wgsl-in","spv-out","msl-out"'))
+def gen(s):
+    for name in ['lighting','condensation']:
+        path = f'src/apple/{name}.wgsl'
+        s = once(s,f'include_str!("{path}")',f'&fs::read_to_string("{path}").unwrap()')
+    return s
+modify('native_shaders.rs',lambda s:s)
+(dst/'generate211.rs').write_text(gen((src/'native_shaders.rs').read_text()))
+modify('src/apple/review.rs', lambda s: s+'\n#[path="../../generate211.rs"] mod generate211;\ninclude!("../../../bench/render025/replay.rs");\n')
+shutil.copyfile(here/'replay.rs',lab/'bench/render025/replay.rs')
+for name in sys.argv[1:]:
+    assert name in ('STREAM','SEA')
+    spec = importlib.util.spec_from_file_location(name,here/name/'patch.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    m.apply(lab)
+
+if 'SEA' not in sys.argv[1:]:
+    path=lab/'bench/render025/replay.rs'
+    path.write_text(''.join(line for line in path.read_text().splitlines(True) if '// SEA211' not in line))
+else:
+    # Destroy the previous mirror contents on elided photo frames. Without
+    # this check, an incorrect proof might reuse the previous control image.
+    path=dst/'src/apple/scene.rs'
+    anchor='        if u.atmosphere[3] > 0. && sea.peek().is_some() && !self.sea_hidden {'
+    path.write_text(once(path.read_text(),anchor,'''        if self.sea_hidden && std::env::var("M211_MODE").as_deref()==Ok("photo") {
+            begin_pass(cmd, "Clear elided mirror", Some(&t.mirror), None, false).end_encoding();
+        }
+'''+anchor))
