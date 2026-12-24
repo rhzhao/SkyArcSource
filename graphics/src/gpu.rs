@@ -1,3 +1,5 @@
+#[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
+mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
