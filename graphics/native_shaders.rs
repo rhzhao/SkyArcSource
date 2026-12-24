@@ -251,6 +251,7 @@ fn compile(source: &str, rt: bool) -> String {
                         "leafDepth",
                         "shock_layer",
                         "twilight_map",
+                        "reserved_texture12",
                     ]
                     .iter()
                     .position(|&s| s == name)

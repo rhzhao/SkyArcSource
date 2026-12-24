@@ -1,6 +1,7 @@
 //! One physical pose, one or two independently projected eyes. All distances
 //! are metres. Right handed, +Y up and -Z forward. Keep render coordinates local.
 use glam::{Mat4, Quat, Vec3};
+#[cfg(not(any()))]
 pub const SEAT: Vec3 = Vec3::new(0., 1.26, -3.51);
 #[derive(Debug, Clone, Copy)]
 pub struct Eye {

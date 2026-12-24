@@ -291,7 +291,7 @@ pub fn run(a: &[String]) {
             ("296-fjord", 14, 335, 8, true, 0, 0.),
             ("297-waterfront", 13, 1820, 9, true, 0, 0.),
             ("298-terminal", 17, 366, 10, true, 0, 0.),
-            ("299-arc07", 12, 188, 4, true, 0, -0.26),
+            (if cfg!(any()) {"299-arc49"} else {"299-arc07"}, 12, 188, 4, true, 0, -0.26),
             ("300-approach", 15, 1630, 7, true, 0, 0.),
             ("301-forest", 16, 665, 3, true, 0, 0.15),
             ("302-bay-mist", 14, 335, 8, true, 1, 0.),

@@ -1,7 +1,0 @@
-date_utc=2026-12-18T09:28:44Z
-crate=./bench/render020/rgpu/cloud/cloud-tail
-rustc=rustc 1.71.0-nightly (1a5f8bce7 2023-05-26)
-spirv_builder=0.9.0 (builder/Cargo.lock)
-spirv_cross=vulkan-sdk-1.4.370.0 bin_sha256=aa02be3ae4e25f0146fded99c1bc4b58c229501cb3fed5670975fdae685768d7
-metal_compile=runtime msl_version=30000 xcode=Xcode 27.3 Build version 27C47 
-note=ios MSL compiled by macOS runtime compiler (proxy, not iOS compiler)

@@ -1,4 +1,4 @@
-//! Visible condensation for Arc 07. The envelope and timing follow the Web
+//! Visible condensation for Arc 07 and Arc 49. The envelope and timing follow the Web
 //! game's vapour.js / mistPulse.js, evaluated once per physics sample.
 use crate::session::{attitude, point, Sample, Session};
 use glam::Vec3;
@@ -236,7 +236,7 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
             } * ramp(0., if lane == 2 { 6. } else { 16. }, d);
             let (x, y, z) = match lane {
                 2 => (
-                    2.081 + (0.84 + 1.3 * m.wing) * (1. - (-d * 0.18).exp()),
+                    (2.081) + (0.84 + 1.3 * m.wing) * (1. - (-d * 0.18).exp()),
                     0.107 + 0.28 * lift * ramp(0., 5., d),
                     -3.405,
                 ),
@@ -247,8 +247,8 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
                     (r * a.cos(), r * a.sin() * 0.76, 6.7)
                 }
                 _ => (
-                    7.38 - 0.88 * (1. - (-d * 0.042).exp()),
-                    -0.25 - lift * (age * 1.7 + 0.012 * d),
+                    (7.38) - 0.88 * (1. - (-d * 0.042).exp()),
+                    (-0.25) - lift * (age * 1.7 + 0.012 * d),
                     3.49,
                 ),
             };

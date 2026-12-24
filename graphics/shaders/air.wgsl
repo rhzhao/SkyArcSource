@@ -304,7 +304,8 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
     let finish=mix(c,vec3f(dot(c,vec3f(.21,.72,.07))),.38);
     color=finish*vec3f(.021,.026,.034)*diffuse
         +coat*reflected/(1.+5.*reflected)+vec3f(.025,.028,.034)*horizonBand;
-    if x>3.8 {
+    // Glow of the Arc07 tip lenses and strips.
+    if x>3.8 && s.occlusion.x<.5 {
        let tip=vec3f(x-7.956,p.y+.105,z-1.94);
        let nav=select(vec3f(1.,.007,.002),vec3f(.002,1.,.19),p.x>0.);
        let strip=vec3f(max(0.,abs(x-5.805)-1.355),p.y-.08+.051*(x-4.5),z-1.70);

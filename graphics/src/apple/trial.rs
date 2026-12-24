@@ -17,6 +17,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A01–A08 are a separate photo series. Label, period, live demo, physics tick,
+// and an airframe-local camera position (None uses the actual cockpit camera).
+const AIRFRAME_SHOTS: [(&str, u8, usize, u32, Option<[f32; 3]>); 8] = [
+    ("Arc49 front", 0, 13, 90, Some([-16., 8., -18.])),
+    ("Arc49 dorsal", 0, 13, 90, Some([12., 14., 16.])),
+    ("Arc49 belly", 0, 10, 90, Some([-12., -12., 16.])),
+    ("Arc49 runway", 0, 1, 120, Some([-21., 1.1, -6.])),
+    ("Arc49 cockpit", 0, 13, 90, None),
+    ("Arc49 dusk", 1, 1, 120, Some([16., 4., 13.])),
+    ("Arc49 twilight", 2, 11, 180, Some([-10., 6., 17.])),
+    ("Arc49 night", 3, 11, 180, Some([7., 3.4, 16.])),
+];
+
 #[derive(Clone, Copy, Default)]
 struct Stamp {
     present: Option<f64>,
@@ -28,6 +41,7 @@ struct Row {
 }
 pub(super) struct Trial {
     pub photos: bool,
+    airframe: bool,
     photo_weather: u8,
     pub diagnostic: bool,
     pub full_mirror: bool,
@@ -63,13 +77,14 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
-        if !matches!(
+        let airframe = mode == "airframe" && cfg!(feature = "arc49");
+        if !airframe && !matches!(
             mode,
             "photos" | "timing" | "stages" | "city" | "check" | "shock"
         ) {
             return None;
         }
-        let photos = mode == "photos";
+        let photos = mode == "photos" || airframe;
         let photo_weather = match arg("--photo-weather") {
             None => 0,
             Some(s) if photos => s.parse::<u8>().ok().filter(|&n| n <= 2)?,
@@ -77,6 +92,7 @@ impl Trial {
         };
         let mut order: Vec<_> = (0..4 * LEGS.len())
             .filter(|i| match mode {
+                "airframe" => *i < AIRFRAME_SHOTS.len(),
                 "city" => matches!(i % LEGS.len(), 5 | 6),
                 "check" => *i == 0,
                 "shock" => (i + 1) % LEGS.len() == 0,
@@ -94,10 +110,6 @@ impl Trial {
             .filter(|n| (1..=4 * LEGS.len()).contains(n))
         {
             order.retain(|i| i + 1 == n);
-        }
-        if let Ok(ids)=std::env::var("IDS211") {
-            let ids=ids.split(',').map(|x|x.parse::<usize>().unwrap()).collect::<Vec<_>>();
-            order.retain(|x|ids.contains(&(x+1)));
         }
         if order.is_empty() {
             return None;
@@ -119,6 +131,7 @@ impl Trial {
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
             photos,
+            airframe,
             photo_weather,
             diagnostic: mode == "stages",
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
@@ -150,6 +163,22 @@ impl Trial {
             thermal: (-1, -1),
             checked: None,
         })
+    }
+    pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
+        use glam::{Mat4, Vec2, Vec3};
+        if !self.airframe {
+            let (eye, vp) = self.pose.camera(aspect);
+            return (eye, vp, 0);
+        }
+        let Some(offset) = AIRFRAME_SHOTS[self.id - 1].4 else {
+            let (eye, vp) = super::camera::flight(sample, 7, Vec2::new(0., -0.37), aspect);
+            return (eye, vp, 7);
+        };
+        let eye = sample.q * Vec3::from_array(offset);
+        let target = sample.q * Vec3::new(0., -0.1, -1.7);
+        let vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(), aspect, 0.55)
+            * Mat4::look_at_rh(eye, target, sample.q * Vec3::Y);
+        (eye, vp, 0)
     }
     pub fn interrupt(&mut self) {
         if self.epoch.is_some() {
@@ -183,23 +212,44 @@ impl Trial {
                 continue;
             }
             let id = route::number(self.period as usize, i);
-            if self.id != id {
-                let cut = self.id + 1 != id || warm > 0. || self.id == 0;
-                if cut || self.photos || self.diagnostic {
-                    *s = Session::new(10, true);
-                    if self.photos {
-                        s.set_weather(self.photo_weather);
-                    }
+            if self.airframe {
+                // Real Arcade snapshots. Never reuse the 56 survey trajectories
+                // or their IDs for an aircraft inspection or its cold repeat.
+                let (name, period, demo, ticks, _) = AIRFRAME_SHOTS[i];
+                self.period = period;
+                self.id = i + 1;
+                *s = Session::new(demo, true);
+                s.set_weather(self.photo_weather);
+                while s.cur().tick < ticks && !s.finished() {
+                    s.tick(sky_sim::PilotInput { wheel_brake: demo == 1, ..Default::default() });
                 }
-                self.id = id;
-                eprintln!(
-                    "Duo {id:02} {} period={} thermal={}",
-                    l.name, self.period, self.thermal.0
-                );
+                let f = s.sample();
+                let (heading, pitch, roll) = f.q.to_euler(glam::EulerRot::YXZ);
+                self.pose = route::Pose { p: f.p, v: f.v, q: f.q, bank: -roll.to_degrees(),
+                    yaw: -heading.to_degrees(), pitch: -pitch.to_degrees() };
+                self.local = f.time;
+                eprintln!("Arc49 A{:02} {name} period={period} tick={} gear={:.3} ground={} net_n={:.1} gain={} end={:?}",
+                    self.id, s.cur().tick, f.act[3], s.cur().state[27], s.cur().state[35],
+                    sky_sim::LIVE_NET_THRUST_GAIN, s.cur().end);
+            } else {
+                if self.id != id {
+                    let cut = self.id + 1 != id || warm > 0. || self.id == 0;
+                    if cut || self.photos || self.diagnostic {
+                        *s = Session::new(10, true);
+                        if self.photos {
+                            s.set_weather(self.photo_weather);
+                        }
+                    }
+                    self.id = id;
+                    eprintln!(
+                        "Duo {id:02} {} period={} thermal={}",
+                        l.name, self.period, self.thermal.0
+                    );
+                }
+                route::fly(s, i, t);
+                self.pose = route::at(i, t);
+                self.local = t;
             }
-            route::fly(s, i, t);
-            self.pose = route::at(i, t);
-            self.local = t;
             if self
                 .checked
                 .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
@@ -289,7 +339,8 @@ impl Trial {
         let i = (self.id - 1) % LEGS.len();
         let [x, y, z] = v.pose.p.to_array();
         let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
-        self.id,v.period,LEGS[i].name,LEGS[i].city as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
+        self.id,v.period,if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
+        (!self.airframe && LEGS[i].city) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);

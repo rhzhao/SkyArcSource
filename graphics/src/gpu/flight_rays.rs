@@ -110,9 +110,48 @@ pub(super) fn trees(jet: &Mesh, scene: &Mesh) -> Words {
         if group.is_empty() && matches!(id, 1 | 2 | 8..=13) && jet.vertices[0].part == 20. {
             continue;
         }
+        // Arc49 has a rigid tail. Its empty shell slots stay zero, which
+        // flight_hit skips, so the inverse tail pivot is never applied.
+        if cfg!(any()) && group.is_empty() && matches!(id, 1 | 2) {
+            continue;
+        }
         assert!(!group.is_empty());
         out[id][0] = out.len() as f32;
         node(&mut out, group);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::world::{self, Vertex};
+
+    /// Default: both tail shells get trees. Arc49: the tail is rigid, so
+    /// slots 1 and 2 stay zero and every rigid face lands in group 0.
+    #[test]
+    fn tail_slots_follow_the_selected_airframe() {
+        let jet = world::aircraft_proxy(&world::outfit());
+        let [cx, cz, ..] = sky_world::FIELD[0];
+        let mut scene = super::Mesh::default();
+        for (part, origin) in [(86., [0., 40., 0.]), (1., [cx - sky_world::PARALLEL[0] * 0.5, 30., cz])] {
+            let first = scene.vertices.len() as u32;
+            for d in [[0., 0., 0.], [4., 0., 0.], [0., 4., 0.]] {
+                scene.vertices.push(Vertex {
+                    p: [origin[0] + d[0], origin[1] + d[1], origin[2] + d[2]],
+                    n: [0., 0., 1.],
+                    paint: [0.5, 0.5, 0.5, 1.],
+                    part,
+                });
+            }
+            scene.indices.extend(first..first + 3);
+        }
+        let words = super::trees(&jet, &scene);
+        let rigid = jet.vertices.iter().any(|v| v.paint[3] >= world::RIGID);
+        assert_eq!(rigid, cfg!(any()));
+        for id in [1, 2] {
+            assert_eq!(words[id][0] == 0., cfg!(any()), "tail slot {id}");
+        }
+        assert!(words[0][0] > 0.);
+        assert!((8..=13).all(|id| words[id][0] > 0.));
+    }
 }

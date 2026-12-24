@@ -633,7 +633,11 @@ impl ApplicationHandler<Notice> for Host {
         let start = Instant::now();
         let attrs = Window::default_attributes()
             .with_visible(false)
-            .with_title(concat!("SkyArc   /   Dev   ", env!("CARGO_PKG_VERSION"), "   /   Build 165"))
+            .with_title(if cfg!(any()) {
+                "SkyArc   /   Arc 49   /   Dev 214"
+            } else {
+                concat!("SkyArc   /   Dev   ", env!("CARGO_PKG_VERSION"), "   /   Build 165")
+            })
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());
@@ -717,6 +721,13 @@ impl ApplicationHandler<Notice> for Host {
 }
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // Finder starts the standalone model preview in a live flight, not a replay.
+    #[cfg(any())]
+    let args = if args.iter().all(|a| a.starts_with("-psn_")) {
+        ["--live", "--day", "--follow"].map(String::from).to_vec()
+    } else {
+        args
+    };
     #[cfg(target_os = "macos")]
     if let Some(i) = args.iter().position(|x| x == "--studio") {
         let path = args.get(i + 1).expect("missing studio plan");

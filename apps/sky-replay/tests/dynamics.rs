@@ -63,9 +63,19 @@ fn takeoff_roundout_and_stop() {
 #[test]
 fn taxi_both_sides_and_stop() {
     for x in [744, 976, 1044, 1276] {
-        let src=format!("skyarc-1,3,1440,{x},25.84,7000,0,0,0,24,1,0,1\n0,0,0,0,plus,-\n300,0,0,0,minus,-\n540,0,0,0,B,-");
+        let src=format!("skyarc-1,3,1680,{x},25.84,7000,0,0,0,24,1,0,1\n0,0,0,0,plus,-\n300,0,0,0,minus,-\n540,0,0,0,B,-");
         let h = run(&src, Profile::Sim);
-        assert_eq!(h.len(), 1440);
-        assert!(h[480].extra[6] > 5. && h[1439].extra[6] < 0.3);
+        assert_eq!(h.len(), 1680);
+        assert!(h[480].extra[6] > 5.);
+        // Identical pedal timing, but Arc 49 reaches 27.5 m/s before braking
+        // and still has ~1.1 m/s at 12 s. Check both the approach and the hold.
+        let stop = if sky_sim::LIVE_NET_THRUST_GAIN > 1.0 {
+            assert!((26.0..29.0).contains(&h[539].extra[6]));
+            assert!(h[1439].extra[6] < 1.3);
+            1559
+        } else {
+            1439
+        };
+        assert!(h[stop..].iter().all(|t| t.extra[6] < 0.3));
     }
 }

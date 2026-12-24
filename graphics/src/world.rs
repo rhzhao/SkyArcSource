@@ -102,11 +102,37 @@ pub struct Mesh {
     lamps: Vec<glam::Vec4>,
     pub street_trees: Vec<Vertex>,
 }
+/// Airframe levels: full, medium (distant view and cockpit exterior) and
+/// coarse (shadow, mirror and ray proxy). Every pass reads this one set.
+#[cfg(not(any()))]
+const AIRFRAME: [&[u8]; 3] = [
+    include_bytes!("../assets/arc09.mesh") as &[u8],
+    include_bytes!("../assets/arc09-lod1.mesh") as &[u8],
+    include_bytes!("../assets/arc09-lod2.mesh") as &[u8],
+];
+/// Paint w offset of rigid vertices (air.wgsl returns early at w >= 100).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const RIGID: f32 = 100.;
+
+/// Keep this in step with articulate() before classifying cutout materials.
+#[cfg(any(feature = "apple-native", test))]
+pub(crate) fn skin_finish(w: f32) -> f32 {
+    if w >= RIGID { w - RIGID } else { w }
+}
+pub(crate) fn flight_deck() -> Mesh {
+    #[cfg(not(any()))]
+    let bytes = include_bytes!("../assets/cabin.mesh");
+    decode(bytes)
+}
 pub fn aircraft() -> Mesh {
-    decode(include_bytes!("../assets/arc09.mesh"))
+    decode(AIRFRAME[0])
+}
+pub(crate) fn medium_aircraft() -> Mesh {
+    decode(AIRFRAME[1])
 }
 // Flush, segmented formation strips follow the taper of the upper wing.
 // Navigation lenses are visible across the wing edge, including from below.
+#[cfg(not(any()))]
 pub(crate) fn outfit() -> Mesh {
     let mut m = decode(include_bytes!("../assets/outfit.mesh"));
     for side in [-1., 1.] {
@@ -132,7 +158,7 @@ pub(crate) fn outfit() -> Mesh {
 /// Complete the trimmed rear silhouette for the shadow and reflection
 /// passes. Keep the landing gear optional, regardless of the outfit order.
 pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
-    let mut m = decode_parts(include_bytes!("../assets/arc09-lod2.mesh"), 0..3);
+    let mut m = decode_parts(AIRFRAME[2], 0..3);
     let mut remap = vec![u32::MAX; details.vertices.len()];
     for tri in details.indices.chunks_exact(3) {
         let part = details.vertices[tri[0] as usize].part;
@@ -153,7 +179,7 @@ pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
     // its moving shadow can miss the wheel by half a metre. Decode only
     // the articulated groups of the medium mesh. Raster, the software
     // tree and the hardware vehicle AS consume this same ordered range.
-    let gear = decode_parts(include_bytes!("../assets/arc09-lod1.mesh"), 3..u32::MAX);
+    let gear = decode_parts(AIRFRAME[1], 3..u32::MAX);
     let first = m.vertices.len() as u32;
     m.vertices.extend(gear.vertices);
     m.indices.extend(gear.indices.into_iter().map(|v| first + v));
@@ -990,6 +1016,7 @@ mod tests {
             .iter()
             .all(|v| v.part != 2. && Vec3::from(v.n).is_normalized()));
     }
+    #[cfg(not(any()))]
     #[test]
     fn moving_tail_is_two_whole_shells_on_all_levels() {
         for bytes in [
@@ -1014,6 +1041,7 @@ mod tests {
             assert!(limits.iter().all(|&(a, b)| a < 4. && b > 7.5));
         }
     }
+    #[cfg(not(any()))]
     #[test]
     fn swept_deck_is_complete_on_every_pass() {
         let details = outfit();
@@ -1083,6 +1111,7 @@ mod tests {
             }
         }
     }
+    #[cfg(not(any()))]
     #[test]
     fn mesh_integrity() {
         let m = aircraft();
@@ -1109,5 +1138,30 @@ mod tests {
         }
         assert!(detail.indices.len() > 30000);
     }
+    /// The air.wgsl early return keys on paint w alone. Both the default
+    /// and the Arc49 shader path depend on this split.
+    #[test]
+    fn rigid_tag_matches_the_selected_airframe() {
+        let shader = include_str!("../shaders/air.wgsl");
+        assert!(shader.contains("if v.c.w>=100. {"));
+        assert!(shader.contains("vec4f(v.c.rgb,v.c.w-100.)"));
+        assert!(shader.contains("select(v.part,1.,v.part==0.)"));
+        assert!(shader.contains("if x>3.8 && s.occlusion.x<.5 {"));
+        // Native skin_fs strips exactly these two discards from air_fs.
+        assert!(shader.contains("\n if !at_night() && (abs(s.paint.w-10.)"));
+        assert!(shader.contains("\n if g.seat.w>.5 && g.origin.w<.5 && (glass ||"));
+        let rigid = |v: &Vertex| v.paint[3] >= RIGID;
+        let detail = outfit();
+        let proxy = aircraft_proxy(&detail);
+        if cfg!(any()) {
+            assert!(detail.vertices.iter().any(rigid));
+            assert!(proxy.vertices.iter().filter(|v| v.part <= 2.).all(rigid));
+        } else {
+            for bytes in AIRFRAME {
+                assert!(!decode(bytes).vertices.iter().any(rigid));
+            }
+            assert!(!detail.vertices.iter().any(rigid));
+            assert!(!proxy.vertices.iter().any(rigid));
+        }
+    }
 }
-

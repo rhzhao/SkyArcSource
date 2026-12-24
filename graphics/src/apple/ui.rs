@@ -894,7 +894,7 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     c.text("天弧", Wt::Bold, 40.0, x, y + 22.0 * k, Al::L, INK);
     y += 62.0 * k;
     c.text(
-        "SKYARC   /   APPLE  A1   164",
+        concat!("SKYARC   /   APPLE  A1   ", env!("CARGO_PKG_VERSION")),
         Wt::Light,
         13.0,
         x + 2.0,
@@ -929,7 +929,7 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
         Style::Plain,
         Some(Action::Map),
     );
-    let craft = if s.drone { "无人机" } else { "固定翼" };
+    let craft = if s.drone { "无人机" } else if cfg!(any()) { "Arc 49" } else { "固定翼" };
     c.button(
         R::new(x + hw + gap, y, hw, bh * 0.86),
         craft,

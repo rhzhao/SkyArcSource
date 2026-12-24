@@ -2,9 +2,31 @@
 //! Exact port of the effective (patched) AeroPropulsionGear.c and the
 //! compressed cold-start sequence `sky_start_phase` from airmass.c.
 //! f32 operation order follows the C source; no fused multiply-add.
+use crate::atmosphere::Flow;
 use crate::math::{clamp, Vec3};
 use crate::types::{Air, Body, Gear, Thruster};
 use crate::{Ground, G};
+
+/// Arc 49 installed net thrust relative to Arc 07, applied as engine air
+/// mass flow so gross thrust, ram drag and fuel flow scale together.
+pub(crate) const ARC49_NET_THRUST_GAIN: f32 = 1.12;
+
+/// Net-thrust multiplier of live LocalFlow gameplay in this build: 1.12 with
+/// the `arc49` feature (Arc 49), otherwise exactly 1 (Arc 07).
+pub const LIVE_NET_THRUST_GAIN: f32 = if cfg!(feature = "arc49") {
+    ARC49_NET_THRUST_GAIN
+} else {
+    1.0
+};
+
+/// Live gameplay only: Legacy and Reference160 air keep the recorded engine.
+pub(crate) fn net_thrust_gain(flow: Flow) -> f32 {
+    if flow == Flow::Local {
+        LIVE_NET_THRUST_GAIN
+    } else {
+        1.0
+    }
+}
 
 /// `AERO_DEFAULT_DT`, a single-rounded f32 quotient as in the C header.
 const DEFAULT_DT: f32 = 1.0 / 120.0;
@@ -166,6 +188,23 @@ pub(crate) fn force(
     beta: f32,
     commit: bool,
 ) -> Vec3 {
+    let gain = net_thrust_gain(a.flow);
+    force_with_gain(t, a, tas, mach, alpha, beta, commit, gain)
+}
+
+/// `force` with an explicit lit-engine mass-flow gain. A windmilling engine
+/// keeps the Arc 07 drag. A gain of 1 reproduces the original bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn force_with_gain(
+    t: &mut Thruster,
+    a: &Air,
+    tas: f32,
+    mach: f32,
+    alpha: f32,
+    beta: f32,
+    commit: bool,
+    gain: f32,
+) -> Vec3 {
     let m = sanitize_mach(mach);
     let v0 = if tas.is_finite() && tas > 0.0 {
         tas
@@ -205,6 +244,11 @@ pub(crate) fn force(
 
     let m_dot_air =
         m_dot_design * (delta_t2 / 0.988) * corr_flow * airflow_spool_frac * a.heat.mass_factor;
+    let m_dot_air = if t.flamed_out {
+        m_dot_air
+    } else {
+        m_dot_air * gain
+    };
 
     // 4. C-D nozzle expansion and gross thrust.
     let ve_dry_sl = t.max_dry_thrust_sl_n / m_dot_design;
@@ -501,6 +545,119 @@ mod tests {
         let f = force(&mut t, &sea_level(), 0.0, 0.0, 0.0, 0.0, true);
         assert!((t.current_thrust_n - 100_000.0).abs() < 100.0);
         assert!(f.z < 0.0 && f.x == 0.0);
+    }
+
+    fn air(flow: Flow) -> Air {
+        Air {
+            flow,
+            ..sea_level()
+        }
+    }
+
+    /// Dry partial, military and full afterburner.
+    fn lit_states() -> [(f32, f32); 3] {
+        [(0.6, 0.0), (1.0, 0.0), (1.0, 1.0)]
+    }
+
+    const MACHS: [f32; 7] = [0.0, 0.2, 0.5, 0.8, 0.95, 1.2, 1.6];
+
+    fn run(flow: Flow, spool: f32, ab: f32, mach: f32, gain: Option<f32>) -> (Thruster, Vec3) {
+        let a = air(flow);
+        let mut t = engine();
+        t.current_spool = spool;
+        t.afterburner_ratio = ab;
+        let tas = mach * a.speed_of_sound_mps;
+        let f = match gain {
+            Some(g) => force_with_gain(&mut t, &a, tas, mach, 0.05, 0.0, true, g),
+            None => force(&mut t, &a, tas, mach, 0.05, 0.0, true),
+        };
+        (t, f)
+    }
+
+    fn bits(t: &Thruster, f: Vec3) -> [u32; 10] {
+        [
+            t.gross_thrust_n,
+            t.ram_drag_n,
+            t.current_thrust_n,
+            t.air_mass_flow_kg_s,
+            t.fuel_flow_kg_s,
+            t.instant_tsfc,
+            t.inlet_recovery_eta,
+            f.x,
+            f.y,
+            f.z,
+        ]
+        .map(f32::to_bits)
+    }
+
+    #[test]
+    fn arc49_gain_scales_net_thrust_at_every_throttle_and_speed() {
+        for (spool, ab) in lit_states() {
+            for mach in MACHS {
+                let (b, fb) = run(Flow::Local, spool, ab, mach, Some(1.0));
+                let (n, fnew) = run(Flow::Local, spool, ab, mach, Some(ARC49_NET_THRUST_GAIN));
+                let tol = 2e-6 * (b.gross_thrust_n + b.ram_drag_n) + 1e-3;
+                let want = b.current_thrust_n * 1.12;
+                assert!(
+                    (n.current_thrust_n - want).abs() <= tol,
+                    "net {spool} {ab} M{mach}: {} vs {want}",
+                    n.current_thrust_n
+                );
+                assert!((n.gross_thrust_n / b.gross_thrust_n - 1.12).abs() < 1e-6);
+                if mach > 0.0 {
+                    assert!((n.ram_drag_n / b.ram_drag_n - 1.12).abs() < 1e-6);
+                }
+                assert!((fnew.z - fb.z * 1.12).abs() <= tol);
+                // Inlet, spool and the thrust-specific fuel consumption are unchanged.
+                assert_eq!(n.inlet_recovery_eta, b.inlet_recovery_eta);
+                assert_eq!(n.instant_tsfc, b.instant_tsfc);
+                assert!(n.fuel_flow_kg_s > b.fuel_flow_kg_s);
+                assert!(n.fuel_flow_kg_s <= b.fuel_flow_kg_s * 1.12 * (1.0 + 1e-6));
+            }
+        }
+        // Afterburner adds the same 12 % on top of military power.
+        let (mil, _) = run(Flow::Local, 1.0, 0.0, 0.0, Some(1.12));
+        let (ab, _) = run(Flow::Local, 1.0, 1.0, 0.0, Some(1.12));
+        assert!((mil.current_thrust_n - 112_000.0).abs() < 120.0);
+        assert!(ab.current_thrust_n > mil.current_thrust_n * 1.3);
+    }
+
+    #[test]
+    fn unit_gain_and_old_flows_reproduce_arc07_bit_for_bit() {
+        for (spool, ab) in lit_states() {
+            for mach in MACHS {
+                let (b, fb) = run(Flow::Local, spool, ab, mach, Some(1.0));
+                for flow in [Flow::Legacy, Flow::Reference] {
+                    let (o, fo) = run(flow, spool, ab, mach, None);
+                    let (r, fr) = run(flow, spool, ab, mach, Some(1.0));
+                    assert_eq!(bits(&o, fo), bits(&r, fr), "{flow:?} M{mach}");
+                }
+                let (l, fl) = run(Flow::Local, spool, ab, mach, None);
+                if cfg!(feature = "arc49") {
+                    let (n, fnew) = run(Flow::Local, spool, ab, mach, Some(1.12));
+                    assert_eq!(bits(&l, fl), bits(&n, fnew));
+                } else {
+                    assert_eq!(bits(&l, fl), bits(&b, fb));
+                }
+            }
+        }
+        assert_eq!(net_thrust_gain(Flow::Legacy), 1.0);
+        assert_eq!(net_thrust_gain(Flow::Reference), 1.0);
+        let live = 1.0;
+        assert_eq!(net_thrust_gain(Flow::Local), live);
+        assert_eq!(LIVE_NET_THRUST_GAIN, live);
+    }
+
+    #[test]
+    fn windmilling_drag_keeps_arc07_value() {
+        let a = air(Flow::Local);
+        let mut t = engine();
+        update(&mut t, 1.0, 0.0, 0.0, &a, 0.8, false, true, 0.0);
+        let mut u = t;
+        let tas = 0.8 * a.speed_of_sound_mps;
+        let fb = force_with_gain(&mut t, &a, tas, 0.8, 0.0, 0.0, true, 1.0);
+        let fnew = force_with_gain(&mut u, &a, tas, 0.8, 0.0, 0.0, true, 1.12);
+        assert_eq!(bits(&t, fb), bits(&u, fnew));
     }
 
     #[test]

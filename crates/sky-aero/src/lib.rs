@@ -13,6 +13,7 @@ mod surface;
 mod telemetry;
 mod types;
 use math::{Quat, Vec3};
+pub use propulsion::LIVE_NET_THRUST_GAIN;
 use types::{Inputs, Model};
 pub use types::{Rig, Role};
 // Rounded design input from the old replays. Changing to π/4 alters the controls.

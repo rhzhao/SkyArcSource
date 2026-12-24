@@ -1028,7 +1028,7 @@ impl Client {
         }
         let fly = self.session.is_some()
             && !self.ui.paused
-            && (self.active || self.tour.is_some() || self.trial.is_some())
+            && (self.active || self.tour.is_some())
             && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
             return;
@@ -1040,9 +1040,8 @@ impl Client {
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.trial=None;
-                    self.gpu.drain();
-                    std::process::exit(0);
+                    self.trial = None;
+                    self.action(Action::Home);
                 }
                 return;
             }
@@ -1104,15 +1103,16 @@ impl Client {
                 self.dirty = true;
             }
             let f = s.sample();
-            let (eye, local) = camera::flight(&f, self.ui.view, self.orbit, w / h);
-            let (eye, local) = self
-                .trial
-                .as_ref()
-                .map_or((eye, local), |t| t.pose.camera(w / h));
+            let (eye, local, view) = if let Some(t) = &self.trial {
+                t.camera(&f, w / h)
+            } else {
+                let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
+                (eye, vp, self.ui.view)
+            };
             v.eye = eye;
             v.vp = local;
             v.pose = f;
-            v.camera = self.ui.view;
+            v.camera = view;
             self.ui.flight_values(s.cur());
             self.ui.weather = s.weather;
             self.ui.range = s.visibility;

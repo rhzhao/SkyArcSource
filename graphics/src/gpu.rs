@@ -135,7 +135,8 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
         }
         return shader.into();
     }
-    SCENE.into()
+    #[cfg(not(any()))]
+    { SCENE.into() }
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -906,7 +907,8 @@ impl Renderer {
             ],
         );
         let twilight = bytes_map(gpu, world::lighting::CLOUD_SIDE, w::TextureFormat::Rg8Unorm, world::lighting::CLOUDS);
-        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask,twilight };
+        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask,twilight,
+        };
         let base=&shared.base;
         let group=shared.group(d,&uniforms,&blocks,&crowns);
         let mirror_buf = array(
@@ -1170,10 +1172,10 @@ impl Renderer {
             canopy,
             medium: (!drone && atlas.is_none()).then(|| Geometry::upload(
                 d,
-                world::decode(include_bytes!("../assets/arc09-lod1.mesh")),
+                world::medium_aircraft(),
             )),
             proxy: Geometry::upload(d, proxy),
-            deck: (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::decode(include_bytes!("../assets/cabin.mesh")))),
+            deck: (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::flight_deck())),
             deck_pipe,
             glass_pipe,
             windscreen,
@@ -1950,7 +1952,7 @@ impl Renderer {
 #[test]
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
-        SCENE,
+        scene_source().as_ref(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
