@@ -1164,7 +1164,7 @@ impl Renderer {
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
+                            Some(module) if pages::has(fs) => module,
                             _ => &shader,
                         },
                         entry_point: Some(fs),
@@ -1226,7 +1226,9 @@ impl Renderer {
         // concurrently on first open. Leave the frame loop single-threaded.
         let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
-                let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
+                let land = scope.spawn(|| {
+                    pipe("land_vs", if night_only { "land_fs" } else { pages::GROUND }, &packed, false)
+                });
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
                 let water = scope.spawn(|| {
