@@ -77,6 +77,7 @@ pub(super) struct Geometry {
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
     pub facade: bool,
+    pub frustum: Option<super::frustum::Frustum>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -87,6 +88,7 @@ impl Geometry {
         Self::page(d, m, compact)
     }
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+        let frustum=facade.then(||super::frustum::Frustum::new(&m));
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
@@ -114,6 +116,7 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
             above_water,
+            frustum,
             facade,
         })
     }

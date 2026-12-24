@@ -116,7 +116,7 @@ impl Trial {
                 .unwrap_or(1)
                 .clamp(1, 61);
             if !matches!(mode, "stages" | "photos" | "timing")
-                || !arms.bytes().all(|v| b"ANTBCZY".contains(&v))
+                || !arms.bytes().all(|v| b"AFGSMBL".contains(&v))
                 || arms.len() > 24
                 || (!photos && series != 1)
             {

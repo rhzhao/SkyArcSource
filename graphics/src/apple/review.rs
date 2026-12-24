@@ -566,7 +566,11 @@ fn shader_cycle() {
     let variants = env::var("SKYARC_CANDIDATES").unwrap();
     assert!(!variants.is_empty());
     if mode != "time" {
-        assert_eq!(variants.len(), 1, "one sweep per process to match terrain history");
+        assert_eq!(
+            variants.len(),
+            1,
+            "one sweep per process to match terrain history"
+        );
     }
     let reps = if mode == "time" { 4 } else { 1 };
     let frames = if mode == "time" {
@@ -597,6 +601,7 @@ fn shader_cycle() {
         if counters {
             setup_passes(&d);
         }
+        let libs=variants.contains(['F','G','S','M']).then(||super::urban::Libraries::new(&d).unwrap());
         for period in 0..4 {
             let selected = ids
                 .iter()
@@ -606,14 +611,17 @@ fn shader_cycle() {
             if selected.is_empty() {
                 continue;
             }
+            if let Some(lib)=&libs{
+                scene.specialized[period]=Some(super::urban::City::build(&d,lib,super::urban::TIMES[period]).unwrap());
+            }
             for candidate in variants.chars() {
-                assert!("ANTCBHXZY".contains(candidate));
+                assert!("ANTCBHXZYFGSMU".contains(candidate));
                 let name = if "NT".contains(candidate) {
                     format!("{candidate}{period}")
                 } else {
                     candidate.to_string()
                 };
-                let mut other = (candidate != 'A' || mode == "time").then(|| {
+                let mut other = (!"FGSMU".contains(candidate) && (candidate != 'A' || mode == "time")).then(|| {
                     let src = fs::read_to_string(root.join(format!("{name}.metal"))).unwrap();
                     let start = Instant::now();
                     let program =
@@ -677,6 +685,7 @@ fn shader_cycle() {
                             };
                             for (slot, &use_other) in order.iter().enumerate() {
                                 let tag = if use_other { candidate } else { 'A' };
+                                scene.urban_arm=if tag=='U'{b'B'}else if tag=='B'{b'A'}else{tag as u8};
                                 if let Some(o) = other.as_mut().filter(|_| use_other) {
                                     scene.swap_experiment(o);
                                 }

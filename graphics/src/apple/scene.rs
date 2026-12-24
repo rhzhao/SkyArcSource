@@ -44,7 +44,8 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    pub(super) iso:u8, diagnostic: Vec<(u8,u8,Programs)>,
+    pub(super) urban_arm:u8,
+    pub(super) specialized: [Option<super::urban::City>;4],
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     cover: super::mirror_crop::Cover,
@@ -173,22 +174,28 @@ fn send(e: &Encoder, u: &Uniforms) {
     e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
     e.set_fragment_bytes(1, data.len() as u64, data.as_ptr().cast());
 }
+fn submit(m:&Geometry,e:&Encoder,ix:Range<u32>,restrict:Option<(Vec3,&[Vec4;4])>){
+    if let (Some(f),Some((origin,sides)))=(&m.frustum,restrict){
+        f.runs(ix,origin,sides,|ix|m.draw(e,ix));
+    }else{m.draw(e,ix)}
+}
 fn subset<'a>(
     m: &Geometry,
     e: &Encoder,
     tiles: &'a [Tile],
+    restrict:Option<(Vec3,&[Vec4;4])>,
     mut visible: impl FnMut(&'a Tile) -> bool,
 ) {
     let mut ix: Range<u32> = 0..0;
     for t in tiles.iter().filter(|t| visible(t)) {
         if ix.end != t.far.start {
-            m.draw(e, ix);
+            submit(m,e,ix,restrict);
             ix = t.far.clone()
         } else {
             ix.end = t.far.end;
         }
     }
-    m.draw(e, ix);
+    submit(m,e,ix,restrict);
 }
 // Same uniforms, material functions, depth state and triangle order as
 // the clipped pass. Only use the no-discard entry when every primitive
@@ -198,6 +205,7 @@ fn reflected_runs(
     e: &Encoder,
     tiles: &[Tile],
     flags: &[bool],
+    restrict:Option<(Vec3,&[Vec4;4])>,
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
     visible: impl FnMut(&Tile) -> bool,
@@ -208,7 +216,7 @@ fn reflected_runs(
             e.set_render_pipeline_state(if dry { opaque } else { clipped });
             mode = Some(dry);
         }
-        m.draw(e, ix);
+        submit(m,e,ix,restrict);
     });
 }
 
@@ -346,16 +354,13 @@ impl Scene {
 
         let flags=std::env::args().collect::<Vec<_>>();
         let option=|name:&str| flags.windows(2).find(|w| w[0]==name).map_or("",|w|w[1].as_str());
-        let mut diagnostic=Vec::new();
-        for x in option("--isolate").bytes().chain(option("--flight-arm").bytes()){
-            if x==b'A'{continue}
-            for period in 0..4u8{
-                if !b"NT".contains(&x) && period>0 {continue}
-                if b"NT".contains(&x) && !option("--shots").is_empty() && !option("--shots").split(',').filter_map(|n| n.parse::<u8>().ok()).any(|n|n>0&&(n-1)/14==period) {continue}
-                if diagnostic.iter().any(|&(a,p,_)|a==x&&p==period){continue}
-                let pipes=objc::rc::autoreleasepool(||Programs::diagnostic(d,x,period))?;
-                diagnostic.push((x,period,pipes));
-                eprintln!("ISO ready {} period={}",x as char,period);
+        let mut cache:[Option<super::urban::City>;4]=Default::default();
+        if option("--isolate").bytes().chain(option("--flight-arm").bytes()).any(|x|b"FGSM".contains(&x)){
+            let lib=super::urban::Libraries::new(d)?;
+            for period in 0..4{
+                if !option("--shots").is_empty() && !option("--shots").split(',').filter_map(|n| n.parse::<usize>().ok()).any(|n|n>0&&(n-1)/14==period){continue}
+                cache[period]=Some(objc::rc::autoreleasepool(||super::urban::City::build(d,&lib,super::urban::TIMES[period]))?);
+                eprintln!("ISO prepared {period}");
             }
         }
         let sampler = SamplerDescriptor::new();
@@ -369,7 +374,9 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
-            iso:b'A',diagnostic, mist_test: MistTest::Normal,
+            urban_arm:b'A',
+            specialized:cache,
+            mist_test: MistTest::Normal,
             full_mirror: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
@@ -545,12 +552,7 @@ impl Scene {
             .rt
             .as_ref()
             .filter(|_| v.rays && v.quality != 0 && !v.preview);
-        let pipes=if self.iso==b'A' {
-            hardware.map_or(&self.raster,|(p,_)|p)
-        }else{
-            assert!(hardware.is_some());
-            &self.diagnostic.iter().find(|(x,p,_)|*x==self.iso && (!b"NT".contains(x)||*p==v.period)).unwrap().2
-        };
+        let pipes = hardware.map_or(&self.raster, |(p, _)| p);
         let quality = if v.preview || v.quality == 0 {
             -1
         } else {
@@ -558,11 +560,11 @@ impl Scene {
         };
         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
         u.page = [7.3, 0., 0., 1.];
-        if self.iso!=b'A'{
-            assert_eq!(u.optics[..2],[1.,1.]);
-            assert_eq!(u.sun[3],[1.,0.24,0.12,0.][v.period as usize]);
-            assert_eq!(u.canopy_origin[3],if v.period==2 {31.} else {0.});
-        }
+        let city=self.specialized[v.period as usize].as_ref().filter(|p|hardware.is_some() && !map && p.matches(&u));
+        if b"FGSM".contains(&self.urban_arm) {assert!(city.is_some())}
+        let main=city.filter(|_|b"FGS".contains(&self.urban_arm));
+        let mirror=city.filter(|_|b"FGM".contains(&self.urban_arm));
+        let restrict=b"BG".contains(&self.urban_arm) && !map;
         if self.mist_test == MistTest::Clear {
             u.aero[0] = 0.;
             u.pulse = [0.; 4];
@@ -659,7 +661,7 @@ impl Scene {
                 } else {
                     &pipes.district
                 });
-                subset(m, e, &m.scenery, |t| {
+                subset(m, e, &m.scenery,None, |t| {
                     m.casters.contains(&t.far.start) && visible(&sides, t)
                 });
             }
@@ -679,7 +681,7 @@ impl Scene {
                     key.mark(tile.id);
                 }
             }
-            if self.leaves.as_ref() != Some(&key) {
+            if self.urban_arm==b'L' || self.leaves.as_ref() != Some(&key) {
                 let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -739,15 +741,16 @@ impl Scene {
 
             for m in &self.city {
                 let (opaque, clipped) = if m.facade {
-                    (&pipes.facade, &pipes.facade_mirror)
+                    mirror.map_or((&pipes.facade, &pipes.facade_mirror), |p|(&p.reflected_facade,&p.clipped_facade))
                 } else {
-                    (&pipes.town, &pipes.mirror_land)
+                    mirror.map_or((&pipes.town, &pipes.mirror_land),|p|(&p.reflected_town,&p.clipped_town))
                 };
                 reflected_runs(
                     m,
                     e,
                     &m.scenery,
                     &m.above_water.scenery,
+                    restrict.then_some((s.p,&sides)),
                     opaque,
                     clipped,
                     |t| visible(&sides, t) && range(t, 0.18),
@@ -762,7 +765,7 @@ impl Scene {
                     &self.land,
                     e,
                     tiles,
-                    flags,
+                    flags,None,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
                     |t| visible(&sides, t),
@@ -819,8 +822,8 @@ impl Scene {
             1.
         };
         for m in &self.city {
-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { &pipes.town });
-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+            e.set_render_pipeline_state(if m.facade { main.map_or(&pipes.facade,|p|&p.facade) } else { main.map_or(&pipes.town,|p|&p.town) });
+            subset(m, e, &m.scenery,restrict.then_some((s.p,&clip)), |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
             None
@@ -840,9 +843,9 @@ impl Scene {
             )
         };
         e.set_render_pipeline_state(&pipes.ridge);
-        subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
+        subset(&self.land, e, &self.land.scenery,None, |t| visible(&clip, t));
         let mut fine = Vec::with_capacity(geometry::SLOTS);
-        subset(&self.land, e, &self.land.tiles, |t| {
+        subset(&self.land, e, &self.land.tiles,None, |t| {
             if !visible(&clip, t) {
                 return false;
             }
@@ -854,7 +857,7 @@ impl Scene {
             }
             true
         });
-        e.set_render_pipeline_state(&pipes.land);
+        e.set_render_pipeline_state(main.map_or(&pipes.land,|p|&p.land));
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }

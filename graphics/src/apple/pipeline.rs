@@ -76,6 +76,12 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     Some(desc)
 }
 fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
+    make_pair(d,lib,vs,fs,alpha,lib,None)
+}
+pub(super) fn specialized(d:&DeviceRef,base:&LibraryRef,fragment:&LibraryRef,vs:&str,fs:&str,values:FunctionConstantValues)->Result<Pipe,String>{
+    make_pair(d,base,vs,fs,false,fragment,Some(values))
+}
+fn make_pair(d:&DeviceRef,lib:&LibraryRef,vs:&str,fs:&str,alpha:bool,fragment:&LibraryRef,values:Option<FunctionConstantValues>)->Result<Pipe,String>{
     let p = RenderPipelineDescriptor::new();
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
@@ -84,7 +90,7 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
-        p.set_fragment_function(Some(&*lib.get_function(fs, None)?));
+        p.set_fragment_function(Some(&*fragment.get_function(fs, values)?));
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
@@ -171,25 +177,6 @@ impl Programs {
         Self::compile(d, true, src)
     }
 
-
-    pub(super) fn diagnostic(d:&DeviceRef, arm:u8, period:u8)->Result<Self,String>{
-        let src=match (arm,period){
-            (b'N', 0) => include_str!("N0.metal"),
-(b'N', 1) => include_str!("N1.metal"),
-(b'N', 2) => include_str!("N2.metal"),
-(b'N', 3) => include_str!("N3.metal"),
-(b'T', 0) => include_str!("T0.metal"),
-(b'T', 1) => include_str!("T1.metal"),
-(b'T', 2) => include_str!("T2.metal"),
-(b'T', 3) => include_str!("T3.metal"),
-(b'B', 0) => include_str!("B.metal"),
-(b'C', 0) => include_str!("C.metal"),
-(b'Z', 0) => include_str!("Z.metal"),
-(b'Y', 0) => include_str!("Y.metal"),
-            _=>return Err("unknown diagnostic pipeline".into()),
-        };
-        Self::compile(d,true,src)
-    }
     fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;

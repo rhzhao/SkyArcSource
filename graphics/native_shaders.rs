@@ -339,7 +339,25 @@ pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {
-        fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
+        let original = compile(&scene(rt), rt);
+        fs::write(dir.join(format!("{name}.metal")), &original).unwrap();
+        if rt {
+            // Same Naga body and RT calls. Only whole-component reads are fixed.
+            // Keep the original library (including its vertex functions) intact.
+            let mut city = original.replacen("using metal::uint;", r#"using metal::uint;
+constant float skySunGain [[function_constant(0)]];
+constant float skyLookBits [[function_constant(1)]];
+constant float skyReflected [[function_constant(2)]];"#,1);
+            for (uniform, value) in [
+                ("sun.w", "skySunGain"), ("canopy_origin.w", "skyLookBits"),
+                ("origin.w", "skyReflected"), ("optics.x", "1.0f"), ("optics.y", "1.0f"),
+            ] {
+                let from = format!(" = g.{uniform};");
+                assert!(city.contains(&from),"missing {from}");
+                city = city.replace(&from,&format!(" = {value};"));
+            }
+            fs::write(dir.join("city.metal"), city).unwrap();
+        }
     }
     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
 }
