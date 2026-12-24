@@ -22,3 +22,6 @@ pub mod studio;
 
 #[cfg(all(any(target_os="macos",target_os="ios"),not(feature="survey143")))]
 mod atlas;
+
+#[cfg(all(feature="apple-native", any(target_os="macos",target_os="ios"),not(feature="survey143")))]
+pub mod apple;

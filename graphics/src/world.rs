@@ -1076,3 +1076,6 @@ mod tests {
         assert!(detail.indices.len() > 30000);
     }
 }
+
+#[cfg(all(feature="apple-native", any(target_os="macos",target_os="ios"),not(feature="survey143")))]
+pub mod apple;
