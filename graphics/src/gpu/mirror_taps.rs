@@ -38,6 +38,7 @@
 //!    by requiring `mirror_dim[0] >= 384` (`0.002 - 0.0005 = 0.0015 > 0.5/384`).
 use crate::world::{Tile, Vertex, NODES, SPAN};
 use glam::{Mat4, UVec2, Vec2, Vec3, Vec4};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SIZE: usize = 768;
 const HALF: f32 = SIZE as f32 * 16.;
@@ -56,6 +57,12 @@ const BUDGET: u32 = 6_000;
 pub(super) const MIN_CULL_INDICES: u32 = 1536;
 /// Angular safety margin (rad) covering 2x the 1e-4 rad optical-center tolerance.
 const RAY_EPS: f32 = 2e-4;
+/// 8x8 direct-mapped per-`Cover` lock-free verification table (64 x 8 B = 512 B)
+/// storing `(cell_tag, proven_refined_top)` for `Cover::above()`. Zero lighting
+/// data; zero intra-block collisions in any 8x8 (256 m x 256 m) neighborhood.
+const MEMO_SHIFT: usize = 3;
+const MEMO_SIDE: usize = 1 << MEMO_SHIFT;
+const MEMO_LEN: usize = MEMO_SIDE * MEMO_SIDE;
 
 const UNKNOWN: [f32; 6] = [f32::NAN; 6];
 
@@ -150,14 +157,32 @@ fn bank(x: f32, z: f32) -> bool {
         })
 }
 
-/// Check that a 32 m cell's rendered surface (including 2 m `coast_post`
-/// refinement on the loaded survey) stays strictly below `limit`.
-fn cell_below_loaded(i: usize, j: usize, limit: f32) -> bool {
+const fn memo_slot(i: usize, j: usize) -> usize {
+    (i & (MEMO_SIDE - 1)) | ((j & (MEMO_SIDE - 1)) << MEMO_SHIFT)
+}
+
+const fn memo_tag(i: usize, j: usize) -> u32 {
+    (j * SIZE + i + 1) as u32
+}
+
+fn pack_memo(tag: u32, top: f32) -> u64 {
+    ((tag as u64) << 32) | (top.to_bits() as u64)
+}
+
+/// Scan a 32 m cell's rendered 2 m `coast_post` vertices on the loaded survey.
+/// Returns `Some(top)` (`-inf` when no 16 m subcell refines, otherwise the
+/// exact finite maximum across all refined vertices) iff every refined vertex
+/// is finite and strictly below `limit`; returns `None` immediately on failure.
+fn cell_max_below_loaded(i: usize, j: usize, limit: f32) -> Option<f32> {
+    if !limit.is_finite() {
+        return None;
+    }
     let heights = sky_world::relief::grid();
     let origin = ((SPAN - HALF) / 16.) as usize;
     let start = (origin + 2 * j) * NODES + origin + 2 * i;
-    (0..2).all(|sz| {
-        (0..2).all(|sx| {
+    let mut top = f32::NEG_INFINITY;
+    for sz in 0..2 {
+        for sx in 0..2 {
             let k = start + sz * NODES + sx;
             let (a, b) = (
                 (i * 32 + sx * 16) as f32 - HALF,
@@ -170,17 +195,23 @@ fn cell_below_loaded(i: usize, j: usize, limit: f32) -> bool {
                 heights[k + NODES + 1],
             ];
             if !sky_world::relief::refine(a, b, h) {
-                return true;
+                continue;
             }
-            (0..81).all(|p| {
+            for p in 0..81 {
                 let y = sky_world::relief::coast_post(
                     a + (p % 9) as f32 * 2.,
                     b + (p / 9) as f32 * 2.,
                 );
-                y.is_finite() && y < limit
-            })
-        })
-    })
+                if !y.is_finite() || y >= limit {
+                    return None;
+                }
+                if y > top {
+                    top = y;
+                }
+            }
+        }
+    }
+    Some(top)
 }
 
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
@@ -212,7 +243,10 @@ pub(super) struct Cover {
     wet: Vec<u32>,
     peak: Vec<f32>,
     max_peak: f32,
-    survey_backed: bool,
+    /// Non-zero pointer to the immutable `sky_world::relief::grid()` slice that
+    /// constructed this `Cover`, or `0` for synthetic/non-survey instances.
+    survey_ptr: usize,
+    cell_memo: [AtomicU64; MEMO_LEN],
 }
 
 impl Cover {
@@ -294,7 +328,8 @@ impl Cover {
             wet,
             peak,
             max_peak: max_peak + 64.,
-            survey_backed: banks,
+            survey_ptr: if banks { heights.as_ptr() as usize } else { 0 },
+            cell_memo: [const { AtomicU64::new(0) }; MEMO_LEN],
         }
     }
 
@@ -327,31 +362,70 @@ impl Cover {
         }
     }
 
+    /// Lock-free per-`Cover` verification of a 32 m cell's refined 2 m vertices
+    /// against `limit`. Only reuses a proven passing `top` (`top < limit`) from
+    /// this exact `Cover` when `studio_active()` is false and `relief::grid()`
+    /// matches `self.survey_ptr`; any mismatch or unknown source falls back.
+    fn cell_below_memo(&self, i: usize, j: usize, limit: f32) -> bool {
+        if self.survey_ptr == 0
+            || i >= SIZE
+            || j >= SIZE
+            || !limit.is_finite()
+            || studio_active()
+            || self.survey_ptr != sky_world::relief::grid().as_ptr() as usize
+        {
+            return false;
+        }
+        let slot = memo_slot(i, j);
+        let tag = memo_tag(i, j);
+        let entry = self.cell_memo[slot].load(Ordering::Relaxed);
+        if (entry >> 32) as u32 == tag && f32::from_bits(entry as u32) < limit {
+            return true;
+        }
+        let Some(top) = cell_max_below_loaded(i, j, limit) else {
+            return false;
+        };
+        self.cell_memo[slot].store(pack_memo(tag, top), Ordering::Relaxed);
+        true
+    }
+
     /// Certify that the camera is strictly above the rendered terrain surface
     /// and that no terrain triangle can touch the near plane (`near_radius`).
     /// The 3x3 block guarantees >= 32 m horizontal clearance outside it, and
     /// >= `margin` vertical clearance inside it. Every refined subcell on the
     /// loaded survey is verified across all 81 2 m `coast_post` vertices
-    /// without relying on a 64 m coarse-peak skip threshold.
+    /// (memoized per-`Cover` in an 8x8 lock-free table without any 64 m coarse
+    /// skip threshold).
     fn above(&self, eye: Vec3, near_radius: f32) -> bool {
         if !near_radius.is_finite()
             || near_radius <= 0.
             || near_radius > 16.
+            || !eye.is_finite()
             || eye.y < 16.
             || eye.x.abs().max(eye.z.abs()) >= HALF - 66.
         {
             return false;
         }
+        if self.survey_ptr != 0
+            && (studio_active()
+                || self.survey_ptr != sky_world::relief::grid().as_ptr() as usize)
+        {
+            return false;
+        }
         let margin = (near_radius + 6.).max(8.);
+        let limit = eye.y - margin;
+        if !limit.is_finite() {
+            return false;
+        }
         let x = ((eye.x + HALF) / 32.) as usize;
         let z = ((eye.z + HALF) / 32.) as usize;
         (z - 1..=z + 1).all(|j| {
             (x - 1..=x + 1).all(|i| {
                 let p = self.peak[i + SIZE * j];
-                if !p.is_finite() || p >= eye.y - margin {
+                if !p.is_finite() || p >= limit {
                     return false;
                 }
-                !self.survey_backed || cell_below_loaded(i, j, eye.y - margin)
+                self.survey_ptr == 0 || self.cell_below_memo(i, j, limit)
             })
         })
     }
@@ -828,7 +902,8 @@ mod tests {
             wet,
             peak: vec![6.; SIZE * SIZE],
             max_peak: 4264.,
-            survey_backed: false,
+            survey_ptr: 0,
+            cell_memo: [const { AtomicU64::new(0) }; MEMO_LEN],
         }
     }
 
@@ -2420,5 +2495,246 @@ mod tests {
             }
         }
         assert!(culled > 50, "expected active culling ({culled})");
+    }
+
+    /// Positive & negative tests for the per-`Cover` lock-free 8x8 `cell_memo`:
+    /// - `Cover: Send + Sync` compile-time proof + multi-threaded `&Cover` check.
+    /// - Exact equivalence with uncached 81-vertex `coast_post` scan across higher,
+    ///   descending, and 1-ULP boundary limits (strict `<`, never `<=`).
+    /// - Negative checks: exact boundary (`limit == top`), below-top, non-finite
+    ///   limits, out-of-bounds indices, NaN/+inf slot poison, 8x8 slot-collision
+    ///   tag mismatch, non-survey (`survey_ptr == 0`), stale/mismatched `survey_ptr`,
+    ///   and cross-`Cover` generation isolation.
+    #[test]
+    fn cell_memo_monotonic_reuse_isolation_and_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Cover>();
+
+        fn ref_cell_below_loaded(i: usize, j: usize, limit: f32) -> bool {
+            let heights = sky_world::relief::grid();
+            let origin = ((SPAN - HALF) / 16.) as usize;
+            let start = (origin + 2 * j) * NODES + origin + 2 * i;
+            (0..2).all(|sz| {
+                (0..2).all(|sx| {
+                    let k = start + sz * NODES + sx;
+                    let (a, b) = (
+                        (i * 32 + sx * 16) as f32 - HALF,
+                        (j * 32 + sz * 16) as f32 - HALF,
+                    );
+                    let h = [
+                        heights[k],
+                        heights[k + 1],
+                        heights[k + NODES],
+                        heights[k + NODES + 1],
+                    ];
+                    if !sky_world::relief::refine(a, b, h) {
+                        return true;
+                    }
+                    (0..81).all(|p| {
+                        let y = sky_world::relief::coast_post(
+                            a + (p % 9) as f32 * 2.,
+                            b + (p / 9) as f32 * 2.,
+                        );
+                        y.is_finite() && y < limit
+                    })
+                })
+            })
+        }
+
+        fn next_up_f32(x: f32) -> f32 {
+            assert!(x.is_finite());
+            if x == 0. {
+                f32::from_bits(1)
+            } else if x > 0. {
+                f32::from_bits(x.to_bits() + 1)
+            } else {
+                f32::from_bits(x.to_bits() - 1)
+            }
+        }
+
+        let heights = sky_world::relief::grid();
+        let cover = Cover::banks(heights).unwrap();
+        assert!(cover.cell_memo.iter().all(|e| e.load(Ordering::Relaxed) == 0));
+
+        // Locate a real coastal refined 32 m cell near 02-rock (-3400, -8200).
+        let x0 = ((-3400. + HALF) / 32.) as usize;
+        let z0 = ((-8200. + HALF) / 32.) as usize;
+        let has_refine = |i: usize, j: usize| {
+            let origin = ((SPAN - HALF) / 16.) as usize;
+            let start = (origin + 2 * j) * NODES + origin + 2 * i;
+            (0..2).any(|sz| {
+                (0..2).any(|sx| {
+                    let k = start + sz * NODES + sx;
+                    let (a, b) = (
+                        (i * 32 + sx * 16) as f32 - HALF,
+                        (j * 32 + sz * 16) as f32 - HALF,
+                    );
+                    sky_world::relief::refine(
+                        a,
+                        b,
+                        [
+                            heights[k],
+                            heights[k + 1],
+                            heights[k + NODES],
+                            heights[k + NODES + 1],
+                        ],
+                    )
+                })
+            })
+        };
+        let mut found = None;
+        'search: for dz in -12i32..=12 {
+            for dx in -12i32..=12 {
+                let (i, j) = ((x0 as i32 + dx) as usize, (z0 as i32 + dz) as usize);
+                if has_refine(i, j) {
+                    found = Some((i, j));
+                    break 'search;
+                }
+            }
+        }
+        let (ci, cj) = found.unwrap_or_else(|| {
+            for j in (1..SIZE - 1).step_by(4) {
+                for i in (1..SIZE - 1).step_by(4) {
+                    if has_refine(i, j) {
+                        return (i, j);
+                    }
+                }
+            }
+            panic!("expected at least one refined coastal cell on the loaded survey");
+        });
+
+        let exact_top = cell_max_below_loaded(ci, cj, 800.)
+            .expect("02-rock coastal cell must stay below 800 m");
+        assert!(exact_top.is_finite(), "refined cell must yield finite top");
+        let slot = memo_slot(ci, cj);
+        let tag = memo_tag(ci, cj);
+        let expected_packed = pack_memo(tag, exact_top);
+
+        // Positive: first passing query populates slot; higher, equal, descending,
+        // and 1-ULP above `exact_top` all pass via memo and match reference.
+        assert!(cover.cell_below_memo(ci, cj, 800.));
+        assert_eq!(cover.cell_memo[slot].load(Ordering::Relaxed), expected_packed);
+        for lim in [950., 800., exact_top + 0.5, next_up_f32(exact_top)] {
+            assert!(cover.cell_below_memo(ci, cj, lim), "lim={lim}");
+            assert!(ref_cell_below_loaded(ci, cj, lim), "ref lim={lim}");
+            assert_eq!(cover.cell_memo[slot].load(Ordering::Relaxed), expected_packed);
+        }
+
+        // Negative: exact equality (`limit == exact_top`), below-top, non-finite
+        // limits, and out-of-bounds indices MUST reject without corrupting the slot.
+        for bad_lim in [exact_top, exact_top - 1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!cover.cell_below_memo(ci, cj, bad_lim), "bad_lim={bad_lim}");
+            assert_eq!(cover.cell_memo[slot].load(Ordering::Relaxed), expected_packed);
+        }
+        assert!(!ref_cell_below_loaded(ci, cj, exact_top));
+        assert!(!cover.cell_below_memo(SIZE, cj, 800.));
+        assert!(!cover.cell_below_memo(ci, SIZE, 800.));
+
+        // Negative: poisoned NaN / +inf in slot cannot falsely pass; falls back cleanly.
+        for poison in [f32::NAN, f32::INFINITY] {
+            cover.cell_memo[slot].store(pack_memo(tag, poison), Ordering::Relaxed);
+            assert!(!cover.cell_below_memo(ci, cj, exact_top));
+            assert!(cover.cell_below_memo(ci, cj, 800.));
+            assert_eq!(cover.cell_memo[slot].load(Ordering::Relaxed), expected_packed);
+        }
+
+        // Negative: direct-mapped slot collision (`ci2 = ci +/- MEMO_SIDE`, same slot,
+        // different tag) MUST NOT reuse another cell's cached lower height.
+        let ci2 = if ci + MEMO_SIDE < SIZE { ci + MEMO_SIDE } else { ci - MEMO_SIDE };
+        assert_eq!(memo_slot(ci2, cj), slot);
+        assert_ne!(memo_tag(ci2, cj), tag);
+        cover.cell_memo[slot].store(pack_memo(memo_tag(ci2, cj), -1000.), Ordering::Relaxed);
+        assert!(!cover.cell_below_memo(ci, cj, exact_top));
+        assert!(cover.cell_below_memo(ci, cj, 800.));
+        assert_eq!(cover.cell_memo[slot].load(Ordering::Relaxed), expected_packed);
+
+        // Positive: any 3x3 neighborhood maps to 9 distinct slots (0 intra-window conflict).
+        let mut seen = [false; MEMO_LEN];
+        let mut unique = 0usize;
+        for dj in 0..3 {
+            for di in 0..3 {
+                let s = memo_slot(x0 - 1 + di, z0 - 1 + dj);
+                if !seen[s] {
+                    seen[s] = true;
+                    unique += 1;
+                }
+            }
+        }
+        assert_eq!(unique, 9);
+
+        // Positive & negative: `above()` matches reference on 02-rock, 06-turn,
+        // 07-bay (low fallback = false) and 07-bay-220m (= true).
+        assert!(cover.above(Vec3::new(-3400., 785., -8200.), 1.));
+        assert!(cover.above(Vec3::new(-3400., 780., -8200.), 1.));
+        assert!(cover.above(Vec3::new(600., 300., -6600.), 1.));
+        assert!(!cover.above(Vec3::new(1300., 62.5, -6600.), 1.));
+        assert!(cover.above(Vec3::new(1300., 222.5, -6600.), 1.));
+        assert!(!cover.above(Vec3::new(f32::NAN, 785., -8200.), 1.));
+
+        // Negative: cross-`Cover` isolation (new generation starts completely empty).
+        let cover2 = Cover::banks(heights).unwrap();
+        assert!(cover2.cell_memo.iter().all(|e| e.load(Ordering::Relaxed) == 0));
+
+        // Negative: non-survey `Cover::new` (`survey_ptr == 0`) never uses `cell_memo`.
+        let non_survey = Cover::new(heights);
+        assert!(!non_survey.cell_below_memo(ci, cj, 800.));
+        assert!(non_survey.cell_memo.iter().all(|e| e.load(Ordering::Relaxed) == 0));
+
+        // Negative: unknown / mismatched survey source (`survey_ptr != relief::grid()`)
+        // ignores pre-populated memo and conservatively falls back to `false`.
+        let mut stale = Cover::banks(heights).unwrap();
+        stale.cell_memo[slot].store(pack_memo(tag, f32::NEG_INFINITY), Ordering::Relaxed);
+        stale.survey_ptr = 1;
+        assert!(!stale.cell_below_memo(ci, cj, 800.));
+        assert!(!stale.above(Vec3::new(-3400., 785., -8200.), 1.));
+
+        // Positive: concurrent multi-threaded `&Cover` stress check (tear-free `AtomicU64`).
+        let cells = [(ci, cj), (ci2, cj), (x0, z0), (x0 + 1, z0)];
+        let limits = [800., exact_top + 0.5, exact_top, exact_top - 5.];
+        let expected: Vec<Vec<bool>> = cells
+            .iter()
+            .map(|&(i, j)| limits.iter().map(|&l| ref_cell_below_loaded(i, j, l)).collect())
+            .collect();
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let c_ref = &cover;
+                let exp = &expected;
+                s.spawn(move || {
+                    for round in 0..16usize {
+                        let c_idx = (round + t) % cells.len();
+                        let l_idx = (round / cells.len() + t) % limits.len();
+                        let (i, j) = cells[c_idx];
+                        assert_eq!(
+                            c_ref.cell_below_memo(i, j, limits[l_idx]),
+                            exp[c_idx][l_idx]
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    /// Lock the `sky-world` immutability contract that makes per-`Cover`
+    /// `cell_memo` reuse sound. If terrain `FIELD` or `STUDIO` ever becomes
+    /// mutable in-place, this test fails so dynamic invalidation is wired first.
+    #[test]
+    fn cell_memo_dynamic_world_immutability_contract() {
+        let world_lib = include_str!("../../../crates/sky-world/src/lib.rs");
+        let relief = include_str!("../../../crates/sky-world/src/relief.rs");
+        let plan = include_str!("../../../crates/sky-world/src/plan.rs");
+        assert_eq!(world_lib.matches("#![forbid(unsafe_code)]").count(), 1);
+        assert_eq!(
+            relief
+                .matches("static FIELD: OnceLock<Vec<f32>> = OnceLock::new();")
+                .count(),
+            1
+        );
+        assert_eq!(relief.matches("pub fn grid() -> &'static [f32] {").count(), 1);
+        assert_eq!(
+            plan.matches("static STUDIO: std::sync::OnceLock<Overlay> = std::sync::OnceLock::new();")
+                .count(),
+            1
+        );
+        assert_eq!(plan.matches("&& !crate::relief::grid_loaded()").count(), 1);
     }
 }
