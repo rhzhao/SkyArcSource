@@ -7,7 +7,7 @@ use super::{
     inputs::Inputs,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
-    render::{allocate_texture, buffer, texture, Gate, View},
+    render::{buffer, texture, Gate, View},
     trace::{Trace, TraceBuilder},
 };
 use crate::{
@@ -72,29 +72,6 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     let longest = size[0].max(size[1]).max(3072);
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
-// Only the opaque scene and planar mirror have throwaway depth. Their
-// encoders always clear on load and use DontCare on store. Shadow maps
-// are sampled later, and must keep their private backing stores.
-fn temporary_depth(d: &DeviceRef, size: [u32; 2]) -> Option<Texture> {
-    let desc = TextureDescriptor::new();
-    desc.set_width(size[0] as u64);
-    desc.set_height(size[1] as u64);
-    desc.set_pixel_format(DEPTH);
-    desc.set_usage(MTLTextureUsage::RenderTarget);
-    if !cfg!(all(
-        target_os = "ios",
-        any(target_abi = "sim", target_arch = "x86_64")
-    )) && d.supports_family(MTLGPUFamily::Apple1)
-    {
-        desc.set_storage_mode(MTLStorageMode::Memoryless);
-        if let Some(t) = allocate_texture(d, &desc) {
-            return Some(t);
-        }
-    }
-    desc.set_storage_mode(MTLStorageMode::Private);
-    allocate_texture(d, &desc)
-}
-
 impl Targets {
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
@@ -107,9 +84,9 @@ impl Targets {
         });
         Some(Self {
             image: texture(d, size, COLOR, false)?,
-            depth: temporary_depth(d, size)?,
+            depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
-            mirror_depth: temporary_depth(d, mirror)?,
+            mirror_depth: texture(d, mirror, DEPTH, false)?,
             cloud: texture(d, weather, CLOUD, false)?,
             color: texture(d, size, COLOR, false)?,
             size,

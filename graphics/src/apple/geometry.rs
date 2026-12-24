@@ -64,6 +64,36 @@ fn store<T: Pod>(d: &DeviceRef, data: &[T]) -> Result<Buffer, String> {
         .ok_or_else(|| format!("Metal geometry allocation failed ({} bytes)", bytes.len()))
 }
 
+// Write the final representation directly into a fresh shared Metal
+// allocation. The GPU cannot observe it until upload has returned.
+fn pack<S, T: Pod>(
+    d: &DeviceRef,
+    input: &[S],
+    convert: impl Fn(&S) -> T,
+) -> Result<Buffer, String> {
+    let bytes = input
+        .len()
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or("survey size overflow")?;
+    if bytes == 0 {
+        return store(d, &[0_u32]);
+    }
+    let dst = super::render::shared(d, bytes as u64)?;
+    let ptr = dst.contents().cast::<T>();
+    if ptr.is_null() {
+        return Err("unmapped Metal buffer".into());
+    }
+    // SAFETY: one private-to-the-CPU writer, exactly input.len() elements.
+    // write_unaligned does not read uninitialized memory or assume alignment.
+    for (i, v) in input.iter().enumerate() {
+        unsafe {
+            ptr.add(i).write_unaligned(convert(v));
+        }
+    }
+    Ok(dst)
+}
+
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
@@ -92,32 +122,28 @@ impl Geometry {
             .iter()
             .chain(&m.scenery)
             .filter(|t| {
-                !t.far.is_empty() && m.indices[t.far.start as usize..t.far.end as usize]
-                    .iter()
-                    .all(|&i| {
-                        let v = &m.vertices[i as usize];
-                        v.p[1] > 1.0
-                            && matches!(
-                                v.part,
-                                0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
-                            )
-                    })
+                !t.far.is_empty()
+                    && m.indices[t.far.start as usize..t.far.end as usize]
+                        .iter()
+                        .all(|&i| {
+                            let v = &m.vertices[i as usize];
+                            v.p[1] > 1.0
+                                && matches!(
+                                    v.part,
+                                    0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
+                                )
+                        })
             })
             .map(|t| t.far.start)
             .collect();
         let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            let packed: Vec<_> = m
-                .vertices
-                .into_iter()
-                .map(|v| SurveyVertex::quantize(&v))
-                .collect();
-            store(d, &packed)?
+            pack(d, &m.vertices, SurveyVertex::quantize)?
         } else {
             store(d, &m.vertices)?
         };
+        drop(m.vertices);
         let (i, index_type) = if count <= 65536 {
-            let indices: Vec<u16> = m.indices.iter().map(|&i| i as u16).collect();
-            (store(d, &indices)?, MTLIndexType::UInt16)
+            (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
         } else {
             (store(d, &m.indices)?, MTLIndexType::UInt32)
         };

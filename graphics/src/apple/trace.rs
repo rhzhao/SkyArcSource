@@ -12,10 +12,10 @@
 //! There is no software intersection fallback: every failure is an `Err`.
 
 use super::ray::Rays;
+use super::render::shared;
 use crate::world::{Mesh, Vertex};
-use foreign_types::ForeignType;
 use glam::Vec3;
-use metal::{Buffer, DeviceRef, MTLResourceOptions, RenderCommandEncoderRef};
+use metal::{Buffer, DeviceRef, RenderCommandEncoderRef};
 use objc::runtime::{Object, BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 
@@ -401,17 +401,6 @@ impl TraceBuilder {
             surfaces,
             aircraft,
         })
-    }
-}
-
-fn shared(d: &DeviceRef, bytes: u64) -> Result<Buffer, String> {
-    unsafe {
-        let raw: *mut Object = msg_send![d, newBufferWithLength:bytes options:MTLResourceOptions::StorageModeShared.bits()];
-        if raw.is_null() {
-            Err(format!("trace: allocation of {bytes} bytes failed"))
-        } else {
-            Ok(Buffer::from_ptr(raw.cast()))
-        }
     }
 }
 

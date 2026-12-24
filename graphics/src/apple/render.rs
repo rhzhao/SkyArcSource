@@ -66,6 +66,17 @@ impl Drop for Renderer {
         self.gate.close();
     }
 }
+pub(super) fn shared(d: &DeviceRef, bytes: u64) -> Result<Buffer, String> {
+    unsafe {
+        let raw: *mut Object = msg_send![d, newBufferWithLength:bytes options:MTLResourceOptions::StorageModeShared.bits()];
+        if raw.is_null() {
+            Err(format!("Metal shared allocation of {bytes} bytes failed"))
+        } else {
+            Ok(Buffer::from_ptr(raw.cast()))
+        }
+    }
+}
+
 pub(super) fn buffer(d: &DeviceRef, bytes: &[u8]) -> Option<Buffer> {
     if bytes.is_empty() {
         return None;
