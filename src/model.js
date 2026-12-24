@@ -151,6 +151,7 @@ void main(){
   float occ=1.-.24*exp(-abs(s-1.55)*3.)*smoothstep(.6,2.5,z)*(1.-smoothstep(.24,1.1,h));
   occ*=1.-.28*exp(-abs(s-.89)*5.)*smoothstep(1.,3.,z)*(1.-smoothstep(.26,.86,h));
   vec3 ambient=mix(vec3(.26,.34,.42),vec3(.851,.886,.89),sky);
+  ambient=diffuseGI(vP,N,ambient);
   vec3 colour=albedo*(ambient*occ*(.93+.07*lit)+uWarm*(lit*nl*.53+.028))*(.84+.21*uWarm.z);
   colour+=lit*uWarm*(nl*.06+spec*(.47+.53*metal));
   // Dual-width clear coat. The broad lobe carries the sky gradient through

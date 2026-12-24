@@ -1,3 +1,5 @@
+import {surfClub} from './surfClub.js'
+import {seaPier} from './seaPier.js'
 import {curve} from './urbanPlan.js'
 import {footprint} from './urbanEdge.js'
 import {F} from './urbanMaterial.js'
@@ -62,6 +64,7 @@ export function beachfront(parts,record,ground,survey,random){
     if(i%5===1){
       const X=x-u*9,Z=z-v*9,Y=ground(X,Z)
       if(Y<7||bounded(X,Z,3.4))continue
+      if(Math.abs(X-1508)<14)continue
       const color=shades[(i%7)%5]
       b(X,Y+.66,Z,6.31,1.58,5.2,wood,0,'box',yaw)
       b(X,Y+2.98,Z,5.44,3.23,4.9,color,F.ribbon,'box',yaw)
@@ -74,6 +77,7 @@ export function beachfront(parts,record,ground,survey,random){
   for(let j=0;j<1160;j++){
     const x=1100+1080*r(),z=r()*364-79
     const y=ground(x,z)
+    if(x>1766&&x<1958&&z>192&&z<241)continue
     if(y<8||bounded(x,z,3.57)||path.some(p=>(p.x-x)**2+(p.z-z)**2<115))continue
     const radius=1.61+r()*2.25
     if(r()<.47)urban.push(x,y,z,6.16+r()*10.96)
@@ -91,7 +95,8 @@ export function beachfront(parts,record,ground,survey,random){
     if(z<=177||i%15>=12)continue
     for(let row=0;row<2;row++){
       const X=x+3*r(),Z=z-11*row-r()*2,y=ground(X,Z)
-      if(y<1.52||y>8.52||bounded(X,Z,3))continue
+      if(X>1736&&X<1974&&(Z<239||Z>272||Math.abs(X-1863)<16))continue
+      if(Math.abs(X-1508)<13||y<1.52||y>8.52||bounded(X,Z,3))continue
       const col=shades[Math.floor(i/13)%5]
       const hue=(i+row)%3?col:ivory
       const a=.29*Math.sin(x*.02)+.1*r()
@@ -125,6 +130,8 @@ export function beachfront(parts,record,ground,survey,random){
   b(x,y+32.54,z,8.6,3.67,8.6,oxide,0,'cone')
   blocks.push([x,z,5.34,5.34,y+34.4,0])
   parts.close()
+  surfClub(parts,ground,record)
+  seaPier(parts,ground,record,path)
 }
 const stoneLight=[.692,.676,.566]
 

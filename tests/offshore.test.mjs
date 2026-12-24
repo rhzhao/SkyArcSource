@@ -2,6 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import * as T from 'three'
+import {Flight} from '../src/physics.js'
 import {groundSource} from '../src/ground.js'
 import {Maritime,ferryPose} from '../src/maritime.js'
 
@@ -115,4 +116,21 @@ test('Each range selects a single vessel and turbine model, with valid transform
   sea.update({x:pose.x,y:1800,z:pose.z},false)
   assert.ok(!sea.fleets[0].mesh.visible&&sea.fleets[0].far.visible)
   assert.ok(!sea.wind.stems.visible)
+})
+
+test('The default low flight clears the buoys, towers and opening ship traffic',()=>{
+  const f=new Flight(floor,15),pose={}
+  let markMin=Infinity,shipMin=Infinity
+  for(let i=0;i<120*28;i++){
+    f.step({})
+    const {x,z}=f.p
+    for(const [u,v] of marks)markMin=Math.min(markMin,Math.hypot(u-x,v-z))
+    for(const [u,v] of sea.towers)assert.ok(Math.hypot(u-x,v-z)>100)
+    for(const vessel of routes){
+      const {x:u,z:v}=vessel.pose(f.time,pose)
+      shipMin=Math.min(shipMin,Math.hypot(u-x,v-z)-vessel.length*.56)
+    }
+  }
+  assert.ok(markMin>30)
+  assert.ok(shipMin>30)
 })

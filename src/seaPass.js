@@ -11,13 +11,34 @@ export function sprayPower(height,speed,bed){
   return closeness*(.62+.38*closeness)*(1-Math.exp(-((speed/179)**1.6)))*smooth(-bed/2.1)
 }
 
+// Signed in the ground-track frame. Transform the span into this frame
+// before resolving wing clearance, including inverted and sideways flight.
+// z is signed cross-flow to the right, w scales the vertical impulse.
+export function sprayFlow({q,v,p},speed,power,out=new T.Vector4()){
+  if(!power||!speed)return out.set(0,0,0,1)
+  const {x,y,z,w}=q||{x:0,y:0,z:0,w:1}
+  const spanX=1-2*(y*y+z*z),spanZ=2*(x*z-w*y),spanY=2*(x*y+w*z)
+  const forwardY=2*(x*w-y*z)
+  const rightX=-v.z/speed,rightZ=v.x/speed
+  const span=spanX*rightX+spanZ*rightZ
+  const slip=rightX*(-2*(x*z+w*y))+rightZ*(2*(x*x+y*y)-1)
+  const bank=spanY*Math.tanh(3*span)
+  const sink=Math.tanh(-(v.y||0)/24)
+  const load=1+.38*forwardY+.36*sink-.16*spanY*spanY
+  const gain=power*(1+.19*sink+.21*forwardY)
+  // The outer wing loses influence near the upper edge of the 20 m layer.
+  const diff=Math.tanh(7.8*bank/(4.6+.26*p.y))*.92
+  return out.set(Math.min(1,gain*(1+diff)),Math.min(1,gain*(1-diff)),slip,Math.max(.42,load))
+}
 export class SeaPass{
+  flow=Array.from({length:passNodes},()=>new T.Vector4())
+  previousFlow=new T.Vector4()
   samples=Array.from({length:passNodes},()=>new T.Vector4())
   bounds=new T.Vector4()
   count=0
   constructor(ground){
     this.ground=ground
-    this.uniforms={uFlightTrack:{value:this.samples},uTrackBounds:{value:this.bounds},uTracks:{value:0}}
+    this.uniforms={uFlightTrack:{value:this.samples},uPassFlow:{value:this.flow},uTrackBounds:{value:this.bounds},uTracks:{value:0}}
   }
   clear(){
     this.uniforms.uTracks.value=this.count=0
@@ -35,21 +56,24 @@ export class SeaPass{
       else if(dt===0)return
     }
     if(!power&&!this.count)return
-    const points=this.samples
+    const points=this.samples,flow=this.flow
+    sprayFlow(flight,speed,power,flow[0])
     if(!this.count){
-      points[1].set(x,z,time,power);this.count=2
+      flow[1].copy(flow[0]);points[1].set(x,z,time,power);this.count=2
     }else{
       // Emit on a fixed clock. A 30 Hz and a 120 Hz device create the same
       // track, even if several samples fall inside a long render frame.
       while(time-points[1].z>=.09){
         const at=points[1].z+.09
-        for(let i=Math.min(passNodes-1,this.count);i>1;i--)points[i].copy(points[i-1])
+        for(let i=Math.min(passNodes-1,this.count);i>1;i--){points[i].copy(points[i-1]);flow[i].copy(flow[i-1])}
         const f=(at-prev.t)/(time-prev.t)
+        flow[1].lerpVectors(this.previousFlow,flow[0],f)
         points[1].set(prev.x+(x-prev.x)*f,prev.z+(z-prev.z)*f,at,prev.power+(power-prev.power)*f)
         this.count=Math.min(passNodes,this.count+1)
       }
     }
     points[0].set(x,z,time,power)
+    this.previousFlow.copy(flow[0])
     this.previous={x,z,t:time,power}
     while(this.count>2&&time-points[this.count-2].z>passLife)this.count--
     let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity,peak=0
@@ -64,19 +88,18 @@ export class SeaPass{
   }
 }
 
-// Return displacement, gradient, whitewater. A pressure trough under the
-// flight path is bounded by two travelling ridges. Short-lived foam follows
-// the *history* of the pass. Apply identical displacement to mesh and light.
+// A short pressure patch rolls into scattered capillary creases. Most of
+// the whiteness travels in the air, not along two lines on the surface.
 export const passGLSL=`
-uniform vec4 uFlightTrack[${passNodes}],uTrackBounds;
+uniform vec4 uFlightTrack[${passNodes}],uPassFlow[${passNodes}],uTrackBounds;
 uniform int uTracks;
 vec4 seaPass(vec2 q,float t){
   if(uTracks<2||any(lessThan(q,uTrackBounds.xy))||any(greaterThan(q,uTrackBounds.zw)))return vec4(0.);
-  vec2 side=vec2(0.);
+  vec2 offset=vec2(0.);
   float best=3900.,age=0.,force=0.;
   vec4 a=uFlightTrack[0];
   for(int i=1;i<${passNodes};i++){
-    if(i>=uTracks)break;
+    if(i>=uTracks||t-a.z>.93)break;
     vec4 b=uFlightTrack[i];
     vec2 line=b.xy-a.xy;
     float f=clamp(dot(q-a.xy,line)/max(.0001,dot(line,line)),0.,1.);
@@ -84,46 +107,57 @@ vec4 seaPass(vec2 q,float t){
     vec2 r=q-point.xy;
     float d=dot(r,r);
     if(d<best){
-      side=r;best=d;force=point.w;age=t-point.z;
+      vec4 flow=mix(uPassFlow[i-1],uPassFlow[i],f);
+      float lateral=dot(r,vec2(-line.y,line.x))*inversesqrt(max(.001,dot(line,line)));
+      offset=r;best=d;age=t-point.z;
+      force=mix(flow.y,flow.x,smoothstep(-3.,3.,lateral));
     }
     a=b;
   }
-  if(force<=.0001||age>=${passLife})return vec4(0.);
-  float r=sqrt(best);
-  float strength=force*(1.-smoothstep(.04,${passLife},age));
-  float spread=3.5+age*(7.1+force*8.);
-  spread+=.64*sin(dot(q,vec2(.38,.22))+.99*age)+.28*cos(.81*q.x-.49*q.y-age*1.9);
-  float width=2.88+age*1.84;
-  float s=(r-spread)/width;
-  float crest=exp(-s*s),dip=exp(-best/(width*width*2.1));
-  float h=strength*(1.43*crest-.78*dip);
-  float grad=strength*(-2.86*s*crest/width+1.56*r*dip/(width*width*2.1));
-  float white=strength*(1.67*crest+.59*dip+.59*exp(-.18*s*s));
-  return vec4(h,grad*side/max(.12,r),white);
+  if(force<=.0001||age>=.93)return vec4(0.);
+  float strength=force*(1.-smoothstep(.04,.93,age));
+  vec2 phase=vec2(dot(q,vec2(.93,.53)),dot(q,vec2(-.46,1.38)))+age*vec2(-7.,4.);
+  vec2 s=sin(phase),c=cos(phase);
+  vec2 warp=vec2(dot(q,vec2(.37,-.71)),dot(q,vec2(.22,.17)))+age*vec2(5.,-8.);
+  float ripple=s.x*s.y*.61+.39*sin(warp.x)*cos(warp.y);
+  vec2 slope=c.x*s.y*vec2(.93,.53)+s.x*c.y*vec2(-.46,1.38);
+  slope=.61*slope+.39*(cos(warp.x)*cos(warp.y)*vec2(.37,-.71)-sin(warp.x)*sin(warp.y)*vec2(.22,.17));
+  float width=1./(32.+210.*age),r=best*width;
+  float patchFalloff=strength*exp(-r);
+  float shape=1.24*r-.93+.46*ripple;
+  vec2 grad=patchFalloff*(2.*width*offset*(1.24-shape)+.46*slope);
+  float white=patchFalloff*(.13+.56*smoothstep(.1,.91,ripple))*(1.-smoothstep(.08,.42,age));
+  return vec4(patchFalloff*shape,grad,white);
 }
 `
 
-// CPU emission positions for droplets. Interpolate the actual track so
-// even a long frame crosses every strip of sea. The camera never emits.
+// Birth times lie on an absolute clock, including the newest incomplete
+// segment. A longer frame fills missed births without moving older spray.
 export function emitPass(pass,time,emit){
-  const list=pass.samples
+  const list=pass.samples,rate=400/3
   for(let i=1;i<pass.count;i++){
-    const a=list[i-1],b=list[i]
-    if(time-a.z>1.44||Math.max(a.w,b.w)<.001)continue
+    const a=list[i-1],b=list[i],l=pass.flow[i-1],r=pass.flow[i]
+    if(time-a.z>2.12||Math.max(a.w,b.w)<.001)continue
     const dx=b.x-a.x,dz=b.y-a.y,len=Math.hypot(dx,dz)
-    if(len<.001)continue
-    const n=Math.ceil(len/1.8)
-    for(let j=0;j<n;j++){
-      const f=(j+.5)/n,x=a.x+dx*f,z=a.y+dz*f,t=a.z+(b.z-a.z)*f
-      const force=a.w+(b.w-a.w)*f
-      if(force<.001||pass.ground(x,z)>-.45)continue
-      const height=seaScale*swellHeight(x,z,t)
-      for(const k of [-1,1]){
-        const nx=k*dz/len,nz=-k*dx/len
-        const u=x+nx*3.82,v=z+nz*3.82
-        if(pass.ground(u,v)<-.36)emit(u,v,height,nx,nz,t,force)
+    if(len<.001||a.z<=b.z)continue
+    for(let j=Math.floor(a.z*rate+1e-7);j>b.z*rate+1e-7;j--){
+      const t=j/rate,f=(a.z-t)/(a.z-b.z),x=a.x+dx*f,z=a.y+dz*f
+      if(time-t>2.12||pass.ground(x,z)>-.45)continue
+      for(let k=-1;k<=1;k+=2){
+        const force=k===1?l.x+(r.x-l.x)*f:l.y+(r.y-l.y)*f
+        if(force<.001)continue
+        // b is older than a. The stored segment points aft. k=+1
+        // must be port in both the shader and the particle emitter.
+        const nx=-k*dz/len,nz=k*dx/len
+        const seed=(j*73+13*k+1021)%1021
+        const pulse=.79+.37*Math.sin(.34*j+k*2.4)+.19*Math.cos(.81*j-.5*k)
+        const spread=1.78+2.23*pulse+1.07*Math.sin(j*2.81)
+        const u=x+nx*spread,v=z+nz*spread
+        if(pass.ground(u,v)>=-.36)continue
+        const h=seaScale*swellHeight(u,v,t)
+        const cross=-k*(l.z+(r.z-l.z)*f)
+        emit(u,v,h,nx,nz,t,force,seed,pulse,cross,l.w+(r.w-l.w)*f,k)
       }
     }
   }
 }
-

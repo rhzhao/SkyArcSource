@@ -132,6 +132,7 @@ void main(){
   water+=vec3(.011,.058,.053)*transmitted*cloud*(.61+.39*uWarm.b);
   float shoal=(1.-smoothstep(.1,7.2,depth))*(.7+.29*chop.g);
   vec3 bedColour=mix(vec3(.69,.605,.436),vec3(.214,.618,.561),smoothstep(.06,4.8,depth));
+  water=diffuseGI(p,vec3(0.,1.,0.),water)*.86+.14*water;
   water=mix(water,bedColour*(.46+.54*uWarm)*cloud,shoal);
 
   // Filter the reflected horizon more strongly than the small bright

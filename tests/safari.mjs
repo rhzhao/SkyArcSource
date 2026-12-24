@@ -13,7 +13,7 @@ const script=`<script>
    for(const event of ['keydown','keyup'])window.dispatchEvent(new KeyboardEvent(event,{code}))
  }
  view('KeyN')
- for(const [steps,id] of [[0,'cape'],[1,'wheel'],[1,'coaster'],[2,'orchard'],[1,'beach'],[1,'reef'],[1,'gusts'],[1,'crests']]){
+ for(const [steps,id] of [[0,'cape'],[1,'wheel'],[1,'coaster'],[2,'orchard'],[1,'beach'],[1,'reef'],[1,'gusts'],[1,'crests'],[1,'pier'],[1,'arcade'],[1,'canopy'],[1,'piers'],[1,'cove'],[1,'glass']]){
    for(let i=0;i<steps;i++)view('ArrowRight')
    await wait(1750)
    await fetch('/'+id+'?d='+encodeURIComponent([el('title').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
@@ -119,9 +119,15 @@ const script=`<script>
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
 const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},358000)
-const names={cape:'216-safari-headland',wheel:'217-safari-wheel',coaster:'218-safari-coaster',orchard:'219-safari-orchard',beach:'220-safari-beach',reef:'221-safari-reef',gusts:'222-safari-offshore',crests:'223-safari-crests',flyby:'224-safari-flyby',terminal:'199-safari-arrival',island:'200-safari-palm',cables:'201-safari-bridge',quay:'202-safari-marina',ocean:'203-safari-swells',boats:'204-safari-boats',systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const names={pier:'236-safari-pier',arcade:'237-safari-arcade',canopy:'238-safari-canopy',piers:'239-safari-pilings',cove:'240-safari-cove',glass:'241-safari-glass',cape:'216-safari-headland',wheel:'217-safari-wheel',coaster:'218-safari-coaster',orchard:'219-safari-orchard',beach:'220-safari-beach',reef:'221-safari-reef',gusts:'222-safari-offshore',crests:'223-safari-crests',flyby:'224-safari-flyby',terminal:'199-safari-arrival',island:'200-safari-palm',cables:'201-safari-bridge',quay:'202-safari-marina',ocean:'203-safari-swells',boats:'204-safari-boats',systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
 expected.systems=/100% . 8[.]00 G . [0-9]+ KT . 0$/
+expected.pier=/风帆海湾 . 0$/
+expected.arcade=/潮汐市集 . 0$/
+expected.canopy=/贝壳音乐台 . 0$/
+expected.piers=/栈桥灯火 . 0$/
+expected.cove=/鲛石潟湖 . 0$/
+expected.glass=/琥珀街窗景 . 0$/
 expected.cape=/海角新城 . 0$/
 expected.wheel=/海岸摩天轮 . 0$/
 expected.coaster=/海角乐园 . 0$/

@@ -73,6 +73,8 @@ function resize(){
   scale=Math.min(ratio,Math.sqrt(pixels/(innerWidth*innerHeight)))*(quality===0?adapt:1)
   world.low=quality===1||quality===0&&(touchDevice||adapt<.9)
   light.u.uLow.value=+world.low
+  light.u.uGI.value=+(prefs.gi===2||prefs.gi===0&&!world.low)
+  document.body.dataset.gi=String(light.u.uGI.value)
   light.u.uTrace.value=+(prefs.trace===2||prefs.trace===0&&!world.low)
   document.body.dataset.trace=String(light.u.uTrace.value)
   renderer.setPixelRatio(scale);renderer.setSize(innerWidth,innerHeight,false)
@@ -157,7 +159,7 @@ function state(hangar){
     else if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 加油 · Z 加力 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
     else if(route===15){
-      cam=2;intro=0;orbit.distance=1.83;orbit.elevation=.117;orbitStart+=.1
+      cam=2;intro=0;orbit.distance=2.02;orbit.elevation=.111;orbitStart+=.26
       toast('贴海逐浪 · 海面上方 20 米内出现水花 · 拖动环绕观察')
     }
     else if(route===14)toast('机场海湾线 · 棕榈岛、斜拉桥与白帆港')
@@ -243,7 +245,7 @@ function openDialog(type){
     const pages=[
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
         pick('气温偏差 · ISA','airTemp',['标准','冷 −15 °C','热 +20 °C'])+
-        pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
+        pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('全局光照','gi',['自动','关闭','开启'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>全局光照模拟地面与建筑的间接反光。光追反射沿光线查找楼群和地形。自动模式在流畅画质下关闭这两项。</p>',
       ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+pick('飞行响应','raw',['默认 · 连续旋转','agy · 原始解算'])+'<p>原始解算保留 agy 的原始响应。默认模式在持续大杆量时辅助转圈，高速回中时抑制抖动。</p>'+
         (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab')+row('加力 / 常规满推','Z'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
@@ -272,7 +274,7 @@ function openDialog(type){
           if(name==='raw'){f.assisted=!v;f.resetAssist()}
           if(name==='livery')plane.setStyle(v)
           if(name==='quality'){quality=v;adapt=1}
-          if(name==='quality'||name==='trace')resize()
+          if(name==='quality'||name==='trace'||name==='gi')resize()
           else layout()
           try{localStorage.setItem('skyarc.prefs.v2',JSON.stringify(prefs))}catch{}
         }
@@ -500,6 +502,11 @@ function follow(delta){
     camera.position.copy(f.p).addScaledVector(vec,d)
     camera.position.y=Math.max(floor(camera.position.x,camera.position.z)+1.65,camera.position.y)
     focus.copy(f.p).addScaledVector(camera.up,cam===2?0:d*(.088*(1-ease)-ease*(portrait?.084:.026)))
+    if(route===15&&cam===2&&f.p.y<32){
+      const shift=Math.min(1,(32-f.p.y)/12)*Math.min(1,orbit.distance/2)*(portrait?.44:1)
+      focus.addScaledVector(vec.copy(f.v).normalize(),-9*shift)
+      focus.y-=3*shift
+    }
     camera.lookAt(focus)
   }
   const eye=camera.position,showExterior=sight<0&&(menu||cam!==1)

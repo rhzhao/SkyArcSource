@@ -339,13 +339,14 @@ void main(){
   amb*=.71+.30*uWarm.b;
   amb*=.82+.18*smoothstep(-.42,.77,dot(hn,uSun));
   amb*=1.-.18*max(0.,valley)-.18*s*(1.-cold);
-  vec3 diffuse=amb+sunlight*uWarm*vec3(.976,.921,.864)*(1.-s);
+  vec3 diffuse=diffuseGI(p,hn,amb)+sunlight*uWarm*vec3(.976,.921,.864)*(1.-s);
   vec3 col=base*diffuse;
   vec3 eye=normalize(cameraPosition-p);
   float shine=max(0.,dot(reflect(-uSun,hn),eye));
   if(wetBeach>0.){
     float fresnel=pow5(1.-sat(dot(hn,eye)));
-    col=mix(col,horizon(reflect(-eye,hn)),wetBeach*(.062+.355*fresnel));
+    vec3 beachRay=reflect(-eye,hn);
+    col=mix(col,reflectedCity(p,hn,beachRay,horizon(beachRay)),wetBeach*(.062+.355*fresnel));
     col+=wetBeach*uRadiance*pow(shine,54.)*.36*(1.-s);
   }
   float glint=pow(shine,24.)*(.045+.135*glacier);

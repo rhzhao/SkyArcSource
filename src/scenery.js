@@ -1,3 +1,4 @@
+import {buildRadiance} from './irradiance.js'
 import {Maritime} from './maritime.js'
 import {Harbour} from './harbour.js'
 import {buildAirport} from './airport.js'
@@ -25,10 +26,10 @@ void main(){
  float diffuse=max(.0,dot(n,uSun));
  float shadow=airportShade(p+n*.78);
  float ao=.77+.23*smoothstep(24.,32.,p.y);
- vec3 c=vC*(vec3(.50,.545,.60)*(.92+.29*n.y)+uWarm*(.66*diffuse)*(1.-shadow*.81))*ao;
+ vec3 c=vC*(diffuseGI(p,n,vec3(.50,.545,.60)*(.92+.29*n.y))+uWarm*(.66*diffuse)*(1.-shadow*.81))*ao;
  if(vC.r<.19&&vC.b>vC.r*1.28){
    float glare=pow(max(0.,dot(reflected,uSun)),98.);
-   c+=atmosphere(reflected)*.21+uRadiance*.72*glare;
+   c+=reflectedCity(p,n,reflected,atmosphere(reflected))*.21+uRadiance*.72*glare;
  }else{
    c+=uRadiance*pow(max(0.,dot(reflected,uSun)),61.)*.094*(1.-shadow);
  }
@@ -45,6 +46,7 @@ export class Scenery{
     this.airport=airport;this.ramp=ramp
     const {city,roofTiles,urban,updateCity}=buildCity(scene,lightSource,mat,this.blocks,ground,random)
     this.updateCity=updateCity;this.city=city;this.roofTiles=roofTiles
+    this.radiance=buildRadiance(lightSource,ground,[city,airport])
     this.maritime=new Maritime(scene,lightSource,ground,random)
     this.harbour=new Harbour(scene,lightSource,ground,random)
     this.scree=new Scree(scene,lightSource,ground,random)

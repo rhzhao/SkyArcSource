@@ -1,3 +1,4 @@
+import {radianceGLSL} from './irradiance.js'
 import {cityCover} from './urbanGround.js'
 import * as T from 'three'
 import {forestCover} from './meadow.js'
@@ -17,7 +18,7 @@ export const skies=[
 ]
 export class Lighting{
   constructor(){
-    this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uAirportDepth:{value:null},uAirportMatrix:{value:new T.Matrix4()},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
+    this.u={uGI:{value:1},uHasField:{value:0},uRoofField:{value:null},uIrradiance:{value:null},uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uAirportDepth:{value:null},uAirportMatrix:{value:new T.Matrix4()},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
     this.u.uBayDepth={value:null};this.u.uBayMatrix={value:new T.Matrix4()}
     this.u.uCityLand={value:cityCover()}
@@ -89,10 +90,13 @@ uniform float uTrace;
 float altitude(vec2 xz){
   return dot(textureLod(uTerrain,(xz/32.+512.5)/1025.,0.).rg,vec2(4080.,15.9375))-256.;
 }
+${radianceGLSL}
 // One bounded reflection ray against the packed world height field. Linear
 // interpolation of the two unorm bytes is linear in decoded elevation too.
 vec3 bounce(vec3 start,vec3 ray,vec3 sky){
   if(uTrace<.5||ray.y>.68)return sky;
+  vec4 urban=traceBlocks(start,ray);
+  if(urban.a>.0)return mix(sky,urban.rgb,urban.a);
   float t=20.,lo=0.;
   vec3 p;
   bool hit=false;

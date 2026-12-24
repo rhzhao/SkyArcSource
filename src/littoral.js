@@ -1,3 +1,4 @@
+import {tidalCove} from './tidalCove.js'
 // One sparse coastal height atlas. A page only exists where the 32 m
 // terrain intersects the intertidal strip. Samples on a page are 4 m apart.
 // Both ends of a shared edge are sampled by global coordinate, including
@@ -29,7 +30,8 @@ export function littoral(node,coarse){
       1.28*Math.cos(.094*x+.156*z)+.69*Math.sin(.271*x-.23*z)*Math.cos(.07*z)
     const round=.43*((east+west+south+north)*.25-h)
     const shift=(bars+pools)*Math.min(.43,slope*.81)
-    return Math.round(512*blend*Math.max(-3.5,Math.min(3.5,round+shift)))
+    const bed=h+Math.max(-3.5,Math.min(3.5,round+shift))
+    return Math.round(512*blend*(tidalCove(x,z,bed)-h))
   }
   for(const [n,cell] of cells.entries()){
     const x=(cell%1024-512)*32,z=(Math.floor(cell/1024)-512)*32

@@ -1,3 +1,4 @@
+import {shellRoof} from './shellRoof.js'
 import {frond} from './bayFrond.js'
 import {frontage} from './frontage.js'
 import * as T from 'three'
@@ -99,6 +100,7 @@ void main(){
   float occl=P.z>4660.?airportShade(P+n*1.48):cityShade(P+n*1.48);
   float sky=.79+.21*smoothstep(22.,72.,P.y);
   vec3 illum=(vec3(.487,.548,.632)+.186*n.y)*(.74+.26*uWarm.b);
+  illum=diffuseGI(P,n,illum);
   illum+=uWarm*(sun*.77)*(1.-occl*.86);
   illum*=sky*(1.-occl*.22);
   float dusk=1.-smoothstep(.598,.812,uWarm.g);
@@ -135,6 +137,7 @@ void main(){
     float slat=band(f.y*29.,.56,fw.y*29.);
     vec3 ray=reflect(v,n);
     vec3 env=mix(vec3(.052,.098,.135),atmosphere(ray),smoothstep(-.55,.27,ray.y));
+    env=reflectedCity(P,n,ray,env);
     float fres=pow5(1.-clamp(-dot(v,n),0.,1.));
     vec3 tint=tower?base:vec3(.112,.228,.291);
     if(mode>4.5)tint=mix(tint,base,.69);
@@ -337,6 +340,7 @@ gable.setAttribute('position',new T.Float32BufferAttribute([
 gable.setAttribute('uv',new T.Float32BufferAttribute([0,0,1,0,.5,1,0,0,1,0,.5,1],2))
 gable.setIndex([0,1,2,3,4,5]);gable.computeVertexNormals()
 const shapes={
+  shell0:shellRoof(0),shell1:shellRoof(1),shell2:shellRoof(2),
   box,gable,frond:frond(),...fittings,...frontage,...joinery,
   octagon:new T.CylinderGeometry(.5,.5,1,8),
   vault:new T.CylinderGeometry(.5,.5,1,18,1,false,Math.PI/2,Math.PI).rotateX(Math.PI/2),

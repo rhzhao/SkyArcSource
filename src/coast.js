@@ -1,3 +1,4 @@
+import {tidalRocks} from './tidalCove.js'
 import {ReefWash} from './reefWash.js'
 import {Spindrift,surfGLSL} from './surf.js'
 import * as T from 'three'
@@ -134,7 +135,7 @@ void main(){
   n=normalize(n+vec3(chip.rg-.47,bed.g-.45)*.31);
   float light=max(.0,dot(n,uSun));
   vec3 ambient=vec3(.476,.548,.645)*(.77+.21*uWarm.b+.16*n.y);
-  vec3 col=base*(1.-.36*damp)*(ambient+.72*light*uWarm)*ao;
+  vec3 col=base*(1.-.36*damp)*(diffuseGI(vP,n,ambient)+.72*light*uWarm)*ao;
   vec3 eye=normalize(cameraPosition-vP);
   float shine=pow(max(0.,dot(eye,reflect(-uSun,n))),29.);
   col+=damp*(.127*shine*uRadiance+.079*pow5(1.-sat(dot(eye,n)))*uHorizon);
@@ -251,6 +252,7 @@ export class Coast{
         }
       }
     })
+    this.cove=tidalRocks(ground,random,reefs,beach,this.reef,this.spray)
     reefs.finish();beach.finish()
     this.stacks=reefs.close;this.shingle=beach.close
   }

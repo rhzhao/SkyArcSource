@@ -8,9 +8,10 @@ enum CaptureError: Error { case invalid(Int), encoder(String) }
 let folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 let coast = CommandLine.arguments.contains("--bayside")
 let strand = CommandLine.arguments.contains("--strand")
-let count = strand ? 450 : (coast ? 720 : 300)
-let prefix = strand ? ".build/film/215-" : (coast ? ".build/bayside/177-" : ".build/movie/146-")
-let out = folder.appendingPathComponent(prefix + (strand ? "headland.mp4" : (coast ? "bayside.mp4" : "mist.mp4")))
+let breakers = CommandLine.arguments.contains("--breakers")
+let count = strand || breakers ? 450 : (coast ? 720 : 300)
+let prefix = breakers ? ".build/film/235-" : strand ? ".build/film/215-" : (coast ? ".build/bayside/177-" : ".build/movie/146-")
+let out = folder.appendingPathComponent(prefix + (breakers ? "breakers.mp4" : strand ? "headland.mp4" : (coast ? "bayside.mp4" : "mist.mp4")))
 let width = 1440
 let height = 864
 let size = CGRect(x: 0, y: 0, width: width, height: height)

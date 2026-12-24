@@ -53,7 +53,13 @@ export const lookouts=[
   {name:'流金沙滩',route:1,eye:[1270,19,432],target:[1386,12,330],light:1},
   {name:'黑礁浪花',route:8,eye:[3614,10,1426],target:[3649,4,1397],light:1},
   {name:'远海风纹',route:15,eye:[-628,684,9190],target:[-210,5,8365],light:1},
-  {name:'波峰与浪谷',route:15,eye:[-191,3.4,8516],target:[-139,1.8,8506],light:1}
+  {name:'波峰与浪谷',route:15,eye:[-191,3.4,8516],target:[-139,1.8,8506],light:1},
+  {name:'风帆海湾',route:1,eye:[1677,175,646],target:[1509,17,321],light:1},
+  {name:'潮汐市集',route:1,eye:[1509,11.4,378],target:[1507,17.5,323],light:1},
+  {name:'贝壳音乐台',route:1,eye:[1462,32,395],target:[1507,13,454],light:1},
+  {name:'栈桥灯火',route:1,eye:[1568,5.2,429],target:[1502,7,400],light:2},
+  {name:'鲛石潟湖',route:1,eye:[1889,89,431],target:[1852,3,284],light:1},
+  {name:'琥珀街窗景',route:1,eye:[2166,61,-3020],target:[2245,65,-3034],light:1}
 ]
 const ferry={}
 export function compose(camera,orbit,floor,spot,time=0){

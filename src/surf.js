@@ -1,5 +1,5 @@
 import * as T from 'three'
-import {emitPass} from './seaPass.js'
+import {FlightSpray} from './flightSpray.js'
 import {swellGLSL} from './swells.js'
 
 // One incident phase for the offshore shoaling wave, the swash on the
@@ -29,32 +29,28 @@ varying vec3 plumeData;
 float sprayHash(float n){return fract(52.982*fract(.06711*n+.005837*n*n));}
 void main(){
   float n=float(gl_InstanceID%16);
-  bool jet=packet.w>=0.;
-  bool rock=!jet&&origin.w>.5;
-  float seed=jet?packet.z*12.1:dot(origin.xy,vec2(.021,.078));
+  bool rock=origin.w>.5;
+  float seed=dot(origin.xy,vec2(.021,.078));
   vec4 h=vec4(sprayHash(n+seed),sprayHash(n*2.72+seed+3.17),sprayHash(n*1.71+seed*.76+7.49),sprayHash(n*.723+seed*.23));
   vec2 dir=packet.xy,along=vec2(-dir.y,dir.x);
-  float power=jet?packet.w:-packet.w;
+  float power=packet.w;
   float phase=arrival(origin.xy,uTime);
-  float t=jet?uTime-packet.z-.027*h.x:
-     fract((phase+.61-h.y*.93)/6.2831853)*4.62;
+  float t=fract((phase+.61-h.y*.93)/6.2831853)*4.62;
   float dist=length(cameraPosition.xz-origin.xy);
-  float vy=jet?(4.25+18.87*power)*(.38+.62*h.x):
-           (rock?8.7+4.*power:2.9+2.85*power)*(.51+.49*h.x);
-  float life=min(jet?1.46:2.36,vy*.204);
+  float vy=(rock?8.7+4.*power:2.9+2.85*power)*(.51+.49*h.x);
+  float life=min(2.36,vy*.204);
   if(t>.0&&t<life){
-    float outward=jet?6.+power*(7.+10.*h.z):rock?1.+4.6*h.w:2.6+4.6*h.y;
-    vec2 p=origin.xy+dir*(outward*t+.7*h.x)+along*(h.z-.5)*(jet?3.52:rock?5.6:14.);
+    float outward=rock?1.+4.6*h.w:2.6+4.6*h.y;
+    vec2 p=origin.xy+dir*(outward*t+.7*h.x)+along*(h.z-.5)*(rock?5.6:14.);
     p+=vec2(1.75,.76)*t*t;
     float y=origin.z+vy*t-4.905*t*t;
     if(rock)y+=.18*seaHeight(origin.xy,uTime);
     float age=t/life;
     float mist=step(.59,h.w);
     float width=(.125+mist*.34+.67*h.y)*(1.+age*1.75);
-    if(!jet)width*=rock?1.18:.81;
-    float fade=sin(3.14159*pow(age,jet?.47:.73));
-    if(jet)width*=1.37;
-    float opacity=jet?(.52+2.07*power)*smoothstep(.008,.21,power):rock?.81:.61;
+    width*=rock?1.18:.81;
+    float fade=sin(3.14159*pow(age,.73));
+    float opacity=rock?.81:.61;
     plumeData=vec3(opacity*fade*(1.-smoothstep(260.,770.,dist)),mist,h.y);
     uvSpray=position.xy;
     vec3 centre=vec3(p.x,y,p.y);
@@ -92,9 +88,10 @@ export class Spindrift{
     g.instanceCount=0
     const material=light.material(vertex,frag,{}, {transparent:true,depthWrite:false,side:T.FrontSide})
     this.mesh=new T.Mesh(g,material)
-    this.mesh.name='Surf • breakers & flyby droplets'
+    this.mesh.name='Surf • breakers'
     this.mesh.renderOrder=6;this.mesh.frustumCulled=false;this.mesh.visible=false
     scene.add(this.mesh)
+    this.flight=new FlightSpray(scene,light)
     this.light=light
   }
   add(x,z,nx,nz,power,rock){
@@ -111,12 +108,12 @@ export class Spindrift{
         this.data.setXYZW(i,nx,nz,t,power)
       }
     }
-    if(pass&&pass.count)emitPass(pass,time,emit)
+    this.flight.update(pass,time,eye)
     const range=low?390:760
     if(eye.y<range){
       for(const p of this.places){
         if((p.x-eye.x)**2+(p.z-eye.z)**2+eye.y**2>range*range)continue
-        emit(p.x,p.z,.13,p.nx,p.nz,0,-p.power,+p.rock)
+        emit(p.x,p.z,.13,p.nx,p.nz,0,p.power,+p.rock)
       }
     }
     this.mesh.visible=count>0

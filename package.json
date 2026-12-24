@@ -1,7 +1,7 @@
 {
   "name": "skyarc-web",
   "private": true,
-  "version": "0.7.3",
+  "version": "0.7.4",
   "type": "module",
   "scripts": {
     "build": "node tools/build.mjs",
@@ -10,6 +10,7 @@
     "qa": "node tests/browser.mjs",
     "physics": "node tools/wasm.mjs",
     "parity": "node tests/parity.mjs",
+    "qa:breakers": "node tests/breakers.mjs",
     "qa:strand": "node tests/strand.mjs",
     "qa:bay": "node tests/bay.mjs",
     "qa:panel": "node tests/flightPanel.mjs",
