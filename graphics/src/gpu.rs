@@ -18,7 +18,7 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
-mod terrain;
+mod terrain_bank;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -643,10 +643,10 @@ pub struct Renderer {
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
-    land_pipe: w::RenderPipeline,
-    city: [CityPipelines; 2],
-    ridge_pipe: w::RenderPipeline,
-    mirror_ridge: MirrorPipelines,
+    land_pipe: terrain_bank::Slot<w::RenderPipeline>,
+    city: terrain_bank::Slot<[CityPipelines; 2]>,
+    ridge_pipe: terrain_bank::Slot<w::RenderPipeline>,
+    mirror_ridge: terrain_bank::Slot<MirrorPipelines>,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
@@ -853,7 +853,7 @@ impl Renderer {
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(terrain::variant(scene_source())),
+            source: w::ShaderSource::Wgsl(scene_source()),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1109,8 +1109,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make =
-            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make_with =
+            |shader: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1147,13 +1147,13 @@ impl Renderer {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: &shader,
+                        module: shader,
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: &shader,
+                        module: shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1186,6 +1186,9 @@ impl Renderer {
                     cache: None,
                 })
             };
+        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+            make_with(&shader, vs, fs, buffers, alpha, samples)
+        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1248,6 +1251,10 @@ impl Renderer {
         };
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
+        let (land_pipe, city_pipelines, ridge_pipe, mirror_ridge) = terrain_bank::extend(
+            d, samples, &make_with, [&packed, &survey, &facade],
+            (land_pipe, city_pipelines, ridge_pipe, mirror_ridge),
+        );
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
