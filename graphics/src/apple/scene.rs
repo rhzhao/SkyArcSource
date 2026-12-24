@@ -165,6 +165,8 @@ pub(super) struct Scene {
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
     pub(super) experiment218: super::lab218::Stats,
+    pub(super) v3_probe: Option<Box<super::v3::Probe>>,
+    pub(super) v3_active: bool,
     pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
@@ -216,6 +218,7 @@ pub(super) enum MistTest {
     Clear,
 }
 pub(super) struct Targets {
+    pub(super) gp219: Option<super::gp219::Targets>,
     image: Texture,
     depth: Texture,
     mirror: Texture,
@@ -242,6 +245,7 @@ impl Targets {
             }
         });
         Some(Self {
+            gp219: super::gp219::Targets::new(d, size)?,
             image: texture(d, size, COLOR, false)?,
             depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
@@ -499,7 +503,7 @@ impl Scene {
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
         let bake = Bake::Survey;
-        let can_trace = ray::supported(d);
+        let can_trace = super::lab218::log_rt(d, ray::support(d));
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
@@ -665,11 +669,21 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
+        // 219 (C03): frozen scene resource fingerprint, read back by trials.
+        super::lab218::freeze_resources([
+            pages.len() as u64,
+            pages.iter().map(|p| p.len as u64).sum::<u64>() / 3,
+            land.len as u64 / 3,
+            block_count as u64,
+            rt.is_some() as u64,
+        ]);
         Ok(Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
+            v3_probe: super::v3::Probe::open(d).map(Box::new),
+            v3_active: false,
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
@@ -1187,6 +1201,168 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
+        if let (Some(gp), Some(pipes)) = (&t.gp219, pipes.gp219.as_deref()) {
+            #[cfg(any(target_os = "ios", test))]
+            let mixed_night = eligible_night && self.night_town.is_some();
+            #[cfg(not(any(target_os = "ios", test)))]
+            let mixed_night = false;
+            if gp.requested.get() && measured && !mixed_night && !map && !v.map && !v.preview
+                && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
+            {
+                let mut u = u;
+                u.direction[3] = 219.;
+                let mut gp_poses = Vec::new();
+                let mut gp_upload = super::render::Uploads::default();
+                let sea = world::water::visible(&self.water,
+                    Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff);
+                let e = begin_pass(cmd, "GP219 opaque", Some(&gp.primary), Some(&t.depth), false);
+
+                self.bind(e, &u, t);
+                e.set_fragment_texture(8, Some(&t.mirror));
+                e.set_depth_stencil_state(&self.opaque);
+                let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
+                let body = if quad {
+                    proxy
+                } else if eye.length() > 37. {
+                    &plane.mid
+                } else {
+                    &plane.jet
+                };
+                if cabin {
+                    e.set_render_pipeline_state(&pipes.air);
+                    plane.mid.draw(e, 0..plane.mid.glass_start);
+                    e.set_render_pipeline_state(&pipes.deck);
+                    e.set_front_facing_winding(MTLWinding::CounterClockwise);
+                    e.set_cull_mode(MTLCullMode::Back);
+                    plane.deck.draw(e, 0..plane.deck.len);
+                    e.set_cull_mode(MTLCullMode::None);
+                } else if aircraft {
+                    if quad {
+                        e.set_render_pipeline_state(&pipes.air);
+                        proxy.draw(e, 0..end)
+                    } else {
+                        // Preserve the original depth ties when no shock is visible.
+                        let shock_visible = u.pulse[0].max(u.pulse[1]) > 0.007;
+                        e.set_render_pipeline_state(if shock_visible {
+                            &pipes.skin
+                        } else {
+                            &pipes.air
+                        });
+                        body.draw(e, 0..body.glass_start);
+                        if s.act[3] > 0.01 {
+                            body.draw(e, body.cut..body.len)
+                        }
+                        e.set_render_pipeline_state(&pipes.air);
+                        plane.outfit.draw(e, 0..plane.outfit.len);
+                    }
+                }
+
+                let detail = if v.preview {
+                    (0.42 * v.vp.row(1).truncate().length() / 1.73205).clamp(0.42, 1.)
+                } else {
+                    1.
+                };
+                let town = &pipes.town;
+                for m in &self.city {
+                    e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                    subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+                }
+                let traffic = if map {
+                    None
+                } else {
+                    Self::traffic(
+                        &self.cars,
+                        &mut gp_poses,
+                        &mut gp_upload,
+                        cmd,
+                        d,
+                        e,
+                        pipes,
+                        absolute,
+                        s.time,
+                        &clip,
+                        cutoff,
+                    )
+                };
+                e.set_render_pipeline_state(&pipes.ridge);
+                subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
+                let mut fine = Vec::with_capacity(geometry::SLOTS);
+                subset(&self.land, e, &self.land.tiles, |t| {
+                    if !visible(&clip, t) {
+                        return false;
+                    }
+                    if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
+                        if let Some(m) = self.stream.active.get(&t.id) {
+                            fine.push((t, m));
+                            return false;
+                        }
+                    }
+                    true
+                });
+                e.set_render_pipeline_state(&pipes.land);
+                for (_, m) in &fine {
+                    m.draw(e, 0..m.cut);
+                }
+                e.set_render_pipeline_state(&pipes.sea);
+                for i in sea {
+                    e.draw_indexed_primitives(
+                        TRI,
+                        i.len() as u64,
+                        MTLIndexType::UInt32,
+                        &self.grid,
+                        i.start as u64 * 4,
+                    );
+                }
+                e.set_render_pipeline_state(&pipes.grove);
+                if let Some(a) = &self.avenues {
+                    e.set_vertex_buffer(0, Some(a), 0);
+                    e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
+                }
+                for (tile, m) in fine {
+                    m.grove(e, tile, absolute);
+                }
+                e.set_depth_stencil_state(&self.alpha);
+                triangle(e, &pipes.sky, 3);
+
+                e.end_encoding();
+                if gp_poses.len() as u64 == traffic.map_or(0, |(_, n)| n) {
+                    gp.poses.set(Some(gp_poses));
+                }
+            }
+        }
+        // V3-219 observer: no state from the witness encoder flows into the main pass.
+        if measured && self.v3_active && !map && !v.map && !v.preview {
+            if let Some(mut probe) = self.v3_probe.take() {
+                probe.pending = Some((|| {
+                    if !v.vp.is_finite() || !v.rays || hardware.is_none() {
+                        return Err("invalid VO camera or missing hardware RT".to_owned());
+                    }
+                    let mut slots = Vec::new();
+                    let mut bad_parent = false;
+                    for (page, m) in self.city.iter().enumerate() {
+                        m.visit219(page, &u.vp, &u.origin,
+                            |tile| visible(&clip, tile) && range(tile, 1.),
+                            |parent, r| {
+                                if page != r.page || !m.facade || parent.end > m.len ||
+                                    m.scenery.get(r.tile).is_none_or(|t| t.far != parent) {
+                                    bad_parent = true;
+                                    return;
+                                }
+                                slots.push(super::v3::Slot {
+                                    page, tile:r.tile, parent, first:r.first, count:r.count,
+                                    bounds:r.bounds, plane:r.plane,
+                                });
+                            });
+                    }
+                    if bad_parent { return Err("V3 wrong parent or PSO".to_owned()); }
+                    probe.issue(d, cmd, t.size, v.period, slots, &self.city, pipes, &self.alpha, |e| {
+                        self.bind(e, &u, t);
+                        e.set_fragment_texture(8, Some(&t.mirror));
+                    },  )
+                })());
+                self.v3_probe = Some(probe);
+            }
+        }
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
@@ -1240,28 +1416,50 @@ impl Scene {
         } else {
             town
         };
-        if super::lab218::arm().city() && !v.preview && !v.map && !map && v.vp.is_finite() {
-            let [near,far]=super::lab218::depth_planes(v.vp);
-            let p6=[clip[0],clip[1],clip[2],clip[3],near,far];
-            let stats=&mut self.experiment218;
-            // Count conservative candidates only. All drawing, including
-            // index bundling and primitive order, uses the baseline loop.
-            for m in &self.city {
-                for (i,tile) in m.scenery.iter().enumerate() {
-                    if !visible(&clip,tile) || !range(tile,detail) { continue; }
-                    stats.batches+=1;
-                    stats.selected+=tile.far.len() as u64 / 3;
-                    if m.occ.len()==m.scenery.len() && super::lab218::reject(&m.occ[i],s.p,&p6) {
-                        stats.rejected+=1;
-                        stats.triangles+=tile.far.len() as u64 / 3;
+        let v3_tap = measured && self.v3_active && self.v3_probe.as_ref().is_some_and(|p| p.pending.is_some());
+        if v3_tap { geometry::v219::v3_begin(); }
+        // V219 city begin
+        use super::lab218::Arm;
+        use geometry::v219::{Mode as CityMode, View as CityView};
+        let mode219 = match super::lab218::arm() {
+            Arm::VS => Some(CityMode::Split),
+            Arm::VO => Some(CityMode::Observe),
+            Arm::V => Some(CityMode::Cull),
+            _ => None,
+        };
+        let plan219 = mode219
+            .filter(|_| measured && !v.preview && !v.map && !map)
+            .and_then(|mode| CityView::new(&u.vp, &u.origin).map(|view| (mode, view)));
+        if let Some((mode, view)) = plan219 {
+            let stats = &mut self.experiment218;
+            for (page, m) in self.city.iter().enumerate() {
+                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                let selected = |t: &Tile| visible(&clip, t) && range(t, detail);
+                if let Some(table) = m.cuts219() {
+                    let c = table.submit(page, &m.scenery, mode, &view, selected, |ix| m.draw(e, ix));
+                    stats.batches += c.batches;
+                    stats.rejected += c.rejected;
+                    stats.selected += c.selected;
+                    stats.triangles += c.triangles;
+                    if mode != CityMode::Observe {
+                        continue;
                     }
                 }
+                subset(m, e, &m.scenery, selected);
+            }
+        } else {
+            for m in &self.city {
+                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
             }
         }
-        for m in &self.city {
-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+        if v3_tap {
+            let observed = geometry::v219::v3_end();
+            if let Some(probe) = self.v3_probe.as_mut() {
+                probe.check_visit(observed.as_deref());
+            }
         }
+        // V219 city end
         let traffic = if map {
             None
         } else {
@@ -1307,6 +1505,11 @@ impl Scene {
                 &self.grid,
                 i.start as u64 * 4,
             );
+        }
+        if let Some(gp) = &t.gp219 {
+            let n = traffic.as_ref().map_or(0, |(_, n)| *n);
+            gp.ready.set(measured && gp.requested.get() && self.poses.len() as u64 == n
+                && gp.poses.take().is_some_and(|poses| poses == self.poses));
         }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);

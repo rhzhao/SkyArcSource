@@ -317,7 +317,7 @@ fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
         return Window::default_attributes()
-            .with_title("SkyArc 218 · Metal check")
+            .with_title("SkyArc 219 · Metal check")
             .with_resizable(false)
             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
     }
@@ -564,6 +564,14 @@ fn typed(c: &mut Client, text: &str) {
 }
 
 impl ApplicationHandler for Host {
+    #[cfg(target_os = "ios")]
+    fn memory_warning(&mut self, _: &ActiveEventLoop) {
+        // I1 meter memory
+        if let Some(c) = self.client.as_ref() {
+            c.meter_stop("memory");
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         autoreleasepool(|| {
             if self.stage.is_none() {

@@ -115,7 +115,9 @@ def validate(path, mode, ids, mist=None, full_mirror=False, weather=0, *, first=
 def record(device, output, run, opts):
     args = ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device,
             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
-            '--quality', '1', '--duo', opts.mode, '--run', run]
+            '--quality', str(getattr(opts,'quality',getattr(opts,'q',1))), '--duo', opts.mode, '--run', run]
+    if hasattr(opts,'arm'):
+        args += ['--experiment219', opts.arm]
     if opts.photo_weather:
         args += ['--photo-weather', str(opts.photo_weather)]
     if opts.full_mirror:
@@ -138,6 +140,9 @@ def record(device, output, run, opts):
                         print(line, flush=True)
                         last = line
                 if any(re.fullmatch(r'Duo done rows=\d+ interrupted=false', s) for s in lines):
+                    break
+                if opts.mode.startswith("nora") and any(
+                        re.fullmatch(r"Duo done rows=[0-9]+ interrupted=true", s) for s in lines):
                     break
                 if any(s.startswith(('Duo done', 'Duo save error', 'Duo photo error')) for s in lines):
                     raise RuntimeError(f'Invalid capture. See {log}')

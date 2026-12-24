@@ -2,6 +2,7 @@
 mod native_shaders;
 #[path = "src/world/lighting/cloud_map.rs"]
 mod cloud_map;
+mod lab219_build;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/world/lighting/cloud_map.rs");
@@ -11,4 +12,6 @@ fn main() {
     std::fs::write(out.join("twilight.csv"), records).unwrap();
     #[cfg(feature = "apple-native")]
     native_shaders::generate();
+    // 219 (C03): after the A libraries exist in OUT_DIR.
+    lab219_build::generate();
 }

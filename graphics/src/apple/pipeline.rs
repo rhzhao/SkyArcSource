@@ -76,6 +76,10 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     Some(desc)
 }
 fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
+    make219(d, lib, vs, fs, alpha, false)
+}
+fn make219(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, probe: bool)
+    -> Result<Pipe, String> {
     let p = RenderPipelineDescriptor::new();
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
@@ -88,7 +92,9 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
-        a.set_pixel_format(if matches!(fs, "cloud_fs" | "shock_fs") {
+        a.set_pixel_format(if probe {
+            super::gp219::FORMAT
+        } else if matches!(fs, "cloud_fs" | "shock_fs") {
             CLOUD
         } else {
             COLOR
@@ -119,7 +125,9 @@ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
     let l = d.new_library_with_source(include_str!("composite.metal"), &CompileOptions::new())?;
     make(d, &l, "compose_vs", "compose_fs", false)
 }
+#[derive(Clone)]
 pub(super) struct Programs {
+    pub(super) gp219: Option<Box<Programs>>,
     pub air: Pipe,
     pub skin: Pipe,
     pub covered: Pipe,
@@ -157,12 +165,40 @@ pub(super) struct Programs {
 }
 impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
-        let src = if rt {
-            if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")) }
+        use super::lab218::Lib;
+        if rt {
+            Self::library(d, true, Lib::Hardware, include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")))
         } else {
-            include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
-        };
-        Self::compile(d, rt, src)
+            Self::library(d, false, Lib::Raster, include_str!(concat!(env!("OUT_DIR"), "/apple.metal")))
+        }
+    }
+
+    /// 219 (C03): compiles the library lab218 picked for `lib` (A unless a
+    /// trial arm has a valid variant), records what actually compiled, and
+    /// retries once with A if a variant fails. Only the chosen arm compiles.
+    fn picked<T>(
+        lib: super::lab218::Lib,
+        a: &'static str,
+        mut build: impl FnMut(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        use super::lab218 as lab;
+        let p = lab::pick(lib, a);
+        match build(p.src) {
+            Ok(t) if lab::freeze(lib, p) => Ok(t),
+            // A different choice froze first: drop this one, use the snapshot.
+            Ok(_) => build(lab::pick(lib, a).src),
+            Err(e) if p.origin != "A" => {
+                eprintln!("Duo219 {lib:?} {} compile failed, using A: {e}", p.origin);
+                let t = build(a)?;
+                lab::freeze(lib, lab::fallback(lib, a));
+                Ok(t)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn library(d: &DeviceRef, rt: bool, lib: super::lab218::Lib, a: &'static str) -> Result<Self, String> {
+        Self::picked(lib, a, |src| Self::compile(d, rt, src))
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -172,24 +208,25 @@ impl Programs {
     }
 
     pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/clear_dusk.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")) })
+        Self::library(d, true, super::lab218::Lib::ClearDusk, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
     }
 
     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/daylight.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")) })
+        Self::library(d, true, super::lab218::Lib::Daylight, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
     }
 
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/nocturnal.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")) })
+        Self::library(d, true, super::lab218::Lib::Nocturnal, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
     }
 
     // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
-        let source = if super::lab218::arm().terrain() { include_str!("bench218/night.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/night.metal")) };
-        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
-        make(d, &shader, "settlement_vs", "land_fs", false)
+        Self::picked(super::lab218::Lib::Night, include_str!(concat!(env!("OUT_DIR"), "/night.metal")), |source| {
+            let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+            make(d, &shader, "settlement_vs", "land_fs", false)
+        })
     }
 
     fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
@@ -199,7 +236,8 @@ impl Programs {
             d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
         let pipe = |vs, fs| make(d, &shader, vs, fs, false);
         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
-        Ok(Self {
+        let mut result = Self {
+            gp219: None,
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
             covered: pipe("covered_vs", "covered_fs")?,
@@ -234,7 +272,26 @@ impl Programs {
             traffic: pipe("traffic_vs", "traffic_fs")?,
             headlights: alpha("headlights_vs", "headlights_fs")?,
             post: make(d, &post, "vs", "fs", false)?,
-        })
+        };
+        if rt && matches!(super::lab218::arm(), super::lab218::Arm::GP)
+            && src.contains("struct GP219 {")
+        {
+            // Same selected library object, no independent compile or AS.
+            let mut raw = result.clone();
+            raw.air = make219(d, &shader, "air_vs", "air_fs", false, true)?;
+            raw.skin = make219(d, &shader, "air_vs", "skin_fs", false, true)?;
+            raw.deck = make219(d, &shader, "deck_vs", "deck_fs", false, true)?;
+            raw.facade = make219(d, &shader, "facade_vs", "facade_fs", false, true)?;
+            raw.land = make219(d, &shader, "land_vs", "terrain_fs", false, true)?;
+            raw.town = make219(d, &shader, "settlement_vs", "land_fs", false, true)?;
+            raw.ridge = make219(d, &shader, "ridge_vs", "ridge_fs", false, true)?;
+            raw.sea = make219(d, &shader, "sea_vs", "sea_fs", false, true)?;
+            raw.grove = make219(d, &shader, "grove_vs", "tree_fs", false, true)?;
+            raw.sky = make219(d, &shader, "sky_vs", "sky_fs", false, true)?;
+            raw.traffic = make219(d, &shader, "traffic_vs", "traffic_fs", false, true)?;
+            result.gp219 = Some(Box::new(raw));
+        }
+        Ok(result)
     }
 }
 #[test]

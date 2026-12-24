@@ -879,8 +879,15 @@ fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
 
 // ------------------------------------------------------------------ menu ----
 
+#[cfg(target_os = "ios")]
+include!("meter/panel.rs");
+
 fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let (w, h, k) = (c.w, c.h, c.k);
+    #[cfg(target_os = "ios")]
+    if let Some(page) = s.meter.as_deref() {
+        return meter_page(c, page, (l, t, r, b));
+    }
     // Left-weighted scrim keeps the scene visible on the right.
     c.gradient(
         (0.0, 0.0),
@@ -964,6 +971,11 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     );
     let _ = qr;
 
+    #[cfg(target_os = "ios")]
+    c.button(
+        R::new(w - r - 104. * k, t + 42. * k, 104. * k, 44. * k),
+        "开发者", 14., Style::Plain, Some(Action::Meter(super::meter::Button::Developer)),
+    );
     // Top-right status.
     let badge = R::new(w - r - 158. * k, t - 5., 158. * k, 31.);
     c.round(badge, 15., Some(GLASS), None);

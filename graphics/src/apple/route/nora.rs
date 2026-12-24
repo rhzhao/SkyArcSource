@@ -7,12 +7,13 @@ use glam::Mat4;
 
 pub const LEAD: f32 = 2.;
 pub const DURATION: f32 = 21.;
-pub const PHOTOS: [usize; 4] = [150, 264, 429, 504]; // 30 Hz, excluding lead
-pub const LABELS: [&str; 4] = [
+pub const PHOTOS: [usize; 5] = [150, 264, 429, 504, 549]; // 30 Hz, excluding lead
+pub const LABELS: [&str; 5] = [
     "Nora-01 港铁",
     "Nora-02 绿穹顶",
     "Nora-03 湖心",
     "Nora-04 东岸越顶",
+    "Nora-05 高楼越顶",
 ];
 pub fn frame_time(index: usize) -> f32 {
     (index as f32 - LEAD * 30.) / 30.

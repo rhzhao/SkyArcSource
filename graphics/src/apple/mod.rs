@@ -11,6 +11,7 @@ mod instruments;
 mod mirror_crop;
 mod notes;
 mod lab218;
+mod gp219;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
@@ -21,9 +22,12 @@ pub(crate) mod render;
 mod review;
 mod route;
 mod scene;
+mod v3;
 mod stages;
 mod trace;
 mod trial;
+#[cfg(target_os = "ios")]
+mod meter;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -40,6 +44,8 @@ pub fn run() {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
+    #[cfg(target_os = "ios")]
+    Meter(meter::Button),
     Home,
     Fly,
     Map,
@@ -156,6 +162,8 @@ fn legacy_instruments_use_same_simulation_tick() {
 
 #[derive(Clone, Default)]
 struct Ui {
+    #[cfg(target_os = "ios")]
+    meter: Option<std::sync::Arc<meter::Page>>,
     regions: Option<FlightRegions>,
     mode: u8,
     period: u8,
@@ -256,6 +264,8 @@ fn first_finger_owns_its_axis() {
 }
 
 struct Client {
+    #[cfg(target_os = "ios")]
+    meter: Option<Box<meter::Panel>>,
     gpu: Renderer,
     ui: Ui,
     painter: instruments::Painter,
@@ -299,6 +309,8 @@ impl Client {
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
+            #[cfg(target_os = "ios")]
+            meter: None,
             gpu: Renderer::new(layer).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
@@ -340,6 +352,10 @@ impl Client {
             c.ui.left = host::control_default(true, None);
             c.ui.large = host::control_default(false, None);
         }
+        #[cfg(target_os = "ios")]
+        if c.meter_launch(&args) {
+            return c;
+        }
         if args.iter().any(|s| s == "--map") {
             c.action(Action::Map)
         }
@@ -349,6 +365,10 @@ impl Client {
         c
     }
     fn active(&mut self, on: bool) {
+        #[cfg(target_os = "ios")]
+        if !on {
+            self.meter_stop("background");
+        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -371,6 +391,12 @@ impl Client {
         self.dirty = true
     }
     fn action(&mut self, a: Action) {
+        #[cfg(target_os = "ios")]
+        match a {
+            Action::Meter(b) => return self.meter_action(b),
+            _ if self.meter.is_some() => return,
+            _ => {}
+        }
         use Action::*;
         self.dirty = true;
         self.points.clear();
@@ -997,6 +1023,10 @@ impl Client {
             self.preview = None;
             self.dirty = true
         }
+        #[cfg(target_os = "ios")]
+        if self.meter.is_some() && self.meter_tick() {
+            return;
+        }
         // One pass through the live presentation path. No annotation writes.
         if let Some(i) = self.tour.filter(|_| self.gpu.ready() && !self.redraw) {
             use Action::*;
@@ -1224,6 +1254,8 @@ impl Client {
             self.session.as_ref(),
             self.verify,
             self.trial.as_mut().filter(|_| fly),
+            #[cfg(target_os = "ios")]
+            self.meter.as_ref().and_then(|p| p.notice.as_ref()),
         );
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {

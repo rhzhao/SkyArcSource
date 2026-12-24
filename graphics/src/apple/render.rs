@@ -476,6 +476,7 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
+        #[cfg(target_os = "ios")] meter_notice: Option<&super::meter::Notice>,
     ) -> bool {
         if self.submitted.len() >= IN_FLIGHT {
             return false;
@@ -531,6 +532,10 @@ impl Renderer {
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
+            if let Some(gp) = &s.targets.gp219 {
+                gp.request(trial.as_ref().is_some_and(|t| t.wants_gp219()));
+            }
+            scene.v3_active = scene.v3_probe.is_some() && trial.as_ref().is_some_and(|t| t.diagnostic);
             scene.encode(
                 &self.d,
                 cmd,
@@ -565,6 +570,12 @@ impl Renderer {
         let Some(drawable) = self.layer.next_drawable() else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
+                if scene.v3_active {
+                    if let Some(mut probe) = scene.v3_probe.take() {
+                        probe.fail("drawable canceled before submission");
+                        if let Some(t) = trial.as_mut() { t.interrupt(); }
+                    }
+                }
                 scene.invalidate_shadows();
             }
             return false;
@@ -598,16 +609,41 @@ impl Renderer {
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
         }
+        #[cfg(target_os = "ios")]
+        if let Some(notice) = meter_notice {
+            if self.ui.pending.is_none() && self.scene.is_some() && session.is_none() && !v.map {
+                notice.attach(drawable, out);
+            }
+        }
         cmd.present_drawable(drawable);
+        // I2-219 submission
+        if let Some(t) = trial.as_mut() {
+            t.submitting(&self.submitted);
+        }
         cmd.commit();
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.diagnostic_finished(cmd);
+            // V3-219: include the very last submitted frame. No extra waits.
+            if let Some(scene) = &mut self.scene {
+                if let Some(probe) = scene.v3_probe.as_mut() {
+                    if let Err(why) = probe.finish(cmd, scene.experiment218) {
+                        probe.fail(&why);
+                        t.interrupt();
+                        scene.v3_probe = None;
+                    } else if probe.sealed() {
+                        scene.v3_probe = None;
+                    }
+                } else if super::v3::requested() {
+                    // Explicit request but setup failed. No partial collection.
+                    t.interrupt();
+                }
+            }
         }
         if let Some(t) = trial.filter(|t| t.photos) {
-            if let Err(e) = t.save_photo(cmd) {
+            if let Err(e) = t.save_photo(cmd, s.targets.gp219.as_ref()) {
                 t.interrupt();
                 eprintln!("Duo photo error {e}");
             }

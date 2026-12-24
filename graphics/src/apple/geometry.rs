@@ -63,6 +63,9 @@ fn pack<S, T: Pod>(
     Ok(dst)
 }
 
+#[path = "v219.rs"]
+pub(super) mod v219;
+
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
@@ -77,8 +80,8 @@ pub(super) struct Geometry {
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
     pub facade: bool,
-    /// Bounds of this immutable page, allocated only for a city experiment.
-    pub occ: Vec<[f32; 6]>,
+    // Owned by the same immutable GPU upload. No detached or reusable cache.
+    cuts219: Option<Box<([usize; 2], v219::Page)>>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -91,7 +94,12 @@ impl Geometry {
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
-        let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
+        use super::lab218::Arm;
+        let cuts219 = if facade && matches!(super::lab218::arm(), Arm::VS | Arm::VO | Arm::V) {
+            v219::Page::build(&m.vertices, &m.indices, &m.scenery)
+        } else {
+            None
+        };
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -105,6 +113,9 @@ impl Geometry {
         } else {
             (store(d, &m.indices)?, MTLIndexType::UInt32)
         };
+        let cuts219 = cuts219.map(|table| {
+            Box::new(([v.contents() as usize, i.contents() as usize], table))
+        });
         Ok(Self {
             v,
             i,
@@ -118,9 +129,33 @@ impl Geometry {
             scenery: m.scenery,
             above_water,
             facade,
-            occ,
+            cuts219,
         })
     }
+    pub(super) fn cuts219(&self) -> Option<&v219::Page> {
+        let (buffers, table) = self.cuts219.as_deref()?;
+        (self.facade
+            && *buffers == [self.v.contents() as usize, self.i.contents() as usize]
+            && !buffers.contains(&0)
+            && table.matches(&self.scenery, self.len))
+            .then_some(table)
+    }
+
+    /// Optional VO replay. Identical page, uniform, parent and plane tests.
+    #[allow(dead_code)]
+    pub(super) fn visit219(
+        &self,
+        page: usize,
+        vp: &[f32; 16],
+        origin: &[f32; 4],
+        selected: impl FnMut(&Tile) -> bool,
+        emit: impl FnMut(Range<u32>, v219::Record),
+    ) {
+        if let (Some(table), Some(view)) = (self.cuts219(), v219::View::new(vp, origin)) {
+            table.visit(page, &self.scenery, Some(&view), selected, emit);
+        }
+    }
+
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
         if ix.is_empty() {
             return;
