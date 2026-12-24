@@ -4,12 +4,18 @@
  classes = {};
  objectVersion = 56;
  objects = {
+  C00000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightAudio.swift; sourceTree = "<group>"; };
+  E00000000000000000000011 = {isa = PBXBuildFile; fileRef = C00000000000000000000011; };
+  C00000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Airport.swift; sourceTree = "<group>"; };
+  E00000000000000000000010 = {isa = PBXBuildFile; fileRef = C00000000000000000000010; };
+  C00000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Cockpit.swift; sourceTree = "<group>"; };
+  E00000000000000000000009 = {isa = PBXBuildFile; fileRef = C00000000000000000000009; };
   A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = A00000000000000000000003; productRefGroup = A00000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000005); };
   A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000001,B00000000000000000000002); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
   A00000000000000000000003 = {isa = PBXGroup; children = (C00000000000000000000008,A00000000000000000000006,A00000000000000000000007,A00000000000000000000004); sourceTree = "<group>"; };
   A00000000000000000000004 = {isa = PBXGroup; children = (C00000000000000000000000); name = Products; sourceTree = "<group>"; };
   A00000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000008; buildPhases = (D00000000000000000000001,D00000000000000000000002,D00000000000000000000003); buildRules = (); dependencies = (); name = SkyArc; productName = SkyArc; productReference = C00000000000000000000000; productType = "com.apple.product-type.application"; };
-  A00000000000000000000006 = {isa = PBXGroup; children = (C00000000000000000000001,C00000000000000000000002,C00000000000000000000003,C00000000000000000000004,C00000000000000000000005); path = App; sourceTree = "<group>"; };
+  A00000000000000000000006 = {isa = PBXGroup; children = (C00000000000000000000001,C00000000000000000000002,C00000000000000000000003,C00000000000000000000004,C00000000000000000000009,C00000000000000000000010,C00000000000000000000011,C00000000000000000000005); path = App; sourceTree = "<group>"; };
   A00000000000000000000007 = {isa = PBXGroup; children = (C00000000000000000000006,C00000000000000000000007); path = Core; sourceTree = "<group>"; };
   A00000000000000000000008 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000003,B00000000000000000000004); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
   C00000000000000000000000 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = SkyArc.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -20,7 +26,7 @@
   C00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text; path = Scene.msl; sourceTree = "<group>"; };
   C00000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Flight.cpp; sourceTree = "<group>"; };
   C00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Flight.h; sourceTree = "<group>"; };
-  D00000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (E00000000000000000000001,E00000000000000000000002,E00000000000000000000003,E00000000000000000000004,E00000000000000000000006); runOnlyForDeploymentPostprocessing = 0; };
+  D00000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (E00000000000000000000001,E00000000000000000000002,E00000000000000000000003,E00000000000000000000004,E00000000000000000000009,E00000000000000000000010,E00000000000000000000011,E00000000000000000000006); runOnlyForDeploymentPostprocessing = 0; };
   D00000000000000000000002 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
   D00000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (E00000000000000000000005); runOnlyForDeploymentPostprocessing = 0; };
   E00000000000000000000001 = {isa = PBXBuildFile; fileRef = C00000000000000000000001; };

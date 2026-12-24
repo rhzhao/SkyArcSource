@@ -17,6 +17,8 @@ final class Surface: MTKView {
         switch event.keyCode {
         case 49: session?.toggle()
         case 8: session?.cockpit.toggle()
+        case 46: session?.mute()
+        case 18...21: session?.select(FlightMode.allCases[Int(event.keyCode)-18])
         case 15: session?.reset()
         case 13,1,123...126: session?.keys.insert(event.keyCode)
         default: super.keyDown(with:event)
@@ -37,6 +39,8 @@ struct FlightView: PlatformView {
     let game: Session
     var active: Bool
     var inside: Bool
+    var mode: FlightMode
+    var phase: Phase
 
     final class Owner { var renderer: Renderer? }
     func makeCoordinator() -> Owner { Owner() }
@@ -44,6 +48,7 @@ struct FlightView: PlatformView {
         let view = Surface(frame:.zero,device:MTLCreateSystemDefaultDevice())
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
+        view.clearDepth = 0
         view.preferredFramesPerSecond = 60
         view.isPaused = true
         view.enableSetNeedsDisplay = true

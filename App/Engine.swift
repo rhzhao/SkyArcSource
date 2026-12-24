@@ -3,7 +3,53 @@ import MetalKit
 
 enum Phase { case ready, flying, paused, finished }
 
+enum FlightMode: String, CaseIterable {
+    case runway, landing, explore, race
+
+    var code: Int32 {
+        switch self {
+        case .runway: return Int32(ModeRunway)
+        case .landing: return Int32(ModeLanding)
+        case .explore: return Int32(ModeExplore)
+        case .race: return Int32(ModeRace)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .runway: return "跑道起飞"
+        case .landing: return "降落练习"
+        case .explore: return "自由飞行"
+        case .race: return "穿环计时"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .runway: return "airplane.departure"
+        case .landing: return "airplane.arrival"
+        case .explore: return "wind"
+        case .race: return "timer"
+        }
+    }
+
+    var note: String {
+        switch self {
+        case .runway: return "自动滑跑离地，爬升后自由探索海湾。"
+        case .landing: return "微调方向修正落点，挑战距中线 5 米以内。"
+        case .explore: return "从空中出发，沿海湾自由飞行。"
+        case .race: return "依次穿过 8 道光环，挑战零重试。"
+        }
+    }
+}
+
+extension Snapshot {
+    var grounded: Bool { stage == Rolling || stage == Braking || stage == Parked }
+}
+
 final class Session: ObservableObject {
+    @Published private(set) var mode = FlightMode.runway
+    @Published private(set) var muted = UserDefaults.standard.bool(forKey:"audioOff")
     @Published var phase: Phase = .ready
     @Published var cockpit = false
     @Published var hud = Snapshot()
@@ -13,12 +59,23 @@ final class Session: ObservableObject {
     @Published var throttle: Float = 0
     var stick = SIMD2<Float>.zero
     var keys = Set<UInt16>()
+    private let audio = FlightAudio()
+    private(set) var retryAt: Float = -10
     private let flight = flightCreate()!
     private var last: Double?
     private var hudTime = 0.0, sample = 0.0
     private var frames = 0
 
-    init() { hud = flightUpdate(flight,Stick(),0) }
+    init() {
+        // Optional launch arguments for reproducible simulator smoke tests.
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of:"--mode"), i+1 < args.count,
+           let choice = FlightMode(rawValue:args[i+1]) { mode = choice }
+        cockpit = args.contains("--cockpit")
+        if args.contains("--silent") { muted = true }
+        prepare()
+        if args.contains("--fly") { toggle() }
+    }
     deinit { flightDestroy(flight) }
 
     func clear() {
@@ -30,14 +87,39 @@ final class Session: ObservableObject {
         fps = 0
     }
 
+    func mute() {
+        muted.toggle()
+        UserDefaults.standard.set(muted,forKey:"audioOff")
+        syncSound()
+    }
+
+    private func syncSound() {
+        if phase == .flying && !muted { audio.start() } else { audio.stop() }
+    }
+
+    func select(_ choice: FlightMode) {
+        if phase == .ready {
+            mode = choice
+            prepare()
+        }
+    }
+
     func toggle() {
         if phase == .finished { reset() }
+        if phase == .flying { hud = flightUpdate(flight,Stick(),0) }
         phase = phase == .flying ? .paused : .flying
         clear()
+        syncSound()
     }
 
     func reset() {
-        flightReset(flight)
+        prepare()
+        syncSound()
+    }
+
+    private func prepare() {
+        flightBegin(flight,mode.code)
+        retryAt = -10
         hud = flightUpdate(flight,Stick(),0)
         throttle = 0
         phase = .ready
@@ -53,6 +135,10 @@ final class Session: ObservableObject {
                           pitch: stick.y + held(126)-held(125),
                           throttle: throttle + held(13)-held(1))
         let state = flightUpdate(flight,input,elapsed)
+        if state.retries != hud.retries { retryAt = state.seconds }
+        if !muted {
+            audio.update(speed:state.pose.speed,throttle:input.throttle,grounded:state.grounded)
+        }
         frames += 1
         if now - sample >= 1 {
             if sample != 0 { fps = Int((Double(frames)/(now-sample)).rounded()) }
@@ -64,12 +150,13 @@ final class Session: ObservableObject {
             hud = state
         }
         if state.finished != 0 {
-            if best == 0 || state.seconds < best {
+            if mode == .race && (best == 0 || state.seconds < best) {
                 best = state.seconds
                 UserDefaults.standard.set(best,forKey:"bay.best.v1")
             }
             phase = .finished
             clear()
+            syncSound()
         }
         return state
     }
@@ -92,7 +179,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let pipeline: MTLRenderPipelineState
     private let depth: MTLDepthStencilState
     private let queue: MTLCommandQueue
-    private let valley, aircraft, ring: Mesh
+    private let valley, aircraft, ring, wheels, airport: Mesh
     private let game: Session
 
     init(device: MTLDevice, game: Session) throws {
@@ -108,10 +195,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.depthAttachmentPixelFormat = .depth32Float
         pipeline = try device.makeRenderPipelineState(descriptor:desc)
         let test = MTLDepthStencilDescriptor()
-        test.depthCompareFunction = .lessEqual
+        test.depthCompareFunction = .greaterEqual
         test.isDepthWriteEnabled = true
         depth = device.makeDepthStencilState(descriptor:test)!
         valley = Mesh.valley(device)
+        airport = Mesh.airport(device)
+        wheels = Mesh.wheels(device)
         aircraft = Mesh.aircraft(device)
         ring = Mesh.ring(device)
         super.init()
@@ -130,13 +219,22 @@ final class Renderer: NSObject, MTKViewDelegate {
         let p = state.pose, inside = game.cockpit
         let pos = V4(p.x,p.y,p.z,1)
         let (wing,roof,nose) = axes(p.heading,p.pitch,p.bank)
-        let (right,up,forward) = axes(p.heading,p.pitch-(inside ? 0 : 0.15),p.bank*(inside ? 1 : 0.31))
-        let cameraUp = axes(p.heading,p.pitch,0).1
-        let eye = inside ? pos+roof*1.7+nose*3 : pos-nose*26+cameraUp*10
+        let intro = game.phase == .ready && !inside && game.mode == .runway
         let aspect = Float(drawable.texture.width)/Float(drawable.texture.height)
+        let pitch = inside ? p.pitch : p.pitch*0.82 - 0.155
+        let (right,up,forward) = intro ? axes(0.42,-0.22,0) :
+            axes(p.heading,pitch,p.bank*(inside ? 1 : 0.31))
+        let (_,cameraUp,behind) = axes(p.heading,p.pitch*0.60,0)
+        var eye = inside ? pos+roof*1.78+nose*3 : pos-behind*27+cameraUp*10
+        if intro {
+            let offset = axes(0.80,0,0).2
+            eye = pos - offset*21.2 + V4(0,7.3,0,0)
+        }
+        eye.y = max(eye.y, groundHeight(eye.x,eye.z)+1.5)
+        if abs(eye.x) < 320 && eye.z > -2350 && eye.z < -55 { eye.y = max(eye.y,6.5) }
         var u = Uniforms(eye:eye,right:right,up:up,forward:forward,
                          position:pos,wing:wing,roof:roof,nose:nose,
-                         gate:.zero,optics:V4(aspect,0.56,0,state.seconds))
+                         gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,0.56,0,state.seconds))
         enc.setRenderPipelineState(pipeline)
         enc.setDepthStencilState(depth)
         func uniforms(_ mode: Float) {
@@ -144,15 +242,25 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
             enc.setFragmentBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
         }
-        func drawMesh(_ mesh: Mesh, _ mode: Float) {
+        func drawMesh(_ mesh: Mesh, _ mode: Float, start: Int = 0, count: Int? = nil) {
             uniforms(mode)
             enc.setVertexBuffer(mesh.vertices,offset:0,index:0)
-            enc.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:.uint32,
-                                      indexBuffer:mesh.indices,indexBufferOffset:0)
+            enc.drawIndexedPrimitives(type:.triangle,indexCount:count ?? mesh.count,indexType:.uint32,
+                                      indexBuffer:mesh.indices,indexBufferOffset:start*MemoryLayout<UInt32>.stride)
         }
-        if !inside { drawMesh(aircraft,3) }
-        drawMesh(valley,1)
-        for i in state.passed..<min(state.passed+3,Int32(RouteLength)) {
+        if !inside {
+            drawMesh(aircraft,3)
+            if state.gear > 0.01 { drawMesh(wheels,5) }
+        }
+        let spread = (abs(right.z)*aspect+abs(up.z))*u.optics.y
+        if !(forward.z > spread && eye.z > -55) && !(forward.z < -spread && eye.z < -2350) {
+            drawMesh(airport,4)
+        }
+        let rows = Mesh.visibleRows(eye:eye.z,forward:forward.z,spread:spread)
+        let perRow = Mesh.gridWidth*6
+        if !rows.isEmpty { drawMesh(valley,1,start:rows.lowerBound*perRow,count:rows.count*perRow) }
+        let limit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
+        for i in state.passed..<limit {
             let g = routeGate(i)
             u.gate = V4(g.x,g.y,g.z,g.radius)
             drawMesh(ring,2)

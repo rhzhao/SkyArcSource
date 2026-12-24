@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <chrono>
+#include <initializer_list>
 
 int main() {
     auto f = flightCreate();
@@ -36,6 +37,44 @@ int main() {
     assert(state.finished && state.passed==RouteLength && !state.retries);
     assert(flightUpdate(f,{},.05).seconds == state.seconds);
     printf("PASS: pacing, input, time cap, missed gate, terrain, all %d gates in %.2f s, finish freeze\n",state.passed,state.seconds);
+    flightReset(f);
+    for (int fps : {30,60,120}) {
+        auto advance = [&](Stick stick,int frames) {
+            for(int i=0;i<frames;i++) state = flightUpdate(f,stick,1./fps);
+        };
+        flightBegin(f, ModeRunway);
+        advance({},fps*2);
+        assert(state.stage==Rolling && state.gear==1 && state.pose.speed>0);
+        advance({},fps*4);
+        assert(state.stage==Climbing && state.pose.y>7);
+        advance({},fps*9);
+        assert(state.stage==Airborne && state.gear==0 && !state.retries && !state.passed);
+        flightBegin(f, ModeLanding);
+        advance({},fps*22);
+        assert(state.stage==Braking && state.pose.y == 7);
+        advance({},fps*10);
+        assert(state.finished && state.stage==Parked && !state.retries);
+        assert(state.pose.speed == 0 && state.pose.z < -200 && state.landingOffset < 36);
+        printf("PASS: %d fps launch, climb, assisted landing and stop at z=%.1f; %.1fm offset\n",
+               fps,state.pose.z,state.landingOffset);
+        flightBegin(f,ModeLanding);
+        advance({},fps*19);
+        advance({-.68f,0,0},fps/2);
+        advance({},fps*9);
+        printf("Manual correction: %.2fm offset, retries %d\n",state.landingOffset,state.retries);
+        assert(state.finished && state.landingOffset<=5 && state.retries==0);
+        flightBegin(f, ModeLanding);
+        advance({1,-1,0},fps*14);
+        assert(state.retries && state.lastFault==MissedRunway);
+        flightBegin(f,ModeExplore);
+        advance({},fps*4);
+        assert(!state.passed && !state.finished && state.stage==Airborne && state.pose.y==395);
+        advance({0,1,0},fps*40);
+        assert(state.retries && state.lastFault==MapLimit);
+        flightBegin(f, ModeRunway);
+        advance({0,0,-1},fps*25);
+        assert(!state.retries && state.pose.y>7);
+    }
     flightReset(f);
     auto begin=std::chrono::steady_clock::now();
     for(int i=0;i<1000000;i++) flightUpdate(f,{.13f,.02f,.1f},1./120);

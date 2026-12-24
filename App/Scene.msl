@@ -14,7 +14,7 @@ vertex Raster scene(uint id [[vertex_id]], constant Uniforms &u [[buffer(1)]],
     o.mode = u.optics.z;
     if (o.mode == 0) {
         float2 p = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1);
-        o.position = float4(p,1,1);
+        o.position = float4(p,0,1);
         o.world = u.forward.xyz + (u.right.xyz*p.x*u.optics.x+u.up.xyz*p.y)*u.optics.y;
         o.color = 0;
         return o;
@@ -22,13 +22,14 @@ vertex Raster scene(uint id [[vertex_id]], constant Uniforms &u [[buffer(1)]],
     Vertex v = mesh[id];
     float3 p = v.pos.xyz;
     if (o.mode == 2) p = u.gate.xyz + p*u.gate.w;
-    if (o.mode == 3) p = u.position.xyz + p.x*u.wing.xyz + p.y*u.roof.xyz + p.z*u.nose.xyz;
+    if (o.mode == 5) p.y *= u.gate.x;
+    if (o.mode == 3 || o.mode == 5) p = u.position.xyz + p.x*u.wing.xyz + p.y*u.roof.xyz + p.z*u.nose.xyz;
     o.color = v.color.xyz;
     o.world = p;
     float3 d = p-u.eye.xyz;
     float z = dot(d,u.forward.xyz);
     o.position = float4(dot(d,u.right.xyz)/(u.optics.x*u.optics.y),
-                        dot(d,u.up.xyz)/u.optics.y,z-0.5,z);
+                        dot(d,u.up.xyz)/u.optics.y,0.24,z);
     return o;
 }
 
@@ -82,12 +83,27 @@ fragment half4 paint(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]])
         }
         float fog = 1.-exp(-.00032*dist);
         rgb = mix(rgb,mix(seaMist,haze,pow(saturate(dot(normalize(ray),sun)),2.)),fog);
+    } else if (in.mode == 4) {
+        float3 fog = mix(seaMist,haze,pow(saturate(dot(normalize(ray),sun)),2.));
+        rgb = in.color*(.72+.36*saturate(n.y));
+        if (abs(p.y-5.) < .24) {
+            float grain = hash21(floor(p.xz*8.))-.5;
+            rgb += grain*.032*(1.-smoothstep(15.,70.,dist));
+            float2 delta = p.xz-u.position.xz+float2(1.,1.4);
+            float2 groundUV = float2(dot(delta,u.wing.xz),dot(delta,u.nose.xz));
+            float wing = length(groundUV/float2(9.,3.9));
+            float body = length(groundUV/float2(3.5,10.));
+            float occlusion = (1.-smoothstep(.36,1.12,min(wing,body)))*
+                              (1.-smoothstep(7.,38.,u.position.y));
+            rgb *= 1.-occlusion*.48;
+        }
+        rgb = mix(rgb,fog,1.-exp(-.000285*dist));
     } else if (in.mode == 2) {
         rgb = mix(in.color,seaMist,saturate((dist-700.)/3200.));
     } else {
         float k = saturate(dot(n,normalize(float3(.52,.8,.32))));
         rgb = in.color*(.64+.45*k)+float3(.10,.07,.04)*k;
-        if (in.color.r>.98 && in.color.g>.4) rgb=float3(1,.69,.26);
+        if (in.color.r>.98 && in.color.g>.4) rgb=float3(1,.5+.24*saturate(u.gate.y/190.),.21);
     }
     return half4(half3(rgb),1);
 }
