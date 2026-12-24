@@ -5,7 +5,6 @@ mod benchmark;
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
-mod mirror_taps;
 mod mixsets;
 mod pages;
 mod stream;
@@ -442,35 +441,31 @@ struct Geometry {
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
-    stems: Vec<[f32; 4]>,
+    stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
     len: u32,
     cut: u32,
     glass_start: u32,
+    /// What a streamed tile was charged on admission, returned on eviction.
+    charge: u64,
     casters: Range<u32>,
 
-    occ: Vec<[f32; 6]>,
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        Self::page(d, m, false, false)
+        Self::page(d, m, false)
     }
     #[cfg(not(feature = "survey143"))]
-    fn district(d: &w::Device, m: Mesh, build_occ: bool) -> Self {
+    fn district(d: &w::Device, m: Mesh) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade, build_occ)
+        Self::page(d, m, facade)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool, build_occ: bool) -> Self {
+    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
-        let occ = if build_occ && m.tiles.is_empty() && !m.scenery.is_empty() {
-            mirror_taps::boxes_for(&m.vertices, &m.indices, &m.scenery, facade)
-        } else {
-            Vec::new()
-        };
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
@@ -484,7 +479,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = m.vertices.len() <= 65536;
+        let small = Self::small_indices(&m);
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -508,12 +503,17 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
+            charge: 0,
             casters: m.casters,
-            occ,
 
             tiles: m.tiles,
             scenery: m.scenery,
         }
+    }
+    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
+    fn small_indices(m: &Mesh) -> bool {
+        m.vertices.len() < 65536
+            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -650,6 +650,8 @@ pub struct Renderer {
     vessels: Vec<world::vessels::Vessel>,
     solar_pipe: w::RenderPipeline,
     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
+    #[cfg(debug_assertions)]
+    omit_twilight: bool,
     weather: w::TextureView,
     shadow_layout: w::BindGroupLayout,
     compare: w::Sampler,
@@ -676,7 +678,6 @@ pub struct Renderer {
     mirror_buf: w::Buffer,
     mirror_layout: w::BindGroupLayout,
     mirror_group: w::BindGroup,
-    mirror_cover: Option<mirror_taps::Cover>,
     reflected: [w::RenderPipeline; 2],
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
@@ -810,24 +811,21 @@ pub fn tex(sample_type: w::TextureSampleType) -> w::BindingType {
         multisampled: false,
     }
 }
-fn mirror_dim(size: [u32; 2]) -> [u32; 2] {
-    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
-    // HUD, main image and history remain at the drawable's native resolution.
-    size.map(|v| {
-        if size[0] > 2000 {
-            v.div_ceil(3)
-        } else {
-            v.div_ceil(2)
-        }
-    })
-}
 fn mirrored(
     gpu: &Gpu,
     size: [u32; 2],
     layout: &w::BindGroupLayout,
 ) -> (w::TextureView, w::TextureView, w::BindGroup) {
     let d = &gpu.device;
-    let dim = mirror_dim(size);
+    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
+    // HUD, main image and history remain at the drawable's native resolution.
+    let dim = size.map(|v| {
+        if size[0] > 2000 {
+            v.div_ceil(3)
+        } else {
+            v.div_ceil(2)
+        }
+    });
     let mirror = view(&attachment(
         d,
         dim,
@@ -875,6 +873,62 @@ fn weather_target(
     );
     (weather, group)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwilightPolicy {
+    PublicApi,
+    DevFlight(TimeOfDay),
+}
+impl TwilightPolicy {
+    fn omit_twilight(self) -> bool {
+        matches!(self, Self::DevFlight(TimeOfDay::Day | TimeOfDay::Dusk))
+    }
+}
+/// Dedicated single-period Dev flight wrapper: omits the 18 MiB `twilight_map` on
+/// Day/Dusk and pins every `draw` to its construction period (zero per-frame check).
+#[doc(hidden)]
+pub struct FlightRenderer {
+    renderer: Renderer,
+    period: TimeOfDay,
+}
+impl FlightRenderer {
+    pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
+        Self {
+            renderer: Renderer::for_single_period_flight(gpu, size, samples, period, drone),
+            period,
+        }
+    }
+    fn pin_settings(period: TimeOfDay, mut settings: Settings) -> Settings {
+        settings.time_of_day = period;
+        settings
+    }
+    pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
+        self.renderer.resize(gpu, size);
+    }
+    pub fn prime_view(&self, gpu: &Gpu, session: &Session, camera: u8) {
+        self.renderer.prime_view(gpu, session, camera);
+    }
+    pub fn stats(&self) -> String {
+        self.renderer.stats()
+    }
+    pub fn draw(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut w::CommandEncoder,
+        output: &w::TextureView,
+        session: &Session,
+        settings: Settings,
+        overlay: Option<(&crate::hud::Hud, u32)>,
+    ) {
+        self.renderer.draw(
+            gpu,
+            encoder,
+            output,
+            session,
+            Self::pin_settings(self.period, settings),
+            overlay,
+        );
+    }
+}
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
@@ -887,10 +941,22 @@ impl Renderer {
     pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self::build(gpu, size, samples, period.bake(), drone,None)
     }
+    pub(crate) fn for_single_period_flight(
+        gpu: &Gpu,
+        size: [u32; 2],
+        samples: u32,
+        period: TimeOfDay,
+        drone: bool,
+    ) -> Self {
+        Self::build_with(gpu, size, samples, period.bake(), drone, None, TwilightPolicy::DevFlight(period))
+    }
     pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
         Self::build(gpu,size,1,period.bake(),false,Some(127))
     }
-    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>) -> Self {
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
+        Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
+    }
+    fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -929,12 +995,11 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        let build_taps = !night_only && atlas.is_none() && samples == 1;
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page, build_taps)));
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -947,7 +1012,7 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let (blocks,street,avenues,base)=Self::upload_city(d,city,build_taps);
+        let (blocks,street,avenues,base)=Self::upload_city(d,city);
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
@@ -1025,12 +1090,17 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let twilight = bytes_map(
-            gpu,
-            world::lighting::CLOUD_SIDE,
-            w::TextureFormat::Rg8Unorm,
-            world::lighting::CLOUDS,
-        );
+        let omit_twilight = twilight_policy.omit_twilight();
+        let twilight = if omit_twilight {
+            bytes_map(gpu, 1, w::TextureFormat::Rg8Unorm, &[0; 2])
+        } else {
+            bytes_map(
+                gpu,
+                world::lighting::CLOUD_SIDE,
+                w::TextureFormat::Rg8Unorm,
+                world::lighting::CLOUDS,
+            )
+        };
         let shared = SceneBindings {
             base,
             map,
@@ -1268,7 +1338,7 @@ impl Renderer {
                 .any(|p| !p.facade && p.pure35.iter().any(|&v| v));
         // Construct the independent, expensive terrain and water pipelines
         // concurrently on first open. Leave the frame loop single-threaded.
-        let (clouds, reflected, land_pipe, city_pipelines, city_pure35, deck_pipe, sea_pipe, mirror_cover) =
+        let (clouds, reflected, land_pipe, city_pipelines, city_pure35, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
@@ -1289,9 +1359,6 @@ impl Renderer {
                         pipe("sea_vs", "sea_fs", &[], false),
                     )
                 });
-                let mirror_cover = build_taps.then(|| {
-                    scope.spawn(|| mirror_taps::Cover::banks(heights))
-                });
                 let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
                 let reflected = [
                     make("air_vs", "air_fs", &packed, false, 1),
@@ -1306,7 +1373,6 @@ impl Renderer {
                     mixed_pure35.join().unwrap(),
                     deck,
                     sea,
-                    mirror_cover.and_then(|j| j.join().ok().flatten()),
                 )
             });
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
@@ -1339,7 +1405,6 @@ impl Renderer {
             mirror_buf,
             mirror_layout,
             mirror_group,
-            mirror_cover,
             reflected,
             dim: size,
             samples,
@@ -1394,6 +1459,8 @@ impl Renderer {
             vessel_pipe: pipe("vessel_vs", "", &survey, false),
             vessels,
             shadow_cell: std::cell::Cell::new(None),
+            #[cfg(debug_assertions)]
+            omit_twilight,
             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
             plume_pipe,
             crest_pipe,
@@ -1446,7 +1513,7 @@ impl Renderer {
             ),
         }
     }
-    fn upload_city(d:&w::Device,city:Mesh,build_occ:bool)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
+    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1462,7 +1529,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::page(d, city, false, build_occ))
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -1523,44 +1590,6 @@ impl Renderer {
 
     pub fn stats(&self) -> String {
         self.terrain.borrow().stats()
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn mirror_taps(
-        &self,
-        u: &Uniforms,
-        vp: Mat4,
-        reflected: Mat4,
-        eye: Vec3,
-        origin: Vec3,
-        cutoff: f32,
-        settings: Settings,
-        model: Model,
-        quality: SceneQuality,
-    ) -> Option<mirror_taps::Taps<'_>> {
-        if !use_mirror_taps(
-            settings.time_of_day,
-            quality,
-            model,
-            settings,
-            self.samples,
-            u,
-            studio_active(),
-        ) {
-            return None;
-        }
-        self.mirror_cover.as_ref()?.taps(
-            vp,
-            eye,
-            origin + eye,
-            reflected,
-            origin,
-            false,
-            false,
-            self.dim,
-            mirror_dim(self.dim),
-            self.samples,
-            cutoff,
-        )
     }
     pub fn draw(
         &self,
@@ -1640,6 +1669,11 @@ impl Renderer {
             self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
         }
         let terrain = self.terrain.borrow();
+        #[cfg(debug_assertions)]
+        assert!(
+            !self.omit_twilight || settings.time_of_day != TimeOfDay::Sunset,
+            "single-period Day/Dusk flight renderer omits twilight_map and cannot draw Sunset"
+        );
         let night = settings.time_of_day == TimeOfDay::Night;
         let direct = settings.time_of_day.direct_sun();
         real239::STREAM.set(stream239.elapsed().as_secs_f64()*1e3);
@@ -2003,17 +2037,6 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
-            let mut taps = self.mirror_taps(
-                &u,
-                vp,
-                Mat4::from_cols_array(&rev.vp),
-                eye,
-                s.p,
-                cutoff,
-                settings,
-                model,
-                quality,
-            );
             for page in &self.places {
                 page.bind(&mut r);
                 let pure = if !page.facade {
@@ -2027,17 +2050,7 @@ impl Renderer {
                     &page.scenery,
                     &page.above_water.scenery,
                     &page.pure35,
-                    |t| {
-                        in_view(&reflection_planes, t)
-                            && near_enough(t, 0.18)
-                            && !(t.far.end.saturating_sub(t.far.start)
-                                >= mirror_taps::MIN_CULL_INDICES
-                                && taps.as_mut().is_some_and(|c| {
-                                    mirror_taps::slot(&page.scenery, t)
-                                        .and_then(|i| page.occ.get(i))
-                                        .is_some_and(|b| c.unread(b))
-                                }))
-                    },
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
             real239::IN_MIRROR.set(false);
@@ -2387,6 +2400,61 @@ mod static_upload_tests {
         }
     }
     #[test]
+    fn residence4_public_api_counterexample_always_keeps_full_twilight_map() {
+        // Counter-example: Capture::for_period(Day) / Renderer::for_period(Day) /
+        // Renderer::for_vehicle(Day) / Renderer::new / Renderer::atlas / Renderer::build
+        // all route through TwilightPolicy::PublicApi and MUST keep the full 3072^2 map
+        // so drawing Sunset settings afterwards never panics or drops twilight clouds.
+        assert!(!TwilightPolicy::PublicApi.omit_twilight());
+        assert_eq!(
+            world::lighting::CLOUDS.len(),
+            (world::lighting::CLOUD_SIDE as usize) * (world::lighting::CLOUD_SIDE as usize) * 2
+        );
+    }
+    #[test]
+    fn residence4_dev_flight_policy_omits_only_day_and_dusk_and_pins_period() {
+        assert!(TwilightPolicy::DevFlight(TimeOfDay::Day).omit_twilight());
+        assert!(TwilightPolicy::DevFlight(TimeOfDay::Dusk).omit_twilight());
+        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Sunset).omit_twilight());
+        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Night).omit_twilight());
+
+        for period in [
+            TimeOfDay::Day,
+            TimeOfDay::Dusk,
+            TimeOfDay::Sunset,
+            TimeOfDay::Night,
+        ] {
+            let look = period.look();
+            let afterglow = look.purple_sky > 0.5 && look.intensity <= 0.;
+            assert_eq!(afterglow, period == TimeOfDay::Sunset);
+            if TwilightPolicy::DevFlight(period).omit_twilight() {
+                assert!(!afterglow);
+                assert!(period.direct_sun());
+                assert_eq!(look.purple_sky, 0.);
+                assert_ne!(period.bake(), world::lighting::Bake::Night);
+            }
+        }
+
+        // Even if Sunset settings are passed to a Day/Dusk FlightRenderer, draw pins
+        // settings.time_of_day to the construction period so afterglow() cannot fire.
+        let rogue = Settings {
+            time_of_day: TimeOfDay::Sunset,
+            ..Default::default()
+        };
+        assert_eq!(
+            FlightRenderer::pin_settings(TimeOfDay::Day, rogue).time_of_day,
+            TimeOfDay::Day
+        );
+        assert_eq!(
+            FlightRenderer::pin_settings(TimeOfDay::Dusk, rogue).time_of_day,
+            TimeOfDay::Dusk
+        );
+        assert_eq!(
+            FlightRenderer::pin_settings(TimeOfDay::Sunset, Settings::default()).time_of_day,
+            TimeOfDay::Sunset
+        );
+    }
+    #[test]
     fn merged_draws_preserve_an_invisible_gap() {
         let tiles: Vec<_> = (0..6usize)
             .map(|id| Tile {
@@ -2405,115 +2473,6 @@ mod static_upload_tests {
 
 // Suppress the residual spool signal when leaving the boost detent.
 // A single value drives the material, reflection proxy and plume draw.
-fn studio_active() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        crate::studio::launch().is_some()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        false
-    }
-}
-
-/// Same-frame conservative gate for Dev planar mirror city-tile culling:
-/// 1x single-sample (`samples == 1`; MSAA > 1 falls back unconditionally
-/// because `common.wgsl::Surface` has no `centroid`), clear day/dusk (0/1),
-/// realtime scene rays, Arc07 exterior flight camera, non-tracked lens,
-/// finite wave clock, no fog/weather cutoff and no Studio terrain overlay.
-/// Every other entry point stays on the untouched full submission path.
-#[allow(clippy::too_many_arguments)]
-fn use_mirror_taps(
-    time: TimeOfDay,
-    quality: SceneQuality,
-    model: Model,
-    settings: Settings,
-    samples: u32,
-    u: &Uniforms,
-    studio: bool,
-) -> bool {
-    samples == 1
-        && matches!(time, TimeOfDay::Day | TimeOfDay::Dusk)
-        && !time.look().strong_waves
-        && quality == SceneQuality::Rays
-        && matches!(model, Model::Jet { arc49: false })
-        && settings.camera <= 6
-        && settings.tracked.is_none()
-        && u.eye[3].is_finite()
-        && u.climate[0] == 0.
-        && u.atmosphere[0] == 0.
-        && u.atmosphere[1] == 0.
-        && u.atmosphere[3] > 0.
-        && u.optics[0] > 0.5
-        && u.origin[3] == 0.
-        && u.canopy_origin[2] == 0.
-        && u.canopy_origin[3] == 0.
-        && u.sun[1] > 0.
-        && u.sun[3] > 0.
-        && !studio
-}
-
-#[test]
-fn mirror_taps_gate_only_allows_1x_clear_day_or_dusk_arc07_exterior_rt() {
-    let mut u = Uniforms::zeroed();
-    u.optics[0] = 1.;
-    u.atmosphere[3] = 1.;
-    let base_settings = Settings {
-        camera: 0,
-        time_of_day: TimeOfDay::Day,
-        ..Default::default()
-    };
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        let look = t.look();
-        u.sun = t.sun().extend(look.intensity).to_array();
-        u.atmosphere[1] = look.purple_sky;
-        u.canopy_origin[3] = look.bits() as f32;
-        let s = Settings { time_of_day: t, ..base_settings };
-        let ok = matches!(t, TimeOfDay::Day | TimeOfDay::Dusk);
-        let arc07 = Model::Jet { arc49: false };
-        assert_eq!(use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &u, false), ok);
-        for ms in [0, 2, 4, 8] {
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, ms, &u, false));
-        }
-        assert!(!use_mirror_taps(t, SceneQuality::Raster, arc07, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Economy, arc07, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Map, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Quad, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Jet { arc49: true }, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &u, true));
-        for cam in [7u8, 8, 15, 77] {
-            let c = Settings { camera: cam, ..s };
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, c, 1, &u, false));
-        }
-        let tracked = Settings {
-            tracked: Some((sky_view::Eye::desktop(1.6), Mat4::IDENTITY)),
-            ..s
-        };
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, tracked, 1, &u, false));
-        for (weather, vis) in [(1., 0.), (2., 0.), (0., 16000.), (0., 3500.), (0., f32::NAN)] {
-            let mut wet = u;
-            wet.climate[0] = weather;
-            wet.atmosphere[0] = vis;
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &wet, false));
-        }
-        let mut bad_time = u;
-        bad_time.eye[3] = f32::NAN;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &bad_time, false));
-        let mut low_sun = u;
-        low_sun.sun[1] = 0.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &low_sun, false));
-        let mut mirrored = u;
-        mirrored.origin[3] = 1.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &mirrored, false));
-        let mut map_u = u;
-        map_u.canopy_origin[2] = 1.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &map_u, false));
-        let mut probe_u = u;
-        probe_u.canopy_origin[3] += 1024.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &probe_u, false));
-    }
-}
-
 fn visual_power(mut power: [f32;4], lever: f32) -> [f32;4] {
     power[2] = if lever > 1. { power[2].clamp(0., 1.) } else { 0. };
     power

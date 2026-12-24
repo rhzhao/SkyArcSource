@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
 mod window_test;
-use gpu::{Gpu, Renderer, Settings};
+use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
 use std::{collections::HashSet, sync::Arc, time::Instant};
@@ -40,7 +40,7 @@ struct Display {
     #[cfg(not(target_os = "macos"))]
     window: Arc<Window>,
     gpu: Gpu,
-    renderer: Option<Renderer>,
+    renderer: Option<FlightRenderer>,
     period: gpu::TimeOfDay,
     hud: hud::Hud,
     dim: [u32; 2],
@@ -342,7 +342,7 @@ impl Game {
             let _ = d.gpu.device.poll(wgpu::Maintain::Wait);
             d.period = self.opt.time_of_day;
             d.destination = None;
-            let renderer = Renderer::for_vehicle(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
+            let renderer = FlightRenderer::new(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
             d.renderer = Some(renderer);
             d.last = Instant::now();
         }
@@ -474,7 +474,7 @@ impl Game {
         true
     }
     fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
-        let renderer = Renderer::for_vehicle(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
+        let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
         renderer.prime_view(&gpu, &self.s, self.opt.camera);
         let hud = hud::Hud::new(&gpu);
         {
