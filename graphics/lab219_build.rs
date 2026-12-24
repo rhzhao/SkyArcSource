@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-pub const ARMS: [&str; 8] = ["G", "GS", "FS", "F", "F2", "GP", "FB", "FR"];
+pub const ARMS: [&str; 8] = ["G", "GS", "FS", "F", "F2", "GP", "FT", "FH"];
 /// Library ids match lab218::Lib and 218 `Stats.library`.
 pub const LIBS: [(&str, u8); 5] = [
     ("hardware", 1),
