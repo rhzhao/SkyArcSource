@@ -758,33 +758,41 @@ impl ApplicationHandler<Notice> for Host {
                     // Keep the session alive if the final poll itself panics.
                     // Metal draw commands can use unretained resource references.
                     let game = std::mem::ManuallyDrop::new(game);
-                    let clean = frame_scope(|| {
-                        let d = game.d.as_ref().unwrap();
-                        // Always drain, including after an earlier timeout. Late
-                        // retirement permits destruction but never counts as success.
-                        use flight_limit::Drain;
-                        let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
-                        if end == Drain::Pending {
-                            // Fatal, not a recoverable scene switch. Keep the device
-                            // and its resources alive until this process exits.
-                            eprintln!("Flight shutdown: pending GPU work, retaining session");
-                            return false;
+                    let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        frame_scope(|| {
+                            let d = game.d.as_ref().unwrap();
+                            // Always drain, including after an earlier timeout. Late
+                            // retirement permits destruction but never counts as success.
+                            use flight_limit::Drain;
+                            let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
+                            if end == Drain::Pending {
+                                // Fatal, not a recoverable scene switch. Keep the device
+                                // and its resources alive until this process exits.
+                                eprintln!("Flight shutdown: pending GPU work, retaining session");
+                                return false;
+                            }
+                            let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
+                            let trace = game.smoke && ok && flight.is_ok();
+                            let limited = !game.fast;
+                            // Drop without unwinding. A device failure in Queue::drop
+                            // is caught independently from the render loop.
+                            drop(std::mem::ManuallyDrop::into_inner(game));
+                            if trace {
+                                eprintln!("Flight queue drained cap_active={limited} pending=0");
+                            }
+                            ok
+                        })
+                    }));
+                    // Preserve the original failure even if cleanup also failed.
+                    match (flight, clean) {
+                        (Err(first), Err(secondary)) => {
+                            // Panic payloads can panic themselves when dropped.
+                            std::mem::forget(secondary);
+                            std::panic::resume_unwind(first)
                         }
-                        let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
-                        let trace = game.smoke && ok && flight.is_ok();
-                        let limited = !game.fast;
-                        // Drop without unwinding. A device failure in Queue::drop
-                        // is propagated by the outer catch, never a double panic.
-                        drop(std::mem::ManuallyDrop::into_inner(game));
-                        if trace {
-                            eprintln!("Flight queue drained cap_active={limited} pending=0");
-                        }
-                        ok
-                    });
-                    if let Err(payload) = flight {
-                        std::panic::resume_unwind(payload);
+                        (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
+                        (Ok(()), Ok(complete)) => complete,
                     }
-                    clean
                 }));
                 let _ = output.send_event(Notice::Finished(result));
             })
