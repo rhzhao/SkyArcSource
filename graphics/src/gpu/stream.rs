@@ -14,10 +14,13 @@ pub struct Stream {
     bake: world::lighting::Bake,
     candidates: Vec<(usize, f32)>,
     request: SyncSender<usize>,
-    complete: Receiver<(usize, Mesh)>,
+    complete: Receiver<(usize, u64, Mesh)>,
     pending: HashSet<usize>,
     costs: [Option<u64>; TILE_COUNT],
     pub active: HashMap<usize, Geometry>,
+    // plan() and LIMIT count the survey's own size, so dropping unused
+    // vertices never changes which tiles are resident. `bytes` is actual GPU occupancy.
+    charged: u64,
     bytes: u64,
     peak: u64,
     loaded: usize,
@@ -26,6 +29,75 @@ pub struct Stream {
 }
 fn bytes(g: &Geometry) -> u64 {
     g.i.size() + g.v.size() + (g.stems.len() * 16) as u64
+}
+// Budget charge of a mesh. Shares Geometry::small_indices and 4-byte alignment with Geometry::page.
+fn charge(m: &Mesh) -> u64 {
+    if m.indices.is_empty() {
+        return 0;
+    }
+    let width = if Geometry::small_indices(m) { 2 } else { 4 };
+    (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
+        + m.vertices.len() * std::mem::size_of::<world::Vertex>()
+        + (m.indices.len() * width).next_multiple_of(4)) as u64
+}
+// The 16 m corners every tile starts with, and its indices without shore or sea.
+const LATTICE: usize = 65 * 65;
+const PLAIN: usize = 64 * 64 * 6;
+// A tile and its charge as surveyed. Both depend only on these arguments, which
+// a Stream never changes, so neither a late result nor `costs` can be stale. A
+// new time of day drops the Renderer with its Stream, worker and channels.
+fn near_tile(
+    id: usize,
+    bake: world::lighting::Bake,
+    atlas: Option<u8>,
+    remap: &mut Vec<u32>,
+) -> (u64, Mesh) {
+    let mut m = world::detailed_map(id, bake, atlas);
+    let cost = charge(&m);
+    drop_unused(&mut m, remap);
+    (cost, m)
+}
+// Drop ground vertices no triangle references (sea bed, lattice nodes under a
+// 2 m shore patch, midpoints of transition fans). Never merges vertices: keeps
+// survey vertex order, triangle order, and the tree tail intact, in place.
+fn drop_unused(m: &mut Mesh, remap: &mut Vec<u32>) {
+    let ground = m.glass_start as usize;
+    if m.indices.is_empty() || (ground == LATTICE && m.indices.len() == PLAIN) {
+        return;
+    }
+    if ground > m.vertices.len() || m.indices.iter().any(|&i| i as usize >= ground) {
+        return;
+    }
+    remap.clear();
+    remap.resize(ground, 0);
+    let mut kept = 0usize;
+    for &i in &m.indices {
+        let slot = &mut remap[i as usize];
+        if *slot == 0 {
+            *slot = 1;
+            kept += 1;
+        }
+    }
+    if kept == ground {
+        return;
+    }
+    let mut write = 0usize;
+    for old in 0..ground {
+        if remap[old] != 0 {
+            remap[old] = write as u32;
+            if write != old {
+                m.vertices[write] = m.vertices[old];
+            }
+            write += 1;
+        }
+    }
+    let trees = m.vertices.len() - ground;
+    m.vertices.copy_within(ground.., kept);
+    m.vertices.truncate(kept + trees);
+    for i in &mut m.indices {
+        *i = remap[*i as usize];
+    }
+    m.glass_start = kept as u32;
 }
 // Geometry cost is deterministic per survey tile. Upon discovering an
 // oversized tile, replan in distance order on the next frame. Do not
@@ -48,8 +120,10 @@ impl Stream {
         std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
+                let mut remap = Vec::new();
                 while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, atlas))).is_err() {
+                    let (cost, m) = near_tile(id, bake, atlas, &mut remap);
+                    if tx.send((id, cost, m)).is_err() {
                         break;
                     }
                 }
@@ -64,6 +138,7 @@ impl Stream {
             pending: HashSet::new(),
             costs: [None; TILE_COUNT],
             active: HashMap::new(),
+            charged: 0,
             bytes: 0,
             peak: 0,
             loaded: 0,
@@ -71,20 +146,18 @@ impl Stream {
             misses: 0,
         }
     }
-    fn upload(&mut self, d: &w::Device, id: usize, m: Mesh) {
-        let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
-        let size = (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
-            + m.vertices.len() * std::mem::size_of::<world::Vertex>()
-            + (m.indices.len() * width).next_multiple_of(4)) as u64;
-        self.costs[id] = Some(if m.indices.is_empty() { 0 } else { size });
+    fn upload(&mut self, d: &w::Device, id: usize, cost: u64, m: Mesh) {
+        self.costs[id] = Some(cost);
         if self.active.contains_key(&id)
             || self.active.len() >= SLOTS
-            || self.bytes + size > LIMIT
+            || self.charged + cost > LIMIT
             || m.indices.is_empty()
         {
             return;
         }
-        let g = Geometry::upload(d, m);
+        let mut g = Geometry::upload(d, m);
+        g.charge = cost;
+        self.charged += g.charge;
         self.bytes += bytes(&g);
         self.peak = self.peak.max(self.bytes);
         self.active.insert(id, g);
@@ -116,6 +189,7 @@ impl Stream {
         }
         self.active.retain(|id, g| {
             if !keep[*id] {
+                self.charged -= g.charge;
                 self.bytes -= bytes(g);
                 self.evicted += 1;
                 false
@@ -125,7 +199,7 @@ impl Stream {
         });
         let mut rejected = HashSet::new();
         for _ in 0..2 {
-            let (id, m) = match self.complete.try_recv() {
+            let (id, cost, m) = match self.complete.try_recv() {
                 Ok(tile) => tile,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -134,18 +208,20 @@ impl Stream {
             };
             self.pending.remove(&id);
             if keep[id] {
-                self.upload(d, id, m);
+                self.upload(d, id, cost, m);
                 if !self.active.contains_key(&id) {
                     rejected.insert(id);
                 }
             }
         }
+        let mut remap = Vec::new();
         for &(id, _) in &wanted {
             if self.active.contains_key(&id) || rejected.contains(&id) {
                 continue;
             }
             if settle {
-                self.upload(d, id, world::detailed_map(id, self.bake, self.atlas));
+                let (cost, m) = near_tile(id, self.bake, self.atlas, &mut remap);
+                self.upload(d, id, cost, m);
             } else if !self.pending.contains(&id) {
                 match self.request.try_send(id) {
                     Ok(()) => {}
@@ -171,7 +247,7 @@ impl Stream {
         !self.pending.is_empty() || self.candidates.iter().any(|(id, _)| !self.active.contains_key(id))
     }
     pub fn stats(&self) -> String {
-        format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={}",self.active.len(),self.loaded,self.evicted,self.bytes,self.peak,LIMIT,self.misses)
+        format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={},charged_bytes={}",self.active.len(),self.loaded,self.evicted,self.bytes,self.peak,LIMIT,self.misses,self.charged)
     }
 }
 
