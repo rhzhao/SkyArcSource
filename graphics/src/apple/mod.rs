@@ -14,6 +14,7 @@ pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
 mod scene;
+mod route;
 mod trace;
 mod ui;
 use crate::session::Session;
