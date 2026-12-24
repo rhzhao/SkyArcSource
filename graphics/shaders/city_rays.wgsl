@@ -46,7 +46,9 @@ fn street_contact(p:vec3f,dist:f32)->vec3f{
  for(var j=0u;j<u32(h.y);j++){
    let index=u32(h.x)+3u*j;
    let b=blocks[index];
-   if blocks[index+2u].w<0. {continue;}
+   // Awnings are no lots. A ruin (-9, set by gpu/demolition.rs) still is one.
+   let tag=blocks[index+2u].w;
+   if tag<0. && tag!=-9. {continue;}
    let halfSize=blocks[index+1u];
    let u=vec2f(b.w,halfSize.w);
    let q=p.xz-b.xz;
@@ -125,7 +127,8 @@ fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
 fn building_light(o:vec3f,ray:vec3f,hit:CityHit,fp:f32,dist:f32)->vec3f{
  let q=o+ray*hit.d;
  let sun=select(sat(dot(hit.face,g.sun.xyz)),0.,sunset());
- let wall=hit.color.xyz*(vec3f(.135,.167,.215)+.95*sun*sunColor());
+ let fire=flame_spread(q,hit.face);
+ let wall=hit.color.xyz*(vec3f(.135,.167,.215)+.95*sun*sunColor()+fire);
  if hit.color.w<0. {return wall;}
  var result=wall;
  if abs(hit.face.y)<.5 {
@@ -134,13 +137,13 @@ fn building_light(o:vec3f,ray:vec3f,hit:CityHit,fp:f32,dist:f32)->vec3f{
     let band=1.-smoothstep(vec2f(.245,.232),vec2f(.351,.37),window);
     if hit.color.w>=1. && hit.color.w<=5. {
        let finish=select(vec3f(.35,.323,.275),vec3f(.293,.124,.073),hit.color.w==3.);
-       result=mix(wall,finish*(vec3f(.15,.167,.215)+.95*sun*sunColor()),.64);
+       result=mix(wall,finish*(vec3f(.15,.167,.215)+.95*sun*sunColor()+fire),.64);
     }
     let filtered=mix(band.x*band.y,.35,smoothstep(.48,2.7,fp*(1.+hit.d/max(12.,dist))));
     let glazing=vec3f(.022,.048,.072)+sky_from(q,reflect(ray,hit.face))*.19;
     result=mix(result,glazing,filtered*select(.51,.91,hit.color.w>0.));
  }else{
-    result=mix(wall,vec3f(.21,.236,.247)*(.29+.69*sun),.51);
+    result=mix(wall,vec3f(.21,.236,.247)*(.29+.69*sun+fire),.51);
  }
  let haze=exp(-hit.d*(.00075+.0006*g.climate.x));
  return mix(horizon(),result,haze);

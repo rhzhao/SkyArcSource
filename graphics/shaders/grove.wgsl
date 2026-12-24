@@ -200,9 +200,11 @@ fn grove_visibility(p:vec3f,dist:f32,owner:vec3f)->f32 {
     // Elevation cards carry actual stem height. The overhead card lies
     // flat, so derive height from its reconstructed crown instead.
     let level=select(s.n.y,point.y,tile>=36.);
-    let pigment=leafColor*mix(.44,1.,smoothstep(-.94,.09,level));
+    // Burnt before any early return. The root keeps one colour per tree.
+    let pigment=battle_tree_scorch(s.local,leafColor*mix(.44,1.,smoothstep(-.94,.09,level)));
     let n=normalize(point/scale);
     let pos=s.p+g.origin.xyz+(point-s.n)*scale;
+    flame_add=pigment*flame_lighting(pos,n,toward/max(d,.001),1.).diffuse+.55*burn_ember(pos);
     if at_night(){return tonemap(fog(pigment*vec3f(.014,.036,.078)*(.71+.29*point.y),s.p));}
     if afterglow(){
         let h=sat(.54+.46*point.y);

@@ -112,7 +112,7 @@ fn rock_face(p:vec3f,n:vec3f,fp:f32)->vec3f{
   return normalize(n+(chisel-n*dot(n,chisel))*(.33*alpine*(1.-smoothstep(2.,15.,fp))));
 }
 fn night_rock(p:vec3f,n:vec3f,eye:vec3f)->vec3f{
- let rock=ridge_color(p,n);
+ let rock=battle_scorch(p,ridge_color(p,n));
  let snow=snow_coverage(p.xz,p.y);
  let base=rock*vec3f(.011,.021,.043)*(.7+.3*n.y);
  if snow<=0. {return base;}
@@ -168,7 +168,9 @@ fn hills_lit(s:Surface,city:f32)->vec4f{
     if airport || all(abs(p.xz-vec2f(2496.,-3072.))<vec2f(2048.,2560.)) {return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
     return tonemap(fog(night_rock(p,n,normalize(g.eye.xyz-s.p)),s.p));
  }
- var rock=city_floor(ridge_color(p,n),p,footprint);
+ // Paving, then the burn, then the runway: the same order by day, by night
+ // and in landscape(), so a scar never changes with distance.
+ var rock=battle_scorch(p,city_floor(ridge_color(p,n),p,footprint));
  if airport {rock=runway(rock,q,.5,length(s.p-g.eye.xyz),footprint);}
  // No direct sun (twilight): no direct term, no cloud shadow projected
  // along a below-horizon sun. The sky fill below is unchanged.
@@ -186,8 +188,9 @@ fn hills_lit(s:Surface,city:f32)->vec4f{
  let lit=rock*(1.-ridge_shadow*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*select(.51-.31*direct,.24,nosun)));
  return tonemap(fog(lit,s.p));
 }
-@fragment fn ridge_fs(s:Surface)->@location(0) vec4f{return hills(s);}
-@fragment fn mirror_ridge_fs(s:Surface)->@location(0) vec4f{if s.local.y<0.{discard;}return hills(s);}
+fn ridge_flames(s:Surface){flame_surface(s,s.local,normalize(s.n),max(.01,length(fwidth(s.local))));}
+@fragment fn ridge_fs(s:Surface)->@location(0) vec4f{ridge_flames(s);return hills(s);}
+@fragment fn mirror_ridge_fs(s:Surface)->@location(0) vec4f{if s.local.y<0.{discard;}ridge_flames(s);return hills(s);}
 // Direct sun and reflected skylight have different visibility. Keep a dim
 // sky in the umbra and soften the transition across the penumbra.
 fn water_light(exposure:f32)->f32{
@@ -553,9 +556,11 @@ fn night_scene(s:Surface,p:vec3f,n:vec3f,fp:f32)->vec3f{
  if s.part<.5{
    if p.y>SNOW_START {return night_rock(p,n,normalize(g.eye.xyz-s.p));}
    let ground=ridge_color(p,n);
-   if airport && p.y>20. {return runway(ground,q,.5,0.,fp)*ambient*.60*gear_contact(s.p)+field_light(q,fp);}
-   return city_floor(ground,p,fp)*(ambient+warm*.25);
+   if airport && p.y>20. {return runway(battle_scorch(p,ground),q,.5,0.,fp)*ambient*.60*gear_contact(s.p)+field_light(q,fp);}
+   return battle_scorch(p,city_floor(ground,p,fp))*(ambient+warm*.25);
  }
+ if s.part==3.5 && k==50. {c=battle_scorch(p,c);}
+ if s.part==3.5 && (k==9. || k==16. || k==30.) {c=battle_tree_scorch(p,c);}
  if s.part==3.5 && k==51. {return vec3f(.004,.103,.139)*(.88+.44*noise(p.xz*.53+g.eye.w*.28));}
  if s.part==3.5 && k==52. {return vec3f(.132,.44,.53)*(.75+.58*noise(p.xz+p.y-g.eye.w*3.));}
  if s.part==4. && k==2. {
@@ -582,7 +587,8 @@ fn night_scene(s:Surface,p:vec3f,n:vec3f,fp:f32)->vec3f{
    if hit.d>=850. {return moon+street_lux(p,normal)*strength*.23;}
    let q=p+ray*hit.d;
    let lit=room_light(q,hit.face,max(fp,hit.d*.002),false,false,true);
-   let glow=street_lux(q,hit.face)+lit*select(0.,.68,hit.color.w>=0. && abs(hit.face.y)<.5);
+   let glow=street_lux(q,hit.face)+lit*select(0.,.68,hit.color.w>=0. && abs(hit.face.y)<.5)
+             +hit.color.rgb*flame_spread(q+vec3f(0.,.05,0.),hit.face); // the ray began 5 cm up
    return mix(moon,moon*.28+glow,strength*(1.-smoothstep(550.,850.,hit.d)));
  }
  if s.part==3.5 {
@@ -667,6 +673,8 @@ fn landscape(s:Surface)->vec4f{
  if s.part==3.5 && s.paint.w>=53.9 && s.paint.w<60.1 && dot(n,s.local)>0. {n=-n;}
  let footprint=max(.01,length(fwidth(s.local)));
  let base=s.part<.5;
+ // Before every early return, so the night and the far ground keep it.
+ flame_surface(s,p,n,footprint);
  if at_night(){return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
  let runway_q=p.xz-g.pavement[0].xy;
  let airport=abs(runway_q.x+150.)<710.&&abs(runway_q.y)<2210.;
@@ -886,7 +894,7 @@ fn landscape(s:Surface)->vec4f{
      c=mix(c,cement,yard.y*lotMask);
    }
    c=city_floor(c,p,footprint)*yard.x;
-   c=resort_sand(c,p,n);
+   c=battle_scorch(p,resort_sand(c,p,n));
    c=runway(c,p.xz-g.pavement[0].xy,noise(p.xz*.84),dist,footprint);
    if dist<380.{c*=.92+noise(p.xz*3.31)*.16;}
    // Fade towards the same function as the 32 m ridge before a tile swap.
@@ -1126,6 +1134,9 @@ fn gradient(u:vec2f)->vec2f{
  let nv=sat(dot(n,v));let r=reflect(-v,n);
  let sky=sky_from(g.origin.xyz+s.p,vec3f(r.x,max(.018,r.y),r.z));
  let light=g.sun.xyz;let foamNoise=fbm(w*.52);
+ // Ripples too small for this pixel widen the streak instead.
+ let blaze=flame_lighting(g.origin.xyz+s.p,n,v,mix(.075,.13,smoothstep(60.,700.,dist)));
+ flame_add=vec3f(.012,.024,.028)*blaze.diffuse+blaze.gloss;
  if at_night(){
     let uv=clamp(s.clip.xy/g.size.xy+chop*.065*steady,vec2f(.002),vec2f(.998));
     let shimmer=glint*pow(fetch,4.)*(.3+broad);

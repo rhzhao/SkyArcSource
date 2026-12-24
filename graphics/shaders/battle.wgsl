@@ -50,7 +50,8 @@ fn smoke_light(p:vec3f)->vec3f{
  }
  let haze=fog(vec3f(0.),center);
  let clear=sat(fog(vec3f(1.),center).g-haze.g);
- let light=select(smoke_light(center+g.origin.xyz),vec3f(1.),glow);
+ // Fires light the smoke above them from below.
+ let light=select(smoke_light(center+g.origin.xyz)+.35*flame_fill(center+g.origin.xyz),vec3f(1.),glow);
  return Puff(g.vp*vec4f(p,1.),uv,vec4f(t.flow.rgb*light,alpha),vec4f(haze,clear),p+g.origin.xyz,flags);
 }
 // Premultiplied output: smoke covers what is behind it, glow only adds.

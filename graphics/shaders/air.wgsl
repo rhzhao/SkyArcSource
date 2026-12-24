@@ -102,7 +102,7 @@ fn articulate(v:MeshIn)->Surface{
 @vertex fn shadow_vs(v:MeshIn)->@builtin(position) vec4f{return g.light*vec4f(articulate(v).p,1.);}
 // The player's skin is seen from close up. Everyone else needs the air between.
 fn craft_air(c:vec3f,p:vec3f)->vec3f{
- if g.craft.x<.5 {return c;}
+ if g.craft.x<.5 {return c+flame_add;}
  return fog(c,p);
 }
 // Airliner airframe and radar dome (part 40). Paint is linear here.
@@ -110,6 +110,7 @@ fn airliner(s:Surface,n:vec3f,r:vec3f,nv:f32,nl:f32,vis:f32)->vec4f{
  var base=s.paint.rgb;
  if g.craft.y>.5 && base.b>base.r*1.4 {base=vec3f(base.b*1.25,base.g*.20,base.r);}
  if abs(s.paint.w-4.)<.35 {return tonemap(fog(base*2.5,s.p));}
+ flame_add=base*flame_lighting(g.origin.xyz+s.p,n,normalize(g.eye.xyz-s.p),1.).diffuse;
  let pane=abs(s.paint.w-3.)<.35;
  let edge=pow(1.-nv,4.);
  let up=sat(.5+.5*n.y);
@@ -137,7 +138,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  var light=vec3f(0.);
  if hit.d<1100. {
     let q=o+r*hit.d;
-    light=street_lux(q,hit.face)*hit.color.rgb;
+    light=(street_lux(q,hit.face)+flame_spread(q,hit.face))*hit.color.rgb;
     if abs(hit.face.y)<.5 && hit.color.w>=0. {
        let ordinary=hit.color.w==49. || fract(hit.color.w)>.125;
        let fp=clamp(hit.d*(.002+.009*rough),.15,4.);
@@ -148,7 +149,9 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
     if t>1450. {return sky;}
     t=(bed(o.xz+t*r.xz)-o.y)/r.y;
     if t<0. || t>1100. {return sky;}
-    light=.49*street_lux(o+t*r,vec3f(0.,1.,0.));
+    let ground=o+t*r;
+    light=.49*street_lux(ground,vec3f(0.,1.,0.));
+    if ground.y>.2 {light+=battle_scorch(ground,vec3f(.15))*flame_spread(ground,vec3f(0.,1.,0.));}
  }else {return sky;}
  return min(light,vec3f(1.8))*(1.-.85*rough);
 }
@@ -385,6 +388,8 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  // Do not let the exterior opaque hood/seat intersect the pilot's eyes.
  // Reflections still use the complete aircraft.
  if g.seat.w>.5 && g.origin.w<.5 && (glass || (x<1.12 && z> -5.73 && z< -1.43)) {discard;}
+ let blaze=flame_lighting(g.origin.xyz+s.p,n,v,.16);
+ flame_add=c*blaze.diffuse+blaze.gloss*(.35+.65*polish);
  return tonemap(craft_air(color,s.p));
 }
 

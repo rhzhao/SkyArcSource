@@ -6,14 +6,19 @@ mod battle_fx;
 #[cfg(all(test, target_os = "macos", not(feature = "survey143")))]
 mod battle_test;
 mod crowns;
+mod demolition;
 mod effects;
 mod fire_fx;
+#[cfg(test)]
+mod fire_shadow;
 mod fleet;
 mod flight_fx;
 mod flight_rays;
+mod illumination;
 mod stream;
 mod surf;
 mod traffic;
+mod wild_fx;
 use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
     session::{point, velocity, Sample, Session},
@@ -25,23 +30,46 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
+// Every file ends with a newline of its own, even if its owner forgot it.
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
+    "\n",
     include_str!("../shaders/common.wgsl"),
+    "\n",
     include_str!("../shaders/radiance.wgsl"),
+    "\n",
+    include_str!("../shaders/illumination.wgsl"),
+    "\n",
+    include_str!("../shaders/scorch.wgsl"),
+    "\n",
     include_str!("../shaders/grove.wgsl"),
+    "\n",
     include_str!("../shaders/city_rays.wgsl"),
+    "\n",
+    include_str!("../shaders/fire_shadow.wgsl"),
+    "\n",
     include_str!("../shaders/reflections.wgsl"),
+    "\n",
     include_str!("../shaders/sun.wgsl"),
+    "\n",
     include_str!("../shaders/district.wgsl"),
+    "\n",
     include_str!("../shaders/vapour.wgsl"),
+    "\n",
     include_str!("../shaders/air.wgsl"),
+    "\n",
     include_str!("../shaders/scene.wgsl"),
+    "\n",
     include_str!("../shaders/traffic.wgsl"),
+    "\n",
     include_str!("../shaders/spray.wgsl"),
+    "\n",
     include_str!("../shaders/battle.wgsl"),
+    "\n",
     include_str!("../shaders/deck.wgsl"),
-    include_str!("../shaders/facade.wgsl")
+    "\n",
+    include_str!("../shaders/facade.wgsl"),
+    "\n",
 );
 /// Same material and shadow paths in flight and in the settled map.
 /// Upscaling is a separate display choice handled by the Apple hosts.
@@ -442,14 +470,16 @@ struct Geometry {
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        Self::page(d, m, false)
+        Self::page(d, m, false, false)
     }
     #[cfg(not(feature = "survey143"))]
     fn district(d: &w::Device, m: Mesh) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade)
+        Self::page(d, m, facade, true)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
+    /// demolition edits the indices of a district in place. They stay 32 bits
+    /// wide, so that a triangle has the same offset in every page.
+    fn page(d: &w::Device, m: Mesh, facade: bool, editable: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
@@ -459,16 +489,16 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = m.vertices.len() <= 65536;
+        let small = !editable && m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
-                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX | w::BufferUsages::COPY_DST, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
+                array(d, "indices", &m.indices, w::BufferUsages::INDEX | w::BufferUsages::COPY_DST),
                 w::IndexFormat::Uint32,
             )
         };
@@ -619,6 +649,7 @@ pub struct Renderer {
     shadow: w::TextureView,
     shadow_layers: Vec<w::TextureView>,
     roster: w::Buffer,
+    illumination: illumination::Illumination,
     // Absent on the map, which has no aircraft.
     fleet: Option<fleet::Fleet>,
     effects: effects::Effects,
@@ -640,6 +671,9 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    // The reflection grid inside every scene group, for edits by demolition.
+    blocks_copy: w::Buffer,
+    demolition: demolition::City,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -821,6 +855,7 @@ fn weather_target(
     district: &w::TextureView,
     vessel_depth: &w::TextureView,
     roster: &w::Buffer,
+    illumination: &illumination::Illumination,
 ) -> (w::TextureView, w::BindGroup) {
     let weather = view(&attachment(
         d,
@@ -846,6 +881,8 @@ fn weather_target(
             TextureView(district),
             TextureView(vessel_depth),
             roster.as_entire_binding(),
+            illumination.field.as_entire_binding(),
+            illumination.burn.as_entire_binding(),
         ],
     );
     (weather, group)
@@ -899,9 +936,16 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
+        #[allow(unused_mut)]
+        let mut demolition = demolition::City::default();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            let owners = world::kovik::battle_districts(&mut city, |page, ids| {
+                demolition.page(&page, &ids);
+                places.push(Geometry::district(d, page))
+            });
+            // Before the lights leave the mesh. Their owners have the same length.
+            demolition.seal(&city, owners);
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1105,9 +1149,23 @@ impl Renderer {
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
+                // Fire light and burn map, see illumination.wgsl.
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
             ],
         );
-        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth, &roster);
+        let illumination = illumination::Illumination::new(d);
+        let (weather, shadow_group) = weather_target(
+            d, size, &sh, &shadow, &compare, &district, &vessel_depth, &roster, &illumination,
+        );
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[base, &sh],
@@ -1321,6 +1379,7 @@ impl Renderer {
             shadow,
             shadow_layers,
             roster,
+            illumination,
             fleet,
             effects: effects::Effects::new(d, main_effects, mirror_effects),
             crowns,
@@ -1346,6 +1405,8 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            blocks_copy: blocks,
+            demolition,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1408,7 +1469,7 @@ impl Renderer {
                 d,
                 "Rooftop lamp centres",
                 if districts.is_some(){bytemuck::cast_slice(&lights)}else{world::beacon_data()},
-                w::BufferUsages::VERTEX,
+                w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
             ),
             beacon_pipe: pipe(
                 "obstruction_vs",
@@ -1427,7 +1488,7 @@ impl Renderer {
             d,
             "City reflection grid",
             &city.reflection_grid(),
-            w::BufferUsages::STORAGE,
+            w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
         );
         let street = u32::try_from(city.street_trees.len()).unwrap();
         let avenues = (street > 0).then(|| {
@@ -1451,6 +1512,7 @@ impl Renderer {
             &self.district,
             &self.vessel_depth,
             &self.roster,
+            &self.illumination,
         );
         self.dim = size;
         (self.mirror, self.mirror_depth, self.mirror_group) =
@@ -1583,6 +1645,15 @@ impl Renderer {
         let battle = session
             .filter(|_| model == Model::Jet { arc49: false })
             .and_then(|v| v.battle.as_ref().map(|b| fleet::present(&b.snap, &s, v.blend)));
+        // One snapshot for lights, burn map, demolition, aircraft and effects.
+        // Without a battle these calls restore the untouched world.
+        self.illumination.update(&gpu.queue, battle.as_ref(), s.p + eye);
+        let (dirty, rubble) = self.demolition.sync(gpu, &self.places, &self.blocks_copy, battle.as_ref());
+        self.demolition.beacons(gpu, &self.beacons);
+        if dirty {
+            // The sun depth of the city still shows the old outline.
+            self.shadow_cell.set(None);
+        }
         let hero = battle.as_ref().map_or_else(fleet::Hero::default, fleet::Hero::of);
         let crafts = battle.as_ref().map_or_else(Vec::new, fleet::gather);
         let puffs = battle.as_ref().map_or_else(Vec::new, |b| effects::collect(b, s.p + eye));
@@ -1930,7 +2001,7 @@ impl Renderer {
             p.set_bind_group(0, &vehicle.group, &[]);
             if is_scene {
                 let light_planes = planes(district);
-                for page in &self.places {
+                for page in self.places.iter().chain(rubble.iter()) {
                     p.set_pipeline(&self.city[page.facade as usize].depth);
                     page.bind(&mut p);
                     runs(
@@ -2017,7 +2088,7 @@ impl Renderer {
                 }
                 r.set_bind_group(0, &vehicle.mirror_frame, &[]);
             }
-            for page in &self.places {
+            for page in self.places.iter().chain(rubble.iter()) {
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
@@ -2132,7 +2203,7 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        for page in &self.places {
+        for page in self.places.iter().chain(rubble.iter()) {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
