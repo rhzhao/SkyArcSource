@@ -1,3 +1,5 @@
+import {strand} from './strand.js'
+import {strandRides} from './strandFair.js'
 import {bayPlaces} from './bayPlaces.js'
 import {viaduct} from './parkway.js'
 import {stampCity} from './urbanGround.js'
@@ -181,7 +183,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
   const roads=network.routes.slice().sort((a,b)=>b.rank-a.rank)
   for(const road of roads){
     const {path,rank,width}=road
-    if(road.bridge||road.dedicated)continue
+    if(road.bridge||road.dedicated||road.strand)continue
     for(const side of sides){
       const r=random(471759+index.get(road)*6961+side*15821)
       const theme=Math.floor(r()*paint.length)
@@ -195,7 +197,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
         const town=zone==='town',hills=zone==='hills',outer=zone==='suburb'
         const dense=centre||secondary||mixed
         const zoneStats=zones[zone]??={buildings:0,metres:0,sumHeight:0}
-        const gap=town?.32:hills?.37:outer?.218:dense?.042:.18
+        const gap=town?.18:hills?.21:outer?.14:dense?.016:.12
         next=p.d+7
         if(r()<gap){next+=4+16*r();continue}
         const house=town||hills||outer&&r()<.78||mixed&&r()<.167
@@ -217,7 +219,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
         surveyor.reserve(lot)
         lot.home=house;lots.push(lot)
         const y=Math.max(high+.76,p.y+.18)
-        next=p.d+w+(house?4.6:4.9)+r()*(dense?3:12)
+        next=p.d+w+(house?3.9:4.8)+r()*(dense?2:8)
         const core=Math.exp(-((x-2150)**2+(z+3090)**2)/285000)
         const east=Math.exp(-((x-2960)**2+(z+3640)**2)/197000)
         const power=Math.max(core,east*.64)
@@ -248,7 +250,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
     }
   }
   venues.innerCourts(roads)
-  for(const {path} of roads.filter(r=>!r.dedicated))for(let i=1;i<path.length;i++){
+  for(const {path} of roads.filter(r=>!r.dedicated&&!r.strand))for(let i=1;i<path.length;i++){
     const p=path[i],zone=zones[district(p.x,p.z)]
     if(zone)zone.metres+=p.d-path[i-1].d
   }
@@ -258,9 +260,12 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
     values.buildingsPerKm=Math.round(1000*values.buildings/values.metres)
     delete values.sumHeight
   }
+  const terraces=strand(parts,surveyor,lots,ground,roads,random)
   stampCity(lightSource,network,lots)
   const {city,roofTiles}=buffers.finish()
   Object.defineProperty(roadSegments,'express',{value:network.express})
+  const rides=strandRides(city,lightSource)
+  city.userData.strand=terraces
   city.userData.link=link;city.userData.venues={places:venues.places,counts:venues.counts}
   city.userData.roadSegments=roadSegments
   city.userData.promenade=promenade
@@ -269,6 +274,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
   city.userData.roads={...stats,trimmedPatches:city.userData.trimmedPaving}
   const moveTraffic=traffic(city,lightSource,network.routes,parked,random),updateFrames=joineryRange(roofTiles)
   function updateCity(eye,low){
+    rides(eye)
     moveTraffic(eye,low)
     updateFrames(eye,low)
   }

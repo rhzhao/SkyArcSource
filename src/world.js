@@ -1,3 +1,5 @@
+import {coastMap,shorePatch} from './shoreMesh.js'
+import {SeaPass} from './seaPass.js'
 import {windTexture} from './seaTexture.js'
 import {Mirror,mirrorShader} from './mirror.js'
 import {rockVertex,rock,Alpine} from './alpine.js'
@@ -11,7 +13,7 @@ import {CloudVolume} from './volume.js'
 import vapour from '../assets/clouds.bin'
 import {groundSource} from './ground.js'
 import {tex,pass} from './lighting.js'
-export const {ground,node,floor}=groundSource(data)
+export const {ground,node,floor,coast}=groundSource(data)
 export function random(seed){
   return ()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/4294967296}
 }
@@ -85,6 +87,8 @@ export class World{
   constructor(scene,light){
     this.light=light
     light.u.uTerrain.value=packedGround()
+    light.u.uCoast={value:coastMap(coast)}
+    this.pass=new SeaPass(ground)
     this.alpine=new Alpine(scene,light,ground,random)
     this.mirror=new Mirror(light)
     this.lakes=new Lakes(scene,light,ground,random,this.mirror.uniforms)
@@ -100,13 +104,15 @@ export class World{
       const p=new T.Mesh(this.grid[3],terrain)
       // A moving LOD threshold must never move the mean high-water
       // line. Include a dry margin to preserve sloping beaches.
-      p.userData.coastal=lowest<=8
+      p.userData.coastal=lowest<=13
+      if(p.userData.coastal)p.userData.beach=shorePatch(this.grid[0],coast,x,z)
       p.position.set((x-480)*32,0,(z-480)*32)
       p.boundingSphere=new T.Sphere(new T.Vector3(0,peak*.5,0),Math.hypot(1450,peak*.5+390))
       p.updateMatrix();p.matrixAutoUpdate=false
       this.patches.push(p);scene.add(p)
     }
-    const sea=this.sea=new T.Mesh(seaGrid(),light.material(oceanVertex,mirrorShader+ocean,{...this.mirror.uniforms,uWindWaves:{value:windTexture()}}))
+    this.alpine.coast.pass=this.pass
+    const sea=this.sea=new T.Mesh(seaGrid(),light.material(oceanVertex,mirrorShader+ocean,{...this.mirror.uniforms,...this.pass.uniforms,...this.alpine.coast.reef.uniforms,uWindWaves:{value:windTexture()}}))
     sea.frustumCulled=false;sea.renderOrder=2;scene.add(sea)
     const sky=this.sky=new T.Mesh(new T.SphereGeometry(34000,40,28),light.material(pass,skyFrag,{}, {depthWrite:false,side:T.BackSide}))
     sky.renderOrder=3;scene.add(sky)
@@ -143,7 +149,7 @@ export class World{
     for(const p of this.patches){
       const d=Math.hypot(p.position.x-eye.x,p.position.z-eye.z)
       p.visible=d<17400
-      if(p.visible)p.geometry=this.grid[p.userData.coastal||d<(this.low?3200:5900)?0:d<(this.low?4600:9400)?1:d<13400?2:3]
+      if(p.visible)p.geometry=p.userData.beach||this.grid[d<(this.low?3200:5900)?0:d<(this.low?4600:9400)?1:d<13400?2:3]
     }
     const a=this.clouds.geometry.attributes
     const on=this.clouds.visible=this.light.u.uClouds.value>.01

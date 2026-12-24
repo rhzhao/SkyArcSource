@@ -1,3 +1,5 @@
+import {ReefWash} from './reefWash.js'
+import {Spindrift,surfGLSL} from './surf.js'
 import * as T from 'three'
 import {formations,facies,selectedRock,CloseRocks} from './scree.js'
 
@@ -63,7 +65,7 @@ void main(){
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
   if(fade>=1.||distance(site.xyz,uCloseRock.xyz)<uCloseRock.w)gl_Position=vec4(2.,2.,2.,1.);
 }`
-const fragment=`
+const fragment=surfGLSL+`
 varying vec3 vP,vData;
 varying float vStyle;
 void main(){
@@ -120,6 +122,10 @@ void main(){
     base+=cap*.22*smoothstep(.41,.69,chip.g+.18*seed);
     base=mix(base,vec3(.122,.183,.135),.56*damp*smoothstep(.30,.73,bed.r));
   #endif
+  float impact=pow(max(0.,sin(arrival(vP.xz,uTime))),2.);
+  float crown=.29+(2.9*impact+.38)*(.5+.57*chip.r);
+  float brine=1.-smoothstep(crown-.72,crown+.12,vP.y);
+  base=mix(base,vec3(.81,.929,.964),brine*(.42+.51*chip.b)*(.37+.63*impact));
   float ao=.59+.41*smoothstep(-.12,.58,vData.y);
   // A rough barnacle belt catches light just above the splash zone.
   float tide=vP.y+.63*(bed.g-.45)+.19*(chip.b-.5);
@@ -191,10 +197,12 @@ function bank(scene,light,tiles,small){
 export class Coast{
   tiles=[]
   constructor(scene,light,ground,random){
+    this.reef=new ReefWash()
+    this.spray=new Spindrift(scene,light)
     const reefs=bank(scene,light,this.tiles,false),beach=bank(scene,light,this.tiles,true)
     const r=random(2761937)
     walk(ground,(x,z)=>{
-      if(navigable(x,z))return
+      if(navigable(x,z)&&!(x>1010&&x<2210&&z> -480))return
       const dx=ground(x+24,z)-ground(x-24,z),dz=ground(x,z+24)-ground(x,z-24)
       const len=Math.hypot(dx,dz)
       if(len<1)return
@@ -203,6 +211,9 @@ export class Coast{
       // intermittent strandlines of rounded shingle rather than a rock wall.
       const shelf=.5+.28*Math.sin(.0061*x+.0048*z)+.22*Math.cos(.0092*z-.0032*x)
       const exposure=Math.min(1,.78*slope+.53*shelf)
+      if(slope<.61&&ground(x-nx*6,z-nz*6)<0){
+        this.spray.add(x-nx*4,z-nz*4,nx,nz,.24+.71*exposure,false)
+      }
       if(r()<.028+.33*exposure*exposure){
         const detached=r()<.39,wide=detached?24+r()*81:r()*23-6
         const angle=Math.atan2(nz,nx)+(r()-.5)*1.61,ax=Math.cos(angle),az=Math.sin(angle)
@@ -217,7 +228,13 @@ export class Coast{
           if(y<-89||y>17)continue
           const width=size*(.57+.57*r())*(1.-.77*t)
           const height=1.82+high*width*(.64+.64*r())
-          reefs.add(u,v,y,height,width,width*(.41+.52*r()),angle+(r()-.5)*.81,.58*tint+.42*r())
+          if(y<.28&&width>2.3){
+            const px=u-nx*.72*width,pz=v-nz*.72*width
+            if(ground(px,pz)<-.12)this.spray.add(px,pz,-nx,-nz,.72+Math.min(.7,width/19),true)
+          }
+          const depth=width*(.41+.52*r()),yaw=angle+(r()-.5)*.81
+          if(y<.28&&width>1.4)this.reef.add(u,v,width,depth,yaw)
+          reefs.add(u,v,y,height,width,depth,yaw,.58*tint+.42*r())
         }
       }
       if(r()<.65){
@@ -238,6 +255,8 @@ export class Coast{
     this.stacks=reefs.close;this.shingle=beach.close
   }
   update(eye,low){
+    this.reef.update(eye)
+    this.spray.update(eye,low,this.pass)
     for(const {mesh,small,count,major,base} of this.tiles){
       const g=mesh.geometry,b=g.boundingSphere
       const range=small?(low?270:540):(low?1950:3750)
@@ -255,7 +274,7 @@ export class Coast{
 
 // The slope approximates horizontal run-up from a measured height. A
 // shallow beach develops wide dry and wet zones; exposed cliffs do not.
-export const coastalSand=`
+export const coastalSand=surfGLSL+`
 float tidalZone(vec3 p,vec3 n,vec4 region,vec4 a,vec4 b,vec4 c,vec4 grain,
                 vec3 stone,inout vec3 base,inout float bump){
   float slope=length(n.xz)/max(.23,n.y);
@@ -265,7 +284,9 @@ float tidalZone(vec3 p,vec3 n,vec4 region,vec4 a,vec4 b,vec4 c,vec4 grain,
   float cover=1.-smoothstep(.54*width,width+5.,shore);
   float sand=1.-smoothstep(.39,.93,slope+.27*(a.g-.49)+.11*(b.r-.5));
   float wrack=reach+.76*(b.g-.45)+.39*(c.r-.49)+.11*(grain.a-.5);
-  float wet=1.-smoothstep(1.66,6.06,wrack);
+  float arrivalPhase=arrival(p.xz,uTime);
+  float height=washHeight(p.xz,arrivalPhase);
+  float wet=1.-smoothstep(1.66+height,6.06+height,wrack);
   float runup=1.-smoothstep(.12,1.09,abs(wrack-4.81));
   float shingle=smoothstep(.37,.73,.62*c.r+.38*grain.r+.19*(a.r-.5));
   // Oblique ripple trains and fine, water-sorted grains.
@@ -292,6 +313,15 @@ float tidalZone(vec3 p,vec3 n,vec4 region,vec4 a,vec4 b,vec4 c,vec4 grain,
   bench=mix(bench,oxide,.48*slump*(1.-wet));
   base=mix(base,mix(bench,dune,sand),cover);
   bump=mix(bump,.104*c.r+.017*grain.g,cover*sand);
+  // The moving lace is shaded directly on the sand. The terrain and wet
+  // mask still meet exactly, including when the mesh origin snaps by a cell.
+  float margin=p.y-height+.26*(c.r-.5)+.39*(grain.g-.41)+.09*sin(dot(p.xz,vec2(1.17,.89)));
+  float roll=(1.-smoothstep(-.04,.13,margin))*smoothstep(-.12,.16,p.y);
+  float band=1.-smoothstep(.026,.29,abs(margin+.14));
+  float churn=smoothstep(.26,.81,grain.b*.6+.4*b.r);
+  float fade=1.-smoothstep(400.,2150.,distance(cameraPosition,p));
+  base=mix(base,vec3(.22,.519,.534),roll*.57*fade);
+  base=mix(base,vec3(.885,.952,.96),roll*(band*.69+churn*.52)*fade);
   return cover*wet*(.32+.68*sand);
 }
 `

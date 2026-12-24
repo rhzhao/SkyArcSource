@@ -79,7 +79,7 @@ export class Scenery{
     if(!f.ended&&nearAirport){
       for(const [bx,bz,w,d,h] of this.airportBlocks)if(y<h+3&&Math.abs(x-bx)<w+4&&Math.abs(z-bz)<d+4){f.ended='触及建筑';break}
     }
-    if(!f.ended&&y<780&&(dist<3600||z>=-660&&z<6750&&x>1300&&x<3750&&y<270)){
+    if(!f.ended&&y<780&&(dist<3600||z>=-660&&z<6750&&x>920&&x<3750&&y<270)){
       const footprints=this.blocks
       for(const [bx,bz,w,d,h,bottom=-Infinity,c=1,s=0] of footprints){
         const dx=x-bx,dz=z-bz

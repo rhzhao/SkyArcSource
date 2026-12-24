@@ -44,9 +44,10 @@ float hollow(vec2 xz,float h){
 export const rockVertex=terrainFrame+`
 void main(){
   vP=(modelMatrix*vec4(position,1.)).xyz;
-  vec4 raw=nodeAt(vP.xz);
-  float h=elevation(raw);
-  vP.y+=h;
+  bool fine=position.y>1000.;
+  vec4 raw=fine?filteredNode(vP.xz):nodeAt(vP.xz);
+  float h=fine?position.y-4096.:elevation(raw);
+  vP.y=fine?h:vP.y+h;
   vN=unpackNormal(raw);
   vLand=vec3(hollow(vP.xz,h),0.,0.);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);

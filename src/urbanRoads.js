@@ -1,10 +1,39 @@
+import {fairGrade} from './bayRoad.js'
 import {isDeck} from './parkway.js'
 import {F} from './urbanMaterial.js'
 import {dist,offset} from './urbanPlan.js'
-import {steel,metal,ink,stone,wood,pearl,aqua,oxide,sand} from './urbanSkyline.js'
+import {gold,steel,metal,ink,stone,wood,pearl,aqua,oxide,sand} from './urbanSkyline.js'
 
 const warm=[1,.79,.44],sides=[-1,1]
 const key=(x,z)=>Math.floor(x/32)*4096+Math.floor(z/32)
+// Work in tangent and normal coordinates, matching both kerbs on curves.
+// Leave sight lines at the crossings, bus stops and lit bridge decks free.
+function furniture(fabric,p,road,i,k){
+  const {fine:s,fitting:fit}=fabric,w=road.width*.5,yaw=p.yaw
+  const place=(add,x,z,y,W,H,D,c,kind='box',mode=0)=>{
+    add(p.x+p.nx*k*(w+x)-p.nz*z,p.y+y,p.z+p.nz*k*(w+x)+p.nx*z,W,H,D,c,mode,kind,yaw)
+  }
+  const planter=i%4===1||road.strand&&i%5===0
+  if(planter){
+    const petal=(i+road.name.length)%3===0?[.985,.382,.257]:i%3?[.98,.816,.407]:[.857,.483,.654]
+    place(s,.78,0,.41,1,.7,3.87,stone)
+    place(s,.78,0,.865,.91,.44,3.72,[.136,.329,.115])
+    for(let j=-2;j<=2;j++)place(fit,.77,j*.669,1.1,.71,.54,.69,j%2===0?petal:[.396,.536,.128],'dome')
+  }else if(i%3===1){
+    for(const j of [-.92,.92])place(fit,1,j,.43,.669,.68,.138,metal)
+    place(s,1,0,.77,.856,.136,2.88,[.437,.276,.116])
+    place(fit,1+k*.374,0,1.13,.128,.639,2.88,[.56,.367,.194])
+    place(fit,.9,2,.637,.64,1.14,.641,steel,'tank')
+    place(fit,.9,2,1.26,.683,.18,.683,metal,'tank')
+  }else{
+    place(s,.72,0,1.36,.094,2.72,.096,steel)
+    place(s,.72,0,2.54,.153,.792,.74,i%2?aqua:oxide,'box',F.banner)
+    for(const j of [-1,1]){
+      place(fit,.6,j*1.267,.529,.194,.961,.194,metal,'tank')
+      place(fit,.6,j*1.267,.855,.207,.092,.207,gold,'tank',F.lamp)
+    }
+  }
+}
 // Find T junctions and crossings in the centreline data. Raise both
 // approaches to the higher road at each crossing on sloping terrain.
 function connect(routes){
@@ -39,6 +68,17 @@ function connect(routes){
       if(!cells.has(k))cells.set(k,[])
       cells.get(k).push({q:p,other:road})
     }
+  }
+  // The switchback meets the older cliff road considerably higher than
+  // the strand. Resolve the actual common endpoints *after* crossing lifts.
+  const strand=routes.filter(r=>r.strand),ends=[]
+  for(const road of strand)for(const p of [road.path[0],road.path.at(-1)]){
+    const items=cells.get(key(p.x,p.z))
+    for(const {q,other} of items)if(other!==road&&dist(p,q)<.01)ends.push([p,q])
+  }
+  for(let i=0;i<6;i++){
+    for(const road of strand)fairGrade(road.path,.085)
+    for(const [a,b] of ends)a.y=b.y=Math.max(a.y,b.y)
   }
   return junctions
 }
@@ -84,7 +124,7 @@ export function buildRoads(fabric,plan,segments,urban,ground,random,parked){
   const {add:b,fine:s,fitting:fit,ribbon,canal}=fabric,{routes,river}=plan
   const rand=random(734123)
   const junctions=connect(routes)
-  const stats={links:routes.length,junctions:junctions.length,signals:0,lamps:0,shelters:0,
+  const stats={links:routes.length,junctions:junctions.length,signals:0,lamps:0,shelters:0,streetSets:0,
     length:0,bends:0,slanted:0,sections:0,exits:0,feederLength:0,riverLength:Math.round(river.at(-1).d)}
   canal(river)
   for(let i=1;i<river.length;i++){
@@ -158,6 +198,10 @@ export function buildRoads(fabric,plan,segments,urban,ground,random,parked){
       if(!isDeck(road,p)&&rank&&i%39===9&&!path[i-1].open&&!path[i+1]?.open){
         furnishings(fabric,p,-side,road,'stop');stats.shelters++
         continue
+      }
+      if(!road.bridge&&!isDeck(road,p)&&!road.hillside&&i>2&&i<path.length-3&&!path[i-1].open&&!path[i+1].open&&
+        i%(road.strand?3:7)===2&&Math.abs(a.y-p.y)<.17){
+        furniture(fabric,p,road,i,-side);stats.streetSets++
       }
       if(i%3===1&&i<path.length-2){
         const a=offset(p,side*(width*.5+walk-.71))

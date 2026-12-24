@@ -44,7 +44,16 @@ export const lookouts=[
   {name:'大学花园',route:1,eye:[2679,114,-1704],target:[2610,38,-1830],light:1},
   {name:'长涌浪',route:8,eye:[-202,21,8533],target:[-77,5,8409],light:1},
   {name:'彩釉商街',route:14,eye:[2812,27,39],target:[2855,22,-19],light:1},
-  {name:'暮色码头',route:14,eye:[3096,48,292],target:[3082,19,-55],light:2}
+  {name:'暮色码头',route:14,eye:[3096,48,292],target:[3082,19,-55],light:2},
+  {name:'海角新城',route:1,eye:[1140,410,852],target:[1610,20,-35],light:1},
+  {name:'海岸摩天轮',route:1,eye:[1349,81,372],target:[1432,46,236],light:2},
+  {name:'海角乐园',route:1,eye:[1807,106,93],target:[1707,27,-23],light:1},
+  {name:'露台与水乐园',route:1,eye:[1422,85,19],target:[1351,24,98],light:1},
+  {name:'柑橘巷',route:1,eye:[1462,33,-278],target:[1452,25,-226],light:1},
+  {name:'流金沙滩',route:1,eye:[1270,19,432],target:[1386,12,330],light:1},
+  {name:'黑礁浪花',route:8,eye:[3614,10,1426],target:[3649,4,1397],light:1},
+  {name:'远海风纹',route:15,eye:[-628,684,9190],target:[-210,5,8365],light:1},
+  {name:'波峰与浪谷',route:15,eye:[-191,3.4,8516],target:[-139,1.8,8506],light:1}
 ]
 const ferry={}
 export function compose(camera,orbit,floor,spot,time=0){

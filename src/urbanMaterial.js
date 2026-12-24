@@ -162,6 +162,18 @@ void main(){
     if(tower)c*=.52+.45*band(f.x,.08,fw.x);
     if(strip)c*=.88+.12*band(f.y-.61,.78,fw.y);
     c*=.81+.21*smoothstep(0.,.24,1.-st.y);
+    // Recessed returns, centre sash and warm interior wall, sampled in
+    // metres. Convolve each narrow feature before its bay becomes subpixel.
+    vec2 uv=fract(f);
+    vec2 recess=smoothstep(frame,frame+.068+fw*.41,min(uv,1.-uv));
+    float mullion=band(f.x-.5,.024,fw.x);
+    float lightWell=(.77+.23*recess.x*recess.y);
+    float lining=band(f.x-.26,.084,fw.x)*step(.61,tenant)*.37;
+    pane*=mix(1.,lightWell,visible);
+    pane=mix(pane,vec3(.53,.41,.285)*illum,lining*visible);
+    pane=mix(pane,(tower?vec3(.158,.204,.231):vec3(.63,.61,.55))*illum,
+        .71*max(mullion,transom)*visible);
+    c*=1.-.088*detail*smoothstep(.61,.8,noise(vec2(P.x-P.z,P.y*.24)*.18));
     vec3 facade=mix(c*illum,pane*(.97-.31*occl),mask);
     float sill=band(f.y-frame.y+.013,.026,fw.y);
     facade+=vec3(.146,.145,.126)*illum*sill*glass.x;

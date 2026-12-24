@@ -34,6 +34,12 @@ export function skyline({add:b,fine:s,fitting:fit,closeup:close,beam,blocks,styl
       s(plant,y+3.81,z+j*d*.194,3.35,.15,3.35,ink,F.fan,'tank')
       fit(plant,y+4.02,z+j*d*.194,3.34,.47,3.34,stone,0,'impeller',j*.46)
     }
+    // The service aisle, condensate pipe and access rails do not depend
+    // on the roof furnishing choice or consume the parcel generator's RNG.
+    fit(x-w*.182,y+.62,z+d*.267,w*.24,.77,d*.127,metal,0,'pipeRack')
+    s(plant-w*.069,y+4.23,z+d*.26,.28,1.65,.28,metal,0,'tank')
+    s(plant-w*.069,y+5.03,z+d*.26,.469,.248,.469,steel,0,'tank')
+    close(x+w*.233,y+1.57,z+d*.48,w*.38,.937,.22,pearl,0,'baluster')
     const panel=r()
     if(panel<.25&&w>34&&d>33&&y>91){
       b(x+w*.118,y+.51,z,19,1.03,19,[.135,.256,.237],F.landing,'drum')
@@ -45,6 +51,10 @@ export function skyline({add:b,fine:s,fitting:fit,closeup:close,beam,blocks,styl
     }else if(panel<.58){
       b(x+w*.159,y+.42,z,w*.493,.77,d*.713,green,F.lawn)
       s(x+w*.15,y+.88,z,w*.115,.23,d*.713,sand)
+      for(let n=-1;n<=1;n++){
+        fit(x+w*.30,y+1.8,z+d*n*.14,w*.129,1.9+Number(n===0),d*.134,[.165,.321,.119],0,'dome')
+        fit(x-w*.04,y+1.68,z+d*.15*n,w*.113,1.67,d*.125,[.314,.45,.164],0,'dome')
+      }
       for(const a of sides){
         s(x+w*.158,y+.92,z+a*d*.19,w*.494,.29,d*.067,sand)
         for(const v of sides)s(x+w*(.156+.168*v),y+1.33,z+a*d*.071,w*.14,1.57,d*.12,[.108,.253,.137])

@@ -131,7 +131,7 @@ function resetAircraft(){
     if(route!==7)f.setGear('auto')
     if(f.ground)f.throttle=.86
   }
-  chase.reset(f.q);airFX.reset()
+  chase.reset(f.q);airFX.reset();world.pass.clear()
   orbitStart=-f.heading
 }
 function state(hangar){
@@ -156,6 +156,10 @@ function state(hangar){
     }
     else if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 加油 · Z 加力 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
+    else if(route===15){
+      cam=2;intro=0;orbit.distance=1.83;orbit.elevation=.117;orbitStart+=.1
+      toast('贴海逐浪 · 海面上方 20 米内出现水花 · 拖动环绕观察')
+    }
     else if(route===14)toast('机场海湾线 · 棕榈岛、斜拉桥与白帆港')
     else if(route===13)toast('海湾大桥 · 飞越双塔和山腰街区')
     else if(route===1)toast('港湾新城 · 沿河弯道和环城公路')
@@ -349,6 +353,7 @@ window.addEventListener('keydown',e=>{
   if(k==='KeyT'&&menu||k==='KeyN'&&!menu)el('sun').click()
   if(k==='KeyY')el('sky').click()
   if(menu){
+    if(k==='KeyN'){if(sight<0){origin=route;oldSky=light.index}lookout(43)}
     if(k==='KeyB'){if(sight<0){origin=route;oldSky=light.index}lookout(35)}
     if(k==='ArrowLeft'||k==='ArrowRight')choose(k==='ArrowLeft'?-1:1)
     if(k==='KeyP'||k==='Escape'&&sight>=0)toggleSights()
@@ -532,6 +537,7 @@ function render(now){
   if(sight>=0)light.u.uPlane.value.set(0,-500,0)
   else light.u.uPlane.value.copy(f.p)
   light.u.uTime.value=skyTime
+  world.pass.tick(skyTime,menu?null:f)
   const subject=sight>=0?observer:f
   world.update(camera.position,subject.p);scenery.update(subject,world.low,camera.position)
   airFX.update(f,dialog?0:delta,world.low,world.cloudContact,weather,!menu&&intro<.18,cam===1)
@@ -563,8 +569,9 @@ function render(now){
 }
 resize();select(0)
 const entry=new URLSearchParams(location.search).get('bay')
-if(entry==='fly')select(14)
-else if(entry&&Number.isInteger(+entry)&&+entry>=36&&+entry<=43){
+if(entry==='surf')select(15)
+else if(entry==='fly')select(14)
+else if(entry&&Number.isInteger(+entry)&&+entry>=36&&+entry<=lookouts.length){
   origin=route;oldSky=light.index;lookout(+entry-1)
 }
 render(performance.now())

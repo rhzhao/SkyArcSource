@@ -85,6 +85,7 @@ export function mapView(canvas,flight,history){
   ctx.fillText('海湾大桥',418,452)
   ctx.fillStyle='#ffce85';ctx.font='600 19px system-ui'
   ctx.fillText('机场海湾线',612,591);ctx.fillText('棕榈岛',616,629);ctx.fillText('白帆港',626,519)
+  ctx.fillStyle='#b5efe3';ctx.fillText('海角乐园',456,547);ctx.fillText('贴海逐浪',545,818)
   for(const [x,z] of [[-1257,7699],[2272,9734],[-2430,5721]]){
     ctx.save();ctx.translate(512+x/32,512+z/32)
     ctx.strokeStyle='#ade8e2';ctx.lineWidth=4;ctx.lineCap='round'

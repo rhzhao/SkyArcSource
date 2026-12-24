@@ -1,10 +1,13 @@
+import {passGLSL} from './seaPass.js'
+import {surfGLSL} from './surf.js'
+import {subcellGLSL} from './littoral.js'
 import * as T from 'three'
 import {swellGLSL} from './swells.js'
 
 // The shore is the zero line of the *triangles* used for the ground mesh.
 // Bilinear fetches invent a curved crossing when opposite corners differ.
 // Decode exact nodes, including at the seams and the diagonal s+t=1.
-export const bottomGLSL=`
+export const bottomGLSL=subcellGLSL+`
 float bedNode(ivec2 k){
   vec2 bytes=floor(texelFetch(uTerrain,clamp(k,ivec2(0),ivec2(1024)),0).rg*255.+.5);
   return dot(bytes,vec2(16.,.0625))-256.;
@@ -17,7 +20,7 @@ float seaBed(vec2 xz){
   bool bottom=uv.x+uv.y<=1.;
   float h=bedNode(bottom?i:i+ivec2(1));
   vec2 f=bottom?uv:1.-uv.yx;
-  return h+dot(f,vec2(hs,ht)-h);
+  return littoralDepth(xz,i,h+dot(f,vec2(hs,ht)-h));
 }
 `
 // A steep bank can span several metres of depth in a single wave cell.
@@ -46,13 +49,22 @@ export function seaGrid(){
   }
   return g
 }
-export const oceanVertex='uniform float uTime; uniform sampler2D uTerrain;\n'+swellGLSL+bottomGLSL+shoreGuardGLSL+`
+export const oceanVertex='uniform float uTime; uniform sampler2D uTerrain;\n'+swellGLSL+bottomGLSL+shoreGuardGLSL+passGLSL+surfGLSL+`
 varying vec3 vP;
 void main(){
   vec2 q=position.xz+4.*floor(cameraPosition.xz*.25);
   float depth=-seaBed(q);
-  float amp=swellWeight(q)*smoothstep(1.45,12.,depth);
-  if(amp>0.)amp*=shoreGuard(q,0.,depth,4.);
-  vP=vec3(q.x,amp*seaHeight(q,uTime),q.y);
+  float guard=swellWeight(q)/seaScale;
+  if(guard>0.)guard*=shoreGuard(q,0.,depth,4.);
+  float h=0.;
+  if(guard>0.){
+    float phase=onshore(q,depth,uTime);
+    float swash=smoothstep(.26,2.8,depth)*(1.-smoothstep(4.,13.,depth));
+    float crest=sin(phase);
+    float breaker=swash*(.54*crest+.27*(crest*crest-.5));
+    h=seaScale*smoothstep(1.45,12.,depth)*seaHeight(q,uTime)+breaker;
+    h+=seaPass(q,uTime).x*smoothstep(1.,4.,depth);
+  }
+  vP=vec3(q.x,guard*h,q.y);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }`

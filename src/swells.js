@@ -35,15 +35,28 @@ function sample(bands,x,z,t,slope){
   if(slope){slope.x=gx*scale;slope.z=gz*scale}
   return scale*y
 }
-export const swellHeight=(x,z,t,slope)=>sample(ocean,x,z,t,slope)
+// Refract neighbouring wave fronts independently of the camera. The two
+// slow cross seas shear crests, leaving no globally straight wave stripes.
+// Include the Jacobian in the slope so glints track the displaced geometry.
+export function swellHeight(x,z,t,slope){
+  const u=.009*x-.018*z+.114*t,v=.029*x+.013*z-.193*t
+  const y=sample(ocean,x+7.2*Math.sin(u)+2.3*Math.cos(v),z+4.8*Math.sin(v)-5.3*Math.cos(u),t,slope)
+  if(slope){
+    const a=7.2*slope.x*Math.cos(u)+5.3*slope.z*Math.sin(u)
+    const b=4.8*slope.z*Math.cos(v)-2.3*slope.x*Math.sin(v)
+    slope.x+=.009*a+.029*b;slope.z+=-.018*a+.013*b
+  }
+  return y
+}
 export const lakeHeight=(x,z,t,slope)=>sample(lake,x,z,t,slope)
 
 // Mesh fade is independent of the shading LOD. Buoys, wake meshes and hull
 // samples must use this same near/far range, including at camera cuts.
-const start=585,end=995
+export const seaScale=2.49
+const start=690,end=1008
 export function swellWeight(distance){
   const t=Math.max(0,Math.min(1,(distance-start)/(end-start)))
-  return 1-t*t*(3-2*t)
+  return seaScale*(1-t*t*(3-2*t))
 }
 
 // The fragment stage filters the main wave and its shorter harmonic
@@ -72,9 +85,18 @@ ${body}  return field*${scale.toFixed(9)};
 float ${name}Height(vec2 q,float t){return ${name}Field(q,t,0.).x;}
 `
 }
-export const swellGLSL=waveShader('sea',ocean)+`
+export const swellGLSL=waveShader('carrier',ocean)+`
+const float seaScale=${seaScale};
+vec3 seaField(vec2 q,float t,float footprint){
+  float u=dot(q,vec2(.009,-.018))+.114*t,v=dot(q,vec2(.029,.013))-.193*t;
+  vec3 w=carrierField(q+vec2(7.2*sin(u)+2.3*cos(v),4.8*sin(v)-5.3*cos(u)),t,footprint);
+  float a=7.2*w.y*cos(u)+5.3*w.z*sin(u),b=4.8*w.z*cos(v)-2.3*w.y*sin(v);
+  w.yz+=vec2(.009,-.018)*a+vec2(.029,.013)*b;
+  return w;
+}
+float seaHeight(vec2 q,float t){return seaField(q,t,0.).x;}
 float swellWeight(vec2 q){
-  return 1.-smoothstep(${start}.,${end}.,distance(q,cameraPosition.xz));
+  return seaScale*(1.-smoothstep(${start}.,${end}.,distance(q,cameraPosition.xz)));
 }
 `
 export const lakeGLSL=waveShader('lake',lake)

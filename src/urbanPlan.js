@@ -1,6 +1,23 @@
 import {bayRoutes,fairGrade} from './bayRoad.js'
 import {CatmullRomCurve3,Vector3} from 'three'
 
+function strandRoutes(add,wharf){
+  const street=(name,rank,path)=>add(name,rank,path,{strand:true,coastal:true})
+  const access=street('Dune descent',1,[closest(wharf,1740,-753),[1620,-638],[1535,-560],[1457,-419],[1458,-305]])
+  const ring=street('Shell promenade',1,[access.at(-1),[1491,-197],[1593,-139],[1705,-121],[1829,-146],[1963,-78],
+    [2045,2],[2026,72],[1914,79],[1780,60],[1621,115],[1490,198],[1365,202],[1280,129],
+    [1243,5],[1188,-136],[1124,-242],[1180,-306],[1329,-337],access.at(-1)])
+  const c=(x,z)=>closest(ring,x,z)
+  const diagonal=street('Orchard avenue',1,[c(1160,-185),[1276,-162],[1405,-96],[1463,5],[1541,73],c(1621,115)])
+  const d=(x,z)=>closest(diagonal,x,z)
+  street('Cliff market',0,[c(1300,-336),[1308,-253],d(1276,-162)])
+  street('Citrus passage',0,[d(1405,-96),[1465,-137],c(1520,-182)])
+  street('Bathhouse court',0,[c(1243,5),[1330,18],d(1463,5)])
+  street('Promenade steps',0,[d(1541,73),[1457,108],c(1365,202)])
+  street('Sailmakers',0,[c(1829,-146),[1877,-33],[1854,35],c(1780,60)])
+  street('Arcade',0,[d(1463,5),[1559,-44],c(1593,-139)])
+  street('Hill gardens',0,[closest(access,1535,-560),[1646,-470],[1709,-385],[1717,-260],c(1705,-121)])
+}
 // The three ends of the existing sea crossing, surveyed in world metres.
 const landings=new Map([[-4190,1752.184],[-2960,1430.874],[-1840,1657.868]])
 export function westernAccess(z){return {x:landings.get(z),z,y:22.315}}
@@ -83,7 +100,7 @@ export function plan(ground,random){
   function add(name,rank,controls,options={}){
     // Long unequal control spans need a finer arc-length lookup so the
     // traffic tick advances by nearly equal metres through a tight bend.
-    const path=station(options.samples||curve(controls,7,options.dedicated?224:40))
+    const path=station(options.samples||curve(controls,7,options.dedicated||options.strand?224:40))
     const width=options.width??widths[rank]
     grade(path,ground,width*.5+3.3)
     const road={name,rank,width,path,length:path.at(-1).d,junctions:[],...options}
@@ -276,6 +293,7 @@ export function plan(ground,random){
   }
   for(const p of pass)p.y=Math.max(p.y,29-Math.max(0,Math.abs(p.z+2786)-30)*.095)
   const express=bayRoutes(add,at,wharf,inland,ground)
-  for(const r of routes)if(r.dedicated)fairGrade(r.path,r.express?.059:.09)
+  strandRoutes(add,wharf)
+  for(const r of routes)if(r.dedicated||r.strand)fairGrade(r.path,r.express?.059:.09)
   return {routes,express,river:station([...inlet,...river,...spring])}
 }

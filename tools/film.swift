@@ -1,4 +1,4 @@
-// Encode the 300 WebGL frames from node tests/views.mjs --movie.
+// Encode WebGL frames captured in Chrome. For the coast use node tests/strand.mjs --film and pass --strand.
 // Run from the project root on macOS. No interpolation or external assets.
 import AVFoundation
 import Foundation
@@ -7,9 +7,10 @@ import CoreImage
 enum CaptureError: Error { case invalid(Int), encoder(String) }
 let folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 let coast = CommandLine.arguments.contains("--bayside")
-let count = coast ? 720 : 300
-let prefix = coast ? ".build/bayside/177-" : ".build/movie/146-"
-let out = folder.appendingPathComponent(prefix + (coast ? "bayside.mp4" : "mist.mp4"))
+let strand = CommandLine.arguments.contains("--strand")
+let count = strand ? 450 : (coast ? 720 : 300)
+let prefix = strand ? ".build/film/215-" : (coast ? ".build/bayside/177-" : ".build/movie/146-")
+let out = folder.appendingPathComponent(prefix + (strand ? "headland.mp4" : (coast ? "bayside.mp4" : "mist.mp4")))
 let width = 1440
 let height = 864
 let size = CGRect(x: 0, y: 0, width: width, height: height)

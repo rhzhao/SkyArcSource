@@ -150,7 +150,7 @@ function shadow(scene,light,blades,n){
       vec2 offset=uSun.xz*p.y/max(.05,uSun.y);
       p.xz-=offset;
       vEdge=vec2(edge,length(offset));
-      p.y=(1.-smoothstep(585.,995.,distance(p.xz,cameraPosition.xz)))*seaHeight(p.xz,uTime)+.105;
+      p.y=swellWeight(p.xz)*seaHeight(p.xz,uTime)+.105;
       gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);
     }`,`
     varying vec2 vEdge;

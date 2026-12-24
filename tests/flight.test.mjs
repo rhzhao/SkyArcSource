@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {dt,Flight,gates,runway} from '../src/physics.js'
 import {groundSource} from '../src/ground.js'
-const {floor,ground,node}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
+const {floor,ground,node,coast}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
 const advance=(f,seconds,input={})=>{for(let i=0;i<seconds/dt;i++)f.step(input);return f}
 test('SkyArc original geometry is complete and addressable',()=>{
  for(const [name,triangles] of [['arc',22924],['gear',5568]]){
@@ -45,7 +45,11 @@ test('One source for terrain triangles and runway contact',()=>{
    for(let t of [.25,.5,.75]){
      const expected=t<=.5?(1-2*t)*node(x,z)+t*(node(x+1,z)+node(x,z+1)):
        (1-t)*(node(x+1,z)+node(x,z+1))+(2*t-1)*node(x+1,z+1)
-     assert.equal(ground((x+t-512)*32,(z+t-512)*32),expected)
+     // The sparse shoreline now adds a signed 4 m sample to the original triangle.
+     const page=coast.index[z*1024+x]-1
+     const k=page<0?0:2*((512+Math.floor(page/227)*9+t*8)*2048+page%227*9+t*8)
+     const correction=page<0?0:((coast.bytes[k]*256+coast.bytes[k+1])-32768)/512
+     assert.equal(ground((x+t-512)*32,(z+t-512)*32),expected+correction)
    }
  }
 })

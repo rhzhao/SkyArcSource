@@ -563,7 +563,7 @@ export function bayPlaces(parts,surveyor,lots,ground,random){
         if(ground(x,z)!==22)continue
         let best=Infinity,p
         for(const road of roads){
-          if(road.bridge||road.dedicated)continue
+          if(road.bridge||road.dedicated||road.strand)continue
           for(let i=0;i<road.path.length;i+=3){
             const q=road.path[i],D=(x-q.x)**2+(z-q.z)**2
             if(D<best){best=D;p=q}

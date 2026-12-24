@@ -12,6 +12,12 @@ const script=`<script>
  const view=code=>{
    for(const event of ['keydown','keyup'])window.dispatchEvent(new KeyboardEvent(event,{code}))
  }
+ view('KeyN')
+ for(const [steps,id] of [[0,'cape'],[1,'wheel'],[1,'coaster'],[2,'orchard'],[1,'beach'],[1,'reef'],[1,'gusts'],[1,'crests']]){
+   for(let i=0;i<steps;i++)view('ArrowRight')
+   await wait(1750)
+   await fetch('/'+id+'?d='+encodeURIComponent([el('title').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ }
  view('KeyB')
  for(const [steps,id] of [[0,'terminal'],[1,'island'],[1,'cables'],[1,'quay'],[2,'ocean'],[2,'boats']]){
    for(let i=0;i<steps;i++)view('ArrowRight')
@@ -100,13 +106,31 @@ const script=`<script>
    await wait(1850)
    await fetch('/'+label+'?d='+encodeURIComponent([el('place').textContent,el('agl').textContent,document.body.dataset.trace,el('scene').getContext('webgl2').getError()].join(' / ')))
  }
+ view('KeyP')
+ await wait(500)
+ el('pick').click()
+ view('KeyN')
+ // Select the wave close-up, then use its flight start on touch.
+ for(let i=0;i<8;i++)el('next').click()
+ el('play').click()
+ await wait(3400)
+ await fetch('/flyby?d='+encodeURIComponent([el('place').textContent,el('agl').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
 })()
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
-const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},275000)
-const names={terminal:'199-safari-arrival',island:'200-safari-palm',cables:'201-safari-bridge',quay:'202-safari-marina',ocean:'203-safari-swells',boats:'204-safari-boats',systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},358000)
+const names={cape:'216-safari-headland',wheel:'217-safari-wheel',coaster:'218-safari-coaster',orchard:'219-safari-orchard',beach:'220-safari-beach',reef:'221-safari-reef',gusts:'222-safari-offshore',crests:'223-safari-crests',flyby:'224-safari-flyby',terminal:'199-safari-arrival',island:'200-safari-palm',cables:'201-safari-bridge',quay:'202-safari-marina',ocean:'203-safari-swells',boats:'204-safari-boats',systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
 expected.systems=/100% . 8[.]00 G . [0-9]+ KT . 0$/
+expected.cape=/海角新城 . 0$/
+expected.wheel=/海岸摩天轮 . 0$/
+expected.coaster=/海角乐园 . 0$/
+expected.orchard=/柑橘巷 . 0$/
+expected.beach=/流金沙滩 . 0$/
+expected.reef=/黑礁浪花 . 0$/
+expected.gusts=/远海风纹 . 0$/
+expected.crests=/波峰与浪谷 . 0$/
+expected.flyby=/贴海逐浪 . [1-9] . 0$/
 expected.terminal=/航站迎宾道 . 0$/
 expected.island=/棕榈度假岛 . 0$/
 expected.cables=/海湾斜拉桥 . 0$/
@@ -133,7 +157,7 @@ const server=createServer((req,res)=>{
    console.log(decodeURIComponent(req.url))
  }
  if(Object.hasOwn(names,key)){
-   const final=key==='glacier'
+   const final=key==='flyby'
    const file=resolve('.build/qa/'+names[key]+'.png')
    if(!expected[key].test(decodeURIComponent(req.url)))process.exitCode=1
    console.log(decodeURIComponent(req.url))
