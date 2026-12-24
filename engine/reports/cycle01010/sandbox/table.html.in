@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyArc · 峡湾日照沙盘</title>
+<style>
+*{box-sizing:border-box}body{font:14px/1.5 var(--font-sans,-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif);color:var(--foreground,#253742);margin:0}main{max-width:1260px;margin:auto}button{font:inherit;cursor:pointer;border:0;font-weight:560;color:inherit;background:transparent;min-height:33px;border-radius:calc(var(--radius,12px)*.65);touch-action:manipulation}button:hover{filter:brightness(.91)}button:focus-visible,canvas:focus-visible{outline:2px solid var(--ring,#31b7a9);outline-offset:2px}.line,.periods,.modes,.actions,.top,.legend{display:flex;align-items:center}.line{justify-content:space-between;gap:8px;margin-bottom:10px}.periods,.modes{padding:3px;gap:2px;border:1px solid var(--border,#dce4e6);border-radius:var(--radius,12px);background:var(--secondary,#edf2f4)}.periods button,.modes button{padding:0 14px;white-space:nowrap}.periods button[aria-pressed=true],.modes button[aria-pressed=true]{background:var(--card,#fff);box-shadow:0 1px 5px #0519272b;color:var(--foreground,#142f3c)}.dots{width:8px;height:8px;border-radius:50%;display:inline-block;vertical-align:1px;margin-right:7px}.stage{position:relative;overflow:hidden;background:linear-gradient(#b7cfd2,#dae3df);height:clamp(346px,57vw,590px);border-radius:var(--radius,14px);isolation:isolate;user-select:none;contain:layout paint}.stage canvas,.stage img{width:100%;height:100%;position:absolute;inset:0;display:block}.stage canvas{touch-action:none;cursor:grab}.stage canvas:active{cursor:grabbing}.stage img{object-fit:contain;background:#091821}.top{position:absolute;top:15px;left:15px;right:15px;gap:8px;pointer-events:none;justify-content:space-between;align-items:flex-start}.tag,.actions button,.compass{background:#0a202dd9;color:#f3fcfe;backdrop-filter:blur(7px);border:1px solid #e0f8ff38}.tag{border-radius:9px;padding:7px 10px;font-weight:600;font-size:12px;letter-spacing:.3px}.compass{width:80px;height:80px;border-radius:50%;pointer-events:none}.actions{position:absolute;bottom:14px;left:14px;right:14px;gap:5px}.actions button{width:36px;min-height:34px;font-size:18px;line-height:1;padding:0 8px}.actions .wide{width:auto;font-size:12px;padding:0 12px}.actions .selected{background:#d4faf2;color:#154449}.spacer{flex:1}.legend{gap:6px;font-size:12px;margin-top:8px;justify-content:space-between;flex-wrap:wrap}.legend,.small,.key,.foot{color:var(--muted-foreground,#63737d)}.stats{display:grid;grid-template-columns:1.2fr 1fr .96fr 1.1fr;border-bottom:1px solid var(--border,#d6dedf);padding:14px 0;gap:8px}.stat+.stat{border-left:1px solid var(--border,#d6dedf);padding-left:16px}.key{font-size:12px}.val{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:3px}.desc{margin:12px 0 6px;min-height:42px}.foot{font-size:12px;margin-bottom:4px}summary{cursor:pointer;font-size:12px;color:inherit;margin-top:10px}details p{font-size:13px;margin:.5em 0}[hidden]{display:none!important}@media(max-width:570px){.periods{width:100%}.line{flex-wrap:wrap}.periods button{flex:1;padding:0 4px}.modes{width:100%}.modes button{flex:1;min-height:27px;font-size:13px}.stats{grid-template-columns:1fr 1fr;row-gap:10px}.stat:nth-child(3){border:none;padding-left:0}.tag{font-size:11px}.top{top:10px;left:10px;right:10px}.actions{bottom:9px;left:9px;right:9px}.actions .wide{padding:0 9px}.compass{height:68px;width:68px}.val{font-size:16px}.legend{font-size:11px}.stage{height:352px}}@media(prefers-color-scheme:dark){body{color:var(--foreground,#e6edf3)}.periods,.modes{background:var(--secondary,#253745)}.periods button[aria-pressed=true],.modes button[aria-pressed=true]{background:var(--card,#405469);color:var(--foreground,#ecf4ff)}.legend,.key,.foot{color:var(--muted-foreground,#acbcc6)}}
+
+.photo-mode{height:auto;aspect-ratio:8 / 5}.photo-mode .tag{font-size:11px;padding:5px 9px}
+#choices{display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap;margin:8px 0 0}
+#choices button{font-size:12px;background:var(--secondary,#e6eded);padding:0 10px;min-height:30px}
+#choices button[aria-pressed=true]{color:var(--primary-foreground,#fff);background:var(--primary,#184449)}
+#choices button:last-child{margin-left:5px}
+#old{clip-path:inset(0 50% 0 0)}#divider{position:absolute;inset:0 auto 0 50%;border-left:2px solid white;pointer-events:none}
+#divider::after{content:'‹  ›';white-space:pre;width:36px;height:36px;line-height:33px;text-align:center;background:#0f2d3fca;border-radius:50%;border:1px solid white;font-size:20px;color:white;position:absolute;top:50%;left:-20px}
+#reveal{appearance:none;position:absolute;inset:0;width:100%;height:100%;cursor:ew-resize;opacity:0;margin:0}
+#reveal::-webkit-slider-thumb{appearance:none;width:2px;height:100%}
+#reveal:focus-visible+#divider::after{outline:3px solid #1bdbc4}
+#old,#photo{pointer-events:none}.tag{white-space:nowrap}.small{font-size:11px}
+@media(max-width:420px){#choices button{padding:0 7px}#choices{gap:3px}.top{top:8px;left:8px;right:8px}.tag{padding:5px 7px}.legend{font-size:10.5px}}
+</style></head>
+<body><main>
+<div class="line">
+<div class="periods" id="periods" role="group" aria-label="时间"><button><i class="dots" style="background:#51afd6"></i>白天</button><button><i class="dots" style="background:#e49b50"></i>黄昏</button><button><i class="dots" style="background:#b480cd"></i>落日</button><button><i class="dots" style="background:#6675ab"></i>夜间</button></div>
+<div class="modes" id="modes" role="group" aria-label="视图"><button>三维沙盘</button><button>引擎实景</button></div>
+</div>
+<div class="stage" id="stage">
+<canvas id="view" tabindex="0" aria-label="三维地形。拖动旋转，滚轮或双指缩放，方向键也可调整。"></canvas><img id="photo" hidden><img id="old" hidden><input type="range" min="0" max="100" value="50" step=".2" id="reveal" aria-label="左右移动分界，对照黄昏海面" hidden><div id="divider" hidden></div>
+<div class="top"><span class="tag" id="badge"></span><span class="tag" id="rightBadge" hidden></span>
+<svg id="compass" class="compass" viewBox="-40 -40 80 80" aria-label="太阳方位与地理北向">
+<circle r="23" fill="none" stroke="#bed2e0" stroke-width=".75" opacity=".5" stroke-dasharray="1.4 3.6"/>
+<g id="dial"><g fill="#edfdff" text-anchor="middle" font-size="9"><text y="-27">N</text><text x="31" y="3">E</text><text y="34">S</text><text x="-31" y="3">W</text></g>
+<path d="M0-22L-3-14H3Z" fill="#eaf4ff"/><g id="sun"><path d="M0 -22V0" stroke="#ffcf76" stroke-width="1.6"/><circle cy="-22" r="4.4" fill="#ffcf6a"/></g></g><circle r="2" fill="#f0f8ff"/></svg></div>
+<div id="actions" class="actions"><button class="wide selected" id="full">全境</button><button class="wide" id="city">主城</button><div class="spacer"></div><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="reset" class="wide">复位</button></div>
+</div>
+<div role="group" id="choices" aria-label="引擎场景画质" hidden><button>均衡</button><button>省电</button><button>拖动预览</button><button>黄昏前后对照</button></div>
+<div class="legend"><span id="help"></span><span id="scale"></span></div>
+<section aria-live="polite">
+<div class="stats"><div class="stat"><div class="key">太阳方位 · 正北为 0°</div><div class="val" id="bearing"></div></div><div class="stat"><div class="key">太阳仰角</div><div class="val" id="alt"></div></div><div class="stat"><div class="key">引擎光强参数</div><div class="val" id="power"></div></div><div class="stat"><div class="key">10 米立杆的平地影长</div><div class="val" id="length"></div></div></div>
+<p class="desc" id="desc"></p></section>
+<div class="foot">四个时段的均衡档均在海拔 540 米内保留海面平面倒影的完整权重，至 1,050 米淡出。地图省电和拖动预览关闭该通道。</div>
+<details><summary>查看沙盘数据和光照算法说明</summary><p>沙盘读取 SkyArc 地形、水位和时段光照表。全境每 192 米取样，主城每 64 米取样。建筑从融合底图和八个分区的反射包围盒提取，简化体块只显示大致位置、朝向和轮廓。地形山影按实际地面高度近似计算，立杆影长按平地无遮挡估算。太阳图标指示入光方向，视距不按天体比例缩放。</p><p>引擎实景为 Mac Metal 地图同机位渲染，方位 002°、俯角 19°，海拔 558 米，均为 1,024 × 640 的场景原图预览，不含手机超分。沙盘中的颜色、反射与夜灯是简化示意。时段对应四个固定预设，没有按真实日期插值。</p><p>Three.js r160 · MIT · 数据来自本地 SkyArc 工程</p></details>
+</main>
+<script>/*lib*/</script>
+<script>const survey=/*config*/, photos=/*photos*/;</script>
+<script>/*script*/</script>
+</body></html>
