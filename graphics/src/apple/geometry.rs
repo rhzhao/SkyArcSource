@@ -15,6 +15,8 @@ use std::{
 
 pub(super) const SLOTS: usize = 168;
 pub(super) const DETAIL: f32 = 6400.;
+// Every fused district, as in Dev. Forest clearings depend on this mask.
+const ATLAS: Option<u8> = Some(127);
 const LIMIT: u64 = 112 * 1024 * 1024;
 const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 
@@ -193,7 +195,7 @@ impl Stream {
             .name("skyarc-terrain".into())
             .spawn(move || {
                 while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, None))).is_err() {
+                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
                         break;
                     }
                 }
@@ -300,7 +302,7 @@ impl Stream {
                 continue;
             }
             if settle {
-                self.upload(d, id, world::detailed_map(id, self.bake, None));
+                self.upload(d, id, world::detailed_map(id, self.bake, ATLAS));
             } else if !self.jobs.contains(&id) {
                 match self.request.try_send(id) {
                     Ok(()) => {}

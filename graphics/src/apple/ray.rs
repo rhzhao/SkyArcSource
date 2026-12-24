@@ -198,6 +198,12 @@ fn build_inner(
     cb.commit();
     cb.wait_until_completed();
     finished(cb, "build")?;
+    // The structure owns its copy now; release inputs before compaction so
+    // they never coexist with the compacted allocation.
+    drop(primitive);
+    drop(geometry);
+    drop(vertices);
+    drop(scratch);
 
     let size = unsafe { *(compacted.contents() as *const u32) } as u64;
     if size == 0 || size >= sizes.acceleration_structure_size {
