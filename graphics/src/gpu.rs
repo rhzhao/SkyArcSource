@@ -7,6 +7,8 @@ mod crowns;
 mod flight_rays;
 mod stream;
 mod surf;
+mod town;
+mod town_trial;
 mod traffic;
 use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
@@ -427,8 +429,6 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
-    /// What a streamed tile was charged on admission, returned on eviction.
-    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -453,8 +453,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        // Index 65535 is Metal's 16-bit restart marker.
-        let small = m.vertices.len() < 65536;
+        let small = m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -477,7 +476,6 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
-            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
@@ -650,7 +648,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: [CityPipelines; 2],
+    city: town_trial::Slot,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -860,6 +858,10 @@ impl Renderer {
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
+        });
+        let town = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("City materials"),
+            source: w::ShaderSource::Wgsl(town::source(&scene_source()).into()),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1115,8 +1117,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make =
-            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make_with =
+            |front: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1159,7 +1161,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: &shader,
+                        module: front,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1192,6 +1194,9 @@ impl Renderer {
                     cache: None,
                 })
             };
+        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+            make_with(if town::owns(vs) { &town } else { &shader }, vs, fs, buffers, alpha, samples)
+        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1203,9 +1208,10 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let main = pipe(vs, "land_fs", layout, false);
+            let [plain, clipped] = town::entries(vs);
+            let main = pipe(vs, plain, layout, false);
             CityPipelines {
-                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
+                mirror: mirrors(vs, plain, clipped, layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -1252,6 +1258,7 @@ impl Renderer {
                 pipe("sky_vs", "sky_fs", &[], false),
             )
         };
+        let city_pipelines = town_trial::extend(d, samples, &make_with, [&survey, &facade], city_pipelines);
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
@@ -2127,6 +2134,7 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
+        town::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
