@@ -3,6 +3,9 @@
 //! Every exported entry point is panic-free toward the host. A caught panic,
 //! an uncaptured wgpu error, or a lost device marks the instance dead. A dead
 //! instance never touches the GPU again; the host must close and reopen it.
+//! An instance retired because the host left the foreground (cancelled while
+//! a fresh world was built, or Metal refused a frame with `NotPermitted`) is
+//! equally spent, but `atlas_draw` reports it as -5 instead of -4.
 //!
 //! Status codes shared with Atlas.swift:
 //! - `atlas_open`: null on invalid arguments, panic, or GPU setup failure.
