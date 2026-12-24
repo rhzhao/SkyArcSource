@@ -2,7 +2,7 @@
 //! the opaque vertices. The tree pipeline consumes that tail as *instances*.
 //! It draws the elevation and plan views of the same Blender tree.
 //! Rebuild the atlas with graphics/tools/grove.py.
-use super::{district, Dice, Mesh, Vertex};
+use super::{district, Mesh, Vertex};
 use glam::Vec3;
 use std::ops::Range;
 
@@ -43,51 +43,57 @@ fn partition(stems: &mut [Vertex], low: f32) -> usize {
     limit
 }
 
-// Radius / height for each model in Grove.blend, in atlas order.
-const RADII: [f32; 36] = [
-    0.21, 0.30, 0.125, 0.48, 0.265, 0.22, 0.36, 0.52, 0.18, 0.102, 0.39, 0.235, 0.38, 0.27, 0.52,
-    0.40, 0.26, 0.445, 0.49, 0.38, 0.53, 0.34, 0.22, 0.46, 0.64, 1.21, 0.87, 0.83, 0.53, 1.0,
-    0.345, 0.97, 0.92, 0.48, 1.4, 0.81,
-];
 fn ramp(a: f32) -> f32 {
     let u = a.clamp(0., 1.);
     u * u * (3. - 2. * u)
 }
-fn protected(x: f32, z: f32,atlas:Option<u8>) -> bool {
+fn fixed_clearance(x: f32, z: f32, atlas: Option<u8>) -> bool {
     #[cfg(not(feature = "survey143"))]
-    if atlas.map_or_else(||super::kovik::cleared(x,z),|mask|super::kovik::zone(x,z)&mask!=0) { return true; }
+    if atlas.map_or_else(
+        || super::kovik::cleared(x, z),
+        |mask| super::kovik::zone(x, z) & mask != 0,
+    ) {
+        return true;
+    }
     if atlas.is_some() {
         #[cfg(not(feature = "survey143"))]
-        if super::kovik::port_clear(x,z) { return true; }
+        if super::kovik::port_clear(x, z) {
+            return true;
+        }
         if (-800. ..800.).contains(&x) && (-2400. ..-800.).contains(&z) {
             const CLEAR: &[u8; 20000] = include_bytes!("../../assets/atlas154/grove.bin");
-            let bit = ((z + 2400.) as usize / 4).min(399)*400 + ((x+800.) as usize / 4).min(399);
-            if CLEAR[bit/8] & (1 << (bit%8)) != 0 { return true; }
+            let bit =
+                ((z + 2400.) as usize / 4).min(399) * 400 + ((x + 800.) as usize / 4).min(399);
+            if CLEAR[bit / 8] & (1 << (bit % 8)) != 0 {
+                return true;
+            }
         }
-        if (1904. ..2400.).contains(&x) && (3216. ..3904.).contains(&z) { return true; }
+        if (1904. ..2400.).contains(&x) && (3216. ..3904.).contains(&z) {
+            return true;
+        }
     }
-    sky_world::airfield_reserve(x, z)
-        || super::lodge::reserve(x, z)
-        || district::reserve(x, z)
+    super::lodge::reserve(x, z) || district::reserve(x, z) || super::streets::on_drive(x, z)
+}
+
+fn protected(x: f32, z: f32, atlas: Option<u8>) -> bool {
+    fixed_clearance(x, z, atlas)
+        || sky_world::airfield_reserve(x, z)
         || sky_world::plan::studio_cleared(x, z)
         || sky_world::plan::on_plot(x, z)
         || sky_world::plan::on_lane(x, z)
-        || super::streets::on_drive(x, z)
-}
-
-// Indexing by ground cell keeps stands stable during tile eviction, map
-// expansion and changes to roads or airport clearances elsewhere.
-fn patch(a: f32, b: f32) -> Dice {
-    let ix = (a / 32.) as i32 as u32;
-    let iz = (b / 32.) as i32 as u32;
-    let seed = ix.wrapping_mul(0x9e3779b1) ^ iz.wrapping_mul(0x85ebca6b);
-    Dice((seed ^ (seed >> 16)).wrapping_mul(0x7feb352d))
 }
 
 // Integrate projected crown areas on the existing 16 m irradiance grid.
 // A vertex sees portions of the surrounding four stands. Small crowns
 // contribute less shade, unlike an altitude-based uniform forest mask.
-fn canopy(atlas:Option<u8>,bake: super::lighting::Bake, vertices: &mut [Vertex], first: usize, x: f32, z: f32) {
+fn canopy(
+    atlas: Option<u8>,
+    bake: super::lighting::Bake,
+    vertices: &mut [Vertex],
+    first: usize,
+    x: f32,
+    z: f32,
+) {
     if bake == super::lighting::Bake::Night {
         return;
     }
@@ -127,7 +133,7 @@ fn canopy(atlas:Option<u8>,bake: super::lighting::Bake, vertices: &mut [Vertex],
             // plants. Shared edge nodes use a common biome estimate.
             let [a, h, b] = v.p;
             let density = 0.22 + 0.14 * (0.013 * a - 0.0108 * b + 1.6 * (0.009 * b).sin()).sin();
-            let shade = if protected(a,b,atlas) {
+            let shade = if protected(a, b, atlas) {
                 0.
             } else {
                 density
@@ -188,67 +194,13 @@ impl Mesh {
             for i in 0..32 {
                 // Preserve the original density and stable seeding per 32 m stand.
                 let at = 2 * i + j * 130;
-                let [a, b, c, d] = [at, at + 2, at + 130, at + 132].map(|q| self.vertices[q].p[1]);
-                let h = 0.5 * (b + c);
-                if !(2.0..=1420.).contains(&h) {
-                    continue;
-                }
-                let dx = (b + d - a - c) / 64.;
-                let dz = (c + d - a - b) / 64.;
-                let grade = dx * dx + dz * dz;
-                if grade > 1.2 {
-                    continue;
-                }
+                let corners = [at, at + 2, at + 130, at + 132].map(|q| self.vertices[q].p[1]);
                 let ox = x + 32. * i as f32;
                 let oz = z + 32. * j as f32;
-                let lake = sky_world::water((ox + 16.).into(), (oz + 16.).into()) as f32;
-                if h < lake - 14. || (h > 1190. && lake < 1000.) {
-                    continue;
-                }
-                let mut dice = patch(ox, oz);
-                let wind = (0.013 * ox - 0.0108 * oz + (oz * 0.009).sin() * 1.6).sin();
-                let copse = (0.005 * ox + 0.023 * oz).cos() * 0.18 + wind * 0.29;
-                let moisture = (0.51 + copse + 0.13 * dx + 0.14 * dz).clamp(0., 1.);
-                // Blend the treeline into gullies beside the high lake.
-                // A binary altitude cutoff made a straight strip at the old water mask.
-                let upland = ramp((lake - 980.) / 284.);
-                let line = (992. + 178. * moisture) * (1. - upland)
-                    + (1360. + wind * 21. + copse * 29.) * upland;
-                let growth = ramp((line - h) / 141.) * (1. - 0.84 * ramp((grade - 0.41) * 1.27));
-                let richness = ramp((moisture - 0.17) * 1.75);
-                // Branching gullies collect a darker, tighter canopy. Keep
-                // clearings at convex brows and shift the tree line by aspect.
-                let valley = ((a + d - b - c).abs() * 0.061).min(1.);
-                let lee = ramp((0.5 + 0.67 * dx - 0.38 * dz).clamp(0., 1.));
-                // Link open meadows through the foothills. Retain sheltered
-                // copses and leave high protected forests at full density.
-                let clearing = if h < 590. && sky_world::regions::alpine(ox, oz) < 0.1 {
-                    let curl = (oz * 0.0031 + (ox * 0.006).cos()).sin();
-                    let bands = (ox * 0.0049 + 1.4 * curl).sin() + (oz * 0.007 + wind * 0.23).sin();
-                    ramp((bands + 0.42) * 0.91)
-                        * ramp((h - 38.) / 52.)
-                        * ramp((515. - h) / 170.)
-                        * (1. - ramp(grade * 12.))
-                } else {
-                    0.
-                };
-                let density = (1. - 0.992 * clearing)
-                    * ((0.35 + 0.57 * richness + 0.12 * lee + 0.076 * valley) * growth).min(0.99);
-                if density < 0.005 {
-                    continue;
-                }
-                let terrain = self.vertices[at].paint;
-                let family = dice.next();
-                let tint = 0.54 * dice.next() + 0.46 * moisture;
-                let cold = h > 590. || lake > 1000.;
-                for site in 0..16 {
-                    if dice.next() > density {
-                        continue;
+                let plants = sky_world::battle::fuel::stand(ox, oz, corners, |px, pz, u, v| {
+                    if protected(px, pz, self.atlas) {
+                        return None;
                     }
-                    let u = ((site % 4) as f32 + 0.10 + dice.next() * 0.8) * 0.25;
-                    let v = ((site / 4) as f32 + 0.10 + dice.next() * 0.8) * 0.25;
-                    let px = ox + u * 32.;
-                    let pz = oz + v * 32.;
                     let (sx, sz) = ((u * 2.) as usize, (v * 2.) as usize);
                     let q = at + sx + 65 * sz;
                     let [sw, se, nw, ne] =
@@ -264,48 +216,14 @@ impl Mesh {
                     } else {
                         ne + (1. - fu) * (nw - ne) + (1. - fv) * (se - ne)
                     };
-                    let bank = py - sky_world::water(px.into(), pz.into()) as f32;
-                    if bank < 3.8 || py > line || protected(px,pz,self.atlas) {
-                        continue;
-                    }
-                    let cohort = if dice.next() < 0.63 {
-                        family
-                    } else {
-                        dice.next()
-                    };
-                    let age = dice.next();
-                    let roll = dice.next();
-                    let pick = (cohort * 12.) as usize;
-                    let (k, height) = if bank < 8. || roll < 0.16 {
-                        let k = if bank < 25. {
-                            [27, 30, 32, 28][pick % 4]
-                        } else {
-                            24 + pick
-                        };
-                        (k, 0.75 + age * 2.6)
-                    } else if roll < 0.35 || bank < 14. {
-                        (12 + pick, 4.6 + 7.3 * age)
-                    } else {
-                        // Fir, larch, cedar and hemlock dominate the high
-                        // valleys. Willow and birch loosely follow the water.
-                        let k = if cold {
-                            [0, 4, 5, 6, 8, 1, 4, 0, 0, 8, 1, 5][pick]
-                        } else if bank < 48. && roll < 0.53 {
-                            [7, 11, 2][pick % 3]
-                        } else {
-                            pick
-                        };
-                        (k, 12. + (7. + 9. * growth + 4. * moisture) * age)
-                    };
-                    let radius = height * RADII[k] * (0.81 + 0.39 * dice.next());
-                    let tone = 0.48 * tint + 0.32 * dice.next() + 0.11 * lee + 0.09 * valley;
-                    // Keep shades separated in one scalar; the fraction is
-                    // the exposure to the low sun, the integer the high sun.
-                    let occlusion = (terrain[0] * 255.).round() + 0.5 * terrain[1];
-                    // Consume both draws before filtering. Adjacent parcels
-                    // outside the plan must retain their exact species and poses.
-                    let angle = dice.next() * std::f32::consts::TAU;
-                    let variant = dice.next();
+                    Some(py)
+                });
+                let terrain = self.vertices[at].paint;
+                // The fraction stores low-sun exposure, the integer high sun.
+                let occlusion = (terrain[0] * 255.).round() + 0.5 * terrain[1];
+                for tree in plants.into_iter().flatten() {
+                    let [px, py, pz] = tree.position;
+                    let height = tree.height;
                     if district::downtown(px, pz) || district::island(px, pz) {
                         continue;
                     }
@@ -313,15 +231,16 @@ impl Mesh {
                         // The two transparent gutter pixels and first bark
                         // pixels must be below the surface even on steep faces.
                         p: [px, py - height * 0.06 - 0.11, pz],
-                        n: [height, radius, tone],
-                        paint: [k as f32, angle, variant, occlusion],
+                        n: [height, tree.radius, tree.tone],
+                        paint: [tree.species as f32, tree.angle, tree.variant, occlusion],
                         part: 2.,
                     });
                 }
             }
         }
 
-        canopy(self.atlas,
+        canopy(
+            self.atlas,
             self.bake,
             &mut self.vertices,
             self.glass_start as usize,
@@ -338,6 +257,118 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Extract the private static vegetation exclusions, not a snapshot of
+    // tree density. Terrain edits, water and Studio plots remain live inputs.
+    #[cfg(not(feature = "survey143"))]
+    #[test]
+    fn fuel_mask_dev() {
+        use sky_world::battle::fuel::CLEARANCE_BOUNDS;
+        let path = std::env::var_os("SKYARC_FUEL_MASK");
+        let mut bytes = Vec::new();
+        let mut blocked = 0;
+        for [x0, z0, x1, z1] in CLEARANCE_BOUNDS {
+            for z in (z0..z1).step_by(8) {
+                for x in (x0..x1).step_by(8) {
+                    let mut site_mask = 0u16;
+                    let mut post = false;
+                    for index in 0..16 {
+                        let a = (x + 1 + 2 * (index % 4)) as f32;
+                        let b = (z + 1 + 2 * (index / 4)) as f32;
+                        if fixed_clearance(a, b, Some(127)) {
+                            site_mask |= 1 << index;
+                        }
+                        post |= district::downtown(a, b)
+                            || district::island(a, b)
+                            || super::super::dam06::on_new_road(a, b);
+                    }
+                    bytes.extend_from_slice(&site_mask.to_le_bytes());
+                    bytes.push(u8::from(post));
+                    blocked += usize::from(site_mask != 0 || post);
+                }
+            }
+        }
+        assert!(blocked > 1000);
+        eprintln!(
+            "Dev grove exclusions: {} bytes, {blocked} firebreaks",
+            bytes.len()
+        );
+        if let Some(path) = path {
+            std::fs::write(path, bytes).unwrap();
+        } else {
+            let packaged =
+                include_bytes!("../../../crates/sky-world/src/battle/grove-clearance.bin");
+            assert!(
+                bytes == packaged.as_slice(),
+                "Dev forest exclusions need rebuilding"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "survey143"))]
+    #[test]
+    fn fuel_matches_dev_grove() {
+        use super::super::{detailed_map, lighting::Bake, SIDE};
+        use sky_world::battle::fuel::{fuel, STEM_LOAD};
+
+        // These four small footprints stay inside their own tiles. Exclusions
+        // are checked against the actual renderer, not its exported mask.
+        for (i, j) in [(199i32, 29i32), (199, 42), (651, 517), (-485, -481)] {
+            let col = (SIDE as i32 / 2 + i.div_euclid(128)) as usize;
+            let row = (SIDE as i32 / 2 + j.div_euclid(128)) as usize;
+            let tile = detailed_map(row * SIDE + col, Bake::Night, Some(127));
+            let trees = &tile.vertices[tile.glass_start as usize..];
+            let mut matched = 0;
+            let mut gaps = 0;
+            for z in j - 4..=j + 4 {
+                for x in i - 4..=i + 4 {
+                    let load = fuel(x, z);
+                    let tree = trees.iter().find(|tree| {
+                        (tree.p[0] / 8.).floor() as i32 == x && (tree.p[2] / 8.).floor() as i32 == z
+                    });
+                    let (cx, cz) = ((x * 8 + 4) as f32, (z * 8 + 4) as f32);
+                    let blocked = [0., -3.875, 3.875].into_iter().any(|dz| {
+                        [0., -3.875, 3.875].into_iter().any(|dx| {
+                            let (a, b) = (cx + dx, cz + dz);
+                            protected(a, b, Some(127))
+                                || district::downtown(a, b)
+                                || district::island(a, b)
+                                || super::super::dam06::on_new_road(a, b)
+                                || sky_world::relief::surface(a.into(), b.into())
+                                    <= sky_world::water(a.into(), b.into())
+                        })
+                    });
+                    if blocked {
+                        assert_eq!(load, 0., "barrier at ({x},{z})");
+                        continue;
+                    }
+                    assert_eq!(tree.is_some(), load > STEM_LOAD, "mismatch at ({x},{z})");
+                    if let Some(tree) = tree {
+                        if (x, z) == (199, 29) {
+                            assert!((tree.n[0] - 31.18).abs() < 0.01);
+                        }
+                        matched += 1;
+                    } else if load > 0. {
+                        let overlapping = trees
+                            .iter()
+                            .filter(|tree| {
+                                let dx = ((tree.p[0] - cx).abs() - 4.).max(0.);
+                                let dz = ((tree.p[2] - cz).abs() - 4.).max(0.);
+                                dx * dx + dz * dz <= tree.n[1] * tree.n[1]
+                            })
+                            .count();
+                        assert!(overlapping >= 2, "bare gap at ({x},{z})");
+                        gaps += 1;
+                    }
+                }
+            }
+            assert!(matched > 0);
+            if (i, j) == (199, 29) {
+                assert_eq!((matched, gaps), (63, 1));
+            }
+            eprintln!("Dev grove ({i},{j}) 9x9: {matched} stems, {gaps} dry canopy gaps");
+        }
+    }
 
     #[test]
     fn planned_districts_exclude_wild_trees_before_canopy_shading() {
@@ -505,7 +536,7 @@ mod tests {
                     assert!(k < 36);
                     assert_eq!(k >= 12, q >= land.casters.start as usize);
                     assert_eq!(k >= 24, q >= land.casters.end as usize);
-                    assert!(!protected(u,v,None));
+                    assert!(!protected(u, v, None));
                     let y = root + stem.n[0] * 0.06 + 0.11;
                     assert!(y > sky_world::water(u.into(), v.into()) as f32 + 3.79);
                     counts[k] += 1;
