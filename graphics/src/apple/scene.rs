@@ -54,8 +54,7 @@ pub(super) struct Scene {
     rt: Option<(Programs, Trace)>,
     inputs: Inputs,
     nocturnal: Programs,
-    crag: Programs,
-    cards: Buffer,
+    local: Programs,
     block_count: usize,
     city: Vec<Geometry>,
     land: Geometry,
@@ -365,8 +364,7 @@ impl Scene {
             rt,
             inputs,
             nocturnal:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/night.metal")))?,
-            crag:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/crag.metal")))?,
-            cards:buffer(d,bytemuck::cast_slice(&[0u16,1,2,0,2,5,6,7,8,6,8,11,12,13,14,12,14,17,18,19,20,18,20,23])).ok_or("card indices")?,
+            local:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/local.metal")))?,
             block_count,
             city: pages,
             land,
@@ -550,12 +548,9 @@ impl Scene {
         }
         u.canopy_origin[0] = self.block_count as f32;
         let arm=self.urban_arm;
-        if arm!=b'A' { assert!(hardware.is_some() && !map && v.quality==1 && u.optics[0]==1.); }
-        let pipes=match arm {
-            b'N'=>{assert!(night && u.sun[3]==0.); &self.nocturnal},
-            b'C'=>&self.crag,
-            _=>pipes,
-        };
+        if arm!=b'A' { assert!(night && u.sun[3]==0. && hardware.is_some() && !map && v.quality==1 && u.optics[0]==1.); }
+        let choose=|mask:&[u8]| if mask.contains(&arm) {&self.nocturnal} else {pipes};
+        let surface=|mask:&[u8]| if b"LR".contains(&arm) {&self.local} else {choose(mask)};
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
             u.atmosphere[0] * 1.35
@@ -725,7 +720,9 @@ impl Scene {
                 proxy.draw(e, 0..end);
             }
 
+            let mirror=if arm==b'R' {&self.local} else {choose(b"M")};
             for m in &self.city {
+                let pipes=mirror;
                 let (opaque, clipped) = if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
@@ -751,8 +748,8 @@ impl Scene {
                     e,
                     tiles,
                     flags,
-                    &pipes.ridge,
-                    &pipes.mirror_ridge,
+                    &choose(b"M").ridge,
+                    &choose(b"M").mirror_ridge,
                     |t| visible(&sides, t),
                 );
             }
@@ -807,7 +804,7 @@ impl Scene {
             1.
         };
         for m in &self.city {
-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { &pipes.town });
+            e.set_render_pipeline_state(if m.facade { &surface(b"BFJW").facade } else { &surface(b"BTJW").town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
@@ -827,7 +824,7 @@ impl Scene {
                 cutoff,
             )
         };
-        e.set_render_pipeline_state(&pipes.ridge);
+        e.set_render_pipeline_state(&choose(b"DJ").ridge);
         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
         let mut fine = Vec::with_capacity(geometry::SLOTS);
         subset(&self.land, e, &self.land.tiles, |t| {
@@ -842,11 +839,11 @@ impl Scene {
             }
             true
         });
-        e.set_render_pipeline_state(&pipes.land);
+        e.set_render_pipeline_state(&surface(b"DGJW").land);
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(&pipes.sea);
+        e.set_render_pipeline_state(&choose(b"K").sea);
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -863,14 +860,13 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        e.set_render_pipeline_state(&pipes.grove);
+        e.set_render_pipeline_state(&choose(b"HJ").grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
-            if arm==b'V' { e.draw_indexed_primitives_instanced(TRI,24,MTLIndexType::UInt16,&self.cards,0,a.length()/44); }
-            else { e.draw_primitives_instanced(TRI,0,24,a.length()/44); }
+            e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute,(arm==b'V').then_some(&self.cards));
+            m.grove(e, tile, absolute);
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);

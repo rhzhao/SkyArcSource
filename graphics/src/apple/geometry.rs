@@ -143,7 +143,7 @@ impl Geometry {
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
-    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3, cards:Option<&Buffer>) {
+    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3) {
         let (vertices, instances) = world::grove::ranges(
             self.tail,
             self.casters.clone(),
@@ -154,11 +154,6 @@ impl Geometry {
             return;
         }
         enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start) * STRIDE);
-        if let Some(indices)=cards {
-            assert_eq!(vertices.start,0);
-            enc.draw_indexed_primitives_instanced(MTLPrimitiveType::Triangle,vertices.len() as u64,MTLIndexType::UInt16,indices,0,instances.len() as u64);
-            return;
-        }
         enc.draw_primitives_instanced(
             MTLPrimitiveType::Triangle,
             u64::from(vertices.start),
