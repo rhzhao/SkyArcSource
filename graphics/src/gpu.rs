@@ -4,8 +4,8 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
+mod ceilings;
 mod flight_rays;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
@@ -858,13 +858,6 @@ impl Renderer {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
         });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -911,12 +904,7 @@ impl Renderer {
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
-        let height = bytes_map(
-            gpu,
-            world::NODES as u32,
-            w::TextureFormat::R32Float,
-            bytemuck::cast_slice(heights),
-        );
+        let height = ceilings::height_map(gpu, heights);
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(
@@ -1163,10 +1151,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::has(fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1210,14 +1195,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -1226,9 +1206,7 @@ impl Renderer {
         // concurrently on first open. Leave the frame loop single-threaded.
         let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
-                let land = scope.spawn(|| {
-                    pipe("land_vs", if night_only { "land_fs" } else { pages::GROUND }, &packed, false)
-                });
+                let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
                 let water = scope.spawn(|| {
@@ -2141,7 +2119,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
