@@ -624,7 +624,11 @@ fn shader_cycle() {
         let q = d.new_command_queue();
         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
         assert!(scene.supports_rt());
-        scene.use_reference();
+        if env::var_os("SKYARC_SHIP_MOTION").is_some() {
+            assert!(!daylight && !paired && variants == "A" && mode == "motion");
+        } else {
+            scene.use_reference();
+        }
         if daylight {
             let src = fs::read_to_string(root.join("D.metal")).unwrap();
             let mut d_base = Programs::experiment(&d, &src).unwrap();
@@ -801,3 +805,4 @@ fn shader_cycle() {
 }
 
 include!("review_conditions.rs");
+include!("../../../bench/render024/roll_review.rs");

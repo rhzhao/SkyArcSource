@@ -165,9 +165,14 @@ impl Programs {
         Self::compile(d, rt, src)
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
         assert_eq!(src.matches("tracer.intersect(").count(), 5);
         Self::compile(d, true, src)
+    }
+
+    pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
+        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
     }
 
     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
@@ -243,6 +248,7 @@ fn apple_pipelines() {
             Programs::night_town(&d).unwrap();
             Programs::nocturnal(&d).unwrap();
             Programs::daylight(&d).unwrap();
+            Programs::clear_dusk(&d).unwrap();
         }
     });
 }
@@ -257,6 +263,9 @@ fn native_programs_never_trace_in_software() {
     assert_ne!(hardware, nocturnal);
     assert_ne!(daylight, nocturnal);
     assert_ne!(hardware, daylight);
+    let clear = include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal"));
+    assert_eq!(clear, daylight.replace("g.sun.w", "0.24f")
+        .replace("g.climate.x", "0.0f").replace("g.atmosphere.x", "0.0f"));
     assert_ne!(hardware, night);
     for name in ["at_night", "period_has"] {
         let n = nocturnal.split_once(&format!("\nbool {name}(\n")).unwrap().1;
@@ -265,10 +274,10 @@ fn native_programs_never_trace_in_software() {
         let function = daylight.split_once(&format!("\nbool {name}(\n")).unwrap().1;
         assert_eq!(function.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim(), "return false;");
     }
-    for source in [hardware, daylight, nocturnal, night] {
+    for source in [hardware, daylight, clear, nocturnal, night] {
         let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;
         let body = direct.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0;
-        assert_eq!(body.trim() == "return false;", source == daylight);
+        assert_eq!(body.trim() == "return false;", source == daylight || source == clear);
         assert_eq!(source.matches("tracer.intersect(").count(), 5);
         // The extra opaque lookup and its narrow query are reflection-only.
         assert_eq!(source.matches("opaque.intersect(").count(), 1);
@@ -284,7 +293,7 @@ fn native_programs_never_trace_in_software() {
     }
     assert!(!raster.contains("metal_raytracing"));
     assert!(!raster.contains("intersection_query<"));
-    for source in [hardware, daylight, nocturnal, night, raster] {
+    for source in [hardware, daylight, clear, nocturnal, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
     }
 }

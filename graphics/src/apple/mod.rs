@@ -1107,30 +1107,14 @@ impl Client {
             let (eye, local) = self
                 .trial
                 .as_ref()
-                .map_or((eye, local), |t| t.pose.camera(w / h));
+                .map_or((eye, local), |_| {
+                    let eye=Vec3::new(22.,3.2,-3.);
+                    (eye,Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),w/h,0.55)
+                       *Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y))
+                });
             v.eye = eye;
             v.vp = local;
             v.pose = f;
-            if let Some(t) = &self.trial {
-                if t.photos && std::env::args().any(|arg|arg=="--landing") {
-                    let idx=t.landing_index();
-                    let eye=if idx==2 { Vec3::new(-12.,13.,24.) }
-                        else if idx==4 { Vec3::new(22.,3.2,-3.) }
-                        else { Vec3::new(-22.,3.2,-3.) };
-                    let x=match idx { 5=>1276., 6=>1233., _=>1160. };
-                    let agl=if idx==8 {5.} else {1.84};
-                    v.pose.p=Vec3::new(x,sky_world::relief::surface(x as f64,6370.) as f32+agl,6370.);
-                    v.pose.q=glam::Quat::from_rotation_x(if idx==8 {0.08}else{0.});
-                    v.pose.v=Vec3::new(0.,0.,-49.);
-                    v.pose.power[0]=49.;
-                    v.pose.power[3]=agl;
-                    v.pose.act[3]=1.;
-                    v.pose.wheel=if idx==8 {[0.;4]}else{[0.26,0.16,0.16,(idx as f32)*0.4]};
-                    v.eye=eye;
-                    v.vp=Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),w/h,0.55)
-                       *Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y);
-                }
-            }
             v.camera = self.ui.view;
             self.ui.flight_values(s.cur());
             self.ui.weather = s.weather;

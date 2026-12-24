@@ -37,6 +37,10 @@ fn use_daylight(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms)
         && Vec3::from_slice(&u.sun) == time.sun()
 }
 
+fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
+    daylight && time == TimeOfDay::Dusk && u.climate[0] == 0. && u.atmosphere[0] == 0.
+}
+
 #[test]
 fn daylight_matches_only_validated_periods_and_frames() {
     use bytemuck::Zeroable;
@@ -50,6 +54,15 @@ fn daylight_matches_only_validated_periods_and_frames() {
         u.canopy_origin[3] = t.look().bits() as f32;
         let check = |v: &View, u: &Uniforms| use_daylight(t, v, true, true, u);
         assert_eq!(check(&v, &u), t.direct_sun());
+        assert_eq!(use_clear_dusk(check(&v, &u), t, &u), t == TimeOfDay::Dusk);
+        assert!(!use_clear_dusk(false, t, &u));
+        for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
+            let mut wet = u;
+            wet.climate[0] = weather;
+            wet.atmosphere[0] = range;
+            assert!(!use_clear_dusk(check(&v, &wet), t, &wet));
+        }
+        assert!(!check(&v, &u.mirror()));
         assert!(!use_daylight(t, &v, false, true, &u));
         assert!(!use_daylight(t, &v, true, false, &u));
         v.preview = true;
@@ -124,14 +137,6 @@ fn night_town_requires_a_matching_main_flight_frame() {
     assert!(!use_night_town(night, 1, true, true, &frame));
 }
 
-pub(super) fn lab_arm() -> u8 {
-    static ARM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ARM.get_or_init(|| {
-        let mut args = std::env::args().skip_while(|x| x != "--flight-arm");
-        args.nth(1).map_or(0,|x| x.parse::<u8>().unwrap())
-    })
-}
-pub(super) static OBS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 struct Cars {
     v: Buffer,
     i: Buffer,
@@ -143,6 +148,7 @@ struct Cars {
 struct LeafKey {
     center: [f32; 4],
     specialized: bool,
+    clear: bool,
     time: TimeOfDay,
     tiles: [u64; world::TILE_COUNT.div_ceil(64)],
 }
@@ -164,8 +170,8 @@ pub(super) struct Scene {
     first_city: Option<CommandQueue>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
-    test_d: Option<Programs>,
     daylight: Option<Programs>,
+    clear_dusk: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     nocturnal: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
@@ -435,6 +441,7 @@ impl Scene {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn use_reference(&mut self) {
         self.daylight = None;
+        self.clear_dusk = None;
         self.nocturnal = None;
         self.night_town = None;
         self.invalidate_shadows();
@@ -603,6 +610,21 @@ impl Scene {
                 }
             }
         });
+        let clear_dusk = daylight.as_ref().and_then(|_| {
+            let start = Instant::now();
+            let before = d.current_allocated_size();
+            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
+                Ok(programs) => {
+                    eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before));
+                    Some(programs)
+                }
+                Err(e) => {
+                    eprintln!("SkyArc clear dusk using daylight D: {e}");
+                    None
+                }
+            }
+        });
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -620,8 +642,8 @@ impl Scene {
             rects: Vec::new(),
             raster,
             rt,
-            test_d: daylight.as_ref().map(|_|Programs::experiment(d,include_str!("candidate.metal")).unwrap()),
             daylight,
+            clear_dusk,
             #[cfg(any(target_os = "ios", test))]
             nocturnal,
             #[cfg(any(target_os = "ios", test))]
@@ -695,7 +717,7 @@ impl Scene {
     fn jet_depth(&self, u: &Uniforms) -> &Texture {
         // The same predicate selects the caster and both receiver passes.
         // No sampling from a previous frame or from the other resolution.
-        if u.sun[3] > 0. && u.sun[1] < 0.25 && u.controls[3] > 0.9
+        if u.sun[3] > 0. && u.sun[1] > 0. && u.sun[1] < 0.25 && u.controls[3] > 0.9
             && u.power[3] < 16. && u.flap[3] < 0.5 && u.canopy_origin[2] < 0.5
             && u.optics[0] >= 0.
         {
@@ -807,7 +829,9 @@ impl Scene {
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
             {
-                for depth in [&self.shadow, &self.district, &self.foliage] {
+                for depth in [&self.shadow, &self.district, &self.foliage]
+                    .into_iter().chain(self.landing_depth.iter())
+                {
                     begin_pass(before, "Initialize depth", None, Some(depth), false).end_encoding();
                 }
                 begin_pass(before, "Initialize reflection", Some(&t.mirror), None, false).end_encoding();
@@ -876,14 +900,14 @@ impl Scene {
         }
         u.canopy_origin[0] = self.block_count as f32;
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
-        let arm = lab_arm();
-        let eligible = specialized && time==TimeOfDay::Dusk && u.climate[0]==0. && u.atmosphere[0]==0.;
-        let pipes = if eligible && (arm&2)!=0 { self.test_d.as_ref().unwrap() }
-            else { self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes) };
-        if eligible && (arm&1)!=0 {
-            u.leaf_center = frame::dusk_center(time.sun(),absolute);
+        let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
+        let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
+        let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
+        if clear {
+            // Still 1 m per texel. Even on the snap boundary all receivers
+            // plus a filter margin fit in the light plane (60+620+2 < 768).
+            u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
         }
-        OBS.store(u8::from(eligible),std::sync::atomic::Ordering::Relaxed);
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
         #[cfg(any(target_os = "ios", test))]
@@ -991,18 +1015,18 @@ impl Scene {
             let mut key = LeafKey {
                 center: u.leaf_center,
                 specialized,
+                clear,
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
             for tile in &self.land.tiles {
                 if tile.center.distance_squared(absolute) <= (tile.radius + 1250.).powi(2)
-                    && self.stream.active.get(&tile.id).is_some_and(|g| arm&1==0 || g.tail!=0)
+                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
                 {
                     key.mark(tile.id);
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
-                OBS.fetch_or(2,std::sync::atomic::Ordering::Relaxed);
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);

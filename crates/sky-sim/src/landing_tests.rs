@@ -1,8 +1,8 @@
 //! Wheeled touchdown and rollout outcomes at the main airfield, plus the
 //! hazards that must still end the flight. Deterministic: no randomness and
 //! no wall clock, so each case replays bit for bit.
-use sky_world::relief::floor;
 use crate::{Aerodynamics, End, Flight, Launch, PilotInput, Profile, Start, FUEL};
+use sky_world::relief::floor;
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -16,6 +16,7 @@ struct Case {
     clearance: f32,
     gear: bool,
     brake: bool,
+    weather: u8,
     mode: Profile,
     aero: Aerodynamics,
 }
@@ -30,6 +31,7 @@ const BASE: Case = Case {
     clearance: 0.4,
     gear: true,
     brake: true,
+    weather: 0,
     mode: Profile::Arcade,
     aero: Aerodynamics::LocalFlow,
 };
@@ -76,6 +78,7 @@ fn run(c: Case, ticks: u32, mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput
     })
     .unwrap();
     flight.set_profile(c.mode);
+    flight.set_weather(c.weather);
     flight.set_aerodynamics(c.aero);
     let h = f64::from(c.heading).to_radians();
     let (fx, fz) = (h.sin() as f32, -h.cos() as f32);
@@ -138,7 +141,14 @@ fn touchdown_on_every_airfield_surface() {
         for speed in [49., 70.] {
             for sink in [0.3, 2.5, 5.5] {
                 for mode in [Profile::Arcade, Profile::Sim] {
-                    let c = Case { x, z, speed, sink, mode, ..BASE };
+                    let c = Case {
+                        x,
+                        z,
+                        speed,
+                        sink,
+                        mode,
+                        ..BASE
+                    };
                     let o = run(c, 120 * 40, idle);
                     println!(
                         "TOUCH {mode:?} {x} {z} {speed} {sink}: {:?} t{} low {:.2} at {:?} v {:.2}",
@@ -160,22 +170,33 @@ fn touchdown_on_every_airfield_surface() {
 fn rollout_across_every_boundary_with_brakes() {
     // Eastbound at 49 m/s from the parallel runway: grass, taxi lanes,
     // the main runway and onto the east taxi lane under braking.
-    let c = Case { x: 860., z: 6800., heading: 90., brake: false, ..BASE };
+    let c = Case {
+        x: 860.,
+        z: 6800.,
+        heading: 90.,
+        brake: false,
+        ..BASE
+    };
     let o = run(c, 120 * 40, |_, s| PilotInput {
         wheel_brake: s[0] > 1180.,
         ..Default::default()
     });
     println!("CROSS {:?} {:?} low {:.2}", o.end, o.last, o.low);
     assert_eq!(o.end, End::Landed);
-    assert!(o.last[0] > 1207., "should have crossed the runway: {:?}", o.last);
+    assert!(
+        o.last[0] > 1207.,
+        "should have crossed the runway: {:?}",
+        o.last
+    );
     // S-turns at 49 m/s without brakes, weaving off both runway edges.
-    let c = Case { brake: false, ..BASE };
+    let c = Case {
+        brake: false,
+        ..BASE
+    };
     let mut leave = false;
     let mut sides = [false; 2];
     let o = run(c, 120 * 24, |i, s| {
-        if sky_world::pavement(s[0], s[2]) == sky_world::Pavement::Outside
-            && s[27] != 0.
-        {
+        if sky_world::pavement(s[0], s[2]) == sky_world::Pavement::Outside && s[27] != 0. {
             sides[usize::from(s[0] > 1160.)] = true;
         }
         leave = sides[0] && sides[1];
@@ -194,7 +215,16 @@ fn rollout_across_every_boundary_with_brakes() {
     // Short hops: release 1.5–2.5 m above runway, taxi lane and infield.
     // A 5 m drop at this speed is a hard landing (see the hazard test).
     for (x, clearance) in [(1010., 2.5), (1160., 2.5), (1276., 1.5), (560., 2.)] {
-        let o = run(Case { x, clearance, sink: 0.5, ..BASE }, 120 * 40, idle);
+        let o = run(
+            Case {
+                x,
+                clearance,
+                sink: 0.5,
+                ..BASE
+            },
+            120 * 40,
+            idle,
+        );
         println!("HOP {x} {clearance}: {:?} low {:.2}", o.end, o.low);
         assert_eq!(o.end, End::Landed);
     }
@@ -205,28 +235,113 @@ fn hazards_still_end_the_flight() {
     let crash = |o: &Outcome| matches!(o.end, End::Ground | End::HardLanding | End::Water);
     let cases = [
         ("sink 9 m/s", Case { sink: 9., ..BASE }),
-        ("5 m drop", Case { clearance: 5., sink: 0.5, ..BASE }),
-        ("5 m drop grass", Case { clearance: 5., sink: 0.5, x: 1010., ..BASE }),
-        ("gear up", Case { gear: false, ..BASE }),
-        ("gear up grass", Case { gear: false, x: 1010., ..BASE }),
+        (
+            "5 m drop",
+            Case {
+                clearance: 5.,
+                sink: 0.5,
+                ..BASE
+            },
+        ),
+        (
+            "5 m drop grass",
+            Case {
+                clearance: 5.,
+                sink: 0.5,
+                x: 1010.,
+                ..BASE
+            },
+        ),
+        (
+            "gear up",
+            Case {
+                gear: false,
+                ..BASE
+            },
+        ),
+        (
+            "gear up grass",
+            Case {
+                gear: false,
+                x: 1010.,
+                ..BASE
+            },
+        ),
         ("bank 20°", Case { bank: 20., ..BASE }),
-        ("bank 16° grass", Case { bank: 16., x: 1010., ..BASE }),
+        (
+            "bank 16° grass",
+            Case {
+                bank: 16.,
+                x: 1010.,
+                ..BASE
+            },
+        ),
         ("tail 17°", Case { pitch: 17., ..BASE }),
-        ("nose 20° down", Case { pitch: -20., sink: 3., ..BASE }),
-        ("open sea", Case { x: 137., z: 9380., ..BASE }),
-        ("west lake", Case { x: -6800., z: 4340., ..BASE }),
-        ("far level ground", Case { x: -8692., z: 5330., ..BASE }),
-        ("far slope", Case { x: -8172., z: 5650., ..BASE }),
+        (
+            "nose 20° down",
+            Case {
+                pitch: -20.,
+                sink: 3.,
+                ..BASE
+            },
+        ),
+        (
+            "open sea",
+            Case {
+                x: 137.,
+                z: 9380.,
+                ..BASE
+            },
+        ),
+        (
+            "west lake",
+            Case {
+                x: -6800.,
+                z: 4340.,
+                ..BASE
+            },
+        ),
+        (
+            "far level ground",
+            Case {
+                x: -8692.,
+                z: 5330.,
+                ..BASE
+            },
+        ),
+        (
+            "far slope",
+            Case {
+                x: -8172.,
+                z: 5650.,
+                ..BASE
+            },
+        ),
     ];
     for (name, c) in cases {
         let o = run(c, 120 * 6, idle);
         println!("HAZARD {name}: {:?} t{} at {:?}", o.end, o.ticks, o.last);
         assert!(crash(&o), "{name}: {:?}", o.end);
     }
-    let water = run(Case { x: 137., z: 9380., ..BASE }, 720, idle);
+    let water = run(
+        Case {
+            x: 137.,
+            z: 9380.,
+            ..BASE
+        },
+        720,
+        idle,
+    );
     assert_eq!(water.end, End::Water);
     // Rolling west off the seawall without brakes is never safe.
-    let c = Case { x: 520., z: 6200., heading: 270., speed: 30., brake: false, ..BASE };
+    let c = Case {
+        x: 520.,
+        z: 6200.,
+        heading: 270.,
+        speed: 30.,
+        brake: false,
+        ..BASE
+    };
     let o = run(c, 120 * 20, idle);
     println!("SEAWALL {:?} {:?}", o.end, o.last);
     assert!(crash(&o), "{:?}", o.end);
@@ -240,16 +355,34 @@ fn replays_keep_their_recorded_outcome() {
         (Profile::Sim, Aerodynamics::Reference160),
         (Profile::Legacy, Aerodynamics::LocalFlow),
     ] {
-        let o = run(Case { x: 1010., mode, aero, ..BASE }, 120 * 6, idle);
+        let o = run(
+            Case {
+                x: 1010.,
+                mode,
+                aero,
+                ..BASE
+            },
+            120 * 6,
+            idle,
+        );
         assert_eq!(o.end, End::Ground, "{mode:?} {aero:?}");
         let o = run(Case { mode, aero, ..BASE }, 120 * 6, idle);
-        assert!(!matches!(o.end, End::Ground | End::Water), "{mode:?} {aero:?} {:?}", o.end);
+        assert!(
+            !matches!(o.end, End::Ground | End::Water),
+            "{mode:?} {aero:?} {:?}",
+            o.end
+        );
     }
 }
 
 #[test]
 fn outcomes_are_repeatable() {
-    let c = Case { x: 860., z: 6800., heading: 90., ..BASE };
+    let c = Case {
+        x: 860.,
+        z: 6800.,
+        heading: 90.,
+        ..BASE
+    };
     let a = run(c, 120 * 20, idle);
     let b = run(c, 120 * 20, idle);
     assert_eq!((a.end, a.ticks, a.last), (b.end, b.ticks, b.last));
@@ -259,22 +392,38 @@ fn outcomes_are_repeatable() {
 fn full_pedal_rollout_never_drags_a_wingtip() {
     for speed in [8., 15., 25., 35., 49., 70.] {
         for amp in [1., 0.5] {
-            let c = Case { speed, brake: false, ..BASE };
+            let c = Case {
+                speed,
+                brake: false,
+                ..BASE
+            };
             let mut bank = 0f32;
             let o = run(c, 120 * 8, |i, s| {
                 // Track bank from the attitude quaternion.
                 let [x, y, z, w] = [s[9], s[10], s[11], s[12]];
                 if s[27] != 0. {
-                    bank = bank.max((-2. * (x * y + z * w)).atan2(1. - 2. * (x * x + z * z)).abs());
+                    bank = bank.max(
+                        (-2. * (x * y + z * w))
+                            .atan2(1. - 2. * (x * x + z * z))
+                            .abs(),
+                    );
                 }
                 PilotInput {
                     axes: [0., 0., amp * (f64::from(i) * 0.012).sin()],
                     ..Default::default()
                 }
             });
-            println!("PEDAL {speed} {amp}: {:?} bank {:.2}°", o.end, bank.to_degrees());
+            println!(
+                "PEDAL {speed} {amp}: {:?} bank {:.2}°",
+                o.end,
+                bank.to_degrees()
+            );
             assert!(safe(&o), "{speed} {amp}: {:?}", o.end);
-            assert!(bank.to_degrees() < 5., "{speed} {amp}: bank {}", bank.to_degrees());
+            assert!(
+                bank.to_degrees() < 5.,
+                "{speed} {amp}: bank {}",
+                bank.to_degrees()
+            );
         }
     }
 }
@@ -282,7 +431,54 @@ fn full_pedal_rollout_never_drags_a_wingtip() {
 #[test]
 fn approach_start_accepts_any_heading() {
     for heading in [0., 90., 180., 270., 33.] {
-        let o = run(Case { heading, z: 6200., speed: 60., brake: true, ..BASE }, 120 * 2, idle);
+        let o = run(
+            Case {
+                heading,
+                z: 6200.,
+                speed: 60.,
+                brake: true,
+                ..BASE
+            },
+            120 * 2,
+            idle,
+        );
         assert!(o.touched && safe(&o), "{heading}: {:?}", o.end);
+    }
+}
+
+#[test]
+fn pedal_held_before_contact_through_braking_and_bounces() {
+    for mode in [Profile::Sim, Profile::Arcade] {
+        for (x, z) in [(1160., 7200.), (1010., 7200.), (1276., 7200.)] {
+            for (speed, sink, clearance) in [(49., 2.5, 0.4), (70., 3., 0.4), (49., 0.3, 1.5)] {
+                for weather in [0, 2] {
+                    for side in [-1., 1.] {
+                        for brake in [false, true] {
+                            let c = Case {
+                                mode,
+                                x,
+                                z,
+                                speed,
+                                sink,
+                                clearance,
+                                brake,
+                                weather,
+                                ..BASE
+                            };
+                            let o = run(c, if brake { 40 * 120 } else { 6 * 120 }, |_, _| {
+                                PilotInput {
+                                    axes: [0., 0., side],
+                                    ..Default::default()
+                                }
+                            });
+                            assert!(o.touched && safe(&o), "{mode:?} x={x} v={speed} sink={sink} wx={weather} side={side} brake={brake} t={} at {:?} end={:?}", o.ticks, o.last, o.end);
+                            if brake {
+                                assert_eq!(o.end, End::Landed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

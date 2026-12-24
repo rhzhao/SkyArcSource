@@ -68,7 +68,7 @@ pub(super) struct Geometry {
     i: Buffer,
     index_type: MTLIndexType,
     /// Records from `glass_start` to the end: the tree instances of a near tile.
-    pub(super) tail: u32,
+    tail: u32,
     pub len: u32,
     pub cut: u32,
     pub glass_start: u32,
@@ -133,6 +133,9 @@ impl Geometry {
             &self.i,
             u64::from(ix.start) * width,
         );
+    }
+    pub(super) fn has_trees(&self) -> bool {
+        self.tail != 0
     }
     pub fn shadow_grove(&self, enc: &RenderCommandEncoderRef) {
         if self.tail == 0 {

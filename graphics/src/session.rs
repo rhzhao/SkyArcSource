@@ -849,3 +849,5 @@ mod tests {
         assert_eq!(tick, s.cur().tick);
     }
 }
+
+include!("../../bench/render024/roll.rs");

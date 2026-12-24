@@ -387,7 +387,26 @@ pub(super) fn generate() {
         let library = compile(&source, rt);
         fs::write(dir.join(format!("{name}.metal")), &library).unwrap();
         if rt {
-            fs::write(dir.join("daylight.metal"), period_library(library.clone(), false)).unwrap();
+            let day = period_library(library.clone(), false);
+            // Freeze only uniform reads covered by use_daylight + use_clear_dusk.
+            // Do not fold cloud movement, eclipse, sun direction or visibility of surfaces.
+            let mut clear = day.clone();
+            for (field, value, count) in [
+                ("g.sun.w", "0.24f", 35),
+                ("g.climate.x", "0.0f", 40),
+                ("g.atmosphere.x", "0.0f", 7),
+            ] {
+                assert_eq!(clear.matches(field).count(), count, "review clear dusk: {field}");
+                let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                for (i, _) in clear.match_indices(field) {
+                    let s = clear.as_bytes();
+                    assert!(i == 0 || (!ident(s[i - 1]) && s[i - 1] != b'.'));
+                    assert!(!s.get(i + field.len()).is_some_and(|&b| ident(b)));
+                }
+                clear = clear.replace(field, value);
+            }
+            fs::write(dir.join("clear_dusk.metal"), clear).unwrap();
+            fs::write(dir.join("daylight.metal"), day).unwrap();
             fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.

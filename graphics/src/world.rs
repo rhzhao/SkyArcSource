@@ -132,8 +132,7 @@ pub(crate) fn outfit() -> Mesh {
 /// Complete the trimmed rear silhouette for the shadow and reflection
 /// passes. Keep the landing gear optional, regardless of the outfit order.
 pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
-    let mut m = decode(include_bytes!("../assets/arc09-lod2.mesh"));
-    m.indices.truncate(m.cut as usize);
+    let mut m = decode_parts(include_bytes!("../assets/arc09-lod2.mesh"), 0..3);
     let mut remap = vec![u32::MAX; details.vertices.len()];
     for tri in details.indices.chunks_exact(3) {
         let part = details.vertices[tri[0] as usize].part;
@@ -154,16 +153,16 @@ pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
     // its moving shadow can miss the wheel by half a metre. Decode only
     // the articulated groups of the medium mesh. Raster, the software
     // tree and the hardware vehicle AS consume this same ordered range.
-    let gear = decode_from(include_bytes!("../assets/arc09-lod1.mesh"), 3);
+    let gear = decode_parts(include_bytes!("../assets/arc09-lod1.mesh"), 3..u32::MAX);
     let first = m.vertices.len() as u32;
     m.vertices.extend(gear.vertices);
     m.indices.extend(gear.indices.into_iter().map(|v| first + v));
     m
 }
 pub fn decode(data: &[u8]) -> Mesh {
-    decode_from(data, 0)
+    decode_parts(data, 0..u32::MAX)
 }
-fn decode_from(data: &[u8], first: u32) -> Mesh {
+fn decode_parts(data: &[u8], parts: Range<u32>) -> Mesh {
     assert_eq!(&data[..8], b"ARC09M01");
     let u = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     let mut m = Mesh::default();
@@ -179,7 +178,7 @@ fn decode_from(data: &[u8], first: u32) -> Mesh {
         let nv = u(cursor + 4) as usize;
         let ni = u(cursor + 8) as usize;
         cursor += 12;
-        if part < first {
+        if !parts.contains(&part) {
             cursor += nv * 44 + ni * 4;
             continue;
         }

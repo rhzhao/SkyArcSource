@@ -132,7 +132,7 @@ pub(super) fn make(
         aero: [mist.wing, f.state[18], f.state[19], s.v.y],
         pavement: sky_world::FIELD,
         parallel_field: sky_world::PARALLEL,
-        leaf_center: leaf_center(sun, s.p + eye),
+        leaf_center: leaf_center(sun, s.p + eye, 12.),
         climate: [
             session.map_or(0., |v| v.weather as f32),
             session.map_or(0., |v| v.wind()[0]),
@@ -214,18 +214,27 @@ pub(super) fn make(
 
 // Compute this once. Rasterization, receivers and the CPU cache key must
 // agree even if the unrounded eye lies exactly on a half-cell boundary.
-fn leaf_center(sun: Vec3, eye: Vec3) -> [f32; 4] {
+pub(super) fn leaf_center(sun: Vec3, eye: Vec3, step: f32) -> [f32; 4] {
     let right = sun.cross(Vec3::Y).normalize();
     let up = right.cross(sun);
-    let snap = |a: Vec3| (a.dot(eye) / 12.).round_ties_even() * 12.;
+    let snap = |a: Vec3| (a.dot(eye) / step).round_ties_even() * step;
     [snap(right), snap(up), snap(sun), 0.]
 }
 
-pub(super) fn dusk_center(sun: Vec3, eye: Vec3) -> [f32; 4] {
+#[test]
+fn clear_dusk_keeps_the_entire_canopy_filter_in_bounds() {
+    let sun = TimeOfDay::Dusk.sun();
     let right = sun.cross(Vec3::Y).normalize();
-    let up = right.cross(sun);
-    let snap = |a: Vec3| (a.dot(eye) / 120.).round_ties_even() * 120.;
-    [snap(right), snap(up), snap(sun), 0.]
+    let axes = [right, right.cross(sun), sun];
+    for i in -400..=400 {
+        let eye = Vec3::new(60., 8., -59.7) * i as f32;
+        let center = leaf_center(sun, eye, 120.);
+        for (axis, snapped) in axes.into_iter().zip(center) {
+            assert_eq!(snapped % 12., 0.);
+            let error = (axis.dot(eye) - snapped).abs();
+            assert!(error <= 60.01 && error + 620. + 2. < 768.);
+        }
+    }
 }
 
 impl Uniforms {
