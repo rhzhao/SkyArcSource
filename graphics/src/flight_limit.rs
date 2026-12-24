@@ -51,49 +51,28 @@ pub(super) fn wait(start: Instant, ready: bool) -> Result<bool, ()> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Drain {
-    Complete,
-    Late,
-    Pending,
-}
-
-fn result(elapsed: Duration, empty: bool) -> Option<Drain> {
-    match (empty, elapsed >= BUDGET) {
-        (true, false) => Some(Drain::Complete),
-        (true, true) => Some(Drain::Late),
-        (false, true) => Some(Drain::Pending),
-        (false, false) => None,
-    }
-}
-
-/// Surface::present adds a separate command on this Metal queue.
+/// Surface::present adds a separate command on the same Metal queue.
 /// A subsequent empty submission orders the fence behind it. Only call at
 /// transaction boundaries. The regular render loop never adds a submission.
-pub(super) fn finish(gpu: &Gpu, phase: &str, trace: bool) -> Drain {
+pub(super) fn drain(gpu: &Gpu, phase: &str, trace: bool) -> bool {
     let start = Instant::now();
     if phase != "warmup" {
         gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
     }
     let signal = start.elapsed();
-    let state = loop {
+    let ok = loop {
         let empty = gpu.device.poll(wgpu::Maintain::Poll).is_queue_empty();
-        let elapsed = start.elapsed();
-        if let Some(done) = result(elapsed, empty) {
-            break done;
+        match wait(start, empty) {
+            Ok(true) => break true,
+            Ok(false) => continue,
+            Err(()) => break false,
         }
-        std::thread::sleep((BUDGET - elapsed).min(STEP));
     };
-    if trace || state != Drain::Complete {
-        eprintln!("Flight drain phase={phase} signal_ms={:.2} elapsed_ms={:.2} retired={} within_budget={}",
-            signal.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.,
-            state != Drain::Pending, state == Drain::Complete);
+    if trace || !ok {
+        eprintln!("Flight drain phase={phase} signal_ms={:.2} elapsed_ms={:.2} retired={ok}",
+            signal.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
     }
-    state
-}
-
-pub(super) fn drain(gpu: &Gpu, phase: &str, trace: bool) -> bool {
-    finish(gpu, phase, trace) == Drain::Complete
+    ok
 }
 
 #[cfg(test)]
@@ -114,13 +93,6 @@ mod tests {
         third();
         second();
         assert!(limit.done());
-    }
-    #[test]
-    fn retirement_and_deadline_are_independent() {
-        assert_eq!(result(Duration::ZERO, false), None);
-        assert_eq!(result(Duration::ZERO, true), Some(Drain::Complete));
-        assert_eq!(result(BUDGET, true), Some(Drain::Late));
-        assert_eq!(result(BUDGET, false), Some(Drain::Pending));
     }
     #[test]
     fn late_poll_is_not_success() {
