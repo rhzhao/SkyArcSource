@@ -2,10 +2,14 @@
 // replaced, never added twice, by a single diffuse bounce from nearby slopes.
 // Integration runs on terrain vertices, not every screen pixel. No history,
 // random seed or screen-space edge sampling is involved.
-fn slope_albedo(xz:vec2f,height:f32)->vec3f{
+fn slope_base(xz:vec2f,height:f32)->vec3f{
  let inland=mix(vec3f(.49,.355,.196),vec3f(.086,.158,.077),smoothstep(1.,19.,height));
  let high=mix(inland,vec3f(.185,.168,.156),smoothstep(720.,1090.,height));
  return mix(high,vec3f(.76,.803,.84),snow_coverage(xz,height));
+}
+// Burnt slopes return less light to their neighbours.
+fn slope_albedo(xz:vec2f,height:f32)->vec3f{
+ return slope_base(xz,height)*(1.-.80*burn_state(vec3f(xz.x,height,xz.y)).x);
 }
 fn terrain_irradiance(p:vec3f,n:vec3f)->vec3f{
  let range=length(p-g.origin.xyz-g.eye.xyz);

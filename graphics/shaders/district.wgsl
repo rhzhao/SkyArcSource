@@ -125,7 +125,7 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
  let k=round(a.w);
  var c=a.xyz;
  if k==50. {
-   return park_turf(p.xz);
+   return battle_scorch(p,park_turf(p.xz));
  }
  if k==66. || k==65. {
     let uv=rotate(p.xz,.13)*.24;
@@ -256,6 +256,7 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
      c*=mix(vec3f(.61,.72,.79),vec3f(1.25,1.,.72),cluster);
      c*=.64+.36*sat(n.y+.18);
    }
+   c=battle_tree_scorch(p,c);
  }else if k==29.{
    c=mix(c,vec3f(.015,.046,.069),smoothstep(.06,.49,abs(n.y))*(1.-smoothstep(.74,.99,abs(n.y))));
  }else{

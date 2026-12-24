@@ -332,7 +332,9 @@ fn plunge_mist(c:vec3f,eye:vec3f,rd:vec3f,d:f32)->vec3f {
  let scatter=(1.-exp(-.017*(leave-enter)*delta))*(.26+.74*plume);
  return mix(c,vec3f(.52,.64,.7)*(.49+.51*g.sun.w),scatter);
 }
-fn fog(c:vec3f,p:vec3f)->vec3f{
+fn fog(lit:vec3f,p:vec3f)->vec3f{
+ // Firelight of this pixel, see illumination.wgsl. Zero for everything else.
+ let c=lit+flame_add;
  let ray=p-g.eye.xyz;
  let d=max(.01,length(ray));
  let rd=ray/d;

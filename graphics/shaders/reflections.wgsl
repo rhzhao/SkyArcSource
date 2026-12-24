@@ -141,19 +141,24 @@ fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
        let rock=smoothstep(.10,.58,1.-n.y);
        let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);
        let snow=snow_coverage(h.xz,level);
-       let albedo=mix(mix(slope_albedo(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow);
+       // Burn the finished surface, then light it, where the survey really is.
+       let ground=vec3f(h.x,level,h.z);
+       var fire=vec3f(0.);
+       if level>=.2 {fire=flame_spread(ground,n);}
+       let albedo=battle_scorch(ground,mix(mix(slope_base(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow));
        // No direct sun in twilight: skip the solar ridge mask as well.
        var sun=select(sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
        // Evaluate the actual reflected slope, not the water hit point.
        if sun>0. {sun*=1.-.97*horizon_shadow(vec3f(h.x,level,h.z));}
-       var shade=albedo*(vec3f(.145,.194,.25)+sunColor()*sun)*(.73+.39*variation);
+       var shade=albedo*(vec3f(.145,.194,.25)+sunColor()*sun+fire)*(.73+.39*variation);
        if level<.2 {shade=mix(vec3f(.015,.079,.109),horizon(),.29*pow(1.-sat(-r.y),3.));}
        let urban=1.-smoothstep(.71,1.22,length((h.xz-vec2f(2160.,-2430.))/vec2f(1730.,3370.)));
        if level>.2 && level<90. && urban>0. {
           let block=noise(h.xz*.013)+.38*noise(h.xz*.09);
-          let paving=mix(vec3f(.071,.117,.104),vec3f(.262,.269,.271),smoothstep(.24,.66,block));
-          shade=mix(shade,paving*(.31+.61*sun),urban);
+          let paving=battle_scorch(ground,mix(vec3f(.071,.117,.104),vec3f(.262,.269,.271),smoothstep(.24,.66,block)));
+          shade=mix(shade,paving*(.31+.61*sun+fire),urban);
        }
+       if level>=.2 {shade+=burn_ember(ground);}
        let haze=exp(-hi*(.000092+.00024*g.climate.x));
        return Bounce(hi,mix(horizon(),shade,haze),1.-smoothstep(8200.,12600.,hi));
     }

@@ -22,6 +22,7 @@ fn car_rot(q:vec4f,v:vec3f)->vec3f{
  let sun=sat(dot(n,g.sun.xyz))*direct;
  let kind=s.paint.w;
  let view=normalize(s.p-g.eye.xyz);
+ flame_add=s.paint.rgb*flame_lighting(s.p+g.origin.xyz,n,-view,1.).diffuse;
  let ray=reflect(view,n);
  var c=s.paint.rgb*(vec3f(.34,.39,.45)+.14*n.y+sunColor()*.86*sun);
  if kind<.5||abs(kind-2.)<.5 {
