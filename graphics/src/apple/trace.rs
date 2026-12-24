@@ -22,10 +22,11 @@ use objc::{msg_send, sel, sel_impl};
 /// Fragment buffer index of the per-triangle `float4` surface table.
 const SURFACE_INDEX: u64 = 3;
 /// Hard triangle ceilings before device-specific trimming.
-const CAP: usize = if cfg!(target_os = "ios") { 4_500_000 } else { 12_000_000 };
-/// Base terrain is 32 m cells, 2048 triangles per land tile; reserved so the
-/// terrain never has to be thinned to fit buildings.
-const TERRAIN_RESERVE: usize = crate::world::TILE_COUNT * 2048;
+const CAP: usize = if cfg!(target_os = "ios") { 3_500_000 } else { 10_000_000 };
+/// Base terrain is 32 m cells, 2048 triangles per *land* tile (sea tiles are
+/// culled by `terrain_for`). Estimated reserve until the real count arrives,
+/// so buildings never crowd the terrain out.
+const TERRAIN_RESERVE: usize = 1_200_000;
 /// Detail classes, coarse first: always-visible shells, then Kovik detail
 /// tags 3 (10 km reach), 2 (5 km), 1 (2.5 km, finest). Finest goes first
 /// when over budget.
